@@ -111,6 +111,13 @@ def requires_inbound_date(row):
 
 
 def row_screening_reason(row):
+    selected = row.get('_meta', {}).get('new_product_source')
+    if selected:
+        if selected['state'] == '入选':
+            return ''
+        if selected['state'] == '待核':
+            return '新品身份待核：' + selected['reason']
+        return selected['reason'] or '未入选本次归属仓新品清单'
     basis = for_row(row)
     if basis is not None:
         reason = basis.get('excluded_reason') or basis.get('screening_issue', '')

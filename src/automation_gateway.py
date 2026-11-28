@@ -332,6 +332,7 @@ class Gateway(QObject):
             'defaults': parameter_data['stores'], 'budgets': h.repository.budgets(), 'routes': h.catalog_repository.routes(),
             'mapping': pm.mapping_snapshot(h.work_repository.path), 'catalogs': h.catalogs,
             'legacy': h.master_legacy.isChecked(), 'products': h.products.path,
+            'new_focus':getattr(h,'offered_focus',None), 'new_product_modes':dict(getattr(h,'source_modes',{})),
             'profile': h.profile, 'plan': plan, 'active_plan': copy.deepcopy(h.active_plan), 'workers': h.concurrency.value(),
             'context_token': self.token(), 'dbpath': str(h.work_repository.path), 'day': h.job_day}
 

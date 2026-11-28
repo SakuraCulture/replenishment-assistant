@@ -176,22 +176,32 @@ HEADERS=['项目','当时值','单位','用途 / 变化说明']
 
 def warehouse_newness_rows(row):
     from warehouse_newness import AGE_LIMIT,for_row
+    from new_product_sources import LABELS, STATIC
+    selected=row.get('_meta',{}).get('new_product_source')
+    rows=[]
+    if selected:
+        rows=[['新品来源',LABELS[selected['mode']],selected['warehouse'],selected['day']],
+              ['新品清单版本',selected['revision'] or MISSING,'','计算时冻结'],
+              ['新品身份',selected['state'],'',selected['reason']]]
+        if selected['mode']==STATIC:return rows
     basis=for_row(row)
-    if basis is None:return []
+    if basis is None:return rows
     criterion=basis.get('excluded_reason') or basis.get('screening_issue') or f'仓龄0～{AGE_LIMIT}天，含两端'
-    return [
+    return rows+[
         ['仓新品判定日',basis['day'],'','北京时间，整批共用'],
         ['新品判定采用仓',basis['warehouse'],'','按商品归属仓'],
         ['仓资料版本',basis['catalog_revision'],'','本次作业采用的原版本'],
         ['首入库日期',basis['first_date'] or MISSING,'',basis['issue']],
         ['仓龄',value_text(basis['age'],missing=MISSING),'天',basis['warning']],
-        ['仓新品','是' if basis['new'] else '否','',criterion],
+        ['仓新品',selected['state'] if selected else '是' if basis['new'] else '否','',criterion],
     ]
 
 def historical(repo,order,scope,sku,cancel=None):
     from runtime_support import checkpoint
     import history_forms
     p=order['payload'];r=p['result'];version=p.get('model_version');wh=order.get('warehouse')
+    from new_product_sources import HISTORY,list_rows
+    if scope==HISTORY:return list_rows(r.get('effective_settings',{}).get('monthly_first_fill'),wh)
     d=next((x for x in r['rows'] if x.get('E')==sku and (not wh or x.get('AU')==wh)),None)
     checkpoint(cancel)
     if scope=='完整参数与技术资料':return model_version_rows(r,version)+flat_rows({'实际设置':r.get('effective_settings'),'方案':p.get('preset'),'配置':r.get('config'),'来源':r.get('sources')},technical=True)

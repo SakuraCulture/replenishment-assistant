@@ -40,6 +40,9 @@ def prepare(snapshot, arguments, progress=lambda _: None, cancel=None):
     if not codes: raise ValueError('请指定至少一家门店')
     if any(s not in loaded['stores'] for s in codes):
         raise ValueError('缺少所选门店文件：' + '、'.join(s for s in codes if s not in loaded['stores']))
+    from new_product_sources import freeze
+    sources = freeze(frozen['day'], frozen.get('new_product_modes',{}), frozen.get('new_focus'),
+                     (loaded.get('intake') or {}).get('catalogs') or (frozen['catalogs'] if loaded.get('catalogs') else {}))
     records = {}; jobs = {}; issues = []
     changes = {}
     for item in arguments.get('parameter_changes', []):
@@ -77,7 +80,7 @@ def prepare(snapshot, arguments, progress=lambda _: None, cancel=None):
             records[s] = record
             jobs[s] = record_settings(record, profile, loaded.get('catalogs'), admission.snapshot(frozen['dbpath'], s))
             from new_products import calculation_settings
-            jobs[s] = calculation_settings(jobs[s],frozen.get('new_focus'),frozen['day'])
+            jobs[s] = calculation_settings(jobs[s],None,frozen['day'],sources=sources)
         except ValueError as exc:
             issues.append({'store': s, 'message': str(exc)})
     files = (loaded.get('intake') or {}).get('files', [])

@@ -108,7 +108,7 @@ class NewProductDialog(QDialog):
         self.rows=[d for d in base['rows'] if np.is_new(d) and sem.work_eligible(d)];self.current=current
         self.cur={d['E']:d for d in current['rows']};self.needles=[filters.search_text(d) for d in self.rows]
         selected=current.get('new_products',{}).get('selection',{});v=QVBoxLayout(self)
-        hint=label('全商品档案按实际供货仓的45天清单归为「本月新品」。符合门店首铺条件时自动安排，可在此改量或取消。旧资料沿用人工关注清单。','muted');hint.setWordWrap(True);v.addWidget(hint)
+        hint=label('按本次计算冻结的归属仓新品清单选品。符合门店首铺条件时按归属仓数量自动安排，可在此改量或取消。','muted');hint.setWordWrap(True);v.addWidget(hint)
         hint=label('首铺使用归属仓的「新店新品首铺数量」，有值时向上对齐箱规，缺失或无效时用最小出库单位。往期新品可手工选择。修改须预览应用后生效。','muted');hint.setWordWrap(True);v.addWidget(hint)
         tools=QHBoxLayout();self.search=QLineEdit();self.search.setPlaceholderText('商品名称 / 编码 / 条码；空格分词');self.search.setClearButtonEnabled(True);tools.addWidget(self.search,1)
         self.scope=QComboBox();self.scope.addItems(['全部新品','可选','资料待核']);self.scope.setCurrentText('可选');tools.addWidget(self.scope)

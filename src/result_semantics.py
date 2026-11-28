@@ -132,6 +132,11 @@ def new_product_group(row, focused=(), known=True):
     """Use the same saved grouping for selection, review and signed export."""
     from new_products import is_new
     from warehouse_newness import for_row, requires_inbound_date
+    selected = row.get('_meta', {}).get('new_product_source')
+    if selected:
+        if selected['state']=='入选' and (is_new(row) or row.get('_preissue',{}).get('current_month')):
+            return '本月新品'
+        return None
     if row.get('_preissue',{}).get('current_month'):
         if not requires_inbound_date(row):
             return '本月新品'
@@ -224,6 +229,9 @@ def _execution_explanation(d):
     if d.get('_new_requested',0)>0:
         source=d.get('_monthly_first_fill')
         automatic='仓45天新品自动首铺 ' if source and source.get('warehouse_newness') else '本月新品自动首铺 '
+        if source and source.get('new_product_source'):
+            from new_product_sources import LABELS
+            automatic=LABELS[source['new_product_source']['mode']]+'自动首铺 '
         return (automatic+fmt(d['_new_requested'])+'；'+source['source'] if source else '新品首铺 · 人工选择 '+fmt(d['_new_requested']))+'；'+(d.get('_budget_reason','不限预算，按首铺候选执行'))+('；保留必采最低持有量' if d.get('_mandatory_holding',{}).get('required_quantity',0)>d['_new_requested'] else '')
     if d.get('_budget_gap',0)>0:
         return ('必卖：' if d.get('_must_sell') else '普通：')+d.get('_budget_reason','')+('；必采最低持有仍有缺口' if d.get('_holding_gap') and d.get('_mandatory_holding') else '')
@@ -270,7 +278,11 @@ def net_demand_reason(d):
 
 def explanation(d):
     recovery=extreme_recovery_reason(d)
-    return _execution_explanation(d) if recovery is None else recovery
+    text=_execution_explanation(d) if recovery is None else recovery
+    selected=d.get('_meta',{}).get('new_product_source')
+    if selected and selected['state']=='待核':
+        return '；'.join(filter(None,[text,'新品身份待核：'+selected['reason']]))
+    return text
 
 
 def routing(d):return d.get('_meta',{}).get('routing',{})

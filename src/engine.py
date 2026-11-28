@@ -155,6 +155,9 @@ def run_calculation(loaded:InputBatch,store:str,warehouses:WarehouseCycles,enabl
     p=model.Rules(**loaded['config']['parameters']);result=[];baseline=[]
     profile_parameters=loaded['config'].get('profile_parameters',{})
     profile_rules={name:model.Rules(**{**loaded['config']['parameters'],**values}) for name,values in profile_parameters.items()}
+    from new_product_sources import RULE as source_rule, member_sets, classify
+    selected_sources = monthly_first_fill and monthly_first_fill.get('rule') == source_rule
+    members = member_sets(monthly_first_fill) if selected_sources else None
     for i,(d,m) in enumerate(rows):
         checkpoint(cancel)
         if i%300==0:progress(f'正在计算 {i:,} / {len(rows):,} 件商品…')
@@ -166,6 +169,8 @@ def run_calculation(loaded:InputBatch,store:str,warehouses:WarehouseCycles,enabl
         if warehouse_new_day and inbound and inbound['warehouse']==d['AU'] and d['_source']=='资料匹配':
             from warehouse_newness import decide
             m['warehouse_newness']=decide(inbound,warehouse_new_day)
+        if selected_sources:
+            classify(d, m, monthly_first_fill, members)
         name='快销' if d.get('U')=='无分类' else d.get('U')
         row_rules=profile_rules.get(name,p) if d['_source']=='资料匹配' else p
         exclusions=default_exclusions(m)

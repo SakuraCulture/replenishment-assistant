@@ -56,7 +56,8 @@ def freeze(folder, schedule, day):
     from deletion_barrier import read_warehouse_epochs
     from app_defaults import WAREHOUSES
     warehouse_generations=read_warehouse_epochs(path,day,{s:WAREHOUSES for s in records})
-    return {'deletion_generations':generations,'warehouse_deletion_generations':warehouse_generations,'plan':plan,'records':records,'jobs':settings,'profile':profile,'new_focus':monthly_focus,'mapping':mapping,
+    from new_product_sources import RULE
+    return {'new_product_source_rule':RULE,'deletion_generations':generations,'warehouse_deletion_generations':warehouse_generations,'plan':plan,'records':records,'jobs':settings,'profile':profile,'new_focus':monthly_focus,'mapping':mapping,
             'warehouses':warehouses,'catalog_digests':{w:master.current_digest(w) for w in warehouses},
             'day':day,'model_version':MODEL_VERSION,'app_version':VERSION,'workers':schedule['workers']}
 
@@ -64,7 +65,7 @@ def freeze(folder, schedule, day):
 def check_signature(frozen):
     # Legacy seal for arrangements that did not retain their store scope.
     value=copy.deepcopy(frozen)
-    for k in ('day','catalog_digests','app_version'):value.pop(k,None)
+    for k in ('day','catalog_digests','app_version','new_product_source_rule'):value.pop(k,None)
     for job in value['jobs'].values():
         job['admission'].pop('day',None)
         job.pop('warehouse_new_day',None)
@@ -271,6 +272,16 @@ class Runner:
                 if 'catalogs' not in inputs.digests or missing:
                     self.repo.save_value(rid,'catalogs',catalogs,self.epoch)
                 jobs={s:frozen['jobs'][s] for s in eligible}
+                if frozen.get('new_product_source_rule'):
+                    from new_product_sources import freeze as freeze_sources
+                    # The set of available warehouses can grow on a partial-run retry.
+                    # An adopted catalog cannot change on this run.
+                    key='new-product-sources:'+','.join(sorted(catalogs))
+                    sources=self.repo.value(rid,key)
+                    if sources is None:
+                        sources=freeze_sources(run['day'],{},frozen.get('new_focus'),catalogs)
+                        self.repo.save_value(rid,key,sources,self.epoch)
+                    jobs={s:{**settings,'monthly_first_fill':sources} for s,settings in jobs.items()}
                 self.update('计算门店',f'同时计算最多{workers}家；运行中的门店安全完成后暂停')
                 persistence=[]
                 def notify(s,state,result,error):

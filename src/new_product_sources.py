@@ -1,0 +1,101 @@
+"""Warehouse choices and immutable lists used by a daily replenishment calculation."""
+from datetime import date
+
+from app_defaults import WAREHOUSES
+import new_product_focus as focus
+import warehouse_newness as newness
+
+
+STATIC = 'static'
+DYNAMIC = 'dynamic'
+LABELS = {STATIC: '静态清单', DYNAMIC: '动态识别'}
+RULE = 'daily-new-product-source-v1'
+HISTORY = '当时新品清单'
+
+
+def default_mode(catalog, profile):
+    if profile and (catalog or {}).get('kind') != 'jst_full_archive':
+        return STATIC
+    return DYNAMIC
+
+
+def freeze(day, modes, profile, catalogs):
+    date.fromisoformat(day)
+    sources = {}
+    for wh in WAREHOUSES:
+        catalog = catalogs.get(wh) or {}
+        mode = modes.get(wh, default_mode(catalog, profile))
+        source = {'mode': mode, 'catalog_revision': catalog.get('revision')}
+        sources[wh] = source
+        if mode == STATIC:
+            source['revision'] = profile['revision'] if profile else None
+            if not profile:
+                source['issue'] = '请先导入并确认采用运营静态清单，或确认空清单'
+        elif mode == DYNAMIC:
+            source.update(revision=catalog.get('revision'), members=[], pending={})
+            if not newness.available(catalog):
+                source['issue'] = '请核对归属仓全商品档案及首次入库日期列'
+                continue
+            for sku, item in catalog['items'].items():
+                basis = newness.decide(newness.source(catalog, item), day)
+                if basis['new']:
+                    source['members'].append(sku)
+                elif not basis['excluded_reason'] and (basis['issue'] or basis['screening_issue']):
+                    source['pending'][sku] = basis['issue'] or basis['screening_issue']
+            source['members'].sort()
+        else:
+            raise ValueError(wh + '新品来源无法识别')
+    # Both warehouse references point to this single confirmed list.
+    static = focus.validate(profile) if profile and any(s['mode'] == STATIC for s in sources.values()) else None
+    return {'rule': RULE, 'day': day, 'warehouses': sources, 'focus': static}
+
+
+def require_static(context, warehouses):
+    for wh in warehouses:
+        source = context['warehouses'].get(wh, {})
+        if source.get('mode') == STATIC and source.get('issue'):
+            raise ValueError(wh + ' · ' + source['issue'])
+
+
+def member_sets(context):
+    shared = focus.members(context.get('focus'))
+    return {wh: shared if s['mode'] == STATIC else set(s['members'])
+            for wh, s in context['warehouses'].items()}
+
+
+def classify(row, meta, context, members):
+    wh, sku = row.get('AU'), row['E']
+    if row.get('_source') != '资料匹配' or wh not in members:
+        return
+    source = context['warehouses'][wh]
+    inbound = meta.get('warehouse_newness') or {}
+    reason = (inbound.get('excluded_reason') or meta.get('new_product_exclusion') or
+              newness.exclusion(row.get('S'), None, category=row.get('U')))
+    if reason:
+        state = '排除'
+    else:
+        reason = source.get('issue') or source.get('pending', {}).get(sku, '')
+        if source['catalog_revision'] and source['catalog_revision'] != meta.get('product_revision'):
+            reason = newness.UNLINKED
+        state = '待核' if reason else '入选' if sku in members[wh] else '未入选'
+    meta['new_product_source'] = {'mode': source['mode'], 'day': context['day'],
+                                  'revision': source['revision'], 'warehouse': wh,
+                                  'state': state, 'reason': reason}
+
+
+def list_rows(context, warehouse=None):
+    if not context or context.get('rule') != RULE:
+        return [['历史记录', '未留存分仓来源清单', '', '可查原商品依据和原关注清单']]
+    rows = []
+    for wh, source in context['warehouses'].items():
+        if warehouse and wh != warehouse:
+            continue
+        static = source['mode'] == STATIC
+        codes = sorted(focus.members(context.get('focus'))) if static else source['members']
+        rows.append([wh, LABELS[source['mode']], context['day'], source['revision'] or '尚无版本'])
+        rows.append(['清单款数', str(len(codes)), '', source.get('issue', '')])
+        for sku in codes:
+            rows.append(['入选', sku, wh, '运营已确认' if static else '仓龄 0 至 45 天'])
+        for sku, reason in source.get('pending', {}).items():
+            rows.append(['待核', sku, wh, reason])
+    return rows

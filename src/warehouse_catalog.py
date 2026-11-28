@@ -414,7 +414,7 @@ def _prepare_catalogs(catalogs,load,*,validate_catalogs=True):
                 m.update(product_row=row['_row'],warehouse_available=engine.adapter.numeric(row.get('可用数')))
                 inbound=newness.source(catalog,row)
                 if inbound is not None:m['first_inbound_source']=inbound
-                elif reason:=newness.exclusion(row.get('商品状态'),row.get(newness.VIRTUAL_CATEGORY)):
+                elif reason:=newness.exclusion(row.get('商品状态'),row.get(newness.VIRTUAL_CATEGORY),category=row.get('分类')):
                     m['new_product_exclusion']=reason
                 if any('商品标签' in c['items'].get(d['E'],{}) for c in catalogs.values()):
                     from admission import catalog_meta

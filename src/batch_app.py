@@ -309,7 +309,10 @@ class BatchWindow(WarehouseUi,SessionWindow):
         if not retry:self.run_codes=list(jobs)
         else:self.run_codes=list(dict.fromkeys([*self.run_codes,*jobs]))
         if not reuse:
+            same_input=self.loaded is getattr(self,'_calculation_input',None)
+            previous_settings=self._calculation_settings if same_input else {}
             self.reset_calculation_snapshot()
+            self._calculation_settings.update(previous_settings)
             self._calculation_input=self.loaded;self._calculation_profile=copy.deepcopy(self.profile)
         self._calculation_settings.update(copy.deepcopy(jobs))
         if hasattr(self,'work_repository') and not reuse:

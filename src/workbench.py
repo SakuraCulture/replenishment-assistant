@@ -169,7 +169,11 @@ class Workbench(ParameterUi,BatchWindow):
         loaded=None
         if self.loaded:
             loaded={**self.loaded,'intake':{k:v for k,v in self.loaded['intake'].items() if k!='frozen'}}
-        return {'deletion_generations':copy.deepcopy(getattr(self,'deletion_generations',{})),'admission_required':True,'active_plan':copy.deepcopy(self.active_plan),'schema':1,'day':self.job_day,'app_version':VERSION,'model_version':MODEL_VERSION,'loaded':loaded,'states':self.states,'results':self.results,'catalogs':self.catalogs,'profile':self.profile,'input_dirty':self.input_dirty,'store_presets':{s:self.preset_for(s) for s in self.store_widgets},'overrides':self.overrides,'default_by_store':self.default_by_store,'store_ui':{s:self.store_ui(s) for s in self.store_widgets},'sales':self.sales.paths,'products':self.products.path,'legacy':self.master_legacy.isChecked(),'concurrency':self.concurrency.value(),'exception':self.exception.isChecked(),'export_log':self.export_log,'pending_copy':getattr(self,'pending_copy',None)}
+        resume={}
+        if self.loaded and getattr(self,'_calculation_input',None) is self.loaded:
+            pending={s:v for s,v in self._calculation_settings.items() if self.states.get(s,{}).get('state') in ('已停止','计算失败','排队中','计算中','等待内存')}
+            if pending:resume={'calculation_resume':{'settings':pending,'profile':self._calculation_profile}}
+        return {**resume,'deletion_generations':copy.deepcopy(getattr(self,'deletion_generations',{})),'admission_required':True,'active_plan':copy.deepcopy(self.active_plan),'schema':1,'day':self.job_day,'app_version':VERSION,'model_version':MODEL_VERSION,'loaded':loaded,'states':self.states,'results':self.results,'catalogs':self.catalogs,'profile':self.profile,'input_dirty':self.input_dirty,'store_presets':{s:self.preset_for(s) for s in self.store_widgets},'overrides':self.overrides,'default_by_store':self.default_by_store,'store_ui':{s:self.store_ui(s) for s in self.store_widgets},'sales':self.sales.paths,'products':self.products.path,'legacy':self.master_legacy.isChecked(),'concurrency':self.concurrency.value(),'exception':self.exception.isChecked(),'export_log':self.export_log,'pending_copy':getattr(self,'pending_copy',None)}
     def confirm_overwrite(self,old,new):
         a=old['summary'];b=wr.summary(new);oldstores=a['stores'];newstores=b['stores']
         removed=set(oldstores)-set(newstores);added=set(newstores)-set(oldstores);lost=[s for s in oldstores.keys()&newstores.keys() if oldstores[s]['state']=='已完成' and newstores[s]['state']!='已完成']
@@ -263,6 +267,13 @@ class Workbench(ParameterUi,BatchWindow):
             self.pending_copy=clone(p.get('pending_copy'))
             self.loaded=clone(p['loaded']);self.catalogs=clone(p['catalogs']);self.profile=clone(p['profile']);self.store_presets=clone(p['store_presets']);self.overrides=clone(p['overrides']);self.default_by_store=clone(p['default_by_store']);self.states=clone(p['states']);self.results=clone(p['results']);self.input_dirty=p['input_dirty'];self.export_log=clone(p.get('export_log',[]));self.run_codes=[];self.current_store=None;self.result=None;self.dirty=True
             if self.loaded:self.loaded['intake']['frozen']=True
+            resume=p.get('calculation_resume')
+            if self.loaded and resume and not self.readonly:
+                self._calculation_input=self.loaded;self._calculation_profile=clone(resume['profile'])
+                self._calculation_settings=clone(resume['settings']);self.run_codes=list(self._calculation_settings)
+                for store in self.run_codes:
+                    if self.states[store]['state'] not in ('已停止','计算失败'):
+                        self.states[store].update(state='已停止',error='可按原计算输入继续')
             self.sales.paths=list(p['sales']);self.sales.refresh();self.products.path=p['products'];self.products.filename.setText(p['products'] or '尚未选择');self.master_legacy.setChecked(p['legacy']);self.concurrency.setValue(p['concurrency']);self.exception.setChecked(p['exception']);self.refresh_catalog_labels();self.refresh_profile_label()
             if self.loaded:
                 self.populate_stores();self.initializing=True

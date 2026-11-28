@@ -21,7 +21,8 @@ class WarehouseUi:
             recent=button('45天新品',lambda checked=False,w=wh:self.show_recent(w))
             recent.setObjectName('warehouseRecent'+wh);row.addWidget(recent);v.addLayout(row)
             text=label('尚未导入','muted');self.catalog_labels[wh]=text;v.addWidget(text)
-        v.addWidget(label('支持聚水潭全商品档案和普通商品资料。全商品档案按归属仓首入库日期生成45天新品。','muted'))
+        self.new_product_layout=QVBoxLayout()
+        v.addLayout(self.new_product_layout)
         from business_flow_ui import disclosure
         toggle,maintenance,mv=disclosure('恢复与旧版资料兼容',panel);v.addWidget(toggle);v.addWidget(maintenance)
         self.catalog_maintenance_toggle=toggle;self.catalog_maintenance_layout=mv
@@ -43,6 +44,7 @@ class WarehouseUi:
             pending=f" · 档案待核 {c['quarantine_count']} 行" if c.get('quarantine_count') else ''
             text.setToolTip('资料版本：'+c['revision'])
             text.setText(f"{kind} · {len(c['items']):,}款{pending}\n{Path(c['source_path']).name} · 导入 {c['imported_at']}")
+        if hasattr(self,'refresh_focus'):self.refresh_focus()
     def choose_catalog(self,warehouse):
         from import_ui import choose
         paths=choose(self,'catalog','导入到'+warehouse+'（全商品档案或普通商品资料）');path=paths[0] if paths else None
@@ -89,7 +91,10 @@ class WarehouseUi:
         if getattr(self,'closing',False) or getattr(self,'readonly',False):return
         wh=catalog['warehouse']
         if self.catalogs.get(wh)==catalog:return
-        self.catalogs[wh]=catalog;self.refresh_catalog_labels()
+        self.catalogs={**self.catalogs,wh:catalog};self.refresh_catalog_labels()
+        if self.loaded and getattr(self,'_calculation_input',None) is self.loaded:
+            # Checks and retries of the accepted calculation still own the old inputs.
+            return
         self.refresh_current_priority()
         self.file_changed()
     def show_catalog(self,warehouse):

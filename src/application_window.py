@@ -10,6 +10,7 @@ from workbench import Workbench
 import work_repository as wr
 import normal_orders,normal_exports,new_products,new_product_focus as focus
 import normal_delivery
+import new_product_sources as product_sources
 from new_product_focus_ui import FocusMapping,confirm_focus
 from new_product_ui import NewProductDialog
 from result_semantics import fmt,order_quantity,order_amount,explanation
@@ -33,7 +34,7 @@ def signing_available(host,action,*,new_signature):
 
 class ApplicationWindow(ArchiveBatchActions,Workbench):
     def __init__(self):
-        self.new_bases={};self.new_focus=None;self.preissue_drafts={};self.execution_warehouses={};self.warehouse_deletion_generations={}
+        self.new_bases={};self.new_focus=None;self.offered_focus=None;self.source_modes={};self.preissue_drafts={};self.execution_warehouses={};self.warehouse_deletion_generations={}
         super().__init__()
         self.orders=normal_orders.Repository(self.work_repository)
         from history_tasks import HistoryReader
@@ -42,7 +43,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.status_hashes={};self.status_hash_task=None
         self.archive_timer=QTimer(self);self.archive_timer.setSingleShot(True);self.archive_timer.setInterval(275);self.archive_timer.timeout.connect(self.query_archive)
         self.focus_repository=focus.Repository(self.repository.folder)
-        try:self.new_focus=self.focus_repository.load()
+        try:self.offered_focus=self.focus_repository.load()
         except Exception as exc:self.status.setText("新品关注清单未加载，请重新导入："+str(exc))
         work=self.takeCentralWidget();root=QWidget();v=QVBoxLayout(root);v.setContentsMargins(8,6,8,6);nav=QHBoxLayout();self.top_nav=[]
         for i,title in enumerate(['首页','工作页','订单管理']):
@@ -75,7 +76,18 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.detail_new_btn=button('安排本店新品',lambda:self.choose_new_products(True));self.pages.widget(4).layout().insertWidget(1,self.detail_new_btn)
         self.mode.addItems(['动销补货','新品候选','新品推荐','缺货恢复及其他','在途衔接风险'])
         self.save_job_btn.setText('保存草稿');self.history_btn.setText('草稿记录');self.batch_export.setText('导出本批内部明细');self.export_all.setText('导出本店全量内部明细');self.export_filtered.setText('导出筛选内部明细')
-        focusrow=QHBoxLayout();self.focus_label=label("","muted");focusrow.addWidget(self.focus_label,1);self.focus_import_btn=button("导入旧版新品关注清单",self.import_focus);focusrow.addWidget(self.focus_import_btn);self.focus_empty_btn=button("本月无关注新品",self.empty_focus);focusrow.addWidget(self.focus_empty_btn);self.catalog_maintenance_layout.addLayout(focusrow)
+        self.source_selectors={}
+        sources=QHBoxLayout();sources.addWidget(label('本次新品来源','section'))
+        for wh in product_sources.WAREHOUSES:
+            selector=QComboBox();selector.setObjectName('newProductSource'+wh)
+            for mode,title in product_sources.LABELS.items():selector.addItem(title,mode)
+            selector.currentIndexChanged.connect(lambda _,w=wh:self.change_source(w))
+            self.source_selectors[wh]=selector
+            sources.addWidget(label(wh));sources.addWidget(selector)
+        self.new_product_layout.addLayout(sources)
+        focusrow=QHBoxLayout();self.focus_import_btn=button("导入运营静态清单",self.import_focus);focusrow.addWidget(self.focus_import_btn);self.focus_empty_btn=button("确认空清单",self.empty_focus);focusrow.addWidget(self.focus_empty_btn)
+        focusrow.addWidget(button('查看本次新品清单',self.view_sources));self.new_product_layout.addLayout(focusrow)
+        self.focus_label=label("","muted");self.focus_label.setWordWrap(True);self.new_product_layout.addWidget(self.focus_label)
         self.refresh_focus();self.update_controls();self.show_section(0)
         from usability import install
         install(self,hv)
@@ -150,11 +162,33 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
 
     def refresh_focus(self):
         if not hasattr(self,'focus_label'):return
-        p=self.new_focus
-        self.focus_empty_btn.setText('清空本月关注清单' if p and focus.members(p) else '确认本月暂无关注新品')
-        self.focus_label.setText(
-            f"旧资料的人工新品关注 · {p['month']} · {p['name']} · {len(focus.members(p))} 款" if p
-            else '普通商品资料的旧版新品关注尚未设置。')
+        p=self.offered_focus
+        for wh,selector in self.source_selectors.items():
+            mode=self.source_modes.get(wh,product_sources.default_mode(self.catalogs.get(wh),p))
+            with QSignalBlocker(selector):selector.setCurrentIndex(selector.findData(mode))
+        text=(f"{p['name']} · {len(focus.members(p))} 款 · 版本 {p['revision'][:12]}" if p else '尚未确认')
+        self.focus_label.setText('两仓共用运营静态清单 · '+text+'。新选择在开始计算或明确重算时采用，原任务续作用原清单。')
+        self.focus_label.setToolTip(p['revision'] if p else '')
+
+    def change_source(self,wh):
+        self.source_modes[wh]=self.source_selectors[wh].currentData()
+        self.touch();self.selection_changed()
+
+    def source_context(self,catalogs):
+        modes={w:combo.currentData() for w,combo in self.source_selectors.items()}
+        key=(self.job_day,tuple(modes.items()),(self.offered_focus or {}).get('revision'),
+             tuple((w,c.get('revision'),c.get('kind'),c.get('first_inbound_column')) for w,c in catalogs.items()))
+        cache=getattr(self,'_source_context_cache',None)
+        if not cache or key!=cache[0]:
+            cache=(key,product_sources.freeze(self.job_day,modes,self.offered_focus,catalogs))
+            self._source_context_cache=cache
+        return cache[1]
+
+    def view_sources(self):
+        from interaction_ui import show_rows
+        context=self.source_context(self.catalogs)
+        show_rows(self,'本次所选新品清单',['项目','模式 / 商品编码','日期 / 仓','版本 / 依据'],
+                  product_sources.list_rows(context),'当前准备采用的清单。签发时采用的版本请在订单的「决策依据 → 当时新品清单」查看。')
 
     def import_focus(self):
         if self.worker or self.readonly:return
@@ -176,13 +210,15 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
 
     def apply_focus(self,data):
         if self.closing or (self.worker and self.worker.cancel.is_set()):return
-        if not confirm_focus(self,data,self.new_focus):return
+        if not confirm_focus(self,data,self.offered_focus):return
         try:self.focus_repository.save(data)
         except Exception as exc:self.failed('关注清单未保存，原清单保留：'+str(exc));return
-        self.new_focus=copy.deepcopy(data);self.refresh_focus();self.invalidate(list(self.states));self.touch();self.status.setText('旧版新品关注清单已保存。重新计算后，普通商品资料按该清单核对首铺；全商品档案继续按归属仓45天新品判定。')
+        self.offered_focus=data;self.refresh_focus();self.touch();self.selection_changed();self.status.setText('两仓共用静态清单已确认。新计算或明确重算时采用，原任务续作沿用冻结版本。')
 
     def selected_settings(self,store):
-        return new_products.calculation_settings(super().selected_settings(store),self.new_focus,self.job_day)
+        catalogs=(self.loaded.get('intake') or {}).get('catalogs')
+        if catalogs is None:catalogs=self.catalogs if self.loaded.get('catalogs') else {}
+        return new_products.calculation_settings(super().selected_settings(store),None,self.job_day,sources=self.source_context(catalogs))
 
     @staticmethod
     def fill_orders(table,records):
@@ -353,6 +389,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         ready=not self.worker and not self.readonly and not self.input_dirty
         if hasattr(self,'focus_import_btn'):
             self.focus_import_btn.setEnabled(not self.worker and not self.readonly);self.focus_empty_btn.setEnabled(not self.worker and not self.readonly)
+            for selector in self.source_selectors.values():selector.setEnabled(not self.worker and not self.readonly)
         self.issue_btn.setEnabled(ready and self.job_day==wr.today() and any(x['state']=='已完成' for x in self.states.values()))
         self.new_products_btn.setEnabled(ready and any(x['state']=='已完成' for x in self.states.values()))
         self.merchant_btn.setEnabled(not self.worker and not self.input_dirty and any(x['state']=='已完成' for x in self.states.values()))
@@ -366,6 +403,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
     def snapshot(self):
         p=super().snapshot()
         p['lifecycle_flow']=2
+        p['new_product_modes']=dict(self.source_modes)
         if self.new_focus is not None:p["new_focus"]=copy.deepcopy(self.new_focus)
         if self.new_bases:p['new_product_bases']=dict(self.new_bases)
         if self.preissue_drafts:p['preissue_drafts']=copy.deepcopy(self.preissue_drafts)
@@ -378,19 +416,20 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.execution_warehouses=clone(record['payload'].get('execution_warehouses',{}))
         self.warehouse_deletion_generations=clone(record['payload'].get('warehouse_deletion_generations',{}))
         self.preissue_drafts=clone(record['payload'].get('preissue_drafts',{}))
-        self.new_bases=clone(record['payload'].get('new_product_bases',{}));self.new_focus=clone(record['payload'].get('new_focus'));super().restore_job(record,owned=owned);self.refresh_focus()
+        self.source_modes=dict(record['payload'].get('new_product_modes',{}))
+        self.new_bases=clone(record['payload'].get('new_product_bases',{}));self.new_focus=clone(record['payload'].get('new_focus'));super().restore_job(record,owned=owned);self.refresh_focus();self.selection_changed()
 
     def reset_job(self):
         self._review_amounts_cache={};self._risk_counts={}
-        self.new_bases={};self.preissue_drafts={};self.execution_warehouses={};self.warehouse_deletion_generations={};super().reset_job()
+        self.new_focus=None;self.source_modes={};self.new_bases={};self.preissue_drafts={};self.execution_warehouses={};self.warehouse_deletion_generations={};super().reset_job()
         self.set_rows([],False)
-        try:self.new_focus=self.focus_repository.load()
-        except Exception as exc:self.new_focus=None;self.status.setText("新品关注清单未加载："+str(exc))
+        try:self.offered_focus=self.focus_repository.load()
+        except Exception as exc:self.offered_focus=None;self.status.setText("新品关注清单未加载："+str(exc))
         self.refresh_focus()
     def loaded_ok(self,loaded):
         for s,r in self.results.items():
             if r.get('preissue'):self.preissue_drafts[s]={'edits':copy.deepcopy(r['preissue']['edits']),'lists':copy.deepcopy(r['preissue'].get('lists',{})),'day':self.job_day,'status':'输入变化后待复核'}
-        self.new_bases={};super().loaded_ok(loaded)
+        self.new_bases={};super().loaded_ok(loaded);self.refresh_focus();self.selection_changed()
         if not self.closing:self.navigate(1)
     def task_changed(self,store,state,result,error):
         if store not in self.states:return
@@ -408,7 +447,29 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         if scheduled and scheduled.worker:
             QMessageBox.information(self,'定时补货正在执行','请先在“定时补货”中暂停本次任务，再开始人工计算。已完成结果会保留。')
             return
+        if not retry and not self.worker:
+            try:self.offered_focus=self.focus_repository.load()
+            except (OSError,ValueError) as exc:self.failed('无法核对运营静态清单：'+str(exc));return
+            self.refresh_focus()
         targets=codes if isinstance(codes,list) else self.selected_codes()
+        if not retry and not self.worker and self.loaded and not self.input_dirty:
+            changes=[]
+            for store in targets:
+                prior=(self.results.get(store,{}).get('effective_settings') or getattr(self,'_calculation_settings',{}).get(store) or {})
+                old=prior.get('monthly_first_fill') or {}
+                if not old.get('warehouses'):continue
+                try:upcoming=self.selected_settings(store)
+                except ValueError as exc:self.failed(str(exc));return
+                current=upcoming['monthly_first_fill']
+                warehouses=(upcoming.get('supply_route') or {}).values() or upcoming['warehouses']
+                for wh in filter(None,warehouses):
+                    previous=old['warehouses'].get(wh,{})
+                    following=current['warehouses'][wh]
+                    if (previous.get('mode'),previous.get('revision'),old['day'])!=(following['mode'],following['revision'],current['day']):
+                        changes.append(f"{store} · {wh} · {product_sources.LABELS.get(previous.get('mode'),'原版本')} {str(previous.get('revision') or '')[:10]} → {product_sources.LABELS[following['mode']]} {str(following['revision'] or '')[:10]}")
+            if changes:
+                from interaction_ui import confirm
+                if not confirm(self,'采用本次新品来源并重算','所选门店将按以下版本重新计算。已签发单保留原版本。\n'+'\n'.join(changes)):return
         from workbench_actions import recalculation_impact
         impact=recalculation_impact(self.results,targets);chosen=impact['new_products']
         if chosen and not self.worker:
