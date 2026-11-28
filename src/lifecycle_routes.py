@@ -9,6 +9,9 @@ def schema(db):
 
 def required(db, head, staged=None,as_of=None):
     if staged and (*identity(head), 'operations') in staged:return True
+    if not as_of and db.execute("SELECT 1 FROM sqlite_master WHERE name='daily_warehouse_routes'").fetchone():
+        if db.execute('SELECT 1 FROM daily_warehouse_routes WHERE oid=? AND warehouse=? AND revision=?',
+                      (head['oid'],head['warehouse'],head['revision'])).fetchone():return True
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='lifecycle_routes'").fetchone():
         row=db.execute('SELECT version FROM lifecycle_routes WHERE oid=? AND revision=?',(head['oid'],head['revision'])).fetchone()
         if row and row[0]>=2:return True

@@ -50,17 +50,23 @@ def known(db):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='snapshot_chunks'").fetchone():return set()
     return {r[0] for r in db.execute('SELECT hash FROM snapshot_chunks')}
 
-def backup_before_write(path,progress=lambda _:None,*,cancel=None):
+def backup_before_write(path,progress=lambda _:None,*,cancel=None,payment_writer=False):
     """Back up once before creating any new-format record."""
     path=Path(path)
     def complete(src):
         return (src.execute("SELECT 1 FROM sqlite_master WHERE name='snapshot_storage_meta'").fetchone()
                 and src.execute("SELECT 1 FROM snapshot_storage_meta WHERE key='initial_backup'").fetchone())
-    with closing(sqlite3.connect(path,timeout=.1)) as src,src:
+    connect = sqlite3.connect
+    if payment_writer:
+        from payment_writer import connect
+    with closing(connect(path,timeout=.1)) as src,src:
         if complete(src):return
         from sqlite_write import begin
         begin(src,cancel)
         if complete(src):return
+        if payment_writer:
+            from payment_writer import activate
+            activate(src)
         from schema_backup import backup
         with stage('备份首次写入前的完整数据库',progress):
             dest=backup(path,'before-chunks-',progress)

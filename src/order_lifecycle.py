@@ -30,12 +30,17 @@ from lifecycle_store import attachment_files, decode, exists, fingerprint, schem
 from sqlite_write import begin
 COMMIT_BOUNDARY = '正在原子提交单据；提交完成前不可取消'
 
-def business_fingerprint(payload):
+def business_fingerprint(payload, *, by_sku=False):
     """Equality for a new import only; persisted snapshot hashes stay unchanged."""
     evidence={'source','sources','raw_headers','raw_values'}
     value={k:v for k,v in payload.items() if k not in ('files','raw_rows','rows')}
     for key in ('raw_rows','rows'):
         value[key]=[{k:v for k,v in row.items() if k not in evidence} for row in payload.get(key,[])]
+        if by_sku:
+            value[key].sort(key=lambda row: (row['sku'],wr.dumps(row)))
+    if by_sku:
+        for key in ('missing','extra'):
+            value[key] = sorted(value.get(key,[]))
     return hashlib.sha256(wr.dumps(value).encode()).hexdigest()
 
 def history(path, head, stage, progress=lambda _: None, cancel=None):
@@ -151,8 +156,21 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
     basis=upstream(db,head,stage,staged,_proofs=proofs,_verified=_verified)
     if explicit_zero and not basis['ready']:raise ValueError('上游未就绪，不能确认整单为0')
     effective=rules.reconcile(raw_rows,basis['products'],pending=not basis['ready'])
+    payment_basis = None
+    pending = not basis['ready']
+    if stage == 'payment':
+        import payment_writer
+        payment_basis = payment_writer.preview_basis(db,head)
+        if payment_basis is not None and not explicit_zero:
+            blank = {row['sku'] for row in raw_rows if row.get('quantity_origin')=='blank'}
+            for row in effective:
+                if row['sku'] in blank or row['quantity_origin'] in ('missing','blank'):
+                    if row['sku'] in blank:
+                        row['quantity_origin']='blank'
+                    row.update(base_quantity=None,difference=None,processing_note='数量待核')
+                    pending = True
     missing=[r['sku'] for r in effective if r['quantity_origin']=='missing'];extra=[r['sku'] for r in effective if r['outside_basis']]
-    payload={'schema':SCHEMA,'rule':rules.RULE,'stage':stage,'head':{k:head[k] for k in ('oid','revision','warehouse','number','store','day','digest')},'basis':basis,'pending':not basis['ready'],'raw_rows':raw_rows,'rows':effective,'files':files,'missing':missing,'extra':extra,'explicit_zero':explicit_zero}
+    payload={'schema':SCHEMA,'rule':rules.RULE,'stage':stage,'head':{k:head[k] for k in ('oid','revision','warehouse','number','store','day','digest')},'basis':basis,'pending':pending,'raw_rows':raw_rows,'rows':effective,'files':files,'missing':missing,'extra':extra,'explicit_zero':explicit_zero}
     if stage=='payment':
         kinds=list(dict.fromkeys(r.get('adapter','payment_file') for r in raw_rows))
         if 'jst_import_return' in kinds:
@@ -174,12 +192,13 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
             if any(a.get(k)!=b.get(k) for k in ('base_quantity','amount','document_number')):
                 calibration.append([sku,b.get('name') or a.get('name'),a.get('base_quantity'),b.get('base_quantity'),a.get('amount'),b.get('amount'),a.get('document_number'),b.get('document_number')])
     evidence=None
-    if old and old['digest']!=digest and business_fingerprint(old['payload'])==business_fingerprint(payload):
+    if old and old['digest']!=digest and business_fingerprint(old['payload'],by_sku=payment_basis is not None)==business_fingerprint(payload,by_sku=payment_basis is not None):
         evidence={'files':[{k:f[k] for k in ('name','sha')} for f in files],'source_digest':digest}
         # Downstream dependencies must refer to the exact retained version, not
         # a hypothetical digest containing different source cells or filenames.
         payload=old['payload'];digest=old['digest']
     plan={'head':head,'stage':stage,'expected':old['version'] if old else None,'digest':digest,'payload':payload,'changed':not old or old['digest']!=digest,'differences':differences,'duplicates':duplicates,'calibration':calibration}
+    if payment_basis is not None:plan['payment_warehouse_basis']=payment_basis
     if evidence:plan['source_evidence']=evidence
     if proofs:plan['_read_proofs']=proofs
     return plan
@@ -277,7 +296,14 @@ def _commit(path, plan, progress=lambda _: None, cancel=None):
         contents.append((f, raw)); progress(RowProgress(f'留存原件 {i+1}/{len(plan["files"])}', i+1, len(plan['files'])))
     checkpoint(cancel)
     import storage_chunks
-    storage_chunks.backup_before_write(Path(path), progress); checkpoint(cancel)
+    import payment_writer
+    payment_import = payment_writer.is_import(plan)
+    if payment_import:
+        path = payment_writer.canonical_payment_path(path)
+        storage_chunks.backup_before_write(Path(path), progress, payment_writer=True)
+    else:
+        storage_chunks.backup_before_write(Path(path), progress)
+    checkpoint(cancel)
     from adaptive_resources import Budget, MIB
     from lifecycle_save_encoding import encode
     # Prepare validated TEXT one document at a time. The preview is owned by
@@ -310,10 +336,17 @@ def _commit(path, plan, progress=lambda _: None, cancel=None):
 def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
     """Own the transaction covering records, outbox, and payment mappings."""
     receipts = []
-    with closing(sqlite3.connect(path, timeout=.15)) as db, db:
+    import payment_writer
+    payment_import = payment_writer.is_import(plan)
+    connect = payment_writer.connect if payment_import else sqlite3.connect
+    with closing(connect(path, timeout=.15)) as db, db:
         progress('等待单据写锁…')
         begin(db, cancel,deadline=deadline)
         progress('已取得写锁，正在核对单据依据…')
+        modern_payment = payment_import and payment_writer.activate(db)
+        if modern_payment:
+            for item in plan['plans']:
+                payment_writer.check_preview(db,item)
         schema(db)
         if plan.get('jst_fulfillment') or any(r.get('adapter')=='jst_allocated' for p in plan['plans'] for r in p['payload']['raw_rows']):
             from jst_fulfillment import validate_guard
@@ -372,6 +405,9 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                 v += 1
                 store.insert_version(db, h, p['stage'], v, p['digest'], data)
                 del data
+                if modern_payment:
+                    from daily_order_rounds import publish_payment
+                    publish_payment(db,h,v,p['digest'])
                 if p['stage']==flow.demand_stage(db,h):
                     enqueue(db,h,{'version':v,'digest':p['digest']})
                 store.insert_event(db, wr.now(), h, p['stage'], v, '确认完整单据', wr.dumps({'number': h['number'], 'rows': len(p['payload']['rows']), 'missing': p['payload']['missing'], 'extra': p['payload']['extra']}))

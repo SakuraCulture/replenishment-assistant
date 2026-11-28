@@ -20,6 +20,10 @@ def allocation_round(db, head, stage):
 
 
 def version_is_current(db, head, stage, version):
+    from daily_order_rounds import current
+    pointer = current(db,head,stage)
+    if pointer and pointer['revision']==head['revision'] and version<=pointer['floor']:
+        return False
     round_ = allocation_round(db,head,stage)
     return round_ is None or version > round_[1+ALLOCATION_STAGES.index(stage)]
 
