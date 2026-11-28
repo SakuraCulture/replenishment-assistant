@@ -87,7 +87,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.new_product_layout.addLayout(sources)
         focusrow=QHBoxLayout();self.focus_import_btn=button("导入运营静态清单",self.import_focus);focusrow.addWidget(self.focus_import_btn);self.focus_empty_btn=button("确认空清单",self.empty_focus);focusrow.addWidget(self.focus_empty_btn)
         focusrow.addWidget(button('查看本次新品清单',self.view_sources));self.new_product_layout.addLayout(focusrow)
-        self.focus_label=label("","muted");self.focus_label.setWordWrap(True);self.new_product_layout.addWidget(self.focus_label)
+        self.focus_label=label("","muted");self.focus_label.setMinimumHeight(self.focus_label.fontMetrics().lineSpacing()*2+4)
+        self.new_product_layout.addWidget(self.focus_label)
         self.refresh_focus();self.update_controls();self.show_section(0)
         from usability import install
         install(self,hv)
@@ -167,8 +168,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             mode=self.source_modes.get(wh,product_sources.default_mode(self.catalogs.get(wh),p))
             with QSignalBlocker(selector):selector.setCurrentIndex(selector.findData(mode))
         text=(f"{p['name']} · {len(focus.members(p))} 款 · 版本 {p['revision'][:12]}" if p else '尚未确认')
-        self.focus_label.setText('两仓共用运营静态清单 · '+text+'。新选择在开始计算或明确重算时采用，原任务续作用原清单。')
-        self.focus_label.setToolTip(p['revision'] if p else '')
+        self.focus_label.setText('两仓共用运营静态清单 · '+text)
+        self.focus_label.setToolTip('新计算或明确重算时采用所选来源。原任务续作用冻结清单。'+('\n'+p['revision'] if p else ''))
 
     def change_source(self,wh):
         self.source_modes[wh]=self.source_selectors[wh].currentData()
@@ -447,7 +448,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         if scheduled and scheduled.worker:
             QMessageBox.information(self,'定时补货正在执行','请先在“定时补货”中暂停本次任务，再开始人工计算。已完成结果会保留。')
             return
-        if not retry and not self.worker:
+        if not retry and not self.worker and any(w.currentData()==product_sources.STATIC for w in self.source_selectors.values()):
             try:self.offered_focus=self.focus_repository.load()
             except (OSError,ValueError) as exc:self.failed('无法核对运营静态清单：'+str(exc));return
             self.refresh_focus()
