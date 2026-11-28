@@ -113,8 +113,12 @@ def acknowledge(path,operation,generation):
     with closing(sqlite3.connect(path,timeout=.2)) as db,db:db.execute('UPDATE deletion_component_outbox SET completed=1 WHERE operation_id=? AND generation=?',(operation,generation))
 
 def register_package(path,oid,package,warehouse=None):
-    with closing(sqlite3.connect(path,timeout=10)) as db,db:
-        db.execute('BEGIN IMMEDIATE');require(db,oid,warehouse)
+    from payment_writer import activate, connect
+    from sqlite_identity import canonical
+    with closing(connect(canonical(path, create=False), timeout=10)) as db,db:
+        db.execute('BEGIN IMMEDIATE')
+        activate(db)
+        require(db,oid,warehouse)
         if warehouse is None and has(db,'deleted_warehouse_tokens') and db.execute('SELECT 1 FROM deleted_warehouse_tokens WHERE oid=?',(oid,)).fetchone():raise SourceDeleted('该订单已有仓单删除；旧任务缺少仓身份，请从仍有效仓单重新进入')
         db.execute('CREATE TABLE IF NOT EXISTS order_component_packages(package_id TEXT PRIMARY KEY,oid TEXT NOT NULL)')
         db.execute('INSERT INTO order_component_packages(package_id,oid) VALUES(?,?)',(package,oid))
@@ -125,8 +129,11 @@ def register_package(path,oid,package,warehouse=None):
 def package_finished(path,oid,package,warehouse=None):
     # A local writer may finish after component cleanup was acknowledged. Re-arm
     # the durable outbox so its late files are removed on the next local pass.
-    with closing(sqlite3.connect(path,timeout=10)) as db,db:
+    from payment_writer import activate, connect
+    from sqlite_identity import canonical
+    with closing(connect(canonical(path, create=False), timeout=10)) as db,db:
         db.execute('BEGIN IMMEDIATE')
+        activate(db)
         if warehouse is None and has(db,'warehouse_component_packages'):
             match=db.execute('SELECT warehouse FROM warehouse_component_packages WHERE oid=? AND package_id=?',(oid,package)).fetchone()
             if match:warehouse=match[0]

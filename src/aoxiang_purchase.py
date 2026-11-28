@@ -35,15 +35,16 @@ def freeze_payment(path, head, configuration, suppliers, *, expected_payment=Non
     with closing(purchases.connect(path)) as db:
         db.execute('BEGIN')
         purchases.validate_head(db, head)
-        view = lifecycle.snapshot(path, head, cancel=cancel, db=db,_comparison=False)
-        authorization = payment_authorization(db,head,view['documents'].get('payment'))
-        payment = require_payment(head, view)
+        payment = lifecycle.current(db, head, 'payment')
+        authorization = payment_authorization(db, head, payment)
+        require_payment(head, payment, require_quantity=True, cancel=cancel)
         require_selected_payment(head, payment, expected_payment, authorization)
-        del view  # This call owns the fresh checked document; retain only payment.
         rows, omitted = [], []
         seen = set()
         for index, row in enumerate(payment['payload']['rows']):
             checkpoint(cancel)
+            if row.get('quantity_origin') == 'missing':
+                continue
             sku = code(row['sku'])
             if sku in seen:
                 raise ValueError('已确认付款快照存在重复商品编码：' + sku)
@@ -107,12 +108,10 @@ def validate_basis(path, plan, configuration, suppliers, *, cancel=None, _db=Non
             from special_native import validate_group
             g=plan['opening_group']
             validate_group(db,plan,g['id'],g['sha'])
-        view = lifecycle.snapshot(path, plan['head'], cancel=cancel, db=db,_comparison=False)
-        current = view['documents']['payment']
+        current = lifecycle.current(db, plan['head'], 'payment')
         if not for_binding and payment_authorization(db,plan['head'],current) != plan.get('cancellation_review'):
             raise ValueError('原单取消后的付款核对依据已变化，请重新生成采购预览')
         if not current or document_version(current) != document_version(plan['payment']):
             raise ValueError('付款单已更新，请重新预览，不能上传旧付款数量')
-        if not view['health']['payment']:
-            raise ValueError('付款单的回传对照依据变化，请先重新核对付款单')
+        require_payment(plan['head'], current, require_quantity=True, cancel=cancel)
     return True

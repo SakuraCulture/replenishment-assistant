@@ -27,9 +27,10 @@ def arrange(d,plan,details,disclosure,filters,footer,correction_table=None):
         numbers=list(store.data(0,Qt.ItemDataRole.UserRole)[0]);numbers.append(h['number']);store.setData(0,Qt.ItemDataRole.UserRole,(numbers,None))
         text=h['warehouse']+' · '+title+'\n'+h['number']
         if p['stage']=='payment':
-            rows = p['payload']['rows']
+            from aoxiang_payment_preflight import provided_rows
+            rows = list(provided_rows(p))
             values = [r['amount'] for r in rows if r['base_quantity'] is not None and Decimal(str(r['base_quantity'])) > 0]
-            known = all(r['base_quantity'] is not None for r in rows) and all(value is not None for value in values)
+            known = all(r['base_quantity'] is not None and r.get('quantity_origin') != 'blank' for r in rows) and all(value is not None for value in values)
             text += '\n金额 ' + (f'{sum((Decimal(str(value)) for value in values), Decimal(0)):,.2f} 元' if known else '待核')
         leaf=QTreeWidgetItem([text]);leaf.setData(0,Qt.ItemDataRole.UserRole,([h['number']],title));leaf.setToolTip(0,text);store.addChild(leaf);store.setExpanded(True)
     all_item.setExpanded(True)

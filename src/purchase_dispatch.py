@@ -23,7 +23,7 @@ def identity(intent):
                           'mappingVersion': intent['mappingVersion'], 'fileSha256': intent['file']['sha256']}))
 
 
-def facts(db, head):
+def facts(db, head, *, payment_only=False):
     """Metadata only; Node repeats these fixed scoped queries at request release."""
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     def one(table, sql, args):
@@ -34,11 +34,12 @@ def facts(db, head):
     managed = one('warehouse_execution_heads', 'SELECT 1 FROM warehouse_execution_heads WHERE oid=? LIMIT 1', (oid,)) is not None
     child = one('warehouse_execution_heads', 'SELECT source_revision,child_revision,state,epoch FROM warehouse_execution_heads WHERE oid=? AND warehouse=?', (oid, warehouse)) if managed else None
     signed = one('warehouse_execution_revisions', 'SELECT identity_digest,snapshot_digest FROM warehouse_execution_revisions WHERE oid=? AND warehouse=? AND source_revision=?', (oid, warehouse, revision)) if managed else one('normal_revisions', 'SELECT digest FROM normal_revisions WHERE oid=? AND revision=?', (oid, revision))
-    versions = {s: one('lifecycle_versions', 'SELECT version,digest FROM lifecycle_versions WHERE oid=? AND revision=? AND warehouse=? AND stage=? ORDER BY version DESC LIMIT 1', (oid, revision, warehouse, s)) for s in ('return', 'operations', 'payment')}
+    stages = ('payment',) if payment_only else ('return', 'operations', 'payment')
+    versions = {s: one('lifecycle_versions', 'SELECT version,digest FROM lifecycle_versions WHERE oid=? AND revision=? AND warehouse=? AND stage=? ORDER BY version DESC LIMIT 1', (oid, revision, warehouse, s)) for s in stages}
     if versions['payment'] and not version_is_current(db,head,'payment',versions['payment'][0]):
         versions['payment']=None
-    route = one('lifecycle_routes', 'SELECT version FROM lifecycle_routes WHERE oid=? AND revision=?', (oid, revision))
-    legacy = None if versions['return'] else one('merchant_feedback', 'SELECT version,payload FROM merchant_feedback WHERE oid=? AND revision=? ORDER BY version DESC LIMIT 1', (oid, revision))
+    route = None if payment_only else one('lifecycle_routes', 'SELECT version FROM lifecycle_routes WHERE oid=? AND revision=?', (oid, revision))
+    legacy = None if payment_only or versions['return'] else one('merchant_feedback', 'SELECT version,payload FROM merchant_feedback WHERE oid=? AND revision=? ORDER BY version DESC LIMIT 1', (oid, revision))
     if legacy is not None:
         legacy[1] = _hash(legacy[1])
     admission = one('store_admission', 'SELECT payload FROM store_admission WHERE store=?', (head['store'],))
@@ -59,15 +60,30 @@ def facts(db, head):
             'visibility': one('archive_visibility', 'SELECT deleted,token FROM archive_visibility WHERE oid=? AND warehouse=?', (oid, warehouse)),
             'deleted': one('deleted_order_tokens', 'SELECT operation_id FROM deleted_order_tokens WHERE oid=?', (oid,)),
             'retirement': one('warehouse_execution_retirements', 'SELECT operation_id FROM warehouse_execution_retirements WHERE oid=? AND warehouse=?', (oid, warehouse)),
-            'operations': bool(versions['operations'] or route and route[0] >= 2), 'versions': versions, 'legacy': legacy,
+            **({} if payment_only else {'operations': bool(versions['operations'] or route and route[0] >= 2), 'legacy': legacy}),
+            'versions': versions,
             'admission': _hash(admission[0]) if admission else None,
             **({'jstCancellation': cancellation} if cancellation is not None else {})}
+
+
+def require_new_dispatch(db, basis, purchase_id):
+    # A newer workbench may have an original purchase or an active rollback hold.
+    from daily_order_rounds import exists
+    if exists(db, 'daily_send_hold') and db.execute('SELECT 1 FROM daily_send_hold LIMIT 1').fetchone():
+        raise wr.Conflict('资料正在回退核对，请沿原采购任务查看回执')
+    if exists(db, 'warehouse_actions') and db.execute(
+        """SELECT 1 FROM warehouse_actions WHERE oid=? AND warehouse=? AND platform='purchase' AND external_key!=?
+           AND (historical=0 OR UPPER(status) NOT IN ('PREPARED','PREVIEWED','WITHDRAWN','RESERVED','PAUSED','FAILED_PRECHECK','CANCELLED_BEFORE_UPLOAD'))
+           LIMIT 1""", (basis['oid'], basis['warehouse'], purchase_id)).fetchone():
+        raise wr.Conflict('本仓存在原采购记录，请核对并沿原采购任务处理')
 
 
 def authorize(path, intent, validate, *, cancel=None):
     """Full validation and scoped approval share a snapshot and short write transaction."""
     from warehouse_catalog import Repository
-    path = Path(path).resolve()
+    from payment_writer import activate, connect
+    from sqlite_identity import canonical
+    path = canonical(path, create=False)
     repository = Repository(path.parent)
     checkpoint(cancel)
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=0)) as db:
@@ -77,15 +93,17 @@ def authorize(path, intent, validate, *, cancel=None):
         after = {w: repository.source_reference(w) for w in WAREHOUSES}
         if before != after:
             raise wr.Conflict('采购核验期间仓资料已变化，请重新核对；尚未上传')
-        proof = {'schema': 1, 'day': evidence['context']['day'], 'facts': facts(db, intent['basis']),
+        proof = {'schema': 2, 'day': evidence['context']['day'], 'facts': facts(db, intent['basis'], payment_only=True),
                  'supplierFile': (path.parent / 'aoxiang' / 'suppliers.json').is_file(),
                  'catalogs': {w: {**before[w], 'revision': evidence['catalog_revisions'].get(w)} for w in WAREHOUSES}}
     # The expensive original validation above is read-only. The short write
     # section rechecks metadata, never decodes large signed/catalog trees.
-    with closing(sqlite3.connect(path, timeout=0)) as db:
+    with closing(connect(path, timeout=0)) as db:
         begin(db, cancel)
-        if facts(db,intent['basis'])!=proof['facts']:
-            raise wr.Conflict('核验期间本仓付款或上游已变化；尚未上传，请重新核验')
+        activate(db)
+        require_new_dispatch(db, intent['basis'], intent['id'])
+        if facts(db, intent['basis'], payment_only=True) != proof['facts']:
+            raise wr.Conflict('核验期间本仓付款或采购身份已变化；尚未上传，请重新核验')
         db.execute('CREATE TABLE IF NOT EXISTS purchase_dispatch_guards(purchase_id TEXT PRIMARY KEY,identity_hash TEXT NOT NULL,proof TEXT NOT NULL,state TEXT NOT NULL,request_hash TEXT,updated_at TEXT NOT NULL)')
         old = db.execute('SELECT identity_hash,state FROM purchase_dispatch_guards WHERE purchase_id=?', (intent['id'],)).fetchone()
         if intent.get('openingGroup'):

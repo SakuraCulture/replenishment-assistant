@@ -109,14 +109,23 @@ class Review(QDialog):
         super().__init__(parent); self.setObjectName('lifecycleReview'); self.setWindowTitle('确认保存完整单据'); self.resize(1200,740); v=QVBoxLayout(self); summary=[]; rows=[]; orders={}; self.stages=io.ALL_STAGES if any(p['stage']=='operations' for p in plan['plans']) else io.STAGES
         stats = []
         has_unknown = False
+        from aoxiang_payment_preflight import payment_row_status
         for p in plan['plans']:
             h=p['head'];payload=p['payload'];basis=payload['basis'];origins=[r['quantity_origin'] for r in payload['rows']]
-            unknown = any(r['base_quantity'] is None for r in payload['rows'])
+            is_payment = p['stage'] == 'payment'
+            omitted_payment = {r['sku'] for r in payload['rows'] if is_payment and r['quantity_origin'] == 'missing'}
+            blank_payment = {r['sku'] for r in payload['rows'] if is_payment and r['quantity_origin'] == 'blank'}
+            unknown = bool(blank_payment) or any(r['base_quantity'] is None and r['sku'] not in omitted_payment for r in payload['rows'])
             has_unknown |= unknown
             blank, missing = ('空白待核', '缺行待核') if unknown else ('空白转0', '缺行转0')
+            if is_payment:
+                missing = '本次付款单未列'
             status = ('数量待核，仅留存' if unknown else '上游未就绪，仅留存待核' if payload['pending'] else '可核对')
+            if is_payment:
+                payment_problem, explanation = payment_row_status(p)
+                status = explanation if payment_problem else '实付明细可用于采购'
             basis_text='签发建议' if basis['stage']=='signed' else io.TITLES[basis['stage']]
-            summary.append(head_text(h)+' · '+io.TITLES[p['stage']]+(' · 更新已有单据' if p['expected'] else ' · 新增单据')+f"\n依据：{basis_text}；系统自动读取上环节数量；{len(payload['rows'])}款；明确0 {origins.count('zero')}款、{blank} {origins.count('blank')}款、{missing} {origins.count('missing')}款；清单外 {len(payload['extra'])}款；同值重复 {p['duplicates']}行"+(f'；{status}，之后须重新核对。' if payload['pending'] else '')+('；本次明确确认整单为0，不生成原始Excel。' if payload['explicit_zero'] else ''))
+            summary.append(head_text(h)+' · '+io.TITLES[p['stage']]+(' · 更新已有单据' if p['expected'] else ' · 新增单据')+f"\n依据：{basis_text}；系统自动读取上环节数量；{len(payload['rows'])}款；明确0 {origins.count('zero')}款、{blank} {origins.count('blank')}款、{missing} {origins.count('missing')}款；清单外 {len(payload['extra'])}款；同值重复 {p['duplicates']}行"+(f'；{status}' if payload['pending'] or is_payment else '')+('；本次明确确认整单为0，不生成原始Excel。' if payload['explicit_zero'] else ''))
             stats.append([h['number'],io.TITLES[p['stage']],len(payload['rows']),origins.count('zero'),origins.count('blank'),origins.count('missing'),len(payload['extra']),p['duplicates'],status])
             source=next((r['source_order'] for r in payload['raw_rows'] if r.get('source_order')),None)
             resolved=sum(bool(r.get('duplicate_resolution')) for r in payload['raw_rows'])
@@ -125,16 +134,23 @@ class Review(QDialog):
             if source:summary.append('来源店铺：'+str(source.get('店铺名称'))+'；内部订单：'+str(source.get('内部订单号'))+'；线上订单：'+str(source.get('线上订单号'))+'。请与上方所选店仓单核对。')
             if show_source_notices and payload.get('payment_source',{}).get('type')=='jst_import_return':
                 v.addWidget(label(h['number']+'：使用聚水潭导入单作为付款来源；内部号可在“订单详情 → 维护聚水潭内部订单号”补填。确认前请核实外部导入无异常且已经付款。','section'))
-            rows.extend([*r,io.TITLES[p['stage']]] for r in p['differences'])
+            for row in p['differences']:
+                values = [*row, io.TITLES[p['stage']]]
+                if row[2] in omitted_payment:
+                    values[7] = '本次付款单未列出'
+                elif row[2] in blank_payment:
+                    values[5:8] = [None, None, '数量待核']
+                rows.append(values)
             item=orders.setdefault(h['number'],[h['number'],*['本次未提供']*len(self.stages)])
-            item[1+self.stages.index(p['stage'])]=('内容相同' if not p['changed'] else '拟更新' if p['expected'] else '拟新增')+(' · 仅留存待核' if payload['pending'] else '')
+            needs_review = payment_problem == 'PAYMENT_PENDING' if is_payment else payload['pending']
+            item[1+self.stages.index(p['stage'])]=('内容相同' if not p['changed'] else '拟更新' if p['expected'] else '拟新增')+(' · 仅留存待核' if needs_review else '')
         self.overview,self.overview_model=grid(self,['补货单号',*[io.TITLES[s] for s in self.stages]],list(orders.values()))
         self.overview.setMaximumHeight(min(150,36+len(orders)*32));v.addWidget(self.overview)
         disclosure=QCheckBox('查看完整读取范围与0 / 空白 / 缺行统计');v.addWidget(disclosure)
         details=QPlainTextEdit();details.setReadOnly(True);details.setPlainText('\n'.join(summary));details.setMaximumHeight(150);details.hide();v.addWidget(details);disclosure.toggled.connect(details.setVisible)
         self.stats,self.stats_model=grid(self,['补货单号','环节','商品款数','明确0','空白','缺行','清单外','重复行','状态'],stats);self.stats.setMaximumHeight(150);v.addWidget(self.stats)
         self.stats.clicked.connect(self.select_stat)
-        self.search=QLineEdit();self.search.setPlaceholderText('搜索单号 / 商品编码 / 名称 / 处理说明');self.category=QComboBox();self.category.addItems(['全部','数量变化','明确填0','空白按0','缺行按0','清单外商品'])
+        self.search=QLineEdit();self.search.setPlaceholderText('搜索单号 / 商品编码 / 名称 / 处理说明');self.category=QComboBox();self.category.addItems(['全部','数量变化','明确填0','空白按0','缺行按0','清单外商品','本次付款单未列出'])
         if has_unknown:
             self.category.addItem('数量待核')
         self.stage_filter=QComboBox();self.stage_filter.addItems(['全部环节',*[io.TITLES[s] for s in self.stages]]);filters=QHBoxLayout();filters.addWidget(self.stage_filter);filters.addWidget(self.category);filters.addWidget(self.search);v.addLayout(filters)
@@ -146,9 +162,12 @@ class Review(QDialog):
             correction_table,correction_model=grid(self,['补货单号','商品编码','名称','原数量','新数量','原金额','新金额','原外部单号','新外部单号'],corrections)
             correction_table.setMaximumHeight(180);v.addWidget(correction_table)
         confirmation = '我已核对完整读取范围。待核数量随原件留存，核实后可重新导入。' if has_unknown else '我已核对完整读取范围；对照范围内空白/缺行按0，不累计旧版本。'
-        if has_unknown and any(p['stage']=='return' for p in plan['plans']):
+        has_payment = any(p['stage']=='payment' for p in plan['plans'])
+        if has_payment and not has_unknown:
+            confirmation = '我已核对完整读取范围及实际付款商品、数量和金额。'
+        if (has_unknown or has_payment) and any(p['stage']=='return' for p in plan['plans']):
             confirmation += ' 门店回传的空白数量和缺行按0保存。'
-        self.complete=QCheckBox(confirmation+(' 此表确为已付款商品明细，商品金额即实付。' if any(p['stage']=='payment' for p in plan['plans']) else ''));v.addWidget(self.complete)
+        self.complete=QCheckBox(confirmation+(' 此表确为已付款商品明细，商品金额即实付。' if has_payment else ''));v.addWidget(self.complete)
         self.extra_ack=QCheckBox('清单外商品已逐项核对，确属所选门店和仓单；完全匹配不上时已重新核对订单。');self.extra_ack.setVisible(any(p['payload']['extra'] for p in plan['plans']));self.extra_ack.setChecked(not any(p['payload']['extra'] for p in plan['plans']));v.addWidget(self.extra_ack)
         v.addWidget(label('数量与推荐不同不阻止环节完成。确认后独立留存新版本和原件，不修改签发、计算或其它环节。','muted'))
         row=QHBoxLayout(); cancel=button('取消',self.reject); cancel.setDefault(True); row.addWidget(cancel); self.save=button('确认保存完整单据',self.accept,True); self.save.setEnabled(False); self.save.setAutoDefault(False);self.complete.toggled.connect(self.allow_save);self.extra_ack.toggled.connect(self.allow_save);row.addWidget(self.save);v.addLayout(row)
@@ -158,7 +177,9 @@ class Review(QDialog):
         self.scope_tree.setCurrentItem(self.scope_tree.topLevelItem(0))
         row=self.stats_model.rows[self.stats_model.indices[index.row()]];self.search.setText(row[0]);self.stage_filter.setCurrentText(row[1])
         category = {3:'明确填0',4:'空白按0',5:'缺行按0',6:'清单外商品'}.get(index.column(),'全部')
-        if index.column() in (4, 5) and row[-1].startswith('数量待核'):
+        if index.column() == 5 and row[1] == io.TITLES['payment']:
+            category = '本次付款单未列出'
+        if index.column() == 4 and '数量待核' in row[-1]:
             category = '数量待核'
         self.category.setCurrentText(category)
     def allow_save(self):self.save.setEnabled(self.complete.isChecked() and self.extra_ack.isChecked())

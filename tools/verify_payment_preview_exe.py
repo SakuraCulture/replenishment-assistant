@@ -47,14 +47,13 @@ def payment_fixture(out):
     f.heads = purchases.targets(work.path)
     hb, sd = f.heads
     f.h = hb
-    f.save('return', [{'门店确认数量':6}])
 
     book = openpyxl.Workbook()
     sheet = book.active
     sheet.title = '门店付款单'
     fields = io.fields('payment')
     sheet.append(fields)
-    for head, sku, qty, amount in ((hb,'0001',6,15),(sd,'0002',1,3)):
+    for head, sku, qty, amount in ((hb,'0001',6,15),(sd,'0002',None,3)):
         row = {'补货单号':head['number'],'签发修订':head['revision'],'门店编码':head['store'],
                '供货仓':head['warehouse'],'商品编码':sku,'商品名称':'合成商品','数量单位':'库存单位',
                io.QUANTITIES['payment']:qty,io.DOCNUM['payment']:'OFFLINE-'+head['warehouse'],

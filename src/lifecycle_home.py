@@ -82,6 +82,13 @@ def read(path, cache, request, cancel=None, progress=lambda _: None):
                         identity=(o,r,w,stage)
                         if versions.get(identity,0)<=floor:
                             versions.pop(identity,None)
+        if 'warehouse_stage_heads' in tables:
+            for marks, oids in oid_batches(h['oid'] for h in selected):
+                for oid, revision, warehouse, stage, floor in db.execute(
+                    'SELECT oid,source_revision,warehouse,stage,floor FROM warehouse_stage_heads WHERE oid IN ('+marks+')',oids):
+                    identity=(oid,revision,warehouse,stage)
+                    if versions.get(identity,0)<=floor:
+                        versions.pop(identity,None)
         shipments = read_shipments(db,(o for o,r,w,s in versions if s=='payment'),cancel)
         older=set()
         selected_revisions={(h['oid'],h.get('warehouse')):h['revision'] for h in selected}
@@ -93,7 +100,7 @@ def read(path, cache, request, cancel=None, progress=lambda _: None):
 
         def document_key(identity):
             oid, _, warehouse, stage = identity
-            prefix='lifecycle-v3' if track_platform and stage=='payment' else 'lifecycle-v2'
+            prefix='lifecycle-v4' if track_platform and stage=='payment' else 'lifecycle-v2'
             parts=[prefix,source,*identity,versions[identity]]
             if stage==JST_ORDER:
                 parts.append(active_generations.get((oid,warehouse)))
@@ -142,7 +149,10 @@ def read(path, cache, request, cancel=None, progress=lambda _: None):
                     if cached and hashlib.sha256(cached[0].encode()).hexdigest()==cached[1]:summary=json.loads(cached[0])
                     else:
                         document=current(db,head,s,version);summary=document_summary(document)
-                        if with_number:summary['jst_numbers']=order_tracking_refs.payment_numbers(document)
+                        if with_number:
+                            from aoxiang_payment_preflight import payment_row_status
+                            summary['purchase_issue']=payment_row_status(document,cancel)[1]
+                            summary['jst_numbers']=order_tracking_refs.payment_numbers(document)
                         del document
                         text=json.dumps(summary,ensure_ascii=False)
                         idx.execute('INSERT OR REPLACE INTO lifecycle_projection VALUES(?,?,?)',(doc_key,text,hashlib.sha256(text.encode()).hexdigest()))
@@ -160,7 +170,7 @@ def read(path, cache, request, cancel=None, progress=lambda _: None):
                     payment=summaries['payment'] or {}
                     record['platform_tracking']={'jst_numbers':payment.get('jst_numbers',[]),
                         'payment_basis':(payment.get('version'),payment.get('digest')),
-                        'payment_positive':payment.get('positive',0),'receipt_saved':bool(summaries['receipt'])}
+                        'purchase_issue':payment.get('purchase_issue',''),'payment_positive':payment.get('positive',0),'receipt_saved':bool(summaries['receipt'])}
                     records.append(record)
                 elif all(t in search for t in terms):records.append(record)
             progress({'done': n+1, 'total': len(selected)})

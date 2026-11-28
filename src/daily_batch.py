@@ -88,8 +88,10 @@ def read(path,cache,request,cancel=None,progress=lambda _:None):
                 purchase_excluded[key] = r['cancelled_payment_hold']
             elif r['warehouse'] not in ('山东仓', '河北仓') or r['revision'] != r['current_revision']:
                 purchase_excluded[key] = '仓单身份或签发修订待核'
-            elif not r['health'].get('payment') or version is None or not digest:
-                purchase_excluded[key] = '尚无有效正式付款'
+            elif version is None or not digest:
+                purchase_excluded[key] = '尚无有效已确认付款单'
+            elif tracking['purchase_issue']:
+                purchase_excluded[key] = tracking['purchase_issue']
             elif not tracking['payment_positive']:
                 purchase_excluded[key] = '正式付款数量为零'
             else:

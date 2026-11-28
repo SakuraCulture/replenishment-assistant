@@ -41,7 +41,7 @@ def explain(error, known=None):
     code = error.get('code', '')
     messages = {
         'PAYMENT_MISSING': '尚无已确认付款单。需要采购时，请先在生命周期导入并核对付款单。',
-        'PAYMENT_PENDING': '付款单尚未确认。需要采购时，请先在生命周期完成付款核对。',
+        'PAYMENT_PENDING': '请核实实际付款明细的商品、数量和金额，再生成采购预览。',
         'PAYMENT_BASIS_CHANGED': '付款单的对照依据已变化。需要采购时，请先在生命周期重新核对付款单。',
         'PAYMENT_UPSTREAM_NOT_READY': '付款单的前置业务资料尚未就绪。需要采购时，请先在生命周期核对前置资料和付款单。',
         'IDENTITY_RESPONSE_TIMEOUT': '原任务仍保留；本次核对账号身份时未取得响应，尚不能判断登录失效或采购失败。请确认原浏览器页面与网络可用，再继续核对原任务；不会重传。',

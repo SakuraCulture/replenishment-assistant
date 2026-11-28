@@ -119,7 +119,7 @@ def start_smoke(app, win, args):
                     assert modal.saved and len(modal.ready_heads) == 1
                     assert modal.ready_heads[0]['number'] == fixture['paid']
                     assert modal.table.rowCount() == 2
-                    assert '尚未确认' in modal.table.item(1,4).text(), modal.table.item(1,4).text()
+                    assert '数量待核' in modal.table.item(1,4).text(), modal.table.item(1,4).text()
                     assert modal.prepare_btn.text() == '继续生成翱象采购预览（1 单）'
                     shot(modal, '付款保存一键继续')
                 elif state['phase'] == 'bulk':
@@ -183,7 +183,7 @@ def start_smoke(app, win, args):
                 assert button.text() == '导入门店付款单'
                 QTest.mouseClick(button, Qt.MouseButton.LeftButton)
                 wait(lambda: (out/'original-batch.txt').exists())
-                checks.append('实际付款导入与保存后，一次点击用有效河北仓单生成正式采购预览；同店山东待核留在原状态')
+                checks.append('河北仓只确认实际付款，直接生成采购预览；同店山东原付款数量为空，保留待核')
                 state['phase'] = 'bulk'
                 panel.status.setCurrentText(PURCHASE_FILTER)
                 wait(lambda: panel.purchase_count == 190)

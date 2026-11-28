@@ -51,9 +51,9 @@ def start_smoke(app,win,args):
             if single:
                 dialog=StageDialog(win.followup,'payment')
                 dialog.resize(1366,950);dialog.show();page=dialog.panel
-                wait(lambda:bool(page.records) and not page.reading)
+                wait(lambda:bool(page.records) and page.table.isEnabled())
                 page.status.setCurrentText('本环节全部')
-                wait(lambda:bool(page.records) and not page.reading)
+                wait(lambda:bool(page.records) and page.table.isEnabled())
                 h=page.records[0]
                 wanted={results.key(h)}
                 receipts=[]
@@ -62,11 +62,11 @@ def start_smoke(app,win,args):
                 page.table.item(0,0).setCheckState(Qt.CheckState.Checked)
                 driver.start();action.click()
                 require(not state.get('error') and not paid() and not receipts,'单仓单入口取消时不保存')
-                wait(lambda:not page.reading)
+                wait(page.table.isEnabled)
                 state['action']='selected';action.click()
                 if state.get('error'):raise AssertionError(state['error'])
                 require(paid()==wanted and len(receipts)==1 and receipts[0]['changed'],'单仓单入口保留原生成号，只保存所选付款')
-                wait(lambda:not page.reading)
+                wait(page.table.isEnabled)
                 state['action']='repeat';action.click()
                 require(not state.get('error') and len(receipts)==2 and not receipts[-1]['changed'],'单仓单重复确认零新增付款版本')
                 require(stock()==before and [len(r) for r in state['reviews']]==[1,1,1],'单仓单核对、保存与重复确认都限定原仓单')

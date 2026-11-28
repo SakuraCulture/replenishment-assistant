@@ -22,4 +22,9 @@ def review_scope(plan, documents, excluded):
         doc['scan']['files'][0]['name'] + ' / ' + TITLES[doc['scan']['stage']]
         for doc in documents if not doc['selected']
     )
-    return len(plan['plans']), sum(p['payload']['pending'] for p in plan['plans']), omitted
+    from aoxiang_payment_preflight import payment_row_status
+    pending = sum(
+        payment_row_status(p)[0] == 'PAYMENT_PENDING' if p['stage'] == 'payment' else p['payload']['pending']
+        for p in plan['plans']
+    )
+    return len(plan['plans']), pending, omitted
