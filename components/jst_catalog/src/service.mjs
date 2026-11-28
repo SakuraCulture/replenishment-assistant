@@ -162,21 +162,22 @@ export class CatalogService {
       return {disconnected:true,warehouse:c.warehouse};
     }
     if(['accounts.ensure','accounts.auto','accounts.probe','accounts.verify','accounts.open_login'].includes(action))return this.accountOperation(c);
-    if(action==='sync.resume'||action==='sync.retry_unsubmitted'){
-      const b=this.store.batch(c.batch_id),ids=c.item_ids||b.items.filter(i=>!i.adoption&&!retired(i)).map(i=>i.id);
-      if(this.catalogActive.has(b.id))throw new CatalogError('BUSY','原采集仍在执行，可继续查看原进度');
-      if(b.items.some(i=>ids.includes(i.id)&&i.migration?.needs_binding))throw new CatalogError('MIGRATION_BINDING_REQUIRED','迁入任务已暂停；请先在本机核验相同仓账号并确认保存，再继续原任务，不会重发已受理导出');
-      if(!ids.length||new Set(ids).size!==ids.length||ids.some(id=>!b.items.some(i=>i.id===id)))throw Error('恢复项无效');
-      ids.forEach(id=>requireLive(b.items.find(i=>i.id===id)));
-      if(action==='sync.retry_unsubmitted'&&ids.some(id=>b.items.find(i=>i.id===id).native?.submissions>0))throw Error('该项已经提交，只能恢复原任务');
-      const warehouses=b.items.filter(i=>ids.includes(i.id)).map(i=>i.account.warehouse);
-      this.requireScope(c,warehouses);
-      if(c.recover_only&&b.items.some(i=>ids.includes(i.id)&&!i.native?.nativeTaskRef))
-        throw new CatalogError('NEEDS_ORIGINAL_TASK','本次仅回收已受理原任务，未取得原平台编号的仓项继续待核');
-      await this.requireSlot(warehouses,!!c.scoped);
-      this.launch(b.id,'batch',(signal,active)=>this.run(b.id,ids,signal,active),warehouses,c);return {batch_id:b.id};
-    }
+    if(action==='sync.resume'||action==='sync.retry_unsubmitted')return this.resume(c);
     throw new CatalogError('UNKNOWN_ACTION','未知商品资料操作');
+  }
+  async resume(c){
+    const b=this.store.batch(c.batch_id),ids=c.item_ids||b.items.filter(i=>!i.adoption&&!retired(i)).map(i=>i.id);
+    if(this.catalogActive.has(b.id))throw new CatalogError('BUSY','原采集仍在执行，可继续查看原进度');
+    if(b.items.some(i=>ids.includes(i.id)&&i.migration?.needs_binding))throw new CatalogError('MIGRATION_BINDING_REQUIRED','迁入任务已暂停；请先在本机核验相同仓账号并确认保存，再继续原任务，不会重发已受理导出');
+    if(!ids.length||new Set(ids).size!==ids.length||ids.some(id=>!b.items.some(i=>i.id===id)))throw Error('恢复项无效');
+    ids.forEach(id=>requireLive(b.items.find(i=>i.id===id)));
+    if(c.action==='sync.retry_unsubmitted'&&ids.some(id=>b.items.find(i=>i.id===id).native?.submissions>0))throw Error('该项已经提交，只能恢复原任务');
+    const warehouses=b.items.filter(i=>ids.includes(i.id)).map(i=>i.account.warehouse);
+    this.requireScope(c,warehouses);
+    if(c.recover_only&&b.items.some(i=>ids.includes(i.id)&&!i.native?.nativeTaskRef))
+      throw new CatalogError('NEEDS_ORIGINAL_TASK','本次仅回收已受理原任务，未取得原平台编号的仓项继续待核');
+    await this.requireSlot(warehouses,!!c.scoped);
+    this.launch(b.id,'batch',(signal,active)=>this.run(b.id,ids,signal,active),warehouses,c);return {batch_id:b.id};
   }
   async orderOperation(c){
     const wh=c.spec?.warehouse||c.warehouse;
@@ -309,10 +310,33 @@ export class CatalogService {
     if(!/^[a-zA-Z0-9_-]{8,100}$/.test(c.operation_id||'')||!['default_catalog','allocation_baseline','scheduled_replenishment','stockout_analysis'].includes(c.purpose))throw Error('同步意图缺少稳定编号或用途');
     if(!Array.isArray(c.items)||!c.items.length||c.items.length>2||new Set(c.items.map(i=>i.warehouse)).size!==c.items.length)throw Error('请选择一仓或两仓，不可重复');
     const warehouses=c.items.map(i=>i.warehouse);this.requireScope(c,warehouses);
-    const data=this.store.read(),fingerprint=sha(canonical({operation_id:c.operation_id,purpose:c.purpose,items:c.items}));
+    const allocationPreview=c.allocation_preview===true;
+    if(allocationPreview&&(c.purpose!=='default_catalog'||warehouses.length!==1))
+      throw new CatalogError('REPORT_SCOPE','库存分配预览须按单仓刷新');
+    const data=this.store.read(),fingerprint=sha(canonical({operation_id:c.operation_id,purpose:c.purpose,items:c.items,
+      ...(allocationPreview?{allocation_preview:true}:{})}));
     const existing=Object.values(data.batches).find(b=>b.operation_id===c.operation_id);
     if(existing){if(existing.fingerprint!==fingerprint)throw Error('同一同步编号对应不同范围');if(existing.items.some(retired))throw new CatalogError('ITEM_RETIRED','原采集已在本地结束，请明确新建采集；未重放旧导出');return {batch_id:existing.id,reused:true};}
     if(c.recover_only)throw new CatalogError('NEEDS_ORIGINAL_TASK','未找到原仓导出任务；本次仅核对原记录');
+    if(allocationPreview){
+      // Older previews used an untagged default-catalog job. Resume only a unique
+      // same-warehouse observation, retaining its original account and manifest.
+      const warehouse=warehouses[0];
+      const pending=Object.values(data.batches).filter(b=>b.purpose==='default_catalog').flatMap(batch=>
+        batch.items.filter(item=>item.account.warehouse===warehouse&&!item.adoption&&!retired(item)
+          &&item.native?.stage!=='FAILED_CONFIRMED'
+          &&(batch.allocationPreview||item.native?.nativeTaskRef||item.native?.submissions>0
+             ||['SUBMITTING','SUBMISSION_UNKNOWN'].includes(item.native?.stage))).map(item=>({batch,item})));
+      if(pending.length>1)
+        throw new CatalogError('PENDING_TASK',warehouse+'有多笔未完成的库存采集，请在仓商品资料采集记录核对原任务');
+      if(pending.length===1){
+        const {batch,item}=pending[0],native=item.native;
+        if(['SUBMITTING','SUBMISSION_UNKNOWN'].includes(native?.stage)||native?.submissions>0&&!native.nativeTaskRef)
+          throw new CatalogError('SUBMISSION_UNKNOWN',warehouse+'原库存导出受理不明，待核原导出。请在仓商品资料采集记录核对原批 '+batch.id);
+        const result=await this.resume({...c,action:'sync.resume',batch_id:batch.id,item_ids:[item.id]});
+        return {...result,resumed:true,native_task_ref:native?.nativeTaskRef||null};
+      }
+    }
     await this.requireSlot(warehouses,!!c.scoped);
     const independent=c.independent_observation===true&&c.purpose!=='allocation_baseline'&&!!this.driver.exportArchive;
     const items=c.items.map((i,index)=>{
@@ -321,7 +345,8 @@ export class CatalogService {
       return {id:crypto.randomUUID(),index,account:businessAccount(a),expected_catalog_digest:i.expected_catalog_digest??null,
         ...(this.driver.exportArchive?{sourceFormat:ARCHIVE}:{}),stage:'QUEUED',native:null,receipt:null,adoption:null,observation:null,error:null};
     });
-    const id=crypto.randomUUID();await this.store.write(d=>{d.batches[id]={id,operation_id:c.operation_id,fingerprint,purpose:c.purpose,state:'QUEUED',createdAt:now(),items};});
+    const id=crypto.randomUUID();await this.store.write(d=>{d.batches[id]={id,operation_id:c.operation_id,fingerprint,purpose:c.purpose,
+      ...(allocationPreview?{allocationPreview:true}:{}),state:'QUEUED',createdAt:now(),items};});
     this.launch(id,'batch',(signal,active)=>this.run(id,items.map(i=>i.id),signal,active),warehouses,c);return {batch_id:id};
   }
   async observation(batchId,itemId,signal){

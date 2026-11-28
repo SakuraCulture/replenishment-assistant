@@ -31,6 +31,54 @@ async function fixture(t){
   t.after(async()=>{await service.close();await fs.rm(root,{recursive:true,force:true});});return {service,counts,failure,root};
 }
 const request=(operation='operation_1',order=warehouses)=>({action:'sync.start',operation_id:operation,purpose:'default_catalog',items:order.map(warehouse=>({warehouse,expected_catalog_digest:null}))});
+const allocation=(operation,warehouse)=>({...request(operation,[warehouse]),allocation_preview:true,independent_observation:true});
+
+test('allocation preview resumes exactly one warehouse of an older accepted export',async t=>{
+  const {service:s,counts,failure}=await fixture(t);
+  const [sd,hb]=warehouses;
+  failure[sd]='download';
+  const {batch_id}=await s.command(request('legacy_warehouse_pair'));
+  const first=await finish(s,batch_id);
+  const nativeId=first.items[0].native.nativeTaskRef;
+  assert.ok(nativeId);
+  delete failure[sd];
+  const resumed=await s.command(allocation('next_allocation_preview',sd));
+  assert.deepEqual(resumed,{batch_id,resumed:true,native_task_ref:nativeId});
+  const result=await finish(s,batch_id);
+  assert.ok(result.items[0].receipt);
+  assert.deepEqual(result.items[1],first.items[1]);
+  assert.deepEqual(counts.exports,[sd,hb]);
+  assert.deepEqual(counts.recovers,[[sd,nativeId]]);
+});
+
+test('allocation preview retries a definite pre-submit failure on its original batch',async t=>{
+  const {service:s,counts,failure}=await fixture(t);
+  const [wh]=warehouses;
+  failure[wh]='login';
+  const {batch_id}=await s.command(allocation('allocate_before_submit',wh));
+  assert.equal((await finish(s,batch_id)).items[0].native,null);
+  assert.deepEqual(counts.exports,[]);
+  delete failure[wh];
+  const resumed=await s.command(allocation('allocate_after_login',wh));
+  assert.equal(resumed.batch_id,batch_id);
+  assert.equal(resumed.resumed,true);
+  assert.ok((await finish(s,batch_id)).items[0].receipt);
+  assert.deepEqual(counts.exports,[wh]);
+});
+
+test('allocation preview holds unknown receipt while the other warehouse can export',async t=>{
+  const {service:s,counts,failure}=await fixture(t);
+  const [sd,hb]=warehouses;
+  failure[sd]='unknown';
+  const {batch_id}=await s.command(allocation('allocate_unknown',sd));
+  assert.equal((await finish(s,batch_id)).items[0].stage,'SUBMISSION_UNKNOWN');
+  await assert.rejects(s.command(allocation('retry_unknown',sd)),e=>e.code==='SUBMISSION_UNKNOWN'&&e.message.includes(batch_id));
+  const other=await s.command(allocation('allocate_other_warehouse',hb));
+  assert.ok((await finish(s,other.batch_id)).items[0].receipt);
+  assert.deepEqual(counts.exports,[sd,hb]);
+  assert.deepEqual(counts.recovers,[]);
+});
+
 test('scheduled pair reopens the failing page first, then resets only its warehouse',async t=>{
   const {service:s,counts}=await fixture(t);
   const reset=[],query=s.driver.query;let misses=0;

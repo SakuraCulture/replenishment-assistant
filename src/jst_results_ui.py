@@ -372,6 +372,7 @@ class ResultsPage(QWidget):
             try:
                 receipt=jst_ui.generate(self,self.host,heads,fresh=True)
                 if receipt and (receipt['generated'] or receipt['zero']):
+                    self.chosen.difference_update(receipt.get('completed_stock_scope',()))
                     self.batch_id=None
                     self.last_plan=None
                     self.remaining=[]

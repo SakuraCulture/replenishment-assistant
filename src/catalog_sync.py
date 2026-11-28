@@ -129,9 +129,9 @@ class Adoptions:
         return ack
 
 
-def run_sync(client,folder,dbpath,warehouses,purpose='default_catalog',resume=None,progress=lambda _:None,cancel=None):
+def run_sync(client,folder,dbpath,warehouses,purpose='default_catalog',resume=None,progress=lambda _:None,cancel=None,*,allocation_preview=False):
     """One worker coordinates Node, pre-query observation and local adoption."""
-    scope=getattr(client,'scope',None)
+    scope=warehouses if allocation_preview else getattr(client,'scope',None)
     adoptions=Adoptions(folder,dbpath,client.folder,state_reader=lambda bid:client.request('sync.status',batch_id=bid));adoptions.recover(progress,cancel,warehouses=scope)
     if not client.running:client.start()
     if resume:
@@ -139,7 +139,11 @@ def run_sync(client,folder,dbpath,warehouses,purpose='default_catalog',resume=No
     else:
         items=[{'warehouse':wh,'expected_catalog_digest':adoptions.catalogs.current_digest(wh)} for wh in warehouses]
         observation={'independent_observation':True} if purpose=='default_catalog' else {}
+        if allocation_preview:
+            observation['allocation_preview'] = True
         result=client.request('sync.start',operation_id=uuid.uuid4().hex,purpose=purpose,items=items,**observation);bid=result['batch_id']
+        if result.get('resumed'):
+            progress(warehouses[0]+'正在继续原库存采集 '+str(result.get('native_task_ref') or bid))
     sent_stop=False;adoption_errors={};observations=set();last=None
     while True:
         if cancel is not None and cancel.is_set() and not sent_stop:

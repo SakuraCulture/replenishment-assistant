@@ -50,11 +50,12 @@ def shutdown(client,progress=lambda _:None,cancel=None):
         time.sleep(.15)
 
 
-def collect_scoped(owner,folder,dbpath,warehouses,purpose,resume,scope,progress=lambda _:None,cancel=None):
+def collect_scoped(owner,folder,dbpath,warehouses,purpose,resume,scope,progress=lambda _:None,cancel=None,*,allocation_preview=False):
     client=owner.acquire_wait(scope,cancel,progress)
     try:
         client.start()
-        return run_sync(client,folder,dbpath,warehouses,purpose,resume,progress=progress,cancel=cancel)
+        return run_sync(client,folder,dbpath,warehouses,purpose,resume,progress=progress,cancel=cancel,
+                        allocation_preview=allocation_preview)
     finally:
         shutdown(client,progress)
 

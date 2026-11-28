@@ -33,8 +33,33 @@ LONG_REASON = (
 
 
 class Portal(JstManual):
+    interrupted_warehouse = None
+    interrupted_batch = None
+    original_stock_task = 'FIXTURE-ACCEPTED-STOCK'
+
     def acquire_wait(self,warehouses,cancel,progress):
         return self.acquire()
+
+    def request(self, action, **args):
+        if action=='sync.start' and args.get('allocation_preview'):
+            warehouse=args['items'][0]['warehouse']
+            if warehouse==self.interrupted_warehouse:
+                if self.interrupted_batch:
+                    self.calls.append(('sync.resume',(warehouse,)))
+                    item=self.batches[self.interrupted_batch]['items'][0]
+                    item.update(stage='WAIT_HOST',error=None)
+                    return {'batch_id':self.interrupted_batch,'resumed':True,'native_task_ref':self.original_stock_task}
+                reply=super().request(action,**args)
+                self.interrupted_batch=reply['batch_id']
+                item=self.batches[self.interrupted_batch]['items'][0]
+                item.update(stage='ACCEPTED',native={'stage':'ACCEPTED','submissions':1,'nativeTaskRef':self.original_stock_task},
+                            error={'message':'合成断线，原库存导出已受理'})
+                return reply
+        reply=super().request(action,**args)
+        bid=args.get('batch_id')
+        if action=='sync.provide_observation' and bid==self.interrupted_batch:
+            self.batches[bid]['items'][0]['native']['nativeTaskRef']=self.original_stock_task
+        return reply
 
     def order(self,action,spec,args):
         if action=='order.preview' and spec['online'] in self.layout_errors:
@@ -295,6 +320,59 @@ class LayoutExercise(Exercise):
         return {**evidence,'selected':picked,'untouched_control':other,'platform_requests':calls,
                 'original_orders_unchanged':True}
 
+    def stock_recovery(self,page,imported,redo,fresh):
+        omitted=set([*redo['registered'],*fresh['selected'],fresh['untouched_control']])
+        with closing(wr.read_connection(self.path)) as db:
+            values=[read(db,key) for key in imported if key not in omitted]
+            heads={r['head']['warehouse']:r['head'] for r in (v['payload'] for v in values)}
+            previous={wh:active(db,h) for wh,h in heads.items()}
+        first='山东仓'; other='河北仓'
+        assert set(heads)=={first,other}
+        selected={scope_key(h) for h in heads.values()}
+        self.portal.interrupted_warehouse=first
+        page.chosen=selected
+        page.render();page.controls()
+        first_call=len(self.portal.calls)
+        evidence={}
+
+        def allocate(dialog,warehouse,partial):
+            self.click(dialog.preview_btn)
+            assert dialog.plan is not None,dialog.status.text()
+            assert [p['head']['warehouse'] for p in dialog.plan['payload']['plans']]==[warehouse]
+            assert dialog.generate_btn.isEnabled()
+            if partial:
+                assert first in dialog.status.text() and '待刷新' in dialog.status.text()
+            evidence[warehouse]={'preview_text':dialog.status.text()}
+            self.shot(dialog,'库存刷新_部分就绪' if partial else '库存刷新_沿原任务预览')
+            def confirm_allocation(confirm):
+                assert confirm.findChild(QTableView).model().rowCount()==1
+                self.click(button(confirm,'确认生成'))
+            self.dialog(lambda:self.click(dialog.generate_btn),'确认本次库存分配',confirm_allocation)
+            self.wait(lambda:dialog.receipt is not None and not dialog.worker,'保存就绪仓')
+            assert len(dialog.receipt['generated'])==1 and not dialog.receipt['errors'],dialog.receipt
+            evidence[warehouse]['saved_text']=dialog.status.text()
+            self.shot(dialog,'库存刷新_先保存就绪仓' if partial else '库存刷新_原任务恢复后保存')
+            self.click(button(dialog,'关闭'))
+
+        self.dialog(lambda:self.click(page.reallocate_btn),GenerationDialog,lambda d:allocate(d,other,True))
+        self.wait(lambda:not page.reading,'从部分分配返回仓单列表')
+        assert page.chosen=={scope_key(heads[first])},page.chosen
+        with closing(wr.read_connection(self.path)) as db:
+            assert active(db,heads[first])==previous[first]
+            saved_other=active(db,heads[other]);assert saved_other and saved_other!=previous[other]
+        self.dialog(lambda:self.click(page.reallocate_btn),GenerationDialog,lambda d:allocate(d,first,False))
+        self.wait(lambda:not page.reading,'读取恢复后的分配')
+        with closing(wr.read_connection(self.path)) as db:
+            assert active(db,heads[other])==saved_other
+            assert active(db,heads[first]) not in (None,previous[first])
+        calls=self.portal.calls[first_call:]
+        assert sorted(calls[:2])==[('sync.start',(first,)),('sync.start',(other,))],calls
+        assert calls[2:]==[('sync.resume',(first,))],calls
+        item=self.portal.batches[self.portal.interrupted_batch]['items'][0]
+        assert item['native']['nativeTaskRef']==self.portal.original_stock_task and item['adoption']
+        return {'warehouses':evidence,'platform_requests':calls,'original_task':item['native']['nativeTaskRef'],
+                'orders':{wh:h['number'] for wh,h in heads.items()}}
+
     def run(self):
         count=self.fixture['count']
         keys=self.fixture['jst_keys']
@@ -364,6 +442,7 @@ class LayoutExercise(Exercise):
             if count==27:
                 result['batch_redo']=self.redo_batch(page,result['imports'])
                 result['fresh_stock']=self.fresh_stock(page,result['imports'],result['batch_redo'])
+                result['stock_recovery']=self.stock_recovery(page,result['imports'],result['batch_redo'],result['fresh_stock'])
         with patch.object(catalog_session_ui,'manager',return_value=SimpleNamespace(session=self.portal)):
             self.enter('聚水潭导入单','jst',results_page)
         with closing(wr.read_connection(self.path)) as db:
