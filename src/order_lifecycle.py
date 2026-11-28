@@ -300,7 +300,7 @@ def _commit(path, plan, progress=lambda _: None, cancel=None):
     compatible_payment = payment_writer.supported_save(plan)
     if compatible_payment:
         path = payment_writer.canonical_payment_path(path)
-        storage_chunks.backup_before_write(Path(path), progress, payment_writer=True)
+        storage_chunks.backup_before_write(Path(path), progress, compatible=True)
     else:
         storage_chunks.backup_before_write(Path(path), progress)
     checkpoint(cancel)

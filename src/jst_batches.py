@@ -18,6 +18,7 @@ import work_repository as wr
 import warehouse_catalog as wc
 import storage_chunks
 from runtime_support import checkpoint, Cancelled, CommitProgress
+from workbench_writer import transaction
 
 
 def schema(db):
@@ -205,14 +206,15 @@ def register(path, plan, progress=lambda _:None, cancel=None):
             raw = source.read_bytes(); checkpoint(cancel)
             if hashlib.sha256(raw).hexdigest() != c['source_sha256']: raise ValueError(wh+'资料在准备后变化，请重新预览')
             files.append((c['source_sha256'], source.name, raw))
-    storage_chunks.backup_before_write(Path(path), progress)
+    storage_chunks.backup_before_write(Path(path), progress, compatible=True)
     versions=spec.get('current_versions',{})
     from catalog_write_lock import acquire
     catalog_repository=wc.Repository(Path(path).parent)
-    with ExitStack() as locks,closing(sqlite3.connect(path, timeout=.1)) as db,db:
+    with ExitStack() as locks:
         for wh in wc.WAREHOUSES:
             if wh in versions:locks.enter_context(acquire(catalog_repository.folder,wh,cancel))
-        lc.begin(db,cancel); schema(db)
+        db=locks.enter_context(transaction(path,cancel))
+        schema(db)
         previous = db.execute('SELECT payload,digest FROM jst_batches WHERE batch_id=?', (spec['batch_id'],)).fetchone()
         if previous:
             if orders.decode(previous) != fixed: raise wr.Conflict('批次内容不一致，请重新核对')
@@ -265,7 +267,8 @@ def record(db, p):
     if p['summary']['positive']:
         db.execute('INSERT INTO jst_generation_batches VALUES(?,?,?)', (p['gid'],p['batch_id'],p['position']))
     db.execute("UPDATE jst_batch_members SET status='done',message=? WHERE batch_id=? AND oid=? AND warehouse=?", ('已生成，可导出' if p['summary']['positive'] else ZERO_OUTCOME,p['batch_id'],p['head']['oid'],p['head']['warehouse']))
-    settle_tasks(db,p['head'],'done','本批已完成分配')
+    if p.get('warehouse_allocation_basis') is None:
+        settle_tasks(db,p['head'],'done','本批已完成分配')
 
 
 def settle_tasks(db, head, status, message):
@@ -285,6 +288,7 @@ def cancel_member(db, head, gid=None):
 
 def supersede_members(db, head, batch_id):
     """Only older results and pending work for this selected warehouse order."""
+    if not exists(db):return
     oid, wh = head['oid'], head['warehouse']
     old_batches = db.execute("SELECT batch_id FROM jst_batch_members WHERE oid=? AND warehouse=? AND batch_id<>? AND status<>'cancelled'",
                              (oid,wh,batch_id)).fetchall()
@@ -411,8 +415,8 @@ def deleting_orders(db, selection, cancel=None, *, executed=()):
 def activate(path, plan, progress=lambda _:None, cancel=None):
     """Explicit resume only; return a preview bound to the new control epoch."""
     out = copy.deepcopy(plan); v = out['payload']; bid = v['batch_id']
-    with closing(sqlite3.connect(path,timeout=.1)) as db,db:
-        lc.begin(db,cancel); c = context(db,bid,load_stock=False)
+    with transaction(path,cancel) as db:
+        c = context(db,bid,load_stock=False)
         if c['epoch'] != v['batch_epoch']: raise wr.Conflict('批次状态已变化，请重新核对')
         for wh,expected in v['states'].items():
             if state(db,bid,wh) != tuple(expected): raise wr.Conflict('本批占用已变化，请重新预览')
@@ -431,9 +435,8 @@ def execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=None
         # Registration may have committed before cancellation. Persist the stop
         # so a later timer/restart cannot consume this batch unexpectedly.
         try:
-            with closing(sqlite3.connect(path,timeout=.1)) as db,db:
+            with transaction(path) as db:
                 if exists(db):
-                    lc.begin(db,None)
                     changed=db.execute("UPDATE jst_batches SET status='paused',epoch=epoch+1 WHERE batch_id=? AND status='active' AND epoch IN (?,?)",(bid,plan['payload'].get('batch_epoch',0),plan['payload'].get('batch_epoch',0)+1)).rowcount
                     if changed:_restore_switch(db,bid,plan['payload']['runid'])
         except Exception:
@@ -454,8 +457,7 @@ def _execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=Non
     receipt['batch_id']=bid
     receipt['commit_state']='partial' if receipt['errors'] or receipt['cancelled'] else 'committed'
     try:
-        with closing(sqlite3.connect(path,timeout=.1)) as db,db:
-            lc.begin(db,None)
+        with transaction(path) as db:
             # Do not overwrite a newer user's pause/activation decision.
             c = db.execute('SELECT epoch FROM jst_batches WHERE batch_id=?',(bid,)).fetchone()
             if c and c[0] == prepared['payload']['batch_epoch']:
@@ -473,8 +475,8 @@ def _execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=Non
 
 def recover_batch(path,batch_id,progress=lambda _:None,cancel=None):
     """Read committed member facts and repair control metadata, never allocate."""
-    with closing(sqlite3.connect(path,timeout=.1)) as db,db:
-        lc.begin(db,cancel);c=context(db,batch_id,load_stock=False)
+    with transaction(path,cancel) as db:
+        c=context(db,batch_id,load_stock=False)
         generated=[];zero=[];pending=[];errors=[]
         for m in c['members']:
             checkpoint(cancel)

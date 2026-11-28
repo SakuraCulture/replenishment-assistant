@@ -12,6 +12,7 @@ import warehouse_catalog as wc
 import work_repository as wr
 from runtime_support import checkpoint, Cancelled, CommitProgress
 from catalog_write_lock import acquire
+from workbench_writer import transaction
 
 
 class SyncProgress(str):
@@ -36,8 +37,8 @@ class Adoptions:
         return sqlite3.connect(self.path,timeout=5)
     def ensure(self,progress=lambda _:None):
         import storage_chunks
-        storage_chunks.backup_before_write(self.path,progress)
-        with closing(self.connect()) as db,db:
+        storage_chunks.backup_before_write(self.path,progress,compatible=True)
+        with transaction(self.path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS catalog_sync_applies(id TEXT PRIMARY KEY,batch_id TEXT NOT NULL,item_id TEXT NOT NULL,warehouse TEXT NOT NULL,purpose TEXT NOT NULL,state TEXT NOT NULL,old_digest TEXT,new_digest TEXT,source_sha TEXT NOT NULL,payload TEXT NOT NULL,updated TEXT NOT NULL)')
     def get(self,ident):
         with closing(self.connect()) as db:
@@ -45,7 +46,8 @@ class Adoptions:
             db.row_factory=sqlite3.Row;r=db.execute('SELECT * FROM catalog_sync_applies WHERE id=?',(ident,)).fetchone()
             return dict(r) if r else None
     def mark(self,ident,state):
-        with closing(self.connect()) as db,db:db.execute('UPDATE catalog_sync_applies SET state=?,updated=? WHERE id=?',(state,wr.now(),ident))
+        with transaction(self.path) as db:
+            db.execute('UPDATE catalog_sync_applies SET state=?,updated=? WHERE id=?',(state,wr.now(),ident))
     def recover(self,progress=lambda _:None,cancel=None,*,warehouses=None):
         with closing(self.connect()) as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='catalog_sync_applies'").fetchone():return []
@@ -89,7 +91,7 @@ class Adoptions:
         if warning:raise ValueError(f"{warehouse} · {Path(receipt['source']).name}：{warning}")
         self.ensure(progress);checkpoint(cancel)
         from source_archive import capture
-        capture(self.path,data['source_path'],data['source_sha256'],progress,cancel)
+        capture(self.path,data['source_path'],data['source_sha256'],progress,cancel,compatible=True)
         expected=item['expected_catalog_digest']
         new_digest=self.catalogs.publication_digest(data)
         ack={'apply_id':ident,'warehouse':warehouse,'source_sha256':data['source_sha256'],'revision':data['revision'],'purpose':purpose,'adopted_at':wr.now()}
@@ -115,7 +117,7 @@ class Adoptions:
             if prior and prior['new_digest'] is not None and (prior['new_digest']!=new_digest or prior['old_digest']!=expected):
                 raise wr.Conflict('原采用意图与当前校验候选不一致，请核对原记录')
             payload={'ack':ack,'receipt':receipt,'account':account,'native_task_id':native.get('nativeTaskRef')}
-            with closing(self.connect()) as db,db:
+            with transaction(self.path,cancel) as db:
                 checkpoint(cancel)
                 db.execute('INSERT INTO catalog_sync_applies VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,old_digest=excluded.old_digest,new_digest=excluded.new_digest,payload=excluded.payload,updated=excluded.updated',
                            (ident,batch['id'],item['id'],warehouse,purpose,'APPLYING',expected,new_digest,data['source_sha256'],json.dumps(payload,ensure_ascii=False),wr.now()))

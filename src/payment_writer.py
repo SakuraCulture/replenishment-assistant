@@ -1,9 +1,7 @@
 """Opt supported payment saves into the upgraded database formats."""
-import sqlite3
-
-from daily_order_rounds import current, daily, exists, scope_token
+from daily_order_rounds import current, daily, scope_token
 from sqlite_identity import canonical
-from sqlite_timing import Connection, attach
+from workbench_writer import activate, connect, upgraded
 from work_repository import Conflict
 
 
@@ -24,35 +22,6 @@ def supported_save(plan):
 
 def canonical_payment_path(path):
     return canonical(path, create=False)
-
-
-def connect(path, *, timeout):
-    db = sqlite3.connect(path, timeout=timeout, factory=Connection)
-    try:
-        attach(db)
-        return db
-    except BaseException:
-        db.close()
-        raise
-
-
-def upgraded(db):
-    return any(exists(db, table) for table in ('host_format', 'daily_migration_keys', 'warehouse_stage_heads'))
-
-
-def activate(db):
-    """Check the format under the same SQLite write lock as the business save."""
-    if not db.in_transaction:
-        raise RuntimeError('付款保存须在原事务内核验资料格式')
-    if not upgraded(db):
-        return False
-    if exists(db, 'host_format'):
-        if db.execute('SELECT version FROM host_format').fetchall() != [(1,)]:
-            raise Conflict('此资料格式超出本修复版支持范围，请使用建立该资料的工作台')
-        db.create_function('host_writer_version', 0, lambda: 1, deterministic=True)
-    if exists(db, 'daily_migration_keys') and exists(db, 'daily_cutover_changes'):
-        db.create_function('daily_writer_version', 0, lambda: 1, deterministic=True)
-    return True
 
 
 def preview_basis(db, head):

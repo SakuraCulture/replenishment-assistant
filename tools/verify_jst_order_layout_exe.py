@@ -11,7 +11,7 @@ from verify_jst_withdrawal_exe import seed_orders
 from jst_auto_order_store import list_orders
 
 
-def seed(case, count):
+def seed(case, count, writer_format=None):
     whs = ('河北仓', '山东仓')
     outcomes = ['unsent'] * count
     if count > 1:
@@ -27,6 +27,8 @@ def seed(case, count):
     ready = [key for key in keys if lookup[key]['outcome']=='unsent']
     fixture = {'synthetic':True,'live_platform':False,'jst_keys':keys,'count':count,
                'errors':errors,'ready':ready,'rows':lookup}
+    if writer_format:
+        fixture['writer_format']=writer_format
     write(case/'import-failure-fixture.json',fixture)
     write(case/'pending-preview.json',{'ready':ready,'preview':keys,
                                       'file_sha':{k:lookup[k]['file_sha'] for k in keys}})
@@ -58,6 +60,7 @@ def main():
     parser.add_argument('--out',type=Path,required=True)
     parser.add_argument('--baseline',action='store_true')
     parser.add_argument('--counts',nargs='+',type=int,default=[1,27,64])
+    parser.add_argument('--writer-format',choices=('host','daily'))
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True,exist_ok=False)
@@ -75,7 +78,7 @@ def main():
     results = {}
     for count in args.counts:
         case = out/f'{count}张'
-        seed(case,count)
+        seed(case,count,args.writer_format)
         result = run(exe,case,phase)
         if exe:
             assert result['build']['build_id']==read(app/'_internal/build_info.json')['build_id']

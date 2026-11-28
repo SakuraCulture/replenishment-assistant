@@ -1,15 +1,13 @@
 """Real isolated inventory transactions with faults at control/commit boundaries."""
 import copy
 import sqlite3
-import sys
 import threading
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
 from unittest.mock import patch
 import test_jst as fixture
 import jst_batches as b
 import jst_orders as j
-import order_lifecycle as lc
 import jst_tasks
 
 
@@ -40,12 +38,19 @@ class AllocationRecovery(unittest.TestCase):
         with patch.object(b,'activate',side_effect=fail),self.assertRaises(OSError):b.execute(self.path,new)
         self.assertEqual(self.state(bid)['status'],'paused')
     def test_finalization_failure_returns_committed_receipt(self):
-        p=self.plan();begin=lc.begin;fired=[]
-        def fail(db,cancel,**kw):
-            if sys._getframe(1).f_code.co_name=='_execute' and not fired:
+        p=self.plan();transaction=b.transaction;commit=j.commit;fired=[];saved=[]
+        def save(*args,**kwargs):
+            receipt=commit(*args,**kwargs)
+            saved.append(receipt)
+            return receipt
+        @contextmanager
+        def fail(path,cancel=None):
+            if saved and not fired:
                 fired.append(True);raise sqlite3.OperationalError('finalization write failed')
-            return begin(db,cancel,**kw)
-        with patch.object(lc,'begin',fail):r=b.execute(self.path,p)
+            with transaction(path,cancel) as db:
+                yield db
+        with patch.object(j,'commit',side_effect=save),patch.object(b,'transaction',fail):
+            r=b.execute(self.path,p)
         self.assertTrue(fired);self.assertTrue(r['finalization_pending']);self.assertEqual(r['commit_state'],'committed')
         self.assertEqual(len(r['generated']),1);self.assertEqual(self.counts(),(1,1,1))
         repaired=b.recover_batch(self.path,r['batch_id'])

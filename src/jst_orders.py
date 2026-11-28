@@ -18,10 +18,12 @@ import warehouse_catalog
 import storage_chunks
 import jst_allocation as allocation
 import material_stock
+from daily_order_rounds import allocation_basis, publish_allocation
 from runtime_support import checkpoint, CommitProgress, Cancelled
 from export_progress import RowProgress
 from jst_order_guards import allocation_gate, guard_payment, guard_resign, saved_execution_reason
 from jst_order_store import active, allocation_round, baseline, decode, digest, event, exists, get, locked, schema, state
+from workbench_writer import transaction
 
 
 def catalogs(path, folder=None, progress=lambda _: None, cancel=None):
@@ -143,7 +145,8 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
                 if replace_allocations:raise ValueError('物料单请从原物料工作台处理分配')
                 compact['kind'] = 'material'
             round_token = (allocation_round(db,h) or (None,))[0]
-            orders.append({'head': compact, 'basis': basis, 'rows': rows, 'saved': saved, 'old': old, 'signed_products':signed_products,'previous_payment':previous_payment,'material':is_material,'old_round':round_token})
+            orders.append({'head': compact, 'basis': basis, 'rows': rows, 'saved': saved, 'old': old, 'signed_products':signed_products,'previous_payment':previous_payment,'material':is_material,'old_round':round_token,
+                           'warehouse_allocation_basis':allocation_basis(db,h)})
         kinds = {o['material'] for o in orders}
         if len(kinds) > 1:
             raise ValueError('物料单和补货单请分别建立库存分配批次')
@@ -218,6 +221,8 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
                     if not member or member['status']=='cancelled':raise wr.Conflict('订单不在本批有效范围')
                     value['position']=member['position']
             if replace_allocations:value['replace_allocations']=True
+            if o['warehouse_allocation_basis'] is not None:
+                value['warehouse_allocation_basis']=o['warehouse_allocation_basis']
             if o['old_round'] is not None:value['old_round']=o['old_round']
             if o['signed_products'] is not None:value['signed_products']=o['signed_products']
             if b.get('reserve_other_orders') and (material or not batch):
@@ -241,6 +246,8 @@ def validate_replacement(db,p):
 
 def validate_plan(db, p, catalog_revisions=None):
     h = p['head']
+    if allocation_basis(db,h) != p.get('warehouse_allocation_basis'):
+        raise wr.Conflict('仓单版本或资料格式已更新，请重新预览库存分配：'+h['number'])
     if p.get('batch_id'):
         import jst_batches
         jst_batches.validate_member(db,p)
@@ -295,6 +302,8 @@ def supersede_allocation(db, plan):
     from lifecycle_store import exists as has_documents, latest_version
 
     h = plan['head']
+    if plan.get('warehouse_allocation_basis') is not None:
+        publish_allocation(db,plan)
     floors = []
     for stage in ('payment','receipt'):
         previous = latest_version(db,h,stage) if has_documents(db) else None
@@ -303,7 +312,7 @@ def supersede_allocation(db, plan):
                   ON CONFLICT(oid,warehouse) DO UPDATE SET revision=excluded.revision,token=excluded.token,
                   payment_version=excluded.payment_version,receipt_version=excluded.receipt_version''',
                (h['oid'],h['warehouse'],h['revision'],plan['gid'],*floors))
-    supersede_members(db,h,plan['batch_id'])
+    supersede_members(db,h,plan.get('batch_id') or '')
     event(db,h,'采用本次分配并作废旧执行资料',{
         'allocation':plan['gid'],'previous_generation':plan['old'],'payment_through':floors[0],'receipt_through':floors[1]})
 
@@ -313,7 +322,7 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
     checkpoint(cancel); v=plan['payload']
     if digest(v) != plan['digest']:raise ValueError('分配预览被修改，请重新预览')
     if any(p['summary']['issues'] for p in v['plans']) and not accept_issues:raise ValueError('请明确核对并排除待核商品后生成')
-    storage_chunks.backup_before_write(Path(path),progress); checkpoint(cancel)
+    storage_chunks.backup_before_write(Path(path),progress,compatible=True); checkpoint(cancel)
     result={'generated':[], 'skipped':v['skipped'], 'zero':[], 'cancelled':False, 'errors':[]}; expected={w:tuple(s) for w,s in v['states'].items()}
     groups=[v['plans']] if v['correction'] else [[p] for p in v['plans']]
     # Canonical run facts are independent of each order's transaction. Reuse
@@ -334,8 +343,8 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
             checkpoint(cancel)
             # Catalog locks precede the DB lock, matching warehouse maintenance.
             # Parse/validate at most once, before opening the write transaction.
-            with catalog_check.guard(any(p.get('admission') for p in group),cancel) as catalog_revisions, closing(sqlite3.connect(path,timeout=.1)) as db,db:
-                lc.begin(db,cancel);schema(db)
+            with catalog_check.guard(any(p.get('admission') for p in group),cancel) as catalog_revisions, transaction(path,cancel) as db:
+                schema(db)
                 from deletion_barrier import has
                 removed={r[0] for r in db.execute('SELECT oid FROM deleted_order_tokens')} if has(db,'deleted_order_tokens') else set()
                 from deletion_barrier import active as source_active
@@ -368,11 +377,12 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
                     if actual!=expected[w]:raise wr.Conflict(w+'库存基准或预留已变化，请重新预览')
                 for p in group:checkpoint(cancel);validate_plan(db,p,catalog_revisions)
                 for p in group:
-                    if p.get('replace_allocations'):supersede_allocation(db,p)
+                    supersedes=p.get('replace_allocations') or p.get('warehouse_allocation_basis') is not None
+                    if supersedes:supersede_allocation(db,p)
                     if p['summary']['positive']:
                         put_generation(db,p)
                     else:
-                        if (v['correction'] or p.get('replace_allocations')) and p['old']:
+                        if (v['correction'] or supersedes) and p['old']:
                             db.execute('DELETE FROM jst_active WHERE oid=? AND warehouse=?',(p['head']['oid'],p['head']['warehouse']))
                         event(db,p['head'],'手动确认为零分配' if p.get('manual_correction') else '库存不足未生成',{'rows':p['rows'],'runid':v['runid'],'batch_id':p.get('batch_id')})
                     if audit:=p.get('manual_correction'):
@@ -406,8 +416,7 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
     if result['cancelled'] or result['errors']:
         # Audit only: cancellation never fabricates an order. Do not wait on someone else's write lock.
         try:
-            with closing(sqlite3.connect(path,timeout=.1)) as db,db:
-                db.execute('BEGIN IMMEDIATE')
+            with transaction(path) as db:
                 from deletion_barrier import active
                 for h in [p['head'] for p in v['plans']]:
                     if not active(db,h['oid'],h.get('warehouse')):continue

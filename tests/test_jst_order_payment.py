@@ -548,7 +548,7 @@ class OrderPayment(unittest.TestCase):
                   'store_mapping_version':'qa-v1','targets':[{'buyerWarehouseCode':south['store']}]}
         suppliers = {'河北仓':'QA-HB','山东仓':'QA-SD'}
         for head in heads:
-            with self.assertRaisesRegex(ValueError,'尚未确认'):
+            with self.assertRaisesRegex(ValueError,'尚无已确认付款单'):
                 freeze_payment(self.path,head,config,suppliers)
         plan,overview = service.prepare_review(self.path,keys)
         self.assertEqual([(r['head']['warehouse'],r['internal'],r['quantity'],r['amount']) for r in overview],

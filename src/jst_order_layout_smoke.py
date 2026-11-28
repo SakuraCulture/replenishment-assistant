@@ -1,6 +1,7 @@
 """Visible Windows acceptance of small-window automatic order operations."""
 from contextlib import closing
 from decimal import Decimal
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -69,6 +70,44 @@ class Portal(JstManual):
 
 def rect_values(rect):
     return [rect.x(),rect.y(),rect.width(),rect.height()]
+
+
+def guard_stock_database(path, mode):
+    """Reproduce the persisted writer contracts on the isolated fixture."""
+    from catalog_sync import Adoptions
+    from daily_order_rounds import schema
+    from lifecycle_store import schema as document_schema
+
+    Adoptions(path.parent,path,path.parent).ensure()
+    with closing(sqlite3.connect(path)) as db,db:
+        db.execute('CREATE TABLE IF NOT EXISTS source_files(sha TEXT PRIMARY KEY,name TEXT NOT NULL,saved TEXT NOT NULL,content BLOB NOT NULL)')
+        db.execute('CREATE TABLE host_format(version INTEGER PRIMARY KEY,previous_backup TEXT NOT NULL)')
+        db.execute("INSERT INTO host_format VALUES(1,'fixture')")
+        guards=['host_writer_version']
+        if mode=='daily':
+            schema(db)
+            document_schema(db)
+            db.execute('CREATE TABLE daily_migration_keys(oid TEXT,warehouse TEXT,identity_digest TEXT,PRIMARY KEY(oid,warehouse))')
+            db.execute('CREATE TABLE daily_cutover_changes(seq INTEGER PRIMARY KEY,kind TEXT,at TEXT)')
+            guards.append('daily_writer_version')
+        tables=[row[1] for row in db.execute('PRAGMA main.table_list') if row[2]=='table' and not row[1].startswith('sqlite_')]
+        for table in tables:
+            for verb in ('INSERT','UPDATE','DELETE'):
+                for guard in guards:
+                    db.execute(f'CREATE TRIGGER "{guard}_{table}_{verb}" BEFORE {verb} ON "{table}" '
+                               f"BEGIN SELECT CASE WHEN {guard}()<>1 THEN RAISE(ABORT,'guarded write') END; END")
+        if mode=='daily':
+            db.execute("""CREATE TRIGGER daily_delta_jst_steps AFTER INSERT ON jst_steps
+                          BEGIN INSERT INTO daily_cutover_changes(kind,at) VALUES('jst_steps',CURRENT_TIMESTAMP); END""")
+    with closing(sqlite3.connect(path)) as db:
+        try:
+            db.execute("INSERT INTO source_files VALUES('unregistered','fixture','fixture',X'01')")
+        except sqlite3.OperationalError as error:
+            assert 'no such function' in str(error),str(error)
+            if mode=='host':
+                assert 'host_writer_version' in str(error),str(error)
+            return {'writer_format':mode,'guard_count':len(tables)*len(guards)*3,'plain_writer_error':str(error)}
+    raise AssertionError('fixture did not require a registered writer')
 
 
 class LayoutExercise(Exercise):
@@ -280,6 +319,8 @@ class LayoutExercise(Exercise):
         selected={scope_key(originals[k]['payload']['head']) for k in picked}
         assert len(selected)==3
         lock(self.path,[originals[picked[0]]['gid']],'合成历史下单标记')
+        writer_format=self.fixture.get('writer_format')
+        fenced=guard_stock_database(self.path,writer_format) if writer_format else None
         page.chosen=selected
         page.render()
         page.controls()
@@ -312,9 +353,31 @@ class LayoutExercise(Exercise):
             for k in picked:
                 original=originals[k]
                 head=original['payload']['head']
-                assert active(db,head) not in (None,original['gid'])
-                assert read(db,k)==original
+                gid=active(db,head)
+                assert gid not in (None,original['gid'])
+                stored=read(db,k)
+                if writer_format=='daily':
+                    assert stored['historical'] and {key:value for key,value in stored.items() if key!='historical'}==original
+                    from daily_order_rounds import current
+                    assert current(db,head,'allocation')['ref']==gid
+                    assert db.execute("SELECT historical FROM warehouse_actions WHERE platform='jst' AND external_key=?",(k,)).fetchone()==(1,)
+                else:
+                    assert stored==original
             assert active(db,originals[other]['payload']['head'])==originals[other]['gid']
+            if fenced:
+                published=db.execute("""SELECT warehouse,source_sha FROM catalog_sync_applies
+                                        WHERE purpose='default_catalog' AND state='APPLIED'""").fetchall()
+                assert set(wh for wh,_ in published)=={'山东仓','河北仓'}
+                from source_archive import read as original_archive
+                assert all(original_archive(db,sha) for _,sha in published)
+                fenced['adopted_and_archived']=sorted(wh for wh,_ in published)
+                fenced['confirmed_allocations']=len(picked)
+                fenced['original_history_preserved']=True
+                if writer_format=='daily':
+                    recorded=db.execute("SELECT count(*) FROM daily_cutover_changes WHERE kind='jst_steps'").fetchone()[0]
+                    assert recorded==len(picked)
+                    fenced['cutover_allocation_events']=recorded
+                evidence['guarded_workbench']=fenced
         calls=self.portal.calls[first_call:]
         assert sorted(calls)==[('sync.start',('山东仓',)),('sync.start',('河北仓',))],calls
         return {**evidence,'selected':picked,'untouched_control':other,'platform_requests':calls,
