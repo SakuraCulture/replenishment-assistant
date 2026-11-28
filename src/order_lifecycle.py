@@ -147,7 +147,7 @@ def prepare_numbered(path, scanned, scope=None, progress=lambda _:None, cancel=N
     return prepare(path,scanned,bindings,progress,cancel,staged=staged,_owned=True)
 
 def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=False, *, staged=None,_verified=None,
-              aoxiang_payment_review=None):
+              aoxiang_payment_review=None, known_zero_skus=()):
     if stage in ('return','operations'):
         from material_stock import has_material, is_material
         if has_material(db) and is_material(db, head['oid']):
@@ -164,9 +164,9 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
         if payment_basis is not None and not explicit_zero:
             blank = {row['sku'] for row in raw_rows if row.get('quantity_origin')=='blank'}
             for row in effective:
-                if row['sku'] in blank or row['quantity_origin'] in ('missing','blank'):
-                    if row['sku'] in blank:
-                        row['quantity_origin']='blank'
+                if row['sku'] in blank:
+                    row['quantity_origin'] = 'blank'
+                if row['quantity_origin']=='blank' or row['quantity_origin']=='missing' and row['sku'] not in known_zero_skus:
                     row.update(base_quantity=None,difference=None,processing_note='数量待核')
                     pending = True
     missing=[r['sku'] for r in effective if r['quantity_origin']=='missing'];extra=[r['sku'] for r in effective if r['outside_basis']]
@@ -297,8 +297,8 @@ def _commit(path, plan, progress=lambda _: None, cancel=None):
     checkpoint(cancel)
     import storage_chunks
     import payment_writer
-    payment_import = payment_writer.is_import(plan)
-    if payment_import:
+    compatible_payment = payment_writer.supported_save(plan)
+    if compatible_payment:
         path = payment_writer.canonical_payment_path(path)
         storage_chunks.backup_before_write(Path(path), progress, payment_writer=True)
     else:
@@ -337,13 +337,13 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
     """Own the transaction covering records, outbox, and payment mappings."""
     receipts = []
     import payment_writer
-    payment_import = payment_writer.is_import(plan)
-    connect = payment_writer.connect if payment_import else sqlite3.connect
+    compatible_payment = payment_writer.supported_save(plan)
+    connect = payment_writer.connect if compatible_payment else sqlite3.connect
     with closing(connect(path, timeout=.15)) as db, db:
         progress('等待单据写锁…')
         begin(db, cancel,deadline=deadline)
         progress('已取得写锁，正在核对单据依据…')
-        modern_payment = payment_import and payment_writer.activate(db)
+        modern_payment = compatible_payment and payment_writer.activate(db)
         if modern_payment:
             for item in plan['plans']:
                 payment_writer.check_preview(db,item)

@@ -1,4 +1,4 @@
-"""Opt the file-payment transaction into the supported upgraded database formats."""
+"""Opt supported payment saves into the upgraded database formats."""
 import sqlite3
 
 from daily_order_rounds import current, daily, exists, scope_token
@@ -7,10 +7,18 @@ from sqlite_timing import Connection, attach
 from work_repository import Conflict
 
 
-def is_import(plan):
-    return bool(plan.get('files') and plan['plans']) and not plan.get('daily_payment_claim') and all(
+def supported_save(plan):
+    items = plan['plans']
+    if not items or plan.get('daily_payment_claim') or not all(
         p['stage'] == 'payment' and not p['payload'].get('manual_correction')
-        for p in plan['plans']
+        for p in items
+    ):
+        return False
+    # A retained JST generation identifies the original source even without an Excel file.
+    return bool(plan.get('files')) or all(
+        p['payload'].get('jst_generation')
+        and p['payload'].get('payment_source', {}).get('type') == 'jst_import_return'
+        for p in items
     )
 
 
@@ -56,7 +64,9 @@ def preview_basis(db, head):
 def check_preview(db, item):
     expected = preview_basis(db, item['head'])
     if expected != item.get('payment_warehouse_basis'):
-        raise Conflict('付款预览后仓单或资料格式已更新，请重新读取原付款文件并核对保存')
+        raise Conflict('付款预览后仓单或资料格式已更新，请从原付款来源重新核对保存')
+    if item['payload'].get('jst_generation') and item['payload']['pending']:
+        raise Conflict('原生成单付款预览仍有数量待核，请重新打开生成单付款核对')
     if expected is not None:
         pointer = current(db, item['head'], 'payment')
         if pointer and not item['changed'] and item['expected'] <= pointer['floor']:

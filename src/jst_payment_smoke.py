@@ -3,12 +3,13 @@ import json,time,traceback,sqlite3
 from contextlib import closing
 from pathlib import Path
 from PySide6.QtCore import QTimer,QEventLoop,Qt
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QMessageBox,QPushButton
 from version_info import diagnostic
 
 
 def start_smoke(app,win,args):
     out=Path(args[0]);checks=[];state={'action':'cancel','reviews':[]};report={}
+    single = args[1:] == ['single']
     def require(ok,text):
         if not ok:raise AssertionError(text)
         checks.append(text)
@@ -22,7 +23,7 @@ def start_smoke(app,win,args):
         d=app.activeModalWidget()
         if isinstance(d,Review):
             state['reviews'].append([r[0] for r in d.overview_model.rows])
-            if d.overview_model.headers[-3:]!=['门店','供货仓','付款金额（元）']:state['error']='付款范围缺少门店、仓或金额'
+            if not single and d.overview_model.headers[-3:]!=['门店','供货仓','付款金额（元）']:state['error']='付款范围缺少门店、仓或金额'
             if d.save.isEnabled():state['error']='未勾选付款确认即可保存'
             d.grab().save(str(out/('review-'+state['action']+'.png')))
             if state['action']=='cancel':d.reject()
@@ -47,6 +48,31 @@ def start_smoke(app,win,args):
                 with closing(sqlite3.connect(path)) as db:
                     return {t:db.execute('SELECT * FROM '+t).fetchall() for t in ('jst_active','jst_reservations','jst_locks','jst_warehouses')}
             before=stock();require(not paid(),'生成不自动确认付款')
+            if single:
+                dialog=StageDialog(win.followup,'payment')
+                dialog.resize(1366,950);dialog.show();page=dialog.panel
+                wait(lambda:bool(page.records) and not page.reading)
+                page.status.setCurrentText('本环节全部')
+                wait(lambda:bool(page.records) and not page.reading)
+                h=page.records[0]
+                wanted={results.key(h)}
+                receipts=[]
+                page.offer_payment_preview=lambda result:receipts.extend(result or ())
+                action=next(b for b in page.findChildren(QPushButton) if b.text()=='使用聚水潭导入单作为付款来源')
+                page.table.item(0,0).setCheckState(Qt.CheckState.Checked)
+                driver.start();action.click()
+                require(not state.get('error') and not paid() and not receipts,'单仓单入口取消时不保存')
+                wait(lambda:not page.reading)
+                state['action']='selected';action.click()
+                if state.get('error'):raise AssertionError(state['error'])
+                require(paid()==wanted and len(receipts)==1 and receipts[0]['changed'],'单仓单入口保留原生成号，只保存所选付款')
+                wait(lambda:not page.reading)
+                state['action']='repeat';action.click()
+                require(not state.get('error') and len(receipts)==2 and not receipts[-1]['changed'],'单仓单重复确认零新增付款版本')
+                require(stock()==before and [len(r) for r in state['reviews']]==[1,1,1],'单仓单核对、保存与重复确认都限定原仓单')
+                page.grab().save(str(out/'completed.png'))
+                report={'passed':True,**diagnostic(),'checks':checks,'synthetic':True,'live_platform':False}
+                return
             dialog=StageDialog(win.followup,'jst');dialog.resize(1366,950);dialog.show();page=dialog.panel
             wait(lambda:page.data is not None and not page.reading)
             page.timer.stop();page.grab().save(str(out/'results.png'))

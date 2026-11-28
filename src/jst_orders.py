@@ -480,14 +480,23 @@ def payment_plan(path, gid, progress=lambda _:None, cancel=None):
         proofs={}
         if lc.upstream(db,h,'payment',_proofs=proofs)!=p['basis']:raise wr.Conflict('回传已变化，请先核对生成依据')
         rows=[]
+        known_zero_skus = set()
         for r in p['rows']:
-            if Decimal(r['quantity'])<=0:continue
+            quantity = Decimal(r['quantity'])
+            if quantity == 0 and not r.get('issue'):
+                known_zero_skus.add(r['sku'])
+            if quantity <= 0:
+                continue
             rows.append({'sku':r['sku'],'name':r['name'],'quantity':r['quantity'],'base_quantity':r['quantity'],'unit':'库存单位','factor':None,'conversion_basis':None,'amount':r['amount'],'price':r['price'],'currency':'CNY','document_number':None,'document_date':None,'note':None,'sources':[],'raw_headers':[],'raw_values':[],'adapter':'jst_import_return','amount_basis':'数量×单价','external_order_number':None})
         from purchase_io import number
         for row in rows:
             for field in ('quantity','base_quantity','amount','price'):row[field]=number(row[field])
             row['document_number']=''
-        plan=lc.make_plan(db,h,'payment',rows,[],_verified=proofs)
+        plan=lc.make_plan(db,h,'payment',rows,[],_verified=proofs,known_zero_skus=known_zero_skus)
+        pending_skus = [r['sku'] for r in plan['payload']['rows'] if r['base_quantity'] is None]
+        if pending_skus:
+            raise ValueError(f'原生成单有 {len(pending_skus)} 款数量待核（'+ '、'.join(pending_skus[:5])+
+                             '）。请核实原分配，或使用实际付款单核对。')
         plan['payload']['jst_generation']=gid;plan['digest']=lc.fingerprint(plan['payload'])
         old=lc.current(db,h,'payment',_verified=plan.get('_read_proofs'));plan['changed']=not old or old['digest']!=plan['digest']
     return {'plans':[plan],'files':[], 'jst_generation':gid}
