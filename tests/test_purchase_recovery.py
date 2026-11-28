@@ -65,7 +65,8 @@ class PurchaseRecoveryTests(unittest.TestCase):
     def test_actual_component_status_contract_resumes_known_task(self):
         script="""import {MachinePurchaseCreate} from './src/machine-purchase-create.mjs';
 const r={id:'known',state:'ACCEPTED',sequence:7,uploadAttempted:true,receipt:{taskId:'TASK-known'},
-intent:{basis:{},target:{},supplierCode:'S',rows:[],totalQuantity:'0',totalAmount:'0'},error:{code:'TASK_PENDING'}};
+intent:{basis:{},target:{},supplierCode:'S',rows:[],totalQuantity:'0',totalAmount:'0',
+file:{path:'synthetic-purchase.xlsx',sha256:'a'.repeat(64)}},error:{code:'TASK_PENDING'}};
 console.log(JSON.stringify(new MachinePurchaseCreate({ledger:{get:()=>r}}).status('known')));"""
         p=subprocess.run([str(ROOT/'components/aoxiang/runtime/node.exe'),'--input-type=module','-e',script],
                          cwd=ROOT/'components/aoxiang',text=True,encoding='utf-8',capture_output=True,check=True)
