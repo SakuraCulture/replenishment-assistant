@@ -441,11 +441,13 @@ class LayoutExercise(Exercise):
         return {'warehouses':evidence,'platform_requests':calls,'original_task':item['native']['nativeTaskRef'],
                 'orders':{wh:h['number'] for wh,h in heads.items()}}
 
-    def stock_preview_feedback(self,page,imported):
+    def stock_preview_feedback(self,page,imported,order_number):
         warehouse='山东仓'
         with closing(wr.read_connection(self.path)) as db:
-            head=next(h for key in imported if (h:=read(db,key)['payload']['head'])['warehouse']==warehouse)
+            head=next(h for key in imported if (h:=read(db,key)['payload']['head'])['number']==order_number
+                      and h['warehouse']==warehouse)
             original=active(db,head)
+            assert original,(order_number,warehouse)
             receipt=wr.loads(db.execute("""SELECT payload FROM catalog_sync_applies
                                           WHERE warehouse=? AND state='APPLIED' AND purpose='default_catalog'
                                           ORDER BY rowid DESC LIMIT 1""",(warehouse,)).fetchone()[0])['ack']
@@ -453,7 +455,7 @@ class LayoutExercise(Exercise):
         self.portal.no_stock_receipt.add(warehouse)
         page.chosen={scope_key(head)}
         page.render();page.controls()
-        evidence={}
+        evidence={'order':order_number,'warehouse':warehouse}
         first_call=len(self.portal.calls)
 
         def check(dialog):
@@ -482,7 +484,7 @@ class LayoutExercise(Exercise):
         evidence['platform_requests']=self.portal.calls[first_call:]
         assert evidence['platform_requests']==[('sync.start',(warehouse,))],evidence
         with closing(wr.read_connection(self.path)) as db:
-            assert original and active(db,head)==original
+            assert active(db,head)==original
         return evidence
 
     def run(self):
@@ -555,7 +557,8 @@ class LayoutExercise(Exercise):
                 result['batch_redo']=self.redo_batch(page,result['imports'])
                 result['fresh_stock']=self.fresh_stock(page,result['imports'],result['batch_redo'])
                 result['stock_recovery']=self.stock_recovery(page,result['imports'],result['batch_redo'],result['fresh_stock'])
-                result['stock_preview_feedback']=self.stock_preview_feedback(page,result['imports'])
+                result['stock_preview_feedback']=self.stock_preview_feedback(
+                    page,result['imports'],result['stock_recovery']['orders']['山东仓'])
         with patch.object(catalog_session_ui,'manager',return_value=SimpleNamespace(session=self.portal)):
             self.enter('聚水潭导入单','jst',results_page)
         with closing(wr.read_connection(self.path)) as db:
