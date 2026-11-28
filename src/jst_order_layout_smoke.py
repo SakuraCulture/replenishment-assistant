@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QMimeData, QPoint, QRect, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QTableView
+from PySide6.QtWidgets import QMessageBox, QTableView
 
 import catalog_session_ui
 from catalog_sync_client import ComponentError
@@ -44,6 +44,11 @@ class Portal(JstManual):
     def request(self, action, **args):
         if action=='sync.start' and args.get('allocation_preview'):
             warehouse=args['items'][0]['warehouse']
+            if warehouse in self.no_stock_receipt:
+                reply=super().request(action,**args)
+                item=self.batches[reply['batch_id']]['items'][0]
+                item['adoption_error']='合成采集失败，原始库存下载目录不可用'
+                return reply
             if warehouse==self.interrupted_warehouse:
                 if self.interrupted_batch:
                     self.calls.append(('sync.resume',(warehouse,)))
@@ -436,6 +441,50 @@ class LayoutExercise(Exercise):
         return {'warehouses':evidence,'platform_requests':calls,'original_task':item['native']['nativeTaskRef'],
                 'orders':{wh:h['number'] for wh,h in heads.items()}}
 
+    def stock_preview_feedback(self,page,imported):
+        warehouse='山东仓'
+        with closing(wr.read_connection(self.path)) as db:
+            head=next(h for key in imported if (h:=read(db,key)['payload']['head'])['warehouse']==warehouse)
+            original=active(db,head)
+            receipt=wr.loads(db.execute("""SELECT payload FROM catalog_sync_applies
+                                          WHERE warehouse=? AND state='APPLIED' AND purpose='default_catalog'
+                                          ORDER BY rowid DESC LIMIT 1""",(warehouse,)).fetchone()[0])['ack']
+        self.portal.interrupted_warehouse=None
+        self.portal.no_stock_receipt.add(warehouse)
+        page.chosen={scope_key(head)}
+        page.render();page.controls()
+        evidence={}
+        first_call=len(self.portal.calls)
+
+        def check(dialog):
+            def acknowledge(prompt):
+                assert isinstance(prompt,QMessageBox)
+                assert warehouse in prompt.text() and '原始库存下载目录不可用' in prompt.text(),prompt.text()
+                assert button(prompt,'查看仓资料采集记录').isVisible()
+                evidence['warning']=prompt.text()
+                self.shot(prompt,'库存预览_失败原因弹窗')
+                prompt.button(QMessageBox.StandardButton.Ok).click()
+            self.dialog(lambda:self.click(dialog.preview_btn),'库存分配预览未完成',acknowledge)
+            assert dialog.plan is None and not dialog.generate_btn.isEnabled()
+            assert '原始库存下载目录不可用' in dialog.summary.text()
+            self.shot(dialog,'库存预览_关闭提示后原因保留')
+            self.portal.no_stock_receipt.remove(warehouse)
+            with patch('catalog_sync_ui.open_sync',return_value=[receipt]) as records:
+                self.click(dialog.stock_records_btn)
+                self.wait(lambda:dialog.plan is not None and not dialog.previewing,'沿已采用的仓资料继续预览')
+                records.assert_called_once_with(dialog.host,[warehouse],'default_catalog',dialog)
+            assert dialog.generate_btn.isEnabled() and '本次预览 1 张仓单' in dialog.summary.text()
+            evidence['preview_after_adoption']=dialog.summary.text()
+            self.shot(dialog,'库存预览_原资料继续成功')
+            self.click(button(dialog,'关闭'))
+
+        self.dialog(lambda:self.click(page.reallocate_btn),GenerationDialog,check)
+        evidence['platform_requests']=self.portal.calls[first_call:]
+        assert evidence['platform_requests']==[('sync.start',(warehouse,))],evidence
+        with closing(wr.read_connection(self.path)) as db:
+            assert original and active(db,head)==original
+        return evidence
+
     def run(self):
         count=self.fixture['count']
         keys=self.fixture['jst_keys']
@@ -506,6 +555,7 @@ class LayoutExercise(Exercise):
                 result['batch_redo']=self.redo_batch(page,result['imports'])
                 result['fresh_stock']=self.fresh_stock(page,result['imports'],result['batch_redo'])
                 result['stock_recovery']=self.stock_recovery(page,result['imports'],result['batch_redo'],result['fresh_stock'])
+                result['stock_preview_feedback']=self.stock_preview_feedback(page,result['imports'])
         with patch.object(catalog_session_ui,'manager',return_value=SimpleNamespace(session=self.portal)):
             self.enter('聚水潭导入单','jst',results_page)
         with closing(wr.read_connection(self.path)) as db:
