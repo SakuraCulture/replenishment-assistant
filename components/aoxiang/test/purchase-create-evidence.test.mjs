@@ -36,10 +36,17 @@ test('native main/detail XLSX values are read by contract and strictly compared 
   entered.rows[0].status='待入库';entered.rows[0].unit='件';
   const units={[p.rows[0].sku]:'件'};
   assert.equal(checkCreatedPurchase(p,r,entered,{originalUnits:units}).status,'待入库');
-  for(const changed of [{supplier:'other-warehouse-supplier'},{quantity:'8'},{unit:'箱'}]){
+  for(const changed of [{supplier:'other-warehouse-supplier'},{quantity:'8'},{amount:'9.99'}]){
     const wrong=structuredClone(entered);Object.assign(wrong.rows[0],changed);
     assert.throws(()=>checkCreatedPurchase(p,r,wrong,{originalUnits:units}),{code:'PURCHASE_DETAIL_MISMATCH'});
   }
+  const different=structuredClone(entered);different.rows[0].unit='箱';
+  const retained=checkCreatedPurchase(p,r,different,{originalUnits:units});
+  assert.equal(retained.orderId,'PO-1');
+  assert.deepEqual(retained.unitDifferences,[{sku:p.rows[0].sku,sourceRow:entered.rows[0]._sourceRow,originalUnit:'件',platformUnit:'箱'}]);
+  assert.equal(checkCreatedPurchase(p,r,entered,{originalUnits:{}}).unitDifferences[0].originalUnit,null);
+  different.rows[0].unit='';
+  assert.equal(checkCreatedPurchase(p,r,different,{originalUnits:units}).unitDifferences[0].platformUnit,'');
   const duplicate=structuredClone(entered);duplicate.rows.push(duplicate.rows[0]);
   assert.throws(()=>checkCreatedPurchase(p,r,duplicate,{originalUnits:units}),/重复商品编码/);
   detail[26]='';await workbook(path.join(root,'blank.xlsx'),'D17',[detail]);

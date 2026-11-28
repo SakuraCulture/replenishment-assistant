@@ -110,7 +110,9 @@ def item_message(item, kind):
         if voided(item):
             return '已核实原采购单及全部商品明细，平台状态为已作废。可返回删除页重新核对完整范围；本次没有重传或操作平台作废。'
         warning=(item.get('purchase_observation') or {}).get('uploadWarning') or (item.get('result') or {}).get('uploadWarning')
-        return '采购单已核验并关联；此处保留上次核验结果，平台当前状态以平台为准。'+(' 上传时曾阻断额外请求，随后沿原任务核验通过；记录保留在技术详情。' if warning else '')
+        units=((item.get('result') or {}).get('binding') or {}).get('unitDifferenceCount',0)
+        unit_note=f' 已留存 {units} 款基础单位差异或缺失记录。' if units else ''
+        return '采购单已核验并关联；此处保留上次核验结果，平台当前状态以平台为准。'+unit_note+(' 上传时曾阻断额外请求，随后沿原任务核验通过；记录保留在技术详情。' if warning else '')
     if item.get('error'):
         return explain(item['error'], item.get('purchase_observation'))
     if item.get('purchase_observation', {}).get('taskId'):

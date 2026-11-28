@@ -76,12 +76,23 @@ export function checkCreatedPurchase(p,receipt,e,{originalUnits}={}){
   // A void is a verified historical association, never a successful new purchase
   // or a released reservation. The native main AND every SKU must prove it.
   if(e.listingStatus!==undefined&&((status==='待提交')!==(e.listingStatus==='0')))fail('PURCHASE_STATUS_CHANGED','采购查询状态与原生核对文件状态不同，请继续核对原单',{listingStatus:e.listingStatus,nativeStatus:status});
-  checkNativePurchase(p,e,{status,requireNote:true,originalUnits});
-  return {orderId:e.candidates[0],status,taskId:receipt.taskId,files:e.files,verifiedAt:e.observedAt,method:'known_import_task_and_exact_native_rows'};
+  checkNativePurchase(p,e,{status,requireNote:true});
+  const unitDifferences=[];
+  if(originalUnits!==undefined){
+    for(const row of e.rows){
+      const reference=Object.hasOwn(originalUnits??{},row.sku)?originalUnits[row.sku]:null;
+      const originalUnit=typeof reference==='string'?reference:null;
+      const platformUnit=typeof row.unit==='string'?row.unit:null;
+      if(!originalUnit?.trim()||!platformUnit?.trim()||originalUnit.trim()!==platformUnit.trim())
+        unitDifferences.push({sku:row.sku,sourceRow:row._sourceRow,originalUnit,platformUnit});
+    }
+  }
+  return {orderId:e.candidates[0],status,taskId:receipt.taskId,files:e.files,verifiedAt:e.observedAt,method:'known_import_task_and_exact_native_rows',
+    ...(unitDifferences.length?{unitDifferences}:{})};
 }
 
 // Both automatic and operator-confirmed associations share the same per-SKU checks.
-export function checkNativePurchase(p,e,{status,requireNote,originalUnits}){
+export function checkNativePurchase(p,e,{status,requireNote}){
   if(!e||canonical(e.identity)!==canonical(p.identity)||!text(status))fail('PURCHASE_CREATED_MISMATCH','采购单身份或状态缺失');
   if(!Array.isArray(e.candidates)||e.candidates.length!==1)fail('PURCHASE_NOT_UNIQUE','未唯一定位新采购单；意外多单或缺单只待核，不重传');
   const m=e.main,id=e.candidates[0];
@@ -96,8 +107,6 @@ export function checkNativePurchase(p,e,{status,requireNote,originalUnits}){
     if(!old||seen.has(r.sku))fail('PURCHASE_DETAIL_MISMATCH',(seen.has(r.sku)?'采购明细有重复商品编码：':'采购明细多出商品编码：')+r.sku,{sku:r.sku,sourceRow:r._sourceRow});
     if(r.orderId!==id||r.store!==p.basis.store||r.supplier!==p.supplierCode||r.status!==status||(requireNote&&r.note!==p.note)||decimal(r.quantity)!==decimal(old.quantity)||decimal(r.amount)!==decimal(old.amount))fail('PURCHASE_DETAIL_MISMATCH','采购商品数量、金额或来源不一致：'+r.sku,{
       sku:r.sku,sourceRow:r._sourceRow,quantity:r.quantity,expectedQuantity:old.quantity,amount:r.amount,expectedAmount:old.amount,store:r.store,supplier:r.supplier,sourceMatched:r.note===p.note});
-    if(originalUnits!==undefined&&(!Object.hasOwn(originalUnits,r.sku)||typeof r.unit!=='string'||r.unit.trim()!==originalUnits[r.sku].trim()))
-      fail('PURCHASE_DETAIL_MISMATCH','采购商品基础单位不一致或原单位未留存：'+r.sku,{sku:r.sku,sourceRow:r._sourceRow,unit:r.unit,expectedUnit:originalUnits[r.sku]??null});
     seen.add(r.sku);
   }
   if(seen.size!==expected.size)fail('PURCHASE_DETAIL_MISMATCH','采购商品明细覆盖不完整，缺少 '+(expected.size-seen.size)+' 行',{

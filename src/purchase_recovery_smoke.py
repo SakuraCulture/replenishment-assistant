@@ -48,7 +48,10 @@ def start_smoke(app,win,args):
                 # This test permits only continuation of already accepted tasks.
                 if not r['uploadAttempted'] or not r.get('taskId'):raise AssertionError('Unexpected upload dispatch')
                 starts.append(id);polls[id]=polls.get(id,0)+1
-                r.update(state='BOUND',binding={'orderId':'PO-'+id,'status':'待入库'},error=None)
+                binding={'orderId':'PO-'+id,'status':'待入库'}
+                if id=='synthetic-1':
+                    binding['unitDifferenceCount']=1
+                r.update(state='BOUND',binding=binding,error=None)
                 return copy.deepcopy(r)
         def batch(ids,states):
             heads=[{'oid':'OID-'+str(n),'day':'2026-11-07','store':'TEST-'+str(n),'name':'合成门店'+str(n),
@@ -105,6 +108,10 @@ def start_smoke(app,win,args):
             assert all(a==b for n,(a,b) in enumerate(zip(one['items'],job['items'])) if n!=1)
             checks.append('D16缺回执显示专门提示，实际单项按钮只派发原单核对，同批其他项保留')
             dialog.refresh()
+            assert dialog.table.item(1,4).text()=='已关联采购单'
+            assert '已留存 1 款基础单位差异或缺失记录' in dialog.table.item(1,7).text()
+            dialog.grab().save(str(out/'09-基础单位差异随原采购留存.png'))
+            checks.append('续查原任务完成后，基础单位差异作为留存说明显示，仓单已关联')
             with manager.maintenance():
                 dialog.table.cellWidget(2,8).click()
                 dialog.table.cellWidget(3,8).click()

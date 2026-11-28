@@ -213,6 +213,7 @@ export class PurchaseCreates{
     const binding=checkCreatedPurchase(r.intent,r.receipt,evidence,{originalUnits});
     if(r.binding&&(r.binding.orderId!==binding.orderId||r.binding.status==='已作废'&&binding.status!=='已作废'))
       fail('PURCHASE_SOURCE_CONFLICT','原采购单号或已作废状态与本次回查冲突；保留原关联');
+    if(originalUnits===undefined&&r.binding?.unitDifferences)binding.unitDifferences=r.binding.unitDifferences;
     return this.update(id,r.sequence,'BOUND',{binding,evidence,error:null},'EXACT_ORDER_BOUND');
   }
   recover(){
@@ -237,6 +238,10 @@ export function purchasePublic(r){
   if(binding?.manualRevision){
     const {rows,...summary}=binding.manualRevision;
     binding={...binding,manualRevision:{...summary,rowCount:rows.length}};
+  }
+  if(binding?.unitDifferences){
+    const {unitDifferences,...summary}=binding;
+    binding={...summary,unitDifferenceCount:unitDifferences.length};
   }
   return {id:r.id,state:r.state,sequence:r.sequence,createdAt:r.createdAt,updatedAt:r.updatedAt,
     basis:r.intent.basis,target:r.intent.target,supplierCode:r.intent.supplierCode,rows:r.intent.rows.length,totalQuantity:r.intent.totalQuantity,totalAmount:r.intent.totalAmount,

@@ -73,6 +73,38 @@ function reserve(f,p=intent()){f.ledger.reserve(p,sha256(JSON.stringify(p)));ret
 function sent(f,p){let r=f.ledger.get(p.id);for(const next of ['PREPARING','READY','SUBMITTING'])r=f.ledger.update(r.id,r.sequence,next,next==='SUBMITTING'?{uploadAttempted:true}:{});return r;}
 function deferred(){let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};}
 
+test('reopened accepted task retains unit differences on the original PO without another upload',async t=>{
+  const f=await fixture(t),p=reserve(f),accepted=receipt(p);
+  sent(f,p);f.ledger.accepted(accepted);
+  let current=f.ledger.get(p.id);
+  current=f.ledger.update(p.id,current.sequence,'VERIFYING',{});
+  f.ledger.update(p.id,current.sequence,'NEEDS_REVIEW',{error:{code:'PURCHASE_DETAIL_MISMATCH'}});
+  await f.reopen();
+  const native=evidence(p);
+  native.rows[0].unit='箱';
+  native.rows[1].unit='包';
+  let observations=0,uploads=0;
+  const adapter={
+    prepare:async()=>assert.fail('accepted task attempted to prepare a new upload'),
+    upload:async()=>{uploads++;assert.fail('accepted task attempted another upload');},
+    observe:async(_,original)=>{observations++;assert.equal(original.taskId,accepted.taskId);return native;},
+  };
+  const machine=new MachinePurchaseCreate({ledger:f.ledger,adapter});
+  machine.start(p.id,{verifyOnly:true,originalUnits:{[p.rows[0].sku]:'件'}});
+  await machine.pending;
+  await f.reopen();
+  const saved=f.ledger.get(p.id);
+  assert.equal(saved.state,'BOUND');
+  assert.equal(saved.binding.orderId,'PO-1');
+  assert.equal(saved.receipt.taskId,accepted.taskId);
+  assert.deepEqual(saved.binding.unitDifferences.map(d=>[d.originalUnit,d.platformUnit]),[['件','箱'],[null,'包']]);
+  assert.equal(purchasePublic(saved).binding.unitDifferenceCount,2);
+  assert.deepEqual(saved.evidence.rows,native.rows);
+  assert.equal(observations,1);
+  assert.equal(uploads,0);
+  assert.equal(saved.receipt.importRequests,1);
+});
+
 test('decimal facts retain precision and reject null/number/exponent/negative',()=>{
   assert.equal(sum(['0.1','0.2','9999999999999999999999.99']),'10000000000000000000000.29');
   for(const x of [null,0,'','1e2','-1','NaN'])assert.throws(()=>decimal(x));
