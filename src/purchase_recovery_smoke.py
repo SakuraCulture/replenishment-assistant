@@ -149,8 +149,8 @@ def start_smoke(app,win,args):
             reopened.table.cellWidget(1,8).click()
             wait(lambda:manager.worker is None and manager.store.get(job['id'])['items'][1]['state']=='BOUND')
             repeated=manager.store.get(job['id'])['items'][1]['result']['binding']
-            assert repeated=={'orderId':'PO-synthetic-1','status':'待入库'}
-            checks.append('关闭重开保留六笔关联；重复核对仍关联同一个原采购单号及待入库状态')
+            assert repeated=={'orderId':'PO-synthetic-1','status':'待入库','unitDifferenceCount':1}
+            checks.append('关闭重开保留六笔关联；重复核对留存原采购单号、待入库状态和基础单位记录')
             reopened.accept();dialogs.remove(reopened);reopened.deleteLater()
             from retry_profile_smoke import install
             from stock_diagnosis_ui import DiagnosisDialog
