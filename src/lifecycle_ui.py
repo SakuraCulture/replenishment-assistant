@@ -107,10 +107,17 @@ class Bindings(QDialog):
 class Review(QDialog):
     def __init__(self,parent,plan,*,show_source_notices=True):
         super().__init__(parent); self.setObjectName('lifecycleReview'); self.setWindowTitle('确认保存完整单据'); self.resize(1200,740); v=QVBoxLayout(self); summary=[]; rows=[]; orders={}; self.stages=io.ALL_STAGES if any(p['stage']=='operations' for p in plan['plans']) else io.STAGES
+        stats = []
+        has_unknown = False
         for p in plan['plans']:
             h=p['head'];payload=p['payload'];basis=payload['basis'];origins=[r['quantity_origin'] for r in payload['rows']]
+            unknown = any(r['base_quantity'] is None for r in payload['rows'])
+            has_unknown |= unknown
+            blank, missing = ('空白待核', '缺行待核') if unknown else ('空白转0', '缺行转0')
+            status = ('数量待核，仅留存' if unknown else '上游未就绪，仅留存待核' if payload['pending'] else '可核对')
             basis_text='签发建议' if basis['stage']=='signed' else io.TITLES[basis['stage']]
-            summary.append(head_text(h)+' · '+io.TITLES[p['stage']]+(' · 更新已有单据' if p['expected'] else ' · 新增单据')+f"\n依据：{basis_text}；系统自动读取上环节数量；{len(payload['rows'])}款；明确0 {origins.count('zero')}款、空白转0 {origins.count('blank')}款、缺行转0 {origins.count('missing')}款；清单外 {len(payload['extra'])}款；同值重复 {p['duplicates']}行"+('；上游未就绪，本次仅留存，之后须重新核对。' if payload['pending'] else '')+('；本次明确确认整单为0，不生成原始Excel。' if payload['explicit_zero'] else ''))
+            summary.append(head_text(h)+' · '+io.TITLES[p['stage']]+(' · 更新已有单据' if p['expected'] else ' · 新增单据')+f"\n依据：{basis_text}；系统自动读取上环节数量；{len(payload['rows'])}款；明确0 {origins.count('zero')}款、{blank} {origins.count('blank')}款、{missing} {origins.count('missing')}款；清单外 {len(payload['extra'])}款；同值重复 {p['duplicates']}行"+(f'；{status}，之后须重新核对。' if payload['pending'] else '')+('；本次明确确认整单为0，不生成原始Excel。' if payload['explicit_zero'] else ''))
+            stats.append([h['number'],io.TITLES[p['stage']],len(payload['rows']),origins.count('zero'),origins.count('blank'),origins.count('missing'),len(payload['extra']),p['duplicates'],status])
             source=next((r['source_order'] for r in payload['raw_rows'] if r.get('source_order')),None)
             resolved=sum(bool(r.get('duplicate_resolution')) for r in payload['raw_rows'])
             if resolved:summary.append(f'本次明确选择了 {resolved} 款重复商品的原始行；未采用行不累加，保存后可在单据版本中查看采用记录。')
@@ -125,13 +132,12 @@ class Review(QDialog):
         self.overview.setMaximumHeight(min(150,36+len(orders)*32));v.addWidget(self.overview)
         disclosure=QCheckBox('查看完整读取范围与0 / 空白 / 缺行统计');v.addWidget(disclosure)
         details=QPlainTextEdit();details.setReadOnly(True);details.setPlainText('\n'.join(summary));details.setMaximumHeight(150);details.hide();v.addWidget(details);disclosure.toggled.connect(details.setVisible)
-        stats=[]
-        for entry in plan['plans']:
-            payload=entry['payload'];origins=[r['quantity_origin'] for r in payload['rows']]
-            stats.append([entry['head']['number'],io.TITLES[entry['stage']],len(payload['rows']),origins.count('zero'),origins.count('blank'),origins.count('missing'),len(payload['extra']),entry['duplicates'],'上游未就绪，仅留存待核' if payload['pending'] else '可核对'])
-        self.stats,self.stats_model=grid(self,['补货单号','环节','商品款数','明确0','空白按0','缺行按0','清单外','重复行','状态'],stats);self.stats.setMaximumHeight(150);v.addWidget(self.stats)
+        self.stats,self.stats_model=grid(self,['补货单号','环节','商品款数','明确0','空白','缺行','清单外','重复行','状态'],stats);self.stats.setMaximumHeight(150);v.addWidget(self.stats)
         self.stats.clicked.connect(self.select_stat)
-        self.search=QLineEdit();self.search.setPlaceholderText('搜索单号 / 商品编码 / 名称 / 处理说明');self.category=QComboBox();self.category.addItems(['全部','数量变化','明确填0','空白按0','缺行按0','清单外商品']);self.stage_filter=QComboBox();self.stage_filter.addItems(['全部环节',*[io.TITLES[s] for s in self.stages]]);filters=QHBoxLayout();filters.addWidget(self.stage_filter);filters.addWidget(self.category);filters.addWidget(self.search);v.addLayout(filters)
+        self.search=QLineEdit();self.search.setPlaceholderText('搜索单号 / 商品编码 / 名称 / 处理说明');self.category=QComboBox();self.category.addItems(['全部','数量变化','明确填0','空白按0','缺行按0','清单外商品'])
+        if has_unknown:
+            self.category.addItem('数量待核')
+        self.stage_filter=QComboBox();self.stage_filter.addItems(['全部环节',*[io.TITLES[s] for s in self.stages]]);filters=QHBoxLayout();filters.addWidget(self.stage_filter);filters.addWidget(self.category);filters.addWidget(self.search);v.addLayout(filters)
         self.all_rows=rows;self.table,self.model=grid(self,['补货单号','环节','商品编码','商品名称','上环节数量（自动）','本环节数量','差额（自动）','处理说明','上次保存数量（自动）','源单商品金额'],self.display_rows(rows));v.addWidget(self.table,1);self.category.currentTextChanged.connect(self.filter_rows);self.stage_filter.currentTextChanged.connect(self.filter_rows);self.search.textChanged.connect(self.filter_rows);self.overview.clicked.connect(self.select_order)
         self.table.setColumnWidth(1,120)
         corrections=[ [p['head']['number'],*r] for p in plan['plans'] for r in p.get('calibration',[]) ];correction_table=None
@@ -139,7 +145,10 @@ class Review(QDialog):
             v.addWidget(label('与上次保存的差异（校准后保留原件和旧值；不修改仓占用或收货事实）','section'))
             correction_table,correction_model=grid(self,['补货单号','商品编码','名称','原数量','新数量','原金额','新金额','原外部单号','新外部单号'],corrections)
             correction_table.setMaximumHeight(180);v.addWidget(correction_table)
-        self.complete=QCheckBox('我已核对完整读取范围；对照范围内空白/缺行按0，不累计旧版本。'+(' 此表确为已付款商品明细，商品金额即实付。' if any(p['stage']=='payment' for p in plan['plans']) else ''));v.addWidget(self.complete)
+        confirmation = '我已核对完整读取范围。待核数量随原件留存，核实后可重新导入。' if has_unknown else '我已核对完整读取范围；对照范围内空白/缺行按0，不累计旧版本。'
+        if has_unknown and any(p['stage']=='return' for p in plan['plans']):
+            confirmation += ' 门店回传的空白数量和缺行按0保存。'
+        self.complete=QCheckBox(confirmation+(' 此表确为已付款商品明细，商品金额即实付。' if any(p['stage']=='payment' for p in plan['plans']) else ''));v.addWidget(self.complete)
         self.extra_ack=QCheckBox('清单外商品已逐项核对，确属所选门店和仓单；完全匹配不上时已重新核对订单。');self.extra_ack.setVisible(any(p['payload']['extra'] for p in plan['plans']));self.extra_ack.setChecked(not any(p['payload']['extra'] for p in plan['plans']));v.addWidget(self.extra_ack)
         v.addWidget(label('数量与推荐不同不阻止环节完成。确认后独立留存新版本和原件，不修改签发、计算或其它环节。','muted'))
         row=QHBoxLayout(); cancel=button('取消',self.reject); cancel.setDefault(True); row.addWidget(cancel); self.save=button('确认保存完整单据',self.accept,True); self.save.setEnabled(False); self.save.setAutoDefault(False);self.complete.toggled.connect(self.allow_save);self.extra_ack.toggled.connect(self.allow_save);row.addWidget(self.save);v.addLayout(row)
@@ -148,7 +157,10 @@ class Review(QDialog):
     def select_stat(self,index):
         self.scope_tree.setCurrentItem(self.scope_tree.topLevelItem(0))
         row=self.stats_model.rows[self.stats_model.indices[index.row()]];self.search.setText(row[0]);self.stage_filter.setCurrentText(row[1])
-        self.category.setCurrentText({3:'明确填0',4:'空白按0',5:'缺行按0',6:'清单外商品'}.get(index.column(),'全部'))
+        category = {3:'明确填0',4:'空白按0',5:'缺行按0',6:'清单外商品'}.get(index.column(),'全部')
+        if index.column() in (4, 5) and row[-1].startswith('数量待核'):
+            category = '数量待核'
+        self.category.setCurrentText(category)
     def allow_save(self):self.save.setEnabled(self.complete.isChecked() and self.extra_ack.isChecked())
     @staticmethod
     def display_rows(rows):return [[r[0],r[-1],*r[2:-1]] for r in rows]
