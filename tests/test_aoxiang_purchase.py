@@ -57,8 +57,8 @@ class PurchaseBasisTests(PurchaseFixture, unittest.TestCase):
         self.assertEqual(self.f.old_tables(), facts)
 
     def test_unknown_store_pending_payment_or_currency_rejected(self):
-        self.f.save('payment')
-        with self.assertRaisesRegex(ValueError, '尚未确认'):
+        self.f.save('payment', [{'付款单商品数量': None}])
+        with self.assertRaisesRegex(ValueError, '数量待核'):
             freeze_payment(self.f.path, self.f.h, config(), self.suppliers)
         self.f.save('return')
         self.f.save('payment', [{'币种': 'USD'}])
@@ -76,8 +76,7 @@ class PurchaseBasisTests(PurchaseFixture, unittest.TestCase):
             validate_basis(self.f.path, plan, config(), self.suppliers)
         plan = freeze_payment(self.f.path, self.f.h, config(), self.suppliers)
         self.f.save('return', [{'门店确认数量': 3}])
-        with self.assertRaisesRegex(ValueError, '回传对照依据变化'):
-            validate_basis(self.f.path, plan, config(), self.suppliers)
+        self.assertTrue(validate_basis(self.f.path, plan, config(), self.suppliers))
         changed = {**self.suppliers, '河北仓': 'changed'}
         with self.assertRaisesRegex(ValueError, '配置已变化'):
             validate_basis(self.f.path, plan, config(), changed)
@@ -85,7 +84,7 @@ class PurchaseBasisTests(PurchaseFixture, unittest.TestCase):
     def test_zero_paid_quantity_not_created_and_nonzero_amount_not_dropped(self):
         self.f.save('return')
         self.f.save('payment', [{'付款单商品数量': 0, '实际金额': 0}])
-        with self.assertRaisesRegex(ValueError, '无需创建'):
+        with self.assertRaisesRegex(ValueError, '无需生成'):
             freeze_payment(self.f.path, self.f.h, config(), self.suppliers)
         self.f.save('payment', [{'付款单商品数量': 0, '实际金额': 2}])
         with self.assertRaisesRegex(ValueError, '金额不为0'):

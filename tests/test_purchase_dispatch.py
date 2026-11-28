@@ -42,15 +42,16 @@ class PurchaseDispatchTests(unittest.TestCase):
         r = self.node()
         self.assertTrue(r['ok'], r)
         with closing(self.f.work.connect()) as db:
-            self.assertEqual(r['facts'], facts(db, self.f.h))
+            self.assertEqual(r['facts'], facts(db, self.f.h, payment_only=True))
             stored, = db.execute('SELECT proof FROM purchase_dispatch_guards').fetchone()
         proof = json.loads(stored)
         # This is the persisted wire contract that a version change must update
         # together with the Node reader and the isolated dispatch cases below.
-        self.assertEqual(proof['schema'], 1)
+        self.assertEqual(proof['schema'], 2)
         self.assertEqual(set(proof), {'schema', 'day', 'facts', 'supplierFile', 'catalogs'})
         self.assertEqual(set(proof['facts']), {'parent', 'managed', 'child', 'signed', 'visibility',
-                                               'deleted', 'retirement', 'operations', 'versions', 'legacy', 'admission'})
+                                               'deleted', 'retirement', 'versions', 'admission'})
+        self.assertEqual(set(proof['facts']['versions']), {'payment'})
         self.assertEqual(proof['facts'], r['facts'])
 
     def test_unknown_proof_version_never_releases_a_native_request(self):
@@ -126,10 +127,9 @@ class PurchaseDispatchTests(unittest.TestCase):
         file.write_text(json.dumps(catalog, ensure_ascii=False, sort_keys=True, indent=2), encoding='utf-8')
         self.assertTrue(self.node()['ok'])
 
-    def test_real_upstream_and_admission_changes_are_rejected(self):
+    def test_return_change_can_use_the_original_confirmed_payment(self):
         self.f.save('return', [{'门店确认数量': 4}])
-        r = self.node()
-        self.assertEqual(r['code'], 'PURCHASE_BASIS_CHANGED')
+        self.assertTrue(self.node()['ok'])
 
     def test_unrelated_store_admission_change_does_not_invalidate(self):
         import admission

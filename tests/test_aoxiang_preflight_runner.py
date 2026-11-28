@@ -135,8 +135,10 @@ class PreflightRunnerTests(unittest.TestCase):
         fixture.save('return');fixture.save('payment',[{'付款单商品数量':7,'实际金额':.99}])
         self.runner.business_path=fixture.path
         self.client.config['targets']=[{'buyerWarehouseCode':fixture.h['store'],'displayName':'合成店'}]
-        self.client.login_hook=lambda count:fixture.save('return',[{'门店确认数量':3}])
-        job=self.store.prepare([fixture.h])
+        from aoxiang_payment_preflight import preflight_payment
+        token=preflight_payment(fixture.path,fixture.h)['payment']
+        self.client.login_hook=lambda count:fixture.save('payment',[{'付款单商品数量':3,'实际金额':.99}])
+        job=self.store.prepare([fixture.h],payments={fixture.h['number']:token})
         out=self.runner.run(job['id'])
         self.assertEqual(out['items'][0]['state'],'REVIEW')
         self.assertIn(out['items'][0]['error']['code'],PAYMENT_PREPARATION_CODES)

@@ -45,26 +45,26 @@ class PaymentViews(unittest.TestCase):
         self.assertEqual(self.f.view()['documents']['payment'],stored);self.assertEqual(second['payment'],stored)
         self.assertEqual(h,self.f.h);self.assertEqual(c,before)
         self.assertNotEqual(first['payment'],second['payment'])
-    def test_every_lifecycle_stage_still_fully_verifies_raw_bytes(self):
+    def test_purchase_reads_only_the_verified_payment_snapshot(self):
         self.paid(True);self.f.save('receipt')
-        for stage in ('return','operations','payment','receipt'):
-            with self.subTest(stage=stage):
-                with closing(sqlite3.connect(self.f.path)) as db,db:
-                    old=db.execute('SELECT payload FROM lifecycle_versions WHERE stage=?',(stage,)).fetchone()[0]
-                    bad=json.loads(old);bad['rows'][0]['base_quantity']='999'
-                    db.execute('UPDATE lifecycle_versions SET payload=? WHERE stage=?',(wr.dumps(bad),stage))
-                with self.assertRaisesRegex(ValueError,'快照校验失败'):ax.freeze_payment(self.f.path,self.f.h,config(),self.suppliers)
-                with closing(sqlite3.connect(self.f.path)) as db,db:db.execute('UPDATE lifecycle_versions SET payload=? WHERE stage=?',(old,stage))
-    def test_signed_chunk_corruption_still_rejected(self):
+        with closing(sqlite3.connect(self.f.path)) as db,db:
+            db.execute("UPDATE lifecycle_versions SET digest='invalid' WHERE stage='return'")
+        self.assertEqual(ax.freeze_payment(self.f.path,self.f.h,config(),self.suppliers)['total_quantity'],'7')
+        with closing(sqlite3.connect(self.f.path)) as db,db:
+            db.execute("UPDATE lifecycle_versions SET digest='invalid' WHERE stage='payment'")
+        with self.assertRaisesRegex(ValueError,'快照校验失败'):
+            ax.freeze_payment(self.f.path,self.f.h,config(),self.suppliers)
+    def test_existing_lifecycle_view_detects_signed_chunk_corruption(self):
         self.paid()
         with closing(sqlite3.connect(self.f.path)) as db,db:
             db.execute('UPDATE snapshot_chunks SET data=?',(b'broken',))
-        with self.assertRaises((ValueError,zlib.error)):ax.freeze_payment(self.f.path,self.f.h,config(),self.suppliers)
-    def test_stale_upstream_pending_and_real_currency_keep_original_errors(self):
+        with self.assertRaises((ValueError,zlib.error)):
+            lc.snapshot(self.f.path,self.f.h)
+    def test_upstream_comparison_change_does_not_change_the_frozen_payment(self):
         self.paid(True);plan=ax.freeze_payment(self.f.path,self.f.h,config(),self.suppliers)
         self.f.save('return',[{'门店确认数量':3}])
-        with self.assertRaisesRegex(ValueError,'对照依据变化'):ax.validate_basis(self.f.path,plan,config(),self.suppliers)
-        with self.assertRaises(ax.PaymentPreparationError):ax.freeze_payment(self.f.path,self.f.h,config(),self.suppliers)
+        self.assertTrue(ax.validate_basis(self.f.path,plan,config(),self.suppliers))
+        self.assertEqual(ax.freeze_payment(self.f.path,self.f.h,config(),self.suppliers)['payment'],plan['payment'])
     def test_cancel_still_prevents_local_purchase_plan(self):
         self.paid();cancel=threading.Event();cancel.set()
         with self.assertRaises(Cancelled):ax.freeze_payment(self.f.path,self.f.h,config(),self.suppliers,cancel=cancel)

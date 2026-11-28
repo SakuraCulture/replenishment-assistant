@@ -64,6 +64,7 @@ def payment_fixture(out):
 
     stores = [('T','测试店')]
     with closing(work.connect()) as db, db:
+        lifecycle.schema(db)
         for n in range(190):
             store=f'Q{n:03d}'
             oid='offline-paid-'+store

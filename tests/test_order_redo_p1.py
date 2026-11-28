@@ -376,8 +376,7 @@ class OrderRedoTests(unittest.TestCase):
                         self.assertEqual(case.remaining(gids[wh]), STOCK[wh] - QUANTITY[wh])
                         reason, _ = allocation_gate(db, head, gids[wh], correction=True)
                         self.assertIn('聚水潭', reason)
-                with self.assertRaisesRegex(ValueError, '回传对照依据变化'):
-                    validate_for_upload(case.path, package, case.config, SUPPLIERS)
+                self.assertTrue(validate_for_upload(case.path, package, case.config, SUPPLIERS))
                 with self.assertRaisesRegex(ValueError, '明确返回'):
                     begin_redo(case.path, keys[0])
 

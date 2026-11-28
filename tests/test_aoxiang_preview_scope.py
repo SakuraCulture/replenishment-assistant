@@ -42,10 +42,10 @@ class PreviewHandoff(unittest.TestCase):
         saved_task = lifecycle_recovery.recent(self.path, stage='payment')[0]
         self.assertEqual(payment_heads(lifecycle_recovery.inspect(self.path, saved_task['id'])['receipt']), [hb])
         self.f.h = self.f.heads[1]
-        sd = self.f.save('payment', [{'商品编码': '0002', '供货仓': '山东仓'}])[1]
+        sd = self.f.save('payment', [{'商品编码': '0002', '供货仓': '山东仓', '付款单商品数量': None}])[1]
         rows = inspect_scope(self.path, self.store.folder, payment_heads(receipt+sd))
         self.assertEqual([r['state'] for r in rows], ['ready','blocked'])
-        self.assertIn('尚未确认', rows[-1]['message'])
+        self.assertIn('数量待核', rows[-1]['message'])
 
     def test_original_batch_reused_after_preview_and_unknown_acceptance(self):
         heads = payment_heads(self.saved())
@@ -114,7 +114,7 @@ class PurchaseFilter(unittest.TestCase):
             cache = root/'list-cache.sqlite'
             with closing(work.connect()) as db, db:
                 for i in range(191):
-                    doc = {'schema':1,'files':[],'rows':[{'sku':'0001','name':'合成商品','base_quantity':'0' if i==190 else '4'}]}
+                    doc = {'schema':1,'files':[],'rows':[{'sku':'0001','name':'合成商品','base_quantity':'0' if i==190 else '4','amount':'0' if i==190 else '8'}]}
                     db.execute('INSERT INTO lifecycle_versions VALUES(?,?,?,?,?,?,?,?)',
                         (f'synthetic-{i:03d}',1,'河北仓','payment',1,wr.now(),lifecycle.fingerprint(doc),wr.dumps(doc)))
             request = {'from': wr.today(), 'to': wr.today(), 'stage_view': 'payment',
@@ -130,15 +130,15 @@ class PurchaseFilter(unittest.TestCase):
             self.assertEqual(next(iter(tasks.values()))['batch'], original['id'])
             reasons = {r['store']:r['reasons'] for r in fourth['filter_explanation']['excluded']}
             self.assertTrue(any('原采购批次' in x for x in reasons['S000']))
-            self.assertIn('正式付款数量为零', reasons['S190'])
-            self.assertIn('尚无有效正式付款', reasons['S191'])
+            self.assertTrue(any('正式付款数量为零' in r for r in reasons['S190']))
+            self.assertIn('尚无有效已确认付款单', reasons['S191'])
             only = daily_batch.read(work.path, cache, {**request, 'search':'S189', 'warehouse':'河北仓',
                                     'scope':[['synthetic-188','河北仓'],['synthetic-189','河北仓']]})
             self.assertEqual([r['number'] for r in only['purchase_scope']], ['BH-S189-HB'])
             self.assertFalse(daily_batch.read(work.path, cache, {**request, 'warehouse':'山东仓'})['records'])
             with closing(work.connect()) as db, db:
                 for i in range(192, 260):
-                    doc = {'schema':1,'files':[],'rows':[{'sku':'0001','name':'合成商品','base_quantity':'4'}]}
+                    doc = {'schema':1,'files':[],'rows':[{'sku':'0001','name':'合成商品','base_quantity':'4','amount':'8'}]}
                     db.execute('INSERT INTO lifecycle_versions VALUES(?,?,?,?,?,?,?,?)',
                         (f'synthetic-{i:03d}',1,'河北仓','payment',1,wr.now(),lifecycle.fingerprint(doc),wr.dumps(doc)))
             over = daily_batch.read(work.path, cache, request)

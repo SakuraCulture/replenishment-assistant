@@ -19,7 +19,11 @@ if(mode==='check'||mode==='consume'){
   try{checkHostDispatch(p,{consume:mode==='consume',requestHash:'a'.repeat(64)});result={ok:true};}
   catch(e){result={ok:false,code:e.code,message:e.message};}
   const db=new DatabaseSync(input.business_path,{readOnly:true});
-  try{result.facts=hostFacts(db,p.basis);result.guard=db.prepare('SELECT state FROM purchase_dispatch_guards WHERE purchase_id=?').get(p.id)?.state;}
+  try{
+    const guard=db.prepare('SELECT state,proof FROM purchase_dispatch_guards WHERE purchase_id=?').get(p.id);
+    result.facts=hostFacts(db,p.basis,{paymentOnly:JSON.parse(guard?.proof??'null')?.schema===2});
+    result.guard=guard?.state;
+  }
   finally{db.close();}
   console.log(JSON.stringify(result));
 }else{

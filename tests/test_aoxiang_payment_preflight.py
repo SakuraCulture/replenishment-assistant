@@ -45,15 +45,32 @@ class PaymentPreflight(unittest.TestCase):
         self.assertIn(self.f.h["number"], str(error))
         self.assertIsNone(error.details["payment"])
 
-    def test_pending_saved_without_upstream_is_separate_from_missing(self):
-        self.f.save("payment")
+    def test_saved_actual_payment_works_without_upstream(self):
+        self.f.save("payment", [{"付款单商品数量": 7, "实际金额": .99}])
+        current = self.f.view()["documents"]["payment"]
+        self.assertTrue(current["payload"]["pending"])
+        chosen = preflight_payment(self.f.path, self.f.h, require_quantity=True)
+        self.assertEqual(chosen["payment"]["version"], 1)
+        plan = freeze_payment(self.f.path, self.f.h, config(), self.suppliers, expected_payment=chosen["payment"])
+        self.assertEqual(plan["total_quantity"], "7")
+        self.assertEqual(plan["payment"], current)
+
+    def test_real_blank_quantity_keeps_payment_out_of_purchase(self):
+        self.f.save("payment", [{"付款单商品数量": None, "实际金额": .99}])
         error = self.check_error("PAYMENT_PENDING")
+        self.assertIn("0001", str(error))
         self.assertEqual(error.details["payment"]["version"], 1)
-        self.assertEqual(error.details["unready_stages"], ["return"])
-        self.f.save("return")
-        self.check_error("PAYMENT_PENDING")
-        lc.commit(self.f.path, lc.recheck(self.f.path, self.f.h, "payment"))
-        self.assertTrue(preflight_payment(self.f.path, self.f.h))
+
+    def test_comparison_only_row_is_outside_paid_sku_scope(self):
+        self.paid()
+        with closing(sqlite3.connect(self.f.path)) as db, db:
+            doc = lc.current(db, self.f.h, "payment")["payload"]
+            doc["pending"] = True
+            doc["rows"].append({"sku": "comparison-only", "quantity_origin": "missing", "base_quantity": None, "amount": None})
+            db.execute("UPDATE lifecycle_versions SET payload=?,digest=? WHERE stage='payment'",
+                       (lc.wr.dumps(doc), lc.fingerprint(doc)))
+        plan = freeze_payment(self.f.path, self.f.h, config(), self.suppliers)
+        self.assertEqual([r["sku"] for r in plan["rows"]], ["0001"])
 
     def test_legacy_valid_payment_remains_valid_and_returns_only_identity(self):
         self.paid()
@@ -80,50 +97,30 @@ class PaymentPreflight(unittest.TestCase):
         self.assertTrue(preflight_payment(self.f.path, self.f.h))
         self.assertEqual(freeze_payment(self.f.path, self.f.h, config(), self.suppliers)["total_quantity"], "7")
 
-    def test_return_change_names_versions_and_requires_explicit_recheck(self):
-        self.paid()
-        self.f.save("return", [{"门店确认数量": 9}])
-        original = self.f.view()["documents"]["payment"]
-        error = self.check_error("PAYMENT_BASIS_CHANGED")
-        changes = error.details["dependency_changes"]
-        self.assertEqual([(c["stage"], c["expected"]["version"], c["current"]["version"]) for c in changes], [("return", 1, 2)])
-        self.assertIn("V1 → V2", str(error))
-        self.assertEqual(self.f.view()["documents"]["payment"], original)
-        lc.commit(self.f.path, lc.recheck(self.f.path, self.f.h, "payment"))
-        self.assertTrue(preflight_payment(self.f.path, self.f.h))
-
-    def test_operations_change_is_explained_without_rewriting_paid_fact(self):
+    def test_return_and_operations_changes_use_the_same_paid_version(self):
         self.paid(modern=True)
-        original = self.f.view()["documents"]["payment"]
+        paid = preflight_payment(self.f.path, self.f.h)["payment"]
         self.f.save("operations", [{"门店确认数量": 3}])
-        error = self.check_error("PAYMENT_BASIS_CHANGED")
-        self.assertEqual(error.details["dependency_changes"][0]["stage"], "operations")
-        self.assertEqual(self.f.view()["documents"]["payment"], original)
-        lc.commit(self.f.path, lc.recheck(self.f.path, self.f.h, "payment"))
-        self.assertTrue(preflight_payment(self.f.path, self.f.h))
-
-    def test_return_change_invalidates_operations_before_payment(self):
-        self.paid(modern=True)
+        self.assertEqual(preflight_payment(self.f.path, self.f.h)["payment"], paid)
         self.f.save("return", [{"门店确认数量": 9}])
-        error = self.check_error("PAYMENT_UPSTREAM_NOT_READY")
-        self.assertEqual(error.details["unready_stages"], ["operations"])
-        self.assertEqual(error.details["dependency_changes"][0]["stage"], "return")
+        self.assertEqual(preflight_payment(self.f.path, self.f.h)["payment"], paid)
+        self.assertEqual(freeze_payment(self.f.path, self.f.h, config(), self.suppliers)["total_quantity"], "7")
 
-    def test_adding_operations_explicitly_changes_old_payment_dependencies(self):
+    def test_adding_operations_keeps_the_paid_version(self):
         self.paid()
-        self.assertEqual(preflight_payment(self.f.path, self.f.h)["flow_version"], 1)
+        before = preflight_payment(self.f.path, self.f.h)
         operations_flow.adopt(self.f.path, [self.f.h])
-        error = self.check_error("PAYMENT_BASIS_CHANGED")
-        self.assertIsNone(error.details["dependency_changes"][0]["expected"])
-        self.assertEqual(error.details["dependency_changes"][0]["current"]["version"], 1)
+        after = preflight_payment(self.f.path, self.f.h)
+        self.assertEqual((before["flow_version"], after["flow_version"]), (1, 2))
+        self.assertEqual(before["payment"], after["payment"])
 
-    def test_preflight_does_not_authorize_stale_freeze_after_concurrent_change(self):
+    def test_preflight_does_not_authorize_stale_freeze_after_payment_change(self):
         self.paid()
-        preflight_payment(self.f.path, self.f.h)
-        self.f.save("return", [{"门店确认数量": 9}])
+        token = preflight_payment(self.f.path, self.f.h)["payment"]
+        self.f.save("payment", [{"付款单商品数量": 9, "实际金额": 12}])
         with self.assertRaises(PaymentPreparationError) as caught:
-            freeze_payment(self.f.path, self.f.h, config(), self.suppliers)
-        self.assertEqual(caught.exception.code, "PAYMENT_BASIS_CHANGED")
+            freeze_payment(self.f.path, self.f.h, config(), self.suppliers, expected_payment=token)
+        self.assertEqual(caught.exception.code, "PAYMENT_SELECTION_CHANGED")
 
     def test_preflight_and_error_paths_do_not_write_database(self):
         self.paid()
@@ -134,9 +131,9 @@ class PaymentPreflight(unittest.TestCase):
             preflight_payment(self.f.path, self.f.h, db=db)
             self.assertEqual(db.total_changes, before_changes)
         self.assertEqual(hashlib.sha256(self.f.path.read_bytes()).hexdigest(), before)
-        self.f.save("return", [{"门店确认数量": 9}])
+        self.f.save("payment", [{"付款单商品数量": None}])
         before = hashlib.sha256(self.f.path.read_bytes()).hexdigest()
-        self.check_error("PAYMENT_BASIS_CHANGED")
+        self.check_error("PAYMENT_PENDING")
         self.assertEqual(hashlib.sha256(self.f.path.read_bytes()).hexdigest(), before)
 
     def test_cancelled_and_deleted_source_still_block(self):
@@ -162,15 +159,15 @@ class PaymentPreflight(unittest.TestCase):
             preflight_payment(self.f.path, self.f.h)
         self.assertNotIsInstance(caught.exception, PaymentPreparationError)
 
-    def test_new_route_pending_operations_still_requires_confirmation(self):
+    def test_new_route_without_operations_can_use_confirmed_payment(self):
         self.f.save("return")
         with closing(sqlite3.connect(self.f.path)) as db, db:
             operations_flow.schema(db)
             db.execute("INSERT INTO lifecycle_routes VALUES(?,?,2)", (self.f.h["oid"], self.f.h["revision"]))
         self.f.save("payment")
-        error = self.check_error("PAYMENT_PENDING")
-        self.assertEqual(error.details["unready_stages"], ["operations"])
-        self.assertEqual(error.details["flow_version"], 2)
+        result = preflight_payment(self.f.path, self.f.h, require_quantity=True)
+        self.assertEqual(result["payment"]["version"], 1)
+        self.assertEqual(result["flow_version"], 2)
 
     def test_schema_one_payment_keeps_original_health_semantics(self):
         self.paid()
