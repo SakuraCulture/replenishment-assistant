@@ -200,8 +200,8 @@ def historical(repo,order,scope,sku,cancel=None):
     from runtime_support import checkpoint
     import history_forms
     p=order['payload'];r=p['result'];version=p.get('model_version');wh=order.get('warehouse')
-    from new_product_sources import HISTORY,list_rows
-    if scope==HISTORY:return list_rows(r.get('effective_settings',{}).get('monthly_first_fill'),wh)
+    from new_product_sources import HISTORY,historical_rows
+    if scope==HISTORY:return historical_rows(r,p.get('new_focus'),wh)
     d=next((x for x in r['rows'] if x.get('E')==sku and (not wh or x.get('AU')==wh)),None)
     checkpoint(cancel)
     if scope=='完整参数与技术资料':return model_version_rows(r,version)+flat_rows({'实际设置':r.get('effective_settings'),'方案':p.get('preset'),'配置':r.get('config'),'来源':r.get('sources')},technical=True)

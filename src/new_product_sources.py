@@ -99,3 +99,22 @@ def list_rows(context, warehouse=None):
         for sku, reason in source.get('pending', {}).items():
             rows.append(['待核', sku, wh, reason])
     return rows
+
+
+def historical_rows(result, profile, warehouse=None):
+    context = result.get('effective_settings', {}).get('monthly_first_fill') or {}
+    if context.get('rule') == RULE:
+        return list_rows(context, warehouse)
+    rows = [['历史记录', '旧版签发快照', '', '以下仅展示当时留存的依据']]
+    profile = context.get('focus') or profile
+    if profile:
+        rows.append(['原运营关注清单', profile['name'], profile['month'], profile['revision']])
+        rows.extend(['原关注编码', sku, '', '旧规则按归属仓有无首入库依据决定是否采用']
+                    for sku in sorted(focus.members(profile)))
+    for row in result['rows']:
+        if warehouse and row.get('AU') != warehouse:
+            continue
+        basis = newness.for_row(row)
+        if basis and basis['new']:
+            rows.append(['原单仓新品', row['E'], basis['warehouse'], basis['day']])
+    return rows

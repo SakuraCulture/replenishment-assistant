@@ -113,6 +113,18 @@ def adopted_catalogs(repo,rid,warehouses):
     return catalogs
 
 
+def source_bound_jobs(repo, rid, jobs, bindings):
+    """Restore the source list actually adopted when each store first entered calculation."""
+    contexts = {}
+    for key in set(bindings.values()):
+        context = repo.value(rid, key)
+        if context is None:
+            raise wr.Conflict('原定时任务缺少冻结的新品清单，请核对原作业')
+        contexts[key] = context
+    return {store: {**settings, 'monthly_first_fill': contexts[bindings[store]]} if store in bindings else settings
+            for store, settings in jobs.items()}
+
+
 class PendingInputs:
     def __init__(self, runner, manifest, catalogs, allowed):
         from warehouse_catalog import product_table
@@ -274,14 +286,16 @@ class Runner:
                 jobs={s:frozen['jobs'][s] for s in eligible}
                 if frozen.get('new_product_source_rule'):
                     from new_product_sources import freeze as freeze_sources
-                    # The set of available warehouses can grow on a partial-run retry.
-                    # An adopted catalog cannot change on this run.
-                    key='new-product-sources:'+','.join(sorted(catalogs))
-                    sources=self.repo.value(rid,key)
-                    if sources is None:
-                        sources=freeze_sources(run['day'],{},frozen.get('new_focus'),catalogs)
-                        self.repo.save_value(rid,key,sources,self.epoch)
-                    jobs={s:{**settings,'monthly_first_fill':sources} for s,settings in jobs.items()}
+                    bindings=self.repo.value(rid,'new-product-store-lists',{})
+                    unbound=jobs.keys()-bindings.keys()
+                    if unbound:
+                        key='new-product-sources:'+','.join(sorted(catalogs))
+                        if key not in inputs.digests:
+                            sources=freeze_sources(run['day'],{},frozen.get('new_focus'),catalogs)
+                            self.repo.save_value(rid,key,sources,self.epoch)
+                        bindings.update(dict.fromkeys(unbound,key))
+                        self.repo.save_value(rid,'new-product-store-lists',bindings,self.epoch)
+                    jobs=source_bound_jobs(self.repo,rid,jobs,bindings)
                 self.update('计算门店',f'同时计算最多{workers}家；运行中的门店安全完成后暂停')
                 persistence=[]
                 def notify(s,state,result,error):
@@ -336,6 +350,10 @@ def workbench_record(repo,rid):
     results=snapshots.Results({s:snapshots.Reference(repo.path,rid,'result:'+s,digests['result:'+s]) for s in entries},
                               {s:item['review'] for s,item in entries.items() if 'review' in item})
     if not results:raise ValueError('尚无计算完成的门店')
+    if basis.get('new_product_source_rule'):
+        bindings=repo.value(rid,'new-product-store-lists',{})
+        if entries.keys()-bindings.keys():raise wr.Conflict('原定时任务缺少已完成门店的新品清单版本')
+        basis={**basis,'jobs':source_bound_jobs(repo,rid,basis['jobs'],bindings)}
     records=basis['records'];codes=[s['code'] for s in run['stores'] if s['code'] in loaded['stores']]
     loaded['stores']={s:loaded['stores'][s] for s in codes}
     profile=basis['profile']
