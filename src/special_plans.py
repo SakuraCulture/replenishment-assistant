@@ -62,7 +62,7 @@ def schema(db):
 
 @contextmanager
 def connection(path, write=False):
-    with closing(wr.Repository.open_existing(path).connect() if write else wr.read_connection(path)) as db, db:
+    with closing(wr.Repository.open_existing(path).writer() if write else wr.read_connection(path)) as db, db:
         db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
         if write:
             schema(db)

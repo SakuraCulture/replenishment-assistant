@@ -26,7 +26,7 @@ def request_edit(path, stores, wh, rows, original, *, progress, cancel):
         raise ValueError('请先勾选门店')
     if original and stores != (original['store'],):
         raise ValueError('请在原门店更正申请')
-    with closing(wr.Repository.open_existing(path).connect()) as db, db:
+    with closing(wr.Repository.open_existing(path).writer(timeout=.1)) as db, db:
         begin(db,cancel)
         saved = []
         for store in stores:

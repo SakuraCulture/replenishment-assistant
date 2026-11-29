@@ -96,6 +96,8 @@ def take_over(path, online, sequence, operator, reason, owner, progress=lambda _
             if current['sequence']!=sequence or not _ready_for_handoff(current):
                 raise wr.Conflict('原任务已更新，请刷新后核对')
             automatic._require_inputs(db,current['payload'])
+            from daily_order_rounds import require_jst_dispatch
+            require_jst_dispatch(db,current)
             proof={**row['proof'],'manual_handoff':handoff}
             store.update(db,current,'IMPORT_UNKNOWN',proof=proof,reason='人工接管，等待按原线上单号核对')
             automatic._event(db,current,'聚水潭人工接管',handoff)
@@ -114,6 +116,8 @@ def export_original(path, online, target, usage, progress=lambda _:None, cancel=
         if usage=='manual':
             _source(db,order)
             automatic._require_inputs(db,order['payload'])
+            from daily_order_rounds import require_jst_dispatch
+            require_jst_dispatch(db,order)
             if (not handoff or order['stage']!='IMPORT_UNKNOWN' or order['internal'] or order['proof'].get('manual_proposal')
                     or handoff['gid']!=order['gid'] or handoff['file_sha']!=order['file_sha']):
                 raise automatic.Check('请先确认接管，已关联的原件可导出核对')

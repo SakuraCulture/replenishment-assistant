@@ -4,7 +4,7 @@ The canonical JSON stream is identical to snapshot_json.dumps. A manifest is
 not a mutable cache: its checksum covers its ordered tree and every block hash.
 Only version-2 manifests are supported. Garbage collection lives in maintenance.
 """
-import hashlib,json,zlib,sqlite3,uuid,os
+import hashlib,json,zlib,uuid,os
 from itertools import islice
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,28 +50,21 @@ def known(db):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='snapshot_chunks'").fetchone():return set()
     return {r[0] for r in db.execute('SELECT hash FROM snapshot_chunks')}
 
-def backup_before_write(path,progress=lambda _:None,*,cancel=None,compatible=False):
+def backup_before_write(path,progress=lambda _:None,*,cancel=None):
     """Back up once before creating any new-format record."""
     path=Path(path)
     def complete(src):
         return (src.execute("SELECT 1 FROM sqlite_master WHERE name='snapshot_storage_meta'").fetchone()
                 and src.execute("SELECT 1 FROM snapshot_storage_meta WHERE key='initial_backup'").fetchone())
-    connect = sqlite3.connect
-    if compatible:
-        from sqlite_identity import canonical
-        from workbench_writer import connect
-        path=canonical(path,create=False)
-    with closing(connect(path,timeout=.1)) as src,src:
+    from workbench_writer import connect
+    with closing(connect(path,timeout=.1,create=True)) as src,src:
         if complete(src):return
         from sqlite_write import begin
         begin(src,cancel)
         if complete(src):return
-        if compatible:
-            from workbench_writer import activate
-            activate(src)
         from schema_backup import backup
         with stage('备份首次写入前的完整数据库',progress):
-            dest=backup(path,'before-chunks-',progress)
+            dest=backup(Path(src.execute('PRAGMA database_list').fetchone()[2]),'before-chunks-',progress)
         schema(src)
         src.execute("INSERT INTO snapshot_storage_meta VALUES('initial_backup',?)",(str(dest),))
 

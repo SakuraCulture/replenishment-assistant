@@ -74,8 +74,7 @@ def release_unfinished(path, groups, progress=lambda _:None, cancel=None):
     if not groups: return 0
     heads = [m['head'] for g in groups for m in g['selected']]
     storage_chunks.backup_before_write(Path(path),progress)
-    with closing(sqlite3.connect(path,timeout=.1)) as db,db:
-        lc.begin(db,cancel)
+    with transaction(path,cancel) as db:
         # Recheck the whole displayed scope after obtaining the write lock.
         # A late commit, pause, deletion or replacement requires a fresh review.
         if _unfinished(db,heads,cancel) != groups:
@@ -206,7 +205,7 @@ def register(path, plan, progress=lambda _:None, cancel=None):
             raw = source.read_bytes(); checkpoint(cancel)
             if hashlib.sha256(raw).hexdigest() != c['source_sha256']: raise ValueError(wh+'资料在准备后变化，请重新预览')
             files.append((c['source_sha256'], source.name, raw))
-    storage_chunks.backup_before_write(Path(path), progress, compatible=True)
+    storage_chunks.backup_before_write(Path(path), progress)
     versions=spec.get('current_versions',{})
     from catalog_write_lock import acquire
     catalog_repository=wc.Repository(Path(path).parent)
@@ -286,21 +285,20 @@ def cancel_member(db, head, gid=None):
         db.execute('UPDATE jst_batch_stock SET serial=serial+1 WHERE batch_id=? AND warehouse=?',(bid,wh))
 
 
-def supersede_members(db, head, batch_id):
+def supersede_members(db, head, batch_id, *, reason='本仓单已按最新库存重新分配'):
     """Only older results and pending work for this selected warehouse order."""
     if not exists(db):return
     oid, wh = head['oid'], head['warehouse']
     old_batches = db.execute("SELECT batch_id FROM jst_batch_members WHERE oid=? AND warehouse=? AND batch_id<>? AND status<>'cancelled'",
                              (oid,wh,batch_id)).fetchall()
     for (old_batch,) in old_batches:
-        db.execute("UPDATE jst_batch_members SET status='cancelled',message='本仓单已按最新库存重新分配' WHERE batch_id=? AND oid=? AND warehouse=?",
-                   (old_batch,oid,wh))
+        db.execute("UPDATE jst_batch_members SET status='cancelled',message=? WHERE batch_id=? AND oid=? AND warehouse=?",
+                   (reason,old_batch,oid,wh))
         db.execute('UPDATE jst_batch_stock SET serial=serial+1 WHERE batch_id=? AND warehouse=?',(old_batch,wh))
 
 
 def pause(path, batch_id, progress=lambda _:None, cancel=None):
-    with closing(sqlite3.connect(path,timeout=.1)) as db,db:
-        lc.begin(db,cancel)
+    with transaction(path,cancel) as db:
         db.execute("UPDATE jst_batches SET status='paused',epoch=epoch+1 WHERE batch_id=? AND status IN ('active','paused')",(batch_id,))
 
 
@@ -308,8 +306,8 @@ def cancel_unfinished(path,batch_id,reason,progress=lambda _:None,cancel=None):
     """Cancel only pending work; generated/locked results remain available."""
     if not reason.strip():raise ValueError('请填写撤销原因')
     storage_chunks.backup_before_write(Path(path),progress)
-    with closing(sqlite3.connect(path,timeout=.1)) as db,db:
-        lc.begin(db,cancel);c=context(db,batch_id,load_stock=False);n=0
+    with transaction(path,cancel) as db:
+        c=context(db,batch_id,load_stock=False);n=0
         for m in c['members']:
             checkpoint(cancel)
             if m['status'] not in ('pending','failed'):continue

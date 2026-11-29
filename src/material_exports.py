@@ -69,8 +69,8 @@ def export(path, repo, head, folder, progress, cancel):
         with temporary.open('rb') as stream:
             sha = hashlib.file_digest(stream,'sha256').hexdigest()
         checkpoint(cancel)
-        with closing(purchases.connect(path)) as db, db:
-            db.execute('BEGIN IMMEDIATE')
+        from workbench_writer import transaction
+        with transaction(path,cancel) as db:
             purchases.validate_head(db,head)
             os.link(temporary,target)
             db.execute('INSERT INTO normal_events(at,oid,revision,action,detail) VALUES(?,?,?,?,?)',

@@ -37,7 +37,7 @@ class Adoptions:
         return sqlite3.connect(self.path,timeout=5)
     def ensure(self,progress=lambda _:None):
         import storage_chunks
-        storage_chunks.backup_before_write(self.path,progress,compatible=True)
+        storage_chunks.backup_before_write(self.path,progress)
         with transaction(self.path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS catalog_sync_applies(id TEXT PRIMARY KEY,batch_id TEXT NOT NULL,item_id TEXT NOT NULL,warehouse TEXT NOT NULL,purpose TEXT NOT NULL,state TEXT NOT NULL,old_digest TEXT,new_digest TEXT,source_sha TEXT NOT NULL,payload TEXT NOT NULL,updated TEXT NOT NULL)')
     def get(self,ident):
@@ -91,7 +91,7 @@ class Adoptions:
         if warning:raise ValueError(f"{warehouse} · {Path(receipt['source']).name}：{warning}")
         self.ensure(progress);checkpoint(cancel)
         from source_archive import capture
-        capture(self.path,data['source_path'],data['source_sha256'],progress,cancel,compatible=True)
+        capture(self.path,data['source_path'],data['source_sha256'],progress,cancel)
         expected=item['expected_catalog_digest']
         new_digest=self.catalogs.publication_digest(data)
         ack={'apply_id':ident,'warehouse':warehouse,'source_sha256':data['source_sha256'],'revision':data['revision'],'purpose':purpose,'adopted_at':wr.now()}

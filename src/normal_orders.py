@@ -118,7 +118,7 @@ def revision_source(db, day, store, revision=None):
 class Repository:
     def __init__(self, work, *, backup_progress=lambda _: None):
         self.work=work
-        with closing(work.connect()) as db:
+        with closing(work.writer()) as db:
             with db:
                 db.execute('BEGIN IMMEDIATE')
                 if needs_order_header_backup(db):
@@ -183,7 +183,7 @@ class Repository:
         return [{'at':t,'oid':o,'revision':r,'action':a,'detail':wr.loads(d)} for t,o,r,a,d in rows]
 
     def log(self,order,action,detail):
-        with closing(self.work.connect()) as db,db:
+        with closing(self.work.writer()) as db,db:
             import deletion_barrier
             db.execute('BEGIN IMMEDIATE');deletion_barrier.require(db,order['oid'],order.get('warehouse') or detail.get('warehouse'))
             db.execute('INSERT INTO normal_events(at,oid,revision,action,detail) VALUES(?,?,?,?,?)',(wr.now(),order['oid'],order['revision'],action,wr.dumps(detail)))
@@ -321,7 +321,7 @@ class Repository:
         if prepared_heads is not None:prepared_heads(heads)
         if changed_job or prepared:chunks.backup_before_write(self.work.path,progress,cancel=cancel)
         checkpoint(cancel)
-        with closing(self.work.connect()) as db,db:
+        with closing(self.work.writer(timeout=.1)) as db,db:
             progress('等待归档写锁（可取消）…')
             db.execute('PRAGMA busy_timeout=100');deadline=time.monotonic()+10
             while True:

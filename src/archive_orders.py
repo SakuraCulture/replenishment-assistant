@@ -3,8 +3,6 @@
 No deletion of revisions, drafts, replies, source files or shared content chunks.
 Tombstones apply to all revisions of one warehouse child; restore is explicit.
 """
-from contextlib import closing
-import sqlite3
 from pathlib import Path
 import work_repository as wr
 from order_keys import expected_current_revision
@@ -76,9 +74,10 @@ def change_many(path,heads,deleted,progress=lambda _:None,cancel=None):
     if any(h.get('warehouse') not in (*WAREHOUSES,LEGACY) for h in heads):raise ValueError('请先选择具体仓单')
     checkpoint(cancel)
     import storage_chunks
-    storage_chunks.backup_before_write(Path(path),progress)
-    with closing(sqlite3.connect(path,timeout=10)) as db,db:
-        db.execute('BEGIN IMMEDIATE');checkpoint(cancel)
+    storage_chunks.backup_before_write(Path(path),progress,cancel=cancel)
+    from workbench_writer import transaction
+    with transaction(path,cancel) as db:
+        checkpoint(cancel)
         visibility=states(db);receipts=[]
         for head in heads:
             wh=head['warehouse']

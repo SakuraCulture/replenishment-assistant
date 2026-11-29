@@ -337,11 +337,19 @@ def _event(db, order, title, detail):
 def _save(path, order, stage, cancel, *, check_plan=False, proof=None, reason=''):
     with closing(store.connection(path)) as db,db:
         begin(db,cancel)
+        from daily_order_rounds import require_jst_dispatch, retain_jst_reply
+        if not check_plan and stage!='AUDIT_UNKNOWN':
+            latest=store.read(db,order['online'])
+            if latest and latest.get('historical'):
+                return retain_jst_reply(db,latest,proof=proof)
         if check_plan:
             _require_plan(db,order['payload'])
             if stage=='IMPORT_UNKNOWN':
+                require_jst_dispatch(db,order)
                 from special_native import guard_jst
                 guard_jst(db,path,order)
+        elif stage=='AUDIT_UNKNOWN' and order['stage']=='IMPORTED':
+            require_jst_dispatch(db,order,reuse=True)
         result=store.update(db,order,stage,proof=proof,reason=reason)
         if stage in store.UNRESOLVED and stage!=order['stage']:
             _event(db,result,'聚水潭自动下单执行意图',{'stage':stage})
@@ -362,8 +370,6 @@ def _legacy_audit_not_dispatched(order):
 
 def _record_found(path, order, result, cancel, *, identity_only=False, manual_proof=None):
     from jst_cancellation import CANCELLED, PAYMENT_REVIEW, record as record_cancellation
-    if order.get('historical'):
-        return order
     not_dispatched=_legacy_audit_not_dispatched(order)
     if result.get('found') is not True:
         if not_dispatched:
@@ -456,7 +462,8 @@ def _record_found(path, order, result, cancel, *, identity_only=False, manual_pr
         if latest and latest.get('historical'):
             # The reply belongs to the earlier online number. It cannot change
             # the successor's state, reference, payment or inventory.
-            return latest
+            from daily_order_rounds import retain_jst_reply
+            return retain_jst_reply(db,latest,proof=proof,internal=internal,status=state,stage=stage)
         if allocations.active(db,h)!=order['gid']:
             if latest and latest.get('stage')=='CANCELLED' and native_status==CANCELLED and latest.get('internal')==internal:
                 from special_plans import exists as has_special,latest as last_special
@@ -472,6 +479,8 @@ def _record_found(path, order, result, cancel, *, identity_only=False, manual_pr
             if digest != order['payload']['generation']['digest'] or any(generation['head'].get(k) != h[k] for k in HEAD_KEYS):
                 raise wr.Conflict('原仓单签发修订或生成单摘要已变化，请核对原关联')
         current=store.update(db,order,stage,proof=proof,internal=internal,status=state,reason=reason)
+        from daily_order_rounds import bind_jst
+        bind_jst(db,current,{'internal':internal,'status':native_status,'stage':stage})
         from special_native import remember_jst
         remember_jst(db,current,result)
         lock=allocations.locked(db,h)
@@ -646,6 +655,12 @@ def _preview_pending(path,browser,order,cancel):
 
 def _process(path, browser, order, action, cancel, *, expected_binding=None):
     if order.get('historical'):
+        if action=='recover' and (order.get('proof') or {}).get('binding') and order['stage'] in store.UNRESOLVED:
+            from daily_order_rounds import managed
+            with closing(wr.read_connection(path)) as db:
+                check=managed(db,order['payload']['head'])
+            if check:
+                return _review(path,browser,order,cancel,identity_only=True)
         if action in ('recover','recover_delete'):
             return order
         raise Check('这是已经结束的历史下单任务，请打开当前任务')
@@ -692,6 +707,9 @@ def _process(path, browser, order, action, cancel, *, expected_binding=None):
         return _save(path,order,'PREVIEWED',cancel,check_plan=True,proof=evidence,reason='平台预览通过，等待确认导入')
     if action!='submit' or order['stage']!='PREVIEWED':
         raise Check('请先预览并确认本次原文件')
+    from daily_order_rounds import require_jst_dispatch
+    with closing(wr.read_connection(path)) as db:
+        require_jst_dispatch(db,order)
     fresh=browser.action('stage_import',order)
     if not _same_order(_preview_for_submit(order,fresh),order['proof']) or not fresh.get('permit'):
         raise Check('平台预览或目标店铺已变化，请重新预览')
@@ -756,7 +774,7 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
                   'sequence':result['sequence'],'internal':result.get('internal')}
         if action=='preview':
             response['previewed']=ok and (stage=='PREVIEWED' or bool(result.get('previewed')))
-        if (prepare_payment and ok and not result.get('lookup_missing') and action in ('submit','recover','preview') and result.get('internal')
+        if (prepare_payment and ok and not result.get('historical') and not result.get('lookup_missing') and action in ('submit','recover','preview') and result.get('internal')
                 and result['stage'] in ('IMPORTED','AUDITED','AUDIT_UNKNOWN','REVIEW')):
             payment=prepare_payment(path,[online],browser,progress,cancel)[0]
             response['payment']=payment

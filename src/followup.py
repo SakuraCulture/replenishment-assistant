@@ -93,9 +93,10 @@ def note(path,head,action,reason,until='',progress=lambda _:None,cancel=None):
     if until:date.fromisoformat(until)
     checkpoint(cancel)
     import storage_chunks
-    storage_chunks.backup_before_write(Path(path),progress)
-    with closing(sqlite3.connect(path)) as db,db:
-        db.execute('BEGIN IMMEDIATE');checkpoint(cancel);purchases.schema(db);purchases.validate_head(db,head)
+    storage_chunks.backup_before_write(Path(path),progress,cancel=cancel)
+    from workbench_writer import transaction
+    with transaction(path,cancel) as db:
+        checkpoint(cancel);purchases.schema(db);purchases.validate_head(db,head)
         previous=db.execute('SELECT token FROM followup_notes WHERE oid=? AND revision=? AND warehouse=?',(head['oid'],head['revision'],head['warehouse'])).fetchone()
         if (previous[0] if previous else None)!=head.get('note_token'):raise wr.Conflict('跟进记录已变化，请刷新')
         observed=purchases.observation(db,head)

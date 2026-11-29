@@ -22,8 +22,8 @@ from daily_order_rounds import allocation_basis, publish_allocation
 from runtime_support import checkpoint, CommitProgress, Cancelled
 from export_progress import RowProgress
 from jst_order_guards import allocation_gate, guard_payment, guard_resign, saved_execution_reason
-from jst_order_store import active, allocation_round, baseline, decode, digest, event, exists, get, locked, schema, state
-from workbench_writer import transaction
+from jst_order_store import active, allocation_round, baseline, decode, digest, event, exists, get, locked, record_allocation_round, schema, state
+from workbench_writer import connect as writer, transaction
 
 
 def catalogs(path, folder=None, progress=lambda _: None, cancel=None):
@@ -64,7 +64,7 @@ def commit_refresh(path, plan, progress=lambda _: None, cancel=None):
                     raise ValueError('重复导入操作内容不一致')
                 return p['bid']
     storage_chunks.backup_before_write(Path(path), progress); checkpoint(cancel)
-    with closing(sqlite3.connect(path, timeout=.1)) as db, db:
+    with closing(writer(path)) as db, db:
         lc.begin(db, cancel); schema(db)
         if state(db, p['warehouse']) != (tuple(p['expected']) if p['expected'] else None):
             raise wr.Conflict('读取期间锁单、分配或仓资料变化，请刷新后重新更新库存')
@@ -299,22 +299,14 @@ def put_generation(db, p):
 
 def supersede_allocation(db, plan):
     from jst_batches import supersede_members
-    from lifecycle_store import exists as has_documents, latest_version
 
     h = plan['head']
     if plan.get('warehouse_allocation_basis') is not None:
         publish_allocation(db,plan)
-    floors = []
-    for stage in ('payment','receipt'):
-        previous = latest_version(db,h,stage) if has_documents(db) else None
-        floors.append(previous[0] if previous else 0)
-    db.execute('''INSERT INTO jst_allocation_rounds VALUES(?,?,?,?,?,?)
-                  ON CONFLICT(oid,warehouse) DO UPDATE SET revision=excluded.revision,token=excluded.token,
-                  payment_version=excluded.payment_version,receipt_version=excluded.receipt_version''',
-               (h['oid'],h['warehouse'],h['revision'],plan['gid'],*floors))
+    payment,receipt=record_allocation_round(db,h,plan['gid'])
     supersede_members(db,h,plan.get('batch_id') or '')
     event(db,h,'采用本次分配并作废旧执行资料',{
-        'allocation':plan['gid'],'previous_generation':plan['old'],'payment_through':floors[0],'receipt_through':floors[1]})
+        'allocation':plan['gid'],'previous_generation':plan['old'],'payment_through':payment,'receipt_through':receipt})
 
 
 def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None):
@@ -322,7 +314,7 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
     checkpoint(cancel); v=plan['payload']
     if digest(v) != plan['digest']:raise ValueError('分配预览被修改，请重新预览')
     if any(p['summary']['issues'] for p in v['plans']) and not accept_issues:raise ValueError('请明确核对并排除待核商品后生成')
-    storage_chunks.backup_before_write(Path(path),progress,compatible=True); checkpoint(cancel)
+    storage_chunks.backup_before_write(Path(path),progress); checkpoint(cancel)
     result={'generated':[], 'skipped':v['skipped'], 'zero':[], 'cancelled':False, 'errors':[]}; expected={w:tuple(s) for w,s in v['states'].items()}
     groups=[v['plans']] if v['correction'] else [[p] for p in v['plans']]
     # Canonical run facts are independent of each order's transaction. Reuse
@@ -416,12 +408,13 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
     if result['cancelled'] or result['errors']:
         # Audit only: cancellation never fabricates an order. Do not wait on someone else's write lock.
         try:
-            with transaction(path) as db:
+            with closing(writer(path,timeout=0)) as db,db:
+                db.execute('BEGIN IMMEDIATE')
                 from deletion_barrier import active
                 for h in [p['head'] for p in v['plans']]:
                     if not active(db,h['oid'],h.get('warehouse')):continue
                     event(db,h,'批次停止' if result['cancelled'] else '批次存在未完成订单',{'runid':v['runid'],'result':result})
-        except sqlite3.Error as exc:
+        except (sqlite3.Error,wr.Conflict,OSError) as exc:
             import logging
             result['audit_warning']='数据库忙，未能保存停止／失败日志：'+str(exc)
             logging.exception(result['audit_warning'])
@@ -442,7 +435,7 @@ _LOCK_BUSY_SECONDS=10
 def lock(path, gids, reason='', unlock=False, progress=lambda _:None, cancel=None):
     orders=[get(path,g,cancel=cancel) for g in gids]
     if unlock and not reason.strip():raise ValueError('更正已锁订单必须记录外部撤销／更正情况及原因')
-    storage_chunks.backup_before_write(Path(path),progress);checkpoint(cancel)
+    storage_chunks.backup_before_write(Path(path),progress,cancel=cancel);checkpoint(cancel)
     deadline=time.monotonic()+_LOCK_BUSY_SECONDS
     while True:
         try:
@@ -456,7 +449,7 @@ def lock(path, gids, reason='', unlock=False, progress=lambda _:None, cancel=Non
 
 
 def _lock_once(path,orders,reason,unlock,progress,cancel,deadline):
-    with closing(sqlite3.connect(path,timeout=.1)) as db,db:
+    with closing(writer(path)) as db,db:
         lc.begin(db,cancel,deadline=deadline);schema(db)
         for p in orders:
             checkpoint(cancel);h=p['head'];purchases.validate_head(db,h)
@@ -515,7 +508,7 @@ def cancel_generated(path,gids,reason,progress=lambda _:None,cancel=None):
     if not reason.strip():raise ValueError('撤销生成单须填写原因')
     orders=[get(path,g,cancel=cancel) for g in gids]
     storage_chunks.backup_before_write(Path(path),progress);checkpoint(cancel)
-    with closing(sqlite3.connect(path,timeout=.1)) as db,db:
+    with closing(writer(path)) as db,db:
         lc.begin(db,cancel)
         for p in orders:
             checkpoint(cancel);h=p['head'];purchases.validate_head(db,h)

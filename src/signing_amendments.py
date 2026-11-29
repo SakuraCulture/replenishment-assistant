@@ -174,9 +174,9 @@ def commit(path,plan,progress=lambda _:None,cancel=None):
     if normal_orders.fingerprint_owned(record['result'],record.get('new_focus'))!=digest:
         raise ValueError('更正后的签发预览已变化')
     encoded=chunks.prepare(record,binding=digest)
-    chunks.backup_before_write(Path(path),progress)
+    chunks.backup_before_write(Path(path),progress,cancel=cancel)
     check=warehouse_catalog.CatalogRevisionCheck(Path(path).parent)
-    with check.guard(bool(approved),cancel) as catalog_versions,closing(wr.Repository.open_existing(path).connect()) as db,db:
+    with check.guard(bool(approved),cancel) as catalog_versions,closing(wr.Repository.open_existing(path).writer(timeout=.1)) as db,db:
         begin(db,cancel)
         archive_orders.require_active(db,oid,warehouse)
         saved=db.execute('SELECT digest FROM normal_revisions WHERE oid=? AND revision=?',(oid,revision)).fetchone()

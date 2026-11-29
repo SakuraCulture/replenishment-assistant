@@ -3,16 +3,13 @@
 Prepared operations are persisted before execution and reused after interruption.
 SQLite CAS plus the generation service protect competing consumers.
 """
-import sqlite3
-from contextlib import closing
-from sqlite_write import begin
 from jst_task_store import enqueue, pending, schema
 from runtime_support import checkpoint
+from workbench_writer import transaction
 
 
 def mark(path,task,status,message):
-    with closing(sqlite3.connect(path,timeout=.1)) as db,db:
-        begin(db,None)
+    with transaction(path) as db:
         db.execute('UPDATE jst_tasks SET status=?,message=? WHERE task=?',(status,message,task))
 
 

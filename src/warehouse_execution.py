@@ -156,6 +156,7 @@ def ensure_parent(db,oid,progress=lambda _:None,cancel=None,*,prepared=None):
 
 def publish(db,oid,source_revision,identity_digest,saved,payload,selected,progress=lambda _:None,cancel=None,*,prepared=None,checked_rows=()):
     """Publish only the explicitly selected children; leave other heads exact."""
+    from daily_order_rounds import managed, publish_document
     schema(db)
     if not selected or len(selected)!=len(set(selected)) or any(w not in warehouses(payload) for w in selected):
         raise ValueError('请选择该计算方案中有效且不重复的执行仓')
@@ -179,6 +180,17 @@ def publish(db,oid,source_revision,identity_digest,saved,payload,selected,progre
         _store_snapshot(db,oid,warehouse,source_revision,child_revision,identity_digest,saved,payload,progress,cancel,
                         prepared=prepared.get(warehouse) if prepared is not None else None,checked_digest=snapshot_digest,checked_rows=checked_rows)
         db.execute("INSERT INTO warehouse_execution_heads VALUES(?,?,?,?,'active',0) ON CONFLICT(oid,warehouse) DO UPDATE SET source_revision=excluded.source_revision,child_revision=excluded.child_revision,state='active'",(oid,warehouse,source_revision,child_revision))
+        if managed(db,{'oid':oid,'warehouse':warehouse}):
+            source=db.execute('SELECT store,number,day FROM normal_orders WHERE oid=?',(oid,)).fetchone()
+            parent=dict(zip(('store','number','day'),source),oid=oid)
+            head=_head(parent,warehouse,source_revision,identity_digest,saved,child_revision,snapshot_digest)
+            prior=None
+            if old and old['state']=='active':
+                old_rev=old['source_revision']
+                prior_digest=db.execute('''SELECT identity_digest FROM warehouse_execution_revisions
+                                         WHERE oid=? AND warehouse=? AND source_revision=?''',(oid,warehouse,old_rev)).fetchone()[0]
+                prior=_head(parent,warehouse,old_rev,prior_digest,saved)
+            publish_document(db,head,'signed',child_revision,snapshot_digest,previous_head=prior)
         result.append(warehouse)
     return result
 

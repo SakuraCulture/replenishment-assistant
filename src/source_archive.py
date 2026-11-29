@@ -1,27 +1,15 @@
 """Content-addressed original files, independent of immutable calculation payloads."""
-import hashlib,sqlite3,io,os,tempfile
-from contextlib import closing, contextmanager
+import hashlib,os,tempfile
 from pathlib import Path
 import work_repository as wr
 from runtime_support import checkpoint
+from workbench_writer import transaction
 
-@contextmanager
-def archive_transaction(dbpath):
-    with closing(sqlite3.connect(dbpath,timeout=10)) as db,db:
-        db.execute('BEGIN IMMEDIATE')
-        yield db
-
-
-def capture(dbpath,path,expected,progress=lambda _:None,cancel=None,*,compatible=False):
+def capture(dbpath,path,expected,progress=lambda _:None,cancel=None):
     from portable_assets import resolve
     path=Path(path);checkpoint(cancel)
     progress('留存原始文件：'+path.name)
-    if compatible:
-        from workbench_writer import transaction
-        writing=transaction(dbpath,cancel)
-    else:
-        writing=archive_transaction(dbpath)
-    with resolve(path).open('rb') as source,writing as db:
+    with resolve(path).open('rb') as source,transaction(dbpath,cancel,create=True) as db:
         db.execute('CREATE TABLE IF NOT EXISTS source_files(sha TEXT PRIMARY KEY,name TEXT NOT NULL,saved TEXT NOT NULL,content BLOB NOT NULL)')
         size=os.fstat(source.fileno()).st_size
         exists=db.execute('SELECT 1 FROM source_files WHERE sha=?',(expected,)).fetchone()

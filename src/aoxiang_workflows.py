@@ -9,6 +9,7 @@ from pathlib import Path
 
 from aoxiang_jobs import encoded
 from aoxiang_preview_scope import MAX_ORDERS, existing_tasks
+from workbench_writer import WORKFLOW_TABLES, connect as writer
 
 HEAD_FIELDS = ('oid', 'day', 'store', 'name', 'warehouse', 'number', 'revision', 'current_revision', 'digest', 'visibility_token')
 ACTIVE = ('QUEUED', 'RUNNING', 'YIELDED', 'PAUSED')
@@ -31,14 +32,14 @@ class Workflows:
     @contextmanager
     def db(self, write=False, *, timeout=10):
         self.folder.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(self.path, timeout=timeout)
+        db = writer(self.path,timeout=timeout,create=True,workflow=True) if write else sqlite3.connect(self.path,timeout=timeout)
         db.row_factory = sqlite3.Row
         try:
             db.execute('PRAGMA foreign_keys=ON')
             if write:
                 db.execute('BEGIN IMMEDIATE')
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            required = {'ax_workflows', 'ax_workflow_events', 'ax_schedules', 'ax_workflow_meta'}
+            required = WORKFLOW_TABLES
             if not tables:
                 if not write:
                     db.execute('BEGIN IMMEDIATE')

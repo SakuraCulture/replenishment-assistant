@@ -111,8 +111,8 @@ def export(path, gids, folder, progress=lambda _:None, cancel=None,*,historical=
             book.save(tmp);book.close();checkpoint(cancel)
             with open(tmp,'rb') as stream:sha=hashlib.file_digest(stream,'sha256').hexdigest()
             try:
-                with closing(sqlite3.connect(path,timeout=.1)) as db,db:
-                    begin(db,cancel)
+                from workbench_writer import transaction
+                with transaction(path,cancel) as db:
                     _publish(db,p,proofs[gid],tmp,target,expected_target,historical,cancel)
                     tmp=None
                     result['files'].append({'gid':gid,'path':str(target),'sha256':sha})

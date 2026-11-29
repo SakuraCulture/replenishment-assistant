@@ -66,6 +66,19 @@ def allocation_round(db, head):
         (head['oid'],head['warehouse'],head['revision'])).fetchone()
 
 
+def record_allocation_round(db,head,token):
+    from lifecycle_store import exists as has_documents, latest_version
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='jst_allocation_rounds'").fetchone():
+        schema(db)
+    versions=[latest_version(db,head,stage) for stage in ('payment','receipt')] if has_documents(db) else [None,None]
+    payment,receipt=(row[0] if row else 0 for row in versions)
+    db.execute('''INSERT INTO jst_allocation_rounds VALUES(?,?,?,?,?,?)
+                  ON CONFLICT(oid,warehouse) DO UPDATE SET revision=excluded.revision,token=excluded.token,
+                  payment_version=excluded.payment_version,receipt_version=excluded.receipt_version''',
+               (head['oid'],head['warehouse'],head['revision'],token,payment,receipt))
+    return payment,receipt
+
+
 def list_generation_state(db, batches, cancel=None):
     """Return active generation headers and locks for the selected parent batches."""
     current = {}

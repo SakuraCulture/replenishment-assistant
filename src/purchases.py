@@ -179,8 +179,9 @@ def commit(path,plan,progress=lambda _:None,cancel=None):
     import storage_chunks
     storage_chunks.backup_before_write(Path(path),progress);checkpoint(cancel)
     receipts=[]
-    with closing(connect(path)) as db,db:
-        db.execute('BEGIN IMMEDIATE');checkpoint(cancel);schema(db)
+    from workbench_writer import transaction
+    with transaction(path,cancel) as db:
+        checkpoint(cancel);schema(db)
         for p in plan['plans']:
             old=current(db,p['docid'])
             if (old['version'] if old else None)!=p['expected']:raise wr.Conflict('采购记录已被另一窗口更新，请重新预览')
@@ -228,7 +229,8 @@ def mappings(path,name=None,value=None,progress=lambda _:None,cancel=None):
     if value is not None:
         import storage_chunks
         storage_chunks.backup_before_write(Path(path),progress);checkpoint(cancel)
-    with closing(connect(path)) as db,db:
+    from workbench_writer import transaction
+    with (transaction(path,cancel) if value is not None else closing(connect(path))) as db:
         if value is not None:schema(db);db.execute('INSERT INTO purchase_mappings VALUES(?,?) ON CONFLICT(name) DO UPDATE SET payload=excluded.payload',(name,wr.dumps(value)))
         if not exists(db):return {}
         return {n:wr.loads(p) for n,p in db.execute('SELECT name,payload FROM purchase_mappings ORDER BY name')}

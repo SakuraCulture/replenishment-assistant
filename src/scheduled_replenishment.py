@@ -63,7 +63,9 @@ class Repository:
 
     @contextmanager
     def db(self,write=False):
-        db=sqlite3.connect(self.path,timeout=1);db.row_factory=sqlite3.Row
+        from workbench_writer import connect
+        db=connect(self.path,timeout=1,create=True) if write else sqlite3.connect(self.path,timeout=1)
+        db.row_factory=sqlite3.Row
         try:
             if write:
                 from sqlite_write import begin,commit

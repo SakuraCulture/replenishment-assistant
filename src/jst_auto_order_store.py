@@ -100,7 +100,8 @@ def exists(db, table='jst_auto_orders'):
 
 
 def connection(path):
-    return sqlite3.connect(Path(path).resolve().as_uri()+'?mode=rw',uri=True,timeout=.15)
+    from workbench_writer import connect
+    return connect(path,timeout=.15)
 
 
 def token(payload):
@@ -271,7 +272,10 @@ def put_prepared(db, payload, workbook, expected):
         workbook=excluded.workbook,proof=NULL,internal=NULL,platform_status=NULL,reason=excluded.reason''',
         (online,head['oid'],head['warehouse'],payload['gid'],'PREPARED',0 if old is None else old['sequence']+1,
          stamp,stamp,wr.dumps(payload),digest,sha256(workbook).hexdigest(),workbook,None,None,None,'等待核对'))
-    return read(db,online)
+    prepared=read(db,online)
+    from daily_order_rounds import remember_jst
+    remember_jst(db,prepared)
+    return prepared
 
 
 def update(db, order, stage, *, proof=None, internal=None, status=None, reason=''):
@@ -288,7 +292,10 @@ def update(db, order, stage, *, proof=None, internal=None, status=None, reason='
         proof=?,internal=?,platform_status=?,reason=? WHERE online=?''',
         (stage,wr.now(),wr.dumps(proof if proof is not None else order['proof']),
          internal or order['internal'],status or order['platform_status'],reason,order['online']))
-    return read(db,order['online'])
+    saved=read(db,order['online'])
+    from daily_order_rounds import remember_jst
+    remember_jst(db,saved)
+    return saved
 
 
 def archive_cancelled(db, order):
@@ -322,6 +329,8 @@ def after_withdrawals(db, online):
 
 
 def _archive(db, order):
+    from daily_order_rounds import remember_jst
+    remember_jst(db,order,historical=True)
     if not exists(db, HISTORY):
         db.execute('CREATE TABLE '+HISTORY+' AS SELECT * FROM jst_auto_orders WHERE 0')
         db.execute('CREATE UNIQUE INDEX jst_auto_history_online ON '+HISTORY+'(online)')

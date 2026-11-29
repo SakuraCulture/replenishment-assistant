@@ -91,8 +91,9 @@ def save(path,plan,progress=lambda _:None,cancel=None):
     checkpoint(cancel)
     if not plan['changes']:return {'changed':0,'operation':None}
     from sqlite_write import begin
+    from workbench_writer import connect as writer
     from runtime_support import CommitProgress
-    with closing(sqlite3.connect(Path(path).resolve().as_uri()+'?mode=rw',uri=True,timeout=.15)) as db,db:
+    with closing(writer(path,timeout=.15)) as db,db:
         deadline=time.monotonic()+BUSY_SECONDS;begin(db,cancel,deadline=deadline)
         current=records(db)
         for c in plan['changes']:

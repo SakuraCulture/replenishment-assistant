@@ -7,7 +7,16 @@ import psutil,openpyxl,lifecycle_io as io,purchases,work_repository as wr
 from test_archive_orders import seed
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--exe',type=Path);parser.add_argument('--output',type=Path,required=True);a=parser.parse_args();out=a.output.resolve();out.mkdir(parents=True,exist_ok=False);work,repo,payload=seed(out);heads=purchases.targets(work.path)
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--exe',type=Path)
+    parser.add_argument('--output',type=Path,required=True)
+    parser.add_argument('--writer-format',choices=('host','daily'))
+    a=parser.parse_args()
+    out=a.output.resolve();out.mkdir(parents=True,exist_ok=False);work,repo,payload=seed(out);heads=purchases.targets(work.path)
+    guarded=None
+    if a.writer_format:
+        from jst_order_layout_smoke import guard_stock_database
+        guarded=guard_stock_database(work.path,a.writer_format)
     for stage in io.STAGES:
         for suffix in ('', '-v2') if stage=='return' else ('','-invalid') if stage=='receipt' else ('',):
             b=openpyxl.Workbook();s=b.active;s.append(io.fields(stage))
@@ -42,5 +51,5 @@ def main():
             except psutil.Error:pass
         report.update(exit_code=process.returncode,remaining_children=left,development=not bool(a.exe),exe_sha256=hashlib.sha256(a.exe.read_bytes()).hexdigest() if a.exe else None,elapsed_seconds=time.monotonic()-start,peak_tree_mib=peak/2**20,sample_ms=50,synthetic=True);(out/('ui-'+phase+'.json')).write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8');results.append(report)
         if not report['passed'] or process.returncode or left:raise AssertionError(report)
-    (out/'report.json').write_text(json.dumps({'passed':True,'runs':results},ensure_ascii=False,indent=2),encoding='utf-8');print('PASS actual EXE' if a.exe else 'PASS source UI')
+    (out/'report.json').write_text(json.dumps({'passed':True,'runs':results,'guarded_workbench':guarded},ensure_ascii=False,indent=2),encoding='utf-8');print('PASS actual EXE' if a.exe else 'PASS source UI')
 if __name__=='__main__':main()

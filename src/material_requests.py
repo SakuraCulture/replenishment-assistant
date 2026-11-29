@@ -174,7 +174,7 @@ def import_scanned(path, scanned, cancel=None):
     source = scanned['source']
     if hashlib.sha256(scanned['raw']).hexdigest() != source['sha']:
         raise ValueError('物料申请原件与预读摘要不同')
-    with closing(wr.Repository.open_existing(path).connect()) as db, db:
+    with closing(wr.Repository.open_existing(path).writer(timeout=.1)) as db, db:
         begin(db, cancel)
         db.execute('''CREATE TABLE IF NOT EXISTS source_files(
             sha TEXT PRIMARY KEY,name TEXT NOT NULL,saved TEXT NOT NULL,content BLOB NOT NULL)''')

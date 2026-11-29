@@ -2,16 +2,38 @@
 from contextlib import closing, contextmanager
 import sqlite3
 
-from daily_order_rounds import exists
 from sqlite_identity import canonical
 from sqlite_timing import Connection, attach
 from sqlite_write import begin
 from work_repository import Conflict
 
 
-def connect(path, *, timeout):
-    db = sqlite3.connect(path, timeout=timeout, factory=Connection)
+WORKFLOW_TABLES = {'ax_workflows', 'ax_workflow_events', 'ax_schedules', 'ax_workflow_meta'}
+
+
+class Writer(Connection):
+    """Validate the file format after SQLite grants this writer its lock."""
+
+    protected_format = False
+    workflow = False
+
+    def execute(self, sql, parameters=(), /):
+        result = super().execute(sql, parameters)
+        if sql.strip().rstrip(';').upper() in ('BEGIN IMMEDIATE', 'BEGIN EXCLUSIVE'):
+            try:
+                self.protected_format = activate(self, workflow=self.workflow)
+            except BaseException:
+                self.rollback()
+                raise
+        return result
+
+
+def connect(path, *, timeout=.1, create=False, workflow=False):
+    file = canonical(path, create=create)
+    db = sqlite3.connect(file.as_uri()+'?mode=rw', uri=True, timeout=timeout, factory=Writer)
     try:
+        db.workflow = workflow
+        db.execute('PRAGMA synchronous=FULL')
         attach(db)
         return db
     except BaseException:
@@ -20,26 +42,37 @@ def connect(path, *, timeout):
 
 
 def upgraded(db):
-    return any(exists(db, table) for table in ('host_format', 'daily_migration_keys', 'warehouse_stage_heads'))
+    return db.execute("""SELECT 1 FROM sqlite_schema WHERE type='table' AND
+                        name IN ('host_format','daily_migration_keys','warehouse_stage_heads')""").fetchone() is not None
 
 
-def activate(db):
+def activate(db, *, workflow=False):
     if not db.in_transaction:
         raise RuntimeError('须在本次写事务内核验资料格式')
-    if not upgraded(db):
-        return False
-    if exists(db, 'host_format'):
-        if db.execute('SELECT version FROM host_format').fetchall() != [(1,)]:
+    if workflow:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if not tables:
+            return False
+        if tables != WORKFLOW_TABLES or [row[0] for row in db.execute('SELECT version FROM ax_workflow_meta')] != [1]:
+            raise Conflict('翱象批次资料格式不兼容，请从原版本核对原作业')
+        db.create_function('daily_writer_version', 0, lambda: 1, deterministic=True)
+        return True
+    tables = {row[0] for row in db.execute("""SELECT name FROM sqlite_schema WHERE type='table' AND
+              name IN ('host_format','daily_migration_keys','daily_cutover_changes','warehouse_stage_heads')""")}
+    if 'host_format' in tables:
+        if [row[0] for row in db.execute('SELECT version FROM host_format')] != [1]:
             raise Conflict('此资料格式超出本修复版支持范围，请使用建立该资料的工作台')
         db.create_function('host_writer_version', 0, lambda: 1, deterministic=True)
-    if exists(db, 'daily_migration_keys') and exists(db, 'daily_cutover_changes'):
+    migration = tables & {'daily_migration_keys', 'daily_cutover_changes'}
+    if migration:
+        if len(migration) != 2 or 'warehouse_stage_heads' not in tables:
+            raise Conflict('仓单迁移资料标记不完整，请先核对原迁移记录')
         db.create_function('daily_writer_version', 0, lambda: 1, deterministic=True)
-    return True
+    return bool(tables)
 
 
 @contextmanager
-def transaction(path, cancel=None):
-    with closing(connect(canonical(path, create=False), timeout=.1)) as db, db:
+def transaction(path, cancel=None, *, timeout=.1, create=False):
+    with closing(connect(path, timeout=timeout, create=create)) as db, db:
         begin(db, cancel)
-        activate(db)
         yield db

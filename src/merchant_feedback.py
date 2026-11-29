@@ -160,8 +160,8 @@ def commit(path,plan,progress=lambda _:None,cancel=None):
     import storage_chunks
     storage_chunks.backup_before_write(Path(path),progress)
     receipts=[]
-    with closing(connect(path)) as db,db:
-        db.execute('BEGIN IMMEDIATE')
+    from workbench_writer import transaction
+    with transaction(path,cancel) as db:
         db.execute('CREATE TABLE IF NOT EXISTS merchant_feedback(oid TEXT NOT NULL,revision INTEGER NOT NULL,version INTEGER NOT NULL,saved TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(oid,revision,version))')
         db.execute('CREATE TABLE IF NOT EXISTS source_files(sha TEXT PRIMARY KEY,name TEXT NOT NULL,saved TEXT NOT NULL,content BLOB NOT NULL)')
         for p in plan['plans']:

@@ -101,10 +101,10 @@ def save_mapping(path, mapping, expected, progress=lambda _:None, cancel=None):
     from storage_chunks import backup_before_write
     checkpoint(cancel)
     validate_mapping(mapping, [r['preset']['config'] for r in expected['stores'].values()])
-    backup_before_write(path, progress)
+    backup_before_write(path,progress)
     checkpoint(cancel)
-    with closing(sqlite3.connect(path,timeout=10)) as db, db:
-        db.execute('BEGIN IMMEDIATE')
+    from workbench_writer import transaction
+    with transaction(path,cancel) as db:
         # Second read uses the locked connection to avoid preview/commit races.
         present=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='global_category_mapping'").fetchone()
         raw=db.execute('SELECT payload FROM global_category_mapping WHERE id=1').fetchone() if present else None

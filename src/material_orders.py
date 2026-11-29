@@ -213,7 +213,7 @@ def register(path, plan, *, accept_issues=False, cancel=None):
         raise ValueError('物料分配预览内容已变化')
     if not accept_issues and any(row['issue'] for row in value['rows']):
         raise ValueError('请核对待核行后确认仅安排可分配行')
-    with closing(wr.Repository.open_existing(path).connect()) as db, db:
+    with closing(wr.Repository.open_existing(path).writer(timeout=.1)) as db, db:
         lifecycle.begin(db, cancel)
         schema(db)
         old = db.execute('SELECT state,digest,preview FROM material_batches WHERE id=?', (value['id'],)).fetchone()
@@ -234,7 +234,7 @@ def register(path, plan, *, accept_issues=False, cancel=None):
 
 
 def end_pending(path, batch_id):
-    with closing(wr.Repository.open_existing(path).connect()) as db, db:
+    with closing(wr.Repository.open_existing(path).writer()) as db, db:
         db.execute('BEGIN IMMEDIATE')
         if db.execute("UPDATE material_batches SET state='ended' WHERE id=? AND state='pending'", (batch_id,)).rowcount != 1:
             raise wr.Conflict('此批已处理，请刷新')
@@ -322,7 +322,7 @@ def _save_generation(db, batch, head, items, position, saved, *, kind='material'
 
 def commit(path, batch_id, cancel=None):
     """One write transaction for all confirmed warehouse orders and their stock claims."""
-    with closing(wr.Repository.open_existing(path).connect()) as db, db:
+    with closing(wr.Repository.open_existing(path).writer(timeout=.1)) as db, db:
         lifecycle.begin(db,cancel)
         schema(db)
         row = db.execute('SELECT state,digest,preview,result FROM material_batches WHERE id=?',(batch_id,)).fetchone()

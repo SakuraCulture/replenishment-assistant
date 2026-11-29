@@ -47,6 +47,11 @@ class Repository:
         db=(sqlite3.connect(self.path.as_uri()+'?mode=rw',uri=True,timeout=10) if mode=='rw'
             else sqlite3.connect(self.path,timeout=10))
         db.execute('PRAGMA synchronous=FULL');return db
+    def writer(self, *, timeout=10):
+        if getattr(self,'_mode',None)=='ro':
+            raise sqlite3.OperationalError('资料库以只读方式打开，无法保存')
+        from workbench_writer import connect
+        return connect(self.path,timeout=timeout)
     def presets(self,all_versions=True,*,include_archived=False):
         builtin={'id':'standard','version':1,'name':'标准补货','config':schema.standard(),'builtin':True}
         with closing(self.connect()) as db:rows=db.execute('SELECT id,version,name,config,archived FROM presets '+('' if include_archived else 'WHERE archived=0 ')+'ORDER BY name,version DESC').fetchall()
@@ -57,7 +62,7 @@ class Repository:
     def archive_preset(self,pid,version):
         if pid=='standard':raise ValueError('标准方案不可归档')
         from parameter_presets import read,references
-        with closing(self.connect()) as db,db:
+        with closing(self.writer()) as db,db:
             db.execute('BEGIN IMMEDIATE');stores,plans=references(read(db),pid)
             if stores or plans:raise ValueError('预案仍被使用，请在参数预案管理中选择替换预案后删除')
             db.execute('UPDATE presets SET archived=1 WHERE id=? AND version=?',(pid,version))
@@ -74,7 +79,8 @@ class Repository:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings_history'").fetchone():return set()
             return {s for raw, in db.execute('SELECT after_data FROM settings_history WHERE action=?',('删除整条门店配置',)) for s,v in loads(raw).items() if v is None}
     def restore_preset(self,pid,version):
-        with closing(self.connect()) as db,db:
+        with closing(self.writer()) as db,db:
+            db.execute('BEGIN IMMEDIATE')
             if db.execute('UPDATE presets SET archived=0 WHERE id=? AND version=?',(pid,version)).rowcount!=1:raise ValueError('方案已不存在，请刷新')
     def save_stores(self,values,*,expected=None,action='保存门店默认'):
         from settings_history import record
@@ -83,7 +89,7 @@ class Repository:
         values={s:detach_if_changed(r) for s,r in values.items()}
         for val in values.values():
             if val is not None:schema.validate(val['preset']['config'])
-        with closing(self.connect()) as db,db:
+        with closing(self.writer()) as db,db:
             db.execute('BEGIN IMMEDIATE')
             before={}
             for code in values:
@@ -126,7 +132,7 @@ class Repository:
         # Internal session-only immutable encoded snapshot; never reused across calls.
         info,raw,digest=prepared;stamp=now()
         chunks.backup_before_write(self.path,progress)
-        with stage('提交每日作业（提交期间不可取消）',progress),closing(self.connect()) as db,db:
+        with stage('提交每日作业（提交期间不可取消）',progress),closing(self.writer()) as db,db:
             db.execute('BEGIN IMMEDIATE');old=db.execute('SELECT revision,digest,saved FROM jobs WHERE day=?',(day,)).fetchone()
             import deletion_barrier
             info=dict(info);guard=info.pop('_deletion_guard',None)

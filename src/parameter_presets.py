@@ -101,7 +101,7 @@ def clear_defaults(repo,codes,expected):
     from store_defaults import has_parameters,fallback_preset
     from storage_chunks import backup_before_write
     backup_before_write(repo.path,lambda _:None)
-    with closing(repo.connect()) as db,db:
+    with closing(repo.writer()) as db,db:
         db.execute('BEGIN IMMEDIATE');data=read(db);check_scope(data,expected,stores=codes)
         before={s:data['stores'][s] for s in codes if has_parameters(data['stores'].get(s))}
         if before:preserve_mapping(db,data)
@@ -115,7 +115,7 @@ def remove_store_configurations(repo,codes,expected):
     from storage_chunks import backup_before_write
     from settings_history import record
     backup_before_write(repo.path,lambda _:None)
-    with closing(repo.connect()) as db,db:
+    with closing(repo.writer()) as db,db:
         db.execute('BEGIN IMMEDIATE');data=read(db);check_scope(data,expected,stores=codes)
         before={s:data['stores'][s] for s in dict.fromkeys(codes) if s in data['stores']}
         if before:preserve_mapping(db,data)
@@ -142,7 +142,7 @@ def save(repo,name,config,pid=None,expected=None):
     if not name or len(name)>60:raise ValueError('方案名称须为1～60字')
     if pid=='standard':raise ValueError('系统默认参数不可修改，请复制另存')
     pid=pid or uuid.uuid4().hex
-    with closing(repo.connect()) as db,db:
+    with closing(repo.writer()) as db,db:
         db.execute('BEGIN IMMEDIATE');data=read(db);check_scope(data,expected,presets=[pid],references_of=[pid])
         version=db.execute('SELECT COALESCE(MAX(version),0)+1 FROM presets WHERE id=?',(pid,)).fetchone()[0]
         p={'id':pid,'version':version,'name':name,'config':copy.deepcopy(config),'builtin':False}
@@ -157,7 +157,7 @@ def save(repo,name,config,pid=None,expected=None):
 
 def assign(repo,codes,pid,expected):
     from store_parameter_import import base
-    with closing(repo.connect()) as db,db:
+    with closing(repo.writer()) as db,db:
         db.execute('BEGIN IMMEDIATE');data=read(db);check_scope(data,expected,presets=[pid],stores=codes);p=resolve(data,pid)
         before={s:data['stores'].get(s) for s in codes};after={}
         for s in codes:
@@ -173,7 +173,7 @@ def delete(repo,pid,replacement,expected):
     if replacement==pid:raise ValueError('替换预案不能是待删除预案')
     from storage_chunks import backup_before_write
     backup_before_write(repo.path,lambda _:None)
-    with closing(repo.connect()) as db,db:
+    with closing(repo.writer()) as db,db:
         db.execute('BEGIN IMMEDIATE');data=read(db);check_scope(data,expected,presets=[pid,replacement],references_of=[pid],plans=True);resolve(data,pid)
         codes,refs=references(data,pid)
         if (codes or refs) and not replacement:raise ValueError('预案仍被门店或补货预案使用，请选择替换预案')

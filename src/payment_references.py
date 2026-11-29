@@ -65,8 +65,8 @@ def save(path, expected, number, progress=lambda _: None, cancel=None):
         return {'changed': False, 'number': number}
     import storage_chunks
     storage_chunks.backup_before_write(Path(path), progress)
-    with closing(sqlite3.connect(path, timeout=.2)) as db, db:
-        lc.begin(db, cancel)
+    from workbench_writer import transaction
+    with transaction(path,cancel,timeout=.2) as db:
         current = state(db, expected['head'])
         if current['token'] != expected['token']:
             raise wr.Conflict('订单、付款或内部号已更新，本次未保存，请重新打开')

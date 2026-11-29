@@ -81,7 +81,7 @@ def require_new_dispatch(db, basis, purchase_id):
 def authorize(path, intent, validate, *, cancel=None):
     """Full validation and scoped approval share a snapshot and short write transaction."""
     from warehouse_catalog import Repository
-    from payment_writer import activate, connect
+    from workbench_writer import connect
     from sqlite_identity import canonical
     path = canonical(path, create=False)
     repository = Repository(path.parent)
@@ -100,7 +100,6 @@ def authorize(path, intent, validate, *, cancel=None):
     # section rechecks metadata, never decodes large signed/catalog trees.
     with closing(connect(path, timeout=0)) as db:
         begin(db, cancel)
-        activate(db)
         require_new_dispatch(db, intent['basis'], intent['id'])
         if facts(db, intent['basis'], payment_only=True) != proof['facts']:
             raise wr.Conflict('核验期间本仓付款或采购身份已变化；尚未上传，请重新核验')

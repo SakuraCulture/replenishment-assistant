@@ -1,27 +1,7 @@
 """Opt supported payment saves into the upgraded database formats."""
 from daily_order_rounds import current, daily, scope_token
-from sqlite_identity import canonical
-from workbench_writer import activate, connect, upgraded
+from workbench_writer import upgraded
 from work_repository import Conflict
-
-
-def supported_save(plan):
-    items = plan['plans']
-    if not items or plan.get('daily_payment_claim') or not all(
-        p['stage'] == 'payment' and not p['payload'].get('manual_correction')
-        for p in items
-    ):
-        return False
-    # A retained JST generation identifies the original source even without an Excel file.
-    return bool(plan.get('files')) or all(
-        p['payload'].get('jst_generation')
-        and p['payload'].get('payment_source', {}).get('type') == 'jst_import_return'
-        for p in items
-    )
-
-
-def canonical_payment_path(path):
-    return canonical(path, create=False)
 
 
 def preview_basis(db, head):

@@ -171,7 +171,7 @@ def withdraw(path, approved, reason, owner, progress=lambda _: None, cancel=None
     if len(observed) != len(approved):
         raise wr.Conflict('确认清单范围已变化，请重新核对')
 
-    storage_chunks.backup_before_write(Path(path), progress)
+    storage_chunks.backup_before_write(Path(path),progress,cancel=cancel)
     with closing(tasks.connection(path)) as db, db:
         begin(db, cancel)
         for row in observed:

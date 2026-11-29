@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {DatabaseSync,backup} from 'node:sqlite';
+import {DatabaseSync as NativeDatabaseSync,backup} from 'node:sqlite';
+import {DatabaseSync} from './sqlite-identity.mjs';
 import {fail,uid,now,canonical,sha256,scopeHash,exists,writeJson,sameIdentity} from './common.mjs';
 import {canRecoverVerificationMain,checkPurchaseReceipt} from './purchase-contract.mjs';
 import {retirementSchema,requireUnretired,requireHostOrder} from './order-retirement.mjs';
@@ -10,7 +11,7 @@ export class ExclusiveLock{
   static async acquire(file){
     await fs.mkdir(path.dirname(file),{recursive:true});let db;
     try{
-      db=new DatabaseSync(file);db.exec('PRAGMA journal_mode=DELETE; PRAGMA busy_timeout=0; CREATE TABLE IF NOT EXISTS guard(v INTEGER); BEGIN EXCLUSIVE;');
+      db=new NativeDatabaseSync(file);db.exec('PRAGMA journal_mode=DELETE; PRAGMA busy_timeout=0; CREATE TABLE IF NOT EXISTS guard(v INTEGER); BEGIN EXCLUSIVE;');
       return {release(){try{db.exec('ROLLBACK');}finally{db.close();}}};
     }catch(e){try{db?.close();}catch{}fail('APP_BUSY','已有补货建议助手进程正在使用本机状态或浏览器');}
   }
@@ -52,6 +53,7 @@ export class StateStore{
       const tables=['retired_collections','collection_reexports','collection_consumers'];
       const present=tables.filter(name=>this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name));
       if((isolated&&(isolated.value!=='1'||present.length!==tables.length))||(!isolated&&present.length&&present.length!==tables.length)){this.db.close();fail('STATE_CORRUPT','采集失效或重导记录不完整，不能重建空表后重复派发');}
+      this.db.function('daily_writer_version',{deterministic:true},()=>1);
     }
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);

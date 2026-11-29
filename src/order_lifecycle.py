@@ -60,7 +60,8 @@ def mappings(path, stage, name=None, value=None, progress=lambda _: None, cancel
     if value is not None:
         import storage_chunks
         storage_chunks.backup_before_write(Path(path), progress)
-    with closing(purchases.connect(path)) as db, db:
+    from workbench_writer import transaction
+    with (transaction(path,cancel) if value is not None else closing(purchases.connect(path))) as db:
         if value is not None:
             checkpoint(cancel); schema(db)
             store.save_mapping(db, stage, name, value)
@@ -146,6 +147,18 @@ def prepare_numbered(path, scanned, scope=None, progress=lambda _:None, cancel=N
         bindings[binding_key(row)]=h
     return prepare(path,scanned,bindings,progress,cancel,staged=staged,_owned=True)
 
+def _allocation_token(db,head,stage,staged):
+    if stage not in store.ALLOCATION_STAGES:
+        return None
+    from daily_order_rounds import managed
+    operations=(staged or {}).get((*key(head),'operations'))
+    if operations and managed(db,head):
+        saved=store.latest_version(db,head,'operations') if exists(db) else None
+        if (operations['version'],operations['digest'])!=saved:
+            return f"operations:{operations['version']}"
+    return (store.allocation_round(db,head,stage) or (None,))[0]
+
+
 def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=False, *, staged=None,_verified=None,
               aoxiang_payment_review=None, known_zero_skus=()):
     if stage in ('return','operations'):
@@ -177,8 +190,8 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
             payload['payment_source']={'type':'jst_import_return','external_order_number':None,'amount_basis':'数量×单价'}
     if stage=='receipt' and aoxiang_payment_review:
         payload['aoxiang_payment_review']=aoxiang_payment_review
-    if round_:=store.allocation_round(db,head,stage):
-        payload['allocation_round']=round_[0]
+    if token:=_allocation_token(db,head,stage,staged):
+        payload['allocation_round']=token
     digest=fingerprint(payload);old=current(db,head,stage,_proofs=proofs,include_superseded=True);prior={r['sku']:r for r in old['payload']['rows']} if old else {}
     differences=[]
     for r in effective:
@@ -198,6 +211,9 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
         # a hypothetical digest containing different source cells or filenames.
         payload=old['payload'];digest=old['digest']
     plan={'head':head,'stage':stage,'expected':old['version'] if old else None,'digest':digest,'payload':payload,'changed':not old or old['digest']!=digest,'differences':differences,'duplicates':duplicates,'calibration':calibration}
+    from daily_order_rounds import document_basis
+    if (writer_basis:=document_basis(db,head)) is not None:
+        plan['warehouse_writer_basis']=writer_basis
     if payment_basis is not None:plan['payment_warehouse_basis']=payment_basis
     if evidence:plan['source_evidence']=evidence
     if proofs:plan['_read_proofs']=proofs
@@ -296,13 +312,11 @@ def _commit(path, plan, progress=lambda _: None, cancel=None):
         contents.append((f, raw)); progress(RowProgress(f'留存原件 {i+1}/{len(plan["files"])}', i+1, len(plan['files'])))
     checkpoint(cancel)
     import storage_chunks
-    import payment_writer
-    compatible_payment = payment_writer.supported_save(plan)
-    if compatible_payment:
-        path = payment_writer.canonical_payment_path(path)
-        storage_chunks.backup_before_write(Path(path), progress, compatible=True)
-    else:
-        storage_chunks.backup_before_write(Path(path), progress)
+    from sqlite_identity import canonical
+    if plan.get('daily_payment_claim'):
+        raise ValueError('请从新版工作台原入口核对本轮实际付款凭据')
+    path=canonical(path,create=False)
+    storage_chunks.backup_before_write(Path(path),progress,cancel=cancel)
     checkpoint(cancel)
     from adaptive_resources import Budget, MIB
     from lifecycle_save_encoding import encode
@@ -337,16 +351,16 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
     """Own the transaction covering records, outbox, and payment mappings."""
     receipts = []
     import payment_writer
-    compatible_payment = payment_writer.supported_save(plan)
-    connect = payment_writer.connect if compatible_payment else sqlite3.connect
+    from daily_order_rounds import document_basis, publish_document
+    from workbench_writer import connect
     with closing(connect(path, timeout=.15)) as db, db:
         progress('等待单据写锁…')
         begin(db, cancel,deadline=deadline)
         progress('已取得写锁，正在核对单据依据…')
-        modern_payment = compatible_payment and payment_writer.activate(db)
-        if modern_payment:
+        if db.protected_format:
             for item in plan['plans']:
-                payment_writer.check_preview(db,item)
+                if item['stage']=='payment':
+                    payment_writer.check_preview(db,item)
         schema(db)
         if plan.get('jst_fulfillment') or any(r.get('adapter')=='jst_allocated' for p in plan['plans'] for r in p['payload']['raw_rows']):
             from jst_fulfillment import validate_guard
@@ -361,8 +375,7 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
             checkpoint(cancel); purchases.validate_head(db, p['head'])
             identity=(*key(p['head']),p['stage'])
             if identity in staged:raise ValueError('同一订单同一环节只能保存一份完整单据')
-            round_ = store.allocation_round(db,p['head'],p['stage'])
-            if (round_ or (None,))[0] != p['payload'].get('allocation_round'):
+            if _allocation_token(db,p['head'],p['stage'],staged) != p['payload'].get('allocation_round'):
                 raise wr.Conflict('库存分配已重做，请按本次分配重新预览下游资料')
             if p['payload'].get('manual_correction'):
                 target=staged_document(p)
@@ -371,6 +384,8 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                     replayed.add(identity);staged[identity]=target;continue
                 from order_amendments import validate
                 validate(db,p)
+            if document_basis(db,p['head'])!=p.get('warehouse_writer_basis'):
+                raise wr.Conflict('本仓单依据已更新，请重新核对保存：'+p['head']['number'])
             old = current(db, p['head'], p['stage'],_verified=verified,include_superseded=True)
             from special_settlement import group_for_oid
             if p['stage']=='receipt' and group_for_oid(db,p['head']['oid']):
@@ -405,9 +420,8 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                 v += 1
                 store.insert_version(db, h, p['stage'], v, p['digest'], data)
                 del data
-                if modern_payment:
-                    from daily_order_rounds import publish_payment
-                    publish_payment(db,h,v,p['digest'])
+                if db.protected_format and (p['stage']=='payment' or p.get('warehouse_writer_basis') is not None):
+                    publish_document(db,h,p['stage'],v,p['digest'])
                 if p['stage']==flow.demand_stage(db,h):
                     enqueue(db,h,{'version':v,'digest':p['digest']})
                 store.insert_event(db, wr.now(), h, p['stage'], v, '确认完整单据', wr.dumps({'number': h['number'], 'rows': len(p['payload']['rows']), 'missing': p['payload']['missing'], 'extra': p['payload']['extra']}))

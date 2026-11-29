@@ -53,8 +53,8 @@ def save(path,values,expected):
     from purchase_io import code
     for store,value in values.items():code(store);validate(value)
     backup_before_write(path,lambda _:None)
-    with closing(sqlite3.connect(path,timeout=10)) as db,db:
-        db.execute('BEGIN IMMEDIATE')
+    from workbench_writer import transaction
+    with transaction(path) as db:
         for store in values:
             if record(db,store)!=expected.get(store,{}):raise Conflict('门店准入已被其他窗口更新，请重新核对：'+store)
         db.execute('CREATE TABLE IF NOT EXISTS store_admission(store TEXT PRIMARY KEY,payload TEXT NOT NULL)')

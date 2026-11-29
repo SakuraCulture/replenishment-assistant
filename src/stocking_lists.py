@@ -133,8 +133,9 @@ class Repository:
             if hashlib.sha256(data).hexdigest()!=s['sha256']:raise ValueError('清单原文件在确认后变化，未保存')
             raw.append((s,data))
         checkpoint(cancel);progress('保存清单版本及原文件快照…')
-        with closing(sqlite3.connect(self.path,timeout=10)) as db,db:
-            db.execute('BEGIN IMMEDIATE');checkpoint(cancel)
+        from workbench_writer import transaction
+        with transaction(self.path,cancel,create=True) as db:
+            checkpoint(cancel)
             db.execute('CREATE TABLE IF NOT EXISTS stocking_lists(id TEXT,version INTEGER,revision TEXT,saved TEXT,data TEXT,PRIMARY KEY(id,version))')
             prev=db.execute('SELECT version,revision FROM stocking_lists WHERE id=? ORDER BY version DESC LIMIT 1',(value['id'],)).fetchone()
             if (prev[1] if prev else None)!=expected:raise wr.Conflict('清单版本已变化，请刷新后重新保存')
