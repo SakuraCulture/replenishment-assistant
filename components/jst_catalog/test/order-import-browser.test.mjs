@@ -271,6 +271,54 @@ test('each warehouse keeps its own verified portal page and a changed login is c
   assert.deepEqual([...fixtures.values()].map(({visits,queries})=>[visits,queries]),[[1,1],[1,2]]);
 });
 
+test('order account checks use native login identity when the browser cache is invalid',
+  {skip:!fs.existsSync(edge),timeout:60000},async t=>{
+  const browser=await chromium.launch({executablePath:edge,headless:true});
+  t.after(()=>browser.close());
+  const context=await browser.newContext();
+  const portal='https://www.erp321.com/epaas';
+  const account={warehouse:wh,expectedCompany:'合成企业',expectedCoid:'55',expectedUid:'65',bindingVersion:1};
+  const verified={company:account.expectedCompany,coid:'55',uid:'65'};
+  let identityReads=0, inventoryReads=0, status=200, activeUid=65;
+  await context.route('**/*',route=>{
+    const request=route.request();
+    if (request.url()===portal) return route.fulfill({contentType:'text/html; charset=utf-8',
+      body:'<!doctype html><div id="root"><div>合成企业[合成操作员]</div><a class="menuItem1">订单</a></div>'});
+    if (request.url()!=='https://api.erp321.com/erp/webapi/UserApi/Passport/GetUserInfo') return route.abort();
+    const headers={'access-control-allow-origin':'https://www.erp321.com','access-control-allow-credentials':'true',
+      'access-control-allow-headers':'content-type','access-control-allow-methods':'POST'};
+    if (request.method()==='OPTIONS') return route.fulfill({status:204,headers});
+    assert.equal(request.method(),'POST');
+    assert.deepEqual(request.postDataJSON(),{data:{}});
+    identityReads++;
+    return route.fulfill({status,headers,json:{code:0,act:0,data:{companyName:'合成企业',coId:55,uid:activeUid}}});
+  });
+  const page=await context.newPage();
+  await page.goto(portal);
+  const sessions=new AccountSessions({});
+  const read=(fresh=false)=>sessions.orderScope(page,account,{fresh},async()=>{
+    inventoryReads++;
+    return {scope:verified};
+  });
+  const login=value=>context.addCookies([{name:'fixture_session',value,url:portal}]);
+  await login('first');
+  assert.deepEqual((await read()).scope,verified);
+  assert.deepEqual((await read()).scope,verified);
+  assert.equal(identityReads,1);
+  await login('rotated');
+  assert.deepEqual((await read()).scope,verified);
+  assert.deepEqual((await read(true)).scope,verified);
+  assert.deepEqual([identityReads,inventoryReads],[3,0]);
+  activeUid=999;
+  await assert.rejects(read(true),{code:'WRONG_ACCOUNT'});
+  status=401;
+  await assert.rejects(read(true),{code:'LOGIN_REQUIRED'});
+  assert.equal(inventoryReads,0);
+  status=503;
+  assert.deepEqual((await read(true)).scope,verified);
+  assert.equal(inventoryReads,1);
+});
+
 test('a single exact lookup supplies the original and payment facts with a masked buyer',
   {skip:!fs.existsSync(edge),timeout:60000},async t=>{
   const {page,account,detailReads,listReads,flow}=await openFixture(t,{listBuyer:'00***10'});

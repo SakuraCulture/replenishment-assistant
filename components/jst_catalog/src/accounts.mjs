@@ -3,14 +3,41 @@ import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
 import {CatalogError,check,sleep,sha,canonical,inside,samePath} from './common.mjs';
-import {displayedCompany,displayedIdentity,queryAll} from './product-export.mjs';
+import {displayedCompany,displayedIdentity,queryAll,requireWarehouseAccount} from './product-export.mjs';
 import {sameBinding} from './storage-paths.mjs';
 
 export const accountId=wh=>({'山东仓':'sd','河北仓':'hb'})[wh];
 const portal='https://www.erp321.com/epaas';
+const userInfoUrl='https://api.erp321.com/erp/webapi/UserApi/Passport/GetUserInfo';
 function onPortal(url){
   const location=new URL(url);
   return location.origin==='https://www.erp321.com'&&/^\/epaas\/?$/.test(location.pathname);
+}
+
+async function readPortalOrderIdentity(page,account){
+  if(!onPortal(page.url()))return null;
+  // This is the portal's native user-info query. No company or user IDs are sent,
+  // so the result identifies the current authenticated session.
+  const observed=await page.evaluate(async url=>{
+    try{
+      const response=await fetch(url,{method:'POST',credentials:'include',redirect:'error',
+        headers:{'Content-Type':'application/json'},body:JSON.stringify({data:{}}),
+        signal:AbortSignal.timeout(3500)});
+      if(response.status===401||response.status===403)return {loginRequired:true};
+      if(!response.ok)return null;
+      const body=await response.json();
+      if(body?.code!==0||body.act!==0)return null;
+      const {coId,uid,companyName}=body.data||{};
+      const id=value=>typeof value==='string'||Number.isSafeInteger(value) ? String(value) : '';
+      return {coid:id(coId),uid:id(uid),company:typeof companyName==='string'?companyName.trim():''};
+    }catch{return null;}
+  },userInfoUrl);
+  if(observed?.loginRequired)throw new CatalogError('LOGIN_REQUIRED','本仓聚水潭登录已失效，请重新登录后继续原单');
+  if(!observed?.company||!/^[1-9]\d*$/.test(observed.coid)||!/^[1-9]\d*$/.test(observed.uid))return null;
+  requireWarehouseAccount(observed,account);
+  if(observed.company.replace(/\s+/g,'')!==account.expectedCompany.replace(/\s+/g,''))
+    throw new CatalogError('WRONG_ACCOUNT','聚水潭当前公司与本仓配置的公司不一致');
+  return {...observed,company:account.expectedCompany};
 }
 export function dedicatedLaunchArgs(binding){
   if(binding.backend!=='jst_dedicated')throw new CatalogError('BROWSER_ISOLATION','只能启动已核验的聚水潭专用浏览器');
@@ -195,7 +222,8 @@ export class AccountSessions {
     const cached=this.orderScopes.get(page);
     if(!fresh&&mark&&cached?.mark===mark&&cached.key===key)return {scope:cached.scope,mark};
     this.orderScopes.delete(page);
-    const result=await query(page,account);
+    const verified=await readPortalOrderIdentity(page,account);
+    const result=verified ? {scope:verified} : await query(page,account);
     if(!mark||mark!==await this.orderMark(page,account))return result;
     this.orderScopes.set(page,{key,mark,scope:result.scope});
     return {...result,mark};
