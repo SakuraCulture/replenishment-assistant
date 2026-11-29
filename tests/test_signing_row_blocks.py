@@ -177,7 +177,7 @@ class SigningRowBlocks(unittest.TestCase):
             if kwargs.get('rows_from') is not None:targets.append(pack)
             return pack
         def tamper(heads):
-            a,b = targets[:2]
+            a,b = targets[0], targets[-1]
             replace_rows(a.tree,'result',node=rows_for(b.tree,'result'))
         before = self.business_rows()
         with patch.object(chunks,'prepare',observe),self.assertRaisesRegex(wr.Conflict,'门店 A.*签发修订 1.*待签发清单'):

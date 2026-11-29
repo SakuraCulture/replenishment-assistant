@@ -196,7 +196,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             self.reset_job()
         self.sections.setCurrentIndex(index)
         if index==0 and hasattr(self,'home_tasks'):self.home_tasks.refresh()
-        if index in (0,2) and not self.archive_all:self.refresh_archive()
+        if index in (0,2) and (not self.archive_all or getattr(self,'archive_stale',False)):
+            self.refresh_archive()
         if index==3 and hasattr(self,'followup') and (not self.followup.records or getattr(self,'tracking_stale',False)):
             self.tracking_stale=False;self.followup.query(keep_page=True)
         if index==4:self.parameter_scene.refresh()
@@ -206,6 +207,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
 
     def query_archive(self):
         if self.closing:return
+        self.archive_stale=False
         self.archive_query_pending=True;self.archive_table.setEnabled(False)
         for b in self.archive_export_buttons:b.setEnabled(False)
         self.archive_page=0;self.archive_note.setText('正在读取归档摘要 / 商品索引…（可继续使用工作页）')
@@ -214,7 +216,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             lambda p:self.archive_note.setText(f"正在读取归档 {p['done']} / {p['total']}；尚未完成的查询不代表无结果"))
 
     def archive_failed(self,message):
-        self.archive_query_pending=False
+        self.archive_query_pending=False;self.archive_stale=True
         self.archive_note.setText('归档未加载：'+message+'；可点击刷新重试');self.home_status.setText('归档未加载，请在历史页刷新重试。')
 
     def archive_ready(self,data):
@@ -525,7 +527,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         except Cancelled:self.status.setText('已取消核对，原正常单与草稿保留。');return
         except Exception as exc:self.failed('归档操作未完成，请在历史记录核对状态：'+str(exc));return
         self.saved_time=receipt['saved'];self.job_dirty=False;self.tracking_stale=True
-        message='已自动归档：'+'；'.join(normal_delivery.signed_labels(receipt['orders']))+'。可导出签发单。'
+        count = sum(len(h.get('warehouse_heads', ())) for h in receipt['orders'])
+        message = f'已自动归档 {count} 张仓单，可以导出签发单。'
         signing_feedback(self,message)
         try:self.refresh_job_label();self.refresh_archive()
         except Exception as exc:signing_feedback(self,message+' 列表刷新未完成，请到订单跟踪点击查询：'+(str(exc) or type(exc).__name__))
@@ -582,24 +585,38 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             self.delivery_done(receipt)
         except Cancelled:self.status.setText('已取消导出核对，原正常单与草稿保留。')
         except Exception as exc:
-            message='导出操作未全部完成：'+str(exc);self.status.setText('未完成：'+message)
+            task = getattr(exc, 'evidence', {}).get('export_task')
+            signing_feedback(self, '签发导出未全部完成，请查看导出结果。')
+            if task:
+                try:
+                    self.show_delivery_receipt(task)
+                    self.tracking_stale = True
+                    return
+                except (OSError, ValueError):
+                    pass
             from readable_ui import failure
-            failure(self,'操作未完成',message)
+            failure(self, '操作未完成', exc)
+
+    def show_delivery_receipt(self, task):
+        from export_recovery import load
+        self.signing_footer.update_receipt(load(self.work_repository.path, task))
+        self.signing_footer.show_result()
 
     def delivery_done(self,receipt):
         self.tracking_stale=True
         if receipt['signed']:
             self.saved_time=receipt['saved'];self.job_dirty=False
-        parents=receipt.get('orders') or receipt.get('heads',[])
-        numbers='；'.join(dict.fromkeys(normal_delivery.signed_labels(parents)))
-        message=f"已导出 {len(receipt['paths'])} 份分仓确认单；签发来源已归档。"+(numbers+'。' if numbers else '')+'；'.join(receipt['paths'])
-        signing_feedback(self,message)
+        message = f"已导出 {len(receipt['paths'])} 份，请查看导出结果。"
+        signing_feedback(self, message)
         try:
             if receipt['signed']:self.refresh_job_label()
-            self.refresh_archive()
-            from business_scenes import issue_result
-            issue_result(self,receipt)
-        except Exception as exc:signing_feedback(self,message+' 列表或结果展示未完成，请到订单跟踪点击查询：'+(str(exc) or type(exc).__name__))
+            # The historical product index is loaded on its own page.
+            self.archive_stale = True
+            self.show_delivery_receipt(receipt['export_task'])
+        except Exception as exc:
+            signing_feedback(self, message + ' 结果展示未完成。')
+            from readable_ui import failure
+            failure(self, '导出结果未能展示', exc)
 
     def export_order(self,order):
         if self.worker:return

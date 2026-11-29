@@ -5,6 +5,19 @@ from pathlib import Path
 from export_progress import RowProgress
 
 
+def trace(name, **values):
+    target = os.environ.get('REPLENISHMENT_IO_TRACE')
+    if target:
+        # Opt-in QA trace. Callers record measurements and counts only.
+        try:
+            folder = Path(target)
+            folder.mkdir(parents=True, exist_ok=True)
+            with (folder / (str(os.getpid())+'.jsonl')).open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps({'stage': name, **values}, ensure_ascii=False)+'\n')
+        except OSError:
+            pass
+
+
 @contextmanager
 def stage(name,progress=lambda _:None):
     progress(name+'…');start=time.perf_counter();ok=False
@@ -12,14 +25,7 @@ def stage(name,progress=lambda _:None):
         yield
         ok=True
     finally:
-        target=os.environ.get('REPLENISHMENT_IO_TRACE')
-        if target:
-            # Opt-in QA trace, no payloads, paths or business values recorded.
-            try:
-                folder=Path(target);folder.mkdir(parents=True,exist_ok=True)
-                with (folder/(str(os.getpid())+'.jsonl')).open('a',encoding='utf-8') as f:
-                    f.write(json.dumps({'stage':name,'seconds':time.perf_counter()-start,'ok':ok},ensure_ascii=False)+'\n')
-            except OSError:pass
+        trace(name, seconds=time.perf_counter()-start, ok=ok)
 
 
 def digest(raw,progress=lambda _:None):

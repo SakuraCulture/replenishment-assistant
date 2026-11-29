@@ -16,7 +16,7 @@ class BatchImport(QDialog):
     def __init__(self,parent,host,stage=None,scope=None):
         super().__init__(parent);self.host=host;self.stage=stage;self.scope=scope
         self.paths=[];self.documents=[];self.issues=[];self.excluded=[];self.heads=[];self.receipt=None;self.review=None;self.busy=False
-        self.payment_index=None;self.read_ready=False
+        self.payment_index=None;self.read_ready=False;self.files=[];self.targets=[]
         self.setObjectName('lifecycleBatchImport');self.setWindowTitle('批量导入单据');self.resize(1240,820);self.setAcceptDrops(True)
         root=QVBoxLayout(self);self.identity=label(f'限定范围：所选 {len(scope)} 张仓单；付款表自动认单，识别后核对保存。' if scope is not None else '付款表自动认单：先按原单身份，再按店铺名称缩小范围；多张候选请选择。','section');root.addWidget(self.identity)
         if scope is not None:self.identity.setToolTip('\n'.join(h['number'] for h in scope))
@@ -25,7 +25,18 @@ class BatchImport(QDialog):
         row=QHBoxLayout();row.addWidget(button('选择文件',self.choose));row.addWidget(button('重新读取全部文件',self.reload))
         from lifecycle_ui import template
         for s in io.ALL_STAGES:row.addWidget(button('下载'+io.TITLES[s]+'模板',lambda checked=False,k=s:template(self,k)))
-        v.addLayout(row);self.file_note=label('拖入文件后自动识别，原文件不变。');v.addWidget(self.file_note)
+        v.addLayout(row)
+        row = QHBoxLayout()
+        self.file_note = label('')
+        self.file_note.setObjectName('batchImportFileCounts')
+        self.file_note.setWordWrap(False)
+        self.file_note.setToolTip('按文件计数。文件的所有已识别来源单均关联后，计入已关联。')
+        row.addWidget(self.file_note, 1)
+        self.file_detail_btn = button('查看文件识别详情', self.file_details)
+        self.file_detail_btn.setEnabled(False)
+        row.addWidget(self.file_detail_btn)
+        v.addLayout(row)
+        self.update_match_summary()
         self.match_bar=QWidget();match_layout=QVBoxLayout(self.match_bar);match_layout.setContentsMargins(0,0,0,0)
         row=QHBoxLayout();row.addWidget(label('店铺名称可独立维护，也可不配置；认单后在下一页核对数量和金额。'))
         self.source_company=QComboBox();self.source_company.addItem('自动识别（无需选择来源企业）',None)
@@ -48,9 +59,11 @@ class BatchImport(QDialog):
         self.table.currentCellChanged.connect(lambda *_:self.describe_selection())
         row=QHBoxLayout();row.addWidget(button('划分选中来源组并绑定签发单',self.split_selected));row.addWidget(button('查看识别依据与候选',self.explain_binding));row.addWidget(button('查看文件关联信息',self.file_identity));v.addLayout(row)
         self.table.setColumnWidth(6,420)
-        self.issue_note=label('需要处理');v.addWidget(self.issue_note)
-        self.issue_table=QTableWidget(0,4);self.issue_table.setHorizontalHeaderLabels(['问题文件 / 原因','环节','修正映射','本次不纳入']);self.issue_table.setColumnWidth(0,600);self.issue_table.setMaximumHeight(180);self.issue_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers);v.addWidget(self.issue_table)
-        self.note=label('同单同环节有多份文件时只能选择一份，不按到达时间覆盖，也不累加。','muted');self.note.setWordWrap(True);self.note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse);v.addWidget(self.note)
+        self.issue_table=QTableWidget(0,4,self);self.issue_table.setHorizontalHeaderLabels(['问题文件 / 原因','环节','修正映射','本次不纳入']);self.issue_table.setColumnWidth(0,495);self.issue_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers);self.issue_table.hide()
+        self.note=label('同单同环节有多份文件时只能选择一份。','muted')
+        self.note.setFixedHeight(36)
+        self.note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        v.addWidget(self.note)
         row=QHBoxLayout();row.addWidget(button('取消',self.reject));row.addWidget(button('恢复上次保存并继续',self.recover_save));self.preview_btn=button('核对并准备保存',self.preview,True);row.addWidget(self.preview_btn);v.addLayout(row)
         from table_readability import fit_window,install
         fit_window(self,1240,820)
@@ -75,9 +88,14 @@ class BatchImport(QDialog):
         if not self.paths or self.busy:return
         self.busy=True;self.read_ready=False;self.preview_btn.setEnabled(False)
         self.documents=[];self.issues=[];self.heads=[];self.payment_index=None;self.targets=[];self.table.setRowCount(0);self.issue_table.setRowCount(0)
+        self.files = []
+        self.file_detail_btn.setEnabled(False)
+        self.update_match_summary()
         try:
             data=run(self,batch.read,(self.paths,self.stage),'读取并识别生命周期文件')
-            self.documents=data['documents'];self.issues=data['issues'];self.excluded=[];self.file_note.setText('\n'.join(f['name']+'：'+f['status']+'；'+ '、'.join(s+' / '+io.TITLES[k] for k,s in f['sheets']) for f in data['files']))
+            self.documents, self.issues, self.files = data['documents'], data['issues'], data['files']
+            self.excluded=[]
+            self.file_detail_btn.setEnabled(bool(self.files))
             paid=any(d['scan']['stage']=='payment' and d['scan']['rows'][0].get('adapter')=='paid_order' for d in self.documents)
             self.match_bar.setVisible(paid)
             if paid:
@@ -134,7 +152,8 @@ class BatchImport(QDialog):
             c.setCurrentIndex(io.ALL_STAGES.index(issue.get('stage') or 'return'));self.issue_table.setCellWidget(i,1,c)
             b=button('修正字段映射',lambda checked=False,n=i:self.map_issue(n));b.setEnabled('info' in issue);self.issue_table.setCellWidget(i,2,b)
             self.issue_table.setCellWidget(i,3,button('本次不读取未识别部分',lambda checked=False,n=i:self.exclude_issue(n)))
-        self.issue_note.setVisible(bool(self.issues));self.issue_table.setVisible(bool(self.issues))
+        if self.issue_table.parentWidget() is not self:
+            self.issue_table.setVisible(bool(self.issues))
         self.table.verticalHeader().setDefaultSectionSize(68);self.issue_table.verticalHeader().setDefaultSectionSize(72)
         if self.documents and self.table.currentRow()<0:self.table.setCurrentCell(0,1)
         self.describe_selection()
@@ -145,12 +164,50 @@ class BatchImport(QDialog):
         return combo.currentData() if combo.currentText()==combo.itemText(combo.currentIndex()) else None
 
     def update_match_summary(self):
-        matched=named=0
-        for document,combo in zip(self.documents,self.targets):
-            if self.chosen_target(combo):matched+=1
-            elif (document.get('payment_match') or {}).get('name_context'):named+=1
-        awaiting=f'，其中 {named} 份已识别店仓、待关联签发单' if named else ''
-        self.note.setText(f'已读取 {len(self.documents)} 份来源单；已对应订单 {matched} 份；未对应 {len(self.documents)-matched} 份{awaiting}；文件问题 {len(self.issues)} 项。下一步核对付款明细并保存。')
+        states = {}
+        for document, combo in zip(self.documents, self.targets):
+            for file in document['scan']['files']:
+                path = file['path']
+                states[path] = states.get(path, True) and self.chosen_target(combo) is not None
+        matched = sum(states.values())
+        problems = {issue.get('path') or issue['info']['path'] for issue in self.issues}
+        self.file_note.setText(f'已读 {len(self.files)} 份 · 已关联 {matched} 份 · 待关联 {len(states)-matched} 份 · 文件问题 {len(problems)} 份')
+
+    def file_details(self):
+        if not self.files:
+            return
+        from business_ui import grid
+        from table_readability import fit_window
+        dialog = QDialog(self)
+        dialog.setWindowTitle('文件和工作表识别详情')
+        fit_window(dialog, 1080, 660)
+        layout = QVBoxLayout(dialog)
+        outcomes = {}
+        for i, (document, combo) in enumerate(zip(self.documents, self.targets)):
+            text = self.chosen_target(combo)
+            reason = text['number'] if text else self.table.item(i, 6).text()
+            for file in document['scan']['files']:
+                for sheet in dict.fromkeys(row['source']['sheet'] for row in document['scan']['rows']):
+                    outcomes.setdefault((file['path'], sheet), []).append(reason)
+        rows = []
+        for file in self.files:
+            parts = [(sheet, io.TITLES[stage]) for stage, sheet in file['sheets']]
+            parts.extend((sheet, '未明确识别') for sheet in file.get('unidentified', ()))
+            for sheet, stage in parts or [('', '')]:
+                reason = '、'.join(dict.fromkeys(outcomes.get((file['path'], sheet), ())))
+                rows.append([file['name'], sheet, stage, reason or file['status'], file['path']])
+        table, _ = grid(dialog, ['来源文件', '工作表', '识别环节', '关联单号或待核原因', '完整路径'], rows)
+        for col, width in enumerate((280, 155, 125, 340, 440)):
+            table.setColumnWidth(col, width)
+        layout.addWidget(table, 3)
+        layout.addWidget(self.issue_table, 2)
+        self.issue_table.setVisible(bool(self.issues))
+        layout.addWidget(button('返回批量导入', dialog.accept))
+        try:
+            dialog.exec()
+        finally:
+            self.issue_table.setParent(self)
+            self.issue_table.hide()
 
     def describe_selection(self):
         i=self.table.currentRow()
@@ -293,7 +350,7 @@ class BatchImport(QDialog):
     def preview(self):
         if self.busy:return
         if not self.read_ready:self.problem('尚未进入核对页','文件读取或识别尚未完成，请重新读取后再核对；未保存任何单据。');return
-        if self.issues:self.problem('尚未进入核对页','请先处理上方问题文件，或明确选择本次不纳入；不会悄悄跳过。');return
+        if self.issues:self.problem('尚未进入核对页','请打开“查看文件识别详情”，处理问题文件，或明确选择本次不纳入。');return
         self.capture();self.busy=True
         try:
             # Keep the scanned originals intact. A decision belongs only to this
@@ -348,7 +405,7 @@ class BatchImport(QDialog):
         try:
             self.busy=True;self.receipt=commit(self,self.host,self.plan)
             self.pages.setCurrentIndex(0);self.preview_btn.setEnabled(False);self.table.setEnabled(False)
-            self.note.setText('本批已保存：'+ '；'.join(r['number']+' / '+io.TITLES[r['stage']]+(' 已保存' if r['changed'] else ' 内容相同') for r in self.receipt))
+            self.note.setText(f'核对完成，共处理 {len(self.receipt)} 份单据。')
             self.accept()
         except Cancelled:self.pages.setCurrentIndex(0);self.note.setText('已安全取消，未保存；可重新核对。')
         except Exception as exc:self.problem('保存未完成',str(exc)+'；请重新核对。')

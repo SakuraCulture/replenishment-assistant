@@ -200,8 +200,10 @@ def execute_batch(repository,batch,destination,progress=lambda s:None,cancel=Non
          'day':payload['day'],'store':p['store'],'warehouse':f['warehouse']}
         for (p,f),path in zip(files,paths)],signature='尚未新增签发' if signed else '归档版本未改变',signed=signed,
         monthly_new_sheet_editable=export_settings.monthly_new_sheet_editable(repository.work.path))
+    failure_context.export_task = receipt['id']
     try:
         on_receipt(receipt['id'])
+        progress(receipts.progress_summary(receipt))
         if signed:
             receipt['state']='正在归档';receipt['signature']='签发结果待核';receipts.update(repository.work.path,receipt)
             progress('后台归档所选门店与完整来源（一次事务）…')
@@ -254,24 +256,22 @@ def _write_exports(repository,records,receipt,progress,cancel):
     import export_progress as ep
     from work_failures import FailureContext,WorkFailure
     failure_context=FailureContext('export_signed');failure_context.commit_state='committed';notify=progress
+    failure_context.export_task = receipt['id']
     def progress(value):
         failure_context.progress(value);notify(value)
     from archive_orders import require_active
     from warehouse_orders import child_number
     monthly_new_sheet_editable=receipt.get('monthly_new_sheet_editable') is True
-    done=[];current=None;loaded=None
+    done=[];current=None
     def read_original(descriptor):
-        nonlocal loaded
         if 'payload' in descriptor:
             return descriptor
-        if loaded is None or any(loaded.get(k)!=descriptor.get(k) for k in ('oid','revision','digest','warehouse')):
-            loaded=None
-            progress('读取并校验原签发修订：'+descriptor['store'])
-            import warehouse_execution
-            loaded=warehouse_execution.get_order(repository,descriptor,progress=progress,export_io=True)
-            if (not loaded or any(loaded[k]!=descriptor[k] for k in ('oid','revision','digest')) or
-                    descriptor.get('snapshot_digest',loaded.get('snapshot_digest')) != loaded.get('snapshot_digest')):
-                raise ValueError('原签发修订身份变化，未导出替代版本：'+descriptor['store'])
+        progress('读取并校验原签发修订：'+descriptor['store'])
+        import warehouse_execution
+        loaded=warehouse_execution.get_order(repository,descriptor,progress=progress,export_io=True)
+        if (not loaded or any(loaded[k]!=descriptor[k] for k in ('oid','revision','digest')) or
+                descriptor.get('snapshot_digest',loaded.get('snapshot_digest')) != loaded.get('snapshot_digest')):
+            raise ValueError('原签发修订身份变化，未导出替代版本：'+descriptor['store'])
         return loaded
     try:
         for i,(descriptor,item) in enumerate(records,1):
@@ -283,14 +283,19 @@ def _write_exports(repository,records,receipt,progress,cancel):
                 if receipt.get('reuse_original'):
                     from signed_delivery_files import deliver
                     done.append(deliver(repository,descriptor,lambda:read_original(descriptor),receipt,item,progress,cancel))
+                    progress(receipts.progress_summary(receipt))
                     continue
                 order=read_original(descriptor)
                 normal_exports.export(order,path,cancel=cancel,progress=ep.prefixed(progress,f'文件 {i}/{len(records)} · {order["payload"]["result"]["store_name"]} · {warehouse}'),
                                       warehouse=warehouse,monthly_new_sheet_editable=monthly_new_sheet_editable)
             item.update(state='已生成',stage='核验文件摘要');done.append(str(path));receipts.update(repository.work.path,receipt)
-            progress('核验导出文件摘要…');item['sha256']=sha256(path);item['stage']='记录导出日志';receipts.update(repository.work.path,receipt)
+            with stage('核验导出文件摘要', progress):
+                item['sha256']=sha256(path)
+            item['stage']='记录导出日志';receipts.update(repository.work.path,receipt)
             repository.log(order,'带号导出',{'path':str(path),'sha256':item['sha256'],'warehouse':warehouse,'child_number':child_number(order['number'],warehouse),'export_task':receipt['id'],'output_profile':item['output_profile']})
+            del order
             item.update(state='已完成',stage='完成');receipts.update(repository.work.path,receipt)
+            progress(receipts.progress_summary(receipt))
     except Exception as exc:
         evidence=failure_context.capture(exc,repository.work.path);receipt['failure']=evidence
         if current is not None:

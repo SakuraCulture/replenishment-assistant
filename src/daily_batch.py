@@ -14,7 +14,7 @@ GENERATION_FILTERS={'generated':'已生成导入单','missing':'未生成导入�
 PURCHASE_FILTER = '可生成采购预览'
 
 
-def read(path,cache,request,cancel=None,progress=lambda _:None):
+def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=False,metrics=None):
     """Project warehouse-order progress, current generation and display filters.
 
     Business connections are read-only. Only the disposable projection cache
@@ -22,7 +22,7 @@ def read(path,cache,request,cancel=None,progress=lambda _:None):
     """
     purchase_filter = request.get('stage_view') == 'payment' and request.get('stage_filter') == PURCHASE_FILTER
     base=lifecycle_home.read(path,cache,{**request,'status':'','all_records':True,'_with_tokens':True,
-                                       'platform_tracking':purchase_filter or request.get('platform_tracking')},cancel,progress)
+                                       'platform_tracking':purchase_filter or request.get('platform_tracking')},cancel,progress,metrics=metrics)
     records=base['records']
     batches=list(oid_batches(r['oid'] for r in records))
     with closing(wr.read_connection(path)) as db:
@@ -125,20 +125,27 @@ def read(path,cache,request,cancel=None,progress=lambda _:None):
                 add('purchase_preview', purchase_excluded[r['oid'], r['warehouse']])
             if reasons:excluded.append({**{k:r[k] for k in ('oid','number','store','name','warehouse','status')},'reason_codes':codes,'reasons':reasons})
         explanation={'filter_explanation':{'excluded_count':len(excluded),'excluded':excluded}}
-    if request.get('all_matched'):return {'records':matched,'count':len(matched),'counts':counts,'scope':len(records),**explanation}
-    page=min(max(0,int(request.get('page',0))),max(0,(len(matched)-1)//50))
-    visible=matched[page*50:(page+1)*50]
-    if not request.get('platform_tracking') or request.get('stage_view'):
-        from aoxiang_receipt_scope import tracking_observations
-        observed=tracking_observations(path,visible)
-        for h in visible:
-            value=observed.get((h['oid'],h['revision'],h['warehouse']))
-            if value:h['platform_purchase']=value
+    result = {'records': matched, 'count': len(matched), 'counts': counts, 'scope': len(records), **explanation}
+    if request.get('all_matched'):
+        return result
     if purchase_filter:
         from aoxiang_preview_scope import MAX_ORDERS
         # Retain exact all-page selections only up to the existing batch limit.
-        explanation['purchase_scope'] = matched if len(matched) <= MAX_ORDERS else None
-    return {'records':visible,'count':len(matched),'page':page,'counts':counts,'scope':len(records),**explanation}
+        result['purchase_scope'] = matched if len(matched) <= MAX_ORDERS else None
+    return result if defer_page else page(path, request, result)
+
+
+def page(path, request, result):
+    number = min(max(0, int(request.get('page', 0))), max(0, (result['count']-1)//50))
+    visible = result['records'][number*50:(number+1)*50]
+    if not request.get('platform_tracking') or request.get('stage_view'):
+        from aoxiang_receipt_scope import tracking_observations
+        observed = tracking_observations(path, visible)
+        for i, head in enumerate(visible):
+            value = observed.get((head['oid'], head['revision'], head['warehouse']))
+            if value:
+                visible[i] = {**head, 'platform_purchase': value}
+    return {**result, 'records': visible, 'page': number}
 
 
 def logs(path,start='',end='',search='',progress=lambda _:None,cancel=None,*,page=None):

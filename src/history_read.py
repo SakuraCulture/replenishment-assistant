@@ -294,18 +294,27 @@ def execute(path,cache,request,cancel,progress):
 
 
 def worker_main(conn,cancel,path,cache):
+    from tracking_query import Query
+    tracking = Query(path, cache)
     try:
         while True:
             task=conn.recv()
             if task is None:break
             token,request=task
             try:
-                result=execute(path,cache,request,cancel,lambda p:conn.send((token,'progress',p)))
+                def progress(value):
+                    conn.send((token, 'progress', value))
+                if request['kind'] == 'daily_batch' and not request.get('all_matched'):
+                    result = tracking.read(request, cancel, progress)
+                else:
+                    result = execute(path, cache, request, cancel, progress)
                 conn.send((token,'done',result))
             except Exception as exc:conn.send((token,'error',str(exc)))
             gc.collect()
     except (EOFError,BrokenPipeError):pass
-    finally:conn.close()
+    finally:
+        tracking.close()
+        conn.close()
 
 
 def read_for_export(repo,head,progress=None,cancel=None):

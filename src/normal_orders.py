@@ -8,7 +8,7 @@ import work_repository as wr
 import storage_chunks as chunks
 import new_product_focus as focus
 from version_info import MODEL_VERSION
-from io_stages import stage
+from io_stages import stage, trace
 from export_progress import RowProgress,prefixed
 from lifecycle_routes import schema as route_schema
 import signing_row_blocks
@@ -239,82 +239,108 @@ class Repository:
             for s in codes:
                 planned[s]=db.execute("SELECT o.oid,o.number,o.current,r.digest,r.saved FROM normal_orders o JOIN normal_revisions r ON o.oid=r.oid AND o.current=r.revision WHERE o.day=? AND o.store=? AND o.kind='normal_model'",(day,s)).fetchone()
                 planned_children[s]={w:execution.state(db,planned[s][0],w) for w in selected_warehouses[s]} if planned[s] else {}
-        # The private spool indexes only this batch. Final INSERT OR IGNORE
-        # deduplicates against current DB contents without cloning every hash.
-        _,work_pack,digest=wr.prepare_job(day,payload,progress,store=store);stamp=wr.now()
+        # The writer owns the complete draft and all imported block references.
+        # The optional helper receives one store at a time and cannot write SQLite.
+        from signing_encoding import Lane, encode_store, encoded_size
+        with stage('完整草稿锁前编码'):
+            _,work_pack,digest=wr.prepare_job(day,payload,progress,store=store)
+        stamp=wr.now()
         changed_job=not planned_job or planned_job[1]!=digest
         work_revision=uuid.uuid4().hex if changed_job else planned_job[0]
-
-        prepared=[];heads=[];row_sources={};reused={}
         focus_revision=focus.validate(payload['new_focus'])['revision'] if payload.get('new_focus') is not None else None
-        for index,s in enumerate(codes,1):
-            progress(RowProgress(f'准备正常单：{index-1} / {len(codes)} 家 · {s}',index-1,len(codes)))
-            store_progress=prefixed(progress,f'门店 {index}/{len(codes)} · {s}')
+        prepared=[];heads=[];reused={};publications={};legacy={}
+
+        def plan(index, s, db):
             result=payload['results'][s];current=planned[s]
             if current:
                 oid,number,prev,old_digest,saved=current
             else:
                 oid=str(uuid.uuid4());number='BH-'+day.replace('-','')+'-'+quote(s,safe='')+'-ZC';prev=0;saved=stamp
+            selected = selected_warehouses[s]
             head={'oid':oid,'number':number,'day':day,'store':s,'revision':prev+1}
+            store_progress = prefixed(progress, f'门店 {index}/{len(codes)} · {s}')
             with stage('校验门店业务指纹',store_progress):
-                h=signing_row_blocks.source_digest(work_pack,head,selected_warehouses[s],focus_revision) or fingerprint_owned(result,payload.get('new_focus'))
+                h=signing_row_blocks.source_digest(work_pack,head,selected,focus_revision) or fingerprint_owned(result,payload.get('new_focus'))
             same=bool(current and old_digest==h);rev=prev if same else prev+1
             if same and changed_job:
-                # A replaced draft must not hide stale rows merely because their
-                # business hash matches the already issued parent.
-                signing_row_blocks.find(work_pack,store,work_revision,head,selected_warehouses[s],result['rows'],cancel)
+                signing_row_blocks.find(work_pack,store,work_revision,head,selected,result['rows'],cancel)
             head.update(revision=rev,current_revision=rev,digest=h,saved=saved if same else stamp)
-            heads.append(head)
-            if not same:
-                record={'schema':1,'model_version':MODEL_VERSION,'work_revision':work_revision,'result':result,'preset':payload.get('store_presets',{}).get(s),'new_focus':copy.deepcopy(payload.get('new_focus')),'item_ids':{d['E']:item_id(oid,d['E']) for d in result['rows']}}
-                source=row_sources[s]=signing_row_blocks.find(work_pack,store,work_revision,head,selected_warehouses[s],result['rows'],cancel)
-                if source is None:encoded=chunks.prepare(record,progress=store_progress,binding=h,store=store)
-                else:
-                    encoded=source.prepare(record,store_progress,h)
+            if current:
+                legacy[s]=execution.prepare_parent(db,oid,store,progress,cancel)
+            previous = {h['warehouse']:h for h in execution.heads(db,[head])} if current else {}
+            targets = [w for w in selected if not (previous.get(w, {}).get('snapshot_digest') and
+                                                    previous[w]['digest']==h)]
+            source = signing_row_blocks.find(work_pack,store,work_revision,head,selected,result['rows'],cancel) if not same or targets else None
+            from draft_spool import native
+            record={'schema':1,'model_version':MODEL_VERSION,'work_revision':work_revision,'result':result,
+                    'preset':native(payload.get('store_presets',{}).get(s)),'new_focus':payload.get('new_focus'),
+                    'item_ids':{d['E']:item_id(oid,d['E']) for d in result['rows']}}
+            return head, previous, source, (record, h, not same, targets, focus_revision, index), store_progress
+
+        def retain(job, encoded):
+            head, previous, source, work, _ = job
+            s = head['store']
+            parent, children = encoded
+            records = publications[s] = {}
+            if bool(parent) != work[2] or list(children) != work[3] or (parent and parent.binding != head['digest']):
+                raise wr.Conflict('归档内容与门店、分仓范围或修订不一致：'+s)
+            if parent is not None:
+                prepared.append((s, head['oid'], head['number'], head['revision'], head['digest'],
+                                 parent, work[0]['result']['summary']))
+                if source is not None:
                     reused[s]=(source,None)
-                if (chunks.business_digest(encoded,('result',),focus_revision) or fingerprint_owned(result,payload.get('new_focus')))!=h:
-                    where=f"门店 {s} · {'、'.join(selected_warehouses[s])} · 签发修订 {rev}"
-                    raise wr.Conflict(where+'：签发准备期间门店内容发生变化，请重新核对')
-                prepared.append((s,oid,number,rev,h,encoded,result['summary']))
-            progress(RowProgress(f'准备正常单：{index} / {len(codes)} 家',index,len(codes)))
-        result=record=None
-        # Persist exact per-warehouse identities before entering COMMIT. A
-        # selected unchanged warehouse may legitimately remain on an older
-        # source revision than its sibling's newly prepared calculation.
-        publications={};legacy={}
-        with closing(self.work.connect()) as db:
-            for head in heads:
-                s=head['store']
-                if planned[s]:legacy[s]=execution.prepare_parent(db,head['oid'],store,progress,cancel)
-                previous={h['warehouse']:h for h in execution.heads(db,[head])} if planned[head['store']] else {}
-                record={'schema':1,'model_version':MODEL_VERSION,'work_revision':work_revision,
-                        'result':payload['results'][s],'preset':payload.get('store_presets',{}).get(s),
-                        'new_focus':copy.deepcopy(payload.get('new_focus')),
-                        'item_ids':{d['E']:item_id(head['oid'],d['E']) for d in payload['results'][s]['rows']}}
-                publications[s]={}
-                expected=[]
-                for warehouse in selected_warehouses[head['store']]:
-                    old_child=previous.get(warehouse)
-                    if old_child and old_child.get('snapshot_digest') and old_child['digest']==head['digest']:
-                        # Same complete business source proves the projection
-                        # unchanged. The writer still performs its normal check.
-                        expected.append(old_child);continue
-                    projected=execution.project(record,warehouse)
-                    if s not in row_sources:
-                        row_sources[s]=signing_row_blocks.find(work_pack,store,work_revision,head,selected_warehouses[s],record['result']['rows'],cancel)
-                    source=row_sources[s]
-                    if source is not None:source.check_projection(record['result']['rows'],projected['result']['rows'],warehouse)
-                    encoded=chunks.prepare(projected,progress=progress,store=store) if source is None else source.prepare(projected,progress)
-                    projected_digest=chunks.business_digest(encoded,('result',),focus_revision) or execution._digest(projected)
-                    encoded.binding=projected_digest;old_child=previous.get(warehouse)
-                    if old_child and old_child.get('snapshot_digest')==projected_digest:expected.append(old_child)
-                    else:
-                        expected.append(execution._head(head,warehouse,head['revision'],head['digest'],head['saved'],(old_child or {}).get('child_revision',0)+1,projected_digest))
-                        publications[s][warehouse]=encoded
-                        if source is not None:reused[s]=(source,signing_row_blocks.child_identity(expected[-1]))
-                head['warehouse_heads']=expected
+            expected = []
+            for warehouse in selected_warehouses[s]:
+                old = previous.get(warehouse)
+                child = children.get(warehouse)
+                if child is None or old and old.get('snapshot_digest')==child.binding:
+                    expected.append(old)
+                    continue
+                expected.append(execution._head(head,warehouse,head['revision'],head['digest'],
+                                               head['saved'],(old or {}).get('child_revision',0)+1,child.binding))
+                records[warehouse] = child
+                if source is not None:
+                    reused[s]=(source,signing_row_blocks.child_identity(expected[-1]))
+            head['warehouse_heads']=expected
+            heads.append(head)
+            progress(RowProgress(f'准备正常单：{len(heads)} / {len(codes)} 家',len(heads),len(codes)))
+
+        def encode_local(job):
+            try:
+                return encode_store(job[3],store,job[4],job[2],cancel)
+            except wr.Conflict as exc:
+                head = job[0]
+                where = signing_row_blocks.location(head, '、'.join(selected_warehouses[head['store']]))
+                raise wr.Conflict(f'{where}：{exc}') from exc
+
+        parallel = 0
+        with stage('所选门店锁前编码'), closing(self.work.connect()) as db, Lane(self.work.path, store, cancel, progress) as lane:
+            remaining = iter(enumerate(codes, 1))
+            for index,s in remaining:
+                checkpoint(cancel)
+                job = plan(index, s, db)
+                can_share = (index < len(codes) and job[2] is None and (job[3][2] or job[3][3])
+                             and lane.fits(encoded_size(work_pack, s)))
+                if can_share and lane.send(job[3]):
+                    parallel += 1
+                    other = plan(*next(remaining), db)
+                    outcome = encode_local(other)
+                    try:
+                        matched = lane.receive(index)
+                    except MemoryError:
+                        lane.close()
+                        lane.allowed = False
+                        progress('第二路内存不足，沿原门店切回 1 路编码')
+                        trace('第二路内存不足，退回单路', ordinal=index)
+                        matched = encode_local(job)
+                    retain(job, matched)
+                    retain(other, outcome)
+                    del other, outcome, matched
+                else:
+                    retain(job, encode_local(job))
+                del job
             present=signing_row_blocks.existing(db,reused,day)
-        record=projected=None
+        trace('签发归档锁前编码路数', stores=len(codes), helper_stores=parallel, lanes=2 if parallel else 1)
         # Export recovery can persist these exact planned identities before the
         # transaction starts. Their existence is still checked against the DB;
         # preparing an identity never constitutes successful signing.
@@ -322,6 +348,7 @@ class Repository:
         if changed_job or prepared:chunks.backup_before_write(self.work.path,progress,cancel=cancel)
         checkpoint(cancel)
         with closing(self.work.writer(timeout=.1)) as db,db:
+            lock_wait = time.perf_counter()
             progress('等待归档写锁（可取消）…')
             db.execute('PRAGMA busy_timeout=100');deadline=time.monotonic()+10
             while True:
@@ -329,6 +356,7 @@ class Repository:
                 try:db.execute('BEGIN IMMEDIATE');break
                 except sqlite3.OperationalError as exc:
                     if 'locked' not in str(exc).lower() or time.monotonic()>=deadline:raise
+            lock_acquired = time.perf_counter()
             progress('已取得写锁，校验修订并准备事务内容（可取消）…')
             checkpoint(cancel)
             # Guard the complete day payload again under the commit lock: a
@@ -398,8 +426,13 @@ class Repository:
             # Linearization boundary: after this check, commit must finish or fail.
             # Never interrupt SQLite COMMIT or kill its process.
             notify(CommitProgress(True))
+            commit_start = time.perf_counter()
             db.commit()
+            committed = time.perf_counter()
         notify(CommitProgress(False))
+        trace('归档等待写锁', seconds=lock_acquired-lock_wait)
+        trace('归档持锁到提交前', seconds=commit_start-lock_acquired)
+        trace('归档实际提交', seconds=committed-commit_start)
         self.verify_issued(heads,progress=notify)
         if headers_only:return heads
         with stage('读取并验证签发快照',notify):return [{**self.get(day,h['store'],h['revision'],progress=notify),**({'warehouse_heads':h['warehouse_heads']} if choice is not None else {})} for h in heads]

@@ -76,7 +76,7 @@ def install(host, home_layout, nav):
     host.nav[3].setText('④ 核对与签发')
     host.issue_btn.setText('确认签发')
     host.merchant_btn.setText('确认签发并导出')
-    host.overview_page.layout().addWidget(label('签发后自动归档；导出失败可按原签发重试。', 'muted'))
+    host.overview_page.layout().addWidget(SigningFooter(host))
     from business_flow_ui import install_review
     install_review(host)
 
@@ -96,33 +96,99 @@ def open_tracking(host, number='', pending=False):
     if number or pending:widget.query()
 
 
+class SigningFooter(QWidget):
+    def __init__(self, host):
+        super().__init__(host.overview_page)
+        self.host = host
+        self.receipt = None
+        self.setObjectName('signingExportFooter')
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.summary = label('签发导出 · 0 / 0 份 · 成功 0 · 失败 0 · 山东 0 / 0 · 河北 0 / 0', 'muted')
+        self.summary.setWordWrap(False)
+        row.addWidget(self.summary, 1)
+        self.results = button('查看导出结果', self.show_result)
+        self.folder = button('打开导出目录', self.open_folder)
+        row.addWidget(self.results)
+        row.addWidget(self.folder)
+        self.setFixedHeight(max(self.results.sizeHint().height(), self.folder.sizeHint().height()) + 4)
+        self.results.setEnabled(False)
+        self.folder.setEnabled(False)
+        host.signing_footer = self
+
+    def update_receipt(self, receipt):
+        self.receipt = receipt
+        self.summary.setText(signing_export_summary(receipt))
+        self.results.setEnabled(True)
+        self.folder.setEnabled(bool(receipt.get('files')))
+
+    def show_result(self):
+        if self.receipt:
+            issue_result(self.host, self.receipt)
+
+    def open_folder(self):
+        from pathlib import Path
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        file = next((f for f in self.receipt['files'] if f.get('path')), None)
+        if file:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(file['path']).parent)))
+
+
+def signing_export_summary(receipt):
+    from export_receipts import progress_summary
+    return progress_summary(receipt)
+
+
 def issue_result(host, receipt):
-    """Persistent result, no hidden sign-again action on export retry."""
-    from PySide6.QtWidgets import QDialog
-    from PySide6.QtGui import QDesktopServices
-    from PySide6.QtCore import QUrl
-    from pathlib import Path
-    paths = receipt.get('paths', [])
+    """The original receipt retains every affected file and signing identity."""
+    from PySide6.QtWidgets import QDialog, QPlainTextEdit
+    from table_readability import fit_window
+    from business_ui import grid
     dialog = QDialog(host)
     dialog.setWindowTitle('签发与导出结果')
-    dialog.resize(760, 390)
+    fit_window(dialog, 1120, 645)
     layout = QVBoxLayout(dialog)
-    layout.addWidget(label(f'已生成 {len(paths)} 份签发单文件', 'section'))
-    layout.addWidget(label('已签发内容独立保留；下次导出已有签发请进入订单跟踪。'))
-    if receipt.get('warnings'):layout.addWidget(label('\n'.join(receipt['warnings'])))
-    from business_ui import grid
-    table, _ = grid(dialog, ['文件名（含门店、仓及用途）'], [[Path(p).name] for p in paths])
-    table.setColumnWidth(0, 690)
+    layout.addWidget(label(signing_export_summary(receipt), 'section'))
+    rows = []
+    reason = (receipt.get('failure') or {}).get('reason', '')
+    for file in receipt.get('files', []):
+        head = file.get('head') or {}
+        revision = head.get('revision')
+        error = file.get('error') or (reason if file.get('state') != '已完成' else '')
+        rows.append([file['warehouse'], head.get('number', '原签发身份待核'),
+                     f'V{revision:03d}' if revision else '', file['state'], file['path'], error or file.get('stage', '')])
+    table, _ = grid(dialog, ['仓', '完整补货单号', '修订', '文件状态', '保存路径', '原因或阶段'], rows)
+    for col, width in enumerate((90, 275, 65, 105, 345, 380)):
+        table.setColumnWidth(col, width)
     layout.addWidget(table, 1)
-    location=label('选择文件可查看保存位置','muted');layout.addWidget(location)
-    table.clicked.connect(lambda i:location.setText(str(paths[i.row()])))
+    notes = '\n'.join(dict.fromkeys([receipt.get('signature', ''), *receipt.get('warnings', [])])).strip()
+    detail = QPlainTextEdit(notes)
+    detail.setReadOnly(True)
+    detail.setFixedHeight(92)
+    layout.addWidget(detail)
+    def picked(index):
+        data = rows[index.row()]
+        detail.setPlainText('\n'.join([data[1], data[4], data[5], notes]).strip())
+    table.clicked.connect(picked)
     row = QHBoxLayout()
-    if paths:
-        row.addWidget(button('打开导出目录', lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(paths[0]).parent)))))
+    row.addWidget(button('打开导出目录', host.signing_footer.open_folder))
+    if receipt.get('id') and any(f.get('state') != '已完成' for f in receipt.get('files', [])):
+        def retry():
+            import export_recovery_ui
+            export_recovery_ui.show(dialog, host.work_repository.path, task_id=receipt['id'])
+        row.addWidget(button('按原签发记录重试', retry))
     def current_orders():
-        dialog.accept();host.followup.start.setText(host.job_day);host.followup.end.setText(host.job_day);host.followup.search.clear();host.followup.checked.clear();host.tracking_stale=True
+        dialog.accept()
+        if hasattr(host, 'job_day'):
+            host.followup.start.setText(host.job_day)
+            host.followup.end.setText(host.job_day)
+        host.followup.search.clear()
+        host.followup.checked.clear()
+        host.tracking_stale = True
         from PySide6.QtCore import QSignalBlocker
-        blocker=QSignalBlocker(host.followup.status);host.followup.status.setCurrentIndex(0);del blocker
+        with QSignalBlocker(host.followup.status):
+            host.followup.status.setCurrentIndex(0)
         open_tracking(host)
     row.addWidget(button('查看当日订单跟踪', current_orders))
     row.addWidget(button('继续本次补货', dialog.accept))

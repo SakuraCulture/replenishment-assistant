@@ -46,7 +46,7 @@ class SigningFeedbackTests(unittest.TestCase):
     def confirmation(self,host,*,accepted,refresh_error=False):
         cancel,accept,review=object(),object(),object();box=Mock()
         box.addButton.side_effect=[cancel,accept,review];box.clickedButton.return_value=accept if accepted else cancel
-        receipt={'saved':'2026-11-13T10:00:00+08:00','orders':[{'number':'BH-20261113-A-ZC','revision':3}]}
+        receipt={'saved':'2026-11-13T10:00:00+08:00','orders':[{'number':'BH-20261113-A-ZC','revision':3,'warehouse_heads':[{'warehouse':'河北仓'}]}]}
         def request(parent,session,operation,value):
             return {'lines':[],'rows':[],'total':0} if operation=='prepare_normal' else receipt
         if refresh_error:host.refresh_archive.side_effect=RuntimeError('isolated index failure')
@@ -59,13 +59,14 @@ class SigningFeedbackTests(unittest.TestCase):
         self.assertEqual([c.args[2] for c in called.call_args_list],['prepare_normal'])
         self.assertIn('已取消本次签发确认',host.status.setText.call_args.args[0]);host.failed.assert_not_called()
 
-    def test_success_lists_exact_identity_even_when_refresh_fails(self):
+    def test_success_keeps_counts_compact_even_when_refresh_fails(self):
         host=self.host();called=self.confirmation(host,accepted=True,refresh_error=True)
         self.assertEqual([c.args[2] for c in called.call_args_list],['prepare_normal','confirm_normal'])
         self.assertTrue(host.tracking_stale);self.assertFalse(host.job_dirty)
         self.assertEqual(host.saved_time,'2026-11-13T10:00:00+08:00')
         text=host.status.setText.call_args.args[0]
-        for word in ('已自动归档','BH-20261113-A-ZC V003','列表刷新未完成'):self.assertIn(word,text)
+        for word in ('已自动归档 1 张仓单','列表刷新未完成'):self.assertIn(word,text)
+        self.assertNotIn('BH-20261113-A-ZC', text)
         host.failed.assert_not_called()
 
     def test_historical_same_revision_export_still_works_without_new_signature(self):
@@ -87,11 +88,14 @@ class SigningFeedbackTests(unittest.TestCase):
         self.assertIn('只读工作区',host.status.setText.call_args.args[0]);host.delivery_done.assert_not_called()
 
     def test_export_success_is_not_changed_into_failure_by_result_dialog(self):
-        host=self.host();receipt={'paths':['private/signed.xlsx'],'signed':True,'saved':'saved',
-             'orders':[{'number':'BH-20261113-A-ZC','revision':2},{'number':'BH-20261113-A-ZC','revision':2}]}
-        with patch('business_scenes.issue_result',side_effect=RuntimeError('isolated display failure')):ApplicationWindow.delivery_done(host,receipt)
+        host=self.host();receipt={'paths':['private/signed.xlsx'],'signed':True,'saved':'saved','export_task':'task'}
+        host.show_delivery_receipt=Mock(side_effect=RuntimeError('isolated display failure'))
+        with patch('readable_ui.failure') as explain:
+            ApplicationWindow.delivery_done(host,receipt)
+        host.show_delivery_receipt.assert_called_once_with('task')
+        explain.assert_called_once()
         text=host.status.setText.call_args.args[0]
-        self.assertIn('已导出 1 份',text);self.assertEqual(text.count('BH-20261113-A-ZC V002'),1)
+        self.assertIn('已导出 1 份',text);self.assertNotIn('private/signed.xlsx',text)
         self.assertIn('结果展示未完成',text);self.assertTrue(host.tracking_stale);host.failed.assert_not_called()
 
 

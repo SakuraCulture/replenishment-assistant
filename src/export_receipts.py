@@ -144,3 +144,16 @@ def summary(receipt):
     parts.extend(receipt.get('warnings', []))
     parts.append('可到“订单跟踪 → 导出任务与恢复”查看逐文件结果，按原修订补导出。任务 ' + receipt['id'])
     return '\n'.join(parts)
+
+def progress_summary(receipt):
+    files = receipt.get('files', ())
+    completed = [f for f in files if f.get('state') == '已完成' and f.get('sha256')]
+    # Unattempted files after interruption stay recoverable and visible.
+    failed = (len(files) - len(completed) if receipt.get('failure') else
+              sum(f.get('state') == '未完成' for f in files))
+    warehouses = ' · '.join(
+        f'{warehouse[:2]} {sum(f["warehouse"] == warehouse for f in completed)} / '
+        f'{sum(f["warehouse"] == warehouse for f in files)}'
+        for warehouse in ('山东仓', '河北仓'))
+    return (f'签发导出 · {len(completed) + failed} / {len(files)} 份 · 成功 {len(completed)} · '
+            f'失败 {failed} · {warehouses}')

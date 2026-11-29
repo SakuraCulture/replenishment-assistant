@@ -249,7 +249,7 @@ class LifecycleWidget(QWidget):
             from readable_ui import file_results
             file_results(self,files,'签发单已导出')
         except Exception as exc:warn(self,exc)
-    def query(self,*_,keep_page=False):
+    def query(self,*_,keep_page=False,reuse=False):
         if self.host.closing:return
         if not keep_page:self.page=0;self.checked.clear()
         self.purchase_scope = None
@@ -259,11 +259,16 @@ class LifecycleWidget(QWidget):
         self.order_compare_btn.setEnabled(False);self.store_compare_btn.setEnabled(False)
         request={'kind':'daily_batch','from':self.start.text().strip(),'to':self.end.text().strip(),'search':self.search.text().strip(),'status':'' if self.stage or self.status.currentIndex()==0 else self.status.currentText(),'stage_view':self.stage,'stage_filter':self.status.currentText() if self.stage else None,'scope':[[h['oid'],h['warehouse']] for h in self.fixed_scope] if self.fixed_scope is not None else None,'warehouse':'' if self.warehouse_filter.currentIndex()==0 else self.warehouse_filter.currentText(),'page':self.page,'explain_filters':True,'platform_tracking':True}
         request['order_kind']=self.order_kind.currentData()
+        request['_reuse_tracking_query'] = reuse
         if self.generation_filter is not None:
             request['jst_generation']=self.generation_filter.currentData()
         self.reader.request(request,lambda data,r=request:self.query_ready(data,r),self.failed,self.progress)
     def query_ready(self,data,request):
-        self.applied_request=dict(request);self.ready(data)
+        self.applied_request = {k: v for k, v in request.items() if k != '_reuse_tracking_query'}
+        if data.get('tracking_metrics'):
+            from performance_log import tracking_query
+            tracking_query(data['tracking_metrics'])
+        self.ready(data)
     def progress(self,p):self.bar.setRange(0,max(1,p['total']));self.bar.setValue(p['done']);self.note.setText(f"读取归档 {p['done']} / {p['total']}")
     def ready(self,data):
         self.purchase_scope = data.get('purchase_scope')
@@ -273,7 +278,7 @@ class LifecycleWidget(QWidget):
             active = {service.key(h): h['preview_payment'] for h in self.purchase_scope}
             invalid = [key for key, h in self.checked.items()
                        if key not in active or active[key] != h.get('preview_payment')]
-        elif self.checked:
+        elif self.checked and not data.get('tracking_metrics', {}).get('reused'):
             from contextlib import closing
             import warehouse_execution
             with closing(wr.read_connection(self.host.work_repository.path)) as db:
@@ -402,7 +407,7 @@ class LifecycleWidget(QWidget):
         if not on:self.checked.clear()
         for i in range(self.table.rowCount()):self.table.item(i,0).setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
         self.selection_label()
-    def turn(self,n):self.page=max(0,self.page+n);self.query(keep_page=True)
+    def turn(self,n):self.page=max(0,self.page+n);self.query(keep_page=True,reuse=True)
     def all_pending(self):
         self.start.clear();self.end.clear();b=QSignalBlocker(self.status)
         if self.stage:self.status.setCurrentIndex(0)

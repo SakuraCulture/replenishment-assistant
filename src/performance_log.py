@@ -90,6 +90,11 @@ def begin(operation):
     return NULL
 
 
+def tracking_query(metrics):
+    if _current is not None:
+        _current.emit('tracking.query', **metrics)
+
+
 def owned(process,role):
     try:
         if _current is not None:_current.owned(process,role)
@@ -373,7 +378,7 @@ def clean_record(raw):
     import math
     if not isinstance(raw,dict) or type(raw.get('at')) not in (int,float) or not math.isfinite(raw['at']):return None
     kind=raw.get('kind');session=raw.get('session')
-    if kind not in ('session','operation_start','operation_end','phase','sample','stopped'):return None
+    if kind not in ('session','operation_start','operation_end','phase','sample','stopped','tracking.query'):return None
     if type(session) is not str or not re.fullmatch('[a-f0-9]{12}',session):return None
     result={'at':raw['at'],'kind':kind,'session':session}
     if kind in ('operation_start','operation_end','phase'):
@@ -388,6 +393,9 @@ def clean_record(raw):
         result['phases']=numbers(raw.get('phases'),PHASES)
         if result['operation'] in ('payment_matching.index','payment_matching.candidate_snapshots') and 'payment_index' in raw:
             result['payment_index']=payment_counts(raw['payment_index'])
+    elif kind=='tracking.query':
+        result.update(numbers(raw, {'seconds','page','visible','total','snapshot_decodes','header_orders','logical_read_bytes'}))
+        result['reused'] = raw.get('reused') is True
     elif kind=='phase':
         result.update(numbers(raw,{'previous_seconds'}))
         for key in ('phase','previous'):result[key]=raw.get(key) if raw.get(key) in PHASES else 'processing'

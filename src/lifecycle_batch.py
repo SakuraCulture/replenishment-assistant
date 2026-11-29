@@ -67,7 +67,7 @@ def read(paths, stage=None, progress=lambda _:None, cancel=None):
         try:
             info=io.inspect([path],progress,cancel)[0]
             if info['sha'] in seen:
-                files.append({'name':info['name'],'status':'内容完全重复，未重复读取','sheets':[]});continue
+                files.append({'path':path,'name':info['name'],'status':'内容完全重复，未重复读取','sheets':[]});continue
             seen.add(info['sha']);specs,unknown=automatic_specs(info,stage)
             # Unknown sheets are not silently discarded, including empty sheets.
             if unknown:issues.append({'info':info,'stage':stage,'message':'工作表未明确识别：'+'、'.join(unknown)})
@@ -76,11 +76,13 @@ def read(paths, stage=None, progress=lambda _:None, cancel=None):
             pending=[]
             for s,ss in scans.items():pending.extend(group_scan(io.scan(s,ss,progress,cancel)))
             documents.extend(pending)
-            files.append({'name':info['name'],'status':'已识别' if not unknown else '需核对读取范围','sheets':[(s,p['sheet']) for s,p in specs]})
+            files.append({'path':path,'name':info['name'],'status':'已识别' if not unknown else '需核对读取范围',
+                          'sheets':[(s,p['sheet']) for s,p in specs],'unidentified':unknown})
         except Exception as exc:
             from runtime_support import Cancelled
             if isinstance(exc,Cancelled):raise
             issues.append({'path':path,'stage':stage,'message':str(exc)})
+            files.append({'path':path,'name':Path(path).name,'status':'读取未完成','sheets':[]})
     return {'documents':documents,'issues':issues,'files':files}
 
 

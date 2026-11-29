@@ -201,6 +201,10 @@ class Progress(QDialog):
         if not active and self.cancel_after_commit:self.reject()
     def update_stage(self,text):
         self.last_progress=time.monotonic()
+        if self.operation == 'delivery_execute' and text.startswith('签发导出 · '):
+            footer = getattr(self.parentWidget(), 'signing_footer', None)
+            if footer is not None:
+                footer.summary.setText(text)
         if self.operation=='delivery_execute' and '写出确认单' in text:
             self.exporting=True;self.cancel_btn.setText('停止剩余导出')
         if not self.cancelling:self.note.setText(text)

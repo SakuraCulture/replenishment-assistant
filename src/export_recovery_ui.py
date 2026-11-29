@@ -10,7 +10,7 @@ import export_receipts
 import export_recovery
 
 
-def show(parent, database):
+def show(parent, database, *, task_id=None):
     dialog = QDialog(parent);dialog.setWindowTitle('导出任务与恢复');dialog.resize(1100, 700)
     from table_readability import fit_window
     fit_window(dialog)
@@ -20,6 +20,13 @@ def show(parent, database):
     tasks = export_receipts.recent(database)
     for task in tasks:
         choices.addItem(f'{task.get("created", "")} · {task.get("signature", "")} · {task["state"]}', task['id'])
+    if task_id is not None:
+        i = choices.findData(task_id)
+        if i < 0:
+            task = export_recovery.load(database, task_id)
+            choices.insertItem(0, f'{task["created"]} · {task["state"]}', task_id)
+            i = 0
+        choices.setCurrentIndex(i)
     note = label('仅显示最近 100 个本地导出任务；旧版本未记录的任务请从订单跟踪按原修订导出。')
     layout.addWidget(note)
     table = QTableWidget(0, 5);table.setHorizontalHeaderLabels(['恢复', '文件', '原单 / 修订', '处理方式', '原因与下一步'])
@@ -61,4 +68,7 @@ def show(parent, database):
     row.addWidget(button('打开回执目录', lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(export_receipts.directory(database))))))
     row.addWidget(button('关闭', dialog.accept));layout.addLayout(row)
     choices.currentIndexChanged.connect(lambda _:state.update(review=None))
+    if task_id is not None:
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, dialog, refresh)
     dialog.exec()

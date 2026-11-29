@@ -47,11 +47,12 @@ def is_active(db, oid, warehouse):
     return value is None or value['state']=='active'
 
 
-def project(payload, warehouse):
+def project(payload, warehouse, *, rows=None):
     import archive_orders as archive
     from result_semantics import summarize
     result=payload['result']
-    rows=[row for row in result['rows'] if archive.warehouse(row)==warehouse]
+    if rows is None:
+        rows=[row for row in result['rows'] if archive.warehouse(row)==warehouse]
     selected={row['E'] for row in rows}
     scoped={**result,'rows':rows,'summary':summarize(rows)}
     for name in ('must_list_audit','allocation_audit'):

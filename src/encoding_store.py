@@ -298,6 +298,36 @@ class Store:
             self.index[key] = (size, start, length, packed_hash.digest())
         return key, size
 
+    def ingest(self, pipe, packed, cancel):
+        from runtime_support import checkpoint
+        for key, size, length, expected in packed:
+            if length <= 0 or size <= 0:
+                raise ValueError('第二路签发编码块长度无效')
+            existing = self.index.get(key)
+            if existing and existing[0] != size:
+                raise ValueError('第二路签发编码块原文长度冲突')
+            start = self.file.seek(0, 2)
+            digest = hashlib.sha256()
+            remaining = length
+            while remaining:
+                checkpoint(cancel)
+                part = pipe.recv_bytes(BUFFER)
+                if not part or len(part) > remaining:
+                    raise ValueError('第二路签发编码块不完整')
+                digest.update(part)
+                if existing is None:
+                    self._write(part)
+                remaining -= len(part)
+            if digest.digest() != expected:
+                raise ValueError('第二路签发编码块校验失败')
+            if existing is None:
+                self.index[key] = size, start, length, expected
+                self.raw_bytes += size
+                self.largest = max(self.largest, size)
+                self.largest_packed = max(self.largest_packed, length)
+            else:
+                self.reused += 1
+
     def raw(self,key):
         """Bounded decompression for hashes of already encoded business views."""
         decoder=zlib.decompressobj();h=hashlib.sha256();size=0

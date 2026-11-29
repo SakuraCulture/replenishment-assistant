@@ -43,7 +43,7 @@ def _signed_parts(profile, rows, needs_legacy):
     return parts
 
 
-def read(path, cache, request, cancel=None, progress=lambda _: None):
+def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=None):
     start = request.get('from', ''); end = request.get('to', '')
     for value in (start, end):
         if value: date.fromisoformat(value)
@@ -118,20 +118,36 @@ def read(path, cache, request, cancel=None, progress=lambda _: None):
             cached_documents.update((key,(payload,sha)) for key,payload,sha in idx.execute(
                 'SELECT k,payload,sha FROM lifecycle_projection WHERE k IN ('+placeholders+')',keys))
         for n, h in enumerate(selected):
-            needs_legacy=(h['oid'],h['revision']) in legacy_keys
-            checkpoint(cancel); cache_parts=[2,source,h['oid'],h['revision'],h['digest'],needs_legacy]
-            if h.get('warehouse'):cache_parts.extend([h['warehouse'],h.get('snapshot_digest'),h.get('execution_epoch')])
-            k=wr.dumps(cache_parts)
-            hit = idx.execute('SELECT payload,sha FROM lifecycle_projection WHERE k=?', (k,)).fetchone()
-            if hit and hashlib.sha256(hit[0].encode()).hexdigest() == hit[1]: parts = json.loads(hit[0])
+            wh = h.get('warehouse')
+            needs_legacy = ((h['oid'], h['revision']) in legacy_keys and
+                            (not wh or (h['oid'], h['revision'], wh, 'return') not in versions))
+            checkpoint(cancel)
+            if order_kind == 'normal_model' and wh and h.get('snapshot_digest') and not needs_legacy:
+                # The published warehouse head already establishes the scope.
+                # Document-derived status does not need archived product rows.
+                parts = [{'warehouse': wh, 'name': h['name']}]
+                if metrics is not None:
+                    metrics['header_orders'] += 1
             else:
-                result, _, parts = history_snapshot.read(
-                    db, h, lambda profile, rows: _signed_parts(profile, rows, needs_legacy),
-                    managed=bool(h.get('warehouse')), cancel=cancel,
-                )
-                for part in parts:
-                    part['name'] = result['store_name']
-                raw = json.dumps(parts, ensure_ascii=False); idx.execute('INSERT OR REPLACE INTO lifecycle_projection VALUES(?,?,?)', (k, raw, hashlib.sha256(raw.encode()).hexdigest()))
+                cache_parts = [2, source, h['oid'], h['revision'], h['digest'], needs_legacy]
+                if wh:
+                    cache_parts.extend([wh, h.get('snapshot_digest'), h.get('execution_epoch')])
+                k = wr.dumps(cache_parts)
+                hit = idx.execute('SELECT payload,sha FROM lifecycle_projection WHERE k=?', (k,)).fetchone()
+                if hit and hashlib.sha256(hit[0].encode()).hexdigest() == hit[1]:
+                    parts = json.loads(hit[0])
+                else:
+                    if metrics is not None:
+                        metrics['snapshot_decodes'] += 1
+                    result, _, parts = history_snapshot.read(
+                        db, h, lambda profile, rows: _signed_parts(profile, rows, needs_legacy),
+                        managed=bool(wh), cancel=cancel,
+                    )
+                    for part in parts:
+                        part['name'] = result['store_name']
+                    raw = json.dumps(parts, ensure_ascii=False)
+                    idx.execute('INSERT OR REPLACE INTO lifecycle_projection VALUES(?,?,?)',
+                                (k, raw, hashlib.sha256(raw.encode()).hexdigest()))
             for part in parts:
                 wh = part['warehouse']; vis = visibility.get((h['oid'], wh), {})
                 if vis.get('deleted'): continue
