@@ -49,8 +49,11 @@ export async function recoverExportReceipt({state,adapter,run,attempt,code}){
   const otherClaim=state.db.prepare("SELECT 1 FROM attempts WHERE tenant_key=? AND task_id=? AND id<>? UNION ALL SELECT 1 FROM imported_pending WHERE tenant_key=? AND json_extract(payload,'$.taskId')=? LIMIT 1");
   const possible=candidates.filter(row=>!baselineIds.has(row.taskId)&&!otherClaim.get(key,row.taskId,attempt.id,key,row.taskId)&&
     (!row.scope||row.scope.buyerWarehouseCodeList.includes(attempt.buyerWarehouseCode)));
-  if(possible.length!==1||possible[0].scope?.buyerWarehouseCodeList.length!==1||possible[0].scope.extraKeys.length)
-    fail('SUBMISSION_UNKNOWN','历史记录尚未核对到唯一、范围一致的原任务，继续保留待核',{knownScope:possible.filter(row=>row.scope).length,unknownScope:possible.filter(row=>!row.scope).length});
+  if(possible.length!==1||possible[0].scope?.buyerWarehouseCodeList.length!==1||possible[0].scope.extraKeys.length){
+    const reviewResult=possible.length?'ambiguous':'not_found';
+    const message=possible.length?'历史有候选记录，但无法唯一核实门店或范围':'历史未找到可归属的原任务';
+    fail('SUBMISSION_UNKNOWN',message,{reviewResult,checkedAt:now(),knownScope:possible.filter(row=>row.scope).length,unknownScope:possible.filter(row=>!row.scope).length});
+  }
   const match=possible[0];
   state.recordReceipt({intentId:attempt.id,taskId:match.taskId,code,scope:match.scope,acceptedAt:match.startedAt,observedAt:now(),source:'history'});
   return state.getAttempt(attempt.id);

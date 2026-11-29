@@ -248,7 +248,9 @@ export class AoxiangUI {
           fail('SUBMISSION_UNKNOWN','历史记录分页或时间无法完整核对，保留原导出待核');
         seen.add(id);previous=started;
         if(started>=from&&started<=through&&(task.code||task.taskCode)===code){
-          if(!id.startsWith('GEI@'+code+'@')||!/^GEI@[A-Z0-9-]+@\d{12}@\d+$/.test(id))
+          const nativeNumber=/^\d+$/.test(id);
+          const typedId=id.startsWith('GEI@'+code+'@')&&/^GEI@[A-Z0-9-]+@\d{12}@\d+$/.test(id);
+          if(!nativeNumber&&!typedId)
             fail('SUBMISSION_UNKNOWN','历史记录任务编号无法核实，保留原导出待核');
           candidates.push({taskId:id,scope:historyScope(task.params),startedAt:new Date(started).toISOString()});
         }

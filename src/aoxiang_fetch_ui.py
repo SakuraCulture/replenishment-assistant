@@ -43,6 +43,38 @@ def can_review_row(item, record):
             and item['state'] in {'PAUSED', 'RUNNING', 'INTERRUPTED', 'PENDING'})
 
 
+def review_feedback(item, record, active, selected):
+    error = item.get('error') or {}
+    details = error.get('details') or {}
+    result = details.get('reviewResult')
+    if not selected and not result:
+        return ''
+    if active and selected:
+        if item['state'] == 'PENDING':
+            return '本行已排队，等待浏览器核对。'
+        return PHASES.get(item.get('phase'), '正在核对这个门店的原导出。')
+    checked_at = details.get('checkedAt') or record.get('updated_at')
+    try:
+        checked_time = datetime.fromisoformat(checked_at).astimezone().strftime('%H:%M:%S') if checked_at else ''
+    except (TypeError, ValueError):
+        checked_time = ''
+    completed = f'{checked_time} 核对完成' if checked_time else '核对完成'
+    if item['state'] == 'SUCCEEDED':
+        return completed + '，文件已验收并回填本行。'
+    if item['state'] == 'PAUSED':
+        return '本行核对已暂停，可沿原任务继续。'
+    if not error:
+        return ''
+    if error.get('code') == 'SUBMISSION_UNKNOWN':
+        # Older receipts contain the candidate counts without a result label.
+        if result == 'not_found' or details.get('knownScope') == details.get('unknownScope') == 0:
+            return completed + '，历史未找到可归属的原任务。新增导出 0 次，本行仍待核。'
+        if result == 'ambiguous' or 'knownScope' in details:
+            return completed + '，历史有候选记录，尚无法唯一核实门店或范围。新增导出 0 次。'
+    from readable_ui import failure_message
+    return '本行核对未完成。' + failure_message(str(error.get('code',''))+'：'+str(error.get('message','')))
+
+
 class FetchDialog(ComponentDialog):
     def __init__(self, parent, folder, day, *, client_factory=ProcessClient):
         super().__init__(parent)
@@ -269,6 +301,10 @@ class FetchDialog(ComponentDialog):
             # Display the original local scope without inventing a platform receipt.
             items=[{'warehouse_code':code,'state':'PENDING'} for code in job['command']['scope']['warehouse_codes']]
         names = {i['buyerWarehouseCode']: i['displayName'] for i in job['context']['stores']}
+        selection = record.get('selected_retry') or {}
+        review_indices = set(selection['indices']) if selection.get('review_original') else set()
+        active = job['state'] in ACTIVE
+        review_status = ''
         self.details.setRowCount(len(items))
         for row, item in enumerate(items):
             self.details.setRowHeight(row, 48)
@@ -282,11 +318,18 @@ class FetchDialog(ComponentDialog):
                 values[4] = '接续原平台任务；文件保留原采集时间。' + values[4]
             elif not record and job['state']=='PREPARED':
                 values[4] = '本地请求已登记，平台受理情况尚未核对。可继续核对原任务。'
-            elif job['state'] not in ACTIVE and item['state']=='RUNNING':
+            elif not active and item['state']=='RUNNING':
                 values[1] = '已停止本地取数'
+            selected = item.get('index') in review_indices
+            feedback = review_feedback(item, record, active, selected)
+            if feedback and item['state'] != 'ENDED':
+                values[4] = feedback
+                if selected:
+                    review_status = names[item['warehouse_code']] + ' · ' + feedback
             for column, value in enumerate(values):
                 self.details.setItem(row, column, QTableWidgetItem(str(value)))
-            self.details.item(row,4).setToolTip(str(error) if error else '平台任务编号：'+str(item.get('task_id','尚未取得')))
+            technical = str(error) if error else '平台任务编号：'+str(item.get('task_id') or '尚未取得')
+            self.details.item(row,4).setToolTip(feedback+'\n'+technical if feedback else technical)
             if self.details.columnCount()<6:self.details.setColumnCount(6);self.details.setHorizontalHeaderItem(5,QTableWidgetItem('单项操作'))
             if can_review_row(item, record):
                 b = button('核对并重试', lambda checked=False, command_id=job['id'], sequence=record['sequence'],
@@ -300,13 +343,14 @@ class FetchDialog(ComponentDialog):
         self.progress.setRange(0, max(len(items), 1))
         self.progress.setValue(finished)
         error = job.get('last_error') or record.get('error') or {}
-        if job['state']=='NEEDS_REVIEW':
-            self.last_phase='可在待核门店点「核对并重试」，已验收门店沿用本批结果。'
+        phase_text = review_status or self.last_phase
+        if not review_status and job['state']=='NEEDS_REVIEW':
+            phase_text='可在待核门店点「核对并重试」，已验收门店沿用本批结果。'
         accepted = sum(bool(i.get('task_id')) for i in items)
         self.progress.setFormat('%v / %m 家已处理')
-        self.status.setText(f'{STATES[job["state"]]} · 已受理导出 {accepted} 家 · 已处理 {finished}/{len(items)} 家 · {self.last_phase}' +
-                            (f' · 本窗口已等待 {int(time.monotonic() - self.began)} 秒' if job['state'] in ACTIVE else '') +
-                            (' · '+failure_message(str(error.get('code',''))+'：'+str(error.get('message',''))) if error else ''))
+        self.status.setText(f'{STATES[job["state"]]} · 已受理导出 {accepted} 家 · 已处理 {finished}/{len(items)} 家 · {phase_text}' +
+                            (f' · 本窗口已等待 {int(time.monotonic() - self.began)} 秒' if active else '') +
+                            (' · '+failure_message(str(error.get('code',''))+'：'+str(error.get('message',''))) if error and not review_status else ''))
         self.status.setToolTip(str(error) if error else '')
         if job['state'] == 'ENDED':
             self.status.setText('本次采集已结束，可以重新选择门店获取。已采用文件、草稿和签发数据保留。')
@@ -409,6 +453,13 @@ class FetchDialog(ComponentDialog):
     def review_row(self, command_id, sequence, index):
         if self.worker or self._closing or not self.current or self.current['id'] != command_id:
             return
+        item = self.current['record']['items'][index]
+        name = next(s['displayName'] for s in self.current['context']['stores']
+                    if s['buyerWarehouseCode'] == item['warehouse_code'])
+        self.began = time.monotonic()
+        self.last_phase = ''
+        self.details.item(index, 4).setText('正在核对原导出…')
+        self.status.setText(f'正在核对 {name} 的原导出…')
         retry_id = uuid4().hex
         def operation(progress):
             self.ensure_client()

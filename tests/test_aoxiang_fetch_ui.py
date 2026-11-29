@@ -55,6 +55,14 @@ class FakeClient:
         elif action in ('resume', 'collection.continue'):
             record['sequence'] += 1
             record['state'] = 'RUNNING'
+        elif action == 'collection.review_retry':
+            record['sequence'] += 1
+            record['state'] = 'NEEDS_REVIEW'
+            record['updated_at'] = '2026-11-29T07:05:10.054Z'
+            record['selected_retry'] = {'indices': [params['index']], 'id': params['retry_id'], 'review_original': True}
+            record['items'][params['index']]['error'] = {
+                'code': 'SUBMISSION_UNKNOWN', 'message': '历史未找到可归属的原任务',
+                'details': {'reviewResult': 'not_found', 'checkedAt': record['updated_at'], 'knownScope': 0, 'unknownScope': 0}}
         elif action == 'status' and self.finish:
             # completed fixture must use a newer receipt than pause/resume.
             job = self.jobs.get(command_id)
@@ -191,6 +199,36 @@ class FetchUiTests(unittest.TestCase):
         self.assertEqual(len([a for a,_ in d.client.calls if a=='collection.continue']),1)
         self.assertFalse(any(a in ('resume','retry') for a,_ in d.client.calls))
         self.assertEqual(len([a for a,_ in d.client.calls if a=='reserve']),1)
+
+    def test_inline_review_shows_immediate_and_persisted_result_when_it_finishes_before_poll(self):
+        d = self.dialog
+        d.select_visible()
+        d.start_fetch()
+        self.wait(lambda: d.worker is None and d.current is not None)
+        job = copy.deepcopy(d.current)
+        record = job['record']
+        record['state'] = 'NEEDS_REVIEW'
+        record['sequence'] += 1
+        record['items'][0]['state'] = 'NEEDS_REVIEW'
+        record['items'][1]['state'] = 'SUCCEEDED'
+        sibling = copy.deepcopy(record['items'][1])
+        d.client.records[job['id']] = copy.deepcopy(record)
+        d.jobs.observe(job['id'], record)
+        d.show_job(d.jobs.get(job['id']))
+
+        d.details.cellWidget(0, 5).click()
+        self.assertIn('正在核对', d.status.text())
+        self.assertFalse(d.details.cellWidget(0, 5).isEnabled())
+        self.wait(lambda: d.worker is None)
+        self.assertIn('核对完成', d.status.text())
+        self.assertIn('历史未找到可归属的原任务', d.details.item(0, 4).text())
+        self.assertIn('新增导出 0 次', d.status.text())
+        self.assertEqual(d.current['record']['items'][1], sibling)
+        self.assertTrue(d.details.cellWidget(0, 5).isEnabled())
+        self.assertFalse(d.poll.isActive())
+        d.show_job(d.jobs.get(job['id']))
+        self.assertIn('核对完成', d.status.text())
+        self.assertEqual([params['index'] for action,params in d.client.calls if action=='collection.review_retry'], [0])
 
 
 class AdoptionUiTests(unittest.TestCase):

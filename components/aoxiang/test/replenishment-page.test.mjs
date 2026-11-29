@@ -72,3 +72,21 @@ test('29 个已完成原任务共用六页记录，沿原号逐个读取且不�
   assert.equal(f.byKind('document').length,1);
   assert.deepEqual(f.byKind('export'),[]);
 });
+
+test('核对原历史支持翱象数字任务号，查到后沿原号读取',{timeout:25000},async t=>{
+  const scope={buyerWarehouseCodeList:[yiyuan.buyerWarehouseCode]};
+  const original={...completeTask('12690001'),taskId:12690001,startTime:'2026-11-29 14:40:36',params:JSON.stringify(scope)};
+  const history=[
+    {...completeTask('12690004'),startTime:'2026-11-29 14:42:00'},
+    {...completeTask('12690003'),startTime:'2026-11-29 14:41:12'},
+    original,
+    {...completeTask('12690000'),startTime:'2026-11-29 14:22:00',params:JSON.stringify(scope)},
+  ];
+  const f=await fixture(t,{history:()=>history});
+  const result=await f.ui.originalExportHistory({code:exportCode,from:Date.parse('2026-11-29T06:40:35Z'),
+    through:Date.parse('2026-11-29T06:41:05Z')},merchant);
+  assert.deepEqual(result,[{taskId:'12690001',scope:{...scope,extraKeys:[]},startedAt:'2026-11-29T06:40:36.000Z'}]);
+  assert.equal(String((await f.ui.findTask(result[0].taskId,merchant)).taskId),'12690001');
+  assert.deepEqual(f.byKind('history').map(e=>e.page),[1,2]);
+  assert.deepEqual(f.byKind('export'),[]);
+});

@@ -66,7 +66,9 @@ for(const scenario of ['matched','absent','ambiguous','opaque','unsent','late-co
     };
     const retry={runId:run.id,independent:true,reviewOriginal:true,retryId:'row-retry'};
     if(['absent','ambiguous','opaque'].includes(scenario)){
-      await assert.rejects(()=>coordinator.run({...retry,phase:'submit'}),{code:'SUBMISSION_UNKNOWN'});
+      await assert.rejects(()=>coordinator.run({...retry,phase:'submit'}),error=>
+        error.code==='SUBMISSION_UNKNOWN'&&error.details.reviewResult===(scenario==='absent'?'not_found':'ambiguous')&&
+        Number.isFinite(Date.parse(error.details.checkedAt)));
       assert.equal(c.state.getAttempt(old.id).stage,'SUBMISSION_UNKNOWN');
       assert.equal(c.state.getAttempt(old.id).taskId,null);
       assert.deepEqual(c.counts(),{submits:0,downloads:0});
