@@ -32,6 +32,8 @@ fields[13]='<span>合成°商品 * 10</span><br>';
 fields[17]='￥20.00 ￥0.00';
 const confirmation='<span class="btnImport" onclick="Confirm()">确定导入</span>';
 const listPath='/app/order/order/list.aspx';
+const nativeDialogPath='/epaas-dialog-frame.html';
+const successfulReceipt='成功条数：1，失败条数：0';
 const pages = {
   '/': '<button id="listTab" role="tab" onclick="selectTab(true)" aria-selected="false">订单</button>'+
     '<button id="importTab" role="tab" onclick="selectTab(false)" aria-selected="true">导入订单</button>'+
@@ -55,6 +57,10 @@ const pages = {
     '<script>function Confirm(){parent.importCount++;parent.statusValue="waitconfirm";'+
     'parent.epaasDialogFrame.src="/receipt";parent.epaasDialogFrame.style.zIndex=10;}</script>',
   '/receipt': '<div>成功条数：1，失败条数：0</div><a href="#" onclick="parent.epaasDialogFrame.style.zIndex=-10">关闭</a>',
+  [nativeDialogPath]: '<div id="msg_top" hidden><div id="msg_text">'+successfulReceipt+'</div>'+
+    '<a id="msg_close" href="javascript:void(0)" onclick="setTimeout(()=>{'+
+    'document.querySelector(\'#msg_top\').hidden=true;parent.epaasDialogFrame.style.zIndex=-10;'+
+    'parent.fixtureCloseCount=(parent.fixtureCloseCount||0)+1;},100)">关闭</a></div>',
   '/empty': '<div></div>',
   '/filters': '<input id="so_id">'+
     '<input type="checkbox" id="status_waitconfirm" hidden><label for="status_waitconfirm">已付款待审核</label>'+
@@ -91,7 +97,7 @@ const pages = {
 };
 
 async function openFixture(t,{large=[],split=false,shortShop=false,listBuyer=contact.buyer,
-  detailBuyer=contact.buyer,displayBuyer=contact.buyer,detailOverrides={},rejectImport=false}={}){
+  detailBuyer=contact.buyer,displayBuyer=contact.buyer,detailOverrides={},rejectImport=false,nativeReceipt=null}={}){
   const submittedFormats=[];
   const detailReads=[];
   const listReads=[];
@@ -123,6 +129,15 @@ async function openFixture(t,{large=[],split=false,shortShop=false,listBuyer=con
     let html=pages[url.pathname];
     if (rejectImport&&url.pathname.endsWith('/import_show.aspx')) html=html.replace('parent.statusValue="waitconfirm";','');
     if (rejectImport&&url.pathname==='/receipt') html=html.replace('成功条数：1，失败条数：0','成功条数：0，失败条数：1');
+    if (nativeReceipt&&url.pathname==='/') html=html.replace('src="/empty"','src="'+nativeDialogPath+'"');
+    if (nativeReceipt&&url.pathname.endsWith('/import_show.aspx')) {
+      const text=rejectImport?'成功条数：0，失败条数：1':successfulReceipt;
+      const update=nativeReceipt==='unchanged'?'':'setTimeout(()=>{doc.querySelector("#msg_text").innerHTML='+
+        JSON.stringify(text)+';parent.fixtureReceiptUpdated=true;},350);';
+      html=html.replace('parent.epaasDialogFrame.src="/receipt";parent.epaasDialogFrame.style.zIndex=10;',
+        'const dialog=parent.epaasDialogFrame,doc=dialog.contentDocument;'+
+        'doc.querySelector("#msg_top").hidden=false;dialog.style.zIndex=10;'+update);
+    }
     if (shortShop&&url.pathname===listPath) html=html.replace(shop,'合成简称');
     if (url.pathname===listPath) html=html.replace('<span>'+contact.buyer+'</span>','<span>'+displayBuyer+'</span>');
     if (req.method==='POST') {
@@ -374,6 +389,54 @@ test('an open receipt blocks dispatch and a closed receipt is replaced on the ne
   assert.ok(imported.dispatched,imported.not_sent?.reason);
   assert.equal(imported.receipt.success_count,1);
   assert.equal(await page.evaluate(()=>importCount),1);
+});
+
+test('an identical JST receipt updated in place is closed and reconciled after one submission',
+  {skip:!fs.existsSync(edge),timeout:60000},async t=>{
+  const {page,account,flow}=await openFixture(t,{nativeReceipt:'updated'});
+  const staged=await flow.run('stage_import',{spec},account);
+  const receiptFrame=page.locator('#epaasDialogFrame');
+  const observed=await flow.run('import',{warehouse:wh,permit:staged.permit,online},account);
+  assert.ok(observed.dispatched,observed.not_sent?.reason);
+  assert.equal(observed.receipt.text,successfulReceipt);
+  assert.deepEqual([observed.receipt.success_count,observed.receipt.fail_count],[1,0]);
+  assert.equal(await receiptFrame.getAttribute('src'),nativeDialogPath);
+  assert.deepEqual(await page.evaluate(()=>[importCount,fixtureReceiptUpdated,fixtureCloseCount]),[1,true,1]);
+  assert.equal(await receiptFrame.evaluate(frame=>getComputedStyle(frame).zIndex),'-10');
+
+  const bound={...spec,binding:staged.binding};
+  const found=await flow.run('lookup',{spec:bound,identity_only:true},account);
+  assert.equal(found.internal,'9001');
+  await assert.rejects(flow.run('stage_import',{spec:bound},account),{code:'ORDER_EXISTS'});
+  await assert.rejects(flow.run('import',{warehouse:wh,permit:staged.permit,online},account),{code:'PREVIEW_CHANGED'});
+  assert.equal(await page.evaluate(()=>importCount),1);
+});
+
+test('a reopened old 1/0 without a new message remains unknown and only original-order lookup closes it',
+  {skip:!fs.existsSync(edge),timeout:60000},async t=>{
+  const {page,account,flow}=await openFixture(t,{nativeReceipt:'unchanged'});
+  const staged=await flow.run('stage_import',{spec},account);
+  await assert.rejects(flow.run('import',{warehouse:wh,permit:staged.permit,online},account),
+    {code:'ORDER_IMPORT_RECEIPT_UNKNOWN'});
+  assert.equal(await page.evaluate(()=>window.fixtureCloseCount??0),0);
+  await assert.rejects(flow.run('import',{warehouse:wh,permit:staged.permit,online},account),{code:'PREVIEW_CHANGED'});
+
+  const found=await flow.run('lookup',{spec:{...spec,binding:staged.binding},identity_only:true},account);
+  assert.equal(found.internal,'9001');
+  assert.deepEqual(await page.evaluate(()=>[importCount,fixtureCloseCount]),[1,1]);
+});
+
+test('an unrelated native prompt is left open and never triggers an import',
+  {skip:!fs.existsSync(edge),timeout:60000},async t=>{
+  const {page,account,flow}=await openFixture(t,{nativeReceipt:'updated'});
+  await page.locator('#epaasDialogFrame').evaluate(frame=>{
+    frame.contentDocument.querySelector('#msg_text').textContent='请核实账号权限';
+    frame.contentDocument.querySelector('#msg_top').hidden=false;
+    frame.style.zIndex=10;
+  });
+  await assert.rejects(flow.run('stage_import',{spec},account),{code:'ORDER_PAGE_CHANGED'});
+  assert.deepEqual(await page.evaluate(()=>[importCount,window.fixtureCloseCount??0]),[0,0]);
+  assert.equal(await page.locator('#epaasDialogFrame').evaluate(frame=>getComputedStyle(frame).zIndex),'10');
 });
 
 test('changed preview cannot release the order',{skip:!fs.existsSync(edge),timeout:60000},async t=>{

@@ -9,6 +9,8 @@ const PREVIEW_PATH = '/app/order/import/import_show.aspx';
 const MULTI = 'MultiCommodity';
 const SINGLE = 'SingleCommodity';
 const PREVIEW_LIFETIME = 45000;
+const IMPORT_DIALOG = 'iframe#epaasDialogFrame';
+const IMPORT_MESSAGE = '#msg_top #msg_text';
 const IMPORT_COUNTS = /^成功条数\s*[：:]\s*(\d+)\s*[，,]\s*失败条数\s*[：:]\s*(\d+)$/;
 const same = (a,b) => canonical(a) === canonical(b);
 const displayName = value => String(value || '').trim().replace(/\s+/g,' ');
@@ -34,6 +36,44 @@ async function one(locator, label, code='ORDER_PAGE_CHANGED') {
     fail(code,'未找到唯一'+label);
   }
   return matches;
+}
+
+function importCounts(text) {
+  const match=text.match(IMPORT_COUNTS);
+  const success_count=Number(match?.[1]),fail_count=Number(match?.[2]);
+  if (Number.isSafeInteger(success_count)&&Number.isSafeInteger(fail_count)&&success_count+fail_count===1)
+    return {success_count,fail_count};
+  return null;
+}
+
+async function importDialogOpen(page) {
+  // Epaas retains the iframe behind the workspace when the dialog is closed.
+  return page.locator(IMPORT_DIALOG).filter({visible:true}).evaluateAll(frames=>frames.some(frame=>{
+    const {zIndex}=getComputedStyle(frame);
+    return zIndex==='auto'||Number(zIndex)>=0;
+  }));
+}
+
+async function closeImportReceipt(page, expectedText) {
+  if (!await importDialogOpen(page)) return true;
+  const receipt=page.frameLocator(IMPORT_DIALOG);
+  const native=await receipt.locator(IMPORT_MESSAGE).count()>0;
+  const summary=(native?receipt.locator(IMPORT_MESSAGE):receipt.getByText(IMPORT_COUNTS)).filter({visible:true});
+  if (await summary.count()!==1) return false;
+  const text=(await summary.innerText({timeout:1500})).trim();
+  if (!importCounts(text)||(expectedText!==undefined&&text!==expectedText)) return false;
+  const close=native?receipt.locator('#msg_top #msg_close').filter({hasText:/^\s*关闭\s*$/}):
+    receipt.getByRole('link',{name:'关闭',exact:true});
+  await activateControl(close,{timeout:1500,beforeDispatch:async()=>{
+    if ((await summary.innerText({timeout:1500})).trim()!==text)
+      fail('ORDER_PAGE_CHANGED','网页提示已变化，请先处理当前提示');
+  }});
+  const hidden=await page.waitForFunction(selector=>{
+    const frame=document.querySelector(selector);
+    return !frame||!frame.getClientRects().length||Number(getComputedStyle(frame).zIndex)<0;
+  },IMPORT_DIALOG,{timeout:1500,polling:100});
+  await hidden.dispose().catch(()=>{});
+  return true;
 }
 
 async function chooseShop(frame, name) {
@@ -394,31 +434,44 @@ export class OrderPages {
     // The single preview can show the same native action above and below the table.
     if (![1,2].includes(actions.length) || actions.some(action=>action!=='Confirm()'))
       fail('ORDER_PAGE_CHANGED','未找到可核验的单张订单最终导入控件');
-    const receiptFrame=page.locator('#epaasDialogFrame');
-    // Epaas leaves the dialog iframe behind the workspace while it is closed.
-    const receiptOpen=await receiptFrame.filter({visible:true}).evaluateAll(frames=>frames.some(frame=>{
-      const {zIndex}=getComputedStyle(frame);
-      return zIndex==='auto'||Number(zIndex)>=0;
-    }));
-    if(receiptOpen)
+    if (await importDialogOpen(page))
       fail('ORDER_PAGE_CHANGED','已有平台回执窗口，未发起本次导入');
-    const receipt=page.frameLocator('#epaasDialogFrame');
-    const summaryText=receipt.getByText(IMPORT_COUNTS);
-    const priorReceipt=await receiptFrame.count()===1 && await summaryText.count()>0;
-    const priorFrame=priorReceipt?await (await receiptFrame.elementHandle()).contentFrame():null;
-    const newReceipt=priorFrame? page.waitForEvent('framenavigated',{predicate:frame=>frame===priorFrame,timeout:15000}):null;
-    newReceipt?.catch(()=>{});
-    await activateControl(controls.first(),{
-      beforeDispatch:async()=>{
-        if (staged.reusedPreview&&await previewStamp(preview)!==staged.stamp)
-          fail('PREVIEW_CHANGED','最终导入前原预览页面已变化');
-        const {amount,...scope}=await readPreview(preview,spec);
-        if (!same(scope,staged.evidence)||((spec.import_format===SINGLE||staged.reusedPreview)&&amount!==staged.amount))
-          fail('PREVIEW_CHANGED','最终导入前预览内容已变化');
-        check(signal);
-        beforeClick();
-      }});
-    return {newReceipt,receipt,summaryText};
+    const receiptFrame=page.locator(IMPORT_DIALOG);
+    const summaryText=receiptFrame.contentFrame().getByText(IMPORT_COUNTS);
+    let previous=null,newReceipt=null;
+    try {
+      await activateControl(controls.first(),{
+        beforeDispatch:async()=>{
+          if (staged.reusedPreview&&await previewStamp(preview)!==staged.stamp)
+            fail('PREVIEW_CHANGED','最终导入前原预览页面已变化');
+          const {amount,...scope}=await readPreview(preview,spec);
+          if (!same(scope,staged.evidence)||((spec.import_format===SINGLE||staged.reusedPreview)&&amount!==staged.amount))
+            fail('PREVIEW_CHANGED','最终导入前预览内容已变化');
+          if (await importDialogOpen(page))
+            fail('ORDER_PAGE_CHANGED','已有平台回执窗口，未发起本次导入');
+          previous=await page.evaluateHandle(({frameSelector,messageSelector})=>{
+            const message=document.querySelector(frameSelector)?.contentDocument?.querySelector(messageSelector);
+            return message?{message,child:message.firstChild,text:message.textContent}:null;
+          },{frameSelector:IMPORT_DIALOG,messageSelector:IMPORT_MESSAGE});
+          if (await previous.evaluate(value=>value===null)) {
+            await previous.dispose();
+            previous=null;
+            if (await receiptFrame.count()===1&&await summaryText.count()>0) {
+              const priorFrame=await (await receiptFrame.elementHandle()).contentFrame();
+              if (priorFrame) {
+                newReceipt=page.waitForEvent('framenavigated',{predicate:frame=>frame===priorFrame,timeout:15000});
+                newReceipt.catch(()=>{});
+              }
+            }
+          }
+          check(signal);
+          beforeClick();
+        }});
+      return {previous,newReceipt,summaryText};
+    } catch (error) {
+      await previous?.dispose().catch(()=>{});
+      throw error;
+    }
   }
 
   async finishImport(staged, spec, signal) {
@@ -430,17 +483,50 @@ export class OrderPages {
       if (mayHaveClicked) throw error;
       fail('ORDER_IMPORT_NOT_DISPATCHED',error instanceof CatalogError ? error.message : '最终导入页面未就绪');
     }
-    const {newReceipt,receipt,summaryText}=response;
-    if(newReceipt)await newReceipt.catch(()=>fail('ORDER_IMPORT_RECEIPT_UNKNOWN','未读到本次导入的新回执，请核对原线上单号'));
-    const summary=await one(summaryText,'本次导入回执','ORDER_IMPORT_RECEIPT_UNKNOWN');
-    const text=(await summary.innerText()).trim(),match=text.match(IMPORT_COUNTS);
-    const success_count=Number(match?.[1]),fail_count=Number(match?.[2]);
-    if(!Number.isSafeInteger(success_count)||!Number.isSafeInteger(fail_count)||success_count+fail_count!==1)
+    const {previous,newReceipt,summaryText}=response;
+    let text;
+    if (previous) {
+      try {
+        const current=await staged.page.waitForFunction(({previous,frameSelector,messageSelector,pattern})=>{
+          const iframe=document.querySelector(frameSelector);
+          if (!iframe?.getClientRects().length||Number(getComputedStyle(iframe).zIndex)<0) return false;
+          const message=iframe.contentDocument?.querySelector(messageSelector);
+          if (!message?.getClientRects().length) return false;
+          // Epaas rewrites the message HTML in place even when two receipts both say 1/0.
+          if (message===previous.message&&message.firstChild===previous.child&&message.textContent===previous.text) return false;
+          const text=message.innerText.trim();
+          return new RegExp(pattern).test(text)&&text;
+        },{previous,frameSelector:IMPORT_DIALOG,messageSelector:IMPORT_MESSAGE,pattern:IMPORT_COUNTS.source},
+        {timeout:15000,polling:100});
+        try { text=await current.jsonValue(); }
+        finally { await current.dispose().catch(()=>{}); }
+      } catch {
+        fail('ORDER_IMPORT_RECEIPT_UNKNOWN','未读到本次导入的新回执，请核对原线上单号');
+      } finally {
+        await previous.dispose().catch(()=>{});
+      }
+    } else {
+      if (newReceipt) await newReceipt.catch(()=>fail('ORDER_IMPORT_RECEIPT_UNKNOWN','未读到本次导入的新回执，请核对原线上单号'));
+      const summary=await one(summaryText,'本次导入回执','ORDER_IMPORT_RECEIPT_UNKNOWN');
+      if (!await importDialogOpen(staged.page))
+        fail('ORDER_IMPORT_RECEIPT_UNKNOWN','未显示本次导入的新回执，请核对原线上单号');
+      text=(await summary.innerText()).trim();
+    }
+    const counts=importCounts(text);
+    if (!counts)
       fail('ORDER_IMPORT_RECEIPT_UNKNOWN','聚水潭回执张数与本次单张导入不符，请核对原线上单号');
-    const result={success_count,fail_count,text,observed_at:new Date().toISOString()};
-    const close=receipt.getByRole('link',{name:'关闭',exact:true}).filter({visible:true});
-    if(await close.count()===1)await activateControl(close).catch(()=>{});
+    const result={...counts,text,observed_at:new Date().toISOString()};
+    // Retain the verified receipt even if the browser cannot dismiss its dialog.
+    await closeImportReceipt(staged.page,text).catch(()=>false);
     return result;
+  }
+
+  async dismissImportReceipt(page) {
+    const closed=await closeImportReceipt(page).catch(error=>{
+      if (browserFault(error,page)==='connection') throw error;
+      return false;
+    });
+    if (!closed) fail('ORDER_PAGE_CHANGED','聚水潭有提示窗口未关闭，请处理网页提示后再按原线上单号核对');
   }
 
   async finishAudit(staged, spec, signal) {
@@ -497,6 +583,8 @@ export class OrderFlow {
       : await this.driver.query(page,account);
     if (scope.coid!==account.expectedCoid||scope.uid!==account.expectedUid||scope.company!==account.expectedCompany)
       fail('ACCOUNT_CHANGED','浏览器企业或用户身份与原仓账号不同');
+    check(signal);
+    await this.pages.dismissImportReceipt?.(page);
     check(signal);
     const scoped={warehouse:spec.warehouse,shop:spec.shop,company:scope.company,
       coid:scope.coid,uid:scope.uid,version:account.bindingVersion};
