@@ -145,9 +145,15 @@ def summary(receipt):
     parts.append('可到“订单跟踪 → 导出任务与恢复”查看逐文件结果，按原修订补导出。任务 ' + receipt['id'])
     return '\n'.join(parts)
 
+def finished_file(item):
+    if item.get('state') == '已恢复':
+        return bool((item.get('recovered') or {}).get('sha256'))
+    return item.get('state') == '已完成' and bool(item.get('sha256'))
+
+
 def progress_summary(receipt):
     files = receipt.get('files', ())
-    completed = [f for f in files if f.get('state') == '已完成' and f.get('sha256')]
+    completed = [item for item in files if finished_file(item)]
     # Unattempted files after interruption stay recoverable and visible.
     failed = (len(files) - len(completed) if receipt.get('failure') else
               sum(f.get('state') == '未完成' for f in files))

@@ -122,17 +122,31 @@ class SigningFooter(QWidget):
         self.results.setEnabled(True)
         self.folder.setEnabled(bool(receipt.get('files')))
 
+    def refresh_receipt(self):
+        from export_recovery import load
+        if self.receipt and self.receipt.get('id'):
+            try:
+                receipt = load(self.host.work_repository.path, self.receipt['id'])
+            except (OSError, ValueError):
+                return self.receipt
+            self.update_receipt(receipt)
+        return self.receipt
+
     def show_result(self):
-        if self.receipt:
-            issue_result(self.host, self.receipt)
+        receipt = self.refresh_receipt()
+        if receipt:
+            issue_result(self.host, receipt)
 
     def open_folder(self):
         from pathlib import Path
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QDesktopServices
-        file = next((f for f in self.receipt['files'] if f.get('path')), None)
-        if file:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(file['path']).parent)))
+        files = self.receipt['files']
+        path = next((f['recovered']['path'] for f in files if f.get('recovered', {}).get('path')), None)
+        if not path:
+            path = next((f['path'] for f in files if f.get('path')), None)
+        if path:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent)))
 
 
 def signing_export_summary(receipt):
@@ -145,39 +159,55 @@ def issue_result(host, receipt):
     from PySide6.QtWidgets import QDialog, QPlainTextEdit
     from table_readability import fit_window
     from business_ui import grid
+    from export_receipts import finished_file
     dialog = QDialog(host)
     dialog.setWindowTitle('签发与导出结果')
     fit_window(dialog, 1120, 645)
     layout = QVBoxLayout(dialog)
-    layout.addWidget(label(signing_export_summary(receipt), 'section'))
-    rows = []
-    reason = (receipt.get('failure') or {}).get('reason', '')
-    for file in receipt.get('files', []):
-        head = file.get('head') or {}
-        revision = head.get('revision')
-        error = file.get('error') or (reason if file.get('state') != '已完成' else '')
-        rows.append([file['warehouse'], head.get('number', '原签发身份待核'),
-                     f'V{revision:03d}' if revision else '', file['state'], file['path'], error or file.get('stage', '')])
-    table, _ = grid(dialog, ['仓', '完整补货单号', '修订', '文件状态', '保存路径', '原因或阶段'], rows)
+    heading = label('', 'section')
+    layout.addWidget(heading)
+    table, model = grid(dialog, ['仓', '完整补货单号', '修订', '文件状态', '保存路径', '原因或阶段'])
     for col, width in enumerate((90, 275, 65, 105, 345, 380)):
         table.setColumnWidth(col, width)
     layout.addWidget(table, 1)
-    notes = '\n'.join(dict.fromkeys([receipt.get('signature', ''), *receipt.get('warnings', [])])).strip()
-    detail = QPlainTextEdit(notes)
+    notes = ''
+    detail = QPlainTextEdit()
     detail.setReadOnly(True)
     detail.setFixedHeight(92)
     layout.addWidget(detail)
     def picked(index):
-        data = rows[index.row()]
+        data = model.rows[index.row()]
         detail.setPlainText('\n'.join([data[1], data[4], data[5], notes]).strip())
     table.clicked.connect(picked)
     row = QHBoxLayout()
     row.addWidget(button('打开导出目录', host.signing_footer.open_folder))
-    if receipt.get('id') and any(f.get('state') != '已完成' for f in receipt.get('files', [])):
-        def retry():
-            import export_recovery_ui
-            export_recovery_ui.show(dialog, host.work_repository.path, task_id=receipt['id'])
-        row.addWidget(button('按原签发记录重试', retry))
+    def refresh(current):
+        nonlocal notes
+        reason = (current.get('failure') or {}).get('reason', '')
+        rows = []
+        for file in current.get('files', []):
+            head = file.get('head') or {}
+            revision = head.get('revision')
+            recovered = (file.get('recovered') or {}).get('path')
+            error = file.get('error') or (reason if not finished_file(file) else '')
+            if recovered and file.get('error'):
+                error += '\n原路径 ' + file['path']
+            rows.append([file['warehouse'], head.get('number', '原签发身份待核'),
+                         f'V{revision:03d}' if revision else '', file['state'],
+                         recovered or file['path'], error or file.get('stage', '')])
+        model.replace(rows)
+        heading.setText(signing_export_summary(current))
+        notes = '\n'.join(dict.fromkeys([current.get('signature', ''), *current.get('warnings', [])])).strip()
+        detail.setPlainText(notes)
+        retry_button.setVisible(bool(current.get('id') and any(not finished_file(f) for f in current.get('files', []))))
+
+    def retry():
+        import export_recovery_ui
+        export_recovery_ui.show(dialog, host.work_repository.path, task_id=receipt['id'])
+        refresh(host.signing_footer.refresh_receipt() or receipt)
+    retry_button = button('按原签发记录重试', retry)
+    row.addWidget(retry_button)
+    refresh(receipt)
     def current_orders():
         dialog.accept()
         if hasattr(host, 'job_day'):

@@ -5,6 +5,7 @@ import time
 import unittest
 from datetime import date, datetime
 from pathlib import Path
+from queue import SimpleQueue
 
 import draft_spool
 import normal_delivery
@@ -15,7 +16,7 @@ from encoding_store import Store
 from runtime_support import Cancelled
 from signing_memory_fixture import fixture
 from work_failures import WorkFailure
-from work_transfer import send_tree
+from work_transfer import receive_tree, send_tree
 
 
 def fail_expansion(connection, database, cancel):
@@ -45,6 +46,32 @@ class DraftSpoolTests(unittest.TestCase):
 
     def private_files(self):
         return list(self.work.path.parent.glob('.encoding-cache/*.tmp'))
+
+    def test_restored_draft_reuses_equal_text_across_frames(self):
+        class LocalPipe:
+            def __init__(self):
+                self.frames = SimpleQueue()
+
+            def send_bytes(self, frame):
+                self.frames.put(frame)
+
+            def poll(self, _):
+                return not self.frames.empty()
+
+            def recv_bytes(self):
+                return self.frames.get_nowait()
+
+        original = {'rows': [
+            {'sku': '重复商品条码'.encode().decode(), 'meta': (i, str(i), bool(i), None)}
+            for i in range(330)
+        ]}
+        pipe = LocalPipe()
+        send_tree(pipe, original)
+        restored, metrics = receive_tree(pipe, share_text=True)
+        self.assertGreater(metrics['frames'], 4)
+        self.assertEqual(restored, original)
+        self.assertEqual(list(restored['rows'][0]), ['sku', 'meta'])
+        self.assertIs(restored['rows'][0]['sku'], restored['rows'][299]['sku'])
 
     def test_staged_nested_values_match_canonical_snapshot_and_manifest(self):
         # Force the sender to subdivide a single large record as well as

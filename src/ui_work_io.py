@@ -121,7 +121,7 @@ class Session:
                     state['phase']='receiving';report('正在接收作业结果…')
                     result=receive_tree(self.connection,None if self.writing else self.cancel,
                                         lambda n:report(f'正在接收数据：已接收 {n:,} 个数据块（总量未预扫描）'),
-                                        alive=self.process.is_alive,activity=activity)[0]
+                                        alive=self.process.is_alive,activity=activity,share_text=operation=='load')[0]
                     self.writing=False
                     return result
                 else:raise TransferClosed('作业处理进程返回未知消息')

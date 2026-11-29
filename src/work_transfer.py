@@ -74,8 +74,37 @@ def send_tree(connection,value,cancel=None,progress=lambda count:None,*,consume=
     frame(('end',{'frames':frames,'largest_frame':largest}));return {'frames':frames,'largest_frame':largest}
 
 
-def receive_tree(connection,cancel=None,progress=lambda count:None,*,alive=None,activity=None):
+class _SharedText:
+    """Reuse bounded immutable strings across draft frames; preserve value types."""
+    def __init__(self):
+        self.values = {}
+
+    def value(self, item):
+        kind = type(item)
+        if kind is str:
+            if len(item) < 2 or len(item) > 512:
+                return item
+            prior = self.values.get(item)
+            if prior is not None:
+                return prior
+            if len(self.values) < 262_144:
+                self.values[item] = item
+        elif kind is dict:
+            for key, child in item.items():
+                if type(child) in (str, dict, list, tuple):
+                    item[key] = self.value(child)
+        elif kind is list:
+            for index, child in enumerate(item):
+                if type(child) in (str, dict, list, tuple):
+                    item[index] = self.value(child)
+        elif kind is tuple:
+            return tuple(self.value(child) for child in item)
+        return item
+
+
+def receive_tree(connection,cancel=None,progress=lambda count:None,*,alive=None,activity=None,share_text=False):
     references={};root=None;seen_root=False;frames=0
+    text = _SharedText() if share_text else None
     def reference(v):
         if v.number not in references:references[v.number]=[] if v.kind=='list' else {}
         return references[v.number]
@@ -88,6 +117,8 @@ def receive_tree(connection,cancel=None,progress=lambda count:None,*,alive=None,
         raw=connection.recv_bytes()
         if activity is not None:activity()
         message=pickle.loads(raw);frames+=1
+        if text is not None:
+            message = text.value(message)
         if message[0]=='root':
             if seen_root:raise ValueError('快照传输重复起点')
             root=resolve(message[1]);seen_root=True
