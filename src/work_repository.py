@@ -110,11 +110,11 @@ class Repository:
             return record(db,before,values,action)
     def list_jobs(self):
         with closing(self.connect()) as db:return [{'day':d,'revision':r,'digest':h,'saved':t,'summary':loads(s)} for d,r,h,t,s in db.execute('SELECT day,revision,digest,saved,summary FROM jobs ORDER BY day DESC')]
-    def get_job(self,day,*,paths=None,progress=lambda _:None):
+    def get_job(self,day,*,paths=None,progress=lambda _:None,bounded=False):
         with closing(self.connect()) as db:
             row=db.execute('SELECT revision,digest,saved,summary,payload FROM jobs WHERE day=?',(day,)).fetchone()
             if not row:return None
-            payload=chunks.load(row[4],db,expected=row[1],paths=paths,progress=progress)
+            payload=chunks.load(row[4],db,expected=row[1],paths=paths,progress=progress,bounded=bounded)
         return {'day':day,'revision':row[0],'digest':row[1],'saved':row[2],'summary':loads(row[3]),'payload':payload}
     def known_chunks(self):
         with closing(self.connect()) as db:return chunks.known(db)

@@ -208,7 +208,11 @@ def serve(connection,path,cancel):
                     from storage_maintenance import backup
                     result=backup(path,arguments['destination'],progress,cancel)
                 elif op in ('load','copy_config'):
-                    with stage('读取并校验作业快照',progress):result=ro.get_job(arguments,paths=[('store_presets',),('store_ui',),('active_plan',)] if op=='copy_config' else None,progress=progress)
+                    paths = [('store_presets',), ('store_ui',), ('active_plan',)] if op=='copy_config' else None
+                    # Resuming a sizable saved day must not allocate both the
+                    # full canonical JSON document and all decoded work rows.
+                    with stage('读取并校验作业快照',progress):
+                        result=ro.get_job(arguments, paths=paths, progress=progress, bounded=op=='load')
                     if op=='copy_config' and result:result={k:result['payload'].get((k,)) for k in ('store_presets','store_ui','active_plan')}
                 else:raise ValueError('未知作业操作')
                 if not writing:checkpoint(cancel)
