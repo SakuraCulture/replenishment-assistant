@@ -87,17 +87,20 @@ function listingTotals(candidate){
 }
 
 export function evidenceFromPurchaseList(p,task,candidate,query,createdDay){
-  const id=candidate.supplyOrderId;
+  const id=candidate.supplyOrderId,observed=query?.identity;
+  if(observed&&!sameIdentity(observed,p.identity))
+    fail('WRONG_IDENTITY','采购列表账号或商家与原导入任务不一致，保留原任务待核');
   if(!/^PO\d{18}$/.test(id)||candidate.orderType!=='3'||candidate.status!=='0'||
     !isEmpty(candidate.outOrderId)||!isEmpty(candidate.executionMainOrderId)||
-    !sameIdentity(query?.identity,p.identity)||query?.warehouseCode!==p.basis.store||
+    !observed||query.warehouseCode!==p.basis.store||
     !Array.isArray(query.orderIds)||query.orderIds.filter(value=>value===id).length!==1||
     !Number.isFinite(Date.parse(query.observedAt)))
     fail('PURCHASE_LIST_PROOF_INCOMPLETE','缺少本次采购列表的单号、店仓或状态凭据');
   const totals=listingTotals(candidate);
   if(purchaseSkuCount(query.orderSkuCounts?.[id])!==Number(totals.skuCount))
     fail('PURCHASE_LIST_PROOF_INCOMPLETE','列表查询与原采购单的商品款数不一致');
-  return {proofSource:PURCHASE_LIST_SOURCE,createdDay,identity:query.identity,task,candidates:[id],
+  const {accountId,merchantCode}=observed;
+  return {proofSource:PURCHASE_LIST_SOURCE,createdDay,identity:{accountId,merchantCode},task,candidates:[id],
     listingStatus:candidate.status,observedAt:query.observedAt,
     main:{orderId:id,store:candidate.buyerWarehouseCode,supplier:candidate.sellerMerchantCode,
       status:'待提交',...totals,externalOrderId:candidate.outOrderId??'',marker:candidate.buyerMessage}};

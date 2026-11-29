@@ -6,8 +6,8 @@ import test from 'node:test';
 import {sha256} from '../src/common.mjs';
 import {PurchaseCreateService} from '../src/purchase-create-service.mjs';
 import {PurchaseReceiptService} from '../src/purchase-receipt-service.mjs';
-import {checkCreatedPurchase,IMPORT_CODE,PURCHASE_DETAIL_SOURCE} from '../src/purchase-create-contract.mjs';
-import {evidenceFromPurchaseDetail,readPurchaseDetailPage} from '../src/purchase-detail-proof.mjs';
+import {checkCreatedPurchase,IMPORT_CODE,PURCHASE_DETAIL_SOURCE,PURCHASE_LIST_SOURCE} from '../src/purchase-create-contract.mjs';
+import {evidenceFromPurchaseDetail,evidenceFromPurchaseList,readPurchaseDetailPage} from '../src/purchase-detail-proof.mjs';
 import {PurchaseUI} from '../src/purchase-ui.mjs';
 import {purchaseScopeHash} from '../src/purchase-contract.mjs';
 
@@ -30,6 +30,23 @@ function draft(){
     unitType:'INVENTORY',unit:'对',inventoryUnit:'对',count:r.quantity,priceInInventoryUnit:i?'120':'40',renderPrice:i?'360':'80'}));
   return {p,receipt,task,listing,detail:{main,rows}};
 }
+
+test('list proof normalizes the browser identity and distinguishes the wrong account or merchant from import failure',()=>{
+  const {p,receipt,task,listing}=draft();
+  const observed={...p.identity,userId:'session-user',displayName:'合成商家'};
+  const query={identity:observed,warehouseCode:p.basis.store,orderIds:[orderId],
+    orderSkuCounts:{[orderId]:2},observedAt:createdDay+'T03:23:00Z'};
+  const proof={...evidenceFromPurchaseList(p,task,listing,query,createdDay),
+    files:[{source:PURCHASE_LIST_SOURCE,file:'list.json',sha256:'c'.repeat(64)}]};
+  assert.deepEqual(proof.identity,p.identity);
+  assert.equal(checkCreatedPurchase(p,receipt,proof).orderId,orderId);
+  for(const key of ['accountId','merchantCode']){
+    const identity={...observed,[key]:'unrelated'};
+    assert.throws(()=>evidenceFromPurchaseList(p,task,listing,{...query,identity},createdDay),{code:'WRONG_IDENTITY'});
+    assert.throws(()=>checkCreatedPurchase(p,receipt,{...proof,identity:{...p.identity,[key]:'unrelated'}}),{code:'WRONG_IDENTITY'});
+  }
+  assert.throws(()=>checkCreatedPurchase(p,receipt,{...proof,task:{...task,status:'PENDING'}}),{code:'PURCHASE_TASK_NOT_COMPLETE'});
+});
 
 test('detail evidence compares cents, base quantities and SKU identity exactly',()=>{
   const {p,receipt,task,listing,detail}=draft();

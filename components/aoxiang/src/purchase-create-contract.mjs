@@ -73,7 +73,9 @@ export function checkImportReceipt(p,r){
 // A marker or a similar amount alone is never sufficient to bind a platform order.
 export function checkCreatedPurchase(p,receipt,e,{originalUnits}={}){
   checkImportReceipt(p,receipt);
-  if(!e||canonical(e.identity)!==canonical(p.identity)||e.task?.taskId!==receipt.taskId||e.task?.code!==IMPORT_CODE||e.task?.status!=='FINISHED'||countValue(e.task.failCount)!==0||countValue(e.task.successCount)!==p.rows.length)fail('PURCHASE_TASK_NOT_COMPLETE','原导入任务尚未核实全量成功，不绑定采购单');
+  if(e&&canonical(e.identity)!==canonical(p.identity))
+    fail('WRONG_IDENTITY','采购核对凭据的账号或商家与原导入任务不一致，保留原任务待核');
+  if(!e||e.task?.taskId!==receipt.taskId||e.task?.code!==IMPORT_CODE||e.task?.status!=='FINISHED'||countValue(e.task.failCount)!==0||countValue(e.task.successCount)!==p.rows.length)fail('PURCHASE_TASK_NOT_COMPLETE','原导入任务尚未核实全量成功，不绑定采购单');
   const status=e.main?.status;
   if(!['待提交','待入库','部分入库','已作废'].includes(status))fail('PURCHASE_STATUS_UNSUPPORTED','原采购单当前状态不在自动关联范围，请核对平台原单',{status});
   // A void is a verified historical association, never a successful new purchase

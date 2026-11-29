@@ -87,8 +87,8 @@ test('accepted Excel import resumes with one task read and one list read, and th
     queryCreateOrders:async request=>{
       calls.push('read list');
       assert.equal(request.buyerWarehouseCode,p.basis.store);
-      return {query:{identity:p.identity,warehouseCode:p.basis.store,orderIds:[orderId],
-        orderSkuCounts:{[orderId]:2},observedAt:day+'T03:23:00Z'},
+      return {query:{identity:{...p.identity,userId:'browser-user',displayName:'合成登录商家'},
+        warehouseCode:p.basis.store,orderIds:[orderId],orderSkuCounts:{[orderId]:2},observedAt:day+'T03:23:00Z'},
       rows:[{supplyOrderId:orderId,buyerWarehouseCode:p.basis.store,sellerMerchantCode:p.supplierCode,
         buyerMessage:p.note,orderType:'3',status:'0',gmtCreate:String(Date.parse(day+'T11:22:33+08:00')),
         totalSku:'2',count:'5',totalPrice:'300',outOrderId:null,executionMainOrderId:null}]};
@@ -121,6 +121,7 @@ test('accepted Excel import resumes with one task read and one list read, and th
   assert.equal(bound.binding.createdDay,day);
   assert.equal(bound.receipt.importRequests,1);
   assert.equal(bound.evidence.rows,undefined);
+  assert.deepEqual(bound.evidence.identity,p.identity);
   assert.deepEqual(calls,['upload','read task','read list']);
   const [manifest]=bound.binding.files;
   assert.equal(manifest.source,PURCHASE_LIST_SOURCE);
