@@ -158,8 +158,8 @@ def save_review(path, head, expected, decision, reviewer, basis, progress=lambda
         payment, case = context['payment'], context['case']
         version, digest = (payment['version'], payment['digest']) if payment else (None,None)
         if decision != 'stop':
-            if not payment or payment['payload'].get('pending'):
-                raise ValueError('请先在付款核对确认有效的正式付款')
+            from aoxiang_payment_preflight import require_payment
+            require_payment(head, payment, cancel=cancel)
             unchanged = (version,digest) == (case['payment_version'],case['payment_digest'])
             if unchanged != (decision == 'reuse'):
                 raise ValueError('沿用原款须选择原付款版本，更正须先在付款核对保存更正版本')

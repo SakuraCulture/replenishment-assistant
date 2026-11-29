@@ -43,8 +43,10 @@ def payment_row_status(payment, cancel=None):
         if not quantity and amount is not None and Decimal(amount) != 0:
             return 'PAYMENT_PENDING', f'商品 {sku} 的付款数量为0但金额不为0，请核对本次付款单。'
         if quantity:
-            if amount is None or row.get('currency', '') not in ('', 'CNY', '人民币', 'RMB'):
-                return 'PAYMENT_PENDING', f'商品 {sku} 的实付金额或人民币币种待核，请核对本次付款单。'
+            if amount is None:
+                return 'PAYMENT_PENDING', f'商品 {sku} 缺少实付金额，请核对本次付款单。'
+            if row.get('currency', '') not in ('', 'CNY', '人民币', 'RMB'):
+                return 'PAYMENT_PENDING', f'商品 {sku} 的实付币种待核，采购模板按人民币计价。'
             positive = True
     if not positive:
         return 'PAYMENT_ZERO_QUANTITY', '正式付款数量为零，无需生成采购预览。'

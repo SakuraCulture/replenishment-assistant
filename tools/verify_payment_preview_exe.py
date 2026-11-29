@@ -28,7 +28,7 @@ def markers(out):
     write(out/'synthetic.json', {'synthetic':True, 'live_platform':False})
 
 
-def payment_fixture(out):
+def payment_fixture(out, component, *, cancelled_payment=False):
     import openpyxl
     import lifecycle_io as io
     import normal_orders as normal
@@ -62,10 +62,35 @@ def payment_fixture(out):
     book.save(out/'payment.xlsx')
     book.close()
 
+    corrected = None
+    if cancelled_payment:
+        import jst_cancellation
+        import jst_order_store
+        from jst_order_layout_smoke import guard_stock_database
+
+        f.save('payment', [{'付款单商品数量': 5, '实际金额': 10}])
+        with closing(work.connect()) as db, db:
+            lifecycle.flow.schema(db)
+            db.execute('INSERT INTO lifecycle_routes VALUES(?,?,2)', (hb['oid'], hb['revision']))
+            for head, suffix in ((hb, 'HB'), (sd, 'SD')):
+                jst_cancellation.record(db, dict(stage='CANCELLED', internal='OFFLINE-'+suffix,
+                    gid='OFFLINE-GEN-'+suffix, online='OFFLINE-ORIGINAL-'+suffix, payload={'head': head}))
+        f.save('payment', [{'付款单商品数量': 7, '实际金额': 12.25}])
+        f.h = sd
+        f.save('payment', [{'供货仓': '山东仓', '商品编码': '0002', '付款单商品数量': None, '实际金额': 3}])
+        with closing(wr.read_connection(work.path)) as db:
+            payment = lifecycle.current(db, hb, 'payment')
+            assert payment['version'] == 2 and payment['payload']['pending']
+            assert not lifecycle.current(db, hb, 'return') and not lifecycle.current(db, hb, 'operations')
+            assert not jst_order_store.active(db, hb)
+        corrected = dict(incomplete=sd['number'], version=payment['version'], digest=payment['digest'],
+                         quantity='7', amount='12.25', original='OFFLINE-ORIGINAL-HB',
+                         writer=guard_stock_database(work.path, 'host'))
+
     stores = [('T','测试店')]
     with closing(work.connect()) as db, db:
         lifecycle.schema(db)
-        for n in range(190):
+        for n in range(0 if cancelled_payment else 190):
             store=f'Q{n:03d}'
             oid='offline-paid-'+store
             frozen=copy.deepcopy(payload)
@@ -88,9 +113,8 @@ def payment_fixture(out):
     Directory(folder).save_suppliers({'河北仓':'2078246','山东仓':'ZXC2025'})
     markers(out)
 
-    component = ROOT/'components'/'aoxiang'
     template = out/'offline-template.xlsx'
-    shutil.copyfile(component/'test/fixtures/purchase-import-template.xlsx',template)
+    shutil.copyfile(ROOT/'components/aoxiang/test/fixtures/purchase-import-template.xlsx',template)
     targets = out/'offline-targets.json'
     write(targets,[{'buyerWarehouseCode':store,'displayName':name,'operatingStores':[],
                     'mappingSource':'offline-fixture','mappingVerifiedAt':'2026-11-02T00:00:00Z'} for store,name in stores])
@@ -115,7 +139,8 @@ console.log(JSON.stringify({...await inspectPurchaseTemplate(template), contract
                    attemptId='offline-fixture',importSubmissions=0,uiProductLimit=None,source='isolated fixture')
     atomic_json(receipt['recordFile'],receipt)
     atomic_json(receipt['latestFile'],receipt)
-    write(out/'fixture.json',{'paid':hb['number'],'bulk_selected':['BH-Q000-HB','BH-Q189-HB'],'template':receipt})
+    write(out/'fixture.json',{'paid':hb['number'],'bulk_selected':['BH-Q000-HB','BH-Q189-HB'],
+                             'template':receipt,'cancelled_payment':corrected})
 
 
 def allocation_fixture(out):
@@ -210,21 +235,27 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out',type=Path,required=True)
     parser.add_argument('--exe',type=Path)
+    parser.add_argument('--component',type=Path,default=ROOT/'components/aoxiang')
+    parser.add_argument('--cancelled-payment',action='store_true')
     parser.add_argument('--timeout',type=int,default=160)
     args=parser.parse_args()
     out=args.out.resolve()
     out.mkdir(parents=True,exist_ok=False)
     pay, allocation=out/'payment',out/'allocation'
     pay.mkdir()
-    allocation.mkdir()
-    payment_fixture(pay)
-    allocation_fixture(allocation)
+    payment_fixture(pay,args.component.resolve(),cancelled_payment=args.cancelled_payment)
+    if args.cancelled_payment:
+        cases = ((pay, '--payment-preview-smoke', 'cancel-recheck'),)
+    else:
+        allocation.mkdir()
+        allocation_fixture(allocation)
+        cases = ((pay,'--payment-preview-smoke','exercise'),(pay,'--payment-preview-smoke','reopen'),
+                 (allocation,'--analytics-templates-smoke','allocation-revisions'))
     command=[str(args.exe.resolve())] if args.exe else [sys.executable,str(ROOT/'src/app.py')]
     result={'passed':False,'synthetic':True,'live_platform':False,
             'exe_sha256':hashlib.sha256(args.exe.read_bytes()).hexdigest() if args.exe else None,'runs':[]}
     try:
-        for case, flag, mode in ((pay,'--payment-preview-smoke','exercise'),(pay,'--payment-preview-smoke','reopen'),
-                                 (allocation,'--analytics-templates-smoke','allocation-revisions')):
+        for case, flag, mode in cases:
             result['runs'].append(launch(case,command,flag,mode,args.timeout))
         result['passed']=True
     finally:

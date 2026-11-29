@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
+from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit, QMessageBox, QPushButton
 
 
 def start_smoke(app, win, args):
@@ -28,6 +28,9 @@ def start_smoke(app, win, args):
     assert Path(os.environ['REPLENISHMENT_DATA_DIR']).resolve() == out/'settings'
     assert win.work_repository.path.resolve() == out/'settings/workbench.sqlite3'
     fixture = json.loads((out/'fixture.json').read_text('utf-8'))
+    correction = fixture.get('cancelled_payment') if mode == 'cancel-recheck' else None
+    if mode == 'cancel-recheck':
+        assert correction
     win.auto_check.stop()
     win.jst_generator.stopped = True
     win.jst_generator.timer.stop()
@@ -69,15 +72,19 @@ def start_smoke(app, win, args):
         for item in job['items']:
             assert item['state'] == 'PREPARED'
             package = json.loads(Path(item['package']['package_file']).read_text('utf-8'))
-            amount = '15.00' if item['key'] == fixture['paid'] else '8.00'
-            qty = '6' if item['key'] == fixture['paid'] else '4'
+            amount = correction['amount'] if correction else '15.00' if item['key'] == fixture['paid'] else '8.00'
+            qty = correction['quantity'] if correction else '6' if item['key'] == fixture['paid'] else '4'
             assert package['supplierCode'] == '2078246'
             sku, = package['rows']
             assert sku['sku'] == '0001' and Decimal(sku['quantity']) == Decimal(qty)
             assert Decimal(sku['amount']) == Decimal(amount)
-            assert package['basis']['paymentVersion'] == item['expected_payment']['version'] == 1
+            version = correction['version'] if correction else 1
+            assert package['basis']['paymentVersion'] == item['expected_payment']['version'] == version
             assert package['basis']['paymentDigest'] == item['expected_payment']['digest']
-            previews.append({'仓单':item['key'], 'SKU':sku['sku'], '数量':qty,'金额':amount})
+            if correction:
+                assert package['basis']['paymentDigest'] == correction['digest']
+                assert item['expected_payment']['cancellation_review']['review'] == state['review']['id']
+            previews.append({'仓单':item['key'], 'SKU':sku['sku'], '数量':qty,'金额':amount,'付款版本':version})
 
     def click_original(dialog, button):
         QTest.mouseClick(button, Qt.MouseButton.LeftButton)
@@ -95,6 +102,26 @@ def start_smoke(app, win, args):
         finally:
             dialog.reject()
 
+    def review_correction(dialog):
+        try:
+            choice, = dialog.findChildren(QComboBox)
+            reviewer, basis = dialog.findChildren(QLineEdit)
+            choice.setCurrentIndex(choice.findData('correct'))
+            reviewer.setText('隔离验收核对人')
+            basis.setText('隔离样本 · 核对已留存的实际付款')
+            save = next(b for b in dialog.findChildren(QPushButton) if b.text() == '保存本轮人工核对')
+            shot(dialog, state['phase']+'-核对已保存付款')
+            QTest.mouseClick(save, Qt.MouseButton.LeftButton)
+            if state['phase'] == 'cancel-incomplete':
+                assert '0002' in state.get('warning', '') and '实付数量' in state['warning'], state
+            else:
+                assert not dialog.isVisible(), '有效付款未保存本轮人工核对'
+        except Exception:
+            state['error'] = traceback.format_exc()
+        finally:
+            if dialog.isVisible():
+                dialog.reject()
+
     def handle_modal():
         modal = QApplication.activeModalWidget()
         if state['error']:
@@ -102,7 +129,12 @@ def start_smoke(app, win, args):
                 modal.reject()
             return
         try:
-            if isinstance(modal, BatchImport) and not modal.busy:
+            if (correction and modal and modal.windowTitle() == '原单取消付款重核'
+                    and not getattr(modal, '_qa_clicked', False)):
+                modal._qa_clicked = True
+                QTimer.singleShot(0, lambda d=modal: review_correction(d))
+            elif isinstance(modal, BatchImport) and not modal.busy:
+                assert not correction, '重核已保存付款时打开了导入页'
                 if not modal.paths:
                     modal.add_paths([str(out/'payment.xlsx')])
                 elif modal.pages.currentIndex() == 0:
@@ -125,6 +157,9 @@ def start_smoke(app, win, args):
                 elif state['phase'] == 'bulk':
                     assert [h['number'] for h in modal.ready_heads] == fixture['bulk_selected']
                     shot(modal, '跨页所选范围')
+                elif state['phase'] == 'cancel-preview':
+                    assert [h['number'] for h in modal.ready_heads] == [fixture['paid']]
+                    shot(modal, '更正付款可生成采购预览')
                 else:
                     assert not modal.ready_heads and modal.table.rowCount() == 1
                     button = modal.table.cellWidget(0,5)
@@ -141,7 +176,10 @@ def start_smoke(app, win, args):
                     return
                 modal._qa_clicked = True
                 modal.refresh()
-                if state['phase'] in ('original', 'reopen'):
+                if state['phase'] == 'cancel-preview':
+                    check_job(current, [fixture['paid']])
+                    shot(modal, '同仓单V002采购预览')
+                elif state['phase'] in ('original', 'reopen'):
                     assert modal.id == (out/'original-batch.txt').read_text('utf-8')
                     assert len(current['items']) == 1 and current['items'][0]['key'] == fixture['paid']
                 else:
@@ -153,6 +191,11 @@ def start_smoke(app, win, args):
                     return
                 modal.reject()
             elif isinstance(modal, QMessageBox):
+                if state['phase'] == 'cancel-incomplete' and modal.windowTitle() == '聚水潭自动下单':
+                    state['warning'] = modal.text()
+                    shot(modal, '缺实付数量')
+                    modal.accept()
+                    return
                 assert modal.windowTitle() == '确认批量上传采购', (modal.windowTitle(),modal.text())
                 assert modal.defaultButton() == modal.button(QMessageBox.StandardButton.No)
                 assert all(n in modal.text() for n in ([fixture['paid']] if state['phase']=='import' else fixture['bulk_selected']))
@@ -168,6 +211,42 @@ def start_smoke(app, win, args):
     timer.timeout.connect(handle_modal)
     timer.start(30)
 
+    def cancelled_payment(panel):
+        from contextlib import closing
+        import jst_cancellation
+        import work_repository as wr
+
+        choices = ((correction['incomplete'], 'cancel-incomplete'), (fixture['paid'], 'cancel-complete'))
+        for number, phase in choices:
+            panel.select_page(False)
+            panel.search.setText(number)
+            panel.query()
+            wait(lambda: len(panel.records) == 1 and panel.records[0]['number'] == number)
+            panel.table.item(0,0).setCheckState(Qt.CheckState.Checked)
+            state['phase'] = phase
+            review = next(b for b in panel.findChildren(QPushButton) if b.text() == '原单取消付款重核')
+            QTest.mouseClick(review, Qt.MouseButton.LeftButton)
+            assert state['error'] is None, state['error']
+            with closing(wr.read_connection(win.work_repository.path)) as db:
+                context = jst_cancellation.review_context(db, panel.records[0])
+            if phase == 'cancel-incomplete':
+                assert context['review'] is None
+                checks.append(state['warning'])
+            else:
+                saved = context['review']
+                assert saved and saved['decision'] == 'correct'
+                assert (saved['payment_version'], saved['payment_digest']) == (correction['version'], correction['digest'])
+                assert (context['payment']['version'], context['payment']['digest']) == (correction['version'], correction['digest'])
+                state['review'] = saved
+                checks.append('缺回传、运营签发及库存分配的原仓单，沿已保存付款 V002 完成人工核对')
+        state['phase'] = 'cancel-preview'
+        preview = next(b for b in panel.findChildren(QPushButton) if b.text() == '勾选单批量生成翱象采购预览')
+        QTest.mouseClick(preview, Qt.MouseButton.LeftButton)
+        assert state['error'] is None, state['error']
+        assert len(previews) == 1 and 'purchase.reserve' in calls
+        assert not any(job['kind'] == 'upload' for job in manager.store.list())
+        checks.append('同一仓单按已保存的付款版本和实付明细生成翱象采购预览')
+
     def exercise():
         nonlocal window
         error = None
@@ -177,6 +256,9 @@ def start_smoke(app, win, args):
             window.show()
             panel = window.panel
             wait(lambda: getattr(panel, 'applied_request', None) is not None)
+            if correction:
+                cancelled_payment(panel)
+                return
             if mode != 'reopen':
                 state['phase'] = 'import'
                 button, = panel.primary_actions
@@ -230,6 +312,8 @@ def start_smoke(app, win, args):
             output = {'passed':error is None,'error':error,'checks':checks,'screenshots':images,
                       'preview_rows':previews,'component_actions':calls,'live_platform':False,
                       'frozen_exe':bool(getattr(sys,'frozen',False)),'version':diagnostic()}
+            if correction:
+                output['cancellation_review'] = state.get('review')
             (out/(mode+'-report.json')).write_text(json.dumps(output,ensure_ascii=False,indent=2),'utf-8')
             win._discard_close = True
             win.close()
