@@ -73,6 +73,14 @@ def allocation_basis(db,head):
     return {stage:current(db,head,stage) for stage in ('return','operations','allocation')}
 
 
+def clear_allocation(db, head, gid):
+    if managed(db,head):
+        db.execute("""UPDATE warehouse_stage_heads SET stage_version=0,business_digest=NULL,
+                   basis_token=NULL,effective_ref=NULL,generation=generation+1
+                   WHERE oid=? AND warehouse=? AND stage='allocation' AND source_revision=? AND effective_ref=?""",
+                   (head['oid'],head['warehouse'],head['revision'],gid))
+
+
 def managed(db,head):
     return exists(db,'warehouse_stage_heads') and daily(db,head)
 
@@ -345,4 +353,5 @@ def publish_allocation(db,plan):
     columns=('sku','demand','quantity','price','step','amount','missing','issue')
     business={'dependencies':plan['basis']['dependencies'],
               'rows':sorted(([row.get(column) for column in columns] for row in plan['rows']),key=lambda row:row[0])}
-    return _publish(db,head,'allocation',(old['version'] if old else 0)+1,business,plan['gid'])
+    ref=plan['gid'] if plan['summary']['positive'] else None
+    return _publish(db,head,'allocation',(old['version'] if old else 0)+1,business,ref)

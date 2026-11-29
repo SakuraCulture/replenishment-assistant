@@ -247,6 +247,8 @@ def begin_redo(path, online, progress=lambda _:None, cancel=None, *, approved=No
                                    (gid,))) if active else {}
         if active:
             db.execute('DELETE FROM jst_active WHERE oid=? AND warehouse=? AND gid=?',(oid,wh,gid))
+            from daily_order_rounds import clear_allocation
+            clear_allocation(db,head,gid)
             jst_batches.cancel_member(db,head,gid)
             if not generation.get('batch_id'):
                 db.execute('UPDATE jst_warehouses SET serial=serial+1 WHERE warehouse=?',(wh,))

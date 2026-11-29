@@ -18,7 +18,7 @@ import warehouse_catalog
 import storage_chunks
 import jst_allocation as allocation
 import material_stock
-from daily_order_rounds import allocation_basis, publish_allocation
+from daily_order_rounds import allocation_basis, clear_allocation, publish_allocation
 from runtime_support import checkpoint, CommitProgress, Cancelled
 from export_progress import RowProgress
 from jst_order_guards import allocation_gate, guard_payment, guard_resign, saved_execution_reason
@@ -533,6 +533,7 @@ def release_generation(db, head, gid, batch_id, reason, **evidence):
     if db.execute('DELETE FROM jst_active WHERE oid=? AND warehouse=? AND gid=?',
                   (head['oid'],head['warehouse'],gid)).rowcount != 1:
         raise wr.Conflict('原生成单已变化，请重新核对')
+    clear_allocation(db,head,gid)
     jst_batches.cancel_member(db,head,gid)
     if not batch_id:
         db.execute('UPDATE jst_warehouses SET serial=serial+1 WHERE warehouse=?',(head['warehouse'],))

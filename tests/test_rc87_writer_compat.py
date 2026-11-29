@@ -10,6 +10,7 @@ import daily_order_rounds as rounds
 from jst_order_layout_smoke import guard_stock_database
 from jst_order_store import active
 import jst_auto_order as automatic
+import jst_orders
 import order_lifecycle as lifecycle
 import payment_references
 import work_repository as wr
@@ -78,6 +79,19 @@ class ProtectedWorkflows(unittest.TestCase):
                     db.execute('INSERT INTO stores VALUES(?,?)',('forbidden','{}'))
             with closing(sqlite3.connect(path)) as db:
                 self.assertEqual(db.execute('SELECT * FROM stores').fetchall(), [])
+
+    def test_withdraw_unsubmitted_generation_clears_the_same_allocation_reference(self):
+        sample = self.fixture()
+        head, gid = sample.head, sample.gid
+        guard_stock_database(sample.path, 'daily')
+        with transaction(sample.path) as db:
+            db.execute('INSERT INTO warehouse_stage_heads VALUES(?,?,?,?,?,?,?,?,?,?)',
+                       (head['oid'],head['warehouse'],'allocation',head['revision'],1,'basis',None,gid,0,0))
+        self.assertEqual(jst_orders.cancel_generated(sample.path,[gid],'撤销未下单测试单'),[gid])
+        with closing(wr.read_connection(sample.path)) as db:
+            self.assertIsNone(active(db,head))
+            self.assertIsNone(rounds.current(db,head,'allocation')['ref'])
+            self.assertEqual(rounds.current(db,head,'allocation')['generation'],1)
 
     def test_ax_workflow_queue_keeps_durable_batch_identity(self):
         with TemporaryDirectory() as root:
