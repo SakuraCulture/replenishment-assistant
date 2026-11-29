@@ -13,6 +13,7 @@ import jst_batches as b
 import jst_exports as ex
 import warehouse_catalog as wc
 import work_repository as wr
+from workbench_writer import Writer
 
 
 class Batches(unittest.TestCase):
@@ -117,6 +118,53 @@ class Batches(unittest.TestCase):
         r=b.execute(self.path,p);self.assertEqual(r['generated'],[]);self.assertEqual(self.balance(r['batch_id']),100)
         with closing(sqlite3.connect(self.path)) as db,db:db.execute('DROP TRIGGER fail_t')
         resumed=b.continue_batch(self.path,r['batch_id']);self.assertEqual([j.get(self.path,g)['summary']['quantity'] for g in resumed['generated']],['40','60'])
+    def test_temporary_reader_at_twelfth_commit_keeps_full_batch_in_order(self):
+        heads = [self.h] + [self.f.second_store(f'U{i:02}', f'测试门店 {i:02}') for i in range(1, 29)]
+        stock = 40 + 27 * 80 + 60
+        preview = b.preview_new(self.path, heads, {'河北仓': fixture.catalog(stock=stock)}, manual_order=True)
+        planned = preview['payload']['plans']
+        saved = []
+        busy_codes = []
+        original_commit = Writer.commit
+
+        def report(update):
+            notice = getattr(update, 'business_event', None)
+            if notice:
+                saved.append(notice['gid'])
+
+        def commit_with_reader(writer):
+            if len(saved) != 11 or busy_codes:
+                return original_commit(writer)
+            with closing(sqlite3.connect(self.path)) as reader:
+                # Keep an actual SQLite read transaction open for the first COMMIT attempt.
+                reader.execute('BEGIN')
+                reader.execute('SELECT count(*) FROM jst_batch_members').fetchone()
+                try:
+                    return original_commit(writer)
+                except sqlite3.OperationalError as exc:
+                    busy_codes.append(exc.sqlite_errorcode)
+                    raise
+
+        with patch.object(Writer, 'commit', commit_with_reader):
+            result = b.execute(self.path, preview, progress=report)
+
+        self.assertEqual(busy_codes, [sqlite3.SQLITE_BUSY])
+        self.assertEqual(len(result['generated']), 29, result['errors'][:1])
+        self.assertFalse(result['errors'])
+        self.assertEqual(result['generated'], saved)
+        self.assertEqual(saved, [p['gid'] for p in planned])
+        rows = [j.get(self.path, gid)['rows'][0] for gid in saved]
+        self.assertEqual([row['quantity'] for row in rows], ['40'] + ['80'] * 27 + ['60'])
+        self.assertEqual([row['before'] for row in rows[1:]], [row['after'] for row in rows[:-1]])
+        self.assertEqual(self.balance(result['batch_id']), 0)
+        with closing(sqlite3.connect(self.path)) as db:
+            batch = b.context(db, result['batch_id'])
+            self.assertEqual(batch['status'], 'complete')
+            self.assertEqual([member['status'] for member in batch['members']], ['done'] * 29)
+            self.assertEqual(db.execute('SELECT count(*) FROM jst_steps').fetchone()[0], 29)
+        replay = b.continue_batch(self.path, result['batch_id'])
+        self.assertEqual(replay['generated'], saved)
+
     def test_old_queued_task_requires_explicit_batch(self):
         import jst_tasks
         self.assertEqual(jst_tasks.drain(self.path,self.f.f.root/'settings'),[])

@@ -161,14 +161,15 @@ class Service(unittest.TestCase):
             self.assertEqual(j.locked(db,self.h),gid)
             with self.assertRaises(wr.Conflict):j.guard_resign(db,self.h['oid'])
 
-    def second_store(self):
-        p=copy.deepcopy(self.f.payload);p['result']['store']='U';p['result']['store_name']='第二店';d=no.fingerprint(p['result'])
+    def second_store(self, store='U', name='第二店'):
+        oid = 'oid-' + store.lower()
+        p=copy.deepcopy(self.f.payload);p['result']['store']=store;p['result']['store_name']=name;d=no.fingerprint(p['result'])
         with closing(sqlite3.connect(self.path)) as db,db:
-            db.execute('INSERT INTO normal_orders VALUES(?,?,?,?,?,?)',(wr.today(),'U','normal_model','oid-u','BH-U-ZC',1))
-            db.execute('INSERT INTO normal_revisions VALUES(?,?,?,?,?)',('oid-u',1,d,wr.now(),no.encode(p, db)))
-        h=next(h for h in purchases.targets(self.path) if h['store']=='U' and h['warehouse']=='河北仓')
+            db.execute('INSERT INTO normal_orders VALUES(?,?,?,?,?,?)',(wr.today(),store,'normal_model',oid,f'BH-{store}-ZC',1))
+            db.execute('INSERT INTO normal_revisions VALUES(?,?,?,?,?)',(oid,1,d,wr.now(),no.encode(p, db)))
+        h=next(h for h in purchases.targets(self.path) if h['store']==store and h['warehouse']=='河北仓')
         old=self.f.h;self.f.h=h
-        try:self.f.save('return',[{'门店编码':'U','门店确认数量':80}])
+        try:self.f.save('return',[{'门店编码':store,'门店确认数量':80}])
         finally:self.f.h=old
         return h
 

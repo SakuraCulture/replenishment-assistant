@@ -23,6 +23,7 @@ from runtime_support import checkpoint, CommitProgress, Cancelled
 from export_progress import RowProgress
 from jst_order_guards import allocation_gate, guard_payment, guard_resign, saved_execution_reason
 from jst_order_store import active, allocation_round, baseline, decode, digest, event, exists, get, locked, record_allocation_round, schema, state
+from sqlite_write import commit as commit_sqlite
 from workbench_writer import connect as writer, transaction
 
 
@@ -390,7 +391,9 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
                     run_raw=wr.dumps(clean);run_digest=hashlib.sha256(run_raw.encode()).hexdigest();run_removed=scope
                 db.execute('INSERT OR IGNORE INTO jst_runs VALUES(?,?,?,?)',(v['runid'],wr.now(),run_raw,run_digest))
                 if catalog_revisions is not None:catalog_check.verify()
-                checkpoint(cancel);progress(CommitProgress(True));db.commit()
+                checkpoint(cancel);progress(CommitProgress(True))
+                # Honor cancellation before this boundary and between orders.
+                commit_sqlite(db, cancel=None)
                 # Advance only our own transaction; never adopt a concurrent refresh after COMMIT.
                 for w in whs:expected[w]=(expected[w][0],expected[w][1]+1)
             progress(CommitProgress(False))
