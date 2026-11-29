@@ -19,7 +19,7 @@ def start_smoke(app, win, args):
     phase = args[1]
     spec = json.loads((out/'synthetic.json').read_text(encoding='utf-8'))
     path = win.work_repository.path
-    if (phase not in ('exercise', 'reopen') or spec.get('case') != 'jst-one-click'
+    if (phase not in ('exercise', 'reopen', 'redo') or spec.get('case') != 'jst-one-click'
             or spec.get('synthetic') is not True or spec.get('live_platform') is not False
             or Path(os.environ.get('REPLENISHMENT_DATA_DIR', '')).resolve() != out/'settings'
             or Path(os.environ.get('LOCALAPPDATA', '')).resolve() != out/'test-appdata'
@@ -302,6 +302,158 @@ def start_smoke(app, win, args):
         assert len({r['internal'] for r in items}) == 2 and len({r['batch'] for r in items}) == 1
         return sorted(items, key=lambda r: r['warehouse'])
 
+    def retained_redo_page(page):
+        from jst_auto_order_ui import Orders
+        from jst_cancellation import read as cancellation
+        from jst_one_click import catalog_sync
+        from jst_order_dialogs import ImportConfirmation
+
+        wait(lambda: page.data is not None and not page.reading)
+        heads = [r['head'] for r in page.records]
+        assert {h['warehouse'] for h in heads} == expected.keys()
+        with closing(wr.read_connection(path)) as db:
+            originals = {h['warehouse']: tasks.read_warehouse_order(db,h) for h in heads}
+        old_keys = {task['online'] for task in originals.values()}
+        unrelated = {row['online']:row for row in tasks.list_orders(path) if row['online'] not in old_keys}
+        assert len(unrelated) == 2
+        for wh, task in originals.items():
+            port.orders[task['online']] = {'binding':task['proof']['binding'], 'online':task['online'],
+                                           'internal':task['internal'], 'buyer_check':'unavailable',
+                                           'native_status':'已取消', 'status':'review'}
+            port.stock[wh] -= 1
+        port.start()
+        try:
+            for wh in expected:
+                catalog_sync.run_sync(port,path.parent,path,[wh],'allocation_baseline')
+        finally:
+            port.close(timeout=1)
+        saved = batches.execute(path,batches.preview_new(path,heads,replace_allocations=True))
+        assert len(saved['generated']) == 2 and not saved['errors'], saved
+        with closing(wr.read_connection(path)) as db:
+            retained = {h['warehouse']:generations.read_generation(db,generations.active(db,h)) for h in heads}
+        port.calls.clear()
+        page.refresh()
+        wait(lambda: not page.reading)
+
+        def operate(trigger, run_orders, confirm_dialog):
+            errors = []
+            started = False
+            timer = QTimer(page)
+
+            def run_orders_dialog(dialog):
+                try:
+                    run_orders(dialog)
+                except BaseException:
+                    errors.append(traceback.format_exc())
+                finally:
+                    if dialog.isVisible():
+                        dialog.reject()
+
+            def on_dialog():
+                nonlocal started
+                dialog = app.activeModalWidget()
+                try:
+                    if isinstance(dialog, Orders) and not started:
+                        started = True
+                        QTimer.singleShot(0,lambda: run_orders_dialog(dialog))
+                    elif isinstance(dialog, QMessageBox):
+                        errors.append(dialog.text())
+                        dialog.reject()
+                    elif dialog and dialog.isVisible():
+                        confirm_dialog(dialog)
+                except BaseException:
+                    errors.append(traceback.format_exc())
+                    dialog.reject()
+
+            timer.timeout.connect(on_dialog)
+            timer.start(25)
+            try:
+                trigger.click()
+            finally:
+                timer.stop()
+            assert started and not errors, errors
+
+        reviewed = []
+
+        def register(dialog):
+            dialog.status_filter.setCurrentText('本机生成版本已变化')
+            button(dialog,'勾选当前列表').click()
+            rows = dialog.selected()
+            assert {r['online'] for r in rows} == old_keys
+            assert all(r['stage_label']=='新分配已保存，旧单待核' for r in rows)
+            assert dialog.batch_redo_btn.isEnabled() and not dialog.buttons['submit'].isEnabled()
+            snapshot(dialog,'旧单待核')
+            dialog.batch_redo_btn.trigger()
+            assert len(dialog.batch_redo_targets) == 2
+
+        def confirm_registration(dialog):
+            if dialog.windowTitle() != '批量登记重做 · 核对结果':
+                return
+            rows = dialog.findChild(QTableView).model().rows
+            assert {r[5] for r in rows} == old_keys
+            assert all(r[2]=='可登记' and '可沿用已保存的新分配' in r[3] for r in rows), rows
+            assert {r[0] for r in rows} == expected.keys()
+            reviewed.extend(rows)
+            snapshot(dialog,'批量登记重做')
+            button(dialog,'确认登记 2 张').click()
+
+        operate(page.auto_tasks_btn,register,confirm_registration)
+        assert len(reviewed) == 2 and {call[2] for call in port.calls} == old_keys
+        assert [call[0] for call in port.calls] == ['order.lookup']*2, port.calls
+        wait(lambda: not page.reading and page.auto_prepare_btn.isEnabled())
+        assert '2 张已有可用分配' in page.status.text(), page.status.text()
+        snapshot(page,'沿用新分配')
+        with closing(wr.read_connection(path)) as db:
+            cases = {h['warehouse']:cancellation(db,h) for h in heads}
+            for wh, case in cases.items():
+                assert (case['online'],case['internal'],case['gid']) == tuple(
+                    originals[wh][k] for k in ('online','internal','gid'))
+                release = wr.loads(case['release'])
+                assert release['released'] == {} and case['successor'] != case['online']
+                assert tasks.read(db,case['online'])['historical']
+        successors = {case['successor'] for case in cases.values()}
+        assert len(successors) == 2
+
+        def order_again(dialog):
+            assert {r['online'] for r in dialog.selected()} == successors
+            dialog.buttons['preview'].click()
+            rows = dialog.selected()
+            assert all(r['stage']=='PREVIEWED' and Decimal(r['amount'])==Decimal(r['preview_amount'])
+                       and int(r['quantity'])==port.stock[r['warehouse']] for r in rows), rows
+            snapshot(dialog,'新号已预览')
+            dialog.buttons['submit'].click()
+            assert all(r['stage']=='IMPORTED' for r in dialog.selected()), dialog.selected()
+            assert not dialog.buttons['submit'].isEnabled()
+            dialog.buttons['submit'].click()
+            snapshot(dialog,'新号已导入')
+
+        def confirm_import(dialog):
+            if isinstance(dialog, ImportConfirmation):
+                assert {r[2] for r in dialog.model.rows} == successors
+                dialog.confirm_btn.click()
+
+        operate(page.auto_prepare_btn,order_again,confirm_import)
+        assert {r['online']:r for r in tasks.list_orders(path) if r['online'] in unrelated} == unrelated
+        imports = [call[2] for call in port.calls if call[0] == 'order.import']
+        assert len(imports) == 2 and set(imports) == successors, port.calls
+        results = []
+        with closing(wr.read_connection(path)) as db:
+            for head in heads:
+                wh = head['warehouse']
+                original, case = originals[wh], cases[wh]
+                new_gid = generations.active(db,head)
+                assert generations.read_generation(db,new_gid) == retained[wh]
+                current = tasks.read_warehouse_order(db,head)
+                sku, qty, price = current['payload']['lines'][0]
+                assert [sku,qty,price] == [expected[wh]['sku'],str(port.stock[wh]),'2']
+                assert current['gid'] == new_gid and current['online'] == case['successor']
+                assert current['internal'] != original['internal'] and lifecycle.current(db,head,'payment') is None
+                results.append({'warehouse':wh,'number':head['number'],'old_online':original['online'],
+                                'old_internal':original['internal'],'old_gid':original['gid'],
+                                'new_online':current['online'],'new_internal':current['internal'],'retained_gid':new_gid,
+                                'sku':sku,'quantity':qty,'amount':str(Decimal(qty)*Decimal(price))})
+        return results
+
     import jst_fulfillment_jobs as payment_jobs
 
     def run():
@@ -329,9 +481,16 @@ def start_smoke(app, win, args):
                     actions = [call[0] for call in port.calls if call[0].startswith('order.') and call[1] == wh]
                     assert actions == ['order.preview', 'order.stage_import', 'order.import', 'order.lookup', 'order.payment_detail']
                 checks.append('每仓刷新一次，预览后只导入一次，再按原单取明细')
-            enter('待付款', 'payment', payment_page)
-            report['orders'] = evidence()
-            checks.append('核对冻结库存、分配明细、内部单号、付款候选及原业务付款状态')
+            if phase == 'redo':
+                # Use the original app's normal task and import windows on an isolated legacy database.
+                retained_orders = []
+                enter('聚水潭导入单','jst',lambda page: retained_orders.extend(retained_redo_page(page)))
+                report['retained_redo'] = retained_orders
+                checks.append('批量登记两张已取消的旧单，原分配留档，保留新分配及新号，每仓只发一次')
+            else:
+                enter('待付款', 'payment', payment_page)
+                report['orders'] = evidence()
+                checks.append('核对冻结库存、分配明细、内部单号、付款候选及原业务付款状态')
             report['passed'] = True
         except BaseException:
             report['error'] = traceback.format_exc()

@@ -392,10 +392,15 @@ class Orders(QDialog):
                     'WAIT_CONNECTION':'等待仓连接','SOURCE_UNVERIFIED':'来源待核','NEEDS_REVIEW':'付款资料待核',
                     'RETRY_PAYMENT_READ':'等待补取付款资料','PAYMENT_SOURCE_PENDING':'平台原单待核',
                     'MATCHES_PAYMENT':'沿用已确认付款'}
+            payment_label = labels.get((state or {}).get('state'),'尚未拉取')
+            reason = r['reason']
+            if r.get('retained_allocation'):
+                payment_label = '旧单付款资料'
+            elif r['stage'] not in ('IMPORT_UNKNOWN','IMPORT_FAILED'):
+                reason = (state or {}).get('message') or reason
             values=(r['name'] or r['store'],r['warehouse'],r['number'],r['shop'],r['sku_count'],r['quantity'],
                     r['amount'],r['preview_amount'],r['online'],r['internal'],r['stage_label'],
-                    labels.get((state or {}).get('state'),'尚未拉取'),
-                    r['reason'] if r['stage'] in ('IMPORT_UNKNOWN','IMPORT_FAILED') else (state or {}).get('message') or r['reason'])
+                    payment_label,reason)
             for j,value in enumerate(values,1):
                 cell=QTableWidgetItem(str(value if value is not None else '—'))
                 cell.setToolTip(cell.text())
@@ -510,7 +515,7 @@ class Orders(QDialog):
             self.set_job('已核实平台原单取消',[(row['warehouse'],row['number'],row['online'],'原单已取消',checked['reason'])])
             if not confirm(self,'确认沿原仓单重做',
                            f"{order_label} · 聚水潭 {checked['internal']} 已核实取消。\n"
-                           '确认后按原记录释放占用，保留历史，并返回本仓单。点「准备新分配批次」按仓刷新库存。'):
+                           '确认后保留原执行记录并返回本仓单。已有有效的新分配可直接用于下单。'):
                 return
             redo = run(self,begin_redo,(self.path,row['online']),'登记后继执行并核销原占用')
             if not redo:
@@ -549,7 +554,7 @@ class Orders(QDialog):
             confirmed = review_rows(
                 self,'批量登记重做 · 核对结果',('仓','补货单号','结果','处理原因','原内部单号','原线上单号'),
                 [(wh,number,status,reason,internal,online) for wh,number,online,internal,status,reason in review_table],
-                summary+'\n确认后释放可登记仓单的本地分配占用、保留原执行记录，并带回分配页。',
+                summary+'\n确认后保留原执行记录并带回分配页。已有有效的新分配可直接用于下单。',
                 f'确认登记 {ready} 张' if ready else '',widths=(74,165,85,270,100,218))
             if not confirmed or not ready:
                 return

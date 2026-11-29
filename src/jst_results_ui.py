@@ -141,9 +141,15 @@ class ResultsPage(QWidget):
         if self.payment_notice:self.status.setText(self.payment_notice)
         if any(r.get('withdrawn') and service.key(r['head']) in self.chosen for r in self.records):
             self.status.setText('已勾选撤销完成的仓单。点「准备新分配批次」，按仓刷新资料，再预览并确认生成。')
-        selected_redo = len(self.redo_targets & self.chosen)
-        if selected_redo:
-            self.status.setText(f'已返回 {selected_redo} 张重做仓单。需要改量时，先更正本仓回传，再按最新库存重新分配。')
+        redo_scope = self.redo_targets & self.chosen
+        if redo_scope:
+            ready = sum(r['state']=='ready' and service.key(r['head']) in redo_scope for r in self.records)
+            note = f'已返回 {len(redo_scope)} 张重做仓单。'
+            if ready:
+                note += f'{ready} 张已有可用分配，可点「准备勾选单自动下单」。'
+            if ready < len(redo_scope):
+                note += '其余仓单请查看各单状态，按提示完成分配。'
+            self.status.setText(note)
         self.progress.hide();self.controls()
         if getattr(self,'auto_payment_scope',None):QTimer.singleShot(0,self.prepare_payment_automatically)
 

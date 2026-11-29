@@ -154,12 +154,14 @@ def main():
     exercised, first = run_exe(command, case, 'exercise', metadata)
     reopened, second = run_exe(command, case, 'reopen', metadata)
     assert exercised['packaged_component_started'] and exercised['orders'] == reopened['orders'] and not reopened['calls']
+    redone, third = run_exe(command, case, 'redo', metadata)
+    assert len(redone['retained_redo']) == 2
     events = [json.loads(line)['event'] for line in (case/'.settings.diagnostics/application.jsonl').read_text('utf-8').splitlines()]
-    assert events.count('STOPPED') == 2
+    assert events.count('STOPPED') == 3
     assert not {'EXCEPTION', 'UNRAISABLE', 'THREAD_EXCEPTION', 'ERROR_DIALOG_FAILED'} & set(events)
     assert all(sha(Path(name)) == digest for name, digest in preserved.items())
     result = dict(passed=True, release=metadata, synthetic=True, live_platform=False, orders=exercised['orders'],
-                  exercise=first, reopen=second, old_files_preserved=preserved)
+                  exercise=first, reopen=second, redo=third, old_files_preserved=preserved)
     if metadata:
         assert contents(extracted) == files
         final = delivery/f"补货助手_{metadata['version']}_{metadata['build_id']}_一键分配下单.zip"

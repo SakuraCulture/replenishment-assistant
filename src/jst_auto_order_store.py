@@ -346,7 +346,7 @@ def list_orders(path):
         db.execute('BEGIN')
         if not exists(db):return []
         rows = []
-        rounds = {(o,w,r):g for o,w,r,g in db.execute('''SELECT r.oid,r.warehouse,r.revision,a.gid
+        rounds = {(o,w,r):(gid,token) for o,w,r,gid,token in db.execute('''SELECT r.oid,r.warehouse,r.revision,a.gid,r.token
             FROM jst_allocation_rounds r LEFT JOIN jst_active a ON a.oid=r.oid AND a.warehouse=r.warehouse''')
         } if exists(db,'jst_allocation_rounds') else {}
         for table in ('jst_auto_orders', HISTORY):
@@ -381,9 +381,18 @@ def list_orders(path):
                                            '未发送，待重新预览' if not_sent else '导入结果待核')
                 scope=(record.pop('oid'),record['warehouse'],record.pop('revision'))
                 gid=record.pop('gid')
-                if table!=HISTORY and scope in rounds and rounds[scope]!=gid:
+                active, token = rounds.get(scope, (gid, None))
+                if table!=HISTORY and active!=gid:
                     record['allocation_superseded']=True
-                    if record['stage'] in RELEASED:
+                    if active and active==token and record['internal'] and record['stage'] in RELEASED:
+                        record['retained_allocation']=True
+                        if record['stage']=='CANCELLED':
+                            record.update(stage_label='原单已取消，待登记重做',
+                                          reason='已核实聚水潭原单取消。登记重做后可沿用已保存的新分配。')
+                        else:
+                            record.update(stage_label='新分配已保存，旧单待核',
+                                          reason='请从「更多操作」核对旧单取消并登记重做，登记后可沿用新分配。')
+                    elif record['stage'] in RELEASED:
                         record['reason']='旧分配已失效，可核对聚水潭原单。'+record['reason']
                     else:
                         record.update(stage_label='旧分配已失效',reason='请按本次分配重新制表')

@@ -71,14 +71,15 @@ def affected_scopes(db, batches):
     return scopes
 
 
-def record(db, order):
+def record(db, order, *, payment_through=None):
     """Called after exact original order identity and cancellation are checked."""
     if order.get('historical') or order['stage'] != 'CANCELLED' or not order['internal']:
         raise wr.Conflict('原单取消凭据不完整，请重新核对')
     from aoxiang_payment_preflight import payment_row_status
     from lifecycle_facts import current
     head = order['payload']['head']
-    paid = current(db,head,'payment')
+    # A replaced allocation already recorded the cutoff for superseded payments.
+    paid = current(db,head,'payment',payment_through) if payment_through != 0 else None
     token = (paid['version'],paid['digest']) if paid and payment_row_status(paid)[0] != 'PAYMENT_PENDING' else (None,None)
     schema(db)
     db.execute('INSERT OR IGNORE INTO jst_cancellations VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL)',
@@ -227,6 +228,7 @@ def _redo_context(db, online, approved):
     if orders.read(db,successor):
         raise wr.Conflict('后继线上单号已关联记录，请核对原任务')
     return {'order':order,'head':head,'generation':generation,'active':active==gid,
+            'retained_allocation':active if active!=gid else None,
             'reference':reference,'original':original,'successor':successor}
 
 
@@ -291,8 +293,11 @@ def preview_redo_batch(path, selected, owner, progress=lambda _:None, cancel=Non
                 approved = (checked['sequence'],checked['internal'])
                 with closing(wr.read_connection(path)) as db:
                     db.execute('BEGIN')
-                    _redo_context(db,online,approved)
-                result.update(approved=approved,reason='已核实聚水潭原单取消')
+                    context = _redo_context(db,online,approved)
+                reason = '已核实聚水潭原单取消'
+                if context['retained_allocation']:
+                    reason += '，可沿用已保存的新分配'
+                result.update(approved=approved,reason=reason)
             except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
                 result['reason'] = str(exc)
             results.append(result)

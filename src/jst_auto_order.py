@@ -465,40 +465,33 @@ def _record_found(path, order, result, cancel, *, identity_only=False, manual_pr
             # the successor's state, reference, payment or inventory.
             from daily_order_rounds import retain_jst_reply
             return retain_jst_reply(db,latest,proof=proof,internal=internal,status=state,stage=stage)
-        if allocations.active(db,h)!=order['gid']:
+        active_gid = allocations.active(db,h)
+        detached = active_gid != order['gid']
+        allocation_round = None
+        if detached:
             if latest and latest.get('stage')=='CANCELLED' and native_status==CANCELLED and latest.get('internal')==internal:
                 from special_plans import exists as has_special,latest as last_special
                 if has_special(db,'special_packages'):
                     original=last_special(db,h['oid'],'原单')
                     if original and original['body']['status']=='已取消' and original['body']['gid']==order['gid']:
                         return latest
-            raise wr.Conflict(GENERATION_CHANGED)
-        if identity_basis or manual_proof is not None:
+            allocation_round = allocations.allocation_round(db,h)
+            if not (identity_only and stage == 'CANCELLED' and order['internal'] == internal
+                    and active_gid and allocation_round and allocation_round[0] == active_gid):
+                raise wr.Conflict(GENERATION_CHANGED)
+        if detached or identity_basis or manual_proof is not None:
             from warehouse_execution import validate_visibility
             validate_visibility(db, h)
             generation, digest = allocations.read_generation(db, order['gid'])
             if digest != order['payload']['generation']['digest'] or any(generation['head'].get(k) != h[k] for k in HEAD_KEYS):
                 raise wr.Conflict('原仓单签发修订或生成单摘要已变化，请核对原关联')
         current=store.update(db,order,stage,proof=proof,internal=internal,status=state,reason=reason)
-        from daily_order_rounds import bind_jst
-        bind_jst(db,current,{'internal':internal,'status':native_status,'stage':stage})
-        from special_native import remember_jst
-        remember_jst(db,current,result)
-        lock=allocations.locked(db,h)
-        if lock and lock!=order['gid']:
-            raise wr.Conflict('已存在其他生成版本的下单标记，请核对')
-        if not lock:
-            db.execute('INSERT INTO jst_locks VALUES(?,?,?,?,?,?) ON CONFLICT(oid,warehouse) DO UPDATE SET gid=excluded.gid,locked=1,at=excluded.at,reason=excluded.reason',
-                       (h['oid'],h['warehouse'],order['gid'],1,wr.now(),'聚水潭自动下单已按原单回查'))
-        lifecycle_store.schema(db)
-        ref=reference_key(h)
-        registered=db.execute("SELECT payload FROM lifecycle_mappings WHERE stage='payment' AND name=?",(ref,)).fetchone()
-        if registered and wr.loads(registered[0]).get('number')!=internal:
-            raise wr.Conflict('本机登记的聚水潭内部订单号不同，请核对原关联')
-        if not registered:
-            lifecycle_store.save_mapping(db,'payment',ref,{'head':{k:h[k] for k in HEAD_KEYS},'number':internal,
-                                                          'saved':wr.now(),'source':'聚水潭自动下单'})
+        # A cancellation from an earlier allocation must never restore its live links.
+        if not detached:
+            _bind_current_order(db, current, result, stage, native_status)
         detail={'internal':internal,'stage':stage}
+        if detached:
+            detail['retained_allocation']=active_gid
         if identity_basis:
             detail['identity_basis']=identity_basis
         if native_status in (ORDINARY_AUDIT_DONE,'已付款待审核',*SHIPPING_PLATFORM_STATES,*REVIEW_PLATFORM_STATES):
@@ -510,12 +503,36 @@ def _record_found(path, order, result, cancel, *, identity_only=False, manual_pr
             confirmation.record(db,current,native_status)
         if stage == 'CANCELLED':
             from jst_fulfillment_store import current as payment_candidate, observe
-            record_cancellation(db,current)
+            record_cancellation(db,current,payment_through=allocation_round[1] if detached else None)
             candidate = payment_candidate(db,current['online']) or {}
             observe(db,current['online'],'PAYMENT_SOURCE_PENDING',reason,candidate.get('digest'))
         _event(db,current,'聚水潭原单核对',detail)
         commit(db,cancel)
     return current
+
+
+def _bind_current_order(db, order, result, stage, native_status):
+    from daily_order_rounds import bind_jst
+    from special_native import remember_jst
+
+    h=order['payload']['head']
+    gid, internal = order['gid'], order['internal']
+    bind_jst(db,order,{'internal':internal,'status':native_status,'stage':stage})
+    remember_jst(db,order,result)
+    lock=allocations.locked(db,h)
+    if lock and lock!=gid:
+        raise wr.Conflict('已存在其他生成版本的下单标记，请核对')
+    if not lock:
+        db.execute('INSERT INTO jst_locks VALUES(?,?,?,?,?,?) ON CONFLICT(oid,warehouse) DO UPDATE SET gid=excluded.gid,locked=1,at=excluded.at,reason=excluded.reason',
+                   (h['oid'],h['warehouse'],gid,1,wr.now(),'聚水潭自动下单已按原单回查'))
+    lifecycle_store.schema(db)
+    ref=reference_key(h)
+    registered=db.execute("SELECT payload FROM lifecycle_mappings WHERE stage='payment' AND name=?",(ref,)).fetchone()
+    if registered and wr.loads(registered[0]).get('number')!=internal:
+        raise wr.Conflict('本机登记的聚水潭内部订单号不同，请核对原关联')
+    if not registered:
+        lifecycle_store.save_mapping(db,'payment',ref,{'head':{k:h[k] for k in HEAD_KEYS},'number':internal,
+                                                       'saved':wr.now(),'source':'聚水潭自动下单'})
 
 
 def lookup_scoped(browser, order, *, allow_unbound=True):

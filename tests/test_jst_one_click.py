@@ -89,6 +89,67 @@ class OneClick(TestCase):
     def run_approved(self, ready, cancel=None):
         return operation.execute(self.path, ready, self.component, cancel=cancel)
 
+    def test_batch_redo_reuses_saved_allocation_after_old_platform_cancellation(self):
+        from jst_cancellation import begin_redo, preview_redo_batch, read, register_redo_batch
+
+        initial = self.run_approved(self.preflight()['ready'])
+        online = [row['online'] for row in initial]
+        self.assertTrue(all(row.get('internal') for row in initial), initial)
+        with self.sync_once(9):
+            for wh in WAREHOUSES:
+                self.refresh(wh)
+        replacement = batches.execute(self.path,batches.preview_new(self.path,self.heads,replace_allocations=True))
+        self.assertFalse(replacement['errors'],replacement)
+        with closing(wr.read_connection(self.path)) as db:
+            retained = [generations.active(db,head) for head in self.heads]
+            before = [generations.read_generation(db,gid) for gid in retained]
+            orig = [tasks.read(db,key) for key in online]
+            self.assertTrue(all(not row.get('historical') and row['stage']=='IMPORTED' for row in orig),orig)
+            self.assertTrue(all(gid!=row['gid'] for gid,row in zip(retained,orig)))
+            self.assertIsNone(read(db,self.heads[0]))
+
+        first, second = [self.component.orders[key] for key in online]
+        first.update(native_status='已取消',status='review',internal='73000',buyer_check='unavailable')
+        selected = {row['online']:row for row in tasks.list_orders(self.path)}
+        planned = [selected[key] for key in online]
+        self.assertTrue(all(row['retained_allocation'] for row in planned))
+        denied = preview_redo_batch(self.path,planned,self.component)
+        self.assertTrue(all(row['approved'] is None for row in denied),denied)
+        with closing(wr.read_connection(self.path)) as db:
+            self.assertEqual([tasks.read(db,key) for key in online],orig)
+
+        first.update(internal=orig[0]['internal'])
+        second.update(native_status='已取消',status='review')
+        self.component.calls.clear()
+        reviewed = preview_redo_batch(self.path,planned,self.component)
+        self.assertTrue(all(row['approved'] and '可沿用' in row['reason'] for row in reviewed),reviewed)
+        with closing(wr.read_connection(self.path)) as db:
+            self.assertEqual([read(db,head)['gid'] for head in self.heads],[row['gid'] for row in orig])
+            self.assertEqual([generations.active(db,head) for head in self.heads],retained)
+        self.assertEqual([call[0] for call in self.component.calls],['order.lookup']*2)
+        registered = register_redo_batch(self.path,reviewed)
+        by_online = {row['online']:row['release'] for row in registered}
+        releases = [by_online[key] for key in online]
+        self.assertTrue(all(release and not release['released'] for release in releases),registered)
+        self.assertEqual([begin_redo(self.path,key) for key in online],releases)
+        with closing(wr.read_connection(self.path)) as db:
+            self.assertEqual([generations.active(db,head) for head in self.heads],retained)
+            self.assertEqual([generations.read_generation(db,gid) for gid in retained],before)
+            self.assertTrue(all(tasks.read(db,key)['historical'] for key in online))
+        successor = [release['online'] for release in releases]
+        prepared = automatic.prepare(self.path,[{'head':head,'gid':gid} for head,gid in zip(self.heads,retained)])
+        self.assertCountEqual(prepared['ready'],successor)
+        with automatic.browser_session(self.component,lambda _:None,None) as browser:
+            actual = automatic.process(self.path,successor,browser,'preview')
+        self.assertTrue(all(row['stage']=='PREVIEWED' and row['ok'] for row in actual),actual)
+        with closing(wr.read_connection(self.path)) as db:
+            for head,gid,key in zip(self.heads,retained,successor):
+                new = tasks.read(db,key)
+                self.assertEqual(new['gid'],gid)
+                self.assertEqual(new['payload']['lines'],[[SKUS[head['warehouse']],'9','2']])
+            self.assertTrue(all(tasks.read(db,key)['stage']=='PREVIEWED' for key in self.historic_keys))
+        self.assertEqual([call[0] for call in self.component.calls],['order.lookup']*2+['order.preview']*2)
+
     def test_dual_warehouse_uses_fresh_stock_and_leaves_payment_for_human(self):
         plan = self.preflight()
         self.assertEqual([r['mode'] for r in plan['ready']], ['allocate', 'allocate'], plan)
