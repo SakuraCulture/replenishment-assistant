@@ -78,7 +78,8 @@ def external(path, heads, cancel=None, *, tracking=False):
         # and native Excel files are never decoded or retained for this view.
         receipt_columns="json_extract(r.payload,'$.state'),json_extract(r.payload,'$.summary.status'),json_extract(r.payload,'$.summary.observedAt')" if 'purchase_receipts' in tables else 'NULL,NULL,NULL'
         join=' LEFT JOIN purchase_receipts r ON r.id=c.id' if 'purchase_receipts' in tables else ''
-        accepted=" OR json_extract(c.payload,'$.taskId') IS NOT NULL" if tracking else ''
+        accepted=(" OR COALESCE(json_extract(c.payload,'$.receipt.taskId'),"
+                  "json_extract(c.payload,'$.taskId')) IS NOT NULL") if tracking else ''
         query=("SELECT c.id,c.state,c.platform_order,json_extract(c.payload,'$.intent.basis'),json_extract(c.payload,'$.binding'),"+
                receipt_columns+" FROM purchase_creates c"+join+" WHERE (c.platform_order IS NOT NULL"+accepted+
                ") AND json_extract(c.payload,'$.intent.basis.number') IN (SELECT value FROM json_each(?)) ORDER BY c.rowid")

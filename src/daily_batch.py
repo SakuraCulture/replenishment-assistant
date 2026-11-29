@@ -1,6 +1,7 @@
 """Daily queue and append-only business journal projections; no model writes."""
 from contextlib import closing
 from pathlib import Path
+import sqlite3
 import work_repository as wr
 import lifecycle_home
 from jst_order_store import list_generation_state
@@ -10,8 +11,52 @@ from runtime_support import checkpoint
 from query_scope import oid_batches
 
 STATUSES=('待回传','待运营签发','待付款','待收货','已结束')
+PURCHASE_BUILD='待建采购'
+PURCHASE_REVIEW='采购待核对'
+PURCHASE_STATUSES=(PURCHASE_BUILD,PURCHASE_REVIEW)
 GENERATION_FILTERS={'generated':'已生成导入单','missing':'未生成导入单'}
 PURCHASE_FILTER = '可生成采购预览'
+
+
+def project_purchase_progress(path,records,cancel):
+    """Route a paid ordinary warehouse order through its original AX task before receipt."""
+    candidates=[]
+    for head in records:
+        checkpoint(cancel)
+        tracking=head.get('platform_tracking') or {}
+        if (head['next']!='receipt' or head['present'].get('receipt')
+                or head.get('kind','normal_model')!='normal_model' or head['warehouse'] not in ('山东仓','河北仓')
+                or tracking.get('linked_purchase')):
+            continue
+        if head.get('cancelled_payment_hold'):
+            head.update(status='待付款',next='payment')
+            continue
+        candidates.append(head)
+    if not candidates:
+        return
+    from aoxiang_preview_scope import existing_tasks
+    try:
+        tasks=existing_tasks(path,Path(path).parent/'aoxiang',candidates,cancel=cancel)
+    except (sqlite3.Error,OSError,ValueError,KeyError,TypeError):
+        tasks=None
+    for head in candidates:
+        checkpoint(cancel)
+        tracking=head['platform_tracking']
+        task=(tasks or {}).get((head['oid'],head['warehouse']))
+        if tasks is None or tracking.get('purchase_unavailable'):
+            reason='翱象采购记录读取待核，请先核对原任务。'
+        elif tracking.get('await_binding'):
+            reason='原采购已受理，请沿原任务核对并关联采购单。'
+        elif tracking.get('ax_numbers'):
+            reason='已有翱象采购记录，请核对本仓单最终关联的有效采购单。'
+        elif task:
+            reason=task['message']
+        else:
+            reason=tracking.get('purchase_issue') or ''
+        if not reason and not tracking.get('payment_positive'):
+            reason='请核对本仓单的实付数量。'
+        head.update(status=PURCHASE_REVIEW if reason else PURCHASE_BUILD,next='payment',
+                    note=reason or '请先核对翱象采购；确认平台未建单后可生成采购预览。')
 
 
 def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=False,metrics=None):
@@ -21,8 +66,9 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
     may be updated. The returned scope and counts precede list pagination.
     """
     purchase_filter = request.get('stage_view') == 'payment' and request.get('stage_filter') == PURCHASE_FILTER
+    track_platform=purchase_filter or request.get('platform_tracking')
     base=lifecycle_home.read(path,cache,{**request,'status':'','all_records':True,'_with_tokens':True,
-                                       'platform_tracking':purchase_filter or request.get('platform_tracking')},cancel,progress,metrics=metrics)
+                                       'platform_tracking':track_platform},cancel,progress,metrics=metrics)
     records=base['records']
     batches=list(oid_batches(r['oid'] for r in records))
     with closing(wr.read_connection(path)) as db:
@@ -51,7 +97,9 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
                     r['note'] = hold
                 if authorization:
                     r['cancellation_review'] = authorization
-    counts={s:sum(r['status']==s for r in records) for s in STATUSES}
+    if track_platform:
+        project_purchase_progress(path,records,cancel)
+    counts={s:sum(r['status']==s for r in records) for s in (*STATUSES,*PURCHASE_STATUSES)}
     wh=request.get('warehouse');lock=request.get('lock');stage=request.get('status','')
     view=request.get('stage_view');kind=request.get('stage_filter');scope=request.get('scope')
     generation=request.get('jst_generation') if view=='payment' else None
@@ -65,6 +113,7 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
             if kind=='已生成未锁':return bool(r['gid']) and not r['locked']
             if kind=='已锁':return r['locked']
             return bool(r['gid']) or r['next']=='payment'
+        if view=='payment' and kind in PURCHASE_STATUSES:return r['status']==kind
         pending=(r['next'] in ('payment','jst_payment') or bool(r.get('cancelled_payment_hold'))) if view=='payment' else r['next']==view
         return pending if kind=='待处理' else pending or r['present'].get(view,False) or (
             view=='payment' and r['health'].get(JST_ORDER,False))
@@ -114,6 +163,8 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
                 text='环节筛选：不符合“'+titles.get(view,view)+' / '+str(kind or '本环节全部')+'”'
                 if view=='operations' and kind!='待处理' and r.get('flow_version',1)==1:
                     text+='；旧流程未留存运营签发单据'
+                elif view=='receipt' and r['status'] in PURCHASE_STATUSES:
+                    text+='；请先在付款核对处理翱象采购'
                 add('stage',text)
             if wh and r['warehouse']!=wh:add('warehouse','仓筛选：所选'+wh+'，该单为'+r['warehouse'])
             if lock and r['locked']!=(lock=='已锁'):add('lock','锁状态筛选：所选'+lock+'，该单'+('已锁' if r['locked'] else '未锁'))

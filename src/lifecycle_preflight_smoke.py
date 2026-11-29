@@ -42,6 +42,20 @@ def start_smoke(app,win,args):
             views=modal.findChildren(QTableView); assert views and views[0].model().rowCount()==1
             text=' '.join(str(views[0].model().index(0,c).data()) for c in range(views[0].model().columnCount()))
             seen.append(text); capture(modal,'excluded-reason'); state['expected']=None; modal.accept()
+        elif expected in ('new-purchase','original-purchase') and modal.objectName()=='aoxiangPreviewScope' and not modal.busy:
+            state['expected']=None
+            try:
+                assert modal.table.rowCount()==1
+                if expected=='new-purchase':
+                    assert len(modal.ready_heads)==1 and modal.prepare_btn.isEnabled()
+                else:
+                    assert not modal.ready_heads and not modal.prepare_btn.isEnabled()
+                    assert modal.table.cellWidget(0,5).text()=='查看原采购'
+                capture(modal,expected)
+            except Exception:
+                state['error']=traceback.format_exc()
+            finally:
+                modal.reject()
         elif expected=='reason' and isinstance(modal,QMessageBox):
             seen.append(modal.text()+'\n'+modal.informativeText()); capture(modal,'payment-reason-'+str(len(seen)))
             state['expected']=None; QTest.mouseClick(modal.button(QMessageBox.StandardButton.Ok),Qt.MouseButton.LeftButton)
@@ -58,8 +72,50 @@ def start_smoke(app,win,args):
         timer.stop()
         for d in reversed(dialogs): d.close()
         win._large_io_dialog=None; win._discard_close=True; win.close(); QTimer.singleShot(100,lambda:app.exit(0 if error is None else 1))
+    def purchase_receipt():
+        import daily_batch
+        from lifecycle_home_ui import StageDialog
+        from PySide6.QtCore import QSignalBlocker
+        before=facts(path)
+        heads=fixture['heads']
+        win.followup.start.clear();win.followup.end.clear()
+        def page(stage,count):
+            dialog=StageDialog(win.followup,stage,heads);dialogs.append(dialog)
+            panel=dialog.panel
+            blocker=QSignalBlocker(panel.status);panel.status.setCurrentText('待处理');del blocker
+            dialog.show()
+            wait(lambda:getattr(panel,'applied_request',None) is not None and panel.count==count)
+            return panel
+        payment=page('payment',8)
+        assert {row['number'] for row in payment.records if row['status']==daily_batch.PURCHASE_BUILD}==set(fixture['need_purchase'])
+        original,= [row for row in payment.records if row['status']==daily_batch.PURCHASE_REVIEW]
+        assert original['number']==fixture['accepted'] and '已受理' in original['note']
+        capture(payment,'payment-and-purchase')
+        checks.append('7 张已付款山东仓单进入待建采购，河北同门店原任务独立显示采购待核对')
+        for number,expected in ((fixture['need_purchase'][0],'new-purchase'),(fixture['accepted'],'original-purchase')):
+            index=next(i for i,row in enumerate(payment.records) if row['number']==number)
+            action=payment.table.cellWidget(index,2)
+            assert action.isEnabled() and action.text()=='核对翱象采购'
+            state['expected']=expected
+            QTest.mouseClick(action,Qt.MouseButton.LeftButton)
+            assert state['expected'] is None and state['error'] is None, state['error']
+            wait(lambda:payment.reader.active is None and payment.reader.pending is None)
+        checks.append('点击正常界面的核对翱象采购，未建单可准备预览，已受理单只提供原采购入口')
+        receipt=page('receipt',1)
+        bound,=receipt.records
+        assert bound['number']==fixture['bound'] and bound['status']=='待收货'
+        assert receipt.table.cellWidget(0,2).text()=='导入门店实际收货单'
+        capture(receipt,'receipt-after-binding')
+        checks.append('待收货列表只显示已唯一关联采购单的对照仓单')
+        assert facts(path)==before
+        checks.append('查询和打开核对范围均不改变签发、付款或实收业务记录')
+
     def execute():
         try:
+            if mode=='purchase-receipt':
+                purchase_receipt()
+                finish()
+                return
             before=facts(path)
             page=LifecycleWidget(win,'operations'); dialogs.append(page)
             page.resize(1250,650); page.show(); page.status.setCurrentText('本环节全部'); page.query()

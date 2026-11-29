@@ -27,7 +27,7 @@ def home_projection(records, batches):
 def read_home(path, cache, cancel=None, progress=lambda _: None):
     import daily_batch
     from jst_batch_store import listing
-    data = daily_batch.read(path, cache, {'all_matched': True}, cancel, progress)
+    data = daily_batch.read(path, cache, {'all_matched': True, 'platform_tracking': True}, cancel, progress)
     checkpoint(cancel)
     return home_projection(data['records'], listing(path, cancel=cancel))
 
@@ -47,7 +47,7 @@ def empty_message(stage, request, data):
     if request.get('warehouse'):
         return f'当前仓没有适用{name}记录。可切换仓库或清空筛选查看。'
     if stage and request.get('stage_filter') == '待处理':
-        upstream = {'return': '签发', 'operations':'门店回传', 'payment': '门店回传/运营签发及分配', 'receipt': '门店付款'}[stage]
+        upstream = {'return': '签发', 'operations':'门店回传', 'payment': '门店回传/运营签发及分配', 'receipt': '门店付款及翱象采购关联'}[stage]
         return f'当前范围没有待{name}订单。查看本环节全部可查已处理记录；尚未到本环节的订单，请先核对{upstream}。'
     return '当前条件没有适用记录。可清空筛选或返回订单跟踪，不代表订单已完成。'
 

@@ -24,9 +24,10 @@ def attach(path,db,records,cancel=None):
     try:registered=registrations(db,records,cancel)
     except (sqlite3.Error,ValueError,KeyError,TypeError):
         registered={};local_errors.append('聚水潭登记需核对')
+    purchase_unavailable=False
     try:links=external(path,records,cancel,tracking=True)
     except (sqlite3.Error,OSError,ValueError,KeyError,TypeError):
-        links={};local_errors.append('翱象关联读取待核')
+        links={};purchase_unavailable=True;local_errors.append('翱象关联读取待核')
     for head in records:
         checkpoint(cancel)
         tracking=head['platform_tracking'];number=head['number']
@@ -36,8 +37,12 @@ def attach(path,db,records,cancel=None):
         purchases=links.get(number,[])
         tracking['ax_numbers']=list(dict.fromkeys(p['number'] for p in purchases if p['number']))
         tracking['await_binding']=any(not p['number'] for p in purchases)
+        linked={p['number'] for p in purchases if p['number'] and p['state']=='BOUND'
+                and p['status'] not in ('已作废','平台状态未提供')}
+        tracking['linked_purchase']=len(linked)==1
+        tracking['purchase_unavailable']=purchase_unavailable
         if (not head['health'].get('receipt') and tracking.get('payment_positive') and not tracking.get('purchase_issue')
-                and any(p['number'] and p['state']=='BOUND' and p['status']!='已作废' for p in purchases)):
+                and linked):
             head.update(status='待收货',next='receipt')
         statuses=[];notes=list(local_errors)
         for p in purchases:

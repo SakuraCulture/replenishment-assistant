@@ -139,7 +139,7 @@ class FulfillmentUI(unittest.TestCase):
             self.assertTrue(dialog.redo_btn.isEnabled())
             self.assertIsNone(dialog.redo_target)
 
-    def test_receipt_page_explains_formal_payment_and_the_linked_original(self):
+    def test_payment_lock_without_a_purchase_routes_to_purchase_before_receipt(self):
         import daily_batch
         import order_lifecycle as lifecycle
         from lifecycle_home_ui import LifecycleWidget
@@ -163,11 +163,18 @@ class FulfillmentUI(unittest.TestCase):
         [verified] = service.pull_order_payment(self.fixture.path,self.fixture.keys,browser)
         self.assertTrue(verified['payment_locked'], verified)
         widget.ready(daily_batch.read(self.fixture.path,cache,request))
-        self.assertEqual(widget.table.rowCount(),1)
-        self.assertEqual(widget.table.item(0,3).text(),self.fixture.head['day'])
-        self.assertEqual(widget.table.item(0,7).text(),'待收货')
-        hints = next(i for i in range(widget.table.columnCount()) if widget.table.horizontalHeaderItem(i).text()=='资料提示')
-        notice = widget.table.item(0,hints)
+        self.assertEqual(widget.table.rowCount(),0)
+        payment=LifecycleWidget(self.host,'payment')
+        self.addCleanup(payment.deleteLater)
+        self.addCleanup(payment.reader.shutdown)
+        data=daily_batch.read(self.fixture.path,cache,{**request,'stage_view':'payment','stage_filter':daily_batch.PURCHASE_BUILD})
+        payment.ready(data)
+        self.assertEqual(payment.table.rowCount(),1)
+        self.assertEqual(payment.table.item(0,3).text(),self.fixture.head['day'])
+        self.assertEqual(payment.table.item(0,7).text(),daily_batch.PURCHASE_BUILD)
+        self.assertEqual(payment.table.cellWidget(0,2).text(),'核对翱象采购')
+        hints = next(i for i in range(payment.table.columnCount()) if payment.table.horizontalHeaderItem(i).text()=='资料提示')
+        notice = payment.table.item(0,hints)
         self.assertIn('已锁定付款 V001',notice.text())
         self.assertIn('聚水潭原单 '+self.fixture.order['internal'],notice.text())
         self.assertNotIn('历史下单标记',notice.text())

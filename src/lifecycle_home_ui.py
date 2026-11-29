@@ -18,9 +18,9 @@ class LifecycleWidget(QWidget):
         v=QVBoxLayout(self);v.setContentsMargins(0,0,0,0);v.addWidget(label(self.STAGES.get(stage,'日批次总览 · 看进度，进入对应环节处理'),'section'));filters=QHBoxLayout();self.start=QLineEdit(wr.today());self.end=QLineEdit(wr.today())
         for e in (self.start,self.end):e.setMaximumWidth(120);e.setPlaceholderText('YYYY-MM-DD')
         filters.addWidget(label('业务日期'));filters.addWidget(self.start);filters.addWidget(label('至'));filters.addWidget(self.end);self.search=QLineEdit();self.search.setPlaceholderText('门店 / 仓 / 补货单号 / 聚水潭内部订单号 / 翱象采购单号');self.search.setClearButtonEnabled(True);filters.addWidget(self.search,1);filters.addWidget(button('查询',self.query));filters.addWidget(button('全部未完成（不限日期）',self.all_pending));v.addLayout(filters)
-        self.status=QComboBox();self.status.addItems((['待生成','已生成','本环节全部'] if stage=='jst' else ['待处理','本环节全部']) if stage else ['全部记录','全部未完成',*daily_batch.STATUSES])
+        self.status=QComboBox();self.status.addItems((['待生成','已生成','本环节全部'] if stage=='jst' else ['待处理','本环节全部']) if stage else ['全部记录','全部未完成',*daily_batch.STATUSES,*daily_batch.PURCHASE_STATUSES])
         if stage == 'payment':
-            self.status.addItem(daily_batch.PURCHASE_FILTER)
+            self.status.addItems((*daily_batch.PURCHASE_STATUSES,daily_batch.PURCHASE_FILTER))
         self.warehouse_filter=QComboBox();self.warehouse_filter.addItems(['全部仓','河北仓','山东仓'])
         self.order_kind=QComboBox()
         for title,key in (('补货单','normal_model'),('物料单','material'),('全部类型','all'),('政策订单','policy'),('新店开业','opening')):
@@ -101,7 +101,7 @@ class LifecycleWidget(QWidget):
                 if stage=='payment':row.addWidget(button('使用聚水潭导入单作为付款来源',self.review_payment))
                 if stage=='payment':row.addWidget(button('核对聚水潭付款资料',self.review_platform_payment))
                 if stage=='payment':row.addWidget(button('原单取消付款重核',self.review_cancelled_payment))
-                if stage=='payment':row.addWidget(button('勾选单批量生成翱象采购预览',self.aoxiang_prepare))
+                if stage=='payment':row.addWidget(button('勾选单批量生成翱象采购预览',lambda:self.aoxiang_prepare()))
                 if stage=='receipt':row.addWidget(button('勾选单批量同步翱象收货',self.aoxiang_receipts))
                 if stage=='return':row.addWidget(button('导出原签发单',self.export_signed))
                 if stage in ('return','operations'):
@@ -303,7 +303,11 @@ class LifecycleWidget(QWidget):
         if not data['count']:
             from business_flow import empty_message
             self.note.setText(self.note.text()+'\n'+empty_message(self.stage,getattr(self,'applied_request',{}),data))
-        for k,b in self.cards.items():b.setText(k+'\n'+str(data['counts'][k]))
+        for k,b in self.cards.items():
+            count=data['counts'][k]
+            if k=='待付款':
+                count+=sum(data['counts'].get(state,0) for state in daily_batch.PURCHASE_STATUSES)
+            b.setText(('付款 / 采购' if k=='待付款' else k)+'\n'+str(count))
         blocker=QSignalBlocker(self.table);self.table.setRowCount(len(self.records))
         for i,h in enumerate(self.records):
             c=QTableWidgetItem();c.setFlags(Qt.ItemFlag.ItemIsEnabled|Qt.ItemFlag.ItemIsUserCheckable);c.setCheckState(Qt.CheckState.Checked if service.key(h) in self.checked else Qt.CheckState.Unchecked);self.table.setItem(i,0,c)
@@ -311,7 +315,8 @@ class LifecycleWidget(QWidget):
             tracking=h.get('platform_tracking',{})
             shipment=h.get('shipment') or {}
             payment_version=tracking.get('payment_basis',(None,None))[0]
-            if self.stage=='receipt' and h['next']=='receipt' and h['health'].get('payment') and payment_version is not None:
+            show_payment=h['status'] in daily_batch.PURCHASE_STATUSES or (self.stage=='receipt' and h['next']=='receipt')
+            if show_payment and h['health'].get('payment') and payment_version is not None:
                 payment_label='已锁定付款' if shipment.get('payment_lock') else '已确认付款'
                 notices.append(f'{payment_label} V{payment_version:03d}')
             platform=h.get('platform_purchase')
@@ -353,6 +358,8 @@ class LifecycleWidget(QWidget):
             else:
                 applicable=s is not None
                 if s:title='进入'+self.STAGES[{'jst_generate':'jst','jst_payment':'payment'}.get(s,s)]
+            if applicable and h['status'] in daily_batch.PURCHASE_STATUSES:
+                title='核对翱象采购'
             b=button(title,lambda checked=False,r=h:self.next(r));b.setEnabled(applicable and h['warehouse']!='旧版未标仓');self.table.setCellWidget(i,2,b)
         del blocker
         widths=[45,110,165,100,185,70,250,155,100,100,100,100,260]
@@ -447,6 +454,8 @@ class LifecycleWidget(QWidget):
             self.open_receipt_record(head);return
         s=head['next']
         if not s:return
+        if head['status'] in daily_batch.PURCHASE_STATUSES:
+            self.aoxiang_prepare([head]);return
         if not self.stage:self.open_stage({'jst_generate':'jst','jst_payment':'payment'}.get(s,s),[head]);return
         if s in ('jst_generate','jst_payment'):
             from jst_ui import generate,payment
@@ -474,11 +483,11 @@ class LifecycleWidget(QWidget):
             self.query(keep_page=True)
     def shutdown(self):self.reader.shutdown()
 
-    def aoxiang_prepare(self):
+    def aoxiang_prepare(self,heads=None):
         from aoxiang_workflow_ui import prepare_selected
-        job = prepare_selected(self,self.host,sorted(self.checked.values(),key=lambda h:h['list_position']))
-        if job:
-            self.query(keep_page=True)
+        selected=sorted(self.checked.values(),key=lambda h:h['list_position']) if heads is None else heads
+        prepare_selected(self,self.host,selected)
+        self.query(keep_page=True)
 
     def aoxiang_receipts(self):
         if not self.checked:QMessageBox.information(self,'先选择范围','请先勾选要同步的仓单。');return
