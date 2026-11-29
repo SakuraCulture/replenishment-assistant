@@ -4,6 +4,7 @@ import path from 'node:path';
 import {PurchaseUI} from './purchase-ui.mjs';
 import {IMPORT_CODE,taskPattern} from './purchase-create-contract.mjs';
 import {importResult} from './purchase-import-result.mjs';
+import {readPurchaseDetailPage} from './purchase-detail-proof.mjs';
 import {fail,sha256,sameIdentity,now,businessDate} from './common.mjs';
 
 const allowed=u=>['saas-retail.ele.me','tc-supply-chain-portal.ele.me','sc-gei-tc-supply-chain-portal.ele.me'].includes(u.hostname);
@@ -73,8 +74,9 @@ export class NativeImportGuard{
 
 export class PurchaseCreateUI extends PurchaseUI{
   constructor(page,options){super(page,options);this.createRows=[];this.usedImports=new Set();}
-  async queryAction(action){const r=await super.queryAction(action);this.createRows.push(...r.rows.map(v=>Object.fromEntries(['supplyOrderId','buyerWarehouseCode','sellerMerchantCode','buyerMessage','status','totalSku','count','totalAmount','gmtCreate','outOrderId','executionMainOrderId'].map(k=>[k,k==='buyerMessage'?v[k]:v[k]??null]))));return r;}
+  async queryAction(action){const r=await super.queryAction(action);this.createRows.push(...r.rows.map(v=>Object.fromEntries(['supplyOrderId','buyerWarehouseCode','sellerMerchantCode','buyerMessage','status','totalSku','count','totalAmount','totalPrice','orderType','gmtCreate','outOrderId','executionMainOrderId'].map(k=>[k,k==='buyerMessage'?v[k]:v[k]??null]))));return r;}
   async queryCreateOrders(input){this.createRows=[];const query=await this.queryPurchase(input);return {query,rows:this.createRows};}
+  readPurchaseDetail(params){return readPurchaseDetailPage(this,params);}
   async preparePurchaseCreate(p){
     const day=businessDate(),result=await this.queryCreateOrders({identity:p.identity,buyerWarehouseCode:p.basis.store,name:p.target.displayName,from:day,to:day,dateBasis:'created'});
     if(result.rows.some(r=>r.buyerMessage===p.note))fail('PURCHASE_MARKER_ALREADY_EXISTS','本次标记已存在于平台采购单，请核对原单，不重复导入');

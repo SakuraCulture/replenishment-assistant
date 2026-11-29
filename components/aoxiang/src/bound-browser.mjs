@@ -3,7 +3,7 @@ import {discover} from './environment.mjs';
 import {BrowserClient} from './worker-client.mjs';
 import {fail,sameIdentity,now,writeJson,canonical} from './common.mjs';
 
-const recoverableReads=new Set(['verifyIdentity','querySingle','warehouseOptions','queryPurchase','queryCreateOrders','purchaseImportTask','purchaseTask']);
+const recoverableReads=new Set(['verifyIdentity','querySingle','warehouseOptions','queryPurchase','queryCreateOrders','purchaseImportTask','purchaseTask','readPurchaseDetail']);
 export async function invokeBoundRead(browser,method,args){
   try{return await browser.client[method](...args);}
   catch(error){
@@ -20,7 +20,7 @@ export class BoundBrowser{
   constructor({state,config,binding,signal,onProgress=()=>{},Client=BrowserClient,discoverEnvironment=discover}){
     Object.assign(this,{state,config,binding,signal,onProgress,Client,discoverEnvironment});
     this.client=null;this.adapter={onReceipt:null};
-    for(const method of ['verifyIdentity','querySingle','warehouseOptions','prepareExport','submitOnce','findTask','downloadPurchaseTemplate','preparePurchaseCreate','uploadPurchaseOnce','purchaseImportTask','purchaseImportFailureFile','queryCreateOrders','queryPurchase','preparePurchase','submitPurchase','purchaseTask','downloadPurchase']){
+    for(const method of ['verifyIdentity','querySingle','warehouseOptions','prepareExport','submitOnce','findTask','downloadPurchaseTemplate','preparePurchaseCreate','uploadPurchaseOnce','purchaseImportTask','purchaseImportFailureFile','queryCreateOrders','readPurchaseDetail','queryPurchase','preparePurchase','submitPurchase','purchaseTask','downloadPurchase']){
       this.adapter[method]=async(...args)=>{
         this.check();await this.ensure();this.check();
         if(method==='uploadPurchaseOnce')return this.client.uploadPurchaseOnce(args[0],this.adapter.beforePurchaseImport);

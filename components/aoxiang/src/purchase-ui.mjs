@@ -77,7 +77,15 @@ export class PurchaseUI extends AoxiangUI{
   async queryPurchase(input){
     if(input.queryMode!=='order_id')dateBounds(input.from,input.to);await this.open(input.identity||this.identity,input);
     if(input.reuseExistingPage)await this.closeHistory();
-    await this.click(this.page.getByRole('button',{name:'重置',exact:true}));
+    const previous=this.lastQuery;
+    let reuse=false;
+    if(input.queryMode==='order_id'&&input.reuseExistingPage&&previous?.request?.supplyOrderId&&sameIdentity(previous.identity,this.identity)){
+      try{
+        checkPurchaseQuery(previous.request,{...input,orderId:previous.request.supplyOrderId});
+        reuse=canonical(await this.readFilterState())===canonical(previous.filterState);
+      }catch(error){if(error.code!=='PURCHASE_SCOPE_MISMATCH')throw error;}
+    }
+    if(!reuse)await this.click(this.page.getByRole('button',{name:'重置',exact:true}));
     if(input.queryMode==='order_id'){
       idValue(input.orderId,'采购单号');
       for(const id of ['date','modifiedDate']){
@@ -94,7 +102,7 @@ export class PurchaseUI extends AoxiangUI{
     }else{
       await selectPurchaseStore(this.page,input,this.timeoutMs,locator=>this.click(locator));await this.setDates(input);
     }
-    if(input.orderId)await this.page.locator('#supplyOrderId').fill(input.orderId);
+    if(input.orderId&&(!reuse||input.orderId!==previous.request.supplyOrderId))await this.page.locator('#supplyOrderId').fill(input.orderId);
     const first=await this.queryAction(()=>this.click(this.page.getByRole('button',{name:'查询',exact:true})));checkPurchaseQuery(first.request,input);
     if(first.total>3000)fail('PURCHASE_SLICE_TOO_LARGE','单日主单超过3000张工程保护值，请指定采购单号进一步缩小；此值不是平台上限');
     const orderIds=[],orderSkuCounts={};let current=first,pages=0;const seenPages=new Set();
@@ -130,7 +138,13 @@ export class PurchaseUI extends AoxiangUI{
   }
   async history(){
     await this.activate();const modal=this.historyModal(),open=await modal.count();const sent=this.page.waitForRequest(r=>this.isBusinessResponse(r,TASKS),{timeout:this.timeoutMs});sent.catch(()=>{});
-    if(open)await this.click(modal.getByRole('button',{name:'刷新列表',exact:true}));else await this.click(this.page.locator('button:not(.next-dialog button)').filter({hasText:/^历史记录$/}).filter({visible:true}));
+    if(open)await this.click(modal.getByRole('button',{name:'刷新列表',exact:true}));
+    else{
+      const uploadNotice=this.page.getByRole('dialog',{name:'已提交上传文件',exact:true}).filter({visible:true});
+      const history=await uploadNotice.count()?uploadNotice.getByRole('button',{name:'历史记录',exact:true}):
+        this.page.locator('button:not(.next-dialog button)').filter({hasText:/^历史记录$/}).filter({visible:true});
+      await this.click(history);
+    }
     const request=await sent,response=await bounded(request.response(),this.timeoutMs,'TASK_LIST_TIMEOUT','采购历史查询响应超时');if(!response)fail('TASK_LIST_FAILED','采购历史查询失败');const j=parseResponse(await bounded(response.text(),this.timeoutMs,'TASK_LIST_TIMEOUT','采购历史响应读取超时'));
     if(!Array.isArray(j.data)||j.success===false||j.status===false)fail('TASK_LIST_FAILED','采购历史记录响应无效');await this.historyModal().waitFor({state:'visible'});
     for(const t of j.data)this.taskCache.set(String(t.taskId),t);return {data:j.data,total:countValue(j.total)};

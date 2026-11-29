@@ -57,6 +57,7 @@ export class BrowserClient{
   purchaseImportTask(params){return this.call('purchaseImportTask',params,180000);}
   purchaseImportFailureFile(params){return this.call('purchaseImportFailureFile',params,25000);}
   queryCreateOrders(params){return this.call('queryCreateOrders',params,Math.max(180000,(this.pageTimeoutMs||30000)*12));}
+  readPurchaseDetail(params){return this.call('readPurchaseDetail',params,180000);}
   async stop(){
     if(this.closed)return;
     await new Promise(resolve=>{

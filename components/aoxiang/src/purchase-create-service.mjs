@@ -1,6 +1,6 @@
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
-import {readJson,fail,now,businessDate,sameIdentity,sha256} from './common.mjs';
+import {readJson,writeJson,fail,now,businessDate,sameIdentity,sha256} from './common.mjs';
 import {loadConfig,validateConfig} from './config.mjs';
 import {assertHandoff} from './preflight.mjs';
 import {checkPurchaseConfiguration,checkPurchaseInput} from './purchase-create-artifacts.mjs';
@@ -11,8 +11,12 @@ import {validateWorkbook} from './workbook-validator.mjs';
 import {importResult,importSettled,sameImportResult,requireCompletedImport} from './purchase-import-result.mjs';
 import {checkHostDispatch,abortHostDispatch} from './purchase-host-guard.mjs';
 import {errorInfo} from './machine-runtime.mjs';
+import {checkCreatedPurchase,PURCHASE_DETAIL_SOURCE} from './purchase-create-contract.mjs';
+import {evidenceFromPurchaseDetail} from './purchase-detail-proof.mjs';
 
 const TRANSIENT_READS=new Set(['IDENTITY_RESPONSE_TIMEOUT','PURCHASE_QUERY_TIMEOUT','TASK_LIST_TIMEOUT','TASK_NOT_FOUND','DOWNLOAD_TIMEOUT']);
+const USE_NATIVE_FILES=new Set(['PURCHASE_DETAIL_PAGE_UNAVAILABLE','PURCHASE_VERIFY_TIMEOUT','PURCHASE_CREATED_MISMATCH',
+  'PURCHASE_DETAIL_MISMATCH','PURCHASE_DECIMAL','INVALID_COUNT','PURCHASE_SKU_COUNT']);
 
 export async function retryPurchaseRead(stage,action,{signal,progress=()=>{},backoff=[400,1200]}={}){
   for(let attempt=0;;attempt++){
@@ -118,13 +122,26 @@ export class PurchaseCreateService{
     }
     requireCompletedImport(summary);
     this.progress('查找原采购单号');
-    const current=await read('查询原采购单号',()=>adapter.queryCreateOrders({identity:p.identity,buyerWarehouseCode:p.basis.store,name:p.target.displayName,from:r.baseline.from,to:businessDate(),dateBasis:'created',reuseExistingPage:true}));
+    const savedOrderId=r.binding?.orderId||r.verification?.orderId;
+    const lookup={identity:p.identity,buyerWarehouseCode:p.basis.store,name:p.target.displayName,dateBasis:'created',reuseExistingPage:true};
+    const find=extra=>read('查询原采购单号',()=>adapter.queryCreateOrders({...lookup,...extra}));
+    let current;
+    if(savedOrderId){
+      try{current=await find({queryMode:'order_id',orderId:savedOrderId});}
+      catch(error){
+        const createdDay=r.binding?.createdDay||r.verification?.day;
+        if(!['PURCHASE_EXACT_FILTERS_UNSUPPORTED','PURCHASE_SCOPE_MISMATCH'].includes(error.code)||!createdDay)throw error;
+        current=await find({from:createdDay,to:createdDay,orderId:savedOrderId});
+      }
+    }else{
+      current=await find({from:r.baseline.from,to:businessDate()});
+    }
     const candidates=current.rows.filter(v=>v.buyerMessage===p.note&&!r.baseline.orderIds.includes(v.supplyOrderId));
     if(candidates.length!==1)fail('PURCHASE_NOT_UNIQUE','尚未唯一找到本次新采购单，缺单或意外多单只待核，不重传',{orderIds:candidates.map(v=>v.supplyOrderId)});
     const c=candidates[0];
     if(typeof c.supplyOrderId!=='string'||!c.supplyOrderId.trim())fail('PURCHASE_ORDER_ID_MISSING','已找到原来源标记，但平台采购单号为空；停止关联，原任务保留');
-    if((r.binding?.orderId||r.verification?.orderId)&&c.supplyOrderId!==(r.binding?.orderId||r.verification.orderId))
-      fail('PURCHASE_SOURCE_CONFLICT','查回的采购单号与原核对记录不同，保留两次证据',{saved:r.binding?.orderId||r.verification.orderId,observed:c.supplyOrderId});
+    if(savedOrderId&&c.supplyOrderId!==savedOrderId)
+      fail('PURCHASE_SOURCE_CONFLICT','查回的采购单号与原核对记录不同，保留两次证据',{saved:savedOrderId,observed:c.supplyOrderId});
     if(c.buyerWarehouseCode!==p.basis.store||c.sellerMerchantCode!==p.supplierCode||c.outOrderId||c.executionMainOrderId)fail('PURCHASE_CREATED_MISMATCH','找到的原采购单店仓、供应商或外部订单与本次任务不一致，请核对原单');
     if(typeof c.status!=='string'||!c.status)fail('PURCHASE_STATUS_UNSUPPORTED','原采购单查询状态缺失，暂不能核实是否已作废',{status:c.status});
     if(typeof c.gmtCreate!=='string'||!/^\d{13}$/.test(c.gmtCreate))fail('PURCHASE_CREATED_DATE','采购制单时间口径未支持，不按本地时间猜测');
@@ -133,6 +150,31 @@ export class PurchaseCreateService{
       this.ledger.update(p.id,r.sequence,'VERIFYING',{verification:{orderId:c.supplyOrderId,taskId:receipt.taskId,day}},'ORIGINAL_PO_LOCATED');
     }
     this.progress('核对原采购商品明细 '+c.supplyOrderId);
+    const scope={buyerWarehouseCode:p.basis.store,from:day,to:day,dateBasis:'created',orderId:c.supplyOrderId};
+    const prior=this.state.rows('purchase_runs').filter(v=>sameIdentity(v.identity,p.identity)&&v.scopeHash===purchaseScopeHash(scope)).at(-1);
+    // An older accepted export keeps its own recovery path. New pending drafts
+    // can supply exact main and item facts straight from the native detail page.
+    if(!retryMainRunId&&(!prior||prior.status==='SUCCEEDED')&&c.status==='0'&&c.orderType==='3'&&adapter.readPurchaseDetail){
+      let pageEvidence,manifest;
+      try{
+        const detail=await read('读取原采购详情',()=>adapter.readPurchaseDetail({
+          identity:p.identity,orderId:c.supplyOrderId,orderType:c.orderType,expectedRows:p.rows.length}));
+        pageEvidence=evidenceFromPurchaseDetail(p,task,c,detail,day);
+        const sha=sha256(JSON.stringify(pageEvidence,null,2)+'\n');
+        manifest={source:PURCHASE_DETAIL_SOURCE,file:path.join(this.state.root,'purchase-detail-proofs',sha256(p.id),sha+'.json'),sha256:sha};
+        checkCreatedPurchase(p,receipt,{...pageEvidence,files:[manifest]});
+      }catch(error){
+        if(signal?.aborted||!USE_NATIVE_FILES.has(error.code))throw error;
+        pageEvidence=null;
+        this.progress('原采购详情未取齐或口径待核，继续核对原单主子文件');
+      }
+      if(pageEvidence){
+        if(signal?.aborted)fail('PAUSED','采购核对已暂停，原任务保留');
+        await writeJson(manifest.file,pageEvidence);
+        captureOwnedFiles(this.state,p.basis.oid,manifest,p.basis.warehouse);
+        return {...pageEvidence,files:[manifest]};
+      }
+    }
     const verification={importTaskId:receipt.taskId,orderId:c.supplyOrderId,retryRunId:retryMainRunId};
     // Retry read operations inside the existing coordinator. Export acceptance
     // remains fenced by the original intent and can never enter this retry.
@@ -144,8 +186,6 @@ export class PurchaseCreateService{
     const coordinator=this.coordinatorFactory({state:this.state,...context,adapter:checkedAdapter,verification,onProgress:e=>this.progress(e.stage)});
     // One exact PO. The existing coordinator persists D16/D17 intents, task IDs and files;
     // resuming a failed verification follows those tasks, never submits the import again.
-    const scope={buyerWarehouseCode:p.basis.store,from:day,to:day,dateBasis:'created',orderId:c.supplyOrderId};
-    const prior=this.state.rows('purchase_runs').filter(v=>sameIdentity(v.identity,p.identity)&&v.scopeHash===purchaseScopeHash(scope)).at(-1);
     // A completed export may predate a platform void. For an unfinished
     // verification keep its exact scope and saved tasks, including the D16 history.
     const rerun=(verifyOnly||c.status!=='0')&&prior?.status==='SUCCEEDED';

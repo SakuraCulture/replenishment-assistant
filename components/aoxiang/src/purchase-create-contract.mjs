@@ -2,6 +2,7 @@ import {dateBounds,purchaseSkuCount} from './purchase-contract.mjs';
 import {canonical,sha256,fail,countValue,businessDate} from './common.mjs';
 
 export const IMPORT_CODE='SAAS-CHAIN-PLAN-QZC-SUPPLY-PURCHASE-ORDER-MULTI-UNIT-IMPORT-V2';
+export const PURCHASE_DETAIL_SOURCE='PURCHASE_DETAIL';
 export const taskPattern=new RegExp('^GEI@'+IMPORT_CODE+'@\\d{12}@\\d+$');
 const hash=/^[a-f0-9]{64}$/;
 const text=(v,max=256)=>typeof v==='string'&&v.length>0&&v.length<=max&&v===v.trim()&&!/[\x00-\x1f]/.test(v);
@@ -66,7 +67,8 @@ export function checkImportReceipt(p,r){
   if(!r||r.intentId!==p.id||!taskPattern.test(r.taskId||'')||r.code!==IMPORT_CODE||r.fileSha256!==p.file.sha256||r.exactSourceBytesPresent!==true||r.importRequests!==1||!text(r.requestSha256,64)||!hash.test(r.requestSha256))fail('IMPORT_RECEIPT_MISMATCH','导入回执未准确绑定本次文件和唯一提交，保留待核，不重复上传');
   return r;
 }
-// Evidence is supplied by the exact known-task query and validated native D16/D17 files.
+// Evidence is supplied by the exact known-task query and either the original
+// native files or the verified purchase detail page for a pending draft.
 // A marker or a similar amount alone is never sufficient to bind a platform order.
 export function checkCreatedPurchase(p,receipt,e,{originalUnits}={}){
   checkImportReceipt(p,receipt);
@@ -76,7 +78,12 @@ export function checkCreatedPurchase(p,receipt,e,{originalUnits}={}){
   // A void is a verified historical association, never a successful new purchase
   // or a released reservation. The native main AND every SKU must prove it.
   if(e.listingStatus!==undefined&&((status==='待提交')!==(e.listingStatus==='0')))fail('PURCHASE_STATUS_CHANGED','采购查询状态与原生核对文件状态不同，请继续核对原单',{listingStatus:e.listingStatus,nativeStatus:status});
-  checkNativePurchase(p,e,{status,requireNote:true});
+  const detailPage=e.proofSource===PURCHASE_DETAIL_SOURCE;
+  if(detailPage){
+    if(status!=='待提交'||e.listingStatus!=='0')fail('PURCHASE_STATUS_CHANGED','页面核验仅适用于待提交的原采购单');
+    dateBounds(e.createdDay,e.createdDay);
+  }
+  checkNativePurchase(p,e,{status,requireNote:true,detailPage});
   const unitDifferences=[];
   if(originalUnits!==undefined){
     for(const row of e.rows){
@@ -88,11 +95,12 @@ export function checkCreatedPurchase(p,receipt,e,{originalUnits}={}){
     }
   }
   return {orderId:e.candidates[0],status,taskId:receipt.taskId,files:e.files,verifiedAt:e.observedAt,method:'known_import_task_and_exact_native_rows',
+    ...(detailPage?{proofSource:PURCHASE_DETAIL_SOURCE,createdDay:e.createdDay}:{}),
     ...(unitDifferences.length?{unitDifferences}:{})};
 }
 
 // Both automatic and operator-confirmed associations share the same per-SKU checks.
-export function checkNativePurchase(p,e,{status,requireNote}){
+export function checkNativePurchase(p,e,{status,requireNote,detailPage=false}){
   if(!e||canonical(e.identity)!==canonical(p.identity)||!text(status))fail('PURCHASE_CREATED_MISMATCH','采购单身份或状态缺失');
   if(!Array.isArray(e.candidates)||e.candidates.length!==1)fail('PURCHASE_NOT_UNIQUE','未唯一定位新采购单；意外多单或缺单只待核，不重传');
   const m=e.main,id=e.candidates[0];
@@ -111,7 +119,9 @@ export function checkNativePurchase(p,e,{status,requireNote}){
   }
   if(seen.size!==expected.size)fail('PURCHASE_DETAIL_MISMATCH','采购商品明细覆盖不完整，缺少 '+(expected.size-seen.size)+' 行',{
     missing:[...expected.keys()].filter(sku=>!seen.has(sku)).slice(0,30),actualRows:seen.size,expectedRows:expected.size});
-  if(!Array.isArray(e.files)||e.files.length!==2||e.files.map(f=>f.source).join(',')!=='D16,D17'||e.files.some(f=>!hash.test(f.sha256||'')||!text(f.file,2048)))fail('PURCHASE_PROOF_MISSING','缺少已验收主单及子单原文件依据');
+  const requiredFiles=detailPage?[PURCHASE_DETAIL_SOURCE]:['D16','D17'];
+  if(!Array.isArray(e.files)||e.files.length!==requiredFiles.length||e.files.some((f,i)=>
+    f?.source!==requiredFiles[i]||!hash.test(f.sha256||'')||!text(f.file,2048)))fail('PURCHASE_PROOF_MISSING','缺少已验收的采购主单及商品依据');
   return true;
 }
 

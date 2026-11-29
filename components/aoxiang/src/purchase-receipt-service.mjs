@@ -4,12 +4,22 @@ import {fail,sameIdentity,canonical,sha256} from './common.mjs';
 import {PurchaseCoordinator} from './purchase-coordinator.mjs';
 import {readReceiptSource,receiptObservation} from './purchase-receipts.mjs';
 import {runKnownPurchase} from './purchase-known-scope.mjs';
+import {dateBounds} from './purchase-contract.mjs';
+import {PURCHASE_DETAIL_SOURCE} from './purchase-create-contract.mjs';
 
 export class PurchaseReceiptService{
   constructor({state,creates,ledger,creationService,progress=()=>{}}){Object.assign(this,{state,creates,ledger,creationService,progress});}
   register(id){
     const c=this.creates.get(id);
     if(c.state!=='BOUND')fail('RECEIPT_NOT_BOUND','必须先核验唯一采购单，才能同步收货');
+    if(c.binding.proofSource===PURCHASE_DETAIL_SOURCE){
+      const {createdDay,orderId,files}=c.binding;
+      if(c.evidence?.main?.orderId!==orderId||c.evidence.proofSource!==PURCHASE_DETAIL_SOURCE||
+        c.evidence.createdDay!==createdDay||files?.length!==1||files[0].source!==PURCHASE_DETAIL_SOURCE)
+        fail('RECEIPT_CREATION_PROOF','缺少已关联采购单的页面核验依据');
+      dateBounds(createdDay,createdDay);
+      return this.ledger.register(c,createdDay);
+    }
     const original=this.state.rows('purchase_runs').filter(r=>r.status==='SUCCEEDED'&&r.orderId===c.binding.orderId&&r.dateBasis==='created'&&sameIdentity(r.identity,c.intent.identity)&&c.binding.files.every(f=>r.exports[f.source]?.asset?.sha256===f.sha256));
     if(!original.length||new Set(original.map(r=>r.from)).size!==1)fail('RECEIPT_CREATION_PROOF','缺少原采购单已验收的制单日与主子原件依据，不按本地日期猜测');
     const registered=this.ledger.register(c,original[0].from||original[0].pairValidation?.createdDay||null);
