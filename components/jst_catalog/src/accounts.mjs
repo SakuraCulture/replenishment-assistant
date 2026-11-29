@@ -3,10 +3,15 @@ import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
 import {CatalogError,check,sleep,sha,canonical,inside,samePath} from './common.mjs';
-import {displayedCompany,queryAll} from './product-export.mjs';
+import {displayedCompany,displayedIdentity,queryAll} from './product-export.mjs';
 import {sameBinding} from './storage-paths.mjs';
 
 export const accountId=wh=>({'山东仓':'sd','河北仓':'hb'})[wh];
+const portal='https://www.erp321.com/epaas';
+function onPortal(url){
+  const location=new URL(url);
+  return location.origin==='https://www.erp321.com'&&/^\/epaas\/?$/.test(location.pathname);
+}
 export function dedicatedLaunchArgs(binding){
   if(binding.backend!=='jst_dedicated')throw new CatalogError('BROWSER_ISOLATION','只能启动已核验的聚水潭专用浏览器');
   return [`--user-data-dir=${binding.userDataRoot}`,`--profile-directory=${binding.profileDirectory}`,
@@ -23,6 +28,7 @@ export class AccountSessions {
   constructor({bridgeRoot,stateRoot,lockRoot,forbiddenRoots=[],storageAliases=[],phase=()=>{}}){
     Object.assign(this,{bridgeRoot,stateRoot,lockRoot,forbiddenRoots,storageAliases,phase});
     this.sessions=new Map();this.endpoints=new Map();this.instanceLocks=new Map();this.connectionStates=new Map();this.closed=false;
+    this.orderScopes=new WeakMap();
   }
   async initialize(){
     if(this.components)return;
@@ -145,9 +151,12 @@ export class AccountSessions {
     this.sessions.delete(key);this.instanceLocks.get(key)?.release();this.instanceLocks.delete(key);
     this.connectionStates.set(key,{state:'DISCONNECTED',reason:'已主动断开本仓；下次连接可能需要重新允许'});
   }
-  async page(account,signal,{loginOnly=false,waitForLogin=false,retainedOnly=false}={}){
+  async page(account,signal,{loginOnly=false,waitForLogin=false,retainedOnly=false,reuseOrderPage=false}={}){
     const bridge=await this.connect(account,signal,{retainedOnly});check(signal);
-    await bridge.page.goto('https://www.erp321.com/epaas',{waitUntil:'domcontentloaded',timeout:60000});check(signal);
+    if(!reuseOrderPage||!onPortal(bridge.page.url())){
+      this.orderScopes.delete(bridge.page);
+      await bridge.page.goto(portal,{waitUntil:'domcontentloaded',timeout:60000});check(signal);
+    }
     if(loginOnly){await bridge.page.bringToFront();return bridge.page;}
     await bridge.page.waitForFunction(()=>document.querySelector('a[class^=menuItem]')||document.querySelector('input[type=password]')||/扫码登录|密码登录|账号登录/.test(document.body?.innerText||''),null,{timeout:30000});check(signal);
     const login=await bridge.page.evaluate(()=>[...document.querySelectorAll('input[type=password]')].some(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0;})||/扫码登录|密码登录|账号登录/.test(document.body?.innerText||''));
@@ -166,6 +175,30 @@ export class AccountSessions {
       throw new CatalogError('LOGIN_REQUIRED','该仓需要正常登录；登录完成后继续本仓，另一仓可以继续');
     }
     return bridge.page;
+  }
+  async orderMark(page,account){
+    if(!onPortal(page.url()))return null;
+    const documentId=await page.evaluate(()=>performance.timeOrigin);
+    const identity=await displayedIdentity(page);
+    if(!identity||identity.replace(/\[[^\]]+\]$/,'').replace(/\s+/g,'')!==account.expectedCompany.replace(/\s+/g,''))return null;
+    // Keep only the digest in memory. A new login or document needs a fresh native identity check.
+    const cookies=(await page.context().cookies())
+      .filter(cookie=>/(^|\.)erp321\.com$/i.test(cookie.domain))
+      .map(({name,domain,path,value})=>canonical([name,domain,path,value])).sort();
+    if(!cookies.length||!onPortal(page.url())||documentId!==await page.evaluate(()=>performance.timeOrigin))return null;
+    return sha(canonical([documentId,identity,cookies]));
+  }
+  async orderScope(page,account,{fresh=false}={},query=queryAll){
+    const key=canonical([account.warehouse,account.binding,account.bindingVersion,
+      account.expectedCompany,account.expectedCoid,account.expectedUid]);
+    const mark=await this.orderMark(page,account);
+    const cached=this.orderScopes.get(page);
+    if(!fresh&&mark&&cached?.mark===mark&&cached.key===key)return {scope:cached.scope,mark};
+    this.orderScopes.delete(page);
+    const result=await query(page,account);
+    if(!mark||mark!==await this.orderMark(page,account))return result;
+    this.orderScopes.set(page,{key,mark,scope:result.scope});
+    return {...result,mark};
   }
   async inspect(binding,company,signal,options={}){
     const page=await this.page({binding},signal,options);check(signal);

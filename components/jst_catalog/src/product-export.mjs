@@ -18,11 +18,14 @@ export function requireWarehouseAccount(scope,account){
   if(scope.uid!==account.expectedUid)throw operatorMismatch();
 }
 
-export function displayedCompany(page){
+export function displayedIdentity(page){
   return page.evaluate(()=>{
     const lines=(document.querySelector('#root')?.innerText||'').split('\n').map(x=>x.trim()).filter(x=>/^.{2,150}\[[^\]]+\]$/.test(x));
-    return lines.length===1?lines[0].replace(/\[[^\]]+\]$/,'').trim():null;
+    return lines.length===1?lines[0]:null;
   });
+}
+export async function displayedCompany(page){
+  return (await displayedIdentity(page))?.replace(/\[[^\]]+\]$/,'').trim()??null;
 }
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 // Background tabs may not produce animation frames. Poll state using timers and

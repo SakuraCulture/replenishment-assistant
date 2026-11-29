@@ -535,10 +535,16 @@ def lookup_scoped(browser, order, *, allow_unbound=True):
     return row, result
 
 
-def _review(path, browser, order, cancel, *, identity_only=False):
+def _review(path, browser, order, cancel, *, identity_only=False, include_payment=False):
     options={'identity_only':True} if identity_only else {}
+    if identity_only and include_payment:
+        options['include_payment']=True
     result=browser.action('lookup',order,**options)
-    return _record_found(path,order,result,cancel,identity_only=identity_only)
+    saved=_record_found(path,order,result,cancel,identity_only=identity_only)
+    receipt=result.get('payment_receipt')
+    if include_payment and isinstance(receipt,dict):
+        return {**saved,'payment_receipt':receipt}
+    return saved
 
 
 def _send_intent(path,browser,intent,action,permit,**extra):
@@ -653,7 +659,7 @@ def _preview_pending(path,browser,order,cancel):
     return fresh
 
 
-def _process(path, browser, order, action, cancel, *, expected_binding=None):
+def _process(path, browser, order, action, cancel, *, expected_binding=None, include_payment=False):
     if order.get('historical'):
         if action=='recover' and (order.get('proof') or {}).get('binding') and order['stage'] in store.UNRESOLVED:
             from daily_order_rounds import managed
@@ -682,7 +688,8 @@ def _process(path, browser, order, action, cancel, *, expected_binding=None):
     if action in ('recover','recover_delete'):
         if order['stage'] not in store.RELEASED:
             raise Check('此任务尚未导入，请先完成预览')
-        return _review(path,browser,order,cancel,identity_only=action=='recover')
+        return _review(path,browser,order,cancel,identity_only=action=='recover',
+                       include_payment=include_payment and action=='recover')
     if action=='audit':
         if order['stage']!='IMPORTED':
             raise Check('请先核对原单，确认已导入且待普通审核')
@@ -718,7 +725,7 @@ def _process(path, browser, order, action, cancel, *, expected_binding=None):
     intent=_save_import_receipt(path,intent,dispatched,fresh['permit'])
     if intent['proof'].get('import_not_sent') or store.display_stage(intent['stage'],intent['proof'].get('import_receipt'))=='IMPORT_FAILED':
         return intent
-    return _review(path,browser,intent,cancel,identity_only=True)
+    return _review(path,browser,intent,cancel,identity_only=True,include_payment=include_payment)
 
 
 def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *, approved=None, prepare_payment=None,
@@ -748,7 +755,8 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
                 scope={'binding':(order['proof'] or {}).get('binding'),'file_sha':order['file_sha']}
                 order=_save(path,order,'PREPARED',cancel,proof=scope,reason='重新预览通过后可确认导入')
                 order['workbook']=original_file
-            result=_process(path,browser,order,action,cancel,expected_binding=expected_binding)
+            result=_process(path,browser,order,action,cancel,expected_binding=expected_binding,
+                            include_payment=bool(prepare_payment))
         except Cancelled:
             raise
         except ValueError as exc:
@@ -776,7 +784,9 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
             response['previewed']=ok and (stage=='PREVIEWED' or bool(result.get('previewed')))
         if (prepare_payment and ok and not result.get('historical') and not result.get('lookup_missing') and action in ('submit','recover','preview') and result.get('internal')
                 and result['stage'] in ('IMPORTED','AUDITED','AUDIT_UNKNOWN','REVIEW')):
-            payment=prepare_payment(path,[online],browser,progress,cancel)[0]
+            receipt=result.get('payment_receipt')
+            options={'observation':(result['sequence'],receipt)} if receipt is not None else {}
+            payment=prepare_payment(path,[online],browser,progress,cancel,**options)[0]
             response['payment']=payment
             response['stage']=payment.get('order_stage',response['stage'])
         responses.append(response)

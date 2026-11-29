@@ -418,7 +418,7 @@ def _observe_payment(path, order, state, message, native_status, candidate, canc
                 'order_stage': current['stage'], 'payment_locked': payment_locked}
 
 
-def pull_order_payment(path, keys, browser, progress=lambda _: None, cancel=None):
+def pull_order_payment(path, keys, browser, progress=lambda _: None, cancel=None, *, observation=None):
     """Prepare payment evidence by reading the already confirmed original order."""
     results = []
     for online in dict.fromkeys(keys):
@@ -428,10 +428,12 @@ def pull_order_payment(path, keys, browser, progress=lambda _: None, cancel=None
             with closing(wr.read_connection(path)) as db:
                 db.execute('BEGIN')
                 order = _order(db, online)
+            if observation is not None and order['sequence'] != observation[0]:
+                raise wr.Conflict('原单在核对后已有更新，请重新读取付款资料')
             progress('读取原订单明细 ' + automatic.show_name(order['payload']['head']))
             status, candidate, timed_out = '', None, False
             try:
-                receipt = browser.action('payment_detail', order)
+                receipt = observation[1] if observation is not None else browser.action('payment_detail', order)
             except automatic.PlatformCheck as exc:
                 state, message = 'RETRY_PAYMENT_READ', str(exc)
                 timed_out = exc.code=='RESPONSE_UNKNOWN' or bool(exc.code and 'TIMEOUT' in exc.code)

@@ -31,20 +31,26 @@ class Platform(fixture.Portal):
     detail_buyer_check = 'verified'
     change_lookup_quantity = False
     total = '35'
+    combined_lookup = False
+
+    def payment_receipt(self, order):
+        existing = self.orders[order['online']]
+        sku = order['payload']['lines'][0][0]
+        return {'found': True, 'contact_ok': self.detail_buyer_check == 'verified', 'buyer_check': self.detail_buyer_check,
+                'online': order['online'], 'internal': existing['internal'],
+                'native_status': existing.get('native_status'), 'binding': order['proof']['binding'],
+                'items': [{'sku':sku,'qty':self.qty,'price':self.price,'amount':str(Decimal(self.qty)*Decimal(self.price))}],
+                'detail_count':1,'currency':'CNY','freight':self.freight,'amount':self.total,'detail_error':self.detail_error}
 
     def action(self, name, order, **kwargs):
         if name == 'payment_detail':
             self.calls.append((name, order['online']))
-            existing = self.orders[order['online']]
-            sku = order['payload']['lines'][0][0]
-            return {'found': True, 'contact_ok': self.detail_buyer_check == 'verified', 'buyer_check': self.detail_buyer_check,
-                    'online': order['online'], 'internal': existing['internal'],
-                    'native_status': existing.get('native_status'), 'binding': order['proof']['binding'],
-                    'items': [{'sku':sku,'qty':self.qty,'price':self.price,'amount':str(Decimal(self.qty)*Decimal(self.price))}],
-                    'detail_count':1,'currency':'CNY','freight':self.freight,'amount':self.total,'detail_error':self.detail_error}
+            return self.payment_receipt(order)
         reply = super().action(name, order, **kwargs)
         if self.change_lookup_quantity and name == 'lookup' and reply.get('native_status') == confirmation.AWAITING:
             reply['lines'][0][1] = self.qty
+        if name == 'lookup' and self.combined_lookup and kwargs.get('include_payment') and reply.get('found'):
+            reply['payment_receipt'] = self.payment_receipt(order)
         return reply
 
 
@@ -61,6 +67,30 @@ class OrderPayment(unittest.TestCase):
 
     def submit(self):
         return automatic.process(self.path,self.keys,self.portal,'submit',prepare_payment=service.pull_order_payment)[0]
+
+    def test_submit_and_recover_use_one_exact_lookup_each_for_payment(self):
+        self.portal.combined_lookup = True
+        result = self.submit()
+        self.assertEqual((result['stage'],result['payment']['state']),('IMPORTED','READY'))
+        self.assertEqual([name for name,_ in self.portal.calls],['preview','stage_import','import','lookup'])
+        recovered, = automatic.process(self.path,self.keys,self.portal,'recover',prepare_payment=service.pull_order_payment)
+        self.assertEqual(recovered['internal'],result['internal'])
+        self.assertEqual(recovered['payment']['digest'],result['payment']['digest'])
+        self.assertEqual([name for name,_ in self.portal.calls],['preview','stage_import','import','lookup','lookup'])
+        with closing(wr.read_connection(self.path)) as db:
+            self.assertEqual(len(sources.history(db,self.online)),1)
+        self.assertFalse(lifecycle.snapshot(self.path,self.base.head)['present']['payment'])
+
+    def test_combined_detail_failure_keeps_original_and_retries_its_payment_only(self):
+        self.portal.combined_lookup = True
+        self.portal.detail_error = '合成整单明细超时'
+        result = self.submit()
+        self.assertEqual((result['stage'],result['payment']['state']),('IMPORTED','RETRY_PAYMENT_READ'))
+        self.assertEqual(self.base.read(self.online)['internal'],result['internal'])
+        self.portal.detail_error = ''
+        recovered, = automatic.process(self.path,self.keys,self.portal,'recover',prepare_payment=service.pull_order_payment)
+        self.assertEqual((recovered['internal'],recovered['payment']['state']),(result['internal'],'READY'))
+        self.assertEqual([name for name,_ in self.portal.calls],['preview','stage_import','import','lookup','lookup'])
 
     def test_original_lookup_waits_for_buyer_verification_then_writes_and_pulls_once(self):
         original = self.base.read(self.online)

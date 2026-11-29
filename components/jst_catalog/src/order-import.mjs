@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import {locationError} from './browser-recovery.mjs';
+import {browserFault,locationError} from './browser-recovery.mjs';
 import {CatalogError, canonical, check, sha} from './common.mjs';
 import {activateControl} from './product-export.mjs';
 import {LIST_PATH, ordinaryAudit, queryOrder, readImportResult, readNativeOrder, readOrder} from './order-list.mjs';
@@ -8,6 +8,7 @@ const IMPORT_PATH = '/app/order/import/import.aspx';
 const PREVIEW_PATH = '/app/order/import/import_show.aspx';
 const MULTI = 'MultiCommodity';
 const SINGLE = 'SingleCommodity';
+const PREVIEW_LIFETIME = 45000;
 const IMPORT_COUNTS = /^成功条数\s*[：:]\s*(\d+)\s*[，,]\s*失败条数\s*[：:]\s*(\d+)$/;
 const same = (a,b) => canonical(a) === canonical(b);
 const displayName = value => String(value || '').trim().replace(/\s+/g,' ');
@@ -107,21 +108,26 @@ async function tab(page, name) {
     throw locationError(name+'标签尚未激活','ORDER_PAGE_CHANGED');
 }
 
+async function findOrderFrame(page, signature, allowed) {
+  const found=[];
+  for (const frame of page.frames()){
+    if (frame.isDetached()||!allowed(frame.url())) continue;
+    try {
+      if (await signature(frame)) found.push(frame);
+    } catch (error) {
+      // The ERP can replace a loading iframe after changing tabs.
+      if (!frame.isDetached()) throw error;
+    }
+  }
+  if (found.length>1) throw locationError('订单页面不唯一','ORDER_PAGE_CHANGED');
+  return found[0];
+}
+
 async function orderFrame(page, signature, allowed, title, timeout=12000) {
   const deadline=Date.now()+timeout;
   while (Date.now()<deadline) {
-    const found=[];
-    for (const frame of page.frames()){
-      if (frame.isDetached()||!allowed(frame.url())) continue;
-      try {
-        if (await signature(frame)) found.push(frame);
-      } catch (error) {
-        // The ERP can replace a loading iframe after changing tabs.
-        if (!frame.isDetached()) throw error;
-      }
-    }
-    if (found.length===1) return found[0];
-    if (found.length>1) throw locationError('订单页面不唯一','ORDER_PAGE_CHANGED');
+    const frame=await findOrderFrame(page,signature,allowed);
+    if (frame) return frame;
     await new Promise(resolve=>setTimeout(resolve,200));
   }
   if (process.env.JST_AUTO_ORDER_DIAGNOSTIC==='1')
@@ -144,6 +150,12 @@ async function importForm(frame) {
 async function importPreview(frame) {
   return new URL(frame.url()).pathname===PREVIEW_PATH
     && await frame.locator('form#form1 input#txt_exception_datas').count()===1 && await visible(frame);
+}
+
+async function previewStamp(form) {
+  const current=await form.evaluate(node=>[performance.timeOrigin,node.action,node.method,
+    Array.from(node.elements,field=>[field.id,field.name,field.type,field.value,field.checked,field.disabled])]);
+  return sha(canonical(current));
 }
 
 function issueCode(message) {
@@ -258,8 +270,12 @@ export class OrderPages {
   }
 
   async openImport(page, spec) {
-    await tab(page,'导入订单');
-    let frame=await orderFrame(page,async f=>await importForm(f)||await importPreview(f),this.allowed,'导入表单');
+    const signature=async f=>await importForm(f)||await importPreview(f);
+    let frame=await findOrderFrame(page,signature,this.allowed);
+    if (!frame) {
+      await tab(page,'导入订单');
+      frame=await orderFrame(page,signature,this.allowed,'导入表单');
+    }
     if (new URL(frame.url()).pathname===PREVIEW_PATH) {
       // The portal can leave an old, unsubmitted preview in this tab.
       // Return to a fresh form with GET. Never invoke the preview confirmation.
@@ -276,15 +292,18 @@ export class OrderPages {
   }
 
   async orderList(page) {
-    await tab(page,'订单');
-    return orderFrame(page,async frame=>{
+    const signature=async frame=>{
       if (new URL(frame.url()).pathname!==LIST_PATH || !await visible(frame)) return false;
       const filterFrame=frame.locator('#s_filter_frame');
       if (await filterFrame.count()!==1) return false;
       const filters=filterFrame.contentFrame();
       return await filters.locator('input#so_id').count()===1
         && await filters.locator('span.btn_search[onclick="FullSearch()"]').count()===1;
-    },this.allowed,'订单列表',30000);
+    };
+    const current=await findOrderFrame(page,signature,this.allowed);
+    if (current) return current;
+    await tab(page,'订单');
+    return orderFrame(page,signature,this.allowed,'订单列表',30000);
   }
 
   async lookup(page, spec, signal, pendingOnly, nativeOnly=false) {
@@ -300,21 +319,44 @@ export class OrderPages {
     return readNativeOrder(page,await this.orderList(page),spec,{payment:true},signal);
   }
 
-  async importResult(page,spec,signal) {
+  async importResult(page,spec,signal,options) {
     if (!/^[1-9]\d*$/.test(spec.binding?.shop_id||'')) fail('ACCOUNT_CHANGED','原任务未保存已核对的店铺标识');
-    return readImportResult(page,await this.orderList(page),spec,signal);
+    return readImportResult(page,await this.orderList(page),spec,signal,options);
   }
 
-  async preview(page,spec,signal) {
+  async reusePreview(page,spec,signal,previous) {
+    const {frame,stamp,shop_id,expires,facts}=previous;
+    if (expires<=Date.now()||frame.isDetached()||!this.allowed(frame.url())
+        ||new URL(frame.url()).pathname!==PREVIEW_PATH) return null;
+    try {
+      if (!await importPreview(frame)) await tab(page,'导入订单');
+      if (await findOrderFrame(page,importPreview,this.allowed)!==frame) return null;
+      const preview=frame.locator('form#form1').filter({visible:true});
+      if (await preview.count()!==1||await previewStamp(preview)!==stamp) return null;
+      const result=await readPreview(preview,spec);
+      if (!same(result,facts)||await previewStamp(preview)!==stamp||expires<=Date.now()) return null;
+      return {...result,shop_id,preview,page,frame,stamp,reusedPreview:true};
+    } catch (error) {
+      check(signal);
+      if (browserFault(error,page)==='connection') throw error;
+      return null;
+    }
+  }
+
+  async preview(page,spec,signal,previous) {
     const list=await this.orderList(page);
     if (await queryOrder(page,list,spec,null,signal)) fail('ORDER_EXISTS','该店铺与线上单号已存在，需核对原单');
     check(signal);
-    const {frame,shop_id}=await this.openImport(page,spec);
-    if (spec.binding && shop_id!==spec.binding.shop_id) fail('ACCOUNT_CHANGED','原任务店铺标识已变化');
     const file=Buffer.from(spec.file||'','base64');
     if (!file.length||file.length>3000000||sha(file)!==spec.sha) fail('ORDER_FILE','制表文件摘要或大小不符');
     const format=spec.import_format??MULTI;
     if (format!==MULTI && format!==SINGLE) fail('ORDER_FILE','聚水潭导入格式无法核验');
+    if (previous) {
+      const retained=await this.reusePreview(page,spec,signal,previous);
+      if (retained) return retained;
+    }
+    const {frame,shop_id}=await this.openImport(page,spec);
+    if (spec.binding && shop_id!==spec.binding.shop_id) fail('ACCOUNT_CHANGED','原任务店铺标识已变化');
     const options=['#importbyshop','#'+format,'#sku_price','#default_pay_date'];
     for (const selector of options.slice(1)) await frame.locator(selector).check({timeout:8000});
     const filename=spec.online+'.xls';
@@ -342,7 +384,7 @@ export class OrderPages {
     await navigation.catch(()=>fail('ORDER_PAGE_CHANGED','聚水潭没有返回当前文件的预览'));
     const preview=await one(pane,'聚水潭订单预览');
     const result=await readPreview(preview,spec);
-    return {...result,shop_id,preview,page};
+    return {...result,shop_id,preview,page,frame,stamp:await previewStamp(preview)};
   }
 
   async dispatchImport(staged, spec, signal, beforeClick) {
@@ -368,8 +410,10 @@ export class OrderPages {
     newReceipt?.catch(()=>{});
     await activateControl(controls.first(),{
       beforeDispatch:async()=>{
+        if (staged.reusedPreview&&await previewStamp(preview)!==staged.stamp)
+          fail('PREVIEW_CHANGED','最终导入前原预览页面已变化');
         const {amount,...scope}=await readPreview(preview,spec);
-        if (!same(scope,staged.evidence)||(spec.import_format===SINGLE&&amount!==staged.amount))
+        if (!same(scope,staged.evidence)||((spec.import_format===SINGLE||staged.reusedPreview)&&amount!==staged.amount))
           fail('PREVIEW_CHANGED','最终导入前预览内容已变化');
         check(signal);
         beforeClick();
@@ -408,6 +452,7 @@ export class OrderFlow {
   constructor(driver,{pages=new OrderPages()}={}) {
     this.driver=driver;this.pages=pages;
     this.permits=new Map();
+    this.previews=new WeakMap();
   }
   async run(action, input, account, signal, onPage) {
     check(signal);
@@ -424,6 +469,9 @@ export class OrderFlow {
       if (action==='import'){
         try {
           if (hold.expires<Date.now()) fail('ORDER_IMPORT_NOT_DISPATCHED','本次预览许可已到期');
+          if (hold.staged.reusedPreview
+              && hold.mark!==await this.driver.orderMark(hold.staged.page,account).catch(()=>null))
+            fail('ORDER_IMPORT_NOT_DISPATCHED','本仓账号会话已变化，请重新预览');
           const receipt=await this.pages.finishImport(hold.staged,hold.spec,signal);
           return {dispatched:true,...(receipt?{receipt:{...receipt,online:hold.spec.online,binding:hold.binding}}:{})};
         } catch (error) {
@@ -439,9 +487,14 @@ export class OrderFlow {
     const spec=input.spec;
     if (!spec||!/^BH[A-F0-9]{24}$/.test(spec.online||'')||spec.warehouse!==account?.warehouse||
         typeof spec.shop!=='string'||!spec.shop.trim()) fail('ACCOUNT_UNVERIFIED','缺少原订单和已核验仓账号');
-    const page=await this.driver.page(account,signal,{retainedOnly:action==='payment_detail'&&input.retained_only===true});
+    const page=await this.driver.page(account,signal,{reuseOrderPage:true,
+      retainedOnly:action==='payment_detail'&&input.retained_only===true});
     onPage?.(page);
-    const {scope}=await this.driver.query(page,account);
+    const lastPreview=this.previews.get(page);
+    this.previews.delete(page);
+    const {scope,mark}=this.driver.orderScope
+      ? await this.driver.orderScope(page,account,{fresh:action==='stage_import'||action==='stage_audit'})
+      : await this.driver.query(page,account);
     if (scope.coid!==account.expectedCoid||scope.uid!==account.expectedUid||scope.company!==account.expectedCompany)
       fail('ACCOUNT_CHANGED','浏览器企业或用户身份与原仓账号不同');
     check(signal);
@@ -458,28 +511,39 @@ export class OrderFlow {
       return {...facts,binding,online:spec.online,internal:spec.internal};
     }
     let observed;
-    if (action==='lookup'&&input.identity_only===true) observed=await this.pages.importResult(page,spec,signal);
+    if (action==='lookup'&&input.identity_only===true)
+      observed=await this.pages.importResult(page,spec,signal,{includePayment:input.include_payment===true});
     else if (['lookup','stage_audit'].includes(action)) observed=await this.pages.lookup(page,spec,signal,action==='stage_audit');
-    else observed=await this.pages.preview(page,spec,signal);
+    else {
+      const previous=action==='stage_import'&&mark&&lastPreview?.mark===mark
+        && spec.sha===lastPreview.sha&&(spec.import_format??MULTI)===lastPreview.format
+        && lastPreview.facts.online===spec.online&&same(lastPreview.binding,spec.binding) ? lastPreview : undefined;
+      observed=await this.pages.preview(page,spec,signal,previous);
+    }
     check(signal);
-    const {frame,row,detail,preview,page:previewPage,shop_id,buyer,...facts}=observed;
+    const {frame,row,detail,preview,page:previewPage,shop_id,buyer,stamp,reusedPreview,payment_receipt:payment,...facts}=observed;
     const binding={...scoped,shop_id};
     if (!/^[1-9]\d*$/.test(shop_id||'')||spec.binding&&!same(binding,spec.binding))
       fail('ACCOUNT_CHANGED','核验店铺与本次目标或原任务不同');
-    if (action==='lookup'||action==='preview') return {...facts,binding};
+    if (action==='preview'&&mark&&this.driver.orderMark&&stamp&&!facts.issues?.length) {
+      this.previews.set(page,{frame,stamp,shop_id,binding,mark,sha:spec.sha,format:spec.import_format??MULTI,
+        facts,expires:Date.now()+PREVIEW_LIFETIME});
+    }
+    if (action==='lookup'||action==='preview')
+      return payment ? {...facts,binding,payment_receipt:{...payment,binding}} : {...facts,binding};
     if (action==='stage_audit'&&(!facts.found||facts.status!=='awaiting'||facts.internal!==spec.internal))
       fail('PREVIEW_CHANGED','原订单当前不处于可普通审核状态');
     const permit=crypto.randomUUID();
-    const staged={frame,row,detail,preview,page:previewPage,internal:facts.internal,evidence:{
+    const staged={frame,row,detail,preview,page:previewPage,internal:facts.internal,stamp,reusedPreview,amount:facts.amount,evidence:{
       online:facts.online,shop:facts.shop,lines:facts.lines,issues:facts.issues}};
     if (action==='stage_import'&&spec.import_format===SINGLE) {
       if (facts.order_count!==1||facts.import_format!==SINGLE||facts.amount==null)
         fail('PREVIEW_CHANGED','单商品格式缺少一张整单的预览凭据，未提交');
-      staged.amount=facts.amount;
       staged.evidence.order_count=facts.order_count;
       staged.evidence.import_format=facts.import_format;
     }
-    this.permits.set(permit,{action:action==='stage_import'?'import':'audit',spec,binding,staged,expires:Date.now()+45000});
+    const expires=reusedPreview ? lastPreview.expires : Date.now()+PREVIEW_LIFETIME;
+    this.permits.set(permit,{action:action==='stage_import'?'import':'audit',spec,binding,staged,mark,expires});
     return {...facts,binding,permit};
   }
 }

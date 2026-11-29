@@ -6,6 +6,7 @@ import {createRequire} from 'node:module';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fileURLToPath} from 'node:url';
+import {AccountSessions} from '../src/accounts.mjs';
 import {OrderFlow, OrderPages} from '../src/order-import.mjs';
 import {sha} from '../src/common.mjs';
 
@@ -93,6 +94,7 @@ async function openFixture(t,{large=[],split=false,shortShop=false,listBuyer=con
   detailBuyer=contact.buyer,displayBuyer=contact.buyer,detailOverrides={},rejectImport=false}={}){
   const submittedFormats=[];
   const detailReads=[];
+  const listReads=[];
   const nativeItem=(sku,qty)=>({sku_id:sku,qty,price:'2',amount:String(Number(qty)*2)});
   const nativeItems=large.length ? large.map(([sku,qty])=>nativeItem(sku,qty)) : [nativeItem('00001','10')];
   const nativeOrder=state=>({o_id:'9001',so_id:online,shop_name:shop,co_id:'55',shop_id:'102',
@@ -104,6 +106,7 @@ async function openFixture(t,{large=[],split=false,shortShop=false,listBuyer=con
       for await(const part of req) chunks.push(part);
       const data=new URLSearchParams(Buffer.concat(chunks).toString());
       const filters=JSON.parse(JSON.parse(data.get('__CALLBACKPARAM')).Args[1]);
+      listReads.push(filters);
       const status=filters.find(x=>x.k==='status')?.v;
       const state=data.get('fixtureState');
       const datas=state && (!status || status===state) && filters.some(x=>x.v===online) ? [nativeOrder(state)] : [];
@@ -147,9 +150,12 @@ async function openFixture(t,{large=[],split=false,shortShop=false,listBuyer=con
   const page=await browser.newPage();
   await page.goto(base);
   const account={warehouse:wh,expectedCoid:'55',expectedUid:'65',expectedCompany:'合成企业',bindingVersion:1};
-  const driver={page:async()=>page,query:async()=>({scope:{coid:'55',uid:'65',company:'合成企业'}})};
+  let mark='native-session-1';
+  const driver={page:async()=>page,orderScope:async()=>({scope:{coid:'55',uid:'65',company:'合成企业'},mark}),
+    orderMark:async()=>mark};
   const orderPages=new OrderPages({allowed:url=>url.startsWith(base+'/')&&url!==base+'/'});
-  return {page,account,submittedFormats,detailReads,flow:new OrderFlow(driver,{pages:orderPages})};
+  return {page,account,submittedFormats,detailReads,listReads,changeLogin:()=>{mark='native-session-2';},
+    flow:new OrderFlow(driver,{pages:orderPages})};
 }
 
 test('native controls preview, import, reconcile and ordinary audit exactly one order',{skip:!fs.existsSync(edge),timeout:60000},async t=>{
@@ -184,6 +190,117 @@ test('native controls preview, import, reconcile and ordinary audit exactly one 
   assert.deepEqual(payment.items.map(({sku,qty,price,amount})=>[sku,qty,price,amount]),[['00001','10','2','20']]);
   assert.deepEqual(await page.evaluate(()=>[importCount,auditCount,otherAction]),[1,1,0]);
   await assert.rejects(flow.run('stage_import',{spec:bound},account),{code:'ORDER_EXISTS'});
+});
+
+test('confirmed import reuses the same preview and still checks for an existing online order',
+  {skip:!fs.existsSync(edge),timeout:60000},async t=>{
+  const {page,account,submittedFormats,listReads,flow}=await openFixture(t);
+  const first=await flow.run('preview',{spec},account);
+  flow.permits.clear(); // A normal UI click has already released the preview lease.
+  const bound={...spec,binding:first.binding};
+  const staged=await flow.run('stage_import',{spec:bound},account);
+  assert.equal(staged.amount,first.amount);
+  assert.equal(submittedFormats.length,1);
+  assert.deepEqual(listReads,Array.from({length:2},()=>[{k:'so_id',c:'@=',v:online}]));
+  assert.equal(await page.evaluate(()=>importCount),0);
+  const applied=await flow.run('import',{warehouse:wh,online,permit:staged.permit},account);
+  assert.equal(applied.dispatched,true);
+  await assert.rejects(flow.run('import',{warehouse:wh,online,permit:staged.permit},account),{code:'PREVIEW_CHANGED'});
+  await assert.rejects(flow.run('stage_import',{spec:bound},account),{code:'ORDER_EXISTS'});
+  assert.equal(await page.evaluate(()=>importCount),1);
+  assert.equal(submittedFormats.length,1);
+});
+
+test('stale native preview is rebuilt once and a changed session cannot use a staged preview',
+  {skip:!fs.existsSync(edge),timeout:60000},async t=>{
+  const {page,account,submittedFormats,listReads,changeLogin,flow}=await openFixture(t);
+  const first=await flow.run('preview',{spec},account);
+  const bound={...spec,binding:first.binding};
+  await page.frameLocator('#upload').locator('#txt_exception_datas').evaluate(e=>{e.value='stale';});
+  await flow.run('stage_import',{spec:bound},account);
+  assert.equal(submittedFormats.length,2);
+  assert.equal(listReads.length,2);
+  await flow.run('preview',{spec:bound},account);
+  const staged=await flow.run('stage_import',{spec:bound},account);
+  assert.equal(submittedFormats.length,3);
+  changeLogin();
+  const blocked=await flow.run('import',{warehouse:wh,online,permit:staged.permit},account);
+  assert.equal(blocked.dispatched,false);
+  assert.match(blocked.not_sent.reason,/账号会话已变化/);
+  assert.equal(await page.evaluate(()=>importCount),0);
+});
+
+test('each warehouse keeps its own verified portal page and a changed login is checked again',
+  {skip:!fs.existsSync(edge),timeout:60000},async t=>{
+  const browser=await chromium.launch({executablePath:edge,headless:true});
+  t.after(()=>browser.close());
+  const portal='https://www.erp321.com/epaas';
+  const warehouses=[
+    {warehouse:'山东仓',expectedCompany:'合成山东',expectedCoid:'55',expectedUid:'65',bindingVersion:1},
+    {warehouse:'河北仓',expectedCompany:'合成河北',expectedCoid:'56',expectedUid:'66',bindingVersion:1},
+  ];
+  const fixtures=new Map();
+  for (const account of warehouses) {
+    const context=await browser.newContext();
+    const fixture={context,visits:0,queries:0};
+    await context.route('**/*',async route=>{
+      if (route.request().url()!==portal) return route.abort();
+      fixture.visits++;
+      return route.fulfill({contentType:'text/html; charset=utf-8',
+        body:'<!doctype html><div id="root"><div>'+account.expectedCompany+'[合成操作员]</div><a class="menuItem1">订单</a></div>'});
+    });
+    await context.addCookies([{name:'fixture_session',value:'first',url:portal}]);
+    fixture.page=await context.newPage();
+    fixtures.set(account,fixture);
+  }
+  const sessions=new AccountSessions({});
+  sessions.connect=async account=>({page:fixtures.get(account).page});
+  const read=async account=>{
+    const fixture=fixtures.get(account);
+    const page=await sessions.page(account,undefined,{reuseOrderPage:true});
+    const observed=await sessions.orderScope(page,account,{},async()=>{
+      fixture.queries++;
+      return {scope:{coid:account.expectedCoid,uid:account.expectedUid,company:account.expectedCompany}};
+    });
+    assert.equal(observed.scope.uid,account.expectedUid);
+  };
+  for (const account of [...warehouses,...warehouses]) await read(account);
+  assert.deepEqual([...fixtures.values()].map(({visits,queries})=>[visits,queries]),[[1,1],[1,1]]);
+  await fixtures.get(warehouses[1]).context.addCookies([{name:'fixture_session',value:'new',url:portal}]);
+  for (const account of warehouses) await read(account);
+  assert.deepEqual([...fixtures.values()].map(({visits,queries})=>[visits,queries]),[[1,1],[1,2]]);
+});
+
+test('a single exact lookup supplies the original and payment facts with a masked buyer',
+  {skip:!fs.existsSync(edge),timeout:60000},async t=>{
+  const {page,account,detailReads,listReads,flow}=await openFixture(t,{listBuyer:'00***10'});
+  const preview=await flow.run('preview',{spec},account);
+  await page.evaluate(()=>{statusValue='waitconfirm';});
+  const found=await flow.run('lookup',{spec:{...spec,binding:preview.binding},identity_only:true,include_payment:true},account);
+  assert.equal(found.internal,'9001');
+  assert.equal(found.buyer_check,'verified');
+  const payment=found.payment_receipt;
+  assert.equal(payment.internal,found.internal);
+  assert.deepEqual(payment.binding,found.binding);
+  assert.equal(payment.amount,'20.00');
+  assert.deepEqual(payment.items.map(({sku,qty,amount})=>[sku,qty,amount]),[['00001','10','20']]);
+  assert.deepEqual(listReads.slice(1),[[{k:'so_id',c:'@=',v:online}]]);
+  assert.deepEqual(detailReads,['waitconfirm']);
+  assert.equal(await page.evaluate(()=>importCount),0);
+});
+
+test('wrong-shop detail leaves a verified list result and a separate payment error',
+  {skip:!fs.existsSync(edge),timeout:60000},async t=>{
+  const {page,account,detailReads,listReads,flow}=await openFixture(t,{detailOverrides:{shop_id:'999'}});
+  const preview=await flow.run('preview',{spec},account);
+  await page.evaluate(()=>{statusValue='waitconfirm';});
+  const found=await flow.run('lookup',{spec:{...spec,binding:preview.binding},identity_only:true,include_payment:true},account);
+  assert.equal(found.internal,'9001');
+  assert.equal(found.buyer_check,'verified');
+  assert.equal(found.payment_receipt.items,undefined);
+  assert.match(found.payment_receipt.detail_error,/店铺或原单身份不同/);
+  assert.equal(listReads.length,2);
+  assert.equal(detailReads.length,1);
 });
 
 test('an open receipt blocks dispatch and a closed receipt is replaced on the next import',

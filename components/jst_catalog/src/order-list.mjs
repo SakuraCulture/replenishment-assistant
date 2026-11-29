@@ -142,14 +142,18 @@ async function locateNativeOrder(page,frame,spec,signal){
   return {...found,found:true,native_status:status};
 }
 
-export async function readImportResult(page,frame,spec,signal){
+export async function readImportResult(page,frame,spec,signal,{includePayment=false}={}){
   const found=await locateNativeOrder(page,frame,spec,signal);
   if(!found)return {found:false,shop_id:spec.binding.shop_id,online:spec.online,exact_absence:true};
   const {internal,online,shop,native,native_status}=found;
   const [status]=Object.values(statuses).find(([,label])=>label===native_status);
   const result={found:true,internal,online,shop,shop_id:native.shop_id,status,native_status};
   const buyer=checkBuyer(native.buyer,spec.contact?.buyer);
-  if (buyer==='verified'||buyer==='mismatch') return {...result,...buyerEvidence(buyer)};
+  const identity={...result,...buyerEvidence(buyer)};
+  const needsBuyerDetails=buyer!=='verified'&&buyer!=='mismatch';
+  const needsPaymentDetails=includePayment&&buyer!=='mismatch'&&canReadPayment(native_status);
+  if (!needsBuyerDetails&&!needsPaymentDetails)
+    return includePayment ? {...identity,payment_receipt:identity} : identity;
   try {
     // An unbound cancelled order also needs complete quantities to prove its identity.
     const quantitiesOnly=native_status==='已取消'&&!spec.internal;
@@ -158,11 +162,16 @@ export async function readImportResult(page,frame,spec,signal){
       count:Number(native.count),payment:includeItems,quantitiesOnly},signal);
     if (facts.native_status!==native_status) fail('原单状态已变化，请继续核对原单');
     const combined=combinedBuyerCheck(buyer,facts.buyer_check);
-    return {...(includeItems&&combined==='unavailable'?facts:{}),...result,...buyerEvidence(combined)};
+    const verifiedBuyer=buyerEvidence(combined);
+    const original=needsBuyerDetails
+      ? {...(includeItems&&combined==='unavailable'?facts:{}),...result,...verifiedBuyer} : identity;
+    return includePayment
+      ? {...original,payment_receipt:{...result,...(needsPaymentDetails?facts:{}),...verifiedBuyer}} : original;
   } catch (error) {
     check(signal);
-    return {...result,...buyerEvidence(buyer),
+    const pending={...identity,
       detail_error:error.code==='ORDER_PAGE_CHANGED'?error.message:'暂未取得可核验的原单明细'};
+    return includePayment ? {...pending,payment_receipt:pending} : pending;
   }
 }
 

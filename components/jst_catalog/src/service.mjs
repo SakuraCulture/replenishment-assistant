@@ -34,6 +34,8 @@ export class CatalogService {
       automaticBinding:(...a)=>this.sessions.automaticBinding(...a),
       inspect:(...a)=>this.sessions.inspect(...a),
       page:(...a)=>this.sessions.page(...a),
+      orderScope:(...a)=>this.sessions.orderScope(...a),
+      orderMark:(...a)=>this.sessions.orderMark(...a),
       disconnect:account=>this.sessions.disconnect(account.binding),
       query:(page,a)=>native.queryAll(page,a),
       export:(page,o)=>native.exportAll(page,o),
