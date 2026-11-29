@@ -64,17 +64,25 @@ def payment_fixture(out, component, *, cancelled_payment=False):
 
     corrected = None
     if cancelled_payment:
+        import jst_auto_order_store
         import jst_cancellation
         import jst_order_store
         from jst_order_layout_smoke import guard_stock_database
 
         f.save('payment', [{'付款单商品数量': 5, '实际金额': 10}])
+        successor = 'OFFLINE-SUCCESSOR-HB'
         with closing(work.connect()) as db, db:
             lifecycle.flow.schema(db)
             db.execute('INSERT INTO lifecycle_routes VALUES(?,?,2)', (hb['oid'], hb['revision']))
             for head, suffix in ((hb, 'HB'), (sd, 'SD')):
                 jst_cancellation.record(db, dict(stage='CANCELLED', internal='OFFLINE-'+suffix,
                     gid='OFFLINE-GEN-'+suffix, online='OFFLINE-ORIGINAL-'+suffix, payload={'head': head}))
+            db.execute('UPDATE jst_cancellations SET successor=?,release=? WHERE online=?',
+                       (successor, wr.dumps({'head': hb}), 'OFFLINE-ORIGINAL-HB'))
+            jst_auto_order_store.schema(db)
+            intent = jst_auto_order_store.put_prepared(
+                db, {'head': hb, 'online': successor, 'gid': 'OFFLINE-GEN-SUCCESSOR'}, b'isolated fixture', None)
+            pending = jst_auto_order_store.update(db, intent, 'IMPORT_UNKNOWN', reason='隔离样本，等待原单结果')
         f.save('payment', [{'付款单商品数量': 7, '实际金额': 12.25}])
         f.h = sd
         f.save('payment', [{'供货仓': '山东仓', '商品编码': '0002', '付款单商品数量': None, '实际金额': 3}])
@@ -83,8 +91,10 @@ def payment_fixture(out, component, *, cancelled_payment=False):
             assert payment['version'] == 2 and payment['payload']['pending']
             assert not lifecycle.current(db, hb, 'return') and not lifecycle.current(db, hb, 'operations')
             assert not jst_order_store.active(db, hb)
+            assert jst_auto_order_store.read_warehouse_order(db, hb) == pending
         corrected = dict(incomplete=sd['number'], version=payment['version'], digest=payment['digest'],
                          quantity='7', amount='12.25', original='OFFLINE-ORIGINAL-HB',
+                         successor=successor, successor_stage=pending['stage'], successor_sequence=pending['sequence'],
                          writer=guard_stock_database(work.path, 'host'))
 
     stores = [('T','测试店')]

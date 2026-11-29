@@ -57,7 +57,7 @@ class PaymentPreflight(unittest.TestCase):
         self.assertEqual(plan["total_quantity"], "7")
         self.assertEqual(plan["payment"], current)
 
-    def cancelled_order(self):
+    def cancelled_order(self, successor=None):
         head = self.f.h
         with closing(self.f.work.connect()) as db, db:
             lc.flow.schema(db)
@@ -65,6 +65,9 @@ class PaymentPreflight(unittest.TestCase):
             jst_cancellation.record(db, dict(
                 stage='CANCELLED', internal='QA-OLD-INTERNAL', gid='QA-OLD-GENERATION',
                 online='QA-OLD-ONLINE', payload={'head': head}))
+            if successor:
+                db.execute('UPDATE jst_cancellations SET successor=?,release=? WHERE online=?',
+                           (successor, lc.wr.dumps({'head': head}), 'QA-OLD-ONLINE'))
         return head
 
     def review_correction(self, head):
@@ -73,9 +76,9 @@ class PaymentPreflight(unittest.TestCase):
         return jst_cancellation.save_review(
             self.f.path, head, stamp, 'correct', '测试核对人', '原单取消记录和本轮实付凭据')
 
-    def test_review_and_preview_use_saved_correction_without_upstream(self):
+    def test_review_and_preview_use_saved_correction_with_unconfirmed_successor(self):
         self.f.save('payment', [{'付款单商品数量': 5, '实际金额': 10}])
-        head = self.cancelled_order()
+        head = self.cancelled_order('QA-SUCCESSOR')
         self.f.save('payment', [{'付款单商品数量': 7, '实际金额': 12.25}])
         with closing(sqlite3.connect(self.f.path)) as db:
             doc = lc.current(db, head, 'payment')
@@ -83,21 +86,24 @@ class PaymentPreflight(unittest.TestCase):
             self.assertIsNone(lc.current(db, head, 'return'))
             self.assertIsNone(lc.current(db, head, 'operations'))
             self.assertIsNone(jst_order_store.active(db, head))
+            self.assertIsNone(jst_cancellation.orders.read_warehouse_order(db, head))
         with self.assertRaisesRegex(PaymentPreparationError, '付款待重新核对'):
             preflight_payment(self.f.path, head, require_quantity=True)
         approved = self.review_correction(head)
         self.assertEqual((approved['payment_version'], approved['payment_digest']), (2, doc['digest']))
+        self.assertEqual(approved['execution_online'], 'QA-SUCCESSOR')
         self.assertEqual(self.review_correction(head)['id'], approved['id'])
 
         chosen = preflight_payment(self.f.path, head, require_quantity=True)['payment']
-        self.assertEqual(chosen['cancellation_review']['review'], approved['id'])
+        self.assertEqual(chosen['cancellation_review'],
+                         {'cancelled': 'QA-OLD-ONLINE', 'execution': 'QA-SUCCESSOR', 'review': approved['id']})
         plan = freeze_payment(self.f.path, head, config(), self.suppliers, expected_payment=chosen)
         self.assertEqual((plan['total_quantity'], plan['payment_total_amount']), ('7', '12.25'))
         self.assertEqual(plan['payment'], doc)
         self.assertEqual(len(lc.history(self.f.path, head, 'payment')), 2)
 
     def test_review_correction_names_missing_paid_fields(self):
-        head = self.cancelled_order()
+        head = self.cancelled_order('QA-SUCCESSOR')
         with self.assertRaisesRegex(ValueError, '尚无已确认付款单'):
             self.review_correction(head)
         self.f.save('payment', [{'付款单商品数量': None, '实际金额': 12}])

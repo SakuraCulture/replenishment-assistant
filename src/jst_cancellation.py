@@ -163,7 +163,7 @@ def save_review(path, head, expected, decision, reviewer, basis, progress=lambda
             unchanged = (version,digest) == (case['payment_version'],case['payment_digest'])
             if unchanged != (decision == 'reuse'):
                 raise ValueError('沿用原款须选择原付款版本，更正须先在付款核对保存更正版本')
-            if case['successor']:
+            if decision == 'reuse' and case['successor']:
                 successor = orders.read_warehouse_order(db,head)
                 if not successor or successor['online'] != case['successor'] or successor['stage'] not in ('IMPORTED','AUDITED'):
                     raise ValueError('请先回查并核实后继聚水潭下单结果，再核对本轮付款')

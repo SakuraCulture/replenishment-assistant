@@ -213,6 +213,7 @@ def start_smoke(app, win, args):
 
     def cancelled_payment(panel):
         from contextlib import closing
+        import jst_auto_order_store
         import jst_cancellation
         import work_repository as wr
 
@@ -229,6 +230,10 @@ def start_smoke(app, win, args):
             assert state['error'] is None, state['error']
             with closing(wr.read_connection(win.work_repository.path)) as db:
                 context = jst_cancellation.review_context(db, panel.records[0])
+                if phase == 'cancel-complete':
+                    successor = jst_auto_order_store.read_warehouse_order(db, panel.records[0])
+                    assert (successor['online'], successor['stage'], successor['sequence']) == (
+                        correction['successor'], correction['successor_stage'], correction['successor_sequence'])
             if phase == 'cancel-incomplete':
                 assert context['review'] is None
                 checks.append(state['warning'])
@@ -237,8 +242,9 @@ def start_smoke(app, win, args):
                 assert saved and saved['decision'] == 'correct'
                 assert (saved['payment_version'], saved['payment_digest']) == (correction['version'], correction['digest'])
                 assert (context['payment']['version'], context['payment']['digest']) == (correction['version'], correction['digest'])
+                assert saved['execution_online'] == context['case']['successor'] == correction['successor']
                 state['review'] = saved
-                checks.append('缺回传、运营签发及库存分配的原仓单，沿已保存付款 V002 完成人工核对')
+                checks.append('后继聚水潭结果未核实，原仓单沿已保存付款 V002 完成人工核对')
         state['phase'] = 'cancel-preview'
         preview = next(b for b in panel.findChildren(QPushButton) if b.text() == '勾选单批量生成翱象采购预览')
         QTest.mouseClick(preview, Qt.MouseButton.LeftButton)
