@@ -121,7 +121,18 @@ class SignedOverwriteTests(unittest.TestCase):
         values = [snapshot(p) for p in paths]
         self.assertEqual(delivery.export_signed(self.repo, self.order, folder, whs), [str(p) for p in paths])
         heads = purchases.targets(self.work.path)
-        self.assertEqual(lifecycle_batch.export_signed(self.work.path, heads, folder), [str(p) for p in paths])
+        original_bytes = [p.read_bytes() for p in paths]
+        retained = [Path(p) for p in lifecycle_batch.export_signed(self.work.path, heads, folder)]
+        self.assertEqual([p.name for p in retained], [p.name for p in paths])
+        self.assertEqual([p.read_bytes() for p in paths], original_bytes)
+        self.assertEqual(len({p.parent for p in retained}),1)
+        self.assertTrue(all(p.parent.parent==folder and p.parent.name.startswith('补导-') for p in retained))
+        import order_identity
+        for path, head in zip(retained, heads, strict=True):
+            with closing(openpyxl.load_workbook(path,read_only=True)) as book:
+                identities=order_identity.read(book)
+                self.assertEqual({(item['number'],item['warehouse'],item['revision']) for item in identities},
+                                 {(head['number'],head['warehouse'],head['revision'])})
         self.assertEqual([snapshot(p) for p in paths], values)
         self.assertEqual(self.repo.get(wr.today(), 'T'), self.before)
         with closing(sqlite3.connect(self.work.path)) as db:

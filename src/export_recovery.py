@@ -120,8 +120,8 @@ def recover(database, review, selected, folder, progress=lambda _: None, cancel=
             original(repo, head)
             detail = {'path': item['path'], 'sha256': item['sha256'], 'warehouse': head['warehouse'],
                       'child_number': head['number'], 'export_task': receipt['id']}
-            with closing(repo.work.connect()) as db, db:
-                db.execute('BEGIN IMMEDIATE')
+            from workbench_writer import transaction
+            with transaction(database, cancel) as db:
                 from archive_orders import require_active
                 require_active(db,head['oid'],head['warehouse'])
                 if item.get('publish_intent'):

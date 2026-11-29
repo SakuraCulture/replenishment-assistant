@@ -13,6 +13,7 @@ import order_identity
 from runtime_support import checkpoint
 from warehouse_orders import child_number
 import work_repository as wr
+from workbench_writer import transaction
 
 
 KEYS = ('oid', 'day', 'store', 'warehouse', 'number', 'revision', 'digest', 'child_revision',
@@ -150,8 +151,7 @@ def publish(repository, receipt, item, path, digest, method, cancel, *, temporar
     if not receipts.update(filename, receipt):
         raise OSError('未能保存发布意图，未发布文件')
     checkpoint(cancel)
-    with closing(repository.work.connect()) as db, db:
-        db.execute('BEGIN IMMEDIATE')
+    with transaction(filename, cancel) as db:
         check_order(db, item['head'])
         if temporary is not None:
             publish_new(temporary, path)

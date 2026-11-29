@@ -236,6 +236,7 @@ class Workbench(ParameterUi,BatchWindow):
         self.active_plan=None
         self.saved_job_model_version=None
         self._store_parameter_origins={}
+        self.scheduled_source_run=None
         self.reset_calculation_snapshot()
         try:
             self.deletion_generations={};self.readonly=False;self.job_day=wr.today();self.saved_time='';self.loaded=None;self.results={};self.states={};self.store_widgets={};self.store_presets={};self.overrides={};self.default_by_store={};self.run_codes=[];self.current_store=None;self.result=None;self.input_dirty=True;self.dirty=True;self.export_log=[];self.pending_copy=None
@@ -252,6 +253,7 @@ class Workbench(ParameterUi,BatchWindow):
         self.deletion_generations=copy.deepcopy(p.get('deletion_generations',{}))
         if p.get('schema')!=1:raise ValueError('不支持的作业格式')
         self.reset_calculation_snapshot()
+        self.scheduled_source_run=p.get('scheduled_run')
         self._review_amounts_cache={};self._risk_counts={}
         self.active_plan=clone(p.get('active_plan'))
         self._hydrating=True;self._restoring=True;self.initializing=True

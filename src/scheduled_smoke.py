@@ -2,6 +2,7 @@
 import copy,json,os,sys,time,traceback
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from scheduled_platforms import Platforms
 
 
@@ -216,9 +217,27 @@ def start_smoke(app,win,args):
             from work_repository import summary
             payload=win.snapshot();require(summary(payload)['completed']==2,'原每日作业快照可保存')
             win.work_repository.save_job(r['day'],payload);saved=win.work_repository.get_job(r['day']);require(saved['day']==r['day'],'通过原存储保存并回读每日草稿')
-            # Reopen uses the same persisted run; no browser or recalculation.
-            m.repo.request_pause(r['id'],True);ended=m.repo.get(r['id']);m.repo.delete_run(r['id'],ended['revision'])
-            require(win.work_repository.get_job(r['day']) is not None,'删除自动记录不删除已保存草稿')
+            phase='actual_ui'
+            m.repo.request_pause(r['id'],True)
+            m.open();dialog=m.dialog;dialog.tabs.setCurrentIndex(1)
+            wait(lambda:not dialog.worker and any(item['id']==r['id'] for item in dialog.records))
+            dialog.runs.selectRow(next(i for i,item in enumerate(dialog.records) if item['id']==r['id']))
+            dialog.select()
+            pinned=m.repo.digests(r['id'])
+            with patch.object(QMessageBox,'warning',return_value=QMessageBox.StandardButton.Ok) as blocked:
+                dialog.run_actions['删除已结束记录'].click()
+            require(blocked.call_count==1 and '原快照' in blocked.call_args.args[2]
+                    and m.repo.digests(r['id'])==pinned,'打开的定时快照受到保护，删除会提示先切换作业')
+            wait(lambda:not dialog.worker)
+            require(win.results['A']['rows']==saved['payload']['results']['A']['rows'],
+                    '阻止删除后当前工作台仍可读取原结果')
+            win.restore_job(saved,owned=True)
+            dialog.runs.selectRow(next(i for i,item in enumerate(dialog.records) if item['id']==r['id']))
+            dialog.select();dialog.run_actions['删除已结束记录'].click()
+            wait(lambda:not dialog.worker and not any(item['id']==r['id'] for item in m.repo.list()['items']))
+            require(not m.repo.digests(r['id']) and win.work_repository.get_job(r['day']) is not None
+                    and win.results['B']['rows']==saved['payload']['results']['B']['rows'],
+                    '切换到独立保存的草稿后可删定时记录，已保存结果可继续核对')
             # Exercise real Qt close/cancel coordination with a blocking read-only adapter.
             class Waiting(SyntheticPlatforms):
                 def sales(self,runner,basis):
@@ -228,7 +247,7 @@ def start_smoke(app,win,args):
                     checkpoint(self.cancel)
             win.loaded=None;win._discard_close=True;win.job_dirty=False;phase='actual_ui'
             if isolation:
-                win.store_widgets.clear();win.states.clear();win.results.clear()
+                win.store_widgets.clear();win.states.clear();win.results={}
             beats.append((phase,time.monotonic()))
             m.platform=lambda c:Waiting(m.repo,catalogs,manifest,c,bindings);next_run=m.repo.manual(m.repo.schedules()[0]);m.start(next_run)
             wait(lambda:m.repo.get(next_run['id'])['stage']=='获取补货建议');m.pause(next_run['id'])

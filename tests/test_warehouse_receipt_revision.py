@@ -66,10 +66,18 @@ class WarehouseReceiptRevisionTests(unittest.TestCase):
                 current = [h for h in purchases.targets(self.f.path) if h['revision'] == h['current_revision']]
                 self.assertEqual(len(comparison.collect(self.f.path, current)), 2)
 
-    def test_own_warehouse_revision_still_rejects_old_purchase(self):
-        _, record = self.paid('河北仓')
-        self.publish('河北仓')
-        self.assertFalse(assess(self.f.path, [record])[record['id']]['eligible'])
+    def test_paid_warehouse_resign_preserves_eligibility_of_original_purchase(self):
+        head, record = self.paid('河北仓')
+        before = self.f.view(head)
+        accepted = assess(self.f.path, [record])[record['id']]
+        self.assertTrue(accepted['eligible'])
+        with self.assertRaisesRegex(wr.Conflict, '正式付款'):
+            self.publish('河北仓')
+        self.assertEqual(assess(self.f.path, [record])[record['id']], accepted)
+        self.assertEqual(self.f.view(head), before)
+        with closing(self.f.work.connect()) as db:
+            self.assertEqual(db.execute("SELECT current FROM normal_orders WHERE oid='oid'").fetchone(), (1,))
+            self.assertIsNone(db.execute("SELECT 1 FROM normal_revisions WHERE oid='oid' AND revision=2").fetchone())
 
     def test_explicit_enable_recovers_wrong_retirement_without_auto_enable(self):
         h, record = self.paid('河北仓')

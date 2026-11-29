@@ -468,6 +468,8 @@ class Window(QDialog):
     def delete(self):
         def act():
             r=self.selected()
+            if r['id']==getattr(self.m.host,'scheduled_source_run',None):
+                raise ValueError('工作台正在使用本次运行的原快照。请保存需要的草稿并切换作业后，再删除本次记录。')
             if ask(self,'删除本次记录',r['day']+' '+r['schedule']['name']+'：删除任务及其独立结果引用；已保存草稿、原文件和签发保持。'):
                 self.m.repo.delete_run(r['id'],r['revision'])
         self.guard(act);self.refresh()

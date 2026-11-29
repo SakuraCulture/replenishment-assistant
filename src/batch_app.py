@@ -132,6 +132,7 @@ class BatchWindow(WarehouseUi,SessionWindow):
             self.catalogs=loaded['intake']['catalogs'];self.refresh_catalog_labels()
         self.refresh_current_priority()
         self.loaded=loaded;self.input_dirty=False;self.results={};self.result=None;self.current_store=None;self.overrides={};self.dirty=True;self.run_codes=[]
+        self.scheduled_source_run=None
         self.default_by_store={s:{w:DEFAULT_WAREHOUSES[w] for w in loaded.get('catalogs',{})} for s in loaded['stores']}
         for d,m in loaded['normalized']:
             if d['_source']=='资料匹配':self.default_by_store[d['B']][d['AU']]=DEFAULT_WAREHOUSES.get(d['AU'],(-1,-1))

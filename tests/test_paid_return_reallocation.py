@@ -47,7 +47,8 @@ class PaidReturnReallocation(unittest.TestCase):
     def test_paid_new_return_correct_export_and_recheck_payment(self):
         self.paid();self.change_return();data=self.read()
         self.assertEqual(data['counts']['stale'],1);self.assertEqual(results.export_plan(data)['entries'],[])
-        self.assertIn('旧付款保留',data['records'][0]['reason'])
+        self.assertIn('重新分配',data['records'][0]['reason'])
+        self.assert_originals()
         plan=self.preview();self.assertEqual(plan['payload']['plans'][0]['previous_payment'],lifecycle.rules.basis_token(self.old_payment))
         receipt=batches.execute(self.path,plan);self.assertFalse(receipt['errors']);gid=receipt['generated'][0]
         self.assertNotEqual(gid,self.old_gid);self.assertEqual(orders.get(self.path,gid)['summary']['quantity'],'30')

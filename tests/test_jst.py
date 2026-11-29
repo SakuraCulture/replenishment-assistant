@@ -146,10 +146,19 @@ class Service(unittest.TestCase):
         p=j.prepare_refresh(self.path,'河北仓',catalog=catalog(stock=70));j.commit_refresh(self.path,p);j.commit_refresh(self.path,p)
         p['payload']['catalog']['items']['0001']['可用数']=999
         with self.assertRaises(ValueError):j.commit_refresh(self.path,p)
-    def test_locked_return_update_and_resign_guard(self):
+    def test_locked_allocation_accepts_new_return_without_replacing_original(self):
         _,gid=self.generated();j.lock(self.path,[gid])
-        with self.assertRaises(wr.Conflict):self.f.save('return',[{'门店确认数量':20}])
+        old=j.get(self.path,gid)
+        _,receipt=self.f.save('return',[{'门店确认数量':20}])
+        self.assertEqual(receipt[0]['version'],2)
+        self.assertEqual(j.get(self.path,gid),old)
+        self.assertEqual(self.balances(),60)
+        preview=self.plan()['payload']
+        self.assertFalse(preview['plans'])
+        self.assertEqual(preview['skipped'][0]['reason'],'已锁单')
         with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(j.active(db,self.h),gid)
+            self.assertEqual(j.locked(db,self.h),gid)
             with self.assertRaises(wr.Conflict):j.guard_resign(db,self.h['oid'])
 
     def second_store(self):

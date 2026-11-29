@@ -101,13 +101,16 @@ class WorkflowRecovery(unittest.TestCase):
         calls=[]
         class Client:
             def request(self,action,**kw):
-                calls.append(action)
+                calls.append((action,kw))
                 if action=='configuration':return {'purchase_pipeline':True}
-                if action=='purchase.status':return {'state':'NEEDS_REVIEW','uploadAttempted':True,'taskId':None}
+                if action=='purchase.status':
+                    return {'id':'original-0','state':'NEEDS_REVIEW','uploadAttempted':True,'taskId':None}
                 raise AssertionError('must not dispatch '+action)
         with patch('aoxiang_upload_pipeline.require_orders'):
             r=Runner(self.s,Client(),self.root,self.root/'unused',cancel=threading.Event()).run(j['id'])
-        self.assertEqual(r['items'][0]['state'],'REVIEW');self.assertNotIn('purchase.submit',calls)
+        self.assertEqual(r['items'][0]['state'],'REVIEW')
+        self.assertEqual([(action,params) for action,params in calls if action.startswith('purchase.')],
+                         [('purchase.status',{'purchase_id':'original-0'})])
         self.assertEqual(r['items'][0]['error']['code'],'SUBMISSION_UNKNOWN')
     def test_accepted_recovery_only_observes_original_task(self):
         _,j=self.upload(1);self.s.update(j['id'],position=0,changes={'state':'ACCEPTED','purchase_observation':{'uploadAttempted':True,'taskId':'T'}})
@@ -117,9 +120,26 @@ class WorkflowRecovery(unittest.TestCase):
                 calls.append((action,kw))
                 if action=='configuration':return {'purchase_pipeline':True}
                 if action=='purchase.start':return {}
-                if action=='purchase.status':return {'state':'BOUND','active':False,'binding':{'orderId':'PO'},'uploadAttempted':True,'taskId':'T'}
+                if action=='purchase.status':
+                    common={'id':'original-0','active':False,'uploadAttempted':True,'taskId':'T'}
+                    if any(a=='purchase.start' for a,_ in calls):
+                        return {**common,'state':'BOUND','binding':{'orderId':'PO'}}
+                    return {**common,'state':'NEEDS_REVIEW'}
                 raise AssertionError(action)
         with patch('aoxiang_upload_pipeline.require_orders'):
             r=Runner(self.s,Client(),self.root,self.root/'unused',cancel=threading.Event()).run(j['id'])
-        self.assertEqual(r['items'][0]['state'],'BOUND');self.assertNotIn('purchase.submit',[a for a,_ in calls])
-        self.assertTrue(all(kw.get('purchase_id')=='original-0' for a,kw in calls if a.startswith('purchase.')))
+        self.assertEqual(r['items'][0]['state'],'BOUND')
+        self.assertEqual(r['items'][0]['result'],{'binding':{'orderId':'PO'}})
+        self.assertEqual([(action,params) for action,params in calls if action.startswith('purchase.')],[
+            ('purchase.status',{'purchase_id':'original-0'}),
+            ('purchase.start',{'purchase_id':'original-0','expected_task_id':'T'}),
+            ('purchase.status',{'purchase_id':'original-0'})])
+
+    def test_original_observation_rejects_mismatched_purchase_or_task_number(self):
+        from aoxiang_upload_pipeline import original_observation
+        item={'package':{'id':'original-0'},'purchase_observation':{'taskId':'T','uploadAttempted':True}}
+        for record in ({'id':'other','taskId':'T','uploadAttempted':True},
+                       {'id':'original-0','taskId':'other','uploadAttempted':True}):
+            with self.subTest(record=record), self.assertRaises(ComponentError) as caught:
+                original_observation(item,record)
+            self.assertEqual(caught.exception.code,'PURCHASE_SOURCE_CONFLICT')

@@ -156,6 +156,79 @@ def exercise(root,invoke,checks):
     resource_dispatch(checks)
 
 
+def signed_export_recovery(app, win, out, sample):
+    from contextlib import closing
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QComboBox, QTableWidget
+    from export_files import sha256
+    import export_recovery
+    import export_receipts
+    import export_recovery_ui
+    import normal_orders
+    from order_redo_smoke import Exercise, button
+    import work_repository as wr
+
+    class Driver(Exercise):
+        def __init__(self):
+            self.app, self.win, self.root = app, win, out
+            self.phase, self.shots = '导出写入', []
+
+    driver = Driver()
+    path = win.work_repository.path
+    task_id = sample['receipt']
+    original = Path(sample['published_file']).resolve()
+    assert original.is_relative_to(out)
+    assert sha256(original)==sample['sha256']
+    repo = normal_orders.read_repository(path)
+    headers=repo.headers()
+    fresh_folder=out/'界面补导'
+    fresh_folder.mkdir(exist_ok=False)
+
+    def recover(dialog):
+        chooser=dialog.findChild(QComboBox)
+        index=chooser.findData(task_id)
+        assert index>=0,task_id
+        chooser.setCurrentIndex(index)
+        button(dialog,'核对所选任务').click()
+        table=dialog.findChild(QTableWidget)
+        assert table.rowCount()==1 and table.item(0,3).text()=='只补导出记录'
+        driver.shot(dialog,'只补原回执')
+        with patch('export_locations.directory',return_value=str(out)):
+            driver.dialog(button(dialog,'按勾选项恢复').click,'恢复结果 · 原签发不变',
+                          lambda box:driver.shot(box,'原回执补记完成'))
+        assert table.item(0,3).text()=='文件已保留'
+
+    driver.dialog(lambda:export_recovery_ui.show(win,path),'导出任务与恢复',recover)
+    assert export_recovery.inspect(path,task_id)['items'][0]['action']=='keep'
+    assert list(original.parent.glob('*.xlsx'))==[original] and sha256(original)==sample['sha256']
+    with closing(wr.read_connection(path)) as db:
+        events=[wr.loads(raw) for raw, in db.execute("SELECT detail FROM normal_events WHERE action='带号导出'")]
+        assert len(events)==1 and events[0]['export_task']==task_id and events[0]['sha256']==sample['sha256']
+
+    button(win,'订单跟踪').click()
+    main=win.followup
+    main.start.setText(headers[0]['day'])
+    main.end.setText(headers[0]['day'])
+    main.query()
+    driver.wait(lambda:any(row['number']==sample['sample'] for row in main.records),'原仓单显示')
+    row=next(i for i,value in enumerate(main.records) if value['number']==sample['sample'])
+    main.table.item(row,0).setCheckState(Qt.CheckState.Checked)
+    with patch('export_locations.initial_directory',return_value=str(fresh_folder)), \
+            patch('interaction_ui.confirm',return_value=True):
+        driver.dialog(button(main,'导出勾选签发单').click,'签发单已导出',
+                      lambda box:driver.shot(box,'补导新位置完成'))
+    created=next(t for t in export_receipts.recent(path) if t['id']!=task_id)
+    delivered=created['files'][0]
+    new_file=Path(delivered['path'])
+    assert delivered['state']=='已完成' and new_file.parent==fresh_folder and sha256(new_file)==delivered['sha256']
+    assert delivered['head']['number']==sample['sample'] and delivered['head']['revision']==1
+    assert repo.headers()==headers and sha256(original)==sample['sha256']
+    assert len([event for event in repo.events() if event['action']=='带号导出'])==2
+    return {'number':sample['sample'],'revision':1,'original_task':task_id,'original_file':str(original),
+            'original_sha256':sample['sha256'],'recovery_events':1,'recovery_new_files':0,
+            'new_export_file':str(new_file),'new_export_task':created['id'],'screenshots':driver.shots}
+
+
 def start_smoke(app,win,args):
     from PySide6.QtCore import QTimer
     from ui_work_io import request
@@ -168,7 +241,10 @@ def start_smoke(app,win,args):
     def run_checks():
         report={'passed':False,'actual_exe':bool(getattr(sys,'frozen',False)),'live_platform':False,'version':diagnostic(),'checks':[]}
         try:
-            exercise(out/'fixtures',lambda session,operation,value:request(win,session,operation,value),report['checks'])
+            if spec.get('signed_export'):
+                report['signed_export']=signed_export_recovery(app,win,out,spec['signed_export'])
+            else:
+                exercise(out/'fixtures',lambda session,operation,value:request(win,session,operation,value),report['checks'])
             report['passed']=True
         except Exception:report['error']=traceback.format_exc()
         finally:
