@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {chromium} from 'playwright-core';
 import {AoxiangUI} from '../src/aoxiang-ui.mjs';
-import {exportCode,merchant,routeCollection,stores} from './replenishment-page.fixture.mjs';
+import {downloadHost,exportCode,merchant,routeCollection,stores} from './replenishment-page.fixture.mjs';
 
 const [yiyuan,yanjiao]=stores;
 async function fixture(t,options){
@@ -20,7 +20,7 @@ async function fixture(t,options){
 for(const [kind,expected] of [['clean',[[yiyuan],[yanjiao]]],['resetMissing',[[yiyuan],[yanjiao]]],
   ['stuckReset',[[yiyuan],[yanjiao]]],['wrongPayloadOnce',[[yiyuan],[yiyuan,yanjiao],[yanjiao]]]]){
   test('隔离 Edge，沂源切燕郊 '+kind,{timeout:25000},async t=>{
-    const f=await fixture(t,{kind});
+    const f=await fixture(t,{kind,loginMethod:kind==='clean'?'GET':'POST'});
     assert.equal((await f.query(yiyuan)).warehouseCode,yiyuan.buyerWarehouseCode);
     assert.equal((await f.query(yanjiao)).warehouseCode,yanjiao.buyerWarehouseCode);
     assert.deepEqual(f.byKind('query').map(e=>e.storeCodes),expected.map(items=>items.map(store=>store.buyerWarehouseCode)));
@@ -40,15 +40,35 @@ test('筛选范围连续错误只重新进入一次，并清掉上次查询凭�
   assert.deepEqual(f.byKind('export'),[]);
 });
 
-test('历史弹窗保留当前页，跨页按原号定位，当前页刷新及切回首页均不刷整页',{timeout:25000},async t=>{
-  const history=['page1-a','page1-b','yiyuan-original','yanjiao-original'].map(taskId=>({taskId,code:exportCode,taskStatus:'FINISHED'}));
+const completeTask=taskId=>({taskId,code:exportCode,taskStatus:'FINISHED',fileUrl:'https://'+downloadHost+'/export/'+taskId+'/original.xlsx'});
+
+test('原生 POST 核验，历史弹窗跨页读原号，已读的完成记录可复用',{timeout:25000},async t=>{
+  const history=['page1-a','page1-b','yiyuan-original','yanjiao-original'].map(completeTask);
   const f=await fixture(t,{history:()=>history});
-  for(const taskId of ['yiyuan-original','yanjiao-original','page1-a'])
-    assert.equal((await f.ui.findTask(taskId,merchant)).taskId,taskId);
+  assert.equal((await f.ui.findTask('yiyuan-original',merchant)).taskId,'yiyuan-original');
+  assert.equal((await f.ui.findTask('yanjiao-original',merchant)).taskId,'yanjiao-original');
+  assert.equal(f.byKind('history').length,2);
+  assert.equal((await f.ui.findTask('yiyuan-original',merchant,{refresh:true})).taskId,'yiyuan-original');
+  assert.equal((await f.ui.findTask('page1-a',merchant,{refresh:true})).taskId,'page1-a');
   assert.deepEqual(f.byKind('history').map(({page,action})=>[page,action]),[[1,'open'],[2,'next'],[2,'refresh'],[2,'refresh'],[1,'first']]);
   assert.equal(f.byKind('document').length,1);
+  assert.ok(f.byKind('login').every(event=>event.method==='POST'));
   assert.deepEqual(f.byKind('export'),[]);
+  f.backend.loginAvailable=false;
+  await assert.rejects(()=>f.ui.findTask('yiyuan-original',merchant),{code:'IDENTITY_CHECK_FAILED'});
+  assert.equal(f.byKind('document').length,1);
+  assert.equal(await f.ui.historyDialog().isVisible(),true);
+  f.backend.loginAvailable=true;
   f.backend.merchant={...merchant,merchantCode:'OTHER'};
   await assert.rejects(()=>f.ui.findTask('yiyuan-original',merchant),{code:'WRONG_IDENTITY'});
   assert.equal(f.byKind('history').length,5);
+});
+
+test('29 个已完成原任务共用六页记录，沿原号逐个读取且不重复刷新历史',{timeout:45000},async t=>{
+  const original=Array.from({length:29},(_,index)=>completeTask('task-'+(index+1)));
+  const f=await fixture(t,{pageSize:5,history:()=>[...original].reverse()});
+  for(const task of original)assert.equal((await f.ui.findTask(task.taskId,merchant)).fileUrl,task.fileUrl);
+  assert.deepEqual(f.byKind('history').map(e=>e.page),[1,2,3,4,5,6]);
+  assert.equal(f.byKind('document').length,1);
+  assert.deepEqual(f.byKind('export'),[]);
 });

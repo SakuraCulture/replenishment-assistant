@@ -5,17 +5,19 @@ export const stores=[
 export const merchant={accountId:'101',userId:'201',merchantCode:'COLLECTION-QA',displayName:'隔离采集合成商家'};
 export const exportCode='SAAS-CHAIN-PLAN-REPLENISH-ADVICE-EXPORT-V2';
 const origin='https://saas-retail.ele.me';
+const identityPath='/account/session/getLoginInfo';
+const identityOrigin='https://tc-supply-chain-portal.ele.me';
 export const pageUrl=origin+'/#/replenish/list';
 export const downloadHost='tc-open-gateway-supply-deploy.oss-cn-zhangjiakou.aliyuncs.com';
 
-const html=kind=>'<!doctype html><meta charset="utf-8"><style>button{margin:5px} [hidden]{display:none!important}</style>'+
+const html=(kind,loginUrl,loginMethod)=>'<!doctype html><meta charset="utf-8"><style>button{margin:5px} [hidden]{display:none!important}</style>'+
   '<form><div class="ant-select"><div id="tags"></div><input id="buyerWarehouseCodeList"></div>'+
   '<div id="choices" hidden></div><input id="sku"><button type="button" id="reset">重置</button><button type="button" id="query">查询</button></form>'+
   '<main id="suggestTable"><div class="ant-tabs-tab-active" role="tab">全部商品</div>'+
   '<button id="history">历史记录</button><button id="export">导出</button><button id="menu" hidden>全部信息导出</button></main>'+
   '<section role="dialog" aria-label="历史记录" id="dialog" hidden><button aria-label="Close">关闭</button>'+
   '<button id="refresh">刷新列表</button><div id="list"></div><div id="pages"></div></section>'+
-  '<script>('+function(storeRows,kind){
+  '<script>('+function(storeRows,kind,loginUrl,loginMethod){
     const byId=id=>document.getElementById(id);
     const post=(path,body)=>fetch(path,{method:'POST',body:JSON.stringify(body)}).then(response=>response.json());
     const [,other]=storeRows;
@@ -72,27 +74,36 @@ const html=kind=>'<!doctype html><meta charset="utf-8"><style>button{margin:5px}
     byId('history').onclick=()=>{byId('menu').hidden=true;byId('dialog').hidden=false;return readPage(1,'open');};
     byId('dialog').querySelector('[aria-label=Close]').onclick=()=>{byId('dialog').hidden=true;};
     byId('refresh').onclick=()=>readPage(pageNumber,'refresh');
-    fetch('/account/session/getLoginInfo');
+    const loginBody=loginMethod==='POST'?{headers:{'Content-Type':'application/json'},body:'{}'}:{};
+    fetch(loginUrl,{method:loginMethod,...loginBody,credentials:'include'});
     render();
-  }.toString()+')('+JSON.stringify(stores)+','+JSON.stringify(kind)+');</script>';
+  }.toString()+')('+[stores,kind,loginUrl,loginMethod].map(value=>JSON.stringify(value)).join(',')+');</script>';
 
-export async function routeCollection(target,{kind='clean',history=()=>[],onEvent=()=>{},selectFileUrl}={}){
+export async function routeCollection(target,{kind='clean',history=()=>[],onEvent=()=>{},selectFileUrl,loginMethod='POST',pageSize=2}={}){
   const events=[];
   const add=e=>{events.push(e);onEvent(e);};
-  const record={merchant:{...merchant},events,tasks:[]};
+  const record={merchant:{...merchant},events,tasks:[],loginAvailable:true};
+  const loginUrl=(loginMethod==='POST'?identityOrigin:origin)+identityPath;
   let historyReads=0,documents=0;
   await target.route('**/*',async route=>{
     const request=route.request(),url=new URL(request.url()),pathname=url.pathname;
     const json=body=>route.fulfill({json:body});
     if(url.hostname==='127.0.0.1'&&/^\/(?:bind|job)\//.test(pathname))return route.continue();
+    if(url.href===loginUrl){
+      const headers={'access-control-allow-origin':origin,'access-control-allow-credentials':'true',
+        'access-control-allow-methods':'GET, POST, OPTIONS','access-control-allow-headers':'content-type'};
+      if(request.method()==='OPTIONS')return route.fulfill({status:204,headers});
+      if(request.method()!==loginMethod||(loginMethod==='POST'&&request.postData()!=='{}')){
+        add({kind:'blocked',host:url.host,path:pathname});return route.abort('blockedbyclient');
+      }
+      add({kind:'login',method:request.method(),host:url.host});
+      const body={status:true,success:true,data:{account:{accountId:record.merchant.accountId},user:record.merchant}};
+      return route.fulfill({status:record.loginAvailable?200:503,json:body,headers});
+    }
     if(url.origin!==origin){add({kind:'blocked',host:url.host,path:pathname});return route.abort('blockedbyclient');}
     if(pathname==='/'&&request.isNavigationRequest()){
       add({kind:'document',index:++documents});
-      return route.fulfill({status:200,contentType:'text/html; charset=utf-8',body:html(kind)});
-    }
-    if(pathname==='/account/session/getLoginInfo'){
-      add({kind:'login'});
-      return json({status:true,success:true,data:{account:{accountId:record.merchant.accountId},user:record.merchant}});
+      return route.fulfill({status:200,contentType:'text/html; charset=utf-8',body:html(kind,loginUrl,loginMethod)});
     }
     if(pathname==='/favicon.ico')return route.fulfill({status:204,body:''});
     const payload=request.postDataJSON();
@@ -111,9 +122,9 @@ export async function routeCollection(target,{kind='clean',history=()=>[],onEven
     if(pathname==='/ebai/gei/task/list'){
       const all=history(record.tasks,++historyReads);
       const {pageIndex,action}=payload;
-      const data=all.slice((pageIndex-1)*2,pageIndex*2).map(task=>selectFileUrl?{...task,fileUrl:selectFileUrl(task)}:task);
+      const data=all.slice((pageIndex-1)*pageSize,pageIndex*pageSize).map(task=>selectFileUrl?{...task,fileUrl:selectFileUrl(task)}:task);
       add({kind:'history',action,page:pageIndex,tasks:data.map(row=>row.taskId)});
-      return json({success:true,data,total:all.length,pageSize:2});
+      return json({success:true,data,total:all.length,pageSize});
     }
     add({kind:'blocked',host:url.host,path:pathname});
     return route.abort('blockedbyclient');

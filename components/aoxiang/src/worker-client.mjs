@@ -45,7 +45,7 @@ export class BrowserClient{
   inspect(){return this.call('inspect');}
   prepareExport(expected){return this.call('prepareExport',{expected});}
   submitOnce(params){return this.call('submitOnce',params);}
-  findTask(taskId){return this.call('findTask',{taskId},120000);}
+  findTask(taskId,{refresh=false}={}){return this.call('findTask',{taskId,refresh},120000);}
   queryPurchase(params){return this.call('queryPurchase',params,Math.max(180000,(this.pageTimeoutMs||30000)*12));}
   preparePurchase(query,sourceId){return this.call('preparePurchase',{query,sourceId},120000);}
   submitPurchase(params){return this.call('submitPurchase',params,120000);}

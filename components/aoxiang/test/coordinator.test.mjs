@@ -98,8 +98,8 @@ for(const changed of [false,true]){
     const c=await context();t.after(()=>c.state.close());
     const find=c.adapter.findTask,download=c.args.download;
     const lookups=[],downloads=[];
-    c.adapter.findTask=async taskId=>{
-      lookups.push(taskId);
+    c.adapter.findTask=async (taskId,{refresh=false}={})=>{
+      lookups.push({taskId,refresh});
       const task=await find(taskId);
       if(lookups.length===1)return task;
       return {...task,successCount:changed?'2':task.successCount,fileUrl:task.fileUrl.replace('not-a-real-signature','refreshed-signature')};
@@ -113,7 +113,7 @@ for(const changed of [false,true]){
     const collecting=coordinator.run({runId:submitted.id,phase:'collect'});
     if(changed)await assert.rejects(()=>collecting,{code:'TASK_RESULT_CHANGED'});
     else assert.equal((await collecting).status,'SUCCEEDED');
-    assert.deepEqual(lookups,['task123','task123']);
+    assert.deepEqual(lookups,[{taskId:'task123',refresh:false},{taskId:'task123',refresh:true}]);
     assert.equal(c.counts().submits,1);
     assert.equal(downloads.length,changed?1:2);
     if(!changed)assert.equal(downloads[0].object,downloads[1].object);

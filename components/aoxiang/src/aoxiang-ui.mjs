@@ -8,6 +8,16 @@ const CREATE='/ebai/gei/create/export/task';
 const REPLENISH=SITE+'/#/replenish/list';
 const QUERY_RETRYABLE=new Set(['QUERY_SCOPE_MISMATCH','QUERY_REQUEST_MISSING','UI_ACTION_TIMEOUT','AMBIGUOUS_CONTROL','CONTROL_DISABLED','AMBIGUOUS_TARGET','TimeoutError']);
 
+function loginReadFrom(request){
+  const method=request.method?.();
+  if(!['GET','POST'].includes(method))return null;
+  const url=new URL(request.url());
+  if(url.pathname!==LOGIN||url.search)return null;
+  const body=request.postData?.()?.trim();
+  if(method==='POST'&&body&&!/^\{\s*\}$/.test(body))return null;
+  return {url:url.href,method};
+}
+
 function storeSelection({expected}={}){
   const select=document.querySelector('#buyerWarehouseCodeList')?.closest('.ant-select');
   if(!select)return null;
@@ -113,6 +123,7 @@ export class AoxiangUI {
       const identity=identityFrom(parseResponse(await bounded(response.text(),this.timeoutMs,'IDENTITY_RESPONSE_TIMEOUT','本次身份响应未读取完成')));
       const url=request.method?.()==='GET'?new URL(request.url()):null;
       this.loginReadUrl=url&&!url.search?url.href:null;
+      this.loginRead=loginReadFrom(request);
       return identity;
     }).catch(error=>{
       if(error.code==='IDENTITY_RESPONSE_TIMEOUT'&&!error.details)
@@ -123,7 +134,7 @@ export class AoxiangUI {
   }
   async open(expected){
     await this.activate();
-    this.identity=null;this.lastIdentityError=null;this.loginReadUrl=null;this.lastQuery=null;
+    this.identity=null;this.lastIdentityError=null;this.loginRead=null;this.lastQuery=null;this.taskCache=new Map();
     const target=REPLENISH,navigation={waitUntil:'domcontentloaded',timeout:this.timeoutMs};
     try{
       let sameDocument=false;
@@ -141,18 +152,25 @@ export class AoxiangUI {
     catch(e){fail('IDENTITY_CHECK_FAILED','已读取登录身份，但补货建议页面尚未就绪；请检查页面加载或访问权限，未创建本次导出',identityDetails(e,'补货建议页就绪',this.timeoutMs));}
     return this.identity;
   }
-  async verifyIdentity(expected=this.identity){
-    if(this.page.url()!==REPLENISH||!this.loginReadUrl||!await this.page.locator('#buyerWarehouseCodeList').isVisible())
+  async verifyIdentity(expected=this.identity,{preserveHistory=false}={}){
+    if(this.page.url()!==REPLENISH||!await this.page.locator('#buyerWarehouseCodeList').isVisible())
       return this.open(expected);
-    // Reuse the authenticated GET observed at entry. The history dialog and
-    // current form remain intact while the account is checked.
-    const body=await this.page.evaluate(async ({url,timeout})=>{
+    // This endpoint reads identity. The native page may issue an empty JSON
+    // POST; reuse that contract and let Edge supply the current credentials.
+    const body=this.loginRead?await this.page.evaluate(async ({url,method,timeout})=>{
       try{
-        const response=await fetch(url,{credentials:'include',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(timeout)});
+        const json=method==='POST'?{headers:{'Content-Type':'application/json'},body:'{}'}:{};
+        const response=await fetch(url,{method,...json,credentials:'include',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(timeout)});
         return response.ok?await response.text():null;
       }catch{return null;}
-    },{url:this.loginReadUrl,timeout:this.timeoutMs}).catch(()=>null);
-    if(body===null||this.page.url()!==REPLENISH)return this.open(expected);
+    },{...this.loginRead,timeout:this.timeoutMs}).catch(()=>null):null;
+    if(this.page.url()!==REPLENISH)return this.open(expected);
+    if(body===null){
+      this.taskCache.clear();
+      if(preserveHistory)
+        fail('IDENTITY_CHECK_FAILED','历史记录内未能核验当前登录。原任务已保留，请核验翱象连接后继续');
+      return this.open(expected);
+    }
     this.identity=null;
     this.identity=identityFrom(parseResponse(body));
     if(expected&&!sameIdentity(this.identity,expected))fail('WRONG_IDENTITY','翱象账号/商家发生变化');
@@ -175,7 +193,10 @@ export class AoxiangUI {
     await this.activate();
     if(!this.identity)fail('WAIT_LOGIN','尚未核验翱象身份');
     const modal=this.historyDialog();
-    if(!await modal.isVisible())return this.readHistoryPage(modal,this.page.locator('#suggestTable').getByRole('button',{name:'历史记录',exact:true}));
+    if(!await modal.isVisible()){
+      this.taskCache.clear();
+      return this.readHistoryPage(modal,this.page.locator('#suggestTable').getByRole('button',{name:'历史记录',exact:true}));
+    }
     const first=this.firstHistoryPage(modal);
     const count=firstPage?await first.count():0;
     if(count>1)fail('AMBIGUOUS_CONTROL','历史记录第一页入口不唯一，未继续');
@@ -191,12 +212,14 @@ export class AoxiangUI {
     for(const t of j.data)this.taskCache.set(String(t.taskId),t);
     return {data:j.data,total:countValue(j.total,'历史任务数'),request:parseResponse(raw.request().postData()||'{}')};
   }
-  async findTask(taskId,expectedIdentity=this.identity){
+  async findTask(taskId,expectedIdentity=this.identity,{refresh=false}={}){
     idValue(taskId,'任务ID');
-    await this.verifyIdentity(expectedIdentity);
+    await this.verifyIdentity(expectedIdentity,{preserveHistory:true});
+    const modal=this.historyDialog(),first=this.firstHistoryPage(modal);
+    const covered=this.taskCache.get(taskId);
+    if(!refresh&&covered?.taskStatus==='FINISHED'&&covered.fileUrl&&await modal.isVisible())return covered;
     let {data,total}=await this.history({firstPage:false});let seen=data.length,pages=1;
     let found=data.find(t=>String(t.taskId)===taskId);
-    const modal=this.historyDialog(),first=this.firstHistoryPage(modal);
     // Check the open page first. If the task moved or is elsewhere, search from
     // page one inside the same dialog so earlier pages cannot be missed.
     if(!found&&await first.count()){
@@ -214,7 +237,7 @@ export class AoxiangUI {
     return found;
   }
   async click(locator){await this.activate();return guardedClick(locator,this.timeoutMs);}
-  async closeHistory(){const modal=this.page.getByRole('dialog',{name:'历史记录',exact:true});if(await modal.isVisible()){await this.click(modal.getByRole('button',{name:'Close',exact:true}));await modal.waitFor({state:'hidden',timeout:15000});}}
+  async closeHistory(){const modal=this.historyDialog();this.taskCache.clear();if(await modal.isVisible()){await this.click(modal.getByRole('button',{name:'Close',exact:true}));await modal.waitFor({state:'hidden',timeout:15000});}}
   async activate(){
     if(!this.focusSession){
       this.focusSession=await this.page.context().newCDPSession(this.page);

@@ -186,7 +186,8 @@ export class Coordinator{
               break;
             }catch(e){
               if(e.code!=='RESULT_LINK_EXPIRED_OR_DENIED'||retry)throw e;
-              task=await this.adapter.findTask(attempt.taskId);
+              await this.progress('REFRESH_RESULT_LINK',{warehouseCode:target.buyerWarehouseCode,taskId:attempt.taskId});
+              task=await this.adapter.findTask(attempt.taskId,{refresh:true});
               const summary=attempt.taskSummary;
               if(String(task.taskId)!==summary.taskId||(task.code||task.taskCode)!==summary.code||
                 task.taskStatus!=='FINISHED'||countValue(task.successCount)!==summary.successCount||countValue(task.failCount)!==summary.failCount)

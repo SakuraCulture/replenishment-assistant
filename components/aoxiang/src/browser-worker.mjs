@@ -66,7 +66,7 @@ process.on('message',async message=>{
       else if(method==='queryCreateOrders')result=await ui.queryCreateOrders(params);
       else if(method==='readPurchaseDetail')result=await ui.readPurchaseDetail(params);
       else if(method==='findTask'){
-        const t=await ui.findTask(params.taskId,modules.identity);result={taskId:String(t.taskId),taskStatus:t.taskStatus,code:t.code||t.taskCode,successCount:t.successCount,failCount:t.failCount,fileUrl:t.fileUrl,startTime:t.startTime,doneTime:t.doneTime};
+        const t=await ui.findTask(params.taskId,modules.identity,{refresh:params.refresh===true});result={taskId:String(t.taskId),taskStatus:t.taskStatus,code:t.code||t.taskCode,successCount:t.successCount,failCount:t.failCount,fileUrl:t.fileUrl,startTime:t.startTime,doneTime:t.doneTime};
       }else throw Object.assign(new Error('未允许的浏览器操作'),{code:'UNKNOWN_WORKER_METHOD'});
     }
     if(['connect','observeLogin','recheckLogin','verifyIdentity'].includes(method))loginResult();

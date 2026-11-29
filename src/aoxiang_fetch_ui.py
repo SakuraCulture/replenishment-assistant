@@ -21,6 +21,7 @@ STATES = {'PREPARED': '待核对受理', 'PENDING': '等待', 'QUEUED': '等待�
 PHASES = {'CONNECTING': '连接 Edge，必要时请允许调试连接', 'PROFILE_VERIFIED': '浏览器配置已核对',
           'RUNNING': '查询所选门店', 'INTENT_RECORDED': '准备创建平台导出', 'ACCEPTED': '平台已受理导出',
           'WAIT_TASK': '等待平台生成文件', 'RECOVER_KNOWN_TASK': '查询原平台任务，不重复导出',
+          'REFRESH_RESULT_LINK': '下载地址不可用，刷新同一原任务',
           'SAVED': '下载和文件校验完成', 'REUSED': '复用今日已验收文件', 'COMPLETE': '当前门店已完成'}
 
 
