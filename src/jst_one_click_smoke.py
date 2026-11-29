@@ -137,13 +137,13 @@ def start_smoke(app, win, args):
                 return
             timer.stop()
             try:
-                assert dialog.visible_count == 2
+                assert dialog.visible_count == 4  # Two imported orders and two earlier previews.
                 button(dialog, '勾选当前列表').click()
                 dialog.warehouse_filter.setCurrentText('山东仓')
                 dialog.status_filter.setCurrentText('已导入')
                 dialog.search.setText(expected['山东仓']['number'].lower())
                 assert [row['number'] for row in dialog.selected()] == [expected['山东仓']['number']]
-                assert len(dialog.selected(visible_only=False)) == 2
+                assert len(dialog.selected(visible_only=False)) == 4
                 assert dialog.buttons['recover'].isEnabled()
                 snapshot(dialog, '聚水潭下单筛选')
                 dialog.status_filter.setCurrentText('原单已取消（当前）')
