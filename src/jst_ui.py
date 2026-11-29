@@ -18,6 +18,7 @@ import daily_batch
 import export_locations
 import warehouse_catalog
 from jst_review_ui import AllocationReview
+from runtime_support import Cancelled
 
 
 def selected_ids(path, heads, progress=lambda _:None,cancel=None):
@@ -56,9 +57,14 @@ def payment(parent,host,head):
     except Exception as exc:warn(parent,exc)
 
 
+def stock_receipt(receipt, warehouse):
+    return (receipt.get('warehouse')==warehouse and receipt.get('purpose')=='default_catalog'
+            and all(receipt.get(key) for key in ('apply_id','revision','source_sha256')))
+
+
 def preview_fresh(path, heads, owner, manual_order, retained=None, progress=lambda _:None, cancel=None):
     from catalog_sync_ui import collect_scoped
-    from runtime_support import Cancelled, checkpoint
+    from runtime_support import checkpoint
 
     retained = retained or {}
     receipts = {}
@@ -78,10 +84,14 @@ def preview_fresh(path, heads, owner, manual_order, retained=None, progress=lamb
             item = items[0] if len(items)==1 else {}
             receipt = item.get('adoption') or {}
             if (result['stopped'] or batch['purpose']!='default_catalog' or item.get('retirement')
-                    or receipt.get('warehouse')!=wh or receipt.get('purpose')!='default_catalog'
-                    or not all(receipt.get(k) for k in ('apply_id','revision','source_sha256'))):
-                reason = item.get('adoption_error') or (item.get('error') or {}).get('message')
-                raise ValueError(reason or '未取得本次库存刷新回执，请核对本仓连接后重新预览。')
+                    or not stock_receipt(receipt,wh)):
+                error = item.get('error') or {}
+                reason = item.get('adoption_error') or result.get('adoption_errors',{}).get(item.get('id')) or error.get('message')
+                if not reason:
+                    reason = '采集已停止，库存刷新回执尚未取得。' if result['stopped'] else '未取得本次库存刷新回执，请核对本仓连接后重新预览。'
+                if task := (item.get('native') or {}).get('nativeTaskRef'):
+                    reason += '\n原导出任务 '+str(task)
+                raise ValueError(reason)
             receipts[wh] = receipt
         except Cancelled:
             raise
@@ -102,6 +112,7 @@ class GenerationDialog(QDialog):
         self.fresh=fresh
         self.stock_failures={}
         self.stock_receipts={}
+        self.previewing=False
         self.setWindowTitle('重新分配本批所选' if correction else '继续原分配批次' if batch_id else '准备新分配批次');self.resize(1220,820);self.setAcceptDrops(True)
         v=QVBoxLayout(self);v.addWidget(label('刷新所选仓的聚水潭库存，在本次所选仓单内按顺序分配。' if fresh else '选订单和本批仓资料 → 预览 → 分配 → 导出；每批库存独立，同批按顺序扣减。','section'))
         top=QHBoxLayout();self.warehouse=QComboBox();self.warehouse.addItems(warehouse_catalog.WAREHOUSES);top.addWidget(self.warehouse)
@@ -124,7 +135,8 @@ class GenerationDialog(QDialog):
         self.recovery_btn=button('恢复分配状态',self.recover_state);preview_actions.addWidget(self.recovery_btn)
         self.evidence_btn=button('导出本批采用仓资料',self.export_stock_evidence);self.evidence_btn.setObjectName('exportAllocationStockEvidence');self.evidence_btn.setToolTip('导出预览或原批实际采用的仓资料和库存依据，不读取当前默认资料替代。');preview_actions.addWidget(self.evidence_btn);v.addLayout(preview_actions)
         self.summary=label('选择仓资料后预览。确认生成时固定库存和分配顺序。','muted')
-        self.summary.setMinimumHeight(self.summary.fontMetrics().lineSpacing()+6);v.addWidget(self.summary)
+        self.summary.setWordWrap(True);self.summary.setMinimumHeight(self.summary.fontMetrics().lineSpacing()+6);v.addWidget(self.summary)
+        self.stock_records_btn=button('查看仓资料采集记录',self.open_stock_records);self.stock_records_btn.hide();v.addWidget(self.stock_records_btn)
         self.review=AllocationReview(self);v.addWidget(self.review,1)
         self.accept_issues=QCheckBox('已核对缺口及待核原因，同意待核商品本次不安排');v.addWidget(self.accept_issues)
         self.auto_export=QCheckBox('每单保存后立即导出，后续继续生成');self.auto_export.setChecked(False);v.addWidget(self.auto_export)
@@ -240,7 +252,41 @@ class GenerationDialog(QDialog):
             self.setWindowTitle('继续原分配批次');self.apply_mode();self.describe()
             self.status.setText('已转入原批；沿用其冻结库存及全部剩余任务，预览后确认才执行。')
         return True
+    def open_stock_records(self):
+        if self.worker or self.export_worker or not self.stock_failures:return
+        from catalog_sync_ui import open_sync
+        failures=list(self.stock_failures)
+        for receipt in open_sync(self.host,failures,'default_catalog',self):
+            warehouse=receipt.get('warehouse')
+            if warehouse in failures and stock_receipt(receipt,warehouse):
+                self.stock_receipts[warehouse]=receipt
+        if any(warehouse in self.stock_receipts for warehouse in failures):
+            QTimer.singleShot(0,self,self.preview)
+
+    def preview_failed(self,message,*,stock=False):
+        self.plan=None
+        self.review.replace([],'库存分配预览未完成')
+        self.generate_btn.setEnabled(False)
+        self.summary.setText('库存分配预览未完成。\n'+message)
+        self.status.setText('待重新预览')
+        self.stock_records_btn.setVisible(stock)
+        prompt=QMessageBox(QMessageBox.Icon.Warning,'库存分配预览未完成',message,QMessageBox.StandardButton.Ok,self)
+        prompt.setTextFormat(Qt.TextFormat.PlainText)
+        records=prompt.addButton('查看仓资料采集记录',QMessageBox.ButtonRole.ActionRole) if stock else None
+        prompt.setDefaultButton(QMessageBox.StandardButton.Ok)
+        prompt.exec()
+        if records is not None and prompt.clickedButton() is records:
+            self.open_stock_records()
+
     def preview(self):
+        if self.previewing or self.worker or self.export_worker:return
+        self.previewing=True
+        self.preview_btn.setEnabled(False)
+        self.generate_btn.setEnabled(False)
+        self.plan=None
+        self.accept_issues.setChecked(False)
+        self.stock_records_btn.hide()
+        self.summary.setText('正在准备库存分配预览…')
         try:
             heads=[self.order_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.order_list.count())]
             self.describe()
@@ -254,10 +300,8 @@ class GenerationDialog(QDialog):
                         self,preview_fresh,(self.path,heads,manager(self.host).session,manual_order,self.stock_receipts),
                         '刷新聚水潭库存并预览分配')
                     if not self.plan:
-                        self.review.replace([],'未取得可用于分配的库存')
-                        self.summary.setText('当前选中仓均未完成库存刷新。')
-                        self.status.setText(' · '.join(wh+'：'+reason for wh,reason in self.stock_failures.items()))
-                        self.generate_btn.setEnabled(False)
+                        reason='\n'.join(wh+'：'+error for wh,error in self.stock_failures.items())
+                        self.preview_failed(reason or '本次没有可预览的仓单。',stock=bool(self.stock_failures))
                         return
                 else:
                     self.plan=run(self,batches.preview_new,(self.path,heads,None,manual_order),'预览新批库存分配')
@@ -274,9 +318,19 @@ class GenerationDialog(QDialog):
             if stock_pending:
                 self.status.setText(f'{len(stock_pending)} 张仓单待刷新。已就绪仓可先确认生成。\n'
                                     +' · '.join(wh+'：'+reason for wh,reason in self.stock_failures.items()))
+                self.summary.setText(self.summary.text()+f'\n还有 {len(stock_pending)} 张仓单待刷新。已就绪仓可先确认生成。')
+                self.stock_records_btn.show()
             self.generate_btn.setEnabled(bool(v['plans']));self.accept_issues.setChecked(False)
+        except Cancelled:
+            self.summary.setText('本次库存分配预览已取消。')
+            self.review.replace([],'本次预览已取消')
+            self.status.setText('可重新预览')
         except Exception as exc:
-            self.plan=None;self.stock_receipts={};self.review.replace([],'预览失败，请重新预览');self.generate_btn.setEnabled(False);warn(self,exc)
+            self.stock_receipts={}
+            self.preview_failed(str(exc) or type(exc).__name__)
+        finally:
+            self.previewing=False
+            self.preview_btn.setEnabled(True)
     def export_stock_evidence(self):
         if self.worker or self.export_worker:return
         import jst_stock_evidence as evidence
