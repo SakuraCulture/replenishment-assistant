@@ -124,6 +124,48 @@ def start_smoke(app, win, args):
         snapshot(page, '付款待办')
         checks.append('默认付款核对待办可见两仓原单')
 
+    def order_filters_page(page):
+        from jst_auto_order_ui import Orders
+
+        wait(lambda: page.data is not None and not page.reading)
+        tested = []
+        timer = QTimer(page)
+
+        def check_filters():
+            dialog = app.activeModalWidget()
+            if not isinstance(dialog, Orders):
+                return
+            timer.stop()
+            try:
+                assert dialog.visible_count == 2
+                button(dialog, '勾选当前列表').click()
+                dialog.warehouse_filter.setCurrentText('山东仓')
+                dialog.status_filter.setCurrentText('已导入')
+                dialog.search.setText(expected['山东仓']['number'].lower())
+                assert [row['number'] for row in dialog.selected()] == [expected['山东仓']['number']]
+                assert len(dialog.selected(visible_only=False)) == 2
+                assert dialog.buttons['recover'].isEnabled()
+                snapshot(dialog, '聚水潭下单筛选')
+                dialog.status_filter.setCurrentText('原单已取消（当前）')
+                assert dialog.visible_count == 0 and not dialog.buttons['recover'].isEnabled()
+                dialog.status_filter.setCurrentText('已导入')
+                button(dialog, '刷新任务').click()
+                assert len(dialog.selected()) == 1 and dialog.search.text() == expected['山东仓']['number'].lower()
+                tested.append(True)
+            except BaseException:
+                tested.append(traceback.format_exc())
+            finally:
+                dialog.reject()
+
+        timer.timeout.connect(check_filters)
+        timer.start(25)
+        try:
+            page.auto_tasks_btn.click()
+        finally:
+            timer.stop()
+        assert tested == [True], tested
+        checks.append('自动下单任务可叠加筛选仓库、状态和单号，筛选外勾选不参与当前操作，刷新保留条件')
+
     def enter(label, stage, handle):
         errors = []
         entered = False
@@ -243,6 +285,7 @@ def start_smoke(app, win, args):
                 finally:
                     assert client.close()
                 enter('聚水潭导入单', 'jst', allocate_page)
+                enter('聚水潭导入单', 'jst', order_filters_page)
                 refreshes = [call[1][0] for call in port.calls if call[0] == 'sync.start']
                 assert sorted(refreshes) == sorted(expected)
                 for wh in expected:

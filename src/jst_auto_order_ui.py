@@ -219,6 +219,7 @@ class Orders(QDialog):
         self.host=host
         self.focus=list(focus)
         self.records=[]
+        self.visible_count=0
         self.busy=False
         self.initial=True
         self.redo_target=None
@@ -233,6 +234,31 @@ class Orders(QDialog):
         instruction.setWordWrap(False)
         instruction.setSizePolicy(policy.Ignored,policy.Fixed)
         pane.addWidget(instruction)
+
+        filters=QHBoxLayout()
+        self.search=QLineEdit()
+        self.search.setPlaceholderText('搜索门店、补货单号、线上号或内部单号')
+        self.search.setAccessibleName(self.search.placeholderText())
+        self.search.setClearButtonEnabled(True)
+        self.warehouse_filter=QComboBox()
+        self.warehouse_filter.setAccessibleName('仓库筛选')
+        self.warehouse_filter.addItem('全部仓')
+        for warehouse in WAREHOUSES:
+            self.warehouse_filter.addItem(warehouse,warehouse)
+        self.status_filter=QComboBox()
+        self.status_filter.setAccessibleName('下单状态筛选')
+        self.status_filter.addItem('全部状态')
+        self.status_filter.addItem('原单已取消（当前）','CANCELLED')
+        self.status_filter.addItem('本机生成版本已变化','generation_changed')
+        for stage,title in STAGES.items():
+            if stage!='CANCELLED':
+                self.status_filter.addItem(title,stage)
+        self.status_filter.addItem('历史任务','history')
+        filters.addWidget(self.search,1)
+        filters.addWidget(self.warehouse_filter)
+        filters.addWidget(self.status_filter)
+        pane.addLayout(filters)
+
         toolbar=QHBoxLayout()
         toolbar.addWidget(button('勾选当前列表',lambda:self.select(True)))
         toolbar.addWidget(button('清空勾选',lambda:self.select(False)))
@@ -295,6 +321,9 @@ class Orders(QDialog):
         footer.addWidget(self.close_btn)
         pane.addLayout(footer)
 
+        self.search.textChanged.connect(self.filter_rows)
+        self.warehouse_filter.currentIndexChanged.connect(self.filter_rows)
+        self.status_filter.currentIndexChanged.connect(self.filter_rows)
         self.set_job(f'{len(failures)} 张制表待处理' if failures else '暂无作业结果',failure_rows(failures))
         self.reload()
 
@@ -342,7 +371,7 @@ class Orders(QDialog):
         self.set_job(summary,details)
 
     def reload(self):
-        chosen={r['online'] for r in self.selected()}
+        chosen={r['online'] for r in self.selected(visible_only=False)}
         all_rows=list_orders(self.path)
         keyed={r['online']:r for r in all_rows}
         self.records=[keyed[key] for key in self.focus if key in keyed] if self.focus else all_rows
@@ -374,16 +403,45 @@ class Orders(QDialog):
                 self.table.setItem(i,j,cell)
         self.table.blockSignals(False)
         self.initial=False
+        self.filter_rows()
+
+    def filter_rows(self):
+        warehouse=self.warehouse_filter.currentData()
+        status=self.status_filter.currentData()
+        tokens=self.search.text().casefold().split()
+        keys=('name','store','shop','number','online','internal')
+        self.visible_count=0
+        for i,record in enumerate(self.records):
+            visible=(not warehouse or record['warehouse']==warehouse) and self.matches_status(record,status)
+            if visible and tokens:
+                text=' '.join(str(record.get(key) or '') for key in keys).casefold()
+                visible=all(token in text for token in tokens)
+            self.table.setRowHidden(i,not visible)
+            self.visible_count+=int(visible)
         self.controls()
 
-    def selected(self):
-        return [r for i,r in enumerate(self.records) if self.table.item(i,0) and self.table.item(i,0).checkState()==Qt.CheckState.Checked]
+    @staticmethod
+    def matches_status(record,status):
+        if status=='generation_changed':
+            return not record['historical'] and (record.get('allocation_superseded')
+                                                 or service.GENERATION_CHANGED in (record['reason'] or ''))
+        if status=='history':
+            return record['historical']
+        if status=='CANCELLED':
+            return record['stage']==status and not record['historical']
+        return not status or record['stage']==status
+
+    def selected(self, *, visible_only=True):
+        return [record for i,record in enumerate(self.records)
+                if (not visible_only or not self.table.isRowHidden(i))
+                and (item:=self.table.item(i,0)) is not None and item.checkState()==Qt.CheckState.Checked]
 
     def select(self,wanted):
         state=Qt.CheckState.Checked if wanted else Qt.CheckState.Unchecked
         with QSignalBlocker(self.table):
             for i in range(self.table.rowCount()):
-                self.table.item(i,0).setCheckState(state)
+                if not wanted or not self.table.isRowHidden(i):
+                    self.table.item(i,0).setCheckState(state)
         self.controls()
 
     def eligible(self,rows,action):
@@ -406,8 +464,11 @@ class Orders(QDialog):
         for action,count in counts.items():
             self.buttons[action].setEnabled(free and bool(count))
         self.more_btn.setEnabled(not self.busy)
-        self.selection_hint.setText(f'已勾选 {len(rows)} 张')
-        self.selection_hint.setToolTip(f"可平台预览 {counts['preview']} 张 · 可确认导入 {counts['submit']} 张 · 可核对原单 {counts['recover']} 张")
+        hidden_checked=len(self.selected(visible_only=False))-len(rows)
+        hint=f'显示 {self.visible_count}/{len(self.records)} 张 · 已勾选 {len(rows)} 张'
+        self.selection_hint.setText(hint+(f' · 筛选外 {hidden_checked} 张' if hidden_checked else ''))
+        self.selection_hint.setToolTip(f"{hint} · 筛选外已勾选 {hidden_checked} 张\n"
+                                       f"可平台预览 {counts['preview']} 张 · 可确认导入 {counts['submit']} 张 · 可核对原单 {counts['recover']} 张")
         self.export.setEnabled(free and len(rows)==1 and not stages&RELEASED and not rows[0].get('allocation_superseded'))
         self.export.setText('保存历史原文件' if stages=={'WITHDRAWN'} else '保存核对用 XLS')
         self.allocation.setEnabled(free and all(r['internal'] and r['stage']!='CANCELLED'

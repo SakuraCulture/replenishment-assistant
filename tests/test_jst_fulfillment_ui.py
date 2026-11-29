@@ -49,6 +49,57 @@ class FulfillmentUI(unittest.TestCase):
             self.assertFalse(dialog.auto_allocation.isChecked())
         finally:dialog.deleteLater()
 
+    def test_order_filters_keep_bulk_actions_within_visible_checked_rows(self):
+        from jst_auto_order import GENERATION_CHANGED
+        from jst_auto_order_store import STAGES, list_orders
+        base, = list_orders(self.fixture.path)
+        cases = (
+            ('山东仓','CANCELLED',False,False,''), ('河北仓','CANCELLED',False,False,''),
+            ('山东仓','CANCELLED',True,False,''), ('山东仓','IMPORTED',False,False,GENERATION_CHANGED),
+            ('河北仓','IMPORTED',False,True,''), ('山东仓','PREVIEWED',False,False,''),
+            ('河北仓','PREVIEWED',False,False,''),
+        )
+        rows = [dict(base, online=f'BH{i:024X}', number=f'BH-TEST-{i}', warehouse=warehouse,
+                     internal=None if stage=='PREVIEWED' else str(10000+i), stage=stage,
+                     stage_label=STAGES[stage], historical=historical, allocation_superseded=superseded,
+                     reason=reason, import_outcome=None)
+                for i,(warehouse,stage,historical,superseded,reason) in enumerate(cases)]
+        with patch('jst_auto_order_ui.list_orders',return_value=rows):
+            dialog=Orders(self.host,self.host)
+            self.addCleanup(dialog.deleteLater)
+            dialog.status_filter.setCurrentText('原单已取消（当前）')
+            dialog.select(True)
+            self.assertEqual(dialog.selected(visible_only=False), rows[:2])
+            dialog.status_filter.setCurrentIndex(0)
+            dialog.select(True)
+            dialog.status_filter.setCurrentText('原单已取消（当前）')
+            dialog.reload()
+            self.assertEqual(dialog.selected(), rows[:2])
+            self.assertIn('筛选外 5 张',dialog.selection_hint.text())
+            with patch('catalog_session_ui.manager'), patch('jst_auto_order_ui.run',return_value=[]) as run, \
+                    patch('jst_auto_order_ui.review_rows',return_value=False):
+                dialog.batch_redo_btn.trigger()
+                self.assertEqual(run.call_args.args[2][1], rows[:2])
+
+            dialog.status_filter.setCurrentText('本机生成版本已变化')
+            self.assertEqual(dialog.selected(), rows[3:5])
+            dialog.search.setText('10003')
+            self.assertEqual(dialog.selected(), rows[3:4])
+            dialog.search.clear()
+            dialog.status_filter.setCurrentText('已预览，待确认导入')
+            dialog.warehouse_filter.setCurrentText('河北仓')
+            dialog.search.setText('bh-test-6')
+            with patch('catalog_session_ui.manager'), patch('jst_auto_order_ui.run',return_value=None) as run, \
+                    patch('jst_auto_order_ui.confirm_import',return_value=True) as confirm:
+                dialog.buttons['submit'].click()
+                self.assertEqual(confirm.call_args.args[1], rows[6:7])
+                self.assertEqual(run.call_args.args[2][1], [rows[6]['online']])
+            dialog.search.setText('没有结果的门店')
+            self.assertFalse(dialog.selected())
+            self.assertFalse(dialog.buttons['submit'].isEnabled())
+            dialog.select(False)
+            self.assertFalse(dialog.selected(visible_only=False))
+
     def test_cancel_redo_shows_the_reason_when_cancellation_is_unverified(self):
         dialog=Orders(self.host,self.host,self.fixture.keys)
         self.addCleanup(dialog.deleteLater)

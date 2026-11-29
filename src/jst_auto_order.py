@@ -38,6 +38,7 @@ class PlatformCheck(Check):
 ORDINARY_AUDIT_DONE = confirmation.AUDITED
 SHIPPING_PLATFORM_STATES = confirmation.SHIPPING
 REVIEW_PLATFORM_STATES = confirmation.REVERSED
+GENERATION_CHANGED = '外部原单已查到，本机原生成版本已变化，请核对关联'
 
 
 def show_name(head):
@@ -471,7 +472,7 @@ def _record_found(path, order, result, cancel, *, identity_only=False, manual_pr
                     original=last_special(db,h['oid'],'原单')
                     if original and original['body']['status']=='已取消' and original['body']['gid']==order['gid']:
                         return latest
-            raise wr.Conflict('外部原单已查到，本机原生成版本已变化，请核对关联')
+            raise wr.Conflict(GENERATION_CHANGED)
         if identity_basis or manual_proof is not None:
             from warehouse_execution import validate_visibility
             validate_visibility(db, h)
