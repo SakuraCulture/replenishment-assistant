@@ -37,8 +37,8 @@ def attach(path,db,records,cancel=None):
         purchases=links.get(number,[])
         tracking['ax_numbers']=list(dict.fromkeys(p['number'] for p in purchases if p['number']))
         tracking['await_binding']=any(not p['number'] for p in purchases)
-        linked={p['number'] for p in purchases if p['number'] and p['state']=='BOUND'
-                and p['status'] not in ('已作废','平台状态未提供')}
+        # Earlier builds may save a verified binding before the first status query.
+        linked={p['number'] for p in purchases if p['number'] and p['state']=='BOUND' and p['status']!='已作废'}
         tracking['linked_purchase']=len(linked)==1
         tracking['purchase_unavailable']=purchase_unavailable
         if (not head['health'].get('receipt') and tracking.get('payment_positive') and not tracking.get('purchase_issue')
