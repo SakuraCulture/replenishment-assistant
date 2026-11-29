@@ -68,8 +68,8 @@ export function checkImportReceipt(p,r){
   if(!r||r.intentId!==p.id||!taskPattern.test(r.taskId||'')||r.code!==IMPORT_CODE||r.fileSha256!==p.file.sha256||r.exactSourceBytesPresent!==true||r.importRequests!==1||!text(r.requestSha256,64)||!hash.test(r.requestSha256))fail('IMPORT_RECEIPT_MISMATCH','导入回执未准确绑定本次文件和唯一提交，保留待核，不重复上传');
   return r;
 }
-// Evidence is supplied by the exact known-task query and either the original
-// native files or the verified purchase detail page for a pending draft.
+// The original task is matched to native files, a verified detail page,
+// or the verified purchase list for a pending draft.
 // A marker or a similar amount alone is never sufficient to bind a platform order.
 export function checkCreatedPurchase(p,receipt,e,{originalUnits}={}){
   checkImportReceipt(p,receipt);

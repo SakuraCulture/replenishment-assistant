@@ -125,7 +125,10 @@ export class PurchaseCreates{
         // late receipts immediately before recording this request's dispatch.
         for(const previous of this.previousAttempts(old.intent))requireReplaceable(this.db,previous);
       }
-      if(Object.keys(changes).some(k=>!['baseline','uploadAttempted','receipt','binding','error','evidence','additionalTaskIds','uploadWarning','verification','importResult','manualHandoff'].includes(k)))fail('PURCHASE_STATE_IMMUTABLE','不能修改采购冻结依据');
+      if(Object.keys(changes).some(k=>!['baseline','uploadAttempted','receipt','binding','error','evidence','additionalTaskIds','uploadWarning','verification','importResult','manualHandoff','requiresDetailedVerification'].includes(k)))fail('PURCHASE_STATE_IMMUTABLE','不能修改采购冻结依据');
+      if(Object.hasOwn(changes,'requiresDetailedVerification')&&
+        (typeof changes.requiresDetailedVerification!=='boolean'||old.requiresDetailedVerification&&!changes.requiresDetailedVerification))
+        fail('PURCHASE_STATE_IMMUTABLE','原采购任务已要求明细核对');
       if(changes.importResult&&(!old.receipt||changes.importResult.taskId!==old.receipt.taskId||changes.importResult.code!==old.receipt.code))
         fail('IMPORT_TASK_SCOPE','导入结果与原受理回执不符');
       if(old.uploadAttempted&&changes.uploadAttempted===false)fail('PURCHASE_STATE_IMMUTABLE','已进入上传边界，不能清除提交事实');

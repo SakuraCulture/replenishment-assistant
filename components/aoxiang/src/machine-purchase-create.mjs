@@ -2,6 +2,9 @@ import {fail,now} from './common.mjs';
 import {errorInfo} from './machine-runtime.mjs';
 import {purchasePublic} from './purchase-create-ledger.mjs';
 
+const detailedVerificationErrors=new Set(['PURCHASE_CREATED_MISMATCH','PURCHASE_DETAIL_MISMATCH',
+  'PURCHASE_PROOF_CHANGED','PURCHASE_STATUS_CHANGED']);
+
 function requireOriginalTask(record,expectedTaskId){
   if(expectedTaskId&&(!record.uploadAttempted||record.receipt?.taskId!==expectedTaskId))
     fail('PURCHASE_RECEIPT_CONFLICT','原任务受理号与核对请求不一致，核对请求未进入上传');
@@ -16,7 +19,7 @@ function mainVerificationRetry(record){
 }
 
 // A browser adapter is deliberately small: prepare is read-only; upload is called once;
-// observe only queries a known import task and verifies the resulting native documents.
+// observe queries a known import task and verifies the resulting purchase order.
 export class MachinePurchaseCreate{
   constructor({ledger,adapter,preflight=async()=>{},onFatal=()=>{}}){Object.assign(this,{ledger,adapter,preflight,onFatal});this.pending=null;this.job=null;}
   get busy(){return !!this.pending;}
@@ -89,7 +92,10 @@ export class MachinePurchaseCreate{
       if(this.job.submitOnly){this.progress('平台已受理；可继续提交其他订单，原任务等待核对');return;}
       this.progress('核对原导入任务、采购主单和商品数量金额');
       const retryMainRunId=mainVerificationRetry(r);
-      if(r.state!=='BOUND')r=this.ledger.update(id,r.sequence,'VERIFYING',{error:null});
+      if(r.state!=='BOUND'){
+        const requiresDetailedVerification=r.requiresDetailedVerification===true||detailedVerificationErrors.has(r.error?.code);
+        r=this.ledger.update(id,r.sequence,'VERIFYING',{error:null,requiresDetailedVerification});
+      }
       const evidence=await this.adapter.observe(r.intent,r.receipt,{signal:this.control.signal,retryMainRunId,
         verifyOnly:this.job.verifyOnly, originalUnits:this.job.originalUnits});this.check();
       const bound=this.ledger.bind(id,evidence,{originalUnits:this.job.originalUnits});
@@ -101,7 +107,11 @@ export class MachinePurchaseCreate{
       if(['BOUND','CANCELLED_BEFORE_UPLOAD'].includes(r.state))throw e;
       if(!r.uploadAttempted){if(!['FAILED_PRECHECK','PAUSED'].includes(r.state))this.ledger.update(id,r.sequence,this.job.cancelled?'PAUSED':'FAILED_PRECHECK',{error});}
       else if(r.state==='SUBMITTING')this.ledger.update(id,r.sequence,'NEEDS_REVIEW',{error});
-      else if(r.state==='VERIFYING')this.ledger.update(id,r.sequence,this.job.cancelled||['TASK_PENDING','TASK_NOT_FOUND','BROWSER_DISCONNECTED','WORKER_RESPONSE_UNKNOWN'].includes(e.code)?'ACCEPTED':'NEEDS_REVIEW',{error});
+      else if(r.state==='VERIFYING'){
+        const next=this.job.cancelled||['TASK_PENDING','TASK_NOT_FOUND','BROWSER_DISCONNECTED','WORKER_RESPONSE_UNKNOWN'].includes(e.code)?'ACCEPTED':'NEEDS_REVIEW';
+        const requiresDetailedVerification=r.requiresDetailedVerification===true||detailedVerificationErrors.has(error.code);
+        this.ledger.update(id,r.sequence,next,{error,requiresDetailedVerification});
+      }
       else if(r.state==='ACCEPTED'&&!this.job.cancelled)this.ledger.update(id,r.sequence,'NEEDS_REVIEW',{error});
       // A pause immediately after receipt leaves ACCEPTED intact, preserving exactly that task.
       const terminal=r.importResult?.kind;

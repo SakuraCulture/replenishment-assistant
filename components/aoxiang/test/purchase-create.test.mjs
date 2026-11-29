@@ -148,6 +148,56 @@ test('accepted Excel import resumes with one task read and one list read, and th
   }
 });
 
+test('a list discrepancy keeps the original task on detail verification after disconnect and restart',async t=>{
+  const f=await fixture(t),p=reserve(f),accepted=receipt(p);
+  const orderId='PO202611291122330001',day='2026-11-29',calls=[];
+  let amount='301';
+  f.ledger.update(p.id,1,'PREPARING');
+  let r=f.ledger.get(p.id);
+  r=f.ledger.update(p.id,r.sequence,'READY',{baseline:{from:day,orderIds:[]}});
+  f.ledger.update(p.id,r.sequence,'SUBMITTING',{uploadAttempted:true});
+  f.ledger.accepted(accepted);
+  const makeMachine=()=>{
+    const service=new PurchaseCreateService({state:f.state,ledger:f.ledger,
+      coordinatorFactory:()=>assert.fail('disconnected detail must wait for resume')});
+    service.upload=async()=>assert.fail('accepted import cannot upload again');
+    service.context=async()=>({adapter:{
+      purchaseImportTask:async ({taskId})=>{
+        assert.equal(taskId,accepted.taskId);calls.push('task');
+        return {taskId,code:IMPORT_CODE,status:'FINISHED',successCount:2,failCount:0};
+      },
+      queryCreateOrders:async ({buyerWarehouseCode,orderId:requestedId})=>{
+        calls.push('list');assert.equal(buyerWarehouseCode,p.basis.store);
+        if(calls.length>2)assert.equal(requestedId,orderId);
+        return {query:{identity:p.identity,warehouseCode:p.basis.store,orderIds:[orderId],
+          orderSkuCounts:{[orderId]:2},observedAt:day+'T03:23:00Z'},
+          rows:[{supplyOrderId:orderId,buyerWarehouseCode:p.basis.store,sellerMerchantCode:p.supplierCode,
+            buyerMessage:p.note,orderType:'3',status:'0',gmtCreate:String(Date.parse(day+'T11:22:33+08:00')),
+            totalSku:'2',count:'5',totalPrice:amount,outOrderId:null,executionMainOrderId:null}]};
+      },
+      readPurchaseDetail:async ()=>{
+        calls.push('detail');throw Object.assign(new Error('simulated disconnect'),{code:'BROWSER_DISCONNECTED'});
+      },
+    }});
+    return new MachinePurchaseCreate({ledger:f.ledger,adapter:service});
+  };
+  const before=makeMachine();
+  before.start(p.id,{expectedTaskId:accepted.taskId});
+  await before.pending;
+  assert.equal(f.ledger.get(p.id).requiresDetailedVerification,true);
+  await f.reopen();
+  amount='300';
+  const after=makeMachine();
+  after.start(p.id,{expectedTaskId:accepted.taskId});
+  await after.pending;
+  const recovered=f.ledger.get(p.id);
+  assert.equal(recovered.state,'ACCEPTED');
+  assert.equal(recovered.error.code,'BROWSER_DISCONNECTED');
+  assert.equal(recovered.receipt.taskId,accepted.taskId);
+  assert.equal(recovered.receipt.importRequests,1);
+  assert.deepEqual(calls,['task','list','detail','task','list','detail']);
+});
+
 test('reopened accepted task retains unit differences on the original PO without another upload',async t=>{
   const f=await fixture(t),p=reserve(f),accepted=receipt(p);
   sent(f,p);f.ledger.accepted(accepted);

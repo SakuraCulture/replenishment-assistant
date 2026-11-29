@@ -165,21 +165,21 @@ export class PurchaseCreateService{
     if(typeof c.gmtCreate!=='string'||!/^\d{13}$/.test(c.gmtCreate))fail('PURCHASE_CREATED_DATE','采购制单时间口径未支持，不按本地时间猜测');
     const day=businessDate(new Date(Number(c.gmtCreate)));
     if(r.state==='VERIFYING'&&r.verification?.orderId!==c.supplyOrderId){
-      this.ledger.update(p.id,r.sequence,'VERIFYING',{verification:{orderId:c.supplyOrderId,taskId:receipt.taskId,day}},'ORIGINAL_PO_LOCATED');
+      r=this.ledger.update(p.id,r.sequence,'VERIFYING',{verification:{orderId:c.supplyOrderId,taskId:receipt.taskId,day}},'ORIGINAL_PO_LOCATED');
     }
     const scope={buyerWarehouseCode:p.basis.store,from:day,to:day,dateBasis:'created',orderId:c.supplyOrderId};
     const prior=this.state.rows('purchase_runs').filter(v=>sameIdentity(v.identity,p.identity)&&v.scopeHash===purchaseScopeHash(scope)).at(-1);
     const pendingDraft=!retryMainRunId&&c.status==='0'&&c.orderType==='3';
     const manual=verifyOnly||originalUnits!==undefined||r.binding||r.bindingProposal||r.manualHandoff;
-    const priorMismatch=['PURCHASE_CREATED_MISMATCH','PURCHASE_DETAIL_MISMATCH',
-      'PURCHASE_PROOF_CHANGED','PURCHASE_STATUS_CHANGED'].includes(r.error?.code);
-    // Recover existing exports and explicit manual checks using their original evidence.
-    if(pendingDraft&&!prior&&!manual&&!priorMismatch&&!r.uploadWarning&&!r.additionalTaskIds?.length){
+    // Recover existing exports, discrepancies and explicit manual checks using detailed evidence.
+    if(pendingDraft&&!prior&&!manual&&!r.requiresDetailedVerification&&!r.uploadWarning&&!r.additionalTaskIds?.length){
       let proof;
       try{
         proof=this.browserProof(p,receipt,evidenceFromPurchaseList(p,task,c,current.query,day));
       }catch(error){
         if(signal?.aborted||!LIST_INCOMPLETE.has(error.code))throw error;
+        if(r.state==='VERIFYING')this.ledger.update(p.id,r.sequence,'VERIFYING',
+          {requiresDetailedVerification:true},'DETAILED_VERIFICATION_REQUIRED');
         this.progress('采购列表汇总或来源待核，继续读取原采购明细');
       }
       if(proof){
