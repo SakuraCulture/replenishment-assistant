@@ -5,7 +5,6 @@ from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
 from lifecycle_store import decode, latest_version, version_row
-from lifecycle_rules import DOCUMENT_SCHEMA
 from purchase_io import number
 
 
@@ -15,27 +14,41 @@ PAYMENT_SCOPE_REVIEW = '付款商品或数量已手动更正。原采购单和�
 
 
 def _payment_rows(document):
-    payload = document['payload']
-    if (payload.get('schema') != DOCUMENT_SCHEMA or payload.get('pending')
-            or not payload.get('basis', {}).get('ready') or payload.get('missing')):
+    from aoxiang_payment_preflight import payment_row_status, provided_rows
+    if payment_row_status(document)[0]:
         return None
     values = {}
     zero = set()
-    for row in payload['rows']:
+    for row in provided_rows(document):
         sku = row['sku']
-        quantity = number(row.get('base_quantity'))
+        quantity = Decimal(number(row['base_quantity']))
         amount = number(row.get('amount'), optional=True)
-        if (sku in values or row.get('quantity_origin') in ('missing','blank')
-                or row.get('currency','') not in ('','CNY','人民币','RMB')
-                or (Decimal(quantity) > 0 and amount is None)
-                or (Decimal(quantity) == 0 and amount is not None and Decimal(amount) != 0)):
-            return None
-        values[sku] = ((Decimal(quantity), row['unit']), Decimal(amount) if amount is not None else None)
-        if (Decimal(quantity) == 0 and amount is not None and Decimal(amount) == 0
+        values[sku] = ((quantity, row.get('unit')), Decimal(amount) if amount is not None else None)
+        if (quantity == 0 and amount is not None and Decimal(amount) == 0
                 and row.get('quantity_origin') == 'zero' and row.get('quantity') is not None
                 and Decimal(number(row['quantity'])) == 0 and len(row.get('sources', ())) == 1):
             zero.add(sku)
     return values, zero
+
+
+def _original_execution(db, head, paid):
+    from jst_cancellation import latest_review, payment_state, read
+    case = read(db,head)
+    if not case:
+        return []
+    if case.get('legacy'):
+        return None
+    online, execution = case['online'], case['successor'] or case['online']
+    latest = latest_review(db,online)
+    if latest and latest['execution_online'] == execution and latest['revision'] == head['revision'] and latest['decision'] == 'stop':
+        return None
+    _, authorization = payment_state(db,head,paid)
+    if authorization or (latest and db.execute('''SELECT 1 FROM jst_cancellation_reviews
+            WHERE cancelled_online=? AND execution_online=? AND oid=? AND warehouse=? AND revision=?
+              AND decision IN ('reuse','correct') AND payment_version=? AND payment_digest=? LIMIT 1''',
+            (online,execution,head['oid'],head['warehouse'],head['revision'],paid['version'],paid['digest'])).fetchone()):
+        return [online,execution]
+    return None
 
 
 def amount_review(db, head, original, current=None):
@@ -43,14 +56,12 @@ def amount_review(db, head, original, current=None):
     current = latest_version(db,head,'payment',effective=True) if current is None else current
     if not current or tuple(current) == (original['version'],original['digest']):
         return None
-    from jst_cancellation import read as cancellation
-    if cancellation(db,head):
-        return None
     old = decode(version_row(db,head,'payment',original['version']))
     new = decode(version_row(db,head,'payment',current[0]))
     if not old or old['digest'] != original['digest'] or not new or new['digest'] != current[1]:
         return None
-    if old['payload']['basis'] != new['payload']['basis']:
+    execution = _original_execution(db,head,old)
+    if execution is None:
         return None
     old_rows, new_rows = _payment_rows(old), _payment_rows(new)
     if not old_rows or not new_rows:
@@ -73,24 +84,54 @@ def amount_review(db, head, original, current=None):
         return None
     totals = [sum((v[1] for v in rows.values() if v[1] is not None),Decimal(0)) for rows in (before,after)]
     return {'original':original, 'current':{'version':current[0],'digest':current[1]},
+            **({'execution':execution} if execution else {}),
             'old_amount':str(totals[0]), 'new_amount':str(totals[1]), 'difference':str(totals[1]-totals[0]),
             'rows':delta, 'added_zero_skus':sorted(added)}
 
 
 def review_stamp(change, purchase_id, order_id, manifest_sha):
     return {'original':change['original'], 'current':change['current'], 'purchase_id':purchase_id,
-            'order_id':order_id, 'observation_sha':manifest_sha}
+            'order_id':order_id, 'observation_sha':manifest_sha,
+            **({'execution':change['execution']} if 'execution' in change else {})}
 
 
 def validate_review(db, head, review):
     """Final write-lock check of the specific original and current paid facts."""
-    from jst_cancellation import read as cancellation
     from work_repository import Conflict
-    old = version_row(db,head,'payment',review['original']['version'])
-    current = review['current']
-    if (cancellation(db,head) or not old or old[2] != review['original']['digest']
-            or latest_version(db,head,'payment',effective=True) != (current['version'],current['digest'])):
+    change = amount_review(db,head,review['original'])
+    if (not change or change['current'] != review['current']
+            or change.get('execution') != review.get('execution')):
         raise Conflict('原采购或付款版本在实收核对后变化，请重新核对')
+
+
+def manual_purchase(path, head, rows, cancel=None):
+    """Resolve the PO recorded on a manual receipt against this warehouse's saved binding."""
+    from analytics_identifiers import external
+    linked = [p for p in external(path,[head],cancel)[head['number']] if p['state'] == 'BOUND']
+    if not linked:
+        return None
+    numbers = {row.get('document_number') for row in rows}
+    matches = [p for p in linked if numbers == {p['number']} and p['status'] != '已作废']
+    if len(matches) != 1:
+        raise ValueError('请填写本仓单已关联且未作废的翱象采购单号，再登记实收')
+    purchase = matches[0]
+    if purchase['payment_version'] is None or not purchase['payment_digest']:
+        raise ValueError('原采购缺少可复核的付款版本，请从原翱象采购进入收货核对')
+    return {'purchase_id':purchase['purchase_id'], 'order_id':purchase['number'],
+            'payment':{'version':purchase['payment_version'], 'digest':purchase['payment_digest']}}
+
+
+def check_manual_payment(db, head, purchase, basis):
+    current = basis['dependencies'].get('payment')
+    if not basis['ready']:
+        from aoxiang_payment_preflight import require_payment
+        from lifecycle_facts import current as document
+        require_payment(head,document(db,head,'payment'),require_quantity=True)
+        raise ValueError('请先保存本仓单的实际付款，再登记原采购实收')
+    if current != purchase['payment']:
+        change = amount_review(db,head,purchase['payment'])
+        if not change or change['current'] != current:
+            raise ValueError('原采购的付款商品或数量已改变，请按原采购核对收货与付款依据')
 
 
 def assess(path, items, *, require_payment=True):
@@ -151,14 +192,14 @@ def assess(path, items, *, require_payment=True):
                     pv=basis.get('paymentVersion');pd=basis.get('paymentDigest')
                     if not payment or pv is None or not pd:raise ValueError('原采购缺少可复核的付款版本，需核对原任务')
                     if tuple(payment)!=(pv,pd):
+                        review = amount_review(db,head,{'version':pv,'digest':pd},payment)
+                        if review:
+                            out[key]={'eligible':True,'head':head,'payment_review':review,'reason':PAYMENT_REVIEW}
+                            continue
                         from jst_cancellation import read as cancellation_case
                         if cancellation_case(db,head):
                             out[key]={'eligible':False,'head':head,'retain_receipt':True,
                                       'reason':'原采购对应的付款版本已变化。原单与实收待办保留，请按原采购和原付款核对实收。'}
-                            continue
-                        review = amount_review(db,head,{'version':pv,'digest':pd},payment)
-                        if review:
-                            out[key]={'eligible':True,'head':head,'payment_review':review,'reason':PAYMENT_REVIEW}
                             continue
                         original=version_row(db,head,'payment',pv)
                         latest=decode(version_row(db,head,'payment',payment[0]))

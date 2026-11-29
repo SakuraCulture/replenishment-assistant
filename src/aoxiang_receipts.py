@@ -210,23 +210,25 @@ def prepare(path, package, manifest, configuration, suppliers, *, approval=None,
     with closing(purchases.connect(path)) as db:
         db.execute('BEGIN')
         purchases.validate_head(db, head)
-        basis = lifecycle.upstream(db, head, 'receipt')
         original = {'version': frozen['payment']['version'], 'digest': frozen['payment']['digest']}
         change = amount_review(db, head, original)
         if change:
             validate_original_context(db, frozen, configuration, suppliers, cancel=cancel)
         else:
             validate_basis(path, frozen, configuration, suppliers, cancel=cancel, _db=db, for_binding=True)
-        token = change['current'] if change else original
-        if not basis['ready'] or basis['dependencies'].get('payment') != token:
-            raise ValueError('付款或上游依据已变化，需先核对，不能自动同步实收')
         old = lifecycle.current(db, head, 'receipt')
         if old:
             old_raw = old['payload'].get('raw_rows', [])
             if (not old_raw or any(r.get('adapter') != 'aoxiang_actual_receipt' or r.get('aoxiang_receipt') != provenance for r in old_raw)):
                 raise ValueError('已有人工收货或其他观察版本；自动同步不覆盖，请在原生命周期中核对校准')
+        paid_only = not old or old['payload'].get('pending') or old['payload']['basis'].get('payment_only',False)
+        basis = lifecycle.upstream(db,head,'receipt',receipt_payment_only=paid_only)
+        token = change['current'] if change else original
+        if not basis['ready'] or basis['dependencies'].get('payment') != token:
+            raise ValueError('当前实付与原采购的付款依据不符，请先核对本仓单实付明细')
         review = _payment_review(change, intent, o, manifest, old, approval)
-        plan = lifecycle.make_plan(db, head, 'receipt', raw, files, aoxiang_payment_review=review)
+        plan = lifecycle.make_plan(db,head,'receipt',raw,files,aoxiang_payment_review=review,
+                                   receipt_payment_only=paid_only)
     if plan['payload']['pending'] or plan['payload']['missing'] or plan['payload']['extra']:
         raise ValueError('收货与当前付款范围不一致；不能按缺行补0或自动接受清单外商品')
     return {'plans': [plan], 'files': files}

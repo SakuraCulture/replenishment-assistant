@@ -36,6 +36,9 @@ def attach(path,db,records,cancel=None):
         purchases=links.get(number,[])
         tracking['ax_numbers']=list(dict.fromkeys(p['number'] for p in purchases if p['number']))
         tracking['await_binding']=any(not p['number'] for p in purchases)
+        if (not head['health'].get('receipt') and tracking.get('payment_positive') and not tracking.get('purchase_issue')
+                and any(p['number'] and p['state']=='BOUND' and p['status']!='已作废' for p in purchases)):
+            head.update(status='待收货',next='receipt')
         statuses=[];notes=list(local_errors)
         for p in purchases:
             if not p['number']:continue

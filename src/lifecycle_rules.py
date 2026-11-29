@@ -51,4 +51,7 @@ def same_basis(a,b):
 def document_summary(doc):
     if not doc:return None
     p=doc['payload']
-    return {'version':doc['version'],'digest':doc['digest'],'schema':p.get('schema',1),'pending':p.get('pending',False),'dependencies':p.get('basis',{}).get('dependencies',{}),'positive':len(positive(p['rows']))}
+    basis=p.get('basis',{})
+    return {'version':doc['version'],'digest':doc['digest'],'schema':p.get('schema',1),'pending':p.get('pending',False),
+            'dependencies':basis.get('dependencies',{}),'positive':len(positive(p['rows'])),
+            **({'payment_only':True} if basis.get('payment_only') else {})}

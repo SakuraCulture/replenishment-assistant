@@ -176,7 +176,8 @@ def prepare(order, receipt, cancel=None):
 
 def existing_payment(candidate, payment, *, original_internal=None):
     """Compare merchandise facts while retaining the official version and its source."""
-    if not payment or payment['payload'].get('pending'):
+    from aoxiang_payment_preflight import payment_row_status, provided_rows
+    if not payment or payment_row_status(payment)[0] == 'PAYMENT_PENDING':
         return None
 
     def facts(rows, quantity_key):
@@ -191,7 +192,7 @@ def existing_payment(candidate, payment, *, original_internal=None):
                 values[row['sku']] = (qty, amount, 'CNY' if currency in CURRENCIES else currency)
         return values
 
-    saved = facts(payment['payload']['rows'], 'base_quantity')
+    saved = facts(provided_rows(payment), 'base_quantity')
     incoming = facts(candidate['rows'], 'quantity')
     changed = sum(saved.get(sku) != incoming.get(sku) for sku in saved.keys() | incoming.keys())
     refs = {str(r['source_order']['内部订单号']) for r in payment['payload'].get('raw_rows', [])

@@ -158,7 +158,9 @@ def prepare(path, head, stage, expected, changes, operator, reason, evidence=Non
         raw, differences = _apply(original, head['products'], changed, head, stage, reference)
         if not differences:
             raise ValueError('本次没有商品或数量变化')
-        plan = lifecycle.make_plan(db, head, stage, raw, files, explicit_zero=not raw)
+        plan = lifecycle.make_plan(db, head, stage, raw, files, explicit_zero=not raw,
+                                   receipt_payment_only=doc['payload'].get('basis',{}).get('payment_only',False),
+                                   receipt_purchase=doc['payload'].get('aoxiang_manual_receipt'))
         if plan['payload']['pending']:
             raise wr.Conflict('上游单据尚未就绪，请先核对本次适用的上游依据')
         metadata = {**audit, 'id': uuid.uuid4().hex, 'at': wr.now(), 'expected': expected,

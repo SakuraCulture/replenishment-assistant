@@ -88,8 +88,10 @@ export function requireHostFacts(p,fingerprint,save=null){
   try{
     // At persistence hold the host writer slot through the short component transaction.
     db.exec(save?'PRAGMA busy_timeout=1000;BEGIN IMMEDIATE':'PRAGMA busy_timeout=1000;BEGIN');
-    if(!/^[a-f0-9]{64}$/.test(fingerprint||'')||sha256(canonical(hostFacts(db,p.basis)))!==fingerprint)
-      fail('PURCHASE_BASIS_CHANGED','本仓签发、付款或上游依据已变化，请重新核对人工导入');
+    if(!/^[a-f0-9]{64}$/.test(fingerprint||'')||
+      (sha256(canonical(hostFacts(db,p.basis,{paymentOnly:true})))!==fingerprint&&
+        sha256(canonical(hostFacts(db,p.basis)))!==fingerprint))
+      fail('PURCHASE_BASIS_CHANGED','本仓签发、付款或关联依据已变化，请重新核对人工导入');
     return save?.();
   }finally{if(db.isTransaction)db.exec('ROLLBACK');db.close();}
 }

@@ -69,6 +69,24 @@ const root=process.argv[1],s=await StateStore.open(root);await saveConfig(root,f
         with self.assertRaisesRegex(ValueError,'拒收|准入'):validate_for_upload(self.f.path,package,self.config,self.suppliers)
         self.assertEqual(self.f.view(),before)
 
+    def test_manual_binding_fact_survives_return_but_detects_changed_payment(self):
+        package = self.package()
+        def proof():
+            return validate_for_upload(self.f.path,package,self.config,self.suppliers,for_binding=True,for_manual=True)
+        original = proof()
+        self.f.save('return',[{'门店确认数量':3}])
+        self.assertEqual(proof(), original)
+        script = """import {requireHostFacts} from './src/purchase-host-guard.mjs';
+import fs from 'node:fs';
+const [db,file,proof] = process.argv.slice(1);
+process.env.REPLENISHMENT_BUSINESS_DB=db;
+requireHostFacts(JSON.parse(fs.readFileSync(file,'utf8')),proof);
+console.log('allowed');
+"""
+        self.assertEqual(self.node(script,str(self.f.path),package['package_file'],original).strip(),'allowed')
+        self.f.save('payment',[{'付款单商品数量':7,'实际金额':1.09}])
+        self.assertNotEqual(proof(), original)
+
     def reserve(self, p):
         return self.client.request('purchase.reserve', package_file=p['package_file'], package_sha256=p['package_sha256'])
 

@@ -1,6 +1,7 @@
 """Isolated formal receipt tests, retaining original signed/payment facts."""
 import copy
 import json
+import sqlite3
 import sys
 import threading
 import unittest
@@ -11,6 +12,7 @@ import openpyxl
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / 'src')]
 import test_aoxiang_purchase_tasks as fixture
 import aoxiang_receipts as receipts
+from aoxiang_receipt_scope import assess, review_stamp
 import order_lifecycle as lc
 import purchases
 import work_repository as wr
@@ -65,6 +67,70 @@ class ReceiptTests(unittest.TestCase):
 
     def sync(self, manifest, **kw):
         return receipts.synchronize(self.f.f.path, self.package, manifest, self.f.config, self.f.suppliers, **kw)
+
+    def without_upstream(self):
+        with closing(purchases.connect(self.f.f.path)) as db, db:
+            db.execute("DELETE FROM lifecycle_versions WHERE stage='return'")
+            lc.flow.schema(db)
+            head = self.f.f.h
+            db.execute('INSERT INTO lifecycle_routes VALUES(?,?,2)', (head['oid'],head['revision']))
+        self.f.f.save('payment', [{'付款单商品数量':7,'实际金额':.99}])
+        self.assertTrue(self.f.f.view()['documents']['payment']['payload']['pending'])
+        self.package = self.f.package()
+        self.p = self.package['intent']
+
+    def test_same_purchase_sync_without_upstream_and_after_a_return_update(self):
+        self.without_upstream()
+        m = self.manifest(self.observation())
+        plan = self.prepare(m)
+        self.f.f.save('return')
+        first, = lc.commit(self.f.f.path, plan)
+        repeat = self.sync(m)
+        view = self.f.f.view()
+        paid = view['documents']['payment']
+        saved = view['documents']['receipt']
+        self.assertEqual((first['version'],repeat['version'],repeat['changed']), (1,1,False))
+        self.assertEqual(view['status'], '已收齐')
+        self.assertEqual(saved['payload']['basis']['dependencies'], {'payment':lc.rules.basis_token(paid)})
+        self.assertEqual(saved['payload']['raw_rows'][0]['document_number'], 'PO1')
+        self.assertEqual(saved['payload']['rows'][0]['base_quantity'], '5')
+
+    def test_same_linked_purchase_manually_registers_without_upstream(self):
+        self.without_upstream()
+        f = self.f.f
+        target = f.path.parent/'aoxiang/component-state/state.sqlite'
+        target.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(target)) as db, db:
+            db.execute('CREATE TABLE purchase_creates(id TEXT,state TEXT,platform_order TEXT,payload TEXT)')
+            db.execute('INSERT INTO purchase_creates VALUES(?,?,?,?)',
+                       (self.p['id'],'BOUND','PO1',json.dumps({'intent':self.p,'binding':{'orderId':'PO1'}})))
+        with self.assertRaisesRegex(ValueError, '已关联'):
+            f.save('receipt',[{'收货单号':'WRONG','实际收货数量':5}])
+        self.assertFalse(f.view()['present']['receipt'])
+        f.save('receipt',[{'收货单号':'PO1','实际收货数量':5}])
+        saved = f.view()['documents']['receipt']
+        self.assertFalse(saved['payload']['pending'])
+        self.assertEqual(saved['payload']['aoxiang_manual_receipt']['purchase_id'], self.p['id'])
+        self.assertEqual(saved['payload']['raw_rows'][0]['document_number'], 'PO1')
+        self.assertEqual(f.view()['status'], '已收齐')
+
+    def test_amount_only_review_uses_same_purchase_without_upstream(self):
+        self.without_upstream()
+        f = self.f.f
+        f.save('payment',[{'付款单商品数量':7,'实际金额':1.09}])
+        m = self.manifest(self.observation())
+        with self.assertRaises(receipts.ReceiptPaymentReview):
+            self.prepare(m)
+        change = assess(f.path,[{'key':'p','basis':self.p['basis']}])['p']['payment_review']
+        self.assertEqual(change['difference'], '0.10')
+        approval = {'stamp':review_stamp(change,self.p['id'],'PO1',m['sha256']),
+                    'reviewer':'隔离核对人','basis':'核对原采购及实付凭据'}
+        posted = self.sync(m, approval=approval)
+        self.assertEqual(posted['version'], 1)
+        saved = f.view()['documents']['receipt']['payload']
+        self.assertEqual(saved['aoxiang_payment_review']['order_id'], 'PO1')
+        self.assertEqual(saved['aoxiang_payment_review']['new_amount'], '1.09')
+        self.assertEqual(saved['rows'][0]['amount'], '0.7')
 
     def test_short_received_and_repeat_after_lost_ack_no_new_version_or_original_changes(self):
         before = self.f.f.old_tables()

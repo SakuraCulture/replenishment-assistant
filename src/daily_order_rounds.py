@@ -85,12 +85,13 @@ def managed(db,head):
     return exists(db,'warehouse_stage_heads') and daily(db,head)
 
 
-def document_basis(db,head):
+def document_basis(db,head,*,receipt_payment_only=False):
     if not managed(db,head):
         return None
-    return [list(row) for row in db.execute("""SELECT stage,source_revision,stage_version,business_digest,
+    rows = db.execute("""SELECT stage,source_revision,stage_version,business_digest,
                    basis_token,effective_ref,generation,floor FROM warehouse_stage_heads
-                   WHERE oid=? AND warehouse=? ORDER BY stage""",(head['oid'],head['warehouse']))]
+                   WHERE oid=? AND warehouse=? ORDER BY stage""",(head['oid'],head['warehouse']))
+    return [list(row) for row in rows if not receipt_payment_only or row[0] in ('payment','receipt')]
 
 
 def _remember_jst(db,head,key,basis,request_digest,details,status):

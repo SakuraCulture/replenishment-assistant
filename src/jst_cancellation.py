@@ -75,10 +75,11 @@ def record(db, order):
     """Called after exact original order identity and cancellation are checked."""
     if order.get('historical') or order['stage'] != 'CANCELLED' or not order['internal']:
         raise wr.Conflict('原单取消凭据不完整，请重新核对')
+    from aoxiang_payment_preflight import payment_row_status
+    from lifecycle_facts import current
     head = order['payload']['head']
-    row = lifecycle_store.version_row(db, head, 'payment') if lifecycle_store.exists(db) else None
-    paid = lifecycle_store.decode(row)
-    token = (paid['version'], paid['digest']) if paid and not paid['payload'].get('pending') else (None, None)
+    paid = current(db,head,'payment')
+    token = (paid['version'],paid['digest']) if paid and payment_row_status(paid)[0] != 'PAYMENT_PENDING' else (None,None)
     schema(db)
     db.execute('INSERT OR IGNORE INTO jst_cancellations VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL)',
                (order['online'], *warehouse_revision(head), order['internal'], order['gid'], wr.now(), *token))

@@ -40,6 +40,7 @@ WINDOW_SMOKES = {
     '--platform-import-manual-smoke': 'platform_import_manual_smoke',
     '--order-amendments-smoke': 'order_amendments_smoke',
     '--payment-preview-smoke': 'payment_preview_smoke',
+    '--receipt-continuation-smoke': 'receipt_continuation_smoke',
     '--purchase-pipeline-smoke': 'purchase_pipeline_smoke',
     '--catalog-lifetime-smoke': 'catalog_lifetime_smoke',
     '--admission-overview-smoke': 'admission_overview_smoke',

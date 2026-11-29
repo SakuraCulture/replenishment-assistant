@@ -101,7 +101,7 @@ def validate_for_upload(path, package, configuration, suppliers, *, cancel=None,
                 validate_original_context(db, plan, configuration, suppliers, cancel=cancel)
             else:
                 validate(db)
-            return _hash(encoded(facts(db,intent['basis'])))
+            return _hash(encoded(facts(db,intent['basis'],payment_only=True)))
     if for_binding:validate()
     else:
         from purchase_dispatch import authorize

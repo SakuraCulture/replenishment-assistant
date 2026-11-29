@@ -88,7 +88,10 @@ export class PurchaseBindingService{
     const proof=await checkedFile(proposal.manifest);checkedBinding(r,proof);
     if(proof.request.operator){
       try{
-        if(proof.request.host_facts!==hostFacts)fail('BINDING_PREVIEW_STALE','原仓单依据已变化，请重新核对');
+        if(proof.request.host_facts!==hostFacts){
+          if(!process.env.REPLENISHMENT_BUSINESS_DB)fail('BINDING_PREVIEW_STALE','原仓单依据已变化，请重新核对');
+          requireHostFacts(r.intent,proof.request.host_facts);
+        }
         requireHostFacts(r.intent,hostFacts);
         const fresh=await this.readProof(r,{...proposal,runId:null},{confirming:true});
         checkedBinding(this.creates.get(id),fresh);

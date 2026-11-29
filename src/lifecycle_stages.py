@@ -52,6 +52,10 @@ def progress_state(summaries, legacy=None, operations_required=False, *, shipmen
         tokens[s]=basis_token(d)
     if ordered:
         health[JST_ORDER]=order_valid
+    receipt = summaries.get('receipt')
+    if receipt and receipt.get('payment_only') and not receipt['pending']:
+        health['receipt'] = True
+        return FINISHED,None,'实收已按原采购入账',health
     order_note='已核实聚水潭原单，待人工确认付款' if order_valid and not health['payment'] else ''
     if not summaries['return'] and not (legacy and legacy['complete']):return PENDING['return'],'return','',health
     payment = summaries.get('payment')

@@ -160,13 +160,17 @@ def _allocation_token(db,head,stage,staged):
 
 
 def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=False, *, staged=None,_verified=None,
-              aoxiang_payment_review=None, known_zero_skus=()):
+              aoxiang_payment_review=None, known_zero_skus=(), receipt_payment_only=False, receipt_purchase=None):
     if stage in ('return','operations'):
         from material_stock import has_material, is_material
         if has_material(db) and is_material(db, head['oid']):
             raise ValueError('物料单按已确认的物料需求和分配留存。请从「物料单」处理原申请')
     proofs={}
-    basis=upstream(db,head,stage,staged,_proofs=proofs,_verified=_verified)
+    receipt_payment_only = bool(receipt_payment_only or receipt_purchase)
+    basis=upstream(db,head,stage,staged,receipt_payment_only=receipt_payment_only,_proofs=proofs,_verified=_verified)
+    if receipt_purchase:
+        from aoxiang_receipt_scope import check_manual_payment
+        check_manual_payment(db,head,receipt_purchase,basis)
     if explicit_zero and not basis['ready']:raise ValueError('上游未就绪，不能确认整单为0')
     effective=rules.reconcile(raw_rows,basis['products'],pending=not basis['ready'])
     payment_basis = None
@@ -183,6 +187,9 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
                     row.update(base_quantity=None,difference=None,processing_note='数量待核')
                     pending = True
     missing=[r['sku'] for r in effective if r['quantity_origin']=='missing'];extra=[r['sku'] for r in effective if r['outside_basis']]
+    if receipt_purchase and not explicit_zero:
+        if missing or extra or any(r.get('base_quantity') is None for r in raw_rows):
+            raise ValueError('请逐款填写本采购单实收数量，未收到的商品明确填 0；请核对清单外商品')
     payload={'schema':SCHEMA,'rule':rules.RULE,'stage':stage,'head':{k:head[k] for k in ('oid','revision','warehouse','number','store','day','digest')},'basis':basis,'pending':pending,'raw_rows':raw_rows,'rows':effective,'files':files,'missing':missing,'extra':extra,'explicit_zero':explicit_zero}
     if stage=='payment':
         kinds=list(dict.fromkeys(r.get('adapter','payment_file') for r in raw_rows))
@@ -190,7 +197,9 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
             payload['payment_source']={'type':'jst_import_return','external_order_number':None,'amount_basis':'数量×单价'}
     if stage=='receipt' and aoxiang_payment_review:
         payload['aoxiang_payment_review']=aoxiang_payment_review
-    if token:=_allocation_token(db,head,stage,staged):
+    if receipt_purchase:
+        payload['aoxiang_manual_receipt']=receipt_purchase
+    if not receipt_payment_only and (token:=_allocation_token(db,head,stage,staged)):
         payload['allocation_round']=token
     digest=fingerprint(payload);old=current(db,head,stage,_proofs=proofs,include_superseded=True);prior={r['sku']:r for r in old['payload']['rows']} if old else {}
     differences=[]
@@ -212,7 +221,7 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
         payload=old['payload'];digest=old['digest']
     plan={'head':head,'stage':stage,'expected':old['version'] if old else None,'digest':digest,'payload':payload,'changed':not old or old['digest']!=digest,'differences':differences,'duplicates':duplicates,'calibration':calibration}
     from daily_order_rounds import document_basis
-    if (writer_basis:=document_basis(db,head)) is not None:
+    if (writer_basis:=document_basis(db,head,receipt_payment_only=receipt_payment_only)) is not None:
         plan['warehouse_writer_basis']=writer_basis
     if payment_basis is not None:plan['payment_warehouse_basis']=payment_basis
     if evidence:plan['source_evidence']=evidence
@@ -255,7 +264,12 @@ def prepare(path, scanned, bindings, progress=lambda _: None, cancel=None, *, st
                     before['sources'].extend(r['sources']); duplicates += 1
                 else: unique[sku] = r
             rows = list(unique.values()); used = {s['sha'] for r in rows for s in r['sources']}
-            plans.append(make_plan(db,h,stage,rows,[f for f in scanned['files'] if f['sha'] in used],duplicates,staged=staged))
+            receipt_purchase = None
+            if stage == 'receipt':
+                from aoxiang_receipt_scope import manual_purchase
+                receipt_purchase = manual_purchase(path,h,rows,cancel)
+            plans.append(make_plan(db,h,stage,rows,[f for f in scanned['files'] if f['sha'] in used],duplicates,
+                                   staged=staged,receipt_purchase=receipt_purchase))
             progress(RowProgress(f'核对整单 {i+1}/{len(groups)}：' + h['number'], i+1, len(groups)))
     if not plans: raise ValueError('没有可保存的整单')
     return {'plans': plans, 'files': scanned['files']}
@@ -267,7 +281,15 @@ def recheck(path, head, stage, progress=lambda _:None, cancel=None):
         purchases.validate_head(db,head);doc=current(db,head,stage)
         if not doc:raise ValueError('尚无此环节单据')
         p=doc['payload'];raw=copy.deepcopy(p.get('raw_rows',p['rows']))
-        plan=make_plan(db,head,stage,raw,p['files'],explicit_zero=p.get('explicit_zero',False))
+        paid_only = p.get('basis',{}).get('payment_only',False)
+        receipt_purchase = p.get('aoxiang_manual_receipt')
+        if stage == 'receipt' and p.get('pending') and raw and not any(
+                row.get('adapter') == 'aoxiang_actual_receipt' for row in raw):
+            from aoxiang_receipt_scope import manual_purchase
+            receipt_purchase = manual_purchase(path,head,raw,cancel)
+        plan=make_plan(db,head,stage,raw,p['files'],explicit_zero=p.get('explicit_zero',False),
+                       receipt_payment_only=paid_only,receipt_purchase=receipt_purchase,
+                       aoxiang_payment_review=p.get('aoxiang_payment_review'))
     return {'plans':[plan],'files':p['files'],'archived_sources':True}
 
 def zero_plan(path, head, stage, progress=lambda _:None, cancel=None):
@@ -375,7 +397,8 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
             checkpoint(cancel); purchases.validate_head(db, p['head'])
             identity=(*key(p['head']),p['stage'])
             if identity in staged:raise ValueError('同一订单同一环节只能保存一份完整单据')
-            if _allocation_token(db,p['head'],p['stage'],staged) != p['payload'].get('allocation_round'):
+            paid_only = p['stage'] == 'receipt' and p['payload']['basis'].get('payment_only',False)
+            if not paid_only and _allocation_token(db,p['head'],p['stage'],staged) != p['payload'].get('allocation_round'):
                 raise wr.Conflict('库存分配已重做，请按本次分配重新预览下游资料')
             if p['payload'].get('manual_correction'):
                 target=staged_document(p)
@@ -384,7 +407,7 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                     replayed.add(identity);staged[identity]=target;continue
                 from order_amendments import validate
                 validate(db,p)
-            if document_basis(db,p['head'])!=p.get('warehouse_writer_basis'):
+            if document_basis(db,p['head'],receipt_payment_only=paid_only)!=p.get('warehouse_writer_basis'):
                 raise wr.Conflict('本仓单依据已更新，请重新核对保存：'+p['head']['number'])
             old = current(db, p['head'], p['stage'],_verified=verified,include_superseded=True)
             from special_settlement import group_for_oid
@@ -401,7 +424,13 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                 from aoxiang_receipt_scope import validate_review
                 validate_review(db,p['head'],p['payload']['aoxiang_payment_review'])
             if (old['version'] if old else None) != p['expected']: raise wr.Conflict('单据在预览后被更新，请重新核对')
-            if p['payload']['basis'] != upstream(db,p['head'],p['stage'],staged,_verified=verified):raise wr.Conflict('上游单据在预览后变化，请重新核对')
+            basis = upstream(db,p['head'],p['stage'],staged,receipt_payment_only=paid_only,_verified=verified)
+            if p['payload']['basis'] != basis:raise wr.Conflict('上游单据在预览后变化，请重新核对')
+            if purchase := p['payload'].get('aoxiang_manual_receipt'):
+                from aoxiang_receipt_scope import check_manual_payment, manual_purchase
+                if manual_purchase(path,p['head'],p['payload']['raw_rows'],cancel) != purchase:
+                    raise wr.Conflict('原采购单关联已变化，请重新核对实收')
+                check_manual_payment(db,p['head'],purchase,basis)
             if p['changed'] != (not old or old['digest']!=p['digest']):raise ValueError('预览更新状态变化')
             staged[identity]=staged_document(p)
         # Last checkpoint. Never terminate the process between here and COMMIT.
@@ -453,7 +482,8 @@ def _comparison_document(document):
     rows=[{k:r[k] for k in ('sku','name','base_quantity','amount','currency','processing_note') if k in r} for r in payload['rows']]
     value={k:payload[k] for k in ('schema','pending') if k in payload}
     value['rows']=rows
-    if 'basis' in payload:value['basis']={'dependencies':payload['basis'].get('dependencies',{})}
+    if 'basis' in payload:
+        value['basis']={k:payload['basis'][k] for k in ('dependencies','payment_only') if k in payload['basis']}
     return {**document,'payload':value}
 
 

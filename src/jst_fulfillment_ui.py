@@ -87,8 +87,14 @@ def pull_and_review(parent, host, keys):
         return review(parent, host, keys)
     from catalog_session_ui import manager
     result = run(parent, service.run_order_payment, (host.work_repository.path, missing, manager(host).session), '按原单补取付款资料')
-    blocked = [r for r in result if r['state'] != 'READY']
+    matched = [r['message'] for r in result if r['state'] == 'MATCHES_PAYMENT']
+    if matched:
+        from PySide6.QtWidgets import QMessageBox
+        QMessageBox.information(parent,'已核对原单付款','\n'.join(matched))
+    blocked = [r for r in result if r['state'] not in ('READY','MATCHES_PAYMENT')]
     if blocked:
         raise ValueError('\n'.join(r['online'] + '：' + r['message'] for r in blocked)
                          + '\n已准备的原件保留。本批未确认付款，可仅勾选准备完成的原单继续核对。')
-    return review(parent, host, keys)
+    ready.update(r['online'] for r in result if r['state'] == 'READY')
+    pending = [key for key in dict.fromkeys(keys) if key in ready]
+    return review(parent, host, pending) if pending else None

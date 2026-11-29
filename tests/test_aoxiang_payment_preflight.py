@@ -83,6 +83,7 @@ class PaymentPreflight(unittest.TestCase):
         with closing(sqlite3.connect(self.f.path)) as db:
             doc = lc.current(db, head, 'payment')
             self.assertEqual((doc['version'], doc['payload']['pending']), (2, True))
+            self.assertEqual(jst_cancellation.read(db,head)['payment_version'], 1)
             self.assertIsNone(lc.current(db, head, 'return'))
             self.assertIsNone(lc.current(db, head, 'operations'))
             self.assertIsNone(jst_order_store.active(db, head))
@@ -122,6 +123,15 @@ class PaymentPreflight(unittest.TestCase):
             self.review_correction(head)
         with closing(sqlite3.connect(self.f.path)) as db:
             self.assertIsNone(jst_cancellation.latest_review(db, 'QA-OLD-ONLINE'))
+
+    def test_platform_matches_saved_payment_with_no_upstream(self):
+        from jst_order_payment import existing_payment
+        self.f.save('payment', [{'付款单商品数量':7,'实际金额':12.25}])
+        saved = self.f.view()['documents']['payment']
+        self.assertTrue(saved['payload']['pending'])
+        comparison = existing_payment({'internal':'QA-JST','file':{'sha':'isolated'},'totals':{'freight':'0'},
+            'rows':[{'sku':'0001','quantity':'7','amount':'12.25','currency':'CNY'}]}, saved)
+        self.assertEqual((comparison['version'],comparison['changed_skus']), (1,0))
 
     def test_real_blank_quantity_keeps_payment_out_of_purchase(self):
         self.f.save("payment", [{"付款单商品数量": None, "实际金额": .99}])

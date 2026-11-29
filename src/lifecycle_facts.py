@@ -53,8 +53,15 @@ def _ready(document, tokens):
             or not payload.get('pending') and payload.get('basis',{}).get('dependencies')==tokens)
 
 
-def upstream(db, head, stage, staged=None,*,_proofs=None,_verified=None):
+def upstream(db, head, stage, staged=None,*,receipt_payment_only=False,_proofs=None,_verified=None):
     """Freeze every dependency; absence is also a token checked at commit."""
+    if stage == 'receipt' and receipt_payment_only:
+        from aoxiang_payment_preflight import payment_row_status, provided_rows
+        payment = (staged or {}).get((*key(head),'payment')) or current(db,head,'payment')
+        ready = bool(payment and not payment_row_status(payment)[0])
+        return {'stage':'payment', 'dependencies':{'payment':rules.basis_token(payment)},
+                'signed_digest':head['digest'], 'ready':ready, 'payment_only':True,
+                'products':rules.positive(provided_rows(payment)) if ready else {}}
     route=flow.stages(db,head,staged,including=stage)
     index=route.index(stage); tokens={}; previous=None; valid=True
     for s in route[:index]:
