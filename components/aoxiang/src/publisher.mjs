@@ -27,6 +27,12 @@ export function dailyRelative(identity,target,date,layout){
   return relativeSafe(folder+'/'+file);
 }
 
+function checkRecoveredReceipt(state,attemptId){
+  const attempt=state.getAttempt(attemptId);
+  if(attempt?.receipt?.source==='history'&&attempt.additionalTaskIds?.length)
+    fail('SUBMISSION_UNKNOWN','原导出收到与历史记录冲突的晚到回执，文件留待核对');
+}
+
 export async function publishAsset({state,outputRoot,sourceFile,asset,attemptId,replace=false,rename=fs.rename}){
   sourceFile=await portablePath(sourceFile,{sha256:asset.sha256});
   const key=assetKey(asset),old=state.getAsset(key);
@@ -38,6 +44,7 @@ export async function publishAsset({state,outputRoot,sourceFile,asset,attemptId,
   if(await exists(target)){
     if(asset.runId){
       if(await fileHash(target)!==asset.sha256)fail('EXISTING_ASSET_CHANGED','本次采集原件已变化，不能覆盖');
+      checkRecoveredReceipt(state,attemptId);
       state.putAsset(asset,{replace});return {...asset,assetKey:key};
     }
     if(!old)fail('UNTRACKED_FILE_EXISTS','目标文件已存在但不属于本机已验收资产，不覆盖');
@@ -55,9 +62,11 @@ export async function publishAsset({state,outputRoot,sourceFile,asset,attemptId,
   }
   const published={...asset,assetKey:key,relativePath:relative,publishedAt:now()};
   const intent={id,attemptId:attemptId||null,outputRoot:path.resolve(outputRoot),relativePath:relative,tempRelative,oldSha256:asset.runId?null:old?.sha256||null,newSha256:asset.sha256,asset:published,createdAt:now()};
+  checkRecoveredReceipt(state,attemptId);
   state.putPublish(intent);
   try{await rename(temp,target);}catch(e){fail('SAVE_BLOCKED','日文件未能替换，旧文件已保留；继续时只恢复本地保存',{publishId:id,systemCode:e.code});}
   if(await fileHash(target)!==asset.sha256)fail('FINAL_HASH_FAILED','最终文件与核验结果不一致，保留恢复记录');
+  checkRecoveredReceipt(state,attemptId);
   state.putAsset(published,{replace});state.deletePublish(id);return published;
 }
 export async function recoverPublications({state,outputRoot,identity,runId}){
@@ -66,6 +75,7 @@ export async function recoverPublications({state,outputRoot,identity,runId}){
     const origin=intent.originRunId||intent.asset.runId||intent.asset.sourceRunId||state.getAttempt(intent.attemptId)?.runId;
     if(intent.retiredAt||state.collectionEnded(origin)||runId&&origin!==runId)continue;
     if(identity&&!sameIdentity(intent.asset,identity))continue;
+    checkRecoveredReceipt(state,intent.attemptId);
     if(path.resolve(outputRoot)!==intent.outputRoot)fail('OUTPUT_ROOT_CHANGED','存在旧输出目录的保存记录，请先核对目录');
     const target=await outputPath(outputRoot,intent.relativePath),temp=await outputPath(outputRoot,intent.tempRelative);
     const finalHash=await exists(target)?await fileHash(target):null;
@@ -74,6 +84,7 @@ export async function recoverPublications({state,outputRoot,identity,runId}){
       try{await fs.rename(temp,target);}catch(e){fail('SAVE_BLOCKED','文件仍被占用，保留旧文件并等待本地保存恢复',{publishId:intent.id,systemCode:e.code});}
     }
     if(await fileHash(target)!==intent.newSha256)fail('FINAL_HASH_FAILED','恢复后的文件哈希不符');
+    checkRecoveredReceipt(state,intent.attemptId);
     state.putAsset(intent.asset,{replace:true});state.deletePublish(intent.id);restored.push(intent);
   }return restored;
 }

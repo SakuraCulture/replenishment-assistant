@@ -8,6 +8,25 @@ const CREATE='/ebai/gei/create/export/task';
 const REPLENISH=SITE+'/#/replenish/list';
 const QUERY_RETRYABLE=new Set(['QUERY_SCOPE_MISMATCH','QUERY_REQUEST_MISSING','UI_ACTION_TIMEOUT','AMBIGUOUS_CONTROL','CONTROL_DISABLED','AMBIGUOUS_TARGET','TimeoutError']);
 
+function historyStart(value){
+  const s=String(value??'');
+  if(/^\d{13}$/.test(s))return Number(s);
+  if(/^\d{10}$/.test(s))return Number(s)*1000;
+  if(/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(s))
+    return Date.parse(s.replace(' ','T')+'+08:00');
+  return /(?:Z|[+-]\d{2}:\d{2})$/.test(s)?Date.parse(s):NaN;
+}
+function historyScope(value){
+  try{
+    const params=typeof value==='string'?parseResponse(value):value;
+    const query=params?.query??params;
+    const scope=typeof query==='string'?parseResponse(query):query;
+    const codes=scope?.buyerWarehouseCodeList;
+    if(!Array.isArray(codes)||!codes.length||codes.some(code=>typeof code!=='string'||!code))return null;
+    return {buyerWarehouseCodeList:codes,extraKeys:Object.keys(scope).filter(k=>k!=='buyerWarehouseCodeList')};
+  }catch{return null;}
+}
+
 function loginReadFrom(request){
   const method=request.method?.();
   if(!['GET','POST'].includes(method))return null;
@@ -86,7 +105,11 @@ export class AoxiangUI {
     this.onPhase=onPhase;
     this.exportNotice=page.getByRole('dialog').filter({hasText:/正在导出数据|请点击\s*历史记录\s*查看结果/});
     this.noticeDismissals=0;
-    this.requestListener=r=>{try{const u=new URL(r.url());if(platformProfile.businessOrigins.includes(u.origin)&&u.pathname.endsWith(CREATE))this.requestIntents.set(r,this.activeIntentId||null);}catch{}};
+    this.requestListener=r=>{
+      if(!this.isBusinessResponse(r,CREATE))return;
+      this.requestIntents.set(r,this.activeIntentId||null);
+      if(this.activeIntentId)this.activeIntentDispatched=true;
+    };
     page.on('request',this.requestListener);
     this.listener=async r=>{
       try {
@@ -110,7 +133,7 @@ export class AoxiangUI {
     };page.on('response',this.listener);
   }
   isBusinessResponse(r,p){try{const u=new URL(r.url());return platformProfile.businessOrigins.includes(u.origin)&&u.pathname.endsWith(p);}catch{return false;}}
-  waitResponse(p,timeout=this.timeoutMs){const w=this.page.waitForResponse(r=>this.isBusinessResponse(r,p),{timeout});w.catch(()=>{});return w;}
+  waitResponse(p,timeout=this.timeoutMs,match=()=>true){const w=this.page.waitForResponse(r=>this.isBusinessResponse(r,p)&&match(r),{timeout});w.catch(()=>{});return w;}
   async identityAfter(action){
     const sent=this.page.waitForRequest(r=>this.isBusinessResponse(r,LOGIN),{timeout:this.timeoutMs}).catch(error=>{
       fail('IDENTITY_RESPONSE_TIMEOUT','当前页面未发出新的登录身份查询，尚未完成核验；未创建本次导出',identityDetails(error,'等待身份请求',this.timeoutMs));
@@ -211,6 +234,31 @@ export class AoxiangUI {
     await modal.waitFor({state:'visible',timeout:15000});
     for(const t of j.data)this.taskCache.set(String(t.taskId),t);
     return {data:j.data,total:countValue(j.total,'历史任务数'),request:parseResponse(raw.request().postData()||'{}')};
+  }
+  async originalExportHistory({code,from,through},expectedIdentity=this.identity){
+    await this.verifyIdentity(expectedIdentity,{preserveHistory:true});
+    const modal=this.historyDialog(),seen=new Set(),candidates=[];
+    let page=await this.history(),previous=Infinity;
+    const total=page.total;
+    for(let pages=1;pages<=100;pages++){
+      if(total!==page.total||(!page.data.length&&seen.size<total))break;
+      for(const task of page.data){
+        const id=String(task.taskId||''),started=historyStart(task.startTime);
+        if(!id||seen.has(id)||!Number.isFinite(started)||started>previous)
+          fail('SUBMISSION_UNKNOWN','历史记录分页或时间无法完整核对，保留原导出待核');
+        seen.add(id);previous=started;
+        if(started>=from&&started<=through&&(task.code||task.taskCode)===code){
+          if(!id.startsWith('GEI@'+code+'@')||!/^GEI@[A-Z0-9-]+@\d{12}@\d+$/.test(id))
+            fail('SUBMISSION_UNKNOWN','历史记录任务编号无法核实，保留原导出待核');
+          candidates.push({taskId:id,scope:historyScope(task.params),startedAt:new Date(started).toISOString()});
+        }
+      }
+      if(seen.size===total||previous<from)return candidates;
+      const next=modal.locator('.ant-pagination-next:not(.ant-pagination-disabled)');
+      if(pages===100||await next.count()!==1)break;
+      page=await this.readHistoryPage(modal,next);
+    }
+    fail('SUBMISSION_UNKNOWN','历史记录未覆盖原导出时段，保留原导出待核');
   }
   async findTask(taskId,expectedIdentity=this.identity,{refresh=false}={}){
     idValue(taskId,'任务ID');
@@ -370,9 +418,9 @@ export class AoxiangUI {
   }
   async submitOnce({intentId,expected}){
     idValue(intentId,'提交意图ID');if(this.spentIntents.has(intentId))fail('INTENT_ALREADY_DISPATCHED','同一意图已经执行，不能重复点击');
-    await this.preflightScope(expected);this.spentIntents.add(intentId);this.activeIntentId=intentId;
+    await this.preflightScope(expected);this.spentIntents.add(intentId);this.activeIntentId=intentId;this.activeIntentDispatched=false;
     try{
-    const response=this.waitResponse(CREATE);
+    const response=this.waitResponse(CREATE,this.timeoutMs,r=>this.requestIntents.get(r.request())===intentId);
     const receiptCount=this.receipts.length;
     // prepareExport returns across IPC and durable intent writes. Its hover may
     // already have disappeared; reopen now, without retrying a write click.
@@ -401,7 +449,7 @@ export class AoxiangUI {
     // as proof that the modal will not appear.
     return {taskId,code:request.code,scope,acceptedAt:new Date().toISOString(),receiptCountBefore:receiptCount};
     }catch(e){
-      if(e.code==='EXPORT_NOT_DISPATCHED'&&[...this.requestIntents.values()].includes(intentId))
+      if(e.code==='EXPORT_NOT_DISPATCHED'&&this.activeIntentDispatched)
         fail('SUBMISSION_UNKNOWN','已观察到导出请求，但尚未取得可靠回执；保留原意图，禁止重发');
       throw e;
     }finally{this.activeIntentId=null;}

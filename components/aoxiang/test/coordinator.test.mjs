@@ -43,6 +43,57 @@ test('明确未派发的菜单失败可继续原作业，原意图留档且不�
   assert.equal(done.status,'SUCCEEDED');assert.equal(c.counts().submits,1);
   assert.equal(c.state.getAttempt(old.id).stage,'CANCELLED_BEFORE_SUBMIT');
 });
+
+for(const scenario of ['matched','absent','ambiguous','opaque','unsent','late-conflict']){
+  test('单行核对仅按原提交凭据处理 '+scenario,async t=>{
+    const c=await context();t.after(()=>c.state.close());const coordinator=new Coordinator(c.args);
+    const submit=c.adapter.submitOnce;
+    const originalCode='SAAS-CHAIN-PLAN-REPLENISH-ADVICE-EXPORT-V2';
+    c.adapter.prepareExport=async()=>({taskIds:['baseline'],total:1,observedAt:new Date().toISOString()});
+    c.adapter.submitOnce=async()=>{throw new AppError(scenario==='unsent'?'EXPORT_NOT_DISPATCHED':'BROWSER_OPERATION_FAILED','原导出中断');};
+    await assert.rejects(()=>coordinator.run({phase:'submit',independent:true}));
+    const run=c.state.rows('runs')[0],old=c.state.rows('attempts')[0],calls=[];
+    c.adapter.submitOnce=submit;
+    c.adapter.originalExportHistory=async criteria=>{
+      calls.push(criteria);
+      const scope={buyerWarehouseCodeList:['WARE01'],extraKeys:[]};
+      const exact={taskId:'task123',scope,startedAt:old.createdAt};
+      const other={taskId:'other',scope:{buyerWarehouseCodeList:['OTHER'],extraKeys:[]},startedAt:old.createdAt};
+      if(scenario==='absent')return [other];
+      if(scenario==='ambiguous')return [exact,{...exact,taskId:'also-matches'}];
+      if(scenario==='opaque')return [exact,{...other,scope:null}];
+      return [exact,{...exact,taskId:'baseline'},other];
+    };
+    const retry={runId:run.id,independent:true,reviewOriginal:true,retryId:'row-retry'};
+    if(['absent','ambiguous','opaque'].includes(scenario)){
+      await assert.rejects(()=>coordinator.run({...retry,phase:'submit'}),{code:'SUBMISSION_UNKNOWN'});
+      assert.equal(c.state.getAttempt(old.id).stage,'SUBMISSION_UNKNOWN');
+      assert.equal(c.state.getAttempt(old.id).taskId,null);
+      assert.deepEqual(c.counts(),{submits:0,downloads:0});
+    }else{
+      assert.equal((await coordinator.run({...retry,phase:'submit'})).pending,true);
+      if(scenario==='late-conflict'){
+        const find=c.adapter.findTask;
+        c.adapter.findTask=async id=>{
+          c.state.recordReceipt({intentId:old.id,taskId:'late-different',code:originalCode,scope:{buyerWarehouseCodeList:['WARE01'],extraKeys:[]}});
+          return find(id);
+        };
+        await assert.rejects(()=>coordinator.run({...retry,phase:'collect'}),{code:'SUBMISSION_UNKNOWN'});
+        assert.deepEqual(c.state.getAttempt(old.id).additionalTaskIds,['late-different']);
+        assert.deepEqual(c.counts(),{submits:0,downloads:0});
+      }else{
+        assert.equal((await coordinator.run({...retry,phase:'collect'})).status,'SUCCEEDED');
+        assert.equal(c.state.getItems(run.id)[0].assetSnapshot.taskId,'task123');
+        assert.deepEqual(c.counts(),{submits:scenario==='unsent'?1:0,downloads:1});
+        const attempt=c.state.getAttempt(c.state.getItems(run.id)[0].attemptId);
+        if(scenario==='unsent')assert.equal(attempt.priorAttemptId,old.id);
+        else assert.equal(attempt.id,old.id);
+      }
+    }
+    assert.equal(calls.length,scenario==='unsent'?0:1);
+    if(calls.length)assert.equal(calls[0].code,originalCode);
+  });
+}
 test('完整作业只提交一次；当日再次正常运行复用合格资产',async()=>{
   const c=await context();const first=await new Coordinator(c.args).run();assert.equal(first.status,'SUCCEEDED');assert.deepEqual(c.counts(),{submits:1,downloads:1});
   const second=await new Coordinator(c.args).run();assert.equal(second.status,'SUCCEEDED');assert.deepEqual(c.counts(),{submits:1,downloads:1});assert.equal(c.state.getItems(second.id)[0].stage,'REUSED');c.state.close();

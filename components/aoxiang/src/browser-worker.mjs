@@ -44,7 +44,7 @@ process.on('message',async message=>{
       if(!modules)throw Object.assign(new Error('尚未连接浏览器'),{code:'SETUP_REQUIRED'});
       if(['queryPurchase','preparePurchase','submitPurchase','purchaseTask','downloadPurchase','downloadPurchaseTemplate'].includes(method))await sourceUI('purchase');
       else if(['preparePurchaseCreate','uploadPurchaseOnce','purchaseImportTask','purchaseImportFailureFile','queryCreateOrders','readPurchaseDetail'].includes(method))await sourceUI('purchase_create');
-      else if(['querySingle','warehouseOptions','prepareExport','submitOnce','findTask'].includes(method))await sourceUI('D13');
+      else if(['querySingle','warehouseOptions','prepareExport','submitOnce','findTask','originalExportHistory'].includes(method))await sourceUI('D13');
       if(method==='observeLogin'){ui=await modules.open('D13',null,{force:true,observeCurrent:true});result={facts:bridge.facts,identity:modules.identity};}
       else if(method==='recheckLogin'){ui=await modules.open(modules.source||'D13',params.expectedIdentity,{force:true});result={facts:bridge.facts,identity:modules.identity};}
       else if(method==='verifyIdentity'){ui=await modules.open(modules.source||'D13',params.expected);result=await ui.verifyIdentity(params.expected);}
@@ -53,6 +53,7 @@ process.on('message',async message=>{
       else if(method==='inspect')result={...await ui.inspect(),selectorTitles:await ui.page.locator('.ant-select-tree-title').allTextContents(),observations:ui.observations.slice(-12)};
       else if(method==='prepareExport')result=await ui.prepareExport(params.expected);
       else if(method==='submitOnce')result=await ui.submitOnce(params);
+      else if(method==='originalExportHistory')result=await ui.originalExportHistory(params,modules.identity);
       else if(method==='queryPurchase')result=await ui.queryPurchase(params);
       else if(method==='preparePurchase')result=await ui.preparePurchase(params.query,params.sourceId);
       else if(method==='submitPurchase')result=await ui.submitPurchase(params);

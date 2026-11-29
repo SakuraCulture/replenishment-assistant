@@ -65,7 +65,7 @@ async function main(){
       const browser=await browsers.acquire({state,config,binding,signal,onProgress});
       const result=await new Coordinator({state,config,binding,adapter:browser.adapter,signal,onProgress})
         .run({runId:item.run_id,phase,independent:independentCollection(record.request),
-          retryId:record.selected_retry?.id,retryError:item.previous_error?.code});
+          retryId:record.selected_retry?.id,retryError:item.previous_error?.code,reviewOriginal:record.selected_retry?.review_original===true});
       if(result.pending)return {pending:true};
       return await freezeRunAsset({state,binding,commandId:record.id,item});
     }
@@ -199,6 +199,7 @@ async function main(){
         case 'resume':if(!independent&&(setup.busy||template.busy))fail('COMPONENT_BUSY','先完成或停止连接核验/采购模板获取');result=publicRecord(runtime.resume(request.command_id));kick=true;break;
         case 'retry':if(!independent&&browserBusy())fail('COMPONENT_BUSY','先完成或停止当前平台动作');result=publicRecord(runtime.retry(request.command_id,request.indices,request.sequence));kick=true;break;
         case 'collection.retry_selected':result=publicRecord(runtime.retrySelected(request.command_id,request.indices,request.sequence,request.retry_id));kick=true;break;
+        case 'collection.review_retry':result=publicRecord(runtime.retrySelected(request.command_id,[request.index],request.sequence,request.retry_id,{reviewOriginal:true}));kick=true;break;
         case 'shutdown':{
           runtime.stop();
           if(purchase.busy)purchase.pause(purchase.job.id);

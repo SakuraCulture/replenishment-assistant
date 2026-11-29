@@ -10,10 +10,13 @@ import {uid,now,businessDate,scopeHash,exists,fail,countValue,sameIdentity,AppEr
 import {checkOutput} from './preflight.mjs';
 import {writeRunReport} from './event-log.mjs';
 import {planReplenishmentRun,insertRunPlan} from './run-plan.mjs';
+import {latestItemAttempt,provenUnsent,recoverExportReceipt} from './collection-recovery.mjs';
 
 const DONE=new Set(['SUCCEEDED','REUSED']);
+const SUBMISSION_UNCERTAIN=new Set(['INTENT_RECORDED','SUBMITTING','SUBMISSION_UNKNOWN','WRONG_SCOPE_ACCEPTED']);
+const exportCode=semanticVersion=>semanticVersion==='D13-all-info-1'?'SAAS-CHAIN-PLAN-REPLENISH-ADVICE-EXPORT':platform.currentExportCode;
 function matchesReceipt(receipt,warehouseCode,semanticVersion){
-  const s=receipt?.scope,expectedCode=semanticVersion==='D13-all-info-1'?'SAAS-CHAIN-PLAN-REPLENISH-ADVICE-EXPORT':platform.currentExportCode;
+  const s=receipt?.scope,expectedCode=exportCode(semanticVersion);
   const extras=s?.extraKeys||Object.keys(s||{}).filter(k=>k!=='buyerWarehouseCodeList');
   return receipt?.code===expectedCode&&JSON.stringify(s?.buyerWarehouseCodeList)===JSON.stringify([warehouseCode])&&!extras.length;
 }
@@ -41,7 +44,7 @@ export class Coordinator{
     const contract=await fieldContract(asset.semanticVersion==='D13-all-info-1'?'v1':'current');
     await validateWorkbook(file,{warehouseCode:asset.buyerWarehouseCode,expectedRows:asset.rows,contract,maxCompressedBytes:this.config.resourceLimits.maxCompressedFileBytes});return file;
   }
-  async run({mode='normal',batchId='default',warehouseCode,runId,phase='complete',independent=false,retryId,retryError}={}){
+  async run({mode='normal',batchId='default',warehouseCode,runId,phase='complete',independent=false,retryId,retryError,reviewOriginal=false}={}){
     if(!['complete','submit','collect'].includes(phase))fail('INVALID_PHASE','未知采集阶段');
     await validateConfig('portable.config',this.config);
     if(!this.config.enabled||!this.binding.outputRoot)fail('SETUP_REQUIRED','请先完成本机配置');
@@ -70,7 +73,23 @@ export class Coordinator{
       for(let item of this.state.getItems(run.id)){
         if(DONE.has(item.stage))continue;this.stopped();
         let attempt=item.attemptId?this.state.getAttempt(item.attemptId):null;
-        const prior=independent&&phase==='submit'&&retryId&&canReplaceFailedExport(attempt,run,item,retryId,retryError)?attempt:null;
+        let unsent=null;
+        if(reviewOriginal&&phase==='submit'){
+          await this.progress('REVIEW_ORIGINAL_EXPORT',{warehouseCode:item.target.buyerWarehouseCode});
+          if(!attempt&&item.stage==='PLANNED')attempt=latestItemAttempt(this.state,item.id);
+          if(attempt&&!attempt.taskId&&!attempt.additionalTaskIds?.length&&SUBMISSION_UNCERTAIN.has(attempt.stage)&&attempt.stage!=='WRONG_SCOPE_ACCEPTED'){
+            attempt=await recoverExportReceipt({state:this.state,adapter:this.adapter,run,attempt,code:exportCode(attempt.semanticVersion)});
+            this.stopped();
+          }
+          if(provenUnsent(attempt))unsent=attempt;
+          if(!attempt||attempt.stage==='CANCELLED_BEFORE_SUBMIT'&&!unsent)
+            fail('SUBMISSION_UNKNOWN','缺少原导出的受理回执或明确未发出凭据，继续保留待核');
+          if(attempt.taskId&&!SUBMISSION_UNCERTAIN.has(attempt.stage)&&!attempt.additionalTaskIds?.length){
+            if(item.attemptId!==attempt.id){item={...item,stage:'ACCEPTED',attemptId:attempt.id};this.state.putItem(item);}
+            await this.progress('RECOVER_KNOWN_TASK',{warehouseCode:item.target.buyerWarehouseCode,taskId:attempt.taskId});
+          }
+        }
+        const prior=!reviewOriginal&&independent&&phase==='submit'&&retryId&&canReplaceFailedExport(attempt,run,item,retryId,retryError)?attempt:null;
         if(prior)attempt=null;
          if(attempt?.stage==='CANCELLED_BEFORE_SUBMIT'){
            item={...item,stage:'PLANNED',attemptId:null};this.state.putItem(item);attempt=null;
@@ -80,7 +99,7 @@ export class Coordinator{
         const isolated=independent||!!run.consumer||!!this.state.db.prepare('SELECT 1 FROM collection_consumers WHERE run_id=?').get(run.id);
         const key=assetKey({...identity,purpose,buyerWarehouseCode:target.buyerWarehouseCode,acquisitionDate:run.day,scopeHash:scope,semanticVersion});
         const existing=this.state.getAsset(key);
-        if(attempt&&(attempt.additionalTaskIds?.length||['INTENT_RECORDED','SUBMITTING','SUBMISSION_UNKNOWN','WRONG_SCOPE_ACCEPTED'].includes(attempt.stage)))
+        if(attempt&&(attempt.additionalTaskIds?.length||SUBMISSION_UNCERTAIN.has(attempt.stage)))
           fail('SUBMISSION_UNKNOWN','原提交仍未消歧，不能再点导出',{attemptId:attempt.id,taskId:attempt.taskId});
         if(attempt?.taskId&&existing?.taskId===attempt.taskId&&
            (!independent||existing.runId===run.id||attempt.recoveryFromAsset)){
@@ -96,7 +115,7 @@ export class Coordinator{
           if(run.day!==businessDate())fail('NEW_DAY_REQUIRED','未提交项已跨日，请先结束旧作业，再建立当日批次');
           const query=await this.adapter.querySingle(target.buyerWarehouseCode,target.displayName);
           if(!sameIdentity(query.identity,identity))fail('WRONG_IDENTITY','当前查询的账号/商家与作业不符');
-          if(run.mode!=='rerun'&&existing){
+          if(!reviewOriginal&&run.mode!=='rerun'&&existing){
             try{const file=await this.validateAsset(existing);item={...item,stage:'REUSED',assetKey:key,assetSnapshot:existing};this.state.putItem(item);await this.progress('REUSED',{warehouseCode:target.buyerWarehouseCode,file,collectedAt:existing.collectedAt});continue;}
             catch(e){if(e.code!=='ASSET_FILE_MISSING')throw e;
               attempt={id:uid(),itemId:item.id,runId:run.id,...identity,purpose,buyerWarehouseCode:target.buyerWarehouseCode,scopeHash:existing.scopeHash,semanticVersion:existing.semanticVersion,acquisitionDate:existing.acquisitionDate,createdAt:now(),stage:'ACCEPTED',taskId:existing.taskId,query:{warehouseCode:target.buyerWarehouseCode,name:target.displayName,total:existing.rows,observedAt:existing.collectedAt,identity},recoveryFromAsset:true};
@@ -111,12 +130,23 @@ export class Coordinator{
           const baseline=await this.adapter.prepareExport(query);
           if(prior&&!canReplaceFailedExport(this.state.getAttempt(prior.id),run,item,retryId,retryError))
             fail('SUBMISSION_UNKNOWN','原导出回执已变化，请继续核对原任务',{taskId:prior.taskId});
+          if(unsent){
+            if(!provenUnsent(this.state.getAttempt(unsent.id)))
+              fail('SUBMISSION_UNKNOWN','原未发出记录已有变化，请继续核对原任务');
+            this.stopped();
+          }
           attempt={id:uid(),itemId:item.id,runId:run.id,...identity,purpose,buyerWarehouseCode:target.buyerWarehouseCode,scopeHash:scope,semanticVersion:this.config.exportPolicy.semanticVersion,createdAt:now(),acquisitionDate:run.day,stage:'INTENT_RECORDED',taskId:null,query,baseline};
           if(retryId)attempt.retryId=retryId;
           if(prior)attempt.priorAttemptId=prior.id;
+          if(unsent)attempt.priorAttemptId=unsent.id;
           item={...item,stage:'INTENT_RECORDED',attemptId:attempt.id};this.state.putAttempt(attempt,item);
-          await this.progress('INTENT_RECORDED',{runId:run.id,attemptId:attempt.id,warehouseCode:target.buyerWarehouseCode,queryRows:query.total});
+          await this.progress(unsent?'RETRY_UNSENT_EXPORT':'INTENT_RECORDED',{runId:run.id,attemptId:attempt.id,warehouseCode:target.buyerWarehouseCode,queryRows:query.total});
           try{this.stopped();}catch(e){this.state.putAttempt({...attempt,stage:'CANCELLED_BEFORE_SUBMIT',errorCode:'PAUSED_BEFORE_DISPATCH'});item={...item,stage:'PLANNED',attemptId:null};this.state.putItem(item);throw e;}
+          if(unsent&&!provenUnsent(this.state.getAttempt(unsent.id))){
+            this.state.putAttempt({...attempt,stage:'CANCELLED_BEFORE_SUBMIT',errorCode:'PAUSED_BEFORE_DISPATCH'});
+            this.state.putItem({...item,stage:'INTENT_RECORDED',attemptId:unsent.id});
+            fail('SUBMISSION_UNKNOWN','补发前收到原任务新证据，请核对原回执，未提交新导出');
+          }
           attempt={...attempt,stage:'SUBMITTING'};this.state.putAttempt(attempt);
           const receiptHandler=receipt=>{
             if(receipt.intentId!==attempt.id)return;
@@ -139,7 +169,7 @@ export class Coordinator{
                this.state.putAttempt({...current,stage:'CANCELLED_BEFORE_SUBMIT',errorCode:e.code});
                this.state.putItem({...item,stage:'PLANNED',attemptId:null});throw e;
              }
-            attempt={...current,stage:e.code==='WRONG_SCOPE_ACCEPTED'||current.stage==='WRONG_SCOPE_ACCEPTED'?'WRONG_SCOPE_ACCEPTED':positive?'ACCEPTED':'SUBMISSION_UNKNOWN',taskId:e.details?.taskId||current.taskId||null,errorCode:e.code||'SUBMISSION_ERROR'};this.state.putAttempt(attempt);throw e;
+            attempt={...current,stage:e.code==='WRONG_SCOPE_ACCEPTED'||current.stage==='WRONG_SCOPE_ACCEPTED'?'WRONG_SCOPE_ACCEPTED':positive?'ACCEPTED':'SUBMISSION_UNKNOWN',taskId:e.details?.taskId||current.taskId||null,errorCode:e.code||'SUBMISSION_ERROR',submissionUnknownAt:now()};this.state.putAttempt(attempt);throw e;
           }finally{
             // The shared receiver persists genuinely late receipts by intent ID.
             if(this.adapter.onReceipt===receiptHandler)this.adapter.onReceipt=null;

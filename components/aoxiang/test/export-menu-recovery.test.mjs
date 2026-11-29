@@ -3,12 +3,15 @@ import assert from 'node:assert/strict';
 import {isolatedEdge} from './edge-fixture.mjs';
 import {AoxiangUI,dispatchExportOption} from '../src/aoxiang-ui.mjs';
 
-test('已观察到请求时，即使菜单准备失败也不降为未派发',async()=>{
-  const ui={spentIntents:new Set(),requestIntents:new Map(),receipts:[],preflightScope:async()=>{},activate:async()=>{},waitResponse:()=>Promise.resolve({})};
-  ui.page={locator:()=>({getByRole:()=>({hover:async()=>{ui.requestIntents.set({},'intent-observed');throw Error('菜单失败但已有请求');}})})};
-  await assert.rejects(()=>AoxiangUI.prototype.submitOnce.call(ui,{intentId:'intent-observed',expected:{}}),{code:'SUBMISSION_UNKNOWN'});
-  assert.equal(ui.activeIntentId,null);
-});
+for(const observed of [false,true]){
+  test(observed?'菜单失败但已观察请求，保留受理未知':'菜单失败且未派发，保留可补发证据',async()=>{
+    const ui={spentIntents:new Set(),requestIntents:new WeakMap(),receipts:[],preflightScope:async()=>{},activate:async()=>{},waitResponse:()=>Promise.resolve({})};
+    ui.page={locator:()=>({getByRole:()=>({hover:async()=>{ui.activeIntentDispatched=observed;throw Error('菜单失败');}})})};
+    await assert.rejects(()=>AoxiangUI.prototype.submitOnce.call(ui,{intentId:'intent-observed',expected:{}}),
+      {code:observed?'SUBMISSION_UNKNOWN':'EXPORT_NOT_DISPATCHED'});
+    assert.equal(ui.activeIntentId,null);
+  });
+}
 
 test('隔离Edge：准备后的菜单收起，提交时重新展开，恰好一个原生请求',{timeout:30000},async()=>{
   const f=await isolatedEdge();let ui;let requests=0;

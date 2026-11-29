@@ -170,6 +170,8 @@ export class StateStore{
     const old=this.getAttempt(attempt.id);
     if(old){this.requireCollection(old.runId);for(const key of ['runId','itemId','accountId','merchantCode','buyerWarehouseCode','scopeHash'])if(old[key]!==attempt[key])fail('ATTEMPT_ID_CHANGED','原提交身份或门店归属不能更换');}
     if(old?.taskId&&attempt.taskId!==old.taskId)fail('TASK_ID_CHANGED','既有任务身份不能被重写');
+    if(old?.receipt?.source==='history'&&old.additionalTaskIds?.length&&!attempt.additionalTaskIds?.length)
+      fail('SUBMISSION_UNKNOWN','原导出收到与历史记录冲突的晚到回执，保留待核');
     if(old?.stage==='SUBMISSION_UNKNOWN'&&attempt.stage==='SUBMITTING')fail('UNKNOWN_SUBMISSION','未决提交不能再次发送');
     if(linkedItem&&(linkedItem.id!==attempt.itemId||linkedItem.runId!==attempt.runId||linkedItem.attemptId!==attempt.id))
       fail('ATTEMPT_ID_CHANGED','新采集意图必须关联原门店');

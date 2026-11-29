@@ -51,7 +51,7 @@ export class MachineRuntime{
     const record=this.commands.get(id);
     if(['QUEUED','RUNNING'].includes(record?.state))return record;
     if(!['PAUSED','INTERRUPTED'].includes(record?.state))fail('COMMAND_TRANSITION','请使用核对原回执或重跑失败项，不能直接重派终态作业');
-    return this.change(id,'QUEUED',{error:null,selectedRetry:null});
+    return this.change(id,'QUEUED',{error:null,selectedRetry:record.selected_retry?.review_original?undefined:null});
   }
   continueReviewed(id){
     if(this.closing)fail('SHUTTING_DOWN','组件正在安全退出');
@@ -77,29 +77,33 @@ export class MachineRuntime{
     for(const i of indices){items[i].previous_error=items[i].error;items[i].error=null;items[i].state='PENDING';}
     return this.change(id,'QUEUED',{kind:'RETRY_ORIGINAL_ITEMS',detail:{indices},items,error:null,selectedRetry:null});
   }
-  retrySelected(id,indices,sequence,retryId){
+  retrySelected(id,indices,sequence,retryId,{reviewOriginal=false}={}){
     if(this.closing)fail('SHUTTING_DOWN','组件正在安全退出');
     const record=this.commands.get(id);
     if(!record||collectionPurpose(record.request)!=='replenishment')fail('COMMAND_RETRY_SCOPE','只能继续原补货建议采集');
     if(!indices.length||indices.some(i=>!record.items[i]))fail('COMMAND_RETRY_SCOPE','重试门店不属于原采集');
     indices=[...indices].sort((a,b)=>a-b);
     const prior=record.selected_retry,same=prior?.id===retryId;
-    if(same&&JSON.stringify(prior.indices)!==JSON.stringify(indices))fail('COMMAND_RETRY_SCOPE','同一次重试不能变更门店范围');
+    if(same&&(JSON.stringify(prior.indices)!==JSON.stringify(indices)||!!prior.review_original!==reviewOriginal))fail('COMMAND_RETRY_SCOPE','同一次重试不能变更门店范围或动作');
     if(same&&!['PAUSED','INTERRUPTED'].includes(record.state))return record;
     if(record.sequence!==sequence)fail('COMMAND_CONFLICT','作业已变化，请刷新');
     if(!['PAUSED','INTERRUPTED','NEEDS_REVIEW','COMPLETED_WITH_ERRORS'].includes(record.state))fail('COMMAND_TRANSITION','原采集仍在执行或已经完成，请刷新');
     const items=structuredClone(record.items);
+    if(reviewOriginal&&(indices.length!==1||!items.some(item=>item.index===indices[0]&&(
+      item.state==='NEEDS_REVIEW'||item.state==='INTERRUPTED'&&item.error?.code==='EXPORT_NOT_DISPATCHED'||
+      prior?.review_original&&prior.indices.includes(item.index)&&['PAUSED','RUNNING','INTERRUPTED','PENDING'].includes(item.state)
+    ))))fail('COMMAND_RETRY_SCOPE','仅可核对原采集中的待核门店');
     let runnable=0;
     for(const index of indices){
       const item=items[index];
       if(['SUCCEEDED','ENDED'].includes(item.state)||same&&item.state==='FAILED')continue;
-      if(item.state==='NEEDS_REVIEW'&&!this.canResumeReview(item,record))continue;
+      if(item.state==='NEEDS_REVIEW'&&!reviewOriginal&&!this.canResumeReview(item,record))continue;
       if(item.error)item.previous_error=item.error;
       item.error=null;item.state='PENDING';runnable++;
     }
     if(!runnable)return record;
-    return this.change(id,'QUEUED',{kind:'RETRY_SELECTED_ITEMS',detail:{indices,retry_id:retryId},
-      selectedRetry:{id:retryId,indices},items,error:null});
+    return this.change(id,'QUEUED',{kind:'RETRY_SELECTED_ITEMS',detail:{indices,retry_id:retryId,...(reviewOriginal&&{review_original:true})},
+      selectedRetry:{id:retryId,indices,...(reviewOriginal&&{review_original:true})},items,error:null});
   }
   kick(){
     if(this.pumping||this.closing)return;
@@ -151,7 +155,7 @@ export class MachineRuntime{
           let result;
           for(let retry=0;;retry++){
             try{result=await execute();break;}catch(e){
-              if(retry||control.signal.aborted||!(e.code==='EXPORT_NOT_DISPATCHED'||this.canResumeReview(initial,record)&&!['WRONG_IDENTITY','WAIT_LOGIN','QUERY_SCOPE_MISMATCH','WRONG_SCOPE_ACCEPTED'].includes(e.code)))throw e;
+              if(retry||record.selected_retry?.review_original||control.signal.aborted||!(e.code==='EXPORT_NOT_DISPATCHED'||this.canResumeReview(initial,record)&&!['WRONG_IDENTITY','WAIT_LOGIN','QUERY_SCOPE_MISMATCH','WRONG_SCOPE_ACCEPTED'].includes(e.code)))throw e;
               this.progress(id,{index:initial.index,stage:'RECOVERING',message:'重新核验原范围并恢复一次；没有可靠未提交证据时不新建导出'});
             }
           }

@@ -131,7 +131,8 @@ export class MachineCommands{
           const old=current.items[index];
           if(item.state===old.state)return true;
           if(item.state!=='PENDING'||scoped&&!selectedRetry.indices.includes(index))return false;
-          if(old.state==='NEEDS_REVIEW')return resumableReview(this.state,old,collectionPurpose(current.request)==='replenishment');
+          if(old.state==='NEEDS_REVIEW')return (scoped&&selectedRetry.review_original===true&&selectedRetry.indices.length===1)||
+            resumableReview(this.state,old,collectionPurpose(current.request)==='replenishment');
           return scoped&&!['SUCCEEDED','ENDED'].includes(old.state);
         });
       if(!transitions[current.state]?.includes(next)&&!reviewResume)fail('COMMAND_TRANSITION','该作业状态不能执行此操作');

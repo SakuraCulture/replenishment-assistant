@@ -2,6 +2,7 @@
 from pathlib import Path
 import time
 from datetime import datetime
+from uuid import uuid4
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QComboBox,
                              QCheckBox, QTableWidget, QTableWidgetItem, QHeaderView,
@@ -21,6 +22,8 @@ STATES = {'PREPARED': '待核对受理', 'PENDING': '等待', 'QUEUED': '等待�
 PHASES = {'CONNECTING': '连接 Edge，必要时请允许调试连接', 'PROFILE_VERIFIED': '浏览器配置已核对',
           'RUNNING': '查询所选门店', 'INTENT_RECORDED': '准备创建平台导出', 'ACCEPTED': '平台已受理导出',
           'WAIT_TASK': '等待平台生成文件', 'RECOVER_KNOWN_TASK': '查询原平台任务，不重复导出',
+          'REVIEW_ORIGINAL_EXPORT': '正在核对这一家门店的原导出',
+          'RETRY_UNSENT_EXPORT': '已核实原请求未发出，正在补发一次',
           'REFRESH_RESULT_LINK': '下载地址不可用，刷新同一原任务',
           'SAVED': '下载和文件校验完成', 'REUSED': '复用今日已验收文件', 'COMPLETE': '当前门店已完成'}
 
@@ -30,6 +33,14 @@ def history_label(job):
     created = datetime.fromisoformat(context['created']).astimezone().strftime('%Y-%m-%d %H:%M:%S')
     names = '、'.join(i['displayName'] for i in context['stores'])
     return f'{created} · {names} · {STATES[job["state"]]}'
+
+
+def can_review_row(item, record):
+    selection = record.get('selected_retry') or {}
+    return (item['state'] == 'NEEDS_REVIEW'
+            or item['state'] == 'INTERRUPTED' and (item.get('error') or {}).get('code') == 'EXPORT_NOT_DISPATCHED'
+            or selection.get('review_original') and item.get('index') in selection['indices']
+            and item['state'] in {'PAUSED', 'RUNNING', 'INTERRUPTED', 'PENDING'})
 
 
 class FetchDialog(ComponentDialog):
@@ -277,15 +288,20 @@ class FetchDialog(ComponentDialog):
                 self.details.setItem(row, column, QTableWidgetItem(str(value)))
             self.details.item(row,4).setToolTip(str(error) if error else '平台任务编号：'+str(item.get('task_id','尚未取得')))
             if self.details.columnCount()<6:self.details.setColumnCount(6);self.details.setHorizontalHeaderItem(5,QTableWidgetItem('单项操作'))
-            if item['state']=='FAILED':
-                b=button('重跑此任务',lambda checked=False,index=row:self.retry_items([index]));b.setEnabled(job['state'] in {'PAUSED','INTERRUPTED','COMPLETED_WITH_ERRORS'} and not self.worker);self.details.setCellWidget(row,5,b)
+            if can_review_row(item, record):
+                b = button('核对并重试', lambda checked=False, command_id=job['id'], sequence=record['sequence'],
+                           index=item['index']: self.review_row(command_id, sequence, index))
+                b.setToolTip('仅核对这一行的原导出。找到原任务就按原号取文件，确认未发出才补发一次。')
+                self.details.setCellWidget(row, 5, b)
+            elif item['state']=='FAILED':
+                b=button('重跑此任务',lambda checked=False,index=row:self.retry_items([index]));self.details.setCellWidget(row,5,b)
             else:self.details.removeCellWidget(row,5)
         finished = sum(i['state'] in {'SUCCEEDED', 'FAILED', 'ENDED'} for i in items)
         self.progress.setRange(0, max(len(items), 1))
         self.progress.setValue(finished)
         error = job.get('last_error') or record.get('error') or {}
         if job['state']=='NEEDS_REVIEW':
-            self.last_phase='可核对原回执并继续其他门店。需要新文件时可新建采集，旧批次保留。'
+            self.last_phase='可在待核门店点「核对并重试」，已验收门店沿用本批结果。'
         accepted = sum(bool(i.get('task_id')) for i in items)
         self.progress.setFormat('%v / %m 家已处理')
         self.status.setText(f'{STATES[job["state"]]} · 已受理导出 {accepted} 家 · 已处理 {finished}/{len(items)} 家 · {self.last_phase}' +
@@ -389,6 +405,18 @@ class FetchDialog(ComponentDialog):
             self.jobs.observe(current['id'],self.client.request('retry',command_id=current['id'],indices=indices,sequence=record['sequence']))
             return self.jobs.get(current['id'])
         self.run(operation,self.show_job)
+
+    def review_row(self, command_id, sequence, index):
+        if self.worker or self._closing or not self.current or self.current['id'] != command_id:
+            return
+        retry_id = uuid4().hex
+        def operation(progress):
+            self.ensure_client()
+            result = self.client.request('collection.review_retry', command_id=command_id,
+                                         sequence=sequence, index=index, retry_id=retry_id)
+            self.jobs.observe(command_id, result)
+            return self.jobs.get(command_id)
+        self.run(operation, self.show_job)
 
     def select_adoption(self):
         if not self.current:
@@ -507,6 +535,13 @@ class FetchDialog(ComponentDialog):
         self.resume_btn.setToolTip('已有确切回执的项接回原任务；其余待核项保持保护，不会重发。等待中的其他门店可以继续。')
         self.resume_btn.setEnabled(available and state in RESUMABLE | {'PREPARED', 'NEEDS_REVIEW'})
         self.retry_items_btn.setEnabled(available and state in {'PAUSED','INTERRUPTED','COMPLETED_WITH_ERRORS'} and any(i['state']=='FAILED' for i in ((self.current or {}).get('record') or {}).get('items',[])))
+        for row in range(self.details.rowCount()):
+            action = self.details.cellWidget(row, 5)
+            if action:
+                retry_states = {'PAUSED', 'INTERRUPTED', 'COMPLETED_WITH_ERRORS'}
+                if action.text() == '核对并重试':
+                    retry_states.add('NEEDS_REVIEW')
+                action.setEnabled(available and state in retry_states)
         self.cancel_request_btn.setEnabled(available and state == 'PREPARED')
         successes = any(i['state'] == 'SUCCEEDED' for i in (self.current or {}).get('record', {}).get('items', [])) if self.current and self.current.get('record') else False
         self.adopt_btn.setEnabled(available and not active and successes)

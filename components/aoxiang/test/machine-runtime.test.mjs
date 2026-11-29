@@ -90,6 +90,33 @@ test('平台受理不明不可用重跑绕过核对',async t=>{
   assert.equal(r.state,'NEEDS_REVIEW');assert.throws(()=>c.runtime.retry(r.id,[0],r.sequence));assert.throws(()=>c.runtime.resume(r.id));
 });
 
+test('行内核对绑定原门店及序号，重复请求与重启均不会扩大范围',async t=>{
+  const visits=[];
+  const c=await context(t,async({record,item,phase})=>{
+    if(!record.selected_retry&&item.index===0)throw new AppError('SUBMISSION_UNKNOWN','原受理待核');
+    visits.push([item.index,phase]);
+    return phase==='submit'?{pending:true}:{file:item.warehouse_code};
+  },{pipeline:true,durableQueue:true});
+  await c.reserve();c.runtime.kick();await c.runtime.idle();
+  const before=c.commands.get('job-1'),token='a'.repeat(32),options={reviewOriginal:true};
+  assert.deepEqual(before.items.map(i=>i.state),['NEEDS_REVIEW','SUCCEEDED','SUCCEEDED']);
+  assert.throws(()=>c.runtime.retrySelected(before.id,[0,1],before.sequence,token,options),{code:'COMMAND_RETRY_SCOPE'});
+  assert.throws(()=>c.runtime.retrySelected(before.id,[0],before.sequence-1,token,options),{code:'COMMAND_CONFLICT'});
+  visits.length=0;
+  const queued=c.runtime.retrySelected(before.id,[0],before.sequence,token,options);
+  assert.equal(c.runtime.retrySelected(before.id,[0],before.sequence,token,options).sequence,queued.sequence);
+  await c.runtime.shutdown();
+  assert.deepEqual(c.commands.recoverInterrupted(),[]);
+  const reopened=new MachineRuntime({commands:c.commands,executeItem:c.runtime.executeItem,pipeline:true,durableQueue:true});
+  reopened.kick();await reopened.idle();
+  const after=c.commands.get(before.id);
+  assert.equal(after.state,'SUCCEEDED');
+  assert.equal(after.items[0].run_id,before.items[0].run_id);
+  assert.deepEqual(after.items.slice(1),before.items.slice(1));
+  assert.deepEqual(visits,[[0,'submit'],[0,'collect']]);
+  assert.equal(reopened.retrySelected(before.id,[0],before.sequence,token,options).sequence,after.sequence);
+});
+
 test('原批次含受理未知和普通失败时，只重试所选可执行项并保留成功结果',async t=>{
   let failed=true;const visits=[];
   const c=await context(t, async({record,item,phase})=>{
