@@ -90,9 +90,36 @@ test('提交阶段不等待或下载，轮询未完成立即返回；恢复只�
   assert.equal(polled.pending,true);assert.equal(lookups,1);
   await coordinator.run({runId:submitted.id,phase:'submit'});assert.deepEqual(c.counts(),{submits:1,downloads:0});
   ready=true;const done=await coordinator.run({runId:submitted.id,phase:'collect'});
-  assert.equal(done.status,'SUCCEEDED');assert.deepEqual(c.counts(),{submits:1,downloads:1});
+  assert.equal(done.status,'SUCCEEDED');assert.equal(lookups,2);assert.deepEqual(c.counts(),{submits:1,downloads:1});
   const asset=c.state.rows('assets')[0];assert.deepEqual(await fs.readFile(path.join(c.args.binding.outputRoot,asset.relativePath)),await fs.readFile(path.join(c.root,'native.xlsx')));c.state.close();
 });
+for(const changed of [false,true]){
+  test('到期地址只回查原任务，刷新'+(changed?'后拒绝变化的行数':'后使用同一文件对象'),async t=>{
+    const c=await context();t.after(()=>c.state.close());
+    const find=c.adapter.findTask,download=c.args.download;
+    const lookups=[],downloads=[];
+    c.adapter.findTask=async taskId=>{
+      lookups.push(taskId);
+      const task=await find(taskId);
+      if(lookups.length===1)return task;
+      return {...task,successCount:changed?'2':task.successCount,fileUrl:task.fileUrl.replace('not-a-real-signature','refreshed-signature')};
+    };
+    c.args.download=async args=>{
+      downloads.push(args);
+      if(downloads.length===1)throw new AppError('RESULT_LINK_EXPIRED_OR_DENIED','fixture 403');
+      return download(args);
+    };
+    const coordinator=new Coordinator(c.args),submitted=await coordinator.run({phase:'submit'});
+    const collecting=coordinator.run({runId:submitted.id,phase:'collect'});
+    if(changed)await assert.rejects(()=>collecting,{code:'TASK_RESULT_CHANGED'});
+    else assert.equal((await collecting).status,'SUCCEEDED');
+    assert.deepEqual(lookups,['task123','task123']);
+    assert.equal(c.counts().submits,1);
+    assert.equal(downloads.length,changed?1:2);
+    if(!changed)assert.equal(downloads[0].object,downloads[1].object);
+  });
+}
+
 test('提交结果未知不可重放；正面受理已记录时可恢复同任务',async()=>{
   const c=await context();let calls=0;
   c.adapter.submitOnce=async()=>{calls++;throw new AppError('WORKER_RESPONSE_UNKNOWN','模拟已发送但响应丢失');};

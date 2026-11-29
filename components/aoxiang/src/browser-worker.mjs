@@ -48,7 +48,7 @@ process.on('message',async message=>{
       if(method==='observeLogin'){ui=await modules.open('D13',null,{force:true,observeCurrent:true});result={facts:bridge.facts,identity:modules.identity};}
       else if(method==='recheckLogin'){ui=await modules.open(modules.source||'D13',params.expectedIdentity,{force:true});result={facts:bridge.facts,identity:modules.identity};}
       else if(method==='verifyIdentity'){ui=await modules.open(modules.source||'D13',params.expected);result=await ui.verifyIdentity(params.expected);}
-      else if(method==='querySingle')result=await ui.querySingle(params.code??null,params.name);
+      else if(method==='querySingle')result=await ui.querySingle(params.code??null,params.name,modules.identity);
       else if(method==='warehouseOptions')result=await ui.warehouseOptions(params.term);
       else if(method==='inspect')result={...await ui.inspect(),selectorTitles:await ui.page.locator('.ant-select-tree-title').allTextContents(),observations:ui.observations.slice(-12)};
       else if(method==='prepareExport')result=await ui.prepareExport(params.expected);
@@ -66,7 +66,7 @@ process.on('message',async message=>{
       else if(method==='queryCreateOrders')result=await ui.queryCreateOrders(params);
       else if(method==='readPurchaseDetail')result=await ui.readPurchaseDetail(params);
       else if(method==='findTask'){
-        const t=await ui.findTask(params.taskId);result={taskId:String(t.taskId),taskStatus:t.taskStatus,code:t.code||t.taskCode,successCount:t.successCount,failCount:t.failCount,fileUrl:t.fileUrl,startTime:t.startTime,doneTime:t.doneTime};
+        const t=await ui.findTask(params.taskId,modules.identity);result={taskId:String(t.taskId),taskStatus:t.taskStatus,code:t.code||t.taskCode,successCount:t.successCount,failCount:t.failCount,fileUrl:t.fileUrl,startTime:t.startTime,doneTime:t.doneTime};
       }else throw Object.assign(new Error('未允许的浏览器操作'),{code:'UNKNOWN_WORKER_METHOD'});
     }
     if(['connect','observeLogin','recheckLogin','verifyIdentity'].includes(method))loginResult();

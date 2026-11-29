@@ -5,6 +5,23 @@ const LOGIN='/account/session/getLoginInfo';
 const QUERY='/saas/chain/plan/replenish/advice/query';
 const TASKS='/ebai/gei/task/list';
 const CREATE='/ebai/gei/create/export/task';
+const REPLENISH=SITE+'/#/replenish/list';
+const QUERY_RETRYABLE=new Set(['QUERY_SCOPE_MISMATCH','QUERY_REQUEST_MISSING','UI_ACTION_TIMEOUT','AMBIGUOUS_CONTROL','CONTROL_DISABLED','AMBIGUOUS_TARGET','TimeoutError']);
+
+function storeSelection({expected}={}){
+  const select=document.querySelector('#buyerWarehouseCodeList')?.closest('.ant-select');
+  if(!select)return null;
+  const names=[];
+  for(const tag of select.querySelectorAll('.ant-select-selection-item')){
+    const overflow=tag.closest('.ant-select-selection-overflow-item-rest');
+    if(overflow){
+      if(overflow.getBoundingClientRect().height&&getComputedStyle(overflow).opacity!=='0')names.push(null);
+      continue;
+    }
+    names.push((tag.querySelector('.ant-select-selection-item-content')||tag).textContent.trim());
+  }
+  return expected?names.length===expected.length&&names.every((name,index)=>name===expected[index]):names;
+}
 function identityDetails(error,phase,timeoutMs){
   const diagnostic=String(error.message||error).replace(/https?:\/\/[^\s]+/g,value=>{try{const u=new URL(value);return u.origin+u.pathname;}catch{return '[页面地址]';}}).slice(0,1800);
   return {phase,cause:error.name||'Error',timeout_ms:timeoutMs,diagnostic};
@@ -106,8 +123,8 @@ export class AoxiangUI {
   }
   async open(expected){
     await this.activate();
-    this.identity=null;this.lastIdentityError=null;
-    const target=SITE+'/#/replenish/list',navigation={waitUntil:'domcontentloaded',timeout:this.timeoutMs};
+    this.identity=null;this.lastIdentityError=null;this.loginReadUrl=null;this.lastQuery=null;
+    const target=REPLENISH,navigation={waitUntil:'domcontentloaded',timeout:this.timeoutMs};
     try{
       let sameDocument=false;
       try{const current=new URL(this.page?.url?.()||''),destination=new URL(target);sameDocument=current.origin===destination.origin&&current.pathname===destination.pathname&&current.search===destination.search;}catch{}
@@ -125,11 +142,20 @@ export class AoxiangUI {
     return this.identity;
   }
   async verifyIdentity(expected=this.identity){
-    await this.activate();
-    const known=expected;
-    this.identity=await this.identityAfter(()=>this.page.reload({waitUntil:'domcontentloaded',timeout:this.timeoutMs}));
-    if(known&&!sameIdentity(this.identity,known))fail('WRONG_IDENTITY','翱象账号/商家发生变化');
-    await this.page.locator('#buyerWarehouseCodeList').waitFor({state:'visible',timeout:this.timeoutMs});
+    if(this.page.url()!==REPLENISH||!this.loginReadUrl||!await this.page.locator('#buyerWarehouseCodeList').isVisible())
+      return this.open(expected);
+    // Reuse the authenticated GET observed at entry. The history dialog and
+    // current form remain intact while the account is checked.
+    const body=await this.page.evaluate(async ({url,timeout})=>{
+      try{
+        const response=await fetch(url,{credentials:'include',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(timeout)});
+        return response.ok?await response.text():null;
+      }catch{return null;}
+    },{url:this.loginReadUrl,timeout:this.timeoutMs}).catch(()=>null);
+    if(body===null||this.page.url()!==REPLENISH)return this.open(expected);
+    this.identity=null;
+    this.identity=identityFrom(parseResponse(body));
+    if(expected&&!sameIdentity(this.identity,expected))fail('WRONG_IDENTITY','翱象账号/商家发生变化');
     return this.identity;
   }
   async inspect(){
@@ -143,20 +169,21 @@ export class AoxiangUI {
         headers:container?[...container.querySelectorAll('thead th')].map(e=>e.innerText.trim()):[]};
     });
   }
-  async history({refresh=false}={}){
+  historyDialog(){return this.page.getByRole('dialog',{name:'历史记录',exact:true});}
+  firstHistoryPage(modal){return modal.locator('.ant-pagination-item-1:not(.ant-pagination-item-active)');}
+  async history({firstPage=true}={}){
     await this.activate();
     if(!this.identity)fail('WAIT_LOGIN','尚未核验翱象身份');
-    const modal=this.page.getByRole('dialog',{name:'历史记录',exact:true});
+    const modal=this.historyDialog();
+    if(!await modal.isVisible())return this.readHistoryPage(modal,this.page.locator('#suggestTable').getByRole('button',{name:'历史记录',exact:true}));
+    const first=this.firstHistoryPage(modal);
+    const count=firstPage?await first.count():0;
+    if(count>1)fail('AMBIGUOUS_CONTROL','历史记录第一页入口不唯一，未继续');
+    return this.readHistoryPage(modal,count===1?first:modal.getByRole('button',{name:'刷新列表',exact:true}));
+  }
+  async readHistoryPage(modal,control){
     const response=this.waitResponse(TASKS);
-    if(await modal.isVisible()){
-      // Refresh retains the current page. A prior missing-task search may have
-      // left the dialog at its last page, hiding newly accepted tasks on page 1.
-      const first=modal.locator('.ant-pagination-item-1:not(.ant-pagination-item-active)');
-      const count=await first.count();
-      if(count>1)fail('AMBIGUOUS_CONTROL','历史记录第一页入口不唯一，未继续');
-      await this.click(count===1?first:modal.getByRole('button',{name:'刷新列表',exact:true}));
-    }
-    else await this.click(this.page.locator('#suggestTable').getByRole('button',{name:'历史记录',exact:true}));
+    await this.click(control);
     const raw=await response;
     const j=parseResponse(await raw.text());
     if(j.success===false||j.status===false||!Array.isArray(j.data))fail('TASK_LIST_FAILED','未取得有效导出历史');
@@ -164,19 +191,26 @@ export class AoxiangUI {
     for(const t of j.data)this.taskCache.set(String(t.taskId),t);
     return {data:j.data,total:countValue(j.total,'历史任务数'),request:parseResponse(raw.request().postData()||'{}')};
   }
-  async findTask(taskId){
+  async findTask(taskId,expectedIdentity=this.identity){
     idValue(taskId,'任务ID');
-    let {data,total}=await this.history();let seen=data.length,pages=1;
+    await this.verifyIdentity(expectedIdentity);
+    let {data,total}=await this.history({firstPage:false});let seen=data.length,pages=1;
     let found=data.find(t=>String(t.taskId)===taskId);
-    const modal=this.page.getByRole('dialog',{name:'历史记录',exact:true});
+    const modal=this.historyDialog(),first=this.firstHistoryPage(modal);
+    // Check the open page first. If the task moved or is elsewhere, search from
+    // page one inside the same dialog so earlier pages cannot be missed.
+    if(!found&&await first.count()){
+      ({data,total}=await this.readHistoryPage(modal,first));
+      seen=data.length;found=data.find(t=>String(t.taskId)===taskId);
+    }
     while(!found&&seen<total&&pages<100){
       const next=modal.locator('.ant-pagination-next:not(.ant-pagination-disabled)');if(await next.count()!==1)break;
-      const r=this.waitResponse(TASKS);await this.click(next);const j=parseResponse(await(await r).text());
-      if(!Array.isArray(j.data)||!j.data.length)break;
-      pages++;seen+=j.data.length;for(const t of j.data)this.taskCache.set(String(t.taskId),t);
-      found=j.data.find(t=>String(t.taskId)===taskId);
+      ({data,total}=await this.readHistoryPage(modal,next));
+      if(!data.length)break;
+      pages++;seen+=data.length;found=data.find(t=>String(t.taskId)===taskId);
     }
     if(!found)fail('TASK_NOT_FOUND','历史记录中尚未定位原任务；不能据此重新提交',{taskId,pages,seen,total});
+    if(!sameIdentity(this.identity,expectedIdentity))fail('WRONG_IDENTITY','历史记录登录身份变化，保留原任务');
     return found;
   }
   async click(locator){await this.activate();return guardedClick(locator,this.timeoutMs);}
@@ -197,14 +231,53 @@ export class AoxiangUI {
       this.noticeGuardInstalled=true;
     }
   }
-  async querySingle(code,name){
+  async querySingle(code,name,expectedIdentity=this.identity){
     if(code!==null)idValue(code,'接收仓编码');if(typeof name!=='string'||!name)fail('TARGET_NAME_MISSING','请指定已核对的仓店名称');
-    await this.closeHistory();await this.verifyIdentity();
-    const reset=this.page.getByRole('button',{name:/^重\s*置$/});if(await reset.count()===1){
-      await this.click(reset);
-      await this.page.waitForFunction(()=>{const e=document.querySelector('#buyerWarehouseCodeList');return e&&[...e.closest('.ant-select').querySelectorAll('.ant-select-selection-item')].filter(n=>!n.closest('.ant-select-selection-overflow-item-rest')).length===0;},{},{timeout:this.timeoutMs});
+    this.lastQuery=null;
+    await this.verifyIdentity(expectedIdentity);
+    let firstFailure;
+    for(let attempt=0;;attempt++){
+      try{return await this.queryStore(code,name);}
+      catch(e){
+        const cause=e.code||e.name;
+        if(!QUERY_RETRYABLE.has(cause))throw e;
+        const detail={cause,...e.details};
+        if(attempt)fail('QUERY_NOT_DISPATCHED','门店筛选或查询重试后仍未核验通过，尚未提交导出；可沿原采集重试该店',
+          {name,expectedStoreCode:code,firstFailure,retryFailure:detail});
+        firstFailure=detail;
+        this.onPhase?.(name+'筛选或查询未核验通过，正在重新进入补货建议页，只重试查询一次');
+        await this.open(expectedIdentity);
+      }
     }
-    const input=this.page.locator('#buyerWarehouseCodeList');await input.waitFor({state:'visible'});await this.click(input);
+  }
+  async waitForStoreSelection(expected){
+    try{await this.page.waitForFunction(storeSelection,{expected},{timeout:Math.min(4000,this.timeoutMs)});}
+    catch(e){
+      if(e.name!=='TimeoutError')throw e;
+      fail('QUERY_SCOPE_MISMATCH','门店筛选未达到预期',{expectedStores:expected,actualStores:await this.page.evaluate(storeSelection)});
+    }
+  }
+  async filterButton(form,name){
+    const local=form.getByRole('button',{name});
+    return await local.count()?local:this.page.getByRole('button',{name});
+  }
+  async queryStore(code,name){
+    await this.closeHistory();
+    const input=this.page.locator('#buyerWarehouseCodeList');
+    await input.waitFor({state:'visible'});
+    const form=input.locator('xpath=ancestor::form[1]');
+    const reset=await this.filterButton(form,/^重\s*置$/);
+    if(await reset.count()===1)await this.click(reset);
+    else{
+      const selector=input.locator('xpath=ancestor::*[contains(concat(" ",normalize-space(@class)," ")," ant-select ")][1]');
+      const remove=selector.locator('.ant-select-selection-item-remove').filter({visible:true});
+      // Some layouts omit Reset. Use only the native remove controls in this
+      // selector, with the original number of values as the action bound.
+      const values=await this.page.evaluate(storeSelection);
+      for(let remaining=values?.length||0;remaining>0&&await remove.count();remaining--)await this.click(remove.first());
+    }
+    await this.waitForStoreSelection([]);
+    await this.click(input);
     // On a cold entry the selector's directory and the reset render can lag
     // behind the input. Wait for real native choices before applying the search.
     await input.fill('');await this.page.locator('.ant-select-tree-treenode').filter({visible:true}).first().waitFor({state:'visible',timeout:this.timeoutMs});
@@ -218,23 +291,35 @@ export class AoxiangUI {
     const check=node.locator('.ant-select-tree-checkbox');
     if(!(await check.getAttribute('class')||'').includes('checkbox-checked'))await this.click(check);
     await input.press('Escape');
-    await this.page.waitForFunction(name=>[...document.querySelectorAll('.ant-select-selection-item')].some(e=>e.textContent.includes(name)),name,{timeout:10000});
-    const all=this.page.getByRole('tab',{name:'全部商品',exact:true});if(await all.count()===1)await this.click(all);
-    // Bind to a request issued after the explicit query action. A response-only
-    // wait can accidentally consume a late reset/previous-warehouse response.
-    const sent=this.page.waitForRequest(r=>{if(!platformProfile.businessOrigins.includes(new URL(r.url()).origin)||!new URL(r.url()).pathname.endsWith(QUERY))return false;try{const a=parseResponse(r.postData()||'{}').buyerWarehouseCodeList;return Array.isArray(a)&&a.length===1&&(code===null||JSON.stringify(a)===JSON.stringify([code]));}catch{return false;}},{timeout:this.timeoutMs});sent.catch(()=>{});
-    await this.click(this.page.getByRole('button',{name:/^查\s*询$/}));
-    const nativeRequest=await sent,r=await bounded(nativeRequest.response(),this.timeoutMs,'QUERY_TIMEOUT','本次查询响应超时，未提交导出');if(!r)fail('QUERY_FAILED','本次查询请求没有取得响应');
-    const j=parseResponse(await r.text()),request=parseResponse(nativeRequest.postData()||'{}');
-    if(j.status!==true&&j.success!==true)fail('QUERY_FAILED','补货建议查询没有成功');
+    if(!await this.allProductsActive())await this.click(this.page.locator('#suggestTable').getByRole('tab',{name:'全部商品',exact:true}));
+    await this.waitForStoreSelection([name]);
+    // Capture the actual submitted scope, including a wrong one, before
+    // waiting for its response. No request is a different failure.
+    const sent=this.page.waitForRequest(r=>r.method()==='POST'&&this.isBusinessResponse(r,QUERY),{timeout:this.timeoutMs})
+      .catch(e=>{if(e.name!=='TimeoutError')throw e;fail('QUERY_REQUEST_MISSING','已点击查询，但页面没有发出补货建议查询；尚未提交导出');});
+    sent.catch(()=>{});
+    await this.click(await this.filterButton(form,/^查\s*询$/));
+    const nativeRequest=await sent;
+    let request;
+    try{request=parseResponse(nativeRequest.postData()||'{}');}catch{}
+    if(!request||typeof request!=='object'||Array.isArray(request))
+      fail('QUERY_SCOPE_MISMATCH','无法核验页面实际查询范围',{expectedStoreCode:code});
     const extras=Object.entries(request).filter(([k,v])=>!['buyerWarehouseCodeList','pageIndex','pageSize'].includes(k)&&v!==null&&v!==''&&v!==undefined&&!(Array.isArray(v)&&!v.length));
     if(code===null&&Array.isArray(request.buyerWarehouseCodeList)&&request.buyerWarehouseCodeList.length===1)code=idValue(request.buyerWarehouseCodeList[0]);
-    if(JSON.stringify(request.buyerWarehouseCodeList)!==JSON.stringify([code])||extras.length)fail('QUERY_SCOPE_MISMATCH','页面实际查询范围不是约定的单仓全部商品',{request,extras});
-    const tabs=await this.page.locator('#suggestTable .ant-tabs-tab-active').allTextContents();
-    if(!tabs.some(t=>t.trim()==='全部商品'))fail('QUERY_SCOPE_MISMATCH','未处于全部商品页签');
+    if(code===null||JSON.stringify(request.buyerWarehouseCodeList)!==JSON.stringify([code])||extras.length)
+      fail('QUERY_SCOPE_MISMATCH','页面实际查询范围不是约定的单仓全部商品',{expectedStoreCode:code,actualStoreCodes:request.buyerWarehouseCodeList,extraFilters:extras.map(([key])=>key)});
+    const r=await bounded(nativeRequest.response(),this.timeoutMs,'QUERY_TIMEOUT','本次查询响应超时，未提交导出');
+    if(!r)fail('QUERY_FAILED','本次查询请求没有取得响应');
+    const j=parseResponse(await r.text());
+    if(j.status!==true&&j.success!==true)fail('QUERY_FAILED','补货建议查询没有成功');
+    if(!await this.allProductsActive())fail('QUERY_SCOPE_MISMATCH','未处于全部商品页签');
     const total=countValue(j.total,'补货建议行数');
     this.lastQuery={warehouseCode:code,name,total,request,filterState:await this.readFilterState(),observedAt:new Date().toISOString(),identity:{...this.identity}};
     return this.lastQuery;
+  }
+  async allProductsActive(){
+    const tabs=await this.page.locator('#suggestTable .ant-tabs-tab-active').allTextContents();
+    return tabs.length===1&&tabs[0].trim()==='全部商品';
   }
   async warehouseOptions(term){
     await this.closeHistory();await this.activate();const input=this.page.locator('#buyerWarehouseCodeList');await this.click(input);await input.fill(term);
@@ -244,11 +329,9 @@ export class AoxiangUI {
   async preflightScope(expected){
     if(!this.lastQuery||this.lastQuery.warehouseCode!==expected.warehouseCode)fail('QUERY_REQUIRED','必须先核对本项查询范围');
     if(!sameIdentity(this.identity,expected.identity||this.lastQuery.identity))fail('WRONG_IDENTITY','身份不一致');
-    const tags=await this.page.locator('#buyerWarehouseCodeList').evaluate(e=>[...e.closest('.ant-select').querySelectorAll('.ant-select-selection-item')].filter(n=>!n.closest('.ant-select-selection-overflow-item-rest')).map(n=>n.textContent));
-    if(tags.length!==1||!tags[0].includes(expected.name))fail('QUERY_SCOPE_MISMATCH','页面仓点选择已变化，停止提交');
+    if(!await this.page.evaluate(storeSelection,{expected:[expected.name]}))fail('QUERY_SCOPE_MISMATCH','页面仓点选择已变化，停止提交');
     if(expected.filterState&&JSON.stringify(await this.readFilterState())!==JSON.stringify(expected.filterState))fail('QUERY_SCOPE_MISMATCH','查询后筛选表单发生变化，停止提交');
-    const tabs=await this.page.locator('#suggestTable .ant-tabs-tab-active').allTextContents();
-    if(!tabs.some(t=>t.trim()==='全部商品'))fail('QUERY_SCOPE_MISMATCH','全部商品页签已变化');
+    if(!await this.allProductsActive())fail('QUERY_SCOPE_MISMATCH','全部商品页签已变化');
   }
   async readFilterState(){return this.page.locator('#buyerWarehouseCodeList').evaluate(e=>{
     const form=e.closest('form');if(!form)throw Error('补货建议筛选表单结构发生变化');

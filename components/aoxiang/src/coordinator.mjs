@@ -172,14 +172,26 @@ export class Coordinator{
           if(String(task.taskId)!==attempt.taskId||!platform.exportCodes.includes(task.code||task.taskCode))fail('TASK_TYPE_MISMATCH','原任务号或导出类型不符，请核对原采集');
           if(countValue(task.failCount)!==0){attempt={...attempt,stage:'FAILED_CONFIRMED',taskSummary:{taskId:attempt.taskId,code:task.code||task.taskCode,successCount:countValue(task.successCount),failCount:countValue(task.failCount)}};this.state.putAttempt(attempt);fail('TASK_HAS_FAILURES','平台任务包含失败行，不能按完整文件发布');}
           attempt={...attempt,stage:'FINISHED',taskSummary:{taskId:attempt.taskId,code:task.code||task.taskCode,successCount:countValue(task.successCount),failCount:countValue(task.failCount)}};this.state.putAttempt(attempt);
-          const currentIdentity=await this.adapter.verifyIdentity(identity);if(!sameIdentity(currentIdentity,identity))fail('WRONG_IDENTITY','当前登录身份变化，保留原任务并停止');
-          task=await this.adapter.findTask(attempt.taskId);
+          // The history lookup validates the original account without leaving
+          // the dialog, and the finished row already carries the download URL.
           let object;const directory=await outputPath(this.binding.outputRoot,'.staging/'+run.id+'/placeholder');
           for(let retry=0;retry<2;retry++){
-            this.stopped();const u=new URL(task.fileUrl),currentObject=u.origin+u.pathname;
-            if(object&&currentObject!==object)fail('RESULT_OBJECT_CHANGED','刷新后结果对象变化，不能自动继续');object=currentObject;
-            try{downloaded=await this.download({fileUrl:task.fileUrl,taskId:attempt.taskId,object,allowedHosts:platform.downloadHosts,directory:path.dirname(directory),signal:this.signal,timeoutMs:this.config.resourceLimits.downloadTimeoutMs,maxBytes:this.config.resourceLimits.maxCompressedFileBytes});break;}
-            catch(e){if(e.code!=='RESULT_LINK_EXPIRED_OR_DENIED'||retry)throw e;task=await this.adapter.findTask(attempt.taskId);}
+            this.stopped();
+            try{
+              if(!task.fileUrl)fail('RESULT_LINK_EXPIRED_OR_DENIED','平台已完成，历史记录尚未返回结果链接');
+              const url=new URL(task.fileUrl),currentObject=url.origin+url.pathname;
+              if(object&&currentObject!==object)fail('RESULT_OBJECT_CHANGED','刷新后结果对象变化，不能自动继续');
+              object=currentObject;
+              downloaded=await this.download({fileUrl:task.fileUrl,taskId:attempt.taskId,object,allowedHosts:platform.downloadHosts,directory:path.dirname(directory),signal:this.signal,timeoutMs:this.config.resourceLimits.downloadTimeoutMs,maxBytes:this.config.resourceLimits.maxCompressedFileBytes});
+              break;
+            }catch(e){
+              if(e.code!=='RESULT_LINK_EXPIRED_OR_DENIED'||retry)throw e;
+              task=await this.adapter.findTask(attempt.taskId);
+              const summary=attempt.taskSummary;
+              if(String(task.taskId)!==summary.taskId||(task.code||task.taskCode)!==summary.code||
+                task.taskStatus!=='FINISHED'||countValue(task.successCount)!==summary.successCount||countValue(task.failCount)!==summary.failCount)
+                fail('TASK_RESULT_CHANGED','刷新后原任务状态或行数变化，保留原任务待核',{taskId:attempt.taskId});
+            }
           }
           attempt={...attempt,stage:'DOWNLOADED',downloaded};this.state.putAttempt(attempt);
         }
