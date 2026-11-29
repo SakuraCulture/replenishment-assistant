@@ -4,6 +4,7 @@ from decimal import Decimal
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import traceback
 from types import SimpleNamespace
@@ -166,6 +167,42 @@ def start_smoke(app, win, args):
         assert tested == [True], tested
         checks.append('自动下单任务可叠加筛选仓库、状态和单号，筛选外勾选不参与当前操作，刷新保留条件')
 
+    def allocate_with_busy_commit():
+        from workbench_writer import Writer
+
+        original_commit = Writer.commit
+        busy_writer = None
+        native_errors = []
+        same_transaction_committed = False
+
+        def commit_with_reader(writer):
+            nonlocal busy_writer, same_transaction_committed
+            operation = getattr(writer, '_workbench_timing', {}).get('operation')
+            if operation == 'jst.allocation' and busy_writer is None:
+                busy_writer = writer
+                with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True)) as reader:
+                    reader.execute('BEGIN')
+                    reader.execute('SELECT count(*) FROM jst_batch_members').fetchone()
+                    try:
+                        return original_commit(writer)
+                    except sqlite3.OperationalError as exc:
+                        assert writer.in_transaction
+                        native_errors.append(exc.sqlite_errorcode)
+                        raise
+            result = original_commit(writer)
+            if writer is busy_writer:
+                same_transaction_committed = True
+            return result
+
+        Writer.commit = commit_with_reader
+        try:
+            enter('聚水潭导入单', 'jst', allocate_page)
+        finally:
+            Writer.commit = original_commit
+        assert native_errors == [sqlite3.SQLITE_BUSY] and same_transaction_committed
+        checks.append('真实 SQLite 读事务挡住分配提交。读锁释放后在原事务提交，双仓分配各保存一次')
+        return {'native_error_codes':native_errors, 'same_transaction_committed':same_transaction_committed}
+
     def enter(label, stage, handle):
         errors = []
         entered = False
@@ -284,7 +321,7 @@ def start_smoke(app, win, args):
                     report['packaged_component_started'] = True
                 finally:
                     assert client.close()
-                enter('聚水潭导入单', 'jst', allocate_page)
+                report['allocation_busy_commit'] = allocate_with_busy_commit()
                 enter('聚水潭导入单', 'jst', order_filters_page)
                 refreshes = [call[1][0] for call in port.calls if call[0] == 'sync.start']
                 assert sorted(refreshes) == sorted(expected)

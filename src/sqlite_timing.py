@@ -62,7 +62,8 @@ class Connection(sqlite3.Connection):
         if self._file:
             record(dict(file=str(self._file), file_id=self._identity, pid=os.getpid(),
                         request=request, submitted_ns=submitted, queue_ns=queue, locked_ns=locked,
-                        commit_started_ns=commit_started, finished_ns=finished, outcome=state, changed=changed))
+                        commit_started_ns=commit_started, finished_ns=finished, outcome=state, changed=changed,
+                        **getattr(self, '_workbench_timing', {})))
 
     def _call(self, func, sql, *params):
         parts = sql.lstrip().split(None, 1)

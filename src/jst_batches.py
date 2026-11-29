@@ -74,7 +74,7 @@ def release_unfinished(path, groups, progress=lambda _:None, cancel=None):
     if not groups: return 0
     heads = [m['head'] for g in groups for m in g['selected']]
     storage_chunks.backup_before_write(Path(path),progress)
-    with transaction(path,cancel) as db:
+    with transaction(path,cancel,operation='jst.batch_control',progress=progress) as db:
         # Recheck the whole displayed scope after obtaining the write lock.
         # A late commit, pause, deletion or replacement requires a fresh review.
         if _unfinished(db,heads,cancel) != groups:
@@ -212,7 +212,7 @@ def register(path, plan, progress=lambda _:None, cancel=None):
     with ExitStack() as locks:
         for wh in wc.WAREHOUSES:
             if wh in versions:locks.enter_context(acquire(catalog_repository.folder,wh,cancel))
-        db=locks.enter_context(transaction(path,cancel))
+        db=locks.enter_context(transaction(path,cancel,operation='jst.batch_register',progress=progress))
         schema(db)
         previous = db.execute('SELECT payload,digest FROM jst_batches WHERE batch_id=?', (spec['batch_id'],)).fetchone()
         if previous:
@@ -298,7 +298,7 @@ def supersede_members(db, head, batch_id, *, reason='本仓单已按最新库存
 
 
 def pause(path, batch_id, progress=lambda _:None, cancel=None):
-    with transaction(path,cancel) as db:
+    with transaction(path,cancel,operation='jst.batch_control',progress=progress) as db:
         db.execute("UPDATE jst_batches SET status='paused',epoch=epoch+1 WHERE batch_id=? AND status IN ('active','paused')",(batch_id,))
 
 
@@ -306,7 +306,7 @@ def cancel_unfinished(path,batch_id,reason,progress=lambda _:None,cancel=None):
     """Cancel only pending work; generated/locked results remain available."""
     if not reason.strip():raise ValueError('请填写撤销原因')
     storage_chunks.backup_before_write(Path(path),progress)
-    with transaction(path,cancel) as db:
+    with transaction(path,cancel,operation='jst.batch_control',progress=progress) as db:
         c=context(db,batch_id,load_stock=False);n=0
         for m in c['members']:
             checkpoint(cancel)
@@ -413,7 +413,7 @@ def deleting_orders(db, selection, cancel=None, *, executed=()):
 def activate(path, plan, progress=lambda _:None, cancel=None):
     """Explicit resume only; return a preview bound to the new control epoch."""
     out = copy.deepcopy(plan); v = out['payload']; bid = v['batch_id']
-    with transaction(path,cancel) as db:
+    with transaction(path,cancel,operation='jst.batch_control',progress=progress) as db:
         c = context(db,bid,load_stock=False)
         if c['epoch'] != v['batch_epoch']: raise wr.Conflict('批次状态已变化，请重新核对')
         for wh,expected in v['states'].items():
@@ -433,7 +433,7 @@ def execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=None
         # Registration may have committed before cancellation. Persist the stop
         # so a later timer/restart cannot consume this batch unexpectedly.
         try:
-            with transaction(path) as db:
+            with transaction(path,operation='jst.batch_control') as db:
                 if exists(db):
                     changed=db.execute("UPDATE jst_batches SET status='paused',epoch=epoch+1 WHERE batch_id=? AND status='active' AND epoch IN (?,?)",(bid,plan['payload'].get('batch_epoch',0),plan['payload'].get('batch_epoch',0)+1)).rowcount
                     if changed:_restore_switch(db,bid,plan['payload']['runid'])
@@ -455,7 +455,7 @@ def _execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=Non
     receipt['batch_id']=bid
     receipt['commit_state']='partial' if receipt['errors'] or receipt['cancelled'] else 'committed'
     try:
-        with transaction(path) as db:
+        with transaction(path,operation='jst.batch_control') as db:
             # Do not overwrite a newer user's pause/activation decision.
             c = db.execute('SELECT epoch FROM jst_batches WHERE batch_id=?',(bid,)).fetchone()
             if c and c[0] == prepared['payload']['batch_epoch']:
@@ -473,7 +473,7 @@ def _execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=Non
 
 def recover_batch(path,batch_id,progress=lambda _:None,cancel=None):
     """Read committed member facts and repair control metadata, never allocate."""
-    with transaction(path,cancel) as db:
+    with transaction(path,cancel,operation='jst.batch_recover',progress=progress) as db:
         c=context(db,batch_id,load_stock=False)
         generated=[];zero=[];pending=[];errors=[]
         for m in c['members']:

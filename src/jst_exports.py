@@ -14,7 +14,7 @@ import jst_order_store as orders
 from jst_order_guards import require_generation, require_generation_basis, upstream_stamp
 from work_repository import Conflict, read_connection
 from runtime_support import checkpoint, Cancelled
-from sqlite_write import begin
+from sqlite_write import CommitBusy
 from export_progress import RowProgress
 
 
@@ -112,12 +112,12 @@ def export(path, gids, folder, progress=lambda _:None, cancel=None,*,historical=
             with open(tmp,'rb') as stream:sha=hashlib.file_digest(stream,'sha256').hexdigest()
             try:
                 from workbench_writer import transaction
-                with transaction(path,cancel) as db:
+                with transaction(path,cancel,operation='jst.export_receipt',progress=progress) as db:
                     _publish(db,p,proofs[gid],tmp,target,expected_target,historical,cancel)
                     tmp=None
                     result['files'].append({'gid':gid,'path':str(target),'sha256':sha})
                     orders.event(db,p['head'],'导出聚水潭订单',{'gid':gid,'path':str(target),'sha256':sha,**({'historical':True} if historical else {})})
-            except sqlite3.Error as exc:
+            except (sqlite3.Error, CommitBusy) as exc:
                 if tmp is not None:raise
                 import logging
                 message=f'文件已完成，但导出日志未保存：{target}；{exc}'

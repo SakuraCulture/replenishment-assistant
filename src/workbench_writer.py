@@ -1,10 +1,14 @@
 """Explicit, format-checked writer for backported workbench transactions."""
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
+import logging
 import sqlite3
+import threading
+import time
 
-from sqlite_identity import canonical
+from catalog_write_lock import FileLockBusy, lock_file
+from sqlite_identity import canonical, host_folder, identity
 from sqlite_timing import Connection, attach
-from sqlite_write import begin
+from sqlite_write import BUSY_WAIT, CommitBusy, begin, commit, is_busy
 from work_repository import Conflict
 
 
@@ -72,7 +76,46 @@ def activate(db, *, workflow=False):
 
 
 @contextmanager
-def transaction(path, cancel=None, *, timeout=.1, create=False):
-    with closing(connect(path, timeout=timeout, create=create)) as db, db:
-        begin(db, cancel)
-        yield db
+def transaction(path, cancel=None, *, timeout=.1, create=False, operation=None, progress=None):
+    def sqlite_wait(phase, exc):
+        timing.setdefault('sqlite_busy', {}).setdefault(phase, getattr(exc, 'sqlite_errorcode', None))
+        if progress is not None:
+            progress('资料库暂忙，正在等待'+('提交本单' if phase=='COMMIT' else '写入'))
+
+    turn = nullcontext()
+    timing = {}
+    phase = 'queue'
+    if operation:
+        path = canonical(path, create=create)
+        key = identity(path)[0]
+        timing.update(operation=operation, thread_id=threading.get_ident(), writer_queued_ns=time.time_ns())
+        lock = host_folder()/'workbench-write-locks'/(key+'.lock')
+        turn = lock_file(lock, cancel, timeout=BUSY_WAIT,
+                         on_wait=(lambda: progress('正在等待同一资料库的前序写入')) if progress is not None else None)
+    try:
+        with turn:
+            phase = 'connect'
+            if operation:
+                timing['writer_turn_ns'] = time.time_ns()
+            with closing(connect(path, timeout=timeout, create=create)) as db, db:
+                if operation:
+                    db._workbench_timing = timing
+                try:
+                    phase = 'BEGIN'
+                    begin(db, cancel, on_wait=(lambda exc: sqlite_wait('BEGIN', exc)) if operation else None)
+                    phase = 'SQL'
+                    yield db
+                    if operation and db.in_transaction:
+                        phase = 'COMMIT'
+                        # The caller has crossed its final cancellation checkpoint.
+                        commit(db, None, on_wait=lambda exc: sqlite_wait('COMMIT', exc))
+                except sqlite3.OperationalError as exc:
+                    if operation and is_busy(exc):
+                        timing.setdefault('sqlite_busy', {}).setdefault(phase, getattr(exc, 'sqlite_errorcode', None))
+                    raise
+    except (sqlite3.OperationalError, CommitBusy, FileLockBusy) as exc:
+        if operation and (is_busy(exc) or isinstance(exc, (CommitBusy, FileLockBusy))):
+            cause = exc.__cause__ or exc
+            logging.getLogger(__name__).info('workbench busy op=%s phase=%s code=%s', operation, phase,
+                                              getattr(cause, 'sqlite_errorcode', None))
+        raise

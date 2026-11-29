@@ -1,9 +1,13 @@
 """Portable batch stock contract; all data generated in isolated SQLite/Excel."""
 import copy
 import sqlite3
+import subprocess
+import sys
 import threading
+import time
 import unittest
 from contextlib import closing
+from pathlib import Path
 from unittest.mock import patch
 from decimal import Decimal
 
@@ -164,6 +168,93 @@ class Batches(unittest.TestCase):
             self.assertEqual(db.execute('SELECT count(*) FROM jst_steps').fetchone()[0], 29)
         replay = b.continue_batch(self.path, result['batch_id'])
         self.assertEqual(replay['generated'], saved)
+
+    def test_commit_timeouts_retry_then_keep_original_batch_receipts(self):
+        heads = [self.h, self.f.second_store(), self.f.second_store('V', '第三店')]
+        preview = b.preview_new(self.path, heads, {'河北仓': fixture.catalog(stock=180)}, manual_order=True)
+        original_commit = Writer.commit
+        saved = []
+        busy = []
+        faults = {1:1, 2:2}
+
+        def report(update):
+            if event := getattr(update, 'business_event', None):
+                saved.append(event['gid'])
+
+        def commit_with_reader(writer):
+            index = len(saved)
+            if getattr(writer, '_workbench_timing', {}).get('operation') != 'jst.allocation' or not faults.get(index):
+                return original_commit(writer)
+            faults[index] -= 1
+            with closing(sqlite3.connect(self.path)) as reader:
+                reader.execute('BEGIN')
+                reader.execute('SELECT count(*) FROM jst_batch_members').fetchone()
+                try:
+                    return original_commit(writer)
+                except sqlite3.OperationalError as exc:
+                    busy.append((index,exc.sqlite_errorcode))
+                    raise
+
+        with patch('sqlite_write.BUSY_WAIT',0), patch.object(Writer,'commit',commit_with_reader):
+            partial = b.execute(self.path,preview,progress=report)
+        self.assertEqual(busy,[(1,sqlite3.SQLITE_BUSY),(2,sqlite3.SQLITE_BUSY),(2,sqlite3.SQLITE_BUSY)])
+        self.assertEqual(len(saved),2)
+        self.assertEqual(partial['generated'],saved)
+        self.assertEqual(partial['commit_state'],'partial')
+        self.assertIn('请继续原批',partial['errors'][0]['error'])
+        self.assertEqual(self.balance(partial['batch_id']),60)
+        resumed = b.continue_batch(self.path,partial['batch_id'])
+        self.assertEqual(resumed['batch_id'],partial['batch_id'])
+        self.assertEqual(len(resumed['generated']),1)
+        self.assertEqual(j.get(self.path,resumed['generated'][0])['summary']['quantity'],'60')
+        self.assertEqual(b.recover_batch(self.path,partial['batch_id'])['generated'],saved+resumed['generated'])
+        self.assertEqual(self.balance(partial['batch_id']),0)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM jst_steps').fetchone(),(3,))
+
+    def test_export_receipt_waits_for_a_separate_process_on_the_same_file(self):
+        allocation = b.execute(self.path,self.new())
+        gid, = allocation['generated']
+        ready = self.path.parent/'writer-ready'
+        release = self.path.parent/'writer-release'
+        code = '''import sys,time
+from pathlib import Path
+from catalog_write_lock import lock_file
+from sqlite_identity import host_folder,identity
+db,ready,release=map(Path,sys.argv[1:])
+with lock_file(host_folder()/'workbench-write-locks'/(identity(db)[0]+'.lock')):
+    ready.touch()
+    deadline=time.monotonic()+10
+    while not release.exists() and time.monotonic()<deadline:
+        time.sleep(.02)
+    assert release.exists()
+'''
+        child = subprocess.Popen([sys.executable,'-c',code,str(self.path),str(ready),str(release)],
+                                 cwd=Path(wr.__file__).resolve().parent,
+                                 creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        waits = []
+        def report(update):
+            if '等待同一资料库' in str(update):
+                waits.append(str(update))
+                release.touch()
+        try:
+            deadline = time.monotonic()+5
+            while not ready.exists() and child.poll() is None and time.monotonic()<deadline:
+                time.sleep(.02)
+            self.assertTrue(ready.exists())
+            receipt = ex.export_checked(self.path,[gid],self.path.parent/'queue-exports',progress=report)
+            self.assertEqual(len(waits),1)
+            self.assertEqual([row['gid'] for row in receipt['files']],[gid])
+            self.assertFalse(receipt['remaining'])
+            self.assertEqual(child.wait(timeout=4),0)
+        finally:
+            release.touch()
+            if child.poll() is None:
+                try:
+                    child.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=4)
 
     def test_old_queued_task_requires_explicit_batch(self):
         import jst_tasks

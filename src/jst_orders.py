@@ -3,6 +3,7 @@
 All new tables are additive. Signed/returned/model quantities are never rewritten.
 New warehouse stock already includes orders locked BEFORE that refresh.
 """
+from collections import deque
 import copy
 import hashlib
 import sqlite3
@@ -18,12 +19,13 @@ import warehouse_catalog
 import storage_chunks
 import jst_allocation as allocation
 import material_stock
+from catalog_write_lock import FileLockBusy
 from daily_order_rounds import allocation_basis, clear_allocation, publish_allocation
 from runtime_support import checkpoint, CommitProgress, Cancelled
 from export_progress import RowProgress
 from jst_order_guards import allocation_gate, guard_payment, guard_resign, saved_execution_reason
 from jst_order_store import active, allocation_round, baseline, decode, digest, event, exists, get, locked, record_allocation_round, schema, state
-from sqlite_write import commit as commit_sqlite
+from sqlite_write import CommitBusy, is_busy
 from workbench_writer import connect as writer, transaction
 
 
@@ -318,6 +320,7 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
     storage_chunks.backup_before_write(Path(path),progress); checkpoint(cancel)
     result={'generated':[], 'skipped':v['skipped'], 'zero':[], 'cancelled':False, 'errors':[]}; expected={w:tuple(s) for w,s in v['states'].items()}
     groups=[v['plans']] if v['correction'] else [[p] for p in v['plans']]
+    waiting=deque((group,True) for group in groups)
     # Canonical run facts are independent of each order's transaction. Reuse
     # the exact text while the latest deletion scope is identical, retaining
     # only one encoding (not an unbounded cache of large batch snapshots).
@@ -327,16 +330,22 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
     run_removed=frozenset()
     blocked=set()
     catalog_check=warehouse_catalog.CatalogRevisionCheck(Path(path).parent)
-    for group in groups:
+    while waiting:
+        initial_group, may_retry=waiting.popleft()
+        group=initial_group
         if not group:continue
         whs={p['head']['warehouse'] for p in group}
         if whs & blocked:
             result['errors'].append({'orders':[p['head']['number'] for p in group],'error':'前序提交失败，该仓剩余任务未提交'});continue
+        before=dict(expected)
+        generated_before, zero_before=len(result['generated']), len(result['zero'])
+        committed=False
         try:
             checkpoint(cancel)
             # Catalog locks precede the DB lock, matching warehouse maintenance.
             # Parse/validate at most once, before opening the write transaction.
-            with catalog_check.guard(any(p.get('admission') for p in group),cancel) as catalog_revisions, transaction(path,cancel) as db:
+            with catalog_check.guard(any(p.get('admission') for p in group),cancel) as catalog_revisions, \
+                    transaction(path,cancel,operation='jst.allocation',progress=progress) as db:
                 schema(db)
                 from deletion_barrier import has
                 removed={r[0] for r in db.execute('SELECT oid FROM deleted_order_tokens')} if has(db,'deleted_order_tokens') else set()
@@ -392,10 +401,9 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
                 db.execute('INSERT OR IGNORE INTO jst_runs VALUES(?,?,?,?)',(v['runid'],wr.now(),run_raw,run_digest))
                 if catalog_revisions is not None:catalog_check.verify()
                 checkpoint(cancel);progress(CommitProgress(True))
-                # Honor cancellation before this boundary and between orders.
-                commit_sqlite(db, cancel=None)
-                # Advance only our own transaction; never adopt a concurrent refresh after COMMIT.
-                for w in whs:expected[w]=(expected[w][0],expected[w][1]+1)
+            committed=True
+            # Advance only our own transaction; never adopt a concurrent refresh after COMMIT.
+            for w in whs:expected[w]=(expected[w][0],expected[w][1]+1)
             progress(CommitProgress(False))
             for p in group:
                 (result['generated'] if p['summary']['positive'] else result['zero']).append(p['gid'] if p['summary']['positive'] else p['head']['number'])
@@ -405,7 +413,17 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
         except Cancelled:
             result['cancelled']=True;break
         except Exception as exc:
-            blocked.update(whs);result['errors'].append({'orders':[p['head']['number'] for p in group],'error':str(exc)})
+            busy=not committed and (is_busy(exc) or isinstance(exc,(CommitBusy,FileLockBusy)))
+            if busy and may_retry:
+                expected=before
+                del result['generated'][generated_before:]
+                del result['zero'][zero_before:]
+                waiting.appendleft((initial_group,False))
+                progress('资料库仍在忙，已保留前序结果，正在沿原批继续当前仓单')
+                continue
+            blocked.update(whs)
+            reason='资料库写入等待超时，请继续原批未完成任务' if busy else str(exc)
+            result['errors'].append({'orders':[p['head']['number'] for p in group],'error':reason})
         finally:
             progress(CommitProgress(False))
     if result['cancelled'] or result['errors']:

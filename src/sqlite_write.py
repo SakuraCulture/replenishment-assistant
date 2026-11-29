@@ -5,27 +5,49 @@ import time
 from runtime_support import checkpoint
 
 
-def begin(db, cancel,*,deadline=None):
+BUSY_WAIT = 10.0
+
+
+class CommitBusy(TimeoutError):
+    """COMMIT stayed busy while the original transaction was still open."""
+
+
+def is_busy(exc):
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, 'sqlite_errorcode', None)
+    return (code & 255) == sqlite3.SQLITE_BUSY if isinstance(code, int) else str(exc).lower() == 'database is locked'
+
+
+def begin(db, cancel,*,deadline=None,on_wait=None):
     start = time.monotonic()
-    end=min(start+10,deadline) if deadline is not None else start+10
+    end=min(start+BUSY_WAIT,deadline) if deadline is not None else start+BUSY_WAIT
     while True:
         checkpoint(cancel)
         try: db.execute('BEGIN IMMEDIATE'); checkpoint(cancel); return
         except sqlite3.OperationalError as exc:
-            if 'locked' not in str(exc).lower() or time.monotonic() > end: raise
+            if 'locked' not in str(exc).lower(): raise
+            if on_wait is not None:
+                on_wait(exc)
+                on_wait = None
+            if time.monotonic() >= end: raise
+            time.sleep(.025)
 
 
-def commit(db, cancel):
+def commit(db, cancel, *, on_wait=None):
     """Retry a busy COMMIT on the same transaction without replaying writes."""
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + BUSY_WAIT
     while True:
         checkpoint(cancel)
         try:
             db.commit()
             return
         except sqlite3.OperationalError as exc:
-            if getattr(exc, 'sqlite_errorcode', 0) & 255 != sqlite3.SQLITE_BUSY or not db.in_transaction:
+            if not is_busy(exc) or not db.in_transaction:
                 raise
+            if on_wait is not None:
+                on_wait(exc)
+                on_wait = None
             if time.monotonic() >= deadline:
-                raise TimeoutError('本地资料仍在读取，本次核对结果尚未保存。请稍后重试。') from exc
+                raise CommitBusy('本地资料仍在读取，本次核对结果尚未保存。请稍后重试。') from exc
             time.sleep(.025)
