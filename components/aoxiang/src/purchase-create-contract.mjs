@@ -3,6 +3,7 @@ import {canonical,sha256,fail,countValue,businessDate} from './common.mjs';
 
 export const IMPORT_CODE='SAAS-CHAIN-PLAN-QZC-SUPPLY-PURCHASE-ORDER-MULTI-UNIT-IMPORT-V2';
 export const PURCHASE_DETAIL_SOURCE='PURCHASE_DETAIL';
+export const PURCHASE_LIST_SOURCE='PURCHASE_LIST';
 export const taskPattern=new RegExp('^GEI@'+IMPORT_CODE+'@\\d{12}@\\d+$');
 const hash=/^[a-f0-9]{64}$/;
 const text=(v,max=256)=>typeof v==='string'&&v.length>0&&v.length<=max&&v===v.trim()&&!/[\x00-\x1f]/.test(v);
@@ -79,9 +80,17 @@ export function checkCreatedPurchase(p,receipt,e,{originalUnits}={}){
   // or a released reservation. The native main AND every SKU must prove it.
   if(e.listingStatus!==undefined&&((status==='待提交')!==(e.listingStatus==='0')))fail('PURCHASE_STATUS_CHANGED','采购查询状态与原生核对文件状态不同，请继续核对原单',{listingStatus:e.listingStatus,nativeStatus:status});
   const detailPage=e.proofSource===PURCHASE_DETAIL_SOURCE;
-  if(detailPage){
+  const listPage=e.proofSource===PURCHASE_LIST_SOURCE;
+  if(detailPage||listPage){
     if(status!=='待提交'||e.listingStatus!=='0')fail('PURCHASE_STATUS_CHANGED','页面核验仅适用于待提交的原采购单');
     dateBounds(e.createdDay,e.createdDay);
+  }
+  if(listPage){
+    if(originalUnits!==undefined)fail('PURCHASE_DETAIL_MISMATCH','逐商品单位核对需要原采购商品明细');
+    const orderId=checkPurchaseMain(p,e,{status,requireNote:true});
+    requireProofFiles(e,[PURCHASE_LIST_SOURCE]);
+    return {orderId,status,taskId:receipt.taskId,files:e.files,verifiedAt:e.observedAt,
+      method:'known_import_task_and_purchase_list',proofSource:PURCHASE_LIST_SOURCE,createdDay:e.createdDay};
   }
   checkNativePurchase(p,e,{status,requireNote:true,detailPage});
   const unitDifferences=[];
@@ -99,8 +108,7 @@ export function checkCreatedPurchase(p,receipt,e,{originalUnits}={}){
     ...(unitDifferences.length?{unitDifferences}:{})};
 }
 
-// Both automatic and operator-confirmed associations share the same per-SKU checks.
-export function checkNativePurchase(p,e,{status,requireNote,detailPage=false}){
+function checkPurchaseMain(p,e,{status,requireNote}){
   if(!e||canonical(e.identity)!==canonical(p.identity)||!text(status))fail('PURCHASE_CREATED_MISMATCH','采购单身份或状态缺失');
   if(!Array.isArray(e.candidates)||e.candidates.length!==1)fail('PURCHASE_NOT_UNIQUE','未唯一定位新采购单；意外多单或缺单只待核，不重传');
   const m=e.main,id=e.candidates[0];
@@ -108,6 +116,16 @@ export function checkNativePurchase(p,e,{status,requireNote,detailPage=false}){
     orderId:id,store:m?.store,expectedStore:p.basis.store,warehouse:p.basis.warehouse,supplier:m?.supplier,expectedSupplier:p.supplierCode,status:m?.status});
   if((requireNote&&m.marker!==p.note)||decimal(m.quantity)!==decimal(p.totalQuantity)||decimal(m.amount)!==decimal(p.totalAmount)||purchaseSkuCount(m.skuCount)!==p.rows.length)fail('PURCHASE_CREATED_MISMATCH','采购主单来源、数量或金额与付款依据不符',{
     orderId:id,sourceMatched:m.marker===p.note,quantity:m.quantity,expectedQuantity:p.totalQuantity,amount:m.amount,expectedAmount:p.totalAmount,skuCount:m.skuCount,expectedSkuCount:p.rows.length});
+  return id;
+}
+
+function requireProofFiles(e,sources){
+  if(!Array.isArray(e.files)||e.files.length!==sources.length||e.files.some((f,i)=>
+    f?.source!==sources[i]||!hash.test(f.sha256||'')||!text(f.file,2048)))fail('PURCHASE_PROOF_MISSING','缺少已验收的采购核验凭据');
+}
+
+export function checkNativePurchase(p,e,{status,requireNote,detailPage=false}){
+  const id=checkPurchaseMain(p,e,{status,requireNote});
   if(!Array.isArray(e.rows))fail('PURCHASE_DETAIL_MISMATCH','采购商品明细缺失');
   const expected=new Map(p.rows.map(r=>[r.sku,r])),seen=new Set();
   for(const r of e.rows){
@@ -119,9 +137,7 @@ export function checkNativePurchase(p,e,{status,requireNote,detailPage=false}){
   }
   if(seen.size!==expected.size)fail('PURCHASE_DETAIL_MISMATCH','采购商品明细覆盖不完整，缺少 '+(expected.size-seen.size)+' 行',{
     missing:[...expected.keys()].filter(sku=>!seen.has(sku)).slice(0,30),actualRows:seen.size,expectedRows:expected.size});
-  const requiredFiles=detailPage?[PURCHASE_DETAIL_SOURCE]:['D16','D17'];
-  if(!Array.isArray(e.files)||e.files.length!==requiredFiles.length||e.files.some((f,i)=>
-    f?.source!==requiredFiles[i]||!hash.test(f.sha256||'')||!text(f.file,2048)))fail('PURCHASE_PROOF_MISSING','缺少已验收的采购主单及商品依据');
+  requireProofFiles(e,detailPage?[PURCHASE_DETAIL_SOURCE]:['D16','D17']);
   return true;
 }
 

@@ -11,12 +11,13 @@ import {validateWorkbook} from './workbook-validator.mjs';
 import {importResult,importSettled,sameImportResult,requireCompletedImport} from './purchase-import-result.mjs';
 import {checkHostDispatch,abortHostDispatch} from './purchase-host-guard.mjs';
 import {errorInfo} from './machine-runtime.mjs';
-import {checkCreatedPurchase,PURCHASE_DETAIL_SOURCE} from './purchase-create-contract.mjs';
-import {evidenceFromPurchaseDetail} from './purchase-detail-proof.mjs';
+import {checkCreatedPurchase,PURCHASE_LIST_SOURCE} from './purchase-create-contract.mjs';
+import {evidenceFromPurchaseDetail,evidenceFromPurchaseList} from './purchase-detail-proof.mjs';
 
 const TRANSIENT_READS=new Set(['IDENTITY_RESPONSE_TIMEOUT','PURCHASE_QUERY_TIMEOUT','TASK_LIST_TIMEOUT','TASK_NOT_FOUND','DOWNLOAD_TIMEOUT']);
 const USE_NATIVE_FILES=new Set(['PURCHASE_DETAIL_PAGE_UNAVAILABLE','PURCHASE_VERIFY_TIMEOUT','PURCHASE_CREATED_MISMATCH',
   'PURCHASE_DETAIL_MISMATCH','PURCHASE_DECIMAL','INVALID_COUNT','PURCHASE_SKU_COUNT']);
+const LIST_INCOMPLETE=new Set([...USE_NATIVE_FILES,'PURCHASE_LIST_PROOF_INCOMPLETE']);
 
 export async function retryPurchaseRead(stage,action,{signal,progress=()=>{},backoff=[400,1200]}={}){
   for(let attempt=0;;attempt++){
@@ -91,7 +92,24 @@ export class PurchaseCreateService{
     try{return await adapter.uploadPurchaseOnce({intent:p,baseline});}
     finally{if(adapter.beforePurchaseImport===guard)adapter.beforePurchaseImport=null;}
   }
-  async observe(p,receipt,{signal,retryMainRunId=null,verifyOnly=false}){
+  browserProof(p,receipt,observation){
+    const source=observation.proofSource;
+    const directory=source===PURCHASE_LIST_SOURCE?'purchase-list-proofs':'purchase-detail-proofs';
+    const sha=sha256(JSON.stringify(observation,null,2)+'\n');
+    const file=path.join(this.state.root,directory,sha256(p.id),sha+'.json');
+    const proof={...observation,files:[{source,file,sha256:sha}]};
+    checkCreatedPurchase(p,receipt,proof);
+    return proof;
+  }
+  async saveBrowserProof(p,proof,signal){
+    if(signal?.aborted)fail('PAUSED','采购核对已暂停，原任务保留');
+    const {files,...observation}=proof;
+    const [manifest]=files;
+    await writeJson(manifest.file,observation);
+    captureOwnedFiles(this.state,p.basis.oid,manifest,p.basis.warehouse);
+    return proof;
+  }
+  async observe(p,receipt,{signal,retryMainRunId=null,verifyOnly=false,originalUnits}){
     const context=await this.context(p,signal),{adapter}=context;
     let r=this.ledger.get(p.id);
     const read=(stage,action)=>retryPurchaseRead(stage,action,{signal,progress:this.progress});
@@ -149,31 +167,38 @@ export class PurchaseCreateService{
     if(r.state==='VERIFYING'&&r.verification?.orderId!==c.supplyOrderId){
       this.ledger.update(p.id,r.sequence,'VERIFYING',{verification:{orderId:c.supplyOrderId,taskId:receipt.taskId,day}},'ORIGINAL_PO_LOCATED');
     }
-    this.progress('核对原采购商品明细 '+c.supplyOrderId);
     const scope={buyerWarehouseCode:p.basis.store,from:day,to:day,dateBasis:'created',orderId:c.supplyOrderId};
     const prior=this.state.rows('purchase_runs').filter(v=>sameIdentity(v.identity,p.identity)&&v.scopeHash===purchaseScopeHash(scope)).at(-1);
-    // An older accepted export keeps its own recovery path. New pending drafts
-    // can supply exact main and item facts straight from the native detail page.
-    if(!retryMainRunId&&(!prior||prior.status==='SUCCEEDED')&&c.status==='0'&&c.orderType==='3'&&adapter.readPurchaseDetail){
-      let pageEvidence,manifest;
+    const pendingDraft=!retryMainRunId&&c.status==='0'&&c.orderType==='3';
+    const manual=verifyOnly||originalUnits!==undefined||r.binding||r.bindingProposal||r.manualHandoff;
+    const priorMismatch=['PURCHASE_CREATED_MISMATCH','PURCHASE_DETAIL_MISMATCH',
+      'PURCHASE_PROOF_CHANGED','PURCHASE_STATUS_CHANGED'].includes(r.error?.code);
+    // Recover existing exports and explicit manual checks using their original evidence.
+    if(pendingDraft&&!prior&&!manual&&!priorMismatch&&!r.uploadWarning&&!r.additionalTaskIds?.length){
+      let proof;
+      try{
+        proof=this.browserProof(p,receipt,evidenceFromPurchaseList(p,task,c,current.query,day));
+      }catch(error){
+        if(signal?.aborted||!LIST_INCOMPLETE.has(error.code))throw error;
+        this.progress('采购列表汇总或来源待核，继续读取原采购明细');
+      }
+      if(proof){
+        this.progress('已核对原导入任务与采购列表 '+c.supplyOrderId);
+        return this.saveBrowserProof(p,proof,signal);
+      }
+    }
+    this.progress('核对原采购商品明细 '+c.supplyOrderId);
+    if(pendingDraft&&(!prior||prior.status==='SUCCEEDED')&&adapter.readPurchaseDetail){
+      let proof;
       try{
         const detail=await read('读取原采购详情',()=>adapter.readPurchaseDetail({
           identity:p.identity,orderId:c.supplyOrderId,orderType:c.orderType,expectedRows:p.rows.length}));
-        pageEvidence=evidenceFromPurchaseDetail(p,task,c,detail,day);
-        const sha=sha256(JSON.stringify(pageEvidence,null,2)+'\n');
-        manifest={source:PURCHASE_DETAIL_SOURCE,file:path.join(this.state.root,'purchase-detail-proofs',sha256(p.id),sha+'.json'),sha256:sha};
-        checkCreatedPurchase(p,receipt,{...pageEvidence,files:[manifest]});
+        proof=this.browserProof(p,receipt,evidenceFromPurchaseDetail(p,task,c,detail,day));
       }catch(error){
         if(signal?.aborted||!USE_NATIVE_FILES.has(error.code))throw error;
-        pageEvidence=null;
         this.progress('原采购详情未取齐或口径待核，继续核对原单主子文件');
       }
-      if(pageEvidence){
-        if(signal?.aborted)fail('PAUSED','采购核对已暂停，原任务保留');
-        await writeJson(manifest.file,pageEvidence);
-        captureOwnedFiles(this.state,p.basis.oid,manifest,p.basis.warehouse);
-        return {...pageEvidence,files:[manifest]};
-      }
+      if(proof)return this.saveBrowserProof(p,proof,signal);
     }
     const verification={importTaskId:receipt.taskId,orderId:c.supplyOrderId,retryRunId:retryMainRunId};
     // Retry read operations inside the existing coordinator. Export acceptance

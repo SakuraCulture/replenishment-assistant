@@ -5,18 +5,24 @@ import {PurchaseCoordinator} from './purchase-coordinator.mjs';
 import {readReceiptSource,receiptObservation} from './purchase-receipts.mjs';
 import {runKnownPurchase} from './purchase-known-scope.mjs';
 import {dateBounds} from './purchase-contract.mjs';
-import {PURCHASE_DETAIL_SOURCE} from './purchase-create-contract.mjs';
+import {checkCreatedPurchase,PURCHASE_DETAIL_SOURCE,PURCHASE_LIST_SOURCE} from './purchase-create-contract.mjs';
 
 export class PurchaseReceiptService{
   constructor({state,creates,ledger,creationService,progress=()=>{}}){Object.assign(this,{state,creates,ledger,creationService,progress});}
   register(id){
     const c=this.creates.get(id);
     if(c.state!=='BOUND')fail('RECEIPT_NOT_BOUND','必须先核验唯一采购单，才能同步收货');
-    if(c.binding.proofSource===PURCHASE_DETAIL_SOURCE){
+    const source=c.binding.proofSource;
+    if(source===PURCHASE_DETAIL_SOURCE||source===PURCHASE_LIST_SOURCE){
       const {createdDay,orderId,files}=c.binding;
-      if(c.evidence?.main?.orderId!==orderId||c.evidence.proofSource!==PURCHASE_DETAIL_SOURCE||
-        c.evidence.createdDay!==createdDay||files?.length!==1||files[0].source!==PURCHASE_DETAIL_SOURCE)
+      if(c.evidence?.main?.orderId!==orderId||c.evidence.proofSource!==source||
+        c.evidence.createdDay!==createdDay||files?.length!==1||files[0].source!==source)
         fail('RECEIPT_CREATION_PROOF','缺少已关联采购单的页面核验依据');
+      if(source===PURCHASE_LIST_SOURCE){
+        const proof=checkCreatedPurchase(c.intent,c.receipt,c.evidence);
+        if(proof.taskId!==c.binding.taskId||canonical(proof.files)!==canonical(files))
+          fail('RECEIPT_CREATION_PROOF','原导入任务或采购列表凭据与已关联采购单不同');
+      }
       dateBounds(createdDay,createdDay);
       return this.ledger.register(c,createdDay);
     }

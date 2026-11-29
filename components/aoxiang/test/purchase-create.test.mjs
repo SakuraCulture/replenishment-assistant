@@ -7,9 +7,11 @@ import {StateStore} from '../src/state.mjs';
 import {PurchaseCreates,purchasePublic} from '../src/purchase-create-ledger.mjs';
 import {MachinePurchaseCreate} from '../src/machine-purchase-create.mjs';
 import {PurchaseCreateService} from '../src/purchase-create-service.mjs';
-import {IMPORT_CODE,validatePurchaseIntent,checkCreatedPurchase,decimal,sum,roundedPurchaseRow,PRICE_POLICY} from '../src/purchase-create-contract.mjs';
+import {IMPORT_CODE,validatePurchaseIntent,checkCreatedPurchase,decimal,sum,roundedPurchaseRow,PRICE_POLICY,PURCHASE_LIST_SOURCE} from '../src/purchase-create-contract.mjs';
 import {sha256} from '../src/common.mjs';
 import {exportMigration} from '../src/migration.mjs';
+import {PurchaseReceiptService} from '../src/purchase-receipt-service.mjs';
+import {PurchaseReceipts} from '../src/purchase-receipt-ledger.mjs';
 
 const h='a'.repeat(64);
 test('HALF_UP price cents, fractional quantity amount, and exact rational boundaries',()=>{
@@ -72,6 +74,79 @@ async function fixture(t){
 function reserve(f,p=intent()){f.ledger.reserve(p,sha256(JSON.stringify(p)));return p;}
 function sent(f,p){let r=f.ledger.get(p.id);for(const next of ['PREPARING','READY','SUBMITTING'])r=f.ledger.update(r.id,r.sequence,next,next==='SUBMITTING'?{uploadAttempted:true}:{});return r;}
 function deferred(){let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};}
+
+test('accepted Excel import resumes with one task read and one list read, and the same PO can be registered for receipt',async t=>{
+  const f=await fixture(t),p=reserve(f),accepted=receipt(p);
+  const orderId='PO202611291122330001',day='2026-11-29',calls=[];
+  const browser={
+    purchaseImportTask:async request=>{
+      calls.push('read task');
+      assert.equal(request.taskId,accepted.taskId);
+      return {taskId:accepted.taskId,code:IMPORT_CODE,status:'FINISHED',successCount:'2',failCount:'0'};
+    },
+    queryCreateOrders:async request=>{
+      calls.push('read list');
+      assert.equal(request.buyerWarehouseCode,p.basis.store);
+      return {query:{identity:p.identity,warehouseCode:p.basis.store,orderIds:[orderId],
+        orderSkuCounts:{[orderId]:2},observedAt:day+'T03:23:00Z'},
+      rows:[{supplyOrderId:orderId,buyerWarehouseCode:p.basis.store,sellerMerchantCode:p.supplierCode,
+        buyerMessage:p.note,orderType:'3',status:'0',gmtCreate:String(Date.parse(day+'T11:22:33+08:00')),
+        totalSku:'2',count:'5',totalPrice:'300',outOrderId:null,executionMainOrderId:null}]};
+    },
+    readPurchaseDetail:async()=>assert.fail('the successful list path must not open details'),
+  };
+  const makeService=()=>{
+    const service=new PurchaseCreateService({state:f.state,ledger:f.ledger,
+      coordinatorFactory:()=>assert.fail('the successful list path must not export')});
+    service.context=async()=>({adapter:browser});
+    service.prepare=async()=>({from:day,orderIds:[]});
+    service.upload=async(_intent,_baseline,{beforeRelease})=>{
+      calls.push('upload');beforeRelease();return accepted;
+    };
+    return new MachinePurchaseCreate({ledger:f.ledger,adapter:service,preflight:async()=>{}});
+  };
+  const submit=makeService();
+  submit.start(p.id,{submitOnly:true});
+  await submit.pending;
+  assert.equal(f.ledger.get(p.id).state,'ACCEPTED');
+  await f.reopen();
+  const resume=makeService();
+  resume.start(p.id,{expectedTaskId:accepted.taskId});
+  await resume.pending;
+  await f.reopen();
+  const bound=f.ledger.get(p.id);
+  assert.equal(bound.state,'BOUND');
+  assert.equal(bound.binding.orderId,orderId);
+  assert.equal(bound.binding.proofSource,PURCHASE_LIST_SOURCE);
+  assert.equal(bound.binding.createdDay,day);
+  assert.equal(bound.receipt.importRequests,1);
+  assert.equal(bound.evidence.rows,undefined);
+  assert.deepEqual(calls,['upload','read task','read list']);
+  const [manifest]=bound.binding.files;
+  assert.equal(manifest.source,PURCHASE_LIST_SOURCE);
+  assert.equal(sha256(await fs.readFile(manifest.file)),manifest.sha256);
+  const receipts=await PurchaseReceipts.open(f.state);
+  const service=new PurchaseReceiptService({state:f.state,creates:f.ledger,ledger:receipts});
+  const registered=service.register(p.id);
+  assert.equal(registered.scope.orderId,orderId);
+  assert.equal(registered.scope.createdDay,day);
+  assert.deepEqual(service.register(p.id),registered);
+  for(const change of [
+    ({task})=>task.failCount='1',
+    ({main})=>main.skuCount='3',
+    ({main})=>main.quantity='4',
+    ({main})=>main.amount='3.01',
+    ({main})=>main.store='other-store',
+    ({main})=>main.supplier='other-supplier',
+    ({main})=>main.marker='different-import',
+    e=>e.listingStatus='1',
+    e=>e.candidates.push('other-PO'),
+  ]){
+    const proof=structuredClone(bound.evidence);
+    change(proof);
+    assert.throws(()=>checkCreatedPurchase(p,accepted,proof));
+  }
+});
 
 test('reopened accepted task retains unit differences on the original PO without another upload',async t=>{
   const f=await fixture(t),p=reserve(f),accepted=receipt(p);

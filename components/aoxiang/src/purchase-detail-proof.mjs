@@ -1,5 +1,5 @@
 import {SITE,bounded,countValue,fail,now,parseResponse,sameIdentity} from './common.mjs';
-import {decimal,PURCHASE_DETAIL_SOURCE} from './purchase-create-contract.mjs';
+import {decimal,PURCHASE_DETAIL_SOURCE,PURCHASE_LIST_SOURCE} from './purchase-create-contract.mjs';
 import {purchaseSkuCount} from './purchase-contract.mjs';
 
 const origin='https://tc-supply-chain-portal.ele.me';
@@ -81,6 +81,28 @@ function yuan(cents){
   return decimal(padded.slice(0,-2)+'.'+padded.slice(-2));
 }
 
+function listingTotals(candidate){
+  return {skuCount:String(purchaseSkuCount(candidate.totalSku)),
+    quantity:decimal(candidate.count),amount:yuan(candidate.totalPrice)};
+}
+
+export function evidenceFromPurchaseList(p,task,candidate,query,createdDay){
+  const id=candidate.supplyOrderId;
+  if(!/^PO\d{18}$/.test(id)||candidate.orderType!=='3'||candidate.status!=='0'||
+    !isEmpty(candidate.outOrderId)||!isEmpty(candidate.executionMainOrderId)||
+    !sameIdentity(query?.identity,p.identity)||query?.warehouseCode!==p.basis.store||
+    !Array.isArray(query.orderIds)||query.orderIds.filter(value=>value===id).length!==1||
+    !Number.isFinite(Date.parse(query.observedAt)))
+    fail('PURCHASE_LIST_PROOF_INCOMPLETE','缺少本次采购列表的单号、店仓或状态凭据');
+  const totals=listingTotals(candidate);
+  if(purchaseSkuCount(query.orderSkuCounts?.[id])!==Number(totals.skuCount))
+    fail('PURCHASE_LIST_PROOF_INCOMPLETE','列表查询与原采购单的商品款数不一致');
+  return {proofSource:PURCHASE_LIST_SOURCE,createdDay,identity:query.identity,task,candidates:[id],
+    listingStatus:candidate.status,observedAt:query.observedAt,
+    main:{orderId:id,store:candidate.buyerWarehouseCode,supplier:candidate.sellerMerchantCode,
+      status:'待提交',...totals,externalOrderId:candidate.outOrderId??'',marker:candidate.buyerMessage}};
+}
+
 export function evidenceFromPurchaseDetail(p,task,candidate,detail,createdDay){
   const main=detail?.main,id=candidate.supplyOrderId;
   const sameOrder=row=>row?.supplyOrderId===id&&row.buyerMerchantCode===p.identity.merchantCode&&
@@ -88,10 +110,9 @@ export function evidenceFromPurchaseDetail(p,task,candidate,detail,createdDay){
   if(!sameOrder(main)||!isEmpty(main.executionMainOrderId)||main.buyerMessage!==p.note||
     main.orderType!=='3'||main.status!=='0'||candidate.status!=='0'||main.gmtCreate!==candidate.gmtCreate)
     unavailable('采购页面主单归属、来源或状态与原任务不一致');
-  const skus=purchaseSkuCount(candidate.totalSku);
+  const totals=listingTotals(candidate),skus=Number(totals.skuCount);
   const mainCount=main.totalSku??main.renderSkuTotal;
-  const quantity=decimal(candidate.count),amount=yuan(candidate.totalPrice);
-  if(purchaseSkuCount(mainCount)!==skus||decimal(main.count)!==quantity||yuan(main.totalPrice)!==amount||
+  if(purchaseSkuCount(mainCount)!==skus||decimal(main.count)!==totals.quantity||yuan(main.totalPrice)!==totals.amount||
     !Array.isArray(detail.rows)||detail.rows.length!==skus)unavailable('采购主单与详情的款数、数量或金额不一致');
   const subOrders=new Set(),expected=new Map(p.rows.map(row=>[row.sku,row]));
   const rows=detail.rows.map((row,index)=>{
@@ -111,6 +132,6 @@ export function evidenceFromPurchaseDetail(p,task,candidate,detail,createdDay){
   });
   return {proofSource:PURCHASE_DETAIL_SOURCE,createdDay,identity:p.identity,task,candidates:[id],listingStatus:'0',
     main:{orderId:id,store:main.buyerWarehouseCode,supplier:main.sellerMerchantCode,status:'待提交',
-      skuCount:String(skus),quantity,amount,externalOrderId:'',marker:main.buyerMessage},
+      ...totals,externalOrderId:'',marker:main.buyerMessage},
     rows,observedAt:now()};
 }

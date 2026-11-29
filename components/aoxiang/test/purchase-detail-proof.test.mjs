@@ -52,11 +52,12 @@ test('detail evidence compares cents, base quantities and SKU identity exactly',
   assert.throws(()=>proof(listing,{...detail,rows:detail.rows.slice(1)}),{code:'PURCHASE_DETAIL_PAGE_UNAVAILABLE'});
 });
 
-test('original receipt resumes by exact PO and saves auditable browser proof without another upload or export',async t=>{
+test('a prior detail discrepancy and an explicit recheck preserve the full proof of the same PO',async t=>{
   const {p,receipt,task,listing,detail}=draft();
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'ax-detail-proof-'));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
-  let r={id:p.id,state:'VERIFYING',sequence:1,baseline:{from:createdDay,orderIds:[]}};
+  let r={id:p.id,state:'VERIFYING',sequence:1,baseline:{from:createdDay,orderIds:[]},
+    error:{code:'PURCHASE_DETAIL_MISMATCH'}};
   const queried=[],originalTasks=[];
   const ledger={get:()=>r,update:(id,sequence,state,changes)=>{
     assert.equal(sequence,r.sequence);r={...r,...changes,state,sequence:sequence+1};return r;
@@ -65,12 +66,14 @@ test('original receipt resumes by exact PO and saves auditable browser proof wit
     coordinatorFactory:()=>assert.fail('native exports must be skipped after complete page proof')});
   service.context=async()=>({adapter:{
     purchaseImportTask:async q=>{originalTasks.push(q.taskId);return task;},
-    queryCreateOrders:async q=>{queried.push(q);return {rows:[listing]};},
+    queryCreateOrders:async q=>{queried.push(q);return {rows:[listing],query:{
+      identity:p.identity,warehouseCode:p.basis.store,orderIds:[orderId],
+      orderSkuCounts:{[orderId]:2},observedAt:createdDay+'T03:23:00Z'}};},
     readPurchaseDetail:async q=>{assert.deepEqual(q,{identity:p.identity,orderId,orderType:'3',expectedRows:2});return detail;},
     uploadPurchaseOnce:async()=>assert.fail('an accepted import must never be uploaded again'),
   }});
   const first=await service.observe(p,receipt,{});
-  const evidence=await service.observe(p,receipt,{});
+  const evidence=await service.observe(p,receipt,{verifyOnly:true});
   assert.equal(queried[0].from,createdDay);
   assert.equal(queried[1].queryMode,'order_id');
   assert.equal(queried[1].orderId,orderId);
@@ -88,21 +91,25 @@ test('original receipt resumes by exact PO and saves auditable browser proof wit
   assert.deepEqual(receiptService.register(p.id),{orderId,day:createdDay});
 });
 
-test('an incomplete page uses the original export path and an outstanding export keeps its own task',async()=>{
+test('an incomplete page uses the original export path and an outstanding export keeps its own task',async t=>{
   const {p,receipt,task,listing,detail}=draft();
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'ax-incomplete-proof-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const scope={buyerWarehouseCode:p.basis.store,from:createdDay,to:createdDay,dateBasis:'created',orderId};
   const saved={identity:p.identity,scopeHash:purchaseScopeHash(scope),status:'NEEDS_ATTENTION'};
   let prior=null,detailReads=0,exports=0;
   const r={id:p.id,state:'VERIFYING',sequence:1,baseline:{from:createdDay,orderIds:[]},
     verification:{orderId,day:createdDay,taskId:receipt.taskId},importResult:null};
   const sentinel=Error('original coordinator reached');
-  const service=new PurchaseCreateService({state:{rows:()=>prior?[prior]:[]},ledger:{get:()=>r,update:()=>r},
+  const service=new PurchaseCreateService({state:{root,rows:()=>prior?[prior]:[]},ledger:{get:()=>r,update:()=>r},
     coordinatorFactory:({verification})=>({run:async ({orderId:found,from,to})=>{
       exports++;assert.equal(verification.importTaskId,receipt.taskId);assert.deepEqual([found,from,to],[orderId,createdDay,createdDay]);
       throw sentinel;
     }})});
   service.context=async()=>({adapter:{purchaseImportTask:async()=>task,
-    queryCreateOrders:async q=>{assert.equal(q.orderId,orderId);return {rows:[listing]};},
+    queryCreateOrders:async q=>{assert.equal(q.orderId,orderId);return {
+      rows:[{...listing,totalPrice:'441'}],query:{identity:p.identity,warehouseCode:p.basis.store,orderIds:[orderId],
+        orderSkuCounts:{[orderId]:2},observedAt:createdDay+'T03:23:00Z'}};},
     readPurchaseDetail:async()=>{detailReads++;return {...detail,rows:[]};},
     uploadPurchaseOnce:async()=>assert.fail('recovery is read-only with respect to the import')}});
   await assert.rejects(()=>service.observe(p,receipt,{}),error=>error===sentinel);
