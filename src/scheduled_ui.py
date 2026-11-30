@@ -190,6 +190,26 @@ class Editor(QDialog):
         self.workers=QSpinBox();self.workers.setRange(1,4);self.workers.setValue(2);form.addRow('同时计算门店数',self.workers)
         self.catalog_source=QComboBox();self.catalog_source.addItem('本次从聚水潭重新采集','refresh');self.catalog_source.addItem('固定当前默认仓资料','default')
         form.addRow('仓资料采用方式',self.catalog_source)
+        from new_product_sources import WAREHOUSES, LABELS, DYNAMIC
+        modes = (existing or {}).get('new_product_modes', {})
+        self.new_product_sources = {}
+        source_row = QHBoxLayout()
+        for warehouse in WAREHOUSES:
+            selector = QComboBox()
+            selector.setObjectName('scheduledNewProductSource' + warehouse)
+            for mode, title in LABELS.items():
+                selector.addItem(title, mode)
+            if existing and warehouse not in modes:
+                selector.addItem('沿用原规则', None)
+            selected = modes.get(warehouse, None if existing else DYNAMIC)
+            selector.setCurrentIndex(selector.findData(selected))
+            self.new_product_sources[warehouse] = selector
+            source_row.addWidget(label(warehouse))
+            source_row.addWidget(selector, 1)
+        form.addRow('新品来源', source_row)
+        source_note = label('静态使用运营确认的共用清单。每轮开始时固定来源，修改安排从后续触发起生效。', 'muted')
+        source_note.setWordWrap(True)
+        form.addRow('', source_note)
         self.note=label('保存并启用时复用已核验的翱象门店和聚水潭仓账号。计算完成后进入人工核对。','muted');self.note.setWordWrap(True);v.addWidget(self.note)
         self.progress=QProgressBar();self.progress.hide();v.addWidget(self.progress)
         self.stop=button('取消本次保存',self.reject);self.stop.hide();v.addWidget(self.stop)
@@ -208,10 +228,12 @@ class Editor(QDialog):
 
     def value(self):
         plan=next((p for p in self.plans if p['id']==self.plan.currentData()),None)
+        modes = {warehouse: selector.currentData() for warehouse, selector in self.new_product_sources.items()
+                 if selector.currentData() is not None}
         return sr.schedule_value({'name':self.name.text(),'plan_id':self.plan.currentData(),'plan_name':plan['name'] if plan else '', 'stores':plan['stores'] if plan else [],
             'time':self.clock.time().toString('HH:mm'),'kind':self.kind.currentData(),'date':self.date.date().toString('yyyy-MM-dd'),
             'weekdays':[i for i,c in enumerate(self.days) if c.isChecked()],'workers':self.workers.value(),
-            'catalog_source':self.catalog_source.currentData(),'enabled':False})
+            'catalog_source':self.catalog_source.currentData(),'new_product_modes':modes,'enabled':False})
 
     def save(self,enabled):
         if self.worker:

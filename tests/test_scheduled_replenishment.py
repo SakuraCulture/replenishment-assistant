@@ -76,6 +76,25 @@ class ScheduleTests(unittest.TestCase):
         self.repo.save_schedule(self.s);self.now+=timedelta(minutes=1)
         r=self.repo.due();self.assertEqual(len(r),1);self.assertEqual(r[0]['day'],'2026-11-04');self.assertEqual(self.repo.due(),[])
         self.assertEqual(sr.Repository(self.work.path,lambda:self.now).due(),[])
+    def test_each_arrangement_and_due_round_keeps_its_own_new_product_modes(self):
+        mixed = {'山东仓': 'static', '河北仓': 'dynamic'}
+        both_static = dict.fromkeys(mixed, 'static')
+        other = self.repo.save_schedule({**self.s, 'enabled': False, 'name': '另一安排',
+                                        'new_product_modes': dict.fromkeys(mixed, 'dynamic')})
+        saved = self.repo.save_schedule({**self.s, 'new_product_modes': mixed})
+        self.now += timedelta(minutes=1)
+        first, = self.repo.due()
+        current = next(s for s in self.repo.schedules() if s['id'] == saved['id'])
+        self.repo.save_schedule({**current, 'time': '06:31', 'new_product_modes': both_static}, current)
+        self.now += timedelta(minutes=1)
+        next_round, = self.repo.due()
+        reopened = sr.Repository(self.work.path)
+        self.assertEqual(reopened.get(first['id'])['schedule']['new_product_modes'], mixed)
+        self.assertEqual(next_round['schedule']['new_product_modes'], both_static)
+        self.assertIn(other, reopened.schedules())
+        for invalid in (None, [], {'未知仓': 'static'}, {'山东仓': 'automatic'}):
+            with self.subTest(value=invalid), self.assertRaisesRegex(ValueError, '新品来源'):
+                sr.schedule_value({**self.s, 'new_product_modes': invalid})
     def test_missed_once_and_weekly_no_backlog(self):
         self.repo.save_schedule(self.s);self.now+=timedelta(days=20)
         r=self.repo.due();self.assertEqual(len(r),1);self.assertEqual(r[0]['state'],'MISSED');self.assertEqual(self.repo.due(),[])
@@ -155,6 +174,24 @@ class ExecutionTests(unittest.TestCase):
     def tearDown(self):self.tmp.cleanup()
     def run_one(self):
         r=self.repo.manual(self.s);se.Runner(self.repo,self.backend,self.root).execute(r['id']);return self.repo.get(r['id'])
+    def test_explicit_static_requires_a_confirmed_list_before_platform_work(self):
+        import new_product_focus
+
+        day = '2026-11-04'
+        modes = {'山东仓': 'static', '河北仓': 'dynamic'}
+        self.s['new_product_modes'] = modes
+        run = self.run_one()
+        self.assertEqual(run['state'], 'REVIEW')
+        self.assertIn('山东仓采用静态清单', run['message'])
+        self.assertEqual(self.backend.calls, ['release'])
+        profile = new_product_focus.empty(day[:7])
+        new_product_focus.Repository(self.root).save(profile)
+        basis = se.freeze(self.root, self.s, day)
+        self.assertEqual(basis['new_focus'], profile)
+        self.assertEqual(basis['new_product_modes'], modes)
+        new_product_focus.Repository(self.root).path.write_text('坏清单', encoding='utf-8')
+        all_dynamic = {**self.s, 'new_product_modes': dict.fromkeys(modes, 'dynamic')}
+        self.assertIsNone(se.freeze(self.root, all_dynamic, day)['new_focus'])
     def test_actual_spawn_core_equivalence_and_restore(self):
         r=self.run_one();self.assertEqual(r['state'],'COMPLETE',r['message'])
         record,basis=se.workbench_record(self.repo,r['id']);self.assertEqual(list(record['payload']['results']),['A','B']);self.assertEqual(wr.summary(record['payload'])['completed'],2)

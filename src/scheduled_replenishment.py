@@ -44,6 +44,13 @@ def schedule_value(value):
     if type(x.get('workers',2)) is not int or not 1<=x.get('workers',2)<=4:raise ValueError('同时计算门店数须为1至4')
     x['workers']=x.get('workers',2);x['timezone']='Asia/Shanghai'
     if x.get('catalog_source','refresh') not in ('refresh','default'):raise ValueError('仓资料采用方式无效')
+    if 'new_product_modes' in x:
+        from new_product_sources import WAREHOUSES, STATIC, DYNAMIC
+        modes = x['new_product_modes']
+        if not isinstance(modes, dict) or any(
+                warehouse not in WAREHOUSES or mode not in (STATIC, DYNAMIC)
+                for warehouse, mode in modes.items()):
+            raise ValueError('定时安排的分仓新品来源无效')
     x['name']=str(x.get('name','')).strip()
     if not x['name'] or len(x['name'])>80:raise ValueError('安排名称须为1至80字')
     if type(x.get('enabled',False)) is not bool:raise ValueError('启用状态无效')
@@ -254,7 +261,7 @@ class Repository:
                     message='原任务已跨业务日，请先核对原平台回执和资料日期' if after_process_exit and r['day']!=day and not r.get('control') else '上次中断；继续前核对原平台任务，不重新提交'
                     self._save(db,r,message)
 
-    def save_value(self,rid,name,value,epoch,*,store=None,adoption=None,input_head=None,review=None):
+    def save_value(self,rid,name,value,epoch,*,store=None,adoption=None,input_head=None,review=None,initial_stores=None):
         # Encode outside the write transaction; immutable blocks deduplicate shared data.
         with self.db() as db:known=chunks.known(db)
         p=chunks.prepare(value,known)
@@ -288,6 +295,9 @@ class Repository:
                     'warehouse_deletion_generations':basis.get('warehouse_deletion_generations',{})}))
             blob=chunks.put(db,p)
             db.execute('INSERT INTO scheduled_values VALUES(?,?,?,?) ON CONFLICT(run_id,name) DO UPDATE SET digest=excluded.digest,payload=excluded.payload',(rid,name,p.digest,blob))
+            if initial_stores is not None:
+                r['stores'] = initial_stores
+                self._save(db, r, '已冻结本轮计算依据')
             if input_head is not None:
                 code=name.removeprefix('input:')
                 item=next(i for i in r['stores'] if i['code']==code)

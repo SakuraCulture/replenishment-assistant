@@ -19,6 +19,8 @@ def freeze(folder, schedule, day):
     import warehouse_catalog, parameter_maintenance as pm
     import store_parameter_import as spi
     import admission, new_product_focus
+    from new_product_sources import DYNAMIC, STATIC, RULE
+    from new_products import calculation_settings
     from workbench_actions import plan_record, record_settings
     work=wr.Repository(folder);path=work.path
     from parameter_presets import freeze as freeze_parameters,snapshot as parameter_snapshot
@@ -30,7 +32,6 @@ def freeze(folder, schedule, day):
     if mapping['conflict']:raise ValueError('全局分类映射待核对，请在参数设置保存后再试')
     priority=priority_list.Repository(folder);master=warehouse_catalog.Repository(folder)
     defaults=parameter_data['stores'];routes=master.routes();profile=priority_list.catalog_profile({});budgets=priority.budgets()
-    monthly_focus=new_product_focus.Repository(folder).load()
     # Only route names are needed before fresh catalogs arrive. Do not parse/copy
     # both full previous masters just to validate membership in the warehouse list.
     from app_defaults import WAREHOUSES
@@ -44,20 +45,27 @@ def freeze(folder, schedule, day):
                 if s in budgets:record['ui'].update(mode=2 if budgets[s]['enabled'] else 1,amount=str(budgets[s]['amount']))
             record=plan_record(plan,record,mapping,s);records[s]=record
             try:
-                from new_products import calculation_settings
-                settings[s]=calculation_settings(record_settings(record,profile,catalogs,admission.snapshot(path,s,db=db,day=day)),monthly_focus,day)
+                settings[s]=record_settings(record,profile,catalogs,admission.snapshot(path,s,db=db,day=day))
             except ValueError as exc:raise ValueError(item['name']+'（'+s+'）：'+str(exc)) from exc
             for w in (record['ui'].get('primary'),record['ui'].get('secondary')):
                 if w and w not in warehouses:warehouses.append(w)
     if not warehouses:raise ValueError('预案门店尚未设置供货仓')
+    modes = schedule.get('new_product_modes', {})
+    monthly_focus = None
+    if any(modes.get(warehouse) != DYNAMIC for warehouse in warehouses):
+        monthly_focus = new_product_focus.Repository(folder).load()
+    static_warehouses = [warehouse for warehouse in warehouses if modes.get(warehouse) == STATIC]
+    if static_warehouses and monthly_focus is None:
+        raise ValueError('、'.join(static_warehouses) + '采用静态清单，请先在「准备数据」确认运营静态清单或确认空清单')
+    settings = {store: calculation_settings(values, monthly_focus, day) for store, values in settings.items()}
     from version_info import MODEL_VERSION, VERSION
     from deletion_barrier import read_epochs
     generations=read_epochs(path,day,records)
     from deletion_barrier import read_warehouse_epochs
     from app_defaults import WAREHOUSES
     warehouse_generations=read_warehouse_epochs(path,day,{s:WAREHOUSES for s in records})
-    from new_product_sources import RULE
-    return {'new_product_source_rule':RULE,'deletion_generations':generations,'warehouse_deletion_generations':warehouse_generations,'plan':plan,'records':records,'jobs':settings,'profile':profile,'new_focus':monthly_focus,'mapping':mapping,
+    return {'new_product_source_rule':RULE,**({'new_product_modes':dict(modes)} if modes else {}),
+            'deletion_generations':generations,'warehouse_deletion_generations':warehouse_generations,'plan':plan,'records':records,'jobs':settings,'profile':profile,'new_focus':monthly_focus,'mapping':mapping,
             'warehouses':warehouses,'catalog_digests':{w:master.current_digest(w) for w in warehouses},
             'day':day,'model_version':MODEL_VERSION,'app_version':VERSION,'workers':schedule['workers']}
 
@@ -220,8 +228,8 @@ class Runner:
                     require_arranged_stores(frozen, schedule)
                 elif not matches_check_signature(frozen, schedule.get('check_signature'), self.folder):
                     raise ValueError('旧安排的门店范围无法核对，请编辑安排，确认门店后保存')
-                self.repo.change(rid,epoch=self.epoch,stores=[{**i,'state':'PENDING','message':'等待处理'} for i in frozen['plan']['stores']])
-                self.repo.save_value(rid,'basis',frozen,self.epoch)
+                initial_stores = [{**i,'state':'PENDING','message':'等待处理'} for i in frozen['plan']['stores']]
+                self.repo.save_value(rid,'basis',frozen,self.epoch,initial_stores=initial_stores)
             wanted=run.get('retry_codes')
             stores=self.repo.get(rid)['stores']
             if run.get('recovering_process') and stores and all(s['state']=='READY' for s in stores):
@@ -291,7 +299,7 @@ class Runner:
                     if unbound:
                         key='new-product-sources:'+','.join(sorted(catalogs))
                         if key not in inputs.digests:
-                            sources=freeze_sources(run['day'],{},frozen.get('new_focus'),catalogs)
+                            sources=freeze_sources(run['day'],frozen.get('new_product_modes',{}),frozen.get('new_focus'),catalogs)
                             self.repo.save_value(rid,key,sources,self.epoch)
                         bindings.update(dict.fromkeys(unbound,key))
                         self.repo.save_value(rid,'new-product-store-lists',bindings,self.epoch)
@@ -361,7 +369,7 @@ def workbench_record(repo,rid):
         profile=priority_list.catalog_profile(catalogs)
     payload={'deletion_generations':basis.get('deletion_generations',{}),'warehouse_deletion_generations':basis.get('warehouse_deletion_generations',{}),'schema':1,'day':run['day'],'app_version':VERSION,'model_version':basis['model_version'],
         'active_plan':basis['plan'],'admission_required':True,'loaded':loaded,'catalogs':catalogs,
-        'profile':profile,'new_focus':basis.get('new_focus'),'results':results,
+        'profile':profile,'new_focus':basis.get('new_focus'),'new_product_modes':basis.get('new_product_modes',{}),'results':results,
         'states':{s:{'name':loaded['stores'][s],'state':'已完成' if s in results else '计算失败','error':'' if s in results else '定时任务尚未完成；请在运行记录重试'} for s in codes},
         'input_dirty':False,'store_presets':{s:records[s]['preset'] for s in codes},'store_ui':{s:records[s]['ui'] for s in codes},
         'overrides':{},'default_by_store':{},'sales':[x['path'] for x in loaded['intake']['files']],
