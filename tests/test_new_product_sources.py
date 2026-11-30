@@ -48,6 +48,7 @@ class NewProductSources(unittest.TestCase):
     def test_dynamic_boundaries_and_pending(self):
         self.assertEqual(self.context['warehouses'][HB]['members'],['edge','today'])
         self.assertEqual(set(self.context['warehouses'][HB]['pending']),{'blank','bad','future'})
+        self.assertEqual(sem.new_product_group(self.row(HB,'old')), '往期新品')
         for sku in ('blank','bad','future'):
             self.assertIn('待核',new_products.blocked_reason(self.row(HB,sku)))
         for sku in ('disabled','retired','supply'):

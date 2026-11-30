@@ -14,7 +14,7 @@ HISTORY = '当时新品清单'
 
 
 def default_mode(catalog, profile):
-    if profile and (catalog or {}).get('kind') != 'jst_full_archive':
+    if profile and not newness.available(catalog or {}):
         return STATIC
     return DYNAMIC
 

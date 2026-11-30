@@ -53,7 +53,7 @@ def start_smoke(app,win,args):
             dialog=QApplication.activeModalWidget()
             if not isinstance(dialog,FocusMapping) and attempt<200:later(lambda:mapping(attempt+1));return
             assert isinstance(dialog,FocusMapping);assert dialog.sku.currentText()=='商品编码' and dialog.focus.currentText()=='关注';assert dialog.grab().save(str(out/'00_新品明细映射.png'))
-            later(lambda:modal_click('focusConfirm','使用并保存清单' if accept else '取消'));dialog.accept()
+            later(lambda:modal_click('focusConfirm','确认采用静态清单' if accept else '取消'));dialog.accept()
         later(mapping)
     def tick():
         try:
@@ -63,9 +63,9 @@ def start_smoke(app,win,args):
             if step==-3:
                 win.show_section(1);state['step']=-2;later(lambda:focus_file(False));win.import_focus()
             elif step==-2 and win.worker is None:
-                assert win.new_focus is None;state['step']=-1;later(lambda:focus_file(True));win.import_focus()
+                assert win.offered_focus is None;state['step']=-1;later(lambda:focus_file(True));win.import_focus()
             elif step==-1 and win.worker is None:
-                assert 'new_must' in focus.members(win.new_focus);assert win.focus_repository.load()==win.new_focus;state['checks'].append('actual independent focus file dialog, sheet/column mapping, preview cancel/confirm, reusable JSON persistence');win.show_section(0);state['step']=0
+                assert 'new_must' in focus.members(win.offered_focus);assert win.focus_repository.load()==win.offered_focus;state['checks'].append('actual independent focus file dialog, sheet/column mapping, preview cancel/confirm, reusable JSON persistence');win.show_section(0);state['step']=0
             elif step==0:
                 assert win.sections.currentIndex()==0;snap('01_首页');QTest.mouseClick(win.top_nav[1],Qt.MouseButton.LeftButton);assert win.sections.currentIndex()==1
                 for w in wc.WAREHOUSES:win.catalog_imported(wc.import_catalog(fixture/(w+'.xlsx'),w))

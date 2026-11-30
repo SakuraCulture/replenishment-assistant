@@ -168,7 +168,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             mode=self.source_modes.get(wh,product_sources.default_mode(self.catalogs.get(wh),p))
             with QSignalBlocker(selector):selector.setCurrentIndex(selector.findData(mode))
         text=(f"{p['name']} · {len(focus.members(p))} 款 · 版本 {p['revision'][:12]}" if p else '尚未确认')
-        self.focus_label.setText('两仓共用运营静态清单 · '+text)
+        self.focus_label.setText('两仓共用运营静态清单 · '+text+'\n选择和换表在新计算或明确重算时生效。续作沿用原清单。')
         self.focus_label.setToolTip('新计算或明确重算时采用所选来源。原任务续作用冻结清单。'+('\n'+p['revision'] if p else ''))
 
     def change_source(self,wh):

@@ -5,13 +5,14 @@ import sys
 import time
 import traceback
 from pathlib import Path
+from unittest.mock import patch
 
 from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QTimer, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton, QScrollArea
 
-import calculation_receipts
+import batch_service
 import result_semantics as sem
 from new_product_sources import STATIC, DYNAMIC, HISTORY
 from version_info import diagnostic
@@ -26,7 +27,7 @@ def start_smoke(app, win, args):
     if (phase not in ('prepare','resume') or Path(app.data_root).resolve() != root/'settings'
             or win.work_repository.path.resolve() != root/'settings/workbench.sqlite3'
             or json.loads((root/'synthetic.json').read_text('utf8')) != {'synthetic':True,'live_platform':False}
-            or os.environ.get('REPLENISHMENT_TEST_RESOURCE_TOKEN') != 'only-local-newsource115'):
+            or os.environ.get('REPLENISHMENT_TEST_RESOURCE_TOKEN') != 'only-local-newsource-r30'):
         raise ValueError('仅允许独立合成资料与固定验收场景')
     inputs, evidence = root/'inputs', root/'evidence'
     evidence.mkdir(exist_ok=True)
@@ -77,7 +78,6 @@ def start_smoke(app, win, args):
         if dialog is None or dialog in handled:return
         from import_ui import ImportDialog
         from history_ui import ArchiveDialog
-        from host_resource_ui import Operations
         title=dialog.windowTitle()
         try:
             if isinstance(dialog,ImportDialog) and modal['file']:
@@ -108,14 +108,6 @@ def start_smoke(app, win, args):
                 name=modal['review'];rows=audit.model.rows
                 report.setdefault('signed_lists',{})[name]=rows
                 shot(dialog,'签发快照-'+name);dialog.reject()
-            elif isinstance(dialog,Operations) and modal.get('job'):
-                if modal.get('recovering'):return
-                modal['recovering']=True
-                original=modal['job']
-                i=next(i for i,row in enumerate(dialog.items) if row[0]==original and row[1]=='NS02')
-                dialog.table.selectRow(i);click(button(dialog,'继续原操作'))
-                check('已查回' in dialog.note.text(),'原编号继续原操作：'+dialog.note.text())
-                shot(dialog,'按原编号恢复');handled.append(dialog);dialog.reject()
             elif isinstance(dialog,QMessageBox):
                 raise RuntimeError(title+' · '+dialog.text())
             else:return
@@ -149,13 +141,6 @@ def start_smoke(app, win, args):
         report['calculations'][name]=stores
         write(phase+'-'+name+'.json',stores)
         return stores
-    def gate(state):
-        spec={'token':'only-local-newsource115','point':state}
-        if state=='hold':
-            spec['counters']={'physical_total_bytes':16*1024**3,'physical_available_bytes':780*1024**2,
-                              'commit_limit_bytes':32*1024**3,'commit_total_bytes':12*1024**3}
-        temp=root/'resource-sample.next';temp.write_text(json.dumps(spec),'utf8')
-        os.replace(temp,root/'resource-sample.json')
     def prepare():
         click(win.top_nav[1]);click(win.nav[0])
         import_file(win.focus_import_btn,'运营清单V1.xlsx',lambda:win.offered_focus and win.offered_focus['name']=='运营清单V1')
@@ -167,26 +152,33 @@ def start_smoke(app, win, args):
         check(sd['context']['warehouses'][SD]['revision']==hb['context']['warehouses'][HB]['revision']==win.offered_focus['revision'],'两仓引用同一运营版本')
         check((sd['rows']['SAME']['quantity'],hb['rows']['SAME']['quantity'])==(12,30),'同一商品实际按山东12、河北30执行')
         click(win.nav[0]);modes(STATIC,DYNAMIC);shot(win,'静态动态混用')
+        check(sem.order_quantity(next(r for r in win.results['NS02']['rows'] if r['E']=='SAME'))==30,
+              '准备数据切换来源后，明确重算前保留原结果')
         run_calculation();mixed=capture('混合');r=mixed['NS02']['rows']
         check((r['DAY45']['quantity'],r['DAY46']['quantity'],r['DAY0']['quantity'])==(30,0,30),'河北第45、46、0天执行量30、0、30')
         check(all(r[s]['source']['state']=='待核' for s in ('NODATE','BAD')),'空白及无效日期均待核')
+        if win.store_ui('NS03').get('secondary')==SD:
+            same=mixed['NS03']['rows']['SAME'];edge=mixed['NS03']['rows']['DAY45']
+            check((same['warehouse'],same['source']['mode'],same['quantity'])==(SD,STATIC,12)
+                  and (edge['warehouse'],edge['source']['mode'],edge['quantity'])==(HB,DYNAMIC,30),
+                  '同店同次计算中，山东静态12件、河北动态30件')
         click(win.nav[3]);click(win.issue_btn)
         check(win.orders.head(win.job_day,'NS02') is not None,'混合模式归档成功')
-        gate('hold')
-        try:
-            before={r['job'] for r in calculation_receipts.items(win.work_repository.path)}
+        real_run=batch_service.run
+        def hold(*args,**kwargs):
+            kwargs['system']=lambda:{'commit_limit_bytes':16*1024**3,'commit_total_bytes':16*1024**3}
+            return real_run(*args,**kwargs)
+        with patch.object(batch_service,'run',side_effect=hold):
             click(win.nav[1]);click(win.calculate_btn)
-            def accepted():
-                return [r for r in calculation_receipts.items(win.work_repository.path) if r['job'] not in before]
-            wait(lambda:len(accepted())==3 and win.worker is not None,'等待原计算受理')
-            rows=accepted()
+            wait(lambda:any('提交余量' in win.states[s].get('error','') for s in STORES),'等待排队任务')
             click(win.stop_btn);wait(lambda:win.worker is None,'暂停')
             check(all(win.states[s]['state']=='已停止' for s in STORES),'原批已停止，三店保留待续作')
             shot(win,'停止原批')
-            click(win.save_job_btn)
-            write('原任务.json',{'job':rows[0]['job'],'rows':rows,'static':win.offered_focus['revision'],
-                              'hb':win.catalogs[HB]['revision'],'day':win.job_day})
-        finally:gate('release')
+        click(win.save_job_btn)
+        check(any(r['day']==win.job_day for r in win.work_repository.list_jobs()),'暂停后的原作业草稿已保存')
+        frozen=win.snapshot()['calculation_resume']['settings']
+        write('原任务.json',{'stores':list(frozen),'contexts':{s:v['monthly_first_fill'] for s,v in frozen.items()},
+                            'static':win.offered_focus['revision'],'hb':win.catalogs[HB]['revision'],'day':win.job_day})
         click(win.nav[0])
         import_file(win.focus_import_btn,'运营清单V2.xlsx',lambda:win.offered_focus['name']=='运营清单V2')
         old=win.catalogs[HB]['revision']
@@ -196,20 +188,19 @@ def start_smoke(app, win, args):
         original=json.loads((evidence/'原任务.json').read_text('utf8'))
         click(button(win,'继续已保存的今日草稿'))
         wait(lambda:win.loaded and win.worker is None,'重开保存草稿')
+        click(win.nav[0]);modes(DYNAMIC,STATIC)
         click(win.nav[2])
         check(all(win.states[s]['state']=='已停止' for s in STORES),'重开后原批仍有三店可续作')
         for store in STORES:
             i=win.run_codes.index(store);click(win.task_table.cellWidget(i,4))
             wait(lambda:win.worker is None and win.states[store]['state']=='已完成','原批重跑 '+store)
         restored=capture('草稿重开重跑')
-        check(restored['NS01']['context']['focus']['revision']==original['static'] and
-              restored['NS02']['context']['warehouses'][HB]['revision']==original['hb'],'三店原任务重新计算沿用两项旧版本')
-        click(win.top_nav[0]);modal['job']=original['job']
-        click(win.resource_operations);modal.pop('job')
-        part=next(r for r in calculation_receipts.items(win.work_repository.path,original['job']) if r['store']=='NS02')
-        check(part['state']=='committed','同一计算编号已提交，回执可查')
-        report['same_job_receipt']=part
-        click(win.top_nav[1]);click(win.nav[0]);click(win.load_btn)
+        check(all(restored[s]['context']==original['contexts'][s] for s in STORES),
+              '重开并切换准备来源后，三店续作仍沿用原业务日、模式、静态名单和动态仓档')
+        check(restored==json.loads((evidence/'prepare-混合.json').read_text('utf8')),
+              '恢复结果与原版逐店逐商品相同')
+        shot(win,'原草稿续作完成')
+        click(win.nav[0]);modes(STATIC,DYNAMIC);click(win.load_btn)
         wait(lambda:win.worker is None and win.catalogs[HB]['revision']!=original['hb'],'重新检查当前仓资料')
         run_calculation();updated=capture('明确重算')
         check(updated['NS01']['rows']['SAME']['quantity']==0 and updated['NS01']['rows']['V2ONLY']['quantity']==12,'明确重算采用运营清单V2')
@@ -226,15 +217,10 @@ def start_smoke(app, win, args):
         # A recoverable rejection before the calculation journal accepts this batch.
         # This fixture creates no external orders or disk-pressure simulation.
         click(win.top_nav[1]);click(win.nav[1])
-        token='new-product-retry'
-        os.environ['REPLENISHMENT_TEST_FAULT_TOKEN']=token
-        try:
-            (root/'fault.json').write_text(json.dumps({'token':token,'phase':'before_accept','effect':'raise'}),'utf8')
+        with patch.object(batch_service,'run',side_effect=OSError('合成计算调度失败')):
             click(win.calculate_btn);wait(lambda:win.worker is None,'可恢复的计算失败')
             check(all(win.states[s]['state']=='计算失败' for s in STORES),'三店如实显示计算失败')
             shot(win,'失败待重试')
-        finally:
-            os.environ.pop('REPLENISHMENT_TEST_FAULT_TOKEN',None)
         click(win.nav[0])
         import_file(win.focus_import_btn,'运营清单V1.xlsx',lambda:win.offered_focus['name']=='运营清单V1')
         click(win.nav[2]);click(win.retry_btn)

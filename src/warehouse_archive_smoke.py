@@ -188,10 +188,7 @@ def start_smoke(app,win,args):
                 require(win.work_repository.path.resolve()==out/'settings/workbench.sqlite3','实际 EXE 只使用隔离订单库')
                 win.job_day=day
                 win.show_section(1);win.navigate(0)
-                require(not win.focus_import_btn.isVisibleTo(win.import_page),'准备数据默认使用仓45天新品入口')
-                win.catalog_maintenance_toggle.setChecked(True)
-                require(win.focus_import_btn.isVisibleTo(win.import_page),'旧版关注仍可从兼容入口维护')
-                win.catalog_maintenance_toggle.setChecked(False)
+                require(win.focus_import_btn.isVisibleTo(win.import_page),'准备数据可直接维护运营静态清单')
                 hc=import_through_button(hb,data['hebei'])
                 sc=import_through_button(sd,data['shandong_synthetic'])
                 require((hc['source_rows'],len(hc['items']),len(hc['quarantined']))==(4525,4494,31),
@@ -215,7 +212,8 @@ def start_smoke(app,win,args):
                 dayafter=recent.view(sc,'2026-11-23')
                 require('@SD-boundary' not in {a['商品编码'] for a,b in dayafter if b['new']},'翌日同一仓资料第 45 天商品退出')
                 win.sales.add_paths([data['sales']])
-                win.new_focus=None
+                require(all(combo.currentData()=='dynamic' for combo in win.source_selectors.values()),
+                        '两仓全商品档案默认动态识别')
                 result=calculate(hb,sd)
                 by={r['E']:r for r in result['rows']}; row=by[sku]
                 require(row['AU']==hb and sem.order_quantity(row)==2 and row['_new_requested']==2,
@@ -256,9 +254,12 @@ def start_smoke(app,win,args):
                 legacy=examine(hb)
                 require(legacy['summary']==recent.MISSING_COLUMN,'普通商品资料显示旧版未提供日期')
                 without=calculate(hb,sd)
-                win.new_focus=focus.empty('2026-11')
-                win.new_focus['items']=[{'sku':sku,'name':'按相同集合对照','focused':True}]
-                win.new_focus['revision']=focus.revision(win.new_focus)
+                profile=focus.empty('2026-11')
+                profile['items']=[{'sku':sku,'name':'按相同集合对照','focused':True}]
+                profile['revision']=focus.revision(profile)
+                win.focus_repository.save(profile)
+                win.offered_focus=profile
+                win.refresh_focus()
                 ordinary=calculate(hb,sd)
                 after=projected(ordinary);old_allocation=allocated(ordinary,{hb:old,sd:sc})
                 require(before==after and balances==old_allocation,'相同新品集合逐SKU数量、首铺、分配及顺序与旧版一致')

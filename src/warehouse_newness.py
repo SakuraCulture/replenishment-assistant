@@ -113,7 +113,8 @@ def requires_inbound_date(row):
 def row_screening_reason(row):
     selected = row.get('_meta', {}).get('new_product_source')
     if selected:
-        if selected['state'] == '入选':
+        if selected['state'] == '入选' or (
+                selected['mode'] == 'dynamic' and selected['state'] == '未入选'):
             return ''
         if selected['state'] == '待核':
             return '新品身份待核：' + selected['reason']
