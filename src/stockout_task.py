@@ -138,7 +138,7 @@ class Task(QThread):
         super().__init__(host)
         self.host,self.operation,self.arguments=host,operation,arguments
         self.ctx=multiprocessing.get_context('spawn');self.cancel=self.ctx.Event()
-        self.bridge_factory=bridge_factory;self.worker_target=worker_target;self.pid=None;self.diagnostic=None;self.cancel_reason=''
+        self.bridge_factory=bridge_factory;self.worker_target=worker_target;self.pid=None;self.diagnostic=None;self.cancel_reason='';self.retryable=False
         adopted=getattr(host,'current_warehouse_adopted',None)
         if adopted:self.warehouse_adopted.connect(adopted)
 
@@ -170,6 +170,7 @@ class Task(QThread):
                     elif kind=='success':result=value;received=True
                     elif kind=='diagnostic':self.diagnostic=value
                     elif kind=='error':
+                        self.retryable=bool(value.get('retry'))
                         import logging
                         logging.log(logging.INFO if value['type']=='Cancelled' else logging.ERROR,
                                     '门店缺货率 %s; 取消来源=%s: %s',self.operation,self.cancel_reason or '未由页面请求',value['traceback'])

@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 import re
 import sqlite3
-from stockout_common import (digest, file_hash, number, date_of, encoded, now, resource_check,
+from stockout_common import (identifier, digest, file_hash, number, date_of, encoded, now, resource_check,
                             WAREHOUSES, VIEWS, VERSION, TAG_VERSION)
 from runtime_support import checkpoint
 from priority_list import is_catalog_profile
@@ -13,15 +13,6 @@ from stockout_tags import tokens as virtual_tokens, assessment as is_assessment
 CATALOG_FIELDS=('商品编码','商品名称','商品状态','可用数','分类','供应商名称','虚拟分类')
 ARCHIVE_HEADERS={'商品名':'商品名称','产品分类':'分类','启用':'商品状态','供应商':'供应商名称'}
 STORE_FIELDS=('仓库/门店编码','商品编码','商品名称','月销','可用库存','在途库存','分类','补货状态')
-
-
-def identifier(value):
-    # Use the original precision contract, including rejection of >15-digit numbers.
-    from input_adapter import identifier as original
-    key, error = original(value)
-    if error or key != key.strip():
-        raise ValueError(error or '编码含前后空格')
-    return key
 
 
 @contextmanager

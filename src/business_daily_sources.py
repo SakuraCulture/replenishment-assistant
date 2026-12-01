@@ -16,7 +16,7 @@ from business_daily import PendingInputs, VERSION, WAREHOUSES, decimal
 from export_files import publish_new, sha256
 from runtime_support import checkpoint
 from stockout_common import TZ, atomic_json, digest, encoded, now, read_json, today
-from stockout_facts import identifier
+from stockout_common import identifier
 
 
 SUPPLEMENTS = {

@@ -253,7 +253,9 @@ class Repository:
         with self.db(True) as db:
             r=self._get(db,rid)
             if r['state'] in TERMINAL and not (end and r['state']=='COMPLETE'):raise ValueError('本次任务已经结束')
-            running=r['state'] in ('RUNNING','PAUSING');r['control']='shutdown' if shutdown else 'end' if end else 'pause'
+            running=r['state'] in ('RUNNING','PAUSING')
+            if shutdown and not running:return r
+            r['control']='shutdown' if shutdown else 'end' if end else 'pause'
             r['state']='PAUSING' if running else 'ENDED' if end else 'PAUSED'
             return self._save(db,r,'正在安全结束' if end and running else '正在安全暂停' if running else STATES[r['state']])
 

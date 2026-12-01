@@ -60,5 +60,8 @@ def serve(connection,folder,operation,args,cancel):
         import sys
         connection.send(('diagnostic',{'pid':os.getpid(),'qt_loaded':any(k.startswith('PySide6') for k in sys.modules),'operation':operation}))
         connection.send(('success',result))
-    except Exception as exc:connection.send(('error',{'type':type(exc).__name__,'message':str(exc),'traceback':traceback.format_exc()}))
+    except Exception as exc:
+        from scheduled_wait import temporary
+        connection.send(('error',{'type':type(exc).__name__,'message':str(exc),'traceback':traceback.format_exc(),
+                                  'retry':temporary(exc)}))
     finally:connection.close()

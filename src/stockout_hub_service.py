@@ -85,6 +85,33 @@ def create(journal,plan,*,trigger='manual',run_id=None,planned_at=None):
     return row
 
 
+def actual_day_if_unsubmitted(journal,row):
+    """Start the first realtime observation on its actual day."""
+    day=today()
+    if not row.get('planned_at') or row['day']==day or row['state'] in TERMINAL:
+        return row
+    external=row['external']
+    if row['catalogs'] or external.get('catalog_operation') or external.get('catalog_operations'):
+        return row
+    if row.get('store_run'):
+        from stockout_repository import Repository as Store
+        store=Store(journal.root)
+        if store.path.exists():
+            with store.connect() as db:
+                if db.execute('SELECT 1 FROM runs WHERE id=?',(row['store_run'],)).fetchone():
+                    return row
+    if row.get('warehouse_run'):
+        from warehouse_stockout import Repository as Warehouse
+        wh=Warehouse(journal.root)
+        if wh.path.exists():
+            with wh.connect() as db:
+                if db.execute('SELECT 1 FROM runs WHERE id=?',(row['warehouse_run'],)).fetchone():
+                    return row
+    bases=preview(journal.root,row['mode'],row['warehouses'])['publication_basis']
+    return journal.change(row['id'],day=day,publication_basis=bases,
+                          prior_observation_day=row['day'])
+
+
 def children(journal,row):
     stores=wh=None
     if row['store_run']:
@@ -104,7 +131,7 @@ def execute(journal,rid,rpc,cancel,progress=lambda _:None):
     from stockout_acquisition import collect_catalogs,execute as collect_stores
     from stockout_acquisition import prepare_catalog
     import warehouse_stockout as warehouse
-    row=journal.run(rid)
+    row=actual_day_if_unsubmitted(journal,journal.run(rid))
     if row['state'] in TERMINAL:return row
     recover_only=row['day']!=today()
     if recover_only and not row.get('planned_at'):

@@ -84,7 +84,7 @@ class Entry(QObject):
                     or not parallel and getattr(getattr(h,'timed_workbench',None),'worker',None)
                     or scheduled and not parallel and (scheduled.worker or scheduled.publisher or getattr(scheduled,'queued_for_execution',False))
                     or ax and (ax.maintenance_depth or not parallel and (ax.worker or ax.gate.foreground is not None))
-                    or generator and generator.worker and getattr(generator,'active_work',True))
+                    or not parallel and generator and generator.worker and getattr(generator,'active_work',True))
 
     @property
     def queued(self):return self._requests[0] if self._requests else None

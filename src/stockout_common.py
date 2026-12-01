@@ -60,6 +60,15 @@ def read_json(path, limit=16 * 1024 * 1024):
     return json.loads(raw.decode('utf-8-sig'))
 
 
+def identifier(value):
+    # Use the original precision contract, including rejection of >15-digit numbers.
+    from input_adapter import identifier as original
+    key, error = original(value)
+    if error or key != key.strip():
+        raise ValueError(error or '编码含前后空格')
+    return key
+
+
 def number(value):
     if isinstance(value, bool) or value is None:
         return None
@@ -110,7 +119,8 @@ def task_lock(folder):
         try:
             msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError as exc:
-            raise ValueError('已有分析任务在运行，请等待安全结束') from exc
+            from scheduled_wait import Wait
+            raise Wait('WAIT_ANALYSIS_LOCK','已有分析任务在运行，等待安全结束') from exc
         try:
             yield
         finally:

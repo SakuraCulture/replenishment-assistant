@@ -102,7 +102,8 @@ class Entry(BaseEntry):
         cancelled=getattr(self.worker,'cancel',None) and self.worker.cancel.is_set()
         reason=getattr(self.worker,'cancel_reason','')
         self.settle_schedule('PAUSED' if cancelled else 'REVIEW',message,
-                             retry=cancelled and ('安全让行' in reason or '安全结束后退出' in reason))
+                             retry=getattr(self.worker,'retryable',False) or
+                             cancelled and ('安全让行' in reason or '安全结束后退出' in reason))
         super().failure(message)
     def arm(self):
         from stockout_hub_schedule import arm

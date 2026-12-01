@@ -46,10 +46,13 @@ class Manager(QObject):
         host.destroyed.connect(self.shutdown)
         self.trigger_stop=threading.Event()
         self.trigger_thread=None
-        if self.owner:
-            self.trigger_thread=threading.Thread(target=self.register_triggers,name='scheduled-triggers',daemon=True)
-            self.trigger_thread.start()
+        self.recovered=not self.owner
+        if self.owner:self.start_trigger_owner()
         self.timer.start();QTimer.singleShot(0,self.poll)
+
+    def start_trigger_owner(self):
+        self.trigger_thread=threading.Thread(target=self.register_triggers,name='scheduled-triggers',daemon=True)
+        self.trigger_thread.start()
 
     def register_triggers(self):
         from stockout_hub_schedule import register
@@ -83,10 +86,12 @@ class Manager(QObject):
                     getattr(getattr(h,'browser_startup',None),'workers',None) or
                     not parallel and (h.catalog_sessions.session.lease or getattr(getattr(h,'stockout',None),'worker',None)
                                       or getattr(getattr(h,'timed_workbench',None),'worker',None)) or
-                    h.jst_generator.worker or getattr(h,'closing',False))
+                    not parallel and h.jst_generator.worker or getattr(h,'closing',False))
 
     def poll(self):
         if self.reader or self.closing or getattr(self.host,'_data_location_preparing',False):return
+        if not self.owner and self.lock.acquire():
+            self.owner=True;self.recovered=False;self.start_trigger_owner()
         pending=getattr(self.host,'_large_io_dialog',None)
         manager=getattr(self.host,'aoxiang_workflows',None)
         if (pending is not None and not pending._completed and not getattr(pending,'scoped_collection',False)) or getattr(manager,'maintenance_depth',0):
@@ -96,6 +101,7 @@ class Manager(QObject):
             if resources:resources.check()
             if self.owner and not self.worker:
                 self.repo.recover(after_process_exit=True)
+                self.recovered=True
             if self.owner:self.repo.handoff_due()
             return self.repo.schedules(),self.repo.list(limit=50)['items'],self.repo.next_queued()
         task=Call(read,self);self.reader=task

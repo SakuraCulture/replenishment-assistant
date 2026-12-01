@@ -28,7 +28,8 @@ def writer_case(win, out, report):
     from scheduled_replenishment import Repository, SchedulerLock, signature, stamp
     from scheduled_smoke import SyntheticPlatforms, fixture
     manager=win.scheduled
-    plan,catalogs,manifest=fixture(out/'settings')
+    codes=tuple(f'Q{i:02}' for i in range(1,29))
+    plan,catalogs,manifest=fixture(out/'settings',codes,'分仓写锁续作验收')
     manager.platform=lambda cancel:SyntheticPlatforms(manager.repo,catalogs,manifest,cancel,{'calls':[]})
     win.job_dirty=True
     now=stamp()
@@ -59,9 +60,9 @@ def writer_case(win, out, report):
         return bool(rows) and rows[0]['state']=='COMPLETE' and not manager.worker
     wait(ready)
     result,=manager.repo.list()['items']
-    assert result['id']==row[2] and len(result['stores'])==2 and not manager.repo.triggers.pending()
+    assert result['id']==row[2] and len(result['stores'])==28 and not manager.repo.triggers.pending()
     records=[]
-    for store in ('A','B'):
+    for store in codes:
         value=manager.repo.value(result['id'],'result:'+store)
         assert value['rows'] and result['day']==stamp().date().isoformat()
         records.append({'store':store,'sha256':signature(value),
@@ -69,8 +70,20 @@ def writer_case(win, out, report):
     manager.open();dialog=manager.dialog;dialog.tabs.setCurrentIndex(1)
     wait(lambda:not dialog.worker)
     dialog.grab().save(str(out/'02-原号自动完成.png'));dialog.close()
+    from warehouse_catalog import Repository as Catalogs, revision
+    masters=Catalogs(manager.folder)
+    sd=masters.catalogs()['山东仓']
+    sd['items']['0001']['可用数']=999
+    sd['revision']=revision(sd['items']);masters.save(sd)
+    changed=masters.current_digest('山东仓')
+    win.job_dirty=False;manager.poll()
+    wait(lambda:manager.repo.get(row[2]).get('publication',{}).get('state')=='NEEDS_REVIEW')
+    final=manager.repo.get(row[2])
+    assert final['state']=='COMPLETE' and masters.current_digest('山东仓')==changed
+    assert all(signature(manager.repo.value(row[2],'result:'+item['store']))==item['sha256'] for item in records)
     report.update(lock_held_seconds=held,original_run_id=row[2],planned_at=row[1],started_at=result['started_at'],
-                  day=result['day'],completed=records,simultaneous_owner_count=1,production_platform_requests=0)
+                  day=result['day'],completed=records,simultaneous_owner_count=1,production_platform_requests=0,
+                  publication=final['publication'],changed_shandong_digest=changed,results_unchanged=True)
 
 
 def catalog_case(win, out, report):
@@ -105,7 +118,13 @@ def catalog_case(win, out, report):
             fixture['items'].append(read_json(out/'bad-neighbor.json'))
             wh.append('山东仓')
         scope=preview(settings,'warehouse',wh)
-        scope['day']='2026-11-27';scope['token']=digest({k:v for k,v in scope.items() if k!='token'})
+        scope['day']='2026-11-27'
+        wh_repo=Repository(settings)
+        if wh_repo.path.is_file():
+            with wh_repo.connect() as db:
+                for key,snapshot in db.execute('SELECT warehouse,snapshot FROM current WHERE day=?',(scope['day'],)):
+                    if key in wh:scope['publication_basis']['warehouse'][key]=snapshot
+        scope['token']=digest({k:v for k,v in scope.items() if k!='token'})
         with patch('stockout_hub_service.today',return_value=scope['day']):
             rid=uuid.uuid4().hex
             create(journal,scope,trigger='schedule:2026-11-27:17:00:warehouse',run_id=rid,planned_at='2026-11-27T17:00:00+08:00')
@@ -120,6 +139,7 @@ def catalog_case(win, out, report):
         assert (validation['raw_rows'],validation['rows'],len(validation['quarantined']))==(4525,4494,31)
         assert '河北仓' in run['catalogs'] and set(run['catalogs'])=={'河北仓'}
         assert ('catalog:山东仓' in run['errors'])==(option=='damaged-neighbor')
+        assert run['state']==('PARTIAL' if option=='damaged-neighbor' else 'COMPLETE'),run['errors']
         wh_repo=Repository(settings)
         with wh_repo.connect() as db:
             item=db.execute('SELECT s.rows,s.id FROM run_snapshots rs JOIN snapshots s ON rs.snapshot=s.id WHERE rs.run=?',
@@ -141,7 +161,7 @@ def start_smoke(app, win, args):
     marker=read_json(out/'synthetic.json')
     if (Path(os.environ['REPLENISHMENT_DATA_DIR']).resolve()!=out/'settings'
             or Path(os.environ['LOCALAPPDATA']).resolve()!=out/'localappdata'
-            or marker.get('live_platform') is not False):
+            or marker.get('synthetic') is not True or marker.get('live_platform') is not False):
         raise ValueError('验收必须在独立资料目录运行')
     def run():
         report={'passed':False,'frozen':bool(getattr(sys,'frozen',False)),'mode':marker['mode'],'version':diagnostic()}
