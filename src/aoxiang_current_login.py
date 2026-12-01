@@ -23,7 +23,8 @@ def current_configuration(client,progress=lambda _:None,cancel=None):
         detail=e.get('details') or {};message=e.get('message','当前Edge登录尚未核验完成，请检查浏览器中的登录和连接许可')
         if detail.get('phase'):message+='\n核验环节 · '+str(detail['phase'])
         code=e.get('code','LOGIN_CHECK_INCOMPLETE')
-        cause=re.sub(r'https?://[^\\s]+', '[连接地址]', str(detail.get('cause','')))[:220]
+        cause=re.sub(r'https?://\S+', '[连接地址]', str(detail.get('cause','')), flags=re.IGNORECASE)
+        cause=re.sub(r'(?i)\b(token|cookie|password|secret|authorization)\s*[:=]\s*\S+', r'\1=[已脱敏]', cause)[:220]
         if cause:message+='\n连接诊断 · '+cause
         if code in ('WAIT_LOGIN','CONNECTION_NOT_ESTABLISHED','TARGET_UNVERIFIED'):
             message+='\n处理入口 · 定时工作台 → 连接检查 / 修复'

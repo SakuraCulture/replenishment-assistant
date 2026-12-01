@@ -73,4 +73,29 @@ class StockoutLoginBridgeTests(unittest.TestCase):
         self.assertEqual(self.transport.calls,[]);self.assertEqual(self.leases,[])
 
 
+
+class ScheduledLoginDiagnostics(unittest.TestCase):
+    def test_connection_diagnostics_mask_urls_and_distinguish_permission_denial(self):
+        from scheduled_wait import temporary
+        from aoxiang_client import ComponentError
+
+        class Client:
+            def __init__(self, reason):self.reason=reason
+            def request(self, action):
+                if action=='configuration':return {'configured':True,'login_policy':'current_edge'}
+                return {'state':'FAILED','error':{'code':'CONNECTION_NOT_ESTABLISHED',
+                        'details':{'phase':'DevTools','cause':self.reason+
+                                   ' https://example.invalid/session?secret=fixture-url token=fixture-token'}}}
+
+        for reason,waiting in (('temporary connection reset',True),('permission denied',False)):
+            with self.subTest(reason=reason):
+                with self.assertRaises(ComponentError) as failed:
+                    current_configuration(Client(reason))
+                self.assertEqual(temporary(failed.exception),waiting)
+                detail=str(failed.exception)
+                self.assertIn('[连接地址]',detail)
+                self.assertIn('连接检查 / 修复',detail)
+                self.assertNotIn('fixture-url',detail)
+                self.assertNotIn('fixture-token',detail)
+
 if __name__=='__main__':unittest.main()
