@@ -217,6 +217,10 @@ class Drive:
             stack.enter_context(patch.object(ComponentDialog,'init_client',initialize))
             stack.enter_context(patch('catalog_session_ui.manager',return_value=SimpleNamespace(session=self.jst)))
             self.controlled=controlled
+            if case.startswith('workbench-policy'):
+                from policy_workbench_smoke import exercise
+                return exercise(self,case)
+            stack.enter_context(patch('special_ui.Desk', side_effect=lambda host, kind:Desk(host,kind,legacy_policy=kind=='policy')))
             if case in ('opening','short','reopen'):return self.opening(case)
             if case.startswith('performance-'):return self.performance(int(case.split('-')[1]))
             if case.startswith('boundary-'):return self.boundary(int(case.split('-')[1]))

@@ -77,10 +77,19 @@ def detail(db,plan,view=None):
     return rows
 
 
-def export(path,plan,destination):
+def export(path,plan,destination,*,view=None):
     with sp.connection(path) as db:
-        import special_waves
-        view,_=special_waves.prepare(db,path,sp.read(db,plan))
+        body=sp.read(db,plan)
+        if view is None or view.get('plan')!=plan or view.get('version')!=body['version']:
+            view=None
+        if view is None and body.get('policy_editor'):
+            from work_repository import loads
+            row=db.execute('SELECT body FROM special_runs WHERE plan=? AND version=? ORDER BY wave DESC LIMIT 1',
+                           (plan,body['version'])).fetchone()
+            view=loads(row[0]) if row else {'rows':[]}
+        if view is None:
+            import special_waves
+            view,_=special_waves.prepare(db,path,body)
         rows=detail(db,plan,view)
     with open(destination,'x',encoding='utf-8-sig',newline='') as output:
         writer=csv.DictWriter(output,fieldnames=list(rows[0]))

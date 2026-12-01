@@ -199,7 +199,14 @@ def normalize(raw):
         total=sum(number(r['target'],'目标') for r in lines)
         if total>number(raw['quota'],'总配额'):
             raise ValueError('超出政策总配额 '+text(total-number(raw['quota'],'总配额'))+' 件')
-    return dict(kind=kind,title=required(raw.get('title'),'主单名称'),mode=mode,stores=stores,lines=lines,
+    extra = {}
+    if kind == 'policy' and raw.get('policy_editor'):
+        from datetime import time
+        clock = time.fromisoformat(raw.get('observation_time', '09:00'))
+        if clock.tzinfo or clock.second or clock.microsecond:
+            raise ValueError('每日核对时间须使用北京时间小时和分钟')
+        extra = {'policy_editor': True, 'observation_time': clock.isoformat(timespec='minutes')}
+    return dict(**extra,kind=kind,title=required(raw.get('title'),'主单名称'),mode=mode,stores=stores,lines=lines,
                 start=start.isoformat(),end=end.isoformat(),strategy=strategy,k=k,maintain=bool(raw.get('maintain')),
                 require_confirmation=bool(raw.get('require_confirmation') or mode=='门店确认量'),
                 scope_filter={k:raw[k] for k in ('store_type','store_count','store_types','quota') if k in raw},
@@ -267,9 +274,11 @@ def confirm(path,plan,version,store,quantities,actor):
         return seq
 
 
-def observe(path,plan,entries):
+def observe(path,plan,entries,*,expected=None):
     with connection(path,True) as db:
         body=read(db,plan)
+        if expected is not None and body['version'] != expected:
+            raise wr.Conflict('政策版本已更新，请重新选择本轮')
         targets={(r['store'],r['sku']) for r in body['lines']}
         for row in entries:
             key=row['store'],row['sku']
@@ -279,7 +288,12 @@ def observe(path,plan,entries):
             at=instant(row['at']).isoformat()
             for field in ('available','transit','promise','included'):
                 if row.get(field) is not None:
-                    number(row[field],field)
+                    if field == 'available' and row.get('source') == '翱象补货建议':
+                        value = Decimal(str(row[field]))
+                        if not value.is_finite():
+                            raise ValueError('门店可用库存格式无效')
+                    else:
+                        number(row[field],field)
             sha=digest(row)
             old=db.execute('SELECT sha FROM special_observations WHERE plan=? AND store=? AND sku=? AND snapshot=?',(plan,*key,snapshot)).fetchone()
             if old and old[0]!=sha:

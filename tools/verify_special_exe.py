@@ -94,5 +94,5 @@ if __name__=='__main__':
     for entry in args.cases:
         case,_,label=entry.partition(':')
         case_root=args.out/(label or case)
-        result=exercise(args.exe,case,case_root,args.fixture,args.template,reopen=case in ('reopen','resume-transaction','migration-export','migration-check','file-resume'))
+        result=exercise(args.exe,case,case_root,args.fixture,args.template,reopen=case in ('reopen','resume-transaction','migration-export','migration-check','file-resume','workbench-policy-resume'))
         print(case,result['ui'].get('passed'),str(result['ui'].get('error',''))[-950:],flush=True)

@@ -148,22 +148,25 @@ def _allocate(group,stock,strategy):
         stock-=qty
 
 
-def prepare(db,path,body,*,at=None,limit=800):
+def prepare(db,path,body,*,at=None,limit=800,selection=None,advice=None):
     if type(limit)!=int or not 1<=limit<=30000:
         raise ValueError('子包款数无效')
     at=instant(at or now())
+    from policy_calculation import holding_context, identity, lines_in_scope, waiting_for_stock
     plan=body['plan']
+    lines=lines_in_scope(body,selection)
     used,shared=commitments(db,plan)
-    history=_observations(db,plan)
+    history=_observations(db,plan) if advice is None else {}
+    leaders,picks,facts=holding_context(db,advice,at,plan,lines) if advice is not None else ({},{},{})
     confirms={}
     for s,seq,raw in db.execute('SELECT store,seq,body FROM special_confirmations WHERE plan=? AND version=? ORDER BY seq',(plan,body['version'])):
         confirms[s]=(seq,json.loads(raw))
-    gen_times={g:instant(t) for g,t in db.execute('SELECT gid,saved FROM jst_generations')} if shared else {}
-    whs=list(dict.fromkeys(r['warehouse'] for r in body['lines']))
+    gen_times={g:instant(t) for g,t in db.execute('SELECT gid,saved FROM jst_generations')} if shared and advice is None else {}
+    whs=list(dict.fromkeys(r['warehouse'] for r in lines))
     catalogs,versions=warehouse_catalog.Repository(Path(path).parent).snapshots(whs)
     stocks,balances,unknown,units={},{},{},{}
     for wh,cat in catalogs.items():
-        wanted={r['sku'] for r in body['lines'] if r['warehouse']==wh}
+        wanted={r['sku'] for r in lines if r['warehouse']==wh}
         base={'catalog':cat,'included':[]}
         base['included']=sorted(material_stock.included(db,wh,base)) if jst_orders.exists(db) else []
         stocks[wh]=base
@@ -181,12 +184,12 @@ def prepare(db,path,body,*,at=None,limit=800):
     candidates=defaultdict(list)
     from admission import execution_evidence
     scopes=defaultdict(set)
-    for line in body['lines']:
+    for line in lines:
         scopes[line['store'],line['warehouse']].add(line['sku'])
     admissions={key:execution_evidence(path,*key,skus,catalogs=catalogs,db=db)['items'] for key,skus in scopes.items()}
     rows=[]
     store_order={store:i for i,store in enumerate(body['stores'])}
-    for line in body['lines']:
+    for line in lines:
         wh,sku,store=line['warehouse'],line['sku'],line['store']
         key=store,sku
         target=Decimal(line['target'])
@@ -199,6 +202,24 @@ def prepare(db,path,body,*,at=None,limit=800):
         demand=max(ZERO,chosen-used[line['id']])
         if body['require_confirmation'] and not reply:
             reason='等待门店确认'
+        elif body['mode'] in ('持有下限','任选款') and chosen and advice is not None:
+            info=advice['stores'].get(store,{})
+            snap=info.get('sha256')
+            _,_,value,problem,attained,reached=facts.get((plan,line['id']),
+                (None,None,None,'待取本轮门店补货建议',None,False))
+            current=text(value) if value is not None else None
+            demand=ZERO if value is None else max(ZERO,chosen-value)
+            if reached:
+                demand,reason=ZERO,'观测已达标'
+            elif problem:
+                demand,reason=ZERO,problem
+            elif not picks.get((plan,line['id'])) and body['mode']=='任选款':
+                demand,reason=ZERO,'本轮未选此款'
+            elif leader:=leaders.get(identity(line)):
+                if leader[1]!=plan:
+                    demand,reason=ZERO,'随政策 '+leader[2]+' 处理'
+            if demand and waiting_for_stock(db,line,value,shared[key]):
+                demand,reason=ZERO,'已有本商品在办轮次，请继续原单并刷新门店资料'
         elif body['mode'] in ('持有下限','任选款') and chosen:
             obs=history.get(key,[])
             if obs:
@@ -206,6 +227,8 @@ def prepare(db,path,body,*,at=None,limit=800):
                 when=instant(obs[-1]['at'])
                 obs[-1]['_after']=[gid for gid,_ in shared[key] if gen_times[gid]>when]
             demand,reason,current,attained=_holding(line,chosen,obs,shared[key],body['maintain'])
+        if (selection is not None or advice is not None) and plans.in_window(body,{},at) and not plans.in_window(body,line,at):
+            reason=reason or '该目标不在有效时段'
         item=catalogs.get(wh,{}).get('items',{}).get(sku)
         try:
             if not item:
@@ -234,10 +257,15 @@ def prepare(db,path,body,*,at=None,limit=800):
                  name=(item or {}).get('商品名称') or sku,status=(item or {}).get('商品状态'),price=text(price),
                  step=text(step),quantity='0',amount='0',extra='0',before=None,after=None,reason=reason,
                  window_open=plans.in_window(body,line,at))
+        if advice is not None:
+            row['advice_time']=advice['stores'].get(store,{}).get('at')
+            owner=leaders.get(identity(line))
+            if owner and owner[1]!=plan:
+                row['related_policy']=owner[1]
         rows.append(row)
         if not reason and demand:
             candidates[wh,sku].append(row)
-    if body['mode']=='任选款':
+    if body['mode']=='任选款' and advice is None:
         for store in body['stores']:
             selection=[r for r in rows if r['store']==store and Decimal(r['chosen'])]
             reached=list(dict.fromkeys(r['sku'] for r in selection if r['reason']=='观测已达标'))
@@ -268,6 +296,10 @@ def prepare(db,path,body,*,at=None,limit=800):
     wave=db.execute('SELECT coalesce(max(wave),0)+1 FROM special_runs WHERE plan=?',(plan,)).fetchone()[0]
     view=dict(plan=plan,version=body['version'],wave=wave,limit=limit,rows=rows,packets=packets,
               sources={w:{'revision':s['catalog']['revision'],'sha':s['catalog']['source_sha256'],'adoption':versions.get(w),'included':s['included']} for w,s in stocks.items()})
+    if selection is not None:
+        view['selection']=[r['id'] for r in lines]
+    if advice is not None:
+        view['advice']=advice
     return view,stocks
 
 
@@ -294,9 +326,14 @@ def group_items(rows):
     return {k:list(v.values()) for k,v in groups.items()}
 
 
-def preview(path,plan,*,limit=800):
+def preview(path,plan,*,limit=800,selection=None,advice=None,expected=None,wave=None):
     with plans.connection(path) as db:
-        view,_=prepare(db,path,plans.read(db,plan),limit=limit)
+        body=plans.read(db,plan)
+        if expected is not None and body['version']!=expected:
+            raise wr.Conflict('政策版本已变更，请重新选择')
+        view,_=prepare(db,path,body,limit=limit,selection=selection,advice=advice)
+        if wave is not None and wave!=view['wave']:
+            raise wr.Conflict('该轮已生成，请查看原轮次结果')
         return dict(view=view,sha=preview_digest(view))
 
 
@@ -349,7 +386,14 @@ def claim(path,previewed,*,before_commit=None):
             if not plans.enabled(db,body['kind']):
                 raise ValueError('当前仅开放预览，须先启用该专项执行')
             stamp=now()
-            view,stocks=prepare(db,path,body,at=stamp,limit=original['limit'])
+            advice=original.get('advice')
+            if advice is not None:
+                from policy_advice import verify
+                verify(db,advice)
+                if advice.get('day')!=stamp[:10]:
+                    raise wr.Conflict('门店补货建议已跨日，请重新预览')
+            view,stocks=prepare(db,path,body,at=stamp,limit=original['limit'],
+                                selection=original.get('selection'),advice=advice)
             if not plans.in_window(body,{},instant(stamp)) or any(not r['window_open'] for r in view['rows'] if Decimal(r['quantity'])):
                 raise ValueError('不在有效执行时段，该轮没有占用')
             if preview_digest(view)!=previewed['sha']:
@@ -370,8 +414,20 @@ def claim(path,previewed,*,before_commit=None):
             db.execute('INSERT INTO normal_work_revisions VALUES(?,?,?)',('special-'+run,day,normal_orders.encode(fixed,db)))
             batch=dict(id=run,day=day,stocks=stocks,wave=view['wave'])
             orders=[_save_package(db,batch,body,p,i,stamp) for i,p in enumerate(view['packets'],1)]
+            from policy_calculation import payload
             db.execute('INSERT INTO special_runs VALUES(?,?,?,?,?,?,?)',(run,body['plan'],body['version'],view['wave'],stamp,previewed['sha'],
-                        wr.dumps({'rows':view['rows'],'sources':view['sources'],'orders':orders})))
+                        wr.dumps({'rows':view['rows'],'sources':view['sources'],'orders':orders,
+                                   'approved_effect':payload(view),
+                                   **({'selection':view['selection']} if 'selection' in view else {}),
+                                   **({'advice':view['advice']} if 'advice' in view else {})})))
+            if advice and advice.get('channel')=='定时':
+                ticket=db.execute("SELECT body FROM special_tickets WHERE plan=? AND wave=? AND state='待复核'",
+                                  (body['plan'],view['wave'])).fetchone()
+                if ticket:
+                    scheduled=wr.loads(ticket[0])['view']
+                    if scheduled['version']==view['version'] and scheduled.get('selection')==view.get('selection'):
+                        db.execute("UPDATE special_tickets SET state='已处理',message=? WHERE plan=? AND wave=?",
+                                   ('已人工核对差额并确认 '+str(len(orders))+' 张仓单',body['plan'],view['wave']))
             if before_commit:
                 before_commit()
             return orders

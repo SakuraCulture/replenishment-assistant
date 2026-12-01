@@ -1,5 +1,6 @@
 """Desktop workbenches for store targets, opening packages and original purchase receipts."""
 import csv
+from collections import defaultdict
 from datetime import datetime,timedelta
 from decimal import Decimal
 import getpass
@@ -7,8 +8,8 @@ import io
 import json
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QCheckBox,QComboBox,QDialog,QDialogButtonBox,QFileDialog,QFormLayout,QHBoxLayout,
+from PySide6.QtCore import QDateTime, QSignalBlocker, Qt
+from PySide6.QtWidgets import (QCheckBox,QComboBox,QDateTimeEdit,QDialog,QDialogButtonBox,QFileDialog,QFormLayout,QHBoxLayout,
     QHeaderView,QInputDialog,QLabel,QLineEdit,QMessageBox,QPlainTextEdit,QPushButton,QSpinBox,QTabWidget,
     QTableWidget,QTableWidgetItem,QVBoxLayout,QWidget)
 
@@ -181,43 +182,65 @@ class ClaimWorker(QThread):
 
 
 class Desk(QDialog):
-    def __init__(self,host,kind):
+    def __init__(self,host,kind,*,legacy_policy=False):
         super().__init__(host)
+        self.legacy_policy=legacy_policy
         self.host,self.kind,self.path=host,kind,host.work_repository.path
         self.view=None
         self.claim_worker=None
         self.packages=[]
+        self.policy_scope=None
+        self.preview_channel='手动'
+        self.preview_rows=[]
+        self.preview_page=0
         self.setWindowTitle(sp.KINDS[kind]+'工作台')
-        self.resize(1170,700)
+        from table_readability import fit_window
+        fit_window(self,1170,740)
         layout=QVBoxLayout(self)
         top=QHBoxLayout()
         self.plans=QComboBox()
-        self.plans.setMinimumWidth(210)
+        self.plans.setMinimumWidth(155 if kind=='policy' else 210)
+        self.plans.setAccessibleName('已发布政策' if kind=='policy' else '已发布主单')
         top.addWidget(self.plans)
         button(top,'新建'+sp.KINDS[kind],lambda:self.edit(False))
         button(top,'批准修订',lambda:self.edit(True))
         self.actor=QLineEdit(getpass.getuser())
         self.actor.setMaximumWidth(130)
+        self.actor.setAccessibleName('经办人')
         top.addWidget(QLabel('经办人'))
         top.addWidget(self.actor)
         self.on=QCheckBox('允许本类专项执行')
         self.on.clicked.connect(self.toggle)
         top.addWidget(self.on)
-        button(top,'刷新原单',self.refresh)
+        button(top,'刷新工作台' if kind=='policy' and not legacy_policy else '刷新原单',self.refresh)
         layout.addLayout(top)
+        if kind=='policy':
+            from policy_editor_ui import focus_outline
+            focus_outline(self)
+            imports=QHBoxLayout()
+            button(imports,'导入旧方案或货盘',lambda:self.edit(False,legacy=True))
+            button(imports,'安排本轮',self.choose_policy_scope)
+            if not legacy_policy:
+                button(imports,'定时分配记录',self.timed_records)
+            imports.addStretch()
+            layout.addLayout(imports)
         self.tabs=QTabWidget()
         layout.addWidget(self.tabs,1)
         page=QWidget()
         p=QVBoxLayout(page)
         toolbar=QHBoxLayout()
         button(toolbar,'门店确认',self.confirm)
-        button(toolbar,'登记门店快照',self.observe)
+        if kind=='opening' or legacy_policy:
+            button(toolbar,'登记门店快照',self.observe)
         button(toolbar,'采用仓资料',self.stock)
-        button(toolbar,'核对快照已含占用',self.stock_inclusion)
-        button(toolbar,'预览本轮',self.preview)
+        if kind=='opening' or legacy_policy:
+            button(toolbar,'核对快照已含占用',self.stock_inclusion)
+        caption='预览本轮' if kind=='opening' or legacy_policy else '计算或继续本轮'
+        self.preview_button=button(toolbar,caption,self.preview)
         button(toolbar,'确认本轮分配',self.claim)
-        button(toolbar,'登记定时认领',self.schedule)
-        button(toolbar,'运行已到期票据',self.due)
+        button(toolbar,'设置定时分配' if kind=='policy' and not legacy_policy else '登记定时认领',self.schedule)
+        if kind=='opening' or legacy_policy:
+            button(toolbar,'运行已到期票据',self.due)
         self.limit=QSpinBox()
         self.limit.setRange(1,30000)
         self.limit.setValue(800)
@@ -225,9 +248,39 @@ class Desk(QDialog):
             toolbar.addWidget(QLabel('每包款数'))
             toolbar.addWidget(self.limit)
         p.addLayout(toolbar)
-        self.rows=table(['原行','门店','仓','SKU','原目标／本版','确认量','已占或已收','门店持有','可新下','分配前','本轮','分配后','超目标','说明'])
-        p.addWidget(self.rows)
-        self.tabs.addTab(page,'目标与本轮分配')
+        self.review_fields=(('store','门店'),('warehouse','仓'),('sku','SKU'),('target','目标'),
+                            ('observed','当前持有'),('demand','可新下'),('quantity','本轮'),('hint','待办原因'),
+                            ('advice_time','门店资料时间'),('chosen','确认量'),('claimed','已占或已收'),
+                            ('before','分配前'),('after','分配后'),('extra','超目标'),('source_row','原行'))
+        fields=['原行','门店','仓','SKU','原目标／本版','确认量','已占或已收','门店持有','可新下','分配前','本轮','分配后','超目标','说明']
+        if kind=='policy' and not legacy_policy:
+            fields=[title for _,title in self.review_fields]
+        self.rows=table(fields)
+        self.rows.setAccessibleName('目标与本轮分配明细')
+        if kind=='policy':
+            if not legacy_policy:
+                from table_readability import install
+                install(self.rows)
+            options=QHBoxLayout()
+            self.preview_search=QLineEdit()
+            self.preview_search.setPlaceholderText('搜索门店、商品或待办原因')
+            self.preview_search.setAccessibleName('搜索本轮目标明细')
+            self.preview_search.textChanged.connect(self.reset_preview_page)
+            options.addWidget(self.preview_search,1)
+            button(options,'刷新选中门店并重算',lambda:self.preview_selected(refresh=True))
+            button(options,'继续选中门店取数',self.preview_selected)
+            button(options,'查看关联政策',self.related_policy)
+            button(options,'核对仓库存占用',self.stock_inclusion)
+            p.addLayout(options)
+        p.addWidget(self.rows,1)
+        if kind=='policy':
+            paging=QHBoxLayout()
+            self.preview_prev=button(paging,'上一页',lambda:self.move_preview_page(-1))
+            self.preview_next=button(paging,'下一页',lambda:self.move_preview_page(1))
+            self.preview_count=QLabel()
+            paging.addWidget(self.preview_count)
+            p.addLayout(paging)
+        self.tabs.addTab(page,'目标与差额' if kind=='policy' else '目标与本轮分配')
         packet=QWidget()
         p=QVBoxLayout(packet)
         bar=QHBoxLayout()
@@ -237,12 +290,20 @@ class Desk(QDialog):
         button(bar,'人工确认付款',self.pay)
         button(bar,'更正本包付款',self.correct_payment)
         button(bar,'撤销未发包',self.release_local)
-        button(bar,'冻结合并采购',self.freeze)
+        if kind=='opening':button(bar,'冻结合并采购',self.freeze)
         button(bar,'翱象采购与收货',self.native_purchase)
         p.addLayout(bar)
-        self.orders=table(['轮次','包序','仓单号','供货仓','不同SKU','件数','商品额','线上号','平台原号','原单状态','付款版本'])
+        if kind=='policy':
+            flow=QHBoxLayout()
+            button(flow,'继续所选仓单',self.continue_package)
+            flow.addStretch()
+            p.addLayout(flow)
+        self.orders=table(['轮次','包序','仓单号','供货仓','不同SKU','件数','商品额','线上号','平台原号','原单状态','付款版本']
+                          +(['下一步'] if kind=='policy' else []))
+        self.orders.setAccessibleName('本政策轮次和执行仓单')
+        if kind=='policy':self.orders.cellDoubleClicked.connect(self.continue_package)
         p.addWidget(self.orders)
-        self.tabs.addTab(packet,'子单与付款')
+        self.tabs.addTab(packet,'轮次与单据' if kind=='policy' else '子单与付款')
         group=QWidget()
         p=QVBoxLayout(group)
         bar=QHBoxLayout()
@@ -257,11 +318,198 @@ class Desk(QDialog):
         self.detail.setReadOnly(True)
         p.addWidget(self.detail)
         self.tabs.addTab(group,'采购、实收与追溯')
+        if kind=='policy':
+            self.make_policy_list()
         self.status=QLabel()
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        self.plans.currentIndexChanged.connect(self.refresh)
+        self.status.setAccessibleName('当前作业状态')
+        self.plans.currentIndexChanged.connect(self.policy_changed)
         self.reload()
+        if kind=='policy' and not legacy_policy:
+            self.tabs.setCurrentWidget(self.policy_list_page)
+
+    def make_policy_list(self):
+        page=self.policy_list_page=QWidget()
+        layout=QVBoxLayout(page)
+        options=QHBoxLayout()
+        self.policy_search=QLineEdit()
+        self.policy_search.setPlaceholderText('按政策名称、门店名称或编码筛选')
+        self.policy_search.setAccessibleName('按政策或门店筛选待办')
+        options.addWidget(self.policy_search,1)
+        self.policy_group=combo(('按政策看待办','按门店看待办'))
+        self.policy_group.setAccessibleName('待办分组方式')
+        options.addWidget(self.policy_group)
+        button(options,'继续处理',self.open_policy)
+        button(options,'查看轮次与单据',lambda:self.tabs.setCurrentIndex(1))
+        layout.addLayout(options)
+        self.policy_list=table(['政策','版本','有效期（北京时间）','目标方式','状态','门店数','目标行'])
+        self.policy_list.setAccessibleName('政策及门店待办列表')
+        self.policy_list.cellDoubleClicked.connect(self.open_policy)
+        self.policy_search.textChanged.connect(self.draw_policy_list)
+        self.policy_group.currentIndexChanged.connect(self.draw_policy_list)
+        layout.addWidget(self.policy_list,1)
+        self.policy_note=QLabel()
+        self.policy_note.setWordWrap(True)
+        layout.addWidget(self.policy_note)
+        self.tabs.addTab(page,'政策与门店待办')
+        self.policy_entries=[]
+        self.store_entries=[]
+
+    def policy_changed(self):
+        self.policy_scope=None
+        self.preview_channel='手动'
+        self.refresh()
+
+    def draw_policy_list(self):
+        term=self.policy_search.text().strip().casefold()
+        stores=self.policy_group.currentIndex()==1
+        headings=(['门店','编码','相关政策','执行中','未到时段','已到期','目标行'] if stores
+                  else ['政策','版本','有效期（北京时间）','目标方式','状态','门店数','目标行'])
+        self.policy_list.setHorizontalHeaderLabels(headings)
+        data=self.store_entries if stores else self.policy_entries
+        self.pending_rows=[(keys,row) for keys,row,search in data if term in search]
+        fill(self.policy_list,[row for _,row in self.pending_rows])
+        active=self.plans.currentData()
+        index=next((i for i,(keys,_) in enumerate(self.pending_rows) if active in keys),0)
+        if self.pending_rows:
+            self.policy_list.selectRow(index)
+
+    def open_policy(self,*_):
+        index=self.policy_list.currentRow()
+        if 0<=index<len(self.pending_rows):
+            keys,row=self.pending_rows[index]
+            if len(keys)>1:
+                dialog=QDialog(self)
+                dialog.setWindowTitle(row[0]+' · 选择政策')
+                layout=QVBoxLayout(dialog)
+                options=QComboBox()
+                options.setAccessibleName('要继续的政策')
+                for key in keys:
+                    options.addItem(self.plans.itemText(self.plans.findData(key)),key)
+                layout.addWidget(options)
+                controls=QHBoxLayout()
+                button(controls,'取消',dialog.reject)
+                button(controls,'打开所选政策',dialog.accept)
+                layout.addLayout(controls)
+                if not dialog.exec():
+                    return
+                key=options.currentData()
+            else:
+                key=keys[0]
+            self.plans.setCurrentIndex(self.plans.findData(key))
+            self.tabs.setCurrentIndex(0)
+            self.preview_button.setFocus()
+
+    def select_policy(self,key):
+        index=self.plans.findData(key)
+        if index>=0:
+            self.plans.setCurrentIndex(index)
+            self.tabs.setCurrentIndex(0)
+
+    def related_policy(self):
+        row=self.displayed_policy_row()
+        if row and row.get('related_policy'):
+            self.select_policy(row['related_policy'])
+        else:
+            self.status.setText('请选择有「随政策处理」提示的商品行')
+
+    def displayed_policy_row(self):
+        i=self.rows.currentRow()
+        return self.page_rows[i] if i>=0 and i<len(getattr(self,'page_rows',[])) else None
+
+    def render_preview_rows(self,rows):
+        self.preview_rows=rows
+        if self.kind=='policy':
+            self.preview_page=0
+            self.reset_preview_page()
+        else:
+            fill(self.rows,[self.preview_values(r) for r in rows[:200]])
+
+    def preview_values(self,row):
+        hint=row.get('reason') or ('可执行' if row.get('window_open') else '等待有效时段' if 'quantity' in row else '')
+        if self.kind=='policy' and not self.legacy_policy:
+            return [hint if k=='hint' else row.get(k) for k,_ in self.review_fields]
+        fields=('source_row','store','warehouse','sku','target','chosen','claimed','observed','demand','before','quantity','after','extra')
+        return [row.get(k) for k in fields]+[hint]
+
+    def reset_preview_page(self):
+        self.preview_page=0
+        self.draw_preview_page()
+
+    def move_preview_page(self,delta):
+        self.preview_page+=delta
+        self.draw_preview_page()
+
+    def draw_preview_page(self):
+        term=self.preview_search.text().casefold().strip()
+        filtered=[row for row in self.preview_rows if term in ' '.join(str(row.get(k) or '') for k in ('store','warehouse','sku','name','reason')).casefold()]
+        offset=self.preview_page*100
+        self.page_rows=filtered[offset:offset+100]
+        fill(self.rows,[self.preview_values(row) for row in self.page_rows])
+        self.preview_prev.setEnabled(offset>0)
+        self.preview_next.setEnabled(offset+100<len(filtered))
+        self.preview_count.setText(f'第 {self.preview_page+1} 页 · 筛选 {len(filtered)} / {len(self.preview_rows)} 行')
+
+    def choose_policy_scope(self):
+        from policy_editor_ui import Picker
+        if not self.plans.currentData():
+            self.status.setText('请先新建或选择一份政策')
+            return
+        with sp.connection(self.path) as db:
+            body=sp.read(db,self.key())
+        dialog=QDialog(self)
+        dialog.setWindowTitle('安排本轮 · '+body['title'])
+        from table_readability import fit_window
+        fit_window(dialog,980,670)
+        layout=QVBoxLayout(dialog)
+        picker=Picker('本轮目标',('门店','供货仓','商品编码','目标量'),dialog,selected_list=False)
+        ordered=[(r['id'],(r['store'],r['warehouse'],r['sku'],r['target'])) for r in body['lines'] if Decimal(r['target'])>0]
+        warehouses=combo(('全部供货仓',*sp.WAREHOUSES))
+        warehouses.setAccessibleName('本轮供货仓筛选')
+        picker.filters.addWidget(warehouses)
+        picker.predicate=lambda key: warehouses.currentIndex()==0 or picker.keys[key][1]==warehouses.currentText()
+        warehouses.currentIndexChanged.connect(picker.rebuild)
+        picker.set_rows(ordered)
+        picker.select(self.policy_scope if self.policy_scope is not None else (key for key,_ in ordered))
+        layout.addWidget(QLabel('勾选本次参与的门店、仓和商品。已发布范围可分轮作业。'))
+        layout.addWidget(picker,1)
+        buttons=QHBoxLayout()
+        button(buttons,'取消',dialog.reject)
+        go=button(buttons,'计算所选',dialog.accept)
+        layout.addLayout(buttons)
+        def enabled():go.setEnabled(bool(picker.checked))
+        picker.selection_changed.connect(enabled)
+        enabled()
+        if dialog.exec() and picker.checked:
+            self.policy_scope=list(picker.checked)
+            self.preview_channel='手动'
+            self.tabs.setCurrentIndex(0)
+            self.preview()
+
+    def preview_selected(self,refresh=False):
+        row=self.displayed_policy_row()
+        if not row:
+            self.status.setText('请从本轮明细选中要处理的门店行')
+            return
+        code=row['store']
+        if self.view:
+            with sp.connection(self.path) as db:
+                completed=db.execute('SELECT 1 FROM special_runs WHERE plan=? AND wave=?',
+                                     (self.key(),self.view['view']['wave'])).fetchone()
+            if completed:
+                self.policy_scope=[r['id'] for r in self.view['view']['rows'] if r['store']==code]
+        self.preview(refresh=(code,) if refresh else (),retry=(code,))
+
+    def continue_package(self,*_):
+        if not self.packages or self.orders.currentRow()<0:
+            return
+        hint=self.orders.item(self.orders.currentRow(),11).text()
+        action={'打开聚水潭原任务':self.native_jst,'核对原单':self.native_jst,
+                '人工确认付款':self.pay,'打开翱象采购':self.native_purchase,
+                '沿原采购查实收':self.native_receipt}.get(hint)
+        if action:
+            action()
 
     def key(self):
         return sp.required(self.plans.currentData(),'已发布主单')
@@ -269,23 +517,62 @@ class Desk(QDialog):
     def run(self,op):
         try:return op()
         except Exception as exc:
-            self.status.setText('待核 · '+str(exc))
+            if self.kind=='policy':
+                from policy_editor_ui import alert
+                alert(self.status,'待核 · '+str(exc))
+            else:
+                self.status.setText('待核 · '+str(exc))
             return None
 
     def reload(self,wanted=None):
         data=sp.all_plans(self.path,self.kind)
+        self.policy_scope=None
+        self.preview_channel='手动'
         self.plans.blockSignals(True)
         self.plans.clear()
         for key,title,v in data:self.plans.addItem(f'{title} · V{v}',key)
         if wanted:self.plans.setCurrentIndex(self.plans.findData(wanted))
         self.plans.blockSignals(False)
+        if self.kind=='policy':
+            self.refresh_policy_list(data)
         self.refresh()
+
+    def refresh_policy_list(self,data):
+        entries=[]
+        groups=defaultdict(list)
+        current=sp.instant(sp.now())
+        from work_repository import Repository
+        names=Repository.open_existing(self.path).stores()
+        with sp.connection(self.path) as db:
+            for key,title,version in data:
+                body=sp.read(db,key,version)
+                status='已到期' if current>=sp.instant(body['end']) else '未到时段' if current<sp.instant(body['start']) else '执行中'
+                row=(title,f'V{version}',f'{body["start"][:16]} 至 {body["end"][:16]}',body['mode'],status,len(body['stores']),len(body['lines']))
+                search=' '.join([title,key,*body['stores'],*(names.get(code,{}).get('name','') for code in body['stores'])])
+                entries.append(((key,),row,search.casefold()))
+                counts=defaultdict(int)
+                for line in body['lines']:
+                    if Decimal(line['target'])>0:
+                        counts[line['store']]+=1
+                for code, count in counts.items():
+                    groups[code].append((key,title,status,count))
+        self.policy_entries=entries
+        self.store_entries=[]
+        for code,policies in sorted(groups.items()):
+            name=names.get(code,{}).get('name') or code
+            statuses=[entry[2] for entry in policies]
+            row=(name,code,len(policies),statuses.count('执行中'),statuses.count('未到时段'),statuses.count('已到期'),sum(entry[3] for entry in policies))
+            self.store_entries.append((tuple(p[0] for p in policies),row,' '.join([code,name,*(p[1] for p in policies)]).casefold()))
+        self.draw_policy_list()
+        self.policy_note.setText('按门店查找相关政策，继续处理原有轮次。' if entries else '还没有政策单。可新建政策，或导入旧方案与货盘。')
 
     def refresh(self,*args):
         self.view=None
         self.packages=[]
         self.orders.setRowCount(0)
         self.rows.setRowCount(0)
+        self.preview_rows=[]
+        self.page_rows=[]
         self.detail.clear()
         with sp.connection(self.path) as db:
             self.on.setChecked(sp.enabled(db,self.kind))
@@ -296,6 +583,11 @@ class Desk(QDialog):
             body=sp.read(db,key)
             self.packages=settle.packages(db,key)
             data=[]
+            purchase_tasks={}
+            if self.kind=='policy' and self.packages:
+                from aoxiang_preview_scope import existing_tasks
+                heads=[settle.head(db,p) for p in self.packages]
+                purchase_tasks=existing_tasks(self.path,Path(self.path).parent/'aoxiang',heads)
             for p in self.packages:
                 obs=sp.latest(db,p['oid'],'原单')
                 paid=sp.latest(db,p['oid'],'付款')
@@ -306,9 +598,28 @@ class Desk(QDialog):
                              obs['body']['status'] if obs else ('已撤销未发包' if sp.latest(db,p['oid'],'未发送撤销') else '待回读'),
                              ('原款 V'+str(paid['version'])+' 待人工重核' if obs and paid and (paid['body']['source']!=obs['sha'] or obs['body']['status']=='已取消')
                               else paid['version'] if paid else '待人工核对')])
+                if self.kind=='policy':
+                    if '撤销' in str(data[-1][9]) or (obs and obs['body']['status']=='已取消'):
+                        next_action='核对原仓单'
+                    elif settle.policy_received(db,p):
+                        next_action='实收已登记'
+                    elif paid and obs and paid['body']['source']==obs['sha']:
+                        task=purchase_tasks.get((p['oid'],p['scope']['warehouse']),{})
+                        next_action='沿原采购查实收' if task.get('state')=='linked' else '打开翱象采购'
+                    elif obs:
+                        next_action='人工确认付款'
+                    elif sp.latest(db,p['oid'],'聚水潭原单回读'):
+                        next_action='核对原单'
+                    else:
+                        next_action='打开聚水潭原任务'
+                    data[-1].append(next_action)
             fill(self.orders,data)
-            fill(self.rows,[[r['source_row'],r['store'],r['warehouse'],r['sku'],r['target']] for r in body['lines'][:200]])
-            self.status.setText(f"主单 {key} · V{body['version']} · {len(body['lines'])} 个目标行 · {len(data)} 张仓单。列表显示前 200 个目标行，逐行导出含全量。")
+            if self.kind=='policy':
+                self.render_preview_rows(body['lines'])
+            else:
+                fill(self.rows,[[r['source_row'],r['store'],r['warehouse'],r['sku'],r['target']] for r in body['lines'][:200]])
+            suffix='目标明细可筛选和翻页。' if self.kind=='policy' else '列表显示前 200 个目标行，逐行导出含全量。'
+            self.status.setText(f"主单 {key} · V{body['version']} · {len(body['lines'])} 个目标行 · {len(data)} 张仓单。"+suffix)
             if data:self.orders.selectRow(0)
 
     def toggle(self,checked):
@@ -316,16 +627,24 @@ class Desk(QDialog):
             sp.set_enabled(self.path,self.kind,checked)
         self.refresh()
 
-    def edit(self,revision):
+    def edit(self,revision,legacy=False):
         def action():
             body=None
             if revision:
                 with sp.connection(self.path) as db:body=sp.read(db,self.key())
-            dialog=Editor(self,body)
+            if self.kind=='policy' and not legacy and not self.legacy_policy and (not body or body.get('policy_editor')):
+                from policy_editor_ui import PolicyEditor
+                from policy_targets import Catalog
+                dialog=PolicyEditor(self,Catalog(self.path),body)
+            else:
+                dialog=Editor(self,body)
             if dialog.exec():
                 key=sp.publish(self.path,dialog.value,self.actor.text(),plan=body['plan'] if body else None,
                                expected=body['version'] if body else 0,reason=dialog.reason.text())
                 self.reload(key)
+                if self.kind=='policy' and not self.legacy_policy:
+                    self.tabs.setCurrentIndex(0)
+                    self.preview_button.setFocus()
         self.run(action)
 
     def observe(self):
@@ -371,19 +690,34 @@ class Desk(QDialog):
                 self.status.setText(f'已保存门店确认 V{seq}')
         self.run(action)
 
-    def preview(self):
+    def preview(self,*,refresh=(),retry=()):
         def action():
-            self.view=waves.preview(self.path,self.key(),limit=self.limit.value())
-            v=self.view['view']
-            fill(self.rows,[[r[k] for k in ('source_row','store','warehouse','sku','target','chosen','claimed','observed','demand','before','quantity','after','extra')]+[r['reason'] or ('可执行' if r['window_open'] else '等待有效时段')] for r in v['rows'][:200]])
-            self.status.setText(f"第 {v['wave']} 轮预览 · {len(v['rows'])} 行 · {len(v['packets'])} 包 · "+'、'.join(str(len(p['items'])) for p in v['packets'])+' 款')
+            if self.kind=='policy' and not self.legacy_policy:
+                self.view=None
+                from business_ui import run
+                from policy_calculation import preview
+                manager=getattr(self.host,'aoxiang_workflows',None)
+                def calculate(path,key,scope,progress,cancel):
+                    return preview(path,manager,key,scope,progress=progress,cancel=cancel,refresh=refresh,retry=retry,channel=self.preview_channel)
+                ticket=run(self,calculate,(self.path,self.key(),self.policy_scope),'计算所选政策门店')
+            else:
+                ticket=waves.preview(self.path,self.key(),limit=self.limit.value())
+            self.view=ticket
+            v=ticket['view']
+            self.render_preview_rows(v['rows'])
+            qty=sum(Decimal(r['quantity']) for r in v['rows'])
+            pending=sum(bool(r.get('reason')) for r in v['rows'])
+            self.status.setText(f"第 {v['wave']} 轮预览 · {len(v['rows'])} 行 · 本轮 {qty} · {len(v['packets'])} 张仓单 · 有提示 {pending} 行")
         self.run(action)
 
     def claim(self):
         def action():
             if self.claim_worker:return
             if not self.view:raise ValueError('请先预览本轮')
-            if not ask(self,'确认本轮分配','按当前门店、仓及数量建立执行包并占用库存？'):return
+            packets=self.view['view']['packets']
+            if not packets:raise ValueError('本轮无可执行行，请查看逐行原因')
+            details='按本轮预览生成 '+str(len(packets))+' 张仓单并占用库存。'
+            if not ask(self,'确认本轮分配',details):return
             worker=ClaimWorker(self,self.view)
             self.claim_worker=worker
             self.status.setText('正在核对原轮次与库存…')
@@ -392,7 +726,11 @@ class Desk(QDialog):
                 if worker.error:
                     self.status.setText('待核 · '+worker.error)
                 else:
+                    original=self.view
                     self.refresh()
+                    if self.kind=='policy' and not self.legacy_policy:
+                        self.view=original
+                        self.tabs.setCurrentIndex(1)
                     self.status.setText('原轮次已登记 '+str(len(worker.result))+' 张执行仓单')
                 worker.deleteLater()
             worker.finished.connect(finish)
@@ -407,9 +745,90 @@ class Desk(QDialog):
     def schedule(self):
         def action():
             if not self.view:raise ValueError('先核对本轮预览')
-            if ask(self,'登记定时认领','在有效时段内依本次确认的预览认领本轮库存？'):
-                special_schedule.register(self.path,self.view)
-                self.status.setText('已登记原轮次定时票据')
+            if self.kind!='policy' or self.legacy_policy:
+                if ask(self,'登记定时认领','在有效时段内依本次确认的预览认领本轮库存？'):
+                    special_schedule.register(self.path,self.view)
+                    self.status.setText('已登记原轮次定时票据')
+                return
+            view=self.view['view']
+            if not view['packets']:
+                raise ValueError('本轮没有可安排的仓单，请查看逐行原因')
+            with sp.connection(self.path) as db:
+                body=sp.read(db,view['plan'],view['version'])
+            start=max(sp.instant(body['start']),sp.instant(sp.now()),*(
+                sp.instant(row['start']) for row in view['rows'] if Decimal(row['quantity']) and row.get('start')))
+            dialog=QDialog(self)
+            dialog.setWindowTitle('设置定时分配')
+            form=QFormLayout(dialog)
+            stores=len({p['scope']['store'] for p in view['packets']})
+            note=QLabel(f"第 {view['wave']} 轮 · {stores} 家门店 · {len(view['packets'])} 张执行仓单。"
+                        '到点自动核对，数量或范围变化时留待复核。')
+            note.setWordWrap(True)
+            form.addRow(note)
+            clock=QDateTimeEdit(QDateTime(start.replace(tzinfo=None)))
+            clock.setDisplayFormat('yyyy-MM-dd HH:mm:ss')
+            clock.setCalendarPopup(True)
+            caption=QLabel('触发时间（北京时间）')
+            caption.setBuddy(clock)
+            clock.setAccessibleName(caption.text())
+            form.addRow(caption,clock)
+            issue=QLabel()
+            issue.setWordWrap(True)
+            form.addRow(issue)
+            controls=QHBoxLayout()
+            button(controls,'取消',dialog.reject)
+            def save():
+                try:
+                    special_schedule.register(self.path,self.view,due=clock.dateTime().toString('yyyy-MM-ddTHH:mm:ss'))
+                except (ValueError,RuntimeError) as exc:
+                    issue.setText(str(exc))
+                    return
+                dialog.accept()
+            button(controls,'确认定时分配',save)
+            form.addRow(controls)
+            if dialog.exec():
+                self.status.setText(f"已登记第 {view['wave']} 轮定时分配")
+        self.run(action)
+
+    def timed_records(self):
+        def action():
+            records=special_schedule.records(self.path,self.key())
+            dialog=QDialog(self)
+            dialog.setWindowTitle('定时分配记录')
+            from table_readability import fit_window
+            fit_window(dialog,960,550)
+            layout=QVBoxLayout(dialog)
+            listing=table(['轮次','时间（北京时间）','状态','处理结果'])
+            listing.setAccessibleName('定时分配记录列表')
+            fill(listing,[(wave,doc.get('due','政策起始时间')[:19],state,message) for wave,doc,state,message in records])
+            layout.addWidget(listing,1)
+            note=QLabel('选择待复核项，可按原范围读取最新资料并确认差额。' if records else '当前政策没有定时分配记录。')
+            note.setWordWrap(True)
+            layout.addWidget(note)
+            buttons=QHBoxLayout()
+            button(buttons,'关闭',dialog.reject)
+            review=button(buttons,'复核所选原范围',dialog.accept)
+            def stage():
+                pos=listing.currentRow()
+                review.setEnabled(pos>=0 and records[pos][2]=='待复核')
+                if pos>=0 and records[pos][3]:
+                    note.setText(records[pos][3])
+            listing.itemSelectionChanged.connect(stage)
+            if records:listing.selectRow(0)
+            stage()
+            layout.addLayout(buttons)
+            if dialog.exec():
+                wave,doc,_,_=records[listing.currentRow()]
+                with sp.connection(self.path) as db:
+                    version=sp.read(db,self.key())['version']
+                    from policy_calculation import next_wave
+                    current_wave=next_wave(db,self.key())
+                if (doc['view']['version'],wave)!=(version,current_wave):
+                    raise ValueError('政策已修订或本轮已分配，原定时记录可查。请安排当前版本的下一轮。')
+                self.policy_scope=doc['view'].get('selection')
+                self.preview_channel='定时'
+                self.tabs.setCurrentIndex(0)
+                self.preview()
         self.run(action)
 
     def due(self):
@@ -554,7 +973,7 @@ class Desk(QDialog):
         def action():
             path=QFileDialog.getSaveFileName(self,'保存完整逐行对账','专项逐行对账.csv','CSV (*.csv)')[0]
             if path:
-                rows=special_reports.export(self.path,self.key(),path)
+                rows=special_reports.export(self.path,self.key(),path,view=self.view['view'] if self.view else None)
                 self.status.setText(f'已导出 {len(rows)} 行 · {path}')
         self.run(action)
 
