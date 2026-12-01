@@ -3,7 +3,7 @@ from pathlib import Path
 import time
 import uuid
 from stockout_common import now, today, file_hash, resource_check
-from stockout_facts import load_catalog, load_store
+from stockout_facts import adopt_catalog, stage_catalog, load_store
 from runtime_support import Cancelled, checkpoint
 
 
@@ -22,22 +22,77 @@ def refresh_job(jobs,client,cid):
     return jobs.get(cid)
 
 
-def collect_catalogs(repo,rid,rpc,cancel,progress,*,warehouses=None,loader=load_catalog):
+def prepare_catalog(repo, source, wh, **values):
+    staged = stage_catalog(repo, source, wh, **values)
+    return lambda: adopt_catalog(repo, staged)
+
+
+def verified_catalog(item):
+    from catalog_sync_validation import candidate
+    receipt = item['receipt']
+    data = candidate(receipt)
+    raw_rows = data.get('source_rows', len(data['items']))
+    quarantine = {row['商品编码']: {'_row': row['_row'], 'reason': row['reason']}
+                  for row in data.get('quarantined', ())}
+    native_count = (item.get('native') or {}).get('scope', {}).get('expectedRows')
+    if native_count is not None and native_count != raw_rows:
+        raise ValueError('平台原始行数与仓原件校验回执不一致')
+    if raw_rows != receipt['rows'] + len(quarantine):
+        raise ValueError('仓原始、有效及待核条数无法对账')
+    return raw_rows, quarantine
+
+
+def collect_catalogs(repo,rid,rpc,cancel,progress,*,warehouses=None,loader=prepare_catalog,recover_only=False):
     run=repo.run(rid);basis=repo.settings(run['basis'])
     warehouses=warehouses if warehouses is not None else sorted({w for route in basis['routes'].values() for w in (route['primary'],route.get('secondary')) if w})
     if not warehouses:return {}
-    external=dict(run['external']);client=Client(rpc,'jst')
-    if not external.get('catalog_operation'):
-        external.update(catalog_operation=uuid.uuid4().hex,catalog_owner=rid,
-                        catalog_items=[{'warehouse':w,'expected_catalog_digest':None} for w in warehouses])
-        repo.change(rid,external=external)
-    checkpoint(cancel)
+    external=dict(run['external'])
     admitted={'independent_observation':True} if 'publication_basis' in run or 'publication_basis' in external else {}
-    result=client.request('sync.start',operation_id=external['catalog_operation'],purpose='stockout_analysis',items=external['catalog_items'],**admitted)
+    if external.get('catalog_operation'):
+        operations=[(external['catalog_operation'],external['catalog_items'])]
+    else:
+        operations=[]
+        external['catalog_owner']=rid
+        identifiers=external.setdefault('catalog_operations',{})
+        for wh in warehouses:
+            if wh not in identifiers:
+                if recover_only:continue
+                identifiers[wh]=uuid.uuid4().hex
+            operations.append((identifiers[wh],[{'warehouse':wh,'expected_catalog_digest':None}]))
+        repo.change(rid,external=external)
+    from scheduled_wait import code as wait_code
+    problems={}
+    for operation,items in operations:
+        selected=[item['warehouse'] for item in items if item['warehouse'] in warehouses]
+        try:
+            problems.update(_collect_catalog_batch(repo,rid,rpc,cancel,progress,operation,items,selected,admitted,loader,recover_only))
+        except Cancelled:
+            raise
+        except Exception as error:
+            for wh in selected:
+                problems[wh]={'code':wait_code(error) or 'CATALOG_UNAVAILABLE','message':str(error)}
+                progress(wh+' · '+str(error))
+        finally:
+            rpc('release_jst')
+    latest=repo.run(rid);catalogs=latest['catalogs'];external=latest['external']
+    for wh in warehouses:
+        if wh not in catalogs and wh not in problems:
+            problems[wh]={'code':'SOURCE_PENDING','message':'原仓资料尚未取得，该仓库存待核'}
+    external.update(catalogs_pending=bool(problems),catalog_errors=problems)
+    repo.change(rid,external=external)
+    return catalogs
+
+
+def _collect_catalog_batch(repo,rid,rpc,cancel,progress,operation,items,warehouses,admitted,loader,recover_only):
+    run=repo.run(rid);external=run['external'];client=Client(rpc,'jst')
+    checkpoint(cancel)
+    result=client.request('sync.start',operation_id=operation,purpose='stockout_analysis',items=items,**admitted,**({'recover_only':True} if recover_only else {}))
     bid=result['batch_id'];state=client.request('sync.status',batch_id=bid)
     if result.get('reused') and not state['running']:
-        missing=[i['id'] for i in state['batches'][0]['items'] if not i.get('receipt') and not i.get('adoption')]
-        if missing:client.request('sync.resume',batch_id=bid,item_ids=missing)
+        missing=[i['id'] for i in state['batches'][0]['items'] if not i.get('receipt') and not i.get('adoption')
+                 and (not recover_only or (i.get('native') or {}).get('nativeTaskRef'))
+                 and (i.get('native') or {}).get('stage') not in ('SUBMITTING','SUBMISSION_UNKNOWN')]
+        if missing:client.request('sync.resume',batch_id=bid,item_ids=missing,**({'recover_only':True} if recover_only else {}))
     stop=False;deadline=time.monotonic()+1800
     while True:
         state=client.request('sync.status',batch_id=bid);batch=state['batches'][0]
@@ -50,53 +105,87 @@ def collect_catalogs(repo,rid,rpc,cancel,progress,*,warehouses=None,loader=load_
                 client.request('sync.provide_observation',batch_id=bid,item_id=item['id'],token=item['observationRequest'],observation=observation)
         if not state['running']:break
         time.sleep(.4)
-    if stop or cancel.is_set():raise Cancelled('仓资料采集已安全暂停，继续原任务即可')
+    checkpoint(cancel)
+    if stop:
+        from scheduled_wait import Wait
+        raise Wait('TASK_PENDING','仓资料采集仍未完成，稍后继续查原任务')
+    # Node confirmed the current actions have exited. Keep the batch receipt
+    # and release the actual browser before reading Excel or waiting to write.
+    rpc('release_jst')
     catalogs=dict(run['catalogs'])
     root=Path(rpc('jst_root')).resolve()
+    errors={}
+    observations=dict(external.get('catalog_validation', {}))
+    sources=dict(external.get('catalog_sources', {}))
+    from catalog_binding_guard import adoption_guard
+    from stockout_common import digest
     for item in batch['items']:
-        checkpoint(cancel);wh=item['account']['warehouse'];receipt=item.get('receipt')
-        if item.get('retirement'):raise ValueError('原仓采集已在纠正绑定时本地结束，请明确新建分析采集')
-        if not receipt:
-            progress(wh+'资料未取得；该仓相关分层将标记待核')
+        checkpoint(cancel)
+        wh=item['account']['warehouse']
+        if wh not in warehouses:
             continue
-        account=item['account'];native=item.get('native') or {}
-        if (native.get('scope',{}).get('coid'),native.get('scope',{}).get('uid'))!=(account['expectedCoid'],account['expectedUid']):
-            raise ValueError('仓原件账号与仓绑定不一致，已停止；请在连接配置核对账号')
-        if receipt['warehouse']!=wh or native.get('sha256')!=receipt['source_sha256']:
-            raise ValueError('仓原件与原采集回执不一致，未采用')
-        expected_root=root/'downloads'/bid/item['id']
-        if any(not Path(receipt[key]).resolve().is_relative_to(expected_root) for key in ('source','candidate')):
-            raise ValueError('仓资料不在原任务目录，未采用')
-        # Reuse the complete native validator and receipt integrity contract.
-        from catalog_sync_validation import candidate
-        validated=candidate(receipt)
-        del validated
-        from catalog_binding_guard import adoption_guard
-        with adoption_guard(root,batch,item,cancel,state_reader=lambda bid:client.request('sync.status',batch_id=bid)):
-            from stockout_common import digest
-            verified=repo.run(rid)['external'];sources=verified.setdefault('catalog_sources',{})
-            sources[wh]={'source_sha256':receipt['source_sha256'],'batch':bid,'item':item['id'],
-                         'account':digest([account['expectedCoid'],account['expectedUid']])}
-            repo.change(rid,external=verified)
-            sha=loader(repo,receipt['source'],wh,expected=receipt['source_sha256'],expected_rows=receipt['rows'],cancel=cancel,progress=progress)
-        if 'current_catalog_digest' in (item.get('observation') or {}) and not item.get('adoption'):
-            publication=rpc('publish_current_catalog',batch_id=bid,item_id=item['id'])
-            if publication.get('superseded'):progress(wh+'本次观测已留存，当前仓资料已有更新版本')
-            elif publication.get('skipped_reason'):progress(wh+'本次观测已留存，仓资料字段待补。'+publication['skipped_reason'])
-            else:progress(wh+'当前仓资料已更新')
-        ack={'warehouse':wh,'source_sha256':sha,'purpose':'stockout_analysis','run_id':external['catalog_owner']}
-        with adoption_guard(root,batch,item,cancel,state_reader=lambda bid:client.request('sync.status',batch_id=bid)):
-            if not item.get('adoption'):client.request('sync.acknowledge_adoption',batch_id=bid,item_id=item['id'],receipt=ack)
-            elif item['adoption']!=ack:raise ValueError('分析原件曾被其他用途采用，请核对原任务')
-        catalogs[wh]=sha
-        repo.change(rid,catalogs=catalogs)
-    external=repo.run(rid)['external'];external['catalogs_pending']=any(w not in catalogs for w in warehouses)
-    repo.change(rid,external=external)
-    rpc('release_jst')
-    return catalogs
+        try:
+            if item.get('retirement'):
+                raise ValueError('原仓采集已在纠正绑定时本地结束，请明确新建分析采集')
+            receipt=item.get('receipt')
+            if not receipt:
+                status=(item.get('error') or {})
+                errors[wh]={'code':status.get('code','SOURCE_PENDING'),
+                            'message':status.get('message','原仓资料尚未取得，该仓库存待核')}
+                continue
+            account=item['account'];native=item.get('native') or {}
+            if (native.get('scope',{}).get('coid'),native.get('scope',{}).get('uid'))!=(account['expectedCoid'],account['expectedUid']):
+                raise ValueError('仓原件账号与仓绑定不一致，请在连接配置核对账号')
+            if receipt['warehouse']!=wh or native.get('sha256')!=receipt['source_sha256']:
+                raise ValueError('仓原件与原采集回执不一致，未采用')
+            expected_root=root/'downloads'/bid/item['id']
+            if any(not Path(receipt[key]).resolve().is_relative_to(expected_root) for key in ('source','candidate')):
+                raise ValueError('仓资料不在原任务目录，未采用')
+            raw_rows,quarantine=verified_catalog(item)
+            observations[wh]={'raw_rows':raw_rows,'rows':receipt['rows'],'quarantined':quarantine,
+                              'source_sha256':receipt['source_sha256']}
+            if catalogs.get(wh) not in (None,receipt['source_sha256']):
+                raise ValueError('原运行已经采用其他仓资料版本，请核对原凭据')
+            observed=(native.get('scope') or {}).get('exportedAt') or (item.get('observation') or {}).get('observed_at')
+            if not observed:
+                observed=run['day']+'T'+now().split('T',1)[1]
+            prepared=None
+            if wh not in catalogs:
+                prepared=loader(repo,receipt['source'],wh,expected=receipt['source_sha256'],
+                                expected_rows=raw_rows,observed=observed,cancel=cancel,
+                                progress=progress,quarantine=quarantine)
+            if prepared:
+                with adoption_guard(root,batch,item,cancel,state_reader=lambda bid:client.request('sync.status',batch_id=bid)):
+                    sha=prepared()
+                catalogs[wh]=sha
+            else:
+                sha=catalogs[wh]
+            sources[wh]={'source_sha256':sha,'batch':bid,'item':item['id'],
+                         'account':digest([account['expectedCoid'],account['expectedUid']]),'observed':observed}
+            verified=repo.run(rid)['external']
+            verified.update(catalog_sources=sources,catalog_validation=observations)
+            repo.change(rid,catalogs=catalogs,external=verified)
+            if 'current_catalog_digest' in (item.get('observation') or {}) and not item.get('adoption') and run['day']==today():
+                publication=rpc('publish_current_catalog',batch_id=bid,item_id=item['id'])
+                if publication.get('superseded'):progress(wh+'本次观测已留存，当前仓资料已有更新版本')
+                elif publication.get('skipped_reason'):progress(wh+'本次观测已留存，仓资料字段待补。'+publication['skipped_reason'])
+                else:progress(wh+'当前仓资料已更新')
+            ack={'warehouse':wh,'source_sha256':sha,'purpose':'stockout_analysis','run_id':external['catalog_owner']}
+            if not item.get('adoption'):
+                client.request('sync.acknowledge_adoption',batch_id=bid,item_id=item['id'],receipt=ack)
+            elif item['adoption']!=ack:
+                raise ValueError('分析原件曾被其他用途采用，请核对原任务')
+        except Cancelled:
+            raise
+        except Exception as exc:
+            from sqlite_write import is_busy
+            errors[wh]={'code':getattr(exc,'code',None) or ('WAIT_WRITE_LOCK' if is_busy(exc) else 'CATALOG_VALIDATION'),
+                        'message':str(exc)}
+            progress(wh+' · '+str(exc))
+    return errors
 
 
-def collect_stores(repo,rid,configuration,rpc,cancel,progress):
+def collect_stores(repo,rid,configuration,rpc,cancel,progress,*,recover_only=False):
     """Use the business export pipeline: submit all stores, then collect originals.
 
     Keep the existing store->command map so pre-0.47.1 single-store intentions
@@ -133,7 +222,7 @@ def collect_stores(repo,rid,configuration,rpc,cancel,progress):
         if code in blocked:
             failed([code],'该门店已有未完成或待核对的原采集，请先处理原任务：'+blocked[code])
         else:fresh.append(code)
-    if fresh:
+    if fresh and not recover_only:
         checkpoint(cancel)
         try:
             job=prepare(jobs,configuration,fresh,'refresh',day=today(),purpose='stockout_analysis',owner=rid,independent=independent)
@@ -161,14 +250,15 @@ def collect_stores(repo,rid,configuration,rpc,cancel,progress):
                     or command['basis_versions']['store_mapping']!=configuration['store_mapping_version']):
                 raise ValueError('原命令用途、门店范围或连接身份不符，未重试')
             progress(f'批量采集 {len(codes)} 家：先提交各店导出，平台同时生成文件')
-            if job['state']=='PREPARED':jobs.dispatch(client,cid)
+            if job['state']=='PREPARED' and not recover_only:
+                jobs.dispatch(client,cid)
             else:
                 job=refresh_job(jobs,client,cid)
                 if job['state'] in ('PAUSED','INTERRUPTED'):
                     jobs.observe(cid,client.request('resume',command_id=cid))
                 elif job['state']=='NEEDS_REVIEW':
                     jobs.observe(cid,client.request('collection.continue',command_id=cid))
-                elif job['state']=='COMPLETED_WITH_ERRORS':
+                elif job['state']=='COMPLETED_WITH_ERRORS' and not recover_only:
                     indices=[i['index'] for i in job['record']['items'] if i['state']=='FAILED' and i['warehouse_code'] in wanted]
                     if indices:jobs.observe(cid,client.request('retry',command_id=cid,indices=indices,sequence=job['sequence']))
             stop=False;deadline=time.monotonic()+3600;last_progress=None
@@ -205,7 +295,7 @@ def collect_stores(repo,rid,configuration,rpc,cancel,progress):
         except Exception as exc:failed(wanted,str(exc))
 
 
-def execute(repo,rid,rpc,cancel,progress=lambda _:None,*,catalogs_prepared=False):
+def execute(repo,rid,rpc,cancel,progress=lambda _:None,*,catalogs_prepared=False,recover_only=False):
     run=repo.run(rid)
     if run['state'] in {'COMPLETE','PARTIAL','ENDED'}:
         raise ValueError('已发布任务请创建新修订，不可覆盖')
@@ -230,7 +320,7 @@ def execute(repo,rid,rpc,cancel,progress=lambda _:None,*,catalogs_prepared=False
         if not catalogs_prepared and not external.get('catalogs_frozen'):
             collect_catalogs(repo,rid,rpc,cancel,progress)
             external=repo.run(rid)['external'];external['catalogs_frozen']=not external.get('catalogs_pending',False);repo.change(rid,external=external)
-        collect_stores(repo,rid,configuration,rpc,cancel,progress)
+        collect_stores(repo,rid,configuration,rpc,cancel,progress,recover_only=recover_only)
         checkpoint(cancel)
         return repo.publish(rid)
     except Cancelled as exc:
@@ -245,11 +335,13 @@ def finish_local(repo,rid,rpc,cancel):
     if run['state'] in {'COMPLETE','ENDED'}:return run
     # No forced detach: shared outstanding commands must be reconciled first.
     from aoxiang_jobs import Jobs
-    if run['external'].get('catalog_operation'):
+    operations=set(run['external'].get('catalog_operations',{}).values())
+    if run['external'].get('catalog_operation'):operations.add(run['external']['catalog_operation'])
+    if operations:
         state=Client(rpc,'jst').request('sync.status')
-        batch=next((b for b in state.get('batches',[]) if b.get('operation_id')==run['external']['catalog_operation']),None)
-        if not batch or any(not item.get('adoption') for item in batch['items']):
-            raise ValueError('原仓导出尚未完成核对和留存，请继续原分析任务；不会解除原任务关联后重新导出')
+        batches=[b for b in state.get('batches',[]) if b.get('operation_id') in operations]
+        if len(batches)!=len(operations) or any(not item.get('adoption') for batch in batches for item in batch['items']):
+            raise ValueError('原仓导出尚未完成核对和留存，请继续原分析任务；原任务关联已保留')
     if run['external'].get('ax_commands'):
         jobs=Jobs(repo.root/'aoxiang'/'jobs.sqlite3');client=Client(rpc,'ax')
         for cid in dict.fromkeys(run['external']['ax_commands'].values()):

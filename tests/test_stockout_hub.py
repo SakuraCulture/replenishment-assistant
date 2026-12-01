@@ -81,18 +81,31 @@ class HubTests(unittest.TestCase):
                 self.assertIsInstance(book['门店_门店总览']['E2'].value,(int,float))
             finally:book.close()
 
-    def test_two_warehouses_one_batch_and_independent_partial_scope(self):
+    def test_two_warehouses_have_independent_batches_and_retry_only_pending_scope(self):
         self.native=MultiNative(self.root/'multi',self.cancel);self.native.missing={'河北仓'}
         rid=create(self.journal,preview(self.folder,'both',['山东仓','河北仓']))['id']
         first=self.run_it(rid);self.assertEqual(first['state'],'PARTIAL')
         self.assertEqual(self.repo.run(first['store_run'])['state'],'COMPLETE')
-        self.assertEqual(self.native.start_items,['山东仓','河北仓'])
+        self.assertEqual(list(self.native.batches.values()),[('山东仓',),('河北仓',)])
         wh=warehouse.Repository(self.folder)
         with wh.connect() as db:self.assertEqual(db.execute('SELECT warehouse FROM current').fetchall()[0][0],'山东仓')
         self.native.missing.clear();second=self.run_it(rid);self.assertEqual(second['state'],'COMPLETE',second['errors'])
         self.assertEqual(len(self.native.commands),1)
         with wh.connect() as db:self.assertEqual(db.execute('SELECT count(*) FROM snapshots').fetchone()[0],2)
-        self.assertEqual(len(self.native.captures),1)
+        self.assertEqual(len(self.native.captures),2)
+
+    def test_busy_shandong_does_not_block_hebei_and_uses_same_operation_after_release(self):
+        self.native=MultiNative(self.root/'multi',self.cancel);self.native.busy={'山东仓'}
+        rid=create(self.journal,preview(self.folder,'warehouse',['山东仓','河北仓']))['id']
+        first=self.run_it(rid)
+        self.assertEqual(set(first['catalogs']),{'河北仓'})
+        self.assertIn('catalog:山东仓',first['waits'])
+        intents=first['external']['catalog_operations']
+        self.native.busy.clear()
+        complete=self.run_it(rid)
+        self.assertEqual(complete['state'],'COMPLETE',complete['errors'])
+        self.assertEqual(complete['external']['catalog_operations'],intents)
+        self.assertEqual(set(self.native.captures),set(intents.values()))
 
     def test_consumer_saved_before_capture_ack_replays_without_duplicate_snapshot(self):
         rid=self.start();original=self.journal.change;interrupted=[False]
@@ -152,25 +165,33 @@ class HubTests(unittest.TestCase):
 
 class MultiNative(NativeFixture):
     def __init__(self,root,cancel):
-        super().__init__(root,cancel);self.observations={};self.acks={};self.receipts={};self.missing=set();self.captures=set();self.start_items=[]
+        super().__init__(root,cancel);self.observations={};self.acks={};self.receipts={};self.missing=set();self.captures=set();self.batches={};self.operations={};self.busy=set()
         from catalog_sync_validation import validate
         from stockout_common import file_hash
         for code,name in [('sd','山东仓'),('hb','河北仓')]:
-            folder=root/'jst/downloads/batch'/code;folder.mkdir(parents=True)
+            folder=root/'jst/downloads'/('batch-'+code)/code;folder.mkdir(parents=True)
             path=workbook(folder/'source.xlsx',['商品编码','分类','基本售价','出库箱规','商品状态','可用数','供应商名称','虚拟分类','商品标签'],[['A','食品',1,1,'启用',0,'供应商','',''],['B','食品',1,1,'启用',0,'供应商','淘便考核','']])
             self.receipts[name]=validate({'schema':1,'file':str(path),'warehouse':name,'sha256':file_hash(path),'expected_rows':2,'candidate':str(folder/'candidate.json')})
     def rpc(self,service,**payload):
         if service!='jst':return super().rpc(service,**payload)
         self.calls.append((service,copy.deepcopy(payload)));action=payload['action'];v=payload['values']
         if action=='sync.start':
-            self.start_items=[i['warehouse'] for i in v['items']];self.captures.add(v['operation_id']);self.operation=v['operation_id'];return {'batch_id':'batch','reused':len([p for s,p in self.calls if p.get('action')=='sync.start'])>1}
+            scope=tuple(i['warehouse'] for i in v['items'])
+            if set(scope)&self.busy:
+                from catalog_sync_client import ComponentError
+                raise ComponentError('BUSY','本仓会话暂忙')
+            self.captures.add(v['operation_id']);self.operation=v['operation_id']
+            batch='batch-'+dict(zip(('山东仓','河北仓'),('sd','hb')))[scope[0]]
+            reused=batch in self.batches
+            self.batches[batch]=scope;self.operations[batch]=self.operation
+            return {'batch_id':batch,'reused':reused}
         if action=='sync.status':
-            items=[]
+            batch=v['batch_id'];items=[]
             for code,name in [('sd','山东仓'),('hb','河北仓')]:
-                if name not in self.start_items:continue
+                if name not in self.batches[batch]:continue
                 item={'id':code,'account':{'warehouse':name,'expectedCoid':'C'+code,'expectedUid':'U'+code},'stage':'READY' if code in self.observations else 'WAIT_HOST','observationRequest':'token'+code,'observation':self.observations.get(code),'native':{'scope':{'coid':'C'+code,'uid':'U'+code},'sha256':self.receipts[name]['source_sha256']},'receipt':self.receipts[name] if code in self.observations and name not in self.missing else None,'adoption':self.acks.get(code)}
                 items.append(item)
-            return {'running':any(i['stage']=='WAIT_HOST' for i in items),'accounts':[i['account'] for i in items],'batches':[{'id':'batch','operation_id':self.operation,'purpose':'stockout_analysis','items':items}]}
+            return {'running':any(i['stage']=='WAIT_HOST' for i in items),'accounts':[i['account'] for i in items],'batches':[{'id':batch,'operation_id':self.operations[batch],'purpose':'stockout_analysis','items':items}]}
         if action=='sync.provide_observation':self.observations[v['item_id']]=v['observation'];return {}
         if action=='sync.acknowledge_adoption':self.acks[v['item_id']]=v['receipt'];return {}
         if action in ('sync.resume','sync.stop'):return {}

@@ -34,9 +34,9 @@ def begin(db, cancel,*,deadline=None,on_wait=None):
             time.sleep(.025)
 
 
-def commit(db, cancel, *, on_wait=None):
+def commit(db, cancel, *, on_wait=None, deadline=None):
     """Retry a busy COMMIT on the same transaction without replaying writes."""
-    deadline = time.monotonic() + BUSY_WAIT
+    deadline = min(deadline, time.monotonic() + BUSY_WAIT) if deadline is not None else time.monotonic() + BUSY_WAIT
     while True:
         checkpoint(cancel)
         try:

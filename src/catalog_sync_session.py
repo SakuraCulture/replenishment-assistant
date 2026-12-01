@@ -105,11 +105,16 @@ class SessionOwner:
             self.ready = True
             self._notify_idle()
 
-    def read_status(self, **values):
+    def control(self, action, **values):
+        if action not in ('sync.status', 'sync.acknowledge_adoption'):
+            raise ValueError('控制连接仅用于查回批次及登记已采用凭据')
         with self.lock:
             self.start()
             client = self.client
-        return client.request('sync.status', **values)
+        return client.request(action, **values)
+
+    def read_status(self, **values):
+        return self.control('sync.status', **values)
 
     def close(self, timeout=.5):
         with self.lock:

@@ -95,10 +95,14 @@ class ScheduleTests(unittest.TestCase):
         for invalid in (None, [], {'未知仓': 'static'}, {'山东仓': 'automatic'}):
             with self.subTest(value=invalid), self.assertRaisesRegex(ValueError, '新品来源'):
                 sr.schedule_value({**self.s, 'new_product_modes': invalid})
-    def test_missed_once_and_weekly_no_backlog(self):
+    def test_late_weekly_registers_all_occurrences_before_handoff(self):
         self.repo.save_schedule(self.s);self.now+=timedelta(days=20)
-        r=self.repo.due();self.assertEqual(len(r),1);self.assertEqual(r[0]['state'],'MISSED');self.assertEqual(self.repo.due(),[])
-    def test_exact_60_second_grace(self):
+        runs=self.repo.due()
+        self.assertEqual([r['planned_day'] for r in runs],['2026-11-04','2026-11-11','2026-11-18'])
+        self.assertEqual([r['state'] for r in runs],['QUEUED']*3)
+        self.assertEqual(self.repo.due(),[])
+        self.assertEqual(self.repo.claim(runs[0]['id'])['day'],'2026-11-24')
+    def test_late_minute_queues(self):
         self.repo.save_schedule(self.s);self.now+=timedelta(seconds=120)
         self.assertEqual(self.repo.due()[0]['state'],'QUEUED')
     def test_pause_disable_not_same_action(self):
@@ -109,7 +113,7 @@ class ScheduleTests(unittest.TestCase):
         r=self.repo.manual(self.s);running=self.repo.claim(r['id']);self.repo.recover()
         with self.assertRaises(wr.Conflict):self.repo.change(r['id'],epoch=running['epoch'],state='COMPLETE')
         with self.assertRaises(wr.Conflict):self.repo.resume(r['id'],running['revision'])
-    def test_process_restart_recovers_only_active_same_day_originals(self):
+    def test_process_restart_recovers_active_originals_across_days(self):
         old=self.repo.claim(self.repo.manual(self.s)['id'])
         self.now+=timedelta(days=1)
         active=self.repo.claim(self.repo.manual(self.s)['id'])
@@ -123,8 +127,8 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual((recovered['external'],recovered['retry_codes'],recovered['retry_id']),({'ax':'original'},['B'],'selected'))
         self.assertTrue(recovered['recovering_process'])
         self.assertEqual(self.repo.value(active['id'],'checkpoint'),{'store':'A','quantity':12})
-        self.assertEqual([self.repo.get(run['id'])['state'] for run in (old,paused,ended)],['PAUSED','PAUSED','ENDED'])
-        self.assertIn('跨业务日',self.repo.get(old['id'])['message'])
+        self.assertEqual([self.repo.get(run['id'])['state'] for run in (old,paused,ended)],['QUEUED','PAUSED','ENDED'])
+        self.assertEqual(self.repo.get(old['id'])['day'],'2026-11-04')
         self.repo.recover(after_process_exit=True)
         self.assertEqual(recovered,self.repo.get(active['id']))
 

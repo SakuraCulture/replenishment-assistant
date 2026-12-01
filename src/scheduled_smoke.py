@@ -302,7 +302,7 @@ def start_smoke(app,win,args):
             pick_run();dialog.grab().save(str(out/'06-原批次全部完成.png'));win.job_dirty=False
             last=m.repo.manual(m.repo.schedules()[0]);m.platform=lambda c:Waiting(m.repo,catalogs,manifest,c,bindings);m.start(last)
             wait(lambda:m.repo.get(last['id'])['stage']=='获取补货建议');win.close();wait(lambda:m.worker is None and not win.isVisible())
-            require(m.repo.get(last['id'])['state']=='PAUSED','实际窗口关闭前安全暂停，保留原任务供重启恢复')
+            require(m.repo.get(last['id'])['state']=='QUEUED','实际窗口关闭保存进度，原任务下次启动自动续作')
             intervals=[(b[1]-a[1])*1000 for a,b in zip(beats,beats[1:]) if a[0]==b[0]=='actual_ui']
             ordered=sorted(intervals)
             report.update(passed=True,ui_ticks=len(beats),ui_intervals_ms=intervals,ui_max_gap_ms=max(intervals,default=0),ui_p95_gap_ms=ordered[max(0,__import__('math').ceil(len(ordered)*.95)-1)] if ordered else 0,

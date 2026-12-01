@@ -28,6 +28,10 @@ def freeze(folder, schedule, day):
     plan=next((p for p in parameter_data['plans'] if p['id']==schedule['plan_id']),None)
     if plan is None:raise ValueError('补货预案已删除，请重新选择')
     plan=freeze_parameters(plan,work,data=parameter_data)
+    if schedule.get('observation_scope'):
+        require_arranged_stores({'plan':plan},{k:v for k,v in schedule.items() if k!='observation_scope'})
+        selected=set(schedule['observation_scope'])
+        plan={**plan,'stores':[item for item in plan['stores'] if item['code'] in selected]}
     mapping=pm.mapping_snapshot(path)
     if mapping['conflict']:raise ValueError('全局分类映射待核对，请在参数设置保存后再试')
     priority=priority_list.Repository(folder);master=warehouse_catalog.Repository(folder)
@@ -96,6 +100,9 @@ def matches_check_signature(frozen, expected, folder):
 def require_arranged_stores(frozen, schedule):
     current = {item['code'] for item in frozen['plan']['stores']}
     approved = {item['code'] for item in schedule.get('stores', [])}
+    if schedule.get('observation_scope') and current==set(schedule['observation_scope']):
+        if current<=approved:return
+        raise ValueError('跨日续作超出原安排门店范围')
     if current != approved:
         raise ValueError('补货预案的门店范围已变化，请编辑安排，确认门店后保存')
 
@@ -200,6 +207,15 @@ class Runner:
             self.repo.change(self.rid,epoch=self.epoch,stage=stage,message=str(message),**fields)
             self.last=key;self.progress(str(message))
 
+    def defer(self,reason,*,code='RESOURCE_WAIT'):
+        from scheduled_wait import retry_at
+        run=self.repo.get(self.rid)
+        if run.get('control'):
+            raise Cancelled('已请求安全暂停')
+        attempts=run.get('automatic_retry',0)
+        self.update('等待条件恢复',str(reason),state='WAITING',wait_code=code,
+                    next_check=retry_at(self.repo.clock(),attempts),automatic_retry=attempts+1)
+
     def defaults(self,warehouses,day):
         from warehouse_catalog import Repository
         from source_archive import capture
@@ -245,12 +261,28 @@ class Runner:
             self.backend.acquire()
             self.update('获取补货建议','按预案门店顺序获取；成功文件留存，失败项单独处理')
             manifest=self.repo.value(rid,'sales')
+            actual_day=self.repo.clock().astimezone(sr.TZ).date().isoformat()
+            historical=run['day']!=actual_day and run['trigger']=='timer'
+            following=None
+            if historical and not run['external'].get('ax') and not manifest and selected:
+                following=self.repo.followup(rid,selected,self.epoch)
+                self.update('已登记实际业务日续作','原任务未发起导出，已沿原计划登记 '+following['id'],state='ENDED')
+                return
             if not manifest or not set(selected)<={f['warehouse_code'] for f in manifest['files']}:
                 manifest=self.backend.sales(self, frozen)
                 self.repo.save_value(rid,'sales',manifest,self.epoch)
             checkpoint(self.cancel)
             available={f['warehouse_code'] for f in manifest['files']}
             omitted={s['warehouse_code']:s for s in manifest.get('omitted',[])}
+            if historical:
+                proven=[s for s in selected if (omitted.get(s,{}).get('error') or {}).get('code')=='NEW_DAY_REQUIRED'
+                        and not omitted[s].get('task_id')]
+                if proven:
+                    following=self.repo.followup(rid,proven,self.epoch)
+                    for s in proven:self.repo.store_state(rid,s,'TRANSFERRED','已在实际业务日续作 '+following['id'],self.epoch)
+                    selected=[s for s in selected if s not in proven]
+            from scheduled_wait import temporary
+            waiting={}
             for s in selected:
                 if s in available:
                     continue
@@ -259,7 +291,10 @@ class Runner:
                 reason=error.get('message') or '补货建议未取得，请核对原采集任务'
                 if failure.get('task_id'):
                     reason+=f"（原任务 {failure['task_id']}）"
-                self.repo.store_state(rid,s,'FAILED',reason,self.epoch)
+                if temporary(error.get('code') or '',reason):
+                    waiting[s]=reason
+                    self.repo.store_state(rid,s,'PENDING',reason,self.epoch)
+                else:self.repo.store_state(rid,s,'FAILED',reason,self.epoch)
             selected=[s for s in selected if s in available]
             catalogs=adopted_catalogs(self.repo,rid,frozen['warehouses'])
             missing=[wh for wh in frozen['warehouses'] if wh not in catalogs]
@@ -276,17 +311,24 @@ class Runner:
             eligible=[]
             for s in selected:
                 missing=[w for w in frozen['jobs'][s]['supply_route'].values() if w and w not in catalogs]
-                if missing:self.repo.store_state(rid,s,'FAILED','仓资料未完成：'+'、'.join(missing),self.epoch)
-                else:eligible.append(s)
+                if not missing:
+                    eligible.append(s);continue
+                holds=getattr(self.backend,'catalog_waits',{})
+                message='仓资料未完成 · '+'、'.join(missing)
+                if all(w in holds for w in missing):
+                    waiting[s]='、'.join(w+' '+holds[w] for w in missing)
+                    self.repo.store_state(rid,s,'PENDING',message,self.epoch)
+                else:
+                    self.repo.store_state(rid,s,'FAILED',message,self.epoch)
             if eligible:
                 workers=frozen['workers']
                 if resources:
                     from unattended_resources import configured
                     if configured(self.folder):
                         workers=min(workers,2)
-                        while not resources.try_heavy(self,self.repo.path.parent):
-                            self.update('等待本地作业','计算等待本地名额、内存和资料卷余量')
-                            self.cancel.wait(.5);checkpoint(self.cancel)
+                        if not resources.try_heavy(self,self.repo.path.parent):
+                            self.defer('计算等待本地名额、内存和资料卷余量')
+                            return
                 self.update('检查文件','逐店准备待算门店，保留已验收原件及原行号')
                 inputs=PendingInputs(self,manifest,catalogs,frozen['records'])
                 if 'catalogs' not in inputs.digests or missing:
@@ -326,16 +368,28 @@ class Runner:
             run=self.repo.get(rid);all_ready=all(s['state']=='READY' for s in run['stores'])
             done=sum(s['state']=='READY' for s in run['stores'])
             message=f'{done}/{len(run["stores"])} 家已计算并保存，等待核对'
+            if waiting or getattr(self.backend,'catalog_waits',{}):
+                reasons=dict.fromkeys([*waiting.values(),*getattr(self.backend,'catalog_waits',{}).values()])
+                self.defer(message+'。'+'；'.join(reasons))
+                return
+            if following:message+='。未派发门店已登记实际业务日续作 '+following['id']
             if not all_ready:message+='。请查看待处理门店的原因'
             fields={'publication':{'state':'USING_DEFAULT'}} if run['schedule'].get('catalog_source')=='default' else {}
             self.update('等待人工核对',message,state='COMPLETE' if all_ready else 'REVIEW',retry_codes=None,retry_id=None,recovering_process=False,**fields)
         except Cancelled:
             run=self.repo.get(rid)
-            self.update('已安全停止','成功结果已保存；继续时沿用原任务和冻结依据',state='ENDED' if run.get('control')=='end' else 'PAUSED')
+            action=run.get('control')
+            if action=='shutdown':
+                self.update('已保存续作进度','下次打开工作台后自动沿原任务续作',state='QUEUED',control=None,recovering_process=True)
+            else:self.update('已安全停止','成功结果已保存；继续时沿用原任务和冻结依据',state='ENDED' if action=='end' else 'PAUSED')
         except Exception as exc:
+            from scheduled_wait import code as wait_code, temporary
             import logging
-            logging.exception('定时补货运行未完成 %s',rid)
-            self.update('需要处理',str(exc),state='REVIEW')
+            if temporary(exc) and not self.repo.get(rid).get('control'):
+                self.defer(str(exc),code=wait_code(exc))
+            else:
+                logging.exception('定时补货运行未完成 %s',rid)
+                self.update('需要处理',str(exc),state='REVIEW')
         finally:
             if resources:resources.release_heavy(self)
             self.backend.release(self.progress)

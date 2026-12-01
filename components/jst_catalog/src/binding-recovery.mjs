@@ -19,6 +19,15 @@ export function resetPlan(data,warehouses){
     rows:selected.map(warehouse=>({warehouse,company:accounts[warehouse]?.expectedCompany||'尚未绑定',
       unfinished:items.filter(x=>x.item.account.warehouse===warehouse).length})),basis};
 }
+export async function withBindingGate(stateRoot, action){
+  const gate=new DatabaseSync(path.join(stateRoot,'binding-change.lock.sqlite'));
+  try{
+    try{gate.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE;');}
+    catch(e){if([5,6].includes(e.errcode))throw new CatalogError('ADOPTION_BUSY','仓资料正在采用或保存，请稍后沿原任务继续');throw e;}
+    return await action();
+  }finally{gate.close();}
+}
+
 export async function resetBindings(service,c){
   if(!/^[0-9a-f]{32}$/.test(c.operation_id||'')||c.confirmed!==true)throw Error('请先核对纠错范围并确认');
   let data=service.store.read(),previous=data.bindingResets?.[c.operation_id];
@@ -27,10 +36,7 @@ export async function resetBindings(service,c){
     return previous;
   }
   if(service.active)throw new CatalogError('BUSY','请先安全停止当前采集或核验，等待完成后再纠正绑定');
-  const gate=new DatabaseSync(path.join(service.stateRoot,'binding-change.lock.sqlite'));
-  try{
-    try{gate.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE;');}
-    catch(e){if([5,6].includes(e.errcode))throw new CatalogError('ADOPTION_BUSY','仓资料正在采用或保存，请等待本次保存完成后再纠正绑定');throw e;}
+  return withBindingGate(service.stateRoot,async()=>{
     data=service.store.read();const plan=resetPlan(data,c.warehouses);
     if(plan.fingerprint!==c.expected_fingerprint)throw new CatalogError('CONFIG_CONFLICT','绑定或原采集记录已变化，请重新核对纠错范围');
     const dir=path.join(service.stateRoot,'binding_backups');await fs.mkdir(dir,{recursive:true});
@@ -59,5 +65,5 @@ export async function resetBindings(service,c){
       d.bindingResets||={};d.bindingResets[c.operation_id]=result;
     });
     return result;
-  }finally{try{gate.exec('ROLLBACK');}catch{}gate.close();}
+  });
 }

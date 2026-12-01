@@ -1,5 +1,6 @@
 """Durable schedules and isolated calculation results. No Qt or platform actions."""
 import copy, hashlib, json, sqlite3, uuid
+from time import monotonic
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone, date, time
 from pathlib import Path
@@ -7,9 +8,9 @@ import work_repository as wr
 import storage_chunks as chunks
 
 TZ=timezone(timedelta(hours=8))
-ACTIVE={'QUEUED','RUNNING','PAUSING'}
+ACTIVE={'QUEUED','WAITING','RUNNING','PAUSING'}
 TERMINAL={'COMPLETE','ENDED','MISSED'}
-STATES={'QUEUED':'排队','RUNNING':'执行中','PAUSING':'正在安全暂停','PAUSED':'已暂停','REVIEW':'需处理','COMPLETE':'计算完成，等待核对','ENDED':'已结束','MISSED':'错过执行时间'}
+STATES={'QUEUED':'排队','WAITING':'等待自动续跑','RUNNING':'执行中','PAUSING':'正在安全暂停','PAUSED':'已暂停','REVIEW':'需处理','COMPLETE':'计算完成，等待核对','ENDED':'已结束','MISSED':'错过执行时间'}
 
 def stamp():return datetime.now(TZ)
 def signature(value):return hashlib.sha256(wr.dumps(value).encode()).hexdigest()
@@ -66,19 +67,22 @@ def next_at(s,after):
     return None
 
 class Repository:
-    def __init__(self,path,clock=stamp):self.path=Path(path);self.clock=clock
+    def __init__(self,path,clock=stamp):
+        from schedule_dispatch import Triggers
+        self.path=Path(path);self.clock=clock
+        self.triggers=Triggers(self.path.resolve())
 
     @contextmanager
-    def db(self,write=False):
+    def db(self,write=False,*,immediate=False):
         from workbench_writer import connect
-        db=connect(self.path,timeout=1,create=True) if write else sqlite3.connect(self.path,timeout=1)
+        db=connect(self.path,timeout=.05 if immediate else 1,create=True) if write else sqlite3.connect(self.path,timeout=1)
         db.row_factory=sqlite3.Row
         try:
             if write:
                 from sqlite_write import begin,commit
-                begin(db,None)
+                begin(db,None,deadline=monotonic() if immediate else None)
             yield db
-            if write:commit(db,None)
+            if write:commit(db,None,deadline=monotonic()+.1 if immediate else None)
         except BaseException:db.rollback();raise
         finally:db.close()
 
@@ -96,26 +100,19 @@ class Repository:
             db.execute('CREATE TABLE IF NOT EXISTS scheduled_events(run_id TEXT NOT NULL,seq INTEGER NOT NULL,at TEXT NOT NULL,message TEXT NOT NULL,PRIMARY KEY(run_id,seq))')
 
     def schedules(self):
-        if not self.exists():return []
-        with self.db() as db:return [wr.loads(r[0]) for r in db.execute('SELECT payload FROM scheduled_arrangements ORDER BY rowid')]
+        return self.triggers.schedules()
 
     def save_schedule(self,value,expected=None):
-        self.ensure();v=schedule_value(value);now=self.clock()
+        v=schedule_value(value);now=self.clock()
         v.update(id=expected['id'] if expected else uuid.uuid4().hex,revision=expected['revision']+1 if expected else 1,updated=now.isoformat())
         if v['enabled'] and not has_verified_bindings(v):raise ValueError('请核验所需门店和仓账号，或仅保存暂不启用')
         v['next_at']=next_at(v,now) if v['enabled'] else None
         if v['enabled'] and not v['next_at']:raise ValueError('执行时间已过去，请选择下一次时间')
-        with self.db(True) as db:
-            old=db.execute('SELECT payload FROM scheduled_arrangements WHERE id=?',(v['id'],)).fetchone()
-            if expected and (not old or wr.loads(old[0])!=expected):raise wr.Conflict('安排已变化，请刷新后编辑')
-            db.execute('INSERT INTO scheduled_arrangements VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload',(v['id'],wr.dumps(v)))
+        self.triggers.edit(v,expected,now,next_at)
         return v
 
     def delete_schedule(self,expected):
-        with self.db(True) as db:
-            r=db.execute('SELECT payload FROM scheduled_arrangements WHERE id=?',(expected['id'],)).fetchone()
-            if not r or wr.loads(r[0])!=expected:raise wr.Conflict('安排已变化，请刷新')
-            db.execute('DELETE FROM scheduled_arrangements WHERE id=?',(expected['id'],))
+        self.triggers.edit(None,expected,self.clock(),next_at)
 
     def _get(self,db,rid):
         r=db.execute('SELECT payload FROM scheduled_runs WHERE id=?',(rid,)).fetchone()
@@ -133,13 +130,15 @@ class Repository:
         db.execute('UPDATE scheduled_runs SET state=?,payload=? WHERE id=?',(r['state'],wr.dumps(r),r['id']))
         return r
 
-    def _create(self,db,s,key,when,missed=False):
+    def _create(self,db,s,key,when,*,rid=None,registered_at=None):
         old=db.execute('SELECT payload FROM scheduled_runs WHERE trigger_key=?',(key,)).fetchone()
         if old:return wr.loads(old[0])
-        r={'id':uuid.uuid4().hex,'schedule':copy.deepcopy(s),'trigger_key':key,'day':when.astimezone(TZ).date().isoformat(),
+        r={'id':rid or uuid.uuid4().hex,'schedule':copy.deepcopy(s),'trigger_key':key,'day':when.astimezone(TZ).date().isoformat(),
            'trigger':'manual' if key.startswith('manual:') else 'timer','created':self.clock().isoformat(),'updated':self.clock().isoformat(),
-           'state':'MISSED' if missed else 'QUEUED','stage':'检查运行条件','revision':0,'epoch':0,'event_seq':0,'stores':[],
-           'warehouses':{},'message':'超过开始时间，未自动补跑' if missed else '等待执行','viewed':False,'control':None,'external':{}}
+           'state':'QUEUED','stage':'检查运行条件','revision':0,'epoch':0,'event_seq':0,'stores':[],
+           'warehouses':{},'message':'已登记，等待执行','viewed':False,'control':None,'external':{}}
+        if registered_at:
+            r.update(planned_at=when.isoformat(),planned_day=r['day'],registered_at=registered_at)
         db.execute('INSERT INTO scheduled_runs VALUES(?,?,?,?,?)',(r['id'],key,r['day'],r['state'],wr.dumps(r)))
         return self._save(db,r,r['message'])
 
@@ -156,22 +155,54 @@ class Repository:
                 self._save(db,run,'已建立独立任务，采用本次确认的当前仓资料')
             return run
 
+    def register_due(self):
+        return self.triggers.register(self.clock(), next_at)
+
+    def handoff_due(self):
+        pending=self.triggers.pending()
+        if not pending:return []
+        self.ensure()
+        completed=[]
+        for plan,when,rid,schedule,registered_at in pending:
+            with self.db(True,immediate=True) as db:
+                result=self._create(db,schedule,plan+':'+when,datetime.fromisoformat(when),
+                                    rid=rid,registered_at=registered_at)
+            # A lost acknowledgement is repaired using the business trigger key.
+            self.triggers.handed_off(rid,result['id'])
+            completed.append(result)
+        return completed
+
     def due(self):
-        if not self.exists():return []
-        now=self.clock();out=[]
-        # Idle polling must not reserve the shared business database writer.
-        # Any due arrangement is re-read after taking the write lock below.
-        with self.db() as db:
-            candidates=[wr.loads(row[0]) for row in db.execute('SELECT payload FROM scheduled_arrangements ORDER BY rowid')]
-        if not any(s['enabled'] and s.get('next_at') and datetime.fromisoformat(s['next_at'])<=now for s in candidates):return []
+        self.register_due()
+        return self.handoff_due()
+
+    def followup(self,rid,scopes,epoch):
+        """Open a new observation-day step for proven unsubmitted stores."""
         with self.db(True) as db:
-            for row in db.execute('SELECT payload FROM scheduled_arrangements ORDER BY rowid').fetchall():
-                s=wr.loads(row[0]);dt=datetime.fromisoformat(s['next_at']) if s.get('next_at') else None
-                if not s['enabled'] or not dt or dt>now:continue
-                out.append(self._create(db,s,s['id']+':'+dt.isoformat(),dt,(now-dt).total_seconds()>60))
-                s['next_at']=next_at(s,now);s['enabled']=bool(s['next_at']);s['revision']+=1
-                db.execute('UPDATE scheduled_arrangements SET payload=? WHERE id=?',(wr.dumps(s),s['id']))
-        return out
+            original=self._get(db,rid)
+            if original['epoch']!=epoch or original.get('control'):
+                raise wr.Conflict('原运行已退出，未登记跨日续作')
+            if original['trigger']!='timer':raise ValueError('原手动作业需单独核对日期')
+            now=self.clock().astimezone(TZ);day=now.date().isoformat()
+            if original['day']==day:raise ValueError('当日仍应沿原作业继续')
+            approved=[item['code'] for item in original['stores']]
+            selected=[code for code in approved if code in scopes]
+            if not selected or set(selected)!=set(scopes):
+                raise ValueError('跨日新增范围与已冻结门店不一致')
+            root=original.get('rollover_root',rid)
+            key='observation:'+root+':'+day
+            schedule={**original['schedule'],'observation_scope':selected}
+            run=self._create(db,schedule,key,now)
+            if run.get('rollover_root') is None:
+                run.update(rollover_root=root,rollover_from=rid,planned_at=original.get('planned_at',original['created']),
+                           planned_day=original.get('planned_day',original['day']))
+                self._save(db,run,'沿原计划时点，等待采集实际业务日资料')
+            if set(run['schedule'].get('observation_scope',[]))!=set(selected):
+                raise wr.Conflict('本实际业务日已登记不同门店范围，请核对原续作')
+            mapping=original.setdefault('observation_steps',{})
+            if day not in mapping:
+                mapping[day]=run['id'];self._save(db,original,'已登记跨日取数步骤 '+run['id'])
+            return run
 
     def list(self,*,offset=0,limit=50,query='',group='all',start=None,end=None):
         if type(limit) is not int or not 1<=limit<=100 or type(offset) is not int or offset<0:raise ValueError('分页范围无效')
@@ -180,7 +211,7 @@ class Repository:
         if query:where.append('instr(payload,?)>0');args.append(query)
         if start:where.append("(day>=? OR state NOT IN ('ENDED','MISSED') AND json_extract(payload,'$.viewed')=0)");args.append(start)
         if end:where.append('day<=?');args.append(end)
-        groups={'active':"state IN ('QUEUED','RUNNING','PAUSING','PAUSED')",'review':"state IN ('REVIEW','MISSED')",'ready':"EXISTS(SELECT 1 FROM json_each(payload,'$.stores') WHERE json_extract(value,'$.state')='READY')",'ended':"state='ENDED'"}
+        groups={'active':"state IN ('QUEUED','WAITING','RUNNING','PAUSING','PAUSED')",'review':"state IN ('REVIEW','MISSED')",'ready':"EXISTS(SELECT 1 FROM json_each(payload,'$.stores') WHERE json_extract(value,'$.state')='READY')",'ended':"state='ENDED'"}
         if group in groups:where.append(groups[group])
         elif group!='all':raise ValueError('状态筛选无效')
         condition=' WHERE '+' AND '.join('('+w+')' for w in where) if where else ''
@@ -192,7 +223,9 @@ class Repository:
     def next_queued(self):
         if not self.exists():return None
         with self.db() as db:
-            r=db.execute("SELECT payload FROM scheduled_runs WHERE state='QUEUED' ORDER BY rowid LIMIT 1").fetchone()
+            r=db.execute("SELECT payload FROM scheduled_runs WHERE state='QUEUED' OR "
+                         "(state='WAITING' AND json_extract(payload,'$.next_check')<=?) ORDER BY rowid LIMIT 1",
+                         (self.clock().isoformat(),)).fetchone()
             return wr.loads(r[0]) if r else None
 
     def change(self,rid,*,epoch=None,expected=None,message=None,**fields):
@@ -205,15 +238,22 @@ class Repository:
     def claim(self,rid):
         with self.db(True) as db:
             r=self._get(db,rid)
-            if r['state']!='QUEUED':raise wr.Conflict('任务已经由其他执行器处理')
-            r.update(state='RUNNING',epoch=r['epoch']+1,control=None)
+            now=self.clock().astimezone(TZ)
+            if r['state']!='QUEUED' and not (r['state']=='WAITING' and r['next_check']<=now.isoformat()):
+                raise wr.Conflict('任务已经由其他执行器处理')
+            if r['trigger']=='timer' and not r.get('started_at'):
+                # An occurrence can age in the queue. Its first realtime input uses the actual day.
+                r['day']=now.date().isoformat()
+                db.execute('UPDATE scheduled_runs SET day=? WHERE id=?',(r['day'],rid))
+            r.update(state='RUNNING',epoch=r['epoch']+1,control=None,started_at=r.get('started_at') or now.isoformat(),
+                     last_started_at=now.isoformat())
             return self._save(db,r,'正在检查原任务及冻结依据')
 
-    def request_pause(self,rid,end=False):
+    def request_pause(self,rid,end=False,*,shutdown=False):
         with self.db(True) as db:
             r=self._get(db,rid)
             if r['state'] in TERMINAL and not (end and r['state']=='COMPLETE'):raise ValueError('本次任务已经结束')
-            running=r['state'] in ('RUNNING','PAUSING');r['control']='end' if end else 'pause'
+            running=r['state'] in ('RUNNING','PAUSING');r['control']='shutdown' if shutdown else 'end' if end else 'pause'
             r['state']='PAUSING' if running else 'ENDED' if end else 'PAUSED'
             return self._save(db,r,'正在安全结束' if end and running else '正在安全暂停' if running else STATES[r['state']])
 
@@ -247,11 +287,13 @@ class Repository:
     def recover(self, *, after_process_exit=False):
         if not self.exists():return
         day=self.clock().astimezone(TZ).date().isoformat()
-        with self.db(True) as db:
+        with self.db() as db:
+            if not db.execute("SELECT 1 FROM scheduled_runs WHERE state IN ('RUNNING','PAUSING') LIMIT 1").fetchone():return
+        with self.db(True,immediate=True) as db:
             for row in db.execute("SELECT payload FROM scheduled_runs WHERE state IN ('RUNNING','PAUSING')").fetchall():
                 r=wr.loads(row[0])
-                if after_process_exit and r['state']=='RUNNING' and not r.get('control') and r['day']==day:
-                    r.update(state='QUEUED',epoch=r['epoch']+1,recovering_process=True)
+                if after_process_exit and (r['state']=='RUNNING' and not r.get('control') or r.get('control')=='shutdown'):
+                    r.update(state='QUEUED',epoch=r['epoch']+1,recovering_process=True,control=None)
                     self._save(db,r,'软件已从异常退出恢复，正在排队核对原任务和已保存结果')
                 elif not after_process_exit and not r.get('control') and r['stage']=='等待浏览器可用' and r['external'].get('ax'):
                     r.update(state='QUEUED',epoch=r['epoch']+1)
@@ -261,11 +303,11 @@ class Repository:
                     message='原任务已跨业务日，请先核对原平台回执和资料日期' if after_process_exit and r['day']!=day and not r.get('control') else '上次中断；继续前核对原平台任务，不重新提交'
                     self._save(db,r,message)
 
-    def save_value(self,rid,name,value,epoch,*,store=None,adoption=None,input_head=None,review=None,initial_stores=None):
+    def save_value(self,rid,name,value,epoch,*,store=None,adoption=None,input_head=None,review=None,initial_stores=None,fence=None):
         # Encode outside the write transaction; immutable blocks deduplicate shared data.
         with self.db() as db:known=chunks.known(db)
         p=chunks.prepare(value,known)
-        with self.db(True) as db:
+        with (fence() if fence else nullcontext()), self.db(True,immediate=bool(fence)) as db:
             r=self._get(db,rid)
             if r['epoch']!=epoch or r['state'] not in ('RUNNING','PAUSING'):raise wr.Conflict('本次执行已退出，未采用迟到结果')
             if name.startswith('catalog:'):

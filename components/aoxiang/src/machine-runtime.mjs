@@ -1,7 +1,7 @@
 import {fail,redact,wait} from './common.mjs';
 import {collectionPurpose} from './state.mjs';
 
-const ordinaryFailures=new Set(['QUERY_NOT_DISPATCHED','EMPTY_UNVERIFIED','TASK_HAS_FAILURES','QUERY_FILE_COUNT_DIFF','TASK_TYPE_MISMATCH','TASK_RESULT_CHANGED',
+const ordinaryFailures=new Set(['PRE_SUBMIT_TIMEOUT','NEW_DAY_REQUIRED','QUERY_NOT_DISPATCHED','EMPTY_UNVERIFIED','TASK_HAS_FAILURES','QUERY_FILE_COUNT_DIFF','TASK_TYPE_MISMATCH','TASK_RESULT_CHANGED',
   'SCHEMA_DRIFT','ENTITY_MISMATCH','ROW_COUNT_MISMATCH','NULL_KEYS','UNSAFE_NATIVE_ID','NOT_XLSX','SHEET_MISMATCH','HEADER_MISSING',
   'INVALID_SHARED_STRING','FILE_SIZE','ASSET_NOT_REUSABLE','EXISTING_ASSET_CHANGED','SAVE_BLOCKED','STAGING_HASH_CHANGED','FINAL_HASH_FAILED']);
 const reviewFailures=new Set(['SUBMISSION_UNKNOWN','WRONG_SCOPE_ACCEPTED','UNRESOLVED_TASK']);
@@ -155,8 +155,12 @@ export class MachineRuntime{
           let result;
           for(let retry=0;;retry++){
             try{result=await execute();break;}catch(e){
-              if(retry||record.selected_retry?.review_original||control.signal.aborted||!(e.code==='EXPORT_NOT_DISPATCHED'||this.canResumeReview(initial,record)&&!['WRONG_IDENTITY','WAIT_LOGIN','QUERY_SCOPE_MISMATCH','WRONG_SCOPE_ACCEPTED'].includes(e.code)))throw e;
-              this.progress(id,{index:initial.index,stage:'RECOVERING',message:'重新核验原范围并恢复一次；没有可靠未提交证据时不新建导出'});
+              if(retry||record.selected_retry?.review_original||control.signal.aborted)throw e;
+              const safeToRetry=['PRE_SUBMIT_TIMEOUT','EXPORT_NOT_DISPATCHED'].includes(e.code)||
+                this.canResumeReview(initial,record)&&!['WRONG_IDENTITY','WAIT_LOGIN','QUERY_SCOPE_MISMATCH','WRONG_SCOPE_ACCEPTED'].includes(e.code);
+              if(!safeToRetry)throw e;
+              const message=e.code==='PRE_SUBMIT_TIMEOUT'?'导出前查询超时，按原门店重试一次':'重新核验原范围并恢复一次；仅在确认未受理后补发';
+              this.progress(id,{index:initial.index,stage:'RECOVERING',message});
             }
           }
           if(this.pipeline&&result?.pending){

@@ -97,7 +97,7 @@ class WarehouseTests(unittest.TestCase):
         finally:book.close()
         with self.assertRaises(ValueError):export(self.repo,self.options,target,defaults()['combinations'])
     def test_date_and_filter_boundaries_no_phantom_days(self):
-        self.ingest();result=service.query(self.repo,{'start':'2026-11-01','end':'2026-11-30'})
+        self.ingest();result=service.query(self.repo,{'start':self.options['start'],'end':self.options['end']})
         self.assertEqual(len(result['coverage']),1)
         for opts in ({'start':'2026-01-01','end':'2028-01-01'},{**self.options,'filters':{'raw_sql':['1']}}):
             with self.assertRaises(ValueError):service.query(self.repo,opts)

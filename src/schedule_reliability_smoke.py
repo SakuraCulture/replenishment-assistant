@@ -1,0 +1,161 @@
+"""Windows acceptance for schedule durability and historical warehouse receipts."""
+import os
+from pathlib import Path
+import sys
+import time
+import traceback
+import uuid
+from contextlib import closing
+from datetime import timedelta
+import sqlite3
+from unittest.mock import patch
+
+from PySide6.QtCore import QTimer
+from PySide6.QtTest import QTest
+
+from stockout_common import atomic_json, read_json
+from version_info import diagnostic
+
+
+def wait(predicate, seconds=50):
+    end=time.monotonic()+seconds
+    while not predicate():
+        if time.monotonic()>=end:raise TimeoutError('等待原任务超时')
+        QTest.qWait(30)
+
+
+def writer_case(win, out, report):
+    from scheduled_replenishment import Repository, SchedulerLock, signature, stamp
+    from scheduled_smoke import SyntheticPlatforms, fixture
+    manager=win.scheduled
+    plan,catalogs,manifest=fixture(out/'settings')
+    manager.platform=lambda cancel:SyntheticPlatforms(manager.repo,catalogs,manifest,cancel,{'calls':[]})
+    win.job_dirty=True
+    now=stamp()
+    due=now.replace(second=0,microsecond=0)-timedelta(minutes=1)
+    seed=Repository(manager.repo.path,lambda:due-timedelta(minutes=1))
+    seed.ensure()
+    competitor=SchedulerLock(manager.folder)
+    assert manager.owner and not competitor.acquire()
+    with closing(sqlite3.connect(manager.repo.path,timeout=1)) as lock:
+        lock.execute('BEGIN IMMEDIATE')
+        blocked_since=time.monotonic()
+        seed.save_schedule({'plan_id':plan['id'],'stores':plan['stores'],'name':'写锁续作验收','kind':'once',
+                            'date':due.date().isoformat(),'time':due.strftime('%H:%M'),'enabled':True,
+                            'reuse_verified_bindings':True,'workers':1})
+        wait(lambda:bool(manager.repo.triggers.pending()))
+        row,=manager.repo.triggers.pending()
+        assert row[1]==due.isoformat() and not manager.repo.list()['items']
+        ui=win.timed_workbench.open();ui.tabs.setCurrentIndex(2);ui.refresh_collections()
+        assert any(r[4]==row[2] and r[0]=='补货登记' for r in ui.collect_rows)
+        ui.grab().save(str(out/'01-持锁原时点排队.png'));ui.close()
+        atomic_json(out/'queue-during-lock.json',{'run_id':row[2],'planned_at':row[1],'registered':row[4]})
+        wait(lambda:time.monotonic()-blocked_since>=125,seconds=135)
+        held=round(time.monotonic()-blocked_since,3)
+        assert manager.repo.triggers.pending()==[row] and not manager.repo.list()['items']
+        lock.rollback()
+    def ready():
+        rows=manager.repo.list()['items']
+        return bool(rows) and rows[0]['state']=='COMPLETE' and not manager.worker
+    wait(ready)
+    result,=manager.repo.list()['items']
+    assert result['id']==row[2] and len(result['stores'])==2 and not manager.repo.triggers.pending()
+    records=[]
+    for store in ('A','B'):
+        value=manager.repo.value(result['id'],'result:'+store)
+        assert value['rows'] and result['day']==stamp().date().isoformat()
+        records.append({'store':store,'sha256':signature(value),
+                        'sku_count':len(value['rows']),'amount':value['summary']['amount']})
+    manager.open();dialog=manager.dialog;dialog.tabs.setCurrentIndex(1)
+    wait(lambda:not dialog.worker)
+    dialog.grab().save(str(out/'02-原号自动完成.png'));dialog.close()
+    report.update(lock_held_seconds=held,original_run_id=row[2],planned_at=row[1],started_at=result['started_at'],
+                  day=result['day'],completed=records,simultaneous_owner_count=1,production_platform_requests=0)
+
+
+def catalog_case(win, out, report):
+    from stockout_hub_service import Journal, create, preview
+    from stockout_task import Bridge
+    from stockout_common import digest
+    from warehouse_stockout import Repository
+    settings=out/'settings';fixture=read_json(out/'receipts.json')
+    journal=Journal(settings);entry=win.stockout_hub
+    entry.enter_kind('warehouse')
+    wait(lambda:entry.page is not None and not entry.worker)
+    completed=[];acks=[];calls=[]
+    def replay(bridge,payload):
+        service=payload['service'];action=payload.get('action');values=payload.get('values',{})
+        calls.append((service,action))
+        if service=='jst_root':return str(settings/'jst_catalog_sync')
+        if service=='release_jst':return True
+        if service!='jst':raise AssertionError(service)
+        if action=='sync.start':
+            assert values['recover_only'] is True and values['operation_id']==fixture['operation_id']
+            return {'batch_id':fixture['id'],'reused':True}
+        if action=='sync.status':return {'batches':[fixture],'accounts':[i['account'] for i in fixture['items']],'running':False}
+        if action=='sync.acknowledge_adoption':
+            acks.append(values)
+            return {}
+        raise AssertionError(action)
+    for option in ('modern','legacy','damaged-neighbor'):
+        fixture=read_json(out/'receipts.json')
+        wh=['河北仓']
+        if option=='legacy':fixture['items'][0]['receipt'].pop('raw_rows')
+        if option=='damaged-neighbor':
+            fixture['items'].append(read_json(out/'bad-neighbor.json'))
+            wh.append('山东仓')
+        scope=preview(settings,'warehouse',wh)
+        scope['day']='2026-11-27';scope['token']=digest({k:v for k,v in scope.items() if k!='token'})
+        with patch('stockout_hub_service.today',return_value=scope['day']):
+            rid=uuid.uuid4().hex
+            create(journal,scope,trigger='schedule:2026-11-27:17:00:warehouse',run_id=rid,planned_at='2026-11-27T17:00:00+08:00')
+        journal.change(rid,external={'catalog_operation':fixture['operation_id'],'catalog_owner':rid,
+                                    'catalog_items':[{'warehouse':w,'expected_catalog_digest':None} for w in wh]})
+        result=[]
+        with patch.object(Bridge,'request',replay):
+            entry.start('hub_collect',{'resume':rid},result.append,background=True)
+            wait(lambda:not entry.worker and not entry.queued)
+        assert result,journal.run(rid)
+        run=result[0];validation=run['external']['catalog_validation']['河北仓']
+        assert (validation['raw_rows'],validation['rows'],len(validation['quarantined']))==(4525,4494,31)
+        assert '河北仓' in run['catalogs'] and set(run['catalogs'])=={'河北仓'}
+        assert ('catalog:山东仓' in run['errors'])==(option=='damaged-neighbor')
+        wh_repo=Repository(settings)
+        with wh_repo.connect() as db:
+            item=db.execute('SELECT s.rows,s.id FROM run_snapshots rs JOIN snapshots s ON rs.snapshot=s.id WHERE rs.run=?',
+                            (run['warehouse_run'],)).fetchone()
+            total=item[0]
+            counted=db.execute("SELECT count(*) FROM facts WHERE snapshot=? AND status IN ('启用','备用','禁用')",
+                               (item[1],)).fetchone()[0]
+        assert total==counted==4494
+        raw_path=out/(option+'-逐行校验.json');atomic_json(raw_path,validation)
+        entry.page.grab().save(str(out/(option+'-缺货采集.png')))
+        completed.append({'mode':option,'run_id':rid,'state':run['state'],'rows':[4525,4494,31],
+                          'validation':str(raw_path),'errors':run['errors']})
+    assert len(acks)==3 and all(a['item_id']==fixture['items'][0]['id'] for a in acks)
+    report.update(originals=completed,controlled_calls=calls,controlled_acks=len(acks),production_platform_requests=0)
+
+
+def start_smoke(app, win, args):
+    out=Path(args[0]).resolve()
+    marker=read_json(out/'synthetic.json')
+    if (Path(os.environ['REPLENISHMENT_DATA_DIR']).resolve()!=out/'settings'
+            or Path(os.environ['LOCALAPPDATA']).resolve()!=out/'localappdata'
+            or marker.get('live_platform') is not False):
+        raise ValueError('验收必须在独立资料目录运行')
+    def run():
+        report={'passed':False,'frozen':bool(getattr(sys,'frozen',False)),'mode':marker['mode'],'version':diagnostic()}
+        win.jst_generator.timer.stop();win.aoxiang_workflows.timer.stop();win.timed_workbench.timer.stop()
+        try:
+            if marker['mode']=='writer':writer_case(win,out,report)
+            elif marker['mode']=='catalog':catalog_case(win,out,report)
+            else:raise ValueError('未知验收范围')
+            report['passed']=True
+        except Exception:
+            report['error']=traceback.format_exc()
+        finally:
+            atomic_json(out/'report.json',report)
+            win._discard_close=True;win.job_dirty=False;win.close()
+            QTimer.singleShot(600,lambda:app.exit(0 if report['passed'] else 1))
+    app.setQuitOnLastWindowClosed(False)
+    QTimer.singleShot(500,run)

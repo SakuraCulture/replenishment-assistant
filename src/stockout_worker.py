@@ -14,7 +14,11 @@ def serve(connection,folder,operation,arguments,cancel):
     def rpc(service,**payload):
         connection.send(('rpc',{'service':service,**payload}))
         kind,value=connection.recv()
-        if kind!='rpc_result':raise RuntimeError(str(value))
+        if kind!='rpc_result':
+            from scheduled_wait import Wait
+            error=value
+            if isinstance(error,dict):raise Wait(error.get('code'),error['message'])
+            raise RuntimeError(str(error))
         return value
     try:
         with task_lock(repo.folder):

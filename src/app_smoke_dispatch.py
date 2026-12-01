@@ -54,6 +54,7 @@ WINDOW_SMOKES = {
     '--coverage-smoke': 'coverage_smoke',
     '--analytics-smoke': 'analytics_smoke',
     '--scheduled-smoke': 'scheduled_smoke',
+    '--schedule-reliability-smoke': 'schedule_reliability_smoke',
     '--scheduled-new-product-smoke': 'scheduled_new_product_smoke',
     '--scheduled-pressure-smoke': 'scheduled_pressure_smoke',
     '--app-recovery-smoke': 'application_recovery_smoke',

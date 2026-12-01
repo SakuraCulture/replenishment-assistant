@@ -161,7 +161,7 @@ class Entry(QObject):
                 self.worker.cancel.set();self.status(self.worker.cancel_reason)
         elif self.queued and not self.blocked(self.queued[0]) and not self.closing:
             request=self._requests.pop(0)
-            if request[1].get('trigger','').startswith('schedule:'):
+            if request[0]!='hub_scheduled' and request[1].get('trigger','').startswith('schedule:'):
                 from stockout_common import today
                 if request[1]['trigger']!='schedule:'+today():
                     self.status('原分析计划已跨日错过，未补写昨日库存；可手动采集今日');return

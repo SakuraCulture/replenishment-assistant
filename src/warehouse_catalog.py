@@ -296,6 +296,36 @@ class Repository:
         raw=json.dumps(self.document(data),ensure_ascii=False,indent=2).replace('\n',os.linesep).encode('utf-8')
         return hashlib.sha256(raw).hexdigest()
 
+    @contextmanager
+    def prepare_publication(self, data, old, cancel=None):
+        """Prepare immutable files before the binding and warehouse gates."""
+        from tempfile import TemporaryDirectory
+        validate(data)
+        path=self._file(data['warehouse'])
+        path.parent.mkdir(parents=True,exist_ok=True)
+        with TemporaryDirectory(dir=path.parent,prefix='.adopt-') as temp:
+            root=Path(temp)
+            pending=root/'current.json'
+            atomic_json(pending,self.document(data))
+            history=self.folder/'warehouse_catalogs'/'history'/data['warehouse']
+            versions={}
+            for catalog in (old,data):
+                if catalog is None:continue
+                key=hashlib.sha256(json.dumps(catalog,ensure_ascii=False,sort_keys=True).encode()).hexdigest()+'.json'
+                target=history/key
+                if not target.exists() and target not in versions:
+                    source=root/key
+                    atomic_json(source,catalog);versions[target]=source
+            new_digest=hashlib.sha256(pending.read_bytes()).hexdigest()
+            def publish():
+                engine.checkpoint(cancel)
+                for target,source in versions.items():
+                    target.parent.mkdir(parents=True,exist_ok=True)
+                    if not target.exists():os.replace(source,target)
+                engine.checkpoint(cancel)
+                os.replace(pending,path)
+            yield new_digest,publish
+
     def save(self,data,*,expected_digest=_UNSET,cancel=None):
         from catalog_write_lock import acquire
         validate(data)

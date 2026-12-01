@@ -37,16 +37,14 @@ class BindingRecovery(unittest.TestCase):
     def test_missing_managed_state_does_not_become_empty_safe_state(self):
         (self.root/'store.guard.json').write_text('{}','utf-8')
         with self.assertRaisesRegex(ValueError,'状态缺失'):self.ad.apply(self.batch,self.item)
-    def test_managed_receipt_requires_fresh_service_state(self):
+    def test_durable_managed_receipt_can_commit_without_rpc(self):
         self.managed();self.ad.state_reader=None
-        with patch.object(self.ad,'_apply') as apply:
-            with self.assertRaisesRegex(ValueError,'服务状态缺失'):self.ad.apply(self.batch,self.item)
-            apply.assert_not_called()
-    def test_unavailable_service_never_bypasses_identity_check(self):
-        self.managed()
-        with patch.object(self.ad,'state_reader',side_effect=RuntimeError('service unavailable')),patch.object(self.ad,'_apply') as apply:
-            with self.assertRaisesRegex(RuntimeError,'service unavailable'):self.ad.apply(self.batch,self.item)
-            apply.assert_not_called()
+        self.assertEqual(self.ad.apply(self.batch,self.item)['warehouse'],'山东仓')
+    def test_unavailable_control_cannot_bypass_durable_binding_change(self):
+        self.managed(changed=True)
+        with patch.object(self.ad,'state_reader',side_effect=RuntimeError('service unavailable')) as reader:
+            with self.assertRaisesRegex(ValueError,'绑定已变化'):self.ad.apply(self.batch,self.item)
+            reader.assert_not_called()
     @unittest.skipUnless((components()[1]/'runtime/node.exe').exists(),'locked Node unavailable')
     def test_actual_node_reset_and_python_adoption_share_the_commit_gate(self):
         bootstrap=Client(self.root);bootstrap.start();bootstrap.close();data=json.loads((self.root/'jobs.json').read_text('utf-8'))
@@ -59,13 +57,13 @@ class BindingRecovery(unittest.TestCase):
             with adoption_guard(self.root,self.batch,self.item,state_reader=self.ad.state_reader):
                 with self.assertRaises(ComponentError) as failed:client.request('accounts.reset_bindings',**request)
                 self.assertEqual(failed.exception.code,'ADOPTION_BUSY')
-            # Actual service RPC works even if host reads of jobs.json fail;
-            # the service is its sole writer and owns the current snapshot.
+            # A Windows sharing error must release the gate and let the original retry.
             original_read=Path.read_text
             def read_text(path,*args,**kw):
                 if path==self.root/'jobs.json':raise PermissionError('synthetic concurrent replacement')
                 return original_read(path,*args,**kw)
-            with patch.object(Path,'read_text',read_text):self.ad.apply(self.batch,self.item)
+            with patch.object(Path,'read_text',read_text):
+                with self.assertRaisesRegex(ValueError,'等待后沿原任务'):self.ad.apply(self.batch,self.item)
             client.request('accounts.reset_bindings',**request)
             with self.assertRaisesRegex(ValueError,'本地结束'):self.ad.apply(self.batch,self.item)
         finally:self.assertTrue(client.close())

@@ -77,7 +77,7 @@ def activate(db, *, workflow=False, schema='main'):
 
 
 @contextmanager
-def transaction(path, cancel=None, *, timeout=.1, create=False, operation=None, progress=None):
+def transaction(path, cancel=None, *, timeout=.1, create=False, operation=None, progress=None, deadline=None):
     def sqlite_wait(phase, exc):
         timing.setdefault('sqlite_busy', {}).setdefault(phase, getattr(exc, 'sqlite_errorcode', None))
         if progress is not None:
@@ -103,13 +103,13 @@ def transaction(path, cancel=None, *, timeout=.1, create=False, operation=None, 
                     db._workbench_timing = timing
                 try:
                     phase = 'BEGIN'
-                    begin(db, cancel, on_wait=(lambda exc: sqlite_wait('BEGIN', exc)) if operation else None)
+                    begin(db, cancel, deadline=deadline, on_wait=(lambda exc: sqlite_wait('BEGIN', exc)) if operation else None)
                     phase = 'SQL'
                     yield db
-                    if operation and db.in_transaction:
+                    if (operation or deadline is not None) and db.in_transaction:
                         phase = 'COMMIT'
                         # The caller has crossed its final cancellation checkpoint.
-                        commit(db, None, on_wait=lambda exc: sqlite_wait('COMMIT', exc))
+                        commit(db, None, deadline=deadline, on_wait=(lambda exc: sqlite_wait('COMMIT', exc)) if operation else None)
                 except sqlite3.OperationalError as exc:
                     if operation and is_busy(exc):
                         timing.setdefault('sqlite_busy', {}).setdefault(phase, getattr(exc, 'sqlite_errorcode', None))

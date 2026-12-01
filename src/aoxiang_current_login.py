@@ -1,4 +1,5 @@
 """Observe the selected Edge login before a new business operation; no exports."""
+import re
 import time
 from aoxiang_client import ComponentError
 from runtime_support import Cancelled, checkpoint
@@ -20,8 +21,13 @@ def current_configuration(client,progress=lambda _:None,cancel=None):
     if stopped or job['state']!='VERIFIED':
         e=job.get('error') or {}
         detail=e.get('details') or {};message=e.get('message','当前Edge登录尚未核验完成，请检查浏览器中的登录和连接许可')
-        if detail.get('phase'):message+='\n核验环节：'+str(detail['phase'])
-        raise ComponentError(e.get('code','LOGIN_CHECK_INCOMPLETE'),message,detail)
+        if detail.get('phase'):message+='\n核验环节 · '+str(detail['phase'])
+        code=e.get('code','LOGIN_CHECK_INCOMPLETE')
+        cause=re.sub(r'https?://[^\\s]+', '[连接地址]', str(detail.get('cause','')))[:220]
+        if cause:message+='\n连接诊断 · '+cause
+        if code in ('WAIT_LOGIN','CONNECTION_NOT_ESTABLISHED','TARGET_UNVERIFIED'):
+            message+='\n处理入口 · 定时工作台 → 连接检查 / 修复'
+        raise ComponentError(code,message,detail)
     config=client.request('configuration')
     if config.get('needs_store_verification'):
         raise ComponentError('TARGET_UNVERIFIED','当前Edge登录已接通：'+str(config.get('display_name') or '当前商家')+'。请在“翱象连接与门店配置”核验该商家的门店；无需填写平台账号ID。')

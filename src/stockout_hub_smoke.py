@@ -81,7 +81,7 @@ def start_smoke(app,win,args):
                         require(len(queued)==1 and queued[0]['state']=='QUEUED' and len(queued[0]['contributors'])==3,
                                 '正常到点入口将三个来源同一时点合并落盘，重复唤醒只登记一次')
                         require(all(value['next_at']==next_time(when.strftime('%H:%M'),clock) for value in queue.plans().values()),'同事务推进三个原游标')
-                        pending=queue.claim();plan=pending['request']['plan'];rid=pending['id']
+                        pending=queue.claim();scope=pending['request'];plan=preview(settings,scope['mode'],scope['warehouses']);rid=pending['id']
                         interrupted=create(journal,plan,trigger=pending['request']['trigger'],run_id=rid)
                         journal.change(rid,state='COMPLETE')
                         require(interrupted['id']==rid,'业务运行使用登记时分配的原号')

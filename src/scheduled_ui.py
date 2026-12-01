@@ -42,13 +42,33 @@ class Manager(QObject):
         self.host.import_page.layout().insertWidget(1,button('定时补货 · 设置与运行记录',self.open))
         from catalog_session_ui import manager
         self.catalog_owner=manager(host).session
-        from application_runtime import current
-        recovery=getattr(current(),'process_recovery',None)
-        self.recover_after_exit=bool(recovery and recovery.restarted)
-        self.recovered=not self.owner
         self.timer=QTimer(self);self.timer.setInterval(2000);self.timer.timeout.connect(self.poll)
         host.destroyed.connect(self.shutdown)
+        self.trigger_stop=threading.Event()
+        self.trigger_thread=None
+        if self.owner:
+            self.trigger_thread=threading.Thread(target=self.register_triggers,name='scheduled-triggers',daemon=True)
+            self.trigger_thread.start()
         self.timer.start();QTimer.singleShot(0,self.poll)
+
+    def register_triggers(self):
+        from stockout_hub_schedule import register
+        import logging
+        repo=sr.Repository(self.repo.path,self.repo.clock)
+        failures={}
+        def update(name,action):
+            try:
+                action()
+                failures.pop(name,None)
+            except Exception as error:
+                reason=str(error)
+                if failures.get(name)!=reason:
+                    logging.warning('定时%s登记等待重试: %s',name,reason)
+                    failures[name]=reason
+        while not self.trigger_stop.is_set():
+            update('补货',repo.register_due)
+            update('缺货',lambda:register(self.folder,repo.clock()))
+            if self.trigger_stop.wait(2):break
 
     def platform(self,cancel):return Platforms(self.folder,self.repo.path,self.host.aoxiang_workflows,self.catalog_owner,cancel)
 
@@ -70,15 +90,13 @@ class Manager(QObject):
         pending=getattr(self.host,'_large_io_dialog',None)
         manager=getattr(self.host,'aoxiang_workflows',None)
         if (pending is not None and not pending._completed and not getattr(pending,'scoped_collection',False)) or getattr(manager,'maintenance_depth',0):
-            self.status.setText('定时检查等待当前保存、签发或数据维护结束；不会启动新作业');return
+            self.status.setText('定时任务照常登记，等待当前保存、签发或数据维护结束');return
         def read(_):
             resources=getattr(self.catalog_owner,'resources',None)
             if resources:resources.check()
-            if not self.recovered:
-                self.repo.recover(after_process_exit=self.recover_after_exit)
-                self.recovered=True
-            if not self.repo.exists():return None
-            if self.owner:self.repo.due()
+            if self.owner and not self.worker:
+                self.repo.recover(after_process_exit=True)
+            if self.owner:self.repo.handoff_due()
             return self.repo.schedules(),self.repo.list(limit=50)['items'],self.repo.next_queued()
         task=Call(read,self);self.reader=task
         def done(value):
@@ -87,10 +105,15 @@ class Manager(QObject):
             self.queued_for_execution=bool(queued)
             if self.owner:
                 self.catalog_owner.set_scheduled_queue(bool(queued) and not self.worker)
+                from stockout_hub_schedule import drain
+                entry=getattr(self.host,'stockout_hub',None)
+                if entry:
+                    try:drain(entry)
+                    except OperationalError:pass  # Independent scheduler tick will check again.
             stockout=getattr(self.host,'stockout',None)
             from unattended_resources import configured
             if queued and stockout and stockout.worker and not configured(self.folder):stockout.pause('定时补货已排队，分析安全让行；可稍后继续原分析任务')
-            active=next((r for r in self.recent if r['state'] in ('RUNNING','PAUSING','REVIEW','COMPLETE') and not r['viewed']),None)
+            active=next((r for r in self.recent if r['state'] in ('RUNNING','PAUSING','REVIEW','COMPLETE','WAITING','QUEUED') and not r['viewed']),None)
             future=[s['next_at'] for s in self.schedules if s['enabled'] and s.get('next_at')]
             self.status.setText(('另一个窗口负责定时执行 · ' if not self.owner else '')+
                 (active['schedule']['name']+' · '+sr.STATES[active['state']] if active else '下次：'+min(future)[5:16].replace('T',' ')+'（北京时间）' if future else '定时补货：未启用安排'))
@@ -144,14 +167,19 @@ class Manager(QObject):
         if any(r['state'] in ('COMPLETE','REVIEW','PAUSED','RUNNING') for r in self.recent):self.dialog.tabs.setCurrentIndex(1)
 
     def prepare_close(self):
-        if not self.closing and self.worker:
-            if not ask(self.host,'退出前安全暂停','定时任务正在执行。暂停后退出？正在计算的门店会完成并保存；平台提交不会被强制中断。'):return False
+        was_closing=self.closing
         self.closing=True;self.timer.stop()
         if self.dialog and self.dialog.editor and self.dialog.editor.worker:
             self.dialog.editor.cancel.set();self.status.setText('等待定时安排保存结束后退出');QTimer.singleShot(500,self.host.close);return False
         if self.worker:
-            if self.running_id:self.pause(self.running_id)
-            self.status.setText('正在安全暂停定时任务，保留成功结果');return False
+            if self.running_id and not was_closing:
+                try:self.repo.request_pause(self.running_id,shutdown=True)
+                except (OperationalError,ValueError):
+                    self.closing=False
+                    QTimer.singleShot(250,self.host.close)
+                    return False
+                if self.cancel:self.cancel.set()
+            self.status.setText('正在安全保存定时进度，下次启动自动续作');return False
         if self.reader or self.publisher:QTimer.singleShot(200,self.host.close);return False
         return True
 
@@ -163,6 +191,8 @@ class Manager(QObject):
         if self.reader:self.reader.wait()
         if self.worker:self.worker.wait()
         if self.publisher:self.publisher.wait()
+        self.trigger_stop.set()
+        if self.trigger_thread:self.trigger_thread.join()
         self.lock.close()
 
 
@@ -171,7 +201,7 @@ class Editor(QDialog):
         super().__init__(parent);self.m=manager;self.existing=existing;self.worker=None;self.cancel=threading.Event()
         self.setWindowTitle('设置定时补货');self.resize(720,600);v=QVBoxLayout(self)
         v.addWidget(label('选预案、定时间，上班后直接核对签发','title'))
-        v.addWidget(label('电脑需开机且不休眠，软件保持打开；浏览器登录或授权失效时会停在“需处理”。','muted'))
+        v.addWidget(label('工作台开启后会自动补登错过的时点。登录或授权失效时，请在连接检查中处理。','muted'))
         self.fields = QWidget()
         form = QFormLayout(self.fields)
         form.setContentsMargins(0, 0, 0, 0)

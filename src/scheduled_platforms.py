@@ -10,6 +10,7 @@ import catalog_sync_validation as validation
 from source_archive import capture
 from catalog_sync import stock_observation
 from scheduled_replenishment import stamp
+from scheduled_wait import Wait, temporary
 
 
 class Platforms:
@@ -36,8 +37,8 @@ class Platforms:
     def jst_client(self,warehouses=None,progress=None):
         checkpoint(self.cancel)
         if self.jst is None:
-            self.jst=(self.catalog_owner.acquire_wait(warehouses,self.cancel,progress,scheduled=True)
-                      if self.resources and warehouses else self.catalog_owner.acquire())
+            self.jst=(self.catalog_owner.acquire(warehouses)
+                      if warehouses else self.catalog_owner.acquire())
             self.jst.start()
         return self.jst
 
@@ -105,7 +106,14 @@ class Platforms:
         self.ax.start();client=self.ax
         may_continue=True
         if cid is None:
-            config=configuration_for_new(client,lambda message:runner.update('获取补货建议',message),self.cancel)
+            for attempt in range(2):
+                try:
+                    config=configuration_for_new(client,lambda message:runner.update('获取补货建议',message),self.cancel)
+                    break
+                except ComponentError as error:
+                    if attempt or not temporary(error):raise
+                    runner.update('核验浏览器连接',str(error)+' · 重新检查一次')
+                    self.cancel.wait(.5);checkpoint(self.cancel)
             job=prepare(jobs,config,scope,'refresh',day=run['day'])
             cid=job['id'];external['ax']=cid;repo.change(rid,epoch=runner.epoch,external=external)
             # Intent is linked before dispatch; same command has a durable idempotency contract.
@@ -125,7 +133,7 @@ class Platforms:
             if job['state'] not in ACTIVE:
                 if not may_continue or self.stopped():break
                 may_continue=False
-                if self.continue_sales(client,jobs,job,wanted,retry_id,after_process_exit=run.get('recovering_process',False)):continue
+                if self.continue_sales(client,jobs,job,wanted,retry_id,after_process_exit=bool(run.get('recovering_process') or run.get('automatic_retry'))):continue
                 break
             waiting=job['state']=='QUEUED'
             if not retry_id or job['record'].get('selected_retry',{}).get('id')==retry_id:may_continue=False
@@ -173,21 +181,48 @@ class Platforms:
     def catalogs(self,runner,basis):
         repo=runner.repo;rid=runner.rid;run=repo.get(rid);external=dict(run['external'])
         recover_only=bool(run.get('day') and run['day']!=stamp().date().isoformat())
-        if not external.get('catalog_operation'):
-            if recover_only:
-                raise ValueError('仓资料原采集尚未发起且已跨日，请建立当天任务')
-            external['catalog_operation']=uuid.uuid4().hex
-            external['catalog_items']=[{'warehouse':w,'expected_catalog_digest':basis['catalog_digests'][w]} for w in basis['warehouses']]
+        self.catalog_waits={};states={};catalogs={}
+        if external.get('catalog_operation'):
+            operations=[(external['catalog_operation'],external['catalog_items'])]
+        else:
+            operations=[]
+            ids=external.setdefault('catalog_operations',{})
+            for wh in basis['warehouses']:
+                if repo.value(rid,'catalog:'+wh) is not None and wh not in ids:continue
+                if wh not in ids:
+                    if recover_only:
+                        states[wh]='原仓项尚未发出且已跨日，按实际日另留存'
+                        continue
+                    ids[wh]=uuid.uuid4().hex
+                operations.append((ids[wh],[{'warehouse':wh,'expected_catalog_digest':basis['catalog_digests'][wh]}]))
             repo.change(rid,epoch=runner.epoch,external=external)
-        client=(self.jst_client([i['warehouse'] for i in external['catalog_items']],
+        for operation_id,items in operations:
+            try:
+                catalogs.update(self._catalog_batch(runner,operation_id,items,states,recover_only))
+            except Cancelled:
+                raise
+            except Exception as error:
+                for item in items:
+                    wh=item['warehouse']
+                    states[wh]=str(error)
+                    if temporary(error):self.catalog_waits[wh]=str(error)
+                runner.update('更新仓商品资料','、'.join(i['warehouse'] for i in items)+' · '+str(error))
+            finally:
+                self.release_jst(runner.progress if hasattr(runner,'progress') else lambda _:None)
+        repo.change(rid,epoch=runner.epoch,warehouses=states)
+        return catalogs
+
+    def _catalog_batch(self,runner,operation_id,items,states,recover_only):
+        repo=runner.repo;rid=runner.rid
+        client=(self.jst_client([i['warehouse'] for i in items],
                                 lambda m:runner.update('更新仓商品资料',m)) if self.resources else self.jst_client())
-        # A stable operation_id replays only the original durable intention, not a fresh export.
-        response=client.request('sync.start',operation_id=external['catalog_operation'],purpose='scheduled_replenishment',items=external['catalog_items'],
+        response=client.request('sync.start',operation_id=operation_id,purpose='scheduled_replenishment',items=items,
                                 independent_observation=True,recover_only=recover_only)
         bid=response['batch_id'];self.active_jst=bid;state=client.request('sync.status',batch_id=bid)
         if response.get('reused') and not state['running']:
             ids=[i['id'] for i in state['batches'][0]['items'] if not i.get('adoption') and not i.get('receipt')
-                 and (not recover_only or (i.get('native') or {}).get('nativeTaskRef'))]
+                 and (not recover_only or (i.get('native') or {}).get('nativeTaskRef'))
+                 and (i.get('native') or {}).get('stage') not in ('SUBMITTING','SUBMISSION_UNKNOWN')]
             if ids:client.request('sync.resume',batch_id=bid,item_ids=ids,**({'recover_only':True} if recover_only else {}))
         sent_stop=False;deadline=time.monotonic()+1800;observations=set()
         while True:
@@ -210,37 +245,67 @@ class Platforms:
             if not state['running']:break
             time.sleep(.5)
         self.active_jst=None
-        if sent_stop:raise Cancelled('仓资料已安全暂停，成功文件保留')
-        catalogs={};states={}
+        checkpoint(self.cancel)
+        if sent_stop:raise Wait('TASK_PENDING','仓资料原任务仍在生成，稍后继续查回')
+        catalogs={}
+        if hasattr(self.catalog_owner,'control'):
+            root=self.catalog_owner.folder
+            self.release_jst(runner.progress)
+            control=self.catalog_owner.control
+        else:
+            root=getattr(client,'folder',None)
+            control=client.request
         for item in batch['items']:
-            checkpoint(self.cancel);wh=item['account']['warehouse'];name='catalog:'+wh
-            if item.get('retirement'):raise ValueError('原仓采集已在纠正绑定时本地结束，请明确新建定时任务')
-            prior=repo.value(rid,name)
-            if prior is not None:
-                from catalog_binding_guard import adoption_guard
-                with adoption_guard(client.folder,batch,item,self.cancel,state_reader=lambda bid:client.request('sync.status',batch_id=bid)):
-                    if (item.get('receipt') or {}).get('source_sha256')!=prior.get('source_sha256'):
-                        raise ValueError(wh+'留存资料和原仓项回执不一致')
-                    if not item.get('adoption'):
-                        client.request('sync.acknowledge_adoption',batch_id=bid,item_id=item['id'],receipt={'warehouse':wh,'source_sha256':prior['source_sha256'],'purpose':'scheduled_replenishment','run_id':rid})
-                catalogs[wh]=prior;states[wh]='本任务资料已留存';continue
-            if not item.get('receipt'):states[wh]=str(item.get('error') or '采集未完成');continue
-            receipt=item['receipt'];account=item['account'];native=item.get('native') or {}
-            if (native.get('scope',{}).get('coid'),native.get('scope',{}).get('uid'))!=(account['expectedCoid'],account['expectedUid']):raise ValueError('原采集账号与仓绑定不一致')
-            if receipt['warehouse']!=wh or native.get('sha256')!=receipt['source_sha256']:raise ValueError('仓与文件校验值不符')
-            root=(client.folder/'downloads'/bid/item['id']).resolve()
-            if any(not Path(receipt[k]).resolve().is_relative_to(root) for k in ('source','candidate')):raise ValueError('仓资料不在原任务目录')
-            catalog=validation.candidate(receipt)
-            from catalog_binding_guard import adoption_guard
-            with adoption_guard(client.folder,batch,item,self.cancel,state_reader=lambda bid:client.request('sync.status',batch_id=bid)):
-                capture(repo.path,catalog['source_path'],catalog['source_sha256'],runner.progress,self.cancel)
-                from scheduled_replenishment import signature
-                repo.save_value(rid,name,catalog,runner.epoch,adoption={
-                    'source':'refresh','operation_id':external['catalog_operation'],'batch_id':bid,'item_id':item['id'],
-                    'coid':account['expectedCoid'],'uid':account['expectedUid'],'binding_digest':signature(account.get('binding',{}))})
-                ack={'warehouse':wh,'source_sha256':catalog['source_sha256'],'purpose':'scheduled_replenishment','run_id':rid}
-                client.request('sync.acknowledge_adoption',batch_id=bid,item_id=item['id'],receipt=ack)
-            catalogs[wh]=catalog;states[wh]='本任务资料已留存，工作台空闲时发布为当前仓资料'
-        repo.change(rid,epoch=runner.epoch,warehouses=states)
-        self.release_jst(lambda message:runner.update('更新仓商品资料',message))
+            wh=item['account']['warehouse']
+            try:
+                adopted=self._adopt_catalog(runner,item,batch,bid,operation_id,root,control)
+                if adopted is not None:
+                    catalogs[wh]=adopted
+                    states[wh]='本任务资料已留存'
+                else:
+                    fault=item.get('error') or {}
+                    reason=fault.get('message') or '原仓资料尚未取得'
+                    states[wh]=reason
+                    if temporary(fault.get('code') or '',reason):self.catalog_waits[wh]=reason
+            except Cancelled:
+                raise
+            except Exception as error:
+                states[wh]=str(error)
+                if temporary(error):self.catalog_waits[wh]=str(error)
         return catalogs
+
+    def _adopt_catalog(self,runner,item,batch,bid,operation_id,root,control):
+        checkpoint(self.cancel)
+        repo=runner.repo;rid=runner.rid
+        wh=item['account']['warehouse'];name='catalog:'+wh
+        if item.get('retirement'):raise ValueError('原仓采集已在纠正绑定时本地结束，请核对连接设置')
+        receipt=item.get('receipt')
+        if not receipt:return None
+        account=item['account'];native=item.get('native') or {}
+        if (native.get('scope',{}).get('coid'),native.get('scope',{}).get('uid'))!=(account['expectedCoid'],account['expectedUid']):
+            raise ValueError('原采集账号与仓绑定不一致')
+        if receipt['warehouse']!=wh or native.get('sha256')!=receipt['source_sha256']:
+            raise ValueError('仓与文件校验值不符')
+        required=(Path(root)/'downloads'/bid/item['id']).resolve()
+        if any(not Path(receipt[k]).resolve().is_relative_to(required) for k in ('source','candidate')):
+            raise ValueError('仓资料不在原任务目录')
+        from catalog_binding_guard import adoption_guard
+        def fence():
+            return adoption_guard(root,batch,item,self.cancel,state_reader=lambda bid:control('sync.status',batch_id=bid))
+        catalog=repo.value(rid,name)
+        if catalog is not None:
+            with fence():
+                if receipt['source_sha256']!=catalog.get('source_sha256'):
+                    raise ValueError(wh+'留存资料和原仓项回执不一致')
+        else:
+            catalog=validation.candidate(receipt)
+            capture(repo.path,catalog['source_path'],catalog['source_sha256'],runner.progress,self.cancel)
+            from scheduled_replenishment import signature
+            repo.save_value(rid,name,catalog,runner.epoch,adoption={
+                'source':'refresh','operation_id':operation_id,'batch_id':bid,'item_id':item['id'],
+                'coid':account['expectedCoid'],'uid':account['expectedUid'],'binding_digest':signature(account.get('binding',{}))},
+                fence=fence)
+        if not item.get('adoption'):
+            ack={'warehouse':wh,'source_sha256':catalog['source_sha256'],'purpose':'scheduled_replenishment','run_id':rid}
+            control('sync.acknowledge_adoption',batch_id=bid,item_id=item['id'],receipt=ack)
+        return catalog

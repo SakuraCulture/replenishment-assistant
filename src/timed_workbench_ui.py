@@ -406,13 +406,20 @@ class Workbench(QDialog):
         rows=[]
         for r in scheduled:
             summary=str(sum(s['state']=='READY' for s in r['stores']))+'/'+str(len(r['stores']))+' 店 · '
-            rows.append(('补货',r['day'],schedule_states[r['state']],summary+r['message'],r['id'],r))
+            planned=(r.get('planned_at') or r['day'])[:16].replace('T',' ')
+            detail=summary+'业务日 '+r['day']+' · '+r['message']
+            rows.append(('补货',planned,schedule_states[r['state']],detail,r['id'],r))
+        known={r['id'] for r in scheduled}
+        for _,when,rid,_,_ in schedule.repo.triggers.pending():
+            if rid not in known:
+                rows.append(('补货登记',when[:16].replace('T',' '),'已排队','等待业务库写入名额',rid,{}))
         for r in Queue(root).entries():
             orig=journal.pop(r['id'],None)
             detail=r.get('message') or ('等待执行槽或同仓浏览器' if r['state']=='QUEUED' else '查看原运行')
             if r['state']=='CLAIMED' and getattr(self.manager.host.stockout_hub,'scheduled_claim',None):
                 detail=self.manager.host.stockout_hub.message
             if orig and orig.get('errors'):detail='；'.join(orig['errors'].values())
+            if orig:detail='业务日 '+orig['day']+' · '+detail
             rows.append(('缺货定时',r['slot'][:16].replace('T',' '),status.get(r['state'],r['state']),detail,r['id'],r))
         for r in journal.values():
             rows.append(('缺货手动',r['day'],status.get(r['state'],r['state']),'；'.join(r.get('errors',{}).values()),r['id'],r))
@@ -434,6 +441,8 @@ class Workbench(QDialog):
         if kind=='补货':
             schedule=self.manager.host.scheduled;schedule.open()
             if schedule.dialog:schedule.dialog.select_run(rid)
+        elif kind=='补货登记':
+            self.note.setText('已登记原时点，业务库可写后自动建立原运行')
         else:
             self.manager.host.stockout_hub.selected_run=rid;self.manager.original_stockout()
 

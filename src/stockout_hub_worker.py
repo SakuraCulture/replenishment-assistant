@@ -9,7 +9,11 @@ def serve(connection,folder,operation,args,cancel):
     def progress(message):connection.send(('progress',str(message)))
     def rpc(service,**payload):
         connection.send(('rpc',{'service':service,**payload}));kind,value=connection.recv()
-        if kind!='rpc_result':raise RuntimeError(str(value))
+        if kind!='rpc_result':
+            from scheduled_wait import Wait
+            error=value
+            if isinstance(error,dict):raise Wait(error.get('code'),error['message'])
+            raise RuntimeError(str(error))
         return value
     try:
         with ExitStack() as locks:
@@ -31,12 +35,19 @@ def serve(connection,folder,operation,args,cancel):
                 elif operation in ('hub_collect','hub_scheduled'):
                     rid=args.get('resume')
                     if not rid:
-                        plan=args.get('plan') or preview(folder,args['mode'],args.get('warehouses'))
                         scheduled=args.get('scheduled_id')
                         if scheduled:
                             from stockout_schedule_queue import Queue
                             Queue(folder).require_claim(scheduled,args['scheduled_epoch'])
-                        rid=create(repo,plan,trigger=args.get('trigger','manual'),run_id=scheduled)['id']
+                        if scheduled and repo.path(scheduled).is_file():
+                            rid=scheduled
+                        else:
+                            from stockout_common import today
+                            plan=args.get('plan')
+                            if not plan or (scheduled and plan['day']!=today()):
+                                plan=preview(folder,args['mode'],args.get('warehouses'))
+                            rid=create(repo,plan,trigger=args.get('trigger','manual'),run_id=scheduled,
+                                       planned_at=args.get('planned_at'))['id']
                     progress('统一分析原作业 '+rid);result=execute(repo,rid,rpc,cancel,progress)
                 elif operation=='hub_end':result=end(repo,args['run'],rpc,cancel)
                 elif operation=='hub_export':

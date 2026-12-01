@@ -20,6 +20,15 @@ function matchesReceipt(receipt,warehouseCode,semanticVersion){
   const extras=s?.extraKeys||Object.keys(s||{}).filter(k=>k!=='buyerWarehouseCodeList');
   return receipt?.code===expectedCode&&JSON.stringify(s?.buyerWarehouseCodeList)===JSON.stringify([warehouseCode])&&!extras.length;
 }
+async function readBeforeExport(operation){
+  try{return await operation();}
+  catch(error){
+    const timeout=error.code==='BROWSER_OPERATION_FAILED'&&/\b(?:timeout|timed out)\b/i.test(error.message);
+    if(timeout||error.name==='TimeoutError'||['QUERY_TIMEOUT','UI_ACTION_TIMEOUT'].includes(error.code))
+      fail('PRE_SUBMIT_TIMEOUT','翱象导出前查询超时，本次未发出导出',{cause:error.code||error.name});
+    throw error;
+  }
+}
 function canReplaceFailedExport(attempt,run,item,retryId,error){
   if(!attempt?.taskId||attempt.retryId===retryId||attempt.additionalTaskIds?.length||
     attempt.runId!==run.id||attempt.itemId!==item.id||!sameIdentity(attempt,run.identity)||
@@ -113,7 +122,7 @@ export class Coordinator{
         if(!attempt){
           if(phase==='collect')fail('MISSING_SUBMISSION','尚未提交的门店不能在下载阶段创建导出');
           if(run.day!==businessDate())fail('NEW_DAY_REQUIRED','未提交项已跨日，请先结束旧作业，再建立当日批次');
-          const query=await this.adapter.querySingle(target.buyerWarehouseCode,target.displayName);
+          const query=await readBeforeExport(()=>this.adapter.querySingle(target.buyerWarehouseCode,target.displayName));
           if(!sameIdentity(query.identity,identity))fail('WRONG_IDENTITY','当前查询的账号/商家与作业不符');
           if(!reviewOriginal&&run.mode!=='rerun'&&existing){
             try{const file=await this.validateAsset(existing);item={...item,stage:'REUSED',assetKey:key,assetSnapshot:existing};this.state.putItem(item);await this.progress('REUSED',{warehouseCode:target.buyerWarehouseCode,file,collectedAt:existing.collectedAt});continue;}
@@ -127,7 +136,7 @@ export class Coordinator{
           if(await exists(destination)&&(!existing||await fileHash(destination)!==existing.sha256))fail('EXISTING_ASSET_CHANGED','目标路径已有未登记或已修改的文件，未提交新任务');
           if(!query.total)fail('EMPTY_UNVERIFIED','当前查询为0，零行文件契约尚未验证，不制造空Excel');
           await checkOutput(this.binding.outputRoot,{minimumFreeBytes:this.config.resourceLimits.maxCompressedFileBytes*2+(existing?.bytes||0)+16777216});
-          const baseline=await this.adapter.prepareExport(query);
+          const baseline=await readBeforeExport(()=>this.adapter.prepareExport(query));
           if(prior&&!canReplaceFailedExport(this.state.getAttempt(prior.id),run,item,retryId,retryError))
             fail('SUBMISSION_UNKNOWN','原导出回执已变化，请继续核对原任务',{taskId:prior.taskId});
           if(unsent){

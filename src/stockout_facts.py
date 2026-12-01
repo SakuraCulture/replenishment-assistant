@@ -11,6 +11,7 @@ from virtual_categories import RETIRED
 from stockout_tags import tokens as virtual_tokens, assessment as is_assessment
 
 CATALOG_FIELDS=('商品编码','商品名称','商品状态','可用数','分类','供应商名称','虚拟分类')
+ARCHIVE_HEADERS={'商品名':'商品名称','产品分类':'分类','启用':'商品状态','供应商':'供应商名称'}
 STORE_FIELDS=('仓库/门店编码','商品编码','商品名称','月销','可用库存','在途库存','分类','补货状态')
 
 
@@ -24,7 +25,7 @@ def identifier(value):
 
 
 @contextmanager
-def table(path, required, cancel=None, *, used=()):
+def table(path, required, cancel=None, *, used=(), warehouse_master=False):
     import openpyxl
     from table_records import table_records
     from openpyxl.utils import get_column_letter
@@ -39,6 +40,8 @@ def table(path, required, cancel=None, *, used=()):
                     break
                 heads=[str(v).strip() if v is not None else '' for v in row]
                 if set(required)<=set(heads):
+                    if warehouse_master and {'商品名','产品分类','启用','商品创建日期'}<=set(heads):
+                        heads=[ARCHIVE_HEADERS.get(h,h) for h in heads]
                     needed=set(required)|set(used)
                     # Same boundary as replenishment: duplicate unused native
                     # columns (e.g. the three 毛利 columns) are not ambiguous inputs.
@@ -72,27 +75,42 @@ def table(path, required, cancel=None, *, used=()):
         book.close()
 
 
-def load_catalog(repo, source, warehouse, *, expected=None, expected_rows=None, observed=None, cancel=None, progress=lambda _:None):
+def verified_rows(rows, quarantine):
+    remaining = dict(quarantine or {})
+    for line, row in rows:
+        sku = identifier(row.get('商品编码'))
+        pending = remaining.pop(sku, None)
+        if pending is not None and pending['_row'] != line:
+            raise ValueError('待核商品与原件行号不一致')
+        yield line, row, sku, pending
+    if remaining:
+        raise ValueError('仓原件缺少校验回执中的待核商品')
+
+
+def stage_catalog(repo, source, warehouse, *, expected=None, expected_rows=None, observed=None,
+                  cancel=None, progress=lambda _:None, quarantine=None):
     if warehouse not in WAREHOUSES:
         raise ValueError('请明确选择山东仓或河北仓')
     sha=expected or file_hash(source)
     path=repo.retain(source,sha,cancel)
     with repo.connect() as db:
-        prior=db.execute('SELECT rows FROM catalogs WHERE sha=? AND warehouse=?',(sha,warehouse)).fetchone()
+        prior=db.execute('SELECT rows FROM catalogs WHERE sha=? LIMIT 1',(sha,)).fetchone()
     if prior:
-        if expected_rows is not None and prior[0]!=expected_rows:
+        if expected_rows is not None and prior[0]!=expected_rows-len(quarantine or {}):
             raise ValueError('仓原件条数与平台回执不一致')
-        return sha
+        return sha,warehouse,prior[0],observed or now()
     count=0
     with table(path,['商品编码'],cancel,used=CATALOG_FIELDS) as (heads,rows):
-        # Store rows under immutable source hash; incomplete projections are never adopted.
+        # The metadata row controls visibility. An interrupted staging write is
+        # replaced only while no finalized catalog references these bytes.
         with repo.connect(write=True) as db:
             db.execute('DELETE FROM catalog_items WHERE sha=?',(sha,))
         batch=[];batch_bytes=0
-        for line,row in rows:
-            sku=identifier(row.get('商品编码'))
+        for line,row,sku,pending in verified_rows(rows,quarantine):
             tags=str(row.get('虚拟分类') or '') if '虚拟分类' in heads else None
-            batch.append((sha,sku,str(row.get('商品名称') or ''),str(row.get('商品状态') or ''),number(row.get('可用数')),
+            status='资料待核' if pending else str(row.get('商品状态') or '')
+            stock=None if pending else number(row.get('可用数'))
+            batch.append((sha,sku,str(row.get('商品名称') or ''),status,stock,
                           str(row.get('分类') or ''),str(row.get('供应商名称') or ''),tags,line))
             count+=1
             batch_bytes+=len(encoded(batch[-1]).encode('utf-8'))
@@ -102,9 +120,20 @@ def load_catalog(repo, source, warehouse, *, expected=None, expected_rows=None, 
             _catalog_batch(repo,batch)
     if count<1 or (expected_rows is not None and count!=expected_rows) or file_hash(path)!=sha:
         raise ValueError('仓原件为空、条数不符或读取期间变化')
-    with repo.connect(write=True) as db:
-        db.execute('INSERT INTO catalogs VALUES(?,?,?,?)',(sha,warehouse,count,observed or now()))
-    return sha
+    return sha,warehouse,count-len(quarantine or {}),observed or now()
+
+
+def adopt_catalog(repo, staged):
+    with repo.connect(write=True,timeout=.05) as db:
+        db.execute('INSERT OR IGNORE INTO catalogs VALUES(?,?,?,?)',staged)
+        prior=db.execute('SELECT rows FROM catalogs WHERE sha=? AND warehouse=?',staged[:2]).fetchone()
+        if prior[0]!=staged[2]:
+            raise ValueError('原仓资料采用凭据与本次校验不一致')
+    return staged[0]
+
+
+def load_catalog(repo, source, warehouse, **values):
+    return adopt_catalog(repo,stage_catalog(repo,source,warehouse,**values))
 
 
 def _catalog_batch(repo,batch):
@@ -126,6 +155,8 @@ def classify(db,sku,route,catalogs):
     if any(w not in catalogs for w in (primary,secondary) if w):
         return pending
     selected={w:db.execute('SELECT * FROM catalog_items WHERE sha=? AND sku=?',(catalogs[w],sku)).fetchone() for w in (primary,secondary) if w}
+    if any(row is not None and row['status']=='资料待核' for row in selected.values()):
+        return 'pending','归属待核',None,'本次仓资料含待核商品，可用库存未知'
     p=selected[primary]
     state=('无该商品' if p is None else '禁用' if p['status']=='禁用' else
            '可用数待核' if p['stock'] is None else '有货' if p['stock']>0 else '无货')

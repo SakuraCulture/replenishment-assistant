@@ -2,7 +2,7 @@
 import json
 import uuid
 from pathlib import Path
-from stockout_common import atomic_json,read_json,now,today,digest,file_hash,resource_check,WAREHOUSES
+from stockout_common import atomic_json,read_json,now,today,date_of,digest,file_hash,resource_check,WAREHOUSES
 from runtime_support import checkpoint,Cancelled
 
 MODES={'store':'只跑门店','warehouse':'只跑大仓','both':'门店与大仓一起跑'}
@@ -21,7 +21,7 @@ class Journal:
     def recent(self):
         folder=self.folder/'runs'
         if not folder.exists():return []
-        keys=('id','trigger','mode','day','state','created','updated','stores','warehouses','required','errors','store_run','warehouse_run')
+        keys=('id','trigger','mode','day','state','created','updated','stores','warehouses','required','errors','store_run','warehouse_run','planned_at','planned_day','waits')
         return [{k:r[k] for k in keys if k in r} for p in sorted(folder.glob('*.json'),key=lambda p:p.stat().st_mtime,reverse=True)[:100] for r in [read_json(p)]]
     def settings(self,basis):return basis
 
@@ -50,7 +50,7 @@ def preview(root,mode,warehouses=None):
     return result
 
 
-def create(journal,plan,*,trigger='manual',run_id=None):
+def create(journal,plan,*,trigger='manual',run_id=None,planned_at=None):
     if run_id and journal.path(run_id).exists():
         old=journal.run(run_id)
         if old.get('trigger')!=trigger or old['mode']!=plan['mode'] or old['day']!=plan['day']:
@@ -79,6 +79,7 @@ def create(journal,plan,*,trigger='manual',run_id=None):
     row={**{k:v for k,v in plan.items() if k!='token'},'id':rid,'trigger':trigger,'state':'PREPARED','created':now(),'updated':now(),
          'external':{},'catalogs':{},'errors':{},'store_run':uuid.uuid4().hex if plan['mode']!='warehouse' else None,
          'warehouse_run':uuid.uuid4().hex if plan['mode']!='store' else None}
+    if planned_at:row.update(planned_at=planned_at,planned_day=planned_at[:10])
     atomic_json(journal.path(rid),row)
     if plan['mode']!='store':atomic_json(journal.root/'analysis'/'warehouse_stockout'/'selection.json',plan['warehouses'])
     return row
@@ -101,41 +102,63 @@ def children(journal,row):
 
 def execute(journal,rid,rpc,cancel,progress=lambda _:None):
     from stockout_acquisition import collect_catalogs,execute as collect_stores
-    from stockout_facts import load_catalog
+    from stockout_acquisition import prepare_catalog
     import warehouse_stockout as warehouse
     row=journal.run(rid)
     if row['state'] in TERMINAL:return row
-    if row['day']!=today():raise ValueError('原作业已跨日；请结束原准备后采集今日，不用今日库存补历史')
+    recover_only=row['day']!=today()
+    if recover_only and not row.get('planned_at'):
+        raise ValueError('原手动作业已跨日，请按原采集记录核对')
     checkpoint(cancel);resource_check(journal.root);stores,wh=children(journal,row)
-    errors={};journal.change(rid,state='RUNNING',errors=errors)
+    from scheduled_wait import temporary
+    errors={};waits={};journal.change(rid,state='RUNNING',errors=errors,waits=waits)
     try:
         def load(repo,path,code,**values):
             checkpoint(cancel)
-            observed=row['day']+'T'+now().split('T',1)[1]
-            if today()!=row['day']:raise ValueError('仓采集已跨日，请采集今日')
-            if stores:
-                load_catalog(stores,path,code,observed=observed,**values)
+            observed=values['observed']
+            if date_of(observed)!=row['day']:
+                raise ValueError('原文件观测业务日与缺货任务不同，库存按原观测日期留存')
+            store_commit=prepare_catalog(stores,path,code,**values) if stores else None
+            warehouse_commit=None
             if wh and code in row['warehouses']:
-                if code in wh.run(row['warehouse_run'])['external'].get('deleted_warehouses',[]):raise ValueError('原大仓分析已删除，旧任务不会恢复它')
+                run=wh.run(row['warehouse_run'])
+                if code in run['external'].get('deleted_warehouses',[]):
+                    raise ValueError('原大仓分析已删除，旧任务不会恢复它')
                 with wh.connect() as db:
-                    existing=db.execute('SELECT s.* FROM run_snapshots r JOIN snapshots s ON s.id=r.snapshot WHERE r.run=? AND r.warehouse=?',(row['warehouse_run'],code)).fetchone()
-                if existing and existing['source_sha']!=values['expected']:raise ValueError('原仓快照与回执不同，未换用新库存')
+                    existing=db.execute('SELECT s.* FROM run_snapshots r JOIN snapshots s ON s.id=r.snapshot WHERE r.run=? AND r.warehouse=?',(run['id'],code)).fetchone()
+                if existing and existing['source_sha']!=values['expected']:
+                    raise ValueError('原仓快照与回执不同，未换用新库存')
                 if not existing:
-                    if wh.run(row['warehouse_run'])['state']=='COMPLETE':raise ValueError('原大仓结果已删除，不能由旧任务恢复')
-                    warehouse.load_master(wh,path,code,run=row['warehouse_run'],observed=observed,**values)
-                expected=row.get('publication_basis')
-                publication={'expected':expected['warehouse'][code]} if expected else {}
-                try:wh.publish(row['warehouse_run'],code,once=True,**publication)
-                except warehouse.PublicationChanged as exc:errors['warehouse:'+code]=str(exc);progress(str(exc))
-                else:progress(code+'大仓结果已保存；继续其余分析')
-            return values['expected']
+                    if run['state']=='COMPLETE':
+                        raise ValueError('原大仓结果已删除，不能由旧任务恢复')
+                    staged=warehouse.stage_master(wh,path,code,run=run['id'],**values)
+                    warehouse_commit=lambda:warehouse.adopt_master(wh,staged)
+            def commit():
+                if store_commit:
+                    store_commit()
+                if warehouse_commit:
+                    warehouse_commit()
+                if wh and code in row['warehouses']:
+                    expected=row.get('publication_basis')
+                    publication={'expected':expected['warehouse'][code]} if expected else {}
+                    try:wh.publish(row['warehouse_run'],code,once=True,timeout=.05,**publication)
+                    except warehouse.PublicationChanged as exc:errors['warehouse:'+code]=str(exc)
+                return values['expected']
+            return commit
         try:
             if not row['external'].get('catalogs_frozen'):
-                collect_catalogs(journal,rid,rpc,cancel,progress,warehouses=row['required'],loader=load)
+                collect_catalogs(journal,rid,rpc,cancel,progress,warehouses=row['required'],loader=load,recover_only=recover_only)
                 latest=journal.run(rid);external=latest['external'];external['catalogs_frozen']=not external.get('catalogs_pending',False)
                 journal.change(rid,external=external)
+                for code, problem in external.get('catalog_errors', {}).items():
+                    category='catalog:'+code
+                    errors[category]=code+' · '+problem['message']
+                    if temporary(problem['code'],problem['message']):waits[category]=errors[category]
         except Cancelled:raise
-        except Exception as exc:errors['catalog']=str(exc);progress('仓资料部分未完成：'+str(exc))
+        except Exception as exc:
+            errors['catalog']=str(exc)
+            if temporary(exc):waits['catalog']=str(exc)
+            progress('仓资料部分未完成：'+str(exc))
         row=journal.run(rid)
         if wh:
             with wh.connect() as db:ready=[r[0] for r in db.execute('SELECT warehouse FROM run_snapshots WHERE run=?',(row['warehouse_run'],))]
@@ -159,11 +182,14 @@ def execute(journal,rid,rpc,cancel,progress=lambda _:None):
                 ext=child['external'];ext.update(hub_owner=rid,catalogs_frozen=True,catalogs_pending=any(w not in row['catalogs'] for w in required))
                 stores.change(child['id'],external=ext,catalogs={w:s for w,s in row['catalogs'].items() if w in required})
                 try:
-                    result=collect_stores(stores,child['id'],rpc,cancel,progress,catalogs_prepared=True)
+                    result=collect_stores(stores,child['id'],rpc,cancel,progress,catalogs_prepared=True,recover_only=recover_only)
                     if result['state']!='COMPLETE':errors['store']='门店已完成部分范围；可继续补未完成项'
                 except Cancelled:raise
-                except Exception as exc:errors['store']=str(exc);progress('门店分析未完成：'+str(exc))
-        return journal.change(rid,state='PARTIAL' if errors else 'COMPLETE',errors=errors)
+                except Exception as exc:
+                    errors['store']=str(exc)
+                    if temporary(exc):waits['store']=str(exc)
+                    progress('门店分析未完成：'+str(exc))
+        return journal.change(rid,state='PARTIAL' if errors else 'COMPLETE',errors=errors,waits=waits)
     except BaseException as exc:
         journal.change(rid,state='PAUSED' if isinstance(exc,Cancelled) else 'REVIEW',errors={**errors,'run':str(exc)})
         raise

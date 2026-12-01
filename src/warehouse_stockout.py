@@ -23,8 +23,8 @@ class Repository:
         self.root=Path(root);self.folder=self.root/'analysis'/'warehouse_stockout';self.path=self.folder/'warehouse_stockout.sqlite3'
 
     @contextmanager
-    def connect(self,write=False):
-        db=sqlite3.connect(self.path if write else self.path.resolve().as_uri()+'?mode=ro',uri=not write,timeout=10)
+    def connect(self,write=False,timeout=10):
+        db=sqlite3.connect(self.path if write else self.path.resolve().as_uri()+'?mode=ro',uri=not write,timeout=timeout)
         db.row_factory=sqlite3.Row;db.execute('PRAGMA foreign_keys=ON');db.execute('PRAGMA cache_size=-8192');db.execute('PRAGMA temp_store=FILE')
         from stockout_tags import assessment
         db.create_function('analysis_assessment',1,lambda raw:assessment(raw) or 0,deterministic=True)
@@ -96,8 +96,8 @@ class Repository:
         with self.connect(True) as db:db.execute('INSERT OR IGNORE INTO originals VALUES(?,?,?)',(sha,str(target),target.stat().st_size))
         return target
 
-    def publish(self,rid,wh,*,once=False,expected=_NO_EXPECTATION):
-        with self.connect(True) as db:
+    def publish(self,rid,wh,*,once=False,expected=_NO_EXPECTATION,timeout=10):
+        with self.connect(True,timeout=timeout) as db:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT s.* FROM snapshots s JOIN run_snapshots r ON r.snapshot=s.id WHERE r.run=? AND r.warehouse=?',(rid,wh)).fetchone()
             if row is None:raise ValueError('该仓没有完整的分析快照')
@@ -122,22 +122,40 @@ def warehouses(values):
     return values
 
 
-def load_master(repo,source,warehouse,*,run,expected=None,expected_rows=None,observed=None,cancel=None,progress=lambda _:None):
-    from stockout_facts import table,identifier
+def stage_master(repo,source,warehouse,*,run,expected=None,expected_rows=None,observed=None,
+                 cancel=None,progress=lambda _:None,quarantine=None):
+    from stockout_facts import table,verified_rows
     from stockout_common import number
     from admission import tags
-    warehouses([warehouse]);sha=expected or file_hash(source);path=repo.retain(source,sha,cancel)
-    observed=observed or now();day=date_of(observed);sid=uuid.uuid4().hex;count=0
-    if repo.run(run)['day']!=day:raise ValueError('采集已跨日或原件观测日期不符，未将本次库存补入其他日期；请结束原准备后采集今日')
-    with table(path,('商品编码','可用数'),cancel,used=FIELDS) as (headers,rows),repo.connect(True) as db:
-        db.execute('INSERT INTO snapshots VALUES(?,?,?,?,?,?,?)',(sid,warehouse,day,observed,sha,0,VERSION))
+    from stockout_tags import assessment
+    warehouses([warehouse])
+    sha=expected or file_hash(source)
+    path=repo.retain(source,sha,cancel)
+    observed=observed or now()
+    day=date_of(observed)
+    if repo.run(run)['day']!=day:
+        raise ValueError('原件已跨日或观测日期与大仓运行日期不符，库存按原观测日期留存')
+    sid=uuid.uuid5(uuid.NAMESPACE_OID,run+':'+warehouse+':'+sha).hex
+    with repo.connect(True) as db:
+        existing=db.execute('SELECT rows FROM snapshots WHERE id=?',(sid,)).fetchone()
+        if existing and existing[0]>=0:
+            if expected_rows is not None and existing[0]!=expected_rows-len(quarantine or {}):
+                raise ValueError('原大仓分析快照与本次回执条数不同')
+            return run,warehouse,sid,sha
+        if existing:
+            db.execute('DELETE FROM facts WHERE snapshot=?',(sid,))
+        else:
+            db.execute('INSERT INTO snapshots VALUES(?,?,?,?,?,?,?)',(sid,warehouse,day,observed,sha,-1,VERSION))
+    count=0
+    with table(path,('商品编码','可用数'),cancel,used=FIELDS,warehouse_master=True) as (headers,rows):
         batch=[]
-        for line,row in rows:
-            checkpoint(cancel);sku=identifier(row['商品编码']);count+=1
+        for line,row,sku,pending in verified_rows(rows,quarantine):
+            checkpoint(cancel);count+=1
+            if pending:
+                continue
             missing=[h for h in ('虚拟分类','商品标签','商品状态') if h not in headers]
             retired=any('淘汰' in t for t in tags(row.get('虚拟分类')));daily='日配' in tags(row.get('商品标签'))
             status=str(row.get('商品状态') or '').strip();disabled=status=='禁用';stock=number(row.get('可用数'))
-            from stockout_tags import assessment
             exam=assessment(row.get('虚拟分类') or '')
             excluded=bool(retired or daily or disabled or exam);reasons=[]
             if retired:reasons.append('虚拟分类含淘汰')
@@ -152,13 +170,41 @@ def load_master(repo,source,warehouse,*,run,expected=None,expected_rows=None,obs
             name,status,virtual,product,cat,c1,c2,c3,scode,supplier=strings
             batch.append((sid,sku,name,str(row.get('可用数') if row.get('可用数') is not None else ''),stock,status,virtual,product,cat,c1,c2,c3,scode,supplier,int(excluded),int(bad),'；'.join(reasons)))
             if len(batch)>=1000:
-                db.executemany('INSERT INTO facts VALUES('+','.join('?'*17)+')',batch);batch.clear();progress(f'{warehouse}已读取{count:,}款');resource_check(repo.folder)
-        if batch:db.executemany('INSERT INTO facts VALUES('+','.join('?'*17)+')',batch)
-        if not count:raise ValueError('仓资料没有商品行')
-        if expected_rows is not None and count!=expected_rows:raise ValueError('仓原件商品行数与回执不一致')
-        db.execute('UPDATE snapshots SET rows=? WHERE id=?',(count,sid));checkpoint(cancel)
+                with repo.connect(True) as db:
+                    db.executemany('INSERT INTO facts VALUES('+','.join('?'*17)+')',batch)
+                batch.clear()
+                progress(f'{warehouse}已读取{count:,}款')
+                resource_check(repo.folder)
+        if batch:
+            with repo.connect(True) as db:
+                db.executemany('INSERT INTO facts VALUES('+','.join('?'*17)+')',batch)
+    if not count or file_hash(path)!=sha:
+        raise ValueError('仓资料没有商品行或读取期间已变化')
+    if expected_rows is not None and count!=expected_rows:
+        raise ValueError('仓原件商品行数与回执不一致')
+    checkpoint(cancel)
+    with repo.connect(True) as db:
+        db.execute('UPDATE snapshots SET rows=? WHERE id=?',(count-len(quarantine or {}),sid))
+    return run,warehouse,sid,sha
+
+
+def adopt_master(repo,staged,*,replace=False):
+    run,warehouse,sid,sha=staged
+    with repo.connect(True,timeout=.05) as db:
+        db.execute('BEGIN IMMEDIATE')
+        original=db.execute('SELECT snapshot FROM run_snapshots WHERE run=? AND warehouse=?',(run,warehouse)).fetchone()
+        if original:
+            source=db.execute('SELECT source_sha FROM snapshots WHERE id=?',(original[0],)).fetchone()
+            if source and source[0]==sha:
+                return sha
+            if not replace:
+                raise ValueError('原大仓快照与回执不同，未换用新库存')
         db.execute('INSERT INTO run_snapshots VALUES(?,?,?) ON CONFLICT(run,warehouse) DO UPDATE SET snapshot=excluded.snapshot',(run,warehouse,sid))
     return sha
+
+
+def load_master(repo,source,warehouse,**values):
+    return adopt_master(repo,stage_master(repo,source,warehouse,**values),replace=True)
 
 
 def validate(options):

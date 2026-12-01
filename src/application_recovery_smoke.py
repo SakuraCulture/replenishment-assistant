@@ -109,7 +109,7 @@ def start_smoke(app, win, args):
         from unittest.mock import patch
         from stockout_common import TZ
         from stockout_hub_schedule import due
-        from stockout_hub_service import Journal,create
+        from stockout_hub_service import Journal,create,preview
         from stockout_schedule_queue import Queue,SOURCES
         from stockout_task import Bridge
         entry=win.stockout_hub;queue=Queue(out/'settings');journal=Journal(out/'settings')
@@ -129,7 +129,7 @@ def start_smoke(app, win, args):
                     assert queued['state']=='QUEUED'
                     if mode=='stockout-claimed':
                         queued=queue.claim();request=queued['request']
-                        create(journal,request['plan'],trigger=request['trigger'],run_id=queued['id'])
+                        create(journal,preview(out/'settings',request['mode'],request['warehouses']),trigger=request['trigger'],run_id=queued['id'])
                         journal.change(queued['id'],state='COMPLETE')
                     atomic_json(out/'checkpoint.json',{'row':queued,'pid':os.getpid()});_interrupt_current_fixture()
                 except Exception:finish(traceback.format_exc())

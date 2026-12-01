@@ -8,7 +8,7 @@ import * as native from './product-export.mjs';
 import {ARCHIVE,exportArchive,recoverArchive} from './archive-export.mjs';
 import {CatalogError,check,now,sha,canonical,safeError,WAREHOUSES} from './common.mjs';
 import {disconnectBounded} from './service-lifetime.mjs';
-import {version as bindingVersion,retired,requireLive,resetPlan,resetBindings} from './binding-recovery.mjs';
+import {version as bindingVersion,retired,requireLive,resetPlan,resetBindings,withBindingGate} from './binding-recovery.mjs';
 import {sameBinding} from './storage-paths.mjs';
 import {OrderFlow} from './order-import.mjs';
 import {AllocationFlow} from './order-allocation.mjs';
@@ -134,10 +134,15 @@ export class CatalogService {
       await this.patch(c.batch_id,c.item_id,{adoption_error:String(c.message).slice(0,2000)});return {accepted:true};
     }
     if(action==='sync.acknowledge_adoption'){
-      const i=this.current(c.batch_id,c.item_id);
-      if(!i?.receipt||i.receipt.source_sha256!==c.receipt?.source_sha256||i.account.warehouse!==c.receipt?.warehouse)throw Error('采用回执与原文件/仓不符');
-      if(i.adoption&&canonical(i.adoption)!==canonical(c.receipt))throw Error('原采用回执不能覆盖');
-      await this.patch(c.batch_id,c.item_id,{adoption:c.receipt,stage:'APPLIED',error:null,adoption_error:null});return {accepted:true};
+      return withBindingGate(this.stateRoot,async()=>{
+        const i=this.current(c.batch_id,c.item_id);
+        if(!i?.receipt||i.receipt.source_sha256!==c.receipt?.source_sha256||i.account.warehouse!==c.receipt?.warehouse)throw Error('采用回执与原文件/仓不符');
+        if(i.adoption&&canonical(i.adoption)!==canonical(c.receipt))throw Error('原采用回执不能覆盖');
+        if(!i.adoption&&bindingVersion(this.store.read(),i.account.warehouse)!==(i.account.bindingVersion??0))
+          throw new CatalogError('CONFIG_CONFLICT','原采集绑定已变化，未登记采用回执');
+        if(!i.adoption)await this.patch(c.batch_id,c.item_id,{adoption:c.receipt,stage:'APPLIED',error:null,adoption_error:null});
+        return {accepted:true};
+      });
     }
     if(this.shuttingDown)throw new CatalogError('CLOSING','采集服务正在安全关闭');
     if(action==='accounts.reset_preview'){
@@ -246,13 +251,14 @@ export class CatalogService {
     }
     next.bindingVersion=epoch+1;
     if(this.sessions&&old?.binding&&!sameBinding(old.binding,next.binding,this.storageAliases))await this.sessions.disconnect(old.binding);
-    await this.store.write(d=>{
+    await withBindingGate(this.stateRoot,()=>this.store.write(d=>{
+      if(bindingVersion(d,c.warehouse)!==epoch)throw new CatalogError('CONFIG_CONFLICT','仓绑定已变化，请重新核对');
       d.accounts||={};d.accounts[c.warehouse]=next;if(d.bindingEpochs)d.bindingEpochs[c.warehouse]=next.bindingVersion;if(d.rebindRequired)delete d.rebindRequired[c.warehouse];
       if(c.action==='accounts.bind')for(const b of Object.values(d.batches))for(const i of b.items)
         if(i.migration?.needs_binding&&!i.adoption&&!retired(i)&&i.account.warehouse===c.warehouse){
           i.account=businessAccount(next);i.migration={...i.migration,needs_binding:false,verified_at:now()};
         }
-    });return next;
+    }));return next;
   }
   launch(id,kind,fn,warehouses=[],command={}){
     if(this.shuttingDown)throw new CatalogError('CLOSING','正在安全关闭，未开始新动作');

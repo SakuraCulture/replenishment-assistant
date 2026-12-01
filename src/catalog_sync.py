@@ -1,6 +1,6 @@
 """Host orchestration and recoverable adoption; no browser selectors or model rules."""
 from __future__ import annotations
-from contextlib import closing
+from contextlib import closing, nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -20,10 +20,10 @@ class SyncProgress(str):
         obj=super().__new__(cls,message);obj.business_event=data;return obj
 
 
-def stock_observation(dbpath,warehouse):
+def stock_observation(dbpath,warehouse,*,connection=None):
     import jst_orders as jst
-    with closing(sqlite3.connect(dbpath)) as db:
-        db.execute("BEGIN")
+    with (nullcontext(connection) if connection else closing(sqlite3.connect(dbpath))) as db:
+        if connection is None:db.execute("BEGIN")
         state=jst.state(db,warehouse)
         included=[r[0] for r in db.execute('SELECT gid FROM jst_locks WHERE warehouse=? AND locked=1 ORDER BY rowid',(warehouse,))] if jst.exists(db) else []
     return {'warehouse':warehouse,'state':list(state) if state else None,'included':included,'observed_at':wr.now()}
@@ -33,20 +33,20 @@ class Adoptions:
     def __init__(self,folder,dbpath,state_root,*,state_reader=None):
         self.folder=Path(folder);self.path=Path(dbpath);self.state_root=Path(state_root).resolve();self.catalogs=wc.Repository(folder)
         self.state_reader=state_reader
-    def connect(self):
-        return sqlite3.connect(self.path,timeout=5)
+    def connect(self,timeout=5):
+        return sqlite3.connect(self.path,timeout=timeout)
     def ensure(self,progress=lambda _:None):
         import storage_chunks
         storage_chunks.backup_before_write(self.path,progress)
         with transaction(self.path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS catalog_sync_applies(id TEXT PRIMARY KEY,batch_id TEXT NOT NULL,item_id TEXT NOT NULL,warehouse TEXT NOT NULL,purpose TEXT NOT NULL,state TEXT NOT NULL,old_digest TEXT,new_digest TEXT,source_sha TEXT NOT NULL,payload TEXT NOT NULL,updated TEXT NOT NULL)')
-    def get(self,ident):
-        with closing(self.connect()) as db:
+    def get(self,ident,timeout=5):
+        with closing(self.connect(timeout)) as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='catalog_sync_applies'").fetchone():return None
             db.row_factory=sqlite3.Row;r=db.execute('SELECT * FROM catalog_sync_applies WHERE id=?',(ident,)).fetchone()
             return dict(r) if r else None
-    def mark(self,ident,state):
-        with transaction(self.path) as db:
+    def mark(self,ident,state,*,deadline=None):
+        with transaction(self.path,timeout=.05 if deadline is not None else .1,deadline=deadline) as db:
             db.execute('UPDATE catalog_sync_applies SET state=?,updated=? WHERE id=?',(state,wr.now(),ident))
     def recover(self,progress=lambda _:None,cancel=None,*,warehouses=None):
         with closing(self.connect()) as db:
@@ -66,7 +66,8 @@ class Adoptions:
             raise ValueError('分析资料须从本次采集入口发布')
         from catalog_binding_guard import adoption_guard
         with adoption_guard(self.state_root,batch,item,cancel,state_reader=self.state_reader):
-            return self._apply(batch,item,progress,cancel)
+            pass
+        return self._apply(batch,item,progress,cancel)
     def _apply(self,batch,item,progress=lambda _:None,cancel=None):
         checkpoint(cancel)
         purpose=batch.get('purpose')
@@ -82,7 +83,10 @@ class Adoptions:
             if not Path(receipt[name]).resolve().is_relative_to(root):raise ValueError('采集文件不在原任务目录，未采用')
         ident=hashlib.sha256((batch['id']+':'+item['id']+':'+batch['purpose']+':'+receipt['source_sha256']).encode()).hexdigest()
         prior=self.get(ident)
-        if prior and prior['state']=='APPLIED':return json.loads(prior['payload'])['ack']
+        if prior and prior['state']=='APPLIED':
+            from catalog_binding_guard import adoption_guard
+            with adoption_guard(self.state_root,batch,item,cancel,state_reader=self.state_reader):
+                return json.loads(prior['payload'])['ack']
         data=validation.candidate(receipt)
         warning=wc.stock_publication_warning(data,cancel)
         if purpose=='stockout_analysis':
@@ -93,41 +97,42 @@ class Adoptions:
         from source_archive import capture
         capture(self.path,data['source_path'],data['source_sha256'],progress,cancel)
         expected=item['expected_catalog_digest']
-        new_digest=self.catalogs.publication_digest(data)
+        old,old_digest,_=self.catalogs._current(warehouse)
         ack={'apply_id':ident,'warehouse':warehouse,'source_sha256':data['source_sha256'],'revision':data['revision'],'purpose':purpose,'adopted_at':wr.now()}
-        with acquire(self.folder,warehouse,cancel):
-            prior=self.get(ident);current=self.catalogs.current_digest(warehouse)
-            if prior and prior['state']=='APPLIED':return json.loads(prior['payload'])['ack']
-            if prior and prior['new_digest'] is not None and current==prior['new_digest']:
-                self.mark(ident,'APPLIED');return json.loads(prior['payload'])['ack']
-            if current!=expected:raise wr.Conflict('采集期间'+warehouse+'资料已被其他窗口更新，文件已留存但未采用')
-            if purpose=='allocation_baseline':
-                observed=item.get('observation')
-                if not observed or observed.get('warehouse')!=warehouse:
-                    raise ValueError('缺少原查询前的分配依据，请重新获取')
-                actual=stock_observation(self.path,warehouse)
-                if any(actual[key]!=observed.get(key) for key in ('state','included')):
-                    raise wr.Conflict('采集期间锁单、分配或库存已变化，未采用新资料；请重新获取')
-            old=self.catalogs.snapshots((warehouse,))[0].get(warehouse)
-            same_evidence=old and old.get('source_observation')==data.get('source_observation')
-            if (old and not str(current).startswith('legacy:') and old.get('source_sha256')==data['source_sha256']
-                    and old['revision']==data['revision'] and same_evidence):
-                # Keep existing source_path/imported_at and exact default bytes.
-                ack.update(revision=old['revision'],unchanged=True);new_digest=current
-            if prior and prior['new_digest'] is not None and (prior['new_digest']!=new_digest or prior['old_digest']!=expected):
-                raise wr.Conflict('原采用意图与当前校验候选不一致，请核对原记录')
-            payload={'ack':ack,'receipt':receipt,'account':account,'native_task_id':native.get('nativeTaskRef')}
-            with transaction(self.path,cancel) as db:
-                checkpoint(cancel)
-                db.execute('INSERT INTO catalog_sync_applies VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,old_digest=excluded.old_digest,new_digest=excluded.new_digest,payload=excluded.payload,updated=excluded.updated',
-                           (ident,batch['id'],item['id'],warehouse,purpose,'APPLYING',expected,new_digest,data['source_sha256'],json.dumps(payload,ensure_ascii=False),wr.now()))
-            checkpoint(cancel);progress(warehouse+'正在发布当前仓资料')
-            # Cancellation before replace is checked inside the same repository path.
-            if not ack.get('unchanged'):
-                progress(CommitProgress(True))
-                try:self.catalogs.save_locked(data,expected_digest=expected,cancel=cancel)
-                finally:progress(CommitProgress(False))
-            self.mark(ident,'APPLIED')
+        from catalog_binding_guard import adoption_guard
+        with self.catalogs.prepare_publication(data,old,cancel) as (staged_digest,publish):
+            with adoption_guard(self.state_root,batch,item,cancel,state_reader=self.state_reader), acquire(self.folder,warehouse,cancel,timeout=0):
+                prior=self.get(ident,timeout=.05);current=self.catalogs.current_digest(warehouse)
+                if prior and prior['state']=='APPLIED':return json.loads(prior['payload'])['ack']
+                if prior and prior['new_digest'] is not None and current==prior['new_digest']:
+                    self.mark(ident,'APPLIED',deadline=time.monotonic()+.1);return json.loads(prior['payload'])['ack']
+                if current!=expected or current!=old_digest:
+                    raise wr.Conflict('采集期间'+warehouse+'资料已被其他窗口更新，文件已留存但未采用')
+                same_evidence=old and old.get('source_observation')==data.get('source_observation')
+                new_digest=staged_digest
+                if (old and not str(current).startswith('legacy:') and old.get('source_sha256')==data['source_sha256']
+                        and old['revision']==data['revision'] and same_evidence):
+                    ack.update(revision=old['revision'],unchanged=True);new_digest=current
+                if prior and prior['new_digest'] is not None and (prior['new_digest']!=new_digest or prior['old_digest']!=expected):
+                    raise wr.Conflict('原采用意图与当前校验候选不一致，请核对原记录')
+                payload={'ack':ack,'receipt':receipt,'account':account,'native_task_id':native.get('nativeTaskRef')}
+                with transaction(self.path,cancel,timeout=.05,deadline=time.monotonic()+.1) as db:
+                    if purpose=='allocation_baseline':
+                        observed=item.get('observation')
+                        if not observed or observed.get('warehouse')!=warehouse:
+                            raise ValueError('缺少原查询前的分配依据，请重新获取')
+                        actual=stock_observation(self.path,warehouse,connection=db)
+                        if any(actual[key]!=observed.get(key) for key in ('state','included')):
+                            raise wr.Conflict('采集期间锁单、分配或库存已变化，未采用新资料；请重新获取')
+                    checkpoint(cancel)
+                    db.execute('INSERT INTO catalog_sync_applies VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,old_digest=excluded.old_digest,new_digest=excluded.new_digest,payload=excluded.payload,updated=excluded.updated',
+                               (ident,batch['id'],item['id'],warehouse,purpose,'APPLYING',expected,new_digest,data['source_sha256'],json.dumps(payload,ensure_ascii=False),wr.now()))
+                checkpoint(cancel);progress(warehouse+'正在发布当前仓资料')
+                if not ack.get('unchanged'):
+                    progress(CommitProgress(True))
+                    try:publish()
+                    finally:progress(CommitProgress(False))
+                self.mark(ident,'APPLIED',deadline=time.monotonic()+.1)
         return ack
 
 

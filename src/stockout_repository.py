@@ -64,8 +64,8 @@ class Repository:
         self.path = self.folder / 'stockout.sqlite3'
 
     @contextmanager
-    def connect(self, *, write=False):
-        db = sqlite3.connect(self.path.as_uri() + ('?mode=rw' if write else '?mode=ro'), uri=True, timeout=5)
+    def connect(self, *, write=False, timeout=5):
+        db = sqlite3.connect(self.path.as_uri() + ('?mode=rw' if write else '?mode=ro'), uri=True, timeout=timeout)
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys=ON')
         db.execute('PRAGMA cache_size=-8192')

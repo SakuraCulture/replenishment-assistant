@@ -27,10 +27,10 @@ class Bridge:
                 from browser_startup import yield_startup
                 yield_startup(self.host,'ax',progress=self.progress,cancel=self.cancel)
                 manager=self.host.aoxiang_workflows
-                from unattended_resources import configured
-                self.token=(manager.gate.wait_background(self.cancel,self.progress)
-                            if configured(self.host.repository.folder) else manager.gate.claim_background())
-                if self.token is None:raise ValueError('翱象被原业务占用，请稍后继续分析原任务')
+                self.token=manager.gate.claim_background()
+                if self.token is None:
+                    from scheduled_wait import Wait
+                    raise Wait('BUSY','翱象被原业务占用，排队继续原分析任务')
                 self.ax=manager.session.lease(cancelled=lambda:self.cancel.is_set() or self.yielding())
                 self.ax.start()
             if self.yielding():self.cancel.set()
@@ -45,11 +45,15 @@ class Bridge:
             owner=self.host.catalog_sessions.session
             if self.jst is None and action=='sync.status' and hasattr(owner,'read_status'):
                 return owner.read_status(**values)
+            if self.jst is None and action=='sync.acknowledge_adoption' and hasattr(owner,'control'):
+                if values.get('batch_id') not in self.catalog_batches:
+                    raise ValueError('采用回执不属于本次分析采集')
+                return owner.control(action, **values)
             if self.jst is None:
+                scope=[i['warehouse'] for i in values.get('items',[])] if action=='sync.start' else []
                 from browser_startup import yield_startup
                 yield_startup(self.host,'jst',progress=self.progress,cancel=self.cancel)
-                scope=[i['warehouse'] for i in values.get('items',[])] if action=='sync.start' else []
-                self.jst=(owner.acquire_wait(scope,self.cancel,self.progress) if scope and hasattr(owner,'acquire_wait') else owner.acquire())
+                self.jst=owner.acquire(scope) if scope else owner.acquire()
                 self.jst.start()
             if action in {'sync.start','sync.resume'}:self.jst_operation=True
             if self.cancel.is_set() and action in {'sync.start','sync.resume','sync.provide_observation'}:
@@ -61,7 +65,10 @@ class Bridge:
         if service=='ax_root':return str(self.host.aoxiang_workflows.store.folder/'component-state')
         if service=='jst_root':return str(self.host.catalog_sessions.session.folder)
         if service=='release_ax':self.release_ax();return True
-        if service=='release_jst':self.release_jst();return True
+        if service=='release_jst':
+            owner=self.host.catalog_sessions.session
+            if hasattr(owner,'control'):self.release_jst()
+            return True
         if service=='observation':
             path=Path(self.host.work_repository.path)
             if not path.is_file():raise ValueError('原业务库缺失，不能猜测仓查询依据')
@@ -77,9 +84,11 @@ class Bridge:
     def publish_catalog(self,batch_id,item_id):
         from catalog_sync import Adoptions
         from work_repository import Conflict
-        if self.jst is None or batch_id not in self.catalog_batches:
+        if batch_id not in self.catalog_batches:
             raise ValueError('仓资料不属于本次分析采集')
-        state=self.jst.request('sync.status',batch_id=batch_id)
+        owner=self.host.catalog_sessions.session
+        read=owner.read_status if hasattr(owner,'read_status') else lambda **kw:self.jst.request('sync.status',**kw)
+        state=read(batch_id=batch_id)
         batch=next((b for b in state['batches'] if b['id']==batch_id and b['purpose']=='stockout_analysis'),None)
         item=next((i for i in batch['items'] if i['id']==item_id),None) if batch else None
         if not item or 'current_catalog_digest' not in (item.get('observation') or {}):
@@ -87,7 +96,7 @@ class Bridge:
         bound={**item,'expected_catalog_digest':item['observation']['current_catalog_digest']}
         path=Path(self.host.work_repository.path)
         if not path.is_file():raise ValueError('仓资料采用所需的工作库不存在')
-        service=Adoptions(self.host.repository.folder,path,self.jst.folder,state_reader=lambda bid:self.jst.request('sync.status',batch_id=bid))
+        service=Adoptions(self.host.repository.folder,path,owner.folder,state_reader=lambda bid:read(batch_id=bid))
         try:return service.apply(batch,bound,self.progress,self.cancel,publish_analysis=True)
         except Conflict:
             if service.catalogs.current_digest(item['account']['warehouse'])==bound['expected_catalog_digest']:raise
@@ -155,7 +164,9 @@ class Task(QThread):
                                 values,_=Repository(self.host.repository.folder).snapshots((reply['warehouse'],))
                                 if values:self.warehouse_adopted.emit(values[reply['warehouse']])
                             parent.send(('rpc_result',reply))
-                        except Exception as exc:parent.send(('rpc_error',str(exc)))
+                        except Exception as exc:
+                            from scheduled_wait import code
+                            parent.send(('rpc_error',{'message':str(exc),'code':code(exc)}))
                     elif kind=='success':result=value;received=True
                     elif kind=='diagnostic':self.diagnostic=value
                     elif kind=='error':
