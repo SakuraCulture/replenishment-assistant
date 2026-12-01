@@ -134,7 +134,7 @@ def execute(journal,rid,rpc,cancel,progress=lambda _:None):
     row=actual_day_if_unsubmitted(journal,journal.run(rid))
     if row['state'] in TERMINAL:return row
     recover_only=row['day']!=today()
-    if recover_only and not row.get('planned_at'):
+    if recover_only and not (row.get('planned_at') or row['trigger'].startswith('schedule:')):
         raise ValueError('原手动作业已跨日，请按原采集记录核对')
     checkpoint(cancel);resource_check(journal.root);stores,wh=children(journal,row)
     from scheduled_wait import temporary

@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CASES = {'normal-close': 'CLOSED', 'scheduled': 'CLOSED', 'receipt-pending': 'CLOSED',
+CASES = {'normal-close': 'CLOSED', 'scheduled': 'CLOSED', 'before-commit': 'CLOSED', 'receipt-pending': 'CLOSED',
          'disabled': 'DISABLED', 'crash-loop': 'LIMIT_REACHED',
          'stockout-queued': 'CLOSED','stockout-claimed': 'CLOSED'}
 

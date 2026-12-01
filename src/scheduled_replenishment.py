@@ -132,7 +132,12 @@ class Repository:
 
     def _create(self,db,s,key,when,*,rid=None,registered_at=None):
         old=db.execute('SELECT payload FROM scheduled_runs WHERE trigger_key=?',(key,)).fetchone()
-        if old:return wr.loads(old[0])
+        if old:
+            prior=wr.loads(old[0])
+            if registered_at and prior['state'] not in TERMINAL and not prior.get('planned_at'):
+                prior.update(planned_at=when.isoformat(),planned_day=when.date().isoformat(),registered_at=registered_at)
+                self._save(db,prior)
+            return prior
         r={'id':rid or uuid.uuid4().hex,'schedule':copy.deepcopy(s),'trigger_key':key,'day':when.astimezone(TZ).date().isoformat(),
            'trigger':'manual' if key.startswith('manual:') else 'timer','created':self.clock().isoformat(),'updated':self.clock().isoformat(),
            'state':'QUEUED','stage':'检查运行条件','revision':0,'epoch':0,'event_seq':0,'stores':[],
@@ -241,10 +246,13 @@ class Repository:
             now=self.clock().astimezone(TZ)
             if r['state']!='QUEUED' and not (r['state']=='WAITING' and r['next_check']<=now.isoformat()):
                 raise wr.Conflict('任务已经由其他执行器处理')
-            if r['trigger']=='timer' and not r.get('started_at'):
-                # An occurrence can age in the queue. Its first realtime input uses the actual day.
-                r['day']=now.date().isoformat()
-                db.execute('UPDATE scheduled_runs SET day=? WHERE id=?',(r['day'],rid))
+            if r['trigger']=='timer' and not r.get('started_at') and not r.get('external'):
+                frozen=db.execute('SELECT 1 FROM scheduled_values WHERE run_id=? LIMIT 1',(rid,)).fetchone()
+                if not frozen:
+                    # An occurrence can wait across midnight before its first realtime input.
+                    r.setdefault('planned_day',r['day'])
+                    r['day']=now.date().isoformat()
+                    db.execute('UPDATE scheduled_runs SET day=? WHERE id=?',(r['day'],rid))
             r.update(state='RUNNING',epoch=r['epoch']+1,control=None,started_at=r.get('started_at') or now.isoformat(),
                      last_started_at=now.isoformat())
             return self._save(db,r,'正在检查原任务及冻结依据')

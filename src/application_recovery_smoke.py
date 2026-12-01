@@ -3,6 +3,8 @@ import os
 import shutil
 import sys
 import traceback
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 from stockout_common import atomic_json, read_json
@@ -84,6 +86,7 @@ def start_smoke(app, win, args):
         raise ValueError('进程恢复验收必须使用独立资料目录')
     mode = marker['mode']
     pending = mode == 'receipt-pending'
+    precommit = mode == 'before-commit'
     session = current().process_recovery
     manager = win.scheduled
     win.jst_generator.timer.stop()
@@ -171,7 +174,12 @@ def start_smoke(app, win, args):
             timer.stop()
             stores = [entry['state'] for entry in run['stores']]
             assert stores == ['READY', 'FAILED' if pending else 'READY'] and run['external']['ax'] == prior['command_id']
-            assert signature(manager.repo.value(run['id'], 'result:A')) == prior['result_a']
+            a=manager.repo.value(run['id'],'result:A')
+            compared=signature([a['rows'],a['summary']['amount']]) if precommit else signature(a)
+            assert compared==prior['result_a']
+            with manager.repo.db() as db:
+                assert db.execute("SELECT count(*) FROM scheduled_values WHERE run_id=? AND name='result:A'",
+                                  (run['id'],)).fetchone()[0]==1
             assert (manager.repo.value(run['id'], 'result:B') is None) == pending
             actions = read_json(out / 'platform-actions.json')
             assert actions.count('reserve') == 1 and actions.count('configuration') == 1
@@ -184,7 +192,8 @@ def start_smoke(app, win, args):
             assert win.work_repository.list_jobs() == [] and win.orders.list() == []
             report.update(original_main_pid=prior['pid'], run_id=run['id'], platform_command=run['external']['ax'],
                           completed=[1, 1 if pending else 2], reserve_calls=actions.count('reserve'),
-                           original_result_preserved=True, pending_receipt_retained=pending,
+                           original_result_preserved=not precommit, pending_receipt_retained=pending,
+                          uncommitted_result_absent_on_restart=precommit,
                            status_lookups_after_restart=actions.count('status')-prior['status_count'])
             win.grab().save(str(out / '恢复后的工作台.png'))
             finish()
@@ -211,7 +220,29 @@ def start_smoke(app, win, args):
                                 'result_a': signature(manager.repo.value(rid, 'result:A')), 'pid': os.getpid(),
                                 'status_count': read_json(out / 'platform-actions.json').count('status')})
                     _interrupt_current_fixture()
-            manager.repo.save_value = crash_after_first_result
+            if precommit:
+                original_db=manager.repo.db
+                writing=threading.local()
+                def mark_first_result(rid,name,value,epoch,**options):
+                    writing.business_result=value if rid==run['id'] and name=='result:A' else None
+                    try:return save(rid,name,value,epoch,**options)
+                    finally:writing.business_result=None
+                @contextmanager
+                def crash_before_commit(write=False,**options):
+                    with original_db(write,**options) as db:
+                        yield db
+                        value=getattr(writing,'business_result',None)
+                        if write and value is not None:
+                            rid=run['id'];original=manager.repo._get(db,rid)
+                            assert db.in_transaction and db.execute(
+                                "SELECT count(*) FROM scheduled_values WHERE run_id=? AND name='result:A'",(rid,)).fetchone()[0]==1
+                            atomic_json(out/'checkpoint.json',{'run_id':rid,'command_id':original['external']['ax'],
+                                        'result_a':signature([value['rows'],value['summary']['amount']]),'pid':os.getpid(),
+                                        'status_count':read_json(out/'platform-actions.json').count('status'),'phase':'BEFORE_COMMIT'})
+                            _interrupt_current_fixture()
+                manager.repo.db=crash_before_commit
+                manager.repo.save_value=mark_first_result
+            else:manager.repo.save_value=crash_after_first_result
             manager.start(run)
             def unexpected_finish():
                 if manager.worker is None and not (out / 'checkpoint.json').exists():
@@ -236,7 +267,7 @@ def start_smoke(app, win, args):
             action.trigger()
             assert not session.enabled()
             _interrupt_current_fixture()
-        elif mode in ('scheduled', 'receipt-pending'):
+        elif mode in ('scheduled', 'receipt-pending', 'before-commit'):
             first_run()
 
     timer = QTimer(win)
@@ -246,6 +277,11 @@ def start_smoke(app, win, args):
         if mode == 'crash-loop':
             QTimer.singleShot(200, _interrupt_current_fixture)
         else:
+            if precommit:
+                prior=read_json(out/'checkpoint.json')
+                if manager.repo.value(prior['run_id'],'result:A') is not None:
+                    finish('重启后发现未提交结果')
+                    return
             frozen = wr.loads((out / 'frozen.txt').read_text('utf-8'))
             set_backend(frozen['catalogs'], frozen['manifest'])
             timer.timeout.connect(complete)

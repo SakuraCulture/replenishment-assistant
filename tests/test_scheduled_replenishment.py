@@ -132,6 +132,21 @@ class ScheduleTests(unittest.TestCase):
         self.repo.recover(after_process_exit=True)
         self.assertEqual(recovered,self.repo.get(active['id']))
 
+    def test_legacy_active_run_does_not_relabel_frozen_inputs_on_later_day(self):
+        self.repo.save_schedule(self.s);self.now+=timedelta(minutes=1)
+        run,=self.repo.due()
+        run=self.repo.claim(run['id'])
+        # Simulate a record made by the earlier executable before started_at existed.
+        with self.repo.db(True) as db:
+            row=self.repo._get(db,run['id'])
+            row.pop('started_at')
+            self.repo._save(db,row)
+        self.repo.save_value(run['id'],'basis',{'day':run['day']},run['epoch'])
+        self.now+=timedelta(days=2)
+        self.repo.recover(after_process_exit=True)
+        self.assertEqual(self.repo.claim(run['id'])['day'],run['day'])
+        self.assertEqual(self.repo.value(run['id'],'basis')['day'],run['day'])
+
     def test_process_restart_does_not_reissue_a_completed_failed_export(self):
         from scheduled_platforms import Platforms
         from unittest.mock import Mock

@@ -24,9 +24,33 @@ def wait(predicate, seconds=50):
         QTest.qWait(30)
 
 
+def clock_case(out):
+    from datetime import datetime
+    from scheduled_replenishment import Repository, TZ
+    from work_repository import Repository as Work
+    folder=out/'virtual-clock';work=Work(folder)
+    now=datetime(2026,11,27,6,29,tzinfo=TZ)
+    repo=Repository(work.path,lambda:now)
+    repo.save_schedule({'name':'唤醒补登验收','plan_id':'isolated','kind':'weekly','weekdays':list(range(7)),
+                        'time':'06:30','enabled':True,'reuse_verified_bindings':True})
+    now=datetime(2026,11,29,7,0,tzinfo=TZ)
+    assert repo.register_due()==3
+    slots=repo.triggers.pending()
+    assert [row[1][:10] for row in slots]==['2026-11-27','2026-11-28','2026-11-29']
+    assert repo.register_due()==0
+    now-=timedelta(hours=1)
+    assert repo.register_due()==0
+    claimed=repo.handoff_due();first=repo.claim(claimed[0]['id'])
+    assert first['planned_day']=='2026-11-27' and first['day']=='2026-11-29'
+    assert first['id']==slots[0][2]
+    return {'clock':'injected Beijing clock','original_slots':[row[1] for row in slots],
+            'run_ids':[row[2] for row in slots],'actual_day':first['day'],'duplicate_on_rewind':0}
+
+
 def writer_case(win, out, report):
     from scheduled_replenishment import Repository, SchedulerLock, signature, stamp
     from scheduled_smoke import SyntheticPlatforms, fixture
+    report['clock_replay']=clock_case(out)
     manager=win.scheduled
     codes=tuple(f'Q{i:02}' for i in range(1,29))
     plan,catalogs,manifest=fixture(out/'settings',codes,'分仓写锁续作验收')
@@ -156,6 +180,82 @@ def catalog_case(win, out, report):
     report.update(originals=completed,controlled_calls=calls,controlled_acks=len(acks),production_platform_requests=0)
 
 
+def warehouse_wait_case(win,out,report):
+    from openpyxl import Workbook
+    from catalog_sync_validation import validate
+    from stockout_hub_service import Journal
+    from stockout_task import Bridge
+    from stockout_schedule_queue import Queue, SOURCES
+    from stockout_common import file_hash
+    from scheduled_replenishment import stamp
+    from scheduled_wait import Wait
+
+    root=out/'settings';catalog_root=root/'jst_catalog_sync'
+    queue=Queue(root);journal=Journal(root)
+    when=stamp().replace(second=0,microsecond=0)-timedelta(minutes=1)
+    batches={};intents={};acks=[];blocked=True;busy_attempts=0
+    def native(wh):
+        ident='hb' if wh=='河北仓' else 'sd'
+        where=catalog_root/'downloads'/ident/ident
+        where.mkdir(parents=True,exist_ok=True)
+        sheet=where/'archive.xlsx'
+        b=Workbook();b.active.append(['商品编码','商品名称','分类','基本售价','出库箱规','商品状态','可用数','虚拟分类','商品标签'])
+        b.active.append([ident,ident,'饮品',2,1,'启用',5,'',''])
+        b.save(sheet);b.close()
+        receipt=validate({'schema':1,'warehouse':wh,'file':str(sheet),'candidate':str(where/'candidate.json'),
+                          'sha256':file_hash(sheet),'expected_rows':1})
+        return {'id':ident,'items':[{'id':ident,'stage':'READY_TO_ADOPT','receipt':receipt,
+                                   'account':{'warehouse':wh,'expectedCoid':ident,'expectedUid':'qa'},
+                                   'native':{'sha256':receipt['source_sha256'],'nativeTaskRef':'known-'+ident,
+                                             'scope':{'expectedRows':1,'coid':ident,'uid':'qa','exportedAt':stamp().isoformat()}}}]}
+    files={wh:native(wh) for wh in ('山东仓','河北仓')}
+    def replay(_bridge,payload):
+        nonlocal busy_attempts
+        service=payload['service'];action=payload.get('action');values=payload.get('values',{})
+        if service=='jst_root':return str(catalog_root)
+        if service=='release_jst':return True
+        if service!='jst':raise AssertionError(service)
+        if action=='sync.start':
+            item,=values['items'];wh=item['warehouse']
+            operation=values['operation_id']
+            assert intents.setdefault(wh,operation)==operation
+            if blocked and wh=='山东仓':
+                busy_attempts+=1
+                raise Wait('BUSY','山东仓原会话占用')
+            batch=files[wh];reused=batch['id'] in batches
+            batches[batch['id']]=batch
+            return {'batch_id':batch['id'],'reused':reused}
+        if action=='sync.status':
+            batch=batches[values['batch_id']]
+            return {'batches':[batch],'accounts':[i['account'] for i in batch['items']],'running':False}
+        if action=='sync.acknowledge_adoption':
+            item=batches[values['batch_id']]['items'][0]
+            item['adoption']=values['receipt'];acks.append(item['id'])
+            return {}
+        raise AssertionError(action)
+    with patch.object(Bridge,'request',replay):
+        queue.save(SOURCES[-1][0],{'enabled':True,'at':when.strftime('%H:%M'),'next_at':when.isoformat(),
+                                   'mode':'warehouse','warehouses':['山东仓','河北仓']})
+        win.stockout_hub.arm()
+        def waiting():
+            entries=queue.entries()
+            if not entries or entries[0]['state']!='QUEUED' or not entries[0].get('next_check'):return False
+            return set(journal.run(entries[0]['id'])['catalogs'])=={'河北仓'}
+        wait(waiting)
+        before=queue.entries()[0]
+        assert busy_attempts>=1 and acks==['hb']
+        ui=win.timed_workbench.open();ui.tabs.setCurrentIndex(2);ui.refresh_collections()
+        ui.grab().save(str(out/'山东等待河北已保存.png'));ui.close()
+        assert journal.run(before['id'])['waits']['catalog:山东仓']
+        blocked=False
+        wait(lambda:queue.entries()[0]['state']=='COMPLETE')
+        after=queue.entries()[0]
+        assert after['id']==before['id'] and after['epoch']>before['epoch']
+        assert acks==['hb','sd'] and set(journal.run(after['id'])['catalogs'])==set(files)
+    report.update(original_run_id=after['id'],warehouse_intents=intents,busy_attempts=busy_attempts,
+                  controlled_acks=acks,session_conflict='controlled',production_platform_requests=0)
+
+
 def start_smoke(app, win, args):
     out=Path(args[0]).resolve()
     marker=read_json(out/'synthetic.json')
@@ -169,6 +269,7 @@ def start_smoke(app, win, args):
         try:
             if marker['mode']=='writer':writer_case(win,out,report)
             elif marker['mode']=='catalog':catalog_case(win,out,report)
+            elif marker['mode']=='warehouse':warehouse_wait_case(win,out,report)
             else:raise ValueError('未知验收范围')
             report['passed']=True
         except Exception:

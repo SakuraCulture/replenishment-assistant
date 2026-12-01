@@ -247,8 +247,10 @@ class Runner:
                 initial_stores = [{**i,'state':'PENDING','message':'等待处理'} for i in frozen['plan']['stores']]
                 self.repo.save_value(rid,'basis',frozen,self.epoch,initial_stores=initial_stores)
             wanted=run.get('retry_codes')
-            stores=self.repo.get(rid)['stores']
-            if run.get('recovering_process') and stores and all(s['state']=='READY' for s in stores):
+            current=self.repo.get(rid)
+            stores=current['stores']
+            pending_ack=getattr(self.backend,'needs_catalog_ack',lambda _:False)(current)
+            if run.get('recovering_process') and stores and all(s['state']=='READY' for s in stores) and not pending_ack:
                 self.update('等待人工核对',f'{len(stores)}/{len(stores)} 家已计算并保存，等待核对',
                             state='COMPLETE',retry_codes=None,retry_id=None,recovering_process=False)
                 return
@@ -298,7 +300,7 @@ class Runner:
             selected=[s for s in selected if s in available]
             catalogs=adopted_catalogs(self.repo,rid,frozen['warehouses'])
             missing=[wh for wh in frozen['warehouses'] if wh not in catalogs]
-            if selected and missing:
+            if selected and missing or pending_ack:
                 self.update('更新仓商品资料','正在核对本次任务的仓资料')
                 if run['schedule'].get('catalog_source')=='default':
                     catalogs.update(self.defaults(missing,run['day']))

@@ -40,7 +40,11 @@ def serve(connection,folder,operation,args,cancel):
                             from stockout_schedule_queue import Queue
                             Queue(folder).require_claim(scheduled,args['scheduled_epoch'])
                         if scheduled and repo.path(scheduled).is_file():
-                            rid=scheduled
+                            rid=scheduled;old=repo.run(rid)
+                            if old['trigger']!=args.get('trigger') or old['mode']!=args['mode']:
+                                raise ValueError('原缺货运行与登记范围不符')
+                            if args.get('planned_at') and not old.get('planned_at'):
+                                repo.change(rid,planned_at=args['planned_at'],planned_day=args['planned_day'])
                         else:
                             from stockout_common import today
                             plan=args.get('plan')

@@ -18,7 +18,8 @@ if a.rebind:
  for wh,account in accounts.items():
   data['operations']['original-'+account['id']]={'id':'original-'+account['id'],'state':'SUCCEEDED','action':'accounts.probe','warehouse':wh,'bindingEpoch':1,
     'result':{'binding':account['binding'],'scope':{'company':account['expectedCompany'],'coid':account['expectedCoid'],'uid':account['expectedUid'],'expectedRows':2}}}
- jobs.write_text(json.dumps(data,ensure_ascii=False),'utf-8');(out/'synthetic.json').write_text(json.dumps({'synthetic':True,'live_platform':False}),'utf-8')
+ jobs.write_text(json.dumps(data,ensure_ascii=False),'utf-8')
+(out/'synthetic.json').write_text(json.dumps({'synthetic':True,'live_platform':False}),'utf-8')
 env=os.environ.copy();env['REPLENISHMENT_DATA_DIR']=str(out/'user');env['PYTHONUTF8']='1';env['LOCALAPPDATA']=str(out/'localappdata');env['QT_QPA_PLATFORM']='windows'
 cmd=[str(a.exe.resolve())] if a.exe else [sys.executable,str(ROOT/'src/app.py')]
 with (out/'process.log').open('w',encoding='utf-8') as log:

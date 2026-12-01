@@ -178,6 +178,12 @@ class Platforms:
         jobs.observe(cid,receipt)
         return True
 
+    @staticmethod
+    def needs_catalog_ack(run):
+        acknowledged=run.get('external',{}).get('catalog_acknowledged',{})
+        return any(row.get('source')=='refresh' and acknowledged.get(wh)!=row['source_sha256']
+                   for wh,row in run.get('catalog_adoptions',{}).items())
+
     def catalogs(self,runner,basis):
         repo=runner.repo;rid=runner.rid;run=repo.get(rid);external=dict(run['external'])
         recover_only=bool(run.get('day') and run['day']!=stamp().date().isoformat())
@@ -305,7 +311,13 @@ class Platforms:
                 'source':'refresh','operation_id':operation_id,'batch_id':bid,'item_id':item['id'],
                 'coid':account['expectedCoid'],'uid':account['expectedUid'],'binding_digest':signature(account.get('binding',{}))},
                 fence=fence)
+        ack={'warehouse':wh,'source_sha256':catalog['source_sha256'],'purpose':'scheduled_replenishment','run_id':rid}
         if not item.get('adoption'):
-            ack={'warehouse':wh,'source_sha256':catalog['source_sha256'],'purpose':'scheduled_replenishment','run_id':rid}
             control('sync.acknowledge_adoption',batch_id=bid,item_id=item['id'],receipt=ack)
+        elif item['adoption']!=ack:
+            raise ValueError('原仓资料的采用回执属于其他作业')
+        external=repo.get(rid)['external'];acknowledged=external.setdefault('catalog_acknowledged',{})
+        if acknowledged.get(wh)!=catalog['source_sha256']:
+            acknowledged[wh]=catalog['source_sha256']
+            repo.change(rid,epoch=runner.epoch,external=external)
         return catalog
