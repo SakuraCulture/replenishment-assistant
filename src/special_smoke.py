@@ -72,16 +72,31 @@ class Drive:
         d=matches[-1]
         if enable and not d.on.isChecked():QTest.mouseClick(d.on,Qt.MouseButton.LeftButton)
         return d
-    def modal(self,action,work):
+    def modal(self,action,work,*,expect=None):
         fail=[]
+        finished=False
+        deadline=time.monotonic()+20
         def inside():
+            if finished:
+                return
             dlg=self.app.activeModalWidget()
+            if expect is not None and not isinstance(dlg,expect):
+                if time.monotonic()<deadline:
+                    QTimer.singleShot(30,inside)
+                    return
+                fail.append(f'等待 {expect.__name__} 超时，当前窗口 {type(dlg).__name__}')
+                if dlg:
+                    dlg.reject()
+                return
             try:work(dlg)
             except BaseException:
                 fail.append(traceback.format_exc())
                 if dlg:dlg.reject()
         QTimer.singleShot(25,inside)
-        action()
+        try:
+            action()
+        finally:
+            finished=True
         if fail:raise RuntimeError(fail[0])
     def publish(self,d,raw,rev=False):
         data=self.root/('draft-'+str(len(self.log))+'.json')

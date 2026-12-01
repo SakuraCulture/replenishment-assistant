@@ -138,7 +138,7 @@ def wizard(ui, desk, title, stores, skus, *, mode='固定新增', quantity='1', 
                 QTest.keyClick(review_dialog.table,Qt.Key.Key_Space)
                 ui.snap(review_dialog,'门店明细导入冲突的原表行')
                 ui.press(review_dialog,'加入所选行')
-            ui.modal(lambda:ui.press(dialog,'导入门店执行明细'),review)
+            ui.modal(lambda:ui.press(dialog,'导入门店执行明细'),review,expect=ImportReview)
         else:
             button(ui,dialog,'下一步')
             for store in stores:
@@ -206,7 +206,7 @@ def targets(ui, desk):
             assert review.rows[2]['duplicate'] and review.rows[3]['error']
             ui.snap(review,'纯商品编码核对')
             ui.press(review,'加入所选行')
-        ui.modal(lambda:ui.press(view,'导入纯商品'),confirm)
+        ui.modal(lambda:ui.press(view,'导入纯商品'),confirm,expect=ImportReview)
         assert set(view.product_picker.checked)=={'000001','000002'}
         search(ui,view.product_picker,'')
         ui.wait(lambda:len(view.product_picker.matches)>50)
