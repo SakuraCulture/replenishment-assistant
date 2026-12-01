@@ -129,6 +129,54 @@ class DeletionRaces(unittest.TestCase):
             return result
         with patch.object(m,'prepare_rewrites',side_effect=add):m.execute(self.path,plan)
         self.assertEqual(self.r.headers(),[])
+    def test_format_is_checked_before_scan_and_again_at_final_write(self):
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.executescript('CREATE TABLE host_format(version INTEGER PRIMARY KEY);'
+                             'INSERT INTO host_format VALUES(1);')
+        plan=m.prepare(self.path,self.heads)
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('UPDATE host_format SET version=2')
+        with patch.object(m,'prepare_rewrites') as scan:
+            with self.assertRaisesRegex(wr.Conflict,'资料格式超出'):
+                m.execute(self.path,plan)
+            scan.assert_not_called()
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('UPDATE host_format SET version=1')
+        original=m.prepare_rewrites
+        def upgrade(db,*args):
+            self.assertFalse(db.in_transaction)
+            with closing(sqlite3.connect(self.path,timeout=.2)) as outside,outside:
+                outside.execute('UPDATE host_format SET version=2')
+            return original(db,*args)
+        with patch.object(m,'prepare_rewrites',side_effect=upgrade):
+            with self.assertRaisesRegex(wr.Conflict,'资料格式超出'):
+                m.execute(self.path,plan)
+        self.assertEqual(self.r.headers(),self.heads)
+
+    def test_commit_error_reports_rollback_or_durable_receipt(self):
+        from work_failures import FailureContext
+        class CommitFault(sqlite3.Connection):
+            published=False
+            def commit(self):
+                if self.published:
+                    super().commit()
+                raise sqlite3.OperationalError('验收模拟提交回执中断')
+        for published in (False,True):
+            with closing(sqlite3.connect(':memory:',factory=CommitFault)) as db:
+                db.execute('CREATE TABLE deletion_component_outbox(operation_id TEXT PRIMARY KEY)')
+                db.execute("INSERT INTO deletion_component_outbox VALUES('test')")
+                db.published=published
+                context=FailureContext('delete_orders')
+                if published:
+                    m.commit_delete(db,['test'],context.progress)
+                    self.assertEqual(context.commit_state,'committed')
+                else:
+                    with self.assertRaises(sqlite3.OperationalError) as error:
+                        m.commit_delete(db,['test'],context.progress)
+                    self.assertEqual(error.exception.deletion_commit_state,'not_started')
+                self.assertEqual(db.execute('SELECT count(*) FROM deletion_component_outbox').fetchone()[0],
+                                 int(published))
+
     def test_cancel_before_lock_leaves_no_business_or_cache_writes(self):
         plan=m.prepare(self.path,self.heads);event=threading.Event()
         def progress(s):

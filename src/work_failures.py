@@ -72,7 +72,9 @@ class FailureContext:
         # Even a bare MemoryError/AssertionError must retain its type. Formatting
         # the full traceback is best effort and cannot replace the first error.
         evidence = dict(id=uuid.uuid4().hex, created=datetime.now().astimezone().isoformat(),
-                        operation=self.operation, stage=self.stage, commit_state=self.commit_state,
+                        operation=self.operation, stage=self.stage,
+                        commit_state=(getattr(exc,'deletion_commit_state',self.commit_state)
+                                      if self.operation in DELETION_OPERATIONS else self.commit_state),
                         exception_type=type(exc).__name__, reason=exception_text(exc))
         if self.heads:evidence['prepared_heads'] = self.heads
         if self.transport is not None:evidence['transport'] = self.transport

@@ -99,14 +99,32 @@ def snapshot(db,oids,cancel=None,progress=lambda _:None,inspect=False,*,selected
     return {'parents':parents,'docs':sorted(related_docs),'external':external,'executed':sorted(executed),
             'ax':ax,'token':digest(parents),'blockers':blockers,'tasks':tasks}
 
+ATTACHMENTS = (
+    ('ax','aoxiang/workflows.sqlite3','翱象批次库'),
+    ('cache0','archive_index.sqlite3','订单归档索引库'),
+    ('cache1','lifecycle_index.sqlite3','生命周期索引库'),
+    ('cache2','payment_matching/index-v1.sqlite3','付款匹配索引库'),
+)
+
+
 def connect(path):
-    db=sqlite3.connect(path,timeout=.2);db.execute('PRAGMA secure_delete=ON')
-    ax=Path(path).parent/'aoxiang/workflows.sqlite3'
-    if ax.exists():db.execute('ATTACH DATABASE ? AS ax',(str(ax),))
-    for n,name in enumerate(('archive_index.sqlite3','lifecycle_index.sqlite3','payment_matching/index-v1.sqlite3')):
-        cache=Path(path).parent/name
-        if cache.exists():db.execute(f'ATTACH DATABASE ? AS cache{n}',(str(cache),))
-    return db
+    from sqlite_identity import canonical
+    from workbench_writer import connect as writer
+    db=writer(path,timeout=.2)
+    try:
+        db.execute('PRAGMA secure_delete=ON')
+        for name,relative,label in ATTACHMENTS:
+            file=Path(path).parent/relative
+            if file.exists():
+                try:
+                    uri=canonical(file,create=False).as_uri()+'?mode=rw'
+                    db.execute(f'ATTACH DATABASE ? AS {name}',(uri,))
+                except (OSError,sqlite3.DatabaseError) as exc:
+                    raise wr.Conflict(f'{label}无法打开：{exc}') from exc
+        return db
+    except BaseException:
+        db.close()
+        raise
 
 def require_atomic_journals(db,*,configure=True):
     """ATTACH crash atomicity requires disk main + rollback journals, not WAL."""
@@ -121,6 +139,64 @@ def require_atomic_journals(db,*,configure=True):
         for name in modes:
             db.execute(f'PRAGMA {name}.synchronous=FULL');db.execute(f'PRAGMA {name}.secure_delete=ON')
     return modes
+
+def begin_delete(db, progress, cancel):
+    from sqlite_write import begin
+    from workbench_writer import activate
+
+    # Writer activates the main database when BEGIN IMMEDIATE acquires its lock.
+    begin(db,cancel,on_wait=lambda _:progress('等待其他操作释放数据库（可取消）…'))
+    try:
+        modes=require_atomic_journals(db,configure=False)
+        for name,_,label in ATTACHMENTS:
+            if name not in modes:
+                continue
+            try:
+                checked=activate(db,workflow=name=='ax',schema=name)
+                if name=='ax' and not checked:
+                    raise wr.Conflict('缺少翱象批次资料格式')
+            except (sqlite3.DatabaseError,wr.Conflict) as exc:
+                raise wr.Conflict(f'{label}写入格式不兼容：{exc}') from exc
+        return modes
+    except BaseException:
+        db.rollback()
+        raise
+
+
+def preflight(db, progress, cancel):
+    progress('检查主库和挂载库写入兼容性…')
+    require_atomic_journals(db)
+    try:
+        begin_delete(db,progress,cancel)
+    finally:
+        db.rollback()
+
+
+def commit_delete(db, operations, progress):
+    progress(CommitProgress(True,deleting=True))
+    try:
+        db.commit()
+    except Exception as exc:
+        state='unknown'
+        try:
+            if db.in_transaction:
+                db.rollback()
+                state='not_started'
+            else:
+                found=(sum(db.execute('SELECT 1 FROM deletion_component_outbox WHERE operation_id=?',
+                                      (operation,)).fetchone() is not None for operation in operations)
+                       if 'deletion_component_outbox' in tables(db) else 0)
+                if found==len(operations):
+                    state='committed'
+                elif not found:
+                    state='not_started'
+        except sqlite3.Error:
+            pass
+        if state!='committed':
+            exc.deletion_commit_state=state
+            raise
+    progress(CommitProgress(False,deleting=True))
+
 
 def prune_purchases(db,docs,oids,cancel,scopes=None):
     import purchases
@@ -158,8 +234,9 @@ def scrub_workflow_events(db,id,gone,*,scoped=False):
 def prepare(path,heads,progress=lambda _:None,cancel=None,*,inspect=False,recover_pending=False):
     oids=list(dict.fromkeys(h['oid'] for h in heads))
     if not oids:raise ValueError('请勾选要彻底删除的订单')
-    progress('读取订单与关联数据，核对删除范围…')
     with closing(connect(path)) as db:
+        preflight(db,progress,cancel)
+        progress('读取订单与关联数据，核对删除范围…')
         db.execute('BEGIN');chunks.require_current(db,cancel)
         scoped=all(h.get('warehouse') in (*archive.WAREHOUSES,archive.LEGACY) for h in heads)
         if inspect:
@@ -667,23 +744,17 @@ def execute(path,plan,ack_external=False,progress=lambda _:None,cancel=None):
     checkpoint(cancel)
     if plan['external'] and not ack_external:raise ValueError('请明确核对外部采购/已下单影响；此操作不撤销外部订单')
     with tempfile.TemporaryDirectory(prefix='yt-order-delete-') as temporary,closing(connect(path)) as db,closing(sqlite3.connect(Path(temporary)/'prepared.sqlite3')) as scratch:
-        journal_modes=require_atomic_journals(db)
+        preflight(db,progress,cancel)
         initial_version=db.execute('PRAGMA main.data_version').fetchone()[0]
         prepared=prepare_rewrites(db,plan,scratch,progress,cancel)
-        progress('准备完成，正在取得删除写锁…');started=time.monotonic()
-        while True:
-            checkpoint(cancel)
-            try:db.execute('BEGIN IMMEDIATE');break
-            except sqlite3.OperationalError as exc:
-                if 'locked' not in str(exc).lower() or time.monotonic()-started>10:raise
-                progress(f'等待其他操作释放数据库：{time.monotonic()-started:.1f} 秒（可取消）')
+        progress('准备完成，正在取得删除写锁…')
+        journal_modes=begin_delete(db,progress,cancel)
         # Any concurrent main-DB commit invalidates this operation-local verified
         # reference set. The fallback rescans exact bytes under the writer lock.
         verified=scratch if db.execute('PRAGMA main.data_version').fetchone()[0]==initial_version else None
         if verified is not None and not scratch.in_transaction:scratch.execute('BEGIN')
         db.set_progress_handler(lambda:int(cancel is not None and cancel.is_set()),10000)
         try:
-            require_atomic_journals(db,configure=False)
             chunks.require_current(db,cancel)
             latest=snapshot(db,plan['oids'],cancel,progress)
             if latest['parents']!=plan['parents'] or latest['token']!=plan['token']:raise wr.Conflict('订单修订或确认范围已变化，请重新核对删除范围')
@@ -734,10 +805,11 @@ def execute(path,plan,ack_external=False,progress=lambda _:None,cancel=None):
                     if wr.loads(raw).get('basis',{}).get('oid') in oids:db.execute('DELETE FROM ax.ax_schedules WHERE id=?',(id,))
             collect_shared(db,Path(path).parent,cancel,progress,verified=verified)
             clear_indexes(db,oids,progress,cancel)
-            checkpoint(cancel);progress(CommitProgress(True,deleting=True));db.set_progress_handler(None,0);db.commit()
+            checkpoint(cancel)
         except BaseException:
             db.set_progress_handler(None,0);db.rollback();checkpoint(cancel);raise
-        else:progress(CommitProgress(False,deleting=True))
+        db.set_progress_handler(None,0)
+        commit_delete(db,[operation_id],progress)
     from lifecycle_recovery import prune_after_delete
     prune_after_delete(path)
     return {'deleted':len(plan['parents']),'orders':[h['number'] for h in plan['parents']],'operation_id':operation_id,'component_cleanup_pending':True,'journal_modes':journal_modes}
@@ -751,20 +823,16 @@ def execute_scoped(path,plan,ack_external=False,progress=lambda _:None,cancel=No
     scopes={(h['oid'],h['warehouse']) for h in plan['scopes']};oids=set(plan['oids']);full=set(plan['full_oids'])
     chosen=lambda h:selected_head(h,oids,scopes)
     with tempfile.TemporaryDirectory(prefix='yt-child-delete-') as temporary,closing(connect(path)) as db,closing(sqlite3.connect(Path(temporary)/'prepared.sqlite3')) as scratch:
-        journal_modes=require_atomic_journals(db);version=db.execute('PRAGMA main.data_version').fetchone()[0]
+        preflight(db,progress,cancel)
+        version=db.execute('PRAGMA main.data_version').fetchone()[0]
         prepared=prepare_scoped_rewrites(db,plan,scratch,progress,cancel)
-        progress('准备完成，正在取得分仓删除写锁…');started=time.monotonic()
-        while True:
-            checkpoint(cancel)
-            try:db.execute('BEGIN IMMEDIATE');break
-            except sqlite3.OperationalError as exc:
-                if 'locked' not in str(exc).lower() or time.monotonic()-started>10:raise
-                progress(f'等待其他操作释放数据库：{time.monotonic()-started:.1f} 秒（可取消）')
+        progress('准备完成，正在取得分仓删除写锁…')
+        journal_modes=begin_delete(db,progress,cancel)
         verified=scratch if db.execute('PRAGMA main.data_version').fetchone()[0]==version else None
         if verified is not None and not scratch.in_transaction:scratch.execute('BEGIN')
         db.set_progress_handler(lambda:int(cancel is not None and cancel.is_set()),10000)
         try:
-            require_atomic_journals(db,configure=False);chunks.require_current(db,cancel)
+            chunks.require_current(db,cancel)
             latest=scoped_snapshot(db,plan['scopes'],cancel,progress)
             if latest['token']!=plan['token'] or latest['full_oids']!=plan['full_oids']:raise wr.Conflict('所选仓签发或删除范围变化，请重新核对')
             if latest['external']!=plan['external']:raise wr.Conflict('外部执行依据已变化，请重新核对删除影响')
@@ -832,10 +900,11 @@ def execute_scoped(path,plan,ack_external=False,progress=lambda _:None,cancel=No
                         if 'automation_events' in available:db.execute('DELETE FROM automation_events WHERE task=?',(key,))
                         db.execute('DELETE FROM automation_tasks WHERE id=?',(key,))
             clear_indexes(db,oids,progress,cancel);collect_shared(db,Path(path).parent,cancel,progress,verified=verified)
-            checkpoint(cancel);progress(CommitProgress(True,deleting=True));db.set_progress_handler(None,0);db.commit()
+            checkpoint(cancel)
         except BaseException:
             db.set_progress_handler(None,0);db.rollback();checkpoint(cancel);raise
-        else:progress(CommitProgress(False,deleting=True))
+        db.set_progress_handler(None,0)
+        commit_delete(db,operations,progress)
     from lifecycle_recovery import prune_after_delete
     prune_after_delete(path)
     return {'deleted':len(plan['scopes']),'orders':[h['number'] for h in plan['scopes']],'operation_id':operations[0],'operation_ids':operations,'component_cleanup_pending':True,'journal_modes':journal_modes,'scopes':[{'oid':h['oid'],'warehouse':h['warehouse']} for h in plan['scopes']]}

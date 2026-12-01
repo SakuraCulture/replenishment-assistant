@@ -7,7 +7,6 @@ import normal_orders,normal_exports,new_product_focus as focus
 from runtime_support import checkpoint
 from io_stages import stage
 import export_receipts as receipts
-import export_settings
 from export_files import sha256,explain_error
 from scheduled_snapshots import subset
 
@@ -199,7 +198,7 @@ def execute_batch(repository,batch,destination,progress=lambda s:None,cancel=Non
         {'path':str(path.resolve()),'state':'未执行','stage':'准备','head':None,
          'day':payload['day'],'store':p['store'],'warehouse':f['warehouse']}
         for (p,f),path in zip(files,paths)],signature='尚未新增签发' if signed else '归档版本未改变',signed=signed,
-        monthly_new_sheet_editable=export_settings.monthly_new_sheet_editable(repository.work.path))
+        monthly_new_sheet_editable=False)
     failure_context.export_task = receipt['id']
     try:
         on_receipt(receipt['id'])
@@ -261,7 +260,6 @@ def _write_exports(repository,records,receipt,progress,cancel):
         failure_context.progress(value);notify(value)
     from archive_orders import require_active
     from warehouse_orders import child_number
-    monthly_new_sheet_editable=receipt.get('monthly_new_sheet_editable') is True
     done=[];current=None
     def read_original(descriptor):
         if 'payload' in descriptor:
@@ -277,7 +275,7 @@ def _write_exports(repository,records,receipt,progress,cancel):
         for i,(descriptor,item) in enumerate(records,1):
             current=item;checkpoint(cancel);warehouse=item['warehouse'];path=Path(item['path'])
             with closing(repository.work.connect()) as db:require_active(db,descriptor['oid'],warehouse)
-            item['output_profile']=normal_exports.output_profile(descriptor, monthly_new_sheet_editable)
+            item['output_profile']=normal_exports.output_profile(descriptor)
             item.update(stage='写出文件',state='正在写出');receipts.update(repository.work.path,receipt)
             with stage(f'写出确认单 {i}/{len(records)} · {warehouse}',progress):
                 if receipt.get('reuse_original'):
@@ -287,7 +285,7 @@ def _write_exports(repository,records,receipt,progress,cancel):
                     continue
                 order=read_original(descriptor)
                 normal_exports.export(order,path,cancel=cancel,progress=ep.prefixed(progress,f'文件 {i}/{len(records)} · {order["payload"]["result"]["store_name"]} · {warehouse}'),
-                                      warehouse=warehouse,monthly_new_sheet_editable=monthly_new_sheet_editable)
+                                      warehouse=warehouse)
             item.update(state='已生成',stage='核验文件摘要');done.append(str(path));receipts.update(repository.work.path,receipt)
             with stage('核验导出文件摘要', progress):
                 item['sha256']=sha256(path)
@@ -320,8 +318,6 @@ def export_signed(repository,order,destination,warehouses,progress=lambda s:None
     """Re-export this immutable revision, including historical revisions; no signing."""
     from warehouse_orders import partitions
     checkpoint(cancel)
-    if monthly_new_sheet_editable is None:
-        monthly_new_sheet_editable=export_settings.monthly_new_sheet_editable(repository.work.path)
     dest=Path(destination)
     if 'payload' not in order:
         # The batch caller resolved the selected warehouse directly from its
@@ -347,6 +343,6 @@ def export_signed(repository,order,destination,warehouses,progress=lambda s:None
     receipt=receipts.begin(repository.work.path,'merchant',[
         {'path':str(path.resolve()),'state':'未执行','stage':'准备','head':warehouse_identity(descriptor,wh),
          'day':order['day'],'store':order['store'],'warehouse':wh} for descriptor,wh,path in zip(records,selected,paths)],
-        signature=f'原修订 V{order["revision"]:03d} 保留',signed=False,monthly_new_sheet_editable=monthly_new_sheet_editable,
+        signature=f'原修订 V{order["revision"]:03d} 保留',signed=False,monthly_new_sheet_editable=False,
         reuse_original=reuse_original,batch_id=batch_id)
     return _write_exports(repository,list(zip(records,receipt['files'])),receipt,progress,cancel)

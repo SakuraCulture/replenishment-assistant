@@ -78,7 +78,7 @@ def returned_book(path,view,folder,progress,cancel,stage='return'):
     if b is None:
         original=Path(folder)/('original-'+uuid.uuid4().hex+'.xlsx')
         try:
-            ne.export(order,original,warehouse=h['warehouse'],progress=progress,cancel=cancel)
+            ne.export(order,original,warehouse=h['warehouse'],progress=progress,cancel=cancel,_lifecycle_template=True)
             b=openpyxl.load_workbook(original)
         finally:
             original.unlink(missing_ok=True)

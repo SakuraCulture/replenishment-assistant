@@ -37,6 +37,8 @@ def verify(path, identities, profile):
             raise ValueError('原签发文件字节与回执一致，但内部输出格式证据冲突')
         if book[order_identity.SHEET].sheet_state != 'veryHidden':
             raise ValueError('原签发文件的系统关联页状态异常')
+        if profile['format_version']==normal_exports.FORMAT_VERSION and not book.security.lockStructure:
+            raise ValueError('签发文件缺少工作簿结构保护')
 
 
 def candidates(repository, item, profile):
@@ -209,8 +211,7 @@ def deliver(repository, descriptor, load_order, receipt, item, progress, cancel)
                            temporary=temporary, original=candidate['receipt'])
         progress('按原签发修订重建工作簿')
         order = load_order()
-        normal_exports.export(order, temporary, cancel=cancel, progress=progress, warehouse=item['warehouse'],
-                              monthly_new_sheet_editable=profile['monthly_new_sheet_editable'])
+        normal_exports.export(order, temporary, cancel=cancel, progress=progress, warehouse=item['warehouse'])
         item['reason'] = '原件缺失、格式不同或摘要未匹配' if possible else '无符合条件的成功回执'
         return publish(repository, receipt, item, target, sha256(temporary), '按原修订重建',
                        cancel, temporary=temporary)

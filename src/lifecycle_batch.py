@@ -138,7 +138,7 @@ def prepare(path, documents, scope=None, progress=lambda _:None, cancel=None):
 def export_signed(path,heads,folder,progress=lambda _:None,cancel=None):
     """Existing immutable signed export, in explicit selected-order sequence."""
     from history_read import repository
-    import os,uuid,export_settings,normal_delivery,normal_exports,purchases,warehouse_execution
+    import os,uuid,normal_delivery,normal_exports,purchases,warehouse_execution
     import storage_chunks
     from warehouse_orders import child_number
     from contextlib import closing
@@ -146,7 +146,6 @@ def export_signed(path,heads,folder,progress=lambda _:None,cancel=None):
     # Export appends an audit event. Reuse the normal work connection without
     # repository initialization/migration; a read-only projection cannot log.
     work=wr.Repository.__new__(wr.Repository);work.path=Path(path).resolve();repo.work=work
-    monthly_new_sheet_editable=export_settings.monthly_new_sheet_editable(work.path)
     batch_id=uuid.uuid4().hex
     for i,h in enumerate(heads):
         try:
@@ -178,7 +177,6 @@ def export_signed(path,heads,folder,progress=lambda _:None,cancel=None):
             if normalized in targets:raise ValueError('本批次门店文件名重复，请分次导出并指定不同目录；此前完成文件保留')
             targets.add(normalized)
             files.extend(normal_delivery.export_signed(repo,order,target,[h['warehouse']],progress,cancel,
-                                                       monthly_new_sheet_editable=monthly_new_sheet_editable,
                                                        reuse_original=True,batch_id=batch_id))
         except Exception as exc:
             raise RuntimeError('原签发不变。此前已导出文件：'+('、'.join(files) or '无')+

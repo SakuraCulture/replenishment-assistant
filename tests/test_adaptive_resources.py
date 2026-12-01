@@ -148,7 +148,7 @@ def workbook_facts(path):
             cells=[[(c.value,c.data_type,c.number_format,str(c.font),c.comment.text if c.comment else None) for c in row] for row in ws]
             sheets.append((ws.title,ws.sheet_state,cells,str(ws.sheet_format),str(ws.print_options),str(ws.oddHeader),
                            {k:(v.width,v.hidden) for k,v in ws.column_dimensions.items()}))
-        return (sheets,[(p.name,p.value) for p in book.custom_doc_props],order_identity.read(book),str(book.security))
+        return (sheets,[(p.name,p.value) for p in book.custom_doc_props],order_identity.read(book),(book.security.lockStructure, bool(book.security.workbookPassword)))
     finally:book.close()
 
 
@@ -196,10 +196,10 @@ class Exports(unittest.TestCase):
 
     def test_memoryerror_before_publication_switches_to_stream_once(self):
         source=Source();target=self.root/'memory.xlsx';original=normal_exports._write_workbook;calls=[]
-        def fail_normal(*args):
+        def fail_normal(*args, **kwargs):
             streamed=args[-1];calls.append(streamed)
             if not streamed:raise MemoryError('synthetic workbook pressure')
-            return original(*args)
+            return original(*args, **kwargs)
         with patch.object(normal_exports,'_write_workbook',side_effect=fail_normal):
             normal_exports.export(self.order,target,warehouse='河北仓',resources=source.budget())
         self.assertEqual(calls,[False,True]);self.assertTrue(workbook_facts(target)[2])

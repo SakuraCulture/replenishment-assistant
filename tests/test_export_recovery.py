@@ -42,7 +42,10 @@ class RecoveryTests(unittest.TestCase):
         export_settings.save(config,'',monthly_new_sheet_editable=True)
         normal_delivery.export_signed(self.f.repo,self.order,self.target,['河北仓'])
         task=receipts.recent(self.f.path)[0];self.target.write_bytes(b'user edited original')
-        self.assertTrue(task['monthly_new_sheet_editable'])
+        self.assertFalse(task['monthly_new_sheet_editable'])
+        # Reopen a historical task whose prior preference allowed editing.
+        task['monthly_new_sheet_editable']=True
+        receipts.update(self.f.path,task)
         export_settings.save(config,'',monthly_new_sheet_editable=False)
         self.f.second_revision()
         review=recovery.inspect(self.f.path,task['id']);self.assertEqual(review['items'][0]['action'],'export')
@@ -50,7 +53,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(),b'user edited original')
         with closing(openpyxl.load_workbook(result['paths'][0])) as book:
             self.assertEqual(order_identity.read(book)[0]['revision'],1)
-            self.assertFalse(book['本月新品'].protection.sheet)
+            self.assertTrue(book['本月新品'].protection.sheet and book.security.lockStructure)
         manual=self.f.root/'history.xlsx'
         normal_delivery.export_signed(self.f.repo,self.order,manual,['河北仓'])
         with closing(openpyxl.load_workbook(manual)) as book:

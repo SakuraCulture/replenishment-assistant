@@ -50,21 +50,22 @@ def upgraded(db):
                         name IN ('host_format','daily_migration_keys','warehouse_stage_heads')""").fetchone() is not None
 
 
-def activate(db, *, workflow=False):
+def activate(db, *, workflow=False, schema='main'):
     if not db.in_transaction:
         raise RuntimeError('须在本次写事务内核验资料格式')
+    database = '"' + schema.replace('"', '""') + '"'
     if workflow:
-        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        tables = {row[0] for row in db.execute(f"SELECT name FROM {database}.sqlite_schema WHERE type='table'")}
         if not tables:
             return False
-        if tables != WORKFLOW_TABLES or [row[0] for row in db.execute('SELECT version FROM ax_workflow_meta')] != [1]:
+        if tables != WORKFLOW_TABLES or [row[0] for row in db.execute(f'SELECT version FROM {database}.ax_workflow_meta')] != [1]:
             raise Conflict('翱象批次资料格式不兼容，请从原版本核对原作业')
         db.create_function('daily_writer_version', 0, lambda: 1, deterministic=True)
         return True
-    tables = {row[0] for row in db.execute("""SELECT name FROM sqlite_schema WHERE type='table' AND
+    tables = {row[0] for row in db.execute(f"""SELECT name FROM {database}.sqlite_schema WHERE type='table' AND
               name IN ('host_format','daily_migration_keys','daily_cutover_changes','warehouse_stage_heads')""")}
     if 'host_format' in tables:
-        if [row[0] for row in db.execute('SELECT version FROM host_format')] != [1]:
+        if [row[0] for row in db.execute(f'SELECT version FROM {database}.host_format')] != [1]:
             raise Conflict('此资料格式超出本修复版支持范围，请使用建立该资料的工作台')
         db.create_function('host_writer_version', 0, lambda: 1, deterministic=True)
     migration = tables & {'daily_migration_keys', 'daily_cutover_changes'}

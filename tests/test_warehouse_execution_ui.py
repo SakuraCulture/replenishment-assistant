@@ -118,8 +118,8 @@ class WarehouseExecutionDelivery(unittest.TestCase):
             receipt=session.call('delivery_execute',str(self.output),lambda _:None)
         self.assertEqual(len(receipt['paths']),1)
         with closing(load_workbook(receipt['paths'][0])) as book:
-            self.assertFalse(book['本月新品'].protection.sheet)
-            self.assertFalse(book.security.lockStructure)
+            self.assertTrue(book['本月新品'].protection.sheet)
+            self.assertTrue(book.security.lockStructure)
         self.assertEqual([h['warehouse'] for h in self.child_heads()],['山东仓'])
         self.assertEqual(self.fixture.work.get_job(wr.today())['payload']['results'],before)
 

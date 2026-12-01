@@ -28,6 +28,7 @@ WINDOW_SMOKES = {
     '--business-repairs-smoke': 'business_repairs_smoke',
     '--operations-0510-smoke': 'operations_0510_smoke',
     '--deletion-lifecycle-smoke': 'deletion_lifecycle_smoke',
+    '--maintenance-issued-smoke': 'maintenance_issued_smoke',
     '--reset-selected-smoke': 'reset_selected_smoke',
     '--startup-connections-smoke': 'browser_startup_smoke',
     '--stockout-smoke': 'stockout_smoke',

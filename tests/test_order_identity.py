@@ -19,26 +19,24 @@ class Identity(unittest.TestCase):
         self.export();b=openpyxl.load_workbook(self.path)
         self.assertEqual(b.sheetnames,[*ne.SHEETS,identity.SHEET])
         self.assertEqual(b[identity.SHEET].sheet_state,'veryHidden')
-        self.assertFalse(b.security.lockStructure)
+        self.assertTrue(b.security.lockStructure)
         for name in ne.SHEETS:self.assertEqual([c.value for c in b[name][1]],ne.HEADERS+['决策理由']);self.assertFalse(b[name].column_dimensions['U'].hidden)
         self.assertEqual(identity.read(b)[0]['number'],self.f.h['number']);b.close()
         docs=self.read();p=batch.prepare(self.f.path,docs);self.assertEqual(len(p['plans']),1);self.assertEqual(p['plans'][0]['head']['number'],self.f.h['number'])
-        with closing(openpyxl.load_workbook(self.path)) as book:
-            book.create_sheet('验算').append(['项目','结果'])
-            book.save(self.path)
-        imported=batch.read([self.path],'return')
-        self.assertEqual(len(imported['issues']),1)
-        self.assertIn('验算',imported['issues'][0]['message'])
-        plans=batch.prepare(self.f.path,imported['documents'])['plans']
-        self.assertEqual([plan['head']['number'] for plan in plans],[self.f.h['number']])
     def test_quantity_changes_sort_and_added_rows_do_not_destroy_identity(self):
         self.export();b=openpyxl.load_workbook(self.path);s=b[ne.SHEETS[-1]];s['Q2']=0
         values=[None]*21;values[0]='测试店';values[1]='T';values[4]='EXTRA';values[16]=2;values[18]='河北仓';s.append(values)
         old=[c.value for c in s[2]];s.delete_rows(2);s.append(old);b.save(self.path);b.close()
         d=self.read()[0];self.assertEqual([r['sku'] for r in d['scan']['rows']],['EXTRA','0001'])
         p=batch.prepare(self.f.path,[d]);self.assertEqual(p['plans'][0]['payload']['extra'],['EXTRA'])
-    def test_only_current_new_products_can_be_protected_in_both_export_modes(self):
+    def test_all_three_tables_and_workbook_structure_protected_in_both_modes(self):
+        import new_product_focus as focus
         order=self.f.repo.get(wr.today(),'T')
+        r=order['payload']['result']
+        for sku in ('0002','0003'):
+            r['rows'].append({**r['rows'][0],'E':sku,'H':0,'I':0,'J':0,'K':0,'L':0,'N':0})
+        profile=focus.empty(order['day'][:7]);profile['items']=[dict(sku='0003',name='当月测试品',focused=True)]
+        profile['revision']=focus.revision(profile);order['payload']['new_focus']=profile
         original_rows=None
         for in_memory in (True,False):
             for editable in (False,True):
@@ -47,14 +45,19 @@ class Identity(unittest.TestCase):
                 resources.description.return_value='隔离验收'
                 ne.export(order,self.path,warehouse='河北仓',resources=resources,monthly_new_sheet_editable=editable)
                 with self.subTest(in_memory=in_memory,editable=editable),closing(openpyxl.load_workbook(self.path)) as book:
-                    self.assertEqual(book.active.title, ne.SHEETS[-1])
-                    self.assertFalse(book.security.lockStructure)
-                    self.assertEqual([ws.title for ws in book if ws.protection.sheet],[] if editable else ['本月新品'])
-                    current=book['本月新品']
-                    self.assertEqual(bool(current.protection.password),not editable)
-                    self.assertTrue(current['Q1'].protection.locked)
-                    self.assertFalse(current.protection.selectLockedCells)
-                    self.assertIn('门店可修改' if editable else '只读',current['Q1'].comment.text)
+                    self.assertEqual(book.active.title, ne.SHEETS[0])
+                    self.assertTrue(book.security.lockStructure and book.security.workbookPassword)
+                    self.assertEqual(book.custom_doc_props['本月新品可编辑'].value,'否')
+                    self.assertEqual([ws.title for ws in book if ws.protection.sheet],ne.SHEETS)
+                    for name in ne.SHEETS:
+                        sheet=book[name]
+                        self.assertEqual(sheet.max_row,2)
+                        self.assertTrue(sheet.protection.password)
+                        for r in sheet.iter_rows(min_row=1,max_row=3,min_col=1,max_col=22):
+                            for c in r:
+                                self.assertEqual(c.protection.locked,not (name!='本月新品' and c.coordinate=='Q2'),
+                                                 (name,c.coordinate))
+                    self.assertIn('只读',book['本月新品']['Q1'].comment.text)
                     self.assertIn('门店可修改',book[ne.SHEETS[-1]]['Q1'].comment.text)
                     rows={ws.title:list(ws.values) for ws in book}
                     if original_rows is None:original_rows=rows
@@ -86,7 +89,11 @@ class Identity(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'校验失败'):io.inspect([self.path])
     def test_return_export_preserves_metadata_and_no_number_column(self):
         import lifecycle_exports as ex
-        self.f.save();folder=self.f.root/'returns';folder.mkdir();result=ex.export_returns(self.f.path,[self.f.view()],folder,'combined',lambda _:None,None)
+        self.f.save()
+        view=self.f.view();doc=view['documents']['return']
+        view['version']=(doc['version'],doc['digest'])
+        folder=self.f.root/'returns';folder.mkdir()
+        result=ex.export_returns(self.f.path,[view],folder,'combined',lambda _:None,None)
         self.assertIsNone(result['error']);self.path=Path(result['files'][0])
         with closing(openpyxl.load_workbook(self.path,read_only=True)) as book:
             self.assertFalse(book.security.lockStructure)

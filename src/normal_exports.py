@@ -3,7 +3,7 @@ import os,re,tempfile
 from pathlib import Path
 from secrets import token_hex
 from openpyxl import Workbook
-from openpyxl.styles import Font,Color
+from openpyxl.styles import Font,Color,Protection
 from openpyxl.comments import Comment
 from openpyxl.packaging.custom import StringProperty
 import result_semantics as sem
@@ -20,12 +20,12 @@ AUDIT_HEADERS=['补货单号','决策理由']
 MERCHANT_AUDIT_HEADERS=['决策理由']
 SHEETS=list(sem.SIGNED_GROUPS)
 TEMPLATE_SHA256='1cc7a8e9f99fec764d17286c6b0a028a7ea79416add7178a64e91512f311f7c6'
-FORMAT_VERSION='merchant-signing-1'
+FORMAT_VERSION='merchant-signing-2'
 
 
-def output_profile(order, editable):
+def output_profile(order):
     return {'format_version': FORMAT_VERSION, 'template_sha256': TEMPLATE_SHA256,
-            'monthly_new_sheet_editable': bool(editable),
+            'monthly_new_sheet_editable': False,
             'revision_state': '历史修订' if order['revision'] != order['current_revision'] else '当前修订'}
 
 
@@ -86,8 +86,8 @@ class _ExportPressure(Exception):
     pass
 
 
-def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,monthly_new_sheet_editable,streamed,
-                    *, return_book=False):
+def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,streamed,
+                    *, issued=True, return_book=False):
     from engine import checkpoint
     from xlsx_exports import stream_book
     owner=stream_book() if streamed else closing(Workbook())
@@ -95,14 +95,18 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,month
     remaining=sum(len(rows)+1 for rows in grouped.values())*len(HEADERS+MERCHANT_AUDIT_HEADERS)
     with owner as wb:
         styles={}
+        unlocked=Protection(locked=False)
         if not streamed:wb.remove(wb.active)
-        edit_note=('各业务表的Q列可供门店调整。' if monthly_new_sheet_editable
-                   else '「本月新品」供查看，其他业务表的Q列可供门店调整。')
+        if issued:
+            wb.security.lockStructure=True
+            wb.security.set_workbook_password(token_hex(7))
+        edit_note='「本月新品」供查看，其他两张业务表只开放商品行的 Q 列。'
         wb.properties.title=order['number']+' '+rev;wb.properties.subject='内部签发建议，非实际采购订单'
         wb.properties.description='仅中心仓商品。'+edit_note+'数量为库存单位，价格为基本售价。'
         for key,value in [('补货单号',order['number']),('修订',rev),('模板SHA256',TEMPLATE_SHA256),('版本状态','历史修订' if historical else '当前修订')]:wb.custom_doc_props.append(StringProperty(name=key,value=value))
-        for key,value in [('签发输出格式',FORMAT_VERSION),('本月新品可编辑','是' if monthly_new_sheet_editable else '否')]:
-            wb.custom_doc_props.append(StringProperty(name=key,value=value))
+        if issued:
+            for key,value in [('签发输出格式',FORMAT_VERSION),('本月新品可编辑','否')]:
+                wb.custom_doc_props.append(StringProperty(name=key,value=value))
         if warehouse:
             parent=order['parent_number']
             for key,value in [('门店正常单号',parent),('供货仓',warehouse)]:wb.custom_doc_props.append(StringProperty(name=key,value=value))
@@ -111,24 +115,28 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,month
             ep.rows(progress,name,0,len(rows));ws=wb.create_sheet(name);ws.sheet_format.defaultColWidth=9;ws.sheet_format.defaultRowHeight=13.5
             if name == detail_sheet:
                 wb.active = ws
-            readonly_sheet=name=='本月新品' and not monthly_new_sheet_editable
-            if readonly_sheet:
-                ws.protection.set_password(token_hex(16))
+            readonly_sheet=name=='本月新品'
+            if issued or readonly_sheet:
+                ws.protection.set_password(token_hex(7))
+                ws.protection.objects=True
+                ws.protection.scenarios=True
             ws.oddHeader.center.text=order['number']+' '+rev+(' 历史修订' if historical else '')
             ws.column_dimensions['P'].width=12;ws.column_dimensions['R'].width=14;ws.column_dimensions['U'].width=14
             ws.print_options.horizontalCentered=False
-            def append(values,rn,comments=None):
+            def append(values,rn,comments=None,*,edit_quantity=False):
                 cells=[]
                 for col,value in enumerate(values,1):
                     cell=WriteOnlyCell(ws,value) if streamed else ws.cell(rn,col,value)
                     number_format=('0.00' if col==16 else '@') if rn>1 and col in (16,18) else None
                     # Binding a date/time may already have set a number format.
                     # Preserve that base style, and never share IDs across books.
-                    key=(tuple(cell._style) if cell._style is not None else None,number_format)
+                    editable=edit_quantity and col==17
+                    key=(tuple(cell._style) if cell._style is not None else None,number_format,editable)
                     cached=styles.get(key)
                     if cached is None:
                         cell.font=font
                         if number_format is not None:cell.number_format=number_format
+                        if editable:cell.protection=unlocked
                         styles[key]=cell._style
                     else:cell._style=cached  # Complete arrays are read-only after caching.
                     if isinstance(value,str):cell.data_type='s'
@@ -146,7 +154,10 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,month
                 reason=sem.exclusion_reason(d);status=d.get('AT')
                 if status=='未提供（不作为数量拦截）':status='未提供'
                 visible=[d.get(k) for k in 'A B C D E F G H I J K L M N'.split()]+[d.get('BD'),d.get('V'),qty,status,d.get('AU'),d.get('AV')]
-                append(visible+[decision(d)],rn,{17:sem.explanation(d)} if reason or qty==0 else None)
+                sku=d.get('E')
+                edit_quantity=issued and not readonly_sheet and sku is not None and bool(str(sku).strip())
+                append(visible+[decision(d)],rn,{17:sem.explanation(d)} if reason or qty==0 else None,
+                       edit_quantity=edit_quantity)
                 remaining-=len(HEADERS+MERCHANT_AUDIT_HEADERS)
                 if (rn-1)%500==0:
                     ep.rows(progress,name,rn-1,len(rows))
@@ -178,12 +189,14 @@ def returned_template(order, warehouse, progress, cancel):
     child = {**order, 'parent_number': order['number'], 'number': child_number(order['number'], warehouse)}
     try:
         return _write_workbook(child, grouped, None, cancel, progress, warehouse, resources,
-                               False, False, return_book=True)
+                               False, issued=False, return_book=True)
     except (_ExportPressure, MemoryError):
         return None
 
 
-def export(order,path,cancel=None,progress=lambda s:None,*,warehouse=None,resources=None,monthly_new_sheet_editable=False):
+def export(order,path,cancel=None,progress=lambda s:None,*,warehouse=None,resources=None,
+           monthly_new_sheet_editable=False,_lifecycle_template=False):
+    # Keep accepting the legacy option from saved tasks. The issued format is fixed.
     from engine import checkpoint
     path=Path(path);checkpoint(cancel);result=order['payload']['result'];profile=order['payload'].get('new_focus');focus.require_for(profile,order['day'],[result])
     if warehouse:
@@ -200,7 +213,8 @@ def export(order,path,cancel=None,progress=lambda s:None,*,warehouse=None,resour
         while True:
             progress('导出资源自适应：'+('逐行写入' if streamed else '内存写入')+'；'+resources.description())
             retry=False
-            try:identities=_write_workbook(order,grouped,temp,cancel,progress,warehouse,resources,monthly_new_sheet_editable,streamed)
+            try:identities=_write_workbook(order,grouped,temp,cancel,progress,warehouse,resources,streamed,
+                                           issued=not _lifecycle_template)
             except (_ExportPressure,MemoryError) as exc:
                 if streamed:raise
                 if isinstance(exc,MemoryError):resources.emergency()
