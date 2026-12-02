@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton, Q
 
 import batch_service
 import result_semantics as sem
-from new_product_sources import STATIC, DYNAMIC, HISTORY
+from new_product_sources import STATIC, DYNAMIC, HISTORY, load_manual_defaults
 from version_info import diagnostic
 
 SD, HB = '山东仓', '河北仓'
@@ -125,6 +125,8 @@ def start_smoke(app, win, args):
             combo=win.source_selectors[wh];combo.setFocus()
             QTest.keyClick(combo,Qt.Key.Key_Home if mode==STATIC else Qt.Key.Key_End)
             check(combo.currentData()==mode,wh+' '+combo.currentText())
+    def shown_modes():
+        return {w:win.source_selectors[w].currentData() for w in (SD,HB)}
     def run_calculation():
         click(win.nav[1]);click(win.calculate_btn)
         wait(lambda:win.worker is None,'等待门店计算')
@@ -143,6 +145,16 @@ def start_smoke(app, win, args):
         return stores
     def prepare():
         click(win.top_nav[1]);click(win.nav[0])
+        check(shown_modes()=={SD:DYNAMIC,HB:DYNAMIC},'没有保存默认时，两仓全商品档案初始采用动态识别')
+        modes(STATIC,STATIC);modes(STATIC,DYNAMIC)
+        expected={SD:STATIC,HB:DYNAMIC}
+        check(load_manual_defaults(win.repository.folder)==expected and not win.job_dirty,
+              '分仓选择立即保存，无需保存草稿')
+        click(win.top_nav[0]);click(win.top_nav[1]);click(win.nav[0])
+        check(shown_modes()==expected,'返回首页再进入准备数据，山东静态、河北动态')
+        click(win.new_job_btn)
+        check(shown_modes()==expected,'新建今日草稿仍采用手工默认')
+        shot(win,'新建后分仓默认')
         import_file(win.focus_import_btn,'运营清单V1.xlsx',lambda:win.offered_focus and win.offered_focus['name']=='运营清单V1')
         modes(STATIC,STATIC);shot(win,'双仓静态')
         drop(win.sales,'三店补货建议.xlsx')
@@ -184,11 +196,21 @@ def start_smoke(app, win, args):
         old=win.catalogs[HB]['revision']
         import_file(win.catalog_buttons[HB],'河北仓全商品档案V2.xlsx',lambda:win.catalogs[HB]['revision']!=old)
         shot(win,'新名单新仓档');check(not win.input_dirty,'更新默认资料后原作业仍可续作')
+        modes(DYNAMIC,STATIC)
+        check(load_manual_defaults(win.repository.folder)=={SD:DYNAMIC,HB:STATIC},'退出前两仓改选立即写入默认')
     def resume():
         original=json.loads((evidence/'原任务.json').read_text('utf8'))
+        click(win.top_nav[1]);click(win.nav[0])
+        defaults={SD:DYNAMIC,HB:STATIC}
+        check(shown_modes()==defaults,'退出软件重开后，仍采用各仓上次选择')
+        shot(win,'退出重开后的默认')
+        click(win.top_nav[0])
         click(button(win,'继续已保存的今日草稿'))
         wait(lambda:win.loaded and win.worker is None,'重开保存草稿')
-        click(win.nav[0]);modes(DYNAMIC,STATIC)
+        click(win.nav[0])
+        check(shown_modes()=={SD:STATIC,HB:DYNAMIC} and load_manual_defaults(win.repository.folder)==defaults,
+              '旧草稿恢复原来的来源选择，手工默认仍为退出前的新选择')
+        modes(DYNAMIC,STATIC)
         click(win.nav[2])
         check(all(win.states[s]['state']=='已停止' for s in STORES),'重开后原批仍有三店可续作')
         for store in STORES:

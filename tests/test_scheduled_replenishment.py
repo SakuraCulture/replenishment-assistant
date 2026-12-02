@@ -195,9 +195,12 @@ class ExecutionTests(unittest.TestCase):
         r=self.repo.manual(self.s);se.Runner(self.repo,self.backend,self.root).execute(r['id']);return self.repo.get(r['id'])
     def test_explicit_static_requires_a_confirmed_list_before_platform_work(self):
         import new_product_focus
+        from new_product_sources import DYNAMIC, STATIC, save_manual_default
 
         day = '2026-11-04'
-        modes = {'山东仓': 'static', '河北仓': 'dynamic'}
+        save_manual_default(self.root, '山东仓', DYNAMIC)
+        save_manual_default(self.root, '河北仓', STATIC)
+        modes = {'山东仓': STATIC, '河北仓': DYNAMIC}
         self.s['new_product_modes'] = modes
         run = self.run_one()
         self.assertEqual(run['state'], 'REVIEW')

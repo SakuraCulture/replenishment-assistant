@@ -1,5 +1,7 @@
 """Warehouse choices and immutable lists used by a daily replenishment calculation."""
+import json
 from datetime import date
+from pathlib import Path
 
 from app_defaults import WAREHOUSES
 import new_product_focus as focus
@@ -11,6 +13,30 @@ DYNAMIC = 'dynamic'
 LABELS = {STATIC: '静态清单', DYNAMIC: '动态识别'}
 RULE = 'daily-new-product-source-v1'
 HISTORY = '当时新品清单'
+MANUAL_DEFAULTS_FILE = 'new_product_defaults.json'
+
+
+def load_manual_defaults(folder):
+    path = Path(folder) / MANUAL_DEFAULTS_FILE
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {}
+    modes = data.get('modes') if isinstance(data, dict) and data.get('schema') == 1 else None
+    if not isinstance(modes, dict) or any(wh not in WAREHOUSES or mode not in (STATIC, DYNAMIC)
+                                         for wh, mode in modes.items()):
+        raise ValueError('手工新品来源设置格式无效')
+    return modes
+
+
+def save_manual_default(folder, warehouse, mode):
+    if warehouse not in WAREHOUSES or mode not in (STATIC, DYNAMIC):
+        raise ValueError('请选择该供货仓的有效新品来源')
+    modes = load_manual_defaults(folder)
+    if modes.get(warehouse) != mode:
+        from priority_list import atomic_json
+        modes[warehouse] = mode
+        atomic_json(Path(folder) / MANUAL_DEFAULTS_FILE, {'schema': 1, 'modes': modes})
 
 
 def default_mode(catalog, profile):

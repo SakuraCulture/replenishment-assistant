@@ -1,4 +1,5 @@
 import copy
+import tempfile
 import unittest
 
 import new_product_sources as sources
@@ -73,3 +74,16 @@ class NewProductSources(unittest.TestCase):
         self.assertNotIn('old',saved['warehouses'][HB]['members'])
         self.assertIn('old',updated['warehouses'][HB]['members'])
         self.assertEqual(self.context,saved)
+
+    def test_manual_defaults_persist_each_warehouse_independently(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(sources.load_manual_defaults(folder), {})
+            sources.save_manual_default(folder, SD, sources.STATIC)
+            self.assertEqual(sources.load_manual_defaults(folder), {SD:sources.STATIC})
+            sources.save_manual_default(folder, HB, sources.DYNAMIC)
+            persisted = sources.load_manual_defaults(folder)
+            self.assertEqual(persisted, {SD:sources.STATIC, HB:sources.DYNAMIC})
+            sources.save_manual_default(folder, SD, sources.DYNAMIC)
+            ctx = sources.freeze(DAY, persisted, self.profile, self.catalogs)
+            self.assertEqual(ctx, self.context)
+            self.assertEqual(sources.load_manual_defaults(folder), {SD:sources.DYNAMIC, HB:sources.DYNAMIC})

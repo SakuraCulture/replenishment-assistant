@@ -45,6 +45,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.focus_repository=focus.Repository(self.repository.folder)
         try:self.offered_focus=self.focus_repository.load()
         except Exception as exc:self.status.setText("新品关注清单未加载，请重新导入："+str(exc))
+        self.load_source_defaults()
         work=self.takeCentralWidget();root=QWidget();v=QVBoxLayout(root);v.setContentsMargins(8,6,8,6);nav=QHBoxLayout();self.top_nav=[]
         for i,title in enumerate(['首页','工作页','订单管理']):
             b=button(title,lambda checked=False,n=i:self.show_section(n));self.top_nav.append(b);nav.addWidget(b)
@@ -77,11 +78,11 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.mode.addItems(['动销补货','新品候选','新品推荐','缺货恢复及其他','在途衔接风险'])
         self.save_job_btn.setText('保存草稿');self.history_btn.setText('草稿记录');self.batch_export.setText('导出本批内部明细');self.export_all.setText('导出本店全量内部明细');self.export_filtered.setText('导出筛选内部明细')
         self.source_selectors={}
-        sources=QHBoxLayout();sources.addWidget(label('本次新品来源','section'))
+        sources=QHBoxLayout();sources.addWidget(label('手工新品来源（自动保存）','section'))
         for wh in product_sources.WAREHOUSES:
-            selector=QComboBox();selector.setObjectName('newProductSource'+wh)
+            selector=QComboBox();selector.setObjectName('newProductSource'+wh);selector.setAccessibleName(wh+'手工新品来源')
             for mode,title in product_sources.LABELS.items():selector.addItem(title,mode)
-            selector.currentIndexChanged.connect(lambda _,w=wh:self.change_source(w))
+            selector.activated.connect(lambda _,w=wh:self.change_source(w))
             self.source_selectors[wh]=selector
             sources.addWidget(label(wh));sources.addWidget(selector)
         self.new_product_layout.addLayout(sources)
@@ -161,6 +162,14 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         except Exception as exc:self.failed('副本未生成：'+str(exc));return
         QMessageBox.information(self,'备份已生成','已校验并保存：'+receipt['path']+'\n原数据库未改变。此文件是当前格式的主数据库备份，外部原件和浏览器登录状态需另外保管。')
 
+    def load_source_defaults(self):
+        self.source_defaults_error = ''
+        try:
+            self.source_modes = product_sources.load_manual_defaults(self.repository.folder)
+        except (OSError, ValueError) as exc:
+            self.source_modes = {}
+            self.source_defaults_error = '手工新品来源默认设置读取失败。' + str(exc)
+
     def refresh_focus(self):
         if not hasattr(self,'focus_label'):return
         p=self.offered_focus
@@ -168,12 +177,27 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             mode=self.source_modes.get(wh,product_sources.default_mode(self.catalogs.get(wh),p))
             with QSignalBlocker(selector):selector.setCurrentIndex(selector.findData(mode))
         text=(f"{p['name']} · {len(focus.members(p))} 款 · 版本 {p['revision'][:12]}" if p else '尚未确认')
-        self.focus_label.setText('两仓共用运营静态清单 · '+text+'\n选择和换表在新计算或明确重算时生效。续作沿用原清单。')
-        self.focus_label.setToolTip('新计算或明确重算时采用所选来源。原任务续作用冻结清单。'+('\n'+p['revision'] if p else ''))
+        note = '新算或重算采用所选来源，续作沿用原清单。定时补货在各自安排中设置。'
+        if self.source_defaults_error:
+            note += '\n' + self.source_defaults_error
+        self.focus_label.setText('两仓共用运营静态清单 · '+text+'\n'+note)
+        self.focus_label.setToolTip(note+('\n'+p['revision'] if p else ''))
 
     def change_source(self,wh):
-        self.source_modes[wh]=self.source_selectors[wh].currentData()
-        self.touch();self.selection_changed()
+        mode = self.source_selectors[wh].currentData()
+        try:
+            product_sources.save_manual_default(self.repository.folder, wh, mode)
+        except (OSError, ValueError) as exc:
+            self.refresh_focus()
+            self.failed(wh+'手工新品来源未保存。'+str(exc))
+            return
+        self.source_modes[wh] = mode
+        if self.source_defaults_error:
+            self.source_defaults_error = ''
+            self.refresh_focus()
+        if self.loaded:
+            self.selection_changed()
+        self.status.setText(wh+'手工新品来源已保存为「'+product_sources.LABELS[mode]+'」。')
 
     def source_context(self,catalogs):
         modes={w:combo.currentData() for w,combo in self.source_selectors.items()}
@@ -422,7 +446,9 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
 
     def reset_job(self):
         self._review_amounts_cache={};self._risk_counts={}
-        self.new_focus=None;self.source_modes={};self.new_bases={};self.preissue_drafts={};self.execution_warehouses={};self.warehouse_deletion_generations={};super().reset_job()
+        self.new_focus=None;self.new_bases={};self.preissue_drafts={};self.execution_warehouses={};self.warehouse_deletion_generations={}
+        self.load_source_defaults()
+        super().reset_job()
         self.set_rows([],False)
         try:self.offered_focus=self.focus_repository.load()
         except Exception as exc:self.offered_focus=None;self.status.setText("新品关注清单未加载："+str(exc))
