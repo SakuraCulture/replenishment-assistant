@@ -79,7 +79,7 @@ class Identity(unittest.TestCase):
                             for c in r:
                                 editable_cell=c.coordinate=='V2' or name!='本月新品' and c.coordinate=='Q2'
                                 self.assertEqual(c.protection.locked,not editable_cell,(name,c.coordinate))
-                    self.assertIn('只读',book['本月新品']['Q1'].comment.text)
+                    self.assertIn('A–U 列供查看',book['本月新品']['Q1'].comment.text)
                     self.assertIn('门店可修改',book[ne.SHEETS[-1]]['Q1'].comment.text)
                     rows={ws.title:list(ws.values) for ws in book}
                     if original_rows is None:original_rows=rows

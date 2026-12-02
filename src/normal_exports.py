@@ -197,7 +197,7 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
                 if streamed:ws.append(cells)
             append(headers,1,{
                 1:order['number']+' '+rev+'；业务日期 '+order['day']+'；'+('历史修订' if historical else '当前修订'),
-                17:('签发执行数量（库存单位）。本页只读。未选择或预算未安排的新品为0。'
+                17:('签发执行数量（库存单位）。本月新品的 A–U 列供查看。未选择或预算未安排的新品为0。'
                     if readonly_sheet else '签发执行数量（库存单位）；未选择或预算未安排的新品为0。门店可修改本列，原签发建议保存在应用历史归档。箱规品请填写箱规倍数。'),
                 16:'取商品资料基本售价；缺价保持空白或待核，不补造0。'})
             remaining-=len(headers)

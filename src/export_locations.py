@@ -43,7 +43,7 @@ class ExportSettingsDialog(QDialog):
         row=QHBoxLayout(); row.addWidget(button('使用系统文档目录',lambda:self.directory.setText(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)))); row.addStretch(); v.addLayout(row)
         v.addWidget(label('适用于确认单、内部明细、归档、生命周期、原件和模板。每次仍可临时改选；临时选择不会修改默认值。','muted'))
         v.addWidget(label('加盟商签发单','section'))
-        v.addWidget(label('正式签发单及历史补导的「本月新品」只读。往期新品和动销补货清单可编辑商品行的 Q 列。','muted'))
+        v.addWidget(label('本月新品的 A–U 列供查看。往期新品和动销补货清单的 Q 列商品行可填写数量。三张表都能筛选和调整列宽，可在 V 列标记，W 列起自算。','muted'))
         v.addWidget(label('配置文件存储位置（随本机资料保留，升级程序后继续使用）'))
         self.location=QLineEdit(str(self.path)); self.location.setReadOnly(True); v.addWidget(self.location)
         row=QHBoxLayout(); row.addWidget(button('复制配置文件位置',lambda:QApplication.clipboard().setText(str(self.path)))); row.addWidget(button('打开配置文件夹',self.open_config_folder)); row.addStretch(); v.addLayout(row)
