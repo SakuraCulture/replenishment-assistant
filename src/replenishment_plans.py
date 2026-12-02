@@ -4,6 +4,7 @@ from contextlib import closing
 import parameter_schema as schema
 import system_standard,restock_policy
 from work_repository import Conflict,now,dumps
+from workbench_writer import transaction
 
 def complete(config):
     # Existing schema already requires all common fields; only explicitly optional
@@ -61,8 +62,8 @@ class Repository:
         if not prepared:
             return []
         backup_before_write(self.path,lambda _:None)
-        with closing(sqlite3.connect(self.path,timeout=10)) as db,db:
-            db.execute('BEGIN IMMEDIATE');self.schema(db)
+        with transaction(self.path) as db:
+            self.schema(db)
             data = read(db) if expected_snapshot is not None or any(v.get('parameter_mode') == MODE for v, _ in prepared) else None
             check(data, expected_snapshot)
             for value, expected in prepared:
@@ -80,8 +81,8 @@ class Repository:
     def delete(self,expected):
         from storage_chunks import backup_before_write
         backup_before_write(self.path,lambda _:None)
-        with closing(sqlite3.connect(self.path,timeout=10)) as db,db:
-            db.execute('BEGIN IMMEDIATE');self.schema(db);self.check(db,expected)
+        with transaction(self.path) as db:
+            self.schema(db);self.check(db,expected)
             db.execute('DELETE FROM replenishment_plans WHERE id=?',(expected['id'],));self.event(db,'删除',expected,None)
     @staticmethod
     def schema(db):

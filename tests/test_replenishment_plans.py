@@ -1,4 +1,5 @@
-import copy,os,sys,tempfile,unittest
+import copy,os,sqlite3,sys,tempfile,unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
@@ -10,6 +11,53 @@ def value():return {'name':'合成线路','note':'合成测试','stores':[{'code
 class Plans(unittest.TestCase):
     def setUp(self):self.tmp=tempfile.TemporaryDirectory();self.work=wr.Repository(Path(self.tmp.name));self.repo=p.Repository(self.work.path)
     def tearDown(self):self.tmp.cleanup()
+
+    def protect(self, version=1):
+        with closing(sqlite3.connect(self.work.path)) as db,db:
+            self.repo.schema(db)
+            db.execute('CREATE TABLE host_format(version INTEGER PRIMARY KEY)')
+            db.execute('INSERT INTO host_format VALUES(?)',(version,))
+            for table,action in (('replenishment_plans','INSERT'),('replenishment_plans','UPDATE'),
+                                 ('replenishment_plans','DELETE'),('replenishment_plan_events','INSERT')):
+                db.execute(f"CREATE TRIGGER guard_{table}_{action} BEFORE {action} ON {table} "
+                           "WHEN host_writer_version()<>1 BEGIN SELECT RAISE(ABORT,'unsupported writer'); END")
+
+    def events(self):
+        with closing(self.work.connect()) as db:
+            return [action for action, in db.execute('SELECT action FROM replenishment_plan_events ORDER BY id')]
+
+    def test_protected_save_batch_update_and_delete_include_audit_events(self):
+        from parameter_presets import MODE, snapshot
+        self.protect()
+        created = p.persist(self.work.path,{**value(),'parameter_mode':MODE})
+        updated, added = self.repo.save_batch([
+            ({**created,'note':'改过的预案'},created),
+            ({**value(),'name':'第二个预案','parameter_mode':MODE},None),
+        ],expected_snapshot=snapshot(self.work))
+        self.assertEqual((updated['id'],updated['revision'],updated['note']),(created['id'],2,'改过的预案'))
+        self.repo.delete(added)
+        self.assertEqual(self.repo.list(),[updated])
+        self.assertEqual(self.events(),['保存','批量导入','批量导入','删除'])
+
+    def test_protected_save_rolls_back_when_audit_event_fails(self):
+        self.protect()
+        original = self.repo.save(value())
+        with closing(self.work.writer()) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute("CREATE TRIGGER reject_audit BEFORE INSERT ON replenishment_plan_events "
+                       "BEGIN SELECT RAISE(ABORT,'audit write failed'); END")
+        with self.assertRaisesRegex(sqlite3.IntegrityError,'audit write failed'):
+            self.repo.save({**original,'name':'未提交的修改'},original)
+        self.assertEqual(self.repo.list(),[original])
+        self.assertEqual(self.events(),['保存'])
+
+    def test_incompatible_host_format_rejects_plan_save(self):
+        self.protect(version=77)
+        with self.assertRaisesRegex(wr.Conflict,'资料格式超出'):
+            self.repo.save(value())
+        self.assertEqual(self.repo.list(),[])
+        self.assertEqual(self.events(),[])
+
     def test_values_owned_ordered_and_no_route_budget(self):
         v=value();saved=self.repo.save(v);v['config']['warehouses']['山东仓']=[99,1]
         self.assertNotEqual(self.repo.list()[0]['config'],v['config']);self.assertEqual([i['code'] for i in saved['stores']],['B','A','C'])
