@@ -4,7 +4,6 @@ The source package is already verified by order_migration.prepare. No live
 business file is edited here: a recoverable same-volume directory handoff
 publishes the fully verified copy and retains the complete old root.
 """
-import sqlite3
 from contextlib import ExitStack,closing,contextmanager
 from pathlib import Path
 from application_reset import _exclusive,_check_other_processes
@@ -13,6 +12,7 @@ import order_migration as migration
 from migration_paths import io_path
 from order_migration_browsers import copy_local_tree, require_closed
 from io_stages import stage as measure
+import workbench_writer
 
 
 def prepare(root,package,progress=lambda _:None,cancel=None):
@@ -34,11 +34,10 @@ def _clone(root,new,progress):
             if path.relative_to(root_io).as_posix() in excluded:result.append(name)
         return result
     with ExitStack() as locks:
-        try:
-            for name in databases:
-                db=locks.enter_context(closing(sqlite3.connect((root/name).as_uri()+'?mode=rw',uri=True,timeout=.3,isolation_level=None)))
+        for name in databases:
+            with migration.database_phase(name,'核对本机写入锁及格式'):
+                db=locks.enter_context(closing(workbench_writer.connect(root/name,timeout=.3,**migration.writer_options(name))))
                 db.execute('BEGIN IMMEDIATE')
-        except sqlite3.DatabaseError as exc:raise ValueError('本机订单或关联任务仍被写入，未合并；请安全结束原任务后重试') from exc
         progress('复制本机资料至独立合并副本；原目录保持')
         with measure('migration.apply.copy_local'):
             copy_local_tree(root,new,ignore=ignore)
@@ -52,6 +51,7 @@ def apply(plan):
     root=migration.checked_plan(plan);stage=Path(plan['stage']);new=Path(plan['new']);backup=Path(plan['backup'])
     if plan.get('mode')!='merge' or not isinstance(plan.get('merge_report'),dict):raise ValueError('合并预览凭据缺失，未写入资料')
     if not stage.is_dir() or new.exists() or backup.exists():raise ValueError('合并工作目录已变化，原资料保持')
+    migration.check_database_formats(root,phase='复核本机合并资料库格式')
     with measure('migration.apply.revalidate'):migration.verify_stage(stage,plan['manifest']['entries'])
     from migration_status import record,reporter
     from order_merge import merge

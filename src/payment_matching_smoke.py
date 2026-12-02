@@ -7,6 +7,9 @@ from PySide6.QtCore import QTimer,QEventLoop,Qt
 from version_info import diagnostic
 
 def start_smoke(app,win,args):
+    if args[1:]==['aliases']:
+        start_alias_smoke(app,win,Path(args[0]).resolve())
+        return
     if args[1:]==['scope-91']:
         start_scoped_smoke(app,win,Path(args[0]).resolve())
         return
@@ -118,6 +121,69 @@ def start_smoke(app,win,args):
         if dialog:dialog.close();dialog.deleteLater()
         app.exit(0 if result['passed'] else 1)
     QTimer.singleShot(300,execute)
+
+
+def start_alias_smoke(app,win,out):
+    import os
+    from PySide6.QtWidgets import QApplication,QDialog,QLabel,QMessageBox,QPushButton,QTableWidget
+    from lifecycle_batch_ui import BatchImport
+
+    marker=json.loads((out/'synthetic.json').read_text('utf-8'))
+    path=win.work_repository.path.resolve()
+    if (marker.get('synthetic') is not True or marker.get('live_platform') is not False
+            or path!=out/'settings/workbench.sqlite3' or Path(os.environ['REPLENISHMENT_DATA_DIR']).resolve()!=path.parent):
+        raise ValueError('Only isolated payment-alias acceptance data is allowed')
+    win.auto_check.stop()
+    win.jst_generator.timer.stop();win.jst_generator.stopped=True
+    win.aoxiang_workflows.timer.stop();win.aoxiang_workflows.stopping=True
+    win.browser_status.paused=True;win.browser_status.timer.stop();win.browser_status.initial.stop()
+    result={**diagnostic(),'passed':False,'frozen_exe':bool(getattr(sys,'frozen',False))}
+    expected=marker.get('alias_error') or '所选门店对应已解除'
+    expected_rows=1 if marker.get('alias_error') else 0
+    started=time.monotonic()
+    selected=False
+    timer=QTimer(app,interval=25)
+
+    def tick():
+        nonlocal selected
+        box=QApplication.activeModalWidget()
+        try:
+            if time.monotonic()-started>25:raise TimeoutError('Alias editor did not complete')
+            if isinstance(box,QMessageBox) and box.windowTitle()=='解除所选门店对应':
+                box.button(QMessageBox.StandardButton.Yes).click()
+            elif isinstance(box,QDialog) and box.windowTitle()=='已确认付款来源门店对应':
+                table=box.findChild(QTableWidget)
+                if not selected:
+                    if table.rowCount()!=1:raise AssertionError('Isolated alias row missing')
+                    table.selectRow(0)
+                    selected=True
+                    remove=next(b for b in box.findChildren(QPushButton) if b.text()=='解除所选门店名称对应')
+                    QTimer.singleShot(0,box,remove.click)
+                else:
+                    text=next((label.text() for label in box.findChildren(QLabel) if expected in label.text()),None)
+                    if text is not None:
+                        if table.rowCount()!=expected_rows:raise AssertionError('Unexpected UI alias row count')
+                        if not box.grab().save(str(out/'解除门店对应.png')):raise AssertionError('Missing UI screenshot')
+                        result.update(passed=True,note=text,remaining=table.rowCount())
+                        timer.stop();box.accept()
+        except BaseException:
+            result['error']=traceback.format_exc()
+            timer.stop()
+            if isinstance(box,QDialog):box.reject()
+
+    def execute():
+        dialog=BatchImport(win,win,'payment')
+        dialog.show()
+        action=next(b for b in dialog.findChildren(QPushButton) if b.text()=='维护已确认门店对应')
+        timer.start()
+        action.click()
+        timer.stop()
+        dialog.close()
+        (out/'alias-ui.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),'utf-8')
+        win._discard_close=True;win.close()
+
+    timer.timeout.connect(tick)
+    QTimer.singleShot(250,win,execute)
 
 
 def start_scoped_smoke(app,win,out):

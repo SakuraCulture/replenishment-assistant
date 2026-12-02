@@ -4,13 +4,39 @@ from pathlib import Path
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication,QMessageBox,QPushButton,QFileDialog,QDialog
 
+
+def isolate_process_probe(out,win,marker):
+    """The legacy machine-wide probe cannot distinguish disposable QA roots."""
+    if marker.get('isolated_writer_qa') is not True:return False
+    if (Path(os.environ['LOCALAPPDATA']).resolve()!=out/'local'
+            or Path(os.environ['APPDATA']).resolve()!=out/'roaming'
+            or win.work_repository.path.resolve()!=out/'settings/workbench.sqlite3'):
+        raise ValueError('Isolated migration acceptance needs its own app profiles and database')
+    import application_reset
+    import order_merge_migration
+    from application_runtime import current
+    original=application_reset._check_other_processes
+
+    def check():
+        request=current().request
+        if not request or Path(request['root']).resolve()!=out/'settings':
+            original()
+    # Per-directory instance and SQLite locks still run during actual handoff.
+    application_reset._check_other_processes=check
+    order_merge_migration._check_other_processes=check
+    return True
+
+
 def start_smoke(app,win,args):
     out=Path(args[0]).resolve();case=args[1];marker=json.loads((out/'synthetic.json').read_text('utf-8'))
     if marker.get('synthetic') is not True or marker.get('live_platform') is not False or Path(os.environ.get('REPLENISHMENT_DATA_DIR','')).resolve()!=out/'settings':raise ValueError('Only marked isolated migration data allowed')
     def emit(event,**values):
         with (out/(case+'-events.jsonl')).open('a',encoding='utf-8') as f:f.write(json.dumps({'event':event,**values},ensure_ascii=False)+'\n');f.flush();os.fsync(f.fileno())
     from application_runtime import current
-    runtime=current();emit('setup',case=case,root=str(win.repository.folder))
+    from version_info import diagnostic
+    runtime=current();emit('setup',case=case,root=str(win.repository.folder),
+                           frozen_exe=bool(getattr(__import__('sys'),'frozen',False)),version=diagnostic(),
+                           isolated_process_probe=isolate_process_probe(out,win,marker))
     if case.startswith('hold'):(out/'hold-ready').write_text(str(os.getpid()),'utf-8')
     win.auto_check.stop();win.jst_generator.stopped=True;win.jst_generator.timer.stop();win.aoxiang_workflows.stopping=True;win.aoxiang_workflows.timer.stop()
     win.browser_status.paused=True;win.browser_status.timer.stop();win.browser_status.initial.stop()
@@ -52,6 +78,12 @@ def start_smoke(app,win,args):
             box=QApplication.activeModalWidget()
             if isinstance(box,QMessageBox):
                 title=box.windowTitle();messages.append(title);emit('real_message',title=title,text=box.text(),phase=runtime.phase)
+                if marker.get('isolated_writer_qa'):
+                    if not box.grab().save(str(out/(case+'-message-'+str(len(messages))+'.png'))):
+                        raise AssertionError('Missing migration screenshot')
+                if case=='format-reject' and title=='订单未迁入':
+                    if marker['format_error'] not in box.text():raise AssertionError(box.text())
+                    early[0]=True
                 target=box.button(QMessageBox.StandardButton.No if case=='cancel' and title=='核对完整恢复范围' else QMessageBox.StandardButton.Yes) or box.button(QMessageBox.StandardButton.Ok)
                 if target:target.click()
             elif box and box.windowTitle()=='完整订单迁移与参数导出':
@@ -61,6 +93,8 @@ def start_smoke(app,win,args):
                     from migration_status import latest
                     value=latest(out/'settings')
                     if value and value['state']=='CANCELLED':box.reject();QTimer.singleShot(0,win,quit_normally)
+                elif case=='format-reject' and early[0]:
+                    box.reject();QTimer.singleShot(0,win,quit_normally)
             if case.startswith('reopen') and time.monotonic()-started>.5 and QApplication.activeModalWidget() is None:quit_normally()
             if case.startswith('hold') and (out/'hold-stop').exists():quit_normally()
             if case=='background_fail':

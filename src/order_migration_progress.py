@@ -24,6 +24,7 @@ PHASES = {
     'VALIDATING': '复核迁入材料',
     'WAITING_LOCKS': '核对资料占用',
     'COPYING': '复制本机资料',
+    'PAUSING_TASKS': '暂停迁入任务并核验原任务回执',
     'MERGING': '合并订单并校验',
     'FINAL_CHECK': '校验写入后的独立副本',
     'REPLACING': '切换正式订单库',

@@ -4,7 +4,6 @@ from datetime import date
 import json
 from pathlib import Path
 import shutil
-import sqlite3
 import tempfile
 
 from io_stages import stage as measure
@@ -13,6 +12,7 @@ import order_merge
 import order_migration
 from runtime_support import checkpoint
 from stockout_common import atomic_json, resource_check
+import workbench_writer
 
 
 def _selection(graph, order_ids, business_day):
@@ -59,6 +59,7 @@ def _selection(graph, order_ids, business_day):
 
 def preview(root, order_ids, business_day, progress=lambda _: None, cancel=None):
     root = order_migration.validate_root(root)
+    order_migration.check_database_formats(root, order_merge.DBS, phase='所选订单导出格式预检', cancel=cancel)
     progress('核对原仓单及共享分配、采购和作业关联…')
     graph = order_merge.Graph(root, progress, cancel, file_fallback=True)
     try:
@@ -76,8 +77,8 @@ def _copy_rows(graph, stage, rows, progress, cancel):
             continue
         target = stage / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(target)) as db, db:
-            db.execute('BEGIN IMMEDIATE')
+        with order_migration.database_phase(name, '写入选单导出副本'), \
+                workbench_writer.transaction(target, cancel, create=True, **order_migration.writer_options(name)) as db:
             order_merge._ensure_schema(graph, None, name, db, {row.table for row in subset})
             for index, row in enumerate(subset):
                 checkpoint(cancel)
@@ -86,7 +87,9 @@ def _copy_rows(graph, stage, rows, progress, cancel):
                 values = row.values | order_merge.checked_blobs(graph, row)
                 columns = ','.join(order_merge.q(key) for key in values)
                 placeholders = ','.join('?' for _ in values)
-                db.execute(f'INSERT INTO {order_merge.q(row.table)} ({columns}) VALUES ({placeholders})', tuple(values.values()))
+                added = db.execute(f'INSERT INTO {order_merge.q(row.table)} ({columns}) VALUES ({placeholders})', tuple(values.values()))
+                if added.rowcount != 1:
+                    raise ValueError('选单副本关联记录未写入 ' + row.table)
 
 
 def _copy_originals(graph, stage, rows, included, cancel):
@@ -160,6 +163,7 @@ def export(root, destination, confirmed, progress=lambda _: None, cancel=None):
     destination = Path(destination).resolve()
     if destination.exists() or destination.suffix.lower() != '.zip' or destination.is_relative_to(root):
         raise ValueError('请选择资料目录之外尚不存在的 .zip 文件')
+    order_migration.check_database_formats(root, order_merge.DBS, phase='复核所选订单资料库格式', cancel=cancel)
     destination.parent.mkdir(parents=True, exist_ok=True)
     resource_check(destination.parent)
     with tempfile.TemporaryDirectory(prefix='selected-orders-', dir=destination.parent) as temporary:
@@ -170,8 +174,9 @@ def export(root, destination, confirmed, progress=lambda _: None, cancel=None):
                 checkpoint(cancel)
                 path = root / name
                 if path.is_file():
-                    db = locks.enter_context(closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=.3)))
-                    db.execute('BEGIN IMMEDIATE')
+                    with order_migration.database_phase(name, '冻结选单来源并复核格式'):
+                        db = locks.enter_context(closing(workbench_writer.connect(path, timeout=.3, **order_migration.writer_options(name))))
+                        db.execute('BEGIN IMMEDIATE')
             graph = order_merge.Graph(root, progress, cancel, file_fallback=True)
             locks.callback(graph.close)
             current = _selection(graph, () if confirmed['business_day'] else confirmed['requested'], confirmed['business_day'])

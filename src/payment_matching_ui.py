@@ -22,8 +22,14 @@ def maintain_aliases(parent,path):
         v=values[i]
         if QMessageBox.question(dialog,'解除所选门店对应','解除“'+v['value']['original_name']+'”的门店名称对应？\n将先备份该条对应，不删除任何订单事实或内部订单号关联。')!=QMessageBox.StandardButton.Yes:return
         try:
-            backup=forget_alias(path,v['key'],v['token']);changed=True;refresh();note.setText('所选门店对应已解除；备份：'+backup)
-        except Exception as exc:note.setText('未解除：'+str(exc))
+            backup=forget_alias(path,v['key'],v['token'])
+        except Exception as exc:
+            note.setText('未解除：'+str(exc))
+            return
+        changed=True
+        values.pop(i)
+        table.removeRow(i)
+        note.setText('所选门店对应已解除。备份 '+backup)
     row=QHBoxLayout();row.addWidget(button('解除所选门店名称对应',remove));row.addWidget(button('关闭',dialog.accept));layout.addLayout(row)
     from table_readability import install
     install(table);table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)

@@ -20,7 +20,10 @@ def start_smoke(app,win,args):
     def emit(event,**values):
         with events.open('a',encoding='utf-8') as stream:
             stream.write(json.dumps({'event':event,'mode':mode,'phase':runtime.phase,**values},ensure_ascii=False)+'\n');stream.flush();os.fsync(stream.fileno())
-    emit('setup',root=str(win.repository.folder),frozen_exe=bool(getattr(__import__('sys'),'frozen',False)))
+    from migration_shutdown_smoke import isolate_process_probe
+    from version_info import diagnostic
+    emit('setup',root=str(win.repository.folder),frozen_exe=bool(getattr(__import__('sys'),'frozen',False)),
+         version=diagnostic(),isolated_process_probe=isolate_process_probe(out,win,marker))
     win.auto_check.stop();win.jst_generator.stopped=True;win.jst_generator.timer.stop()
     win.aoxiang_workflows.stopping=True;win.aoxiang_workflows.timer.stop()
     win.browser_status.paused=True;win.browser_status.timer.stop();win.browser_status.initial.stop()
@@ -80,6 +83,9 @@ def start_smoke(app,win,args):
                     if '河北仓聚水潭专用浏览器仍占用' not in box.text() or 'WinError 32' in box.text():
                         raise AssertionError('Expected a clear warehouse occupancy message before preparing the merge')
                     state['browser_blocked']=True
+                if mode=='format-reject' and box.windowTitle()=='订单未合并，原资料保持':
+                    if marker['format_error'] not in box.text():raise AssertionError(box.text())
+                    state['format_blocked']=True
                 target=box.button(QMessageBox.StandardButton.Ok) or box.button(QMessageBox.StandardButton.Yes) or box.button(QMessageBox.StandardButton.Close)
                 if target:target.click()
             elif isinstance(box,QDialog) and box.windowTitle()=='核对订单合并范围' and not state['preview']:
@@ -106,7 +112,7 @@ def start_smoke(app,win,args):
                     state['chosen']=True
                     button=next(b for b in box.findChildren(QPushButton) if b.text()=='合并导入订单（保留本机）…')
                     QTimer.singleShot(0,box,button.click)
-                elif state.get('browser_blocked') or state['preview'] and mode in ('cancel','repeat','reexport','source-deleted'):
+                elif state.get('browser_blocked') or state.get('format_blocked') or state['preview'] and mode in ('cancel','repeat','reexport','source-deleted'):
                     if getattr(win,'_order_import_request',None) is not None or not win.isEnabled():raise AssertionError('Cancelled/no-additions preview requested an exit')
                     emit('no_handoff',enabled=win.isEnabled(),pending=False)
                     box.reject();QTimer.singleShot(0,win,quit_normally)

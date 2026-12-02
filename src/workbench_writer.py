@@ -20,23 +20,26 @@ class Writer(Connection):
 
     protected_format = False
     workflow = False
+    legacy_workflow = False
 
     def execute(self, sql, parameters=(), /):
         result = super().execute(sql, parameters)
         if sql.strip().rstrip(';').upper() in ('BEGIN IMMEDIATE', 'BEGIN EXCLUSIVE'):
             try:
-                self.protected_format = activate(self, workflow=self.workflow)
+                self.protected_format = activate(
+                    self, workflow=self.workflow, legacy_workflow=self.legacy_workflow)
             except BaseException:
                 self.rollback()
                 raise
         return result
 
 
-def connect(path, *, timeout=.1, create=False, workflow=False):
+def connect(path, *, timeout=.1, create=False, workflow=False, legacy_workflow=False):
     file = canonical(path, create=create)
     db = sqlite3.connect(file.as_uri()+'?mode=rw', uri=True, timeout=timeout, factory=Writer)
     try:
         db.workflow = workflow
+        db.legacy_workflow = legacy_workflow
         db.execute('PRAGMA synchronous=FULL')
         attach(db)
         return db
@@ -50,34 +53,47 @@ def upgraded(db):
                         name IN ('host_format','daily_migration_keys','warehouse_stage_heads')""").fetchone() is not None
 
 
-def activate(db, *, workflow=False, schema='main'):
-    if not db.in_transaction:
-        raise RuntimeError('须在本次写事务内核验资料格式')
+def validate_format(db, *, workflow=False, schema='main', legacy_workflow=False):
+    """Check format markers without scanning business records or taking a write lock."""
     database = '"' + schema.replace('"', '""') + '"'
     if workflow:
         tables = {row[0] for row in db.execute(f"SELECT name FROM {database}.sqlite_schema WHERE type='table'")}
         if not tables:
-            return False
+            return set()
+        if (legacy_workflow and 'ax_workflows' in tables
+                and tables < WORKFLOW_TABLES and 'ax_workflow_meta' not in tables
+                and not db.execute(f"""SELECT 1 FROM {database}.sqlite_schema WHERE type='trigger'
+                                      AND instr(lower(sql),'writer_version')>0""").fetchone()):
+            return set()
         if tables != WORKFLOW_TABLES or [row[0] for row in db.execute(f'SELECT version FROM {database}.ax_workflow_meta')] != [1]:
             raise Conflict('翱象批次资料格式不兼容，请从原版本核对原作业')
-        db.create_function('daily_writer_version', 0, lambda: 1, deterministic=True)
-        return True
+        return tables
     tables = {row[0] for row in db.execute(f"""SELECT name FROM {database}.sqlite_schema WHERE type='table' AND
               name IN ('host_format','daily_migration_keys','daily_cutover_changes','warehouse_stage_heads')""")}
     if 'host_format' in tables:
         if [row[0] for row in db.execute(f'SELECT version FROM {database}.host_format')] != [1]:
             raise Conflict('此资料格式超出本修复版支持范围，请使用建立该资料的工作台')
-        db.create_function('host_writer_version', 0, lambda: 1, deterministic=True)
     migration = tables & {'daily_migration_keys', 'daily_cutover_changes'}
     if migration:
         if len(migration) != 2 or 'warehouse_stage_heads' not in tables:
             raise Conflict('仓单迁移资料标记不完整，请先核对原迁移记录')
+    return tables
+
+
+def activate(db, *, workflow=False, schema='main', legacy_workflow=False):
+    if not db.in_transaction:
+        raise RuntimeError('须在本次写事务内核验资料格式')
+    tables = validate_format(db, workflow=workflow, schema=schema, legacy_workflow=legacy_workflow)
+    if 'host_format' in tables:
+        db.create_function('host_writer_version', 0, lambda: 1, deterministic=True)
+    if 'ax_workflow_meta' in tables or 'daily_migration_keys' in tables:
         db.create_function('daily_writer_version', 0, lambda: 1, deterministic=True)
     return bool(tables)
 
 
 @contextmanager
-def transaction(path, cancel=None, *, timeout=.1, create=False, operation=None, progress=None, deadline=None):
+def transaction(path, cancel=None, *, timeout=.1, create=False, workflow=False, legacy_workflow=False,
+                operation=None, progress=None, deadline=None):
     def sqlite_wait(phase, exc):
         timing.setdefault('sqlite_busy', {}).setdefault(phase, getattr(exc, 'sqlite_errorcode', None))
         if progress is not None:
@@ -98,7 +114,8 @@ def transaction(path, cancel=None, *, timeout=.1, create=False, operation=None, 
             phase = 'connect'
             if operation:
                 timing['writer_turn_ns'] = time.time_ns()
-            with closing(connect(path, timeout=timeout, create=create)) as db, db:
+            with closing(connect(path, timeout=timeout, create=create, workflow=workflow,
+                                 legacy_workflow=legacy_workflow)) as db, db:
                 if operation:
                     db._workbench_timing = timing
                 try:

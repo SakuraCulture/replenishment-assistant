@@ -12,8 +12,13 @@ from contextlib import closing
 from dataclasses import dataclass,field
 from runtime_support import checkpoint,Cancelled
 from migration_paths import io_path
+import order_migration as migration
+from payment_evidence import PREFIX as PAYMENT_PREFIX
+from payment_references import PREFIX as JST_REFERENCE_PREFIX
+from sqlite_write import begin,commit
+import workbench_writer
 
-DBS=('workbench.sqlite3','aoxiang/workflows.sqlite3','aoxiang/jobs.sqlite3','aoxiang/component-state/state.sqlite')
+DBS=(migration.MAIN_DB,migration.WORKFLOW_DB,'aoxiang/jobs.sqlite3','aoxiang/component-state/state.sqlite')
 EVENTS={'normal_events','lifecycle_events','jst_events','purchase_events','automation_events','jst_cancellation_reviews'}
 DIRECT={'normal_orders','normal_revisions','normal_events','merchant_feedback','lifecycle_routes','lifecycle_versions','lifecycle_events','followup_notes','archive_visibility','jst_generations','jst_active','jst_locks','jst_events','order_component_packages','warehouse_execution_heads','warehouse_execution_revisions','warehouse_execution_retirements','deleted_warehouse_tokens','warehouse_component_packages'}
 DIRECT.update(('jst_auto_orders','jst_auto_order_history','jst_cancellations','jst_cancellation_reviews','jst_cancellation_holds','material_claims'))
@@ -21,10 +26,20 @@ MAIN=DIRECT|{'jst_headers','jst_reservations','jst_generation_batches','jst_batc
 WEAK={'normal_work_revisions','jst_baselines','retired_stock','source_files','lifecycle_files','jst_files','purchase_files','snapshot_chunks','material_requests','material_request_versions'}
 GLOBAL={'jobs','stores','presets','stocking_lists','replenishment_plans','replenishment_plan_events','scheduled_arrangements','settings_history','store_admission','admission_events','global_category_mapping','global_category_mapping_events','lifecycle_mappings','purchase_mappings','maintenance_chunk_refs','snapshot_storage_meta','jst_warehouses','catalog_sync_applies','deleted_order_tokens','deletion_generations','deletion_component_outbox','warehouse_deletion_generations','sqlite_sequence','order_merge_receipts'}
 GLOBAL.update(('jst_auto_profiles','material_retired_stock'))
+GLOBAL.update(('host_format','daily_migration_keys','daily_cutover_changes','daily_send_hold',
+               'jst_fulfillment_preferences','jst_fulfillment_round'))
+WAREHOUSE_ROUNDS={'warehouse_stage_heads','warehouse_actions','warehouse_action_receipts','warehouse_decisions',
+                  'warehouse_outbox','warehouse_old_payments','daily_warehouse_routes','warehouse_fact_uses'}
+MAIN.update(WAREHOUSE_ROUNDS|{'jst_allocation_rounds','jst_fulfillment_sources','jst_fulfillment_checks',
+                             'purchase_dispatch_guards'})
+EVENTS.update(('warehouse_decisions','warehouse_old_payments'))
+ORDER_MAPPINGS=(PAYMENT_PREFIX+'order.',PAYMENT_PREFIX+'document.',JST_REFERENCE_PREFIX)
 NODE={'purchase_creates','purchase_create_events','purchase_receipts','purchase_receipt_events','purchase_runs','retired_host_orders','retired_host_warehouses','retired_purchase_tokens','retired_purchase_runs','retirement_files','order_owned_files','warehouse_owned_files','machine_commands','machine_events','machine_retired','assets'}
 NODE_GLOBAL={'metadata','runs','items','attempts','publishes','imported_pending','migration_imports','conflicts','retired_collections','collection_reexports','collection_consumers','machine_protocol'}
 PARENTS={'normal_orders':('oid',),'jst_generations':('gid','operation'),'jst_batches':('batch_id',),'jst_runs':('runid',),'jst_tasks':('task',),'purchase_documents':('docid','identity'),'automation_tasks':('id','operation_key'),'scheduled_runs':('id',),'ax_workflows':('id',),'ax_jobs':('id',),'purchase_creates':('id',),'purchase_runs':('id',),'purchase_receipts':('id',),'machine_commands':('id',),'runs':('id',),'items':('id',),'attempts':('id',),'publishes':('id',),'assets':('asset_key',)}
 PARENTS['material_batches']=('id',)
+PARENTS.update(warehouse_actions=('action_id',), jst_auto_orders=('online',), jst_auto_order_history=('online',),
+               purchase_dispatch_guards=('purchase_id',), ax_schedules=('id',))
 MAIN.update(('special_plans','special_versions','special_confirmations','special_observations','special_runs',
              'special_packages','special_claims','special_releases','special_records','special_groups','special_receipts','special_effects','special_tickets'))
 GLOBAL.add('special_settings')
@@ -57,6 +72,11 @@ class Row:
     work_revision:str|None=None
     @property
     def key(self):return self.db,self.table,self.rid
+    @property
+    def local(self):
+        if self.db!=DBS[0] or self.table not in GLOBAL:return False
+        return not (self.table=='lifecycle_mappings' and self.values['stage']=='payment'
+                    and str(self.values['name']).startswith(ORDER_MAPPINGS))
     def business(self):
         if self.table in ASSETS:return {'sha':self.values['sha'],'content':self.values['content']}
         if self.table=='snapshot_chunks':return {k:self.values[k] for k in ('hash','size')}
@@ -88,6 +108,8 @@ class Graph:
                     db=sqlite3.connect(readpath)
                 else:db=sqlite3.connect(p.as_uri()+'?mode=ro&immutable=1',uri=True)
                 db.row_factory=sqlite3.Row;self.connections[name]=db;db.execute('BEGIN')
+                with migration.database_phase(name,'读取合并资料前复核格式'):
+                    workbench_writer.validate_format(db,**migration.writer_options(name))
                 if db.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise ValueError('合并资料库完整性校验失败：'+name)
                 self._read(name,db)
             self._owners()
@@ -171,7 +193,7 @@ class Graph:
             if hashlib.sha256(values['workbook']).hexdigest()!=values['file_sha']:
                 raise ValueError('聚水潭原提交文件摘要不符')
     def _owners(self):
-        alloids=set(self.order);strong=[r for r in self.rows if not r.weak and not (r.db==DBS[0] and r.table in GLOBAL)]
+        alloids=set(self.order);strong=[r for r in self.rows if not r.weak and not r.local]
         parent={}
         for r in strong:
             r.owners=set()
@@ -521,6 +543,8 @@ def _inspect(src,dst):
     value['fingerprint']=digest(value);return value
 
 def inspect(source_root,target_root,progress=lambda _:None,cancel=None):
+    migration.check_database_formats(source_root,DBS,phase='来源合并格式预检',cancel=cancel)
+    migration.check_database_formats(target_root,DBS,phase='本机合并格式预检',cancel=cancel)
     progress('核对来源完整订单链与本机订单，保留本机资料…')
     src=Graph(source_root,progress,cancel,file_fallback=True)
     try:
@@ -538,6 +562,8 @@ def _ensure_schema(src,dst,name,db,needed):
         families=('jst_','purchase_','lifecycle_','normal_','automation_','scheduled_','snapshot_','warehouse_execution_','material_')
         prefixes={prefix for prefix in families if any(t.startswith(prefix) for t in needed)}
         needed.update(t for n,t in src.sql if n==name and any(t.startswith(prefix) for prefix in prefixes))
+        if needed & WAREHOUSE_ROUNDS:
+            needed.update(t for n,t in src.sql if n==name and t in WAREHOUSE_ROUNDS)
     for table in needed:
         if (name,table) in existing:continue
         db.execute(src.sql[name,table])
@@ -615,10 +641,21 @@ def _pause_machine(row):
     event={'protocol_version':1,'command_id':v['id'],'sequence':v['sequence'],'state':v['state'],'kind':'MIGRATION_PAUSED','observed_at':v['updated_at'],'detail':{'previous_state':previous,'message':'合并迁入后暂停；保留原请求、任务号与受理事实，不自动派发'}}
     return out,event
 
+def _merge_order_header_schema(db):
+    from normal_orders import order_header_schema
+    guards=list(db.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND tbl_name='normal_orders'"))
+    order_header_schema(db)
+    # Some legacy header schemas are rebuilt for special orders.
+    for name,sql in guards:
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name=?",(name,)).fetchone():
+            db.execute(sql)
+
 def merge(source_root,private_target,expected_report=None,progress=lambda _:None,cancel=None,*,final_root=None):
     source=Path(source_root).resolve();target=Path(private_target).resolve()
     source_io,target_io=io_path(source),io_path(target)
     if source==target or source in target.parents or target in source.parents:raise ValueError('合并必须使用两个独立目录')
+    migration.check_database_formats(source,DBS,phase='来源合并格式预检',cancel=cancel)
+    migration.check_database_formats(target,DBS,phase='目标副本合并格式预检',cancel=cancel)
     src=Graph(source,progress,cancel,file_fallback=True)
     try:
         dst=Graph(target,progress,cancel)
@@ -636,31 +673,37 @@ def merge(source_root,private_target,expected_report=None,progress=lambda _:None
                 for name in DBS:
                     subset=[r for r in rows if r.db==name]
                     if not subset:continue
-                    p=target/name;p.parent.mkdir(parents=True,exist_ok=True);db=sqlite3.connect(p);connections[name]=db;db.execute('PRAGMA synchronous=FULL');db.execute('BEGIN IMMEDIATE')
-                    _ensure_schema(src,dst,name,db,{r.table for r in subset})
-                    if name==DBS[0] and any(r.table=='normal_orders' and r.values['kind'] in ('material','policy','opening') for r in subset):
-                        from normal_orders import order_header_schema
-                        order_header_schema(db)
-                    for r in subset:
-                        checkpoint(cancel);values=_pause(r)
-                        if r.table=='machine_commands':values=machines[r.values['id']][0]
-                        elif r.table=='ax_jobs':
-                            if values.get('state') in ACTIVE|{'PREPARED'}:values['state']='PAUSED'
-                            changed=machines.get(values['id'])
-                            if changed and changed[1] is not None:values.update(record=changed[0]['payload'],state=changed[0]['state'],sequence=changed[0]['sequence'])
-                        values.update(checked_blobs(src,r))
-                        if r.table in EVENTS:values.pop('id',None)
-                        # A duplicate dependency is skipped only after explicit
-                        # preflight equality, never a wildcard OR IGNORE.
-                        if r.pk and not r.table in EVENTS:
-                            old=db.execute('SELECT 1 FROM '+q(r.table)+' WHERE '+' AND '.join(q(c)+' IS ?' for c in r.pk),tuple(values[c] for c in r.pk)).fetchone()
-                            if old:continue
-                        columns=list(values);db.execute('INSERT INTO '+q(r.table)+' ('+','.join(q(c) for c in columns)+') VALUES ('+','.join('?' for _ in columns)+')',tuple(values[c] for c in columns))
-                    if name==DBS[3]:
-                        for ident,(values,event) in machines.items():
-                            if event:db.execute('INSERT INTO machine_events VALUES(?,?,?)',(ident,event['sequence'],encoded(event)))
-                    if db.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise ValueError('合并副本完整性校验失败：'+name)
-                for db in connections.values():db.commit()
+                    with migration.database_phase(name,'向合并副本写入原订单与关联'):
+                        p=target/name;p.parent.mkdir(parents=True,exist_ok=True)
+                        db=workbench_writer.connect(p,create=True,**migration.writer_options(name))
+                        connections[name]=db
+                        begin(db,cancel)
+                        _ensure_schema(src,dst,name,db,{r.table for r in subset})
+                        if name==DBS[0] and any(r.table=='normal_orders' and r.values['kind'] in ('material','policy','opening') for r in subset):
+                            _merge_order_header_schema(db)
+                        for r in subset:
+                            checkpoint(cancel);values=_pause(r)
+                            if r.table=='machine_commands':values=machines[r.values['id']][0]
+                            elif r.table=='ax_jobs':
+                                if values.get('state') in ACTIVE|{'PREPARED'}:values['state']='PAUSED'
+                                changed=machines.get(values['id'])
+                                if changed and changed[1] is not None:values.update(record=changed[0]['payload'],state=changed[0]['state'],sequence=changed[0]['sequence'])
+                            values.update(checked_blobs(src,r))
+                            if r.table in EVENTS:values.pop('id',None)
+                            # Skip an existing dependency only after preflight equality.
+                            if r.pk and r.table not in EVENTS:
+                                old=db.execute('SELECT 1 FROM '+q(r.table)+' WHERE '+' AND '.join(q(c)+' IS ?' for c in r.pk),tuple(values[c] for c in r.pk)).fetchone()
+                                if old:continue
+                            columns=list(values)
+                            added=db.execute('INSERT INTO '+q(r.table)+' ('+','.join(q(c) for c in columns)+') VALUES ('+','.join('?' for _ in columns)+')',tuple(values[c] for c in columns))
+                            if added.rowcount!=1:raise ValueError('关联记录未写入：'+r.table)
+                        if name==DBS[3]:
+                            for ident,(values,event) in machines.items():
+                                if event:db.execute('INSERT INTO machine_events VALUES(?,?,?)',(ident,event['sequence'],encoded(event)))
+                        if db.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise ValueError('合并副本完整性校验失败')
+                checkpoint(cancel)
+                for name,db in connections.items():
+                    with migration.database_phase(name,'提交合并副本'):commit(db,None)
             except BaseException:
                 for db in connections.values():db.rollback()
                 raise
@@ -693,11 +736,16 @@ def merge(source_root,private_target,expected_report=None,progress=lambda _:None
         # duplicate only while the imported local order graph remains unchanged.
         after=Graph(target,progress,cancel)
         try:
+            if chosen-after.order.keys():raise ValueError('合并副本缺少已写入的订单')
             if any(after.bad.get(oid) for oid in chosen):raise ValueError('合并副本订单关联校验未通过：'+'；'.join(v for oid in chosen for v in after.bad.get(oid,())))
             target_hashes={oid:after.owner_hash(oid) for oid in chosen}
         finally:after.close()
-        with closing(sqlite3.connect(target/'workbench.sqlite3')) as db,db:
+        with migration.database_phase(DBS[0],'写入并核验合并回执'), workbench_writer.transaction(target/DBS[0],cancel) as db:
             db.execute('CREATE TABLE IF NOT EXISTS order_merge_receipts(oid TEXT PRIMARY KEY,source_digest TEXT NOT NULL,target_digest TEXT NOT NULL)')
-            for oid in chosen:db.execute('INSERT INTO order_merge_receipts VALUES(?,?,?)',(oid,src.owner_hash(oid),target_hashes[oid]))
+            for oid in sorted(chosen):
+                receipt=(oid,src.owner_hash(oid),target_hashes[oid])
+                db.execute('INSERT INTO order_merge_receipts VALUES(?,?,?)',receipt)
+                if db.execute('SELECT * FROM order_merge_receipts WHERE oid=?',(oid,)).fetchone()!=receipt:
+                    raise ValueError('合并回执未完整保存：'+oid)
         return report
     finally:src.close()

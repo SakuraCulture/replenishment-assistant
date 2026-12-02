@@ -5,7 +5,7 @@ are not exported. Existing target data is retained as a complete sibling backup.
 """
 import hashlib,json,os,re,shutil,sqlite3,tempfile,uuid,zipfile,zlib
 from collections import deque
-from contextlib import ExitStack,closing
+from contextlib import ExitStack,closing,contextmanager
 from pathlib import Path,PurePosixPath
 from stockout_common import encoded,file_hash,atomic_json,now,resource_check
 from runtime_support import Cancelled,checkpoint
@@ -13,6 +13,7 @@ from application_reset import validate_root
 from migration_paths import io_path
 from order_migration_browsers import copy_local_tree, require_closed
 from io_stages import stage as measure
+import workbench_writer
 
 FORMAT='replenishment-orders/1'
 SELECTION_FORMAT='replenishment-order-selection/1'
@@ -21,7 +22,9 @@ MATERIAL_SELECTION_FORMAT='replenishment-order-selection/2'
 SELECTION_FORMATS=(SELECTION_FORMAT,MATERIAL_SELECTION_FORMAT)
 ROOT_FILES={'workbench.sqlite3','workbench.json','must_sell.json','store_budgets.json','new_product_focus.json','store_supply.json'}
 DERIVED={'archive_index.sqlite3','lifecycle_index.sqlite3'}
-DBS={'workbench.sqlite3','timed_reports.sqlite3','aoxiang/workflows.sqlite3','aoxiang/jobs.sqlite3','aoxiang/component-state/state.sqlite'}
+MAIN_DB='workbench.sqlite3'
+WORKFLOW_DB='aoxiang/workflows.sqlite3'
+DBS={MAIN_DB,'timed_reports.sqlite3',WORKFLOW_DB,'aoxiang/jobs.sqlite3','aoxiang/component-state/state.sqlite'}
 STATE_FILES={'state.sqlite','state.guard.json'}
 STATE_DIRS={'command-files','downloads','assets','reports','purchase-files','purchase-creates','purchase-receipts','exports','evidence','receipts'}
 JST_FILES={'jobs.json','store.guard.json'}
@@ -77,6 +80,30 @@ def _readonly(path,*,standalone=False):
     sidecar=any(io_path(str(path)+suffix).exists() for suffix in ('-wal','-shm','-journal'))
     if sidecar and standalone:raise ValueError('暂存数据库带有未列入包的日志文件：'+path.name)
     return sqlite3.connect(path.as_uri()+'?mode=ro'+('' if sidecar else '&immutable=1'),uri=True)
+
+
+@contextmanager
+def database_phase(name, phase):
+    try:
+        yield
+    except (OSError, sqlite3.DatabaseError, ValueError) as exc:
+        raise ValueError(f'{name} · {phase}：{exc}') from exc
+
+
+def writer_options(name):
+    # Older recovery packages may contain the pre-version batch table layout.
+    return {'workflow': name == WORKFLOW_DB, 'legacy_workflow': name == WORKFLOW_DB}
+
+
+def check_database_formats(root, names=DBS, *, phase='检查资料库格式', standalone=False, cancel=None):
+    """Reject incompatible copies before decoding snapshots or cloning the target."""
+    for name in sorted(names):
+        checkpoint(cancel)
+        path = Path(root)/name
+        if path.is_file():
+            with database_phase(name, phase), closing(_readonly(path, standalone=standalone)) as db:
+                db.execute('BEGIN')
+                workbench_writer.validate_format(db, **writer_options(name))
 
 
 def verify_database(path,*,main=False,cancel=None,progress=lambda _:None,standalone=False):
@@ -176,6 +203,7 @@ def export(root,destination,progress=lambda _:None,cancel=None,*,catalog_state=N
     root=validate_root(root);target=Path(destination).resolve()
     if target.exists() or target.suffix.lower()!='.zip':raise ValueError('请选择尚不存在的.zip迁移包')
     if target.is_relative_to(root):raise ValueError('迁移包请保存到应用资料目录之外')
+    check_database_formats(root,phase='导出前检查资料库格式',cancel=cancel)
     sources=tree(root)
     if root/'workbench.sqlite3' not in sources:raise ValueError('没有完整订单库，不能生成空迁移包')
     target.parent.mkdir(parents=True,exist_ok=True)
@@ -204,7 +232,9 @@ def export(root,destination,progress=lambda _:None,cancel=None,*,catalog_state=N
             # rollback-journal or WAL mode without copying a live WAL file.
             for path in sources:
                 if path.relative_to(root).as_posix() in DBS:
-                    db=stack.enter_context(closing(sqlite3.connect(path.as_uri()+'?mode=rw',uri=True,timeout=1,isolation_level=None)));db.execute('BEGIN IMMEDIATE')
+                    name=path.relative_to(root).as_posix()
+                    db=stack.enter_context(closing(workbench_writer.connect(path, timeout=1, **writer_options(name))))
+                    db.execute('BEGIN IMMEDIATE')
             for path in sources:
                 checkpoint(cancel);name=path.relative_to(root).as_posix();dest=work/name;dest.parent.mkdir(parents=True,exist_ok=True);progress('留存：'+name)
                 catalog=catalogs.get(path.relative_to(root).parts[0])
@@ -316,33 +346,48 @@ def manifest(path):
 @measure('migration.prepare.total')
 def prepare(root,package,progress=lambda _:None,cancel=None,*,mode='replace'):
     if mode not in ('replace','merge'):raise ValueError('未知的订单导入方式')
-    root=validate_root(root);require_closed(root,progress,cancel)
+    root=validate_root(root)
+    check_database_formats(root, phase='本机资料库格式预检', cancel=cancel)
+    require_closed(root,progress,cancel)
     package=Path(package).resolve()
-    with measure('migration.prepare.package'):before=file_hash(package);value=manifest(package)
+    with measure('migration.prepare.package'):
+        identity=package.stat()
+        value=manifest(package)
     if mode=='replace' and value['format'] in SELECTION_FORMATS:raise ValueError('这是所选订单迁移包，请使用「合并导入订单」')
     resource_check(root.parent,sum(e['size'] for e in value['entries'])*2)
     nonce=uuid.uuid4().hex;stage=root.with_name('.'+root.name+'.order-import-'+nonce)
     stage_io=io_path(stage);stage_io.mkdir()
     try:
         with measure('migration.prepare.unpack'),zipfile.ZipFile(package) as book:
-            for entry in value['entries']:
-                checkpoint(cancel);target=stage_io/entry['path'];target.parent.mkdir(parents=True,exist_ok=True);h=hashlib.sha256();size=0;progress('校验并准备：'+entry['path'])
-                with book.open(entry['path']) as source,target.open('xb') as dst:
+            def unpack_order(entry):
+                name=entry['path']
+                if name==WORKFLOW_DB:return 0
+                if name==MAIN_DB:return 1
+                return 2 if name in DBS else 3
+            for entry in sorted(value['entries'], key=unpack_order):
+                name=entry['path']
+                checkpoint(cancel);target=stage_io/name;target.parent.mkdir(parents=True,exist_ok=True);h=hashlib.sha256();size=0;progress('校验并准备：'+name)
+                with book.open(name) as source,target.open('xb') as dst:
                     while block:=source.read(512*1024):checkpoint(cancel);h.update(block);size+=dst.write(block)
                     dst.flush();os.fsync(dst.fileno())
-                if size!=entry['size'] or h.hexdigest()!=entry['sha256']:raise ValueError('迁移包内容校验失败：'+entry['path'])
+                if size!=entry['size'] or h.hexdigest()!=entry['sha256']:raise ValueError('迁移包内容校验失败：'+name)
+                if name in DBS:
+                    check_database_formats(stage,(name,),phase='来源资料库格式预检',standalone=True,cancel=cancel)
         with measure('migration.prepare.databases'):
             for entry in value['entries']:
                 if entry['path'] in DBS:
                     verify_database(stage/entry['path'],main=entry['path']=='workbench.sqlite3',cancel=cancel,progress=progress,standalone=True)
             if value['format'] in SELECTION_FORMATS:_validate_selection(stage/'workbench.sqlite3',value)
         with measure('migration.prepare.package'):
-            if file_hash(package)!=before:raise ValueError('迁移包在读取期间变化，未准备导入')
+            checksum=file_hash(package)
+            current=package.stat()
+            if (current.st_size,current.st_mtime_ns,current.st_ctime_ns,current.st_ino,current.st_dev)!=(identity.st_size,identity.st_mtime_ns,identity.st_ctime_ns,identity.st_ino,identity.st_dev) or manifest(package)!=value:
+                raise ValueError('迁移包在读取期间变化，未准备导入')
         contents={}
         for entry in value['entries']:contents.setdefault(entry['sha256'],[]).append(entry['path'])
         atomic_json(stage/'迁入原文件映射.json',{'version':1,'paths':value.get('external_map',{}),'contents':contents})
         plan={'root':str(root),'stage':str(stage),'backup':str(root.with_name(root.name+'.订单导入备份-'+nonce)),
-                'new':str(root.with_name('.'+root.name+'.order-new-'+nonce)),'nonce':nonce,'package':str(package),'package_sha256':before,'manifest':value}
+                'new':str(root.with_name('.'+root.name+'.order-new-'+nonce)),'nonce':nonce,'package':str(package),'package_sha256':checksum,'manifest':value}
         if mode=='merge':
             from order_merge import inspect
             plan['mode']='merge'
@@ -375,64 +420,113 @@ def verify_stage(stage,entries):
         path=directory/name
         if not owned(name) or not path.resolve().is_relative_to(directory):
             raise ValueError('准备的迁入路径无效，原资料保持：'+name)
-        if not path.is_file() or file_hash(path)!=entry['sha256']:
+        if not path.is_file() or path.stat().st_size!=entry['size']:
             raise ValueError('准备的迁入文件缺失或变化，原资料保持：'+name)
         if name in DBS and any(Path(str(path)+suffix).exists() for suffix in ('-wal','-shm','-journal')):
             raise ValueError('暂存数据库出现未列入包的日志文件，原资料保持：'+name)
+    check_database_formats(Path(stage),(e['path'] for e in entries if e['path'] in DBS),
+                           phase='复核来源资料库格式',standalone=True)
+    for entry in entries:
+        if file_hash(directory/entry['path'])!=entry['sha256']:
+            raise ValueError('准备的迁入文件缺失或变化，原资料保持：'+entry['path'])
+
+def _task_evidence(db, tables):
+    """Fingerprint original task identities and receipts separately from pause fields."""
+    proof=hashlib.sha256()
+    for table, mutable in tables.items():
+        columns=[row[1] for row in db.execute(f'PRAGMA table_info({table})') if row[1] not in mutable]
+        if columns:
+            fields=','.join('"'+name.replace('"','""')+'"' for name in columns)
+            proof.update(encoded([table,columns]).encode('utf-8')+b'\n')
+            for row in db.execute(f'SELECT {fields} FROM {table} ORDER BY rowid'):
+                proof.update(encoded(row).encode('utf-8')+b'\n')
+    return proof.digest()
+
 
 def pause_imported(root):
     """Pause dispatch, preserve original states/receipts in a migration audit."""
+    root=Path(root)
+    check_database_formats(root,phase='迁入副本暂停前核对格式')
     audit=[]
-    def pause(db,table,key,payload_key='payload',state_key='state',active=()):
+    def pause(db,table,active):
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name=? AND type='table'",(table,)).fetchone():return
-        for ident,old,raw in db.execute(f'SELECT {key},{state_key},{payload_key} FROM {table}').fetchall():
-            if old not in active:continue
+        marks=','.join('?' for _ in active)
+        for ident,old,raw in db.execute(f'SELECT id,state,payload FROM {table} WHERE state IN ({marks})',active).fetchall():
             value=json.loads(raw);audit.append({'table':table,'id':ident,'state':old});value['state']='PAUSED';value['migration_paused']=True
-            db.execute(f'UPDATE {table} SET {state_key}=?,{payload_key}=? WHERE {key}=?',('PAUSED',encoded(value),ident))
-    main=Path(root)/'workbench.sqlite3'
-    with closing(sqlite3.connect(main)) as db,db:
+            db.execute(f'UPDATE {table} SET state=?,payload=? WHERE id=?',('PAUSED',encoded(value),ident))
+            saved=db.execute(f'SELECT state,payload FROM {table} WHERE id=?',(ident,)).fetchone()
+            if not saved or saved[0]!='PAUSED' or json.loads(saved[1])!=value:
+                raise ValueError(f'{table} 原任务 {ident} 的状态或回执未能完整保留')
+
+    def disable(db,table,*,clear_next=False):
+        for ident,raw in db.execute(f'SELECT id,payload FROM {table}').fetchall():
+            value=json.loads(raw)
+            if not value.get('enabled'):continue
+            audit.append({'table':table,'id':ident,'enabled':True})
+            value['enabled']=False
+            if clear_next:value['next_at']=None
+            timing=',next_at=NULL' if table=='timed_plans' else ''
+            db.execute(f'UPDATE {table} SET payload=?{timing} WHERE id=?',(encoded(value),ident))
+            saved=db.execute(f'SELECT payload FROM {table} WHERE id=?',(ident,)).fetchone()
+            if not saved or json.loads(saved[0])!=value:
+                raise ValueError(f'{table} 原计划 {ident} 的任务关联或回执未能完整保留')
+
+    main_evidence={
+        'jst_tasks':{'status','message'}, 'jst_batches':{'status','epoch'}, 'jst_steps':(),
+        'jst_auto_orders':{'workbook'}, 'jst_auto_order_history':{'workbook'},
+        'jst_cancellations':(), 'jst_cancellation_holds':(),
+        'warehouse_actions':(), 'warehouse_action_receipts':(),
+        'warehouse_fact_uses':(), 'purchase_dispatch_guards':(),
+    }
+    with database_phase(MAIN_DB,'暂停迁入任务并核验原回执'), workbench_writer.transaction(root/MAIN_DB,create=True) as db:
+        proof=_task_evidence(db,main_evidence)
         tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if 'jst_tasks' in tables:
             audit.extend({'table':'jst_tasks','id':r[0],'state':r[1]} for r in db.execute("SELECT task,status FROM jst_tasks WHERE status IN ('pending','prepared')"))
             db.execute("UPDATE jst_tasks SET status='paused',message='迁入后已暂停；请在原分配批次核对并继续' WHERE status IN ('pending','prepared')")
         if 'jst_fulfillment_preferences' in tables:
             audit.extend({'table':'jst_fulfillment_preferences','id':1,'enabled':True} for _ in db.execute('SELECT 1 FROM jst_fulfillment_preferences WHERE enabled=1'))
-            db.execute('UPDATE jst_fulfillment_preferences SET enabled=0')
+            db.execute('UPDATE jst_fulfillment_preferences SET enabled=0 WHERE enabled<>0')
         if 'jst_batches' in tables:
             audit.extend({'table':'jst_batches','id':r[0],'state':r[1]} for r in db.execute("SELECT batch_id,status FROM jst_batches WHERE status='active'"))
             db.execute("UPDATE jst_batches SET status='paused',epoch=epoch+1 WHERE status='active'")
-        pause(db,'scheduled_runs','id',active=('QUEUED','RUNNING','PAUSING'))
+        pause(db,'scheduled_runs',('QUEUED','RUNNING','PAUSING'))
         if 'special_tickets' in tables:
             audit.extend({'table':'special_tickets','id':p,'wave':w,'state':'等待'} for p,w in db.execute("SELECT plan,wave FROM special_tickets WHERE state='等待'"))
             db.execute("UPDATE special_tickets SET state='待复核',message='完整迁入后暂停，请复核原票据' WHERE state='等待'")
         if 'special_settings' in tables:
             audit.extend({'table':'special_settings','id':k,'enabled':True} for k, in db.execute('SELECT kind FROM special_settings WHERE enabled=1'))
             db.execute('UPDATE special_settings SET enabled=0 WHERE enabled<>0')
-        if 'scheduled_arrangements' in tables:
-            for ident,raw in db.execute('SELECT id,payload FROM scheduled_arrangements').fetchall():
-                value=json.loads(raw)
-                if value.get('enabled'):audit.append({'table':'scheduled_arrangements','id':ident,'enabled':True});value.update(enabled=False,next_at=None);db.execute('UPDATE scheduled_arrangements SET payload=? WHERE id=?',(encoded(value),ident))
-    timed=Path(root)/'timed_reports.sqlite3'
+        if 'scheduled_arrangements' in tables:disable(db,'scheduled_arrangements',clear_next=True)
+        if proof!=_task_evidence(db,main_evidence):
+            raise ValueError('暂停时原任务号、已受理回执或防重记录发生变化')
+        for table,column,active in (
+            ('jst_tasks','status',('pending','prepared')),
+            ('jst_batches','status',('active',)),
+            ('special_tickets','state',('等待',)),
+            ('special_settings','enabled',(1,)),
+            ('jst_fulfillment_preferences','enabled',(1,)),
+        ):
+            if table in tables and db.execute(f'SELECT 1 FROM {table} WHERE {column} IN ('+','.join('?' for _ in active)+') LIMIT 1',active).fetchone():
+                raise ValueError(f'{table} 仍有未暂停的迁入任务')
+    timed=root/'timed_reports.sqlite3'
     if timed.is_file():
-        with closing(sqlite3.connect(timed)) as db,db:
-            pause(db,'timed_runs','id',active=('QUEUED','RUNNING','WAITING'))
+        with database_phase(timed.name,'暂停迁入任务并核验原回执'), workbench_writer.transaction(timed) as db:
+            pause(db,'timed_runs',('QUEUED','RUNNING','WAITING'))
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='timed_plans'").fetchone():
                 raise ValueError('定时导出计划资料结构不完整')
-            for ident,raw in db.execute('SELECT id,payload FROM timed_plans').fetchall():
-                value=json.loads(raw)
-                if value.get('enabled'):
-                    audit.append({'table':'timed_plans','id':ident,'enabled':True})
-                    value.update(enabled=False,next_at=None)
-                    db.execute('UPDATE timed_plans SET next_at=NULL,payload=? WHERE id=?',(encoded(value),ident))
-    workflows=Path(root)/'aoxiang'/'workflows.sqlite3'
-    if workflows.exists():
-        with closing(sqlite3.connect(workflows)) as db,db:
-            pause(db,'ax_workflows','id',active=('QUEUED','RUNNING','YIELDED'))
+            disable(db,'timed_plans',clear_next=True)
+    workflows=root/WORKFLOW_DB
+    if workflows.is_file():
+        with database_phase(WORKFLOW_DB,'暂停翱象批次并核验原回执'), \
+                workbench_writer.transaction(workflows,**writer_options(WORKFLOW_DB)) as db:
+            proof=_task_evidence(db,{'ax_workflow_events':()})
+            pause(db,'ax_workflows',('QUEUED','RUNNING','YIELDED'))
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='ax_schedules'").fetchone():
-                for ident,raw in db.execute('SELECT id,payload FROM ax_schedules').fetchall():
-                    value=json.loads(raw)
-                    if value.get('enabled'):audit.append({'table':'ax_schedules','id':ident,'enabled':True});value['enabled']=False;db.execute('UPDATE ax_schedules SET payload=? WHERE id=?',(encoded(value),ident))
-    atomic_json(Path(root)/'订单迁入暂停记录.json',{'at':now(),'paused':audit,'notice':'平台请求、回执、防重事实保持；迁入后不自动继续，先核验连接与原平台结果。'})
+                disable(db,'ax_schedules')
+            if proof!=_task_evidence(db,{'ax_workflow_events':()}):
+                raise ValueError('暂停时翱象原批次事件或已受理回执发生变化')
+    atomic_json(root/'订单迁入暂停记录.json',{'at':now(),'paused':audit,'notice':'平台请求、回执、防重事实保持；迁入后不自动继续，先核验连接与原平台结果。'})
 
 def journal(root):return root.parent/('.'+root.name+'.order-import.json')
 
@@ -481,6 +575,7 @@ def _apply(plan):
     if plan['manifest']['format'] in SELECTION_FORMATS:raise ValueError('所选订单迁移包只能合并导入')
     from application_reset import _exclusive,_check_other_processes
     if not stage.is_dir() or backup.exists() or new.exists():raise ValueError('导入准备或目标目录已变化，原资料未替换')
+    check_database_formats(root,phase='复核本机资料库格式')
     with measure('migration.apply.revalidate'):verify_stage(stage,plan['manifest']['entries'])
     root_io,stage_io,new_io=map(io_path,(root,stage,new))
     with _exclusive(root):
@@ -495,9 +590,9 @@ def _apply(plan):
             for name in sorted(DBS):
                 file=root/name
                 if not file.exists():continue
-                db=sqlite3.connect(file.resolve().as_uri()+'?mode=rw',uri=True,timeout=.3,isolation_level=None);connections.append(db);db.execute('BEGIN EXCLUSIVE')
-        except sqlite3.DatabaseError as exc:
-            raise ValueError('目标订单或关联作业库仍被占用或未能安全锁定；请等原任务安全结束，资料未替换') from exc
+                with database_phase(name,'复核本机写入锁及格式，资料未替换'):
+                    db=workbench_writer.connect(file,timeout=.3,**writer_options(name))
+                    connections.append(db);db.execute('BEGIN EXCLUSIVE')
         finally:
             for db in connections:db.close()
         # Keep all target-local connection/analysis/preferences; replace only
@@ -519,7 +614,16 @@ def _apply(plan):
                 for index,entry in enumerate(entries):
                     copy_progress(RowProgress('放入已校验的迁入文件',index,len(entries)))
                     target=new_io/entry['path'];target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(stage_io/entry['path'],target)
-                shutil.copyfile(stage/'迁入原文件映射.json',new/'迁入原文件映射.json');pause_imported(new)
+                shutil.copyfile(stage/'迁入原文件映射.json',new/'迁入原文件映射.json')
+                record(plan,'APPLYING',phase='PAUSING_TASKS')
+                pause_imported(new)
+                record(plan,'APPLYING',phase='FINAL_CHECK')
+                for entry in entries:
+                    name=entry['path']
+                    if name in ('aoxiang/jobs.sqlite3','aoxiang/component-state/state.sqlite'):
+                        with database_phase(name,'核验原请求、回执及防重账本'):
+                            if file_hash(new_io/name)!=entry['sha256']:
+                                raise ValueError('迁入副本摘要与原账本不一致')
                 restore_catalog(new,root,plan['manifest'],catalog_local)
                 restore_export_receipts(new,root)
             atomic_json(new/'订单迁入完成.json',{'nonce':plan['nonce'],'at':now(),'package_sha256':plan['package_sha256'],'backup':str(backup),'scope':plan['manifest']['scope']})

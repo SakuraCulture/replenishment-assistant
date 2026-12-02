@@ -4,7 +4,6 @@ from contextlib import closing
 from datetime import date
 import json
 from pathlib import Path
-import sqlite3
 from uuid import uuid4
 
 import lifecycle_batch
@@ -16,7 +15,7 @@ from payment_evidence import (
     HEAD_KEYS, PREFIX, MatchRequest, PaymentMatchEvidence, checksum, facts,
     mapping_key, normalized, number, related, source_day,
 )
-from payment_match_index import Cache, accounts, build, load_features, mappings, readonly, scope_evidence
+from payment_match_index import Cache, accounts, build, load_features, mappings, readonly, scope_evidence, tables
 from runtime_support import checkpoint
 
 
@@ -148,14 +147,19 @@ def aliases(path):
 def forget_alias(path,key,token):
     """Explicit alias maintenance. Internal-order identities remain immutable."""
     if not key.startswith(PREFIX+'store.'):raise ValueError('只能解除门店名称对应，不能删除来源订单原关联')
-    with closing(sqlite3.connect(path,timeout=.2)) as db:
-        db.execute('BEGIN IMMEDIATE')
-        try:
-            value=mappings(db).get(key)
-            if value is None or checksum(value)!=token:raise wr.Conflict('门店对应关系已变化，请刷新后再处理')
-            backup=Path(path).parent/'payment_matching/alias-backups';backup.mkdir(parents=True,exist_ok=True)
-            file=backup/(uuid4().hex+'.json')
-            with file.open('x',encoding='utf-8') as f:json.dump({'key':key,'value':value},f,ensure_ascii=False,indent=2)
-            db.execute("DELETE FROM lifecycle_mappings WHERE stage='payment' AND name=?",(key,));db.commit()
-            return str(file)
-        except Exception:db.rollback();raise
+    from stockout_common import atomic_json
+    from workbench_writer import transaction
+
+    with transaction(path, timeout=.2) as db:
+        if 'lifecycle_mappings' not in tables(db):
+            raise wr.Conflict('门店对应关系已变化，请刷新后再处理')
+        row = db.execute("SELECT payload FROM lifecycle_mappings WHERE stage='payment' AND name=?", (key,)).fetchone()
+        value = wr.loads(row[0]) if row else None
+        if value is None or checksum(value)!=token:
+            raise wr.Conflict('门店对应关系已变化，请刷新后再处理')
+        file = Path(path).parent/'payment_matching'/'alias-backups'/(uuid4().hex+'.json')
+        atomic_json(file, {'key':key, 'value':value})
+        removed = db.execute("DELETE FROM lifecycle_mappings WHERE stage='payment' AND name=?", (key,))
+        if removed.rowcount != 1:
+            raise wr.Conflict('所选门店对应未解除，请刷新后再处理')
+    return str(file)
