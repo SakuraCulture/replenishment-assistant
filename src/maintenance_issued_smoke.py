@@ -41,9 +41,9 @@ def protection(path):
         for title in exports.SHEETS:
             ws=book[title]
             assert ws.protection.sheet and ws.protection.password,title
-            assert not (ws.protection.autoFilter or ws.protection.formatColumns or
-                        ws.protection.selectLockedCells),title
-            assert ws.protection.formatCells and ws.protection.insertRows and ws.protection.deleteRows,title
+            assert not (ws.protection.autoFilter or ws.protection.sort or ws.protection.formatCells or
+                        ws.protection.formatColumns or ws.protection.selectLockedCells),title
+            assert ws.protection.insertRows and ws.protection.deleteRows,title
             assert ws['V1'].value==exports.MARK_HEADER
             codes={n:ws.cell(n,5).value for n in range(2,ws.max_row+1) if ws.cell(n,5).value}
             last=max(codes,default=1)

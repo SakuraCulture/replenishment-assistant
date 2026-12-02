@@ -24,12 +24,13 @@ BUSINESS_HEADERS=HEADERS+MERCHANT_AUDIT_HEADERS
 MARK_HEADER='标记'
 SHEETS=list(sem.SIGNED_GROUPS)
 TEMPLATE_SHA256='1cc7a8e9f99fec764d17286c6b0a028a7ea79416add7178a64e91512f311f7c6'
-FORMAT_VERSION='merchant-signing-3'
-STRUCTURE_PROTECTED_VERSIONS=('merchant-signing-2',FORMAT_VERSION)
+FORMAT_VERSION='merchant-signing-4'
+STORE_INPUT_VERSIONS=('merchant-signing-3',FORMAT_VERSION)
+STRUCTURE_PROTECTED_VERSIONS=('merchant-signing-2',*STORE_INPUT_VERSIONS)
 
 
 def signed_business_width(title, headers, properties):
-    if title in SHEETS and (properties.get('签发输出格式') == FORMAT_VERSION
+    if title in SHEETS and (properties.get('签发输出格式') in STORE_INPUT_VERSIONS
                             or headers[:len(BUSINESS_HEADERS)+1] == BUSINESS_HEADERS+[MARK_HEADER]):
         return len(BUSINESS_HEADERS)
     return None
@@ -37,6 +38,8 @@ def signed_business_width(title, headers, properties):
 
 def prepare_issued_sheet(ws, row_count, unlocked):
     ws.protection.autoFilter = False
+    ws.protection.sort = False
+    ws.protection.formatCells = False
     ws.protection.formatColumns = False
     ws.protection.selectLockedCells = False
     ws.freeze_panes = 'A2'

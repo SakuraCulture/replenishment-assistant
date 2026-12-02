@@ -59,7 +59,8 @@ class Identity(unittest.TestCase):
                         self.assertFalse(sheet.protection.autoFilter)
                         self.assertFalse(sheet.protection.formatColumns)
                         self.assertFalse(sheet.protection.selectLockedCells)
-                        self.assertTrue(sheet.protection.formatCells)
+                        self.assertFalse(sheet.protection.sort)
+                        self.assertFalse(sheet.protection.formatCells)
                         self.assertTrue(sheet.protection.insertRows and sheet.protection.deleteRows)
                         self.assertTrue(sheet.protection.insertColumns and sheet.protection.deleteColumns)
                         self.assertEqual(sheet.freeze_panes,'A2')
@@ -90,6 +91,7 @@ class Identity(unittest.TestCase):
         with closing(openpyxl.load_workbook(self.path)) as book:
             ws=book[ne.SHEETS[-1]]
             ws['Q2']=7
+            ws['Q2'].number_format='#,##0.00 "件"'
             ws['V2']='复核'
             ws['W1']='补货数量'
             ws['X1']='商品编码'
