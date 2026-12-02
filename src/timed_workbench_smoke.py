@@ -117,6 +117,83 @@ def exercise(app,win,root):
             '重开后原编号':[row['id'] for row in restocks],'platform_requests':0}
 
 
+
+def layer_exercise(win,root):
+    """Resume a retained warehouse receipt through the actual hub worker, with no live transport."""
+    import threading
+    from openpyxl import Workbook
+    from joint_export_smoke import wait
+    from stockout_common import file_hash,now,today
+    from stockout_facts import load_store
+    from stockout_hub_service import Journal,children,create,preview
+    from stockout_repository import Repository
+    from stockout_task import Bridge
+    from warehouse_stockout import load_master
+
+    data=win.repository.folder
+    date,observed=today(),now()
+    stores=Repository(data)
+    stores.initialize()
+    stores.save_settings({'stores':[{'code':'FIXED','name':'验收门店'}],
+                          'routes':{'FIXED':{'primary':'河北仓','secondary':None}},'profile':None})
+    journal=Journal(data)
+    original=create(journal,preview(data,'store',[]))
+    children(journal,original)
+    prior=original['store_run']
+    stores.change(prior,external={'hub_owner':original['id'],'catalogs_pending':True})
+    def workbook(name,header,body):
+        path=root/(name+'.xlsx')
+        book=Workbook()
+        book.active.append(header)
+        book.active.append(body)
+        book.save(path);book.close()
+        return path
+    raw=workbook('门店留存原件',['仓库/门店编码','商品编码','月销','可用库存'],['FIXED','QA01',8,0])
+    sha=file_hash(raw)
+    snapshot=load_store(stores,prior,'FIXED',raw,observed=observed,expected=sha,expected_rows=1,cancel=threading.Event())
+    assert stores.publish(prior)['state']=='PARTIAL'
+    journal.change(original['id'],state='PARTIAL',errors={'store':'门店原件已齐，等河北仓'},waits={})
+    with stores.connect() as db:
+        assert tuple(db.execute('SELECT source FROM facts WHERE snapshot=?',(snapshot,)).fetchone())==('pending',)
+
+    warehouse_file=workbook('河北仓留存原件',['商品编码','商品名称','分类','基本售价','出库箱规',
+                            '商品状态','可用数','虚拟分类','商品标签'],['QA01','验收商品','饮品',2,1,'启用',5,'',''])
+    master_sha=file_hash(warehouse_file)
+    master=create(journal,preview(data,'warehouse',['河北仓']))
+    _,warehouse=children(journal,master)
+    load_master(warehouse,warehouse_file,'河北仓',run=master['warehouse_run'],observed=observed,
+                expected=master_sha,expected_rows=1)
+    warehouse.publish(master['warehouse_run'],'河北仓')
+    journal.change(master['id'],state='REVIEW',catalogs={'河北仓':master_sha},
+                   external={'catalogs_frozen':True,
+                             'catalog_sources':{'河北仓':{'source_sha256':master_sha,'batch':'frozen-batch',
+                                                         'item':'frozen-item','account':'fixture-binding','observed':observed}},
+                             'catalog_validation':{'河北仓':{'source_sha256':master_sha,'raw_rows':1,
+                                                            'rows':1,'quarantined':{}}}})
+    def forbidden(*args,**kwargs):
+        raise AssertionError('回放禁止平台操作')
+    hub=win.stockout_hub
+    with patch.object(Bridge,'request',side_effect=forbidden):
+        hub.enter()
+        wait(lambda:hub.page and hub.page.runs.findData(master['id'])>=0 and not hub.worker)
+        page=hub.page
+        page.runs.setCurrentIndex(page.runs.findData(master['id']))
+        press(page,'继续原作业')
+        wait(lambda:not hub.worker and not hub.queued and journal.run(master['id'])['state']=='COMPLETE')
+        amended=journal.run(original['id'])
+        page.runs.setCurrentIndex(page.runs.findData(original['id']))
+        amended_snapshot=stores.run(amended['store_run'])['stores'][0]['snapshot']
+        with stores.connect() as db:
+            rows=[tuple(row) for row in db.execute('SELECT source,warehouse FROM facts WHERE snapshot=?',(amended_snapshot,))]
+            original_sha=db.execute('SELECT source_sha FROM store_snapshots WHERE id=?',(amended_snapshot,)).fetchone()[0]
+        assert rows==[('center','河北仓')] and original_sha==sha
+        assert amended['layer_status']['layered']==1 and amended['state']=='COMPLETE'
+        QTest.qWait(60)
+        page.grab().save(str(root/'门店同日补分层.png'))
+    return {'day':date,'hub_original':original['id'],'store_snapshot_before':snapshot,
+            'store_snapshot_after':amended_snapshot,'原件SHA256':sha,'仓资料SHA256':master_sha,
+            '归属前':'归属待核','归属后':rows[0][1],'覆盖':amended['layer_status'],'platform_requests':0}
+
 def start_smoke(app,win,args):
     root=Path(args[0]).resolve()
     isolated(win,root)
@@ -124,7 +201,9 @@ def start_smoke(app,win,args):
         from version_info import diagnostic
         output={'passed':False,'frozen':bool(getattr(sys,'frozen',False)),'version':diagnostic()}
         try:
-            output.update(passed=True,actual=exercise(app,win,root))
+            actual=exercise(app,win,root)
+            actual['late_warehouse']=layer_exercise(win,root)
+            output.update(passed=True,actual=actual)
         except Exception:
             output.update(passed=False,error=traceback.format_exc())
         finally:

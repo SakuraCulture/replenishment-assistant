@@ -140,12 +140,17 @@ def relayer_current(journal, day, cancel, progress, *, expected_owner=None):
     checkpoint(cancel)
     result = stores.publish(rid)
     errors = dict(hub.get('errors', {}))
+    waits = dict(hub.get('waits', {}))
     if result['state'] == 'COMPLETE':
         errors.pop('store', None)
+        errors.pop('catalog', None)
+        waits.pop('store', None)
+        waits.pop('catalog', None)
         for code in required:
             errors.pop('catalog:'+code, None)
-    finished = result['state'] == 'COMPLETE' and (hub['mode'] == 'store' or not errors)
-    journal.change(owner, store_run=rid, store_source=original_id, errors=errors,
+            waits.pop('catalog:'+code, None)
+    finished = result['state'] == 'COMPLETE' and not errors
+    journal.change(owner, store_run=rid, store_source=original_id, errors=errors, waits=waits,
                    catalogs={**hub['catalogs'], **catalogs}, state='COMPLETE' if finished else 'PARTIAL',
                    layer_status=coverage(stores,rid))
     return result

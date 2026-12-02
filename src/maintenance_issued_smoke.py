@@ -209,7 +209,9 @@ def pending_jst_deletion(app, win, root):
         for online,item in zip(original_online,replay):
             head=by_online[online]
             assert item['stage']=='IMPORT_UNKNOWN' and item['receipt']['success_count']==1
-            db.execute('INSERT INTO jst_auto_orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            db.execute('INSERT INTO jst_auto_orders(online,oid,warehouse,gid,stage,sequence,created,updated,'
+                       'payload,digest,file_sha,workbook,proof,internal,platform_status,reason) '
+                       'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                        (online,head['oid'],head['warehouse'],'isolated-replay','IMPORT_UNKNOWN',3,work.now(),work.now(),
                         work.dumps({'head':head}),head['digest'],'',b'',work.dumps({'import_receipt':item['receipt']}),
                         None,None,'已取得导入回执，等待核对原线上单号'))
