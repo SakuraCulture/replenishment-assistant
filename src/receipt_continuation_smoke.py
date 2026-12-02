@@ -193,6 +193,13 @@ class Cases(Exercise):
             assert self.actual['purchase_id']==self.data['purchase_id'] and self.actual['po']==self.data['po']
         self.open_details(page,lambda d:self.dialog(d.ax_purchase.click,PurchaseDialog,operation))
         self.steps.append('只补回传，原采购关联确认沿用原核对凭据')
+        def check_receipt(receipt_page):
+            head,=[h for h in receipt_page.records if h['warehouse']==self.wh]
+            assert head['next']=='receipt' and head['status']=='待收货'
+            assert self.data['po'] in head['platform_tracking']['ax_numbers'] and not head['present']['receipt']
+            self.shot(receipt_page,'原采购关联即进入待收货')
+        self.enter_stage('receipt',check_receipt)
+        self.steps.append('确认关联后可直接进入原采购的待收货列表')
 
     def native(self,page):
         self.choose(page,[self.wh])

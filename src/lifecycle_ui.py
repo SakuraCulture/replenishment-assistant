@@ -315,7 +315,7 @@ class LifecycleDialog(QDialog):
         v.addWidget(zeros)
         legacy=QGroupBox('历史兼容资料（不计为付款）');row=QHBoxLayout(legacy);row.addWidget(button('查看旧版门店回传',self.legacy_returns));row.addWidget(button('查看旧实际下单资料',self.legacy_purchases));row.addStretch();row.addWidget(button('关闭',self.reject));v.addWidget(legacy);self.refresh()
     def refresh(self):
-        self.view=run(self,service.snapshot,(self.host.work_repository.path,self.head),'读取生命周期对照');self.model.headers=service.FLOW_HEADERS if self.view.get('flow_version')==2 else service.HEADERS;self.model.replace(service.flow_rows(self.view) if self.view.get('flow_version')==2 else self.view['rows']);next_stage=self.view['next'];status='已完成' if self.view['status']=='已收齐' else self.view['status'];self.note.setText(status+' · '+(self.view.get('note') or ('下一步：导入'+io.TITLES[next_stage] if next_stage else '资料已留存'))+('；已有旧版回传资料，原版本继续保留。' if self.view['legacy_return'] else ''))
+        self.view=run(self,service.tracking_snapshot,(self.host.work_repository.path,self.head),'读取生命周期对照');self.model.headers=service.FLOW_HEADERS if self.view.get('flow_version')==2 else service.HEADERS;self.model.replace(service.flow_rows(self.view) if self.view.get('flow_version')==2 else self.view['rows']);next_stage=self.view['next'];status='已完成' if self.view['status']=='已收齐' else self.view['status'];self.note.setText(status+' · '+(self.view.get('note') or ('下一步：导入'+io.TITLES[next_stage] if next_stage else '资料已留存'))+('；已有旧版回传资料，原版本继续保留。' if self.view['legacy_return'] else ''))
         for s,b in self.views.items():b.setEnabled(bool(self.view['documents'].get(s)))
         for s,b in self.exports.items():b.setEnabled(bool(self.view['documents'].get(s)) and not self.head.get('deleted'))
         for s,b in self.rechecks.items():b.setEnabled(bool(self.view['documents'].get(s)) and not self.head.get('deleted'))
@@ -323,7 +323,7 @@ class LifecycleDialog(QDialog):
         self.imports.setEnabled(not self.head.get('deleted'));self.export_confirmation.setEnabled(not self.head.get('deleted'))
         self.payment_reference_btn.setEnabled(not self.head.get('deleted') and bool(self.view['documents']['payment']))
         self.ax_purchase.setEnabled(not self.head.get('deleted') and bool(self.view['documents']['payment']))
-        self.ax_receipt.setEnabled(not self.head.get('deleted') and bool(self.view['documents']['payment']))
+        self.ax_receipt.setEnabled(not self.head.get('deleted') and bool(self.view['documents']['payment'] or self.view.get('linked_purchase')))
         self.manual_edit.setEnabled(not self.head.get('deleted') and self.head['revision']==self.head.get('current_revision',self.head['revision']))
     def payment_references(self):
         from payment_references_ui import edit_reference
@@ -331,7 +331,8 @@ class LifecycleDialog(QDialog):
         if receipt:self.note.setText('已保存聚水潭内部订单号：'+receipt['number']+'；付款和采购依据未变。')
     def open_ax_purchase(self):
         from aoxiang_purchase_ui import open_purchase
-        open_purchase(self,self.host,self.head)
+        if open_purchase(self,self.host,self.head):
+            self.refresh()
     def open_jst_manual(self):
         from jst_manual_order import order_keys
         from jst_manual_order_ui import open_manual_order

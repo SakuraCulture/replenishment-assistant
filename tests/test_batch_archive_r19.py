@@ -1,5 +1,6 @@
 """Regressions for ordered encoder replies and tracking projection reuse."""
 import os
+import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
@@ -8,6 +9,8 @@ from unittest.mock import patch
 
 import history_snapshot
 import normal_orders
+import order_lifecycle
+import purchases
 from signing_encoding import Lane
 from tracking_query import Query
 import work_repository as wr
@@ -57,6 +60,56 @@ class BatchArchive(unittest.TestCase):
                 self.assertFalse(refreshed['tracking_metrics']['reused'])
                 self.assertEqual([r['warehouse'] for r in refreshed['records']], ['河北仓'])
             cache.close()
+
+    def test_verified_purchase_moves_only_its_warehouse_to_receipt(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            work = wr.Repository(folder)
+            repo = normal_orders.Repository(work)
+            fixture = signing_fixture([('A', ('河北仓','山东仓'), 12)], count=3)
+            repo.confirm(fixture, ['A'], None, {}, headers_only=True)
+            heads = purchases.targets(work.path)
+            head = next(h for h in heads if h['warehouse'] == '河北仓')
+            state = folder/'aoxiang/component-state/state.sqlite'
+            state.parent.mkdir(parents=True)
+            basis = {**{k:head[k] for k in ('oid','revision','number','warehouse','store')},
+                     'signedDigest':head['digest'], 'paymentVersion':1, 'paymentDigest':'旧付款摘要'}
+            purchase = {'intent':{'basis':basis}, 'receipt':{'taskId':'原受理任务'}}
+            number = 'PO-TEST-RECEIPT-ROUTE'
+            with closing(sqlite3.connect(state)) as db, db:
+                db.execute('CREATE TABLE purchase_creates(id TEXT PRIMARY KEY,state TEXT,platform_order TEXT,payload TEXT)')
+                db.execute('INSERT INTO purchase_creates VALUES(?,?,?,?)', ('purchase-1','ACCEPTED',None,wr.dumps(purchase)))
+            cache = Query(work.path,folder/'query.sqlite3')
+            try:
+                request = {'platform_tracking':True, 'stage_view':'receipt', 'stage_filter':'待处理'}
+                self.assertEqual(cache.read(request,None,lambda _:None)['count'],0)
+                purchase['binding'] = {'orderId':number, 'status':'待提交'}
+                with closing(sqlite3.connect(state)) as db, db:
+                    db.execute('UPDATE purchase_creates SET state=?,platform_order=?,payload=?', ('BOUND',number,wr.dumps(purchase)))
+                result = cache.read({**request, '_reuse_tracking_query':True},None,lambda _:None)
+                self.assertFalse(result['tracking_metrics']['reused'])
+                waiting, = result['records']
+                self.assertEqual((waiting['number'],waiting['status'],waiting['next']), (head['number'],'待收货','receipt'))
+                self.assertEqual(waiting['platform_tracking']['receipt_status'], '待收货')
+                self.assertFalse(waiting['health']['payment'])
+                self.assertFalse(waiting['present']['receipt'])
+                view = order_lifecycle.tracking_snapshot(work.path,head)
+                self.assertEqual((view['status'],view['linked_purchase']), ('待收货',number))
+                duplicate = {**purchase, 'binding':{'orderId':number+'-2','status':'待提交'}}
+                with closing(sqlite3.connect(state)) as db, db:
+                    db.execute('INSERT INTO purchase_creates VALUES(?,?,?,?)',
+                               ('purchase-2','BOUND',number+'-2',wr.dumps(duplicate)))
+                self.assertEqual(cache.read(request,None,lambda _:None)['count'],0)
+                duplicate['binding']['status'] = '已作废'
+                with closing(sqlite3.connect(state)) as db, db:
+                    db.execute('UPDATE purchase_creates SET payload=? WHERE id=?', (wr.dumps(duplicate),'purchase-2'))
+                self.assertEqual(cache.read(request,None,lambda _:None)['count'],1)
+                purchase['binding']['status'] = '已作废'
+                with closing(sqlite3.connect(state)) as db, db:
+                    db.execute('UPDATE purchase_creates SET payload=? WHERE id=?', (wr.dumps(purchase),'purchase-1'))
+                self.assertEqual(cache.read(request,None,lambda _:None)['count'],0)
+            finally:
+                cache.close()
 
 
 if __name__ == '__main__':

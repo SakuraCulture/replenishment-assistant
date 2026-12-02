@@ -110,8 +110,80 @@ def start_smoke(app,win,args):
         assert facts(path)==before
         checks.append('查询和打开核对范围均不改变签发、付款或实收业务记录')
 
+    def bound_receipt_route():
+        from history_ui import ArchiveDialog
+        from lifecycle_home_ui import StageDialog
+        before=facts(path)
+        overview=win.followup
+        overview.start.setText(fixture['day'])
+        overview.end.setText(fixture['day'])
+        win.show_section(3)
+        wait(lambda:overview.table.isEnabled() and overview.count==2)
+        assert overview.cards['待收货'].text()=='待收货\n0'
+        assert all(h['next']!='receipt' for h in overview.records)
+        capture(overview,'accepted')
+        checks.append('只取得原任务受理回执时，订单跟踪待收货为 0 单')
+
+        component=out/'settings/aoxiang/component-state/state.sqlite'
+        po=fixture['po']
+        with closing(sqlite3.connect(component)) as db, db:
+            record=json.loads(db.execute('SELECT payload FROM purchase_creates WHERE id=?',(fixture['id'],)).fetchone()[0])
+            record['binding']={'orderId':po,'status':'待提交'}
+            db.execute('UPDATE purchase_creates SET state=?,platform_order=?,payload=? WHERE id=?',
+                       ('BOUND',po,json.dumps(record,ensure_ascii=False),fixture['id']))
+        manager.purchase_links_changed.emit()
+        wait(lambda:overview.table.isEnabled() and overview.cards['待收货'].text()=='待收货\n1')
+        row,=[i for i,h in enumerate(overview.records) if h['next']=='receipt']
+        assert overview.records[row]['number']==fixture['linked']
+        assert overview.records[1-row]['number']==fixture['other']
+        assert overview.table.item(row,8).text()==po and overview.table.item(row,10).text()=='待收货'
+        capture(overview,'linked')
+        checks.append('平台采购单待提交且本机无确认付款，关联提交后总览自动转待收货，同店另一仓保持原进度')
+
+        def inspect_dialog(widget, ready, check):
+            errors=[]
+            def inspect():
+                dialog=QApplication.activeModalWidget()
+                if not ready(dialog):return
+                timer.stop()
+                try:check(dialog)
+                except Exception:errors.append(traceback.format_exc())
+                finally:dialog.reject()
+            def timeout():
+                errors.append('等待订单界面超时')
+                dialog=QApplication.activeModalWidget()
+                if dialog:dialog.reject()
+            timer=QTimer(win);timer.setInterval(30);timer.timeout.connect(inspect);timer.start()
+            deadline=QTimer(win);deadline.setSingleShot(True);deadline.timeout.connect(timeout);deadline.start(20000)
+            QTest.mouseClick(widget,Qt.MouseButton.LeftButton)
+            deadline.stop()
+            assert not timer.isActive() and not errors, errors
+
+        def check_stage(dialog):
+            panel=dialog.panel
+            head,=panel.records
+            assert head['number']==fixture['linked'] and not head['present']['receipt']
+            assert panel.table.cellWidget(0,2).text()=='导入门店实际收货单'
+            capture(dialog,'receipt-stage')
+        inspect_dialog(overview.cards['待收货'],
+                       lambda d:isinstance(d,StageDialog) and hasattr(d.panel,'applied_request'),check_stage)
+        wait(lambda:overview.table.isEnabled())
+        def check_detail(dialog):
+            detail=dialog.children_views[1]
+            assert detail.note.text().startswith('待收货') and po in detail.note.text()
+            assert detail.ax_receipt.isEnabled()
+            capture(dialog,'order-detail')
+        inspect_dialog(overview.table.cellWidget(row,1),
+                       lambda d:isinstance(d,ArchiveDialog) and 1 in d.children_views,check_detail)
+        assert facts(path)==before
+        checks.append('从待收货卡片和订单详情进入原仓单，原采购单可查看，业务库没有写入付款或实收')
+
     def execute():
         try:
+            if mode=='bound-receipt-route':
+                bound_receipt_route()
+                finish()
+                return
             if mode=='purchase-receipt':
                 purchase_receipt()
                 finish()

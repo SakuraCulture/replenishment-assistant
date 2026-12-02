@@ -94,7 +94,10 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
                 hold, authorization = payment_state(db,r,document(db,r,'payment'))
                 if hold:
                     r['cancelled_payment_hold'] = hold
-                    r['note'] = hold
+                    if r.get('platform_tracking',{}).get('linked_purchase') and r['note']:
+                        r['note'] += ' · ' + hold
+                    else:
+                        r['note'] = hold
                 if authorization:
                     r['cancellation_review'] = authorization
     if track_platform:
@@ -114,7 +117,11 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
             if kind=='已锁':return r['locked']
             return bool(r['gid']) or r['next']=='payment'
         if view=='payment' and kind in PURCHASE_STATUSES:return r['status']==kind
-        pending=(r['next'] in ('payment','jst_payment') or bool(r.get('cancelled_payment_hold'))) if view=='payment' else r['next']==view
+        if view=='payment':
+            awaiting_receipt=r['next']=='receipt' and r.get('platform_tracking',{}).get('linked_purchase')
+            pending=r['next'] in ('payment','jst_payment') or bool(r.get('cancelled_payment_hold') and not awaiting_receipt)
+        else:
+            pending=r['next']==view
         return pending if kind=='待处理' else pending or r['present'].get(view,False) or (
             view=='payment' and r['health'].get(JST_ORDER,False))
     def in_status(r):return not stage or stage==r['status'] or stage=='全部未完成' and r['next']
@@ -131,7 +138,9 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
             task = prior.get(key)
             tracking = r['platform_tracking']
             version, digest = tracking['payment_basis']
-            if task:
+            if tracking.get('linked_purchase'):
+                purchase_excluded[key] = '本仓单已关联翱象采购单，请沿原采购进行收货核对'
+            elif task:
                 purchase_excluded[key] = task['message']
             elif r.get('cancelled_payment_hold'):
                 purchase_excluded[key] = r['cancelled_payment_hold']

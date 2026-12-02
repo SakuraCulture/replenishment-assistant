@@ -32,6 +32,7 @@ class PurchaseDialog(BindingActions, ComponentDialog):
         self.worker = None
         self._closing = self._can_close = self._close_done = False
         self.configuration = self.suppliers = self.receipt = self.package = self.current = None
+        self.purchase_linked = False
         self.template_id = None
         self.make_preview_pending = False
         self.pending_basis = None
@@ -335,6 +336,8 @@ class PurchaseDialog(BindingActions, ComponentDialog):
             return
         if self.current and result['sequence'] < self.current['sequence']:
             return
+        newly_linked = (self.current and self.current['state'] != 'BOUND'
+                        and result['state'] == 'BOUND' and (result.get('binding') or {}).get('orderId'))
         self.current = result
         self.restore_binding(result)
         if any(r['id'] == result['id'] for r in self.records):
@@ -350,6 +353,11 @@ class PurchaseDialog(BindingActions, ComponentDialog):
             self.poll.start()
         else:
             self.poll.stop()
+        if newly_linked:
+            self.purchase_linked = True
+            changed = getattr(getattr(self.host, 'aoxiang_workflows', None), 'purchase_links_changed', None)
+            if changed is not None:
+                changed.emit()
 
     def verify(self):
         self.began = time.monotonic()
@@ -376,3 +384,4 @@ def open_purchase(parent, host, head, *, original_id=None):
     head=resolve_head(host.work_repository.path,head)
     dialog = PurchaseDialog(parent, host, head, original_id=original_id)
     show_modal(host, dialog)
+    return dialog.purchase_linked

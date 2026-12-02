@@ -63,6 +63,7 @@ class QueueWorker(QThread):
 
 class Manager(QObject):
     changed = Signal()
+    purchase_links_changed = Signal()
     def __init__(self, host, *, client_factory=ProcessClient):
         super().__init__(host)
         self.host, self.client_factory = host, client_factory
@@ -177,6 +178,8 @@ class Manager(QObject):
     def finished(self):
         previous, self.worker = self.worker, None
         self.token = None
+        if previous.job['kind'] == 'upload':
+            self.purchase_links_changed.emit()
         previous.deleteLater()
         self.status('本轮翱象作业已安全结束；可在队列查看逐单结果')
         if self.close_requested:
@@ -781,3 +784,4 @@ def install(host, layout):
     host.aoxiang_workflows=Manager(host)
     row=QHBoxLayout();text=label(host.aoxiang_workflows.message,'muted');row.addWidget(text,1);row.addWidget(button('重新检查后台',host.aoxiang_workflows.retry_queue));row.addWidget(button('查看翱象批次作业',host.aoxiang_workflows.open_queue));row.addWidget(button('全部有效采购单同步',lambda:open_receipt_selection(host,host)));layout.addLayout(row)
     host.aoxiang_workflows.changed.connect(lambda:text.setText(host.aoxiang_workflows.message))
+    host.aoxiang_workflows.purchase_links_changed.connect(host.followup.refresh_purchase_progress)

@@ -543,6 +543,16 @@ def snapshot(path, head, progress=lambda _: None, cancel=None, db=None, *, order
     shipment = read_shipments(db,[head['oid']],cancel).get(key(head)) if not as_of and docs['payment'] else None
     return {'rows':rows,**snapshot_state(head,route,docs,legacy,shipment=shipment)}
 
+
+def tracking_snapshot(path, head, progress=lambda _: None, cancel=None):
+    """Current order detail uses the same receipt routing as the tracking list."""
+    view = snapshot(path, head, progress, cancel)
+    if not head.get('deleted') and head['revision'] == head.get('current_revision', head['revision']):
+        from order_tracking_refs import apply_receipt_progress, read_purchases
+        links, _ = read_purchases(path, [head], cancel)
+        view['linked_purchase'] = apply_receipt_progress(view, links.get(head['number'], []))
+    return view
+
 HEADERS = ['商品编码', '商品名称', '门店推荐数（签发时）', '门店确认数', '付款单商品数量', '实际收货数', '确认−推荐', '付款−确认', '收货−付款', '付款实际金额（源单）', '币种', '资料说明']
 FLOW_HEADERS=['商品编码','商品名称','补货签发数','门店回传数','运营签发数','付款单商品数量','实际收货数','回传−签发','运营−回传','付款−运营','收货−付款','付款实际金额（源单）','币种','资料说明']
 

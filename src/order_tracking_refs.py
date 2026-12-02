@@ -2,6 +2,7 @@
 import sqlite3
 
 from analytics_identifiers import external,registrations
+from lifecycle_stages import PENDING
 from runtime_support import checkpoint
 
 
@@ -18,16 +19,33 @@ def matches(record,terms,fields=('day','store','name','warehouse','number')):
     return all(term in haystack for term in terms)
 
 
+def read_purchases(path, heads, cancel=None):
+    try:
+        return external(path, heads, cancel, tracking=True), False
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+        return {}, True
+
+
+def apply_receipt_progress(record, purchases):
+    """Project a unique live binding for the current warehouse order."""
+    numbers = {p['number'] for p in purchases if p['number'] and p['state'] == 'BOUND'
+               and p['status'] != '已作废' and p.get('receipt_state') not in ('VOIDED', 'VOIDED_REVIEW')}
+    if len(numbers) != 1:
+        return None
+    number, = numbers
+    if not record['health'].get('receipt'):
+        record.update(status=PENDING['receipt'], next='receipt', note='已关联翱象采购单 '+number)
+    return number
+
+
 def attach(path,db,records,cancel=None):
     if not records:return
     local_errors=[]
     try:registered=registrations(db,records,cancel)
     except (sqlite3.Error,ValueError,KeyError,TypeError):
         registered={};local_errors.append('聚水潭登记需核对')
-    purchase_unavailable=False
-    try:links=external(path,records,cancel,tracking=True)
-    except (sqlite3.Error,OSError,ValueError,KeyError,TypeError):
-        links={};purchase_unavailable=True;local_errors.append('翱象关联读取待核')
+    links,purchase_unavailable=read_purchases(path,records,cancel)
+    if purchase_unavailable:local_errors.append('翱象关联读取待核')
     for head in records:
         checkpoint(cancel)
         tracking=head['platform_tracking'];number=head['number']
@@ -37,24 +55,20 @@ def attach(path,db,records,cancel=None):
         purchases=links.get(number,[])
         tracking['ax_numbers']=list(dict.fromkeys(p['number'] for p in purchases if p['number']))
         tracking['await_binding']=any(not p['number'] for p in purchases)
-        # Earlier builds may save a verified binding before the first status query.
-        linked={p['number'] for p in purchases if p['number'] and p['state']=='BOUND' and p['status']!='已作废'}
-        tracking['linked_purchase']=len(linked)==1
+        linked=apply_receipt_progress(head,purchases)
+        tracking['linked_purchase']=bool(linked)
         tracking['purchase_unavailable']=purchase_unavailable
-        if (not head['health'].get('receipt') and tracking.get('payment_positive') and not tracking.get('purchase_issue')
-                and linked):
-            head.update(status='待收货',next='receipt')
         statuses=[];notes=list(local_errors)
         for p in purchases:
             if not p['number']:continue
             status=p['status']
-            if (p['payment_version'],p['payment_digest'])!=tracking['payment_basis'] or p['state']!='BOUND':
-                statuses.append('关联待核');notes.append(p['number']+' · 原采购关联或付款依据待核')
-            elif status=='已作废':statuses.append('已作废')
+            if status=='已作废' or p['receipt_state']=='VOIDED':statuses.append('已作废')
             elif p['receipt_state'] in ('NEEDS_REVIEW','VOIDED_REVIEW'):statuses.append('实收待核')
+            elif p['state']!='BOUND' or p['number']!=linked:statuses.append('关联待核')
             elif status=='已完成':statuses.append('已完成待同步')
-            elif p['observed_at']:statuses.append('付款单待核' if head.get('shipment') and head.get('next')=='payment' else '待收货')
-            else:statuses.append(status if status=='待提交' else '尚未查询')
+            else:statuses.append(PENDING['receipt'])
+            if p['state']=='BOUND' and (p['payment_version'],p['payment_digest'])!=tracking['payment_basis']:
+                notes.append(p['number']+' · 原采购对应的付款依据待核')
             notes.append(p['number']+' · '+status+(' · 观察 '+p['observed_at'] if p['observed_at'] else ''))
         if tracking['receipt_saved']:
             if head['health'].get('receipt'):

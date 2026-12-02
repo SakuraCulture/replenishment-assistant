@@ -1,4 +1,4 @@
-"""Home shows the earliest missing document, never an editable follow-up state."""
+"""Order tracking projects current warehouse progress from saved facts."""
 from datetime import date,timedelta
 from PySide6.QtCore import Qt,QSignalBlocker,QTimer
 from PySide6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLineEdit,QComboBox,QTableWidget,QTableWidgetItem,QProgressBar,QMessageBox,QTabWidget,QDialog
@@ -15,6 +15,8 @@ class LifecycleWidget(QWidget):
     STAGES={'return':'回传处理','operations':'运营签发','jst':'聚水潭导入单','payment':'付款核对','receipt':'收货核对'}
     def __init__(self,host,stage=None,scope=None,*,parent=None):
         super().__init__(host if parent is None else parent);self.host=host;self.stage=stage;self.fixed_scope=scope;self.records=[];self.page=0;self.checked={};self.reader=HistoryReader(host.work_repository.path,host.repository.folder/'lifecycle_index.sqlite3',self)
+        changed=getattr(getattr(host,'aoxiang_workflows',None),'purchase_links_changed',None)
+        if changed is not None:changed.connect(self.refresh_purchase_progress)
         v=QVBoxLayout(self);v.setContentsMargins(0,0,0,0);v.addWidget(label(self.STAGES.get(stage,'日批次总览 · 看进度，进入对应环节处理'),'section'));filters=QHBoxLayout();self.start=QLineEdit(wr.today());self.end=QLineEdit(wr.today())
         for e in (self.start,self.end):e.setMaximumWidth(120);e.setPlaceholderText('YYYY-MM-DD')
         filters.addWidget(label('业务日期'));filters.addWidget(self.start);filters.addWidget(label('至'));filters.addWidget(self.end);self.search=QLineEdit();self.search.setPlaceholderText('门店 / 仓 / 补货单号 / 聚水潭内部订单号 / 翱象采购单号');self.search.setClearButtonEnabled(True);filters.addWidget(self.search,1);filters.addWidget(button('查询',self.query));filters.addWidget(button('全部未完成（不限日期）',self.all_pending));v.addLayout(filters)
@@ -249,6 +251,12 @@ class LifecycleWidget(QWidget):
             from readable_ui import file_results
             file_results(self,files,'签发单已导出')
         except Exception as exc:warn(self,exc)
+    def refresh_purchase_progress(self):
+        if self.isVisible():
+            self.query(keep_page=True)
+        elif self.stage is None:
+            self.host.tracking_stale=True
+
     def query(self,*_,keep_page=False,reuse=False):
         if self.host.closing:return
         if not keep_page:self.page=0;self.checked.clear()
