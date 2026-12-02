@@ -20,7 +20,9 @@ class Identity(unittest.TestCase):
         self.assertEqual(b.sheetnames,[*ne.SHEETS,identity.SHEET])
         self.assertEqual(b[identity.SHEET].sheet_state,'veryHidden')
         self.assertTrue(b.security.lockStructure)
-        for name in ne.SHEETS:self.assertEqual([c.value for c in b[name][1]],ne.HEADERS+['决策理由']);self.assertFalse(b[name].column_dimensions['U'].hidden)
+        for name in ne.SHEETS:
+            self.assertEqual([c.value for c in b[name][1]],ne.BUSINESS_HEADERS+[ne.MARK_HEADER])
+            self.assertFalse(b[name].column_dimensions['U'].hidden)
         self.assertEqual(identity.read(b)[0]['number'],self.f.h['number']);b.close()
         docs=self.read();p=batch.prepare(self.f.path,docs);self.assertEqual(len(p['plans']),1);self.assertEqual(p['plans'][0]['head']['number'],self.f.h['number'])
     def test_quantity_changes_sort_and_added_rows_do_not_destroy_identity(self):
@@ -33,6 +35,7 @@ class Identity(unittest.TestCase):
         import new_product_focus as focus
         order=self.f.repo.get(wr.today(),'T')
         r=order['payload']['result']
+        r['rows'][0]['D']='合成商品名称用于检查加宽与换行'*4
         for sku in ('0002','0003'):
             r['rows'].append({**r['rows'][0],'E':sku,'H':0,'I':0,'J':0,'K':0,'L':0,'N':0})
         profile=focus.empty(order['day'][:7]);profile['items']=[dict(sku='0003',name='当月测试品',focused=True)]
@@ -53,15 +56,60 @@ class Identity(unittest.TestCase):
                         sheet=book[name]
                         self.assertEqual(sheet.max_row,2)
                         self.assertTrue(sheet.protection.password)
+                        self.assertFalse(sheet.protection.autoFilter)
+                        self.assertFalse(sheet.protection.formatColumns)
+                        self.assertFalse(sheet.protection.selectLockedCells)
+                        self.assertTrue(sheet.protection.formatCells)
+                        self.assertTrue(sheet.protection.insertRows and sheet.protection.deleteRows)
+                        self.assertTrue(sheet.protection.insertColumns and sheet.protection.deleteColumns)
+                        self.assertEqual(sheet.freeze_panes,'A2')
+                        self.assertEqual(sheet.auto_filter.ref,'A1:U2')
+                        custom=sheet.column_dimensions['W']
+                        self.assertEqual((custom.min,custom.max),(23,16384))
+                        self.assertFalse(custom.protection.locked)
+                        self.assertGreater(sheet.column_dimensions['D'].width,35)
+                        self.assertTrue(sheet['D2'].alignment.wrap_text)
+                        self.assertGreater(sheet.row_dimensions[2].height,34)
+                        self.assertEqual(sheet['P2'].number_format,'0.00')
+                        self.assertEqual(sheet['R2'].number_format,'@')
+                        rule,=sheet.conditional_formatting['A2:U2']
+                        self.assertEqual(rule.formula,['$V2<>""'])
+                        self.assertEqual(rule.dxf.fill.bgColor.rgb,'FFFFF2CC')
                         for r in sheet.iter_rows(min_row=1,max_row=3,min_col=1,max_col=22):
                             for c in r:
-                                self.assertEqual(c.protection.locked,not (name!='本月新品' and c.coordinate=='Q2'),
-                                                 (name,c.coordinate))
+                                editable_cell=c.coordinate=='V2' or name!='本月新品' and c.coordinate=='Q2'
+                                self.assertEqual(c.protection.locked,not editable_cell,(name,c.coordinate))
                     self.assertIn('只读',book['本月新品']['Q1'].comment.text)
                     self.assertIn('门店可修改',book[ne.SHEETS[-1]]['Q1'].comment.text)
                     rows={ws.title:list(ws.values) for ws in book}
                     if original_rows is None:original_rows=rows
                     self.assertEqual(rows,original_rows)
+    def test_store_columns_are_ignored_even_when_product_row_and_quantity_column_are_hidden(self):
+        import merchant_feedback
+        self.export()
+        with closing(openpyxl.load_workbook(self.path)) as book:
+            ws=book[ne.SHEETS[-1]]
+            ws['Q2']=7
+            ws['V2']='复核'
+            ws['W1']='补货数量'
+            ws['X1']='商品编码'
+            ws['Y1']='门店确认数量'
+            ws['W2']='=P2*Q2'
+            ws['Y2']=999
+            ws['W8']='=SUM(W2:W7)'
+            ws['XFD8']='门店汇总'
+            ws.auto_filter.add_filter_column(4,['仅显示其他商品'])
+            ws.row_dimensions[2].hidden=True
+            ws.column_dimensions['Q'].hidden=True
+            book.save(self.path)
+        document,=self.read()
+        scanned,=document['scan']['rows']
+        self.assertEqual((scanned['signed_number'],scanned['sku'],scanned['base_quantity']),
+                         (self.f.h['number'],'0001','7'))
+        feedback,=merchant_feedback.scan([self.path])['records']
+        self.assertEqual((feedback['number'],feedback['sku'],feedback['quantity']),
+                         (self.f.h['number'],'0001',7))
+
     def test_old_hidden_reference_rejects_new_revision(self):
         self.export();self.f.second_revision()
         with self.assertRaisesRegex(wr.Conflict,'原签发已变化'):batch.prepare(self.f.path,self.read())

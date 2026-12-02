@@ -37,7 +37,7 @@ def verify(path, identities, profile):
             raise ValueError('原签发文件字节与回执一致，但内部输出格式证据冲突')
         if book[order_identity.SHEET].sheet_state != 'veryHidden':
             raise ValueError('原签发文件的系统关联页状态异常')
-        if profile['format_version']==normal_exports.FORMAT_VERSION and not book.security.lockStructure:
+        if profile['format_version'] in normal_exports.STRUCTURE_PROTECTED_VERSIONS and not book.security.lockStructure:
             raise ValueError('签发文件缺少工作簿结构保护')
 
 

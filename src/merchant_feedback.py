@@ -27,10 +27,16 @@ def scan(paths,progress=lambda _:None,cancel=None):
         props={p.name:p.value for p in wb.custom_doc_props};found=False
         try:
             import order_identity
+            from normal_exports import signed_business_width
             identity=order_identity.read(wb)
             for ws in wb:
                 if ws.title==order_identity.SHEET:continue
-                checkpoint(cancel);ws.reset_dimensions();iterator=ws.values;headers=list(next(iterator,()));qfield='门店确认数量' if '门店确认数量' in headers else '补货数量'
+                checkpoint(cancel);ws.reset_dimensions();iterator=ws.values;headers=list(next(iterator,()))
+                width=signed_business_width(ws.title, headers, props)
+                if width:
+                    headers=headers[:width]
+                    iterator=ws.iter_rows(min_row=2, max_col=width, values_only=True)
+                qfield='门店确认数量' if '门店确认数量' in headers else '补货数量'
                 required=([] if identity else ['补货单号'])+['商品编码',qfield]
                 if not all(k in headers for k in required):continue
                 found=True

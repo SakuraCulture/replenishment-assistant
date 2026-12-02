@@ -76,6 +76,13 @@ def inspect(paths, progress=lambda _: None, cancel=None):
             f['properties'] = {p.name: p.value for p in wb.custom_doc_props}
             f['identity']=order_identity.read(wb)
             f['sheets']=[s for s in f['sheets'] if s['sheet']!=order_identity.SHEET]
+            from normal_exports import signed_business_width
+            for sheet in f['sheets']:
+                width=signed_business_width(sheet['sheet'], sheet['headers'], f['properties'])
+                if width:
+                    sheet['signed_columns']=width
+                    sheet['headers']=sheet['headers'][:width]
+                    sheet['sample']=[row[:width] for row in sheet['sample']]
             if f['properties'].get('补货助手最低模板') in ALL_STAGES:
                 f['sheets']=[s for s in f['sheets'] if not (s['sheet']=='填写说明' and s['headers']==['项目','说明'])]
         finally: wb.close()
@@ -105,16 +112,18 @@ def scan(stage, specs, progress=lambda _: None, cancel=None):
             if stage=='payment' and spec.get('adapter')=='jst_import_return' and key in ('付款单号','实际金额'):continue
             if mapping.get(key) is None and defaults.get(key) in (None, ''): raise ValueError('缺少字段映射：' + key)
         book = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=False, keep_links=False); cached = None
+        width=spec.get('signed_columns')
+        business_columns=set(columns)|set((spec.get('paid_columns') or {}).values())
+        if spec.get('price_column') is not None:business_columns.add(spec['price_column'])
         cached_iterator=None;cached_position=0
         try:
             import order_identity
             identities=order_identity.read(book)
-            ws = book[spec['sheet']]; ws.reset_dimensions(); iterator = ws.values
+            ws=book[spec['sheet']];ws.reset_dimensions()
+            iterator=ws.iter_rows(max_col=width, values_only=True)
             if list(next(iterator, ())) != spec['headers']: raise ValueError('表头已变化')
             for n, cells in enumerate(iterator, 2):
                 checkpoint(cancel)
-                business_columns=set(columns)|set((spec.get('paid_columns') or {}).values())
-                if spec.get('price_column') is not None:business_columns.add(spec['price_column'])
                 # Ignore content in unmapped verification columns, including a
                 # footer below the last product. Actual incomplete business rows
                 # must still reach the normal missing-code/quantity checks.
@@ -127,7 +136,8 @@ def scan(stage, specs, progress=lambda _: None, cancel=None):
                     if any(isinstance(v, str) and v.startswith('=') for v in d.values()):
                         if cached is None:
                             cached = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True, keep_links=False)
-                            cached[spec['sheet']].reset_dimensions();cached_iterator=iter(cached[spec['sheet']].values)
+                            cached_sheet=cached[spec['sheet']];cached_sheet.reset_dimensions()
+                            cached_iterator=cached_sheet.iter_rows(max_col=width, values_only=True)
                         while cached_position<n:
                             values=next(cached_iterator,());cached_position+=1
                         for f, v in list(d.items()):

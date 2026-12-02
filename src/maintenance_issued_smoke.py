@@ -41,7 +41,17 @@ def protection(path):
         for title in exports.SHEETS:
             ws=book[title]
             assert ws.protection.sheet and ws.protection.password,title
+            assert not (ws.protection.autoFilter or ws.protection.formatColumns or
+                        ws.protection.selectLockedCells),title
+            assert ws.protection.formatCells and ws.protection.insertRows and ws.protection.deleteRows,title
+            assert ws['V1'].value==exports.MARK_HEADER
             codes={n:ws.cell(n,5).value for n in range(2,ws.max_row+1) if ws.cell(n,5).value}
+            last=max(codes,default=1)
+            assert ws.auto_filter.ref==f'A1:U{last}',(title,ws.auto_filter.ref)
+            assert all(ws.cell(n,4).alignment.wrap_text for n in codes),title
+            if codes:
+                rule,=ws.conditional_formatting[f'A2:U{last}']
+                assert rule.formula==['$V2<>""'],(title,rule.formula)
             for row in ws.iter_rows(min_row=1,max_row=ws.max_row+1,max_col=22):
                 for cell in row:
                     assert cell.protection.locked==not_editable(title,codes,cell.column,cell.row),(title,cell.coordinate)
@@ -50,7 +60,7 @@ def protection(path):
 
 
 def not_editable(title,codes,column,row):
-    return title=='本月新品' or column!=17 or row not in codes
+    return row not in codes or (column!=22 and (column!=17 or title=='本月新品'))
 
 
 def deletion(app, win, root, case):
@@ -433,8 +443,11 @@ def returned(app,win,root):
         assert len(history)==1
         rows=order_lifecycle.snapshot(win.work_repository.path,base['head'])['documents']['return']['payload']['rows']
         by_sku={r['sku']:r['base_quantity'] for r in rows}
-        assert all(by_sku[k]==str(v) for k,v in updates.items()),by_sku
-        return dict(head=base['head']['number'],file=str(edited),sha256=sha256(edited),return_quantities=by_sku)
+        expected={r['sku']:str(updates.get(r['sku'],r['quantity']))
+                  for items in before['business'].values() for r in items}
+        assert len(rows)==len(expected) and by_sku==expected,(by_sku,expected)
+        return dict(head=base['head']['number'],file=str(edited),sha256=sha256(edited),
+                    row_count=len(rows),return_quantities=by_sku)
     finally:
         timer.stop()
 

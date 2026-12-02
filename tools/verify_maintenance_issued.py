@@ -1,6 +1,7 @@
-"""Prepare disposable Windows fixtures and accept the unpacked r34 candidate."""
+"""Prepare disposable Windows fixtures and accept an unpacked Windows candidate."""
 import argparse
 from contextlib import closing
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -60,7 +61,15 @@ def seed(root):
     issue_settings=issue/'settings'
     wr.Repository(issue_settings)
     export_settings.save(issue_settings/export_settings.FILENAME,'',monthly_new_sheet_editable=True)
-    write(issue/'draft.json',payload)
+    issued_payload=deepcopy(payload)
+    result=issued_payload['results']['S1']
+    moving=result['rows'][0]
+    moving.update(D='灵芝燕麦黑芝麻坚果谷物营养早餐冲饮复合粉（独立小袋装）低温烘焙家庭分享装每袋三十克合成验收商品',
+                  V=2.75,_candidate_amount=22)
+    result['rows'].append({**moving,'E':'000004','F':'QA-000004','D':'筛选后隐藏的合成商品',
+                           'V':1.25,'AS':3,'BV':3,'_candidate_qty':3,'_candidate_amount':3.75})
+    result['summary']=sem.summarize(result['rows'])
+    write(issue/'draft.json',issued_payload)
     upload={'000001':7,'000003':9}
     write(issue/'WPS-修改预期.json',upload)
 

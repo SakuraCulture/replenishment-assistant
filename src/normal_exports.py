@@ -2,8 +2,10 @@
 import os,re,tempfile
 from pathlib import Path
 from secrets import token_hex
+from unicodedata import east_asian_width
 from openpyxl import Workbook
-from openpyxl.styles import Font,Color,Protection
+from openpyxl.styles import Alignment, Font, Color, PatternFill, Protection
+from openpyxl.formatting.rule import FormulaRule
 from openpyxl.comments import Comment
 from openpyxl.packaging.custom import StringProperty
 import result_semantics as sem
@@ -18,9 +20,51 @@ from adaptive_resources import Budget
 HEADERS=['仓库/门店名称','仓库/门店编码','供应商编码','商品名称','商品编码','商品条码','基础单位','日销','周销','月销','可用库存','在途库存','在途库存天数','缺货天数（天）','箱规','中心仓价格','补货数量','黑名单状态','所属仓','商品等级']
 AUDIT_HEADERS=['补货单号','决策理由']
 MERCHANT_AUDIT_HEADERS=['决策理由']
+BUSINESS_HEADERS=HEADERS+MERCHANT_AUDIT_HEADERS
+MARK_HEADER='标记'
 SHEETS=list(sem.SIGNED_GROUPS)
 TEMPLATE_SHA256='1cc7a8e9f99fec764d17286c6b0a028a7ea79416add7178a64e91512f311f7c6'
-FORMAT_VERSION='merchant-signing-2'
+FORMAT_VERSION='merchant-signing-3'
+STRUCTURE_PROTECTED_VERSIONS=('merchant-signing-2',FORMAT_VERSION)
+
+
+def signed_business_width(title, headers, properties):
+    if title in SHEETS and (properties.get('签发输出格式') == FORMAT_VERSION
+                            or headers[:len(BUSINESS_HEADERS)+1] == BUSINESS_HEADERS+[MARK_HEADER]):
+        return len(BUSINESS_HEADERS)
+    return None
+
+
+def prepare_issued_sheet(ws, row_count, unlocked):
+    ws.protection.autoFilter = False
+    ws.protection.formatColumns = False
+    ws.protection.selectLockedCells = False
+    ws.freeze_panes = 'A2'
+    ws.sheet_format.defaultRowHeight = 16
+    # Filter arrows need space beside the existing field names.
+    widths = {'A':18, 'B':18, 'C':13, 'D':44, 'E':19, 'F':19, 'K':12, 'L':12,
+              'M':15, 'N':17, 'P':13, 'Q':12, 'S':11, 'T':13, 'V':11}
+    for column, width in widths.items():
+        ws.column_dimensions[column].width = width
+    # A single column style record also covers the otherwise empty rows.
+    ws.column_dimensions.group('W', 'XFD', outline_level=0)
+    custom = ws.column_dimensions['W']
+    custom.width = ws.sheet_format.defaultColWidth
+    custom.protection = unlocked
+    last = row_count + 1
+    ws.auto_filter.ref = f'A1:U{last}'
+    if row_count:
+        ws.conditional_formatting.add(f'A2:U{last}', FormulaRule(
+            formula=['$V2<>""'], fill=PatternFill(bgColor='FFFFF2CC')))
+
+
+def product_name_height(name):
+    if not isinstance(name, str) or len(name) <= 18 and '\n' not in name:
+        return None
+    # Leave room for word wrapping in the 44-character column at 11 pt.
+    lines = sum(max(1, (sum(2 if east_asian_width(c) in 'WF' else 1
+                            for c in line) + 35) // 36) for line in name.split('\n'))
+    return min(409.5, 17 * lines + 4) if lines > 1 else None
 
 
 def output_profile(order):
@@ -92,15 +136,19 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
     from xlsx_exports import stream_book
     owner=stream_book() if streamed else closing(Workbook())
     rev=f"V{order['revision']:03d}";historical=order['revision']!=order['current_revision'];font=Font(name='宋体',sz=11,charset=134,scheme='minor',color=Color(theme=1))
-    remaining=sum(len(rows)+1 for rows in grouped.values())*len(HEADERS+MERCHANT_AUDIT_HEADERS)
+    headers = BUSINESS_HEADERS+[MARK_HEADER] if issued else BUSINESS_HEADERS
+    remaining=sum(len(rows)+1 for rows in grouped.values())*len(headers)
     with owner as wb:
         styles={}
         unlocked=Protection(locked=False)
+        name_alignment=Alignment(wrap_text=True, vertical='center')
         if not streamed:wb.remove(wb.active)
         if issued:
             wb.security.lockStructure=True
             wb.security.set_workbook_password(token_hex(7))
-        edit_note='「本月新品」供查看，其他两张业务表只开放商品行的 Q 列。'
+        edit_note='「本月新品」的 A–U 列供查看，其他两张业务表可填写商品行的 Q 列。'
+        if issued:
+            edit_note+=' V 列填写标记可高亮该行，W 列起可填写自算公式和备注。'
         wb.properties.title=order['number']+' '+rev;wb.properties.subject='内部签发建议，非实际采购订单'
         wb.properties.description='仅中心仓商品。'+edit_note+'数量为库存单位，价格为基本售价。'
         for key,value in [('补货单号',order['number']),('修订',rev),('模板SHA256',TEMPLATE_SHA256),('版本状态','历史修订' if historical else '当前修订')]:wb.custom_doc_props.append(StringProperty(name=key,value=value))
@@ -123,42 +171,52 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
             ws.oddHeader.center.text=order['number']+' '+rev+(' 历史修订' if historical else '')
             ws.column_dimensions['P'].width=12;ws.column_dimensions['R'].width=14;ws.column_dimensions['U'].width=14
             ws.print_options.horizontalCentered=False
-            def append(values,rn,comments=None,*,edit_quantity=False):
+            if issued:
+                prepare_issued_sheet(ws, len(rows), unlocked)
+            def append(values,rn,comments=None,*,edit_quantity=False,edit_mark=False):
                 cells=[]
                 for col,value in enumerate(values,1):
                     cell=WriteOnlyCell(ws,value) if streamed else ws.cell(rn,col,value)
                     number_format=('0.00' if col==16 else '@') if rn>1 and col in (16,18) else None
                     # Binding a date/time may already have set a number format.
                     # Preserve that base style, and never share IDs across books.
-                    editable=edit_quantity and col==17
-                    key=(tuple(cell._style) if cell._style is not None else None,number_format,editable)
+                    editable=(edit_quantity and col==17) or (edit_mark and col==22)
+                    wrap_name=issued and col==4
+                    key=(tuple(cell._style) if cell._style is not None else None,number_format,editable,wrap_name)
                     cached=styles.get(key)
                     if cached is None:
                         cell.font=font
                         if number_format is not None:cell.number_format=number_format
                         if editable:cell.protection=unlocked
+                        if wrap_name:cell.alignment=name_alignment
                         styles[key]=cell._style
                     else:cell._style=cached  # Complete arrays are read-only after caching.
                     if isinstance(value,str):cell.data_type='s'
                     if comments and col in comments:cell.comment=Comment(comments[col],'补货助手')
                     cells.append(cell)
                 if streamed:ws.append(cells)
-            append(HEADERS+MERCHANT_AUDIT_HEADERS,1,{
+            append(headers,1,{
                 1:order['number']+' '+rev+'；业务日期 '+order['day']+'；'+('历史修订' if historical else '当前修订'),
                 17:('签发执行数量（库存单位）。本页只读。未选择或预算未安排的新品为0。'
                     if readonly_sheet else '签发执行数量（库存单位）；未选择或预算未安排的新品为0。门店可修改本列，原签发建议保存在应用历史归档。箱规品请填写箱规倍数。'),
                 16:'取商品资料基本售价；缺价保持空白或待核，不补造0。'})
-            remaining-=len(HEADERS+MERCHANT_AUDIT_HEADERS)
+            remaining-=len(headers)
             for rn,d in enumerate(rows,2):
                 checkpoint(cancel);qty=sem.order_quantity(d) if sem.orderable(d) else 0
                 reason=sem.exclusion_reason(d);status=d.get('AT')
                 if status=='未提供（不作为数量拦截）':status='未提供'
                 visible=[d.get(k) for k in 'A B C D E F G H I J K L M N'.split()]+[d.get('BD'),d.get('V'),qty,status,d.get('AU'),d.get('AV')]
                 sku=d.get('E')
-                edit_quantity=issued and not readonly_sheet and sku is not None and bool(str(sku).strip())
-                append(visible+[decision(d)],rn,{17:sem.explanation(d)} if reason or qty==0 else None,
-                       edit_quantity=edit_quantity)
-                remaining-=len(HEADERS+MERCHANT_AUDIT_HEADERS)
+                actual=sku is not None and bool(str(sku).strip())
+                values=visible+[decision(d)]
+                if issued:
+                    values.append(None)
+                    height=product_name_height(d.get('D'))
+                    if height is not None:
+                        ws.row_dimensions[rn].height=height
+                append(values,rn,{17:sem.explanation(d)} if reason or qty==0 else None,
+                       edit_quantity=issued and actual and not readonly_sheet,edit_mark=issued and actual)
+                remaining-=len(headers)
                 if (rn-1)%500==0:
                     ep.rows(progress,name,rn-1,len(rows))
                     if not streamed and not resources.export_fits(remaining):raise _ExportPressure()
@@ -206,7 +264,8 @@ def export(order,path,cancel=None,progress=lambda s:None,*,warehouse=None,resour
         order={**order,'parent_number':order['number'],'number':child_number(order['number'],warehouse)}
     else:grouped=groups(result,profile)
     resources=resources or Budget()
-    streamed=not resources.export_fits(sum(len(rows)+1 for rows in grouped.values())*len(HEADERS+MERCHANT_AUDIT_HEADERS))
+    columns=len(BUSINESS_HEADERS)+(not _lifecycle_template)
+    streamed=not resources.export_fits(sum(len(rows)+1 for rows in grouped.values())*columns)
     path.parent.mkdir(parents=True,exist_ok=True)
     fd,temp=tempfile.mkstemp(prefix='.normal-',suffix='.xlsx',dir=path.parent);os.close(fd)
     try:
