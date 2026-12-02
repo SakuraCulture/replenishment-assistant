@@ -5,14 +5,19 @@ import uuid
 from datetime import datetime
 
 from PySide6.QtCore import QDate, QTime, Qt
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDateEdit, QDialog, QFormLayout,
-    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QSpinBox, QTimeEdit, QVBoxLayout, QWidget)
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDateEdit, QDialog, QFormLayout, QHeaderView,
+    QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QSpinBox, QTableWidgetItem, QTimeEdit,
+    QVBoxLayout, QWidget)
 
 from scheduled_replenishment import next_at
 from scheduled_ui import fill, table
 from stockout_common import WAREHOUSES, today
-from timed_task_plan import KINDS, tasks_for, validated
+from timed_task_plan import KINDS, WEEKDAYS, tasks_for, validated
 from ui_controls import button, label
+
+
+PREVIEW_HINT = '按所列顺序认领。前置条件未齐的任务会等待，其他就绪项可先执行。'
 
 
 def choose(combo, value):
@@ -21,10 +26,10 @@ def choose(combo, value):
         combo.setCurrentIndex(index)
 
 
-def scope_text(task, day):
+def scope_text(task, when):
     kind = task['kind']
     if kind == 'restock':
-        preset = task['presets'].get(str(day.weekday()), {})
+        preset = task['presets'].get(str(when.weekday()), {})
         count = len(preset.get('stores', ()))
         return preset.get('name', '原补货预案')+(f' · {count} 店' if count else '')
     if kind == 'stockout':
@@ -33,7 +38,29 @@ def scope_text(task, day):
         stores = task.get('stores')
         stores_text = f'{stores} 店' if stores is not None else '已采用门店范围'
         return warehouses if mode == 'warehouse' else stores_text if mode == 'store' else stores_text+' · '+warehouses
-    return task['spec']['name']
+    from timed_exports import dates
+    start, end = dates(task['spec'], when)
+    return '业务日 '+(end[5:] if start==end else start[5:]+' 至 '+end[5:])
+
+
+def prerequisites(task):
+    kind = task['kind']
+    if kind == 'restock':
+        options = task['template']
+        from new_product_sources import STATIC
+        checks = ['已核验的门店和仓账号']
+        if options.get('catalog_source') == 'default':
+            checks.append('默认仓资料')
+        if STATIC in options.get('new_product_modes', {}).values():
+            checks.append('已确认的静态新品清单')
+        return '、'.join(checks)
+    if kind == 'stockout':
+        return '已核验的所选仓账号' if task['mode']=='warehouse' else '门店供货设置、已核验的翱象门店'
+    return {
+        'business_daily':'门店补货建议、两仓库存及日报资料',
+        'stockout':'所选业务日的缺货率快照',
+        'sku_completion':'业务日内的签发仓单',
+    }[task['spec']['type']]
 
 
 def comparable_seconds(manager, task, day):
@@ -62,27 +89,72 @@ def comparable_seconds(manager, task, day):
     return f'约 {max(1, round(statistics.median(durations)/60))} 分钟' if durations else '暂无相近记录'
 
 
-def preview_rows(manager, plan):
-    if not plan['start'] or not plan['tasks']:
+def preview_rounds(manager, plan):
+    if not plan or not plan['start'] or not plan['tasks']:
         return []
     value = plan.get('next_at')
     when = datetime.fromisoformat(value) if value else None
-    rows = []
+    rounds = []
     estimates = {}
-    for _ in range(3):
-        if not when:
+    # Up to three weeks of dates when only one weekday has eligible work.
+    for _ in range(3*len(WEEKDAYS)):
+        if not when or len(rounds)==3:
             break
         day = when.date()
-        for _, task in tasks_for(plan, day):
-            scope = scope_text(task,day)
-            key = task['id'], scope
+        rows = []
+        for position, (_, task) in enumerate(tasks_for(plan, day), 1):
+            scope = scope_text(task,when)
+            key = task['id'], scope if task['kind']=='restock' else ''
             if key not in estimates:
                 estimates[key] = comparable_seconds(manager,task,day)
-            rows.append((when.strftime('%m-%d %H:%M'),task['name'],scope,estimates[key],
+            rows.append((f'{position}. {task["name"]}',scope,prerequisites(task),estimates[key],
                          '已开启' if task['retry'] else '关闭'))
+        if rows:
+            rounds.append((when.strftime('%m-%d %H:%M')+' 开始排队', rows))
         value = next_at(plan,when)
         when = datetime.fromisoformat(value) if value else None
-    return rows
+    return rounds
+
+
+def preview_table():
+    view = table(['认领顺序 / 任务','范围 / 业务日','前置条件','预计耗时','补跑'])
+    view.setAccessibleName('后续计划分轮预览')
+    view.verticalHeader().hide()
+    view.setWordWrap(True)
+    view.setTextElideMode(Qt.TextElideMode.ElideNone)
+    view.setAlternatingRowColors(True)
+    view.verticalHeader().setMinimumSectionSize(28)
+    view.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+    header = view.horizontalHeader()
+    header.setStretchLastSection(False)
+    header.setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch)
+    metrics = view.fontMetrics()
+    for column, minimum, sample in ((0,210,'3. 门店缺货率日报（经营版）'),(1,125,'山东仓、河北仓'),
+                                    (3,96,'暂无相近记录'),(4,58,'已开启')):
+        view.setColumnWidth(column,max(minimum,metrics.horizontalAdvance(sample)+20))
+    return view
+
+
+def fill_preview(view, rounds):
+    view.clearSpans()
+    view.clearContents()
+    view.setRowCount(sum(1+len(tasks) for _,tasks in rounds))
+    row = 0
+    for title, tasks in rounds:
+        heading = QTableWidgetItem(title)
+        font = view.font()
+        font.setBold(True)
+        heading.setFont(font)
+        heading.setBackground(QColor('#eaf1f2'))
+        view.setItem(row,0,heading)
+        view.setSpan(row,0,1,view.columnCount())
+        row += 1
+        for values in tasks:
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                view.setItem(row,column,item)
+            row += 1
 
 
 class TaskSettings(QDialog):
@@ -220,7 +292,7 @@ class ScheduleEditor(QDialog):
                              ('下移',lambda:self.move(1)),('移除',self.remove)):
             controls.addWidget(button(title,action))
         left.addLayout(controls)
-        right.addWidget(label('时点和预览','section'))
+        right.addWidget(label('排队时点和预览','section'))
         form = QFormLayout()
         right.addLayout(form)
         self.name = QLineEdit(source.get('name',''))
@@ -248,8 +320,7 @@ class ScheduleEditor(QDialog):
         form.addRow('每周执行日',weekdays)
         self.start = QComboBox()
         form.addRow('从哪项开始认领',self.start)
-        self.preview = table(['计划时点','任务','门店 / 仓范围','预计耗时','补跑'])
-        self.preview.setAccessibleName('后续三次计划预览')
+        self.preview = preview_table()
         right.addWidget(self.preview,1)
         self.message = label('','muted')
         self.message.setWordWrap(True)
@@ -341,10 +412,10 @@ class ScheduleEditor(QDialog):
         if not hasattr(self,'message'):return
         try:
             plan = validated(self.value(True),self.manager.repo.clock())
-            fill(self.preview,preview_rows(self.manager,plan))
-            self.message.clear()
+            fill_preview(self.preview,preview_rounds(self.manager,plan))
+            self.message.setText(PREVIEW_HINT)
         except (ValueError,OSError,KeyError) as exc:
-            fill(self.preview,[])
+            fill_preview(self.preview,[])
             self.message.setText(str(exc))
 
     def save(self,enabled):
@@ -365,7 +436,7 @@ class PlansPanel(QWidget):
         body.addLayout(left,1)
         body.addLayout(right,2)
         left.addWidget(label('计划','section'))
-        self.table = table(['名称','北京时间','下次执行','状态'])
+        self.table = table(['名称','北京时间','下次时点','状态'])
         self.table.itemSelectionChanged.connect(self.show_preview)
         left.addWidget(self.table,1)
         row = QHBoxLayout();left.addLayout(row)
@@ -373,7 +444,7 @@ class PlansPanel(QWidget):
         row.addWidget(button('编辑计划',lambda:self.edit(self.selected())))
         row.addWidget(button('停用计划',self.disable))
         right.addWidget(label('后续计划预览','section'))
-        self.preview = table(['计划时点','任务','门店 / 仓范围','预计耗时','补跑'])
+        self.preview = preview_table()
         right.addWidget(self.preview,1)
         self.note = label('','muted')
         self.note.setWordWrap(True)
@@ -401,10 +472,9 @@ class PlansPanel(QWidget):
             self.note.setText(str(exc))
 
     def show_preview(self):
-        plan = self.selected()
-        rows = preview_rows(self.manager,plan) if plan else []
-        fill(self.preview,rows)
-        self.note.setText('从所选起始项按顺序认领。前置未齐时显示具体等待项。' if rows else '请选择已启用的计划查看后续安排')
+        rounds = preview_rounds(self.manager,self.selected())
+        fill_preview(self.preview,rounds)
+        self.note.setText(PREVIEW_HINT if rounds else '请选择已启用的计划查看后续安排')
 
     def edit(self,existing=None,*,initial=None):
         if not self.manager.host.scheduled.owner or getattr(self.manager.host,'readonly',False):

@@ -6,7 +6,7 @@ from unittest.mock import patch
 import sys
 import traceback
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtTest import QTest
 
 from joint_export_smoke import isolated,press,write
@@ -17,6 +17,7 @@ def exercise(app,win,root):
     from scheduled_replenishment import TZ
     from store_parameter_import import base
     from timed_task_plan_ui import ScheduleEditor,TaskSettings
+    from timed_workbench_ui import PlanEditor
 
     manager=win.timed_workbench
     scheduled=win.scheduled
@@ -35,6 +36,17 @@ def exercise(app,win,root):
     panel=window.plan_panel
     errors=[]
     seen=set()
+    checked_preview=[]
+    report_name='门店缺货率日报（经营版）'
+
+    def groups(view):
+        result=[]
+        for row in range(view.rowCount()):
+            if view.columnSpan(row,0)==view.columnCount():
+                result.append((view.item(row,0).text(),[]))
+            else:
+                result[-1][1].append([view.item(row,col).text() for col in range(view.columnCount())])
+        return result
 
     def configure():
         modal=app.activeModalWidget()
@@ -53,10 +65,30 @@ def exercise(app,win,root):
                 modal.list.setCurrentRow(1)
                 press(modal,'上移')
                 modal.start.setCurrentIndex(0)
-                contents=[[modal.preview.item(i,j).text() for j in range(5)]
-                          for i in range(modal.preview.rowCount())]
-                assert [row[1] for row in contents[:4]]==['日常补货','缺货率','日常补货','缺货率'],contents
-                assert '1 店' in contents[0][2] and '2 店' in contents[2][2],contents
+                modal.add_selector.setCurrentIndex(modal.add_selector.findData('report'))
+                QTimer.singleShot(40,configure)
+                press(modal,'添加任务')
+                contents=groups(modal.preview)
+                assert [head for head,_ in contents]==[day+' 06:30 开始排队' for day in
+                                                       ('11-30','12-01','12-07')],contents
+                expected=['1. 日常补货','2. 缺货率','3. '+report_name]
+                for _, rows in contents:
+                    assert [row[0] for row in rows]==expected,rows
+                    assert all('06:30' not in ' '.join(row) for row in rows),rows
+                    assert '默认仓资料' in rows[0][2] and '静态新品清单' in rows[0][2],rows
+                    assert '所选仓账号' in rows[1][2] and '日报资料' in rows[2][2],rows
+                    assert all(row[3]=='暂无相近记录' for row in rows),rows
+                    assert [row[4] for row in rows]==['关闭','已开启','关闭'],rows
+                assert [rows[0][1] for _,rows in contents]==['周一预案 · 1 店','周二预案 · 2 店','周一预案 · 1 店'],contents
+                assert [rows[2][1] for _,rows in contents]==['业务日 11-29','业务日 11-30','业务日 12-06'],contents
+                modal.start.setCurrentIndex(1)
+                modal.list.item(2).setCheckState(Qt.CheckState.Unchecked)
+                assert all([row[0] for row in rows]==['1. 缺货率'] for _,rows in groups(modal.preview))
+                assert len(groups(modal.preview))==3
+                modal.list.item(2).setCheckState(Qt.CheckState.Checked)
+                modal.start.setCurrentIndex(0)
+                assert groups(modal.preview)==contents
+                checked_preview.extend(contents)
                 modal.grab().save(str(root/'任务清单与预览.png'))
                 press(modal,'保存并启用')
             elif isinstance(modal,TaskSettings):
@@ -66,7 +98,15 @@ def exercise(app,win,root):
                 else:
                     for selector,preset in zip(modal.days,presets):
                         selector.setCurrentIndex(selector.findData(preset['id']))
+                    modal.catalog_source.setCurrentIndex(modal.catalog_source.findData('default'))
+                    source=modal.new_product['河北仓']
+                    source.setCurrentIndex(source.findData('static'))
                 press(modal,'确定')
+            elif isinstance(modal,PlanEditor):
+                modal.name.setText(report_name)
+                modal.rule.setCurrentIndex(modal.rule.findData('yesterday'))
+                modal.folder.setText(str(root))
+                press(modal,'采用报表设置')
         except Exception:
             errors.append(traceback.format_exc())
             if modal:modal.reject()
@@ -78,7 +118,8 @@ def exercise(app,win,root):
         timer.stop()
     assert not errors,errors
     plans=scheduled.dispatch.plans.specs()
-    assert len(plans)==1 and plans[0]['tasks'][1]['retry']
+    assert len(plans)==1 and [task['kind'] for task in plans[0]['tasks']]==['restock','stockout','report'] and plans[0]['tasks'][1]['retry']
+    assert len(checked_preview)==3 and groups(panel.preview)==checked_preview
     window.grab().save(str(root/'执行计划.png'))
     clock[0]+=timedelta(minutes=1)
     with patch.object(scheduled,'poll'):
@@ -112,6 +153,7 @@ def exercise(app,win,root):
         QTest.qWait(70)
         window.grab().save(str(root/'前置等待与待补跑.png'))
     return {'计划':plans[0]['name'],'周一与周二':[len(row['schedule']['stores']) for row in restocks],
+            '分轮预览':checked_preview,
             '等待先于认领':{'id':held['id'],'epoch':held['epoch'],'message':held['message']},
             '待补跑原号':claim['id'],'正常作业优先':pending[1]['id'],
             '重开后原编号':[row['id'] for row in restocks],'platform_requests':0}
