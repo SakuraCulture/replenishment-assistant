@@ -183,6 +183,114 @@ def deletion(app, win, root, case):
             db.rollback();db.close()
 
 
+
+def pending_jst_deletion(app, win, root):
+    """Replay the three parked receipt shapes with disposable signed warehouse orders."""
+    from PySide6.QtWidgets import QTableView
+    from data_maintenance_ui import remove
+    from jst_auto_order_store import schema
+    from purchases import targets
+    from workbench_writer import transaction
+    import jst_auto_order as service
+    import work_repository as work
+
+    path=win.work_repository.path
+    fixture=json.loads((root/'fixture.json').read_text('utf-8'))
+    replay=json.loads((root/'jst-pending-replay.json').read_text('utf-8'))
+    initial=state(path,fixture['workflow'])
+    heads=sorted(targets(path),key=lambda h:(h['store'],h['warehouse']))
+    assert len(heads)==4 and len(replay)==3
+    selected,spare=heads[:3],heads[3]
+    by_online={item['online']:h for h,item in zip(selected,replay)}
+    original_online=list(by_online)
+    resolved=original_online[0]
+    with transaction(path) as db:
+        schema(db)
+        for online,item in zip(original_online,replay):
+            head=by_online[online]
+            assert item['stage']=='IMPORT_UNKNOWN' and item['receipt']['success_count']==1
+            db.execute('INSERT INTO jst_auto_orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                       (online,head['oid'],head['warehouse'],'isolated-replay','IMPORT_UNKNOWN',3,work.now(),work.now(),
+                        work.dumps({'head':head}),head['digest'],'',b'',work.dumps({'import_receipt':item['receipt']}),
+                        None,None,'已取得导入回执，等待核对原线上单号'))
+
+    batches=[]
+    def browser(path_arg,keys,owner,action,approved,progress,cancel):
+        assert Path(path_arg)==path and action=='recover_delete'
+        assert set(keys)<=set(by_online) and set(approved.values())=={3}
+        batches.append(list(keys))
+        response=[]
+        for online in keys:
+            if online==resolved:
+                with transaction(path) as db:
+                    db.execute("UPDATE jst_auto_orders SET stage='IMPORTED',internal='90001',sequence=4 WHERE online=?",(online,))
+                response.append(dict(online=online,ok=True,internal='90001',check_reason='已核对唯一原单'))
+            else:
+                index=original_online.index(online)
+                response.append(dict(online=online,ok=False,internal=None,check_code='CONTROL_NOT_READY' if index==1 else
+                                     'ORIGINAL_NOT_FOUND',check_reason='浏览器控件待就绪' if index==1 else '未找到唯一原单'))
+        return response
+
+    page=win.followup
+    win.show_section(3)
+    press(page,'全部未完成（不限日期）')
+    wait(lambda:page.table.isEnabled() and len(page.records)==4)
+    press(page,'订单维护')
+    page.checked={(head['oid'],head['warehouse']):head for head in selected}
+    modes=[];errs=[];values=[]
+    started=time.perf_counter()
+
+    def tick():
+        d=app.activeModalWidget()
+        if not d:return
+        try:
+            title=d.windowTitle()
+            if title=='删除预检 · 聚水潭原单核对' and title not in modes:
+                modes.append(title)
+                table=d.findChild(QTableView)
+                model=table.model()
+                values.extend([[model.index(i,j).data() for j in range(model.columnCount())]
+                               for i in range(model.rowCount())])
+                assert len(values)==3 and all(online in repr(values) for online in original_online)
+                assert 'CONTROL_NOT_READY' in repr(values) and 'ORIGINAL_NOT_FOUND' in repr(values)
+                assert '90001' in repr(values) and '导入成功 1 张' in repr(values)
+                d.grab().save(str(root/'逐单原单核对.png'))
+                press(d,'预检已勾选仓单')
+            elif title=='彻底删除订单及关联数据' and title not in modes:
+                modes.append(title)
+                assert len(batches)==1
+                assert state(path,fixture['workflow'])==initial
+                d.grab().save(str(root/'缩选后再次确认.png'))
+                d.findChild(QCheckBox).setChecked(True)
+                press(d,'永久删除上述订单')
+            elif isinstance(d,QMessageBox):
+                modes.append(title)
+                d.grab().save(str(root/'删除结果.png'))
+                d.accept()
+        except Exception:
+            errs.append(traceback.format_exc())
+            d.reject()
+
+    timer=QTimer(win);timer.setInterval(20);timer.timeout.connect(tick);timer.start()
+    try:
+        with patch.object(service,'run_browser',side_effect=browser):
+            press(page,'彻底删除勾选订单')
+    finally:
+        timer.stop()
+    assert not errs and modes[-1]=='已彻底删除',(errs,modes)
+    survive=state(path,fixture['workflow'])
+    gone=by_online[resolved]
+    identity=[gone['oid'],gone['warehouse']]
+    assert survive['heads']==[h for h in initial['heads'] if h[:2]!=identity]
+    assert survive['events']==[r for r in initial['events'] if list(r[:2])!=identity]
+    assert survive['tasks']=={k:r for k,r in initial['tasks'].items() if [r['oid'],r['warehouse']]!=identity}
+    with closing(work.read_connection(path)) as db:
+        pending=list(db.execute('SELECT online,stage,sequence FROM jst_auto_orders ORDER BY online'))
+    assert pending==[(key,'IMPORT_UNKNOWN',3) for key in sorted(set(original_online)-{resolved})]
+    return dict(platform='local receipt replay; 0 live requests',recorded_receipts=original_online,lookup_batches=batches,
+                modal_sequence=modes,selected_deleted=gone['number'],unselected_preserved=spare['number'],
+                results=values,pending=pending,seconds=time.perf_counter()-started)
+
 def issue(app, win, root):
     import work_repository as wr
     import normal_exports
@@ -341,6 +449,8 @@ def start_smoke(app,win,args):
                 result=issue(app,win,root)
             elif case=='return':
                 result=returned(app,win,root)
+            elif case=='jst-pending':
+                result=pending_jst_deletion(app,win,root)
             else:
                 result=deletion(app,win,root,case)
             values.update(passed=True,actual=result)

@@ -49,7 +49,7 @@ def serve(connection,folder,operation,args,cancel):
                             from stockout_common import today
                             plan=args.get('plan')
                             if not plan or (scheduled and plan['day']!=today()):
-                                plan=preview(folder,args['mode'],args.get('warehouses'))
+                                plan=preview(folder,args['mode'],args.get('warehouses'),basis_version=args.get('basis_version'))
                             rid=create(repo,plan,trigger=args.get('trigger','manual'),run_id=scheduled,
                                        planned_at=args.get('planned_at'))['id']
                     progress('统一分析原作业 '+rid);result=execute(repo,rid,rpc,cancel,progress)

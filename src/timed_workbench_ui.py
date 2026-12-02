@@ -46,24 +46,42 @@ class Manager(QObject):
         self.repo = Repository(self.root / DATABASE)
         self.backend = Reports(self.root)
         self.reader = self.worker = self.window = self.active = None
+        self.yield_retry = False
         self.cancel = None
         self.closing = self.recovered = False
         self.selected_run = None
         self.timer = QTimer(self)
         self.timer.setInterval(2000)
-        self.timer.timeout.connect(self.poll)
+        self.timer.timeout.connect(self.refresh_visible)
         self.timer.start()
         nav.insertWidget(len(host.top_nav), button('定时工作台', self.open))
 
     def open(self):
         if self.window is None:
             self.window = Workbench(self)
+            self.window.tabs.setCurrentIndex(1)
         self.window.show()
         self.window.raise_()
         self.window.refresh()
         return self.window
 
+    def open_schedules(self):
+        window=self.open()
+        window.tabs.setCurrentIndex(1)
+        return window.plan_panel
+
     def edit(self, report_type=None, scope=None, dates=None, *, existing=None, manual=False):
+        if not manual:
+            panel=self.open_schedules()
+            if report_type is None:
+                panel.edit(existing)
+                return
+            dialog=PlanEditor(self,report_type,scope,dates,existing,False,capture=True)
+            if dialog.exec()==QDialog.DialogCode.Accepted:
+                panel.edit(initial={'kind':'report','id':uuid.uuid4().hex,'enabled':True,
+                                    'name':dialog.captured['name'],'retry':dialog.retry.isChecked(),
+                                    'spec':dialog.captured})
+            return
         dialog = PlanEditor(self, report_type, scope, dates, existing, manual)
         dialog.exec()
         if dialog.run_id:
@@ -73,12 +91,14 @@ class Manager(QObject):
             self.window.refresh()
         self.poll()
 
-    def _start(self, rid):
+    def _start(self, rid, *, ready_basis=None):
         self.cancel = threading.Event()
+        self.yield_retry = False
         self.active = rid
         from catalog_session_ui import manager as catalog_manager
         resources = catalog_manager(self.host).resources if configured(self.root) else None
-        task = Call(lambda _: Runner(self.repo, self.backend, self.cancel, resources=resources).execute(rid), self)
+        task = Call(lambda _: Runner(self.repo, self.backend, self.cancel, resources=resources,
+                                     yielding=lambda:self.yield_retry).execute(rid,ready_basis=ready_basis), self)
         self.worker = task
         def done():
             self.worker = self.active = None
@@ -93,36 +113,11 @@ class Manager(QObject):
         task.start()
 
     def poll(self):
-        if self.reader or self.closing or not self.host.scheduled.owner:
-            return
-        def read(_):
-            if not self.recovered:
-                self.repo.recover()
-                self.recovered = True
-            self.repo.due()
-            return self.repo.next()
-        task = Call(read, self)
-        self.reader = task
-        def take(rid):
-            pending = getattr(self.host, '_large_io_dialog', None)
-            parallel = configured(self.root)
-            busy = (getattr(self.host, '_data_location_preparing', False)
-                    or getattr(self.host.aoxiang_workflows,'maintenance_depth',0)
-                    or not parallel and (self.host.scheduled.worker or self.host.stockout_hub.worker
-                                         or any(child.worker for child in self.host.stockout_hub.children.values()))
-                    or pending and not pending._completed and not getattr(pending,'scoped_collection',False))
-            if rid and not self.worker and not busy and not self.closing:
-                self._start(rid)
-        def done():
-            self.reader = None
-            task.deleteLater()
-            if self.window and self.window.isVisible():
-                self.window.refresh()
-            if self.closing:
-                QTimer.singleShot(0, self.host.close)
-        task.succeeded.connect(take)
-        task.finished.connect(done)
-        task.start()
+        self.host.scheduled.poll()
+
+    def refresh_visible(self):
+        if self.window and self.window.isVisible():
+            self.window.refresh()
 
     def pause(self, rid):
         if self.active == rid:
@@ -145,17 +140,19 @@ class Manager(QObject):
         entry = self.host.stockout_hub
         entry.enter()
         if schedule and entry.page:
-            entry.page.schedule()
+            self.open_schedules()
 
 
 class PlanEditor(QDialog):
-    def __init__(self, manager, report_type, scope, dates, existing, manual):
-        super().__init__(manager.host)
+    def __init__(self, manager, report_type, scope, dates, existing, manual, *, capture=False, parent=None):
+        super().__init__(parent or manager.host)
         self.manager, self.existing, self.run_id = manager, existing, None
+        self.capture=capture
+        self.captured=None
         self.request_id = uuid.uuid4().hex
         self.scope = (existing or {}).get('scope') or scope or {}
         existing = existing or {}
-        self.setWindowTitle('立即导出' if manual else '定时导出安排')
+        self.setWindowTitle('报表作业范围' if capture else '立即导出' if manual else '定时导出安排')
         self.resize(760, 685)
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -206,6 +203,11 @@ class PlanEditor(QDialog):
         self.partial = QCheckBox('以已覆盖的所选范围交付参考文件')
         self.partial.setChecked(existing.get('partial', False))
         form.addRow('覆盖不足', self.partial)
+        if capture:
+            for widget in (self.clock,self.repeat,self.once):form.setRowVisible(widget,False)
+            form.setRowVisible(week,False)
+            self.retry=QCheckBox('正常作业完成后，自动沿原任务补跑一次')
+            form.addRow('失败处理',self.retry)
         path = QHBoxLayout()
         self.folder = QLineEdit(existing.get('directory') or export_locations.initial_directory(manager.host))
         path.addWidget(self.folder, 1)
@@ -220,17 +222,21 @@ class PlanEditor(QDialog):
         layout.addWidget(self.note)
         controls = QHBoxLayout()
         self.ready = button('立即导出', lambda:self.save('manual'), manual)
-        controls.addWidget(self.ready)
+        if not capture:controls.addWidget(self.ready)
         self.materials = button('日报资料', self.materials_for_day)
         self.materials.setVisible(self.kind.currentData() == 'business_daily')
         self.kind.currentIndexChanged.connect(
             lambda:self.materials.setVisible(self.kind.currentData() == 'business_daily'))
         controls.addWidget(self.materials)
-        controls.addWidget(button('预览未来三次', self.refresh_preview))
-        controls.addWidget(button('保存草稿', lambda:self.save('draft')))
-        controls.addWidget(button('保存并启用', lambda:self.save('enable'), not manual))
+        if capture:
+            controls.addWidget(button('取消',self.reject))
+            controls.addWidget(button('采用报表设置',lambda:self.save('capture'),True))
+        else:
+            controls.addWidget(button('预览未来三次', self.refresh_preview))
+            controls.addWidget(button('保存草稿', lambda:self.save('draft')))
+            controls.addWidget(button('保存并启用', lambda:self.save('enable'), not manual))
         layout.addLayout(controls)
-        self.refresh_preview()
+        if not capture:self.refresh_preview()
 
     def describe(self):
         if self.scope.get('orders'):
@@ -278,7 +284,9 @@ class PlanEditor(QDialog):
     def save(self, mode):
         try:
             p = self.value(mode == 'enable')
-            if mode == 'manual':
+            if mode == 'capture':
+                self.captured=p
+            elif mode == 'manual':
                 self.run_id = self.manager.repo.manual(p, self.request_id)['id']
             else:
                 self.manager.repo.save_plan(p, self.existing)
@@ -296,9 +304,7 @@ class Workbench(QDialog):
         self.resize(1160, 750)
         layout = QVBoxLayout(self)
         shortcuts = QHBoxLayout()
-        shortcuts.addWidget(button('原定时补货', manager.host.scheduled.open))
-        shortcuts.addWidget(button('缺货每日采集计划', lambda:manager.original_stockout(True)))
-        shortcuts.addWidget(button('缺货采集记录', manager.original_stockout))
+        shortcuts.addWidget(button('缺货分析', manager.original_stockout))
         shortcuts.addStretch()
         shortcuts.addWidget(button('刷新', self.refresh))
         layout.addLayout(shortcuts)
@@ -309,14 +315,15 @@ class Workbench(QDialog):
         self.tabs = QTabWidget()
         layout.addWidget(self.tabs)
         run_page, plan_page, collect_page = QWidget(), QWidget(), QWidget()
-        self.tabs.addTab(run_page, '运行记录')
+        self.tabs.addTab(run_page, '报表与成品')
         self.tabs.addTab(plan_page, '执行计划')
-        self.tabs.addTab(collect_page, '采集与补货')
+        self.tabs.addTab(collect_page, '全部运行')
         run_layout, plan_layout = QVBoxLayout(run_page), QVBoxLayout(plan_page)
         self.runs = table(['原定时点', '业务日', '安排', '报表', '状态', '当前阶段 / 缺项'])
-        self.plans = table(['安排', '报表', '重复方式', '下次执行', '状态'])
+        from timed_task_plan_ui import PlansPanel
+        self.plan_panel=PlansPanel(manager,plan_page)
         run_layout.addWidget(self.runs, 1)
-        plan_layout.addWidget(self.plans, 1)
+        plan_layout.addWidget(self.plan_panel, 1)
         self.runs.itemSelectionChanged.connect(self.select)
         self.detail = QPlainTextEdit()
         self.detail.setReadOnly(True)
@@ -334,11 +341,6 @@ class Workbench(QDialog):
         paging.addStretch()
         paging.addWidget(button('新建立即导出', lambda:manager.edit(manual=True)))
         run_layout.addLayout(paging)
-        actions = QHBoxLayout()
-        for title, fn in (('新建计划', manager.edit), ('编辑计划', lambda:manager.edit(existing=self.plan())),
-                          ('停用未来计划', self.disable), ('立即运行一次', self.run_plan)):
-            actions.addWidget(button(title, lambda checked=False, call=fn:self.guard(call)))
-        plan_layout.addLayout(actions)
         collect_layout=QVBoxLayout(collect_page)
         self.collect_runs=table(['类别','业务日 / 原时点','状态','阶段 / 下一步','原运行号'])
         collect_layout.addWidget(self.collect_runs,1)
@@ -370,7 +372,7 @@ class Workbench(QDialog):
 
     def refresh(self):
         self.run_rows = self.manager.repo.runs(offset=self.offset)
-        self.plan_rows = self.manager.repo.specs()
+        self.plan_panel.refresh()
         existing = self.manager.selected_run
         self.runs.blockSignals(True)
         fill(self.runs, [[r['scheduled_at'][:16].replace('T', ' '), ' 至 '.join(dict.fromkeys(r['dates'])),
@@ -380,14 +382,6 @@ class Workbench(QDialog):
         for i, r in enumerate(self.run_rows):
             if r['id'] == existing:
                 self.runs.selectRow(i)
-                break
-        plan_id = self.plan_rows[self.plans.currentRow()]['id'] if 0 <= self.plans.currentRow() < len(self.plan_rows) else None
-        fill(self.plans, [[p['name'], KINDS[p['type']], p['time'] + (' 每周' if p['kind']=='weekly' else ' 单次'),
-                           (p['next_at'] or '—')[:16].replace('T', ' '), '已启用' if p.get('enabled') else '已停用']
-                          for p in self.plan_rows])
-        for i, p in enumerate(self.plan_rows):
-            if p['id'] == plan_id:
-                self.plans.selectRow(i)
                 break
         if self.runs.currentRow() >= 0:
             self.select()
@@ -408,7 +402,8 @@ class Workbench(QDialog):
             summary=str(sum(s['state']=='READY' for s in r['stores']))+'/'+str(len(r['stores']))+' 店 · '
             planned=(r.get('planned_at') or r['day'])[:16].replace('T',' ')
             detail=summary+'业务日 '+r['day']+' · '+r['message']
-            rows.append(('补货',planned,schedule_states[r['state']],detail,r['id'],r))
+            pending_retry=r['state']=='REVIEW' and r['schedule'].get('_dispatch',{}).get('retry') and not r.get('dispatch_retry')
+            rows.append(('补货',planned,'待自动补跑' if pending_retry else schedule_states[r['state']],detail,r['id'],r))
         known={r['id'] for r in scheduled}
         for _,when,rid,_,_ in schedule.repo.triggers.pending():
             if rid not in known:
@@ -418,9 +413,15 @@ class Workbench(QDialog):
             detail=r.get('message') or ('等待执行槽或同仓浏览器' if r['state']=='QUEUED' else '查看原运行')
             if r['state']=='CLAIMED' and getattr(self.manager.host.stockout_hub,'scheduled_claim',None):
                 detail=self.manager.host.stockout_hub.message
-            if orig and orig.get('errors'):detail='；'.join(orig['errors'].values())
+            if orig and orig.get('errors') and r['state'] not in ('QUEUED','CLAIMED'):detail='；'.join(orig['errors'].values())
             if orig:detail='业务日 '+orig['day']+' · '+detail
-            rows.append(('缺货定时',r['slot'][:16].replace('T',' '),status.get(r['state'],r['state']),detail,r['id'],r))
+            pending_retry=r['state'] in ('PARTIAL','REVIEW') and r.get('dispatch',{}).get('retry') and not r.get('dispatch_retry')
+            rows.append(('缺货定时',r['slot'][:16].replace('T',' '),'待自动补跑' if pending_retry else
+                         status.get(r['state'],r['state']),detail,r['id'],r))
+        for r in self.manager.repo.runs():
+            pending_retry=r['state']=='REVIEW' and r['plan'].get('_dispatch',{}).get('retry') and not r.get('dispatch_retry')
+            rows.append(('报表',r['scheduled_at'][:16].replace('T',' '),'待自动补跑' if pending_retry else STATES[r['state']],
+                         r['plan']['name']+' · '+r['message'],r['id'],r))
         for r in journal.values():
             rows.append(('缺货手动',r['day'],status.get(r['state'],r['state']),'；'.join(r.get('errors',{}).values()),r['id'],r))
         current=self.collect_runs.currentRow()
@@ -439,8 +440,12 @@ class Workbench(QDialog):
     def open_collection(self):
         kind,_,_,_,rid,_=self.collection_row()
         if kind=='补货':
-            schedule=self.manager.host.scheduled;schedule.open()
+            schedule=self.manager.host.scheduled;schedule.open_history()
             if schedule.dialog:schedule.dialog.select_run(rid)
+        elif kind=='报表':
+            self.manager.selected_run=rid
+            self.tabs.setCurrentIndex(0)
+            self.refresh()
         elif kind=='补货登记':
             self.note.setText('已登记原时点，业务库可写后自动建立原运行')
         else:
@@ -463,17 +468,14 @@ class Workbench(QDialog):
                 values=row['request'] or {};plan=None
                 if not pause and values.get('input_error'):plan=preview(self.manager.root,values['mode'],values['warehouses'])
                 Queue(self.manager.root).request(rid,pause,prepared=plan)
-                entry.ensure_watch()
+                host.scheduled.poll()
+        elif kind=='报表':
+            if pause:self.manager.pause(rid)
+            else:self.manager.repo.request(rid);host.scheduled.poll()
         else:
             self.open_collection()
             self.note.setText('已定位原缺货采集，请在原工作页处理')
         self.refresh_collections()
-
-    def plan(self):
-        i = self.plans.currentRow()
-        if i < 0 or i >= len(self.plan_rows):
-            raise ValueError('请先选择一行执行计划')
-        return self.plan_rows[i]
 
     def run(self):
         i = self.runs.currentRow()
@@ -522,15 +524,6 @@ class Workbench(QDialog):
         self.manager.selected_run = self.manager.repo.manual(plan, uuid.uuid4().hex, repeated_from=run['id'])['id']
         self.manager.poll()
         self.refresh()
-
-    def disable(self):
-        old = self.plan()
-        self.manager.repo.save_plan({**old, 'enabled': False}, old)
-        self.refresh()
-
-    def run_plan(self):
-        old = self.plan()
-        self.manager.edit(old['type'], old.get('scope'), old.get('dates'), existing=old, manual=True)
 
     def open_file(self):
         run, artifact = self.run()

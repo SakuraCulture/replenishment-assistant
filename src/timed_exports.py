@@ -130,11 +130,11 @@ class Repository(ScheduleRepository):
         with self.db(True) as db:
             return self._register(db, plan_value(plan), self.clock(), 'manual:' + request_id, repeated_from=repeated_from)
 
-    def _register(self, db, plan, when, key, *, missed=False, repeated_from=None):
+    def _register(self, db, plan, when, key, *, missed=False, repeated_from=None, rid=None):
         old = db.execute('SELECT payload FROM timed_runs WHERE occurrence=?', (key,)).fetchone()
         if old:
             return loads(old[0])
-        run = {'id': uuid.uuid4().hex, 'plan': plan, 'dates': list(dates(plan, when)), 'scheduled_at': when.isoformat(),
+        run = {'id': rid or uuid.uuid4().hex, 'plan': plan, 'dates': list(dates(plan, when)), 'scheduled_at': when.isoformat(),
                'deadline': (when + timedelta(minutes=plan['wait_minutes'])).isoformat(), 'epoch': 0,
                'requested_by': 'manual' if key.startswith('manual:') else 'timer',
                'state': 'MISSED' if missed else 'QUEUED', 'frozen': None, 'repeated_from': repeated_from,
@@ -143,6 +143,29 @@ class Repository(ScheduleRepository):
                    (run['id'], key, run['dates'][1], run['state'], None, encoded(run)))
         self._event(db, run)
         return run
+
+    def accept_workbench(self, plan, key, when, rid):
+        self.ensure()
+        with self.db(True) as db:
+            return self._register(db, plan_value(plan), when, key, rid=rid)
+
+    def workbench_candidates(self):
+        if not self.exists():return []
+        now=self.clock().isoformat()
+        with self.db() as db:
+            rows=db.execute("SELECT payload FROM timed_runs WHERE state='QUEUED' OR (state='WAITING' AND retry_at<=?) "
+                            "OR (state='REVIEW' AND json_extract(payload,'$.plan._dispatch.retry')=1 "
+                            "AND coalesce(json_extract(payload,'$.dispatch_retry'),0)=0 "
+                            "AND coalesce(retry_at,'')<=?) ORDER BY day,rowid", (now,now))
+            return [loads(row[0]) for row in rows]
+
+    def wait_workbench(self, run, reason, next_check):
+        with self.db(True) as db:
+            row=self._read(db,run['id'])
+            if row['state']!=run['state'] or row['epoch']!=run['epoch']:
+                raise Conflict('原运行已变化，请刷新')
+            return self._change(db,row,state='REVIEW' if row['state']=='REVIEW' else 'WAITING',
+                                message=reason,retry_at=next_check)
 
     def due(self):
         if not self.exists():
@@ -205,7 +228,8 @@ class Repository(ScheduleRepository):
             run = self._read(db, rid)
             if run['state'] not in ('QUEUED', 'WAITING'):
                 raise Conflict('该运行已由其他操作处理')
-            return self._change(db, run, state='RUNNING', epoch=run['epoch'] + 1, message='核对本次所需资料')
+            return self._change(db, run, state='RUNNING', epoch=run['epoch'] + 1,
+                                started_at=run.get('started_at') or self.clock().isoformat(), message='核对本次所需资料')
 
     def recover(self):
         if not self.exists():
@@ -215,14 +239,15 @@ class Repository(ScheduleRepository):
                 run = loads(row[0])
                 self._change(db, run, state='QUEUED', epoch=run['epoch'] + 1, message='重开后核对原发布记录')
 
-    def request(self, rid, pause=False):
+    def request(self, rid, pause=False, *, automatic=False):
         with self.db(True) as db:
             run = self._read(db, rid)
             allow = ('QUEUED', 'WAITING') if pause else ('WAITING', 'REVIEW', 'PAUSED')
             if run['state'] not in allow:
                 raise ValueError('当前状态不能执行该操作')
             return self._change(db, run, state='PAUSED' if pause else 'QUEUED',
-                                message='已暂停本次' if pause else '继续原运行')
+                                dispatch_retry=automatic or run.get('dispatch_retry') is True,
+                                message='已暂停本次' if pause else '自动补跑沿原运行' if automatic else '继续原运行')
 
     def runs(self, *, offset=0, limit=50):
         if not self.exists():
@@ -276,11 +301,12 @@ class NoRecords(ValueError):
 
 
 class Runner:
-    def __init__(self, repo, backend, cancel, *, resources=None):
+    def __init__(self, repo, backend, cancel, *, resources=None, yielding=lambda:False):
         self.repo, self.backend, self.cancel = repo, backend, cancel
         self.resources = resources
+        self.yielding = yielding
 
-    def execute(self, rid):
+    def execute(self, rid, *, ready_basis=None):
         run = self.repo.claim(rid)
         epoch = run['epoch']
         def progress(message):
@@ -311,7 +337,8 @@ class Runner:
             temporary.unlink(missing_ok=True)
             try:
                 with self.backend.lock(run):
-                    basis, projection = self.backend.prepare(run, progress, self.cancel)
+                    ready = {**run,'frozen':ready_basis} if ready_basis and not run['frozen'] else run
+                    basis, projection = self.backend.prepare(ready, progress, self.cancel)
                     if basis != run['frozen']:
                         run.update(self.repo.change(rid, epoch, frozen=basis))
                     measurements = self.backend.render(run, projection, temporary, progress, self.cancel)
@@ -332,7 +359,8 @@ class Runner:
             self.repo.confirmed(rid, epoch, artifact, publication_seconds=perf_counter() - publication_started)
             temporary.unlink(missing_ok=True)
         except Cancelled:
-            self.repo.change(rid, epoch, state='PAUSED', message='已保存原运行与可用成品')
+            self.repo.change(rid, epoch, state='QUEUED' if self.yielding() else 'PAUSED',
+                             message='已保存原运行与可用成品')
         except PendingInputs as exc:
             now = self.repo.clock()
             waiting = now < datetime.fromisoformat(run['deadline'])

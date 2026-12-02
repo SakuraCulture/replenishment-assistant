@@ -81,6 +81,19 @@ def execute(repo,operation,args,cancel,progress,rpc):
         with repo.connect() as db:ready=[r[0] for r in db.execute('SELECT warehouse FROM run_snapshots WHERE run=?',(rid,))]
         for wh in ready:checkpoint(cancel);repo.publish(rid,wh)
         repo.change(rid,state='COMPLETE' if len(ready)==len(warehouses) else 'PARTIAL',message=f'已留存{len(ready)}/{len(warehouses)}仓；未完成仓不补0')
+        if ready and operation in ('collect','rerun'):
+            try:
+                from stockout_hub_service import Journal
+                from stockout_layering import relayer_current
+                hub=Journal(repo.root)
+                store=repo.root/'analysis'/'stockout'
+                if (store/'stockout.sqlite3').is_file():
+                    with task_lock(hub.folder),task_lock(store):
+                        relayer_current(hub,repo.run(rid)['day'],cancel,progress)
+            except Cancelled:
+                raise
+            except Exception as exc:
+                progress('大仓已留存。门店分层继续等待核对：'+str(exc))
         return {'run':rid,'ready':ready}
     except Exception as exc:
         repo.change(rid,state='PAUSED' if isinstance(exc,Cancelled) else 'PARTIAL',message=str(exc));raise

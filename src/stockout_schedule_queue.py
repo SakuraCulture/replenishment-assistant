@@ -109,20 +109,51 @@ class Queue:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runs'").fetchone():return False
             return bool(db.execute("SELECT 1 FROM runs WHERE state IN ('QUEUED','CLAIMED') LIMIT 1").fetchone())
 
-    def claim(self,clock=None):
+    def accept_workbench(self,rid,key,slot,created,request,dispatch):
+        value={'id':rid,'slot':slot,'day':slot[:10],'contributors':[dispatch['plan']],
+               'request':request,'created':created,'dispatch':dispatch}
+        with self.connect(True) as db:
+            db.execute('INSERT OR IGNORE INTO runs VALUES(?,?,?,?,?)',(rid,key,'QUEUED',0,encoded(value)))
+
+    def workbench_candidates(self,clock):
+        if not self.path.is_file():return []
+        with self.connect() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runs'").fetchone():return []
+            rows=db.execute("SELECT payload,state,epoch FROM runs WHERE "
+                            "coalesce(json_extract(payload,'$.next_check'),'')<=? AND "
+                            "(state='QUEUED' OR (state IN ('REVIEW','PARTIAL') "
+                            "AND json_extract(payload,'$.dispatch.retry')=1 "
+                            "AND coalesce(json_extract(payload,'$.dispatch_retry'),0)=0)) ORDER BY slot",
+                            (clock.isoformat(),))
+            return [{**json.loads(value),'state':state,'epoch':epoch} for value,state,epoch in rows]
+
+    def wait_workbench(self,run,reason,next_check):
+        with self.connect(True) as db:
+            row=db.execute('SELECT state,epoch,payload FROM runs WHERE id=?',(run['id'],)).fetchone()
+            if not row or row[:2]!=(run['state'],run['epoch']):return
+            value=json.loads(row[2]);value.update(message=reason,next_check=next_check)
+            db.execute('UPDATE runs SET payload=? WHERE id=?',(encoded(value),run['id']))
+
+    def claim(self,clock=None,*,rid=None,automatic=False):
         clock=(clock or datetime.now(TZ)).astimezone(TZ)
         if not self.path.is_file():return None
+        eligible="state='QUEUED' AND coalesce(json_extract(payload,'$.next_check'),'')<=?"
+        if automatic:
+            eligible="state IN ('REVIEW','PARTIAL') AND json_extract(payload,'$.dispatch.retry')=1 AND coalesce(json_extract(payload,'$.dispatch_retry'),0)=0 AND coalesce(json_extract(payload,'$.next_check'),'')<=?"
+        values=(clock.isoformat(),)
+        if rid is not None:
+            eligible+=' AND id=?';values+=(rid,)
         with self.connect() as db:
-            eligible="state='QUEUED' AND coalesce(json_extract(payload,'$.next_check'),'')<=?"
-            if not db.execute('SELECT 1 FROM runs WHERE '+eligible+' LIMIT 1',(clock.isoformat(),)).fetchone():
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runs'").fetchone() or not db.execute(
+                    'SELECT 1 FROM runs WHERE '+eligible+' LIMIT 1',values).fetchone():
                 return None
         with self.connect(True) as db:
-            row=db.execute('SELECT id,payload,epoch FROM runs WHERE '+eligible+' ORDER BY slot LIMIT 1',
-                           (clock.isoformat(),)).fetchone()
+            row=db.execute('SELECT id,payload,epoch FROM runs WHERE '+eligible+' ORDER BY slot LIMIT 1',values).fetchone()
             if not row:return None
             rid,payload,epoch=row
             value=json.loads(payload)
             value.update(started_at=value.get('started_at') or clock.isoformat(),last_started_at=clock.isoformat())
+            if automatic:value['dispatch_retry']=True
             db.execute("UPDATE runs SET state='CLAIMED',epoch=?,payload=? WHERE id=?",(epoch+1,encoded(value),rid))
             return {**value,'epoch':epoch+1,'state':'CLAIMED'}
 
@@ -140,7 +171,7 @@ class Queue:
         with self.connect(True) as db:
             row=db.execute("SELECT payload FROM runs WHERE id=? AND epoch=? AND state='CLAIMED'",(rid,epoch)).fetchone()
             if row:
-                value=json.loads(row[0]);value['message']=str(message)
+                value=json.loads(row[0]);value.update(message=str(message),finished_at=datetime.now(TZ).isoformat())
                 if next_check:value['next_check']=next_check
                 else:value.pop('next_check',None)
                 db.execute('UPDATE runs SET state=?,payload=? WHERE id=?',(state,encoded(value),rid))

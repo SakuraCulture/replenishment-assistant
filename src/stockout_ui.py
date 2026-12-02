@@ -406,18 +406,7 @@ class Page(QWidget):
         self.entry.start('reexport_preview',{'run':rid,'codes':codes},ready)
 
     def configure_schedule(self):
-        from stockout_trigger import load
-        if not self.settings:QMessageBox.information(self,'尚未采用设置','请先选择分析门店并采用设置。');return
-        current=load(self.host.repository.folder)
-        dialog=QDialog(self);dialog.setWindowTitle('分析每日采集计划');layout=QVBoxLayout(dialog)
-        enabled=QCheckBox('启用每日后台采集');enabled.setChecked(current['enabled']);layout.addWidget(enabled)
-        at=QLineEdit(current.get('at','08:00'));layout.addWidget(label('北京时间 HH:mm'));layout.addWidget(at)
-        note=label('启用后，未打开分析页面也会到时取数，并占用浏览器、内存和硬盘；任务结束后释放。\n软件关闭、休眠、未登录或原业务繁忙时可能缺采；缺采日期不能用今天库存补回。\n停用未来计划不会撤销已经受理的导出，可单独安全暂停本次任务。');note.setWordWrap(True);layout.addWidget(note)
-        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel);buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);layout.addWidget(buttons)
-        if dialog.exec()==QDialog.DialogCode.Accepted:
-            try:self.entry.set_schedule(enabled.isChecked(),at.text().strip())
-            except ValueError as exc:QMessageBox.information(self,'计划未保存',str(exc))
-
+        self.host.timed_workbench.open_schedules()
     def export(self):
         from stockout_views_ui import ExportDialog
         if not self.views_config:return

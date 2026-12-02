@@ -1,5 +1,6 @@
 """One permanent-delete preview; no new recycle-bin destinations."""
-from PySide6.QtWidgets import QDialog,QVBoxLayout,QHBoxLayout,QCheckBox,QMessageBox
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QDialog,QVBoxLayout,QHBoxLayout,QCheckBox,QMessageBox,QListWidget,QListWidgetItem
 from ui_controls import label,button
 from business_ui import run,grid
 from runtime_support import Cancelled
@@ -97,26 +98,121 @@ def review_blockers(parent,host,plan):
     accepted=d.exec()==QDialog.DialogCode.Accepted
     return action[0] if action else accepted
 
+def _jst_delete_review(parent, heads, entries, pending, attempts):
+    dialog = QDialog(parent)
+    dialog.setWindowTitle('删除预检 · 聚水潭原单核对')
+    dialog.resize(1140, 575)
+    layout = QVBoxLayout(dialog)
+    blocked_scopes = {(task['oid'], task['warehouse']) for task in pending.values()}
+    clear = [head for head in heads if (head['oid'], head.get('warehouse')) not in blocked_scopes and
+             (head.get('warehouse') is not None or not any(oid == head['oid'] for oid, _ in blocked_scopes))]
+    layout.addWidget(label(f'已选 {len(heads)} 张 · 本项已核清 {len(clear)} 张 · 原单待核 {len(pending)} 张 · 尚未提交删除','section'))
+    keys = list(entries)
+    rows = []
+    for online in keys:
+        task, outcome = entries[online], attempts.get(online, {})
+        message = outcome.get('check_reason') or outcome.get('reason') or task['reason']
+        if online in pending and outcome.get('check_code'):
+            message = f"{outcome['check_code']} · {message}"
+        rows.append((task['number'], task['warehouse'], online, outcome.get('internal') or task['internal'] or '—',
+                     '导入成功 1 张' if task['accepted'] else '待核', '待核' if online in pending else '本项已核清',
+                     outcome.get('checked_at', '—'), message))
+    table, model = grid(dialog, ['补货单号','仓','原线上单号','内部单号','导入回执','状态','本次核对时间','回查结果 / 原因'], rows)
+    layout.addWidget(table, 1)
+    eligible=QListWidget()
+    eligible.setAccessibleName('可选入下一步预检的仓单')
+    eligible.setMaximumHeight(140)
+    if clear:
+        layout.addWidget(label('如只处理部分仓单，在下方勾选后重新预检。'))
+        for head in clear:
+            item=QListWidgetItem(head['number']+' · '+str(head.get('warehouse') or '整店'))
+            item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked)
+            eligible.addItem(item)
+        layout.addWidget(eligible)
+    actions = QHBoxLayout()
+    layout.addLayout(actions)
+    choice = []
+
+    def accept(action):
+        choice.append(action)
+        dialog.accept()
+
+    def selection():
+        row = table.currentIndex().row()
+        return keys[model.indices[row]] if row >= 0 else None
+
+    retry = button('核对选中原单', lambda: accept(('check', selection())))
+    opening = button('打开选中原下单任务', lambda: accept(('open', selection())))
+
+    def controls():
+        retry.setEnabled(selection() in pending)
+        opening.setEnabled(selection() is not None)
+
+    table.selectionModel().currentChanged.connect(lambda *_: controls())
+    controls()
+    actions.addWidget(button('返回订单跟踪', dialog.reject))
+    actions.addWidget(retry)
+    actions.addWidget(opening)
+    actions.addWidget(button('继续核对全部待核单', lambda: accept(('check', None))))
+    def selected_scope():
+        return [head for n,head in enumerate(clear) if eligible.item(n).checkState()==Qt.CheckState.Checked]
+    narrowed = button('预检已勾选仓单', lambda: accept(('narrow', selected_scope())))
+    def scope_changed(*_):narrowed.setEnabled(bool(selected_scope()))
+    eligible.itemChanged.connect(scope_changed)
+    scope_changed()
+    actions.addWidget(narrowed)
+    return choice[0] if dialog.exec() == QDialog.DialogCode.Accepted and choice else None
+
+
+def _check_delete_scope(parent, host, session, heads):
+    from catalog_session_ui import manager as catalog_manager
+    from datetime import datetime
+    from jst_auto_order import recover_for_deletion
+    from jst_auto_order_ui import open_orders
+    from stockout_common import TZ
+
+    attempts, entries = {}, {}
+    initial = True
+    while not host.closing:
+        plan = request(parent, session, 'delete_preview', {'heads':heads,'recover_pending':True,'pending_details':True})
+        pending = {task['online']:task for task in plan.get('pending_jst_details', ())}
+        if not pending:
+            plan['jst_precheck_count']=len({online for online,task in entries.items() if online in attempts and
+                any(head['oid']==task['oid'] and head.get('warehouse') in (None,task['warehouse']) for head in heads)})
+            return plan
+        entries.update(pending)
+        action, value = ('check', None) if initial else (_jst_delete_review(parent, heads, entries, pending, attempts) or ('return', None))
+        initial = False
+        if action == 'return':
+            raise Cancelled('已返回订单跟踪')
+        if action == 'narrow':
+            heads = value
+            continue
+        if action == 'open':
+            open_orders(parent, host, focus=[value])
+            continue
+        batch = {key:task['sequence'] for key, task in pending.items() if value in (None, key)}
+        try:
+            checked = run(parent, recover_for_deletion, (host.work_repository.path, batch, catalog_manager(host).session),
+                          '自动核对所选聚水潭原单')
+        except Cancelled:
+            raise
+        except Exception as exc:
+            checked = [{'online':key,'check_reason':str(exc)} for key in batch]
+        checked_at = datetime.now(TZ).strftime('%m-%d %H:%M:%S')
+        attempts.update({item['online']:{**item,'checked_at':checked_at} for item in checked})
+    raise Cancelled('已取消')
+
+
 def _remove(parent,host,heads):
     if not heads:QMessageBox.information(parent,'请选择订单','先勾选需要清理的订单。');return
     generator=getattr(host,'jst_generator',None);manager=getattr(host,'aoxiang_workflows',None)
     try:
         path=host.work_repository.path
         with Session(path) as session:
-            plan=request(parent,session,'delete_preview',{'heads':heads,'recover_pending':True})
-            if pending:=plan.get('pending_jst_orders'):
-                from catalog_session_ui import manager as catalog_manager
-                from jst_auto_order import recover_for_deletion
-
-                if host.closing:raise Cancelled('已取消')
-                try:
-                    run(parent,recover_for_deletion,(path,pending,catalog_manager(host).session),'自动核对所选聚水潭原单')
-                except Cancelled:
-                    raise
-                except Exception as exc:
-                    raise RuntimeError('聚水潭原单自动核对未完成，未提交删除。可从当前入口重试。\n'+str(exc)) from exc
-                if host.closing:raise Cancelled('已取消')
-                plan=request(parent,session,'delete_preview',heads)
+            plan=_check_delete_scope(parent,host,session,heads)
+        jst_precheck_count=plan.pop('jst_precheck_count')
         d=QDialog(parent);d.setWindowTitle('彻底删除订单及关联数据');d.resize(1050,650);v=QVBoxLayout(d)
         v.addWidget(label('永久删除，不进入回收站。请核对完整关联范围。','section'))
         v.addWidget(label('只删除下方明确列出的仓单及其回传、付款、收货、生成结果和本地任务；同店未选择的另一仓保留。共享原件仍被其他仓单引用时保留。'))
@@ -126,6 +222,7 @@ def _remove(parent,host,heads):
         if plan.get('tasks'):v.addWidget(label(f"将同时清理 {len(plan['tasks'])} 条关联任务（含运行中和待核项）；同批未选订单的任务保持。"))
         v.addWidget(label('磁盘原Excel、已经导出的文件、旧备份与外部平台订单不删除。其他订单或当前资料维护仍在引用的原文件保留；外部采购身份防重复记录保留，不再列为本地业务订单。'))
         v.addWidget(label('本地删除不撤销平台订单：已发出的请求可能继续完成。无需等待采购、付款或收货状态；同批其他订单保留。'))
+        if jst_precheck_count:v.addWidget(label(f'已核清 {jst_precheck_count} 张聚水潭原单；请确认下列本地删除范围。'))
         if plan['external']:v.addWidget(label('\n'.join(plan['external'])))
         scope=QCheckBox('确认仅删除上述选中仓单；未选仓保留，本地无法恢复，外部订单不撤销');v.addWidget(scope);ack=scope
         row=QHBoxLayout();row.addWidget(button('取消',d.reject));go=button('永久删除上述订单',d.accept);go.setStyleSheet('color:#A52A2A;');go.setEnabled(False);row.addWidget(go);v.addLayout(row)

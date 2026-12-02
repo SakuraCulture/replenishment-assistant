@@ -231,7 +231,7 @@ def scrub_workflow_events(db,id,gone,*,scoped=False):
             e['message']='已清理所选订单内容；保留共享批次技术事件'
             db.execute('UPDATE ax.ax_workflow_events SET payload=? WHERE id=? AND sequence=?',(wr.dumps(e),id,sequence))
 
-def prepare(path,heads,progress=lambda _:None,cancel=None,*,inspect=False,recover_pending=False):
+def prepare(path,heads,progress=lambda _:None,cancel=None,*,inspect=False,recover_pending=False,pending_details=False):
     oids=list(dict.fromkeys(h['oid'] for h in heads))
     if not oids:raise ValueError('请勾选要彻底删除的订单')
     with closing(connect(path)) as db:
@@ -252,7 +252,9 @@ def prepare(path,heads,progress=lambda _:None,cancel=None,*,inspect=False,recove
                             revision=db.execute('SELECT o.current,r.digest FROM normal_orders o JOIN normal_revisions r '
                                                 'ON r.oid=o.oid AND r.revision=o.current WHERE o.oid=?',(h['oid'],)).fetchone()
                             if revision!=(h['revision'],h['digest']):raise wr.Conflict('原签发已变化，请刷新再删除')
-                    return {'pending_jst_orders':{task['online']:task['sequence'] for task in pending}}
+                    result={'pending_jst_orders':{task['online']:task['sequence'] for task in pending}}
+                    if pending_details:result['pending_jst_details']=pending
+                    return result
             else:
                 require_resolved_deletion(db,scopes,cancel)
         if scoped:
@@ -264,8 +266,9 @@ def prepare(path,heads,progress=lambda _:None,cancel=None,*,inspect=False,recove
         plan['oids']=oids
     return plan
 
-def inspect_deletion(path,heads,progress=lambda _:None,cancel=None,*,recover_pending=False):
-    return prepare(path,heads,progress,cancel,inspect=True,recover_pending=recover_pending)
+def inspect_deletion(path,heads,progress=lambda _:None,cancel=None,*,recover_pending=False,pending_details=False):
+    return prepare(path,heads,progress,cancel,inspect=True,recover_pending=recover_pending,
+                   pending_details=pending_details)
 
 
 def selected_head(head,oids,scopes=None):

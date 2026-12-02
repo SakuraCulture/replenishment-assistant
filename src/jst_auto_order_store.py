@@ -411,12 +411,13 @@ def pending_deletion_orders(db, scopes, cancel=None):
     pending=[]
     if not exists(db):
         return pending
-    fields=('number','warehouse','stage','online','internal','sequence','reason')
+    fields=('oid','number','warehouse','stage','online','internal','sequence','reason','accepted')
     for oid,warehouse in dict.fromkeys(scopes):
         checkpoint(cancel)
         condition,arguments=_deletion_scope(oid,warehouse)
         for row in db.execute(
-                "SELECT coalesce(json_extract(payload,'$.head.number'),oid),warehouse,stage,online,internal,sequence,reason "
+                "SELECT oid,coalesce(json_extract(payload,'$.head.number'),oid),warehouse,stage,online,internal,sequence,reason,"
+                "json_extract(proof,'$.import_receipt.success_count')=1 "
                 "FROM jst_auto_orders WHERE "+condition+" AND stage IN (?,?) ORDER BY warehouse",
                 (*arguments,*UNRESOLVED)):
             pending.append(dict(zip(fields,row)))

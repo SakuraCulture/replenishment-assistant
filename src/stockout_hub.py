@@ -48,7 +48,7 @@ class Entry(BaseEntry):
         if self.preferences.is_file():
             try:self.manual_background=read_json(self.preferences,8192).get('continue_after_leaving') is True
             except (ValueError,OSError,AttributeError):pass
-        self.children={};super().__init__(host)
+        self.children={};super().__init__(host,schedule=False)
         self.children={'store':Child(host,self,'store'),'warehouse':Child(host,self,'warehouse')}
         host.stockout=self.children['store'];host.warehouse_stockout=self.children['warehouse']
     def set_manual_background(self,value):
@@ -80,6 +80,8 @@ class Entry(BaseEntry):
     def finished(self):
         task=self.worker;super().finished()
         if self.page and task and task.operation in ('hub_collect','hub_scheduled','hub_end','hub_reuse'):self.page.refresh_metadata()
+        if task and task.operation=='hub_scheduled' and getattr(self.host,'scheduled',None):
+            self.host.scheduled.poll()
     def settle_schedule(self,state,message='',*,retry=False):
         if self.worker and self.worker.operation=='hub_scheduled' and getattr(self,'scheduled_claim',None):
             from stockout_schedule_queue import Queue
@@ -95,7 +97,8 @@ class Entry(BaseEntry):
     def success(self,result):
         if isinstance(result,dict):
             waits=result.get('waits') or {}
-            self.settle_schedule(result.get('state','REVIEW'),'；'.join(waits.values()),retry=bool(waits))
+            errors=result.get('errors') or {}
+            self.settle_schedule(result.get('state','REVIEW'),'；'.join((waits or errors).values()),retry=bool(waits))
         else:self.settle_schedule('REVIEW')
         super().success(result)
     def failure(self,message):
@@ -106,15 +109,12 @@ class Entry(BaseEntry):
                              cancelled and ('安全让行' in reason or '安全结束后退出' in reason))
         super().failure(message)
     def arm(self):
-        from stockout_hub_schedule import arm
-        arm(self)
+        manager=getattr(self.host,'scheduled',None)
+        if manager:manager.poll()
+
     def due(self):
-        from stockout_hub_schedule import due
-        due(self)
-    def tick(self):
-        super().tick()
-        from stockout_hub_schedule import drain
-        drain(self)
+        self.arm()
+
     def pause(self,message='已请求安全暂停；原任务和原件保留'):
         super().pause(message)
         for child in self.children.values():

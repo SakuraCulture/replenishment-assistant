@@ -3,6 +3,7 @@ import copy
 import threading
 from datetime import datetime
 from sqlite3 import OperationalError
+from timed_task_dispatch import Dispatch
 from PySide6.QtCore import QObject,QTimer,Qt
 from PySide6.QtWidgets import (QDialog,QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QTabWidget,
     QTableWidget,QTableWidgetItem,QLineEdit,QComboBox,QSpinBox,QCheckBox,QMessageBox,QProgressBar,QTimeEdit,QDateEdit)
@@ -36,6 +37,9 @@ class Manager(QObject):
     def __init__(self,host,layout):
         super().__init__(host);self.host=host;self.folder=host.work_repository.path.parent
         self.repo=sr.Repository(host.work_repository.path);self.lock=sr.SchedulerLock(self.folder)
+        self.dispatch=Dispatch(self.repo)
+        self.active_retry=None
+        self.queued_for_execution=False
         self.owner=self.lock.acquire();self.worker=None;self.reader=None;self.publisher=None;self.cancel=None;self.running_id=None;self.closing=False
         self.dialog=None;self.status=label('定时补货：尚未设置','muted');self.schedules=[];self.recent=[]
         row=QHBoxLayout();row.addWidget(self.status,1);row.addWidget(button('定时补货',self.open));layout.insertLayout(2,row)
@@ -55,22 +59,16 @@ class Manager(QObject):
         self.trigger_thread.start()
 
     def register_triggers(self):
-        from stockout_hub_schedule import register
         import logging
-        repo=sr.Repository(self.repo.path,self.repo.clock)
-        failures={}
-        def update(name,action):
-            try:
-                action()
-                failures.pop(name,None)
-            except Exception as error:
-                reason=str(error)
-                if failures.get(name)!=reason:
-                    logging.warning('定时%s登记等待重试: %s',name,reason)
-                    failures[name]=reason
+        reason=None
         while not self.trigger_stop.is_set():
-            update('补货',repo.register_due)
-            update('缺货',lambda:register(self.folder,repo.clock()))
+            try:
+                self.dispatch.plans.due()
+                reason=None
+            except Exception as exc:
+                if reason!=str(exc):
+                    reason=str(exc)
+                    logging.warning('定时计划登记等待重试: %s',reason)
             if self.trigger_stop.wait(2):break
 
     def platform(self,cancel):return Platforms(self.folder,self.repo.path,self.host.aoxiang_workflows,self.catalog_owner,cancel)
@@ -88,60 +86,102 @@ class Manager(QObject):
                                       or getattr(getattr(h,'timed_workbench',None),'worker',None)) or
                     not parallel and h.jst_generator.worker or getattr(h,'closing',False))
 
+    def timed_active(self,timed,hub):
+        return bool(self.worker or self.publisher or timed.worker or
+                    hub and (hub.scheduled_claim if hasattr(hub,'scheduled_claim') else False))
+
     def poll(self):
         if self.reader or self.closing or getattr(self.host,'_data_location_preparing',False):return
+        timed=getattr(self.host,'timed_workbench',None)
+        if timed is None:return
         if not self.owner and self.lock.acquire():
             self.owner=True;self.recovered=False;self.start_trigger_owner()
+        hub=getattr(self.host,'stockout_hub',None)
         pending=getattr(self.host,'_large_io_dialog',None)
         manager=getattr(self.host,'aoxiang_workflows',None)
         if (pending is not None and not pending._completed and not getattr(pending,'scoped_collection',False)) or getattr(manager,'maintenance_depth',0):
             self.status.setText('定时任务照常登记，等待当前保存、签发或数据维护结束');return
+        active=self.timed_active(timed,hub)
+        if not active:self.active_retry=None
+        retrying=self.active_retry
         def read(_):
             resources=getattr(self.catalog_owner,'resources',None)
             if resources:resources.check()
-            if self.owner and not self.worker:
-                self.repo.recover(after_process_exit=True)
-                self.recovered=True
-            if self.owner:self.repo.handoff_due()
-            return self.repo.schedules(),self.repo.list(limit=50)['items'],self.repo.next_queued()
-        task=Call(read,self);self.reader=task
-        def done(value):
-            if value is None:return
-            self.schedules,self.recent,queued=value
-            self.queued_for_execution=bool(queued)
+            job=None
             if self.owner:
-                self.catalog_owner.set_scheduled_queue(bool(queued) and not self.worker)
-                from stockout_hub_schedule import drain
-                entry=getattr(self.host,'stockout_hub',None)
-                if entry:
-                    try:drain(entry)
-                    except OperationalError:pass  # Independent scheduler tick will check again.
-            stockout=getattr(self.host,'stockout',None)
-            from unattended_resources import configured
-            if queued and stockout and stockout.worker and not configured(self.folder):stockout.pause('定时补货已排队，分析安全让行；可稍后继续原分析任务')
-            active=next((r for r in self.recent if r['state'] in ('RUNNING','PAUSING','REVIEW','COMPLETE','WAITING','QUEUED') and not r['viewed']),None)
-            future=[s['next_at'] for s in self.schedules if s['enabled'] and s.get('next_at')]
-            self.status.setText(('另一个窗口负责定时执行 · ' if not self.owner else '')+
-                (active['schedule']['name']+' · '+sr.STATES[active['state']] if active else '下次：'+min(future)[5:16].replace('T',' ')+'（北京时间）' if future else '定时补货：未启用安排'))
-            if self.owner and not self.worker and not self.publisher and not self.busy():
+                self.dispatch.recover_and_handoff(timed.repo,recover=not self.recovered and not active)
+                self.recovered=True
+                if not active or retrying:
+                    job=self.dispatch.ready(timed.repo,timed.backend,self.platform(threading.Event()),normal_only=active)
+            return self.dispatch.plans.specs(),self.repo.list(limit=50)['items'],job
+        task=Call(read,self);self.reader=task
+
+        def done(value):
+            self.schedules,self.recent,job=value
+            self.queued_for_execution=False
+            self.catalog_owner.set_scheduled_queue(False)
+            if self.closing or not self.owner:return
+            if self.timed_active(timed,hub):
+                if retrying and job and not job[-1]:
+                    self.yield_auto_retry(timed,hub,retrying)
+                return
+            future=[p['next_at'] for p in self.schedules if p['enabled'] and p.get('next_at')]
+            self.status.setText('下次计划 '+min(future)[5:16].replace('T',' ')+'（北京时间）' if future else '定时工作台 · 等待任务')
+            if self.busy():return
+            if job:
+                self.start_dispatch(job,timed,hub)
+            else:
                 pending=next((r for r in reversed(self.recent) if r['state']=='COMPLETE' and
                               r.get('publication',{}).get('state') in (None,'PUBLISHING')),None)
                 if pending and not self.host.loaded and not self.host.job_dirty:self.publish(pending)
-                elif queued:self.start(queued)
+
         def failed(error):
             if 'locked' in str(error).lower() or 'busy' in str(error).lower():
-                self.status.setText('定时检查等待数据库释放，稍后自动重查；未启动新作业')
-            else:self.status.setText('定时任务检查未完成：'+error)
+                self.status.setText('定时检查等待数据库释放，稍后自动重查')
+            else:
+                self.status.setText('定时任务检查未完成：'+error)
         task.succeeded.connect(done);task.failed.connect(failed)
         task.finished.connect(lambda:self.reader_done(task));task.start()
 
+    def start_dispatch(self,job,timed,hub):
+        kind,run,prepared,automatic,retry=job
+        rid=run['id']
+        from work_repository import Conflict
+        try:
+            if kind=='restock':
+                if automatic:run=self.repo.resume(rid,run['revision'],automatic=True)
+                self.start(run,prepared=prepared)
+            elif kind=='report':
+                if automatic:timed.repo.request(rid,automatic=True)
+                timed._start(rid,ready_basis=prepared)
+            else:
+                if not hub or hub.worker or hub.queued or hub.blocked('hub_scheduled'):return
+                claim=self.dispatch.queue.claim(self.repo.clock(),rid=rid,automatic=automatic)
+                if not claim:return
+                hub.scheduled_claim=claim
+                hub.start('hub_scheduled',{**prepared,'scheduled_id':rid,'scheduled_epoch':claim['epoch'],
+                           'planned_at':claim['slot'],'planned_day':claim['day']},background=True)
+            self.active_retry=kind if retry else None
+        except (OperationalError,Conflict,ValueError) as exc:
+            self.status.setText('定时任务即将重新核对状态 · '+str(exc))
+
+    def yield_auto_retry(self,timed,hub,kind):
+        if kind=='restock' and self.cancel and not self.cancel.is_set():
+            self.repo.request_pause(self.running_id,shutdown=True)
+            self.cancel.set()
+        elif kind=='stockout' and hub.worker and not hub.worker.cancel.is_set():
+            hub.pause('正常定时作业已就绪，自动补跑安全让行')
+        elif kind=='report' and timed.cancel and not timed.cancel.is_set():
+            timed.yield_retry=True
+            timed.cancel.set()
+
     def reader_done(self,task):self.reader=None;task.deleteLater()
 
-    def start(self,run):
+    def start(self,run,*,prepared=None):
         if self.worker or self.publisher or self.closing:return
         self.cancel=threading.Event();self.running_id=run['id']
         backend=self.platform(self.cancel)
-        task=Call(lambda p:Runner(self.repo,backend,self.folder,self.cancel,p).execute(run['id']),self);self.worker=task
+        task=Call(lambda p:Runner(self.repo,backend,self.folder,self.cancel,p).execute(run['id'],prepared=prepared),self);self.worker=task
         task.progress.connect(self.status.setText);task.failed.connect(lambda e:self.status.setText('定时任务未完成：'+e))
         def finished():
             self.worker=None;self.cancel=None;self.running_id=None;task.deleteLater()
@@ -167,8 +207,14 @@ class Manager(QObject):
         if rid==self.running_id and self.cancel:self.cancel.set()
 
     def open(self):
+        timed=getattr(self.host,'timed_workbench',None)
+        if timed:timed.open_schedules()
+        else:self.open_history()
+
+    def open_history(self):
         if self.dialog:self.dialog.raise_();self.dialog.activateWindow();return
         self.dialog=Window(self);self.dialog.setModal(True)
+        if getattr(self.host,'timed_workbench',None):self.dialog.tabs.setTabVisible(0,False)
         self.dialog.finished.connect(lambda _:setattr(self,'dialog',None));self.dialog.show()
         if any(r['state'] in ('COMPLETE','REVIEW','PAUSED','RUNNING') for r in self.recent):self.dialog.tabs.setCurrentIndex(1)
 

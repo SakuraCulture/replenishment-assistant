@@ -92,7 +92,7 @@ class Page(QWidget):
             state={'PREPARED':'待开始','RUNNING':'进行中','COMPLETE':'全部完成','PARTIAL':'部分完成','PAUSED':'已暂停','REVIEW':'需继续核对','ENDED':'已结束'}.get(r['state'],r['state'])
             self.runs.addItem(r['created'][5:16]+' · '+state+' · '+str(len(r['stores']))+'店 / '+str(len(r['warehouses']))+'仓',r['id'])
             self.runs.setItemData(self.runs.count()-1,'；'.join(r.get('errors',{}).values()),Qt.ItemDataRole.ToolTipRole)
-        self.runs.setCurrentIndex(max(0,self.runs.findData(prior)));self.runs.blockSignals(False);self.scope.setText(f"分析已采用 {len(value['stores'])} 家门店；单跑不更新另一个子页")
+        self.runs.setCurrentIndex(max(0,self.runs.findData(prior)));self.runs.blockSignals(False);self.scope.setText(f"分析已采用 {len(value['stores'])} 家门店；同日仓资料可补齐未完成的门店分层")
         self.show_run_state()
         self.controls()
     def show_run_state(self,*_):
@@ -113,7 +113,13 @@ class Page(QWidget):
         self.entry.start('hub_preview',{'mode':self.mode.currentData(),'warehouses':self.selected()},ready)
     def completed(self,row):
         names={'COMPLETE':'全部完成','PARTIAL':'已保存部分结果，可继续未完成项','PAUSED':'已安全暂停，可继续原作业','ENDED':'本地已结束；已完成结果和原平台任务保留','REVIEW':'原作业需继续核对'}
-        self.note.setText(names.get(row['state'],row['state'])+'；'+'；'.join(row.get('errors',{}).values()))
+        layers=row.get('layer_status') or {}
+        progress=''
+        if layers:
+            progress=f" · 原件 {layers['accepted']}/{layers['planned']} 店 · 已分层 {layers['layered']}/{layers['planned']} 店"
+            if layers['waiting_warehouses']:
+                progress+=' · 等'+'、'.join(layers['waiting_warehouses'])+'同日资料'
+        self.note.setText(names.get(row['state'],row['state'])+progress+' · '+'；'.join(row.get('errors',{}).values()))
     def continue_run(self):
         if self.runs.currentData():self.entry.start('hub_collect',{'resume':self.runs.currentData()},self.completed,background=self.background.isChecked())
     def end_run(self):
@@ -126,21 +132,7 @@ class Page(QWidget):
         text='仅用该作业原仓资料补算，不连接平台，不更新观测日期。\n日期：'+row['day']+'\n仓：'+'、'.join(row['required'])
         if QMessageBox.question(self,'确认原仓资料范围',text,QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.Cancel,QMessageBox.StandardButton.Cancel)==QMessageBox.StandardButton.Yes:self.entry.start('hub_reuse',{'run':rid},lambda _:self.note.setText('已按原观测日期补算大仓；在大仓子页查询'))
     def schedule(self):
-        from stockout_hub_schedule import plans,save
-        from stockout_hub_service import MODES
-        dialog=QDialog(self);dialog.setWindowTitle('缺货率每日计划');v=QVBoxLayout(dialog)
-        rows=plans(self.host.repository.folder)
-        v.addWidget(label('当前计划：'+'；'.join(MODES[r['mode']]+' '+r['at'] for r in rows) if rows else '当前未启用每日计划'))
-        v.addWidget(label('保存将替换上列计划。软件运行时执行，忙时让行；缺采日期不补0。'))
-        enabled=QCheckBox('启用每日采集');enabled.setChecked(bool(rows));v.addWidget(enabled)
-        mode=QComboBox()
-        for key,text in MODES.items():mode.addItem(text,key)
-        mode.setCurrentIndex(mode.findData(rows[0]['mode'] if len(rows)==1 else self.mode.currentData()));v.addWidget(mode)
-        at=QLineEdit(rows[0]['at'] if rows else '08:00');v.addWidget(at)
-        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel);buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);v.addWidget(buttons)
-        if dialog.exec()==QDialog.DialogCode.Accepted:
-            try:save(self.host.repository.folder,enabled.isChecked(),at.text().strip(),mode.currentData(),self.selected());self.entry.arm();self.note.setText('计划已保存；启停不撤销已受理的导出')
-            except ValueError as exc:QMessageBox.information(self,'计划未保存',str(exc))
+        self.host.timed_workbench.open_schedules()
     def export(self):
         from stockout_hub_export_ui import show
         show(self)

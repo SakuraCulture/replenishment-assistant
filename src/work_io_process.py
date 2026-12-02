@@ -199,7 +199,8 @@ def serve(connection,path,cancel):
                     if op=='delete_preview':
                         if isinstance(arguments,dict):
                             result=maintenance.inspect_deletion(path,arguments['heads'],progress,cancel,
-                                                                recover_pending=arguments.get('recover_pending',False))
+                                                                recover_pending=arguments.get('recover_pending',False),
+                                                                 pending_details=arguments.get('pending_details',False))
                         else:
                             result=maintenance.inspect_deletion(path,arguments,progress,cancel)
                     elif op=='delete_orders':result=maintenance.execute(path,arguments['plan'],arguments['ack'],progress,cancel)

@@ -25,7 +25,8 @@ def freeze(folder, schedule, day):
     work=wr.Repository(folder);path=work.path
     from parameter_presets import freeze as freeze_parameters,snapshot as parameter_snapshot
     parameter_data=parameter_snapshot(work)
-    plan=next((p for p in parameter_data['plans'] if p['id']==schedule['plan_id']),None)
+    plan=schedule.get('_dispatch',{}).get('preset') or next(
+        (p for p in parameter_data['plans'] if p['id']==schedule['plan_id']),None)
     if plan is None:raise ValueError('补货预案已删除，请重新选择')
     plan=freeze_parameters(plan,work,data=parameter_data)
     if schedule.get('observation_scope'):
@@ -230,7 +231,7 @@ class Runner:
                                  adoption={'source':'default','default_digest':digests[wh]})
         return catalogs
 
-    def execute(self,rid):
+    def execute(self,rid,*,prepared=None):
         run=self.repo.claim(rid);self.rid=rid;self.epoch=run['epoch']
         resources=getattr(self.backend,'resources',None)
         try:
@@ -239,7 +240,7 @@ class Runner:
                 schedule = run['schedule']
                 if not sr.has_verified_bindings(schedule):
                     raise ValueError('该安排尚未核验门店和仓账号，请从执行安排保存并启用')
-                frozen=freeze(self.folder,schedule,run['day'])
+                frozen=prepared if prepared and prepared['day']==run['day'] else freeze(self.folder,schedule,run['day'])
                 if schedule.get('stores'):
                     require_arranged_stores(frozen, schedule)
                 elif not matches_check_signature(frozen, schedule.get('check_signature'), self.folder):

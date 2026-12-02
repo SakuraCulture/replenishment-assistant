@@ -33,6 +33,31 @@ class HubTests(unittest.TestCase):
         rid=self.start('warehouse');row=self.run_it(rid);self.assertEqual(row['state'],'COMPLETE')
         self.assertIsNone(row['store_run']);self.assertFalse(any(s=='ax' for s,p in self.native.calls))
         with self.repo.connect() as db:self.assertEqual(db.execute('SELECT count(*) FROM runs').fetchone()[0],0)
+    def test_independent_same_day_warehouse_repairs_published_store_without_ax(self):
+        self.repo.save_settings({'stores':[{'code':'S','name':'测试门店'}],
+                                 'routes':{'S':{'primary':'河北仓','secondary':None}},'profile':None})
+        self.native=MultiNative(self.root/'initial',self.cancel)
+        self.native.missing={'河北仓'}
+        first=self.run_it(self.start('store'))
+        self.assertEqual(first['layer_status'],{'planned':1,'accepted':1,'layered':0,'waiting_warehouses':['河北仓']})
+        prior=self.repo.run(first['store_run'])['stores'][0]['snapshot']
+        self.native=MultiNative(self.root/'warehouse-late',self.cancel)
+        warehouse_run=create(self.journal,preview(self.folder,'warehouse',['河北仓']))['id']
+        result=self.run_it(warehouse_run)
+        self.assertEqual(result['state'],'COMPLETE',result['errors'])
+        self.assertFalse(any(kind=='ax' for kind,_ in self.native.calls))
+        amended=self.journal.run(first['id'])
+        self.assertEqual(amended['state'],'COMPLETE')
+        self.assertEqual(amended['layer_status']['layered'],1)
+        after=self.repo.run(amended['store_run'])['stores'][0]['snapshot']
+        self.assertNotEqual(prior,after)
+        with self.repo.connect() as db:
+            old,new=(db.execute('SELECT source_sha,catalog_set FROM store_snapshots WHERE id=?',(sid,)).fetchone()
+                     for sid in (prior,after))
+            self.assertEqual(old[0],new[0])
+            self.assertEqual(old[1],'{}')
+            self.assertIn('河北仓',new[1])
+
     def test_store_only_does_not_create_warehouse_result(self):
         row=self.run_it(self.start('store'));self.assertEqual(row['state'],'COMPLETE')
         self.assertFalse(warehouse.Repository(self.folder).path.exists());self.assertIsNone(row['warehouse_run'])

@@ -30,7 +30,9 @@ def _section_refs(folder, args, partial):
         if repo.path.exists():
             with repo.connect() as db:
                 day_map = {r['day']: dict(r) for r in db.execute('''
-                    SELECT d.day,d.publication,p.run,r.basis FROM current_days d
+                    SELECT d.day,d.publication,p.run,r.basis,
+                           coalesce(json_extract(r.external,'$.catalogs_pending'),0) AS layers_pending
+                    FROM current_days d
                     JOIN publications p ON p.id=d.publication JOIN runs r ON r.id=p.run
                     WHERE d.day BETWEEN ? AND ?
                 ''', (options['start'], options['end']))}
@@ -42,6 +44,8 @@ def _section_refs(folder, args, partial):
                         SELECT r.store,r.snapshot FROM run_stores r JOIN store_snapshots s ON s.id=r.snapshot
                         WHERE r.run=? AND s.state='READY' AND s.day=?
                     ''', (info['run'], info['day'])) if r['store'] in wanted}
+                    if info['layers_pending']:
+                        issues.append(info['day'] + ' 门店分层等待同日仓资料')
                     if not wanted:
                         issues.append(info['day'] + ' 应采门店范围待核')
                     if wanted - set(available):
@@ -129,6 +133,21 @@ class Reports:
                 except ValueError as exc:
                     raise PendingInputs(['分析资料正在采集或导出，原运行等候资源']) from exc
             yield
+
+    def ready(self, run):
+        if run.get('frozen'):
+            return run['frozen']
+        plan=run['plan']
+        spec=copy.deepcopy(plan.get('scope') or {})
+        start,end=run['dates']
+        if plan['type']=='business_daily':
+            import business_daily_sources as sources
+            return sources.freeze(self.root,end,stores=spec.get('stores'),partial=bool(plan.get('partial')))
+        if plan['type']=='stockout':
+            for key in ('store_query','warehouse_query'):
+                spec[key]={**spec.get(key,{}),'start':start,'end':end}
+            return {'version':'stockout-unified-1', **_section_refs(self.root,spec,plan.get('partial'))}
+        return None
 
     def prepare(self, run, progress, cancel):
         plan = run['plan']

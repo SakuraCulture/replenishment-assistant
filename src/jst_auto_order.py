@@ -767,6 +767,7 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
             continue
         progress(RowProgress(show_name(order['payload']['head']),i,len(keys)))
         ok=True
+        error_code=None
         try:
             if action=='preview' and order['stage']=='PREVIEWED' and not order.get('historical') and not store.manual_pending(order):
                 original_file=order['workbook']
@@ -779,6 +780,7 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
             raise
         except ValueError as exc:
             ok=False
+            error_code=getattr(exc,'code',None)
             with closing(wr.read_connection(path)) as db:
                 current=store.read(db,online)
             read_only=action in ('probe','recover_cancelled') or order['stage'] in ('IMPORT_UNKNOWN','IMPORT_FAILED')
@@ -798,6 +800,9 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
                   'ok':ok and not result.get('lookup_missing') and stage!='IMPORT_FAILED'
                        and not (action=='submit' and proof.get('import_not_sent')),
                   'sequence':result['sequence'],'internal':result.get('internal')}
+        if action=='recover_delete':
+            response.update(check_reason=result['reason'],check_code=error_code or
+                            ('ORIGINAL_NOT_FOUND' if result.get('lookup_missing') else None))
         if action=='preview':
             response['previewed']=ok and (stage=='PREVIEWED' or bool(result.get('previewed')))
         if (prepare_payment and ok and not result.get('historical') and not result.get('lookup_missing') and action in ('submit','recover','preview') and result.get('internal')
@@ -838,5 +843,6 @@ def run_browser(path, keys, owner, action, approved=None, progress=lambda _:None
 def recover_for_deletion(path, pending, owner, progress=lambda _:None, cancel=None):
     """Reconcile the captured tasks using the ordinary read-only platform lookup."""
     progress('查询所选仓单的原单和普通审核状态…')
-    run_browser(path,list(pending),owner,'recover_delete',pending,progress,cancel)
+    results=run_browser(path,list(pending),owner,'recover_delete',pending,progress,cancel)
     checkpoint(cancel)
+    return results

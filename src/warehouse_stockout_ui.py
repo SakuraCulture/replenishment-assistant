@@ -226,13 +226,7 @@ class Page(QWidget):
             if QMessageBox.question(self,'删除大仓分析数据',f'{plan["start"]} 至 {plan["end"]}：{plan["count"]}份快照，{plan["rows"]:,}条商品记录。\n删除本板块数据，并清理无引用原件；补货业务、门店分析不变。')==QMessageBox.StandardButton.Yes:self.entry.start('cleanup',{'plan':plan},lambda _:self.refresh_metadata())
         self.entry.start('delete_preview',self.options(),preview)
     def schedule(self):
-        from warehouse_stockout_trigger import load
-        plan=load(self.host.repository.folder);d=QDialog(self);d.setWindowTitle('大仓每日采集计划');v=QVBoxLayout(d);enabled=QCheckBox('启用每日采集（仅应用运行时）');enabled.setChecked(plan['enabled']);v.addWidget(enabled);time=QLineEdit(plan.get('at','08:00'));v.addWidget(label('北京时间 HH:MM；使用本板块已保存的仓选择，业务忙时安全让行，跨日不补采。'));v.addWidget(time);v.addWidget(button('保存',d.accept,True));v.addWidget(button('取消',d.reject))
-        if d.exec()==QDialog.DialogCode.Accepted:
-            def saved(_):
-                try:self.entry.set_schedule(enabled.isChecked(),time.text().strip())
-                except ValueError as exc:QMessageBox.information(self,'计划未保存',str(exc))
-            self.entry.start('select',{'warehouses':self.selected()},saved)
+        self.host.timed_workbench.open_schedules()
     def export(self):
         if not self.views or self.exporting():return
         options=self.options();index=self.tabs.currentIndex();current=['day','warehouse'] if index==0 else self.combo.currentData() or ['warehouse']

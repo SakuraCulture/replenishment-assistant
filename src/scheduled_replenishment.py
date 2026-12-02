@@ -181,6 +181,28 @@ class Repository:
         self.register_due()
         return self.handoff_due()
 
+    def accept_workbench(self, schedule, key, when, rid, registered_at):
+        self.ensure()
+        with self.db(True, immediate=True) as db:
+            return self._create(db, schedule_value(schedule), key, when, rid=rid, registered_at=registered_at)
+
+    def workbench_candidates(self):
+        if not self.exists():return []
+        moment=self.clock().isoformat()
+        with self.db() as db:
+            rows=db.execute("SELECT payload FROM scheduled_runs WHERE state='QUEUED' OR "
+                            "(state='WAITING' AND coalesce(json_extract(payload,'$.next_check'),'')<=?) OR "
+                            "(state='REVIEW' AND json_extract(payload,'$.schedule._dispatch.retry')=1 "
+                            "AND coalesce(json_extract(payload,'$.dispatch_retry'),0)=0 "
+                            "AND coalesce(json_extract(payload,'$.next_check'),'')<=?) ORDER BY day,rowid",
+                            (moment,moment))
+            return [wr.loads(row[0]) for row in rows]
+
+    def wait_workbench(self, run, reason, next_check):
+        return self.change(run['id'], expected=run['revision'], message=reason, stage='等待前置条件',
+                           state='REVIEW' if run['state']=='REVIEW' else 'WAITING', next_check=next_check)
+
+
     def followup(self,rid,scopes,epoch):
         """Open a new observation-day step for proven unsubmitted stores."""
         with self.db(True) as db:
@@ -267,7 +289,7 @@ class Repository:
             r['state']='PAUSING' if running else 'ENDED' if end else 'PAUSED'
             return self._save(db,r,'正在安全结束' if end and running else '正在安全暂停' if running else STATES[r['state']])
 
-    def resume(self,rid,expected,codes=None):
+    def resume(self,rid,expected,codes=None,*,automatic=False):
         with self.db(True) as db:
             r=self._get(db,rid)
             failures=[s['code'] for s in r['stores'] if s['state']!='READY']
@@ -291,7 +313,8 @@ class Repository:
                 codes=r['retry_codes']
             check_unsigned(db,r['day'],[code for code in failures if codes is None or code in codes])
             r.update(state='QUEUED',control=None,retry_codes=codes,retry_id=retry_id,viewed=False,recovering_process=False)
-            message='已排入原任务'+(f'，重试 {len(codes)} 家门店' if codes is not None else '')+'。已完成结果已保留。'
+            r['dispatch_retry']=automatic or r.get('dispatch_retry') is True
+            message=('自动补跑沿原任务' if automatic else '已排入原任务')+(f'，重试 {len(codes)} 家门店' if codes is not None else '')+'。已完成结果已保留。'
             return self._save(db,r,message)
 
     def recover(self, *, after_process_exit=False):

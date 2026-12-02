@@ -141,7 +141,7 @@ class Repository:
                 db.execute('INSERT INTO settings_current VALUES(1,?) ON CONFLICT(id) DO UPDATE SET version=excluded.version', (version,))
         return self.settings(version)
 
-    def new_run(self, *, trigger='manual', day=None, source_run=None, fresh_source=None, reexport_scope=None, reexport_publications=None, run_id=None, basis_version=None, publication_basis=None):
+    def new_run(self, *, trigger='manual', day=None, source_run=None, fresh_source=None, reexport_scope=None, reexport_publications=None, run_id=None, basis_version=None, publication_basis=None, retain_ready=False):
         if source_run and fresh_source:raise ValueError('继续原任务与重新采集不能同时选择')
         if run_id:
             with self.connect() as db:prior=db.execute('SELECT trigger,source_run FROM runs WHERE id=?',(run_id,)).fetchone()
@@ -181,9 +181,11 @@ class Repository:
                         encoded(external), encoded(old['catalogs'] if old and not fresh_source else {})))
             for store in basis['stores']:
                 db.execute('INSERT INTO run_stores(run,store,name,state) VALUES(?,?,?,?)', (rid, store['code'], store['name'], 'PENDING'))
-                if reexport_scope is not None and store['code'] not in reexport_scope:
-                    prior=next((s for s in old['stores'] if s['store']==store['code'] and s['state']=='READY'),None)
-                    if prior:db.execute("UPDATE run_stores SET snapshot=?,state='READY' WHERE run=? AND store=?",(prior['snapshot'],rid,store['code']))
+                if old and (retain_ready or reexport_scope is not None and store['code'] not in reexport_scope):
+                    prior=next((s for s in old['stores'] if s['store']==store['code']),None)
+                    if prior and (retain_ready or prior['state']=='READY'):
+                        db.execute("UPDATE run_stores SET snapshot=?,state=?,error=? WHERE run=? AND store=?",
+                                   (prior['snapshot'],prior['state'],prior['error'],rid,store['code']))
         return self.run(rid)
 
     def run(self, rid):
