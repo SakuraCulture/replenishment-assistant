@@ -180,16 +180,19 @@ class Reports:
             if not wanted:
                 raise NoRecords('当前计划没有指定仓单')
             query['orders'] = wanted
+            if not saved and spec.get('heads'):
+                selected_stores = {h['store'] for h in spec['heads']}
+                query['stores'] = [store for store in query.get('stores', ()) if store in selected_stores]
         if kind == 'sku_completion':
             # Keep the projection used by already saved SKU completion runs.
             report = collect_overview(self.path, query, progress, cancel)
         else:
             mode = 'analysis_detail' if kind == 'analysis_detail' else 'overview'
             report = collect(self.path, query, progress, cancel, _mode=mode)
-        if not report['heads']:
-            raise NoRecords('当前范围没有符合条件的签发仓单')
         if saved and report['snapshot_id'] != saved['snapshot_id']:
             raise PendingInputs(['冻结的订单、修订或生命周期版本无法复原'])
+        if not report['heads']:
+            raise NoRecords('当前范围没有符合条件的签发仓单')
         identity = lambda h: {k: h.get(k) for k in ('number', 'store', 'warehouse', 'revision', 'child_revision', 'digest')}
         heads = [identity(h) for h in report['heads']]
         if spec.get('heads') and {h['number']: h for h in spec['heads']} != {h['number']: h for h in heads}:

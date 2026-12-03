@@ -382,7 +382,7 @@ class AnalyticsWidget(QWidget):
             scope['orders'] = [h['number'] for h in heads]
             scope['heads'] = [{k: h.get(k) for k in ('number', 'store', 'warehouse', 'revision', 'child_revision', 'digest')}
                               for h in heads]
-            query['as_of'] = self.report['as_of']
+            query.update(stores=list(dict.fromkeys(h['store'] for h in heads)), as_of=self.report['as_of'])
         self.host.timed_workbench.edit(self.export_kind.currentData(), scope, [query['from'], query['to']])
 
     def export(self,selected,*,kind=None):

@@ -128,8 +128,14 @@ class TimedExportsTests(unittest.TestCase):
         }
         for kind, (title, tabs, sheet, cell) in expected.items():
             with self.subTest(kind=kind):
-                task = {**self.plan, 'name': title, 'type': kind,
-                        'scope': {'query': {'stores': ['T'], 'warehouse': '河北仓'}}}
+                scope = {'query': {'stores': ['T'], 'warehouse': '河北仓'}}
+                if kind == 'analysis_detail':
+                    head = sample.f.h
+                    identity = {k: head.get(k) for k in
+                                ('number', 'store', 'warehouse', 'revision', 'child_revision', 'digest')}
+                    scope['query']['stores'].append('other-store')
+                    scope.update(orders=[head['number']], heads=[identity])
+                task = {**self.plan, 'name': title, 'type': kind, 'scope': scope}
                 run = self.repo.accept_workbench(task, kind + ':plan', report_time, kind + '-run')
                 runner = Runner(self.repo, backend, threading.Event())
                 if kind == 'analysis_detail':
