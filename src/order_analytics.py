@@ -93,11 +93,15 @@ class Evidence:
             if record:
                 import openpyxl
                 from input_adapter import identifier
+                from warehouse_catalog import ARCHIVE_ALIASES
                 book = openpyxl.load_workbook(io.BytesIO(record[1]),read_only=True,data_only=True,keep_links=False)
                 try:
                     if sheet not in book.sheetnames: raise ValueError('当时仓资料工作表不一致')
                     ws=book[sheet];ws.reset_dimensions();it=ws.iter_rows(values_only=True)
                     heads=[str(v).strip() if v is not None else '' for v in next(it,())]
+                    if '商品状态' not in heads:
+                        status_alias = ARCHIVE_ALIASES['商品状态']
+                        heads = ['商品状态' if head == status_alias else head for head in heads]
                     fields=('商品编码','商品状态','虚拟分类','供应商名称','分类','可用数')
                     if heads.count('商品编码')==1:
                         indexes={k:heads.index(k) for k in fields if heads.count(k)==1}

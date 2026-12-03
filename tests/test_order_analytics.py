@@ -35,9 +35,9 @@ class AnalyticsTests(unittest.TestCase):
         self.f.heads=purchases.targets(self.path);self.f.h=self.f.heads[0]
         self.spec={'from':wr.today(),'to':wr.today()}
     def tearDown(self):self.f.tearDown()
-    def set_catalog(self,wh,tag):
-        b=openpyxl.Workbook();s=b.active;s.title='原资料';s.append(['商品编码','商品状态','虚拟分类'])
-        for sku in ('0001','0002'):s.append([sku,'启用',tag])
+    def set_catalog(self,wh,tag,*,status_headers=('商品状态',)):
+        b=openpyxl.Workbook();s=b.active;s.title='原资料';s.append(['商品编码',*status_headers,'虚拟分类'])
+        for sku in ('0001','0002'):s.append([sku,*(['启用']*len(status_headers)),tag])
         p=self.root/(wh+'-analytics.xlsx');b.save(p);b.close();sha=hashlib.sha256(p.read_bytes()).hexdigest()
         source_archive.capture(self.path,p,sha)
         self.catalogs[wh]={'source_sha256':sha,'sheet':'原资料','revision':sha,'items':{}}
@@ -67,6 +67,22 @@ class AnalyticsTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db,db:db.execute('DELETE FROM source_files')
         r=self.report();self.assertEqual(r['metrics']['pending'],2);self.assertEqual(r['metrics']['included'],0)
         self.assertTrue(all(row['warehouse_retired'] is None for row in r['rows']))
+    def test_archived_status_alias_requires_unique_header_and_keeps_retired_policy(self):
+        cases = [
+            (('启用',), '', '纳入', False),
+            (('启用',), '标杆淘汰（夏季）', '排除', True),
+            (('启用', '启用'), '', '待核', None),
+            (('商品状态', '商品状态', '启用'), '', '待核', None),
+            ((), '', '待核', None),
+            (('商品状态', '启用'), '', '纳入', False),
+        ]
+        for headers, tag, expected_scope, retired in cases:
+            with self.subTest(headers=headers, tag=tag):
+                self.set_catalog('河北仓', tag, status_headers=headers)
+                row = self.report(warehouse='河北仓')['rows'][0]
+                self.assertEqual(row['scope'], expected_scope)
+                self.assertIs(row['warehouse_retired'], retired)
+
     def test_do_not_overmatch_retired_words(self):
         for tag in ('待淘汰','不淘汰','厂家下架','淘便考核'):
             with self.subTest(tag=tag):

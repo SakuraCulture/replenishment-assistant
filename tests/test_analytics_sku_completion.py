@@ -76,6 +76,7 @@ class SkuCompletion(unittest.TestCase):
         try:
             f.f.save('return')
             f.f.save('payment')
+            f.set_catalog('河北仓', '', status_headers=('启用',))
             overview = order_analytics.collect_overview(f.path, f.spec)
             selected = f.f.h['number']
             target = f.root / 'selected.xlsx'

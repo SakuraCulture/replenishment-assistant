@@ -14,7 +14,7 @@ def facts(path):
 
 
 def start_smoke(app,win,args):
-    out=Path(args[0]).resolve();mode=args[1];existing=mode=='existing-detail'
+    out=Path(args[0]).resolve();mode=args[1];existing=mode in ('existing-detail','existing-sku')
     assert Path(os.environ['REPLENISHMENT_DATA_DIR']).resolve()==out/'settings'
     assert win.work_repository.path.resolve()==out/'settings/workbench.sqlite3'
     if existing:
@@ -37,6 +37,11 @@ def start_smoke(app,win,args):
     if font.is_file():QFontDatabase.addApplicationFont(str(font));app.setFont(QFont('Microsoft YaHei',9))
     win.jst_generator.stopped=True;win.jst_generator.timer.stop();win.aoxiang_workflows.stopping=True;win.aoxiang_workflows.timer.stop()
     if hasattr(win,'auto_check'):win.auto_check.stop()
+    if mode == 'existing-sku':
+        win.scheduled.timer.stop()
+        win.scheduled.trigger_stop.set()
+        win.scheduled.closing = True
+
     def capture(widget,name):
         name=mode+'-'+name+'.png';assert widget.grab().save(str(out/name));shots.append(name)
     def modal_handler():
@@ -70,6 +75,9 @@ def start_smoke(app,win,args):
             w.start.setText(days[0]);w.end.setText(days[1]);started=time.monotonic()
             if mode in ('allocation-revisions','sku-completion'):
                 w.lifecycle_range.setCurrentIndex(w.lifecycle_range.findData(''))
+            if mode == 'existing-sku':
+                w.as_of.setText(expected['as_of'])
+                w.lifecycle_range.setCurrentIndex(w.lifecycle_range.findData('payment'))
             QTest.mouseClick(w.query_btn,Qt.MouseButton.LeftButton)
             wait(lambda:w.worker is None and w.report is not None,timeout=240)
             observation.update(query_seconds=time.monotonic()-started,query_days=days,warehouse_orders=len(w.report['heads']))
@@ -86,7 +94,34 @@ def start_smoke(app,win,args):
                 observation['export_seconds']=time.monotonic()-started
                 created=set((out/'exports').glob('*.xlsx'))-previous;assert len(created)==1
                 path=created.pop();assert path.name.startswith(w.export_kind.currentText()+'_');files.append(str(path));return path
-            if mode == 'sku-completion':
+            if mode == 'existing-sku':
+                from math import isclose
+                from analytics_template_export import select_detail_rows
+
+                retained = select_detail_rows(w.report['rows'])
+                retired = [r for r in w.report['rows'] if r['warehouse_retired'] is True
+                           and r['valid']['return'] and r['quantities']['return'] > 0]
+                assert len(retained) == expected['accepted_rows']
+                assert all(r['scope']=='纳入' and r['valid']['return'] and r['valid']['payment'] for r in retained)
+                assert len(retired) == expected['retired_demand_rows']
+                assert all(r['scope']=='排除' for r in retired)
+                checks.append('按同批原签发归档识别淘汰品并保留已确认的回传量与实际下单量')
+                path = export(w.export_kind.findData('sku_completion'))
+                with closing(openpyxl.load_workbook(path, read_only=True, data_only=True)) as book:
+                    assert book.sheetnames==['SKU汇总']
+                    sheet = book.active
+                    sheet.reset_dimensions()
+                    rows = list(sheet.iter_rows(min_row=8,values_only=True))
+                    assert len(rows)==expected['sku_count']==len({row[0] for row in rows})
+                    assert all(all(isinstance(v,(int,float)) for v in row[2:7]) for row in rows)
+                    assert all(row[2]>0 and isclose(row[4], row[3]/row[2], abs_tol=1e-12) for row in rows)
+                    requested, ordered, rate = (sheet[cell].value for cell in ('C5','D5','E5'))
+                    assert (requested,ordered)==(expected['demand'],expected['ordered'])
+                    assert isclose(rate, ordered/requested, abs_tol=1e-12)
+                observation.update(accepted_rows=len(retained), retired_demand_rows=len(retired),
+                                   sku_count=len(rows), demand=requested, ordered=ordered, completion_rate=rate)
+                checks.append('实际 Windows 界面导出，逐 SKU 核对数量、完成率及合计')
+            elif mode == 'sku-completion':
                 index = w.export_kind.findData('sku_completion')
                 for selected in (False, True):
                     if selected:
