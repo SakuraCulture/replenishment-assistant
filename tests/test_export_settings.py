@@ -27,6 +27,21 @@ class ExportSettingsTests(unittest.TestCase):
             settings.save(self.config,str(self.target),monthly_new_sheet_editable=editable)
             self.assertIs(settings.monthly_new_sheet_editable(database),editable)
             self.assertEqual(settings.load(self.config),str(self.target.resolve()))
+    def test_saved_sheet_permissions_survive_a_directory_only_update(self):
+        database = self.config.parent/'workbench.sqlite3'
+        self.assertEqual(settings.issued_protection_for(database), settings.DEFAULT_ISSUED_PROTECTION)
+        custom = {**settings.DEFAULT_ISSUED_PROTECTION, 'lock_structure': False,
+                  '本月新品': settings.QUANTITY_ONLY, '中心仓动销补货清单': settings.READ_ONLY}
+        settings.save(self.config, str(self.target), issued_protection=custom)
+        self.assertEqual(settings.issued_protection_for(database), custom)
+        self.assertTrue(settings.monthly_new_sheet_editable(database))
+        settings.save(self.config, '')
+        self.assertEqual(settings.issued_protection_for(database), custom)
+        before = self.config.read_bytes()
+        with self.assertRaisesRegex(ValueError, '签发单保护设置格式'):
+            settings.save(self.config, '', issued_protection={**custom, 'lock_structure': 'false'})
+        self.assertEqual(self.config.read_bytes(), before)
+
     def test_invalid_directory_keeps_previous(self):
         settings.save(self.config,str(self.target));before=self.config.read_bytes();file=self.root/'file';file.write_text('original')
         for path in ('relative',str(self.root/'missing'),str(file)):

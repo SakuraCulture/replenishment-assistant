@@ -86,6 +86,7 @@ def recover(database, review, selected, folder, progress=lambda _: None, cancel=
     import work_repository as wr
     import normal_delivery
     import archive_batch
+    import export_settings
     receipt = load(database, review['receipt']['id'])
     if receipt != review['receipt']:
         raise ValueError('导出回执已变化，请重新核对')
@@ -141,7 +142,10 @@ def recover(database, review, selected, folder, progress=lambda _: None, cancel=
             # Each selected original file has a unique directory, even for names
             # that collide across stores/dates; never overwrite a user-edited file.
             target = root / f'{row["index"] + 1:03d}';target.mkdir()
-            paths = normal_delivery.export_signed(repo, order, target, [head['warehouse']], progress, cancel)
+            protection = export_settings.validate_issued_protection(
+                receipt.get('issued_protection', export_settings.LEGACY_ISSUED_PROTECTION))
+            paths = normal_delivery.export_signed(repo, order, target, [head['warehouse']], progress, cancel,
+                                                  issued_protection=protection)
             item['recovered'] = {'path': paths[0], 'sha256': sha256(paths[0])}
             item['state'] = '已恢复';completed.extend(paths)
         elif receipt['kind'] == 'lifecycle-stage':

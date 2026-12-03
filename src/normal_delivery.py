@@ -1,5 +1,6 @@
 """Background preparation and one-confirmation signed export; no Qt access."""
 import copy
+import export_settings
 from pathlib import Path
 from contextlib import closing
 import work_repository as wr
@@ -193,12 +194,13 @@ def execute_batch(repository,batch,destination,progress=lambda s:None,cancel=Non
     if len({os.path.normcase(str(p.resolve())) for p in paths})!=len(paths):raise ValueError('门店文件名重复，请分次导出并指定不同文件名')
     fd,probe=tempfile.mkstemp(prefix='.delivery-check-',dir=paths[0].parent);os.close(fd);os.unlink(probe);checkpoint(cancel)
     signed=any(not p['same'] for p in plans);orders=[]
+    protection = export_settings.issued_protection_for(repository.work.path)
     warehouses=batch.get('warehouses') or {p['store']:[f['warehouse'] for f in p['files']] for p in plans}
     receipt=receipts.begin(repository.work.path,'merchant',[
         {'path':str(path.resolve()),'state':'未执行','stage':'准备','head':None,
          'day':payload['day'],'store':p['store'],'warehouse':f['warehouse']}
         for (p,f),path in zip(files,paths)],signature='尚未新增签发' if signed else '归档版本未改变',signed=signed,
-        monthly_new_sheet_editable=False)
+        issued_protection=protection, monthly_new_sheet_editable=protection['本月新品'] != export_settings.READ_ONLY)
     failure_context.export_task = receipt['id']
     try:
         on_receipt(receipt['id'])
@@ -261,6 +263,7 @@ def _write_exports(repository,records,receipt,progress,cancel):
     from archive_orders import require_active
     from warehouse_orders import child_number
     done=[];current=None
+    protection = receipt['issued_protection']
     def read_original(descriptor):
         if 'payload' in descriptor:
             return descriptor
@@ -275,7 +278,7 @@ def _write_exports(repository,records,receipt,progress,cancel):
         for i,(descriptor,item) in enumerate(records,1):
             current=item;checkpoint(cancel);warehouse=item['warehouse'];path=Path(item['path'])
             with closing(repository.work.connect()) as db:require_active(db,descriptor['oid'],warehouse)
-            item['output_profile']=normal_exports.output_profile(descriptor)
+            item['output_profile'] = normal_exports.output_profile(descriptor, protection)
             item.update(stage='写出文件',state='正在写出');receipts.update(repository.work.path,receipt)
             with stage(f'写出确认单 {i}/{len(records)} · {warehouse}',progress):
                 if receipt.get('reuse_original'):
@@ -285,7 +288,7 @@ def _write_exports(repository,records,receipt,progress,cancel):
                     continue
                 order=read_original(descriptor)
                 normal_exports.export(order,path,cancel=cancel,progress=ep.prefixed(progress,f'文件 {i}/{len(records)} · {order["payload"]["result"]["store_name"]} · {warehouse}'),
-                                      warehouse=warehouse)
+                                      warehouse=warehouse, issued_protection=protection)
             item.update(state='已生成',stage='核验文件摘要');done.append(str(path));receipts.update(repository.work.path,receipt)
             with stage('核验导出文件摘要', progress):
                 item['sha256']=sha256(path)
@@ -314,11 +317,13 @@ def execute(repository,plan,path,progress=lambda s:None,cancel=None):
 
 
 def export_signed(repository,order,destination,warehouses,progress=lambda s:None,cancel=None,*,
-                  monthly_new_sheet_editable=None,reuse_original=False,batch_id=None):
+                  monthly_new_sheet_editable=None, reuse_original=False, batch_id=None, issued_protection=None):
     """Re-export this immutable revision, including historical revisions; no signing."""
     from warehouse_orders import partitions
     checkpoint(cancel)
     dest=Path(destination)
+    protection = (export_settings.issued_protection_for(repository.work.path) if issued_protection is None
+                  else export_settings.validate_issued_protection(issued_protection))
     if 'payload' not in order:
         # The batch caller resolved the selected warehouse directly from its
         # original revision. _write_exports reads and verifies the full payload.
@@ -343,6 +348,7 @@ def export_signed(repository,order,destination,warehouses,progress=lambda s:None
     receipt=receipts.begin(repository.work.path,'merchant',[
         {'path':str(path.resolve()),'state':'未执行','stage':'准备','head':warehouse_identity(descriptor,wh),
          'day':order['day'],'store':order['store'],'warehouse':wh} for descriptor,wh,path in zip(records,selected,paths)],
-        signature=f'原修订 V{order["revision"]:03d} 保留',signed=False,monthly_new_sheet_editable=False,
+        signature=f'原修订 V{order["revision"]:03d} 保留', signed=False, issued_protection=protection,
+        monthly_new_sheet_editable=protection['本月新品'] != export_settings.READ_ONLY,
         reuse_original=reuse_original,batch_id=batch_id)
     return _write_exports(repository,list(zip(records,receipt['files'])),receipt,progress,cancel)

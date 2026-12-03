@@ -138,9 +138,9 @@ def start_smoke(app,win,args):
             finally:dialog.reject();dialog.deleteLater()
         def signed_workbook(path,warehouse,expected_sku):
             with closing(load_workbook(path)) as book:
-                require([ws.title for ws in book if ws.protection.sheet]==normal_exports.SHEETS
+                require({ws.title for ws in book if ws.protection.sheet}=={'本月新品','往期新品'}
                         and book.security.lockStructure,
-                        warehouse+' 签发工作表和工作簿结构已保护')
+                        warehouse+' 默认保护两张新品页及工作簿结构，动销页可调整')
                 current=book['本月新品']
                 require(current['E2'].value==expected_sku and current['Q2'].value>0
                         and bool(current.protection.password) and current['Q2'].protection.locked,
@@ -149,12 +149,14 @@ def start_smoke(app,win,args):
                                     for row in ws.iter_rows()]) for ws in book]
         def check_export_settings():
             from export_locations import ExportSettingsDialog
+            from export_settings import ISSUED_SHEETS
             errors=[]
             def save():
                 box=QApplication.activeModalWidget()
                 try:
                     require(isinstance(box,ExportSettingsDialog),'顶部导出设置打开实际选项窗口')
-                    require(not hasattr(box,'monthly_new_sheet_editable'),'正式签发没有本月新品编辑开关')
+                    require({name: combo.currentData() for name, combo in box.issued_modes.items()} == ISSUED_SHEETS
+                            and box.lock_structure.isChecked(), '三张签发页显示各自的默认权限')
                     box.grab().save(str(out/'导出设置.png'))
                     box.save_btn.click()
                 except Exception:

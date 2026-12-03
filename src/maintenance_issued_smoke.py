@@ -26,24 +26,30 @@ def state(path, job):
                 events=events, tasks={i['key']:i['head'] for i in workflow['items']})
 
 
-def protection(path):
+def protection(path, profile=None):
     from openpyxl import load_workbook
+    import export_settings as settings
     import normal_exports as exports
     import order_identity
+    profile = settings.DEFAULT_ISSUED_PROTECTION if profile is None else profile
     with closing(load_workbook(path)) as book:
         assert book.sheetnames==[*exports.SHEETS,order_identity.SHEET]
-        assert book.security.lockStructure and book.security.workbookPassword
+        assert bool(book.security.lockStructure) == bool(book.security.workbookPassword) == profile['lock_structure']
         assert book[order_identity.SHEET].sheet_state=='veryHidden'
-        assert book.custom_doc_props['本月新品可编辑'].value=='否'
+        assert book.custom_doc_props['本月新品可编辑'].value == ('否' if profile['本月新品'] == settings.READ_ONLY else '是')
         assert book.custom_doc_props['签发输出格式'].value==exports.FORMAT_VERSION
+        assert book.custom_doc_props['签发单保护'].value == exports.protection_property(profile)
         identities=order_identity.read(book)
         results={}
         for title in exports.SHEETS:
             ws=book[title]
-            assert ws.protection.sheet and ws.protection.password,title
-            assert not (ws.protection.autoFilter or ws.protection.sort or ws.protection.formatCells or
-                        ws.protection.formatColumns or ws.protection.selectLockedCells),title
-            assert ws.protection.insertRows and ws.protection.deleteRows,title
+            mode = profile[title]
+            protected = mode != settings.UNPROTECTED
+            assert ws.protection.sheet == bool(ws.protection.password) == protected, title
+            if protected:
+                assert not (ws.protection.autoFilter or ws.protection.sort or ws.protection.formatCells or
+                            ws.protection.formatColumns or ws.protection.selectLockedCells), title
+                assert ws.protection.insertRows and ws.protection.deleteRows, title
             assert ws['V1'].value==exports.MARK_HEADER
             codes={n:ws.cell(n,5).value for n in range(2,ws.max_row+1) if ws.cell(n,5).value}
             last=max(codes,default=1)
@@ -52,15 +58,16 @@ def protection(path):
             if codes:
                 rule,=ws.conditional_formatting[f'A2:U{last}']
                 assert rule.formula==['$V2<>""'],(title,rule.formula)
-            for row in ws.iter_rows(min_row=1,max_row=ws.max_row+1,max_col=22):
-                for cell in row:
-                    assert cell.protection.locked==not_editable(title,codes,cell.column,cell.row),(title,cell.coordinate)
+            if protected:
+                for row in ws.iter_rows(min_row=1, max_row=ws.max_row+1, max_col=22):
+                    for cell in row:
+                        editable = cell.row in codes and (cell.column == 22 or
+                                    cell.column == 17 and mode == settings.QUANTITY_ONLY)
+                        assert cell.protection.locked != editable, (title,cell.coordinate)
             results[title]=[dict(sku=code,quantity=ws.cell(n,17).value) for n,code in codes.items()]
-        return dict(identities=identities,business=results,structure_locked=True)
+        return dict(identities=identities, business=results, structure_locked=profile['lock_structure'],
+                    issued_protection=profile)
 
-
-def not_editable(title,codes,column,row):
-    return row not in codes or (column!=22 and (column!=17 or title=='本月新品'))
 
 
 def deletion(app, win, root, case):
@@ -304,6 +311,8 @@ def pending_jst_deletion(app, win, root):
                 results=values,pending=pending,seconds=time.perf_counter()-started)
 
 def issue(app, win, root):
+    import export_settings as settings
+    from export_locations import ExportSettingsDialog, config_path
     import work_repository as wr
     import normal_exports
     from export_files import sha256
@@ -313,7 +322,40 @@ def issue(app, win, root):
     win.restore_job({'day':payload['day'],'saved':'','payload':payload},owned=True)
     win.snapshot=lambda:json.loads((root/'draft.json').read_text('utf-8'))
     win.show_section(1);win.navigate(3)
-    roots=[root/'普通签发',root/'归档流式重导']
+    default = settings.DEFAULT_ISSUED_PROTECTION
+    custom = {'lock_structure': False, '本月新品': settings.QUANTITY_ONLY,
+              '往期新品': settings.UNPROTECTED, '中心仓动销补货清单': settings.READ_ONLY}
+
+    def settings_dialog(expected, filename, selected=None):
+        errors = []
+        def check_dialog():
+            box = app.activeModalWidget()
+            try:
+                assert isinstance(box, ExportSettingsDialog)
+                current = {name: combo.currentData() for name, combo in box.issued_modes.items()}
+                current['lock_structure'] = box.lock_structure.isChecked()
+                assert current == expected, (current, expected)
+                if selected is not None:
+                    for name, combo in box.issued_modes.items():
+                        combo.setCurrentIndex(combo.findData(selected[name]))
+                    box.lock_structure.setChecked(selected['lock_structure'])
+                assert box.grab().save(str(root/filename))
+                if selected is None:
+                    box.reject()
+                else:
+                    press(box, '保存设置')
+            except Exception:
+                errors.append(traceback.format_exc())
+                if box:
+                    box.reject()
+        QTimer.singleShot(0, check_dialog)
+        press(win, '导出设置')
+        assert not errors, errors
+        expected_saved = expected if selected is None else selected
+        assert settings.load_preferences(config_path(win)).issued_protection == expected_saved
+
+    settings_dialog(default, '签发单保护默认设置.png', default)
+    roots=[root/'普通签发',root/'归档流式重导',root/'归档自定义保护']
     for folder in roots:folder.mkdir()
     active=None
     errors=[]
@@ -388,10 +430,23 @@ def issue(app, win, root):
             wait(target.is_file)
         assert stages==['流式'], stages
         assert protection(target)==normal_facts and sha256(original)==original_hash
+
+        settings_dialog(default, '签发单自定义保护.png', custom)
+        settings_dialog(custom, '签发单保护重新打开.png')
+        alternate = roots[2]/original.name
+        with patch('export_locations.save_file', return_value=(str(alternate),'Excel')):
+            win.export_loaded_order({**order, 'selected_warehouse':h['warehouse']})
+            wait(alternate.is_file)
+            wait(lambda: win.worker is None)
+        changed = protection(alternate, custom)
+        assert changed['identities'] == normal_facts['identities']
+        assert changed['business'] == normal_facts['business']
+        assert sha256(original) == original_hash
         assert not errors,errors
         write(root/'WPS-输入依据.json',dict(head=h,input=str(original),sha256=original_hash,streamed=str(target),
                                            streamed_sha256=sha256(target),summary=normal_facts))
-        return dict(normal=str(original),stream=str(target),stages=stages,workbook=normal_facts)
+        return dict(normal=str(original), stream=str(target), custom=str(alternate), stages=stages,
+                    workbook=normal_facts, custom_workbook=changed)
     finally:
         timer.stop()
 
@@ -407,8 +462,9 @@ def returned(app,win,root):
     before=base['summary']
     actual=protection(edited)
     assert actual['identities']==before['identities']
-    for sheet,rows in before['business'].items():
-        assert actual['business'][sheet]==[dict(r,quantity=updates.get(r['sku'],r['quantity'])) for r in rows]
+    for sheet, rows in before['business'].items():
+        assert {r['sku']: r['quantity'] for r in actual['business'][sheet]} == {
+            r['sku']: updates.get(r['sku'],r['quantity']) for r in rows}
     processing=set()
     errors=[]
     def tick():

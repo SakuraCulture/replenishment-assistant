@@ -141,6 +141,38 @@ class SignedOverwriteTests(unittest.TestCase):
         self.assertEqual([wr.loads(r[3])['warehouse'] for r in logs], whs * 3)
         self.assertTrue(all(r[:3] == ('oid', 1, '带号导出') for r in logs))
 
+    def test_archive_reuse_only_when_the_requested_protection_matches(self):
+        import export_receipts
+        import export_settings as settings
+        import normal_orders
+        import order_identity
+        from test_signing_row_blocks import signing_fixture
+
+        work = wr.Repository(self.root/'managed')
+        repo = normal_orders.Repository(work)
+        payload = signing_fixture([('A', ('河北仓',), 12)], count=2)
+        repo.confirm(payload, ['A'], None, {}, headers_only=True)
+        head, = purchases.targets(work.path)
+        folder = self.root/'managed-output'
+        folder.mkdir()
+        original, = map(Path, lifecycle_batch.export_signed(work.path, [head], folder))
+        before = original.read_bytes()
+        same, = lifecycle_batch.export_signed(work.path, [head], folder)
+        self.assertEqual(Path(same), original)
+        chosen = {**settings.DEFAULT_ISSUED_PROTECTION, 'lock_structure': False,
+                  '中心仓动销补货清单': settings.QUANTITY_ONLY}
+        settings.save(work.path.parent/settings.FILENAME, '', issued_protection=chosen)
+        changed, = map(Path, lifecycle_batch.export_signed(work.path, [head], folder))
+        self.assertNotEqual(changed, original)
+        self.assertEqual(original.read_bytes(), before)
+        with closing(openpyxl.load_workbook(changed)) as book:
+            self.assertFalse(book.security.lockStructure)
+            self.assertTrue(book['中心仓动销补货清单'].protection.sheet)
+            self.assertEqual({(e['number'], e['revision']) for e in order_identity.read(book)},
+                             {(head['number'], head['revision'])})
+        methods = {task['files'][0]['delivery_method'] for task in export_receipts.recent(work.path)}
+        self.assertEqual(methods, {'原地复用', '按原修订重建'})
+
     def test_intra_batch_name_collision_still_rejected_before_replacement(self):
         files = [{'warehouse': w, 'filename': self.target.name} for w in ['河北仓', '山东仓']]
         batch = {'plans': [{'same': True, 'store': 'T', 'old': self.order, 'files': files}],

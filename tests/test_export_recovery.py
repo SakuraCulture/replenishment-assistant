@@ -45,6 +45,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(task['monthly_new_sheet_editable'])
         # Reopen a historical task whose prior preference allowed editing.
         task['monthly_new_sheet_editable']=True
+        task.pop('issued_protection')
         receipts.update(self.f.path,task)
         export_settings.save(config,'',monthly_new_sheet_editable=False)
         self.f.second_revision()
@@ -54,12 +55,41 @@ class RecoveryTests(unittest.TestCase):
         with closing(openpyxl.load_workbook(result['paths'][0])) as book:
             self.assertEqual(order_identity.read(book)[0]['revision'],1)
             self.assertTrue(book['本月新品'].protection.sheet and book.security.lockStructure)
+            self.assertTrue(book['中心仓动销补货清单'].protection.sheet)
         manual=self.f.root/'history.xlsx'
         normal_delivery.export_signed(self.f.repo,self.order,manual,['河北仓'])
         with closing(openpyxl.load_workbook(manual)) as book:
             self.assertEqual(order_identity.read(book)[0]['revision'],1)
             self.assertTrue(book['本月新品'].protection.sheet)
+            self.assertFalse(book['中心仓动销补货清单'].protection.sheet)
         self.assertEqual(self.f.repo.headers()[0]['revision'],2)
+
+    def test_failed_export_retries_with_recorded_protection_after_settings_change(self):
+        from contextlib import closing
+        import export_settings as settings
+        import openpyxl
+        import order_identity
+        config = self.f.path.parent/settings.FILENAME
+        chosen = {**settings.DEFAULT_ISSUED_PROTECTION, 'lock_structure': False,
+                  '本月新品': settings.QUANTITY_ONLY, '中心仓动销补货清单': settings.READ_ONLY}
+        settings.save(config, '', issued_protection=chosen)
+        with patch('normal_exports.export', side_effect=OSError('isolated write failure')):
+            with self.assertRaises(RuntimeError):
+                normal_delivery.export_signed(self.f.repo, self.order, self.target, ['河北仓'])
+        task, = receipts.recent(self.f.path)
+        self.assertEqual(task['issued_protection'], chosen)
+        self.assertFalse(self.target.exists())
+        settings.save(config, '', issued_protection=settings.DEFAULT_ISSUED_PROTECTION)
+        self.f.second_revision()
+        review = recovery.inspect(self.f.path, task['id'])
+        result = recovery.recover(self.f.path, review, [0], self.f.root)
+        with closing(openpyxl.load_workbook(result['paths'][0])) as book:
+            self.assertEqual(order_identity.read(book)[0]['revision'], 1)
+            self.assertFalse(book.security.lockStructure)
+            self.assertTrue(book['本月新品'].protection.sheet)
+            self.assertEqual(book.custom_doc_props['本月新品可编辑'].value, '是')
+            self.assertTrue(book['中心仓动销补货清单'].protection.sheet)
+            self.assertTrue(book['中心仓动销补货清单']['Q2'].protection.locked)
     def test_unknown_commit_does_not_guess_a_revision(self):
         task=receipts.begin(self.f.path,'merchant',[{'path':str(self.target),'state':'未执行','stage':'准备','head':None}],signature='签发结果待核')
         review=recovery.inspect(self.f.path,task['id']);self.assertEqual(review['items'][0]['action'],'blocked')

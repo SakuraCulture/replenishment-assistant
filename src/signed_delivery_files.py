@@ -9,6 +9,7 @@ from archive_orders import require_active
 from export_files import publish_new, sha256, verify_identity
 import export_receipts as receipts
 import normal_exports
+import export_settings
 import order_identity
 from runtime_support import checkpoint
 from warehouse_orders import child_number
@@ -33,6 +34,11 @@ def verify(path, identities, profile):
         expected = {'签发输出格式': profile['format_version'], '模板SHA256': profile['template_sha256'],
                     '本月新品可编辑': '是' if profile['monthly_new_sheet_editable'] else '否',
                     '版本状态': profile['revision_state']}
+        if profile['format_version'] == normal_exports.FORMAT_VERSION:
+            protection = export_settings.validate_issued_protection(profile.get('issued_protection'))
+            expected['签发单保护'] = normal_exports.protection_property(protection)
+            if bool(book.security.lockStructure) != protection['lock_structure']:
+                raise ValueError('签发文件的工作簿结构保护与回执不一致')
         if any(properties.get(key) != value for key, value in expected.items()):
             raise ValueError('原签发文件字节与回执一致，但内部输出格式证据冲突')
         if book[order_identity.SHEET].sheet_state != 'veryHidden':
@@ -211,7 +217,8 @@ def deliver(repository, descriptor, load_order, receipt, item, progress, cancel)
                            temporary=temporary, original=candidate['receipt'])
         progress('按原签发修订重建工作簿')
         order = load_order()
-        normal_exports.export(order, temporary, cancel=cancel, progress=progress, warehouse=item['warehouse'])
+        normal_exports.export(order, temporary, cancel=cancel, progress=progress, warehouse=item['warehouse'],
+                              issued_protection=profile['issued_protection'])
         item['reason'] = '原件缺失、格式不同或摘要未匹配' if possible else '无符合条件的成功回执'
         return publish(repository, receipt, item, target, sha256(temporary), '按原修订重建',
                        cancel, temporary=temporary)

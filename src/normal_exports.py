@@ -1,5 +1,5 @@
 """Merchant template: central-warehouse rows; audit detail stays in the archive."""
-import os,re,tempfile
+import json,os,re,tempfile
 from pathlib import Path
 from secrets import token_hex
 from unicodedata import east_asian_width
@@ -8,6 +8,7 @@ from openpyxl.styles import Alignment, Font, Color, PatternFill, Protection
 from openpyxl.formatting.rule import FormulaRule
 from openpyxl.comments import Comment
 from openpyxl.packaging.custom import StringProperty
+import export_settings
 import result_semantics as sem
 import new_products
 import new_product_focus as focus
@@ -24,9 +25,14 @@ BUSINESS_HEADERS=HEADERS+MERCHANT_AUDIT_HEADERS
 MARK_HEADER='标记'
 SHEETS=list(sem.SIGNED_GROUPS)
 TEMPLATE_SHA256='1cc7a8e9f99fec764d17286c6b0a028a7ea79416add7178a64e91512f311f7c6'
-FORMAT_VERSION='merchant-signing-4'
-STORE_INPUT_VERSIONS=('merchant-signing-3',FORMAT_VERSION)
-STRUCTURE_PROTECTED_VERSIONS=('merchant-signing-2',*STORE_INPUT_VERSIONS)
+FORMAT_VERSION='merchant-signing-5'
+STORE_INPUT_VERSIONS=('merchant-signing-3','merchant-signing-4',FORMAT_VERSION)
+STRUCTURE_PROTECTED_VERSIONS=('merchant-signing-2','merchant-signing-3','merchant-signing-4')
+PROTECTION_NOTE = {
+    export_settings.READ_ONLY: 'A–U 列供查看',
+    export_settings.QUANTITY_ONLY: '门店可修改商品行 Q 列',
+    export_settings.UNPROTECTED: '整页可编辑',
+}
 
 
 def signed_business_width(title, headers, properties):
@@ -70,9 +76,14 @@ def product_name_height(name):
     return min(409.5, 17 * lines + 4) if lines > 1 else None
 
 
-def output_profile(order):
+def protection_property(protection):
+    return json.dumps(protection, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+
+def output_profile(order, protection):
     return {'format_version': FORMAT_VERSION, 'template_sha256': TEMPLATE_SHA256,
-            'monthly_new_sheet_editable': False,
+            'issued_protection': protection.copy(),
+            'monthly_new_sheet_editable': protection['本月新品'] != export_settings.READ_ONLY,
             'revision_state': '历史修订' if order['revision'] != order['current_revision'] else '当前修订'}
 
 
@@ -134,7 +145,7 @@ class _ExportPressure(Exception):
 
 
 def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,streamed,
-                    *, issued=True, return_book=False):
+                    *, issued=True, return_book=False, protection=None):
     from engine import checkpoint
     from xlsx_exports import stream_book
     owner=stream_book() if streamed else closing(Workbook())
@@ -146,17 +157,21 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
         unlocked=Protection(locked=False)
         name_alignment=Alignment(wrap_text=True, vertical='center')
         if not streamed:wb.remove(wb.active)
+        edit_note = '「本月新品」的 A–U 列供查看，其他两张业务表可填写商品行的 Q 列。'
         if issued:
-            wb.security.lockStructure=True
-            wb.security.set_workbook_password(token_hex(7))
-        edit_note='「本月新品」的 A–U 列供查看，其他两张业务表可填写商品行的 Q 列。'
-        if issued:
-            edit_note+=' V 列填写标记可高亮该行，W 列起可填写自算公式和备注。'
+            if protection['lock_structure']:
+                wb.security.lockStructure = True
+                wb.security.set_workbook_password(token_hex(7))
+            edit_note = '。'.join(name + ' ' + PROTECTION_NOTE[protection[name]] for name in grouped)
+            edit_note += '。V 列填写标记可高亮该行，W 列起可填写自算公式和备注。'
         wb.properties.title=order['number']+' '+rev;wb.properties.subject='内部签发建议，非实际采购订单'
         wb.properties.description='仅中心仓商品。'+edit_note+'数量为库存单位，价格为基本售价。'
         for key,value in [('补货单号',order['number']),('修订',rev),('模板SHA256',TEMPLATE_SHA256),('版本状态','历史修订' if historical else '当前修订')]:wb.custom_doc_props.append(StringProperty(name=key,value=value))
         if issued:
-            for key,value in [('签发输出格式',FORMAT_VERSION),('本月新品可编辑','否')]:
+            profile = output_profile(order, protection)
+            for key, value in [('签发输出格式', FORMAT_VERSION),
+                               ('本月新品可编辑', '是' if profile['monthly_new_sheet_editable'] else '否'),
+                               ('签发单保护', protection_property(protection))]:
                 wb.custom_doc_props.append(StringProperty(name=key,value=value))
         if warehouse:
             parent=order['parent_number']
@@ -166,8 +181,9 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
             ep.rows(progress,name,0,len(rows));ws=wb.create_sheet(name);ws.sheet_format.defaultColWidth=9;ws.sheet_format.defaultRowHeight=13.5
             if name == detail_sheet:
                 wb.active = ws
-            readonly_sheet=name=='本月新品'
-            if issued or readonly_sheet:
+            mode = protection[name] if issued else (
+                export_settings.READ_ONLY if name == '本月新品' else export_settings.UNPROTECTED)
+            if mode != export_settings.UNPROTECTED:
                 ws.protection.set_password(token_hex(7))
                 ws.protection.objects=True
                 ws.protection.scenarios=True
@@ -198,10 +214,15 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
                     if comments and col in comments:cell.comment=Comment(comments[col],'补货助手')
                     cells.append(cell)
                 if streamed:ws.append(cells)
+            if mode == export_settings.READ_ONLY:
+                quantity_note = f'签发执行数量（库存单位）。{name}的 A–U 列供查看。未选择或预算未安排的新品为0。'
+            else:
+                separator = '。' if issued else '；'
+                quantity_note = ('签发执行数量（库存单位）' + separator
+                                 + '未选择或预算未安排的新品为0。门店可修改本列，原签发建议保存在应用历史归档。箱规品请填写箱规倍数。')
             append(headers,1,{
                 1:order['number']+' '+rev+'；业务日期 '+order['day']+'；'+('历史修订' if historical else '当前修订'),
-                17:('签发执行数量（库存单位）。本月新品的 A–U 列供查看。未选择或预算未安排的新品为0。'
-                    if readonly_sheet else '签发执行数量（库存单位）；未选择或预算未安排的新品为0。门店可修改本列，原签发建议保存在应用历史归档。箱规品请填写箱规倍数。'),
+                17:quantity_note,
                 16:'取商品资料基本售价；缺价保持空白或待核，不补造0。'})
             remaining-=len(headers)
             for rn,d in enumerate(rows,2):
@@ -218,7 +239,8 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
                     if height is not None:
                         ws.row_dimensions[rn].height=height
                 append(values,rn,{17:sem.explanation(d)} if reason or qty==0 else None,
-                       edit_quantity=issued and actual and not readonly_sheet,edit_mark=issued and actual)
+                       edit_quantity=issued and actual and mode == export_settings.QUANTITY_ONLY,
+                       edit_mark=issued and actual)
                 remaining-=len(headers)
                 if (rn-1)%500==0:
                     ep.rows(progress,name,rn-1,len(rows))
@@ -256,9 +278,13 @@ def returned_template(order, warehouse, progress, cancel):
 
 
 def export(order,path,cancel=None,progress=lambda s:None,*,warehouse=None,resources=None,
-           monthly_new_sheet_editable=False,_lifecycle_template=False):
-    # Keep accepting the legacy option from saved tasks. The issued format is fixed.
+           monthly_new_sheet_editable=False, issued_protection=None, _lifecycle_template=False):
+    # The old single-sheet flag is retained for legacy callers. New exports use the full setting.
     from engine import checkpoint
+    protection = None
+    if not _lifecycle_template:
+        protection = export_settings.validate_issued_protection(
+            export_settings.DEFAULT_ISSUED_PROTECTION if issued_protection is None else issued_protection)
     path=Path(path);checkpoint(cancel);result=order['payload']['result'];profile=order['payload'].get('new_focus');focus.require_for(profile,order['day'],[result])
     if warehouse:
         from warehouse_orders import partitions,child_number
@@ -276,7 +302,7 @@ def export(order,path,cancel=None,progress=lambda s:None,*,warehouse=None,resour
             progress('导出资源自适应：'+('逐行写入' if streamed else '内存写入')+'；'+resources.description())
             retry=False
             try:identities=_write_workbook(order,grouped,temp,cancel,progress,warehouse,resources,streamed,
-                                           issued=not _lifecycle_template)
+                                           issued=not _lifecycle_template, protection=protection)
             except (_ExportPressure,MemoryError) as exc:
                 if streamed:raise
                 if isinstance(exc,MemoryError):resources.emergency()

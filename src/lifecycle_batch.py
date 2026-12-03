@@ -138,7 +138,7 @@ def prepare(path, documents, scope=None, progress=lambda _:None, cancel=None):
 def export_signed(path,heads,folder,progress=lambda _:None,cancel=None):
     """Existing immutable signed export, in explicit selected-order sequence."""
     from history_read import repository
-    import os,uuid,normal_delivery,normal_exports,purchases,warehouse_execution
+    import os,uuid,export_settings,normal_delivery,normal_exports,purchases,warehouse_execution
     import storage_chunks
     from warehouse_orders import child_number
     from contextlib import closing
@@ -147,6 +147,8 @@ def export_signed(path,heads,folder,progress=lambda _:None,cancel=None):
     # repository initialization/migration; a read-only projection cannot log.
     work=wr.Repository.__new__(wr.Repository);work.path=Path(path).resolve();repo.work=work
     batch_id=uuid.uuid4().hex
+    protection = (export_settings.issued_protection_for(path)
+                  if any(head.get('kind') != 'material' for head in heads) else None)
     for i,h in enumerate(heads):
         try:
             checkpoint(cancel);progress(RowProgress(f'导出签发单 {i+1}/{len(heads)}',i,len(heads)))
@@ -177,7 +179,8 @@ def export_signed(path,heads,folder,progress=lambda _:None,cancel=None):
             if normalized in targets:raise ValueError('本批次门店文件名重复，请分次导出并指定不同目录；此前完成文件保留')
             targets.add(normalized)
             files.extend(normal_delivery.export_signed(repo,order,target,[h['warehouse']],progress,cancel,
-                                                       reuse_original=True,batch_id=batch_id))
+                                                       reuse_original=True, batch_id=batch_id,
+                                                       issued_protection=protection))
         except Exception as exc:
             raise RuntimeError('原签发不变。此前已导出文件：'+('、'.join(files) or '无')+
                                '；本次中断订单：'+h['number']+'；尚未开始：'+

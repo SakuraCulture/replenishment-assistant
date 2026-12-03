@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import Mock
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
 import openpyxl
+import export_settings as settings
 from openpyxl.packaging.custom import StringProperty
 import order_identity as identity,normal_exports as ne,lifecycle_io as io,lifecycle_batch as batch,order_lifecycle as lc,work_repository as wr
 import test_lifecycle as fixture
@@ -31,7 +32,7 @@ class Identity(unittest.TestCase):
         old=[c.value for c in s[2]];s.delete_rows(2);s.append(old);b.save(self.path);b.close()
         d=self.read()[0];self.assertEqual([r['sku'] for r in d['scan']['rows']],['EXTRA','0001'])
         p=batch.prepare(self.f.path,[d]);self.assertEqual(p['plans'][0]['payload']['extra'],['EXTRA'])
-    def test_all_three_tables_and_workbook_structure_protected_in_both_modes(self):
+    def test_configured_protection_in_both_write_modes(self):
         import new_product_focus as focus
         order=self.f.repo.get(wr.today(),'T')
         r=order['payload']['result']
@@ -40,34 +41,48 @@ class Identity(unittest.TestCase):
             r['rows'].append({**r['rows'][0],'E':sku,'H':0,'I':0,'J':0,'K':0,'L':0,'N':0})
         profile=focus.empty(order['day'][:7]);profile['items']=[dict(sku='0003',name='当月测试品',focused=True)]
         profile['revision']=focus.revision(profile);order['payload']['new_focus']=profile
+        custom = {
+            'lock_structure': False, '本月新品': settings.QUANTITY_ONLY,
+            '往期新品': settings.UNPROTECTED, '中心仓动销补货清单': settings.READ_ONLY,
+        }
         original_rows=None
         for in_memory in (True,False):
-            for editable in (False,True):
+            for profile in (settings.DEFAULT_ISSUED_PROTECTION, custom):
                 resources=Mock(mode='ample')
                 resources.export_fits.return_value=in_memory
                 resources.description.return_value='隔离验收'
-                ne.export(order,self.path,warehouse='河北仓',resources=resources,monthly_new_sheet_editable=editable)
-                with self.subTest(in_memory=in_memory,editable=editable),closing(openpyxl.load_workbook(self.path)) as book:
+                ne.export(order, self.path, warehouse='河北仓', resources=resources,
+                          monthly_new_sheet_editable=True,
+                          issued_protection=None if profile == settings.DEFAULT_ISSUED_PROTECTION else profile)
+                with self.subTest(in_memory=in_memory, profile=profile), closing(openpyxl.load_workbook(self.path)) as book:
                     self.assertEqual(book.active.title, ne.SHEETS[0])
-                    self.assertTrue(book.security.lockStructure and book.security.workbookPassword)
-                    self.assertEqual(book.custom_doc_props['本月新品可编辑'].value,'否')
-                    self.assertEqual([ws.title for ws in book if ws.protection.sheet],ne.SHEETS)
+                    self.assertEqual(bool(book.security.lockStructure), profile['lock_structure'])
+                    self.assertEqual(bool(book.security.workbookPassword), profile['lock_structure'])
+                    self.assertEqual(book.custom_doc_props['本月新品可编辑'].value,
+                                     '否' if profile['本月新品'] == settings.READ_ONLY else '是')
+                    self.assertEqual(book.custom_doc_props['签发单保护'].value, ne.protection_property(profile))
+                    self.assertEqual(book[identity.SHEET].sheet_state, 'veryHidden')
+                    rows = {ws.title: list(ws.values) for ws in book}
                     for name in ne.SHEETS:
                         sheet=book[name]
                         self.assertEqual(sheet.max_row,2)
-                        self.assertTrue(sheet.protection.password)
-                        self.assertFalse(sheet.protection.autoFilter)
-                        self.assertFalse(sheet.protection.formatColumns)
-                        self.assertFalse(sheet.protection.selectLockedCells)
-                        self.assertFalse(sheet.protection.sort)
-                        self.assertFalse(sheet.protection.formatCells)
-                        self.assertTrue(sheet.protection.insertRows and sheet.protection.deleteRows)
-                        self.assertTrue(sheet.protection.insertColumns and sheet.protection.deleteColumns)
+                        mode = profile[name]
+                        protected = mode != settings.UNPROTECTED
+                        self.assertEqual(sheet.protection.sheet, protected)
+                        self.assertEqual(bool(sheet.protection.password), protected)
+                        if protected:
+                            self.assertFalse(sheet.protection.autoFilter)
+                            self.assertFalse(sheet.protection.formatColumns)
+                            self.assertFalse(sheet.protection.selectLockedCells)
+                            self.assertFalse(sheet.protection.sort)
+                            self.assertFalse(sheet.protection.formatCells)
+                            self.assertTrue(sheet.protection.insertRows and sheet.protection.deleteRows)
+                            self.assertTrue(sheet.protection.insertColumns and sheet.protection.deleteColumns)
                         self.assertEqual(sheet.freeze_panes,'A2')
                         self.assertEqual(sheet.auto_filter.ref,'A1:U2')
-                        custom=sheet.column_dimensions['W']
-                        self.assertEqual((custom.min,custom.max),(23,16384))
-                        self.assertFalse(custom.protection.locked)
+                        store_columns = sheet.column_dimensions['W']
+                        self.assertEqual((store_columns.min,store_columns.max),(23,16384))
+                        self.assertFalse(store_columns.protection.locked)
                         self.assertGreater(sheet.column_dimensions['D'].width,35)
                         self.assertTrue(sheet['D2'].alignment.wrap_text)
                         self.assertGreater(sheet.row_dimensions[2].height,34)
@@ -76,13 +91,14 @@ class Identity(unittest.TestCase):
                         rule,=sheet.conditional_formatting['A2:U2']
                         self.assertEqual(rule.formula,['$V2<>""'])
                         self.assertEqual(rule.dxf.fill.bgColor.rgb,'FFFFF2CC')
-                        for r in sheet.iter_rows(min_row=1,max_row=3,min_col=1,max_col=22):
-                            for c in r:
-                                editable_cell=c.coordinate=='V2' or name!='本月新品' and c.coordinate=='Q2'
-                                self.assertEqual(c.protection.locked,not editable_cell,(name,c.coordinate))
-                    self.assertIn('A–U 列供查看',book['本月新品']['Q1'].comment.text)
-                    self.assertIn('门店可修改',book[ne.SHEETS[-1]]['Q1'].comment.text)
-                    rows={ws.title:list(ws.values) for ws in book}
+                        if protected:
+                            for row in sheet.iter_rows(min_row=1,max_row=3,min_col=1,max_col=22):
+                                for cell in row:
+                                    editable = (cell.coordinate == 'V2' or
+                                                mode == settings.QUANTITY_ONLY and cell.coordinate == 'Q2')
+                                    self.assertEqual(cell.protection.locked, not editable, (name,cell.coordinate))
+                        self.assertIn('A–U 列供查看' if mode == settings.READ_ONLY else '门店可修改',
+                                      sheet['Q1'].comment.text)
                     if original_rows is None:original_rows=rows
                     self.assertEqual(rows,original_rows)
     def test_store_columns_are_ignored_even_when_product_row_and_quantity_column_are_hidden(self):
