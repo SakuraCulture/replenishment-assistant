@@ -47,6 +47,11 @@ class AnalyticsTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db,db:
             db.execute('UPDATE normal_revisions SET payload=?,digest=?',(no.encode(self.p, db),no.fingerprint(self.p['result'])))
     def report(self,**kwargs):return a.collect(self.path,{**self.spec,**kwargs})
+    def test_report_stores_reuse_current_names_and_find_archived_names(self):
+        self.assertEqual(a.report_store_names(self.path, {}), {'T': self.p['result']['store_name']})
+        self.assertEqual(a.report_store_names(self.path, {'T':'当前门店名称','NEW':'新店'}),
+                         {'T':'当前门店名称','NEW':'新店'})
+
     def test_five_stages_price_missing_and_membership(self):
         r=self.report();x=r['rows'][0]
         self.assertEqual(x['scope'],'纳入');self.assertEqual(x['group'],'必采')

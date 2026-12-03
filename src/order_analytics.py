@@ -67,6 +67,33 @@ def query_spec(spec):
     return out
 
 
+def report_store_names(path, known, progress=lambda _:None, cancel=None):
+    """Supplement local store settings with names from the latest signed orders."""
+    from work_repository import read_connection
+
+    names = dict(known)
+    selected_field = (('result', 'store_name'),)
+    with closing(read_connection(path)) as db:
+        db.execute('BEGIN')
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='normal_orders' AND type='table'").fetchone():
+            return names
+        scope = "o.kind NOT IN ('material','policy','opening')"
+        for code, in db.execute('SELECT DISTINCT o.store FROM normal_orders o WHERE '+scope):
+            checkpoint(cancel)
+            if names.get(code) and names[code] != code:
+                continue
+            record = db.execute('SELECT r.payload,r.digest FROM normal_orders o '
+                                'JOIN normal_revisions r ON r.oid=o.oid AND r.revision=o.current '
+                                'WHERE o.store=? AND '+scope+' ORDER BY o.day DESC,o.rowid DESC LIMIT 1',
+                                (code,)).fetchone()
+            name = None
+            if record:
+                payload = chunks.load_fields(record[0], db, selected_field, binding=record[1], progress=progress)
+                name = payload.get('result', {}).get('store_name')
+            names[code] = name.strip() if isinstance(name, str) and name.strip() else code
+    return names
+
+
 class Evidence:
     """One frozen original parse per source within a query; no filesystem fallback."""
     def __init__(self, db, cancel=None):

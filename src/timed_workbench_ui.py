@@ -3,11 +3,12 @@ from pathlib import Path
 import sqlite3
 import threading
 import uuid
+from unicodedata import normalize
 
-from PySide6.QtCore import QDate, QObject, QTime, QTimer, QUrl
+from PySide6.QtCore import QDate, QObject, QSignalBlocker, Qt, QTime, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFormLayout,
-                               QHBoxLayout, QLineEdit, QMessageBox, QPlainTextEdit, QSpinBox,
+                               QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QSpinBox,
                                QTabWidget, QTimeEdit, QVBoxLayout, QWidget)
 
 from aoxiang_ui_common import Call
@@ -143,6 +144,93 @@ class Manager(QObject):
             self.open_schedules()
 
 
+class ReportStorePicker(QDialog):
+    def __init__(self, parent, names, selected):
+        super().__init__(parent)
+        self.codes = []
+        self.setWindowTitle('选择报表门店')
+        self.resize(640, 490)
+        layout = QVBoxLayout(self)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('搜索门店名称或编码')
+        self.search.setAccessibleName('搜索门店名称或编码')
+        self.search.setClearButtonEnabled(True)
+        layout.addWidget(self.search)
+        self.listing = QListWidget()
+        self.listing.setAccessibleName('可勾选门店')
+        self.listing.setAlternatingRowColors(True)
+        layout.addWidget(self.listing, 1)
+
+        chosen = set(selected)
+        codes = dict.fromkeys([*selected, *sorted(names, key=lambda code:(names[code].casefold(), code))])
+        self.items = []
+        for code in codes:
+            name = names.get(code) or '名称未留存'
+            text = f'{name} · {code}' if name != code else code
+            item = QListWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, code)
+            item.setToolTip(text)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if code in chosen else Qt.CheckState.Unchecked)
+            self.listing.addItem(item)
+            self.items.append(item)
+
+        row = QHBoxLayout()
+        self.select_filtered = button('勾选当前筛选', lambda: self.set_checks(True))
+        self.clear_selection = button('清空勾选', lambda: self.set_checks(False))
+        row.addWidget(self.select_filtered)
+        row.addWidget(self.clear_selection)
+        self.count = label('', 'muted')
+        row.addWidget(self.count, 1)
+        layout.addLayout(row)
+        actions = QHBoxLayout()
+        actions.addWidget(button('使用全部门店', self.use_all))
+        actions.addStretch()
+        actions.addWidget(button('取消', self.reject))
+        self.apply = button('采用所选门店', self.use_checked, True)
+        actions.addWidget(self.apply)
+        layout.addLayout(actions)
+        self.search.textChanged.connect(self.filter)
+        self.listing.itemChanged.connect(self.update_count)
+        self.update_count()
+        self.search.setFocus()
+
+    def filter(self, text):
+        terms = normalize('NFKC', text).casefold().split()
+        for item in self.items:
+            text = normalize('NFKC', item.text()).casefold()
+            item.setHidden(not all(term in text for term in terms))
+        self.update_count()
+
+    def checked(self):
+        return [item.data(Qt.ItemDataRole.UserRole) for item in self.items
+                if item.checkState() == Qt.CheckState.Checked]
+
+    def set_checks(self, checked):
+        with QSignalBlocker(self.listing):
+            for item in self.items:
+                if not checked or not item.isHidden():
+                    item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+        self.update_count()
+
+    def update_count(self):
+        selected = len(self.checked())
+        visible = sum(not item.isHidden() for item in self.items)
+        self.count.setText(f'已勾选 {selected} 家 · 显示 {visible} 家' if self.items else '暂无可选门店')
+        self.select_filtered.setEnabled(visible > 0)
+        self.clear_selection.setEnabled(selected > 0)
+        self.apply.setEnabled(selected > 0)
+
+    def use_checked(self):
+        self.codes = self.checked()
+        if self.codes:
+            self.accept()
+
+    def use_all(self):
+        self.codes = []
+        self.accept()
+
+
 class PlanEditor(QDialog):
     def __init__(self, manager, report_type, scope, dates, existing, manual, *, capture=False, parent=None):
         super().__init__(parent or manager.host)
@@ -155,7 +243,7 @@ class PlanEditor(QDialog):
         self.fixed_order_scope = bool(self.scope.get('orders') or query.get('orders') or query.get('as_of'))
         existing = existing or {}
         self.setWindowTitle('报表作业范围' if capture else '立即导出' if manual else '定时导出安排')
-        self.resize(760, 685)
+        self.resize(760, 470 if capture else 685)
         layout = QVBoxLayout(self)
         form = QFormLayout()
         layout.addLayout(form)
@@ -190,9 +278,18 @@ class PlanEditor(QDialog):
         show_fixed_dates()
         self.rule.currentIndexChanged.connect(show_fixed_dates)
 
-        self.report_stores = QLineEdit('、'.join(query.get('stores') or ()))
-        self.report_stores.setPlaceholderText('门店编码，逗号分隔，留空全部')
-        self.report_stores.setAccessibleName('经营报表门店范围')
+        self.report_store_codes = list(query.get('stores') or ())
+        self.report_store_names = {}
+        self.report_stores = QWidget()
+        stores_row = QHBoxLayout(self.report_stores)
+        stores_row.setContentsMargins(0, 0, 0, 0)
+        self.report_store_summary = label('', 'muted')
+        self.report_store_summary.setAccessibleName('经营报表门店范围')
+        stores_row.addWidget(self.report_store_summary, 1)
+        self.choose_stores = button('选择门店', self.choose_report_stores)
+        self.choose_stores.setAccessibleName('选择经营报表门店')
+        stores_row.addWidget(self.choose_stores)
+        self.update_report_store_summary()
         form.addRow('门店范围', self.report_stores)
         self.report_warehouse = QComboBox()
         for code, title in (('', '全部仓'), ('山东仓', '山东仓'), ('河北仓', '河北仓')):
@@ -252,6 +349,7 @@ class PlanEditor(QDialog):
         self.note = QPlainTextEdit()
         self.note.setReadOnly(True)
         self.note.setMaximumHeight(130)
+        self.note.setVisible(not capture)
         layout.addWidget(self.note)
         controls = QHBoxLayout()
         self.ready = button('立即导出', lambda:self.save('manual'), manual)
@@ -297,6 +395,38 @@ class PlanEditor(QDialog):
             return ' · '.join(retained) if retained else '运行时锁定本轮订单版本。'
         return '执行时按保存的报表条件锁定当次资料与范围。'
 
+    def update_report_store_summary(self):
+        codes = self.report_store_codes
+        self.report_store_summary.setText(f'已选 {len(codes)} 家门店' if codes else '全部门店')
+        self.report_store_summary.setToolTip('\n'.join(
+            f'{self.report_store_names[code]} · {code}' if self.report_store_names.get(code)
+            and self.report_store_names[code] != code else code for code in codes))
+
+    def choose_report_stores(self):
+        from business_ui import run
+        from order_analytics import report_store_names
+        from replenishment_plans import available
+        from runtime_support import Cancelled
+
+        host = self.manager.host
+        try:
+            names = run(self, report_store_names,
+                        (host.work_repository.path, available(host)), '读取本机门店名单')
+        except Cancelled:
+            return
+        except Exception as exc:
+            self.note.setPlainText(str(exc))
+            self.note.show()
+            return
+        dialog = ReportStorePicker(self, names, self.report_store_codes)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.report_store_codes = dialog.codes
+                self.report_store_names = names
+                self.update_report_store_summary()
+        finally:
+            dialog.deleteLater()
+
     def choose(self):
         value = QFileDialog.getExistingDirectory(self, '选择本次导出位置', self.folder.text())
         if value:
@@ -312,9 +442,7 @@ class PlanEditor(QDialog):
         if report_type in ORDER_REPORTS:
             query = dict(scope.get('query') or {})
             query.update(
-                stores=list(dict.fromkeys(code.strip() for code in
-                                         self.report_stores.text().replace('、', ',').replace('，', ',').split(',')
-                                         if code.strip())),
+                stores=list(self.report_store_codes),
                 warehouse=self.report_warehouse.currentData(),
                 lifecycle_from=self.report_lifecycle.currentData(),
             )
@@ -354,6 +482,7 @@ class PlanEditor(QDialog):
             self.accept()
         except Exception as exc:
             self.note.setPlainText(str(exc))
+            self.note.show()
 
 
 class Workbench(QDialog):

@@ -247,7 +247,7 @@ def order_report_exercise(app, win, root, *, reopen=False):
     from scheduled_replenishment import TZ
     from timed_exports import ORDER_REPORTS, sha256
     from timed_task_plan_ui import ScheduleEditor, scope_text
-    from timed_workbench_ui import PlanEditor
+    from timed_workbench_ui import PlanEditor, ReportStorePicker
 
     manager = win.timed_workbench
     scheduled = win.scheduled
@@ -291,7 +291,36 @@ def order_report_exercise(app, win, root, *, reopen=False):
                     modal.kind.setCurrentIndex(modal.kind.findData(kind))
                     assert modal.name.text() == ORDER_REPORTS[kind]
                     modal.rule.setCurrentIndex(modal.rule.findData('yesterday'))
-                    modal.report_stores.setText(head['store'])
+                    choosing = True
+
+                    def choose_from_list():
+                        if not choosing:
+                            return
+                        picker = app.activeModalWidget()
+                        if not isinstance(picker, ReportStorePicker):
+                            QTimer.singleShot(30, choose_from_list)
+                            return
+                        try:
+                            picker.search.setText(head['name'])
+                            visible = [item for item in picker.items if not item.isHidden()]
+                            assert [item.data(Qt.ItemDataRole.UserRole) for item in visible]==[head['store']]
+                            press(picker, '勾选当前筛选')
+                            picker.search.setText('搜索不到的门店')
+                            assert picker.checked()==[head['store']] and not picker.select_filtered.isEnabled()
+                            picker.search.clear()
+                            assert picker.grab().save(str(root/'报表门店选择.png'))
+                            press(picker, '采用所选门店')
+                        except Exception:
+                            errors.append(traceback.format_exc())
+                            picker.reject()
+
+                    try:
+                        QTimer.singleShot(30, choose_from_list)
+                        press(modal, '选择门店')
+                    finally:
+                        choosing = False
+                    assert modal.report_store_codes==[head['store']]
+                    assert modal.report_store_summary.text()=='已选 1 家门店'
                     modal.report_warehouse.setCurrentIndex(modal.report_warehouse.findData(head['warehouse']))
                     modal.report_lifecycle.setCurrentIndex(modal.report_lifecycle.findData('payment'))
                     modal.folder.setText(str(root/'exports'))
@@ -331,6 +360,7 @@ def order_report_exercise(app, win, root, *, reopen=False):
         assert actual['dates']==[day,day] and actual['requested_by']=='timer'
         assert actual['plan']['_dispatch']['order']==index
         assert actual['frozen']['query']['lifecycle_from']=='payment'
+        assert actual['plan']['scope']['query']['stores']==actual['frozen']['query']['stores']==[head['store']]
         assert [h['number'] for h in actual['frozen']['heads']]==[head['number']]
         file = Path(receipt['path'])
         assert file.name.startswith(ORDER_REPORTS[kind]+'_') and sha256(file)==receipt['sha256']
@@ -371,14 +401,14 @@ def order_report_exercise(app, win, root, *, reopen=False):
         def verify_shortcut():
             modal = app.activeModalWidget()
             if isinstance(modal, PlanEditor):
-                seen.append((modal.kind.currentData(), modal.report_stores.text(),
+                seen.append((modal.kind.currentData(), modal.report_store_codes,
                              modal.report_warehouse.currentData(), modal.rule.currentData(),
-                             modal.rule.isEnabled(), modal.scope.get('orders')))
+                             modal.rule.isEnabled(), modal.choose_stores.isEnabled(), modal.scope.get('orders')))
                 modal.reject()
 
         QTimer.singleShot(40, verify_shortcut)
         press(analytics, '设为定时导出')
-        assert seen==[('analysis_detail',head['store'],head['warehouse'],'fixed',False,[head['number']])],seen
+        assert seen==[('analysis_detail',[head['store']],head['warehouse'],'fixed',False,False,[head['number']])],seen
     return {'business_day':day,'slot':slot.isoformat(),'files':files,'reopened':reopen,'platform_requests':0}
 
 
