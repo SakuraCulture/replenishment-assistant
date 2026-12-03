@@ -12,6 +12,7 @@ import order_analytics as service
 import order_analytics_exports as exports
 import export_locations
 import analytics_lifecycle_scope as lifecycle_scope
+from timed_exports import ORDER_REPORTS
 
 
 def formatted(v):
@@ -80,10 +81,11 @@ class AnalyticsWidget(QWidget):
         self.navigation_row=row=QHBoxLayout();row.addWidget(button('← 返回全部',self.back));row.addWidget(button('◀ 上一页',lambda:self.turn(-1)));row.addWidget(button('下一页 ▶',lambda:self.turn(1)));self.page_note=label('');row.addWidget(self.page_note,1)
         row.addWidget(button('清空订单勾选',self.clear_selected));v.addLayout(row)
         self.export_row=row=QHBoxLayout();self.export_kind=QComboBox()
-        for title,k in [('订单经营分析','analysis'),('订单经营细则分析','analysis_detail'),
-                        ('SKU订单完成率汇总','sku_completion')]:self.export_kind.addItem(title,k)
+        for kind, title in ORDER_REPORTS.items():self.export_kind.addItem(title,kind)
         row.addWidget(self.export_kind);self.export_btn=button('导出当前范围',lambda:self.export(False),True);row.addWidget(self.export_btn)
-        row.addWidget(button('SKU 汇总设为定时导出', self.schedule_sku))
+        self.schedule_btn = button('设为定时导出', self.schedule_report)
+        self.schedule_btn.setToolTip('将所选报表和已查询范围带到定时工作台')
+        row.addWidget(self.schedule_btn)
         self.selected_btn=button('导出所选订单',lambda:self.export(True));row.addWidget(self.selected_btn)
         row.addWidget(button('保存常用视图',self.save_view));row.addWidget(button('复制 AI 分析指令',self.copy_prompt));self.cancel_btn=button('■ 停止当前任务',self.cancel);row.addWidget(self.cancel_btn);v.addLayout(row)
         self.timer=QTimer(self);self.timer.setInterval(1000);self.timer.timeout.connect(self.heartbeat);self.ticks=0
@@ -128,6 +130,7 @@ class AnalyticsWidget(QWidget):
         busy=self.worker is not None
         if hasattr(self,'workflow'):self.workflow.setEnabled(not busy)
         self.query_btn.setEnabled(not busy);self.export_btn.setEnabled(not busy and self.report is not None and not self.stale)
+        self.schedule_btn.setEnabled(self.export_btn.isEnabled())
         self.selected_btn.setEnabled(not busy and bool(self.selected) and not self.stale);self.cancel_btn.setEnabled(busy)
         if self.key()=='workflow':self.cancel_btn.setVisible(busy)
 
@@ -362,22 +365,25 @@ class AnalyticsWidget(QWidget):
 
     def clear_selected(self):self.selected.clear();self.tables['order'].clearSelection();self.controls()
 
-    def schedule_sku(self):
-        if not self.report:
+    def schedule_report(self):
+        if not self.report or self.stale:
             QMessageBox.information(self,'先明确范围','请先查询经营分析范围')
             return
-        wanted = set(self.selected)
+        query = dict(self.report['query'])
+        wanted = set(self.selected or query.get('orders', ()))
         if not wanted and self.drill:
             wanted = {row['order'] for row in self.visible_rows()}
         heads = [h for h in self.report['heads'] if h['number'] in wanted]
-        query = dict(self.report['query'])
+        if (wanted or self.drill) and not heads:
+            QMessageBox.information(self,'暂无订单','当前范围没有可安排导出的订单。')
+            return
         scope = {'query': query}
-        if wanted:
+        if heads:
             scope['orders'] = [h['number'] for h in heads]
             scope['heads'] = [{k: h.get(k) for k in ('number', 'store', 'warehouse', 'revision', 'child_revision', 'digest')}
                               for h in heads]
             query['as_of'] = self.report['as_of']
-        self.host.timed_workbench.edit('sku_completion', scope, [query['from'], query['to']])
+        self.host.timed_workbench.edit(self.export_kind.currentData(), scope, [query['from'], query['to']])
 
     def export(self,selected,*,kind=None):
         if not self.report:return

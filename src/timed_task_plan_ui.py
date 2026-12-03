@@ -38,9 +38,18 @@ def scope_text(task, when):
         stores = task.get('stores')
         stores_text = f'{stores} 店' if stores is not None else '已采用门店范围'
         return warehouses if mode == 'warehouse' else stores_text if mode == 'store' else stores_text+' · '+warehouses
-    from timed_exports import dates
-    start, end = dates(task['spec'], when)
-    return '业务日 '+(end[5:] if start==end else start[5:]+' 至 '+end[5:])
+    from timed_exports import ORDER_REPORTS, dates
+    spec = task['spec']
+    start, end = dates(spec, when)
+    day = '业务日 '+(end[5:] if start==end else start[5:]+' 至 '+end[5:])
+    if spec['type'] not in ORDER_REPORTS:
+        return day
+    scope = spec.get('scope') or {}
+    if scope.get('orders'):
+        return f'{day} · 指定 {len(scope["orders"])} 单'
+    query = scope.get('query') or {}
+    stores = len(query.get('stores') or [])
+    return ' · '.join((day, f'{stores} 店' if stores else '全部店', query.get('warehouse') or '全部仓'))
 
 
 def prerequisites(task):
@@ -56,11 +65,12 @@ def prerequisites(task):
         return '、'.join(checks)
     if kind == 'stockout':
         return '已核验的所选仓账号' if task['mode']=='warehouse' else '门店供货设置、已核验的翱象门店'
-    return {
-        'business_daily':'门店补货建议、两仓库存及日报资料',
-        'stockout':'所选业务日的缺货率快照',
-        'sku_completion':'业务日内的签发仓单',
-    }[task['spec']['type']]
+    from timed_exports import ORDER_REPORTS
+    report_type = task['spec']['type']
+    if report_type in ORDER_REPORTS:
+        return '所选范围的已签发仓单'
+    return {'business_daily':'门店补货建议、两仓库存及日报资料',
+            'stockout':'所选业务日的缺货率快照'}[report_type]
 
 
 def comparable_seconds(manager, task, day):

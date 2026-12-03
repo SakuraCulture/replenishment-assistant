@@ -12,8 +12,9 @@ from stockout_common import encoded
 from work_repository import Conflict, loads
 
 
-KINDS = {'business_daily': '门店缺货率日报（经营版）', 'stockout': '缺货率统一导出',
-         'sku_completion': 'SKU订单完成率汇总'}
+ORDER_REPORTS = {'analysis': '订单经营分析', 'analysis_detail': '订单经营细则分析',
+                 'sku_completion': 'SKU订单完成率汇总'}
+KINDS = {'business_daily': '门店缺货率日报（经营版）', 'stockout': '缺货率统一导出', **ORDER_REPORTS}
 DATABASE = 'timed_reports.sqlite3'
 STATES = {'QUEUED': '已排队', 'WAITING': '等待资料或资源', 'RUNNING': '执行中', 'PAUSED': '已暂停',
           'REVIEW': '需处理', 'MISSED': '已错过', 'COMPLETE': '已导出', 'PARTIAL': '部分范围已导出',

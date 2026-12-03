@@ -109,6 +109,52 @@ class TimedExportsTests(unittest.TestCase):
         self.runner.execute(run['id'])
         self.assertEqual(self.backend.renders, ['source-1', 'source-1'])
 
+    def test_order_reports_keep_their_business_day_scope_and_receipt(self):
+        from contextlib import closing
+        from openpyxl import load_workbook
+        from timed_report_services import Reports
+        import test_order_analytics as fixtures
+
+        sample = fixtures.AnalyticsTests()
+        sample.setUp()
+        self.addCleanup(sample.tearDown)
+        day = sample.spec['from']
+        report_time = datetime.fromisoformat(day).replace(tzinfo=TZ) + timedelta(days=1, hours=6)
+        self.clock = report_time
+        backend = Reports(sample.path.parent)
+        expected = {
+            'analysis': ('订单经营分析', ['SKU种类', '商品货值', '商品数量'], '商品数量', 'B17'),
+            'analysis_detail': ('订单经营细则分析', ['SKU完整明细'], 'SKU完整明细', 'A8'),
+        }
+        for kind, (title, tabs, sheet, cell) in expected.items():
+            with self.subTest(kind=kind):
+                task = {**self.plan, 'name': title, 'type': kind,
+                        'scope': {'query': {'stores': ['T'], 'warehouse': '河北仓'}}}
+                run = self.repo.accept_workbench(task, kind + ':plan', report_time, kind + '-run')
+                runner = Runner(self.repo, backend, threading.Event())
+                if kind == 'analysis_detail':
+                    with patch.object(self.repo, 'confirmed', side_effect=OSError('模拟写出后回执中断')):
+                        runner.execute(run['id'])
+                    before, intent = self.repo.inspect(run['id'])
+                    self.assertEqual(before['state'], 'REVIEW')
+                    self.repo.request(run['id'])
+                    with patch.object(backend, 'render', side_effect=AssertionError('已发布文件不得重导')):
+                        runner.execute(run['id'])
+                else:
+                    runner.execute(run['id'])
+                actual, artifact = self.repo.inspect(run['id'])
+                self.assertEqual((actual['state'], actual['dates']), ('COMPLETE', [day, day]))
+                self.assertEqual([h['number'] for h in actual['frozen']['heads']], [sample.f.h['number']])
+                self.assertEqual(artifact['sha256'], sha256(artifact['path']))
+                self.assertTrue(Path(artifact['path']).name.startswith(title + '_'))
+                if kind == 'analysis_detail':
+                    self.assertEqual(intent['sha256'], artifact['sha256'])
+                    self.assertEqual(before['frozen'], actual['frozen'])
+                with closing(load_workbook(artifact['path'], read_only=True, data_only=True)) as book:
+                    self.assertEqual(book.sheetnames, tabs)
+                    self.assertEqual(book[sheet][cell].value, sample.f.h['number'])
+        self.assertEqual(len(list(self.output.glob('*.xlsx'))), 2)
+
     def test_do_not_replay_missed_trigger_or_resume_migrated_plan(self):
         self.repo.save_plan(self.plan)
         self.clock += timedelta(hours=1)

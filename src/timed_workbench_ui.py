@@ -15,7 +15,7 @@ import business_daily_sources as sources
 import export_locations
 from scheduled_ui import fill, table
 from stockout_common import today
-from timed_exports import DATABASE, KINDS, STATES, Repository, Runner, plan_value, preview
+from timed_exports import DATABASE, KINDS, ORDER_REPORTS, STATES, Repository, Runner, plan_value, preview
 from timed_report_services import Reports
 from ui_controls import button, label
 from unattended_resources import configured
@@ -151,6 +151,8 @@ class PlanEditor(QDialog):
         self.captured=None
         self.request_id = uuid.uuid4().hex
         self.scope = (existing or {}).get('scope') or scope or {}
+        query = self.scope.get('query') or {}
+        self.fixed_order_scope = bool(self.scope.get('orders') or query.get('orders') or query.get('as_of'))
         existing = existing or {}
         self.setWindowTitle('报表作业范围' if capture else '立即导出' if manual else '定时导出安排')
         self.resize(760, 685)
@@ -168,15 +170,46 @@ class PlanEditor(QDialog):
         self.rule = QComboBox()
         for code, title in (('fixed', '固定日期'), ('today', '计划当天'), ('yesterday', '计划前一天'), ('last7', '截至前一天近7天')):
             self.rule.addItem(title, code)
-        self.rule.setCurrentIndex(self.rule.findData(existing.get('date_rule', 'fixed' if manual else 'yesterday')))
+        date_rule = 'fixed' if self.fixed_order_scope else existing.get('date_rule', 'fixed' if manual else 'yesterday')
+        self.rule.setCurrentIndex(self.rule.findData(date_rule))
+        self.rule.setEnabled(not self.fixed_order_scope)
         form.addRow('业务日期规则', self.rule)
         start, end = existing.get('dates') or dates or (today(), today())
+        if self.fixed_order_scope:
+            start, end = query.get('from', start), query.get('to', end)
         self.start, self.end = _date(start), _date(end)
+        self.start.setEnabled(not self.fixed_order_scope)
+        self.end.setEnabled(not self.fixed_order_scope)
         day_row = QHBoxLayout()
         day_row.addWidget(self.start)
         day_row.addWidget(label('至'))
         day_row.addWidget(self.end)
         form.addRow('固定业务日期', day_row)
+        def show_fixed_dates():
+            form.setRowVisible(day_row, self.rule.currentData() == 'fixed')
+        show_fixed_dates()
+        self.rule.currentIndexChanged.connect(show_fixed_dates)
+
+        self.report_stores = QLineEdit('、'.join(query.get('stores') or ()))
+        self.report_stores.setPlaceholderText('门店编码，逗号分隔，留空全部')
+        self.report_stores.setAccessibleName('经营报表门店范围')
+        form.addRow('门店范围', self.report_stores)
+        self.report_warehouse = QComboBox()
+        for code, title in (('', '全部仓'), ('山东仓', '山东仓'), ('河北仓', '河北仓')):
+            self.report_warehouse.addItem(title, code)
+        self.report_warehouse.setCurrentIndex(max(0, self.report_warehouse.findData(query.get('warehouse') or '')))
+        self.report_warehouse.setAccessibleName('经营报表供货仓')
+        form.addRow('供货仓', self.report_warehouse)
+        from analytics_lifecycle_scope import OPTIONS
+        self.report_lifecycle = QComboBox()
+        for code, title in OPTIONS:
+            self.report_lifecycle.addItem(title, code)
+        self.report_lifecycle.setCurrentIndex(max(0, self.report_lifecycle.findData(query.get('lifecycle_from', ''))))
+        self.report_lifecycle.setAccessibleName('经营报表生命周期范围')
+        form.addRow('生命周期范围', self.report_lifecycle)
+        for widget in (self.report_stores, self.report_warehouse, self.report_lifecycle):
+            widget.setEnabled(not self.fixed_order_scope)
+
         self.clock = QTimeEdit(QTime.fromString(existing.get('time', '08:30'), 'HH:mm'))
         self.clock.setDisplayFormat('HH:mm')
         form.addRow('开始时间（北京时间）', self.clock)
@@ -224,10 +257,21 @@ class PlanEditor(QDialog):
         self.ready = button('立即导出', lambda:self.save('manual'), manual)
         if not capture:controls.addWidget(self.ready)
         self.materials = button('日报资料', self.materials_for_day)
-        self.materials.setVisible(self.kind.currentData() == 'business_daily')
-        self.kind.currentIndexChanged.connect(
-            lambda:self.materials.setVisible(self.kind.currentData() == 'business_daily'))
         controls.addWidget(self.materials)
+        self.previous_kind = self.kind.currentData()
+        def show_report_fields():
+            kind = self.kind.currentData()
+            if self.name.text() == KINDS.get(self.previous_kind):
+                self.name.setText(self.kind.currentText())
+            self.previous_kind = kind
+            analytics = kind in ORDER_REPORTS
+            for widget in (self.report_stores, self.report_warehouse, self.report_lifecycle):
+                form.setRowVisible(widget, analytics)
+            form.setRowVisible(self.partial, not analytics)
+            self.materials.setVisible(kind == 'business_daily')
+            self.scope_label.setText(self.describe())
+        show_report_fields()
+        self.kind.currentIndexChanged.connect(show_report_fields)
         if capture:
             controls.addWidget(button('取消',self.reject))
             controls.addWidget(button('采用报表设置',lambda:self.save('capture'),True))
@@ -245,6 +289,12 @@ class PlanEditor(QDialog):
             names = {'store': '门店', 'warehouse': '大仓', 'both': '门店和大仓'}
             warehouses = self.scope['warehouse_query'].get('filters', {}).get('warehouse') or ['山东仓', '河北仓']
             return f'{names[self.scope["mode"]]}范围。所选大仓为' + '、'.join(warehouses)
+        if self.kind.currentData() in ORDER_REPORTS:
+            query = self.scope.get('query') or {}
+            retained = [title + str(query[key]) for key, title in
+                        (('search', '关键词 '), ('category', '分类组 '), ('group', '商品属性 '), ('as_of', '历史截至 '))
+                        if query.get(key)]
+            return ' · '.join(retained) if retained else '运行时锁定本轮订单版本。'
         return '执行时按保存的报表条件锁定当次资料与范围。'
 
     def choose(self):
@@ -259,6 +309,16 @@ class PlanEditor(QDialog):
     def value(self, enabled=False):
         scope = dict(self.scope)
         report_type = self.kind.currentData()
+        if report_type in ORDER_REPORTS:
+            query = dict(scope.get('query') or {})
+            query.update(
+                stores=list(dict.fromkeys(code.strip() for code in
+                                         self.report_stores.text().replace('、', ',').replace('，', ',').split(',')
+                                         if code.strip())),
+                warehouse=self.report_warehouse.currentData(),
+                lifecycle_from=self.report_lifecycle.currentData(),
+            )
+            scope['query'] = query
         if report_type == 'stockout' and not scope:
             from stockout_views import defaults as store_defaults
             from warehouse_stockout_views import defaults as warehouse_defaults
@@ -270,7 +330,8 @@ class PlanEditor(QDialog):
                            'kind': self.repeat.currentData(), 'date': _day(self.once),
                            'weekdays': [n for n, field in enumerate(self.weekdays) if field.isChecked()],
                            'wait_minutes': self.wait.value(), 'directory': self.folder.text(),
-                           'partial': self.partial.isChecked(), 'scope': scope, 'enabled': enabled})
+                           'partial': self.partial.isChecked() and report_type not in ORDER_REPORTS,
+                           'scope': scope, 'enabled': enabled})
 
     def refresh_preview(self):
         try:

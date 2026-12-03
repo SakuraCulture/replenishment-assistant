@@ -236,20 +236,171 @@ def layer_exercise(win,root):
             'store_snapshot_after':amended_snapshot,'原件SHA256':sha,'仓资料SHA256':master_sha,
             '归属前':'归属待核','归属后':rows[0][1],'覆盖':amended['layer_status'],'platform_requests':0}
 
+def order_report_exercise(app, win, root, *, reopen=False):
+    import json
+    from contextlib import closing
+
+    from openpyxl import load_workbook
+    from PySide6.QtCore import QDate
+
+    from joint_export_smoke import wait
+    from scheduled_replenishment import TZ
+    from timed_exports import ORDER_REPORTS, sha256
+    from timed_task_plan_ui import ScheduleEditor, scope_text
+    from timed_workbench_ui import PlanEditor
+
+    manager = win.timed_workbench
+    scheduled = win.scheduled
+    scheduled.trigger_stop.set()
+    if scheduled.trigger_thread:
+        scheduled.trigger_thread.join()
+    manager.timer.stop()
+    fixture = json.loads((root/'fixture.json').read_text('utf-8'))
+    day = fixture['day']
+    head = fixture['head']
+    slot = datetime.fromisoformat(day).replace(tzinfo=TZ) + timedelta(days=1, hours=6, minutes=30)
+    clock = [slot - timedelta(minutes=1)]
+    scheduled.repo.clock = scheduled.dispatch.clock = scheduled.dispatch.plans.clock = manager.repo.clock = lambda: clock[0]
+    kinds = ('analysis', 'analysis_detail')
+    window = manager.open()
+    if not reopen:
+        created, errors = [], []
+
+        def configure():
+            modal = app.activeModalWidget()
+            try:
+                if isinstance(modal, ScheduleEditor) and not created:
+                    created.append(modal)
+                    modal.name.setText('定时经营报表验收')
+                    modal.kind.setCurrentIndex(modal.kind.findData('once'))
+                    modal.date.setDate(QDate(slot.year, slot.month, slot.day))
+                    modal.add_selector.setCurrentIndex(modal.add_selector.findData('report'))
+                    for _ in kinds:
+                        QTimer.singleShot(40, configure)
+                        press(modal, '添加任务')
+                    assert [task['spec']['type'] for task in modal.tasks] == list(kinds)
+                    assert all('1 店 · 河北仓' in scope_text(task, slot) for task in modal.tasks)
+                    assert modal.preview.rowCount() == 3
+                    assert '已签发仓单' in modal.preview.item(1, 2).text()
+                    assert modal.grab().save(str(root/'经营报表计划.png'))
+                    press(modal, '保存并启用')
+                elif isinstance(modal, PlanEditor):
+                    kind = kinds[len(created)-1]
+                    created.append(modal)
+                    assert set(ORDER_REPORTS).issubset(modal.kind.itemData(i) for i in range(modal.kind.count()))
+                    modal.kind.setCurrentIndex(modal.kind.findData(kind))
+                    assert modal.name.text() == ORDER_REPORTS[kind]
+                    modal.rule.setCurrentIndex(modal.rule.findData('yesterday'))
+                    modal.report_stores.setText(head['store'])
+                    modal.report_warehouse.setCurrentIndex(modal.report_warehouse.findData(head['warehouse']))
+                    modal.report_lifecycle.setCurrentIndex(modal.report_lifecycle.findData('payment'))
+                    modal.folder.setText(str(root/'exports'))
+                    press(modal, '采用报表设置')
+            except Exception:
+                errors.append(traceback.format_exc())
+                if modal:
+                    modal.reject()
+
+        timer = QTimer(win)
+        timer.setInterval(25)
+        timer.timeout.connect(configure)
+        timer.start()
+        try:
+            press(window.plan_panel, '新建计划')
+        finally:
+            timer.stop()
+        assert not errors, errors
+        assert len(created) == 3 and not manager.repo.runs()
+        window.tabs.setCurrentIndex(0)
+    clock[0] = slot + timedelta(minutes=int(reopen))
+    scheduled.dispatch.plans.due()
+
+    def receipt_ready():
+        scheduled.poll()
+        runs = manager.repo.runs()
+        return len(runs) == 2 and all(run['state']=='COMPLETE' for run in runs) and not manager.worker
+
+    wait(receipt_ready, timeout=45)
+    window.tabs.setCurrentIndex(0)
+    window.refresh()
+    files = {}
+    runs = {run['plan']['type']: run for run in manager.repo.runs()}
+    for kind, index in zip(kinds, range(len(kinds))):
+        run = runs[kind]
+        actual, receipt = manager.repo.inspect(run['id'])
+        assert actual['dates']==[day,day] and actual['requested_by']=='timer'
+        assert actual['plan']['_dispatch']['order']==index
+        assert actual['frozen']['query']['lifecycle_from']=='payment'
+        assert [h['number'] for h in actual['frozen']['heads']]==[head['number']]
+        file = Path(receipt['path'])
+        assert file.name.startswith(ORDER_REPORTS[kind]+'_') and sha256(file)==receipt['sha256']
+        with closing(load_workbook(file, read_only=True, data_only=True)) as book:
+            if kind=='analysis':
+                assert book.sheetnames==['SKU种类','商品货值','商品数量']
+                sheet = book['商品数量']
+                assert (sheet['B17'].value, sheet['U17'].value, sheet['V17'].value, sheet['Q17'].value)==(head['number'],5,3,.6)
+            else:
+                assert book.sheetnames==['SKU完整明细','淘汰品剔除明细']
+                assert (book['SKU完整明细']['A8'].value, book['SKU完整明细']['T8'].value)==(head['number'],.6)
+                assert [book['淘汰品剔除明细'][cell].value for cell in ('E4','G4','I4')]==['0091','是',7]
+        files[kind] = {'run':run['id'],'output':file.name,'sha256':receipt['sha256'],
+                       'snapshot_id':actual['frozen']['snapshot_id'],'epoch':actual['epoch']}
+    assert len(list((root/'exports').glob('*.xlsx')))==2
+    receipt_path = root/'定时经营报表回执.json'
+    if reopen:
+        assert files == json.loads(receipt_path.read_text('utf-8'))
+    else:
+        write(receipt_path, files)
+        wait(lambda:window.runs.rowCount()==2)
+        assert window.grab().save(str(root/'定时经营报表成品.png'))
+        window.close()
+        win.show_section(3)
+        analytics = win.analytics
+        win.tracking_tabs.setCurrentWidget(analytics)
+        analytics.start.setText(day)
+        analytics.end.setText(day)
+        analytics.stores.setText(head['store'])
+        analytics.warehouse.setCurrentText(head['warehouse'])
+        press(analytics, '查询')
+        wait(lambda:analytics.worker is None and analytics.report is not None)
+        analytics.export_kind.setCurrentIndex(analytics.export_kind.findData('analysis_detail'))
+        analytics.selected = {head['number']}
+        analytics.controls()
+        seen = []
+
+        def verify_shortcut():
+            modal = app.activeModalWidget()
+            if isinstance(modal, PlanEditor):
+                seen.append((modal.kind.currentData(), modal.report_stores.text(),
+                             modal.report_warehouse.currentData(), modal.rule.currentData(),
+                             modal.rule.isEnabled(), modal.scope.get('orders')))
+                modal.reject()
+
+        QTimer.singleShot(40, verify_shortcut)
+        press(analytics, '设为定时导出')
+        assert seen==[('analysis_detail',head['store'],head['warehouse'],'fixed',False,[head['number']])],seen
+    return {'business_day':day,'slot':slot.isoformat(),'files':files,'reopened':reopen,'platform_requests':0}
+
+
 def start_smoke(app,win,args):
     root=Path(args[0]).resolve()
     isolated(win,root)
     def run():
         from version_info import diagnostic
         output={'passed':False,'frozen':bool(getattr(sys,'frozen',False)),'version':diagnostic()}
+        mode = args[1] if len(args)>1 else ''
+        suffix = '-reopen' if mode == 'order-report-reopen' else ''
         try:
-            actual=exercise(app,win,root)
-            actual['late_warehouse']=layer_exercise(win,root)
+            if mode in ('order-report', 'order-report-reopen'):
+                actual = order_report_exercise(app,win,root,reopen=bool(suffix))
+            else:
+                actual=exercise(app,win,root)
+                actual['late_warehouse']=layer_exercise(win,root)
             output.update(passed=True,actual=actual)
         except Exception:
             output.update(passed=False,error=traceback.format_exc())
         finally:
-            write(root/'report.json',output)
+            write(root/f'report{suffix}.json',output)
             win.job_dirty=False;win._discard_close=True;win.close()
             QTimer.singleShot(300,lambda:app.exit(0 if output['passed'] else 1))
     app.setQuitOnLastWindowClosed(False)

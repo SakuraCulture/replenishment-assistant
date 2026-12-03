@@ -7,7 +7,7 @@ from time import perf_counter
 
 from business_daily import PendingInputs, WAREHOUSES
 from stockout_common import now, task_lock
-from timed_exports import NoRecords
+from timed_exports import NoRecords, ORDER_REPORTS
 
 
 def _days(start, end):
@@ -155,18 +155,21 @@ class Reports:
         start, end = run['dates']
         saved = run.get('frozen')
         began = perf_counter()
-        if plan['type'] == 'business_daily':
+        kind = plan['type']
+        if kind == 'business_daily':
             import business_daily_sources as sources
             basis = saved or sources.freeze(self.root, end, stores=spec.get('stores'),
                                             partial=bool(plan.get('partial')), cancel=cancel)
             basis, data = sources.prepare(self.root, basis, progress, cancel)
             return basis, (basis, data, perf_counter() - began)
-        if plan['type'] == 'stockout':
+        if kind == 'stockout':
             for key in ('store_query', 'warehouse_query'):
                 spec[key] = {**spec.get(key, {}), 'start': start, 'end': end}
             basis = saved or {'version': 'stockout-unified-1', **_section_refs(self.root, spec, plan.get('partial'))}
             return basis, (basis, spec, perf_counter() - began)
-        from order_analytics import collect_overview
+        if kind not in ORDER_REPORTS:
+            raise ValueError('未知报表类型')
+        from order_analytics import collect, collect_overview
         query = {**spec.get('query', {}), 'from': start, 'to': end}
         if saved:
             query = saved['query']
@@ -177,7 +180,12 @@ class Reports:
             if not wanted:
                 raise NoRecords('当前计划没有指定仓单')
             query['orders'] = wanted
-        report = collect_overview(self.path, query, progress, cancel)
+        if kind == 'sku_completion':
+            # Keep the projection used by already saved SKU completion runs.
+            report = collect_overview(self.path, query, progress, cancel)
+        else:
+            mode = 'analysis_detail' if kind == 'analysis_detail' else 'overview'
+            report = collect(self.path, query, progress, cancel, _mode=mode)
         if not report['heads']:
             raise NoRecords('当前范围没有符合条件的签发仓单')
         if saved and report['snapshot_id'] != saved['snapshot_id']:
@@ -186,8 +194,8 @@ class Reports:
         heads = [identity(h) for h in report['heads']]
         if spec.get('heads') and {h['number']: h for h in spec['heads']} != {h['number']: h for h in heads}:
             raise PendingInputs(['指定原仓单及修订已变化，请核对该计划的原选单'])
-        basis = {'version': 'sku-completion-1', 'query': report['query'], 'snapshot_id': report['snapshot_id'],
-                 'heads': heads}
+        basis = {'version': 'sku-completion-1' if kind == 'sku_completion' else 'order-report-1',
+                 'query': report['query'], 'snapshot_id': report['snapshot_id'], 'heads': heads}
         return basis, (basis, report, perf_counter() - began)
 
     def render(self, run, projection, target, progress, cancel):
@@ -206,8 +214,10 @@ class Reports:
             export(self.root, {**data, 'destination': str(target)}, cancel, progress,
                    stores=store, warehouses=warehouse)
             info = {'missing': basis['missing'], 'calculate_and_write_seconds': perf_counter() - began}
-        else:
+        elif kind in ORDER_REPORTS:
             from order_analytics_exports import export
-            info = export(self.path, data, target, 'sku_completion', None, progress, cancel)
+            info = export(self.path, data, target, kind, None, progress, cancel)
             info.pop('path', None)
+        else:
+            raise ValueError('未知报表类型')
         return {'read_seconds': reading, **info}
