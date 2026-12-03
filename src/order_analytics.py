@@ -11,7 +11,6 @@ from pathlib import Path
 import hashlib
 import io
 import json
-import re
 import sqlite3
 
 import archive_orders as ao
@@ -25,6 +24,7 @@ from runtime_support import checkpoint
 from priority_list import CATALOG_SOURCE
 from export_progress import RowProgress
 import analytics_lifecycle_scope as lifecycle_scope
+from admission import tags
 
 VERSION = 'funnel-4'
 STAGES = ('model', 'signed', 'return', 'payment', 'receipt')
@@ -209,15 +209,19 @@ def inclusion(row, master):
             else: reasons.append(reason)
         if 'export_status' not in meta: missing.append('门店禁采依据未留存')
     else: missing.append('追加商品门店准入依据未留存')
+    retired = None
     if master is None or '虚拟分类' not in master:
         missing.append('当时虚拟分类未留存或商品编码不唯一')
     else:
-        tags=[v.strip() for v in re.split(r'[,，;；\r\n]+',str(master.get('虚拟分类') or '')) if v.strip()]
-        if any(t in RETIRED for t in tags): reasons.append('对应仓淘汰品')
-        if master.get('商品状态')=='禁用': reasons.append('对应仓禁用')
+        retired = any(tag in RETIRED for tag in tags(master['虚拟分类']))
+        if retired:
+            reasons.append('对应仓淘汰品')
+        if master.get('商品状态') == '禁用':
+            reasons.append('对应仓禁用')
     if row is not None and 'S' not in row and (master is None or '商品状态' not in master):
         missing.append('对应仓状态未留存')
-    return ('排除' if reasons else '待核' if missing else '纳入'),list(dict.fromkeys(reasons+missing))
+    scope = '排除' if reasons else '待核' if missing else '纳入'
+    return scope, list(dict.fromkeys(reasons + missing)), retired
 
 
 def build_facts(order, head, view, evidence, cancel=None, *, spec=None, mode='full'):
@@ -258,8 +262,9 @@ def build_facts(order, head, view, evidence, cancel=None, *, spec=None, mode='fu
         group=membership(result,r,sku,head.get('warehouse'))
         if spec.get('group') and group!=spec['group']:continue
         master,basis=evidence.item(order,head['warehouse'],sku)
-        scope,reasons=inclusion(r,master)
-        if scope=='排除' and mode in ('detail','analysis_detail'):continue
+        scope, reasons, retired = inclusion(r, master)
+        if scope == '排除' and (mode == 'detail' or mode == 'analysis_detail' and not retired):
+            continue
         quantities={'model':num(r.get('AS')) if r else None,'signed':num(sem.order_quantity(r)) if r else Decimal(0)}
         for s in lifecycle.STAGES:
             doc=(ordered or payment) if s=='payment' else view['documents'][s]
@@ -270,7 +275,7 @@ def build_facts(order, head, view, evidence, cancel=None, *, spec=None, mode='fu
         row={'day':head['day'],'store':head['store'],'store_name':result['store_name'],
             'warehouse':head['warehouse'],'order':head['number'],'sku':sku,'name':name,'unit':r.get('G') if r else None,
             'order_status':view['status'],'order_next':view['next'],
-            'category':category,'group':group,'scope':scope,'reasons':reasons,
+            'category':category,'group':group,'scope':scope,'reasons':reasons,'warehouse_retired':retired,
             'price':price,'quantities':quantities,'valid':{s:bool(v[1]) and quantities[s] is not None for s,v in states.items()},
             'states':{s:v[0] for s,v in states.items()},'master_basis':basis,
             'observations':{k:r.get(k) for k in ('H','I','J','K','L','N','AN','AM','AG','AH','BD','AL')} if r else {},
@@ -290,8 +295,8 @@ def build_facts(order, head, view, evidence, cancel=None, *, spec=None, mode='fu
                 row['order_values'][stage]=Decimal(0) if value is None and quantities[stage]==0 else value
         if mode=='analysis_detail':
             set_operations(row,view,maps.get('operations',{}).get(sku,{}))
-            if not retain_detail_row(row):continue
-        if mode!='overview':
+            if not retain_detail_row(row, include_retired=True):continue
+        if mode != 'overview':
             row.update(source_row=r.get('_meta',{}).get('export_row') if r else None,
                        payment_source=view['documents']['payment']['payload'].get('source_kind','原付款单据') if view['documents']['payment'] else None,
                        notes={s:maps[s].get(sku,{}).get('processing_note','') for s in lifecycle.STAGES},
@@ -511,7 +516,9 @@ def collect(path, spec, progress=lambda _:None, cancel=None, *, _coverage=True, 
         for order,h,view in _query_orders(path,db,spec,progress,cancel,seen_stores,seen_orders,mode=_mode,verifying=verifying):
             day,store,wh,child=(h[k] for k in ('day','store','warehouse','number'))
             allocation,needs_reallocation=workflow.allocation_fact(db,h,view,spec.get('as_of'),event=allocations.event(h))
-            saved_rows = workflow.allocation_detail_rows(db, h, view, allocation, spec.get('as_of')) if show_allocation_detail else {}
+            operations_ready = bool(view['health'].get('operations'))
+            saved_rows = (workflow.allocation_detail_rows(db, h, view, allocation, spec.get('as_of'))
+                          if show_allocation_detail or operations_ready else {})
             payment=view['documents']['payment']
             references=local(db,h,payment)
             identifiers.append({'day':day,'store':store,'store_name':order['payload']['result']['store_name'],'warehouse':wh,'order':child,'references':references})
@@ -529,7 +536,12 @@ def collect(path, spec, progress=lambda _:None, cancel=None, *, _coverage=True, 
                                        needs_reallocation=needs_reallocation and not saved_rows):
                 saved_row = saved_rows.get(row['sku'])
                 if saved_row is not None:
-                    row['allocation_detail'] = {k: saved_row.get(k) for k in ('stock', 'before', 'quantity', 'reason')}
+                    if operations_ready and not saved_row.get('issue'):
+                        row['matched_allocation_quantity'] = num(saved_row.get('quantity'))
+                    if show_allocation_detail:
+                        row['allocation_detail'] = {k: saved_row.get(k) for k in ('stock', 'before', 'quantity', 'reason')}
+                        if saved_row.get('issue'):
+                            row['allocation_detail']['issue'] = True
                 row['references']=references;rows.append(row)
             order=view=allocation=payment=row=saved_rows=saved_row=None
         if set(spec['stores'])-seen_stores:raise ValueError('所选门店在日期和仓范围内没有有效签发：'+'、'.join(sorted(set(spec['stores'])-seen_stores)))
@@ -578,7 +590,7 @@ def collect_view(path,overview,mode,orders=None,progress=lambda _:None,cancel=No
     expected=(row for row in overview['rows'] if selected is None or row['order'] in selected)
     if mode=='analysis_detail':
         from analytics_template_export import retain_detail_row
-        expected=filter(retain_detail_row,expected)
+        expected=(row for row in expected if retain_detail_row(row, include_retired=True))
     elif mode=='detail':expected=(row for row in expected if row['scope']!='排除')
     for before,after in zip_longest(expected,result['rows']):
         checkpoint(cancel)

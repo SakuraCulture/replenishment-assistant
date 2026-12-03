@@ -66,10 +66,14 @@ class AnalyticsTests(unittest.TestCase):
     def test_missing_virtual_column_not_blank(self):
         with closing(sqlite3.connect(self.path)) as db,db:db.execute('DELETE FROM source_files')
         r=self.report();self.assertEqual(r['metrics']['pending'],2);self.assertEqual(r['metrics']['included'],0)
+        self.assertTrue(all(row['warehouse_retired'] is None for row in r['rows']))
     def test_do_not_overmatch_retired_words(self):
         for tag in ('待淘汰','不淘汰','厂家下架','淘便考核'):
             with self.subTest(tag=tag):
-                self.set_catalog('河北仓',tag);self.assertEqual(self.report()['rows'][0]['scope'],'纳入')
+                self.set_catalog('河北仓',tag)
+                row = self.report()['rows'][0]
+                self.assertEqual(row['scope'], '纳入')
+                self.assertIs(row['warehouse_retired'], False)
     def test_store_stop_and_warehouse_disabled_no_double_count(self):
         r=self.p['result']['rows'][0];r['S']='禁用';r['_meta']['export_status']='停采';self.save_payload()
         report=self.report();self.assertEqual(report['metrics']['excluded'],1);self.assertEqual(len(report['rows'][0]['reasons']),2)

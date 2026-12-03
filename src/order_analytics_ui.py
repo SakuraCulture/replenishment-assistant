@@ -396,7 +396,10 @@ class AnalyticsWidget(QWidget):
             if not target:return
             def complete(receipt):
                 from readable_ui import file_results
-                file_results(self,[receipt['path']],'分析报表已导出',f"纳入{receipt['rows']}条，资料待核{receipt['pending']}条。")
+                note = f"纳入{receipt['rows']}条，资料待核{receipt['pending']}条。"
+                if receipt.get('retired'):
+                    note += f"另有{receipt['retired']}条列入淘汰品剔除明细。"
+                file_results(self,[receipt['path']],'分析报表已导出',note)
             self.start_task(exports.export,(self.host.work_repository.path,report,target,level,orders),complete)
         except Exception as exc:QMessageBox.warning(self,'未能导出',str(exc))
 

@@ -187,30 +187,52 @@ def start_smoke(app,win,args):
                     assert book.sheetnames==['SKU种类','商品货值','商品数量']
                     for sheet in book:
                         sheet.reset_dimensions();headers=list(next(sheet.iter_rows(min_row=16,max_row=16,values_only=True)))
-                        assert len(headers)==22 and headers[-2:]==['聚水潭内部订单号','翱象采购单号']
+                        assert len(headers)==24 and headers[-2:]==['聚水潭内部订单号','翱象采购单号']
+                        assert headers[16]=='仓库分配满足率' and headers[20:22]==['可比运营回传','可比分配']
                         body=list(sheet.iter_rows(min_row=17,values_only=True));assert len(body)==6
                         assert all(v not in (None,'','n.a.') for r in body for v in r[6:20])
                         assert '基数为0时无法计算比率' in sheet['A14'].value
-                        assert any(r[1]==fixture['head']['number'] and r[-2:]==(fixture['jst'],fixture['po']) for r in body)
-                    checks.append('Actual current-range summary export has 3 template sheets, ALL groups and exact linked identifiers')
+                        same_order = next(r for r in body if r[1] == fixture['head']['number'] and r[4] == 'ALL')
+                        assert same_order[-2:]==(fixture['jst'],fixture['po'])
+                        if sheet.title == '商品数量':
+                            demand, allocated = fixture['comparable_qty']
+                            assert same_order[20:22] == (demand, allocated)
+                            assert abs(same_order[16] - allocated/demand) < 1e-12
+                            assert abs(sheet['G6'].value - allocated/demand) < 1e-12
+                            assert same_order[10] == fixture['actual_order_qty']
+                    checks.append('实际汇总导出逐仓单和总计核对可比分配量、运营回传量及分配满足率')
                 finally:book.close()
                 book=openpyxl.load_workbook(detail,read_only=True,data_only=True)
                 try:
-                    assert book.sheetnames==['SKU完整明细'];sheet=book.active;sheet.reset_dimensions()
+                    assert book.sheetnames==['SKU完整明细','淘汰品剔除明细'];sheet=book.active;sheet.reset_dimensions()
                     rows=list(sheet.iter_rows(min_row=8,values_only=True));assert len(rows)==fixture['expected_rows']
                     row=next(r for r in rows if r[0]==fixture['head']['number'])
-                    assert len(row)==47 and row[2]=='0001' and row[33]=='0000000123456'
+                    assert len(row)==48 and row[2]=='0001' and row[33]=='0000000123456'
                     assert row[36:44]==(4,60,0,148,24,24,'2026-11-14 12:00:00',240),row
                     headers=next(sheet.iter_rows(min_row=7,max_row=7,values_only=True))
                     assert headers[9:13]==('分配时采用的仓可用库存','本单分配前余额','实际分配量','缺口原因')
                     assert headers[42:44]==('门店补货建议更新时间','签发参考仓库存')
-                    if 'expected_allocation' in fixture:
-                        assert row[9:13]==tuple(fixture['expected_allocation'])
+                    assert row[9:13] == tuple(fixture['expected_allocation'])
+                    demand, allocated = fixture['comparable_qty']
+                    assert row[8] == demand and abs(row[19] - allocated/demand) < 1e-12
+                    assert row[13] == fixture['actual_order_qty']
+                    assert headers[45] == '是否淘汰品' and row[45] == '否'
+                    assert '是否禁用品' not in headers
+                    assert {'0091','0092'}.isdisjoint(r[2] for r in rows)
+                    audit = book['淘汰品剔除明细']
+                    audit.reset_dimensions()
+                    retired = list(audit.iter_rows(min_row=4, values_only=True))
+                    assert {r[4]:list(r[7:10]) for r in retired} == fixture['expected_retired'], retired
+                    assert all(r[1] == fixture['head']['number'] and r[6] == '是' for r in retired)
+                    assert '淘汰品剔除明细' in observation['completion_text']
+                    observation.update(allocation_test={'operations':demand, 'allocation':allocated,
+                                                        'actual_order':row[13], 'rate':row[19]},
+                                       retired_quantities={r[4]:list(r[7:10]) for r in retired})
                     assert row[-2:]==(fixture['jst'],fixture['po'])
                     assert isinstance(row[15],(int,float)) and abs(row[21]-4/24)<1e-12
                     assert all(v not in (None,'','n.a.') for r in rows for v in r[5:30])
                     assert '未留存表示缺少原字段' in sheet['A5'].value
-                    checks.append('Actual detail exports retained inventory, saved allocation and readable formula caches')
+                    checks.append('实际细则逐SKU核对分配满足率，淘汰品仅见于剔除明细')
                 finally:book.close()
                 w.selected={fixture['head']['number']};w.controls();selected=export(1,True)
                 book=openpyxl.load_workbook(selected,read_only=True,data_only=True)

@@ -20,7 +20,7 @@ class ExportIntegration(unittest.TestCase):
 
     def test_actual_export_entry_layout_formulas_cached_values_and_scoped_order(self):
         report=self.f.report(); head=report['heads'][0]
-        for kind,names,header_row,width in [('analysis',['SKU种类','商品货值','商品数量'],16,22),('analysis_detail',['SKU完整明细'],7,47)]:
+        for kind,names,header_row,width in [('analysis',['SKU种类','商品货值','商品数量'],16,24),('analysis_detail',['SKU完整明细'],7,48)]:
             with self.subTest(kind=kind):
                 target=self.f.root/(kind+'.xlsx');before=self.f.f.old_tables()
                 receipt=exports.export(self.f.path,report,target,kind,[head['number']])
@@ -51,7 +51,7 @@ class ExportIntegration(unittest.TestCase):
                                     'IF(OR(G8="不适用",F8="不适用"),"不适用",IF(COUNT(G8,F8)<2,"待核",G8/F8)))')
                     finally:book.close()
 
-    def test_detail_export_keeps_zero_model_with_signing_and_omits_excluded(self):
+    def test_detail_lists_retired_items_separately_from_report_rows(self):
         signed_rows = self.f.p['result']['rows']
         zero_model = deepcopy(signed_rows[0])
         zero_model.update(E='0002', AS=0, _execution_qty=2)
@@ -67,12 +67,18 @@ class ExportIntegration(unittest.TestCase):
         import order_analytics
         overview = order_analytics.collect_overview(self.f.path, self.f.spec)
         receipt = exports.export(self.f.path, overview, target, 'analysis_detail')
-        self.assertEqual((receipt['rows'], receipt['pending']), (2, 1))
+        self.assertEqual((receipt['rows'], receipt['pending'], receipt['retired']), (2, 1, 1))
         book = openpyxl.load_workbook(target, data_only=True)
         try:
             sheet = book['SKU完整明细']
-            self.assertEqual(sheet.auto_filter.ref, 'A7:AU10')
+            self.assertEqual(book.sheetnames, ['SKU完整明细', '淘汰品剔除明细'])
+            self.assertEqual(sheet.auto_filter.ref, 'A7:AV10')
             self.assertEqual([sheet[f'C{row}'].value for row in range(8, 11)], ['0001', '0002', 'EXTRA'])
+            self.assertEqual(sheet['AT7'].value, '是否淘汰品')
+            self.assertEqual((sheet['AT8'].value, sheet['AT10'].value), ('否', '待核'))
+            audit = book['淘汰品剔除明细']
+            self.assertEqual(audit.auto_filter.ref, 'A3:J4')
+            self.assertEqual((audit['D4'].value, audit['E4'].value, audit['G4'].value), ('山东仓', '0002', '是'))
             self.assertEqual(sheet['Q8'].value, 0)  # Confirmed store return of 0 / positive signing.
             self.assertEqual(sheet['R8'].value, '基数为0')
             self.assertEqual((sheet['F9'].value, sheet['G9'].value), (0, 2))
@@ -84,11 +90,13 @@ class ExportIntegration(unittest.TestCase):
         excluded_order = next(h['number'] for h in report['heads'] if h['warehouse'] == '山东仓')
         empty = self.f.root / 'filtered-empty.xlsx'
         receipt = exports.export(self.f.path, overview, empty, 'analysis_detail', [excluded_order])
-        self.assertEqual((receipt['rows'], receipt['pending']), (0, 0))
+        self.assertEqual((receipt['rows'], receipt['pending'], receipt['retired']), (0, 0, 1))
         book = openpyxl.load_workbook(empty, data_only=True)
         try:
-            self.assertEqual(book['SKU完整明细'].auto_filter.ref, 'A7:AU7')
+            self.assertEqual(book['SKU完整明细'].auto_filter.ref, 'A7:AV7')
             self.assertEqual(book['SKU完整明细'].max_row, 7)
+            self.assertEqual(book['淘汰品剔除明细']['B4'].value, excluded_order)
+            self.assertEqual(book['淘汰品剔除明细']['G4'].value, '是')
         finally:
             book.close()
 

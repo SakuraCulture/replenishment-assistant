@@ -43,17 +43,17 @@ class TemplateExportTests(unittest.TestCase):
         self.addCleanup(formula.close); self.addCleanup(values.close)
         return names, formula, values
 
-    def test_detail_exact_columns_order_six_stages_and_frozen_price(self):
+    def test_detail_exact_columns_order_and_frozen_price(self):
         names, f, v = self.write([fact()], detail=True); s = v[names[0]]
         self.assertEqual(names, ['SKU完整明细'])
-        self.assertEqual(s.max_column, 47)
+        self.assertEqual(s.max_column, 48)
         self.assertEqual([c.value for c in s[7]], export.DETAIL_HEADERS)
         self.assertEqual([s.cell(8, c).value for c in (6, 7, 8, 9, 14, 15)], [24, 20, 10, 25, 22, 18])
         self.assertEqual(s['R8'].value, 2.5)  # operations/return, no 100% cap.
         self.assertEqual(s['AC8'].value, 55)  # 22 * frozen V; never actual payment 999.
         self.assertEqual(s['C8'].value, '0001'); self.assertEqual(s['AH8'].value, '0000000123')
         self.assertEqual(s['AJ8'].value, '禁用'); self.assertEqual(s['AR8'].value, 0)
-        self.assertEqual(s['AT8'].value, '00001234567890123456'); self.assertEqual(s['AU8'].value, 'AX-001')
+        self.assertEqual(s['AU8'].value, '00001234567890123456'); self.assertEqual(s['AV8'].value, 'AX-001')
         self.assertIn('范围：纳入', s['E8'].value)
         self.assertEqual(f[names[0]]['Y8'].value,
                          '=IF(COUNT(F8,X8)=2,F8*X8,IF(ISNUMBER(F8),"未留存",IF(F8="","待核",F8)))')
@@ -78,24 +78,54 @@ class TemplateExportTests(unittest.TestCase):
         self.assertEqual(sheet['AR7'].value, '签发参考仓库存')
         self.assertEqual(sheet['AQ8'].value, '2026-11-14 08:00')
         self.assertEqual(sheet['AR8'].value, 0)
+        self.assertEqual(sheet['T7'].value, '仓库分配满足率')
+        self.assertEqual(sheet['T8'].value, 0)
+        self.assertEqual(sheet['T9'].value, '待核')
         self.assertEqual(formulas['SKU完整明细']['T8'].value,
-                         '=IF(AND(ISNUMBER(I8),I8=0),"基数为0",IF(OR(N8="不适用",I8="不适用"),"不适用",'
-                         'IF(COUNT(N8,I8)<2,"待核",N8/I8)))')
+                         '=IF(AND(ISNUMBER(I8),I8=0),"基数为0",IF(OR(L8="不适用",I8="不适用"),"不适用",'
+                         'IF(COUNT(L8,I8)<2,"待核",L8/I8)))')
 
     def test_summary_three_layouts_all_and_empty_subclass(self):
         names, f, v = self.write([fact()])
         self.assertEqual(names, ['SKU种类', '商品货值', '商品数量'])
         s = v['商品数量']
         self.assertEqual([c.value for c in s[16]], export.SUMMARY_HEADERS)
-        self.assertEqual(s.max_column, 22)
+        self.assertEqual(s.max_column, 24)
         self.assertEqual([s.cell(r, 5).value for r in range(17, 20)], ['ALL', '必采', '非必采'])
         self.assertEqual([s.cell(19, c).value for c in range(7, 13)], [0] * 6)
         self.assertEqual(s['G17'].value, 24); self.assertEqual(s['O17'].value, 2.5)
         self.assertEqual(s['A12'].value, 24)  # ALL once, not ALL + child rows.
         self.assertEqual(v['商品货值']['G17'].value, 60)
-        self.assertEqual(s['U17'].value, '00001234567890123456')
+        self.assertEqual(s['W17'].value, '00001234567890123456')
         self.assertIn('SUMIFS', f['商品数量']['A12'].value)
         self.assertNotIn('SUBTOTAL', f['商品数量']['A12'].value)
+
+    def test_allocation_summary_compares_the_same_rows_and_keeps_confirmed_zero(self):
+        comparable = fact(values=(24, 20, 40, 25, 22, 18))
+        comparable['matched_allocation_quantity'] = Decimal(10)
+        missing = fact(sku='0002', values=(24, 20, 120, 100, 2, 1))
+        zero = fact(order='BH-002', values=(24, 20, 60, 50, 1, 1))
+        zero['matched_allocation_quantity'] = Decimal(0)
+        legacy = fact(order='BH-003')
+        _, formulas, cached = self.write([comparable, missing, zero, legacy])
+        sheet = cached['商品数量']
+        self.assertEqual(sheet['Q16'].value, '仓库分配满足率')
+        self.assertEqual((sheet['U17'].value, sheet['V17'].value, sheet['Q17'].value), (25, 10, .4))
+        self.assertEqual(sheet['J17'].value, 125)
+        self.assertEqual((sheet['U20'].value, sheet['V20'].value, sheet['Q20'].value), (50, 0, 0))
+        self.assertEqual((sheet['U23'].value, sheet['V23'].value, sheet['Q23'].value), ('待核',)*3)
+        self.assertEqual((sheet['U12'].value, sheet['V12'].value), (75, 10))
+        self.assertAlmostEqual(sheet['G6'].value, 10/75)
+        self.assertTrue(formulas['商品数量']['Q17'].value.endswith('V17/U17)))'))
+        self.assertEqual(cached['SKU种类']['G6'].value, .5)
+        self.assertAlmostEqual(cached['商品货值']['G6'].value, 10/75)
+
+    def test_allocation_issue_is_pending_even_with_a_zero_placeholder(self):
+        row = fact()
+        row['allocation_detail'] = {'quantity': '0', 'reason': '库存待核', 'issue': True}
+        _, _, cached = self.write([row], detail=True)
+        sheet = cached['SKU完整明细']
+        self.assertEqual((sheet['L8'].value, sheet['T8'].value), ('待核', '待核'))
 
     def test_missing_and_invalid_stage_unknown_not_zero(self):
         row = fact(price=None); row['valid']['operations'] = False
@@ -125,7 +155,7 @@ class TemplateExportTests(unittest.TestCase):
         _, _, values = self.write(rows, detail=True)
         sheet = values['SKU完整明细']
         self.assertEqual([sheet.cell(8, c).value for c in range(16, 24)],
-                         [0, '基数为0', '基数为0', '基数为0', 0, '基数为0', '待核', '基数为0'])
+                         [0, '基数为0', '基数为0', '基数为0', '待核', '基数为0', '待核', '基数为0'])
         self.assertEqual(sheet['I8'].value, 5)  # Later addition stands even though its rate has no base.
         self.assertEqual(sheet['O8'].value, '未留存')
         self.assertEqual(sheet['V9'].value, 0)
@@ -204,7 +234,7 @@ class TemplateExportTests(unittest.TestCase):
         row = fact(); row['name'] = '=HYPERLINK("x")'
         _, f, _ = self.write([row], detail=True); s = f['SKU完整明细']
         self.assertEqual(s['D8'].data_type, 's'); self.assertEqual(s.freeze_panes, 'E8')
-        self.assertEqual(s.auto_filter.ref, 'A7:AU8'); self.assertEqual(len(s.tables), 1)
+        self.assertEqual(s.auto_filter.ref, 'A7:AV8'); self.assertEqual(len(s.tables), 1)
         self.assertIn('AK6:AQ6', {str(m) for m in s.merged_cells.ranges})
         self.assertIn('J6:M6', {str(m) for m in s.merged_cells.ranges})
         self.assertTrue(s['M8'].alignment.wrap_text)
@@ -212,7 +242,7 @@ class TemplateExportTests(unittest.TestCase):
         self.assertEqual(s['P8'].number_format, '0.0%'); self.assertEqual(s['X8'].number_format, '#,##0.00')
         self.assertEqual(s['A7'].fill.fgColor.rgb, 'FF233B59')
         _, f, _ = self.write([row]); s = f['SKU种类']
-        self.assertEqual(s.freeze_panes, 'E17'); self.assertEqual(s.auto_filter.ref, 'A16:V19')
+        self.assertEqual(s.freeze_panes, 'E17'); self.assertEqual(s.auto_filter.ref, 'A16:X19')
         self.assertTrue(s['A17'].font.bold); self.assertEqual(s['A17'].fill.fgColor.rgb, 'FFEAF1F8')
 
     def test_template_card_colors_centering_and_numeric_unavailable_spacing(self):

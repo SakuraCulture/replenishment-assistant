@@ -114,7 +114,7 @@ def export_template(path,report,target,level,rows,progress,cancel,*,_check=None)
                'sku_completion': ('sku_completion', append_sku_completion)}
     template, writer = writers[level]
     if level in ('analysis_detail', 'sku_completion'):
-        rows = select_detail_rows(rows, cancel)
+        rows = select_detail_rows(rows, cancel, include_retired=level == 'analysis_detail')
     fd,tmp=tempfile.mkstemp(dir=target.parent,prefix='.analytics-',suffix='.xlsx');os.close(fd)
     try:
         with FormulaCache(target.parent,cancel) as cache:
@@ -133,4 +133,5 @@ def export_template(path,report,target,level,rows,progress,cancel,*,_check=None)
     with target.open('rb') as stream:digest=hashlib.file_digest(stream,'sha256').hexdigest()
     return {'path':str(target),'sha256':digest,'snapshot_id':report['snapshot_id'],
             'rows':sum(r['scope']=='纳入' for r in rows),'pending':sum(r['scope']=='待核' for r in rows),
+            'retired':sum(r.get('warehouse_retired') is True for r in rows) if template == 'detail' else 0,
             'sheets':sheets,'coverage_version':report.get('coverage',{}).get('version',COVERAGE_VERSION),'template':template}

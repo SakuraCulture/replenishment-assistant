@@ -57,6 +57,12 @@ class Projections(unittest.TestCase):
         self.assertEqual(r['quantities']['allocation'],17);self.assertTrue(r['valid']['allocation'])
         self.assertEqual(r['allocation_detail'], {'stock':'17','before':'17','quantity':'17',
             'reason':'库存不足，按剩余可用库存分配（含不足整箱）'})
+        overview = analytics.collect_overview(self.path, self.f.spec)
+        for level, tab, cell in [('analysis', '商品数量', 'Q17'), ('analysis_detail', 'SKU完整明细', 'T8')]:
+            target = self.f.root/(level+'-allocation-rate.xlsx')
+            exports.export(self.path, overview, target, level, [self.f.f.h['number']])
+            with closing(openpyxl.load_workbook(target, read_only=True, data_only=True)) as book:
+                self.assertAlmostEqual(book[tab][cell].value, 17/30)
         before=report['snapshot_id'];j.prepare_refresh(self.path,'河北仓',catalog=catalog(stock=999))
         self.assertEqual(self.f.report()['snapshot_id'],before)
     def test_zero_allocation_is_a_known_execution_fact(self):
@@ -136,9 +142,15 @@ class Projections(unittest.TestCase):
         outfile = self.f.root/'pending-allocation.xlsx'
         exports.export(self.path, overview, outfile, 'analysis_detail')
         with closing(openpyxl.load_workbook(outfile, read_only=True, data_only=True)) as book:
-            cells = {r[0]: r[9:13] for r in book['SKU完整明细'].iter_rows(min_row=8, values_only=True)}
-        self.assertEqual(cells[head['number']], ('未留存', '未留存', '未留存', '待重新分配'))
-        self.assertEqual(cells['BH-T-ZC-SD'], ('未留存',)*4)
+            cells = {r[0]: r for r in book['SKU完整明细'].iter_rows(min_row=8, values_only=True)}
+        self.assertEqual(cells[head['number']][9:13], ('未留存', '未留存', '未留存', '待重新分配'))
+        self.assertEqual(cells[head['number']][19], '待核')
+        self.assertEqual(cells['BH-T-ZC-SD'][9:13], ('未留存',)*4)
+        outfile = self.f.root/'pending-allocation-summary.xlsx'
+        exports.export(self.path, overview, outfile, 'analysis', [head['number']])
+        with closing(openpyxl.load_workbook(outfile, read_only=True, data_only=True)) as book:
+            self.assertEqual(book['商品数量']['J17'].value, 15)
+            self.assertEqual([book['商品数量'][cell].value for cell in ('U17', 'V17', 'Q17')], ['待核'] * 3)
 
         with patch.object(wr, 'now', return_value=at('12:00')):
             new_plan = batches.preview_existing(self.path, old['batch_id'], [head], correction=True)
