@@ -12,6 +12,8 @@ from pathlib import Path
 from priority_list import atomic_json
 
 PROTOCOL='jst.catalog.v1'
+MAX_REQUEST_BYTES = 1024 * 1024
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
 class ComponentError(RuntimeError):
@@ -70,8 +72,8 @@ class Client:
             except queue.Full:pass
     def _read(self):
         try:
-            while line:=self.process.stdout.readline(1024*1024+1):
-                if len(line)>1024*1024 or not line.endswith(b'\n'):raise ValueError('响应长度异常')
+            while line:=self.process.stdout.readline(MAX_RESPONSE_BYTES + 1):
+                if len(line) > MAX_RESPONSE_BYTES or not line.endswith(b'\n'):raise ValueError('响应长度异常')
                 frame=json.loads(line)
                 if frame.get('protocol')!=PROTOCOL:raise ValueError('协议版本不匹配')
                 if frame['type']=='ready':self.ready.set()
@@ -90,7 +92,7 @@ class Client:
         if {'request_id','action','protocol'}&values.keys():raise ValueError('不能覆盖协议关联字段')
         ident=uuid.uuid4().hex;q=queue.Queue(maxsize=1)
         body=(json.dumps({'protocol':PROTOCOL,'request_id':ident,'action':action,**values},ensure_ascii=False,allow_nan=False)+'\n').encode('utf-8')
-        if len(body)>1024*1024:raise ValueError('请求过大')
+        if len(body) > MAX_REQUEST_BYTES:raise ValueError('请求过大')
         with self.lock:self.pending[ident]=q
         try:
             with self.write_lock:self.process.stdin.write(body);self.process.stdin.flush()

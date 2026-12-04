@@ -73,7 +73,7 @@ def check_jst(client, names, cancel, report):
     for name in names:
         if cancel.is_set():
             return
-        state = client.request('sync.status')
+        state = client.request('sync.status', include_batches=False)
         if state.get('running'):
             raise RuntimeError('原聚水潭操作尚未结束，稍后重新检查连接；未启动采集。')
         account = next((a for a in state.get('accounts', []) if a['warehouse'] == name), None)
@@ -87,7 +87,7 @@ def check_jst(client, names, cancel, report):
         ack = client.request('accounts.ensure', warehouse=name, expected_version=account['bindingVersion'] if account else state.get('binding_epochs',{}).get(name,0))
         ident = ack['operation_id']; stopped = False; deadline = time.monotonic() + 150
         while True:
-            state = client.request('sync.status')
+            state = client.request('sync.status', include_batches=False, operation_id=ident)
             op = state.get('operations', {}).get(ident)
             if not op:
                 raise RuntimeError('账号核验记录缺失，请检查原连接；未重新提交。')

@@ -12,6 +12,7 @@ from browser_startup import REBIND_REQUIRED,check_ax,check_jst,error_result,yiel
 from browser_startup_ui import StartupConnections,start_application_connections
 from browser_startup_fixture import AxFixture,JstFixture
 from browser_status_ui import BrowserStatus
+from catalog_sync_ui import action as catalog_account_action
 
 
 class Checks(unittest.TestCase):
@@ -81,6 +82,18 @@ class Checks(unittest.TestCase):
         c=JstFixture();c.errors['山东仓']={'code':'LOGIN_REQUIRED','message':'login'};updates={}
         check_jst(c,['山东仓','河北仓'],threading.Event(),lambda n,r:updates.update({n:r}))
         self.assertEqual(updates['山东仓']['state'],'LOGIN_REQUIRED');self.assertEqual(updates['河北仓']['state'],'READY')
+        self.assertEqual([values for action,values in c.calls if action=='sync.status'],[
+            {'include_batches':False},
+            {'include_batches':False,'operation_id':'qa-山东仓'},
+            {'include_batches':False},
+            {'include_batches':False,'operation_id':'qa-河北仓'},
+        ])
+
+    def test_warehouse_configuration_polls_only_the_acknowledged_operation(self):
+        client=JstFixture()
+        operation=catalog_account_action(client,'accounts.ensure',{'warehouse':'河北仓'})
+        self.assertEqual(operation['state'],'SUCCEEDED')
+        self.assertEqual(client.calls[-1],('sync.status',{'include_batches':False,'operation_id':'qa-河北仓'}))
 
     def test_cancel_only_stops_its_own_account_operation_and_drains(self):
         c=JstFixture();cancel=threading.Event();original=c.request;polls=0
@@ -150,9 +163,10 @@ class StartupUi(unittest.TestCase):
         self.host.jst_generator=NS(worker=None)
         self.ax.gate=threading.Event();self.ui.start();self.wait(lambda:'jst' not in self.ui.workers)
         self.assertIn('ax',self.ui.workers)
-        self.assertTrue(Manager.busy(NS(host=self.host)))
+        manager = NS(host=self.host, folder=Path(self.temp.name))
+        self.assertTrue(Manager.busy(manager))
         self.ax.gate.set();self.wait(lambda:not self.ui.workers)
-        self.assertFalse(Manager.busy(NS(host=self.host)))
+        self.assertFalse(Manager.busy(manager))
     def test_foreground_business_keeps_ownership_and_startup_defers(self):
         ticket=self.host.aoxiang_workflows.gate.request_foreground();lease=self.host.catalog_sessions.session.acquire()
         self.ui.start();self.assertFalse(self.ui.workers);self.assertFalse(self.ax.running or self.jst.running)

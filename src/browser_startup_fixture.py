@@ -52,9 +52,12 @@ class JstFixture:
         self.calls.append((action, copy.deepcopy(values)))
         if self.delay: time.sleep(self.delay)
         if action == 'sync.status':
-            return copy.deepcopy({'accounts': self.accounts, 'operations': self.operations, 'running': False,
+            operation_id = values.get('operation_id')
+            operations = {operation_id: self.operations[operation_id]} if operation_id in self.operations else {}
+            batches = self.batches if values.get('include_batches', True) else []
+            return copy.deepcopy({'accounts': self.accounts, 'operations': operations, 'running': False,
                                   'active': None, 'rebind_required': self.rebind_required,
-                                  'binding_epochs': self.binding_epochs, 'batches': self.batches})
+                                  'binding_epochs': self.binding_epochs, 'batches': batches})
         if action == 'accounts.ensure':
             name = values['warehouse']; ident = 'qa-' + name; error = self.errors.get(name)
             self.operations[ident] = {'state': 'LOGIN_REQUIRED' if error and error['code'] == 'LOGIN_REQUIRED' else 'FAILED' if error else 'SUCCEEDED',

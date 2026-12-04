@@ -267,7 +267,7 @@ def execute(path, approved, owner, progress=lambda _: None, cancel=None):
     try:
         lease.start()
         browser = automatic.Browser(lease)
-        accounts = {a['warehouse']: a for a in lease.request('sync.status')['accounts']}
+        accounts = {a['warehouse']: a for a in lease.request('sync.status', include_batches=False)['accounts']}
         new_by_warehouse = {}
         for entry in selected:
             head = entry['head']

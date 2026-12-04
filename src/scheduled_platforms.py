@@ -61,7 +61,7 @@ class Platforms:
 
     def check_warehouse_bindings(self, warehouses):
         checkpoint(self.cancel)
-        state = self.catalog_owner.read_status()
+        state = self.catalog_owner.read_status(include_batches=False)
         accounts = {account['warehouse']: account for account in state.get('accounts', [])}
         for warehouse in warehouses:
             account = accounts.get(warehouse, {})

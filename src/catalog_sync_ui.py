@@ -34,14 +34,16 @@ def read_connection(parent,client,title):
 def action(client,command,values,progress=lambda _:None,cancel=None):
     ack=client.request(command,**values)
     if command not in {'accounts.auto','accounts.ensure','accounts.probe','accounts.verify','accounts.open_login'} or 'operation_id' not in ack:return ack
+    operation_id=ack['operation_id']
     stopped=False
     while True:
-        state=client.request('sync.status');op=state['operations'][ack['operation_id']]
+        state=client.request('sync.status',include_batches=False,operation_id=operation_id)
+        op=state['operations'][operation_id]
         active=state.get('active') or {}
         progress(active.get('phase',{}).get('message','核验中…'))
         if op['state']!='RUNNING':return op
-        if cancel and cancel.is_set() and not stopped and active.get('id')==ack['operation_id']:
-            client.request('sync.stop',batch_id=ack['operation_id']);stopped=True
+        if cancel and cancel.is_set() and not stopped and active.get('id')==operation_id:
+            client.request('sync.stop',batch_id=operation_id);stopped=True
         time.sleep(.15)
 
 def shutdown(client,progress=lambda _:None,cancel=None):

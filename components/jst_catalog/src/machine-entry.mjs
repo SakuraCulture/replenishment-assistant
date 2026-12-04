@@ -1,15 +1,24 @@
 import readline from 'node:readline';
 import fs from 'node:fs/promises';
 import {CatalogService} from './service.mjs';
-import {safeError} from './common.mjs';
+import {CatalogError,safeError} from './common.mjs';
 import {watchParent} from './service-lifetime.mjs';
 
+const MIB = 1024 * 1024;
+const MAX_REQUEST_BYTES = MIB;
+const MAX_RESPONSE_BYTES = 16 * MIB;
 const args=process.argv.slice(2),at=k=>{const i=args.indexOf(k);if(i<0||!args[i+1])throw Error('Missing '+k);return args[i+1];};
 let service,input,closing=false,closePromise,outputClosed=false,stopWatching=()=>{};let inFlight=0;
 const send=frame=>new Promise(resolve=>{
   if(outputClosed||process.stdout.destroyed){resolve();return;}
+  const line=JSON.stringify({protocol:'jst.catalog.v1',...frame})+'\n';
+  const bytes=Buffer.byteLength(line);
+  if (bytes > MAX_RESPONSE_BYTES) {
+    throw new CatalogError('RESPONSE_TOO_LARGE',
+      `采集服务响应超过 ${MAX_RESPONSE_BYTES / MIB} MiB（${bytes} 字节），请按原任务核对结果。`);
+  }
   const timer=setTimeout(resolve,1000);timer.unref();
-  process.stdout.write(JSON.stringify({protocol:'jst.catalog.v1',...frame})+'\n',()=>{clearTimeout(timer);resolve();});
+  process.stdout.write(line,()=>{clearTimeout(timer);resolve();});
 });
 function shutdown(error){
   if(closePromise)return closePromise;
@@ -35,7 +44,7 @@ try{
   input.on('line',async line=>{
     let request,counted=false;
     try{
-      if(Buffer.byteLength(line)>1024*1024)throw Error('Request too large');request=JSON.parse(line);
+      if(Buffer.byteLength(line)>MAX_REQUEST_BYTES)throw Error('Request too large');request=JSON.parse(line);
       if(request.protocol!=='jst.catalog.v1'||typeof request.request_id!=='string'||inFlight>=32)throw Error('Invalid or busy request');
       if(closing)throw Error('采集服务正在安全退出，未开始新动作');
       inFlight++;counted=true;const result=await service.command(request);

@@ -80,14 +80,27 @@ export class CatalogService {
     });
   }
   current(batch,item){return requireLive(this.store.batch(batch).items.find(i=>i.id===item));}
-  status(batchId){
+  status(batchId,{includeBatches=true,includeOperationHistory=true,operationId}={}){
     const active=batchId?this.catalogActive.get(batchId):this.active;
-    const data=this.store.read();return {protocol:'jst.catalog.v1',running:!!active,
+    const data=this.store.read();
+    const accounts=Object.values(data.accounts||{});
+    const operationHistory=data.operations||{};
+    let operations={};
+    if(includeOperationHistory){
+      operations=operationHistory;
+    }else if(typeof operationId==='string'&&Object.hasOwn(operationHistory,operationId)){
+      operations={[operationId]:operationHistory[operationId]};
+    }
+    let batches=[];
+    if(batchId){
+      batches=[this.store.batch(batchId)];
+    }else if(includeBatches){
+      batches=Object.values(data.batches).slice(-50).reverse();
+    }
+    return {protocol:'jst.catalog.v1',running:!!active,
       active:active?{id:active.id,kind:active.kind,stopRequested:active.controller.signal.aborted,phase:active.phase}:null,
-      accounts:Object.values(data.accounts||{}),operations:data.operations||{},
-      binding_epochs:data.bindingEpochs||{},rebind_required:data.rebindRequired||{},
-      connections:this.sessions?.status(Object.values(data.accounts||{}))||[],
-      batches:batchId?[this.store.batch(batchId)]:Object.values(data.batches).slice(-50).reverse()};
+      accounts,operations,binding_epochs:data.bindingEpochs||{},rebind_required:data.rebindRequired||{},
+      connections:this.sessions?.status(accounts)||[],batches};
   }
   command(c){
     if(['capabilities','sync.status','session.health','sync.stop','shutdown'].includes(c.action))return this.dispatch(c);
@@ -105,7 +118,10 @@ export class CatalogService {
       }
     }
     if(action==='capabilities')return {protocol:'jst.catalog.v1',component_version:'0.31.0',dedicated_browser:true,password_login:false,warehouse_slots:true};
-    if(action==='sync.status')return this.status(c.batch_id);
+    // Callers follow one acknowledged account operation without copying its history into the reply.
+    if(action==='sync.status')return this.status(c.batch_id,{
+      includeBatches:c.include_batches!==false,includeOperationHistory:false,operationId:c.operation_id,
+    });
     if(action==='sync.migration_snapshot'){
       if(this.active)throw new CatalogError('BUSY','请先安全结束聚水潭采集或核验，再导出迁移包');
       await this.store.tail.catch(()=>{});return this.store.read();

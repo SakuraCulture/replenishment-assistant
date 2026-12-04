@@ -33,7 +33,7 @@ class SavedBindingsTests(unittest.TestCase):
         self.ax.request.assert_called_once_with('configuration')
         self.ax_manager.gate.claim_background.assert_not_called()
         self.assertTrue(self.ax_manager.session.lease.call_args.kwargs['control_only'])
-        self.catalog_owner.read_status.assert_called_once_with()
+        self.catalog_owner.read_status.assert_called_once_with(include_batches=False)
         self.catalog_owner.acquire.assert_not_called()
         self.ax.close.assert_called_once_with()
 
