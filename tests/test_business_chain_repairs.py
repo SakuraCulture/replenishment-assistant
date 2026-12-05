@@ -47,9 +47,10 @@ class UnknownMetrics(unittest.TestCase):
         shown.drill=None;shown.stage_index=display_index(self.rows)
         shown.render_stage_totals=lambda mode:AnalyticsWidget.render_stage_totals(shown,mode)
         AnalyticsWidget.render_funnel(shown)
-        self.assertTrue(shown.funnel.item(0,6).text().startswith('待核'))
+        self.assertEqual(shown.funnel.item(0,6).text(),'待核（2 款）')
         choice.setCurrentIndex(1);AnalyticsWidget.render_funnel(shown)
-        self.assertIn('款待核',shown.funnel.item(0,2).text());self.assertNotIn('None',shown.funnel.item(0,6).text())
+        self.assertEqual(shown.funnel.item(0,2).text(),'待核（2 款）')
+        self.assertEqual(shown.funnel.item(0,6).text(),'待核（2 款）')
         shown.funnel.deleteLater();shown.coverage_note.deleteLater();choice.deleteLater();app.processEvents()
 
 
