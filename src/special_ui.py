@@ -98,6 +98,8 @@ class Editor(QDialog):
         layout.addWidget(self.lines)
         row=QHBoxLayout()
         button(row,'读取方案文件',self.load)
+        if self.kind=='policy':
+            button(row,'下载货盘 CSV 模板',self.save_csv_template)
         button(row,'导入货盘 CSV',self.load_csv)
         layout.addLayout(row)
         self.error=QLabel()
@@ -110,6 +112,20 @@ class Editor(QDialog):
         layout.addWidget(box)
         if original:
             self.populate(original)
+
+    def save_csv_template(self):
+        filename,_=QFileDialog.getSaveFileName(self,'保存旧货盘模板','政策单_旧货盘.csv','CSV (*.csv)')
+        if not filename:return
+        path=Path(filename)
+        try:
+            if not path.suffix:
+                path=path.with_suffix('.csv')
+                if path.exists():raise ValueError('同名文件已存在，请重新选择')
+            if path.suffix.lower()!='.csv':raise ValueError('请使用 .csv 文件名')
+            with path.open('w',encoding='utf-8-sig',newline='') as f:
+                csv.writer(f).writerow(self.COLUMNS)
+            self.error.setText('已保存 '+str(path)+'。按列填门店编码、商品编码、库存单位、目标数量。编码按文本保存。')
+        except (OSError,ValueError) as exc:self.error.setText('模板未保存 · '+str(exc))
 
     def load_csv(self):
         path=file_in(self,'读取货盘','CSV 货盘 (*.csv)')
@@ -218,6 +234,8 @@ class Desk(QDialog):
             from policy_editor_ui import focus_outline
             focus_outline(self)
             imports=QHBoxLayout()
+            if not legacy_policy:
+                button(imports,'下载政策导入模板',self.policy_template)
             button(imports,'导入旧方案或货盘',lambda:self.edit(False,legacy=True))
             button(imports,'安排本轮',self.choose_policy_scope)
             if not legacy_policy:
@@ -635,6 +653,17 @@ class Desk(QDialog):
         if not checked or ask(self,'确认启用执行',message):
             sp.set_enabled(self.path,self.kind,checked)
         self.refresh()
+
+    def policy_template(self):
+        from policy_editor_ui import download_template
+        from policy_targets import quantity_label
+        options={mode+' · 门店明细（'+quantity_label(mode)+'）':mode for mode in sp.MODES}
+        options['纯商品 · 统一选店和设置数量']=None
+        name,ok=QInputDialog.getItem(self,'下载政策导入模板',
+                                     '填写后进入「新建政策订单」，选择同一目标类型再导入。',list(options),0,False)
+        if ok:
+            mode=options[name]
+            download_template(self,self.status,mode,detail=mode is not None)
 
     def edit(self,revision,legacy=False):
         def action():

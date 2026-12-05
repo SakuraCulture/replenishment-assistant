@@ -102,24 +102,56 @@ def read_import(path, *, detail, mode):
         rows.close()
 
 
-def template(path, *, detail, mode):
-    fields = (*DETAIL_COLUMNS, quantity_label(mode), '供货仓', *BINDINGS) if detail else PRODUCT_COLUMNS
+def template(path, *, detail, mode, daily=False):
+    fields = (*DETAIL_COLUMNS, quantity_label(mode), '供货仓') if detail else PRODUCT_COLUMNS
+    if detail and not daily:
+        fields += tuple(BINDINGS)
     if Path(path).suffix.lower() == '.csv':
         with open(path, 'w', encoding='utf-8-sig', newline='') as target:
             csv.writer(target).writerow(fields)
         return
     from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.worksheet.datavalidation import DataValidation
     book = Workbook()
     sheet = book.active
     sheet.title = '门店执行明细' if detail else '纯商品'
     sheet.append(fields)
+    sheet.row_dimensions[1].height = 25
     for col in sheet.columns:
         cell = col[0]
-        sheet.column_dimensions[cell.column_letter].width = 23
+        optional = cell.value in ('供货仓', '商品名称', *BINDINGS)
+        cell.font = Font(name='微软雅黑', size=10, bold=True, color='FFFFFF')
+        cell.fill = PatternFill('solid', fgColor='50687A' if optional else '11665F')
+        cell.alignment = Alignment(horizontal='center', vertical='center')
+        sheet.column_dimensions[cell.column_letter].width = 26 if cell.column <= 2 else 18
         if cell.value in ('门店编码', '商品编码', *BINDINGS):
             sheet.column_dimensions[cell.column_letter].number_format = '@'
+    if detail:
+        quantity = DataValidation(type='decimal', operator='greaterThanOrEqual', formula1='0',
+                                  showErrorMessage=True, showInputMessage=True)
+        quantity.promptTitle = mode+' · '+quantity_label(mode)
+        quantity.prompt = {
+            '固定新增':'填写政策期新增数量。日常默认可抵扣，额外补请在软件中勾选。' if daily else '填写本政策的新增数量。',
+            '持有下限':'填写希望持有的总量。系统计算缺口，无需手动减去现货和在途。',
+            '任选款':'填写本款的持有门槛。每店任选款数在软件中设置。',
+            '门店确认量':'填写可确认的上限。发布后还需门店确认。',
+        }[mode]
+        quantity.error = '请填写非负数量，单位与库存单位一致。'
+        sheet.add_data_validation(quantity)
+        quantity.add('D2:D1048576')
+        wh = DataValidation(type='list', formula1='"'+','.join(WAREHOUSES)+'"', allow_blank=True,
+                            showErrorMessage=True, showInputMessage=True)
+        wh.promptTitle = '供货仓可留空'
+        wh.prompt = '留空跟随日常实际供货仓。指定仓请从下拉列表选择。' if daily else '可留空或选择指定仓。'
+        wh.error = '请选择山东仓或河北仓，或留空。'
+        sheet.add_data_validation(wh)
+        wh.add('E2:E1048576')
     sheet.freeze_panes = 'A2'
-    book.save(path)
+    try:
+        book.save(path)
+    finally:
+        book.close()
 
 
 def import_review(rows, *, detail, stores, products):

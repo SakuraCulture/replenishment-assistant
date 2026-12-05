@@ -25,6 +25,10 @@ def exercise(win,modal,report,evidence,click,wait,drop,shot,check,button,
     win.browser_status.paused=True
     win.browser_status.initial.stop()
     for task in (win.jst_generator,win.aoxiang_workflows,win.browser_status,win.scheduled,win.jst_fulfillment_runner):task.timer.stop()
+    if report['phase']=='policy-templates':
+        from policy_template_smoke import exercise as templates
+        templates(win,modal,evidence,click,shot,check,button)
+        return
     marker=['计算']
     def handle(d):
         title=d.windowTitle()

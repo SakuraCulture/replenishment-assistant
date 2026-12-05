@@ -1,6 +1,7 @@
 """Accessible creation flow for policy orders."""
 from collections import Counter
 from datetime import datetime, timedelta
+from pathlib import Path
 import re
 
 from PySide6.QtCore import QDateTime, QSignalBlocker, QTime, QTimer, Qt, Signal
@@ -28,6 +29,27 @@ def alert(widget, text):
     widget.setAccessibleDescription(text)
     event=QAccessibleEvent(widget,QAccessible.Event.Alert)
     QAccessible.updateAccessibility(event)
+
+
+def download_template(parent, status, mode, *, detail, daily=True):
+    name = '政策单_'+mode+'_门店执行明细' if detail else '政策单_纯商品'
+    filename, selected = QFileDialog.getSaveFileName(parent, '保存政策导入模板', name+'.xlsx',
+                                                       'Excel (*.xlsx);;CSV (*.csv)')
+    if not filename:
+        return
+    path = Path(filename)
+    try:
+        if not path.suffix:
+            path = path.with_suffix('.csv' if '*.csv' in selected else '.xlsx')
+            if path.exists():
+                raise ValueError('同名模板已存在，请选择其他名称或带扩展名重新保存')
+        if path.suffix.lower() not in ('.xlsx','.csv'):
+            raise ValueError('请选择 Excel (.xlsx) 或 CSV (.csv)')
+        targets.template(path, detail=detail, mode=mode, daily=daily)
+        step = ('选「'+mode+'」，点「导入门店执行明细」' if detail else '在「选商品」点「导入纯商品」')
+        alert(status, '已保存 '+str(path)+'。请从第 2 行填写，再'+step+'。')
+    except (ValueError, OSError) as exc:
+        alert(status, '模板未保存 · '+str(exc))
 
 
 def focus_outline(widget):
@@ -258,7 +280,13 @@ class PolicyEditor(QDialog):
         self.additional = QCheckBox('日常之外额外补（默认日常可抵扣）')
         form.addRow(self.additional)
         self.combined.toggled.connect(self.mode_changed)
-        form.addRow(button('导入门店执行明细', lambda: self.import_file(True)))
+        imports = QHBoxLayout()
+        imports.addWidget(button('下载门店明细模板', lambda: self.save_template(True)))
+        imports.addWidget(button('导入门店执行明细', lambda: self.import_file(True)))
+        form.addRow(imports)
+        self.template_hint = QLabel()
+        self.template_hint.setWordWrap(True)
+        form.addRow(self.template_hint)
         self.mode.currentTextChanged.connect(self.mode_changed)
         self.mode_changed()
         self.pages.addWidget(scroll(page))
@@ -275,6 +303,9 @@ class PolicyEditor(QDialog):
         if self.combined.isChecked() and mode=='固定新增':
             messages[mode]='政策期内新增数量可由日常补货抵扣。勾选额外补才在日常基准之上追加。'
         self.explanation.setText(messages[mode])
+        self.template_hint.setText('从第 2 行填写门店编码、商品编码、库存单位和「'+targets.quantity_label(mode)
+                                   +'」。编码保留为文本。'+('供货仓留空时跟随日常。' if self.combined.isChecked() else '')
+                                   +'只有商品编码时可在「选商品」下载纯商品模板。')
         caption = '统一'+targets.quantity_label(mode)
         self.quantity_caption.setText(caption)
         self.quantity.setAccessibleName(caption)
@@ -336,10 +367,10 @@ class PolicyEditor(QDialog):
         self.product_picker.predicate = self.product_matches
         actions = QHBoxLayout()
         for name, fn in (
+            ('下载纯商品模板', lambda: self.save_template(False)),
             ('导入纯商品', lambda: self.import_file(False)), ('粘贴商品编码', self.paste_codes),
-            ('纯商品模板', lambda: self.save_template(False)),
+            ('下载门店明细模板', lambda: self.save_template(True)),
             ('导入门店执行明细', lambda: self.import_file(True)),
-            ('逐店明细模板', lambda: self.save_template(True)),
         ):
             actions.addWidget(button(name, fn))
         layout.addLayout(actions)
@@ -480,13 +511,7 @@ class PolicyEditor(QDialog):
             alert(self.error,str(exc))
 
     def save_template(self, detail):
-        path, _ = QFileDialog.getSaveFileName(self, '保存导入模板', '门店执行明细.xlsx' if detail else '纯商品.xlsx',
-                                               'Excel (*.xlsx);;CSV (*.csv)')
-        if path:
-            try:
-                targets.template(path, detail=detail, mode=self.mode.currentText())
-            except (ValueError, OSError) as exc:
-                self.error.setText(str(exc))
+        download_template(self, self.error, self.mode.currentText(), detail=detail, daily=self.combined.isChecked())
 
     def import_file(self, detail):
         path, _ = QFileDialog.getOpenFileName(self, '打开门店执行明细' if detail else '打开纯商品清单',
