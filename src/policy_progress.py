@@ -1,0 +1,167 @@
+"""Frozen store targets and a revision index. Never creates a platform job."""
+from collections import defaultdict
+from decimal import Decimal
+import json
+
+import special_plans as plans
+import result_semantics as sem
+from daily_policy import dec, contribution
+from work_repository import Conflict, dumps
+
+TABLE = 'daily_policy_orders'
+
+
+def signed(db, head):
+    if not plans.exists(db,TABLE):return {}
+    record=db.execute('SELECT body,sha FROM daily_policy_orders WHERE oid=? AND warehouse=? AND revision=?',
+                      (head['oid'],head['warehouse'],head['revision'])).fetchone()
+    if not record:return {}
+    body=json.loads(record[0])
+    if plans.digest(body)!=record[1]:raise Conflict('政策签发依据校验失败')
+    return body
+
+
+def stages(db,head):
+    """Newest valid evidence replaces earlier quantities for the same order."""
+    import order_lifecycle as lc
+    import jst_order_store as jst
+    route,docs=lc.read_documents(db,head)
+    view=lc.snapshot_state(head,route,docs,None)
+    from lifecycle_rules import basis_token
+    upstream=[k for k in ('return','operations') if k in route]
+    tokens={k:basis_token(docs.get(k)) for k in upstream}
+    for stage,title in (('receipt','实收'),(lc.JST_ORDER,'下单'),('payment','付款'),
+                        ('allocation','实配'),('operations','运营'),('return','回传')):
+        if stage=='allocation':
+            gid=jst.active(db,head)
+            if gid:
+                plan=jst.decode(db.execute('SELECT payload,digest FROM jst_generations WHERE gid=?',(gid,)).fetchone())
+                if (plan and plan['head']['revision']==head['revision']
+                    and all(view['health'].get(k) for k in upstream)
+                    and plan['basis']['dependencies']==tokens):
+                    return title,{r['sku']:r.get('quantity') if not r.get('issue') else None for r in plan['rows']}
+        elif view['health'].get(stage):
+            return title,{r['sku']:r.get('base_quantity') for r in docs[stage]['payload']['rows']}
+        elif stage=='operations' and view['health'].get('return'):
+            continue
+        elif docs.get(stage):
+            return '依据待核',{}
+    return '签发',None
+
+
+def history(db,store,skip_day=None):
+    if not plans.exists(db,TABLE):return
+    query="""SELECT l.oid,l.warehouse,l.revision,l.number,l.day,r.identity_digest,h.child_revision
+        FROM daily_policy_orders l JOIN warehouse_execution_heads h
+        ON h.oid=l.oid AND h.warehouse=l.warehouse AND h.source_revision=l.revision
+        JOIN warehouse_execution_revisions r ON r.oid=l.oid AND r.warehouse=l.warehouse AND r.source_revision=l.revision
+        WHERE l.store=? AND h.state='active' ORDER BY l.day,l.number"""
+    for oid,wh,rev,num,day,digest,child in db.execute(query,(store,)):
+        if day==skip_day:continue
+        h=dict(oid=oid,warehouse=wh,revision=rev,number=num,day=day,store=store,digest=digest,child_revision=child)
+        status,values=stages(db,h)
+        for sku,info in signed(db,h).items():
+            value=info['signed'] if values is None else values.get(sku, None if status=='依据待核' else 0)
+            for a in info['targets']:
+                amount=None
+                if value is not None:
+                    amount=dec(value)
+                    if a['kind']=='extra':
+                        amount=min(max(0,amount-dec(info['daily'])),dec(info['increment']))
+                    amount=min(amount,dec(a['remaining']))
+                yield h,sku,a,status,value,amount,info
+
+
+def freeze(db,stores,day):
+    if not plans.enabled(db,'policy'):return {}
+    from policy_calculation import current_bodies
+    at=plans.instant(plans.now())
+    selected=set(stores)
+    result=defaultdict(list)
+    for body in current_bodies(db):
+        if body.get('execution')!='daily' or not plans.in_window(body,{},at):continue
+        if not (body['start'][:10]<=day<=body['end'][:10]):continue
+        replies={}
+        for store,seq,data,sha in db.execute('SELECT store,seq,body,sha FROM special_confirmations WHERE plan=? AND version=? ORDER BY seq',
+                                          (body['plan'],body['version'])):
+            values=json.loads(data)
+            if plans.digest(values)!=sha:raise Conflict('政策门店回复校验失败')
+            replies[store]=(seq,values)
+        for line in body['lines']:
+            s=line['store']
+            if s not in selected or not plans.in_window(body,line,at) or not dec(line['target']):continue
+            reply=replies.get(s)
+            chosen=reply[1].get(line['id'],'0') if reply else line['target']
+            if not dec(chosen):continue
+            kind=('holding' if body['mode'] in ('持有下限','任选款') else
+                  'extra' if body.get('additional') else 'increment')
+            fields=('id','sku','warehouse','unit','source_row','strict','round_up','kit','auto_warehouse')
+            result[s].append({**{k:line[k] for k in fields if k in line},
+                **{k:body[k] for k in ('plan','title','mode','version','k','maintain','start','end')},
+                'kind':kind,'chosen':chosen,'reply':reply[0] if reply else 0,
+                'binding':[line[k] for k in ('merchant','account','shop','supplier','currency','settlement')],
+                'hold':'等待门店确认' if body['require_confirmation'] and not reply else '',
+                'used':'0','pending':False,'reached':False})
+    for store,targets in result.items():
+        groups=defaultdict(list)
+        for a in targets:groups[a['sku']].append(a)
+        for h,sku,old,status,value,amount,_ in history(db,store,day):
+            for a in groups[sku]:
+                if a['kind']=='holding' and status!='实收' and (value is None or dec(value)>0):
+                    a['pending']=True
+                if old['plan']!=a['plan'] or old['id']!=a['id']:continue
+                if old['kind']!=a['kind'] or old['unit']!=a['unit'] or (not a.get('auto_warehouse') and old['warehouse']!=a['warehouse']):
+                    a['hold']='旧轮次目标类型、单位或归属变更，需核对原单'
+                elif amount is None:
+                    a['hold']='原单 '+h['number']+' 依据待核'
+                elif a['kind']=='holding':
+                    if old.get('observed') is not None:
+                        held=dec(old['observed'])+(amount if status=='实收' else 0)
+                        if held>=dec(a['chosen']):a['reached']=True
+                else:
+                    a['used']=str(dec(a['used'])+amount)
+        for items in groups.values():
+            if len({x['warehouse'] for x in items if not x.get('auto_warehouse')})>1:
+                for x in items:x['hold']='同店同款指定仓冲突'
+    return dict(result)
+
+
+def attach(path,jobs,day):
+    with plans.connection(path) as db:
+        frozen=freeze(db,jobs,day)
+    for store,settings in jobs.items():
+        settings.pop('daily_policies',None)
+        if store in frozen:settings['daily_policies']=frozen[store]
+
+
+def publish(db,result,children,day):
+    saved=result.get('effective_settings',{}).get('daily_policies')
+    if not saved:return
+    store=result['store']
+    latest=freeze(db,(store,),day).get(store,[])
+    for head in children:
+        wh=head['warehouse']
+        selected={d['E'] for d in result['rows'] if d.get('AU')==wh}
+        def relevant(lines):
+            return [a for a in lines if (a['sku'] in selected if a.get('auto_warehouse') else a['warehouse']==wh) or a['mode']=='任选款']
+        if relevant(saved)!=relevant(latest):
+            raise Conflict('本店政策版本、时段、回复或原单进度已变化，请重新计算再签发')
+        body={}
+        for d in result['rows']:
+            info=d.get('_daily_policy')
+            if d.get('AU')!=wh or not info:continue
+            sku=d['E']
+            if sku in body:raise Conflict('重复签发政策商品 '+sku)
+            body[sku]={k:info[k] for k in ('daily','base','goal','leader','targets')}
+            body[sku].update(signed=sem.order_quantity(d),increment=str(contribution(d)))
+        if not body:continue
+        db.execute("""CREATE TABLE IF NOT EXISTS daily_policy_orders(
+            oid TEXT, warehouse TEXT,revision INTEGER,store TEXT,day TEXT,number TEXT,sha TEXT,body TEXT,
+            PRIMARY KEY(oid,warehouse,revision))""")
+        db.execute('CREATE INDEX IF NOT EXISTS daily_policy_store ON daily_policy_orders(store,day)')
+        existing=signed(db,head)
+        if existing:
+            if body!=existing:raise Conflict('同一签发版本已有不同政策依据')
+            continue
+        db.execute('INSERT INTO daily_policy_orders VALUES(?,?,?,?,?,?,?,?)',
+                   (head['oid'],wh,head['revision'],store,day,head['number'],plans.digest(body),dumps(body)))

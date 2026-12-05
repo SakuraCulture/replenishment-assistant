@@ -314,6 +314,13 @@ def build_facts(order, head, view, evidence, cancel=None, *, spec=None, mode='fu
                         'new':r.get('_new_requested'),'one_box':r.get('_audit',{}).get('applied')} if r else {},
             'payment_amount':num(paid_rows.get(sku,{}).get('amount')),
             'payment_currency':paid_rows.get(sku,{}).get('currency') or '未标币种'}
+        if r and r.get('_daily_policy'):
+            from daily_policy import contribution,note
+            row['policy_note']='签发 '+note(r)
+            for stage in ('return','payment','receipt'):
+                if row['valid'][stage]:
+                    gain=min(contribution(r),contribution(r,quantities[stage]))
+                    row['policy_note']+=' · '+NAMES[stage]+('政策增量 '+str(gain) if gain else '无政策增量')
         if ordered:
             row['payment_valid']=bool(view['health']['payment'] and (
                 paid_rows.get(sku,{}).get('base_quantity') is not None or payment['payload'].get('schema')==lifecycle.SCHEMA))

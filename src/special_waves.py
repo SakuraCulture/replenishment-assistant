@@ -149,6 +149,7 @@ def _allocate(group,stock,strategy):
 
 
 def prepare(db,path,body,*,at=None,limit=800,selection=None,advice=None):
+    if body.get('execution')=='daily':raise ValueError('请在日常补货计算并签发本政策')
     if type(limit)!=int or not 1<=limit<=30000:
         raise ValueError('子包款数无效')
     at=instant(at or now())
@@ -383,6 +384,7 @@ def claim(path,previewed,*,before_commit=None):
                     raise wr.Conflict('该轮已按另一预览认领，请查原轮次')
                 return json.loads(old[1])['orders']
             body=plans.read(db,original['plan'])
+            if body.get('execution')=='daily':raise ValueError('已并入日常，不能重复下单')
             if not plans.enabled(db,body['kind']):
                 raise ValueError('当前仅开放预览，须先启用该专项执行')
             stamp=now()

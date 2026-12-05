@@ -209,7 +209,7 @@ class Desk(QDialog):
         self.actor.setAccessibleName('经办人')
         top.addWidget(QLabel('经办人'))
         top.addWidget(self.actor)
-        self.on=QCheckBox('允许本类专项执行')
+        self.on=QCheckBox('启用门店政策' if kind=='policy' else '允许本类专项执行')
         self.on.clicked.connect(self.toggle)
         top.addWidget(self.on)
         button(top,'刷新工作台' if kind=='policy' and not legacy_policy else '刷新原单',self.refresh)
@@ -237,8 +237,8 @@ class Desk(QDialog):
             button(toolbar,'核对快照已含占用',self.stock_inclusion)
         caption='预览本轮' if kind=='opening' or legacy_policy else '计算或继续本轮'
         self.preview_button=button(toolbar,caption,self.preview)
-        button(toolbar,'确认本轮分配',self.claim)
-        button(toolbar,'设置定时分配' if kind=='policy' and not legacy_policy else '登记定时认领',self.schedule)
+        self.claim_button=button(toolbar,'确认本轮分配',self.claim)
+        self.schedule_button=button(toolbar,'设置定时分配' if kind=='policy' and not legacy_policy else '登记定时认领',self.schedule)
         if kind=='opening' or legacy_policy:
             button(toolbar,'运行已到期票据',self.due)
         self.limit=QSpinBox()
@@ -427,6 +427,7 @@ class Desk(QDialog):
             fill(self.rows,[self.preview_values(r) for r in rows[:200]])
 
     def preview_values(self,row):
+        if row.get('auto_warehouse'):row={**row,'warehouse':'随日常'}
         hint=row.get('reason') or ('可执行' if row.get('window_open') else '等待有效时段' if 'quantity' in row else '')
         if self.kind=='policy' and not self.legacy_policy:
             return [hint if k=='hint' else row.get(k) for k,_ in self.review_fields]
@@ -620,10 +621,18 @@ class Desk(QDialog):
                 fill(self.rows,[[r['source_row'],r['store'],r['warehouse'],r['sku'],r['target']] for r in body['lines'][:200]])
             suffix='目标明细可筛选和翻页。' if self.kind=='policy' else '列表显示前 200 个目标行，逐行导出含全量。'
             self.status.setText(f"主单 {key} · V{body['version']} · {len(body['lines'])} 个目标行 · {len(data)} 张仓单。"+suffix)
+            if self.kind=='policy':
+                daily=body.get('execution')=='daily'
+                self.preview_button.setText('查看日常政策进度' if daily else '预览本轮' if self.legacy_policy else '计算或继续本轮')
+                self.claim_button.setEnabled(not daily)
+                self.schedule_button.setEnabled(not daily)
+                if daily:
+                    self.status.setText(('已启用' if self.on.isChecked() else '未启用')+' · V'+str(body['version'])+' · 随日常补货计算、签发及下单。预算和库存先保日常。')
             if data:self.orders.selectRow(0)
 
     def toggle(self,checked):
-        if not checked or ask(self,'确认启用执行','允许当前业务类型创建本地执行仓单并认领库存？'):
+        message='新政策随日常作业执行，旧独立政策仍沿原任务处理。确认启用？' if self.kind=='policy' else '允许本类专项认领库存？'
+        if not checked or ask(self,'确认启用执行',message):
             sp.set_enabled(self.path,self.kind,checked)
         self.refresh()
 
@@ -639,6 +648,7 @@ class Desk(QDialog):
             else:
                 dialog=Editor(self,body)
             if dialog.exec():
+                if self.kind=='policy' and not body:dialog.value['execution']='daily'
                 key=sp.publish(self.path,dialog.value,self.actor.text(),plan=body['plan'] if body else None,
                                expected=body['version'] if body else 0,reason=dialog.reason.text())
                 self.reload(key)
@@ -692,6 +702,10 @@ class Desk(QDialog):
 
     def preview(self,*,refresh=(),retry=()):
         def action():
+            with sp.connection(self.path) as db:body=sp.read(db,self.key())
+            if body.get('execution')=='daily':
+                from daily_policy_ui import progress
+                return progress(self,body)
             if self.kind=='policy' and not self.legacy_policy:
                 self.view=None
                 from business_ui import run

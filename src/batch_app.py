@@ -306,6 +306,12 @@ class BatchWindow(WarehouseUi,SessionWindow):
         try:jobs={s:copy.deepcopy(self._calculation_settings[s]) if reuse and s in getattr(self,'_calculation_settings',{}) else self.selected_settings(s) for s in codes}
         except ValueError as exc:self.failed(str(exc));return
         if not jobs:return
+        if hasattr(self,'work_repository'):
+            fresh={s:v for s,v in jobs.items() if not reuse or s not in self._calculation_settings}
+            if fresh:
+                from policy_progress import attach
+                try:attach(self.work_repository.path,fresh,self.job_day)
+                except Exception as exc:self.failed('门店政策核对失败：'+str(exc));return
         if not retry:self.run_codes=list(jobs)
         else:self.run_codes=list(dict.fromkeys([*self.run_codes,*jobs]))
         if not reuse:

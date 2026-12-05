@@ -97,7 +97,7 @@ def returned_book(path,view,folder,progress,cancel,stage='return'):
                 ws.cell(n,17).comment=None
         for r in doc['payload']['rows']:
             if r['sku'] in seen:continue
-            checkpoint(cancel);source_sheet=next((s['sheet'] for s in r['sources'] if s['sheet'] in ne.SHEETS),ne.SHEETS[-1]);ws=b[source_sheet]
+            checkpoint(cancel);source_sheet=next((s['sheet'] for s in r['sources'] if s['sheet'] in (*ne.SHEETS,'政策单') and s['sheet'] in b),ne.SHEETS[-1]);ws=b[source_sheet]
             source=raw_rows.get(r['sku'],r);raw={k:v for k,v in zip(source.get('raw_headers',[]),source.get('raw_values',[]))};values=[raw.get(k) for k in ne.HEADERS+ne.MERCHANT_AUDIT_HEADERS]
             values[0]=order['payload']['result']['store_name'];values[1]=h['store'];values[3]=r['name'];values[4]=r['sku'];values[16]=float(Decimal(r['base_quantity']));values[18]=h['warehouse'];values[20]='门店追加'
             ws.append(values)

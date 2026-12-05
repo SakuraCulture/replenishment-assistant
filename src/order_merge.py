@@ -44,6 +44,8 @@ MAIN.update(('special_plans','special_versions','special_confirmations','special
              'special_packages','special_claims','special_releases','special_records','special_groups','special_receipts','special_effects','special_tickets'))
 GLOBAL.add('special_settings')
 MAIN.add('special_stock_evidence')
+MAIN.add('daily_policy_orders')
+DIRECT.add('daily_policy_orders')
 PARENTS.update(special_plans=('plan',),special_runs=('run',),special_groups=('id',),special_packages=('oid','gid'))
 LINKS={'oid','gid','batch_id','runid','docid','task','run_id','id','item_id','command_id','purchase_id','hostOrderId','hostPurchaseId','hostOrderIds','rebuildOf','successorId','operation'}
 ASSETS={'source_files','lifecycle_files','jst_files','purchase_files'}

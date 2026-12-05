@@ -44,10 +44,10 @@ class AllocationRecovery(unittest.TestCase):
             saved.append(receipt)
             return receipt
         @contextmanager
-        def fail(path,cancel=None):
+        def fail(path,cancel=None,**kwargs):
             if saved and not fired:
                 fired.append(True);raise sqlite3.OperationalError('finalization write failed')
-            with transaction(path,cancel) as db:
+            with transaction(path,cancel,**kwargs) as db:
                 yield db
         with patch.object(j,'commit',side_effect=save),patch.object(b,'transaction',fail):
             r=b.execute(self.path,p)

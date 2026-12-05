@@ -195,15 +195,19 @@ class Catalog:
         usable = [(w, item) for w, item in entries if not status_issue(item)]
         return (usable or entries)[0]
 
-    def target(self, row, scopes):
+    def target(self, row, scopes, *, daily=False):
         route, item = self.supply(row['store'], row['sku'], row.get('warehouse'))
         unit = item.get('商品单位')
         if row.get('unit') and unit and row['unit'] != unit:
             raise ValueError('库存单位与供货仓档案不一致')
         binding=self.shop_bindings.get((row['store'],route),{})
         fields={**scopes.get(route,{}),**binding,**row,'warehouse':route,'unit':row.get('unit') or unit}
+        if daily:
+            fields={**row,'warehouse':route,'unit':row.get('unit') or unit,
+                    'auto_warehouse':not row.get('warehouse')}
         for key, label in (('unit', '库存单位'), ('account', '聚水潭企业编码'), ('shop', '聚水潭店铺编码'),
                            ('merchant', '翱象商家编码'), ('supplier', '供应商编码')):
+            if daily and key!='unit':continue
             if not fields.get(key):
                 raise ValueError('缺少'+label)
         return fields

@@ -27,6 +27,8 @@ def find(rows):
         if len(values) < 2:
             continue
         fields = [key for key in FACTS if any(wr.dumps(r.get(key)) != wr.dumps(values[0].get(key)) for r in values[1:])]
+        if any((r.get('source') or {}).get('sheet')=='政策单' for r in values):
+            raise ValueError('政策单商品重复，请只保留原页的一行 '+values[0]['sku'])
         if fields:
             token = hashlib.sha256(wr.dumps([candidate_id(r) for r in values]).encode('utf-8')).hexdigest()
             result.append({'sku': values[0]['sku'], 'fields': fields, 'rows': values, 'token': token})

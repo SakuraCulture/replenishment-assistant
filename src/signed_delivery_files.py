@@ -176,6 +176,14 @@ def deliver(repository, descriptor, load_order, receipt, item, progress, cancel)
     profile = item['output_profile']
     possible = candidates(repository, item, profile)
     identities = expected_identity(descriptor, item['warehouse']) if possible else None
+    if possible:
+        from policy_progress import signed
+        from decimal import Decimal
+        with closing(repository.work.connect()) as db:
+            has_policy=any(Decimal(row['increment'])>0 for row in signed(db,item['head']).values())
+        if has_policy:
+            child={**descriptor,'number':item['head']['number']}
+            identities.append(order_identity.entry(child,item['warehouse'],'政策单'))
     for candidate in possible:
         checkpoint(cancel)
         source = Path(candidate['path'])

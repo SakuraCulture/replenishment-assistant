@@ -79,6 +79,10 @@ def seed_monthly(result, context, cancel=None,*,budget=None):
 
 def original(result):
     """Rebuild the model/budget base lazily when automatic first-fill is edited."""
+    if result.get('daily_policy'):
+        import daily_policy
+        result=copy.deepcopy(result)
+        daily_policy.restore(result)
     if not result.get('new_products',{}).get('automatic'):return result
     out=copy.deepcopy(result)
     for d in out['rows']:
@@ -134,7 +138,9 @@ def apply(base, selections, cancel=None, progress=lambda s:None):
         from restock_policy import guard_new
         guard_new(base)
     result=copy.deepcopy(base)
-    if not selections:return result
+    import daily_policy
+    daily_policy.restore(result)
+    if not selections:return daily_policy.apply(result,cancel)
     by_code={d['E']:d for d in result['rows']}
     if len(by_code)!=len(result['rows']):raise ValueError('门店商品编码重复，不能选新品')
     progress('正在校验新品，并重新分配本店总预算…')
@@ -157,7 +163,7 @@ def apply(base, selections, cancel=None, progress=lambda s:None):
         result['budget']=allocation.apply(result['rows'],base['budget']['limit'],lambda:checkpoint(cancel))
     result['new_products']={'selection':copy.deepcopy(selections),'rule':'J/K/L numeric zero; N numeric zero or blank treated as zero; raw N retained; explicit selection','priority':allocation.POLICY}
     result['summary']=sem.summarize(result['rows'])
-    return result
+    return daily_policy.apply(result,cancel)
 
 
 def changes(before, after):

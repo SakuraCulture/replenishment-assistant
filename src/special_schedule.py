@@ -13,6 +13,7 @@ def register(path,preview,*,due=None):
     view=preview['view']
     with sp.connection(path,True) as db:
         plan=sp.read(db,view['plan'])
+        if plan.get('execution')=='daily':raise ValueError('此政策随日常执行，不能登记独立任务')
         if not sp.enabled(db,plan['kind']) or plan['version']!=view['version']:
             raise ValueError('请核对专项开关和已发布版本')
         if not view['packets']:
@@ -48,7 +49,9 @@ def dispatch(path, *, manager=None, application=False, cancel=None):
                 continue
             previous=db.execute('SELECT sha,body FROM special_runs WHERE plan=? AND wave=?',(plan,wave)).fetchone()
         state,message=None,None
-        if previous:
+        if obj.get('execution')=='daily':
+            state,message='待复核','政策随日常补货执行，不再单独分配'
+        elif previous:
             stored=wr.loads(previous[1])
             same=previous[0]==preview['sha']
             if not same and stored.get('approved_effect'):
@@ -129,6 +132,7 @@ def daily(path,manager,cancel):
             return
         work=[]
         for body in current_bodies(db):
+            if body.get('execution')=='daily':continue
             if (not body.get('policy_editor') or not body['maintain']
                     or body['mode'] not in ('持有下限','任选款') or not sp.in_window(body,{},at)
                     or at.strftime('%H:%M')<body['observation_time']):

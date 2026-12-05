@@ -243,12 +243,21 @@ class PolicyEditor(QDialog):
         form.addRow(self.explanation)
         self.quantity = field(form, '统一目标数量', QLineEdit('1'))
         self.quantity_caption = form.labelForField(self.quantity)
+        self.default_unit=field(form,'档案缺单位时采用',QLineEdit())
+        self.default_unit.setPlaceholderText('可填写统一库存单位，单位不一致时按款导入')
         self.k = field(form, '每店任选款数', QSpinBox())
         self.k.setRange(1, 30000)
         self.maintain = QCheckBox('持续维持到截止日')
         self.require_reply = QCheckBox('收集门店确认后分配')
         form.addRow(self.maintain)
         form.addRow(self.require_reply)
+        self.combined = QCheckBox('随日常补货下单（启用政策后生效）')
+        self.combined.setChecked(True)
+        self.combined.setEnabled(False)
+        form.addRow(self.combined)
+        self.additional = QCheckBox('日常之外额外补（默认日常可抵扣）')
+        form.addRow(self.additional)
+        self.combined.toggled.connect(self.mode_changed)
         form.addRow(button('导入门店执行明细', lambda: self.import_file(True)))
         self.mode.currentTextChanged.connect(self.mode_changed)
         self.mode_changed()
@@ -262,6 +271,9 @@ class PolicyEditor(QDialog):
             '任选款': '从所选商品中按不同 SKU 核对每店达标款数。',
             '门店确认量': '发布各店上限，按门店明确回复的数量安排。',
         }
+        self.additional.setEnabled(mode=='固定新增' and self.combined.isChecked())
+        if self.combined.isChecked() and mode=='固定新增':
+            messages[mode]='政策期内新增数量可由日常补货抵扣。勾选额外补才在日常基准之上追加。'
         self.explanation.setText(messages[mode])
         caption = '统一'+targets.quantity_label(mode)
         self.quantity_caption.setText(caption)
@@ -396,7 +408,7 @@ class PolicyEditor(QDialog):
         self.quota = field(form, '政策总配额（可空）', QLineEdit())
         self.reason = field(form, '发布或修订依据', QLineEdit('首次发布' if self.original is None else ''))
         self.scopes = {}
-        note=QLabel('门店优先沿用当前映射下已核验的聚水潭店铺。缺少核验时，可在逐店明细填写编码或维护下方默认值。')
+        note=QLabel('随日常作业执行时，时间、分配顺序和平台账号沿用日常仓单。旧独立政策可在下方维护平台编码。')
         note.setWordWrap(True)
         form.addRow(note)
         for wh in WAREHOUSES:
@@ -438,7 +450,11 @@ class PolicyEditor(QDialog):
         if index == 2:
             self.refresh_products()
         if index == 3:
-            self.daily.setEnabled(self.maintain.isEnabled() and self.maintain.isChecked())
+            combined=self.combined.isChecked()
+            self.daily.setEnabled(not combined and self.maintain.isEnabled() and self.maintain.isChecked())
+            self.strategy.setEnabled(not combined)
+            for fields in self.scopes.values():
+                for edit in fields.values():edit.setEnabled(not combined)
         if index == 4:
             self.review()
         target = (self.name, self.store_picker.search, self.product_picker.search, self.strategy, self.grid)[index]
@@ -562,6 +578,10 @@ class PolicyEditor(QDialog):
         self.strategy.setCurrentText(data['strategy'])
         self.maintain.setChecked(data.get('maintain', False))
         self.require_reply.setChecked(data.get('require_confirmation', False))
+        if data.get('plan') and data.get('execution')!='daily':
+            self.combined.setEnabled(True)
+            self.combined.setChecked(False)
+        self.additional.setChecked(data.get('additional',False))
         self.k.setValue(data.get('k', 1))
         self.start.setDateTime(QDateTime.fromString(data['start'][:19], Qt.DateFormat.ISODate))
         self.end.setDateTime(QDateTime.fromString(data['end'][:19], Qt.DateFormat.ISODate))
@@ -597,7 +617,10 @@ class PolicyEditor(QDialog):
                 try:
                     if 'id' not in row:
                         row['source_row'] = row.get('source_row') or i+1
-                        row = self.catalog.target(row, scopes)
+                        if self.default_unit.text().strip() and not row.get('unit'):
+                            _,item=self.catalog.supply(row['store'],row['sku'],row.get('warehouse'))
+                            if not item.get('商品单位'):row['unit']=self.default_unit.text().strip()
+                        row = self.catalog.target(row, scopes, daily=self.combined.isChecked())
                         row['id'] = plans.uid('policy-target', *key)
                 except ValueError as exc:
                     reason = str(exc)
@@ -606,7 +629,8 @@ class PolicyEditor(QDialog):
                 tick.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
                 tick.setData(Qt.ItemDataRole.AccessibleTextRole, '采用 '+ ' '.join(key))
                 self.grid.setItem(i, 0, tick)
-                for j, value in enumerate((*key, row.get('warehouse'), row.get('unit'), row['target'], reason or '可采用'),1):
+                wh='随日常' if row.get('auto_warehouse') else row.get('warehouse')
+                for j, value in enumerate((*key, wh, row.get('unit'), row['target'], reason or '可采用'),1):
                     item = QTableWidgetItem(str(value or ''))
                     if j != 5:
                         item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
@@ -640,6 +664,8 @@ class PolicyEditor(QDialog):
                      maintain=self.maintain.isEnabled() and self.maintain.isChecked(),
                      observation_time=self.daily.time().toString('HH:mm'),
                      require_confirmation=self.require_reply.isChecked(),
+                     execution='daily' if self.combined.isChecked() else None,
+                     additional=self.additional.isEnabled() and self.additional.isChecked(),
                      start=self.start.dateTime().toString('yyyy-MM-ddTHH:mm:ss'),
                      end=self.end.dateTime().toString('yyyy-MM-ddTHH:mm:ss'), policy_editor=True)
         if self.quota.text().strip():

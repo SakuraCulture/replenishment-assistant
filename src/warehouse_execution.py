@@ -55,6 +55,14 @@ def project(payload, warehouse, *, rows=None):
         rows=[row for row in result['rows'] if archive.warehouse(row)==warehouse]
     selected={row['E'] for row in rows}
     scoped={**result,'rows':rows,'summary':summarize(rows)}
+    if result.get('daily_policy'):
+        scoped['effective_settings']=dict(result['effective_settings'])
+        targets=[a for a in scoped['effective_settings'].pop('daily_policies')
+                 if (a['sku'] in selected if a.get('auto_warehouse') else a['warehouse']==warehouse)]
+        state=scoped.pop('daily_policy')
+        if targets:
+            scoped['effective_settings']['daily_policies']=targets
+            scoped['daily_policy']={**state,'issues':[a for a in state['issues'] if a['warehouse']==warehouse]}
     for name in ('must_list_audit','allocation_audit'):
         if name in scoped:scoped[name]=[a for a in result[name] if not a.get('sku') or a['sku'] in selected]
     listing=result.get('must_list') or {}

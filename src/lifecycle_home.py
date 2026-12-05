@@ -36,7 +36,7 @@ def _signed_parts(profile, rows, needs_legacy):
         part = {'warehouse': warehouse}
         if needs_legacy:
             products = {}
-            for group in SIGNED_GROUPS:
+            for group in (*SIGNED_GROUPS,'政策单'):
                 products.update(found[warehouse].get(group, {}))
             part['products'] = products
         parts.append(part)

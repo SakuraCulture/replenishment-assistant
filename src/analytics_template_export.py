@@ -101,6 +101,7 @@ def _status(row, detail=False):
                           for label, stage in zip(labels, STAGES[1:]))
     if detail:
         status += '；范围：' + str(row.get('scope') or '待核')
+        if row.get('policy_note'):status+=' · '+row['policy_note']
         if row.get('reasons'):
             status += '（' + '；'.join(map(str, row['reasons'])) + '）'
     return status

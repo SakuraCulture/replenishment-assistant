@@ -29,7 +29,7 @@ def detail_rows(rows):
                *[r['quantities'][s] if r['valid'][s] else None for s in service.STAGES],
                *[r['states'][s] if r['valid'][s] else r['states'][s]+' / 数量不可比' for s in service.STAGES],
                r['payment_amount'] if r['valid']['payment'] else None,r['payment_currency'],r['payment_source'],
-               r['decision'].get('budget'),r['decision'].get('manual'),'；'.join(r['reasons']+[v for v in r['notes'].values() if v]),r['source_row'],
+               r['decision'].get('budget'),r['decision'].get('manual'),'；'.join(r['reasons']+[v for v in (*r['notes'].values(),r.get('policy_note')) if v]),r['source_row'],
                r.get('upstream_supplier') or '供应商待核',r.get('product_category') or '类目待核',r.get('supplier_state','供应商待核'),r.get('category_state','类目待核'),
                '；'.join(r.get('dimension_notes',[])),r.get('dimension_sources'),*cells([r])]
 

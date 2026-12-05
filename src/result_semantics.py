@@ -158,6 +158,11 @@ def signed_rows(rows, profile):
     focused=members(profile)
     for row in rows:
         if row.get('_source')!='资料匹配' or not work_eligible(row):continue
+        if row.get('_daily_policy'):
+            from daily_policy import SHEET, contribution
+            if contribution(row)>0 and orderable(row):
+                yield SHEET,row
+                continue
         group=new_product_group(row,focused)
         if group:yield group,row
         elif orderable(row):yield '中心仓动销补货清单',row
@@ -166,7 +171,7 @@ def signed_rows(rows, profile):
 def signed_groups(result, profile):
     """Keep the signed product scope and the original order within each group."""
     groups={name:[] for name in SIGNED_GROUPS}
-    for group,row in signed_rows(result['rows'],profile):groups[group].append(row)
+    for group,row in signed_rows(result['rows'],profile):groups.setdefault(group,[]).append(row)
     return groups
 
 
@@ -281,6 +286,9 @@ def net_demand_reason(d):
 def explanation(d):
     recovery=extreme_recovery_reason(d)
     text=_execution_explanation(d) if recovery is None else recovery
+    if d.get('_daily_policy'):
+        from daily_policy import note
+        text=note(d)+' · '+text
     selected=d.get('_meta',{}).get('new_product_source')
     if selected and selected['state']=='待核':
         return '；'.join(filter(None,[text,'新品身份待核：'+selected['reason']]))

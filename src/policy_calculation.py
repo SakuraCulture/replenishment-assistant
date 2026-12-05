@@ -33,12 +33,13 @@ def preview(path, manager, plan, selection=None, *, expected=None, wave=None, ch
     from special_waves import preview as prepare
     with plans.connection(path) as db:
         body = plans.read(db, plan)
+        if body.get('execution')=='daily':raise ValueError('此政策随日常补货执行')
         following = next_wave(db, plan)
         if expected is not None and body['version'] != expected or wave is not None and wave != following:
             raise work.Conflict('政策版本或轮次已更新，请查看原轮次')
         selected = lines_in_scope(body, selection)
         codes = {row['store'] for row in selected}
-        sources = ([r for b in current_bodies(db) if b['mode'] in advice_service.HOLDING
+        sources = ([r for b in current_bodies(db) if b.get('execution')!='daily' and b['mode'] in advice_service.HOLDING
                     for r in b['lines'] if r['store'] in codes and Decimal(r['target']) > 0]
                    if body['mode'] in advice_service.HOLDING else [])
     advice = None
@@ -85,6 +86,7 @@ def holding_context(db, advice, at, plan, scoped_lines):
     picks = {}
     facts = {}
     for policy in current_bodies(db):
+        if policy.get('execution')=='daily':continue
         if policy['mode'] not in advice_service.HOLDING:
             continue
         replies = {}

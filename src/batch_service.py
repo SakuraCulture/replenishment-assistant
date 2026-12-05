@@ -125,6 +125,9 @@ def calculate_store(loaded:InputBatch,store:str,settings:StoreSettings,profile,p
     if loaded.get('catalogs'):result.update(catalogs=loaded['catalogs'],supply_route=loaded['supply_route'])
     result['version']=diagnostic();result['task']={'pid':os.getpid(),'started':started,'finished':time.time()}
     result['effective_settings']=copy.deepcopy(settings)
+    if settings.get('daily_policies'):
+        from daily_policy import apply
+        apply(result,cancel)
     result['import_audit']=loaded.get('import_audit',{})
     return result
 

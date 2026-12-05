@@ -83,6 +83,8 @@ def prepare(snapshot, arguments, progress=lambda _: None, cancel=None):
             jobs[s] = calculation_settings(jobs[s],None,frozen['day'],sources=sources)
         except ValueError as exc:
             issues.append({'store': s, 'message': str(exc)})
+    from policy_progress import attach
+    attach(frozen['dbpath'],jobs,frozen['day'])
     files = (loaded.get('intake') or {}).get('files', [])
     report = {'ready': not issues, 'stores': [{'code': s, 'name': loaded['stores'][s],
               'budget': jobs.get(s, {}).get('budget'), 'route': jobs.get(s, {}).get('supply_route'),

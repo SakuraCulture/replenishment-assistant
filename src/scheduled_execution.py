@@ -63,6 +63,8 @@ def freeze(folder, schedule, day):
     if static_warehouses and monthly_focus is None:
         raise ValueError('、'.join(static_warehouses) + '采用静态清单，请先在「准备数据」确认运营静态清单或确认空清单')
     settings = {store: calculation_settings(values, monthly_focus, day) for store, values in settings.items()}
+    from policy_progress import attach
+    attach(path,settings,day)
     from version_info import MODEL_VERSION, VERSION
     from deletion_barrier import read_epochs
     generations=read_epochs(path,day,records)
@@ -82,6 +84,7 @@ def check_signature(frozen):
     for job in value['jobs'].values():
         job['admission'].pop('day',None)
         job.pop('warehouse_new_day',None)
+        job.pop('daily_policies',None)
         if job.get('monthly_first_fill'):job['monthly_first_fill'].pop('day',None)
     return sr.signature(value)
 

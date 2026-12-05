@@ -55,7 +55,8 @@ class Cartons(unittest.TestCase):
             # Freeze an old v2 plan before applying the new rule. Its rows,
             # identity, retry and reservation must remain exact historical facts.
             original=allocation.allocate
-            def historical(rows,items,balances):
+            def historical(rows,items,balances,*,material=False):
+                self.assertFalse(material)
                 rows=copy.deepcopy(rows)
                 for row in rows:row['base_quantity']=str((Decimal(row['base_quantity'])//Decimal(15))*15)
                 out=original(rows,items,balances)

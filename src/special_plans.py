@@ -173,7 +173,9 @@ def normalize(raw):
             line={**raw.get('scope',{}),**item,'store':store}
             line.update(currency=line.get('currency','CNY'),settlement=line.get('settlement','人民币现结'))
             for key in (*SCOPES,'sku','unit'):
-                line[key]=required(line.get(key),key)
+                if kind=='policy' and raw.get('execution')=='daily' and key in ('account','shop','merchant','supplier'):
+                    line[key]=(line.get(key) or '').strip()
+                else:line[key]=required(line.get(key),key)
             if line['warehouse'] not in WAREHOUSES or line['currency']!='CNY':
                 raise ValueError('仓或币种与当前采购模板不兼容')
             line['source_row']=int(line.get('source_row',pos))
@@ -206,6 +208,10 @@ def normalize(raw):
         if clock.tzinfo or clock.second or clock.microsecond:
             raise ValueError('每日核对时间须使用北京时间小时和分钟')
         extra = {'policy_editor': True, 'observation_time': clock.isoformat(timespec='minutes')}
+    if kind=='policy' and raw.get('execution')=='daily':
+        positive=[(r['store'],r['sku']) for r in lines if Decimal(r['target'])]
+        if len(set(positive))!=len(positive):raise ValueError('同一政策下每店同款只能设置一个目标')
+        extra.update(execution='daily',additional=mode=='固定新增' and bool(raw.get('additional')))
     return dict(**extra,kind=kind,title=required(raw.get('title'),'主单名称'),mode=mode,stores=stores,lines=lines,
                 start=start.isoformat(),end=end.isoformat(),strategy=strategy,k=k,maintain=bool(raw.get('maintain')),
                 require_confirmation=bool(raw.get('require_confirmation') or mode=='门店确认量'),
@@ -224,6 +230,9 @@ def publish(path,raw,actor,*,plan=None,expected=0,reason='首次发布'):
             raise wr.Conflict('原主单已修订，请重读原版本')
         if old:
             previous=read(db,plan)
+            if previous.get('execution')!=body.get('execution'):
+                if previous.get('execution')=='daily' or db.execute('SELECT 1 FROM special_runs WHERE plan=?',(plan,)).fetchone():
+                    raise ValueError('已有执行记录或已纳入日常，请沿原方式处理')
             old_lines={r['id']:r for r in previous['lines']}
             revised={r['id']:r for r in body['lines']}
             initial={r['id']:Decimal(r['target']) for r in read(db,plan,1)['lines']}

@@ -36,7 +36,7 @@ PROTECTION_NOTE = {
 
 
 def signed_business_width(title, headers, properties):
-    if title in SHEETS and (properties.get('签发输出格式') in STORE_INPUT_VERSIONS
+    if title in (*SHEETS,'政策单') and (properties.get('签发输出格式') in STORE_INPUT_VERSIONS
                             or headers[:len(BUSINESS_HEADERS)+1] == BUSINESS_HEADERS+[MARK_HEADER]):
         return len(BUSINESS_HEADERS)
     return None
@@ -110,6 +110,9 @@ def decision(d):
     if '禁采' in excluded:return '禁采不补'
     if excluded:return '禁用不补' if '禁用' in excluded else '停采不补'
     if sem.issue_text(d):return '资料待核'
+    if d.get('_daily_policy'):
+        from daily_policy import contribution
+        return '政策加量' if contribution(d) else '日常主导'
     adjustment=d.get('_preissue',{})
     if adjustment.get('delta'):
         if adjustment['kind']=='manual':return '人工不补' if adjustment['quantity']==0 else '人工增量' if adjustment['delta']>0 else '人工减量'
@@ -162,7 +165,8 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
             if protection['lock_structure']:
                 wb.security.lockStructure = True
                 wb.security.set_workbook_password(token_hex(7))
-            edit_note = '。'.join(name + ' ' + PROTECTION_NOTE[protection[name]] for name in grouped)
+            modes = {**protection, '政策单': export_settings.QUANTITY_ONLY}
+            edit_note = '。'.join(name + ' ' + PROTECTION_NOTE[modes[name]] for name in grouped)
             edit_note += '。V 列填写标记可高亮该行，W 列起可填写自算公式和备注。'
         wb.properties.title=order['number']+' '+rev;wb.properties.subject='内部签发建议，非实际采购订单'
         wb.properties.description='仅中心仓商品。'+edit_note+'数量为库存单位，价格为基本售价。'
@@ -181,7 +185,7 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
             ep.rows(progress,name,0,len(rows));ws=wb.create_sheet(name);ws.sheet_format.defaultColWidth=9;ws.sheet_format.defaultRowHeight=13.5
             if name == detail_sheet:
                 wb.active = ws
-            mode = protection[name] if issued else (
+            mode = modes[name] if issued else (
                 export_settings.READ_ONLY if name == '本月新品' else export_settings.UNPROTECTED)
             if mode != export_settings.UNPROTECTED:
                 ws.protection.set_password(token_hex(7))
@@ -238,7 +242,7 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
                     height=product_name_height(d.get('D'))
                     if height is not None:
                         ws.row_dimensions[rn].height=height
-                append(values,rn,{17:sem.explanation(d)} if reason or qty==0 else None,
+                append(values,rn,{17:sem.explanation(d)} if reason or qty==0 or d.get('_daily_policy') else None,
                        edit_quantity=issued and actual and mode == export_settings.QUANTITY_ONLY,
                        edit_mark=issued and actual)
                 remaining-=len(headers)

@@ -420,6 +420,9 @@ class Repository:
                     if s not in reused:raise
                     raise wr.Conflict(f'{reused[s][0].location}：{exc}') from exc
                 head['warehouse_heads']=[h for h in execution.heads(db,[head]) if h['warehouse'] in selected_warehouses[s]]
+                if result.get('daily_policy'):
+                    from policy_progress import publish
+                    publish(db,result,head['warehouse_heads'],day)
             result=record=None
             progress('事务内容准备完成，检查最终取消请求…')
             checkpoint(cancel)

@@ -236,6 +236,8 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
             if o['previous_payment'] is not None:value['previous_payment']=o['previous_payment']
             if evidence is not None:value['admission']=evidence
             plans.append(value); progress(RowProgress(f'预览分配 {i+1}/{len(orders)}：'+o['head']['number'],i+1,len(orders)))
+        from daily_policy_stock import prioritize
+        prioritize(db,plans,cancel)
     result = {'runid': runid, 'states': states, 'plans': plans, 'skipped': skipped, 'correction': correction, 'reserved': reserved}
     if batch:result.update(batch_id=batch['batch_id'],batch_epoch=batch['epoch'])
     return {'payload': result, 'digest': digest(result)}
