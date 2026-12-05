@@ -112,6 +112,9 @@ def start_smoke(app,win,args):
                 table = w.tables['order']
                 table.scrollTo(w.models['order'].index(0,10))
                 QTest.qWait(100);capture(w,'stage-columns')
+                for row in range(0,order_count,3):
+                    table.scrollTo(w.models['order'].index(row,10),QTableView.ScrollHint.PositionAtTop)
+                    QTest.qWait(60);capture(w,'orders-'+str(row+1))
                 export(0)
                 checks.append('已记录实际界面六阶段显示内容，并通过导出当前范围生成原生报表')
             elif mode == 'existing-sku':

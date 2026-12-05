@@ -29,7 +29,7 @@ def query_for_display(path, spec, progress, cancel):
     return report, stages.display_index(report['rows'], cancel)
 
 
-def stage_texts(totals, mode, separator=' · '):
+def stage_texts(totals, mode):
     result = []
     for value, pending in zip(totals.get(mode), totals.pending(mode)):
         if isinstance(value, str):
@@ -40,7 +40,11 @@ def stage_texts(totals, mode, separator=' · '):
             label = format(Decimal(value), ',f')
             if '.' in label:
                 label = label.rstrip('0').rstrip('.')
-        result.append(label + (f'{separator}{pending:,} 款待核' if pending else ''))
+        if label == stages.PENDING:
+            label = f'待核（{pending:,} 款）'
+        elif pending:
+            label += f' · {pending:,} 款待核'
+        result.append(label)
     return result
 
 
@@ -202,7 +206,7 @@ class AnalyticsWidget(QWidget):
         self.stage_index = stages.display_index(report['rows']) if stage_index is None else stage_index
         self.report=report;self.drill=None;self.details=None;self.selected.clear();self.page=0;self.stale=False
         self.applied.setText(f"已查询 {report['query']['from']} 至 {report['query']['to']} · 生命周期范围：{lifecycle_scope.label(report['query'])} · 数据截至 {report['as_of']} · 按当时资料与清单")
-        m=report['metrics'];self.note.setText(f"查询{len(report['heads'])}单，纳入{m['included_orders']}单，五段完整{m['complete_orders']}单；纳入 {m['included']} 条，排除 {m['excluded']} 条，准入待核 {m['pending']} 条。")
+        m=report['metrics'];self.note.setText(f"查询 {len(report['heads'])} 单，纳入 {m['included_orders']} 单。商品明细纳入 {m['included']:,} 条，排除 {m['excluded']:,} 条，准入待核 {m['pending']:,} 条。")
         self.workflow.set_report(None if report.get('_projection')=='overview' else report)
         self.render_funnel();self.render();self.controls()
 
@@ -244,19 +248,25 @@ class AnalyticsWidget(QWidget):
         table.setColumnCount(len(stages.STAGES)+1)
         table.setHorizontalHeaderLabels(['范围 / '+unit, *[s[:-1] for s in stages.STAGE_LABELS]])
         table.setRowCount(len(groups))
-        for j in range(table.columnCount()):
-            table.setColumnWidth(j, 145 if j else 138)
+        table.setWordWrap(False)
         for i, group in enumerate(groups):
             subtotal = totals.get(group, stages.StageTotals())
-            texts = ['合计' if group=='ALL' else group, *stage_texts(subtotal, mode, '\n')]
+            texts = ['合计' if group=='ALL' else group, *stage_texts(subtotal, mode)]
             for j, text in enumerate(texts):
                 cell = QTableWidgetItem(text)
                 if not i:
                     font = cell.font();font.setBold(True);cell.setFont(font)
                 cell.setToolTip(text)
                 table.setItem(i,j,cell)
-            table.setRowHeight(i,48)
-        table.setFixedHeight(table.horizontalHeader().height()+48*len(groups)+22)
+            table.setRowHeight(i,max(31,table.fontMetrics().height()+10))
+        table.horizontalHeader().setStretchLastSection(False)
+        table.resizeColumnsToContents()
+        for j in range(table.columnCount()):
+            table.setColumnWidth(j,max(110,table.columnWidth(j)+10))
+        table.horizontalHeader().setStretchLastSection(True)
+        height = table.horizontalHeader().height()+table.verticalHeader().length()+2*table.frameWidth()
+        table.setMinimumHeight(min(height,145))
+        table.setMaximumHeight(height+table.horizontalScrollBar().sizeHint().height())
         self.coverage_note.setText('各阶段只加已知值。缺值或准入未明按仓单计待核款数，同款跨单分别计。缺价只影响货值。排除项不计，已知为零显示 0。')
 
     def coverage_explanation(self,index):
@@ -313,7 +323,7 @@ class AnalyticsWidget(QWidget):
         for i in range(self.export_row.count()):
             widget=self.export_row.itemAt(i).widget()
             if widget:widget.setVisible(not flow or widget is self.cancel_btn and self.worker is not None)
-        self.funnel.setVisible(not flow);self.coverage_note.setVisible(not flow);self.crumb.setVisible(not flow)
+        self.funnel.setVisible(not flow);self.coverage_note.setVisible(not flow);self.crumb.setVisible(not flow and bool(self.drill))
         if not self._view_ready(key):
             if not flow:
                 blocker=QSignalBlocker(self.tables[key].selectionModel());self.models[key].replace([]);del blocker
@@ -390,9 +400,13 @@ class AnalyticsWidget(QWidget):
             for column,width in enumerate([180,150,120,160,160,160,160,160,140,360]):self.tables[key].setColumnWidth(column,width)
         if key in ('store','warehouse','order'):
             if not coverage_mode:
-                for column in range(5,len(headers)):
-                    self.tables[key].setColumnWidth(column,195)
-            for column,width in enumerate((240,110,360,260,260)):self.tables[key].setColumnWidth(column,width)
+                table = self.tables[key]
+                table.reading_controller.apply()
+                for col in range(len(headers)):
+                    table.resizeColumnToContents(col)
+                    table.setColumnWidth(col, min(360,max(86,table.columnWidth(col)+12)))
+            else:
+                for column,width in enumerate((240,110,360,260,260)):self.tables[key].setColumnWidth(column,width)
         self.page_note.setText(f'{len(values)}条 · 第{self.page+1}/{max(1,(len(values)+99)//100)}页 · 已选{len(self.selected)}单；双击汇总下钻')
         self.controls()
 

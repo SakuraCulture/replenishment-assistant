@@ -131,10 +131,10 @@ def _rate_formula(numerator, denominator, value, base):
 def _value_formula(quantity_cell, price_cell, quantity, price):
     cached = quantity
     if isinstance(quantity, _NUMBER_TYPES):
-        cached = quantity * price if price is not None else NOT_RETAINED
+        cached = 0 if quantity == 0 else quantity * price if price is not None else NOT_RETAINED
     return _Formula(
         f'=IF(COUNT({quantity_cell},{price_cell})=2,{quantity_cell}*{price_cell},'
-        f'IF(ISNUMBER({quantity_cell}),"{NOT_RETAINED}",IF({quantity_cell}="","{PENDING}",{quantity_cell})))',
+        f'IF(ISNUMBER({quantity_cell}),IF({quantity_cell}=0,0,"{NOT_RETAINED}"),IF({quantity_cell}="","{PENDING}",{quantity_cell})))',
         cached)
 
 

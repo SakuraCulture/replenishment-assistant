@@ -56,7 +56,7 @@ class TemplateExportTests(unittest.TestCase):
         self.assertEqual(s['AU8'].value, '00001234567890123456'); self.assertEqual(s['AV8'].value, 'AX-001')
         self.assertIn('范围：纳入', s['E8'].value)
         self.assertEqual(f[names[0]]['Y8'].value,
-                         '=IF(COUNT(F8,X8)=2,F8*X8,IF(ISNUMBER(F8),"未留存",IF(F8="","待核",F8)))')
+                         '=IF(COUNT(F8,X8)=2,F8*X8,IF(ISNUMBER(F8),IF(F8=0,0,"未留存"),IF(F8="","待核",F8)))')
         self.assertIn('目标持有量为趋势后需求加安全库存', s['A4'].value)
         self.assertIn('旧签发按当时口径展示', s['A4'].value)
 
@@ -249,6 +249,16 @@ class TemplateExportTests(unittest.TestCase):
                          ['待核',1,'不适用',0,'不适用',0])
         self.assertEqual(sheet['A12'].value, 0.125)
         self.assertNotEqual(sheet['A12'].number_format, export.INTEGER)
+
+    def test_known_zero_needs_no_price_but_positive_quantity_does(self):
+        row = fact(price=None, values=(0, None, 2, 3, 4, 0))
+        _, _, book = self.write([row])
+        self.assertEqual([book['商品货值'].cell(12,c).value for c in range(1,7)],
+                         [0,0,'待核',1,'待核',1])
+        self.assertEqual(book['商品数量']['E12'].value, 2)
+        _, _, book = self.write([row], detail=True)
+        self.assertEqual(book['SKU完整明细']['Y8'].value, 0)
+        self.assertEqual(book['SKU完整明细']['AA8'].value, '未留存')
 
     def test_real_order_status_priority_and_empty_query(self):
         row = fact(); row['order_status'] = '已收齐'; row['states']['receipt'] = '无需此环节'

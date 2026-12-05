@@ -59,7 +59,10 @@ class StageTotals:
                 continue
             self.quantity[i] = (self.quantity[i] or 0) + q
             self.skus[i] = (self.skus[i] or 0) + int(q > 0)
-            if price is None:
+            if q == 0:
+                if self.value[i] is None:
+                    self.value[i] = Decimal(0)
+            elif price is None:
                 self.missing_value[i] += 1
             else:
                 self.value[i] = (self.value[i] or 0) + q * price
