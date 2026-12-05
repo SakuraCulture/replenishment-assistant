@@ -20,7 +20,7 @@ class ExportIntegration(unittest.TestCase):
 
     def test_actual_export_entry_layout_formulas_cached_values_and_scoped_order(self):
         report=self.f.report(); head=report['heads'][0]
-        for kind,names,header_row,width in [('analysis',['SKU种类','商品货值','商品数量'],16,24),('analysis_detail',['SKU完整明细'],7,48)]:
+        for kind,names,header_row,width in [('analysis',['SKU种类','商品货值','商品数量'],16,30),('analysis_detail',['SKU完整明细'],7,48)]:
             with self.subTest(kind=kind):
                 target=self.f.root/(kind+'.xlsx');before=self.f.f.old_tables()
                 receipt=exports.export(self.f.path,report,target,kind,[head['number']])
@@ -41,9 +41,9 @@ class ExportIntegration(unittest.TestCase):
                             self.assertTrue(all(r[order_index]==head['number'] for r in data))
                             if kind=='analysis':
                                 self.assertEqual([r[4] for r in data],['ALL','必采','非必采'])
-                                self.assertEqual(s['M17'].value,1 if cached else
-                                    '=IF(AND(ISNUMBER(G17),G17=0),"基数为0",'
-                                    'IF(OR(H17="不适用",G17="不适用"),"不适用",IF(COUNT(H17,G17)<2,"待核",H17/G17)))')
+                                self.assertEqual(s['S17'].value,1 if cached else
+                                    '=IF(SUM(J17,H17)>0,"待核",IF(AND(ISNUMBER(G17),G17=0),"基数为0",'
+                                    'IF(OR(I17="不适用",G17="不适用"),"不适用",IF(COUNT(I17,G17)<2,"待核",I17/G17))))')
                             else:
                                 self.assertIsInstance(data[0][2],str)
                                 self.assertEqual(s['P8'].value,1 if cached else

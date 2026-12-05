@@ -43,10 +43,13 @@ class UnknownMetrics(unittest.TestCase):
         self.report['rows']=self.rows;self.report['groups']={g:analytics.aggregate([r for r in self.rows if r['group']==g]) for g in analytics.GROUPS}
         choice=QComboBox();choice.addItem('SKU','skus');choice.addItem('货值','value')
         shown=SimpleNamespace(report=self.report,metric_choice=choice,funnel=QTableWidget(0,6),coverage_note=QLabel())
+        from analytics_stage_totals import display_index
+        shown.drill=None;shown.stage_index=display_index(self.rows)
+        shown.render_stage_totals=lambda mode:AnalyticsWidget.render_stage_totals(shown,mode)
         AnalyticsWidget.render_funnel(shown)
-        self.assertEqual(shown.funnel.item(0,5).text(),'未确认')
+        self.assertTrue(shown.funnel.item(0,6).text().startswith('待核'))
         choice.setCurrentIndex(1);AnalyticsWidget.render_funnel(shown)
-        self.assertIn('未确认 元',shown.funnel.item(0,2).text());self.assertNotIn('None',shown.funnel.item(0,5).text())
+        self.assertIn('款待核',shown.funnel.item(0,2).text());self.assertNotIn('None',shown.funnel.item(0,6).text())
         shown.funnel.deleteLater();shown.coverage_note.deleteLater();choice.deleteLater();app.processEvents()
 
 

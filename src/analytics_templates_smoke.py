@@ -31,13 +31,13 @@ def start_smoke(app,win,args):
         marker=json.loads((out/'synthetic.json').read_text('utf-8'))
         assert marker['synthetic'] and not marker['live_platform']
         fixture=json.loads((out/'fixture.json').read_text('utf-8'))
-        days=[fixture['day']]*2;order_count=fixture['expected_orders']
+        days=fixture.get('days') or [fixture['day']]*2;order_count=fixture['expected_orders']
     checks=[];shots=[];files=[];state={'error':None,'completed':0};observation={}
     font=Path('C:/Windows/Fonts/msyh.ttc')
     if font.is_file():QFontDatabase.addApplicationFont(str(font));app.setFont(QFont('Microsoft YaHei',9))
     win.jst_generator.stopped=True;win.jst_generator.timer.stop();win.aoxiang_workflows.stopping=True;win.aoxiang_workflows.timer.stop()
     if hasattr(win,'auto_check'):win.auto_check.stop()
-    if mode == 'existing-sku':
+    if mode in ('existing-sku','known-stages'):
         win.scheduled.timer.stop()
         win.scheduled.trigger_stop.set()
         win.scheduled.closing = True
@@ -73,7 +73,7 @@ def start_smoke(app,win,args):
             win.show_section(3);w=win.analytics
             if hasattr(w.parentWidget(),'setCurrentWidget'):w.parentWidget().setCurrentWidget(w)
             w.start.setText(days[0]);w.end.setText(days[1]);started=time.monotonic()
-            if mode in ('allocation-revisions','sku-completion'):
+            if mode in ('allocation-revisions','sku-completion','known-stages'):
                 w.lifecycle_range.setCurrentIndex(w.lifecycle_range.findData(''))
             if mode == 'existing-sku':
                 w.as_of.setText(expected['as_of'])
@@ -94,7 +94,27 @@ def start_smoke(app,win,args):
                 observation['export_seconds']=time.monotonic()-started
                 created=set((out/'exports').glob('*.xlsx'))-previous;assert len(created)==1
                 path=created.pop();assert path.name.startswith(w.export_kind.currentText()+'_');files.append(str(path));return path
-            if mode == 'existing-sku':
+            if mode == 'known-stages':
+                observation['views'] = {}
+                w.tabs.setCurrentIndex(2)
+                for metric in ('skus','value','quantity'):
+                    w.metric_choice.setCurrentIndex(w.metric_choice.findData(metric))
+                    QTest.qWait(100)
+                    table, model = w.funnel, w.models['order']
+                    assert model.rowCount() == order_count and table.columnCount() == 7
+                    observation['views'][metric] = {
+                        'dashboard': [[table.item(i,j).text() for j in range(table.columnCount())]
+                                      for i in range(table.rowCount())],
+                        'headers': model.headers,
+                        'orders': [[model.index(i,j).data() for j in range(model.columnCount())]
+                                   for i in range(model.rowCount())]}
+                    capture(w,metric)
+                table = w.tables['order']
+                table.scrollTo(w.models['order'].index(0,10))
+                QTest.qWait(100);capture(w,'stage-columns')
+                export(0)
+                checks.append('已记录实际界面六阶段显示内容，并通过导出当前范围生成原生报表')
+            elif mode == 'existing-sku':
                 from math import isclose
                 from analytics_template_export import select_detail_rows
 
@@ -222,19 +242,19 @@ def start_smoke(app,win,args):
                     assert book.sheetnames==['SKU种类','商品货值','商品数量']
                     for sheet in book:
                         sheet.reset_dimensions();headers=list(next(sheet.iter_rows(min_row=16,max_row=16,values_only=True)))
-                        assert len(headers)==24 and headers[-2:]==['聚水潭内部订单号','翱象采购单号']
-                        assert headers[16]=='仓库分配满足率' and headers[20:22]==['可比运营回传','可比分配']
+                        assert len(headers)==30 and headers[-2:]==['聚水潭内部订单号','翱象采购单号']
+                        assert headers[22]=='仓库分配满足率' and headers[26:28]==['可比运营回传','可比分配']
                         body=list(sheet.iter_rows(min_row=17,values_only=True));assert len(body)==6
-                        assert all(v not in (None,'','n.a.') for r in body for v in r[6:20])
+                        assert all(v not in (None,'','n.a.') for r in body for v in r[6:26])
                         assert '基数为0时无法计算比率' in sheet['A14'].value
                         same_order = next(r for r in body if r[1] == fixture['head']['number'] and r[4] == 'ALL')
                         assert same_order[-2:]==(fixture['jst'],fixture['po'])
                         if sheet.title == '商品数量':
                             demand, allocated = fixture['comparable_qty']
-                            assert same_order[20:22] == (demand, allocated)
-                            assert abs(same_order[16] - allocated/demand) < 1e-12
+                            assert same_order[26:28] == (demand, allocated)
+                            assert abs(same_order[22] - allocated/demand) < 1e-12
                             assert abs(sheet['G6'].value - allocated/demand) < 1e-12
-                            assert same_order[10] == fixture['actual_order_qty']
+                            assert same_order[14] == fixture['actual_order_qty']
                     checks.append('实际汇总导出逐仓单和总计核对可比分配量、运营回传量及分配满足率')
                 finally:book.close()
                 book=openpyxl.load_workbook(detail,read_only=True,data_only=True)

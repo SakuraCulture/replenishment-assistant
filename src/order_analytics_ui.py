@@ -2,6 +2,8 @@
 from datetime import date, timedelta, datetime
 from pathlib import Path
 import json
+from decimal import Decimal, ROUND_HALF_UP
+import analytics_stage_totals as stages
 from PySide6.QtCore import Qt, QTimer, QSignalBlocker
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLineEdit,QComboBox,QTabWidget,
     QProgressBar,QMessageBox,QInputDialog,QTableWidget,QTableWidgetItem,QAbstractItemView,QSpinBox)
@@ -21,12 +23,33 @@ def formatted(v):
     return str(v)
 
 
+def query_for_display(path, spec, progress, cancel):
+    report = service.collect_overview(path, spec, progress, cancel)
+    progress('统计各阶段已知合计和待核款数')
+    return report, stages.display_index(report['rows'], cancel)
+
+
+def stage_texts(totals, mode, separator=' · '):
+    result = []
+    for value, pending in zip(totals.get(mode), totals.pending(mode)):
+        if isinstance(value, str):
+            label = value
+        elif mode == 'value':
+            label = f"{Decimal(value).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):,.2f}"
+        else:
+            label = format(Decimal(value), ',f')
+            if '.' in label:
+                label = label.rstrip('0').rstrip('.')
+        result.append(label + (f'{separator}{pending:,} 款待核' if pending else ''))
+    return result
+
+
 class AnalyticsWidget(QWidget):
     def __init__(self,host):
         super().__init__(host);self.host=host;self.worker=None;self.basis_worker=None;self.stale=False;self.report=None;self.page=0;self.drill=None;self.selected=set();self.close_pending=False
         self.details=None
         self.views_path=Path(host.repository.folder)/'analytics_views.json'
-        v=QVBoxLayout(self);self.heading=heading=label('经营分析 · 全流程与原五段漏斗趋势','section');heading.setToolTip('门店回传 → 运营签发 → 聚水潭分配 → 付款 → 收货；原五段比率定义保留。');v.addWidget(heading)
+        v=QVBoxLayout(self);self.heading=heading=label('经营分析 · 六阶段汇总与漏斗趋势','section');heading.setToolTip('门店回传 → 运营签发 → 聚水潭分配 → 付款 → 收货；原五段比率定义保留。');v.addWidget(heading)
         f=QHBoxLayout();self.start=QLineEdit(date.today().isoformat());self.end=QLineEdit(date.today().isoformat())
         for title,edit in [('业务日期',self.start),('至',self.end)]:f.addWidget(label(title));edit.setMaximumWidth(130);f.addWidget(edit)
         for days,text in ((1,'今天'),(7,'近7天'),(30,'近30天'),(90,'多轮复盘·近90天')):f.addWidget(button(text,lambda checked=False,n=days:self.set_dates(n)))
@@ -173,12 +196,13 @@ class AnalyticsWidget(QWidget):
     def query(self):
         try:spec=self.spec()
         except Exception as exc:QMessageBox.warning(self,'核对筛选',str(exc));return
-        self.start_task(service.collect_overview,(self.host.work_repository.path,spec),self.show_report)
+        self.start_task(query_for_display,(self.host.work_repository.path,spec),lambda result:self.show_report(*result))
 
-    def show_report(self,report):
+    def show_report(self,report,stage_index=None):
+        self.stage_index = stages.display_index(report['rows']) if stage_index is None else stage_index
         self.report=report;self.drill=None;self.details=None;self.selected.clear();self.page=0;self.stale=False
         self.applied.setText(f"已查询 {report['query']['from']} 至 {report['query']['to']} · 生命周期范围：{lifecycle_scope.label(report['query'])} · 数据截至 {report['as_of']} · 按当时资料与清单")
-        m=report['metrics'];self.note.setText(f"查询{len(report['heads'])}单，纳入{m['included_orders']}单，五段完整{m['complete_orders']}单；纳入 {m['included']} 条，排除 {m['excluded']} 条，待核 {m['pending']} 条。未导入不算0。")
+        m=report['metrics'];self.note.setText(f"查询{len(report['heads'])}单，纳入{m['included_orders']}单，五段完整{m['complete_orders']}单；纳入 {m['included']} 条，排除 {m['excluded']} 条，准入待核 {m['pending']} 条。")
         self.workflow.set_report(None if report.get('_projection')=='overview' else report)
         self.render_funnel();self.render();self.controls()
 
@@ -189,32 +213,51 @@ class AnalyticsWidget(QWidget):
     def render_funnel(self):
         if not self.report:return
         report=self.report;mode=self.metric_choice.currentData();coverage=report.get('coverage')
-        if mode=='coverage' and not coverage:
+        if mode!='coverage':
+            self.render_stage_totals(mode)
+            return
+        self.funnel.setColumnCount(1+len(service.STAGES))
+        self.funnel.setHorizontalHeaderLabels(['必采属性',*[service.NAMES[s] for s in service.STAGES]])
+        if not coverage:
             self.funnel.clearContents();self.coverage_note.setText('预计可售天数按当前查询范围计算。');return
         groups=[g for g in service.GROUPS if g!='属性待核' or report['groups'][g]['included'] or report['groups'][g]['pending']]
         self.funnel.setRowCount(len(groups));self.funnel.setFixedHeight(44+46*len(groups))
         for i,g in enumerate(groups):
-            self.funnel.setItem(i,0,QTableWidgetItem(g));eligible=[r for r in report['rows'] if r['group']==g and r['scope']=='纳入']
+            self.funnel.setItem(i,0,QTableWidgetItem(g))
             for j,stage in enumerate(service.STAGES,1):
-                metric=report['groups'][g]['stages'][stage]
-                if mode=='coverage':
-                    from coverage_exports import summary_note
-                    m=coverage['groups'][g];value=m['stage_days'][stage]
-                    text=('未纳入比较' if stage not in service.STAGES[:service.STAGES.index(coverage['through'])+1] else ('待核' if value is None else f'{value:.1f}天')+f"\n{m['orders']}/{m['round_orders']}单")
-                    tip=summary_note(m,stage)
-                elif mode=='quantity':
-                    from funnel_compact_export import metrics
-                    value=metrics(eligible,stage)[1];text=formatted(value)+' 个库存单位';tip='不同商品单位合计，仅作执行数量统计。'
-                elif mode=='skus':text=('未确认' if metric['skus'] is None else str(metric['skus'])+'款');tip='本环节数量大于0的去重商品编码款数；未取得资料不算0。'
-                else:
-                    sku_text='未确认' if metric['skus'] is None else str(metric['skus'])+'款'
-                    text=f"{formatted(metric['value'])} 元\n{sku_text} / {metric['orders']}单";tip=f"已计价部分；缺价{metric['unpriced']}条；不同环节有效范围可能不同。"
+                from coverage_exports import summary_note
+                m=coverage['groups'][g];value=m['stage_days'][stage]
+                text=('未纳入比较' if stage not in service.STAGES[:service.STAGES.index(coverage['through'])+1] else ('待核' if value is None else f'{value:.1f}天')+f"\n{m['orders']}/{m['round_orders']}单")
+                tip=summary_note(m,stage)
                 cell=QTableWidgetItem(text);cell.setToolTip(tip);self.funnel.setItem(i,j,cell)
             self.funnel.setRowHeight(i,46)
         if mode=='coverage':
             m=coverage['overview']
             self.coverage_note.setText(f"天数依据：{m['basis_day'] or '无'}；共同对比至{service.NAMES[coverage['through']]}；有效{m['eligible_rows']}/{m['round_rows']}条、{m['orders']}/{m['round_orders']}单。按货值加权，跨轮不累计；下表订单显示各自轮次，未完成留空。")
-        else:self.coverage_note.clear()
+
+    def render_stage_totals(self, mode):
+        key = tuple(self.drill[k] for k in ('store','warehouse','order') if self.drill and k in self.drill)
+        totals = self.stage_index[key]
+        groups = ['ALL','必采','非必采'] + (['属性待核'] if '属性待核' in totals else [])
+        unit = {'quantity':'库存单位','value':'元','skus':'有量款数'}[mode]
+        table = self.funnel
+        table.setColumnCount(len(stages.STAGES)+1)
+        table.setHorizontalHeaderLabels(['范围 / '+unit, *[s[:-1] for s in stages.STAGE_LABELS]])
+        table.setRowCount(len(groups))
+        for j in range(table.columnCount()):
+            table.setColumnWidth(j, 145 if j else 138)
+        for i, group in enumerate(groups):
+            subtotal = totals.get(group, stages.StageTotals())
+            texts = ['合计' if group=='ALL' else group, *stage_texts(subtotal, mode, '\n')]
+            for j, text in enumerate(texts):
+                cell = QTableWidgetItem(text)
+                if not i:
+                    font = cell.font();font.setBold(True);cell.setFont(font)
+                cell.setToolTip(text)
+                table.setItem(i,j,cell)
+            table.setRowHeight(i,48)
+        table.setFixedHeight(table.horizontalHeader().height()+48*len(groups)+22)
+        self.coverage_note.setText('各阶段只加已知值。缺值或准入未明按仓单计待核款数，同款跨单分别计。缺价只影响货值。排除项不计，已知为零显示 0。')
 
     def coverage_explanation(self,index):
         if self.metric_choice.currentData()!='coverage' or not self.report:return
@@ -284,8 +327,19 @@ class AnalyticsWidget(QWidget):
             items=self.report[{'store':'stores','warehouse':'warehouses','order':'orders'}[key]] if self.report else []
             if self.drill:items=[i for i in items if all(i[k]==value for k,value in self.drill.items() if k in i)]
             self.display_items=items
-            headers=['门店','供货仓','补货单号',*[service.NAMES[s]+'货值' for s in service.STAGES],'必采签发货值','非必采签发货值','待核条目']
-            values=[[i['name'],i['warehouse'],i['order'],*[i['metrics']['stages'][s]['value'] for s in service.STAGES],i['groups']['必采']['stages']['signed']['value'],i['groups']['非必采']['stages']['signed']['value'],i['metrics']['pending']] for i in items]
+            mode = self.metric_choice.currentData()
+            headers, values = [], []
+            if mode != 'coverage':
+                suffix = {'quantity':'量','value':'货值','skus':'款数'}[mode]
+                headers = ['门店','供货仓','补货单号',*[s[:-1]+suffix for s in stages.STAGE_LABELS],
+                           '必采签发'+suffix,'非必采签发'+suffix,'准入待核款数']
+                empty = stages.StageTotals()
+                for item in items:
+                    totals = self.stage_index[item['key']]
+                    values.append([item['name'],item['warehouse'],item['order'],
+                                   *stage_texts(totals['ALL'],mode),
+                                   *[stage_texts(totals.get(g,empty),mode)[1] for g in ('必采','非必采')],
+                                   item['metrics']['pending']])
         elif key=='rounds':
             from coverage_metrics import STAGES
             headers=['门店','业务日期','供货仓','建议新增天数','签发新增天数','确认新增天数','下单新增天数','实收新增天数','有效商品条数','待核说明']
@@ -335,13 +389,16 @@ class AnalyticsWidget(QWidget):
         if key=='rounds':
             for column,width in enumerate([180,150,120,160,160,160,160,160,140,360]):self.tables[key].setColumnWidth(column,width)
         if key in ('store','warehouse','order'):
+            if not coverage_mode:
+                for column in range(5,len(headers)):
+                    self.tables[key].setColumnWidth(column,195)
             for column,width in enumerate((240,110,360,260,260)):self.tables[key].setColumnWidth(column,width)
         self.page_note.setText(f'{len(values)}条 · 第{self.page+1}/{max(1,(len(values)+99)//100)}页 · 已选{len(self.selected)}单；双击汇总下钻')
         self.controls()
 
     def change_tab(self,*_):self.page=0;self.render()
     def turn(self,step):self.page=max(0,self.page+step);self.render()
-    def back(self):self.drill=None;self.page=0;self.tabs.setCurrentIndex(0);self.render()
+    def back(self):self.drill=None;self.render_funnel();self.page=0;self.tabs.setCurrentIndex(0);self.render()
 
     def open_detail(self,key,index):
         if not self.report:return
@@ -351,6 +408,7 @@ class AnalyticsWidget(QWidget):
         self.drill={'store':item['store']}
         if key in ('warehouse','order'):self.drill['warehouse']=item['warehouse']
         if key=='order':self.drill['order']=item['order']
+        self.render_funnel()
         self.tabs.setCurrentIndex({'store':1,'warehouse':2,'order':3}[key]);self.page=0;self.render()
 
     def select_orders(self,selected,deselected):

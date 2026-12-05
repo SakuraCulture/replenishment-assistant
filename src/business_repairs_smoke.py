@@ -118,7 +118,7 @@ def start_smoke(app,win,args):
             for r in zero:r['valid']['signed']=True;r['quantities']['signed']=0
             require(analytics.aggregate(zero)['stages']['signed']['value']==0,'已确认零数量仍显示零货值')
             screen=AnalyticsWidget(win);screen.show_report(frozen)
-            require('未确认' in screen.funnel.item(0,2).text(),'真实Qt五段表显示未确认')
+            require(screen.funnel.item(0,2).text().startswith('待核'),'真实Qt六阶段表缺价时显示待核')
             screen.grab().save(str(out/'unknown-values.png'));screen.deleteLater()
             exports.export(win.work_repository.path,frozen,out/'native-analytics.xlsx')
             import openpyxl

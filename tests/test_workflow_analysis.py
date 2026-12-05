@@ -58,7 +58,7 @@ class Projections(unittest.TestCase):
         self.assertEqual(r['allocation_detail'], {'stock':'17','before':'17','quantity':'17',
             'reason':'库存不足，按剩余可用库存分配（含不足整箱）'})
         overview = analytics.collect_overview(self.path, self.f.spec)
-        for level, tab, cell in [('analysis', '商品数量', 'Q17'), ('analysis_detail', 'SKU完整明细', 'T8')]:
+        for level, tab, cell in [('analysis', '商品数量', 'W17'), ('analysis_detail', 'SKU完整明细', 'T8')]:
             target = self.f.root/(level+'-allocation-rate.xlsx')
             exports.export(self.path, overview, target, level, [self.f.f.h['number']])
             with closing(openpyxl.load_workbook(target, read_only=True, data_only=True)) as book:
@@ -149,8 +149,8 @@ class Projections(unittest.TestCase):
         outfile = self.f.root/'pending-allocation-summary.xlsx'
         exports.export(self.path, overview, outfile, 'analysis', [head['number']])
         with closing(openpyxl.load_workbook(outfile, read_only=True, data_only=True)) as book:
-            self.assertEqual(book['商品数量']['J17'].value, 15)
-            self.assertEqual([book['商品数量'][cell].value for cell in ('U17', 'V17', 'Q17')], ['待核'] * 3)
+            self.assertEqual(book['商品数量']['M17'].value, 15)
+            self.assertEqual([book['商品数量'][cell].value for cell in ('AA17', 'AB17', 'W17')], ['待核'] * 3)
 
         with patch.object(wr, 'now', return_value=at('12:00')):
             new_plan = batches.preview_existing(self.path, old['batch_id'], [head], correction=True)

@@ -7,7 +7,7 @@ Openpyxl alone does not persist cached formula results.
 """
 from collections import OrderedDict
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 import warnings
 
 from openpyxl.cell import WriteOnlyCell
@@ -17,20 +17,24 @@ from openpyxl.worksheet.filters import AutoFilter
 from openpyxl.worksheet.table import Table, TableColumn, TableStyleInfo
 
 from analytics_identifiers import HEADERS as ID_HEADERS, cells as identifier_cells
+from analytics_stage_totals import (
+    STAGES, STAGE_LABELS, NOT_APPLICABLE, PENDING, StageTotals, combine, group_key,
+    finite_number as _finite_number, number as _number, quantity as _quantity,
+)
 from export_progress import rows as row_progress
 from runtime_support import checkpoint
 import analytics_lifecycle_scope as lifecycle_scope
 
 NOT_RETAINED = '未留存'
-PENDING = '待核'
-NOT_APPLICABLE = '不适用'
 ZERO_BASE = '基数为0'
 _NUMBER_TYPES = (Decimal, int, float)
 _METRIC_LABELS = (NOT_RETAINED, PENDING, NOT_APPLICABLE, ZERO_BASE)
 DISPLAY_NOTE = ('0或0.0%表示已知为零。未留存表示缺少原字段。待核表示依据未齐。'
                 '不适用表示无需此环节。基数为0时无法计算比率。')
-STAGES = ('model', 'signed', 'return', 'operations', 'payment', 'receipt')
-STAGE_LABELS = ('模型建议量', '签发量', '门店回传量', '运营回传量', '实际下单量', '实际收货量')
+STAGE_COLUMNS = 'GIKMOQ'
+PENDING_COLUMNS = 'HJLNPR'
+COMPARABLE_COLUMNS = ('AA', 'AB')
+PENDING_FORMAT = '#,##0" 款待核";[Red]-#,##0;"0 款待核"'
 ALLOCATION_RATE = '仓库分配满足率'
 RATE_LABELS = ('签发率', '门店回传率', '运营修正率', '实际确认率',
                ALLOCATION_RATE, '实际收货率', '模型建议履行率', '补货建议履行率')
@@ -40,7 +44,8 @@ ALLOCATION_HEADERS = ('分配时采用的仓可用库存', '本单分配前余�
 ALLOCATION_BASE_HEADERS = ('可比运营回传', '可比分配')
 STAGE_TITLES = {**dict(zip(STAGES, STAGE_LABELS)), 'allocation': ALLOCATION_HEADERS[2]}
 SUMMARY_HEADERS = ['订单日期', '订单编号', '门店', '供货仓', '必采状态', '订单状态',
-                   *STAGE_LABELS, *RATE_LABELS, *ALLOCATION_BASE_HEADERS, *ID_HEADERS[1:]]
+                   *(field for label in STAGE_LABELS for field in (label, label[:-1] + '待核款数')),
+                   *RATE_LABELS, *ALLOCATION_BASE_HEADERS, *ID_HEADERS[1:]]
 RETIRED_HEADER = '是否淘汰品'
 DETAIL_HEADERS = ['订单编号', '门店', 'SKU编码', '商品名称', '订单状态',
                   *STAGE_LABELS[:4], *ALLOCATION_HEADERS, *STAGE_LABELS[4:], *RATE_LABELS, '统一计价单价',
@@ -63,30 +68,11 @@ _STYLES = {
 }
 
 
-def _finite_number(value):
-    if value is None or isinstance(value, bool) or value == '':
-        return None
-    try:
-        value = Decimal(str(value))
-        return value if value.is_finite() else None
-    except (InvalidOperation, ValueError, TypeError):
-        return None
-
-
-def _number(value):
-    value = _finite_number(value)
-    return value if value is not None and value >= 0 else None
-
-
 def _store(row):
     name, code = row.get('store_name'), row.get('store')
     if name not in (None, '') and code not in (None, ''):
         return f'{name}（{code}）'
     return _text(name if name not in (None, '') else code)
-
-
-def _quantity(row, stage):
-    return _number(row.get('quantities', {}).get(stage)) if row.get('valid', {}).get(stage) else None
 
 
 def _quantity_cell(row, stage):
@@ -243,39 +229,15 @@ class _ComparableAllocation:
         return (self.value if kind == 'value' else self.quantity) or (PENDING, PENDING)
 
 
-class _Metrics:
+class _Metrics(StageTotals):
     def __init__(self):
-        self.quantity = [Decimal(0)] * 6
-        self.value = [Decimal(0)] * 6
-        self.skus = [set() for _ in STAGES]
-        self.invalid_quantity = [False] * 6
-        self.invalid_value = [False] * 6
+        super().__init__()
         self.comparable_allocation = _ComparableAllocation()
 
     def add(self, row):
-        if row.get('scope') != '纳入':
-            if row.get('scope') != '排除':
-                self.invalid_quantity = self.invalid_value = [True] * 6
-            return
-        price = _number(row.get('price'))
-        self.comparable_allocation.add(row, price)
-        for i, stage in enumerate(STAGES):
-            quantity = _quantity(row, stage)
-            if quantity is None:
-                self.invalid_quantity[i] = self.invalid_value[i] = True
-                continue
-            self.quantity[i] += quantity
-            if quantity > 0:
-                self.skus[i].add(str(row['sku']))
-            if price is None:
-                self.invalid_value[i] = True
-            else:
-                self.value[i] += quantity * price
-
-    def get(self, kind):
-        bad = self.invalid_value if kind == 'value' else self.invalid_quantity
-        values = self.value if kind == 'value' else self.quantity if kind == 'quantity' else [len(s) for s in self.skus]
-        return [PENDING if unknown else value for value, unknown in zip(values, bad)]
+        super().add(row)
+        if row.get('scope') == '纳入':
+            self.comparable_allocation.add(row, _number(row.get('price')))
 
 
 def _orders(rows, cancel):
@@ -286,15 +248,13 @@ def _orders(rows, cancel):
         if key not in orders:
             orders[key] = {'first': row, 'groups': OrderedDict((g, _Metrics()) for g in ('必采', '非必采'))}
         order = orders[key]
-        group = row.get('group') if row.get('group') in ('必采', '非必采') else '属性待核'
+        group = group_key(row)
         if group not in order['groups']:
             order['groups'][group] = _Metrics()
         order['groups'][group].add(row)
+    for order in orders.values():
+        order['total'] = combine(order['groups'].values())
     return list(orders.values())
-
-
-def _sum(values):
-    return PENDING if PENDING in values else sum(values, Decimal(0))
 
 
 def _comparable_totals(pairs):
@@ -304,15 +264,32 @@ def _comparable_totals(pairs):
     return tuple(sum(values, Decimal(0)) for values in zip(*pairs))
 
 
-def _summary_rate(pair, values, refs, comparable, comparable_refs):
+def _summary_rate(pair, values, refs, pending, pending_refs, comparable, comparable_refs):
     numerator, denominator = pair
     if numerator == 'allocation':
         return _rate_formula(comparable_refs[1], comparable_refs[0], comparable[1], comparable[0])
     ni, di = STAGES.index(numerator), STAGES.index(denominator)
-    return _rate_formula(refs[ni], refs[di], values[ni], values[di])
+    rate = _rate_formula(refs[ni], refs[di], values[ni], values[di])
+    # Partial sums can describe different SKUs. Keep the original completeness
+    # requirement for ratios, independently of the two visible known sums.
+    return _Formula(f'=IF(SUM({pending_refs[ni]},{pending_refs[di]})>0,"{PENDING}",{rate.text[1:]})',
+                    PENDING if pending[ni] or pending[di] else rate.cached)
 
 
-def _dashboard(sheet, title, total, comparable, last_row, note):
+def _stage_sum(numeric_count, summed, pending_ref, cached):
+    # COUNT / ISNUMBER include real zero. Empty and excluded groups contain
+    # text and must never supply a numeric zero to an otherwise unknown total.
+    return _Formula(f'=IF({numeric_count}>0,{summed},'
+                    f'IF({pending_ref}>0,"{PENDING}","{NOT_APPLICABLE}"))', cached)
+
+
+def _stage_format(sheet, value):
+    if sheet.stage_format == INTEGER and isinstance(value, Decimal) and value % 1:
+        return '#,##0.############'
+    return sheet.stage_format
+
+
+def _dashboard(sheet, title, total, pending, comparable, last_row, note):
     """Rows 1-14 match the audited dashboard and eight-rate legend."""
     for reference in ('A2:L2', 'A3:L3', 'A13:L13', 'A14:L14', 'N5:T5'):
         sheet.merge(reference)
@@ -321,12 +298,13 @@ def _dashboard(sheet, title, total, comparable, last_row, note):
             sheet.merge(f'{left}{top}:{right}{top}')
             sheet.merge(f'{left}{bottom}:{right}{bottom}')
     for left, right in (('A', 'B'), ('C', 'D'), ('E', 'F'), ('G', 'H'), ('I', 'J'), ('K', 'L')):
-        sheet.merge(f'{left}11:{right}11'); sheet.merge(f'{left}12:{right}12')
+        sheet.merge(f'{left}11:{right}11')
     for row in range(6, 14):
         sheet.merge(f'N{row}:O{row}'); sheet.merge(f'P{row}:T{row}')
     cards = {5: ('模型建议履行率', '补货建议履行率', ALLOCATION_RATE, '实际收货率'),
              8: RATE_LABELS[:4]}
     toprefs = ['A12', 'C12', 'E12', 'G12', 'I12', 'K12']
+    top_pending = [c + '12' for c in 'BDFHJL']
     cardpairs = {6: RATE_PAIRS[6:8] + (RATE_PAIRS[4], RATE_PAIRS[5]), 9: RATE_PAIRS[:4]}
     for row in range(1, 15):
         values = [None] * sheet.width
@@ -336,14 +314,14 @@ def _dashboard(sheet, title, total, comparable, last_row, note):
         if row == 2:
             values[0] = title; kind = 'title'
         elif row == 3:
-            values[0] = '当前筛选范围 · 每笔订单分ALL、必采、非必采；有属性待核时另列 · 大盘仅汇总ALL'
+            values[0] = '大盘仅汇总 ALL。每阶段显示已知合计及待核款数，同款跨仓单分别计数。参与比率的阶段有缺值时，比率待核。'
         elif row in cards:
             for col, label in zip((1, 4, 7, 10), cards[row]):
                 values[col - 1] = label
                 for c in range(col, col + 3): overrides[c] = 'card_header' if row == 5 and col in (1, 4) else 'header'
         elif row in cardpairs:
             for col, pair in zip((1, 4, 7, 10), cardpairs[row]):
-                values[col - 1] = _summary_rate(pair, total, toprefs, comparable, ('U12', 'V12'))
+                values[col - 1] = _summary_rate(pair, total, toprefs, pending, top_pending, comparable, ('U12', 'V12'))
                 for c in range(col, col + 3): overrides[c] = 'card'; formats[c] = PERCENT
         elif row == 11:
             for i, label in enumerate(STAGE_LABELS): values[i * 2] = label
@@ -351,12 +329,17 @@ def _dashboard(sheet, title, total, comparable, last_row, note):
             values[20:22] = ALLOCATION_BASE_HEADERS
             for c in (21, 22): overrides[c] = 'header'
         elif row == 12:
-            for i, col in enumerate('GHIJKL'):
+            criteria = f'$E$17:$E${max(17, last_row)}'
+            for i, (col, pc) in enumerate(zip(STAGE_COLUMNS, PENDING_COLUMNS)):
                 span = f'{col}17:{col}{max(17, last_row)}'
-                criteria = f'$E$17:$E${max(17, last_row)}'
-                values[i * 2] = _Formula(f'=IF(COUNTIFS({criteria},"ALL",{span},"{PENDING}")>0,"{PENDING}",SUMIFS({span},{criteria},"ALL"))', total[i])
-                for c in (i * 2 + 1, i * 2 + 2): overrides[c] = 'total'; formats[c] = sheet.stage_format
-            for i, col in enumerate('UV', 20):
+                pspan = f'{pc}17:{pc}{max(17, last_row)}'
+                values[2*i] = _stage_sum(f'SUMPRODUCT(--({criteria}="ALL"),--ISNUMBER({span}))',
+                                         f'SUMIFS({span},{criteria},"ALL")', top_pending[i], total[i])
+                values[2*i + 1] = _Formula(f'=SUMIFS({pspan},{criteria},"ALL")', pending[i])
+                overrides[2*i + 1] = overrides[2*i + 2] = 'total'
+                formats[2*i + 1] = _stage_format(sheet, total[i])
+                formats[2*i + 2] = PENDING_FORMAT
+            for i, col in enumerate(COMPARABLE_COLUMNS, 20):
                 span = f'{col}17:{col}{max(17, last_row)}'
                 values[i] = _Formula(f'=IF(SUMPRODUCT(--({criteria}="ALL"),--ISNUMBER({span}))=0,"{PENDING}",'
                                      f'SUMIFS({span},{criteria},"ALL"))', comparable[i - 20])
@@ -382,47 +365,59 @@ def append_summary(book, report, rows, progress=lambda _: None, cancel=None):
     progress = progress or (lambda _: None)
     orders = _orders(rows, cancel)
     row_count = sum(1 + len(order['groups']) for order in orders)
+    totals = combine(o['total'] for o in orders)
     names = []
     for index, (name, kind) in enumerate((('SKU种类', 'skus'), ('商品货值', 'value'), ('商品数量', 'quantity'))):
         checkpoint(cancel)
-        totals = [_sum([_sum([group.get(kind)[i] for group in order['groups'].values()]) for order in orders]) for i in range(6)]
         comparable = _comparable_totals(group.comparable_allocation.get(kind)
                                         for order in orders for group in order['groups'].values())
-        sheet = _Sheet(book, name, [16, 18, 18] + [16] * 17 + [18, 18, 26, 30], cancel)
+        sheet = _Sheet(book, name, [19, 25, 26, 17, 19, 18] + [19, 17] * 6 + [18] * 10 + [26, 30], cancel)
         sheet.stage_format = MONEY if kind == 'value' else INTEGER
         sheet.ws.freeze_panes = 'E17'; sheet.ws.print_title_rows = '15:16'
-        _dashboard(sheet, '补货订单完成情况 · ' + name, totals, comparable, 16 + row_count,
-                   '顶部只取ALL；排除不入统计、待核不当零。SKU按订单内计数，跨单分别加；数量为各库存单位执行量相加，非同单位物量。生命周期范围：'+lifecycle_scope.label(report.get('query',{})))
-        for reference in ('A15:F15', 'G15:L15', 'M15:R15', 'S15:T15', 'U15:V15', 'W15:X15'): sheet.merge(reference)
-        sheet.row(['订单与必采状态', None, None, None, None, None, '六阶段 · ' + name, None, None, None, None, None,
-                   '环节转化', None, None, None, None, None, '最终履行', None, '分配比率依据', None, '外部订单号'], 'header',
-                  overrides={19: 'card_header', 20: 'card_header'})
+        _dashboard(sheet, '补货订单完成情况 · ' + name, totals.get(kind), totals.pending(kind), comparable, 16 + row_count,
+                   '排除项不计。缺价只影响货值。SKU 统计有量的款数。数量按各库存单位相加。生命周期范围为'+lifecycle_scope.label(report.get('query',{})))
+        for reference in ('A15:F15', 'G15:R15', 'S15:X15', 'Y15:Z15', 'AA15:AB15', 'AC15:AD15'):
+            sheet.merge(reference)
+        sheet.row(['订单与必采状态', *[None]*5, '六阶段已知合计与待核款数 · ' + name, *[None]*11,
+                   '环节转化', *[None]*5, '最终履行', None, '分配比率依据', None, '外部订单号'], 'header',
+                  overrides={25: 'card_header', 26: 'card_header'})
         sheet.row(SUMMARY_HEADERS, 'header', height=42)
         row_progress(progress, name, 0, row_count)
         for order in orders:
             checkpoint(cancel)
             first = order['first']; groups = order['groups']; start = sheet.count + 1
-            group_values = [g.get(kind) for g in groups.values()]
             group_comparables = [g.comparable_allocation.get(kind) for g in groups.values()]
-            all_values = [_sum([v[i] for v in group_values]) for i in range(6)]
             all_comparable = _comparable_totals(group_comparables)
-            ids = identifier_cells([first])[1:]
-            records = zip(['ALL', *groups], [all_values, *group_values], [all_comparable, *group_comparables])
-            for offset, (group, metrics, pair_values) in enumerate(records):
+            ids = identifier_cells([first])
+            records = zip(['ALL', *groups], [order['total'], *groups.values()], [all_comparable, *group_comparables])
+            for offset, (group, subtotal, pair_values) in enumerate(records):
                 current = start + offset
-                stage_values = metrics if offset else [_Formula(f'=IF(COUNT({c}{start + 1}:{c}{start + len(groups)})<{len(groups)},"{PENDING}",SUM({c}{start + 1}:{c}{start + len(groups)}))', metrics[i]) for i, c in enumerate('GHIJKL')]
-                refs = [f'{c}{current}' for c in 'GHIJKL']
-                pair_refs = [f'{c}{current}' for c in 'UV']
-                rates = [_summary_rate(pair, metrics, refs, pair_values, pair_refs) for pair in RATE_PAIRS]
+                metrics, pending = subtotal.get(kind), subtotal.pending(kind)
+                refs = [f'{c}{current}' for c in STAGE_COLUMNS]
+                pending_refs = [f'{c}{current}' for c in PENDING_COLUMNS]
+                pair_refs = [f'{c}{current}' for c in COMPARABLE_COLUMNS]
+                stage_values = []
+                formats = dict.fromkeys(range(19, 27), PERCENT)
+                for i, (col, pc) in enumerate(zip(STAGE_COLUMNS, PENDING_COLUMNS)):
+                    value, missing = metrics[i], pending[i]
+                    formats[7 + 2*i] = _stage_format(sheet, value)
+                    formats[8 + 2*i] = INTEGER
+                    if not offset:
+                        span = f'{col}{start + 1}:{col}{start + len(groups)}'
+                        missing = _Formula(f'=SUM({pc}{start + 1}:{pc}{start + len(groups)})', missing)
+                        value = _stage_sum(f'COUNT({span})', f'SUM({span})', pending_refs[i], value)
+                    stage_values.extend((value, missing))
+                rates = [_summary_rate(pair, metrics, refs, pending, pending_refs, pair_values, pair_refs)
+                         for pair in RATE_PAIRS]
                 pair_cells = list(pair_values)
-                if not offset:
-                    for i, col in enumerate('UV'):
+                for i, col in enumerate(COMPARABLE_COLUMNS):
+                    formats[27+i] = _stage_format(sheet, pair_values[i])
+                    if not offset:
                         span = f'{col}{start + 1}:{col}{start + len(groups)}'
                         pair_cells[i] = _Formula(f'=IF(COUNT({span})=0,"{PENDING}",SUM({span}))', pair_values[i])
-                identity = [first.get('day'), identifier_cells([first])[0], _store(first), first.get('warehouse'), group, _status(first)]
-                sheet.row([*identity, *stage_values, *rates, *pair_cells, *ids], 'all' if not offset else 'body' if offset % 2 else 'even',
-                          {**dict.fromkeys((*range(7, 13), 21, 22), sheet.stage_format),
-                           **dict.fromkeys(range(13, 21), PERCENT)}, height=48)
+                identity = [first.get('day'), ids[0], _store(first), first.get('warehouse'), group, _status(first)]
+                sheet.row([*identity, *stage_values, *rates, *pair_cells, *ids[1:]],
+                          'all' if not offset else 'body' if offset % 2 else 'even', formats, height=48)
             row_progress(progress, name, sheet.count - 16, row_count)
         sheet.table(SUMMARY_HEADERS, 16, f'AnalyticsOrders_{index}')
         names.append(name)

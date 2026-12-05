@@ -368,7 +368,7 @@ def order_report_exercise(app, win, root, *, reopen=False):
             if kind=='analysis':
                 assert book.sheetnames==['SKU种类','商品货值','商品数量']
                 sheet = book['商品数量']
-                assert (sheet['B17'].value, sheet['U17'].value, sheet['V17'].value, sheet['Q17'].value)==(head['number'],5,3,.6)
+                assert (sheet['B17'].value, sheet['AA17'].value, sheet['AB17'].value, sheet['W17'].value)==(head['number'],5,3,.6)
             else:
                 assert book.sheetnames==['SKU完整明细','淘汰品剔除明细']
                 assert (book['SKU完整明细']['A8'].value, book['SKU完整明细']['T8'].value)==(head['number'],.6)
