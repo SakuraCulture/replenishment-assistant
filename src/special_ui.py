@@ -72,6 +72,8 @@ class Editor(QDialog):
     def __init__(self,parent,original=None):
         super().__init__(parent)
         self.kind=parent.kind
+        self.daily_policy=self.kind=='policy' and (not original or original.get('execution')=='daily')
+        self.columns=('store','sku','target') if self.daily_policy else self.COLUMNS
         self.extra={}
         self.setWindowTitle('修订原主单' if original else '新建'+sp.KINDS[self.kind])
         self.resize(810,620)
@@ -92,9 +94,12 @@ class Editor(QDialog):
             ('供应商编码',self.supplier),('发布／修订依据',self.reason)):
             form.addRow(label,widget)
         layout.addLayout(form)
-        self.lines=QPlainTextEdit('store,sku,unit,target\n')
-        self.lines.setPlaceholderText('每行填写门店、商品编码、库存单位、数量。空门店表示全部已选门店。')
-        layout.addWidget(QLabel('货盘目标行（CSV，商品编码保留前导零）'))
+        self.lines=QPlainTextEdit(','.join(self.columns)+'\n')
+        self.columns_hint=('门店编码、商品编码、目标数量' if self.daily_policy
+                           else '门店编码、商品编码、库存单位、目标数量')
+        self.lines.setPlaceholderText('每行填写'+self.columns_hint+'。空门店表示全部已选门店。')
+        layout.addWidget(QLabel('货盘目标行（CSV，商品编码保留前导零）'
+                                 +(' · 数量按 SKU 最小单位填写，旧表不换算' if self.daily_policy else '')))
         layout.addWidget(self.lines)
         row=QHBoxLayout()
         button(row,'读取方案文件',self.load)
@@ -123,8 +128,8 @@ class Editor(QDialog):
                 if path.exists():raise ValueError('同名文件已存在，请重新选择')
             if path.suffix.lower()!='.csv':raise ValueError('请使用 .csv 文件名')
             with path.open('w',encoding='utf-8-sig',newline='') as f:
-                csv.writer(f).writerow(self.COLUMNS)
-            self.error.setText('已保存 '+str(path)+'。按列填门店编码、商品编码、库存单位、目标数量。编码按文本保存。')
+                csv.writer(f).writerow(self.columns)
+            self.error.setText('已保存 '+str(path)+'。按列填'+self.columns_hint+'。编码按文本保存。')
         except (OSError,ValueError) as exc:self.error.setText('模板未保存 · '+str(exc))
 
     def load_csv(self):
@@ -153,7 +158,7 @@ class Editor(QDialog):
         self.wh.setCurrentText(default['warehouse'])
         for key in ('account','shop','merchant','supplier'):
             getattr(self,key).setText(default[key])
-        columns=list(dict.fromkeys([*self.COLUMNS,*(k for r in data['lines'] for k in r)]))
+        columns=list(dict.fromkeys([*self.columns,*(k for r in data['lines'] for k in r)]))
         buf=io.StringIO(newline='')
         writer=csv.DictWriter(buf,columns)
         writer.writeheader()
@@ -175,6 +180,7 @@ class Editor(QDialog):
             self.value={**self.extra,'kind':self.kind,'title':self.name.text(),'scope':defaults,'lines':lines,
                         'stores':[s.strip() for s in self.stores.text().replace('，',',').split(',') if s.strip()],
                         'strategy':self.strategy.currentText(),'mode':self.mode.currentText(),'start':self.start.text(),'end':self.end.text()}
+            if self.daily_policy:self.value['execution']='daily'
             sp.normalize(self.value)
             sp.required(self.reason.text(),'发布或修订依据')
             self.accept()

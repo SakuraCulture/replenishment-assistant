@@ -25,6 +25,7 @@ def exercise(win,modal,evidence,click,shot,check,button):
             shot(dialog,'模板类型');dialog.accept()
         elif isinstance(dialog,ImportReview):
             shot(dialog,mode+'导入预览')
+            check(dialog.table.horizontalHeaderItem(4).text()=='供货仓','导入核对显示供货仓 '+mode)
             check(not any(r.get('error') for r in dialog.rows),mode+'全部识别')
             click(button(dialog,'加入所选行'))
         else:return False
@@ -55,11 +56,13 @@ def exercise(win,modal,evidence,click,shot,check,button):
         check(not edit.details and not edit.store_picker.checked,'保存或取消均不采用目标 '+mode)
         book=load_workbook(target)
         s=book.active
-        check(list(s.values)==[('门店编码','商品编码','库存单位',quantity_label(mode),'供货仓')],mode+'仅一行表头')
+        check(edit.default_unit is None and list(s.values)==[('门店编码','商品编码',quantity_label(mode),'供货仓')],
+              mode+'四列表头，无单位输入框')
         check(s.column_dimensions['A'].number_format==s.column_dimensions['B'].number_format=='@'
-              and len(s.data_validations.dataValidation)==2,mode+'文本编码、数量校验和供货仓选项')
-        s.append(['NS03','SAME','件',24,None])
-        s.append(['NS03','DAY45','件',18,'河北仓'])
+              and {v.type:str(v.sqref) for v in s.data_validations.dataValidation}==
+                  {'decimal':'C2:C1048576','list':'D2:D1048576'},mode+'编码为文本，C 列数量、D 列选仓')
+        s.append(['NS03','SAME',24,None])
+        s.append(['NS03','DAY45',18,'河北仓'])
         filled=evidence/(mode+'填表.xlsx')
         book.save(filled);book.close()
         if mode=='持有下限':
@@ -71,10 +74,21 @@ def exercise(win,modal,evidence,click,shot,check,button):
         for _ in range(3):click(edit.forward)
         shot(edit,mode+'发布前核对')
         items={r['sku']:r for _,r,reason in edit.review_rows if not reason}
+        check(edit.grid.horizontalHeaderItem(4).text()=='商品名称' and
+              all(not x.get('unit') for x in items.values()),mode+'按 SKU 读取，发布前展示商品名称')
         check(len(items)==2 and items['SAME']['auto_warehouse'] and items['SAME']['target']=='24'
               and not items['DAY45']['auto_warehouse'] and items['DAY45']['warehouse']=='河北仓'
               and items['DAY45']['target']=='18',mode+'数量保持24和18，自动仓和指定仓正确')
         edit.reject()
+    mode='兼容旧表'
+    edit=PolicyEditor(desk,catalog);edit.show();edit.name.setText(mode)
+    book=load_workbook(evidence/'固定新增填表.xlsx')
+    s=book.active;s.insert_cols(3);s['C1']='库存单位';s['C2']='箱'
+    book.save(evidence/'旧表含单位.xlsx');book.close()
+    import_file(edit,'导入门店执行明细',evidence/'旧表含单位.xlsx')
+    check(edit.details['NS03','SAME']['target']=='24' and edit.details['NS03','DAY45']['target']=='18'
+          and not any(x.get('unit') for x in edit.details.values()),'旧表单位写箱或留空均按 SKU 数量导入')
+    edit.reject()
     mode='纯商品'
     edit=PolicyEditor(desk,catalog)
     edit.show();edit.name.setText('纯商品验证');click(edit.forward)
@@ -91,11 +105,11 @@ def exercise(win,modal,evidence,click,shot,check,button):
     old=Editor(desk);old.show()
     save(old,'下载货盘 CSV 模板',folder/'政策单_旧货盘.csv')
     original=(folder/'政策单_旧货盘.csv').read_text('utf-8-sig')
-    check(original.strip()=='store,sku,unit,target','原货盘列名一致')
+    check(original.strip()=='store,sku,target','政策货盘 CSV 只需门店、SKU、目标量')
     filled=evidence/'旧货盘填表.csv'
-    filled.write_text(original+'NS03,SAME,件,12\n','utf-8-sig')
+    filled.write_text(original+'NS03,SAME,12\n','utf-8-sig')
     import_file(old,'导入货盘 CSV',filled)
-    check('NS03,SAME,件,12' in old.lines.toPlainText(),'旧 CSV 已读回')
+    check('NS03,SAME,12' in old.lines.toPlainText(),'三列货盘 CSV 已读回')
     shot(old,'旧货盘导入');old.reject()
     with sp.connection(desk.path) as db:
         check(not sp.exists(db) or db.execute('SELECT count(*) FROM special_plans').fetchone()[0]==0,

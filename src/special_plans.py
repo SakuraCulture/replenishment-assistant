@@ -173,7 +173,7 @@ def normalize(raw):
             line={**raw.get('scope',{}),**item,'store':store}
             line.update(currency=line.get('currency','CNY'),settlement=line.get('settlement','人民币现结'))
             for key in (*SCOPES,'sku','unit'):
-                if kind=='policy' and raw.get('execution')=='daily' and key in ('account','shop','merchant','supplier'):
+                if kind=='policy' and raw.get('execution')=='daily' and key in ('unit','account','shop','merchant','supplier'):
                     line[key]=(line.get(key) or '').strip()
                 else:line[key]=required(line.get(key),key)
             if line['warehouse'] not in WAREHOUSES or line['currency']!='CNY':
@@ -211,7 +211,8 @@ def normalize(raw):
     if kind=='policy' and raw.get('execution')=='daily':
         positive=[(r['store'],r['sku']) for r in lines if Decimal(r['target'])]
         if len(set(positive))!=len(positive):raise ValueError('同一政策下每店同款只能设置一个目标')
-        extra.update(execution='daily',additional=mode=='固定新增' and bool(raw.get('additional')))
+        extra.update(execution='daily',quantity_basis='sku_min',
+                     additional=mode=='固定新增' and bool(raw.get('additional')))
     return dict(**extra,kind=kind,title=required(raw.get('title'),'主单名称'),mode=mode,stores=stores,lines=lines,
                 start=start.isoformat(),end=end.isoformat(),strategy=strategy,k=k,maintain=bool(raw.get('maintain')),
                 require_confirmation=bool(raw.get('require_confirmation') or mode=='门店确认量'),

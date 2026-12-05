@@ -13,7 +13,13 @@ import work_repository as work
 
 PRODUCT_COLUMNS = ('商品编码', '商品名称')
 BINDINGS = {'聚水潭企业编码':'account','聚水潭店铺编码':'shop','翱象商家编码':'merchant','供应商编码':'supplier'}
-DETAIL_COLUMNS = ('门店编码', '商品编码', '库存单位')
+DETAIL_COLUMNS = ('门店编码', '商品编码')
+
+
+def detail_columns(mode, daily):
+    return (*DETAIL_COLUMNS, *(() if daily else ('库存单位',)), quantity_label(mode))
+
+
 ALIASES = {
     '商品编码': 'sku', '商品名称': 'name', '门店编码': 'store',
     '库存单位': 'unit', '供货仓': 'warehouse',
@@ -51,7 +57,7 @@ def _read(path):
         workbook.close()
 
 
-def read_import(path, *, detail, mode):
+def read_import(path, *, detail, mode, daily=True):
     rows = _read(path)
     try:
         first = next(rows, None)
@@ -61,12 +67,13 @@ def read_import(path, *, detail, mode):
         names = [ALIASES.get(h, h) for h in raw_headers]
         if any(count > 1 for name, count in Counter(names).items() if name):
             raise ValueError('表头含重复字段')
-        required = {'store', 'sku', 'unit', 'target'} if detail else {'sku'}
+        required = {'store', 'sku', 'target'} if detail else {'sku'}
+        if detail and not daily:required.add('unit')
         if not required.issubset(names):
-            display = (*DETAIL_COLUMNS, quantity_label(mode)) if detail else PRODUCT_COLUMNS[:1]
+            display = detail_columns(mode, daily) if detail else PRODUCT_COLUMNS[:1]
             raise ValueError('此入口需要字段：' + '、'.join(display))
-        if not detail and {'store', 'unit', 'target', 'warehouse', *BINDINGS.values()}.intersection(names):
-            raise ValueError('含门店、单位或数量的表请从「导入门店执行明细」进入')
+        if not detail and {'store', 'target', 'warehouse', *BINDINGS.values()}.intersection(names):
+            raise ValueError('含门店、供货仓或数量的表请从「导入门店执行明细」进入')
         if detail:
             source = raw_headers[names.index('target')]
             if source not in ('target', '目标数量', quantity_label(mode)):
@@ -83,7 +90,7 @@ def read_import(path, *, detail, mode):
                 item['sku'] = _cell_text(raw.get('sku'), '商品编码')
                 if detail:
                     item['store'] = _cell_text(raw.get('store'), '门店编码')
-                    item['unit'] = _cell_text(raw.get('unit'), '库存单位')
+                    if not daily:item['unit'] = _cell_text(raw.get('unit'), '库存单位')
                     item['target'] = text(number(raw.get('target'), quantity_label(mode)))
                     if raw.get('warehouse'):
                         item['warehouse'] = _cell_text(raw['warehouse'], '供货仓')
@@ -102,8 +109,8 @@ def read_import(path, *, detail, mode):
         rows.close()
 
 
-def template(path, *, detail, mode, daily=False):
-    fields = (*DETAIL_COLUMNS, quantity_label(mode), '供货仓') if detail else PRODUCT_COLUMNS
+def template(path, *, detail, mode, daily=True):
+    fields = (*detail_columns(mode, daily), '供货仓') if detail else PRODUCT_COLUMNS
     if detail and not daily:
         fields += tuple(BINDINGS)
     if Path(path).suffix.lower() == '.csv':
@@ -137,16 +144,19 @@ def template(path, *, detail, mode, daily=False):
             '任选款':'填写本款的持有门槛。每店任选款数在软件中设置。',
             '门店确认量':'填写可确认的上限。发布后还需门店确认。',
         }[mode]
-        quantity.error = '请填写非负数量，单位与库存单位一致。'
+        if daily:quantity.prompt = '按 SKU 最小单位填写。'+quantity.prompt
+        quantity.error = '请填写非负数量。'
         sheet.add_data_validation(quantity)
-        quantity.add('D2:D1048576')
+        code = sheet.cell(1, fields.index(quantity_label(mode))+1).column_letter
+        quantity.add(f'{code}2:{code}1048576')
         wh = DataValidation(type='list', formula1='"'+','.join(WAREHOUSES)+'"', allow_blank=True,
                             showErrorMessage=True, showInputMessage=True)
         wh.promptTitle = '供货仓可留空'
         wh.prompt = '留空跟随日常实际供货仓。指定仓请从下拉列表选择。' if daily else '可留空或选择指定仓。'
         wh.error = '请选择山东仓或河北仓，或留空。'
         sheet.add_data_validation(wh)
-        wh.add('E2:E1048576')
+        code = sheet.cell(1, fields.index('供货仓')+1).column_letter
+        wh.add(f'{code}2:{code}1048576')
     sheet.freeze_panes = 'A2'
     try:
         book.save(path)
@@ -171,7 +181,7 @@ def import_review(rows, *, detail, stores, products):
             choices = {tuple(i.get(k) for k in ('unit','target','warehouse',*BINDINGS.values())) for i in group}
             if len(choices) > 1:
                 for row in group:
-                    row['conflict'] = '同店同品数量、单位或仓有冲突，请选定原表行'
+                    row['conflict'] = '同店同款的目标或供货资料有冲突，请选定原表行'
             else:
                 for row in group[1:]:
                     row['duplicate'] = True
@@ -229,17 +239,15 @@ class Catalog:
 
     def target(self, row, scopes, *, daily=False):
         route, item = self.supply(row['store'], row['sku'], row.get('warehouse'))
+        if daily:
+            return {**row,'warehouse':route,'unit':'','auto_warehouse':not row.get('warehouse')}
         unit = item.get('商品单位')
         if row.get('unit') and unit and row['unit'] != unit:
             raise ValueError('库存单位与供货仓档案不一致')
         binding=self.shop_bindings.get((row['store'],route),{})
         fields={**scopes.get(route,{}),**binding,**row,'warehouse':route,'unit':row.get('unit') or unit}
-        if daily:
-            fields={**row,'warehouse':route,'unit':row.get('unit') or unit,
-                    'auto_warehouse':not row.get('warehouse')}
         for key, label in (('unit', '库存单位'), ('account', '聚水潭企业编码'), ('shop', '聚水潭店铺编码'),
                            ('merchant', '翱象商家编码'), ('supplier', '供应商编码')):
-            if daily and key!='unit':continue
             if not fields.get(key):
                 raise ValueError('缺少'+label)
         return fields

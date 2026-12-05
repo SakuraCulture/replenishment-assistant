@@ -265,8 +265,10 @@ class PolicyEditor(QDialog):
         form.addRow(self.explanation)
         self.quantity = field(form, '统一目标数量', QLineEdit('1'))
         self.quantity_caption = form.labelForField(self.quantity)
-        self.default_unit=field(form,'档案缺单位时采用',QLineEdit())
-        self.default_unit.setPlaceholderText('可填写统一库存单位，单位不一致时按款导入')
+        self.default_unit=None
+        if self.original and self.original.get('execution')!='daily':
+            self.default_unit=field(form,'档案缺单位时采用',QLineEdit())
+            self.legacy_goal_form=form
         self.k = field(form, '每店任选款数', QSpinBox())
         self.k.setRange(1, 30000)
         self.maintain = QCheckBox('持续维持到截止日')
@@ -303,8 +305,11 @@ class PolicyEditor(QDialog):
         if self.combined.isChecked() and mode=='固定新增':
             messages[mode]='政策期内新增数量可由日常补货抵扣。勾选额外补才在日常基准之上追加。'
         self.explanation.setText(messages[mode])
-        self.template_hint.setText('从第 2 行填写门店编码、商品编码、库存单位和「'+targets.quantity_label(mode)
-                                   +'」。编码保留为文本。'+('供货仓留空时跟随日常。' if self.combined.isChecked() else '')
+        daily=self.combined.isChecked()
+        if self.default_unit is not None:
+            self.legacy_goal_form.setRowVisible(self.default_unit,not daily)
+        self.template_hint.setText('从第 2 行填写'+'、'.join(targets.detail_columns(mode,daily))+'。编码保留为文本。'
+                                   +('数量按 SKU 最小单位填写，供货仓可留空。' if daily else '')
                                    +'只有商品编码时可在「选商品」下载纯商品模板。')
         caption = '统一'+targets.quantity_label(mode)
         self.quantity_caption.setText(caption)
@@ -466,7 +471,7 @@ class PolicyEditor(QDialog):
         self.review_note.setWordWrap(True)
         layout.addWidget(self.review_note)
         self.grid = named(QTableWidget(0, 7), '门店商品目标核对表')
-        self.grid.setHorizontalHeaderLabels(('采用', '门店', '商品编码', '供货仓', '单位', '目标数量', '核对结果'))
+        self.grid.setHorizontalHeaderLabels(('采用', '门店', '商品编码', '供货仓', '商品名称', '目标数量', '核对结果'))
         layout.addWidget(self.grid, 1)
         self.grid.itemChanged.connect(self.change_target)
         readable_table(self.grid)
@@ -518,10 +523,10 @@ class PolicyEditor(QDialog):
                                                '', '导入文件 (*.xlsx *.csv)')
         if not path:
             return
-        mode = self.mode.currentText()
+        mode, daily = self.mode.currentText(), self.combined.isChecked()
         def parse(source, progress, cancel):
             progress('核对表头、编码和数量')
-            return targets.read_import(source, detail=detail, mode=mode)
+            return targets.read_import(source, detail=detail, mode=mode,daily=daily)
         try:
             rows = run(self, parse, (path,), '读取导入文件')
             self.apply_import(rows, detail, path)
@@ -544,6 +549,7 @@ class PolicyEditor(QDialog):
                 self.apply_import(rows, False, '粘贴内容')
 
     def apply_import(self, rows, detail, source):
+        daily=self.combined.isChecked()
         targets.import_review(rows, detail=detail, stores=self.catalog.stores, products=self.catalog.products)
         comparisons = []
         compared = set()
@@ -554,7 +560,7 @@ class PolicyEditor(QDialog):
                     previous = self.details.get((row['store'], row['sku']), {})
                     if 'id' in previous and warehouse != previous['warehouse']:
                         raise ValueError('本行已发布，须保留原供货仓')
-                    if item.get('商品单位') and item['商品单位'] != row['unit']:
+                    if not daily and item.get('商品单位') and item['商品单位'] != row['unit']:
                         raise ValueError('库存单位与供货仓档案不一致')
                 except ValueError as exc:
                     row['error'] = str(exc)
@@ -562,7 +568,8 @@ class PolicyEditor(QDialog):
                 key = row['store'],row['sku']
                 previous = self.details.get(key)
                 if previous and not row.get('duplicate'):
-                    fields = ('unit', 'target', 'warehouse', *targets.BINDINGS.values())
+                    fields = ('target', 'warehouse', *targets.BINDINGS.values())
+                    if not daily:fields+=('unit',)
                     if all(row.get(field) == previous.get(field) for field in fields):
                         row['duplicate'] = True
                     else:
@@ -570,7 +577,7 @@ class PolicyEditor(QDialog):
                         if key not in compared:
                             comparisons.append({**previous,'previous':True,'conflict':'已采用的目标，保持原记录'})
                             compared.add(key)
-        dialog = ImportReview(self, source, rows+comparisons)
+        dialog = ImportReview(self, source, rows+comparisons, daily=daily, detail=detail)
         if not dialog.exec():
             return
         if detail:
@@ -630,6 +637,9 @@ class PolicyEditor(QDialog):
         scopes = {wh:{k:f.text().strip() for k,f in fields.items()} for wh,fields in self.scopes.items()}
         self.review_rows = []
         self.review_note.setText(f'已选 {len(shops)} 家门店 · 共 {len(rows)} 条候选目标。可调整单行数量或勾选范围。')
+        daily=self.combined.isChecked()
+        if daily:self.review_note.setText(self.review_note.text()+'数量按 SKU 最小单位计算。')
+        self.grid.setHorizontalHeaderItem(4, QTableWidgetItem('商品名称' if daily else '单位'))
         self.grid.setHorizontalHeaderItem(5, QTableWidgetItem(targets.quantity_label(self.mode.currentText())))
         with QSignalBlocker(self.grid):
             self.grid.setRowCount(len(rows))
@@ -642,7 +652,7 @@ class PolicyEditor(QDialog):
                 try:
                     if 'id' not in row:
                         row['source_row'] = row.get('source_row') or i+1
-                        if self.default_unit.text().strip() and not row.get('unit'):
+                        if not daily and self.default_unit is not None and self.default_unit.text().strip() and not row.get('unit'):
                             _,item=self.catalog.supply(row['store'],row['sku'],row.get('warehouse'))
                             if not item.get('商品单位'):row['unit']=self.default_unit.text().strip()
                         row = self.catalog.target(row, scopes, daily=self.combined.isChecked())
@@ -655,7 +665,9 @@ class PolicyEditor(QDialog):
                 tick.setData(Qt.ItemDataRole.AccessibleTextRole, '采用 '+ ' '.join(key))
                 self.grid.setItem(i, 0, tick)
                 wh='随日常' if row.get('auto_warehouse') else row.get('warehouse')
-                for j, value in enumerate((*key, wh, row.get('unit'), row['target'], reason or '可采用'),1):
+                item=self.catalog.products.get(key[1],{}).get(row.get('warehouse'),{})
+                description=item.get('商品名称') if daily else row.get('unit')
+                for j, value in enumerate((*key, wh, description, row['target'], reason or '可采用'),1):
                     item = QTableWidgetItem(str(value or ''))
                     if j != 5:
                         item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
@@ -702,7 +714,7 @@ class PolicyEditor(QDialog):
 
 
 class ImportReview(QDialog):
-    def __init__(self, parent, source, rows):
+    def __init__(self, parent, source, rows, *, daily=True, detail=True):
         super().__init__(parent)
         self.rows = rows
         self.chosen = []
@@ -713,7 +725,10 @@ class ImportReview(QDialog):
         counts = Counter('待核' if r.get('error') or r.get('conflict') else '重复' if r.get('duplicate') else '可加入' for r in rows)
         root.addWidget(QLabel(f'{source} · {len(rows)} 行 · 可加入 {counts["可加入"]} · 重复 {counts["重复"]} · 待核 {counts["待核"]}'))
         self.table = named(QTableWidget(len(rows), 7), '导入原表行核对')
-        self.table.setHorizontalHeaderLabels(('加入', '原表行', '门店', '商品', '库存单位', '目标数量', '原因'))
+        if daily and detail:
+            root.addWidget(QLabel('数量按 SKU 最小单位读取。旧表中的单位列不参与换算，请核对数量后加入。'))
+        self.table.setHorizontalHeaderLabels(('加入','原表行','门店','商品编码',
+                                              '供货仓' if daily else '库存单位','目标数量','原因'))
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         readable_table(self.table)
         for i, row in enumerate(rows):
@@ -725,7 +740,8 @@ class ImportReview(QDialog):
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
             self.table.setItem(i, 0, item)
             reason = row.get('error') or row.get('conflict') or ('重复行' if row.get('duplicate') else '可加入')
-            for j, value in enumerate((f'已采用 · {row["source_row"]}' if row.get('previous') else row['source_row'], row.get('store'), row.get('sku'), row.get('unit'), row.get('target'), reason),1):
+            warehouse='随日常' if row.get('auto_warehouse') else row.get('warehouse') or '随日常'
+            for j, value in enumerate((f'已采用 · {row["source_row"]}' if row.get('previous') else row['source_row'], row.get('store'), row.get('sku'), warehouse if daily else row.get('unit'), row.get('target'), reason),1):
                 self.table.setItem(i,j,QTableWidgetItem(str(value or '')))
         self.table.horizontalHeader().setStretchLastSection(True)
         root.addWidget(self.table, 1)

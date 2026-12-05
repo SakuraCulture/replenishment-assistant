@@ -97,6 +97,7 @@ def freeze(db,stores,day):
                   'extra' if body.get('additional') else 'increment')
             fields=('id','sku','warehouse','unit','source_row','strict','round_up','kit','auto_warehouse')
             result[s].append({**{k:line[k] for k in fields if k in line},
+                **({'quantity_basis':body['quantity_basis']} if 'quantity_basis' in body else {}),
                 **{k:body[k] for k in ('plan','title','mode','version','k','maintain','start','end')},
                 'kind':kind,'chosen':chosen,'reply':reply[0] if reply else 0,
                 'binding':[line[k] for k in ('merchant','account','shop','supplier','currency','settlement')],

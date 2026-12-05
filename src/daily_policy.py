@@ -63,8 +63,11 @@ def _target(line, d):
         raise ValueError('日常资料缺少商品或实际供货仓不符')
     if d.get('_source')!='资料匹配' or sem.exclusion_reason(d) or sem.issue_text(d):
         raise ValueError(sem.exclusion_reason(d) or sem.issue_text(d) or '商品准入待核')
-    if d.get('G')!=line['unit'] or not all(sem.numeric(d.get(k)) and d[k]>0 for k in ('BD','V')):
-        raise ValueError('库存单位、价格或出库单位待核')
+    # Frozen older policies still use their original contract until explicitly revised.
+    if line.get('quantity_basis')!='sku_min' and line.get('unit') and d.get('G')!=line['unit']:
+        raise ValueError('旧版政策规格与日常资料不符，请核对后修订政策')
+    if not all(sem.numeric(d.get(k)) and d[k]>0 for k in ('BD','V')):
+        raise ValueError('价格或出库箱规待核')
     if not all(sem.numeric(x) and x>=0 for x in (d.get('_candidate_qty'),sem.order_quantity(d))):
         raise ValueError('日常基准待核')
     target,used=dec(line['chosen']),dec(line['used'])

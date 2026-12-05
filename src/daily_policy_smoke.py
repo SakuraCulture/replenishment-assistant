@@ -14,7 +14,8 @@ SD,HB='山东仓','河北仓'
 def exercise(win,modal,report,evidence,click,wait,drop,shot,check,button,
              modes,import_file,run_calculation,capture,write):
     from special_ui import Desk
-    from policy_editor_ui import PolicyEditor
+    from policy_editor_ui import PolicyEditor,ImportReview
+    from PySide6.QtWidgets import QFileDialog
     from warehouse_execution import heads
     from openpyxl import load_workbook
     import order_identity
@@ -33,14 +34,32 @@ def exercise(win,modal,report,evidence,click,wait,drop,shot,check,button,
     def handle(d):
         title=d.windowTitle()
         if isinstance(d,PolicyEditor):
+            if d.property('checkingPolicy'):return False
+            d.setProperty('checkingPolicy',True)
             name,mode,store,sku,n,wh,extra=spec
             d.name.setText(name);d.mode.setCurrentText(mode)
             d.quantity.setText(str(n))
-            d.default_unit.setText('件')
+            check(d.default_unit is None,'按 SKU 最小单位录入 '+name)
             if extra:d.additional.click()
             shot(d,name)
-            click(d.forward);d.store_picker.select([store])
-            click(d.forward);d.product_picker.select([sku])
+            if name in ('增量目标24','持有下限18'):
+                target=evidence/(name+'导入.xlsx')
+                with patch.object(QFileDialog,'getSaveFileName',return_value=(str(target),'Excel (*.xlsx)')):
+                    click(button(d,'下载门店明细模板'))
+                book=load_workbook(target)
+                book.active.append([store,sku,n,None])
+                if name=='持有下限18':
+                    book.active['E1']='库存单位'
+                    book.active['E2']='箱'
+                book.save(target);book.close()
+                with patch.object(QFileDialog,'getOpenFileName',return_value=(str(target),'')):
+                    click(button(d,'导入门店执行明细'))
+                check(d.pages.currentIndex()==1 and d.details[(store,sku)]['target']==str(n),
+                      '按 SKU 原量导入 '+name)
+                click(d.forward)
+            else:
+                click(d.forward);d.store_picker.select([store])
+                click(d.forward);d.product_picker.select([sku])
             click(d.forward);d.start.setDateTime(QDateTime.currentDateTime().addDays(-1))
             click(d.forward)
             if d.pages.currentIndex()!=4:raise ValueError(d.error.text())
@@ -48,6 +67,9 @@ def exercise(win,modal,report,evidence,click,wait,drop,shot,check,button,
             click(d.forward)
             if not d.value:raise ValueError(d.error.text())
             check(d.value['lines'][0]['auto_warehouse'],'按店发布，按日常实际仓执行 '+name)
+        elif isinstance(d,ImportReview):
+            shot(d,'政策明细'+spec[0])
+            click(button(d,'加入所选行'))
         elif title in ('本轮政策核对','日常政策进度'):
             shot(d,title+marker[0]);d.reject()
         elif title=='确认本次库存分配':

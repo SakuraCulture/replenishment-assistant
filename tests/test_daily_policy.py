@@ -37,6 +37,18 @@ class Policy(unittest.TestCase):
         self.assertEqual(p.contribution(d),0)
         self.assertIsNone(d['_daily_policy']['leader'])
 
+    def test_sku_quantity_keeps_daily_carton_and_price_checks(self):
+        for unit in ('', '箱'):
+            r=target(14,quantity_basis='sku_min',unit=unit)
+            d=self.row(r)
+            self.assertEqual(d['G'],'件')
+            self.assertEqual(d['_daily_policy']['goal'],14)
+            self.assertEqual(sem.order_quantity(d),18)
+            self.assertEqual(p.contribution(d),2)
+            invalid=result(r)
+            invalid['rows'][0]['V']=0
+            self.assertTrue(p.apply(invalid)['daily_policy']['issues'])
+
     def test_previous_period_progress(self):
         self.assertEqual(sem.order_quantity(self.row(target(24,used='12'))),12)
         self.assertEqual(sem.order_quantity(self.row(target(12,'extra',used='6'))),18)
