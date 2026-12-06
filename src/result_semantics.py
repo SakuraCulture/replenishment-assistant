@@ -283,12 +283,20 @@ def net_demand_reason(d):
     return f'趋势后需求 {ap} ＋ 安全库存 {al} − 可用库存 {stock} − 在途库存 {inbound}，最低取 0'
 
 
-def explanation(d):
+def explanation(d, *, signed=False):
     recovery=extreme_recovery_reason(d)
     text=_execution_explanation(d) if recovery is None else recovery
     if d.get('_daily_policy'):
         from daily_policy import note
-        text=note(d)+' · '+text
+        # BM belongs to the pre-policy model. Keep it in the snapshot, but
+        # never present its "actual/final" quantity as the merged decision.
+        if text and text == d.get('BM') and not issue_text(d):
+            basis = [d.get('BL'),d.get('_qualification_reason')]
+            if (d.get('_audit') or {}).get('applied'):
+                basis.append('一箱例外')
+            text = '日常依据 '+ '、'.join(filter(None,basis)) if any(basis) else ''
+        summary=note(d, quantity_label='签发数量' if signed else '本轮安排')
+        text=' · '.join(filter(None,(summary,text)))
     selected=d.get('_meta',{}).get('new_product_source')
     if selected and selected['state']=='待核':
         return '；'.join(filter(None,[text,'新品身份待核：'+selected['reason']]))

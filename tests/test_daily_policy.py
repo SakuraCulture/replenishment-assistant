@@ -90,3 +90,39 @@ class Policy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'重复'):
             lifecycle_duplicates.find([dict(sku='A',quantity=18,source=dict(sheet=name))
                                        for name in ('政策单','往期新品')])
+
+    def test_note_uses_execution_quantity_and_keeps_model_snapshot(self):
+        for daily,model_note in [(0,'无需补货；实际补货0'),(18,'实际补货18'),
+                                 (6,'一箱例外；最终补货6个库存单位')]:
+            with self.subTest(daily=daily):
+                data=result(target(6,'extra'))
+                row=data['rows'][0]
+                row.update(AS=daily,BV=daily*2,_candidate_qty=daily,
+                           _candidate_amount=daily*2,BM=model_note,BL='历史动销')
+                self.assertEqual(sem.explanation(row,signed=True),model_note)
+                p.apply(data)
+                saved=copy.deepcopy(row)
+                for signed,label in [(True,'签发数量'),(False,'本轮安排')]:
+                    text=sem.explanation(row,signed=signed)
+                    self.assertTrue(text.startswith(f'{label} {daily+6} 件 ·'))
+                    self.assertIn(f'日常基准 {daily} · 政策净增 6',text)
+                    self.assertNotIn(model_note,text)
+                self.assertEqual(row,saved)
+
+    def test_note_respects_carton_budget_and_final_edits(self):
+        d=self.row(target(14))
+        text=sem.explanation(d,signed=True)
+        self.assertIn('签发数量 18 件',text)
+        self.assertIn('政策净增 2 · 箱规补齐 4',text)
+        d.update(_execution_qty=6, _preissue=dict(kind='manual',delta=-12,
+                 automatic_quantity=18,quantity=6,reason='门店调减'))
+        text=sem.explanation(d,signed=True)
+        self.assertTrue(text.startswith('签发数量 6 件 ·'))
+        self.assertIn('政策净增 0',text)
+        self.assertIn('门店调减',text)
+        self.assertNotIn('箱规补齐',text)
+        for limit,q,gain in ((24,12,0),(36,18,6)):
+            text=sem.explanation(self.row(target(24),budget=limit),signed=True)
+            self.assertIn(f'签发数量 {q} 件',text)
+            self.assertIn(f'政策净增 {gain}',text)
+        self.assertIn('日常覆盖政策',sem.explanation(self.row(target(6)),signed=True))

@@ -242,7 +242,7 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
                     height=product_name_height(d.get('D'))
                     if height is not None:
                         ws.row_dimensions[rn].height=height
-                append(values,rn,{17:sem.explanation(d)} if reason or qty==0 or d.get('_daily_policy') else None,
+                append(values,rn,{17:sem.explanation(d,signed=issued)} if reason or qty==0 or d.get('_daily_policy') else None,
                        edit_quantity=issued and actual and mode == export_settings.QUANTITY_ONLY,
                        edit_mark=issued and actual)
                 remaining-=len(headers)

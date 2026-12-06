@@ -27,7 +27,13 @@ def contribution(d, quantity=None):
     return max(Decimal(0), min(dec(q), dec(info['applied']), dec(info['goal']))-dec(info['daily']))
 
 
-def note(d):
+def _qty_text(value):
+    # Keep the precision of the saved quantity, including fractional SKUs.
+    text = format(dec(value), 'f')
+    return text.rstrip('0').rstrip('.') if '.' in text else text
+
+
+def note(d, *, quantity_label=None):
     info = d.get('_daily_policy')
     if not info:
         return ''
@@ -35,9 +41,18 @@ def note(d):
     q = dec(sem.order_quantity(d))
     primary = '政策主导' if extra else '日常覆盖政策' if q>=dec(info['goal']) else '日常主导'
     names = '、'.join(a['title']+('（主因）' if extra and a['plan']==info['leader'] else '') for a in info['targets'])
-    gap = max(0,dec(info['goal'])-q)
-    return (f"{primary} · 日常{info['daily']:g} · 增量{extra:g}"
-            + (f' · 尚差{gap:g}' if gap else '') + ' · '+names)
+    daily, goal = dec(info['daily']), dec(info['goal'])
+    parts = [primary, '日常基准 '+_qty_text(daily), '政策净增 '+_qty_text(extra)]
+    if quantity_label:
+        quantity = f"{quantity_label} {_qty_text(q)} {d.get('G') or ''}".rstrip()
+        parts.insert(0, quantity)
+    if info.get('leader'):
+        rounding = min(q, dec(info['applied'])) - max(goal, daily)
+        if rounding > 0:
+            parts.append('箱规补齐 '+_qty_text(rounding))
+    if q < goal:
+        parts.append('距政策目标尚差 '+_qty_text(goal-q))
+    return ' · '.join([*parts, names])
 
 
 def restore(result):

@@ -11,6 +11,32 @@ import policy_progress as pp
 SD,HB='山东仓','河北仓'
 
 
+def check_quantity_notes(win, click, shot, check, write):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+    def select(table,index):
+        table.scrollTo(index)
+        QApplication.processEvents()
+        QTest.mouseClick(table.viewport(),Qt.MouseButton.LeftButton,pos=table.visualRect(index).center())
+    click(win.nav[3])
+    select(win.overview,win.overview.model().index(win.overview_codes.index('NS03'),0))
+    win.mode.setCurrentText('全部商品')
+    shown={}
+    for sku,q,daily in [('SOLD',24,18),('DAY46',6,0),('DAY45',30,30)]:
+        idx=next(i for i,row in enumerate(win.model.rows) if row['E']==sku)
+        select(win.table,win.proxy.mapFromSource(win.model.index(idx,1)))
+        splitter=win.detail_panel.parentWidget()
+        splitter.setSizes([splitter.width()//2,splitter.width()//2])
+        QApplication.processEvents()
+        shown[sku]=win.details.toPlainText().split('常规资格判定')[0]
+        check(all(part in shown[sku] for part in (f'本轮安排 {q} 件',f'日常基准 {daily}',f'政策净增 {q-daily}'))
+              and '实际补货' not in shown[sku],sku+' 商品详情的日常基准、政策增量及本轮安排')
+        win.details.verticalScrollBar().setValue(0)
+        shot(win.detail_panel,'数量说明-'+sku)
+    write('商品数量说明.json',shown)
+
+
 def exercise(win,modal,report,evidence,click,wait,drop,shot,check,button,
              modes,import_file,run_calculation,capture,write):
     from special_ui import Desk
@@ -141,6 +167,7 @@ def exercise(win,modal,report,evidence,click,wait,drop,shot,check,button,
             actual=after[store]['rows'][sku]['quantity']
             check(actual==expected,f'{store} {sku} 预计{expected} 实际{actual}')
     check(win.results['NS02']['budget']['spent']==156,'河北日常用满156元，政策未挤占')
+    check_quantity_notes(win,click,shot,check,write)
     click(win.nav[3]);click(win.policy_review_btn);click(win.issue_btn)
     with sp.connection(path) as db:
         orders=sorted(heads(db),key=lambda h:(h['store']!='NS03',h['warehouse'],h['store']))
@@ -165,11 +192,15 @@ def exercise(win,modal,report,evidence,click,wait,drop,shot,check,button,
         seen=set()
         for s in b:
             if s.title==order_identity.SHEET:continue
-            for row in list(s.values)[1:]:
-                sku=row[4]
+            for row in list(s.rows)[1:]:
+                sku=row[4].value
                 if not sku:continue
                 if sku in seen:raise AssertionError('重复行 '+sku)
                 seen.add(sku)
+                if s.title=='政策单':
+                    cell=row[16]
+                    check(cell.comment and cell.comment.text.startswith(f'签发数量 {cell.value} 件 ·')
+                          and '实际补货' not in cell.comment.text,sku+' 签发批注与 Q 列一致')
         b.close()
     downstream(win,orders,files,evidence,modal,click,wait,shot,check,button,write,marker)
     desk.reload(ids['增量目标24']);desk.show();click(desk.preview_button);desk.reject()
