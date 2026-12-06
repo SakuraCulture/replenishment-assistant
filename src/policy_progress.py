@@ -54,8 +54,8 @@ def stages(db,head,links=None):
     return '签发',None
 
 
-def history(db,store,skip_day=None,*,plan=None,version=None,latest=False):
-    if not plans.exists(db,TABLE):return
+def history_heads(db,store,skip_day=None,*,plan=None,version=None,latest=False):
+    if not plans.exists(db,TABLE):return []
     stores=[store] if isinstance(store,str) else list(store)
     query="""SELECT l.oid,l.warehouse,l.revision,l.number,l.day,r.identity_digest,h.child_revision,l.store
         FROM daily_policy_orders l JOIN warehouse_execution_heads h
@@ -73,21 +73,30 @@ def history(db,store,skip_day=None,*,plan=None,version=None,latest=False):
     heads=[dict(zip(('oid','warehouse','revision','number','day','digest','child_revision','store'),r))
            for r in db.execute(query+' ORDER BY l.day,l.number',args)]
     if latest and heads:heads=[h for h in heads if h['day']==heads[-1]['day']]
+    return heads
+
+
+def head_events(db,h,links,*,plan=None,version=None):
+    status,values=stages(db,h,links)
+    for sku,info in signed(db,h).items():
+        value=info['signed'] if values is None else values.get(sku, None if status=='依据待核' else 0)
+        for a in info['targets']:
+            if plan is not None and a['plan']!=plan:continue
+            if version is not None and a['version']!=version:continue
+            amount=None
+            if value is not None:
+                amount=dec(value)
+                if a['kind']=='extra':
+                    amount=min(max(0,amount-dec(info['daily'])),dec(info['increment']))
+                amount=min(amount,dec(a['remaining']))
+            yield h,sku,a,status,value,amount,info
+
+
+def history(db,store,skip_day=None,*,plan=None,version=None,latest=False):
+    heads=history_heads(db,store,skip_day,plan=plan,version=version,latest=latest)
     links=purchase.bindings(db,heads)
     for h in heads:
-        status,values=stages(db,h,links)
-        for sku,info in signed(db,h).items():
-            value=info['signed'] if values is None else values.get(sku, None if status=='依据待核' else 0)
-            for a in info['targets']:
-                if plan is not None and a['plan']!=plan:continue
-                if version is not None and a['version']!=version:continue
-                amount=None
-                if value is not None:
-                    amount=dec(value)
-                    if a['kind']=='extra':
-                        amount=min(max(0,amount-dec(info['daily'])),dec(info['increment']))
-                    amount=min(amount,dec(a['remaining']))
-                yield h,sku,a,status,value,amount,info
+        yield from head_events(db,h,links,plan=plan,version=version)
 
 
 def freeze(db,stores,day):

@@ -48,7 +48,7 @@ def records(path,body,latest,progress=lambda _:None,cancel=None):
     return rows
 
 
-def current(body,events,issue=''):
+def snapshot(body,events,issue=''):
     by_id={}
     for row in events:by_id.setdefault(row['id'],[]).append(row)
     orders={}
@@ -72,11 +72,26 @@ def current(body,events,issue=''):
                        gap='待核' if unknown else '待计算',reason=issue or ('同款多张仓单待核' if matches else '无本轮签发依据'))
         row['_policy_round']=True
         rows.append(row)
+    completed=sum(orders.values())
+    done=bool(orders) and completed==len(orders) and not missing and not issue
     if issue:summary='进度待核 · '+issue
     elif events:
-        completed=sum(orders.values())
-        label='本轮分配完毕' if orders and completed==len(orders) and not missing else '本轮分配进度'
+        label='本轮分配完毕' if done else '本轮分配进度'
         summary=f'{events[0]["day"]} · {label} · 已关联有效 PO {completed}/{len(orders)} 张参与仓单'
         if missing:summary+=f' · {missing} 条目标无本轮有效记录'
     else:summary='当前版本尚无日常签发记录'
-    return rows,summary
+    active=[r for r in rows if r['gap']!='—']
+    unsigned=sum(r['gap']=='待计算' for r in active)
+    review=sum(r['gap']=='待核' or '待核' in r['round_state'] for r in active)
+    known=[r for r in active if r['gap'] not in ('待核','待计算') and '待核' not in r['round_state']]
+    covered=sum(dec(r['gap'])==0 for r in known)
+    stages={r.get('status','') for r in known}
+    stats=dict(day=events[0]['day'] if events else '', orders=len(orders),linked=completed,done=done,
+               targets=len(active),unsigned=unsigned,review=review,covered=covered,gaps=len(known)-covered,
+               provisional=any(r['round_state']!=DONE for r in known),
+               stage=next(iter(stages)) if len(stages)==1 else '',issue=issue)
+    return rows,summary,stats
+
+
+def current(body,events,issue=''):
+    return snapshot(body,events,issue)[:2]
