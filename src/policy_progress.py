@@ -5,6 +5,7 @@ import json
 
 import special_plans as plans
 import result_semantics as sem
+import policy_purchase as purchase
 from daily_policy import dec, contribution
 from work_repository import Conflict, dumps
 
@@ -21,16 +22,20 @@ def signed(db, head):
     return body
 
 
-def stages(db,head):
-    """Newest valid evidence replaces earlier quantities for the same order."""
+def stages(db,head,links=None):
+    """A verified PO fixes this round's quantities. Receipts are separate facts."""
     import order_lifecycle as lc
     import jst_order_store as jst
     route,docs=lc.read_documents(db,head)
     view=lc.snapshot_state(head,route,docs,None)
+    head['policy_received']=view['health'].get('receipt',False)
+    if links is None:links=purchase.bindings(db,[head])
+    final=purchase.resolve(db,head,links.get(head['number']),docs.get('payment'),view['health'].get('payment'))
+    if final:return final
     from lifecycle_rules import basis_token
     upstream=[k for k in ('return','operations') if k in route]
     tokens={k:basis_token(docs.get(k)) for k in upstream}
-    for stage,title in (('receipt','实收'),(lc.JST_ORDER,'下单'),('payment','付款'),
+    for stage,title in (('payment','付款'),(lc.JST_ORDER,'下单'),
                         ('allocation','实配'),('operations','运营'),('return','回传')):
         if stage=='allocation':
             gid=jst.active(db,head)
@@ -49,20 +54,33 @@ def stages(db,head):
     return '签发',None
 
 
-def history(db,store,skip_day=None):
+def history(db,store,skip_day=None,*,plan=None,version=None,latest=False):
     if not plans.exists(db,TABLE):return
-    query="""SELECT l.oid,l.warehouse,l.revision,l.number,l.day,r.identity_digest,h.child_revision
+    stores=[store] if isinstance(store,str) else list(store)
+    query="""SELECT l.oid,l.warehouse,l.revision,l.number,l.day,r.identity_digest,h.child_revision,l.store
         FROM daily_policy_orders l JOIN warehouse_execution_heads h
         ON h.oid=l.oid AND h.warehouse=l.warehouse AND h.source_revision=l.revision
         JOIN warehouse_execution_revisions r ON r.oid=l.oid AND r.warehouse=l.warehouse AND r.source_revision=l.revision
-        WHERE l.store=? AND h.state='active' ORDER BY l.day,l.number"""
-    for oid,wh,rev,num,day,digest,child in db.execute(query,(store,)):
-        if day==skip_day:continue
-        h=dict(oid=oid,warehouse=wh,revision=rev,number=num,day=day,store=store,digest=digest,child_revision=child)
-        status,values=stages(db,h)
+        WHERE l.store IN (SELECT value FROM json_each(?)) AND h.state='active'"""
+    args=[json.dumps(stores)]
+    if skip_day is not None:query+=' AND l.day<>?';args.append(skip_day)
+    if plan is not None:
+        query+=""" AND EXISTS(SELECT 1 FROM json_each(l.body) s, json_each(s.value,'$.targets') a
+                  WHERE json_extract(a.value,'$.plan')=?"""
+        args.append(plan)
+        if version is not None:query+=" AND json_extract(a.value,'$.version')=?";args.append(version)
+        query+=")"
+    heads=[dict(zip(('oid','warehouse','revision','number','day','digest','child_revision','store'),r))
+           for r in db.execute(query+' ORDER BY l.day,l.number',args)]
+    if latest and heads:heads=[h for h in heads if h['day']==heads[-1]['day']]
+    links=purchase.bindings(db,heads)
+    for h in heads:
+        status,values=stages(db,h,links)
         for sku,info in signed(db,h).items():
             value=info['signed'] if values is None else values.get(sku, None if status=='依据待核' else 0)
             for a in info['targets']:
+                if plan is not None and a['plan']!=plan:continue
+                if version is not None and a['version']!=version:continue
                 amount=None
                 if value is not None:
                     amount=dec(value)
@@ -108,27 +126,29 @@ def freeze(db,stores,day):
                 'binding':[line[k] for k in ('merchant','account','shop','supplier','currency','settlement')],
                 'hold':'等待门店确认' if body['require_confirmation'] and not reply else '',
                 'used':'0','pending':False,'reached':False})
+    groups=defaultdict(list)
     for store,targets in result.items():
-        groups=defaultdict(list)
-        for a in targets:groups[a['sku']].append(a)
-        for h,sku,old,status,value,amount,_ in history(db,store,day):
-            for a in groups[sku]:
-                if a['kind']=='holding' and status!='实收' and (value is None or dec(value)>0):
-                    a['pending']=True
-                if old['plan']!=a['plan'] or old['id']!=a['id']:continue
-                if old['kind']!=a['kind'] or old['unit']!=a['unit'] or (not a.get('auto_warehouse') and old['warehouse']!=a['warehouse']):
-                    a['hold']='旧轮次目标类型、单位或归属变更，需核对原单'
-                elif amount is None:
-                    a['hold']='原单 '+h['number']+' 依据待核'
-                elif a['kind']=='holding':
-                    if old.get('observed') is not None:
-                        held=dec(old['observed'])+(amount if status=='实收' else 0)
-                        if held>=dec(a['chosen']):a['reached']=True
-                else:
-                    a['used']=str(dec(a['used'])+amount)
-        for items in groups.values():
-            if len({x['warehouse'] for x in items if not x.get('auto_warehouse')})>1:
-                for x in items:x['hold']='同店同款指定仓冲突'
+        for a in targets:groups[store,a['sku']].append(a)
+    for h,sku,old,status,value,amount,_ in history(db,result,day):
+        for a in groups.get((h['store'],sku),()):
+            # An outstanding order may already be counted in the new stock sample.
+            # Guard double ordering independently of the previous round's PO credit.
+            if a['kind']=='holding' and not h['policy_received'] and (value is None or dec(value)>0):
+                a['pending']=True
+            if old['plan']!=a['plan'] or old['id']!=a['id']:continue
+            if old['kind']!=a['kind'] or old['unit']!=a['unit'] or (not a.get('auto_warehouse') and old['warehouse']!=a['warehouse']):
+                a['hold']='旧轮次目标类型、单位或归属变更，需核对原单'
+            elif amount is None:
+                a['hold']='原单 '+h['number']+' 依据待核'
+            elif a['kind']=='holding':
+                if old.get('observed') is not None:
+                    held=dec(old['observed'])+(amount if status==purchase.DONE else 0)
+                    if held>=dec(a['chosen']):a['reached']=True
+            else:
+                a['used']=str(dec(a['used'])+amount)
+    for items in groups.values():
+        if len({x['warehouse'] for x in items if not x.get('auto_warehouse')})>1:
+            for x in items:x['hold']='同店同款指定仓冲突'
     return dict(result)
 
 

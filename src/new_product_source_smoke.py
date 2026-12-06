@@ -24,7 +24,7 @@ STORES = ('NS01','NS02','NS03')
 def start_smoke(app, win, args):
     root = Path(args[0]).resolve()
     phase = args[1]
-    if (phase not in ('prepare','resume','policy','policy-resume','policy-templates','turnover','turnover-cache') or Path(app.data_root).resolve() != root/'settings'
+    if (phase not in ('prepare','resume','policy','policy-resume','policy-templates','policy-po','turnover','turnover-cache') or Path(app.data_root).resolve() != root/'settings'
             or win.work_repository.path.resolve() != root/'settings/workbench.sqlite3'
             or json.loads((root/'synthetic.json').read_text('utf8')) != {'synthetic':True,'live_platform':False}
             or os.environ.get('REPLENISHMENT_TEST_RESOURCE_TOKEN') != 'only-local-newsource-r30'):

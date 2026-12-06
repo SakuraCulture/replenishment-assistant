@@ -30,20 +30,13 @@ def calculated(host):
 
 
 def progress(host,body):
-    import policy_progress as pp
-    rows=[]
-    with pp.plans.connection(host.path) as db:
-        for store in body['stores']:
-            for h,sku,a,status,q,credit,info in pp.history(db,store):
-                if a['plan']!=body['plan']:continue
-                gain=min(max(0,dec(q)-dec(info['daily'])),dec(info['increment'])) if q is not None else None
-                main=info['leader']==a['plan']
-                rows.append([h['number'],sku,'V'+str(a['version']),status,info['daily'],info['signed'],
-                             q if q is not None else '待核',str(credit) if credit is not None else '待核',
-                             str(gain) if main and gain is not None else '—',
-                             '待核' if gain is None else '日常' if not gain else '主因' if main else '共同覆盖',
-                             a.get('goal_type',a['mode']),a['chosen'],a.get('store_name',store),a.get('name',sku)])
-    review_rows(host,'日常政策进度',('补货单号','SKU','政策版本','最新阶段','日常','签发','当前量','本条覆盖','净增','归因',
-                '目标类型','目标量','门店名称','商品名称'),
-                rows,body['title']+' · 各政策覆盖不可相加。未实收的数量为在办量。签发前请在补货结果查看「本轮政策核对」。','',
-                widths=(293,130,85,88,65,65,72,85,70,96,100,85,175,196))
+    from business_ui import run
+    from policy_round import FIELDS,records
+    rows=run(host,records,(host.path,body,False),'读取日常政策进度')
+    keys=('day','version','store_name','name','goal_type','need','credit','gap','status','round_state','po',
+          'platform','warehouse','number','sku','store','target','observed','daily','signed','quantity','gain','cause','reason')
+    headers=dict(FIELDS)
+    review_rows(host,'日常政策进度',[headers[k] for k in keys],[[r[k] for k in keys] for r in rows],
+                body['title']+' · 每张原仓单只计最新阶段。有效 PO 已关联即分配完毕，实收不改变本轮差额。'
+                '不同政策的覆盖不可相加。','',
+                widths=(105,68,142,160,84,92,69,77,95,108,190,85,80,250,156,138,65,104,75,66,76,79,85,200))

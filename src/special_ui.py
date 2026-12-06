@@ -272,6 +272,10 @@ class Desk(QDialog):
             toolbar.addWidget(QLabel('每包款数'))
             toolbar.addWidget(self.limit)
         p.addLayout(toolbar)
+        self.round_note=QLabel()
+        self.round_note.setWordWrap(True)
+        self.round_note.hide()
+        p.addWidget(self.round_note)
         self.review_fields=(('store','门店'),('warehouse','仓'),('sku','SKU'),('target','目标'),
                             ('observed','当前持有'),('demand','可新下'),('quantity','本轮'),('hint','待办原因'),
                             ('advice_time','门店资料时间'),('chosen','确认量'),('claimed','已占或已收'),
@@ -365,7 +369,7 @@ class Desk(QDialog):
         self.policy_group.setAccessibleName('待办分组方式')
         options.addWidget(self.policy_group)
         button(options,'继续处理',self.open_policy)
-        button(options,'查看轮次与单据',lambda:self.tabs.setCurrentIndex(1))
+        button(options,'查看轮次与单据',self.policy_documents)
         layout.addLayout(options)
         self.policy_list=table(['政策','版本','有效期（北京时间）','目标方式','状态','门店数','目标行'])
         self.policy_list.setAccessibleName('政策及门店待办列表')
@@ -388,8 +392,8 @@ class Desk(QDialog):
     def draw_policy_list(self):
         term=self.policy_search.text().strip().casefold()
         stores=self.policy_group.currentIndex()==1
-        headings=(['门店','编码','相关政策','执行中','未到时段','已到期','目标行'] if stores
-                  else ['政策','版本','有效期（北京时间）','目标方式','状态','门店数','目标行'])
+        headings=(['门店','编码','相关政策','有效期内','未到时段','已到期','目标行'] if stores
+                  else ['政策','版本','有效期（北京时间）','目标方式','时段状态','门店数','目标行'])
         self.policy_list.setHorizontalHeaderLabels(headings)
         data=self.store_entries if stores else self.policy_entries
         self.pending_rows=[(keys,row) for keys,row,search in data if term in search]
@@ -424,6 +428,12 @@ class Desk(QDialog):
             self.plans.setCurrentIndex(self.plans.findData(key))
             self.tabs.setCurrentIndex(0)
             self.preview_button.setFocus()
+            return key
+
+    def policy_documents(self):
+        if not self.open_policy():return
+        if self.round_note.isHidden():self.tabs.setCurrentIndex(1)
+        else:self.preview()
 
     def select_policy(self,key):
         index=self.plans.findData(key)
@@ -451,9 +461,10 @@ class Desk(QDialog):
             fill(self.rows,[self.preview_values(r) for r in rows[:200]])
 
     def preview_values(self,row):
+        if row.get('_policy_round'):
+            from policy_round import FIELDS
+            return [row.get(k,'—') for k,_ in FIELDS]
         if row.get('auto_warehouse'):row={**row,'warehouse':'随日常'}
-        if row.get('goal_type') and self.kind=='policy' and not self.legacy_policy:
-            return [row.get(k) or '' for k in ('store_name','store','name','sku','goal_type','target','warehouse')]
         hint=row.get('reason') or ('可执行' if row.get('window_open') else '等待有效时段' if 'quantity' in row else '')
         if self.kind=='policy' and not self.legacy_policy:
             return [hint if k=='hint' else row.get(k) for k,_ in self.review_fields]
@@ -470,7 +481,7 @@ class Desk(QDialog):
 
     def draw_preview_page(self):
         term=self.preview_search.text().casefold().strip()
-        filtered=[row for row in self.preview_rows if term in ' '.join(str(row.get(k) or '') for k in ('store_name','store','warehouse','sku','name','goal_type','reason')).casefold()]
+        filtered=[row for row in self.preview_rows if term in ' '.join(str(row.get(k) or '') for k in ('store_name','store','warehouse','sku','name','goal_type','reason','number','po','round_state','status')).casefold()]
         offset=self.preview_page*100
         self.page_rows=filtered[offset:offset+100]
         fill(self.rows,[self.preview_values(row) for row in self.page_rows])
@@ -573,7 +584,7 @@ class Desk(QDialog):
         with sp.connection(self.path) as db:
             for key,title,version in data:
                 body=sp.read(db,key,version)
-                status='已到期' if current>=sp.instant(body['end']) else '未到时段' if current<sp.instant(body['start']) else '执行中'
+                status='已到期' if current>=sp.instant(body['end']) else '未到时段' if current<sp.instant(body['start']) else '有效期内'
                 row=(title,f'V{version}',f'{body["start"][:16]} 至 {body["end"][:16]}',body['mode'],status,len(body['stores']),len(body['lines']))
                 search=' '.join([title,key,*body['stores'],*(names.get(code,{}).get('name','') for code in body['stores'])])
                 entries.append(((key,),row,search.casefold()))
@@ -588,13 +599,14 @@ class Desk(QDialog):
         for code,policies in sorted(groups.items()):
             name=names.get(code,{}).get('name') or code
             statuses=[entry[2] for entry in policies]
-            row=(name,code,len(policies),statuses.count('执行中'),statuses.count('未到时段'),statuses.count('已到期'),sum(entry[3] for entry in policies))
+            row=(name,code,len(policies),statuses.count('有效期内'),statuses.count('未到时段'),statuses.count('已到期'),sum(entry[3] for entry in policies))
             self.store_entries.append((tuple(p[0] for p in policies),row,' '.join([code,name,*(p[1] for p in policies)]).casefold()))
         self.draw_policy_list()
         self.policy_note.setText('按门店查找相关政策，继续处理原有轮次。' if entries else '还没有政策单。可新建政策，或导入旧方案与货盘。')
 
     def refresh(self,*args):
         self.view=None
+        self.round_note.hide()
         self.packages=[]
         self.orders.setRowCount(0)
         self.rows.setRowCount(0)
@@ -642,13 +654,24 @@ class Desk(QDialog):
                     data[-1].append(next_action)
             fill(self.orders,data)
             if self.kind=='policy':
+                lines=body['lines']
                 if not self.legacy_policy:
-                    fields=(('门店名称','门店编码','商品名称','商品编码','目标类型','目标数量','供货仓')
-                            if body['mode']==sp.LINE_PLAN else tuple(t for _,t in self.review_fields))
+                    fields=tuple(t for _,t in self.review_fields)
+                    if body.get('execution')=='daily':
+                        import policy_round
+                        from business_ui import run
+                        fields=tuple(t for _,t in policy_round.FIELDS)
+                        try:
+                            events=run(self,policy_round.records,(self.path,body,True),'核对本轮分配') if sp.exists(db,'daily_policy_orders') else []
+                            lines,summary=policy_round.current(body,events)
+                        except Exception as exc:
+                            lines,summary=policy_round.current(body,[],str(exc) or '请刷新工作台')
+                        self.round_note.setText(summary+'\n关联前按最新阶段暂计差额。核对并关联 PO 即分配完毕，待提交也算。差额按采购数量算，实收单独登记。')
+                        self.round_note.show()
                     self.rows.setColumnCount(len(fields))
                     self.rows.setHorizontalHeaderLabels(fields)
                     self.rows.reading_controller.schedule()
-                self.render_preview_rows(body['lines'])
+                self.render_preview_rows(lines)
             else:
                 fill(self.rows,[[r['source_row'],r['store'],r['warehouse'],r['sku'],r['target']] for r in body['lines'][:200]])
             suffix='目标明细可筛选和翻页。' if self.kind=='policy' else '列表显示前 200 个目标行，逐行导出含全量。'
@@ -662,7 +685,8 @@ class Desk(QDialog):
                 for b in (self.claim_button,self.schedule_button,self.scope_button,self.refresh_selected,self.resume_selected):
                     b.setVisible(not daily)
                 if daily:
-                    self.status.setText(('已启用' if self.on.isChecked() else '未启用')+' · V'+str(body['version'])+' · 随日常补货计算、签发及下单。预算和库存先保日常。')
+                    self.status.setText(('已启用' if self.on.isChecked() else '未启用')+' · '+body['title']+
+                        ' · V'+str(body['version'])+' · '+(summary if not self.legacy_policy else '随日常补货执行'))
             if data:self.orders.selectRow(0)
 
     def toggle(self,checked):

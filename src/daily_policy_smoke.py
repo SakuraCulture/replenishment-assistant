@@ -124,6 +124,37 @@ def exercise(win,modal,report,evidence,click,wait,drop,shot,check,button,
         else:return False
         return True
     modal['handler']=handle
+    if report['phase']=='policy-po':
+        import json
+        from datetime import date,timedelta
+        from policy_round import FIELDS
+        expected=json.loads((evidence.parent/'expected.json').read_text('utf8'))
+        desk=Desk(win,'policy')
+        desk.show()
+        i=desk.plans.findText('增量目标24 · V1')
+        check(i>=0,'读取已有政策')
+        desk.plans.setCurrentIndex(i)
+        desk.tabs.setCurrentIndex(0)
+        click(button(desk,'刷新工作台'))
+        shot(desk,'目标与差额')
+        check(expected['summary'] in desk.round_note.text(),desk.round_note.text())
+        actual={}
+        for i in range(desk.rows.rowCount()):
+            row={key:desk.rows.item(i,j).text() for j,(key,_) in enumerate(FIELDS)}
+            actual[row['store']]=row
+        check(set(actual)==set(expected['rows']),'逐店明细完整')
+        for store,fields in expected['rows'].items():
+            for key,value in fields.items():
+                check(actual[store][key]==value,f'{store} {key} 预期 {value} 实测 {actual[store][key]}')
+        with sp.connection(path) as db:
+            next_day=(date.fromisoformat(win.job_day)+timedelta(days=1)).isoformat()
+            used=next(r for r in pp.freeze(db,['NS03'],next_day)['NS03'] if r['title']=='增量目标24')
+            check(bool(used['hold']) if expected['used'] is None else dec(used['used'])==expected['used'],
+                  '下一业务日新增目标扣减 '+str(used['used'])+' '+used['hold'])
+        write('逐店进度.json',actual)
+        click(desk.preview_button)
+        desk.reject()
+        return
     if report['phase']=='policy-resume':
         from datetime import date, timedelta
         import json
