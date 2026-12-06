@@ -17,7 +17,7 @@ def calculated(host):
             q=sem.order_quantity(d)
             gain=contribution(d)
             main=info['targets'][0]['title'] if gain else '日常'
-            targets=' / '.join(a['title']+' '+format(a['goal'],'g') for a in info['targets'])
+            targets=' / '.join(a['title']+' · '+a.get('goal_type',a['mode'])+' → '+format(a['goal'],'g') for a in info['targets'])
             issues=warnings.pop((d['AU'],d['E']),[])
             status=' / '.join(issues) if issues else '未足' if q<info['goal'] else '本轮可覆盖'
             rows.append([store,d['AU'],d['E'],info['daily'],info['base'],q,str(gain),main,targets,status])
@@ -41,7 +41,9 @@ def progress(host,body):
                 rows.append([h['number'],sku,'V'+str(a['version']),status,info['daily'],info['signed'],
                              q if q is not None else '待核',str(credit) if credit is not None else '待核',
                              str(gain) if main and gain is not None else '—',
-                             '待核' if gain is None else '日常' if not gain else '主因' if main else '共同覆盖'])
-    review_rows(host,'日常政策进度',('补货单号','SKU','政策版本','最新阶段','日常','签发','当前量','本条覆盖','净增','归因'),
+                             '待核' if gain is None else '日常' if not gain else '主因' if main else '共同覆盖',
+                             a.get('goal_type',a['mode']),a['chosen'],a.get('store_name',store),a.get('name',sku)])
+    review_rows(host,'日常政策进度',('补货单号','SKU','政策版本','最新阶段','日常','签发','当前量','本条覆盖','净增','归因',
+                '目标类型','目标量','门店名称','商品名称'),
                 rows,body['title']+' · 各政策覆盖不可相加。未实收的数量为在办量。签发前请在补货结果查看「本轮政策核对」。','',
-                widths=(293,130,85,88,65,65,72,85,70,96))
+                widths=(293,130,85,88,65,65,72,85,70,96,100,85,175,196))

@@ -93,12 +93,17 @@ def freeze(db,stores,day):
             reply=replies.get(s)
             chosen=reply[1].get(line['id'],'0') if reply else line['target']
             if not dec(chosen):continue
-            kind=('holding' if body['mode'] in ('持有下限','任选款') else
+            per_line=body['mode']==plans.LINE_PLAN
+            kind=(plans.LINE_KINDS[line['goal_type']] if per_line else
+                  'holding' if body['mode'] in ('持有下限','任选款') else
                   'extra' if body.get('additional') else 'increment')
             fields=('id','sku','warehouse','unit','source_row','strict','round_up','kit','auto_warehouse')
             result[s].append({**{k:line[k] for k in fields if k in line},
                 **({'quantity_basis':body['quantity_basis']} if 'quantity_basis' in body else {}),
                 **{k:body[k] for k in ('plan','title','mode','version','k','maintain','start','end')},
+                **({'mode':'持有下限' if kind=='holding' else '固定新增',
+                    'maintain':kind=='holding','goal_type':line['goal_type'],
+                    'store_name':line.get('store_name',''),'name':line.get('name','')} if per_line else {}),
                 'kind':kind,'chosen':chosen,'reply':reply[0] if reply else 0,
                 'binding':[line[k] for k in ('merchant','account','shop','supplier','currency','settlement')],
                 'hold':'等待门店确认' if body['require_confirmation'] and not reply else '',

@@ -243,7 +243,7 @@ class Desk(QDialog):
             if not legacy_policy:
                 button(imports,'下载政策导入模板',self.policy_template)
             button(imports,'导入旧方案或货盘',lambda:self.edit(False,legacy=True))
-            button(imports,'安排本轮',self.choose_policy_scope)
+            self.scope_button=button(imports,'安排本轮',self.choose_policy_scope)
             if not legacy_policy:
                 button(imports,'定时分配记录',self.timed_records)
             imports.addStretch()
@@ -253,7 +253,7 @@ class Desk(QDialog):
         page=QWidget()
         p=QVBoxLayout(page)
         toolbar=QHBoxLayout()
-        button(toolbar,'门店确认',self.confirm)
+        self.confirm_button=button(toolbar,'门店确认',self.confirm)
         if kind=='opening' or legacy_policy:
             button(toolbar,'登记门店快照',self.observe)
         button(toolbar,'采用仓资料',self.stock)
@@ -291,8 +291,8 @@ class Desk(QDialog):
             self.preview_search.setAccessibleName('搜索本轮目标明细')
             self.preview_search.textChanged.connect(self.reset_preview_page)
             options.addWidget(self.preview_search,1)
-            button(options,'刷新选中门店并重算',lambda:self.preview_selected(refresh=True))
-            button(options,'继续选中门店取数',self.preview_selected)
+            self.refresh_selected=button(options,'刷新选中门店并重算',lambda:self.preview_selected(refresh=True))
+            self.resume_selected=button(options,'继续选中门店取数',self.preview_selected)
             button(options,'查看关联政策',self.related_policy)
             button(options,'核对仓库存占用',self.stock_inclusion)
             p.addLayout(options)
@@ -452,6 +452,8 @@ class Desk(QDialog):
 
     def preview_values(self,row):
         if row.get('auto_warehouse'):row={**row,'warehouse':'随日常'}
+        if row.get('goal_type') and self.kind=='policy' and not self.legacy_policy:
+            return [row.get(k) or '' for k in ('store_name','store','name','sku','goal_type','target','warehouse')]
         hint=row.get('reason') or ('可执行' if row.get('window_open') else '等待有效时段' if 'quantity' in row else '')
         if self.kind=='policy' and not self.legacy_policy:
             return [hint if k=='hint' else row.get(k) for k,_ in self.review_fields]
@@ -468,7 +470,7 @@ class Desk(QDialog):
 
     def draw_preview_page(self):
         term=self.preview_search.text().casefold().strip()
-        filtered=[row for row in self.preview_rows if term in ' '.join(str(row.get(k) or '') for k in ('store','warehouse','sku','name','reason')).casefold()]
+        filtered=[row for row in self.preview_rows if term in ' '.join(str(row.get(k) or '') for k in ('store_name','store','warehouse','sku','name','goal_type','reason')).casefold()]
         offset=self.preview_page*100
         self.page_rows=filtered[offset:offset+100]
         fill(self.rows,[self.preview_values(row) for row in self.page_rows])
@@ -640,6 +642,12 @@ class Desk(QDialog):
                     data[-1].append(next_action)
             fill(self.orders,data)
             if self.kind=='policy':
+                if not self.legacy_policy:
+                    fields=(('门店名称','门店编码','商品名称','商品编码','目标类型','目标数量','供货仓')
+                            if body['mode']==sp.LINE_PLAN else tuple(t for _,t in self.review_fields))
+                    self.rows.setColumnCount(len(fields))
+                    self.rows.setHorizontalHeaderLabels(fields)
+                    self.rows.reading_controller.schedule()
                 self.render_preview_rows(body['lines'])
             else:
                 fill(self.rows,[[r['source_row'],r['store'],r['warehouse'],r['sku'],r['target']] for r in body['lines'][:200]])
@@ -647,9 +655,12 @@ class Desk(QDialog):
             self.status.setText(f"主单 {key} · V{body['version']} · {len(body['lines'])} 个目标行 · {len(data)} 张仓单。"+suffix)
             if self.kind=='policy':
                 daily=body.get('execution')=='daily'
+                self.confirm_button.setVisible(body['mode']!=sp.LINE_PLAN)
                 self.preview_button.setText('查看日常政策进度' if daily else '预览本轮' if self.legacy_policy else '计算或继续本轮')
                 self.claim_button.setEnabled(not daily)
                 self.schedule_button.setEnabled(not daily)
+                for b in (self.claim_button,self.schedule_button,self.scope_button,self.refresh_selected,self.resume_selected):
+                    b.setVisible(not daily)
                 if daily:
                     self.status.setText(('已启用' if self.on.isChecked() else '未启用')+' · V'+str(body['version'])+' · 随日常补货计算、签发及下单。预算和库存先保日常。')
             if data:self.orders.selectRow(0)
@@ -662,24 +673,25 @@ class Desk(QDialog):
 
     def policy_template(self):
         from policy_editor_ui import download_template
-        from policy_targets import quantity_label
-        options={mode+' · 门店明细（'+quantity_label(mode)+'）':mode for mode in sp.MODES}
-        options['纯商品 · 统一选店和设置数量']=None
+        options={'逐店明细 · 每家门店、每款分别填类型和数量':True,
+                 '商品清单 · 每款填每店默认数量，再选店':False}
         name,ok=QInputDialog.getItem(self,'下载政策导入模板',
-                                     '填写后进入「新建政策订单」，选择同一目标类型再导入。',list(options),0,False)
+                                     '新建政策可在「选品填量」导入。旧模板可在修订原政策时下载。',list(options),0,False)
         if ok:
-            mode=options[name]
-            download_template(self,self.status,mode,detail=mode is not None)
+            download_template(self,self.status,sp.LINE_PLAN,detail=options[name])
 
     def edit(self,revision,legacy=False):
         def action():
             body=None
             if revision:
                 with sp.connection(self.path) as db:body=sp.read(db,self.key())
-            if self.kind=='policy' and not legacy and not self.legacy_policy and (not body or body.get('policy_editor')):
+            if self.kind=='policy' and (body and body['mode']==sp.LINE_PLAN or
+                    not legacy and not self.legacy_policy and (not body or body.get('policy_editor'))):
+                from daily_plan_editor import DailyPlanEditor
                 from policy_editor_ui import PolicyEditor
                 from policy_targets import Catalog
-                dialog=PolicyEditor(self,Catalog(self.path),body)
+                editor=DailyPlanEditor if not body or body['mode']==sp.LINE_PLAN else PolicyEditor
+                dialog=editor(self,Catalog(self.path),body)
             else:
                 dialog=Editor(self,body)
             if dialog.exec():

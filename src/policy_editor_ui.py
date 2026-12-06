@@ -33,6 +33,7 @@ def alert(widget, text):
 
 def download_template(parent, status, mode, *, detail, daily=True):
     name = '政策单_'+mode+'_门店执行明细' if detail else '政策单_纯商品'
+    if mode==plans.LINE_PLAN and not detail:name='政策单_商品与每店默认数量'
     filename, selected = QFileDialog.getSaveFileName(parent, '保存政策导入模板', name+'.xlsx',
                                                        'Excel (*.xlsx);;CSV (*.csv)')
     if not filename:
@@ -47,6 +48,8 @@ def download_template(parent, status, mode, *, detail, daily=True):
             raise ValueError('请选择 Excel (.xlsx) 或 CSV (.csv)')
         targets.template(path, detail=detail, mode=mode, daily=daily)
         step = ('选「'+mode+'」，点「导入门店执行明细」' if detail else '在「选商品」点「导入纯商品」')
+        if mode==plans.LINE_PLAN:
+            step='在「选品填量」点「'+('导入门店执行明细' if detail else '导入商品')+'」'
         alert(status, '已保存 '+str(path)+'。请从第 2 行填写，再'+step+'。')
     except (ValueError, OSError) as exc:
         alert(status, '模板未保存 · '+str(exc))
@@ -219,6 +222,7 @@ class Picker(QWidget):
 
 class PolicyEditor(QDialog):
     STEPS = ('定目标', '选门店', '选商品', '配置执行', '核对发布')
+    PRODUCT_PICKER = Picker
 
     def __init__(self, parent, catalog, original=None):
         super().__init__(parent)
@@ -235,11 +239,7 @@ class PolicyEditor(QDialog):
         root.addWidget(self.heading)
         self.pages = QStackedWidget()
         root.addWidget(self.pages, 1)
-        self.make_goal()
-        self.make_stores()
-        self.make_products()
-        self.make_execution()
-        self.make_review()
+        self.make_pages()
         self.error = named(QLabel(), '当前步骤问题')
         self.error.setWordWrap(True)
         root.addWidget(self.error)
@@ -254,6 +254,13 @@ class PolicyEditor(QDialog):
         if original:
             self.load_original(original)
         self.show_step(0)
+
+    def make_pages(self):
+        self.make_goal()
+        self.make_stores()
+        self.make_products()
+        self.make_execution()
+        self.make_review()
 
     def make_goal(self):
         page = QWidget()
@@ -343,7 +350,8 @@ class PolicyEditor(QDialog):
     def make_products(self):
         page = QWidget()
         layout = QVBoxLayout(page)
-        self.product_picker = Picker('商品', ('名称', '编码', '分类', '标签', *WAREHOUSES, '供货覆盖'))
+        plan=self.import_mode()==plans.LINE_PLAN
+        self.product_picker = self.PRODUCT_PICKER('商品', ('名称', '编码', '分类', '标签', *WAREHOUSES, '供货覆盖'))
         catalog = self.catalog
         cats = sorted({str(a['分类']) for variants in catalog.products.values() for a in variants.values() if a.get('分类')})
         from admission import tags
@@ -366,14 +374,17 @@ class PolicyEditor(QDialog):
                 row.addWidget(combo, 1)
                 combo.currentIndexChanged.connect(self.product_picker.rebuild)
                 widgets[name] = combo
+                if plan and name=='供货覆盖':
+                    caption.hide()
+                    combo.hide()
             layout.addLayout(row)
         self.product_filters = widgets
         self.coverage = {}
         self.product_picker.predicate = self.product_matches
         actions = QHBoxLayout()
         for name, fn in (
-            ('下载纯商品模板', lambda: self.save_template(False)),
-            ('导入纯商品', lambda: self.import_file(False)), ('粘贴商品编码', self.paste_codes),
+            ('下载商品模板' if plan else '下载纯商品模板', lambda: self.save_template(False)),
+            ('导入商品' if plan else '导入纯商品', lambda: self.import_file(False)), ('粘贴商品编码', self.paste_codes),
             ('下载门店明细模板', lambda: self.save_template(True)),
             ('导入门店执行明细', lambda: self.import_file(True)),
         ):
@@ -515,15 +526,20 @@ class PolicyEditor(QDialog):
         except (ValueError, OSError) as exc:
             alert(self.error,str(exc))
 
+    def import_mode(self):
+        return self.mode.currentText()
+
     def save_template(self, detail):
-        download_template(self, self.error, self.mode.currentText(), detail=detail, daily=self.combined.isChecked())
+        mode=self.import_mode()
+        download_template(self, self.error, mode, detail=detail, daily=mode==plans.LINE_PLAN or self.combined.isChecked())
 
     def import_file(self, detail):
         path, _ = QFileDialog.getOpenFileName(self, '打开门店执行明细' if detail else '打开纯商品清单',
                                                '', '导入文件 (*.xlsx *.csv)')
         if not path:
             return
-        mode, daily = self.mode.currentText(), self.combined.isChecked()
+        mode=self.import_mode()
+        daily=mode==plans.LINE_PLAN or self.combined.isChecked()
         def parse(source, progress, cancel):
             progress('核对表头、编码和数量')
             return targets.read_import(source, detail=detail, mode=mode,daily=daily)
@@ -549,10 +565,12 @@ class PolicyEditor(QDialog):
                 self.apply_import(rows, False, '粘贴内容')
 
     def apply_import(self, rows, detail, source):
-        daily=self.combined.isChecked()
+        mode=self.import_mode()
+        daily=mode==plans.LINE_PLAN or self.combined.isChecked()
         targets.import_review(rows, detail=detail, stores=self.catalog.stores, products=self.catalog.products)
         comparisons = []
         compared = set()
+        edited_rows={key:r for key,r,_ in self.review_rows} if detail and mode==plans.LINE_PLAN else {}
         for row in rows:
             if detail and 'error' not in row:
                 try:
@@ -560,6 +578,8 @@ class PolicyEditor(QDialog):
                     previous = self.details.get((row['store'], row['sku']), {})
                     if 'id' in previous and warehouse != previous['warehouse']:
                         raise ValueError('本行已发布，须保留原供货仓')
+                    if mode==plans.LINE_PLAN and 'id' in previous and bool(previous['auto_warehouse'])!= (not row.get('warehouse')):
+                        raise ValueError('已发布行须保留原供货方式。随日常的行请留空，指定仓的行请填原仓')
                     if not daily and item.get('商品单位') and item['商品单位'] != row['unit']:
                         raise ValueError('库存单位与供货仓档案不一致')
                 except ValueError as exc:
@@ -567,8 +587,15 @@ class PolicyEditor(QDialog):
                     continue
                 key = row['store'],row['sku']
                 previous = self.details.get(key)
+                if mode==plans.LINE_PLAN:
+                    edits=self.line_edits.get((key,mode))
+                    if edits:
+                        previous=edited_rows.get(key,previous)
+                        if previous:
+                            previous=dict(previous,goal_type=edits.get(3,previous['goal_type']),
+                                target=edits.get(4,previous['target']) if edits.get(0,True) else '0')
                 if previous and not row.get('duplicate'):
-                    fields = ('target', 'warehouse', *targets.BINDINGS.values())
+                    fields = ('target', 'goal_type', 'warehouse', *targets.BINDINGS.values())
                     if not daily:fields+=('unit',)
                     if all(row.get(field) == previous.get(field) for field in fields):
                         row['duplicate'] = True
@@ -577,7 +604,8 @@ class PolicyEditor(QDialog):
                         if key not in compared:
                             comparisons.append({**previous,'previous':True,'conflict':'已采用的目标，保持原记录'})
                             compared.add(key)
-        dialog = ImportReview(self, source, rows+comparisons, daily=daily, detail=detail)
+        dialog = ImportReview(self, source, rows+comparisons, daily=daily, detail=detail,
+                              catalog=self.catalog if mode==plans.LINE_PLAN else None)
         if not dialog.exec():
             return
         if detail:
@@ -589,18 +617,19 @@ class PolicyEditor(QDialog):
                 clean = {k: v for k, v in row.items() if k not in ('conflict','duplicate','error')}
                 if 'id' in previous:
                     clean = {**previous, **clean}
-                self.line_edits.pop((key,self.mode.currentText()), None)
+                self.line_edits.pop((key,mode), None)
                 clean['source_file'] = source
                 self.details[key] = clean
-            self.mode.setEnabled(False)
+            if mode!=plans.LINE_PLAN:self.mode.setEnabled(False)
             self.store_picker.select(row['store'] for row in dialog.chosen)
         else:
             if not self.product_picker.keys:
                 self.refresh_products()
+            if mode==plans.LINE_PLAN:self.product_picker.import_defaults(dialog.chosen)
             self.product_picker.select(row['sku'] for row in dialog.chosen)
         self.detail_summary.setText(f'已导入逐店目标 {len(self.details)} 行')
         self.error.setText(f'已采用 {len(dialog.chosen)} 行')
-        if detail and self.pages.currentIndex() == 0 and self.name.text().strip():
+        if mode!=plans.LINE_PLAN and detail and self.pages.currentIndex() == 0 and self.name.text().strip():
             self.show_step(1)
 
     def load_original(self, data):
@@ -714,7 +743,7 @@ class PolicyEditor(QDialog):
 
 
 class ImportReview(QDialog):
-    def __init__(self, parent, source, rows, *, daily=True, detail=True):
+    def __init__(self, parent, source, rows, *, daily=True, detail=True,catalog=None):
         super().__init__(parent)
         self.rows = rows
         self.chosen = []
@@ -724,11 +753,14 @@ class ImportReview(QDialog):
         root = QVBoxLayout(self)
         counts = Counter('待核' if r.get('error') or r.get('conflict') else '重复' if r.get('duplicate') else '可加入' for r in rows)
         root.addWidget(QLabel(f'{source} · {len(rows)} 行 · 可加入 {counts["可加入"]} · 重复 {counts["重复"]} · 待核 {counts["待核"]}'))
-        self.table = named(QTableWidget(len(rows), 7), '导入原表行核对')
+        self.table = named(QTableWidget(len(rows), 8 if catalog else 7), '导入原表行核对')
         if daily and detail:
             root.addWidget(QLabel('数量按 SKU 最小单位读取。旧表中的单位列不参与换算，请核对数量后加入。'))
-        self.table.setHorizontalHeaderLabels(('加入','原表行','门店','商品编码',
-                                              '供货仓' if daily else '库存单位','目标数量','原因'))
+        self.table.setHorizontalHeaderLabels(('加入','原表行','门店','商品 / SKU' if catalog else '商品编码',
+            '供货仓' if daily else '库存单位',*(('目标类型',) if catalog else ()),
+            '每店默认数量' if catalog and not detail else '目标数量','原因'))
+        if catalog and not detail:
+            root.addWidget(QLabel('加入后更新所选商品的每店默认值。已单独修改的逐店目标保留。'))
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         readable_table(self.table)
         for i, row in enumerate(rows):
@@ -741,8 +773,21 @@ class ImportReview(QDialog):
             self.table.setItem(i, 0, item)
             reason = row.get('error') or row.get('conflict') or ('重复行' if row.get('duplicate') else '可加入')
             warehouse='随日常' if row.get('auto_warehouse') else row.get('warehouse') or '随日常'
-            for j, value in enumerate((f'已采用 · {row["source_row"]}' if row.get('previous') else row['source_row'], row.get('store'), row.get('sku'), warehouse if daily else row.get('unit'), row.get('target'), reason),1):
-                self.table.setItem(i,j,QTableWidgetItem(str(value or '')))
+            store,sku=row.get('store'),row.get('sku')
+            if catalog:
+                if store:store=(catalog.stores.get(store,{}).get('name') or '名称待核')+' · '+store
+                if sku:
+                    variants=catalog.products.get(sku,{})
+                    item=variants.get(warehouse) or next(iter(variants.values()),{})
+                    sku=(item.get('商品名称') or '名称待核')+' · '+sku
+            for j, value in enumerate((f'已采用 · {row["source_row"]}' if row.get('previous') else row['source_row'], store,sku,
+                    warehouse if daily else row.get('unit'),*((row.get('goal_type'),) if catalog else ()),row.get('target'), reason),1):
+                cell=QTableWidgetItem(str(value or ''))
+                cell.setToolTip(cell.text())
+                self.table.setItem(i,j,cell)
+        if catalog:
+            self.table.setColumnWidth(2,200)
+            self.table.setColumnWidth(3,230)
         self.table.horizontalHeader().setStretchLastSection(True)
         root.addWidget(self.table, 1)
         self.message = named(QLabel(), '导入选择问题')

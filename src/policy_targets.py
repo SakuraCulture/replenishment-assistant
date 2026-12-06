@@ -8,6 +8,7 @@ from pathlib import Path
 from app_defaults import WAREHOUSES
 from aoxiang_directory import Directory, load_for_settings
 from jst_allocation import number, status_issue, text
+from special_plans import LINE_PLAN, LINE_KINDS
 import warehouse_catalog
 import work_repository as work
 
@@ -17,6 +18,8 @@ DETAIL_COLUMNS = ('门店编码', '商品编码')
 
 
 def detail_columns(mode, daily):
+    if mode == LINE_PLAN:
+        return (*DETAIL_COLUMNS, '目标类型', '目标数量')
     return (*DETAIL_COLUMNS, *(() if daily else ('库存单位',)), quantity_label(mode))
 
 
@@ -24,12 +27,13 @@ ALIASES = {
     '商品编码': 'sku', '商品名称': 'name', '门店编码': 'store',
     '库存单位': 'unit', '供货仓': 'warehouse',
     '新增数量': 'target', '目标持有量': 'target', '目标数量': 'target',
+    '目标类型':'goal_type', '每店默认数量':'target',
     '门店确认上限': 'target', '每款持有门槛': 'target', **BINDINGS,
 }
 
 
 def quantity_label(mode):
-    return {'固定新增': '新增数量', '持有下限': '目标持有量',
+    return {LINE_PLAN:'目标数量', '固定新增': '新增数量', '持有下限': '目标持有量',
             '任选款': '每款持有门槛', '门店确认量': '门店确认上限'}[mode]
 
 
@@ -72,10 +76,16 @@ def read_import(path, *, detail, mode, daily=True):
         if not required.issubset(names):
             display = detail_columns(mode, daily) if detail else PRODUCT_COLUMNS[:1]
             raise ValueError('此入口需要字段：' + '、'.join(display))
-        if not detail and {'store', 'target', 'warehouse', *BINDINGS.values()}.intersection(names):
+        mixed = mode == LINE_PLAN
+        source = raw_headers[names.index('target')] if 'target' in names else ''
+        inferred = {'新增数量':'新增数量', '目标持有量':'持有下限'}.get(source)
+        if not mixed and 'goal_type' in names:
+            raise ValueError('含目标类型的模板请在新建逐店逐款计划中导入')
+        if mixed and source in ('门店确认上限','每款持有门槛'):
+            raise ValueError('旧版任选款和门店确认量请沿原政策修订')
+        if not detail and ({'store','warehouse',*BINDINGS.values()}.intersection(names) or ('target' in names and not mixed)):
             raise ValueError('含门店、供货仓或数量的表请从「导入门店执行明细」进入')
-        if detail:
-            source = raw_headers[names.index('target')]
+        if detail and not mixed:
             if source not in ('target', '目标数量', quantity_label(mode)):
                 raise ValueError(f'本政策的数量列应为「{quantity_label(mode)}」')
         result = []
@@ -88,6 +98,17 @@ def read_import(path, *, detail, mode, daily=True):
                 if any(v not in ('', None) for v in cells[len(names):]):
                     raise ValueError('数据超出表头列')
                 item['sku'] = _cell_text(raw.get('sku'), '商品编码')
+                if mixed:
+                    goal = str(raw.get('goal_type') or '').strip()
+                    goal = {'固定新增':'新增数量','新增':'新增数量','目标持有量':'持有下限'}.get(goal,goal)
+                    if goal and inferred and goal != inferred:
+                        raise ValueError('目标类型与数量表头矛盾')
+                    goal = goal or inferred
+                    if (goal and goal not in LINE_KINDS) or (detail and not goal):
+                        raise ValueError('请填写明确的目标类型（新增数量、持有下限或额外新增）')
+                    if goal:item['goal_type'] = goal
+                    if not detail and raw.get('target') not in ('',None):
+                        item['target'] = text(number(raw['target'],'每店默认数量'))
                 if detail:
                     item['store'] = _cell_text(raw.get('store'), '门店编码')
                     if not daily:item['unit'] = _cell_text(raw.get('unit'), '库存单位')
@@ -111,6 +132,7 @@ def read_import(path, *, detail, mode, daily=True):
 
 def template(path, *, detail, mode, daily=True):
     fields = (*detail_columns(mode, daily), '供货仓') if detail else PRODUCT_COLUMNS
+    if mode==LINE_PLAN and not detail:fields+=('目标类型','每店默认数量')
     if detail and not daily:
         fields += tuple(BINDINGS)
     if Path(path).suffix.lower() == '.csv':
@@ -134,11 +156,19 @@ def template(path, *, detail, mode, daily=True):
         sheet.column_dimensions[cell.column_letter].width = 26 if cell.column <= 2 else 18
         if cell.value in ('门店编码', '商品编码', *BINDINGS):
             sheet.column_dimensions[cell.column_letter].number_format = '@'
-    if detail:
+    if mode==LINE_PLAN:
+        kinds=DataValidation(type='list',formula1='"'+','.join(LINE_KINDS)+'"',allow_blank=not detail,
+                             showErrorMessage=True,showInputMessage=True)
+        kinds.prompt='新增数量允许日常抵扣。持有下限含可用和全部在途。额外新增在日常以外另补。'
+        kinds.error='请在下拉列表中选择目标类型。'
+        sheet.add_data_validation(kinds)
+        kinds.add('C2:C1048576')
+    if detail or mode==LINE_PLAN:
         quantity = DataValidation(type='decimal', operator='greaterThanOrEqual', formula1='0',
                                   showErrorMessage=True, showInputMessage=True)
         quantity.promptTitle = mode+' · '+quantity_label(mode)
         quantity.prompt = {
+            LINE_PLAN:'按该行类型填写数量。' if detail else '每家所选门店分别采用此数量。也可在选品页填写。',
             '固定新增':'填写政策期新增数量。日常默认可抵扣，额外补请在软件中勾选。' if daily else '填写本政策的新增数量。',
             '持有下限':'填写希望持有的总量。系统计算缺口，无需手动减去现货和在途。',
             '任选款':'填写本款的持有门槛。每店任选款数在软件中设置。',
@@ -147,8 +177,9 @@ def template(path, *, detail, mode, daily=True):
         if daily:quantity.prompt = '按 SKU 最小单位填写。'+quantity.prompt
         quantity.error = '请填写非负数量。'
         sheet.add_data_validation(quantity)
-        code = sheet.cell(1, fields.index(quantity_label(mode))+1).column_letter
+        code = sheet.cell(1, fields.index(quantity_label(mode) if detail else '每店默认数量')+1).column_letter
         quantity.add(f'{code}2:{code}1048576')
+    if detail:
         wh = DataValidation(type='list', formula1='"'+','.join(WAREHOUSES)+'"', allow_blank=True,
                             showErrorMessage=True, showInputMessage=True)
         wh.promptTitle = '供货仓可留空'
@@ -177,17 +208,14 @@ def import_review(rows, *, detail, stores, products):
         elif group[0]['sku'] not in products:
             for row in group:
                 row['error'] = '两仓商品档案未找到该编码'
-        elif detail:
-            choices = {tuple(i.get(k) for k in ('unit','target','warehouse',*BINDINGS.values())) for i in group}
+        else:
+            choices = {tuple(i.get(k) for k in ('unit','target','goal_type','warehouse',*BINDINGS.values())) for i in group}
             if len(choices) > 1:
                 for row in group:
                     row['conflict'] = '同店同款的目标或供货资料有冲突，请选定原表行'
             else:
                 for row in group[1:]:
                     row['duplicate'] = True
-        else:
-            for row in group[1:]:
-                row['duplicate'] = True
     return rows
 
 

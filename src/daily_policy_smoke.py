@@ -63,32 +63,39 @@ def exercise(win,modal,report,evidence,click,wait,drop,shot,check,button,
             if d.property('checkingPolicy'):return False
             d.setProperty('checkingPolicy',True)
             name,mode,store,sku,n,wh,extra=spec
-            d.name.setText(name);d.mode.setCurrentText(mode)
-            d.quantity.setText(str(n))
-            check(d.default_unit is None,'按 SKU 最小单位录入 '+name)
-            if extra:d.additional.click()
-            shot(d,name)
-            if name in ('增量目标24','持有下限18'):
+            d.name.setText(name)
+            d.start.setDateTime(QDateTime.currentDateTime().addDays(-1))
+            goal='额外新增' if extra else '新增数量' if mode=='固定新增' else mode
+            check(d.pages.count()==4 and not hasattr(d,'quota'),'逐店计划无整单配额 '+name)
+            if name=='持有下限18':
                 target=evidence/(name+'导入.xlsx')
                 with patch.object(QFileDialog,'getSaveFileName',return_value=(str(target),'Excel (*.xlsx)')):
                     click(button(d,'下载门店明细模板'))
                 book=load_workbook(target)
-                book.active.append([store,sku,n,None])
-                if name=='持有下限18':
-                    book.active['E1']='库存单位'
-                    book.active['E2']='箱'
+                book.active.append([store,sku,goal,n,None])
+                book.active['F1']='库存单位'
+                book.active['F2']='箱'
                 book.save(target);book.close()
                 with patch.object(QFileDialog,'getOpenFileName',return_value=(str(target),'')):
                     click(button(d,'导入门店执行明细'))
-                check(d.pages.currentIndex()==1 and d.details[(store,sku)]['target']==str(n),
+                check(d.details[(store,sku)]['target']==str(n),
                       '按 SKU 原量导入 '+name)
                 click(d.forward)
             else:
-                click(d.forward);d.store_picker.select([store])
-                click(d.forward);d.product_picker.select([sku])
-            click(d.forward);d.start.setDateTime(QDateTime.currentDateTime().addDays(-1))
+                from policy_plan_smoke import product
+                product(d,sku,goal,n)
+                shot(d,name)
+                click(d.forward)
+                d.store_picker.select([store,'NS01'] if name=='增量目标24' else [store])
             click(d.forward)
-            if d.pages.currentIndex()!=4:raise ValueError(d.error.text())
+            if name=='增量目标24':
+                d.grid.selectRow(1)
+                d.bulk_type.setCurrentText('持有下限')
+                d.bulk_qty.setText('6')
+                click(button(d,'应用到高亮行'))
+                check(d.grid.model().rows[1][3:5]==['持有下限','6'],'同款第二家店单独改持有量')
+            click(d.forward)
+            if d.pages.currentIndex()!=3:raise ValueError(d.error.text())
             shot(d,name+'发布')
             click(d.forward)
             if not d.value:raise ValueError(d.error.text())
@@ -159,6 +166,8 @@ def exercise(win,modal,report,evidence,click,wait,drop,shot,check,button,
     check(desk.on.isChecked() and not desk.claim_button.isEnabled(),'启用六项政策，独立分配入口已关闭')
     shot(desk,'政策工作台');desk.hide()
     run_calculation();after=capture('合单')
+    a=next(r for r in win.results['NS01']['rows'] if r['E']=='SAME')['_daily_policy']['targets'][0]
+    check(a['kind']=='holding' and a['maintain'] and dec(a['chosen'])==6,'同款第一店按持有下限6，双仓店按新增24')
     write('政策依据.json',{s:dict(rows={d['E']:d.get('_daily_policy') for d in win.results[s]['rows']},
                               state=win.results[s].get('daily_policy')) for s in before})
     for store in before:

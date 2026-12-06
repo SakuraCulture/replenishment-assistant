@@ -20,7 +20,7 @@ def exercise(win,modal,evidence,click,shot,check,button):
     def handle(dialog):
         if isinstance(dialog,QInputDialog) and dialog.windowTitle()=='下载政策导入模板':
             cb=dialog.findChild(QComboBox)
-            check(cb.count()==5,'首页可选四种政策和纯商品')
+            check(cb.count()==2,'首页可选逐店明细和每款默认数量')
             cb.setCurrentIndex(0)
             shot(dialog,'模板类型');dialog.accept()
         elif isinstance(dialog,ImportReview):
@@ -43,7 +43,7 @@ def exercise(win,modal,evidence,click,shot,check,button):
             click(button(dialog,caption))
         if modal['error']:raise RuntimeError(modal['error'])
     shot(desk,'首页下载')
-    save(desk,'下载政策导入模板',evidence/'政策单_固定新增_门店执行明细.xlsx')
+    save(desk,'下载政策导入模板',evidence/'政策单_逐店逐款_门店执行明细.xlsx')
     for mode in sp.MODES:
         edit=PolicyEditor(desk,catalog)
         edit.show();edit.name.setText('隔离模板核对')
@@ -114,4 +114,6 @@ def exercise(win,modal,evidence,click,shot,check,button):
     with sp.connection(desk.path) as db:
         check(not sp.exists(db) or db.execute('SELECT count(*) FROM special_plans').fetchone()[0]==0,
               '仅导入和核对，未发布政策')
+    from policy_plan_smoke import exercise as plan
+    plan(desk,catalog,modal,evidence,click,shot,check,button)
     desk.reject()

@@ -14,6 +14,8 @@ from jst_order_store import digest
 BEIJING = timezone(timedelta(hours=8))
 KINDS = {'policy': '政策订单', 'opening': '新店开业'}
 MODES = ('固定新增', '持有下限', '任选款', '门店确认量')
+LINE_PLAN = '逐店逐款'
+LINE_KINDS = {'新增数量':'increment', '持有下限':'holding', '额外新增':'extra'}
 SCOPES = ('store', 'warehouse', 'account', 'shop', 'merchant', 'supplier', 'currency', 'settlement')
 
 
@@ -142,9 +144,11 @@ def procurement_scope(line):
 
 def normalize(raw):
     kind=raw['kind']
-    if kind not in KINDS or raw.get('mode','固定新增') not in MODES:
+    if kind not in KINDS or raw.get('mode','固定新增') not in (*MODES, LINE_PLAN):
         raise ValueError('专项类型或目标模式无效')
     mode=raw.get('mode','固定新增')
+    if mode==LINE_PLAN and (kind!='policy' or raw.get('execution')!='daily'):
+        raise ValueError('逐店逐款计划须随日常补货执行')
     if kind=='opening' and mode!='固定新增':
         raise ValueError('开业货盘按冻结数量履约')
     start,end=instant(raw['start']),instant(raw['end'])
@@ -171,6 +175,10 @@ def normalize(raw):
             if store not in stores:
                 continue
             line={**raw.get('scope',{}),**item,'store':store}
+            if mode==LINE_PLAN and line.get('goal_type') not in LINE_KINDS:
+                raise ValueError('每家门店每款商品须有明确的目标类型')
+            if mode!=LINE_PLAN and 'goal_type' in line:
+                raise ValueError('逐店目标类型不能按旧版整单规则发布')
             line.update(currency=line.get('currency','CNY'),settlement=line.get('settlement','人民币现结'))
             for key in (*SCOPES,'sku','unit'):
                 if kind=='policy' and raw.get('execution')=='daily' and key in ('unit','account','shop','merchant','supplier'):
@@ -197,12 +205,14 @@ def normalize(raw):
         raise ValueError('所需款数超过门店可选清单')
     if kind=='opening' and raw.get('single_purchase',True) and len({wr.dumps(procurement_scope(r)) for r in lines})>1:
         raise ValueError('整店一张采购与供货范围冲突，请核对收货店、商家、供货仓、供应商及结算条件')
-    if raw.get('quota') is not None:
+    if mode!=LINE_PLAN and raw.get('quota') is not None:
         total=sum(number(r['target'],'目标') for r in lines)
         if total>number(raw['quota'],'总配额'):
             raise ValueError('超出政策总配额 '+text(total-number(raw['quota'],'总配额'))+' 件')
     extra = {}
-    if kind == 'policy' and raw.get('policy_editor'):
+    if mode==LINE_PLAN:
+        extra['policy_editor']=True
+    elif kind == 'policy' and raw.get('policy_editor'):
         from datetime import time
         clock = time.fromisoformat(raw.get('observation_time', '09:00'))
         if clock.tzinfo or clock.second or clock.microsecond:
@@ -216,7 +226,7 @@ def normalize(raw):
     return dict(**extra,kind=kind,title=required(raw.get('title'),'主单名称'),mode=mode,stores=stores,lines=lines,
                 start=start.isoformat(),end=end.isoformat(),strategy=strategy,k=k,maintain=bool(raw.get('maintain')),
                 require_confirmation=bool(raw.get('require_confirmation') or mode=='门店确认量'),
-                scope_filter={k:raw[k] for k in ('store_type','store_count','store_types','quota') if k in raw},
+                scope_filter={} if mode==LINE_PLAN else {k:raw[k] for k in ('store_type','store_count','store_types','quota') if k in raw},
                 single_purchase=bool(raw.get('single_purchase',True)),sequence=stores)
 
 
@@ -231,6 +241,8 @@ def publish(path,raw,actor,*,plan=None,expected=0,reason='首次发布'):
             raise wr.Conflict('原主单已修订，请重读原版本')
         if old:
             previous=read(db,plan)
+            if (body['mode']==LINE_PLAN)!=(previous['mode']==LINE_PLAN):
+                raise ValueError('旧政策和逐店逐款计划须按各自原规则修订')
             if previous.get('execution')!=body.get('execution'):
                 if previous.get('execution')=='daily' or db.execute('SELECT 1 FROM special_runs WHERE plan=?',(plan,)).fetchone():
                     raise ValueError('已有执行记录或已纳入日常，请沿原方式处理')
@@ -268,6 +280,8 @@ def confirm(path,plan,version,store,quantities,actor):
         body=read(db,plan)
         if version!=body['version'] or store not in body['stores']:
             raise wr.Conflict('门店或回复版本与当前发布范围不符')
+        if body['mode']==LINE_PLAN:
+            raise ValueError('逐店目标请修订原计划，实际要货量请在日常仓单回传')
         eligible={r['id']:r for r in body['lines'] if r['store']==store}
         values={k:text(number(v,'确认数量')) for k,v in quantities.items()}
         if values.keys()-eligible.keys() or any(Decimal(v)>Decimal(eligible[k]['target']) for k,v in values.items()):
