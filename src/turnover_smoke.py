@@ -71,6 +71,12 @@ def exercise(win, modal, report, click, wait, drop, shot, check, button, calcula
                   store+' '+sku+' 商品计算依据')
             keys = 'E AU U K L I J V P AI AJ BI AS _audit _qualification_reason'.split()
             rows[sku] = dict(expected=wanted, result={k:row[k] for k in keys}, shown=shown)
+            split = win.detail_panel.parentWidget()
+            split.setSizes([split.width()//2, split.width()//2])
+            QApplication.processEvents()
+            caption = win.details.document().find('常规资格判定')
+            bar = win.details.verticalScrollBar()
+            bar.setValue(bar.value()+win.details.cursorRect(caption).top()-8)
             shot(win.detail_panel, store+'-'+sku)
     items = report['calculations']['NS01']
     check(items['T03']['result']['_qualification_reason']=='低月销低售价放行','低售价独立放行')
