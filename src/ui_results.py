@@ -140,6 +140,8 @@ class ResultsView:
     def apply_column_group(self,*_):
         group=self.column_choice.currentText()
         visible={'主要结果':{0,1,3,5,6,7,8,9,10,13,15},'预算与调整':{0,1,3,9,10,13,18,19,20,21,22,23,24},'仓归属与资料':{0,1,2,3,13,14,*range(25,34)}}.get(group,set(range(len(COLUMNS))))
+        if group=='主要结果':
+            visible.update(i for i,(name,_) in enumerate(COLUMNS) if name in ('资格周转天数','生效周转阈值','常规资格判定依据'))
         for col in range(len(COLUMNS)):self.table.setColumnHidden(col,col not in visible)
     def condition_buttons(self):
         while self.active_conditions.count():
@@ -199,11 +201,14 @@ class ResultsView:
         self.filtered_caption.setText(f"当前筛选 {s['rows']:,} 行  ·  执行金额 {s['amount']:,.2f} 元  ·  计算金额 {s['calculated_amount']:,.2f} 元  ·  已排除 {s['excluded']:,} 行  ·  数据异常 {s['issues']:,} 行")
 
     def show_detail(self,index):
-        from business_presenter import stage_rows,field_row,parameter_rows,demand_rows,warehouse_newness_rows
+        from business_presenter import stage_rows,field_row,parameter_rows,demand_rows,warehouse_newness_rows,qualification_rows
         d=self.model.rows[self.proxy.mapToSource(index).row()];result=self.result or {}
         content='<h2>'+html.escape(str(d.get('D','')))+'</h2><p>'+html.escape(str(d.get('AU','')))+' · '+html.escape(str(d.get('E','')))+'</p>'
         content+='<h3>最终安排</h3>'+_detail_table([['数量',semantics.order_quantity(d),d.get('G') or '库存单位'],['金额',semantics.order_amount(d),'元']])
-        content+='<p>'+html.escape(semantics.explanation(d))+'</p><h3>数量形成过程</h3>'+_detail_table(stage_rows(d,final_label='最终安排量（待签发）'))
+        content+='<p>'+html.escape(semantics.explanation(d))+'</p>'
+        if not d.get('_preview') and d.get('_source')=='资料匹配':
+            content+='<h3>常规资格判定</h3>'+_detail_table(qualification_rows(d))
+        content+='<h3>数量形成过程</h3>'+_detail_table(stage_rows(d,final_label='最终安排量（待签发）'))
         if not d.get('_preview') and d.get('_source')=='资料匹配':
             content+='<h3>保护期需求与安全库存</h3>'+_detail_table(demand_rows(result,d,self.saved_job_model_version))
         if d['_meta'].get('product_tags_known'):
@@ -221,7 +226,7 @@ class ResultsView:
             else:self.details.setHtml(content)
         self.details.anchorClicked.connect(follow);self.details.setHtml(content);self.detail_panel.show()
     def show_technical_detail(self,d):
-        from business_presenter import demand_rows
+        from business_presenter import demand_rows,qualification_rows
         esc=lambda x:html.escape(semantics.fmt(x))
         def group(title,items):return '<h3>'+title+'</h3><table width="100%">'+''.join(f'<tr><td style="color:#60777D;padding:5px 0">{html.escape(k)}</td><td align="right">{esc(v)}</td></tr>' for k,v in items)+'</table>'
         content=f'<h2>{esc(d.get("D"))}</h2><p>{esc(d.get("E"))} · {d["_source"]}</p>'
@@ -245,6 +250,7 @@ class ResultsView:
         elif not d.get('_preview'):
             rate=d['AN']*d['AM'] if semantics.numeric(d.get('AN')) and semantics.numeric(d.get('AM')) else None
             current=(max(d['K'],0)+max(d['L'],0))/rate if rate and semantics.numeric(d.get('K')) and semantics.numeric(d.get('L')) else None
+            content+='<h3>常规资格判定</h3>'+_detail_table(qualification_rows(d))
             content+='<h3>保护期需求与安全库存</h3>'+_detail_table(demand_rows(self.result or {},d,self.saved_job_model_version))
             content+=group('需求预测与库存额度',[('预测日均',rate),('额度基准日均 BH',d.get('BH')),('增长调整日均 BN',d.get('BN')),('当前可售天数',current),('到货天数',d.get('AH')),('备货天数',d.get('AG')),('库存额度总量',d.get('库存额度目标量'))])
             content+='<p style="color:#60777D">库存额度受历史销量约束，未统一为预测日均。可售天数按预测日均折算；无正预测时不显示为0天。</p>'

@@ -29,7 +29,7 @@ def poisson_mean_label(model_version):
 
 
 def safety_stock_formula(model_version):
-    forecast_field = {'0.3.6-rules':'AP', '0.3.7-rules':'AO', '0.3.8-rules':'AP'}.get(model_version)
+    forecast_field = {'0.3.6-rules':'AP', '0.3.7-rules':'AO', '0.3.8-rules':'AP', '0.3.9-rules':'AP'}.get(model_version)
     return f'max(Q − {forecast_field}, 0)' if forecast_field else '未留存'
 
 

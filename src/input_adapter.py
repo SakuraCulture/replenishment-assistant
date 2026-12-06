@@ -190,6 +190,8 @@ def execute_one(inp,meta,rules,*,extreme_restore=True):
             from diagnostics import failure
             message=failure(exc,stage='商品计算',store=inp.get('B',''),sku=inp.get('E',''),source=meta.get('export_file',''),row=meta.get('export_row',''))
             d=dict(inp);d.update(AS='计算异常',BM=message,BV='数量未定',BW='计算异常',AW='计算异常')
+            # A cached P or BI is not evidence of a completed calculation.
+            d.update(P='待复核',BI=0,_qualification_reason='计算异常待核')
             meta['blocking'].append('计算异常：'+message)
     d['_meta']=meta
     return d
@@ -313,8 +315,8 @@ def write_workbook(path,results,report,config,all_headers):
     for k,v in config['category_profiles'].items():entries.append(['分类映射：'+k,v,'从商品资料分类映射；更细的品类权重尚未引入'])
     for section in ['sales_fields','product_fields']:
         for k,v in config[section].items():entries.append([section+'.'+k,v,'字段映射接口'])
-    entries.extend([['原资格门槛','P≤12且P≠-1，或月销≤5且V<6','销售型断货保底仅在可用、在途各自为0且有销量时可独立触发；正常需求仍扣足在途'],
-                    ['周转P','ROUND(MAX(K+0.7L,0)/(I/7或J/30),0)','周销优先，周销为0时用月销；沿用原P，0.7仅用于资格参考，AQ在途仍只扣一次'],
+    entries.extend([['常规资格','资格周转天数≤生效阈值AI，或月销≤5且基本售价V<生效门槛AJ','AI和AJ使用本次门店与商品分类的生效值。一箱例外沿用本次常规资格。'],
+                    ['资格周转天数P','ROUND(MAX(K+L,0)/(I/7或J/30),0)','在途按100%计入，周销为正用周销÷7，否则用月销÷30。在途缺失时待核。'],
                     ['最低有货','销售型断货保底：有效可用库存=0、在途库存=0且有销量；其他限制保留','零月销且0<N<30、极端缺货按各自原规则恢复；必采最低持有和一箱例外独立，不因正负库存相抵触发销售型保底'],
                     ['供货/停采状态','保留说明，不新增自动停补门槛','数量是模型建议；核验供货可用性和导出停采状态后再执行'],
                     ['资金金额','仅汇总BV为数值的结果','未知价格与未定数量不当作0计入完整资金；另有计数提示'],

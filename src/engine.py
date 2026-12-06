@@ -173,6 +173,7 @@ def run_calculation(loaded:InputBatch,store:str,warehouses:WarehouseCycles,enabl
             classify(d, m, monthly_first_fill, members)
         name='快销' if d.get('U')=='无分类' else d.get('U')
         row_rules=profile_rules.get(name,p) if d['_source']=='资料匹配' else p
+        d.update(AI=row_rules.moq_days, AJ=row_rules.moq_price)
         exclusions=default_exclusions(m)
         if exclusions:m['execution_exclusions']=exclusions
         else:m.pop('execution_exclusions',None)

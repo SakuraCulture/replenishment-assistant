@@ -18,6 +18,10 @@ COLUMNS=[('商品名称',lambda d:d.get('D')),('商品编码',lambda d:d.get('E'
 
 COLUMNS.extend([('主仓',lambda d:routing(d).get('primary')),('从仓',lambda d:routing(d).get('secondary')),('需求归属说明',lambda d:routing(d).get('reason')),('主仓可用数',lambda d:routing(d).get('primary_stock')),('从仓可用数',lambda d:routing(d).get('secondary_stock')),('主仓判断',lambda d:routing(d).get('primary_state')),('从仓判断',lambda d:routing(d).get('secondary_state')),('商品资料来源',lambda d:d.get('_meta',{}).get('product_file')),('仓资料版本',lambda d:d.get('_meta',{}).get('product_revision'))])
 
+COLUMNS.extend([('资格周转天数',lambda d:None if d.get('_preview') else d.get('P')),
+                ('生效周转阈值',lambda d:None if d.get('_preview') else d.get('AI')),
+                ('常规资格判定依据',lambda d:d.get('_qualification_reason'))])
+
 IMPORT_HEADERS=['类型','门店编码','商品编码','来源文件','工作表','源行 / 行数','保留选择 / 状态','SHA256']
 def import_audit_rows(result):
     audit=result.get('import_audit',{})

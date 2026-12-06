@@ -284,6 +284,26 @@ class Workbench(ParameterUi,BatchWindow):
         finally:self.initializing=False;self._restoring=False;self.selection_changed();self._hydrating=False;self.job_dirty=False;self.update_controls()
         __import__('replenishment_plans').refresh(self)
         self.status.setText('已打开 '+record['day']+(' 历史只读记录。' if self.readonly else '；可继续今日作业，保存更新前仍需确认覆盖。'))
+    def reuse_checked_inputs(self,record):
+        from contextlib import closing
+        import deletion_barrier
+        p=record['payload']
+        loaded=p.get('loaded')
+        if (record['day']!=wr.today() or p.get('schema')!=1 or p.get('input_dirty',True)
+                or not loaded or not loaded.get('intake')):
+            raise ValueError('请选择当天已检查输入的草稿。')
+        with closing(self.work_repository.connect()) as db:
+            deletion_barrier.validate(db,deletion_barrier.basis(p))
+        self.reset_job()
+        self.deletion_generations=dict(p.get('deletion_generations',{}))
+        self.sales.paths=list(p['sales']);self.sales.refresh()
+        self.products.path=p['products'];self.products.filename.setText(p['products'] or '尚未选择')
+        self.master_legacy.setChecked(p['legacy'])
+        loaded['intake']['frozen']=True
+        self.loaded_ok(loaded)
+        self.navigate(1)
+        self.status.setText('已载入当天保存的库存、在途和销量。请核对本次门店参数并勾选计算。')
+        self.touch()
     def history(self):
         if self.worker:return
         records=self.work_repository.list_jobs();dialog=QDialog(self);dialog.setWindowTitle('作业记录 · 每天一份');dialog.resize(1000,650);v=QVBoxLayout(dialog);search=QLineEdit();search.setPlaceholderText('搜索日期、门店名称或编码');v.addWidget(search)
@@ -297,9 +317,13 @@ class Workbench(ParameterUi,BatchWindow):
         def choose(value):
             if table.currentRow()>=0 and not table.isRowHidden(table.currentRow()):action['value']=value;dialog.accept()
         row=QHBoxLayout();open_btn=button('查看历史草稿（只读）',lambda:choose('open'),True);row.addWidget(open_btn);copy_btn=button('用此配置新建今日草稿',lambda:choose('copy'));row.addWidget(copy_btn)
+        recalc_btn=button('用当日缓存重新计算',lambda:choose('recalculate'));row.addWidget(recalc_btn)
+        recalc_btn.setToolTip('读取已检查的销售库存输入，按本次门店参数重新计算所选门店')
         delete_btn=button('彻底删除选定草稿',lambda:choose('delete'));delete_btn.setStyleSheet('color:#A52A2A;');row.addWidget(delete_btn)
         def update_open(*_):
             i=table.currentRow();valid=i>=0 and not table.isRowHidden(i);open_btn.setEnabled(valid);copy_btn.setEnabled(valid);editable=valid and records[i]['day']==wr.today() and records[i]['summary'].get('model_version')==MODEL_VERSION;open_btn.setText('继续今日草稿' if editable else '查看历史草稿（只读）');open_btn.setToolTip('当日同模型，可继续编辑' if editable else '历史日期或模型版本不同，仅查看当时快照')
+            recalc_btn.setVisible(valid and records[i]['day']==wr.today() and not editable
+                                  and not records[i]['summary'].get('input_dirty',True))
         table.itemSelectionChanged.connect(update_open);search.textChanged.connect(update_open);update_open();row.addWidget(button('关闭',dialog.reject));v.addLayout(row)
         if dialog.exec()!=QDialog.DialogCode.Accepted:return
         if action['value']=='delete':
@@ -308,11 +332,14 @@ class Workbench(ParameterUi,BatchWindow):
         if not self.leave_current():return
         from ui_work_io import read_job
         from runtime_support import Cancelled
-        try:record=read_job(self,self.work_repository.path,records[table.currentRow()]['day'],action['value']!='open')
+        try:record=read_job(self,self.work_repository.path,records[table.currentRow()]['day'],action['value']=='copy')
         except Cancelled:self.status.setText('已取消读取作业。');return
         except Exception as exc:self.failed('作业未打开：'+str(exc));return
         if record is None:self.failed('该作业记录已不存在，请刷新后重试。');return
         if action['value']=='open':self.restore_job(record,owned=True)
+        elif action['value']=='recalculate':
+            try:self.reuse_checked_inputs(record)
+            except (ValueError,wr.Conflict) as exc:self.failed(str(exc))
         else:
             self.reset_job();self.pending_copy=record;self.active_plan=copy.deepcopy(record.get('active_plan'));__import__('replenishment_plans').refresh(self);self.status.setText('已复制所选作业门店配置到本次内存；请导入今天数据。未保存为门店默认。');self.touch()
     def use_current_data(self):

@@ -22,6 +22,8 @@ NAMES = {
     '_execution_qty':'执行覆盖数量','_execution_amount':'执行覆盖金额',
     '_budget_gap':'预算未满足量','BQ':'最低恢复参考量','BD':'最小出库数量',
     'BH':'库存上限参考日均','BN':'增长额度参考日均','AG':'备货天数','AH':'到货天数',
+    'P':'资格周转天数','AI':'生效周转阈值','AJ':'低月销基本售价门槛','BI':'常规补货资格',
+    '_qualification_reason':'常规资格判定依据',
     'CV':'阶段波动诊断','_category':'商品分类','_source':'资料匹配结果',
     '_meta':'来源与校验','_audit':'一箱例外依据','_inbound_cap':'在途保底限制',
     '_preissue':'签发前调整','_budget_overrun':'预算末尾补足','_new_requested':'新品首铺申请量',
@@ -48,7 +50,7 @@ NAMES = {
     'source_path':'原文件位置','source_sha256':'原文件校验值','imported_at':'导入时间',
 }
 PERCENT={'AC','AD','AE','w1','w2','w3','probability','_effective_probability'}
-DAYS={'AG','AH','N','BA','M','P','AX','AY','AZ','depth','lead','cap_days','extreme_days','historical_reference_days','growth_reference_days','moq_days'}
+DAYS={'AG','AH','AI','N','BA','M','P','AX','AY','AZ','depth','lead','cap_days','extreme_days','historical_reference_days','growth_reference_days','moq_days'}
 QUANTITIES=set('I J K L O AL AO AP AQ AR AS BD BF BJ BK BO BP BQ BR BS BU BX'.split())|{'_base_qty','_candidate_qty','_allocated_qty','_execution_qty','_budget_gap','_new_requested'}
 RATES=set('H W X Y Z AA AN BC BH BN'.split())
 MONEY={'V','BV','BT','amount','before_amount','after_amount','_base_amount','_candidate_amount','_allocated_amount','_execution_amount','monthly_extra_money','weak_extra_money','moq_price'}
@@ -104,6 +106,25 @@ def model_version_rows(result,outer_version=None):
     return [['模型版本',version or '未留存','','计算快照留存版本'],
             ['泊松均值依据',sem.poisson_mean_label(version),'','用于计算和校验泊松分位数 Q'],
             ['安全库存公式',sem.safety_stock_formula(version),'','按该模型版本从泊松分位数 Q 扣减需求']]
+
+
+def qualification_rows(d):
+    """Display the values used for this row, including older signed snapshots."""
+    basis = d.get('_qualification_reason')
+    method = '按当时快照'
+    if basis:
+        method = '在途计入100%'
+        if sem.numeric(d.get('I')) and sem.numeric(d.get('J')):
+            method += '，历史日均用' + ('周销÷7' if d['I'] > 0 else '月销÷30')
+    result = {1:'通过', 0:'未通过'}.get(d.get('BI'), MISSING)
+    if basis in ('周转待核','计算异常待核'):
+        result = '待核'
+    rows = [field_row(d,'P',method), field_row(d,'AI','本门店该分类的取值'),
+            ['常规补货资格',result,'',basis or '按当时快照']]
+    if basis == '低月销低售价放行':
+        rows.append(['低售价放行依据',f"月销 {sem.fmt(d['J'])}，基本售价 {sem.fmt(d['V'])} 元",'',
+                     f"月销≤5，基本售价低于 {sem.fmt(d['AJ'])} 元"])
+    return rows
 
 
 def demand_rows(result,d,model_version=None):
@@ -164,6 +185,11 @@ def parameter_rows(result,d):
         if k in ('depth','lead'):continue
         val=overrides.get(k,params.get(k));why='分类覆盖：'+str(profile) if k in overrides else '当时门店通用值'
         if k=='probability' and '_effective_probability' in d:val=d['_effective_probability'];why='商品留存的实际值'
+        if k in ('moq_days','moq_price'):
+            field='AI' if k=='moq_days' else 'AJ'
+            if field in d:val=d[field]
+            if k=='moq_days' and '_qualification_reason' not in d:
+                helptext='按当时留存的资格周转天数与阈值判断。'
         rows.append([name,value_text(val,k,missing=MISSING),field_unit(k,d),why+'；'+business_help(helptext)])
     effective=result.get('effective_settings') or {}
     budget=effective['budget'] if 'budget' in effective else result['budget'].get('limit') if 'budget' in result else MISSING
@@ -210,7 +236,7 @@ def historical(repo,order,scope,sku,cancel=None):
     if d is None:return [['商品','请选择本单商品','','未使用其他订单或当前资料补填']]
     if scope=='当时参数':return model_version_rows(r,version)+parameter_rows(r,d)
     if scope=='商品完整计算依据':
-        return demand_rows(r,d,version)+warehouse_newness_rows(d)+flat_rows({k:v for k,v in d.items() if k not in ('AO','AP','AL','AQ','BF','BG')},technical=True)
+        return qualification_rows(d)+demand_rows(r,d,version)+warehouse_newness_rows(d)+flat_rows({k:v for k,v in d.items() if k not in ('P','AI','BI','AO','AP','AL','AQ','BF','BG')},technical=True)
     if scope=='数量形成过程':return stage_rows(d)
     if scope=='商品建议与销量库存':return [field_row(d,k) for k in ('D','E','AU','H','I','J','K','L','N','BA','BD','V')]
     import normal_exports
@@ -222,7 +248,7 @@ def historical(repo,order,scope,sku,cancel=None):
         a=d.get('_preissue')
         if a:rows += [['人工 / 清单调整',value_text(a.get('delta')),str(d.get('G') or '库存单位'),a.get('reason','')]]
         rows += [field_row(d,k,'当时快照') for k in ('J','K','L','AG','AH','BD')]
-        rows += demand_rows(r,d,version)+warehouse_newness_rows(d)
+        rows += qualification_rows(d)+demand_rows(r,d,version)+warehouse_newness_rows(d)
         rows += [['复查提示','所有数据来自当时记录','','未留存的阶段不推测；原字母与完整资料在详细依据中']]
         return rows
     raise ValueError('未知核对范围')

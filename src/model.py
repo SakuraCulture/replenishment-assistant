@@ -11,7 +11,7 @@ from math import exp, log, sqrt, floor, ceil, lgamma, isfinite
 from statistics import NormalDist, stdev
 from typing import Any
 
-VERSION = "2026-10-22-8+5-v1+sales-floor-zero-v1+base-poisson-v1"
+VERSION = "2026-10-22-8+5-v1+sales-floor-zero-v1+base-poisson-v1+full-inbound-turnover-v1"
 FLOOR_RULE = 'sales-floor-zero-v1'
 PENDING = "待复核"
 CONFLICTS = {"销量窗口异常", "缺货销量冲突"}
@@ -144,16 +144,26 @@ class Rules:
 
 
 def turnover(h: Any, i: Any, j: Any, k: Any, l: Any) -> Any:
-    """Original P: ROUND(MAX(K+0.7L,0)/(I/7 if I>0 else J/30),0)."""
+    """Qualification days, rounded once using the historical sales window."""
     if not all(number(x) for x in (i, j, k, l)):
         return PENDING
     if i == 0 and j == 0:
         return "无动销"
     sales, days = (i, 7) if i > 0 else (j, 30)
-    if sales == 0:
+    if sales <= 0:
         return "周转分母异常"
-    covered = max(Decimal(str(k)) + Decimal("0.7") * Decimal(str(l)), Decimal(0))
+    covered = max(Decimal(str(k)) + Decimal(str(l)), Decimal(0))
     return xround(covered * days / Decimal(str(sales)))
+
+
+def regular_qualification(days, limit, monthly_sales, price, price_limit):
+    if number(days) and number(limit) and days <= limit:
+        return 1, "周转达标"
+    if number(monthly_sales) and monthly_sales <= 5 and number(price) and number(price_limit) and price < price_limit:
+        return 1, "低月销低售价放行"
+    if number(days) and number(limit):
+        return 0, "周转超阈值"
+    return 0, "无动销" if days == "无动销" else "周转待核"
 
 
 def sales_state(d: dict) -> str:
@@ -217,6 +227,9 @@ def calculate(inputs: dict, rules: Rules | None = None, *, extreme_restore: bool
     d.setdefault("AI", p.moq_days); d.setdefault("AJ", p.moq_price)
     d.setdefault("AF", 1.28)  # retained legacy parameter; does not drive safety stock
     h, i, j, k, l, n, o, v = [d[c] for c in "H I J K L N O V".split()]
+    # A restored input may contain P and BI from an earlier calculation.
+    d["P"] = turnover(h, i, j, k, l)
+    d["BI"], d["_qualification_reason"] = regular_qualification(d["P"], d["AI"], j, v, d["AJ"])
     nvalid = blank(n) or number(n)
     n0 = max(n or 0, 0) if nvalid else None
     # A stockout lasting beyond the full sales window cannot coexist with monthly
@@ -321,18 +334,15 @@ def calculate(inputs: dict, rules: Rules | None = None, *, extreme_restore: bool
         d["BL"] = sales_state(d)
     d["BD"] = 1 if o == "/" else o if number(o) and o > 0 else "待核箱规"
     step = d["BD"]
-    if "P" not in inputs:
-        d["P"] = turnover(h,i,j,k,l)
     if all(number(x) for x in (i,j,k,l)):
         d.setdefault("Q",("周销暂停" if k>0 and j>0 else "新品" if l>0 else "不动销") if d["P"] == -1 else "")
         if i == 0:
             health = "零销量"
         else:
+            # R is a separate stock health label. It does not feed P or BI.
             weeks = (k+.7*l)/i
             health = next((label for cut,label in [(8,"严重积压"),(6,"积压"),(4,"偏高"),(8.5/7,"正常"),(8.5/7*.5,"偏低"),(8.5/7*.3,"极低")] if weeks>cut),"危险")
         d.setdefault("R",health)
-    d["BI"] = int((number(d["P"]) and number(d["AI"]) and d["P"]<=d["AI"] and d["P"]!=-1)
-                  or (number(j) and j<=5 and number(v) and number(d["AJ"]) and v<d["AJ"]))
     d["BO"] = ""
     if aw == "极端缺货自动拉回":
         d["BO"] = step if text(step) else step if k<=0 and max(l,0)<min(p.minimum_reference_units,step) else 0

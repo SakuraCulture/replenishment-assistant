@@ -37,7 +37,7 @@ class SalesFloor(unittest.TestCase):
             with self.subTest(exception=exception):
                 _,d=calculate(moq=0,exception=exception)
                 self.assertAlmostEqual(d['AQ'],6)
-                self.assertEqual((d['P'],d['BI'],d['AR'],d['BP'],d['BQ'],d['AS']),(8,0,20,0,0,0))
+                self.assertEqual((d['P'],d['BI'],d['AR'],d['BP'],d['BQ'],d['AS']),(12,0,20,0,0,0))
                 self.assertEqual(ne.decision(d),'普通补货资格未通过');self.assertFalse(d['_audit']['applied'])
                 self.assertIn('不触发销售型断货保底',sem.explanation(d))
     def test_C_inbound_does_not_block_qualified_net_demand(self):

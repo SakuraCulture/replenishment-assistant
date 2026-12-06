@@ -24,7 +24,7 @@ STORES = ('NS01','NS02','NS03')
 def start_smoke(app, win, args):
     root = Path(args[0]).resolve()
     phase = args[1]
-    if (phase not in ('prepare','resume','policy','policy-resume','policy-templates') or Path(app.data_root).resolve() != root/'settings'
+    if (phase not in ('prepare','resume','policy','policy-resume','policy-templates','turnover','turnover-cache') or Path(app.data_root).resolve() != root/'settings'
             or win.work_repository.path.resolve() != root/'settings/workbench.sqlite3'
             or json.loads((root/'synthetic.json').read_text('utf8')) != {'synthetic':True,'live_platform':False}
             or os.environ.get('REPLENISHMENT_TEST_RESOURCE_TOKEN') != 'only-local-newsource-r30'):
@@ -108,7 +108,7 @@ def start_smoke(app, win, args):
                 name=modal['review'];rows=audit.model.rows
                 report.setdefault('signed_lists',{})[name]=rows
                 shot(dialog,'签发快照-'+name);dialog.reject()
-            elif phase.startswith('policy') and modal['handler'](dialog):
+            elif modal.get('handler') and modal['handler'](dialog):
                 handled.append(dialog)
             elif isinstance(dialog,QMessageBox):
                 raise RuntimeError(title+' · '+dialog.text())
@@ -254,7 +254,10 @@ def start_smoke(app, win, args):
     def run():
         QTimer.singleShot(30,handle)
         try:
-            if phase.startswith('policy'):
+            if phase.startswith('turnover'):
+                import turnover_smoke
+                turnover_smoke.exercise(win,modal,report,click,wait,drop,shot,check,button,run_calculation)
+            elif phase.startswith('policy'):
                 import daily_policy_smoke
                 daily_policy_smoke.exercise(win,modal,report,evidence,click,wait,drop,shot,check,button,
                                             modes,import_file,run_calculation,capture,write)
