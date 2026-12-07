@@ -283,6 +283,53 @@ def net_demand_reason(d):
     return f'趋势后需求 {ap} ＋ 安全库存 {al} − 可用库存 {stock} − 在途库存 {inbound}，最低取 0'
 
 
+def scene_decision(d, *, detail=False, signed=False):
+    scene = d.get('_holiday_scene') or {}
+    if scene.get('calculation_version') != 2:
+        return ''
+    parts = scene['parts']
+    label = '、'.join(f"{p['title']} V{p['version']}" for p in parts)
+    unit = str(d.get('G') or '件')
+    daily, target, actual = scene['ordinary'], scene['target'], order_quantity(d)
+    if not detail:
+        if any('delta' in p for p in parts) and numeric(daily) and numeric(actual):
+            delta = scene['delta']
+            if not delta:
+                verdict = '沿用日常量'
+            elif actual != target:
+                verdict = f"场景建议 {fmt(target)}{unit}"
+            else:
+                verdict = ('场景加' if delta>0 else '场景减') + fmt(abs(delta)) + unit
+            if scene.get('floor_added'):
+                verdict += f"（持有缺口补 {fmt(scene['floor_added'])}{unit}）"
+        else:
+            verdict = '场景待核' if any('待核' in p.get('reason','') or p.get('floor_reason') for p in parts) else '沿用日常规则'
+        rules = '、'.join(('去趋势日常' if p['basis']=='neutral' else '历史平日') + f" {p['pct']:+g}%"
+                         for p in parts if p['pct'])
+        return ' · '.join(filter(None,(label,rules,verdict)))
+
+    lines = [f"{label} · 日常含趋势建议 {fmt(daily)}{unit}，其中趋势已调 {fmt(scene.get('trend_supply'))}{unit}"]
+    for p in parts:
+        fields = []
+        if p.get('pct'):
+            basis = '本轮去趋势日常' if p['basis']=='neutral' else '历史平日对照'
+            fields.append(f"{basis} {fmt(p.get('reference'))}{unit}，幅度 {p['pct']:+g}%")
+            if 'full_target' in p:
+                fields.append(f"全期目标 {fmt(p['full_target'])}{unit}，活动覆盖 {fmt(p['days'])}/{fmt(p['duration'])} 天，"
+                              f"分摊 {fmt(p['share']*100)}%，按与日常的差额调整")
+        if p.get('prior_used'):
+            fields.append(f"原仓单已抵扣 {fmt(p['prior_used'])}{unit}")
+        if p.get('minimum'):
+            fields.append(f"最低持有 {fmt(p['minimum'])}{unit}，可用 {fmt(p.get('stock'))}，在途 {fmt(p.get('inbound'))}，"
+                          f"原仓单在办 {fmt(p.get('open_quantity'))}，幅度调整后 {fmt(scene.get('after_pct'))}，"
+                          f"本轮再补 {fmt(p.get('floor_added'))}{unit}")
+        fields.extend(filter(None,(p.get('reason'),p.get('floor_reason'),p.get('note'))))
+        lines.append('，'.join(fields))
+    lines.append(f"场景建议 {fmt(target)}{unit}，场景净调 {fmt(scene['delta'])}{unit}，"
+                 + ('最终签发' if signed else '本轮安排') + f" {fmt(actual)}{unit}")
+    return '。'.join(filter(None,lines))
+
+
 def explanation(d, *, signed=False):
     recovery=extreme_recovery_reason(d)
     text=_execution_explanation(d) if recovery is None else recovery
@@ -298,7 +345,11 @@ def explanation(d, *, signed=False):
         summary=note(d, quantity_label='签发数量' if signed else '本轮安排')
         text=' · '.join(filter(None,(summary,text)))
     scene=d.get('_holiday_scene')
-    if scene:
+    if scene and scene.get('calculation_version')==2:
+        if text==d.get('BM') and not issue_text(d):
+            text=d.get('_qualification_reason','')
+        text=' · '.join(filter(None,(scene_decision(d,detail=True,signed=signed),text)))
+    elif scene:
         labels='、'.join(f"{p['title']} V{p['version']}" for p in scene['parts'])
         final=fmt(order_quantity(d))
         basis=f"日常建议 {fmt(scene['ordinary'])}，场景净调 {fmt(scene['delta'])}，"+('签发' if signed else '本轮安排')+f" {final}"
@@ -312,4 +363,3 @@ def explanation(d, *, signed=False):
 
 
 def routing(d):return d.get('_meta',{}).get('routing',{})
-

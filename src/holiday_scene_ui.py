@@ -11,14 +11,15 @@ from PySide6.QtWidgets import (QComboBox, QDateEdit, QDialog, QDialogButtonBox, 
 
 from admission import tags
 from business_ui import run
-from holiday_scenes import COLUMNS, all_scenes, connection, read_history, reference, save
+from holiday_scenes import COLUMNS, all_scenes, attach_prior, connection, read_history, reference, save
 from policy_editor_ui import Picker
 from result_semantics import fmt, order_quantity
 from ui_controls import button
 
 
-HEADERS=('门店','商品','SKU','活动幅度','平日参考供货','日常含趋势建议','其中趋势已调供货（件）',
-         '场景净调（件）','本轮建议（件）','趋势系数','趋势影响需求（件）','活动覆盖天数','场景目标供货','说明')
+HEADERS=('门店','商品','SKU','活动幅度','幅度基数供货','日常含趋势建议','其中趋势已调供货（件）',
+         '场景净调（件）','本轮建议（件）','趋势系数','趋势影响需求（件）','活动覆盖天数','场景目标供货','说明',
+         '幅度基数','最低持有','幅度调整后','最低持有再补','设置依据')
 
 
 def grid():
@@ -51,12 +52,15 @@ def report_rows(result):
     for d in result.get('rows',()):
         info=d.get('_holiday_scene') or {}
         for p in info.get('parts',()):
-            note=p.get('reason') or ('原单已抵扣 '+fmt(p['prior_used'])+' 件' if p.get('prior_used') else
+            note='；'.join(filter(None,(p.get('reason'),p.get('floor_reason')))) or (
+                '原单已抵扣 '+fmt(p['prior_used'])+' 件' if p.get('prior_used') else
                 '日常已覆盖' if not info['delta'] else '按箱规调整')
             rows.append((result['store_name'],d.get('D'),d['E'],f"{p['pct']:+g}%",fmt(p.get('reference')),
                 fmt(info['ordinary']),fmt(info.get('trend_supply')),fmt(info['delta']) if 'delta' in p else '待核',
                 fmt(order_quantity(d)),fmt(info.get('trend'),4),fmt(info.get('trend_demand')),fmt(p['days']),
-                fmt(info['target']),f"{p['title']} V{p['version']} · {note}"))
+                fmt(info['target']),f"{p['title']} V{p['version']} · {note}",
+                '本轮去趋势日常' if p.get('basis')=='neutral' else '历史平日对照',
+                fmt(p.get('minimum') or None),fmt(info.get('after_pct')),fmt(p.get('floor_added')),p.get('note','')))
     return rows
 
 
@@ -155,8 +159,8 @@ class SceneDialog(QDialog):
         self.tabs.addTab(self.skus,'按标签选商品')
         manage=QWidget()
         mv=QVBoxLayout(manage)
-        self.targets=QTableWidget(0,6)
-        self.targets.setHorizontalHeaderLabels(('门店','商品','SKU','幅度 %','平日参照','历史活动涨跌 %'))
+        self.targets=QTableWidget(0,9)
+        self.targets.setHorizontalHeaderLabels(('门店','商品','SKU','幅度 %','幅度基数','最低持有','历史平日参照','历史活动涨跌 %','设置依据'))
         self.targets.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.targets.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         mv.addWidget(self.targets)
@@ -165,17 +169,33 @@ class SceneDialog(QDialog):
         self.preview_table=grid()
         self.tabs.addTab(self.preview_table,'供货预览')
         actions=QHBoxLayout()
-        actions.addWidget(button('下载销量参照模板',self.template))
-        actions.addWidget(button('导入可比日销量',self.import_history))
+        self.basis=QComboBox()
+        self.basis.addItem('本轮去趋势日常','neutral')
+        self.basis.addItem('历史平日对照','history')
+        actions.addWidget(QLabel('幅度基数'))
+        actions.addWidget(self.basis)
         self.pct=QDoubleSpinBox()
         self.pct.setRange(-100,10000)
         self.pct.setSuffix(' %')
-        self.pct.setValue(30)
-        actions.addWidget(QLabel('多供为正，少供为负'))
+        actions.addWidget(QLabel('供货增减幅'))
         actions.addWidget(self.pct)
-        actions.addWidget(button('批量设置幅度',lambda:self.assign(False)))
-        actions.addWidget(button('批量采用各行历史幅度',lambda:self.assign(True)))
+        self.minimum=QDoubleSpinBox()
+        self.minimum.setRange(0,999999999)
+        self.minimum.setSpecialValueText('不设置')
+        actions.addWidget(QLabel('最低持有（件）'))
+        actions.addWidget(self.minimum)
+        self.note=QLineEdit()
+        self.note.setPlaceholderText('设置依据（选填）')
+        actions.addWidget(self.note,1)
+        actions.addWidget(button('批量应用到勾选店品',lambda:self.assign(False)))
         v.addLayout(actions)
+        history_tools=QHBoxLayout()
+        history_tools.addWidget(QLabel('可选历史对照'))
+        history_tools.addWidget(button('下载销量参照模板',self.template))
+        history_tools.addWidget(button('导入可比日销量',self.import_history))
+        history_tools.addWidget(button('批量采用各行历史幅度',lambda:self.assign(True)))
+        history_tools.addStretch()
+        v.addLayout(history_tools)
         foot=QHBoxLayout()
         self.status=QLabel()
         self.status.setWordWrap(True)
@@ -201,6 +221,7 @@ class SceneDialog(QDialog):
     def invalidate(self,*_):
         self.approved=None
         self.enable.setEnabled(False)
+        self.preview_table.setRowCount(0)
 
     def reset(self):
         self.current={}
@@ -208,12 +229,16 @@ class SceneDialog(QDialog):
         self.series={}
         self.source=''
         self.title.clear()
+        self.basis.setCurrentIndex(0)
+        self.pct.setValue(0)
+        self.minimum.setValue(0)
+        self.note.clear()
         self.shops.clear()
         self.skus.clear()
         self.disable.setEnabled(False)
         self.render()
         self.tabs.setCurrentIndex(0)
-        self.status.setText('选择门店和商品，可导入平日销量，再批量设置供货幅度。')
+        self.status.setText('选择门店和商品，可同时填写供货增减幅和最低持有。手填幅度默认使用本轮去趋势日常建议。')
 
     def open_existing(self):
         pos=self.library.currentIndex()
@@ -260,6 +285,10 @@ class SceneDialog(QDialog):
             if not self.shops.checked or not self.skus.checked:raise ValueError('请至少勾选一家门店和一款商品')
             updates={}
             skipped=0
+            basis=self.basis.currentData()
+            minimum=self.minimum.value()
+            if not (history or minimum or self.pct.value()):
+                raise ValueError('请填写供货增减幅或最低持有量')
             for s in self.shops.checked:
                 for sku in self.skus.checked:
                     if self.tag.currentIndex():
@@ -273,15 +302,18 @@ class SceneDialog(QDialog):
                             continue
                     old=self.lines.get((s,sku),{})
                     observations=self.series.get((s,sku),{})
-                    rates,growth=reference(observations,self.prep.date().toString('yyyy-MM-dd'))
-                    if not observations:
-                        rates,growth=old.get('rates',rates),old.get('historical')
+                    rates,growth=old.get('rates',[None]*7),old.get('historical')
+                    if observations and (history or basis=='history'):
+                        rates,growth=reference(observations,self.prep.date().toString('yyyy-MM-dd'))
+                    else:
+                        observations={}
                     pct=growth if history else self.pct.value()
-                    if pct is None or pct==0:
+                    if pct is None or (not pct and not minimum):
                         skipped+=1
                         continue
                     updates[s,sku]=dict(store=s,store_name=self.stores[s][0],sku=sku,name=self.products[sku][0],
-                        pct=pct,rates=rates,historical=growth,last_reference=max(observations,default=old.get('last_reference','')),
+                        pct=pct,basis=basis,minimum=minimum,note=self.note.text().strip(),
+                        rates=rates,historical=growth,last_reference=max(observations,default=old.get('last_reference','')),
                         source=self.source if observations else old.get('source',''))
             self.lines.update(updates)
             self.render()
@@ -294,7 +326,9 @@ class SceneDialog(QDialog):
         self.targets.setRowCount(len(self.lines))
         for i,line in enumerate(self.lines.values()):
             for j,value in enumerate((line['store_name'],line['name'],line['sku'],fmt(line['pct']),
-                f"{sum(r is not None for r in line['rates'])}/7 天有参照",fmt(line['historical']))):
+                '本轮去趋势日常' if line.get('basis')=='neutral' else '历史平日对照',fmt(line.get('minimum') or None),
+                '无需导入' if line.get('basis')=='neutral' or not line['pct'] else
+                f"{sum(r is not None for r in (line.get('rates') or []))}/7 天有参照",fmt(line.get('historical')),line.get('note',''))):
                 self.targets.setItem(i,j,QTableWidgetItem(str(value)))
 
     def remove_rows(self):
@@ -326,20 +360,28 @@ class SceneDialog(QDialog):
                 if s not in available:continue
                 if s not in jobs:jobs[s]=copy.deepcopy(host.selected_settings(s))
                 item={**r,**{k:body[k] for k in ('title','start','end','prep')},'id':body['id'] or 'preview','version':body['version']+1,'prior':{}}
-                for prior in pending.get((s,r['sku']),()):
-                    if prior['id']==item['id']:item['prior'].setdefault(prior['warehouse'],[]).append(prior)
+                attach_prior(item,pending.get((s,r['sku']),()))
                 jobs[s].setdefault('holiday_scenes',{'items':{},'day':day})['items'][r['sku']]=[item]
             rows=run(self,preview_loaded,(host.loaded,jobs,host.profile),'预览场景供货') if jobs else []
             covered={(x[0],x[2]) for x in rows}
+            pending_count=0
             for line in body['lines']:
                 if (line['store_name'],line['sku']) not in covered:
+                    pending_count+=1
                     rows.append((line['store_name'],line['name'],line['sku'],str(line['pct'])+'%',*['—']*9,
-                                '请在准备数据检查该店商品和覆盖期，再看供货件数'))
+                                '本轮未取得该店品的日常建议或未覆盖活动日，运行补货时重新核对',
+                                '本轮去趋势日常' if line.get('basis')=='neutral' else '历史平日对照',
+                                fmt(line.get('minimum') or None),'—','—',line.get('note','')))
             display(self.preview_table,rows)
             self.tabs.setCurrentIndex(3)
             self.approved=body
             self.enable.setEnabled(True)
-            self.status.setText(f'以 {day} 和当前已检查库存预览，趋势影响列是预计需求变化，净调列是供货件数。')
+            message=f'按 {day} 预览。'
+            if pending_count:
+                message+=f'{pending_count} 个店品尚无本轮件数。可以先启用，手动或定时补货取到本轮资料后计算。'
+            else:
+                message+='场景净调为相对日常的件数，最低持有只补幅度调整后的缺口。'
+            self.status.setText(message)
         except Exception as e:self.status.setText(str(e))
 
     def publish(self):
@@ -347,7 +389,8 @@ class SceneDialog(QDialog):
         try:
             self.current=save(self.path,self.approved)
             self.refresh_library()
-            self.invalidate()
+            self.approved=None
+            self.enable.setEnabled(False)
             self.disable.setEnabled(True)
             self.status.setText(f"已启用「{self.current['title']}」V{self.current['version']}，手动和定时新作业按有效期采用。")
         except Exception as e:self.status.setText(str(e))

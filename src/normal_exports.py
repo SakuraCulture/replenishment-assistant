@@ -102,6 +102,16 @@ groups=sem.signed_groups
 
 def decision(d):
     """Short explanation of existing decisions only; never changes quantity."""
+    daily = ordinary_decision(d)
+    scene = sem.scene_decision(d)
+    if not scene:
+        return daily
+    if daily not in ('动销补货','必卖补货','补货建议'):
+        return daily + ' · ' + scene
+    return scene
+
+
+def ordinary_decision(d):
     excluded=sem.exclusion_reason(d)
     if '二类医疗资质' in excluded:return '资质不符'
     if '商品标签资料不完整' in excluded:return '资料待核'
@@ -193,10 +203,12 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
                 ws.protection.scenarios=True
             ws.oddHeader.center.text=order['number']+' '+rev+(' 历史修订' if historical else '')
             ws.column_dimensions['P'].width=12;ws.column_dimensions['R'].width=14;ws.column_dimensions['U'].width=14
+            if any((r.get('_holiday_scene') or {}).get('calculation_version')==2 for r in rows):
+                ws.column_dimensions['U'].width=48
             ws.print_options.horizontalCentered=False
             if issued:
                 prepare_issued_sheet(ws, len(rows), unlocked)
-            def append(values,rn,comments=None,*,edit_quantity=False,edit_mark=False):
+            def append(values,rn,comments=None,*,edit_quantity=False,edit_mark=False,scene_row=False):
                 cells=[]
                 for col,value in enumerate(values,1):
                     cell=WriteOnlyCell(ws,value) if streamed else ws.cell(rn,col,value)
@@ -204,7 +216,7 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
                     # Binding a date/time may already have set a number format.
                     # Preserve that base style, and never share IDs across books.
                     editable=(edit_quantity and col==17) or (edit_mark and col==22)
-                    wrap_name=issued and col==4
+                    wrap_name=issued and (col==4 or scene_row and col==21)
                     key=(tuple(cell._style) if cell._style is not None else None,number_format,editable,wrap_name)
                     cached=styles.get(key)
                     if cached is None:
@@ -242,7 +254,14 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
                     height=product_name_height(d.get('D'))
                     if height is not None:
                         ws.row_dimensions[rn].height=height
-                append(values,rn,{17:sem.explanation(d,signed=issued)} if reason or qty==0 or d.get('_daily_policy') else None,
+                scene_row=(d.get('_holiday_scene') or {}).get('calculation_version')==2
+                notes={}
+                if scene_row or reason or qty==0 or d.get('_daily_policy'):
+                    notes[17]=sem.explanation(d,signed=issued)
+                if scene_row:
+                    notes[21]=notes[17]
+                    if issued:ws.row_dimensions[rn].height=max(ws.row_dimensions[rn].height or 0,32)
+                append(values,rn,notes,scene_row=scene_row,
                        edit_quantity=issued and actual and mode == export_settings.QUANTITY_ONLY,
                        edit_mark=issued and actual)
                 remaining-=len(headers)

@@ -87,6 +87,18 @@ def start_smoke(app, win, args):
         if w is None or w in auto_seen:return
         if w.windowTitle()=='选择本轮执行门店与仓':
             auto_seen.append(w);click(w.go)
+        elif w.objectName()=='merchantSelection':
+            auto_seen.append(w)
+            for code,wh,cell,valid in w.items:
+                if valid:cell.setCheckState(Qt.CheckState.Checked if code==codes[0] else Qt.CheckState.Unchecked)
+            w.destination.setText(str(evidence))
+            click(w.ok)
+        elif w.objectName()=='deliveryConfirm':
+            auto_seen.append(w);click(next(b for b in w.buttons() if b.text()=='确认签发并导出'))
+        elif isinstance(w,QMessageBox) and w.windowTitle()=='导出已签发版本':
+            auto_seen.append(w);click(w.button(QMessageBox.StandardButton.Yes))
+        elif w.windowTitle()=='签发与导出结果':
+            auto_seen.append(w);shot(w,'签发单导出结果');w.accept()
         elif w.objectName()=='normalConfirm':
             auto_seen.append(w);click(next(b for b in w.buttons() if b.text().startswith('确认归档 ')))
         elif isinstance(w,QMessageBox) and w.windowTitle()=='操作未完成':
@@ -143,7 +155,7 @@ def start_smoke(app, win, args):
         wait(lambda:win.worker is None and all(c in win.results for c in codes),'等待手动计算')
         click(win.nav[3]);shot(win,tag)
         return capture(tag,win.results,today())
-    def edit(first,percentages,shifted=False):
+    def edit(first,percentages,shifted=False,*,history=False,floors=(0,0)):
         click(win.nav[0])
         def configure():
             d=app.activeModalWidget()
@@ -153,10 +165,12 @@ def start_smoke(app, win, args):
                 start=date.fromisoformat(today()) if shifted else date(2024,12,31)
                 for name,offset in [('prep',-2),('start',0),('end',1)]:
                     getattr(d,name).setDate(QDate.fromString(str(start+timedelta(days=offset)),'yyyy-MM-dd'))
+            else:press(d,'打开场景')
+            d.basis.setCurrentIndex(d.basis.findData('history' if history else 'neutral'))
+            if history:
                 ref='签发日平移参照.csv' if shifted else '平日参照.csv'
                 with patch.object(QFileDialog,'getOpenFileName',return_value=(str(inp/ref),'')):
                     press(d,'导入可比日销量')
-            else:press(d,'打开场景')
             if first and not shifted:
                 d.tabs.setCurrentIndex(0)
                 d.shops.search.setText('CA-')
@@ -166,7 +180,7 @@ def start_smoke(app, win, args):
                 d.tag.setCurrentIndex(d.tag.findText('常温乳饮'))
                 click(d.skus.all_matches)
                 d.pct.setValue(30)
-                press(d,'批量设置幅度')
+                press(d,'批量应用到勾选店品')
                 check(set(d.lines)=={(code,milk) for code in codes},'一次按标签为两家门店同时设置旺仔')
                 shot(d,'两家门店批量按标签设置')
                 d.targets.selectAll()
@@ -178,23 +192,27 @@ def start_smoke(app, win, args):
             d.shops.search.setText(codes[0])
             wait(lambda:d.shops.matches==[codes[0]],'按门店筛选')
             click(d.shops.all_matches)
-            for tag,pct,sku in [('常温乳饮',percentages[0],milk),('啤酒',percentages[1],beer)]:
+            for tag,pct,sku,minimum in [('常温乳饮',percentages[0],milk,floors[0]),('啤酒',percentages[1],beer,floors[1])]:
                 d.tabs.setCurrentIndex(1)
                 press(d.skus,'清空勾选')
                 d.tag.setCurrentIndex(d.tag.findText(tag))
                 check(d.skus.matches==[sku],'商品标签仅命中 '+sku)
                 click(d.skus.all_matches)
                 d.pct.setValue(pct)
-                press(d,'批量设置幅度')
+                d.minimum.setValue(minimum)
+                d.note.setText('长安跨年陈列安排')
+                press(d,'批量应用到勾选店品')
             press(d,'预览供货变化')
-            check(d.enable.isEnabled() and len(d.lines)==2 and d.preview_table.rowCount()==2,'预览两条有参照的店品 '+d.status.text())
+            check(d.enable.isEnabled() and len(d.lines)==2 and d.preview_table.rowCount()==2,'预览两条勾选店品 '+d.status.text())
             values=[[d.preview_table.item(i,j).text() for j in range(d.preview_table.columnCount())] for i in range(2)]
-            report.setdefault('previews',[]).append(values)
+            report.setdefault('previews',[]).append(dict(values=values,history=history,floors=floors,percentages=percentages))
+            if not history and first:
+                check(not d.series and all(not any(r['rates']) for r in d.lines.values()),'手填未导入平日销量仍可预览')
             view=d.preview_table
             check(all(0<=view.columnViewportPosition(j) and view.columnViewportPosition(j)+view.columnWidth(j)<=view.viewport().width()
                       for j in (5,6,7,8)),'预览首屏同时可见日常件数、趋势已调、场景净调及本轮建议')
             check(all(all(v[i] not in ('—','待核') for i in (5,6,7,8,10)) for v in values),'预览可见趋势已调供货、趋势需求、日常建议和场景净调')
-            shot(d,'供货预览-'+str(percentages[0])+('-签发日平移' if shifted else ''))
+            shot(d,'供货预览-'+str(len(report['previews']))+'-'+('历史' if history else '去趋势'))
             press(d,'确认启用')
             check('已启用' in d.status.text(),'从准备数据确认启用 '+d.status.text())
             QTest.keyClick(d,Qt.Key.Key_Escape)
@@ -247,20 +265,59 @@ def start_smoke(app, win, args):
         app.processEvents()
         shot(dialog,tag+'-运行记录')
         dialog.accept()
-        return capture(tag,result,day)
+        qs=capture(tag,result,day)
+        if day=='2024-12-31':
+            entries=result[codes[0]]['effective_settings']['holiday_scenes']['items']
+            check(all(p['basis']=='neutral' and not any(p.get('rates') or []) for v in entries.values() for p in v),
+                  '定时冻结的两款手填幅度均无平日参照')
+            manual_scene=report['samples']['手动幅度加最低持有'][codes[0]]['scene']
+            check(manual_scene==report['samples'][tag][codes[0]]['scene'],'手动与定时的基数、趋势、活动差额、持有缺口逐款一致')
+        return qs
+    def verify_signed():
+        from openpyxl import load_workbook
+        click(win.merchant_btn)
+        files=list(evidence.glob('*.xlsx'))
+        check(len(files)==1,'正常导出签发单产生一张长安店山东仓 Excel')
+        book=load_workbook(files[0],data_only=True)
+        observed={}
+        try:
+            for ws in book:
+                if ws.cell(1,17).value!='补货数量':continue
+                for row in ws.iter_rows(min_row=2):
+                    sku=str(row[4].value)
+                    if sku not in (milk,beer):continue
+                    qty=row[16]
+                    observed[sku]=dict(sheet=ws.title,cell=qty.coordinate,quantity=qty.value,
+                                       decision=row[20].value,comment=qty.comment.text if qty.comment else '',
+                                       decision_comment=row[20].comment.text if row[20].comment else '')
+        finally:
+            book.close()
+        report['signed_excel']=dict(file=files[0].name,rows=observed)
+        check(set(observed)=={milk,beer},'签发 Excel 每个样本 SKU 都有对应明细')
+        for sku,expected,actual_delta,extra in [(milk,137,'场景加7盒','3盒'),(beer,1280,'场景减21听','20听')]:
+            a=observed[sku]
+            check(a['quantity']==expected and actual_delta in a['decision'] and '持有缺口补' in a['decision']
+                  and '去趋势日常' in a['decision'] and a['decision_comment']==a['comment']
+                  and all(t in a['comment'] for t in ('本轮去趋势日常','其中趋势已调','幅度调整后',
+                          '本轮再补 '+extra,'最终签发 '+format(expected,','),'长安跨年陈列安排')),
+                  '重开 Excel 核对数量、决策理由及数量批注 '+sku)
     def main():
         handle()
         try:
             drop_file(today())
             check(manual('手动无场景')==[130,1301],'跨年前旺仔与雪花 r58 对照')
             edit(True,(30,-20))
-            check(manual('趋势已覆盖')==[130,1301],'涨跌已被日常覆盖，额外调整均为 0')
-            edit(False,(80,-35))
-            q=manual('手动差额')
-            check(q==[134,1279],'只调整覆盖的两天，旺仔加 4 盒、雪花减 22 听')
+            check(manual('手填幅度无平日销量')==[134,1260],'旺仔 130+4，雪花 1301−41，无需平日销量')
+            edit(False,(10,-20))
+            check(manual('旺仔趋势已覆盖')[0]==130,'去趋势 118 的 10% 目标 129.8 已被日常 130 覆盖')
+            edit(False,(0,0),floors=(137,1280))
+            check(manual('单设最低持有')==[137,1301],'单设最低持有时只补不足，库存目标不强制减量')
+            edit(False,(30,-20),floors=(137,1280))
+            q=manual('手动幅度加最低持有')
+            check(q==[137,1280],'旺仔幅度后 134 再补 3，雪花幅度后 1260 再补 20')
             check(manual('重复计算')==q,'重复计算从原日常基准开始')
             enable_timer()
-            check(timer_run(today(),'定时差额')==q,'同输入手动、定时供货量一致')
+            check(timer_run(today(),'定时幅度加最低持有')==q,'同输入手动、定时供货量一致')
             wait(lambda:not m.worker,'等待定时工作线程退出')
             clock[0]=datetime.fromisoformat('2025-01-01T06:29:00+08:00')
             drop_file(today())
@@ -279,23 +336,32 @@ def start_smoke(app, win, args):
             m.timer.stop()
             m.trigger_stop.set()
             if m.trigger_thread:m.trigger_thread.join(4)
+            clock[0]=datetime.fromisoformat('2024-12-31T06:29:00+08:00')
+            drop_file(today())
+            edit(False,(30,-20),history=True)
+            check(manual('历史平日对照')==[130,1301],'可选历史模式复现 r59 原目标')
+            edit(False,(80,-35),history=True)
+            check(manual('历史平日差额')==[134,1279],'历史模式仅调整超出趋势的差额')
             from work_repository import today as workstation_day
             archive_day=date.fromisoformat(workstation_day())
             clock[0]=datetime.fromisoformat(str(archive_day)+'T06:29:00+08:00')
             drop_file(today())
-            edit(True,(80,-35),shifted=True)
+            edit(True,(30,-20),shifted=True,floors=(137,1280))
             check(manual('签发日平移样本')==q,'平移到可签发业务日，件数与原样本一致')
             click(win.issue_btn)
             orders=Orders.from_existing_work(Repository.open_existing(win.work_repository.path))
             head=orders.head(today(),codes[0])
             check(head is not None,'正常签发入口生成隔离仓单')
             report['signed_head']=head
+            verify_signed()
             clock[0]+=timedelta(days=1)
             drop_file(today())
             repeated=manual('签发后次日抵扣')
             record=next(r['_holiday_scene'] for r in win.results[codes[0]]['rows'] if r['E']==milk)
             check(any(p['prior'] and p.get('prior_used',0)>0 for p in record['parts'])
                   and repeated[0]==record['ordinary'],'沿原仓单抵扣未入在途的追加，本次再加 0 盒')
+            check(record['floor_added']==0 and record['parts'][0]['open_quantity']==137,
+                  '次日识别原仓单已签 137 盒，最低持有再补 0')
             report['passed']=True
         except Exception:
             report['error']=traceback.format_exc()

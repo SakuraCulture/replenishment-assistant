@@ -87,10 +87,16 @@ def save(path, body):
     for line in body['lines']:
         key = (line['store'], line['sku'])
         pct = amount(line['pct'])
-        if not all(key) or key in keys or pct == 0 or pct < -100:
+        minimum = amount(line.get('minimum',0))
+        if line.get('basis','history') not in ('neutral','history'):
+            raise ValueError('请选择本轮去趋势日常或历史平日对照')
+        if not all(key) or key in keys or pct < -100 or minimum < 0 or not (pct or minimum):
             raise ValueError('店品重复或幅度无效 · '+str(key))
         keys.add(key)
-        if len(line['rates']) != 7 or any(r is not None and amount(r) < 0 for r in line['rates']):
+        if line.get('basis','history') != 'history' or not pct:
+            continue
+        rates = line.get('rates') or [None]*7
+        if len(rates) != 7 or any(r is not None and amount(r) < 0 for r in rates):
             raise ValueError('平日销量参照无效')
         if line.get('last_reference','') >= body['prep']:
             raise ValueError('参照日期须早于最早备货日')
@@ -141,7 +147,12 @@ def previous(db, stores, day, first):
         for sku, line in json.loads(body).items():
             if head.get('policy_received'):
                 continue
-            actual = None if quantities is None else quantities.get(sku)
+            actual = None if quantities is None else quantities.get(sku, None if state=='依据待核' else 0)
+            if 'quantity' in line:
+                quantity = line['quantity'] if quantities is None else actual
+                if quantity is None or amount(quantity) > 0:
+                    result[store,sku].append(dict(id=None,warehouse=wh,number=num,state=state,
+                                                  quantity=None if quantity is None else float(quantity)))
             remaining = line['gain'] if actual is None else min(line['gain'],max(0,float(actual)-line['ordinary']))
             for claim in line['claims']:
                 used = min(claim['quantity'],remaining)
@@ -149,6 +160,17 @@ def previous(db, stores, day, first):
                     result[store,sku].append(dict(id=claim['id'],warehouse=wh,number=num,state=state,used=used))
                     remaining -= used
     return result
+
+
+def attach_prior(entry, records):
+    entry['prior'] = {}
+    if entry.get('minimum'):
+        entry['holding_prior'] = {}
+    for record in records:
+        if record['id'] == entry['id']:
+            entry['prior'].setdefault(record['warehouse'],[]).append(record)
+        elif record['id'] is None and entry.get('minimum'):
+            entry['holding_prior'].setdefault(record['warehouse'],[]).append(record)
 
 
 def freeze(db, jobs, day):
@@ -163,10 +185,7 @@ def freeze(db, jobs, day):
             store, sku = row['store'], row['sku']
             entry = {k:b[k] for k in ('id','version','title','prep','start','end')}
             entry.update(row)
-            entry['prior'] = {}
-            for record in in_flight.get((store,sku),()):
-                if record['id']==b['id']:
-                    entry['prior'].setdefault(record['warehouse'],[]).append(record)
+            attach_prior(entry, in_flight.get((store,sku),()))
             frozen = jobs[store].setdefault('holiday_scenes',{'day':day,'items':{}})
             frozen['items'].setdefault(sku,[]).append(entry)
 
@@ -186,27 +205,38 @@ def publish(db,result,heads,day):
         body = {}
         for row in result['rows']:
             info = row.get('_holiday_scene') or {}
-            if row.get('AU') != head['warehouse'] or not info.get('gain'):
+            if row.get('AU') != head['warehouse'] or not info:
                 continue
             q = order_quantity(row)
-            gain = min(info['gain'],max(0,q-info['ordinary'])) if isinstance(q,(float,int)) else 0
-            if gain:
-                for part in info['parts']:
-                    now = [p for p in outstanding.get((store,row['E']),())
-                           if p['id']==part['id'] and p['warehouse']==head['warehouse']]
-                    if part.get('delta',0)>0 and now != part['prior'] and not signed(db,head):
-                        raise Conflict('原仓单场景进度已变化，请重新计算后签发 · '+row['E'])
-                claims = []
-                remaining = amount(gain)
-                positive = [p for p in info['parts'] if p.get('delta',0)>0]
-                for i, part in enumerate(positive):
-                    assigned = remaining if i+1==len(positive) else min(remaining,amount(part['delta']))
-                    if assigned:
-                        claims.append(dict(id=part['id'],quantity=float(assigned)))
-                        remaining -= assigned
-                if remaining:
-                    raise Conflict('场景追加件数无法逐项对账')
-                body[row['E']] = dict(ordinary=info['ordinary'],gain=gain,claims=claims)
+            if not isinstance(q,(float,int)) or q <= 0:
+                continue
+            gain = min(info['gain'], max(0,q-info['ordinary'])) if info['gain'] else 0
+            floors = any('holding_prior' in p for p in info['parts'])
+            if not (gain or floors):
+                continue
+            records = [p for p in outstanding.get((store,row['E']),()) if p['warehouse']==head['warehouse']]
+            claims = []
+            remaining = amount(gain)
+            positive = []
+            for part in info['parts']:
+                weight = max(0,part.get('delta',0)) + part.get('floor_added',0)
+                if weight:
+                    positive.append((part['id'], amount(weight)))
+                changed = bool(weight) and [p for p in records if p['id']==part['id']] != part['prior']
+                if 'holding_prior' in part:
+                    changed |= [p for p in records if p['id'] is None] != part['holding_prior']
+                if changed and not signed(db,head):
+                    raise Conflict('原仓单场景进度已变化，请重新计算后签发 · '+row['E'])
+            for i, (scene_id, weight) in enumerate(positive):
+                assigned = remaining if i+1==len(positive) else min(remaining,weight)
+                if assigned:
+                    claims.append(dict(id=scene_id,quantity=float(assigned)))
+                    remaining -= assigned
+            if remaining:
+                raise Conflict('场景追加件数无法逐项对账')
+            body[row['E']] = dict(ordinary=info['ordinary'],gain=gain,claims=claims)
+            if info.get('calculation_version') == 2:
+                body[row['E']]['quantity'] = q
         if body:
             existing = signed(db,head)
             if existing and existing != body:

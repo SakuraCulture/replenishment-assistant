@@ -61,6 +61,71 @@ class HolidayTests(unittest.TestCase):
         self.assertEqual(uncertain['gain'],0)
         self.assertIn('在途',uncertain['parts'][0]['reason'])
 
+    def ordinary_sample(self, **changes):
+        rules=model.Rules()
+        raw=dict(E='a',H=10,I=70,J=300,K=6,L=4,N=0,O=1,V=5,AG=2,AH=1,
+                 AB=.4,AC=.6,AD=.2,_source='资料匹配',_meta={'blocking':[]},AU='山东仓')
+        row=model.calculate({**raw,**changes},rules)
+        row.update(_candidate_qty=row['AS'],_audit={})
+        return row,rules
+
+    def test_neutral_basis_and_trend_coverage(self):
+        from decimal import Decimal
+        daily=Decimal(120)
+        row={'L':0}
+        part=dict(pct=30,prior=[])
+        self.assertEqual(holiday_supply.percent_change(row,part,100,Decimal(1),daily),10)
+        self.assertEqual(part['full_target'],130)
+        part['pct']=10
+        self.assertEqual(holiday_supply.percent_change(row,part,100,Decimal(1),daily),0)
+        part['pct']=-15
+        self.assertEqual(holiday_supply.percent_change(row,part,100,Decimal(1),Decimal(80)),0)
+
+    def test_floor_only_and_history_pending(self):
+        row,rules=self.ordinary_sample()
+        d=row['_candidate_qty']
+        event=dict(id='event',title='跨年',version=1,start='2024-12-31',end='2025-01-02',
+                   basis='neutral',pct=0,minimum=10+d+3)
+        info=holiday_supply.project(row,[event],'2024-12-31',rules,False)
+        self.assertEqual((info['after_pct'],info['floor_added'],info['target']),(d,3,d+3))
+        old={**event,'basis':'history','pct':25,'rates':[None]*7}
+        pending=holiday_supply.project(row,[old],'2024-12-31',rules,False)
+        self.assertIn('平日销量',pending['parts'][0]['reason'])
+        self.assertEqual(pending['target'],d+3)
+        event['holding_prior']={'山东仓':[dict(quantity=8,number='旧单',state='实配')]}
+        unresolved=holiday_supply.project(row,[event],'2024-12-31',rules,False)
+        self.assertIn('待核',unresolved['parts'][0]['floor_reason'])
+        self.assertEqual(unresolved['target'],d)
+        missing=holiday_supply.project({**row,'L':None},[event],'2024-12-31',rules,False)
+        self.assertIn('待核',missing['parts'][0]['reason'])
+        self.assertEqual(missing['target'],d)
+
+    def test_floor_shared_across_nonoverlapping_events_and_rounding(self):
+        row,rules=self.ordinary_sample(O=4)
+        base=row['_candidate_qty']
+        e=dict(id='first',title='陈列',version=1,start='2024-12-31',end='2024-12-31',
+               basis='neutral',pct=0,minimum=10+base+1)
+        f={**e,'id':'second','start':'2025-01-01','end':'2025-01-02','minimum':10+base+5}
+        info=holiday_supply.project(row,[e,f],'2024-12-31',rules,False)
+        self.assertEqual(info['target'],base+8)
+        self.assertEqual([p['floor_added'] for p in info['parts']],[0,8])
+
+    def test_sign_reason_keeps_final_change_separate(self):
+        import normal_exports
+        import result_semantics as sem
+        row,rules=self.ordinary_sample()
+        row['G']='盒'
+        event=dict(id='event',title='跨年',version=1,start='2024-12-31',end='2025-01-02',
+                   basis='neutral',pct=50,minimum=0,note='陈列')
+        info=holiday_supply.project(row,[event],'2024-12-31',rules,False)
+        self.assertGreater(info['target'],info['ordinary'])
+        row.update(_holiday_scene=info,_budget_active=True,_allocated_qty=info['ordinary'],_budget_gap=100)
+        short=normal_exports.decision(row)
+        self.assertIn('预算限量',short)
+        self.assertIn('场景建议',short)
+        self.assertNotIn('场景加',short)
+        self.assertIn('最终签发 '+sem.fmt(info['ordinary'])+'盒',sem.explanation(row,signed=True))
+
     def test_ordinary_and_existing_overrun_have_first_claim(self):
         def row(sku,q,price):
             return dict(E=sku,_candidate_qty=q,_candidate_amount=q*price,BD=1,V=price,
