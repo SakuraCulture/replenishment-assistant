@@ -289,7 +289,7 @@ class Editor(QDialog):
             source_row.addWidget(label(warehouse))
             source_row.addWidget(selector, 1)
         form.addRow('新品来源', source_row)
-        source_note = label('静态使用运营确认的共用清单。每轮开始时固定来源，修改安排从后续触发起生效。', 'muted')
+        source_note = label('来源决定本月新品，静态使用两仓共用的运营清单。符合门店条件的名单外商品列入往期新品。每轮开始时固定来源。', 'muted')
         source_note.setWordWrap(True)
         form.addRow('', source_note)
         self.note=label('保存并启用时复用已核验的翱象门店和聚水潭仓账号。计算完成后进入人工核对。','muted');self.note.setWordWrap(True);v.addWidget(self.note)

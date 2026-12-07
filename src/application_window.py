@@ -183,7 +183,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             mode=self.source_modes.get(wh,product_sources.default_mode(self.catalogs.get(wh),p))
             with QSignalBlocker(selector):selector.setCurrentIndex(selector.findData(mode))
         text=(f"{p['name']} · {len(focus.members(p))} 款 · 版本 {p['revision'][:12]}" if p else '尚未确认')
-        note = '新算或重算采用所选来源，续作沿用原清单。定时补货在各自安排中设置。'
+        note = '所选来源决定本月新品。符合门店条件的名单外商品列入往期新品，可手工选量。新算或重算生效，续作沿用原清单。定时补货在各自安排中设置。'
         if self.source_defaults_error:
             note += '\n' + self.source_defaults_error
         self.focus_label.setText('两仓共用运营静态清单 · '+text+'\n'+note)

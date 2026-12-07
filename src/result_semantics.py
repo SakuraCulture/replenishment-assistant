@@ -136,7 +136,7 @@ def new_product_group(row, focused=(), known=True):
     if selected:
         if selected['state']=='入选' and (is_new(row) or row.get('_preissue',{}).get('current_month')):
             return '本月新品'
-        if selected['mode']=='dynamic' and selected['state']=='未入选' and is_new(row):
+        if selected['state']=='未入选' and is_new(row):
             return '往期新品'
         return None
     if row.get('_preissue',{}).get('current_month'):

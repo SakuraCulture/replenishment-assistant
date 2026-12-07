@@ -348,7 +348,8 @@ class Runner:
                     if unbound:
                         key='new-product-sources:'+','.join(sorted(catalogs))
                         if key not in inputs.digests:
-                            sources=freeze_sources(run['day'],frozen.get('new_product_modes',{}),frozen.get('new_focus'),catalogs)
+                            sources=freeze_sources(run['day'],frozen.get('new_product_modes',{}),frozen.get('new_focus'),catalogs,
+                                                   rule=frozen['new_product_source_rule'])
                             self.repo.save_value(rid,key,sources,self.epoch)
                         bindings.update(dict.fromkeys(unbound,key))
                         self.repo.save_value(rid,'new-product-store-lists',bindings,self.epoch)

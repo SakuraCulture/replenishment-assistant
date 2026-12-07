@@ -11,7 +11,9 @@ import warehouse_newness as newness
 STATIC = 'static'
 DYNAMIC = 'dynamic'
 LABELS = {STATIC: '静态清单', DYNAMIC: '动态识别'}
-RULE = 'daily-new-product-source-v1'
+LEGACY_RULE = 'daily-new-product-source-v1'
+RULE = 'daily-new-product-source-v2'
+SOURCE_RULES = (LEGACY_RULE, RULE)
 HISTORY = '当时新品清单'
 MANUAL_DEFAULTS_FILE = 'new_product_defaults.json'
 
@@ -45,8 +47,14 @@ def default_mode(catalog, profile):
     return DYNAMIC
 
 
-def freeze(day, modes, profile, catalogs):
+def is_source_context(context):
+    return bool(context and context.get('rule') in SOURCE_RULES)
+
+
+def freeze(day, modes, profile, catalogs, *, rule=RULE):
     date.fromisoformat(day)
+    if rule not in SOURCE_RULES:
+        raise ValueError('无法识别冻结的新品分组规则')
     sources = {}
     for wh in WAREHOUSES:
         catalog = catalogs.get(wh) or {}
@@ -73,7 +81,7 @@ def freeze(day, modes, profile, catalogs):
             raise ValueError(wh + '新品来源无法识别')
     # Both warehouse references point to this single confirmed list.
     static = focus.validate(profile) if profile and any(s['mode'] == STATIC for s in sources.values()) else None
-    return {'rule': RULE, 'day': day, 'warehouses': sources, 'focus': static}
+    return {'rule': rule, 'day': day, 'warehouses': sources, 'focus': static}
 
 
 def require_static(context, warehouses):
@@ -104,13 +112,16 @@ def classify(row, meta, context, members):
         if source['catalog_revision'] and source['catalog_revision'] != meta.get('product_revision'):
             reason = newness.UNLINKED
         state = '待核' if reason else '入选' if sku in members[wh] else '未入选'
-    meta['new_product_source'] = {'mode': source['mode'], 'day': context['day'],
-                                  'revision': source['revision'], 'warehouse': wh,
-                                  'state': state, 'reason': reason}
+    selected = {'mode': source['mode'], 'day': context['day'], 'revision': source['revision'],
+                'warehouse': wh, 'state': state, 'reason': reason}
+    # The signed row is also read on its own. Keep the original scope on older snapshots.
+    if context['rule'] == RULE and source['mode'] == STATIC and state == '未入选':
+        selected['allow_previous'] = True
+    meta['new_product_source'] = selected
 
 
 def list_rows(context, warehouse=None):
-    if not context or context.get('rule') != RULE:
+    if not is_source_context(context):
         return [['历史记录', '未留存分仓来源清单', '', '可查原商品依据和原关注清单']]
     rows = []
     for wh, source in context['warehouses'].items():
@@ -129,7 +140,7 @@ def list_rows(context, warehouse=None):
 
 def historical_rows(result, profile, warehouse=None):
     context = result.get('effective_settings', {}).get('monthly_first_fill') or {}
-    if context.get('rule') == RULE:
+    if is_source_context(context):
         return list_rows(context, warehouse)
     rows = [['历史记录', '旧版签发快照', '', '以下仅展示当时留存的依据']]
     profile = context.get('focus') or profile

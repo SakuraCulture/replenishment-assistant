@@ -155,8 +155,8 @@ def run_calculation(loaded:InputBatch,store:str,warehouses:WarehouseCycles,enabl
     p=model.Rules(**loaded['config']['parameters']);result=[];baseline=[]
     profile_parameters=loaded['config'].get('profile_parameters',{})
     profile_rules={name:model.Rules(**{**loaded['config']['parameters'],**values}) for name,values in profile_parameters.items()}
-    from new_product_sources import RULE as source_rule, member_sets, classify
-    selected_sources = monthly_first_fill and monthly_first_fill.get('rule') == source_rule
+    from new_product_sources import is_source_context, member_sets, classify
+    selected_sources = is_source_context(monthly_first_fill)
     members = member_sets(monthly_first_fill) if selected_sources else None
     for i,(d,m) in enumerate(rows):
         checkpoint(cancel)

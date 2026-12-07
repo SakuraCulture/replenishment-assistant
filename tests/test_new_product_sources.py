@@ -4,6 +4,7 @@ import unittest
 
 import new_product_sources as sources
 import new_products
+import preissue
 import result_semantics as sem
 from test_warehouse_recent import DAY, monthly
 import warehouse_newness as wn
@@ -30,21 +31,48 @@ class NewProductSources(unittest.TestCase):
         self.profile=monthly(['old','blank','retired'])
         self.context=sources.freeze(DAY,{SD:sources.STATIC,HB:sources.DYNAMIC},self.profile,self.catalogs)
 
-    def row(self,warehouse,sku):
+    def row(self,warehouse,sku,context=None):
+        context=self.context if context is None else context
         cat=self.catalogs[warehouse]
         base=wn.decide(wn.source(cat,cat['items'][sku]),DAY)
         row={'E':sku,'AU':warehouse,'_source':'资料匹配', 'J':0,'K':0,'L':0,'N':0}
         meta={'product_revision':cat['revision'],'warehouse_newness':base}
-        sources.classify(row,meta,self.context,sources.member_sets(self.context))
+        sources.classify(row,meta,context,sources.member_sets(context))
         return {**row,'_meta':meta}
 
-    def test_static_overrides_warehouse_age_and_manual_fallback(self):
+    def test_static_only_selects_current_month_and_preserves_previous_candidates(self):
         self.assertEqual(sem.new_product_group(self.row(SD,'old')), '本月新品')
         self.assertTrue(new_products.is_new(self.row(SD,'blank')))
-        for sku in ('edge','today','retired'):
+        for sku in ('edge','today'):
             row=self.row(SD,sku)
-            self.assertFalse(new_products.is_new(row))
-            self.assertIsNone(sem.new_product_group({**row,'_preissue':{'current_month':True}},['today']))
+            self.assertEqual(row['_meta']['new_product_source']['state'],'未入选')
+            self.assertTrue(new_products.is_new(row))
+            self.assertFalse(preissue.current_month(row))
+            self.assertEqual(sem.new_product_group({**row,'_preissue':{'current_month':True}},['today']),'往期新品')
+            for field in ('J','K','L','N'):
+                self.assertIsNone(sem.new_product_group({**row, field:1}))
+        for sku in ('retired','disabled','supply'):
+            self.assertFalse(new_products.is_new(self.row(SD,sku)))
+        changed=self.row(SD,'today')
+        changed['_meta']['product_revision']='另一个版本'
+        sources.classify(changed,changed['_meta'],self.context,sources.member_sets(self.context))
+        self.assertEqual(changed['_meta']['new_product_source']['state'],'待核')
+        self.assertIsNone(sem.new_product_group(changed))
+
+    def test_frozen_legacy_static_keeps_its_original_export_scope(self):
+        old=sources.freeze(DAY,{SD:sources.STATIC,HB:sources.DYNAMIC},self.profile,self.catalogs,
+                           rule=sources.LEGACY_RULE)
+        self.assertEqual(sem.new_product_group(self.row(SD,'old',old)), '本月新品')
+        self.assertIsNone(sem.new_product_group(self.row(SD,'edge',old)))
+        self.assertEqual(sem.new_product_group(self.row(HB,'old',old)), '往期新品')
+        self.assertEqual(sources.list_rows(old),sources.list_rows(self.context))
+
+    def test_confirmed_empty_static_list_still_exports_eligible_store_rows(self):
+        ctx=sources.freeze(DAY,{SD:sources.STATIC,HB:sources.STATIC},monthly([]),self.catalogs)
+        for wh in (SD,HB):
+            row=self.row(wh,'today',ctx)
+            self.assertEqual(sem.new_product_group(row),'往期新品')
+            self.assertFalse(preissue.current_month(row))
 
     def test_dynamic_boundaries_and_pending(self):
         self.assertEqual(self.context['warehouses'][HB]['members'],['edge','today'])

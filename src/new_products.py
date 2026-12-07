@@ -29,13 +29,13 @@ def seed_monthly(result, context, cancel=None,*,budget=None):
     result just to allow a later manual change. It never updates saved results.
     """
     import new_product_focus as focus
-    from new_product_sources import RULE as source_rule, LABELS
+    from new_product_sources import is_source_context, LABELS
     import first_fill
     from restock_policy import result_values
     context=context or {}
     warehouse_basis={d['E']:basis for d in result['rows'] if (basis:=warehouse_newness.for_row(d))}
     profile=focus.validate(context['focus']) if context.get('focus') is not None else None
-    explicit=context.get('rule') == source_rule
+    explicit=is_source_context(context)
     if not explicit and not warehouse_basis and profile is None:return
     day=context.get('day') or next(iter(warehouse_basis.values()))['day']
     audit={'rule':AUTO_RULE,'day':day,'month':profile['month'] if profile else day[:7],

@@ -208,7 +208,9 @@ def warehouse_newness_rows(row):
     if selected:
         rows=[['新品来源',LABELS[selected['mode']],selected['warehouse'],selected['day']],
               ['新品清单版本',selected['revision'] or MISSING,'','计算时冻结'],
-              ['新品身份',selected['state'],'',selected['reason']]]
+              ['本月新品清单状态',selected['state'],'',selected['reason']]]
+        if sem.new_product_group(row)=='往期新品':
+            rows.append(['门店新品分组','往期新品','','符合门店新品条件，可手工安排'])
         if selected['mode']==STATIC:return rows
     basis=for_row(row)
     if basis is None:return rows

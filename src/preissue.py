@@ -133,7 +133,8 @@ def current_month(row):
     if not all(sem.numeric(row.get(k)) and not isinstance(row.get(k), bool) and row[k] == 0 for k in ('J','K')):
         return False
     if row_screening_reason(row):return False
-    if row.get('_meta',{}).get('new_product_source'):return True
+    selected=row.get('_meta',{}).get('new_product_source')
+    if selected:return selected['state']=='入选'
     basis=for_row(row)
     return basis is None or basis['new']
 
