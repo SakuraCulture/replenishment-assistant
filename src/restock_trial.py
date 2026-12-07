@@ -13,7 +13,7 @@ def prepare(loaded, jobs, current, bases, drafts, configs, profile, day, progres
         progress(RowProgress('准备策略对照：'+old['store_name'],pos,len(configs)))
         settings=copy.deepcopy(jobs[store]);settings['parameter_config']=copy.deepcopy(cfg);settings['parameter_signature']=parameter_schema.signature(cfg)
         prior=old.get('effective_settings',{})
-        for key in ('monthly_first_fill','warehouse_new_day','daily_policies'):
+        for key in ('monthly_first_fill','warehouse_new_day','daily_policies','holiday_scenes'):
             if key in prior:settings[key]=prior[key]
             else:settings.pop(key,None)
         auto=preissue.original(old);recomputed=before['extreme_restore']!=after['extreme_restore']

@@ -54,17 +54,26 @@ def apply(rows,budget,checkpoint=lambda:None,*,allow_overrun=True):
             x['bought']+=1;remaining-=x['cost']
             if x['bought']<x[target]:heapq.heappush(heap,(key(x),x))
     fill([x for x in valid if x['minimum']>0],'minimum')
+    increments=[]
+    for x in valid:
+        scene=rows[x['i']].get('_holiday_scene') or {}
+        x['ordinary']=x['packs']
+        if scene.get('gain'):
+            x['ordinary']=min(x['packs'],int(pack_count(scene['ordinary'],float(x['step']))))
+            increments.append(x)
     for mandatory in [True,False]:
-        fill([x for x in valid if bool(rows[x['i']].get('_must_sell'))==mandatory],'packs')
+        fill([x for x in valid if bool(rows[x['i']].get('_must_sell'))==mandatory],'ordinary')
     # Keep the original target allocation intact. Only then consider ONE extra
     # outbound unit, with the original priority/tie key, under the 105% ceiling.
     extra=None;ceiling=limit*Decimal('1.05') if allow_overrun else limit
     if allow_overrun and limit>0:
-        candidates=[x for x in valid if x['bought']<x['packs'] and x['cost']>remaining and limit-remaining+x['cost']<=ceiling]
+        candidates=[x for x in valid if x['bought']<x['ordinary'] and x['cost']>remaining and limit-remaining+x['cost']<=ceiling]
         if candidates:
             checkpoint();extra=min(candidates,key=lambda x:(x['bought']>=x['minimum'],not bool(rows[x['i']].get('_must_sell')),key(x)))
             extra['bought']+=1;remaining-=extra['cost']
             rows[extra['i']]['_budget_overrun']={'quantity':float(extra['step']),'unit_cost':float(extra['cost']),'overspend':float(-remaining),'budget':float(limit),'ceiling':float(ceiling),'rule':'目标预算分配后最多追加一个最小出库单位，超支不超过5%'}
+    if increments and remaining>0:
+        fill(increments,'packs')
     for x in valid:
         d=rows[x['i']];q=x['step']*x['bought'];money=q*x['price']
         gap=dec(d['_candidate_qty'])-q

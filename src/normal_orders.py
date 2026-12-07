@@ -420,6 +420,9 @@ class Repository:
                     if s not in reused:raise
                     raise wr.Conflict(f'{reused[s][0].location}：{exc}') from exc
                 head['warehouse_heads']=[h for h in execution.heads(db,[head]) if h['warehouse'] in selected_warehouses[s]]
+                if result.get('holiday_scene'):
+                    from holiday_scenes import publish as publish_scenes
+                    publish_scenes(db,result,head['warehouse_heads'],day)
                 if result.get('daily_policy'):
                     from policy_progress import publish
                     publish(db,result,head['warehouse_heads'],day)

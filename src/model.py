@@ -208,7 +208,7 @@ def diagnostics(d: dict) -> dict:
     return {"CV": v, "诊断销售状态": d["BL"], "三段日均极差率": v}
 
 
-def calculate(inputs: dict, rules: Rules | None = None, *, extreme_restore: bool = True) -> dict:
+def calculate(inputs: dict, rules: Rules | None = None, *, extreme_restore: bool = True, neutral_trend: bool = False) -> dict:
     """Calculate one normalized SKU. Inputs use Excel column keys A:V/AB:AJ.
 
     AB/AC/AD are supplied constants; AE is automatically 1-AC-AD. Row AG/AH,
@@ -298,7 +298,7 @@ def calculate(inputs: dict, rules: Rules | None = None, *, extreme_restore: bool
         d["Y"] = (w*7+z*7+a*16)/30
         d["AK"] = stdev([w,z,a] if ax > 0 else [z,a])
         d["BL"] = sales_state(d)
-        if bb in CONFLICTS or ax <= 0 or d["AN"] == 0:
+        if neutral_trend or bb in CONFLICTS or ax <= 0 or d["AN"] == 0:
             d["AM"] = 1
         else:
             trend = min(max(xround(exp(d["AB"]*(log(max(w,1e-10))-log(max(d["Y"],1e-10)))),4),.3),2)

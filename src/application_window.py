@@ -115,6 +115,12 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         from business_flow_ui import disclosure
         toggle,maintenance,mv=disclosure('连接配置与维护（首次使用或配置变化时）',self.import_page)
         self.import_page.layout().addWidget(toggle);self.import_page.layout().addWidget(maintenance)
+        self.scene_btn=button('节假日与活动',self.open_holiday_scenes)
+        self.import_page.layout().insertWidget(1,self.scene_btn)
+        self.scene_results_btn=button('本轮场景核对',self.review_holiday_scenes)
+        self.overview_page.layout().addWidget(self.scene_results_btn)
+        self.scene_scope_btn=button('查看本次场景范围',self.show_scene_scope)
+        self.store_page.layout().addWidget(self.scene_scope_btn)
         self.connection_maintenance_toggle=toggle
         axrow=QHBoxLayout();self.aoxiang_setup_btn=button('翱象连接与门店配置',self.open_aoxiang_setup);axrow.addWidget(self.aoxiang_setup_btn);axrow.addWidget(label('维护平台门店目录与两仓供应商对应；核验登录后保存复用。','muted'),1);mv.addLayout(axrow)
         self.aoxiang_fetch_btn=button('获取翱象补货建议',self.open_aoxiang_fetch,True)
@@ -243,6 +249,26 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         try:self.focus_repository.save(data)
         except Exception as exc:self.failed('关注清单未保存，原清单保留：'+str(exc));return
         self.offered_focus=data;self.refresh_focus();self.touch();self.selection_changed();self.status.setText('两仓共用静态清单已确认。新计算或明确重算时采用，原任务续作沿用冻结版本。')
+
+    def open_holiday_scenes(self):
+        from holiday_scene_ui import open_scenes
+        open_scenes(self)
+
+    def review_holiday_scenes(self):
+        from holiday_scene_ui import show_results
+        show_results(self)
+
+    def show_scene_scope(self):
+        from holiday_scenes import all_scenes, connection
+        selected=set(self.selected_codes())
+        with connection(self.work_repository.path) as db:
+            bodies=all_scenes(db)
+        lines=[]
+        for body in bodies:
+            if not body['enabled'] or not body['prep']<=self.job_day<=body['end']:continue
+            matches=[r for r in body['lines'] if r['store'] in selected]
+            if matches:lines.append(f"{body['title']} V{body['version']} · {len({r['store'] for r in matches})} 店 / {len(matches)} 个店品")
+        QMessageBox.information(self,'本次场景范围','\n'.join(lines) if lines else '所选门店和业务日期未命中场景，按日常补货。')
 
     def selected_settings(self,store):
         catalogs=(self.loaded.get('intake') or {}).get('catalogs')

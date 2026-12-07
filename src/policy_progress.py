@@ -164,6 +164,10 @@ def freeze(db,stores,day):
 def attach(path,jobs,day):
     with plans.connection(path) as db:
         frozen=freeze(db,jobs,day)
+        from holiday_scenes import freeze as freeze_scenes
+        for settings in jobs.values():
+            settings.pop('holiday_scenes',None)
+        freeze_scenes(db,jobs,day)
     for store,settings in jobs.items():
         settings.pop('daily_policies',None)
         if store in frozen:settings['daily_policies']=frozen[store]

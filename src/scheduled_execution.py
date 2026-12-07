@@ -85,6 +85,7 @@ def check_signature(frozen):
         job['admission'].pop('day',None)
         job.pop('warehouse_new_day',None)
         job.pop('daily_policies',None)
+        job.pop('holiday_scenes',None)
         if job.get('monthly_first_fill'):job['monthly_first_fill'].pop('day',None)
     return sr.signature(value)
 

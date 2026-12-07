@@ -63,6 +63,14 @@ def project(payload, warehouse, *, rows=None):
         if targets:
             scoped['effective_settings']['daily_policies']=targets
             scoped['daily_policy']={**state,'issues':[a for a in state['issues'] if a['warehouse']==warehouse]}
+    if result.get('effective_settings',{}).get('holiday_scenes'):
+        settings=scoped['effective_settings']=dict(scoped['effective_settings'])
+        frozen=settings.pop('holiday_scenes')
+        items={sku:rules for sku,rules in frozen['items'].items() if sku in selected}
+        if items:settings['holiday_scenes']={**frozen,'items':items}
+        count=sum(bool(r.get('_holiday_scene')) for r in rows)
+        scoped.pop('holiday_scene',None)
+        if count:scoped['holiday_scene']={'day':frozen['day'],'matched':count}
     for name in ('must_list_audit','allocation_audit'):
         if name in scoped:scoped[name]=[a for a in result[name] if not a.get('sku') or a['sku'] in selected]
     listing=result.get('must_list') or {}

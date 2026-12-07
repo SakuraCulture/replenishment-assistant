@@ -297,6 +297,14 @@ def explanation(d, *, signed=False):
             text = '日常依据 '+ '、'.join(filter(None,basis)) if any(basis) else ''
         summary=note(d, quantity_label='签发数量' if signed else '本轮安排')
         text=' · '.join(filter(None,(summary,text)))
+    scene=d.get('_holiday_scene')
+    if scene:
+        labels='、'.join(f"{p['title']} V{p['version']}" for p in scene['parts'])
+        final=fmt(order_quantity(d))
+        basis=f"日常建议 {fmt(scene['ordinary'])}，场景净调 {fmt(scene['delta'])}，"+('签发' if signed else '本轮安排')+f" {final}"
+        if text==d.get('BM') and not issue_text(d):
+            text=d.get('_qualification_reason','')
+        text=' · '.join(filter(None,(labels,basis,text)))
     selected=d.get('_meta',{}).get('new_product_source')
     if selected and selected['state']=='待核':
         return '；'.join(filter(None,[text,'新品身份待核：'+selected['reason']]))
