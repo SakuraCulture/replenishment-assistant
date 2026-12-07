@@ -25,7 +25,14 @@ def grid():
     view=QTableWidget(0,len(HEADERS))
     view.setHorizontalHeaderLabels(HEADERS)
     view.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-    view.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+    header=view.horizontalHeader()
+    header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+    # Keep the ordinary, trend and net quantities side by side even for long store and SKU names.
+    for column,width in ((0,148),(1,192)):
+        header.setSectionResizeMode(column,QHeaderView.ResizeMode.Interactive)
+        view.setColumnWidth(column,width)
+    for position,column in enumerate((0,1,3,5,6,7,8)):
+        header.moveSection(header.visualIndex(column),position)
     return view
 
 

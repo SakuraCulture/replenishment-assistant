@@ -157,6 +157,23 @@ def start_smoke(app, win, args):
                 with patch.object(QFileDialog,'getOpenFileName',return_value=(str(inp/ref),'')):
                     press(d,'导入可比日销量')
             else:press(d,'打开场景')
+            if first and not shifted:
+                d.tabs.setCurrentIndex(0)
+                d.shops.search.setText('CA-')
+                wait(lambda:set(d.shops.matches)==set(codes),'筛选两家门店')
+                click(d.shops.all_matches)
+                d.tabs.setCurrentIndex(1)
+                d.tag.setCurrentIndex(d.tag.findText('常温乳饮'))
+                click(d.skus.all_matches)
+                d.pct.setValue(30)
+                press(d,'批量设置幅度')
+                check(set(d.lines)=={(code,milk) for code in codes},'一次按标签为两家门店同时设置旺仔')
+                shot(d,'两家门店批量按标签设置')
+                d.targets.selectAll()
+                press(d,'从草稿移除选中行')
+                check(not d.lines,'移除批量演示草稿后再启用长安范围')
+                d.tabs.setCurrentIndex(0)
+                press(d.shops,'清空勾选')
             d.tabs.setCurrentIndex(0)
             d.shops.search.setText(codes[0])
             wait(lambda:d.shops.matches==[codes[0]],'按门店筛选')
@@ -173,6 +190,9 @@ def start_smoke(app, win, args):
             check(d.enable.isEnabled() and len(d.lines)==2 and d.preview_table.rowCount()==2,'预览两条有参照的店品 '+d.status.text())
             values=[[d.preview_table.item(i,j).text() for j in range(d.preview_table.columnCount())] for i in range(2)]
             report.setdefault('previews',[]).append(values)
+            view=d.preview_table
+            check(all(0<=view.columnViewportPosition(j) and view.columnViewportPosition(j)+view.columnWidth(j)<=view.viewport().width()
+                      for j in (5,6,7,8)),'预览首屏同时可见日常件数、趋势已调、场景净调及本轮建议')
             check(all(all(v[i] not in ('—','待核') for i in (5,6,7,8,10)) for v in values),'预览可见趋势已调供货、趋势需求、日常建议和场景净调')
             shot(d,'供货预览-'+str(percentages[0])+('-签发日平移' if shifted else ''))
             press(d,'确认启用')
