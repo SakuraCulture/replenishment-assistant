@@ -3,6 +3,7 @@ from importlib import import_module
 
 
 WINDOW_SMOKES = {
+    '--store-profile-smoke': 'store_profile_smoke',
     '--holiday-scene-smoke': 'holiday_scene_smoke',
     '--special-orders-smoke': 'special_smoke',
     '--poisson-display-smoke': 'poisson_display_smoke',

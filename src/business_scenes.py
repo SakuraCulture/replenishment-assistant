@@ -49,6 +49,9 @@ def install(host, home_layout, nav):
     nav.insertWidget(2, tracking)
     nav.insertWidget(4, settings)
     host.top_nav.extend([tracking, settings])
+    from store_profile_ui import open_page as open_store_profiles
+    profiles = button('门店档案', lambda: open_store_profiles(host))
+    nav.insertWidget(nav.indexOf(settings)+1, profiles)
     from material_ui import open_desk
     host.material_entry = button('物料单',lambda:open_desk(host))
     nav.insertWidget(nav.indexOf(tracking),host.material_entry)
