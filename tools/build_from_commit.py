@@ -1,6 +1,6 @@
 """Build an immutable Git archive without touching unrelated working-tree files.
 
-Same PyInstaller options as build.ps1. New build/delivery directories only.
+New build/delivery directories only. Both Windows entry points verify native JST XLS support.
 """
 import argparse,hashlib,json,os,re,subprocess,sys,zipfile,shutil
 from datetime import datetime
@@ -31,6 +31,11 @@ def main():
     subprocess.run(['git','archive','--format=zip','-o',str(archive),commit],cwd=ROOT,check=True)
     with zipfile.ZipFile(archive) as z:z.extractall(source)
     info={'source_commit':commit,'build_id':a.build_id,'version':version,'built_at':datetime.now().astimezone().isoformat(),'source_archive_sha256':hashlib.sha256(archive.read_bytes()).hexdigest(),'source_mode':'immutable git archive; no working-tree overlay'}
+    env=os.environ.copy();env['PATH']=os.environ['WINDIR']+';'+str(Path(os.environ['WINDIR'])/'System32')+';'+str(Path(sys.executable).parent)
+    checker=[sys.executable,str(ROOT/'tools/jst_xls_build_check.py')]
+    environment_report=build/'jst-xls-environment.json'
+    subprocess.run([*checker,'environment',str(source/'requirements-win-amd64.lock'),'--report',str(environment_report)],
+                   cwd=source,env=env,check=True)
     component=source/'components/aoxiang'
     if component.exists():
         # Execute the bundler from the same immutable archive as the application.
@@ -44,8 +49,8 @@ def main():
         jst_staged=build/'jst-catalog-component'
         info['jst_catalog']=jst_catalog_bundle.stage(jst_source,staged,jst_staged,source_commit=commit,app_version=version)
     (build/'build_info.json').write_text(json.dumps(info,ensure_ascii=False,indent=2),encoding='utf-8')
-    env=os.environ.copy();env['PATH']=os.environ['WINDIR']+';'+str(Path(os.environ['WINDIR'])/'System32')+';'+str(Path(sys.executable).parent)
     cmd=[sys.executable,'-m','PyInstaller','--clean','--windowed','--onedir','--noupx','--name','补货助手','--icon',str(source/'src/app.ico')]
+    for module in ('xlrd','xlwt','xlutils.copy'):cmd+=['--hidden-import',module]
     smoke_hooks=source/'tools/pyinstaller_hooks'
     if smoke_hooks.is_dir():cmd+=['--additional-hooks-dir',str(smoke_hooks)]
     if jst_source.exists():cmd+=['--runtime-hook',str(source/'tools/catalog_validate_rthook.py')]
@@ -58,6 +63,10 @@ def main():
     (build/'command.json').write_text(json.dumps(cmd,ensure_ascii=False,indent=2),encoding='utf-8')
     with (build/'build.log').open('w',encoding='utf-8') as log:
         subprocess.run(cmd,cwd=source,env=env,stdout=log,stderr=log,check=True)
+        app_dir=dist/'补货助手'
+        xls_report=app_dir/'聚水潭制表打包校验.json'
+        subprocess.run([*checker,'executable',str(app_dir/'补货助手.exe'),'--environment-report',str(environment_report),
+                        '--report',str(xls_report)],cwd=source,env=env,check=True)
         if (source/'src/automation_bridge.py').exists():
             bridge=[sys.executable,'-m','PyInstaller','--clean','--console','--onedir','--noupx','--name','补货助手AI接口',
                     '--add-data',str(source/'src/version.json')+';.', '--add-data',str(build/'build_info.json')+';.',
@@ -78,11 +87,17 @@ def main():
             shutil.copytree(jst_staged,dist/'补货助手/_internal/components/jst_catalog')
         subprocess.run([sys.executable,str(source/'prepare_delivery.py'),'--delivery',str(dist/'补货助手')],cwd=source,env=env,stdout=log,stderr=log,check=True)
     if package:
-        with zipfile.ZipFile(package,'x',compression=zipfile.ZIP_DEFLATED) as z:
+        partial=build/'delivery.zip.partial'
+        with zipfile.ZipFile(partial,'x',compression=zipfile.ZIP_DEFLATED) as z:
             for path in sorted(dist.rglob('*')):
                 if path.is_file():z.write(path,path.relative_to(dist).as_posix())
+        with zipfile.ZipFile(partial) as z, z.open('补货助手/补货助手.exe') as stream:
+            approved=json.loads(xls_report.read_text(encoding='utf-8'))['main_exe']['sha256']
+            if hashlib.file_digest(stream,'sha256').hexdigest()!=approved:
+                raise ValueError('ZIP 内的补货助手.exe 与通过聚水潭 XLS 检查的文件不同')
+        partial.rename(package)
     print(json.dumps({'delivery':str(dist),'package':str(package) if package else None,
-                      'source_commit':commit,'log':str(build/'build.log')},ensure_ascii=False))
+                      'source_commit':commit,'log':str(build/'build.log'),'jst_xls_check':str(xls_report)},ensure_ascii=False))
 
 
 if __name__=='__main__':main()
