@@ -136,6 +136,10 @@ def start_smoke(app, win, args):
             report['query_scope'] = overview.applied_request
             require(overview.count > 50, '合成档案覆盖至少两页')
             shot('01-履约总览' if desk else '01-原订单总览')
+            if desk:
+                require(not win.tracking_tabs.tabBar().drawBase(), '业务区页签关闭原生边框底线')
+                if mode == 'workflows':
+                    shot('18-业务区页签', win.tracking_tabs.tabBar())
             first = overview.records[0]
             overview.table.item(0, 0).setCheckState(Qt.CheckState.Checked)
             elapsed('翻页', lambda: overview.turn(1), lambda: settled(overview) and overview.page == 1)
@@ -220,6 +224,9 @@ def start_smoke(app, win, args):
             overview.query(reuse=True)
             wait(lambda: settled(overview), '恢复全部查询')
             require(len(desk.nav) == 7 and bridge.detail.tabs.count() == 3, '顶部七个环节及右侧三个详情页签')
+            require(not bridge.detail.tabs.tabBar().drawBase(), '详情页签关闭原生边框底线')
+            if bridge.detail.tabs.isVisible():
+                shot('19-订单详情页签', bridge.detail.tabs.tabBar())
             require('分配' not in ' '.join(bridge.groups.item(i).text() for i in range(bridge.groups.count())),
                     '内部快捷筛选没有重复履约导航')
             for idx,name in enumerate(('12-业务摘要','13-生命周期','14-单据与依据')):

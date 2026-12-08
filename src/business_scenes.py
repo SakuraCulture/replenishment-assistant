@@ -14,6 +14,7 @@ def tracking_page(host):
     host.tracking_tabs = QTabWidget(orders)
     host.tracking_tabs.setObjectName('fulfillmentTabs')
     host.tracking_tabs.tabBar().setObjectName('fulfillmentContextTabs')
+    host.tracking_tabs.tabBar().setDrawBase(False)
     from PySide6.QtCore import Qt
     host.tracking_tabs.setCornerWidget(label('订单履约工作台', 'fulfillmentHeading'), Qt.Corner.TopLeftCorner)
     host.fulfillment = FulfillmentDesk(host, host.tracking_tabs)

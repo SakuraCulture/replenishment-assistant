@@ -121,6 +121,8 @@ class OrderDetails(QWidget):
         layout.addWidget(self.prompt)
         self.tabs = QTabWidget(self)
         self.tabs.setObjectName('fulfillmentDetailsTabs')
+        self.tabs.tabBar().setObjectName('fulfillmentDetailTabsBar')
+        self.tabs.tabBar().setDrawBase(False)
         self.tabs.setUsesScrollButtons(True)
         self.tabs.setElideMode(Qt.TextElideMode.ElideNone)
         layout.addWidget(self.tabs)

@@ -37,8 +37,9 @@ QPushButton#consoleNavigationItem[current="true"] {background:#CDE5E0;border-col
 QWidget#supplyPlanContents {background:#F3F6F7;}
 QTabWidget#fulfillmentTabs::pane {border:0;}
 QTabWidget#fulfillmentTabs::tab-bar {alignment:right;}
-QTabBar#fulfillmentContextTabs::tab {padding:7px 11px;color:#526C71;}
-QTabBar#fulfillmentContextTabs::tab:selected {color:#125F56;font-weight:600;border-bottom:2px solid #4F998D;}
+QTabBar#fulfillmentContextTabs::tab {background:transparent;border:0;border-bottom:2px solid transparent;border-radius:4px;padding:6px 10px;color:#526C71;}
+QTabBar#fulfillmentContextTabs::tab:hover {background:#E9F2F0;}
+QTabBar#fulfillmentContextTabs::tab:selected {background:#E4F0ED;color:#125F56;font-weight:600;border-bottom-color:#4F998D;}
 QLabel#fulfillmentHeading {font-size:17pt;font-weight:650;color:#153C43;padding:2px 2px;}
 QWidget#fulfillmentDesk QPushButton {padding:4px 8px;}
 QWidget#fulfillmentDesk QPushButton#primary {padding:6px 12px;}
@@ -64,8 +65,9 @@ QListWidget#fulfillmentGroups::item:selected {background:#DDEDE9;color:#16564F;}
 QWidget#fulfillmentDetails {background:#FFFFFF;}
 QLabel#fulfillmentOrderStatus {color:#16655D;font-weight:650;}
 QTabWidget#fulfillmentDetailsTabs::pane {border:0;border-top:1px solid #DFE9E9;}
-QTabWidget#fulfillmentDetailsTabs QTabBar::tab {padding:5px 4px;color:#526C71;font-size:9pt;}
-QTabWidget#fulfillmentDetailsTabs QTabBar::tab:selected {color:#125F56;font-weight:600;border-bottom:2px solid #4F998D;}
+QTabBar#fulfillmentDetailTabsBar::tab {background:transparent;border:0;border-bottom:2px solid transparent;border-radius:4px;padding:5px 4px;color:#526C71;font-size:9pt;}
+QTabBar#fulfillmentDetailTabsBar::tab:hover {background:#E9F2F0;}
+QTabBar#fulfillmentDetailTabsBar::tab:selected {background:#E4F0ED;color:#125F56;font-weight:600;border-bottom-color:#4F998D;}
 QWidget#fulfillmentDesk QPushButton#fulfillmentSmallAction {padding:2px 5px;color:#176C63;}
 QWidget#fulfillmentDesk QPushButton#fulfillmentChip {padding:2px 7px;color:#426963;background:#EAF3F1;border-color:#CBDDD9;}
 QFrame#fulfillmentDanger {background:#FBF4F2;border:1px solid #ECDCD7;border-radius:6px;}
