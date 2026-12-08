@@ -182,6 +182,8 @@ def start_smoke(app, win, args):
             def detail(dialog):
                 if getattr(dialog, 'tabs', None) is None or getattr(dialog, 'selected', None) is None or 1 not in getattr(dialog, 'children_views', {}):
                     return False
+                if not hasattr(dialog.children_views[1], 'view'):
+                    return False
                 report['queries']['首次订单详情'] = {'seconds': round(clock()-detail_start, 4)}
                 shot('07-完整生命周期', dialog)
                 lifecycle = dialog.children_views[1]

@@ -221,7 +221,11 @@ def import_group(parent,host,head=None,refresh=lambda:None,scope_provider=None):
         scope=[head] if head else (scope_provider() or None) if scope_provider else None
         if import_batch(parent,host,stage,scope):refresh()
     row.addWidget(button('批量导入单据（可混合环节）',lambda:action(None),True))
-    for s in io.ALL_STAGES: row.addWidget(button('导入'+io.TITLES[s],lambda checked=False,k=s:action(k)))
+    group.stage_buttons = {}
+    for s in io.ALL_STAGES:
+        control = button('导入'+io.TITLES[s], lambda checked=False,k=s:action(k))
+        row.addWidget(control)
+        group.stage_buttons[s] = control
     return group
 
 def review_again(parent,host,head,stage,zero=False):
@@ -294,8 +298,17 @@ class Document(QDialog):
             except Exception as exc:warn(self,exc)
 
 class LifecycleDialog(QDialog):
-    def __init__(self,parent,host,head,on_audit=None):
-        super().__init__(parent);self.host=host;self.head=head;self.setWindowTitle('订单生命周期 · '+head['number']);self.resize(1400,820);v=QVBoxLayout(self);v.addWidget(label(head_text(head),'section'));self.note=label('');v.addWidget(self.note);self.imports=import_group(self,host,head,self.refresh);v.addWidget(self.imports)
+    def __init__(self,parent,host,head,on_audit=None,*,workspace=None):
+        super().__init__(parent);self.host=host;self.head=head;self.workspace=workspace
+        self.setWindowTitle('订单生命周期 · '+head['number']);self.resize(1400,820);v=QVBoxLayout(self)
+        heading=label(head_text(head),'section');v.addWidget(heading)
+        self.note=label('');v.addWidget(self.note)
+        self.imports=import_group(self,host,head,self.refresh);v.addWidget(self.imports)
+        self.import_buttons = self.imports.stage_buttons
+        if workspace:
+            v.setContentsMargins(0,0,0,0)
+            heading.hide()
+            self.note.hide()
         self.view_picker = QComboBox()
         self.view_picker.addItems(['商品对照', '按数量查看环节', '按SKU款数查看环节', '按货值查看环节'])
         v.addWidget(self.view_picker)
@@ -331,7 +344,8 @@ class LifecycleDialog(QDialog):
         sources=QGroupBox('单据与依据');row=QHBoxLayout(sources);row.addWidget(button('查看决策依据',on_audit or (lambda:host.open_archive(head))));self.views={}
         for s in io.ALL_STAGES:self.views[s]=button('查看'+io.TITLES[s]+'版本',lambda checked=False,k=s:self.document(k));row.addWidget(self.views[s])
         self.payment_reference_btn=button('维护聚水潭内部订单号',self.payment_references);row.addWidget(self.payment_reference_btn)
-        row.addWidget(button('聚水潭人工处理',self.open_jst_manual))
+        self.jst_manual_btn=button('聚水潭人工处理',self.open_jst_manual)
+        row.addWidget(self.jst_manual_btn)
         v.addWidget(sources)
         ax=QGroupBox('翱象采购（以已确认付款为依据）');ax_row=QHBoxLayout(ax);self.ax_purchase=button('翱象采购／人工处理',self.open_ax_purchase);ax_row.addWidget(self.ax_purchase);ax_row.addWidget(label('生成预览、上传建单、核对原任务；建单后保留待提交。','muted'));ax_row.addStretch();v.addWidget(ax)
         self.ax_receipt=button('查看 / 同步翱象收货',self.open_ax_receipt);ax_row.addWidget(self.ax_receipt)
@@ -351,6 +365,23 @@ class LifecycleDialog(QDialog):
     def compact_actions(self, sources, purchases, exports, corrections, zeros, legacy):
         from fulfillment_layout import menus, row
         from PySide6.QtWidgets import QPushButton
+        if self.workspace:
+            from history_trace_lifecycle import LifecycleProducts
+            self.trace = LifecycleProducts(self.workspace,self)
+            self.trace.set_actions([
+                ('导入', self.imports.findChildren(QPushButton)),
+                ('单据与依据', [b for b in sources.findChildren(QPushButton)
+                             if b not in (self.payment_reference_btn,self.jst_manual_btn)]),
+                ('平台处理', [self.payment_reference_btn,self.jst_manual_btn,None,self.ax_purchase,self.ax_receipt]),
+                ('导出', exports.findChildren(QPushButton)),
+                ('更多处理', corrections.findChildren(QPushButton) + [None] +
+                 zeros.findChildren(QPushButton) + [None] +
+                 [b for b in legacy.findChildren(QPushButton) if b.toolTip()!='关闭' and b.text()!='关闭']),
+            ])
+            for hidden in (self.contents,self.view_picker,self.imports,sources,purchases,exports,corrections,zeros,legacy):
+                hidden.hide()
+            self.layout().addWidget(self.trace,1)
+            return
         actions = row(
             menus('原单和依据', sources.findChildren(QPushButton) + [b for b in legacy.findChildren(QPushButton) if b.toolTip() != '关闭']),
             menus('采购和收货', purchases.findChildren(QPushButton)),
@@ -362,17 +393,25 @@ class LifecycleDialog(QDialog):
         for group in (self.imports, sources, purchases, exports, corrections, zeros, legacy):
             group.hide()
     def refresh(self):
+        if self.workspace:
+            self.trace.reading()
+            self.workspace.read_lifecycle(self)
+            return
         from functools import partial
         read = partial(service.tracking_snapshot, fulfillment=True)
-        self.view = run(self, read, (self.host.work_repository.path, self.head), '读取生命周期对照')
+        self.loaded(run(self, read, (self.host.work_repository.path, self.head), '读取生命周期对照'))
+
+    def loaded(self, view):
+        self.view = view
         self.full_flow = self.view.get('flow_version') == 2
-        self.product_rows = service.flow_rows(self.view) if self.full_flow else self.view['rows']
-        self.model.headers = service.FLOW_HEADERS if self.full_flow else service.HEADERS
-        self.differences.model().item(2).setEnabled(self.full_flow)
-        if not self.full_flow and self.differences.currentIndex() == 2:
-            self.differences.setCurrentIndex(0)
-        self.filter_products()
-        self.display_view()
+        if not self.workspace:
+            self.product_rows = service.flow_rows(self.view) if self.full_flow else self.view['rows']
+            self.model.headers = service.FLOW_HEADERS if self.full_flow else service.HEADERS
+            self.differences.model().item(2).setEnabled(self.full_flow)
+            if not self.full_flow and self.differences.currentIndex() == 2:
+                self.differences.setCurrentIndex(0)
+            self.filter_products()
+            self.display_view()
         next_stage = self.view['next']
         status = '已完成' if self.view['status'] == '已收齐' else self.view['status']
         self.note.setText(status + ' · ' + (self.view.get('note') or ('下一步：导入'+io.TITLES[next_stage]
@@ -387,6 +426,11 @@ class LifecycleDialog(QDialog):
         self.ax_purchase.setEnabled(not self.head.get('deleted') and bool(self.view['documents']['payment']))
         self.ax_receipt.setEnabled(not self.head.get('deleted') and bool(self.view['documents']['payment'] or self.view.get('linked_purchase')))
         self.manual_edit.setEnabled(not self.head.get('deleted') and self.head['revision']==self.head.get('current_revision',self.head['revision']))
+        if self.workspace:
+            self.trace.use_view(view)
+            self.workspace.overview.update_lifecycle(view)
+            self.workspace.set_identity(view['status'])
+
     def filter_products(self, *_):
         kind = self.differences.currentIndex()
         rows = self.product_rows
@@ -403,8 +447,9 @@ class LifecycleDialog(QDialog):
 
     def display_view(self, *_):
         mode = self.view_picker.currentIndex()
-        self.contents.setCurrentIndex(int(bool(mode)))
-        if not mode:
+        if not self.workspace:
+            self.contents.setCurrentIndex(int(bool(mode)))
+        if not mode or not hasattr(self,'view'):
             return
         from fulfillment_data import STAGE_NAMES
         from fulfillment_layout import currency, quantity, text
@@ -467,7 +512,10 @@ class LifecycleDialog(QDialog):
         saved=choose_stage(self,self.host,self.head,self.view)
         if isinstance(saved,dict) and saved.get('signed'):
             QMessageBox.information(self,'签发更正已保存',f"本仓单已保存 V{saved['revision']:03d}，可从订单跟踪打开新版本。")
-            self.accept()
+            if self.workspace:
+                self.workspace.accept()
+            else:
+                self.accept()
         elif saved:self.refresh()
     def recheck(self,stage,zero=False):
         if review_again(self,self.host,self.head,stage,zero):self.refresh()

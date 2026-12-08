@@ -99,9 +99,10 @@ class Overview(QWidget):
 class FrozenTable(QTableView):
     """Share the same model and selection with a small pinned identity viewport."""
 
-    def __init__(self, proxy, prefs, parent=None):
+    def __init__(self, proxy, prefs, parent=None, *, pinned=(0, 4), widths=COLUMN_WIDTHS, read_only=False):
         super().__init__(parent)
-        self.pinned = (0, 4)
+        self.pinned = pinned
+        self.read_only = read_only
         self.freeze = False
         self.compact_columns = None
         self.prefs = prefs
@@ -111,7 +112,8 @@ class FrozenTable(QTableView):
         self.setSelectionMode(QTableView.SelectionMode.SingleSelection)
         self.setHorizontalScrollMode(QTableView.ScrollMode.ScrollPerPixel)
         self.setVerticalScrollMode(QTableView.ScrollMode.ScrollPerPixel)
-        self.setEditTriggers(QTableView.EditTrigger.DoubleClicked | QTableView.EditTrigger.EditKeyPressed)
+        self.setEditTriggers(QTableView.EditTrigger.NoEditTriggers if read_only else
+                             QTableView.EditTrigger.DoubleClicked | QTableView.EditTrigger.EditKeyPressed)
         self.verticalHeader().hide()
         self.setWordWrap(False)
         header = self.horizontalHeader()
@@ -120,7 +122,7 @@ class FrozenTable(QTableView):
         header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         self.setSortingEnabled(True)
         stored = prefs.get('widths', {})
-        for column, default in enumerate(COLUMN_WIDTHS):
+        for column, default in enumerate(widths):
             width = stored.get(str(column), default)
             self.setColumnWidth(column, max(38, min(1200, width)) if type(width) is int else default)
 
@@ -220,6 +222,8 @@ class FrozenTable(QTableView):
         open_row_menu(self, view.viewport().mapToGlobal(point))
 
     def arrange_columns(self):
+        if self.read_only:
+            return
         compact = self.viewport().width() < 860
         if compact == self.compact_columns:
             return

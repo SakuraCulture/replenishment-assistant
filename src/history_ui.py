@@ -1,13 +1,12 @@
 """Read-only archive views. Lightweight projections, no full snapshot in Qt."""
-import export_locations
-import json
+import sqlite3
 from contextlib import closing
 from PySide6.QtGui import QShortcut,QKeySequence
 from PySide6.QtCore import Qt,QAbstractTableModel,QModelIndex,QTimer
-from PySide6.QtWidgets import QDialog,QVBoxLayout,QHBoxLayout,QComboBox,QLineEdit,QTableView,QFileDialog,QTextBrowser,QMessageBox,QAbstractItemView,QProgressBar,QSplitter,QWidget,QTabWidget
+from PySide6.QtWidgets import QDialog,QVBoxLayout,QHBoxLayout,QComboBox,QLineEdit,QMessageBox,QWidget
 from ui_controls import label,button
-import work_repository as wr
 from history_read import detail_head, revision_options
+from history_trace_audit import AuditDialog
 
 COLUMNS=['商品编码','商品','推荐类型','原模型建议','候选数','签发数','签发金额','原因']
 
@@ -26,195 +25,324 @@ class ArchiveModel(QAbstractTableModel):
 
 
 class ArchiveDialog(QDialog):
-    def __init__(self,host,record,initial_tab='signed',sku=''):
-        super().__init__(host);self.host=host;self.record=record;self.selected=None;self.disposed=False;self.setWindowTitle(record['number']+' · 历史签发快照');self.resize(1100,730)
-        from history_tasks import HistoryReader
-        self.reader=HistoryReader(host.work_repository.path,host.history_reader.cache,self)
-        self.initial_tab=initial_tab;self.initial_sku=sku;self.children_views={};root=QVBoxLayout(self);root.addWidget(label(record['number']+' · '+record.get('name',record['store'])+' · '+record.get('warehouse',''),'section'));self.tabs=QTabWidget();root.addWidget(self.tabs,1);page=QWidget();v=QVBoxLayout(page);self.tabs.addTab(page,'签发明细');self.tabs.addTab(QWidget(),'订单跟踪');self.tabs.addTab(QWidget(),'决策依据')
-        self.rev=QComboBox()
-        for title, revision in revision_options(
-            host.work_repository.path, record['day'], record['store'],
-            record.get('warehouse'), record['revision'],
-        ):
-            self.rev.addItem(title, revision)
-        self.rev.setCurrentIndex(max(0,self.rev.findData(record['revision'])));self.rev.hide();v.addWidget(button('查看签发历史记录',self.rev.show));v.addWidget(self.rev)
-        self.note=label('读取中…','muted');v.addWidget(self.note);self.search=QLineEdit();self.search.setPlaceholderText('筛选商品名称 / 编码（不影响正式导出范围）');v.addWidget(self.search)
-        self.model=ArchiveModel(self);self.table=QTableView();self.table.setModel(self.model);self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers);self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows);v.addWidget(self.table,1)
-        for i,width in enumerate([150,260,115,100,100,100,110,340]):self.table.setColumnWidth(i,width)
-        self.table.doubleClicked.connect(lambda _:self.audit())
-        exports=QHBoxLayout();self.archive_export_buttons=[]
-        for title,kind in [('导出完整计算表','calculation'),('下载商品资料原表','original'),('导出签发明细（内部）','signed')]:
-            b=button(title,lambda checked=False,k=kind:self.export_archive(k));exports.addWidget(b);self.archive_export_buttons.append(b)
-        self.archive_export_btn=self.archive_export_buttons[0];v.insertLayout(1,exports)
-        row=QHBoxLayout();self.export_btn=button('导出签发单',self.export);self.audit_btn=button('查看计算依据',self.audit);row.addWidget(self.export_btn);row.addWidget(self.audit_btn);row.addWidget(button('此单操作日志',self.events));row.addWidget(button('关闭',self.reject));v.addLayout(row)
-        row.insertWidget(3,button('查看订单跟踪',self.purchases))
-        self.debounce=QTimer(self);self.debounce.setSingleShot(True);self.debounce.setInterval(275);self.debounce.timeout.connect(self.filter);self.search.textChanged.connect(lambda _:self.debounce.start());self.search.returnPressed.connect(self.filter);self.rev.currentIndexChanged.connect(self.load);self.load()
-        self.export_btn.setText('导出签发单');self.audit_btn.setText('查看决策依据');self.tabs.currentChanged.connect(self.load_tab)
-    def load(self):
-        if self.disposed:return
-        self.clear_tabs()
-        self.selected=None;self.archive_export_btn.setEnabled(False);self.export_btn.setEnabled(False);self.audit_btn.setEnabled(False);self.model.replace({'rows':[],'search':[]});self.note.setText('正在读取并校验归档…（可关闭取消）')
-        for b in self.archive_export_buttons:b.setEnabled(False)
-        # Header read is tiny and binds the requested historical revision.
-        try:
-            h = detail_head(
-                self.host.work_repository.path, self.record['day'], self.record['store'],
-                self.record.get('warehouse'), self.rev.currentData(),
-            )
-            self.reader.request({'kind':'detail','head':h},self.ready,self.failed)
-        except Exception as exc:self.failed(str(exc))
-    def ready(self,view):
-        if self.disposed:return
-        self.selected=view['head'];s=view['summary'];self.note.setText(f"确认 {self.selected['saved']} · 签发 ¥{s['amount']:,.2f} · {s['positive']} 款 · {self.selected.get('warehouse','')} · {'旧版已移除记录（恢复后导出）' if self.selected.get('deleted') else '原签发只读；回传独立保存'}")
-        self.selected['name']=self.record.get('name',self.record['store'])
-        self.model.replace(view);self.filter();self.export_btn.setEnabled(not self.selected.get('deleted'));self.archive_export_btn.setEnabled(not self.selected.get('deleted'));self.audit_btn.setEnabled(True)
-        for b in self.archive_export_buttons:b.setEnabled(not self.selected.get('deleted'))
-        if self.model.rowCount():self.table.selectRow(0)
-        self.audit_btn.setText('查看决策依据')
-        self.export_btn.setToolTip('导出此门店、此修订的完整中心仓确认单；不受商品搜索过滤影响。')
-        self.tabs.setCurrentIndex({'signed':0,'lifecycle':1,'audit':2}[self.initial_tab]);self.initial_tab='signed';self.load_tab(self.tabs.currentIndex())
-    def failed(self,message):
-        if not self.disposed:self.note.setText('读取失败：'+message+'；重新选择修订可重试')
-    def filter(self):self.debounce.stop();self.model.filter(self.search.text())
-    def export(self):
-        if self.selected:self.host.export_order(self.selected)
-    def export_archive(self,kind='calculation'):
-        if self.selected:self.host.export_archive(self.selected,kind)
-    def events(self):
-        if self.selected:self.host.show_events(self.selected['oid'],self.selected.get('warehouse'))
-    def feedback(self):
-        if not self.selected:return
-        from feedback_ui import FeedbackDialog
-        try:FeedbackDialog(self,self.host,self.selected).exec()
-        except Exception as exc:QMessageBox.warning(self,'未打开回传',str(exc))
-    def purchases(self):
-        if self.selected:self.tabs.setCurrentIndex(1)
-    def audit(self):
-        if not self.selected:return
-        i=self.table.currentIndex().row();sku=self.model.rows[self.model.indices[i]][0] if i>=0 else ''
-        self.initial_sku=sku;self.tabs.setCurrentIndex(2);self.load_tab(2)
-        d=self.children_views.get(2)
-        if d and sku:d.sku.setText(sku);d.scope.setCurrentText('决策总览');d.load()
-    def clear_tabs(self):
-        for d in self.children_views.values():
-            if hasattr(d,'dispose'):d.dispose()
-            d.hide();d.deleteLater()
-        self.children_views.clear()
-    def load_tab(self,index):
-        if not self.selected or not index or index in self.children_views:return
-        try:
-            if index==1:
-                from lifecycle_ui import LifecycleDialog
-                d=LifecycleDialog(self,self.host,self.selected,on_audit=self.audit)
-            else:d=AuditDialog(self,self.host,self.selected,products=self.model.rows,sku=self.initial_sku)
-            d.setWindowFlags(Qt.WindowType.Widget);page=self.tabs.widget(index);layout=page.layout() or QVBoxLayout(page);layout.addWidget(d);self.children_views[index]=d;d.show()
-            # Embedded detail is closed with the common outer window.
-            from PySide6.QtWidgets import QPushButton
-            for b in d.findChildren(QPushButton):
-                if b.text() == '关闭' or b.toolTip() == '关闭':
-                    b.hide()
-        except Exception as exc:QMessageBox.warning(self,'未打开订单依据',str(exc))
-    def dispose(self):
-        self.disposed=True;self.clear_tabs();self.debounce.stop();self.reader.shutdown();self.model.replace({'rows':[],'search':[]});self.selected=None
-    def done(self,code):self.dispose();super().done(code)
+    """One window and one version-bound product selection."""
+    TAB_NAMES = {'overview':0,'signed':1,'lifecycle':2,'audit':3}
 
-
-class AuditDialog(QDialog):
-    def __init__(self,parent,host,head,products=None,sku=''):
-        super().__init__(parent);self.host=host;self.head=head;self.disposed=False;self.loaded_key=None;self.setWindowTitle('当时的补货依据 · 只读业务表单');self.resize(1250,790);v=QVBoxLayout(self)
+    def __init__(self,host,record,initial_tab='overview',sku=''):
+        super().__init__(host)
+        from PySide6.QtWidgets import QApplication, QFrame
+        from daily_desk import Brief, row
+        from fulfillment_detail import plain
+        from fulfillment_layout import menus
         from history_tasks import HistoryReader
-        from business_ui import grid
-        self.reader=HistoryReader(host.work_repository.path,host.history_reader.cache,self)
-        v.addWidget(label(str(head.get('name') or head.get('store_name') or head['store'])+' · '+str(head.get('warehouse',''))+' · '+head['day'],'section'));number_label=label('补货单号：'+head['number'],'muted');number_label.setToolTip(f"内部修订 V{head['revision']:03d}");v.addWidget(number_label)
-        v.addWidget(label('先选商品看结果；再查看数量形成过程、当时参数或原始资料。所有依据来自当时签发。','muted'))
-        splitter=QSplitter();left=QWidget();lv=QVBoxLayout(left);self.product_search=QLineEdit();self.product_search.setPlaceholderText('搜索本单商品名称 / 编码，空格分词');self.product_search.setClearButtonEnabled(True);lv.addWidget(self.product_search)
-        self.products,self.product_model=grid(left,['商品编码','商品名称']);self.products.setColumnWidth(0,170);self.products.setColumnWidth(1,270);lv.addWidget(self.products,1);self.product_count=label('');lv.addWidget(self.product_count);splitter.addWidget(left)
-        right=QWidget();rv=QVBoxLayout(right);row=QHBoxLayout();self.scope=QComboBox();self.scope.addItems(['决策总览','数量形成过程','当时参数','商品建议与销量库存','签发前调整','当时商品资料快照','当时新品清单','商品完整计算依据','完整参数与技术资料','单据概况']);self.scope.setCurrentText('决策总览');row.addWidget(self.scope);self.sku=QLineEdit(sku);self.sku.setPlaceholderText('也可输入精确商品编码后回车');row.addWidget(self.sku);self.load_btn=button('重新读取当前依据',self.load);row.addWidget(self.load_btn);rv.addLayout(row)
-        self.note=label('');rv.addWidget(self.note);self.bar=QProgressBar();self.bar.setRange(0,0);rv.addWidget(self.bar);self.search=QLineEdit();self.search.setPlaceholderText('筛选本表单字段 / 数值；导出仍包含完整表单');self.search.setClearButtonEnabled(True);rv.addWidget(self.search);self.table,self.model=grid(right,['项目','当时值','单位','用途 / 变化说明']);self.table.setColumnWidth(0,210);self.table.setColumnWidth(1,180);self.table.setColumnWidth(2,75);self.table.setColumnWidth(3,460);rv.addWidget(self.table,1);self.search.textChanged.connect(self.filter_fields)
-        self.export_hint=label('','muted');rv.addWidget(self.export_hint);row=QHBoxLayout();self.export_btn=button('导出当前补货依据',self.export);self.export_btn.setEnabled(False);row.addWidget(self.export_btn);self.original_btn=button('下载商品资料原表',lambda:self.host.export_archive(self.head,'original'));self.original_btn.setEnabled(not head.get('deleted'));row.addWidget(self.original_btn);row.addWidget(button('查看本单原始附件',self.sources));row.addWidget(button('关闭',self.reject));rv.addLayout(row);splitter.addWidget(right);splitter.setSizes([360,860]);v.addWidget(splitter,1)
-        self.problem=QComboBox();self.problem.addItems(['全部商品','签发大于0','签发为0','预算后减少']);lv.insertWidget(1,self.problem);self.problem.currentIndexChanged.connect(self.filter_products)
-        self.product_search.textChanged.connect(self.filter_products);self.products.clicked.connect(self.select_product);self.scope.currentIndexChanged.connect(self.load);self.sku.returnPressed.connect(self.load)
-        self.search_shortcut=QShortcut(QKeySequence('Ctrl+F'),self);self.search_shortcut.activated.connect(self.product_search.setFocus)
-        if products is None:self.reader.request({'kind':'detail','head':head},lambda view:self.set_products(view['rows'],sku),self.failed)
-        else:self.set_products(products,sku)
-    def set_products(self,rows,sku):
-        if self.disposed:return
-        self.source_products=rows;self.product_model.replace([[r[0],r[1]] for r in rows]);self.filter_products()
-        exact=next((i for i,r in enumerate(self.product_model.rows) if r[0]==sku),None)
-        if sku and exact is None:self.product_search.setText(sku)
-        index=exact if exact is not None else (self.product_model.indices[0] if self.product_model.indices else None)
-        if index is not None:self.products.selectRow(self.product_model.indices.index(index));self.sku.setText(self.product_model.rows[index][0])
+        from history_trace_pages import Overview, SignedProducts
+        from history_trace_widgets import STYLE, tabs
+        from table_readability import fit_window
+        self.host, self.record = host, record
+        self.selected = None
+        self.disposed = False
+        self.sku = sku
+        self.pending_scope = None
+        self.children_views = {}
+        self.pref = getattr(QApplication.instance(),'reading_settings',{}).setdefault('order_trace_workbench',{})
+        self.setObjectName('orderTrace')
+        self.setStyleSheet(STYLE)
+        self.setWindowTitle('订单全生命周期与决策追溯 · 历史签发快照')
+        size = self.pref.get('window',[1250,780])
+        if not isinstance(size,list) or len(size)!=2 or not all(type(v) is int and v>=420 for v in size):
+            size = [1250,780]
+        fit_window(self,*size)
+        self.save_timer = QTimer(self)
+        self.save_timer.setSingleShot(True)
+        self.save_timer.setInterval(350)
+        self.save_timer.timeout.connect(self.save_preferences)
+        path, cache = host.work_repository.path, host.history_reader.cache
+        self.reader = HistoryReader(path,cache,self)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10,8,10,8)
+        root.setSpacing(6)
+        self.title = plain(record.get('name',record['store'])+' · '+str(record.get('warehouse') or '历史档案'),'traceTitle')
+        self.badge = label('历史签发 · 只读','traceBadge')
+        heading = row()
+        heading.addWidget(self.title,1)
+        heading.addWidget(self.badge)
+        root.addLayout(heading)
+        self.identity = Brief()
+        self.copy = button('复制单号',self.copy_number)
+        self.version_menu = menus('历史版本',[])
+        self.version_menu.menu().aboutToShow.connect(self.version_choices)
+        header = row()
+        header.addWidget(self.identity,1)
+        header.addWidget(self.copy)
+        header.addWidget(self.version_menu)
+        root.addLayout(header)
+        self.tabs = tabs()
+        root.addWidget(self.tabs,1)
+        self.overview = Overview(self)
+        self.signed = SignedProducts(self)
+        self.lifecycle_page = QWidget()
+        self.evidence_page = QWidget()
+        for widget,title in ((self.overview,'订单总览'),(self.signed,'签发明细'),(self.lifecycle_page,'履约追踪'),
+                             (self.evidence_page,'决策依据')):
+            self.tabs.addTab(widget,title)
+        self.rev = QComboBox(self)
+        self.rev.hide()
+        for title, revision in revision_options(path,record['day'],record['store'],record.get('warehouse'),
+                                                record['revision'],record.get('oid')):
+            self.rev.addItem(title,revision)
+        self.rev.setCurrentIndex(max(0,self.rev.findData(record['revision'])))
+        self.model = ArchiveModel(self)
+        self.table = self.signed.table
+        self.search = self.signed.search
+        self.search.textChanged.connect(lambda _: self.model.filter(self.search.text()))
+        footer = QFrame()
+        footer.setObjectName('traceFooter')
+        layout = QHBoxLayout(footer)
+        layout.setContentsMargins(7,4,7,4)
+        self.note = Brief('正在读取签发归档')
+        layout.addWidget(self.note,1)
+        self.archive_export_buttons = []
+        for title, kind in [('导出完整计算表','calculation'),('下载商品资料原表','original'),('导出签发明细（内部）','signed')]:
+            self.archive_export_buttons.append(button(title,lambda checked=False,k=kind:self.export_archive(k)))
+        self.archive_export_btn = self.archive_export_buttons[0]
+        self.export_btn = button('导出签发单',self.export,True)
+        self.export_btn.setToolTip('导出所查看仓单及版本的完整签发单')
+        self.audit_btn = button('查看决策依据',self.audit)
+        self.export_menu = menus('资料与导出',[*self.archive_export_buttons,None,self.audit_btn,
+                                               ('原始附件',self.show_attachments),('此单操作日志',self.events)])
+        layout.addWidget(self.export_menu)
+        layout.addWidget(self.export_btn)
+        layout.addWidget(button('关闭',self.reject))
+        root.addWidget(footer)
+        self.tabs.currentChanged.connect(self.load_tab)
+        self.rev.currentIndexChanged.connect(self.load)
+        self.tabs.setCurrentIndex(self.TAB_NAMES.get(initial_tab,0))
         self.load()
-    def filter_products(self,*_):
-        self.product_model.filter(self.product_search.text())
-        kind=self.problem.currentIndex() if hasattr(self,'problem') else 0
-        if kind:
-            def selected(index):
-                r=self.source_products[index]
-                try:qty=float(str(r[5]).replace(',',''));candidate=float(str(r[4]).replace(',',''))
-                except (ValueError,TypeError,IndexError):return False
-                return qty>0 if kind==1 else qty==0 if kind==2 else candidate>qty
-            m=self.product_model;m.beginResetModel();m.indices=[i for i in m.indices if selected(i)];m.endResetModel()
-        self.product_count.setText(f'找到 {self.product_model.rowCount()} / {len(self.product_model.rows)} 个商品；点击一行查看')
-    def select_product(self,index):
-        self.sku.setText(self.product_model.rows[self.product_model.indices[index.row()]][0])
-        if self.scope.currentText() in ('单据概况','完整参数与技术资料','当时新品清单'):self.scope.setCurrentText('决策总览')
-        else:self.load()
-    def filter_fields(self,*_):
-        from business_presenter import title
-        self.model.filter(' '.join(title(t) for t in self.search.text().split()))
-        if self.loaded_key:self.note.setText(f'已读取 {len(self.model.rows)} 项 · 当前显示 {self.model.rowCount()} 项；签发 V{self.head["revision"]:03d} 只读')
+
+    def copy_number(self):
+        from PySide6.QtWidgets import QApplication
+        QApplication.clipboard().setText((self.selected or self.record)['number'])
+
+    def queue_save(self):
+        if not self.disposed:
+            self.save_timer.start()
+
+    def save_preferences(self):
+        import display_settings
+        if not self.isMaximized():
+            self.pref['window'] = [self.width(),self.height()]
+        try:
+            display_settings.save()
+        except OSError:
+            pass
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        if hasattr(self,'save_timer'):
+            self.queue_save()
+
+    def version_choices(self):
+        menu = self.version_menu.menu()
+        for i in range(self.rev.count()):
+            action = menu.addAction(self.rev.itemText(i),lambda checked=False,index=i:self.rev.setCurrentIndex(index))
+            action.setCheckable(True)
+            action.setChecked(i==self.rev.currentIndex())
+
+    def version_text(self,head):
+        return f"V{head.get('child_revision',head['revision']):03d}"
+
     def load(self):
-        if self.disposed:return
-        self.load_btn.setEnabled(False);self.load_btn.setText('正在读取依据…');self.loaded_key=None;self.export_btn.setEnabled(False);self.bar.setRange(0,0);self.note.setText('正在读取并校验当时快照…（可关闭取消，不必重复点击）');self.model.replace([])
-        scope=self.scope.currentText();sku=self.sku.text().strip();self.export_hint.setText(f'导出范围：本单 V{self.head["revision"]:03d} · {scope}'+(f' · 商品 {sku}' if scope not in ('单据概况','完整参数与技术资料','当时新品清单') else '')+' · 完整字段；不是签发单。')
-        if scope not in ('单据概况','完整参数与技术资料','当时新品清单') and not any(r[0]==sku for r in self.product_model.rows):self.failed('请从左侧选择本单商品，或输入本单精确商品编码');return
-        self.reader.request({'kind':'form','head':self.head,'scope':scope,'sku':sku,'business_view':True},lambda value:self.ready(value,(scope,sku)),self.failed)
-    def ready(self,value,key=None):
-        if self.disposed:return
-        self.loaded_key=key or (self.scope.currentText(),self.sku.text().strip());self.bar.setRange(0,1);self.bar.setValue(1);self.model.replace(value);self.filter_fields();self.export_btn.setEnabled(bool(value))
-        original=self.scope.currentText()=='当时商品资料快照'
-        self.export_btn.setEnabled(bool(value) and not original and not self.head.get('deleted'));self.export_btn.setToolTip('商品资料说明不能作为原表导出；请使用独立原表下载按钮' if original else '导出当前范围的完整字段，不受字段搜索过滤影响');self.load_btn.setEnabled(True);self.load_btn.setText('重新读取当前依据')
-        if original:self.export_hint.setText('当前显示的是资料核对说明；下载将读取当时留存的原Excel，未留存时明确提示。')
+        if self.disposed:
+            return
+        self.clear_tabs()
+        self.selected = None
+        self.export_btn.setEnabled(False)
+        self.audit_btn.setEnabled(False)
+        for action in self.archive_export_buttons:
+            action.setEnabled(False)
+        self.signed.replace([])
+        self.model.replace({'rows':[],'search':[]})
+        self.overview.update_lifecycle(None)
+        self.note.update_text('正在读取并校验历史签发…')
+        try:
+            head = detail_head(self.host.work_repository.path,self.record['day'],self.record['store'],
+                               self.record.get('warehouse'),self.rev.currentData(),self.record.get('oid'))
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            self.failed(str(exc))
+            return
+        self.reader.request({'kind':'detail','head':head},self.ready,self.failed)
+
+    def ready(self,view):
+        if self.disposed:
+            return
+        self.selected = view['head']
+        self.selected['name'] = self.record.get('name',self.record['store'])
+        self.products = view['trace']
+        if self.sku and not any(p['sku']==self.sku for p in self.products):
+            if self.tabs.currentIndex()==3:
+                self.pending_search = self.sku
+            self.sku = ''
+        self.set_identity(self.record.get('status') if self.selected['revision']==self.record['revision'] else None)
+        self.badge.setText('签发 '+self.version_text(self.selected)+' · 只读')
+        active = not self.selected.get('deleted')
+        self.export_btn.setEnabled(active)
+        self.audit_btn.setEnabled(True)
+        for action in self.archive_export_buttons:
+            action.setEnabled(active)
+        self.model.replace(view)
+        self.model.filter(self.search.text())
+        self.signed.replace(self.products)
+        self.overview.set_signing(self.selected,view)
+        self.note.update_text(self.version_text(self.selected)+' · '+f"{len(self.products):,} 条商品记录"+
+                              (' · 已移除记录' if not active else ' · 完整签发单按本仓当前查看版本导出'))
+        self.load_tab(self.tabs.currentIndex())
+
+    def set_identity(self,status=None):
+        if self.selected:
+            self.identity.update_text(self.selected['day']+'  ·  '+self.selected['number']+('  ·  '+status if status else ''))
+
     def failed(self,message):
-        if not self.disposed:self.load_btn.setEnabled(True);self.load_btn.setText('重试加载依据');self.loaded_key=None;self.export_btn.setEnabled(False);self.bar.setRange(0,1);self.bar.setValue(0);self.note.setText('未能显示：'+message+'。可点击查看 / 重试。')
+        if not self.disposed:
+            self.note.update_text('读取失败 · '+message)
+
+    def filter(self):
+        self.signed.apply()
+        self.model.filter(self.search.text())
+
     def export(self):
-        if self.scope.currentText()=='当时商品资料快照':return
-        key=(self.scope.currentText(),self.sku.text().strip())
-        if self.loaded_key!=key:self.load();return
-        scope,sku=key;name=self.head['number']+f'-V{self.head["revision"]:03d}-'+scope+('' if scope in ('单据概况','完整参数与技术资料','当时新品清单') else '-'+sku)+'.xlsx'
-        path,_=export_locations.save_file(self,'导出已显示的完整表单（不是门店确认单）',name,'Excel (*.xlsx)')
-        if path:
-            self.export_btn.setEnabled(False);self.bar.setRange(0,0);self.note.setText('正在导出所选修订完整表单…')
-            self.reader.request({'kind':'form_export','head':self.head,'scope':scope,'sku':sku,'path':path,'business_view':True},self.exported,self.failed)
-    def exported(self,path):
-        from business_presenter import file_name
-        if not self.disposed:self.bar.setRange(0,1);self.bar.setValue(1);self.export_btn.setEnabled(True);self.note.setText('已保存完整表单：'+file_name(path));self.note.setToolTip(path)
-    def sources(self):
-        self.reader.request({'kind':'attachments','head':self.head},self.show_sources,self.failed)
-    def show_sources(self,rows):
-        if self.disposed:return
-        d=QDialog(self);d.setWindowTitle('当时的原文件');d.resize(1050,560);v=QVBoxLayout(d)
-        from business_ui import grid
-        from business_presenter import file_name
-        table,model=grid(d,['资料类型 / 仓','原文件名','留存状态'],[[r[0],file_name(r[1]),r[3]] for r in rows]);table.setColumnWidth(1,520);v.addWidget(table,1);note=label('未留存的历史原文件无法下载；不会读取同路径下今天的新文件。');v.addWidget(note)
-        from readable_ui import technical
-        toggle,body=technical(d,'','查看文件位置与校验值');v.addWidget(toggle);v.addWidget(body)
-        def details(index):
-            item=rows[model.indices[index.row()]];body.setPlainText('原位置：'+str(item[1])+'\nSHA256：'+str(item[2]))
-        table.clicked.connect(details)
-        def save():
-            if self.head.get('deleted'):note.setText('此仓单为旧版已移除记录，请先恢复再下载');return
-            i=table.currentIndex().row()
-            if i<0:return
-            item=rows[model.indices[i]]
-            if item[3]!='已留存':note.setText('历史原文件未留存');return
-            from pathlib import Path
-            path,_=export_locations.save_file(d,'保存原文件副本',Path(item[1]).name,'原文件 (*)')
-            if path:self.reader.request({'kind':'source_export','head':self.head,'sha':item[2],'path':path},lambda p:note.setText('已保存：'+p),note.setText)
-        v.addWidget(button('下载选中的原文件',save));v.addWidget(button('关闭',d.accept));d.exec();self.reader.cancel();self.load()
-    def dispose(self):self.disposed=True;self.reader.shutdown()
-    def done(self,code):self.dispose();super().done(code)
+        if self.selected:
+            self.host.export_order(self.selected)
+
+    def export_archive(self,kind='calculation'):
+        if self.selected:
+            self.host.export_archive(self.selected,kind)
+
+    def events(self):
+        if self.selected:
+            self.host.show_events(self.selected['oid'],self.selected.get('warehouse'))
+
+    def feedback(self):
+        if self.selected:
+            from feedback_ui import FeedbackDialog
+            FeedbackDialog(self,self.host,self.selected).exec()
+
+    def load_tab(self,index):
+        self.export_btn.setVisible(index in (0,1))
+        if self.selected is None:
+            return
+        if index in (0,2):
+            d = self.lifecycle()
+            if index==2:
+                d.trace.locate(self.sku)
+        elif index==1:
+            self.signed.locate(self.sku)
+        elif index==3:
+            d = self.evidence()
+            pending = getattr(self,'pending_search','')
+            if pending:
+                self.pending_search = ''
+                d.product_search.setText(pending)
+                match = d.product_model.record(d.product_model.index(0,0))
+                if match:
+                    self.sku = match['sku']
+            d.locate(self.sku, self.pending_scope, reveal=bool(self.pending_scope) and not pending)
+            self.pending_scope = None
+
+    def embed(self, page, child, key):
+        child.setWindowFlags(Qt.WindowType.Widget)
+        layout = page.layout() or QVBoxLayout(page)
+        layout.setContentsMargins(0,0,0,0)
+        layout.addWidget(child)
+        self.children_views[key] = child
+        child.show()
+        return child
+
+    def lifecycle(self):
+        if 1 not in self.children_views:
+            from lifecycle_ui import LifecycleDialog
+            dialog = LifecycleDialog(self,self.host,self.selected,self.audit,workspace=self)
+            self.embed(self.lifecycle_page,dialog,1)
+        return self.children_views[1]
+
+    def evidence(self):
+        if 2 not in self.children_views:
+            self.embed(self.evidence_page,AuditDialog(self,self.host,self.selected,self.products,self.sku,workspace=self),2)
+        return self.children_views[2]
+
+    def read_lifecycle(self,dialog):
+        self.reader.request({'kind':'trace_lifecycle','head':self.selected},dialog.loaded,
+                                 lambda message:self.lifecycle_failed(dialog,message))
+
+    def lifecycle_failed(self,dialog,message):
+        self.overview.note.update_text('读取履约事实失败 · '+message)
+        dialog.trace.status.update_text('读取失败 · '+message)
+        dialog.trace.show_error()
+
+    def open_signed(self,group='all'):
+        if group=='moving':
+            self.signed.groups.choose('all')
+            self.signed.type_filter.setCurrentText('动销补货')
+        else:
+            self.signed.type_filter.setCurrentIndex(0)
+            self.signed.groups.choose(group)
+        self.tabs.setCurrentIndex(1)
+
+    def open_lifecycle(self,stage=None):
+        if not self.selected:
+            return
+        self.tabs.setCurrentIndex(2)
+        dialog = self.lifecycle()
+        dialog.trace.locate(self.sku)
+        if hasattr(dialog,'view') and stage in dialog.views and dialog.views[stage].isEnabled():
+            dialog.document(stage)
+
+    def open_next(self):
+        self.open_lifecycle()
+
+    def open_evidence(self,sku='',scope=None):
+        if not self.selected:
+            return
+        self.sku = sku or self.sku
+        self.pending_scope = scope or '决策总览'
+        changed = self.tabs.currentIndex()!=3
+        self.tabs.setCurrentIndex(3)
+        if not changed:
+            self.load_tab(3)
+
+    def audit(self):
+        pane = self.children_views.get(1) if self.tabs.currentIndex()==2 else None
+        self.open_evidence(pane.trace.sku() if pane else self.signed.sku())
+
+    def purchases(self):
+        self.open_lifecycle()
+
+    def show_attachments(self):
+        if self.selected:
+            self.open_evidence(self.sku)
+            self.evidence().sources()
+
+    def clear_tabs(self):
+        self.reader.cancel()
+        for child in self.children_views.values():
+            if hasattr(child,'dispose'):
+                child.dispose()
+            child.hide()
+            child.deleteLater()
+        self.children_views.clear()
+
+    def dispose(self):
+        if self.disposed:
+            return
+        self.disposed = True
+        self.clear_tabs()
+        self.reader.shutdown()
+        self.save_timer.stop()
+        self.save_preferences()
+
+    def done(self,code):
+        self.dispose()
+        super().done(code)
+
 
 class EventsDialog(QDialog):
     """Virtual read-only form table; full query export in a background worker."""
@@ -257,7 +385,7 @@ class EventsDialog(QDialog):
         if not hasattr(host,'work_repository'):return
         with closing(host.work_repository.connect()) as db:row=db.execute('SELECT day,store,number,current FROM normal_orders WHERE oid=?',(record['oid'],)).fetchone()
         if not row:return
-        head=dict(zip(('day','store','number','revision'),row));head['warehouse']=record.get('warehouse');head['number']=record.get('child_number',head['number']);d=ArchiveDialog(host,head);d.rev.setCurrentIndex(max(0,d.rev.findData(record['revision'])));d.exec();d.deleteLater()
+        head=dict(zip(('day','store','number','revision'),row));head['oid']=record['oid'];head['warehouse']=record.get('warehouse');head['number']=record.get('child_number',head['number']);d=ArchiveDialog(host,head);d.rev.setCurrentIndex(max(0,d.rev.findData(record['revision'])));d.exec();d.deleteLater()
     def filter(self,*_):
         from business_presenter import title
         self.model.filter(' '.join(title(t) for t in self.search.text().split()));self.model.beginResetModel();self.model.indices=[i for i in self.model.indices if (not self.day.currentData() or self.rows[i][0].startswith(self.day.currentData())) and (not self.action.currentData() or self.rows[i][4]==self.action.currentData())];self.model.endResetModel();self.matches=[self.records[i] for i in self.model.indices];self.note.setText(f'匹配 {len(self.matches)} / {len(self.records)} 条；双击回溯当时签发修订，打开当前记录关联单据后，可导出其确切仓单修订。');self.selection_changed()

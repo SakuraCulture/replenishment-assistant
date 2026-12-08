@@ -152,9 +152,9 @@ def flat_rows(value,prefix='',technical=False):
     walk(value,[prefix] if prefix else [])
     return out
 
-def stage_rows(d,final_label='最终签发量'):
+def quantity_stages(d,final_label='最终签发量'):
     """Show persisted stages, not a counterfactual rerun of any rule."""
-    unit=str(d.get('G') or '库存单位');adjust=d.get('_preissue') or {}
+    adjust=d.get('_preissue') or {}
     original=adjust.get('original_fields',{})
     def prior(key):
         entry=original.get(key)
@@ -166,11 +166,16 @@ def stage_rows(d,final_label='最终签发量'):
             ('预算前候选量',candidate,'包含执行排除及已选择的新品；按当时保存值'),
             ('自动安排量',automatic,'预算与排除后的自动安排；不含签发前人工调整'),
             (final_label,sem.order_quantity(d),adjust.get('reason') or sem.explanation(d))]
-    out=[];previous=None
     if d.get('_mandatory_holding'):
         from mandatory_holding import explanation
         stages[2]=('预算前候选量',candidate,explanation(d))
-    for label,v,why in stages:
+    return stages
+
+
+def stage_rows(d,final_label='最终签发量'):
+    unit = str(d.get('G') or '库存单位')
+    out, previous = [], None
+    for label,v,why in quantity_stages(d, final_label):
         delta='；较上一阶段 '+format(Decimal(str(v))-Decimal(str(previous)),'+f')+unit if sem.numeric(v) and sem.numeric(previous) else ''
         out.append([label,value_text(v,missing=MISSING),unit,str(why)+delta]);previous=v
     return out
@@ -224,13 +229,14 @@ def warehouse_newness_rows(row):
         ['仓新品',selected['state'] if selected else '是' if basis['new'] else '否','',criterion],
     ]
 
-def historical(repo,order,scope,sku,cancel=None):
+def historical(repo,order,scope,sku,cancel=None,*,selected=None):
     from runtime_support import checkpoint
     import history_forms
     p=order['payload'];r=p['result'];version=p.get('model_version');wh=order.get('warehouse')
     from new_product_sources import HISTORY,historical_rows
     if scope==HISTORY:return historical_rows(r,p.get('new_focus'),wh)
-    d=next((x for x in r['rows'] if x.get('E')==sku and (not wh or x.get('AU')==wh)),None)
+    d=selected if selected is not None else next(
+        (x for x in r['rows'] if x.get('E')==sku and (not wh or x.get('AU')==wh)),None)
     checkpoint(cancel)
     if scope=='完整参数与技术资料':return model_version_rows(r,version)+flat_rows({'实际设置':r.get('effective_settings'),'方案':p.get('preset'),'配置':r.get('config'),'来源':r.get('sources')},technical=True)
     if scope in ('单据概况','当时商品资料快照','签发前调整'):

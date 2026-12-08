@@ -147,7 +147,7 @@ def detail_facts(view, snapshot_rows, signed, cancel):
     return result
 
 
-def allocation_detail(db, view, cancel):
+def allocation_detail(db, view, cancel, *, items=None):
     from jst_order_store import active, read_generation
     from jst_results import generation_basis, project
     from lifecycle_routes import demand_stage
@@ -168,6 +168,8 @@ def allocation_detail(db, view, cancel):
     label = '分配批次 ' + str(payload.get('batch_id') or '旧版单独分配')
     if not (valid and (lock or same_stock)):
         return {'state': '待核', 'source': label}, []
+    if items is not None:
+        items.update((str(row['sku']), {k:row.get(k) for k in ('name','quantity')}) for row in payload['rows'])
     by_sku = projected['flags']
     reduced = [sku for sku, flag in by_sku.items() if flag[1]]
     values = projected['quantities']

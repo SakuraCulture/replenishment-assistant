@@ -835,7 +835,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         i=self.archive_table.currentRow()
         if i>=0:self.open_archive(self.archive_orders[i])
 
-    def open_archive(self,record,initial_tab='signed',sku=''):
+    def open_archive(self,record,initial_tab='overview',sku=''):
         from history_ui import ArchiveDialog
         dialog=ArchiveDialog(self,record,initial_tab,sku);dialog.exec();dialog.dispose();dialog.deleteLater()
 
