@@ -12,6 +12,7 @@ import work_repository as wr
 def register(path,preview,*,due=None):
     view=preview['view']
     with sp.connection(path,True) as db:
+        sp.require_active(db,view['plan'])
         plan=sp.read(db,view['plan'])
         if plan.get('execution')=='daily':raise ValueError('此政策随日常执行，不能登记独立任务')
         if not sp.enabled(db,plan['kind']) or plan['version']!=view['version']:
@@ -44,6 +45,8 @@ def dispatch(path, *, manager=None, application=False, cancel=None):
         preview=json.loads(raw)
         view=preview['view']
         with sp.connection(path) as db:
+            if sp.is_deleted(db,plan):
+                continue
             obj=sp.read(db,plan)
             if not sp.enabled(db,obj['kind']):
                 continue
@@ -89,6 +92,8 @@ def dispatch(path, *, manager=None, application=False, cancel=None):
                 state,message='已处理','原轮次含 '+str(len(result))+' 张执行仓单'
             except Cancelled:
                 break
+            except sp.PolicyDeleted:
+                continue
             except (ValueError,wr.Conflict) as exc:
                 state,message='待复核',str(exc)
         with sp.connection(path,True) as db:
@@ -142,12 +147,18 @@ def daily(path,manager,cancel):
                 work.append((body,next_wave(db,body['plan']),key))
     for body,wave,key in work:
         checkpoint(cancel)
-        facts=collect(path,manager,body,wave,body['lines'],channel='每日核对',cancel=cancel)
-        save_observations(path,body,facts)
-        with sp.connection(path,True) as db:
-            sp.record(db,key,'每日核对',{'plan':body['plan'],'version':body['version'],'day':day,
-                                       'stores':{c:f.get('error') or '资料已采集' for c,f in facts['stores'].items()}},
-                      '政策每日核对')
+        try:
+            with sp.connection(path) as db:
+                sp.require_active(db,body['plan'])
+            facts=collect(path,manager,body,wave,body['lines'],channel='每日核对',cancel=cancel)
+            save_observations(path,body,facts)
+            with sp.connection(path,True) as db:
+                sp.require_active(db,body['plan'])
+                sp.record(db,key,'每日核对',{'plan':body['plan'],'version':body['version'],'day':day,
+                                           'stores':{c:f.get('error') or '资料已采集' for c,f in facts['stores'].items()}},
+                          '政策每日核对')
+        except sp.PolicyDeleted:
+            continue
 
 
 def install(host):

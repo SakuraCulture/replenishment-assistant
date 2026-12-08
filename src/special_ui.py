@@ -225,7 +225,7 @@ class Desk(QDialog):
         self.plans.setAccessibleName('已发布政策' if kind=='policy' else '已发布主单')
         top.addWidget(self.plans)
         button(top,'新建'+sp.KINDS[kind],lambda:self.edit(False))
-        button(top,'批准修订',lambda:self.edit(True))
+        self.revise_button=button(top,'批准修订',lambda:self.edit(True))
         self.actor=QLineEdit(getpass.getuser())
         self.actor.setMaximumWidth(130)
         self.actor.setAccessibleName('经办人')
@@ -375,6 +375,8 @@ class Desk(QDialog):
         options.addWidget(self.policy_group)
         button(options,'继续处理',self.open_policy)
         button(options,'查看轮次与单据',self.policy_documents)
+        self.policy_delete_button=button(options,'删除所选政策',self.delete_selected_policy)
+        self.policy_delete_button.setEnabled(False)
         layout.addLayout(options)
         counts=QHBoxLayout()
         self.policy_totals=QLabel()
@@ -383,11 +385,17 @@ class Desk(QDialog):
         self.policy_filter=combo(overview.FILTERS)
         self.policy_filter.setAccessibleName('按政策进度筛选')
         counts.addWidget(self.policy_filter)
+        self.show_deleted=QCheckBox('查看已删除政策')
+        counts.addWidget(self.show_deleted)
         layout.addLayout(counts)
+        self.pending_rows=[]
         self.policy_list=table(overview.HEADERS)
+        self.policy_list.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.policy_list.setItemDelegateForColumn(2,OrderBar(self.policy_list))
         self.policy_list.setAccessibleName('政策及门店待办列表')
         self.policy_list.cellDoubleClicked.connect(self.open_policy)
+        self.policy_list.itemSelectionChanged.connect(self.update_policy_delete)
+        self.show_deleted.toggled.connect(self.change_policy_history)
         self.policy_search.textChanged.connect(self.draw_policy_list)
         self.policy_group.currentIndexChanged.connect(self.draw_policy_list)
         self.policy_filter.currentIndexChanged.connect(self.draw_policy_list)
@@ -430,6 +438,51 @@ class Desk(QDialog):
         index=next((i for i,(keys,_) in enumerate(self.pending_rows) if active in keys),0)
         if self.pending_rows:
             self.policy_list.selectRow(index)
+        self.update_policy_delete()
+
+    def change_policy_history(self, checked):
+        if checked:
+            with QSignalBlocker(self.policy_group), QSignalBlocker(self.policy_filter):
+                self.policy_group.setCurrentIndex(0)
+                self.policy_filter.setCurrentIndex(0)
+        self.policy_group.setEnabled(not checked)
+        self.reload()
+
+    def deletable_policy(self):
+        row=self.policy_list.currentRow()
+        if (self.show_deleted.isChecked() or self.policy_group.currentIndex()!=0 or self.claim_worker
+                or not self.policy_list.selectedItems() or not 0<=row<len(self.pending_rows)):
+            return None
+        return self.pending_rows[row][0][0]
+
+    def update_policy_delete(self):
+        self.policy_delete_button.setEnabled(self.deletable_policy() is not None)
+
+    def delete_selected_policy(self):
+        def action():
+            key=self.deletable_policy()
+            if key is None:
+                return
+            from business_ui import run
+            version=self.list_versions[key]
+            title=self.policy_list.item(self.policy_list.currentRow(),0).text()
+            message=(f'删除「{title}」？\n政策编号 {key[:12]}\n\n'
+                     '删除后停止这条政策的新增执行，未执行的定时分配会取消。'
+                     '已生成的仓单可从「查看已删除政策」查回。')
+            if not ask(self,'确认删除政策',message):
+                return
+            record=run(self,sp.delete_policy,(self.path,key,version,self.actor.text()),'保存政策删除')
+            self.reload()
+            self.status.setText('已删除政策「'+record['body']['title']+'」')
+        self.run(action)
+
+    def policy_controls(self, active, daily=False):
+        self.revise_button.setEnabled(active)
+        self.confirm_button.setEnabled(active)
+        self.preview_button.setEnabled(active or daily)
+        for control in (self.claim_button,self.schedule_button,self.scope_button,
+                        self.refresh_selected,self.resume_selected):
+            control.setEnabled(active and not daily)
 
     def open_policy(self,*_):
         index=self.policy_list.currentRow()
@@ -592,7 +645,8 @@ class Desk(QDialog):
             return None
 
     def reload(self,wanted=None,*,keep_scope=False):
-        data=sp.all_plans(self.path,self.kind)
+        history=self.kind=='policy' and self.show_deleted.isChecked()
+        data=sp.all_plans(self.path,self.kind,deleted=history)
         if not keep_scope or not any(key==wanted for key,_,_ in data):
             self.policy_scope=None
             self.preview_channel='手动'
@@ -629,7 +683,10 @@ class Desk(QDialog):
                     self.policy_stats[key]=dict(issue=str(exc) or '政策依据待核')
                     entries.append(((key,),(title,f'V{version}','—','—','待核','—','—'),(title+' '+key).casefold()))
                     continue
-                status='已到期' if current>=sp.instant(body['end']) else '未到时段' if current<sp.instant(body['start']) else '有效期内'
+                if self.show_deleted.isChecked():
+                    status='已删除'
+                else:
+                    status='已到期' if current>=sp.instant(body['end']) else '未到时段' if current<sp.instant(body['start']) else '有效期内'
                 row=(title,f'V{version}',f'{body["start"][:16]} 至 {body["end"][:16]}',body['mode'],status,len(body['stores']),len(body['lines']))
                 for line in body['lines']:
                     if line.get('store_name') and not names.get(line['store'],{}).get('name'):
@@ -650,6 +707,7 @@ class Desk(QDialog):
             row=(name,code,len(policies),statuses.count('有效期内'),statuses.count('未到时段'),statuses.count('已到期'),sum(entry[3] for entry in policies))
             self.store_entries.append((tuple(p[0] for p in policies),row,' '.join([code,name,*(p[1] for p in policies)]).casefold()))
         self.draw_policy_list()
+        self.policy_note.setText('已删除政策的轮次和仓单仍可查阅。' if self.show_deleted.isChecked() else '')
         if selected is None and self.policy_stats.get(self.plans.currentData(),{}).get('issue'):
             key=self.plans.currentData()
             return key,None,[],self.policy_stats[key]['issue']
@@ -664,10 +722,13 @@ class Desk(QDialog):
         self.preview_rows=[]
         self.page_rows=[]
         self.detail.clear()
+        if self.kind=='policy':
+            self.policy_controls(False)
         with sp.connection(self.path) as db:
             self.on.setChecked(sp.enabled(db,self.kind))
             if not self.plans.currentData():
-                self.status.setText('请新建主单，或读取已有方案文件。')
+                self.status.setText('没有已删除政策。' if self.kind=='policy' and self.show_deleted.isChecked()
+                                    else '请新建主单，或读取已有方案文件。')
                 return
             key=self.key()
             try:
@@ -746,13 +807,15 @@ class Desk(QDialog):
                 daily=body.get('execution')=='daily'
                 self.confirm_button.setVisible(body['mode']!=sp.LINE_PLAN)
                 self.preview_button.setText('查看日常政策进度' if daily else '预览本轮' if self.legacy_policy else '计算或继续本轮')
-                self.claim_button.setEnabled(not daily)
-                self.schedule_button.setEnabled(not daily)
+                deleted=sp.is_deleted(db,key)
+                self.policy_controls(not deleted,daily)
                 for b in (self.claim_button,self.schedule_button,self.scope_button,self.refresh_selected,self.resume_selected):
                     b.setVisible(not daily)
                 if daily:
                     self.status.setText(('已启用' if self.on.isChecked() else '未启用')+' · '+body['title']+
                         ' · V'+str(body['version'])+' · '+(summary if not self.legacy_policy else '随日常补货执行'))
+                if deleted:
+                    self.status.setText('已删除 · '+body['title']+f" · V{body['version']} · 可查阅原单据")
             if data:self.orders.selectRow(0)
 
     def toggle(self,checked):
@@ -788,6 +851,10 @@ class Desk(QDialog):
                 if self.kind=='policy' and not body:dialog.value['execution']='daily'
                 key=sp.publish(self.path,dialog.value,self.actor.text(),plan=body['plan'] if body else None,
                                expected=body['version'] if body else 0,reason=dialog.reason.text())
+                if self.kind=='policy' and self.show_deleted.isChecked():
+                    with QSignalBlocker(self.show_deleted):
+                        self.show_deleted.setChecked(False)
+                    self.policy_group.setEnabled(True)
                 self.reload(key)
                 if self.kind=='policy' and not self.legacy_policy:
                     self.tabs.setCurrentIndex(0)
@@ -871,9 +938,13 @@ class Desk(QDialog):
             if not ask(self,'确认本轮分配',details):return
             worker=ClaimWorker(self,self.view)
             self.claim_worker=worker
+            if self.kind=='policy':
+                self.update_policy_delete()
             self.status.setText('正在核对原轮次与库存…')
             def finish():
                 self.claim_worker=None
+                if self.kind=='policy':
+                    self.update_policy_delete()
                 if worker.error:
                     self.status.setText('待核 · '+worker.error)
                 else:

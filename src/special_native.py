@@ -71,6 +71,7 @@ def guard_jst(db,path,order):
     if not row:
         return
     p=settle.package(db,oid)
+    sp.require_active(db,p['plan'])
     version=db.execute('SELECT version FROM special_runs WHERE run=?',(p['run'],)).fetchone()[0]
     frozen=sp.read(db,p['plan'],version)
     current=sp.read(db,p['plan'])

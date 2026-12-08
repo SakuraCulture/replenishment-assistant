@@ -22,16 +22,15 @@ def next_wave(db, plan):
 
 
 def current_bodies(db):
-    if not plans.exists(db):
-        return []
-    return [plans.read(db, key, version) for key,version in
-            db.execute("SELECT plan,version FROM special_plans WHERE kind='policy' ORDER BY plan")]
+    return [plans.read(db, key, version) for key, _, version in
+            sorted(plans.plan_headers(db, 'policy'))]
 
 
 def preview(path, manager, plan, selection=None, *, expected=None, wave=None, channel='手动',
             refresh=(), retry=(), progress=lambda _:None, cancel=None):
     from special_waves import preview as prepare
     with plans.connection(path) as db:
+        plans.require_active(db, plan)
         body = plans.read(db, plan)
         if body.get('execution')=='daily':raise ValueError('此政策随日常补货执行')
         following = next_wave(db, plan)

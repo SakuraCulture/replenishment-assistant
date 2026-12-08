@@ -17,6 +17,11 @@ MODES = ('固定新增', '持有下限', '任选款', '门店确认量')
 LINE_PLAN = '逐店逐款'
 LINE_KINDS = {'新增数量':'increment', '持有下限':'holding', '额外新增':'extra'}
 SCOPES = ('store', 'warehouse', 'account', 'shop', 'merchant', 'supplier', 'currency', 'settlement')
+POLICY_DELETION = '政策删除'
+
+
+class PolicyDeleted(wr.Conflict):
+    pass
 
 
 def now():
@@ -86,11 +91,59 @@ def set_enabled(path,kind,value):
         db.execute('INSERT INTO special_settings VALUES(?,?) ON CONFLICT(kind) DO UPDATE SET enabled=excluded.enabled',(kind,int(bool(value))))
 
 
-def all_plans(path,kind):
+def plan_headers(db, kind, *, deleted=False):
+    if not exists(db):
+        return []
+    sql = 'SELECT p.plan,p.title,p.version FROM special_plans p WHERE p.kind=?'
+    args = [kind]
+    if exists(db, 'special_records'):
+        condition = 'EXISTS' if deleted else 'NOT EXISTS'
+        sql += f''' AND {condition} (
+            SELECT 1 FROM special_records r WHERE r.object=p.plan AND r.stage=?)'''
+        args.append(POLICY_DELETION)
+    elif deleted:
+        return []
+    return list(db.execute(sql+' ORDER BY p.rowid DESC', args))
+
+
+def all_plans(path,kind,*,deleted=False):
     with connection(path) as db:
+        return plan_headers(db, kind, deleted=deleted)
+
+
+def is_deleted(db, plan):
+    return exists(db, 'special_records') and db.execute(
+        'SELECT 1 FROM special_records WHERE object=? AND stage=? LIMIT 1',
+        (plan, POLICY_DELETION)).fetchone() is not None
+
+
+def require_active(db, plan):
+    if is_deleted(db, plan):
+        raise PolicyDeleted('该政策已删除，可在「查看已删除政策」中核对原单据')
+
+
+def delete_policy(path, plan, version, actor, *, progress=None, cancel=None):
+    from runtime_support import checkpoint
+    from workbench_writer import transaction
+    actor = required(actor, '经办人')
+    # Check the reviewed version in the same transaction that retires its tickets.
+    with transaction(path, cancel, operation='policy.delete', progress=progress) as db:
+        checkpoint(cancel)
         if not exists(db):
-            return []
-        return list(db.execute('SELECT plan,title,version FROM special_plans WHERE kind=? ORDER BY rowid DESC',(kind,)))
+            raise ValueError('找不到所选政策，请刷新')
+        head = db.execute('SELECT kind,title,version FROM special_plans WHERE plan=?', (plan,)).fetchone()
+        if not head or head[0] != 'policy':
+            raise ValueError('请选择要删除的政策')
+        if head[2] != version:
+            raise wr.Conflict('所选政策已修订，请先刷新并核对最新版本')
+        require_active(db, plan)
+        schema(db)
+        doc = record(db, plan, POLICY_DELETION,
+                     {'plan': plan, 'title': head[1], 'version': version}, actor)
+        db.execute("UPDATE special_tickets SET state='已取消',message='原政策已删除' "
+                   "WHERE plan=? AND state IN ('等待','待复核')", (plan,))
+        checkpoint(cancel)
+        return doc
 
 
 def read(db, plan, version=None):
@@ -240,6 +293,7 @@ def publish(path,raw,actor,*,plan=None,expected=0,reason='首次发布'):
         if (old[1] if old else 0)!=expected or old and old[0]!=body['kind']:
             raise wr.Conflict('原主单已修订，请重读原版本')
         if old:
+            require_active(db,plan)
             previous=read(db,plan)
             if (body['mode']==LINE_PLAN)!=(previous['mode']==LINE_PLAN):
                 raise ValueError('旧政策和逐店逐款计划须按各自原规则修订')
@@ -277,6 +331,7 @@ def publish(path,raw,actor,*,plan=None,expected=0,reason='首次发布'):
 def confirm(path,plan,version,store,quantities,actor):
     required(actor,'确认人')
     with connection(path,True) as db:
+        require_active(db,plan)
         body=read(db,plan)
         if version!=body['version'] or store not in body['stores']:
             raise wr.Conflict('门店或回复版本与当前发布范围不符')
@@ -300,6 +355,7 @@ def confirm(path,plan,version,store,quantities,actor):
 
 def observe(path,plan,entries,*,expected=None):
     with connection(path,True) as db:
+        require_active(db,plan)
         body=read(db,plan)
         if expected is not None and body['version'] != expected:
             raise wr.Conflict('政策版本已更新，请重新选择本轮')

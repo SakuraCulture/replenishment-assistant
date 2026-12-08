@@ -329,6 +329,7 @@ def group_items(rows):
 
 def preview(path,plan,*,limit=800,selection=None,advice=None,expected=None,wave=None):
     with plans.connection(path) as db:
+        plans.require_active(db,plan)
         body=plans.read(db,plan)
         if expected is not None and body['version']!=expected:
             raise wr.Conflict('政策版本已变更，请重新选择')
@@ -383,6 +384,7 @@ def claim(path,previewed,*,before_commit=None):
                 if old[0]!=previewed['sha']:
                     raise wr.Conflict('该轮已按另一预览认领，请查原轮次')
                 return json.loads(old[1])['orders']
+            plans.require_active(db,original['plan'])
             body=plans.read(db,original['plan'])
             if body.get('execution')=='daily':raise ValueError('已并入日常，不能重复下单')
             if not plans.enabled(db,body['kind']):
