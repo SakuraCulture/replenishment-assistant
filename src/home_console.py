@@ -3,7 +3,7 @@ from functools import partial
 from time import monotonic
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QComboBox, QDialog, QFrame, QHBoxLayout, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
 from aoxiang_ui_common import Call
 from console_layout import ResponsiveGrid
@@ -31,12 +31,16 @@ def panel(name):
 
 
 class Listing(QWidget):
-    def __init__(self, title, open_row, *, limit=3, empty='暂无记录'):
+    def __init__(self, title, open_row, *, limit=3, empty='暂无记录', more_in_header=False):
         super().__init__()
         self.title = title
         self.open_row = open_row
         self.limit = limit
         self.rows = None
+        self.more_button = None
+        if more_in_header:
+            self.more_button = button('查看全部', self.show_all)
+            self.more_button.setObjectName('consoleRowButton')
         self.layout_rows = QVBoxLayout(self)
         self.layout_rows.setContentsMargins(0, 0, 0, 0)
         self.layout_rows.setSpacing(4)
@@ -77,7 +81,10 @@ class Listing(QWidget):
             self.layout_rows.addWidget(label(empty, 'consoleNote'))
         for row in rows[:self.limit]:
             self.add(self.layout_rows, row)
-        if len(rows) > self.limit:
+        if self.more_button is not None:
+            self.more_button.setText(f'查看全部（{len(rows)}）')
+            self.more_button.setVisible(len(rows) > self.limit)
+        elif len(rows) > self.limit:
             more = button(f'查看全部（{len(rows)}）', self.show_all)
             more.setObjectName('consoleRowButton')
             self.layout_rows.addWidget(more, alignment=Qt.AlignmentFlag.AlignRight)
@@ -186,16 +193,35 @@ class Console(QScrollArea):
         exceptions_layout.addStretch()
         jobs, jobs_layout = panel('后台作业中心')
         self.active = label('正在读取作业状态…', 'consoleRowTitle')
-        jobs_layout.addWidget(self.active)
-        self.jobs = Listing('后台作业记录', self.open_row, limit=2, empty='暂无近期作业记录')
+        self.jobs = Listing('后台作业记录', self.open_row, limit=2, empty='暂无近期作业记录', more_in_header=True)
+        refresh_jobs = QPushButton('重新检查后台')
+        refresh_jobs.setObjectName('consoleRowButton')
+        refresh_jobs.setAutoDefault(False)
+        refresh_jobs.clicked.connect(host.aoxiang_workflows.retry_queue)
+
+        title = jobs_layout.takeAt(0).widget()
+        header = QGridLayout()
+        header.setHorizontalSpacing(12)
+        header.setVerticalSpacing(4)
+        header.setColumnStretch(0, 1)
+        header.addWidget(title, 0, 0)
+        header.addWidget(self.jobs.more_button, 0, 1)
+        header.addWidget(self.active, 1, 0)
+        header.addWidget(refresh_jobs, 1, 1)
+        jobs_layout.addLayout(header)
         jobs_layout.addWidget(self.jobs)
+
+        divider = QFrame()
+        divider.setObjectName('consoleJobDivider')
+        divider.setFixedHeight(1)
+        jobs_layout.addWidget(divider)
         runner = host.jst_fulfillment_runner
         self.payment_btn = button('核对回读付款资料', runner.open_review)
-        jobs_layout.addWidget(ResponsiveGrid([
-            button('重新检查后台', host.aoxiang_workflows.retry_queue),
+        self.job_actions = ResponsiveGrid([
             button('查看翱象批次作业', host.aoxiang_workflows.open_queue),
             button('全部有效采购单同步', self.open_receipts),
-            self.payment_btn, button('数据维护', self.open_maintenance)], 3, 158))
+            self.payment_btn, button('数据维护', self.open_maintenance)], 2, 158)
+        jobs_layout.addWidget(self.job_actions)
         jobs_layout.addStretch()
         layout.addWidget(ResponsiveGrid([exceptions, jobs], 2, 365))
         layout.addStretch()

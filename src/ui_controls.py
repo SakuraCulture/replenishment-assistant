@@ -31,8 +31,7 @@ QFrame#supplyPlanNavigation {background:#E8F0F0;border-right:1px solid #D4E3E3;}
 QScrollArea#consoleNavigationScroll, QScrollArea#consoleNavigationScroll QWidget {background:#E8F0F0;}
 QToolButton#consoleNavigationGroup {border:none;padding:4px 2px;color:#536B70;font-weight:600;}
 QToolButton#consoleCollapse {background:#F8FBFB;border:1px solid #C9DAD9;border-radius:5px;padding:5px;}
-QPushButton#consoleNavigationItem {text-align:left;color:#193F40;background:transparent;border:1px solid transparent;padding:4px 7px;}
-QPushButton#consoleNavigationItem[compact="true"] {text-align:center;}
+QPushButton#consoleNavigationItem {text-align:left;color:#193F40;background:transparent;border:1px solid transparent;padding:4px 10px;}
 QPushButton#consoleNavigationItem:hover, QPushButton#consoleNavigationItem:focus {background:#F4F9F8;border-color:#8FB5AE;}
 QPushButton#consoleNavigationItem[current="true"] {background:#CDE5E0;border-color:#A7CAC1;color:#12655C;font-weight:600;}
 QWidget#supplyPlanContents {background:#F3F6F7;}
@@ -45,6 +44,7 @@ QToolButton#dailyMenu {background:#FFFFFF;border:1px solid #C9DCDE;border-radius
 QToolButton#dailyMenu:hover,QToolButton#dailyMenu:checked {background:#E2F0EE;border-color:#8CB8B2;}
 QToolButton#dailyMenu:disabled {color:#849799;}
 QFrame#consolePanel {background:#FFFFFF;border:1px solid #D9E5E6;border-radius:8px;}
+QFrame#consoleJobDivider {background:#E4EDED;}
 QLabel#consoleTitle {font-size:21pt;font-weight:600;color:#153C43;}
 QLabel#consoleHeading {font-size:13pt;font-weight:600;color:#153C43;}
 QLabel#consoleCardCaption, QLabel#consoleRowTitle {font-size:10pt;font-weight:600;color:#23484A;}

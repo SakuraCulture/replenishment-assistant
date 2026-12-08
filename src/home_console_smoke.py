@@ -8,7 +8,7 @@ import traceback
 
 from PySide6.QtCore import QPoint, QRect, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog, QLabel, QMainWindow, QToolButton
+from PySide6.QtWidgets import QDialog, QLabel, QMainWindow, QPushButton, QToolButton
 
 from version_info import diagnostic
 
@@ -100,6 +100,11 @@ def start_smoke(app, win, args):
             if bounds.left() < 0 or bounds.right() >= view.width():
                 raise AssertionError(f'{label} 指标卡超出主体窗口 · {bounds}, {view.size()}')
         report['checks'].append(f'{label} 指标卡完整显示')
+        nav = win.navigation
+        require(all(entry.icon().isNull() and entry.text() == entry.accessibleName()
+                    for entry in nav.buttons.values()), f'{label} 侧栏只显示完整入口名称')
+        require(all(entry.width() >= entry.sizeHint().width() for entry in nav.buttons.values() if entry.isVisible()),
+                f'{label} 侧栏名称宽度充足')
         report['geometry'].append({'mode': label, 'requested': [width,height] if width else 'maximized',
                                    'logical': [win.width(),win.height()], 'viewport': [view.width(),view.height()],
                                    'navigation': win.navigation.width(), 'todo_columns': win.home_tasks.cards.columns,
@@ -112,8 +117,9 @@ def start_smoke(app, win, args):
             console = win.home_console
             nav = win.navigation
             if name == 'reopen':
-                require(nav.collapsed and 'planning' in nav.closed, '退出重进保持图标模式及已折叠分组')
-                require(nav.buttons['daily'].toolTip() == '日常补货', '重启后图标仍有完整名称提示')
+                require(nav.collapsed and 'planning' in nav.closed, '退出重进保持紧凑导航及已折叠分组')
+                require(nav.buttons['daily'].text() == '日常补货' and nav.buttons['daily'].icon().isNull(),
+                        '重启后紧凑导航仍显示完整入口名称')
                 report['passed'] = True
                 return
             if nav.collapsed:
@@ -149,6 +155,24 @@ def start_smoke(app, win, args):
             require(any(r['title'] == '平台受理待核' for r in console.exceptions.rows[0]), '异常中心读取已有采购待核记录')
             require(win.history_reader.generation == 0, '打开首页无决策复查全量归档查询')
             capture('常规', 1366, 880)
+            job_panel = console.jobs.parentWidget()
+            more = console.jobs.more_button
+            refresh_jobs = next(b for b in job_panel.findChildren(QPushButton) if b.text() == '重新检查后台')
+            grid = console.job_actions
+            first, second, third, fourth = grid.widgets
+            require(grid.columns == 2 and first.x() == third.x() and second.x() == fourth.x()
+                    and first.width() == third.width() and second.width() == fourth.width()
+                    and abs(first.width() - second.width()) <= 1
+                    and first.y() == second.y() and third.y() == fourth.y(),
+                    '后台作业入口等宽排列为两列两行')
+            if len(console.jobs.rows[0]) > console.jobs.limit:
+                require(more.isVisible() and more.y() < refresh_jobs.y() < console.jobs.y()
+                        and more.x() == refresh_jobs.x() and more.width() == refresh_jobs.width(),
+                        '全部记录与后台检查入口在任务列表上方等宽对齐')
+                require(bool(modal(more, '后台作业记录')), '查看全部打开原后台作业记录')
+            console.ensureWidgetVisible(grid)
+            QTest.qWait(20)
+            require(job_panel.grab().save(str(out / (name + '-后台作业中心.png'))), '已截取后台作业中心')
             if name == 'normal':
                 win.loaded = {'intake': {}, 'test_ready_workbench': True}
                 original_loaded = win.loaded
@@ -211,7 +235,6 @@ def start_smoke(app, win, args):
                                      ('timed','定时工作台')):
                     require(bool(modal(nav.buttons[route], title)), '原入口可打开 ' + title)
                 require(nav.buttons['help'].menu() is not None and len(nav.buttons['help'].menu().actions()) > 4, '导航保留原显示和帮助菜单')
-                from PySide6.QtWidgets import QPushButton
                 schedule = next(b for b in console.plans.findChildren(QPushButton)
                                 if '合成工作日补货' in b.accessibleName() and not b.isHidden())
                 require(bool(modal(schedule, '定时工作台')), '计划日程查看入口打开原定时工作台')
@@ -267,9 +290,9 @@ def start_smoke(app, win, args):
             nav.groups['planning'][0].click()
             require('planning' in nav.closed and not nav.groups['planning'][1].isVisible(), '业务分组可以在导航内独立折叠')
             nav.collapse.click()
-            require(nav.collapsed and nav.buttons['daily'].isVisible() and not nav.buttons['daily'].text() and
-                    nav.buttons['daily'].toolTip() == '日常补货', '图标模式保留原入口及悬停提示')
-            capture('窄窗图标', 1080, 740)
+            require(nav.collapsed and nav.buttons['daily'].isVisible() and nav.buttons['daily'].text() == '日常补货',
+                    '紧凑导航保留原入口和文字')
+            capture('窄窗纯文字', 1080, 740)
             nav.collapse.click()
             nav.groups['planning'][0].click()
             capture('最大化')

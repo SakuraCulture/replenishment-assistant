@@ -1,5 +1,6 @@
 """Navigation for existing workspace instances and dialogs."""
-from PySide6.QtCore import QEvent, QSize, Qt
+from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QFrame, QScrollArea, QSizePolicy, QStyle, QToolButton, QVBoxLayout, QWidget
 
 import display_settings
@@ -8,32 +9,32 @@ from ui_controls import label
 
 GROUPS = (
     ('workspace', '工作台', (
-        ('home', '首页总览', '首页', 'SP_DirHomeIcon'),
+        ('home', '首页总览', '首页'),
     )),
     ('planning', '计划管理', (
-        ('daily', '日常补货', '补货出单', 'SP_FileDialogNewFolder'),
-        ('policy', '政策订单', '政策订单', 'SP_FileDialogDetailedView'),
-        ('opening', '新店开业', '新店开业', 'SP_DirOpenIcon'),
-        ('material', '物料订单', '物料单', 'SP_DriveHDIcon'),
+        ('daily', '日常补货', '补货出单'),
+        ('policy', '政策订单', '政策订单'),
+        ('opening', '新店开业', '新店开业'),
+        ('material', '物料订单', '物料单'),
     )),
     ('execution', '执行与经营治理', (
-        ('tracking', '订单跟踪', '订单跟踪', 'SP_FileDialogContentsView'),
-        ('stockout', '缺货率治理', '缺货率', 'SP_MessageBoxWarning'),
-        ('analytics', '经营分析与报表', '经营分析与报表', 'SP_FileDialogListView'),
-        ('decisions', '决策复查', '决策复查', 'SP_FileDialogInfoView'),
+        ('tracking', '订单跟踪', '订单跟踪'),
+        ('stockout', '缺货率治理', '缺货率'),
+        ('analytics', '经营分析与报表', '经营分析与报表'),
+        ('decisions', '决策复查', '决策复查'),
     )),
     ('administration', '基础管理', (
-        ('stores', '门店档案', '门店档案', 'SP_DirIcon'),
-        ('parameters', '参数设置', '参数设置', 'SP_FileDialogStart'),
-        ('timed', '定时工作台', '定时工作台', 'SP_BrowserReload'),
+        ('stores', '门店档案', '门店档案'),
+        ('parameters', '参数设置', '参数设置'),
+        ('timed', '定时工作台', '定时工作台'),
     )),
     ('tools', '系统工具', (
-        ('ai', 'AI 协助', 'AI 协助', 'SP_ComputerIcon'),
-        ('playbooks', 'AI 常用业务', 'AI 常用业务', 'SP_CommandLink'),
-        ('ai_tasks', 'AI 任务', 'AI任务', 'SP_ArrowRight'),
-        ('exports', '导出设置', '导出设置', 'SP_DialogSaveButton'),
-        ('maintenance', '数据维护', '数据维护', 'SP_DriveNetIcon'),
-        ('help', '显示与帮助', '显示与帮助', 'SP_DialogHelpButton'),
+        ('ai', 'AI 协助', 'AI 协助'),
+        ('playbooks', 'AI 常用业务', 'AI 常用业务'),
+        ('ai_tasks', 'AI 任务', 'AI任务'),
+        ('exports', '导出设置', '导出设置'),
+        ('maintenance', '数据维护', '数据维护'),
+        ('help', '显示与帮助', '显示与帮助'),
     )),
 )
 SECTION_ROUTES = {0: 'home', 1: 'daily', 2: 'decisions', 4: 'parameters'}
@@ -64,7 +65,7 @@ class Sidebar(QFrame):
         header.addWidget(self.brand, 1)
         header.addWidget(self.collapse)
         frame.addLayout(header)
-        scroll = QScrollArea()
+        self.scroll = scroll = QScrollArea()
         scroll.setObjectName('consoleNavigationScroll')
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidgetResizable(True)
@@ -77,7 +78,6 @@ class Sidebar(QFrame):
         layout.setSpacing(3)
         self.buttons = {}
         self.groups = {}
-        self.titles = {}
         for key, title, items in GROUPS:
             heading = QToolButton()
             heading.setObjectName('consoleNavigationGroup')
@@ -92,18 +92,17 @@ class Sidebar(QFrame):
             content_layout.setSpacing(2)
             layout.addWidget(container)
             self.groups[key] = heading, container
-            for route, title, original, icon in items:
+            for route, title, original in items:
                 control = entries[original]
                 control.setObjectName('consoleNavigationItem')
-                control.setIcon(self.style().standardIcon(getattr(QStyle.StandardPixmap, icon)))
-                control.setIconSize(QSize(16, 16))
+                control.setText(title)
+                control.setIcon(QIcon())
                 control.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
                 control.setProperty('navigationTitle', title)
                 control.setToolTip(title)
                 control.setAccessibleName(title)
                 content_layout.addWidget(control)
                 self.buttons[route] = control
-                self.titles[route] = title
         layout.addStretch()
         host.sections.currentChanged.connect(self.mark_current)
         host.tracking_tabs.currentChanged.connect(self.mark_current)
@@ -134,8 +133,18 @@ class Sidebar(QFrame):
             self.fit(event.size().width())
         return super().eventFilter(obj, event)
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.StyleChange, QEvent.Type.FontChange) and getattr(self, 'buttons', None):
+            QTimer.singleShot(0, self, lambda: self.fit(self.host.width()))
+
     def fit(self, width):
-        self.setFixedWidth(65 if self.collapsed else min(232, max(148, round(width * .16))))
+        margins = self.layout().contentsMargins()
+        text_width = max(control.sizeHint().width() for control in self.buttons.values())
+        scroll_width = self.scroll.verticalScrollBar().sizeHint().width()
+        compact_width = text_width + margins.left() + margins.right() + scroll_width + 1
+        expanded_width = max(compact_width, min(232, max(148, round(width * .16))))
+        self.setFixedWidth(compact_width if self.collapsed else expanded_width)
 
     def apply(self):
         self.fit(self.host.width())
@@ -145,11 +154,6 @@ class Sidebar(QFrame):
         self.collapse.setAccessibleName(title)
         icon = QStyle.StandardPixmap.SP_ArrowRight if self.collapsed else QStyle.StandardPixmap.SP_ArrowLeft
         self.collapse.setIcon(self.style().standardIcon(icon))
-        for route, control in self.buttons.items():
-            control.setText('' if self.collapsed else self.titles[route])
-            control.setProperty('compact', self.collapsed)
-            control.style().unpolish(control)
-            control.style().polish(control)
         for group, (heading, container) in self.groups.items():
             is_open = group not in self.closed
             heading.setVisible(not self.collapsed)
