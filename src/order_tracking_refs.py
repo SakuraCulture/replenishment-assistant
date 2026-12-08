@@ -59,9 +59,13 @@ def attach(path,db,records,cancel=None):
         tracking['linked_purchase']=bool(linked)
         tracking['purchase_unavailable']=purchase_unavailable
         statuses=[];notes=list(local_errors)
+        receipt_observed_at = None
         for p in purchases:
             if not p['number']:continue
             status=p['status']
+            observed_at = p.get('observed_at')
+            if p['number'] == linked and receipt_observed_at is None and observed_at:
+                receipt_observed_at = observed_at
             if status=='已作废' or p['receipt_state']=='VOIDED':statuses.append('已作废')
             elif p['receipt_state'] in ('NEEDS_REVIEW','VOIDED_REVIEW'):statuses.append('实收待核')
             elif p['state']!='BOUND' or p['number']!=linked:statuses.append('关联待核')
@@ -70,7 +74,7 @@ def attach(path,db,records,cancel=None):
             else:statuses.append(PENDING['receipt'])
             if p['state']=='BOUND' and (p['payment_version'],p['payment_digest'])!=tracking['payment_basis']:
                 notes.append(p['number']+' · 原采购对应的付款依据待核')
-            notes.append(p['number']+' · '+status+(' · 观察 '+p['observed_at'] if p['observed_at'] else ''))
+            notes.append(p['number']+' · '+status+(' · 观察 '+observed_at if observed_at else ''))
         if tracking['receipt_saved']:
             if head['health'].get('receipt'):
                 state='实收已归档'+(' · 作废待核' if '已作废' in statuses else '')
@@ -82,6 +86,5 @@ def attach(path,db,records,cancel=None):
         tracking['receipt_partial'] = '部分入库' in statuses
         tracking['receipt_needs_review'] = ('实收待核' in statuses or
                                            tracking['receipt_saved'] and not head['health'].get('receipt'))
-        tracking['receipt_observed_at'] = next((p['observed_at'] for p in purchases
-                                               if p['number'] == linked and p['observed_at']), None)
+        tracking['receipt_observed_at'] = receipt_observed_at
         tracking['detail']='\n'.join(dict.fromkeys(notes))
