@@ -3,7 +3,10 @@ from contextlib import closing
 
 from PySide6.QtCore import QObject, QSignalBlocker, Qt, Slot
 from PySide6.QtGui import QBrush, QColor
-from PySide6.QtWidgets import QComboBox, QLabel, QLineEdit, QListWidget, QTableWidgetItem, QWidget
+from PySide6.QtWidgets import (
+    QComboBox, QHeaderView, QLabel, QLineEdit, QListWidget, QStyle,
+    QStyledItemDelegate, QStyleOptionViewItem, QTableWidgetItem, QWidget,
+)
 
 from aoxiang_ui_common import Call
 from business_flow import review_state
@@ -16,6 +19,7 @@ from scheduled_snapshots import fields_for, head_for
 from ui_controls import button, label
 
 CHECK, STATE, SIGNED, DEPTH, COVERED, DELTA, MANUAL, CODE = range(14, 22)
+PINNED_COLUMNS = (CHECK, 0, 1)
 GROUPS = (
     ('all', '全部门店'), ('complete', '计算完成'), ('ready', '正常待签发'),
     ('review', '经营待核'), ('blocking', '执行阻断'), ('failed', '计算失败'),
@@ -23,10 +27,10 @@ GROUPS = (
     ('manual', '人工调整'), ('new', '新品安排'), ('policy', '政策待核'), ('signed', '本日已签发'),
 )
 VIEWS = (
-    ('常规审核', (0, 1, CHECK, 4, STATE, 11, 7, SIGNED)),
-    ('资金审核', (0, 1, CHECK, 2, 3, 4, 7, 8, DELTA, 13, 5, 6)),
-    ('库存深度', (0, 1, CHECK, 4, DEPTH, COVERED, 11)),
-    ('风险核对', (0, 1, CHECK, STATE, 9, 11, COVERED, SIGNED)),
+    ('常规审核', (*PINNED_COLUMNS, 4, STATE, 11, 7, SIGNED)),
+    ('资金审核', (*PINNED_COLUMNS, 2, 3, 4, 7, 8, DELTA, 13, 5, 6)),
+    ('库存深度', (*PINNED_COLUMNS, 4, DEPTH, COVERED, 11)),
+    ('风险核对', (*PINNED_COLUMNS, STATE, 9, 11, COVERED, SIGNED)),
     ('全部字段', tuple(range(CODE+1))),
 )
 
@@ -92,6 +96,40 @@ def money_with_head(head, projection):
     return None, 0
 
 
+class ReviewCheck(QStyledItemDelegate):
+    """Center the native checkbox and use the same position for mouse input."""
+
+    def indicator(self, option):
+        return option.widget.style().subElementRect(QStyle.SubElement.SE_ItemViewItemCheckIndicator,
+                                                      option, option.widget)
+
+    def paint(self, painter, option, index):
+        cell = QStyleOptionViewItem(option)
+        self.initStyleOption(cell, index)
+        style = cell.widget.style()
+        style.drawPrimitive(QStyle.PrimitiveElement.PE_PanelItemViewItem, cell, painter, cell.widget)
+        if not cell.features & QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator:
+            return
+        mark = self.indicator(cell)
+        mark.moveCenter(cell.rect.center())
+        cell.rect = mark
+        state = QStyle.StateFlag
+        cell.state &= ~(state.State_On | state.State_Off | state.State_NoChange)
+        cell.state |= state.State_On if cell.checkState == Qt.CheckState.Checked else state.State_Off
+        style.drawPrimitive(QStyle.PrimitiveElement.PE_IndicatorItemViewItemCheck, cell, painter, cell.widget)
+        painter.save()
+        painter.setPen(QColor('#94ABAE' if cell.state & state.State_Enabled else '#D4E0E2'))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(mark.adjusted(0, 0, -1, -1), 2, 2)
+        painter.restore()
+
+    def editorEvent(self, event, model, option, index):
+        cell = QStyleOptionViewItem(option)
+        self.initStyleOption(cell, index)
+        cell.rect = cell.rect.translated(cell.rect.center() - self.indicator(cell).center())
+        return super().editorEvent(event, model, cell, index)
+
+
 class ReviewPage(QObject):
     def __init__(self, desk):
         super().__init__(desk)
@@ -141,13 +179,13 @@ class ReviewPage(QObject):
         for index, title in enumerate(('选', '审核状态', '签发记录', '补后覆盖（天）', '缺货有安排', '人工增减（元）',
                                        '已改商品', '门店编码'), CHECK):
             self.table.setHorizontalHeaderItem(index, QTableWidgetItem(title))
-            h.fixed_overview.view.setColumnHidden(index, True)
+        self.table.horizontalHeaderItem(CHECK).setToolTip('勾选门店后，可使用「签发所选」')
         for index, width in {0:153,1:78,2:105,3:112,4:110,7:105,11:218,12:177,13:105,
-                             CHECK:38, STATE:106, SIGNED:112, DEPTH:112, COVERED:103,
+                             STATE:106, SIGNED:112, DEPTH:112, COVERED:103,
                              DELTA:114, MANUAL:90,CODE:116}.items():
             self.table.setColumnWidth(index,width)
         header = self.table.horizontalHeader()
-        for position, column in enumerate((0, 1, CHECK, 4, STATE, 11, 7, SIGNED)):
+        for position, column in enumerate(VIEWS[0][1]):
             header.moveSection(header.visualIndex(column), position)
         self.table.cellClicked.disconnect(h.open_overview)
         self.table.cellDoubleClicked.connect(h.open_overview)
@@ -185,8 +223,18 @@ class ReviewPage(QObject):
         regions = Sections(desk, 'review', middle, left=left, right=tools, sizes=[178,700,285])
         for option in regions.controls():
             main.itemAt(0).layout().addWidget(option)
-        columns = desk.column_menu(self.table, 'review', VIEWS[0][1], required=(0, 1, CHECK))
-        self.table.horizontalHeader().setSectionsMovable(False)
+        columns = desk.column_menu(self.table, 'review', VIEWS[0][1], required=PINNED_COLUMNS)
+        # Existing preferences may still place the checkbox after the status column.
+        for position, column in enumerate(PINNED_COLUMNS):
+            header.moveSection(header.visualIndex(column), position)
+            self.table.setColumnHidden(column, False)
+        header.setSectionResizeMode(CHECK, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(CHECK, 40)
+        header.setSectionsMovable(False)
+        fixed = h.fixed_overview
+        fixed.set_columns(PINNED_COLUMNS)
+        for view in (self.table, fixed.view):
+            view.setItemDelegateForColumn(CHECK, ReviewCheck(view))
         main.itemAt(0).layout().addWidget(columns)
         main.itemAt(0).layout().addWidget(menu_button('选择', [
             ('勾选当前可签发结果', lambda: self.toggle_visible(True)),

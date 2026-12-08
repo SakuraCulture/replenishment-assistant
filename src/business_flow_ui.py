@@ -224,7 +224,6 @@ class FixedColumns(QObject):
     def __init__(self, table, columns=(0, 1)):
         super().__init__(table)
         self.table = table
-        self.columns = columns
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.sync)
@@ -239,8 +238,6 @@ class FixedColumns(QObject):
         view.setVerticalScrollMode(table.verticalScrollMode())
         view.verticalHeader().hide()
         view.setAlternatingRowColors(True)
-        for c in range(table.columnCount()):
-            view.setColumnHidden(c, c not in columns)
         view.clicked.connect(lambda i: table.cellClicked.emit(i.row(), i.column()))
         table.verticalScrollBar().valueChanged.connect(view.verticalScrollBar().setValue)
         view.verticalScrollBar().valueChanged.connect(table.verticalScrollBar().setValue)
@@ -248,7 +245,16 @@ class FixedColumns(QObject):
         table.verticalHeader().sectionResized.connect(lambda *_: self.sync())
         table.model().rowsInserted.connect(lambda *_: self.timer.start(0))
         table.model().modelReset.connect(lambda *_: self.timer.start(0))
+        self.set_columns(columns)
         table.installEventFilter(self)
+
+    def set_columns(self, columns):
+        self.columns = columns
+        header = self.view.horizontalHeader()
+        for column in range(header.count()):
+            self.view.setColumnHidden(column, column not in columns)
+        for position, column in enumerate(columns):
+            header.moveSection(header.visualIndex(column), position)
         self.sync()
 
     def eventFilter(self, obj, event):

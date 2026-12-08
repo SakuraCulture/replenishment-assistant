@@ -41,6 +41,69 @@ def home_navigation(app,win,out):
     QTimer.singleShot(150,lambda:app.exit(0 if report['passed'] else 1))
 
 
+def review_selection(app, win, out, require):
+    from daily_review import CHECK
+    from warehouse_execution_ui import ExecutionSelection
+
+    win.navigate(3)
+    win.refresh_tables()
+    QTest.qWait(120)
+    review = win.daily_desk.review
+    table, fixed = win.overview, win.fixed_overview.view
+    for view in (0, 1, 2, 3, 4):
+        review.view.setCurrentIndex(view)
+        for grid in (table, fixed):
+            header = grid.horizontalHeader()
+            require([header.logicalIndex(i) for i in range(3)] == [CHECK, 0, 1]
+                    and all(not grid.isColumnHidden(i) for i in (CHECK, 0, 1)),
+                    f'审核视图 {view + 1} 以勾选、门店、状态开头')
+    review.view.setCurrentIndex(1)
+    bar = table.horizontalScrollBar()
+    require(bar.maximum() > bar.minimum(), '资金审核可以横向滚动')
+    bar.setValue(bar.maximum())
+    QTest.qWait(25)
+    require(fixed.isVisible() and fixed.columnViewportPosition(CHECK) == 0,
+            '横向滚动后左侧勾选列仍可见')
+
+    checked_store = 'QA2'
+    selected_index = table.model().index(win.overview_codes.index(checked_store), CHECK)
+    checkbox = fixed.visualRect(selected_index)
+    require(fixed.viewport().rect().contains(checkbox.center()), '固定列的复选框可点击')
+    QTest.mouseClick(fixed.viewport(), Qt.MouseButton.LeftButton, pos=checkbox.center())
+    require(review.checked == {checked_store} and table.item(selected_index.row(), CHECK).checkState() == Qt.CheckState.Checked,
+            '点击固定区复选框同步到主表，并且只勾选对应门店')
+
+    review.search.setText('QA1')
+    require(fixed.isRowHidden(selected_index.row()) and review.checked == {checked_store},
+            '筛选隐藏门店后保留原勾选')
+    scopes = []
+    timer = QTimer(win)
+    timer.setInterval(25)
+
+    def inspect_selection():
+        modal = app.activeModalWidget()
+        if modal is not None:
+            if isinstance(modal, ExecutionSelection):
+                scopes.append(modal.warehouses())
+            modal.reject()
+
+    timer.timeout.connect(inspect_selection)
+    timer.start()
+    try:
+        review.selected_sign.click()
+    finally:
+        timer.stop()
+    require(scopes == [{checked_store: ['山东仓']}], '签发所选预检只带入已勾选的门店和供货仓')
+
+    review.search.clear()
+    review.view.setCurrentIndex(0)
+    bar.setValue(bar.minimum())
+    QTest.qWait(60)
+    require(win.grab().save(str(out / '核对与签发-勾选列.png')), '已截取新版核对与签发页')
+    QTest.mouseClick(fixed.viewport(), Qt.MouseButton.LeftButton, pos=fixed.visualRect(selected_index).center())
+    require(not review.checked, '再次点击可取消勾选')
+
+
 def start_smoke(app,win,args):
     out=Path(args[0]);out.mkdir(parents=True,exist_ok=True);checks=[];geometry=[];report={}
     if args[1:]==['home']:
@@ -73,13 +136,13 @@ def start_smoke(app,win,args):
                 win.grab().save(str(out/f'stores-{width}.png'))
             require(not win.defaults_btn.isVisible(),'Low-frequency default/data-maintenance actions are folded by default')
             if hasattr(win,'daily_desk'):
-                checks=[]
+                maintenance_visibility=[]
                 def close_maintenance():
-                    checks.append(win.defaults_btn.isVisible())
+                    maintenance_visibility.append(win.defaults_btn.isVisible())
                     app.activeModalWidget().reject()
                 QTimer.singleShot(100, close_maintenance)
                 win.daily_desk.stores.details()
-                require(checks==[True],'Original maintenance is available in its dialog')
+                require(maintenance_visibility==[True],'Original maintenance is available in its dialog')
             else:
                 win.store_parameters_toggle.click();QTest.qWait(40);require(win.defaults_btn.isVisible(),'All original maintenance controls remain reachable in expanded scroll panel');win.store_parameters_toggle.click()
             before=copy.deepcopy(win.results);win.set_rows(win.result['rows'],True);win.navigate(4)
@@ -95,6 +158,9 @@ def start_smoke(app,win,args):
             require(win.table.height()>220,'Goods table remains usable with 12-point roomy display')
             win.grab().save(str(out/'goods-12pt.png'));display_settings.apply({'font':10,'density':'standard'})
             require(win.results==before,'Layout expand/collapse and navigation do not mutate results')
+            if hasattr(win, 'daily_desk'):
+                review_selection(app, win, out, require)
+                require(win.results==before, '移动勾选列与核对签发范围不改变补货结果')
             from warehouse_execution_ui import ExecutionSelection
             def select_scope(modal):
                 if not isinstance(modal,ExecutionSelection):return False
