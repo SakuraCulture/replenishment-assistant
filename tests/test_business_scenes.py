@@ -29,10 +29,10 @@ class BusinessScenes(unittest.TestCase):
     def test_navigation_keeps_workbench_and_tracking_selection(self):
         w=self.win
         self.assertEqual(w.sections.count(),5)
-        self.assertEqual([b.text() for b in w.top_nav],['首页','补货出单','决策复查','订单跟踪','参数设置'])
+        self.assertEqual([b.text() for b in w.top_nav],['首页总览','日常补货','决策复查','订单跟踪','参数设置'])
         from PySide6.QtWidgets import QPushButton
         home={b.text() for b in w.sections.widget(0).findChildren(QPushButton)}
-        self.assertTrue({'继续已保存的今日草稿','全部未收齐订单','经营分析与报表','数据维护','定时补货'}<=home)
+        self.assertTrue({'继续已保存草稿','开始日常补货','全部未收齐订单','数据维护','刷新待办'}<=home)
         for name in ('补货出单','决策复查','订单跟踪','参数设置'):
             self.assertNotIn('进入'+name,home)
         for b,target in zip(w.top_nav,(0,1,2,3,4)):
@@ -44,7 +44,7 @@ class BusinessScenes(unittest.TestCase):
         w.followup.records=[{'number':'sentinel'}];w.followup.checked={'sentinel':1}
         w.show_section(3);w.show_section(4);w.show_section(3)
         self.assertEqual(w.followup.checked,{'sentinel':1})
-        self.app.processEvents();self.assertEqual(w.recent.rowCount(),0)
+        self.assertIs(w.navigation.buttons['daily'], w.top_nav[1])
         w.tracking_stale=True;w.show_section(3);self.assertFalse(w.tracking_stale)
     def test_defaults_editor_has_no_current_apply(self):
         from parameter_ui import ParameterDialog

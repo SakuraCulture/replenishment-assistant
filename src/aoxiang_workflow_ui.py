@@ -780,8 +780,6 @@ def prepare_selected(parent, host, heads, *, saved=False):
     return job
 
 
-def install(host, layout):
-    host.aoxiang_workflows=Manager(host)
-    row=QHBoxLayout();text=label(host.aoxiang_workflows.message,'muted');row.addWidget(text,1);row.addWidget(button('重新检查后台',host.aoxiang_workflows.retry_queue));row.addWidget(button('查看翱象批次作业',host.aoxiang_workflows.open_queue));row.addWidget(button('全部有效采购单同步',lambda:open_receipt_selection(host,host)));layout.addLayout(row)
-    host.aoxiang_workflows.changed.connect(lambda:text.setText(host.aoxiang_workflows.message))
+def install(host):
+    host.aoxiang_workflows = Manager(host)
     host.aoxiang_workflows.purchase_links_changed.connect(host.followup.refresh_purchase_progress)

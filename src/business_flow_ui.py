@@ -1,10 +1,12 @@
 """Focused navigation and presentation, sharing all existing business actions."""
-from PySide6.QtCore import Qt, QSignalBlocker, QTimer, QObject, QEvent
+from PySide6.QtCore import Qt, QSignalBlocker, QTimer, QObject, QEvent, Signal
 from PySide6.QtWidgets import (QWidget, QFrame, QVBoxLayout, QHBoxLayout, QProgressBar,
-    QToolButton, QTableView, QAbstractItemView, QComboBox)
+    QToolButton, QTableView, QAbstractItemView, QComboBox, QDialog, QPushButton, QSizePolicy)
 from ui_controls import label, button
 from history_tasks import HistoryReader
 import business_flow
+from console_layout import ResponsiveGrid
+from home_console_data import clock
 
 
 def disclosure(title, parent=None):
@@ -24,64 +26,97 @@ def disclosure(title, parent=None):
     return toggle, body, layout
 
 
+class TaskCard(QPushButton):
+    def sizeHint(self):
+        return self.layout().sizeHint() if self.layout() else super().sizeHint()
+
+    def minimumSizeHint(self):
+        return self.layout().minimumSize() if self.layout() else super().minimumSizeHint()
+
+
 class HomeTasks(QFrame):
+    changed = Signal()
+    TITLES = {'return': '待门店回传', 'operations': '待运营签发', 'payment': '付款／采购待办',
+              'receipt': '待收货核对', 'attention': '需重新核对'}
+
     def __init__(self, host):
         super().__init__(host)
         self.host = host
-        self.data = None
+        self.data = self.updated = None
         self.busy = False
+        self.stale = True
         self.reader = HistoryReader(host.work_repository.path, host.repository.folder / 'lifecycle_index.sqlite3', self)
-        self.setObjectName('card')
+        self.setObjectName('consolePanel')
         v = QVBoxLayout(self)
-        row = QHBoxLayout()
-        row.addWidget(label('下一步处理 · 全部未完成订单，不限日期', 'section'), 1)
+        v.setContentsMargins(12, 10, 12, 10)
+        v.setSpacing(7)
+        header = QHBoxLayout()
+        header.addWidget(label('订单执行待办', 'consoleHeading'), 1)
         self.refresh_btn = button('刷新待办', self.refresh)
-        row.addWidget(self.refresh_btn)
         self.stop_btn = button('停止查询', self.stop)
-        row.addWidget(self.stop_btn)
-        v.addLayout(row)
-        row = QHBoxLayout()
-        self.buttons = {}
-        self.names = {'return': '待回传', 'operations':'待运营签发', 'payment': '付款 / 采购待办', 'receipt': '待收货核对', 'attention': '需重新核对'}
-        for key, title in self.names.items():
-            b = button(title + '  —', lambda checked=False, k=key: self.open_group(k))
-            self.buttons[key] = b
+        header.addWidget(self.refresh_btn)
+        header.addWidget(self.stop_btn)
+        v.addLayout(header)
+        self.buttons, self.counts, self.scopes = {}, {}, {}
+        for key, title in self.TITLES.items():
+            b = TaskCard()
+            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            b.setAutoDefault(False)
+            b.clicked.connect(lambda checked=False, k=key: self.open_group(k))
+            b.setObjectName('consoleTaskCard')
+            b.setProperty('attention', key == 'attention')
+            b.setAccessibleName(title)
             b.setEnabled(False)
-            row.addWidget(b)
-        v.addLayout(row)
-        self.note = label('正在准备待办查询…', 'muted')
+            box = QVBoxLayout(b)
+            box.setContentsMargins(10, 6, 10, 7)
+            box.setSpacing(2)
+            for widget in (label(title, 'consoleCardCaption'), label('—', 'consoleNumber'), label('待读取', 'consoleNote')):
+                widget.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                box.addWidget(widget)
+            self.buttons[key] = b
+            self.counts[key] = box.itemAt(1).widget()
+            self.scopes[key] = box.itemAt(2).widget()
+        self.cards = ResponsiveGrid(list(self.buttons.values()), 5, 142)
+        v.addWidget(self.cards)
+        self.note = label('正在准备待办查询…', 'consoleNote')
         v.addWidget(self.note)
         self.progress = QProgressBar()
-        self.progress.setMaximumHeight(16)
+        self.progress.setTextVisible(False)
         self.progress.hide()
         v.addWidget(self.progress)
+        self.unfinished_btn = button('全部未完成订单', self.open_unfinished)
+        from business_scenes import open_tracking
+        self.receipt_btn = button('全部未收齐订单', lambda: open_tracking(host, pending=True, all_warehouses=True))
         self.batch_btn = button('查看最近未完成分配批次', self.open_batch)
+        self.unfinished_btn.setEnabled(False)
         self.batch_btn.setEnabled(False)
-        v.addWidget(self.batch_btn)
+        v.addWidget(ResponsiveGrid([self.unfinished_btn, self.receipt_btn, self.batch_btn], 3, 190))
         self.stop_btn.hide()
-        self.refresh_timer = QTimer(self)
-        self.refresh_timer.setSingleShot(True)
-        self.refresh_timer.timeout.connect(self.refresh)
+
+    def refresh_if_due(self):
+        if self.stale or not self.updated or (clock() - self.updated).total_seconds() >= 60:
+            self.refresh()
+
+    def invalidate(self):
+        self.stale = True
 
     def refresh(self):
         if self.host.closing or self.busy:
             return
         self.busy = True
-        self.data = None
+        self.stale = False
         self.refresh_btn.setEnabled(False)
         self.stop_btn.show()
-        self.batch_btn.setEnabled(False)
-        for b in self.buttons.values():
-            b.setEnabled(False)
         self.progress.setRange(0, 0)
         self.progress.show()
-        self.note.setText('正在读取单据状态，可继续使用其他页面；首次索引可能较慢。')
+        self.note.setText('正在读取单据状态，可继续使用其他页面。')
+        self.changed.emit()
         self.reader.request({'kind': 'business_home'}, self.ready, self.failed, self.progressed)
 
     def progressed(self, p):
         self.progress.setRange(0, max(1, p['total']))
         self.progress.setValue(p['done'])
-        self.note.setText(f"正在读取签发 {p['done']} / {p['total']}；这不是业务完成进度。")
+        self.note.setText(f"正在读取签发 {p['done']} / {p['total']}。")
 
     def finish(self):
         self.busy = False
@@ -91,76 +126,95 @@ class HomeTasks(QFrame):
 
     def ready(self, data):
         self.finish()
-        self.data = data
+        self.data, self.updated = data, clock()
         for key, b in self.buttons.items():
-            n = len(data['groups'][key])
-            b.setText(self.names[key] + f'  {n} 单')
-            b.setEnabled(bool(n))
-        b = data['latest_batch']
-        self.batch_btn.setEnabled(b is not None)
-        suffix = ' · 暂无'
-        if b:
-            from datetime import datetime
-            try: created = datetime.fromisoformat(b['created']).strftime('%Y-%m-%d %H:%M')
-            except (ValueError, KeyError): created = '时间待核'
-            pending = sum(b['counts'].get(s, 0) for s in ('pending', 'failed'))
-            suffix = f' · {created} · 待处理 {pending} 单'
-        self.batch_btn.setText('查看最近未完成分配批次' + suffix)
-        self.note.setText(f"已查询 {data['total']} 个店仓订单。各环节按当前缺失资料统计；需重新核对可能与环节待办重叠，不相加。")
+            rows = data['groups'][key]
+            count = len(rows)
+            stores = len({r['store'] for r in rows})
+            scope = f'{stores:,} 家门店'
+            if rows:
+                scope += f" · 最早签发 {max(r.get('wait_days', 0) for r in rows)} 天"
+            self.counts[key].setText(f'{count:,}')
+            self.scopes[key].setText(scope)
+            b.setAccessibleName(f'{self.TITLES[key]} {count:,} 张仓单')
+            b.setToolTip(f'{self.TITLES[key]} · {count:,} 张仓单 · {scope}。等待天数按原签发日计。')
+            b.setEnabled(bool(count))
+        batch = data['latest_batch']
+        self.unfinished_btn.setEnabled(bool(data['unfinished']))
+        self.batch_btn.setEnabled(batch is not None)
+        self.batch_btn.setToolTip(batch.get('label', '') if batch else '暂无未完成分配批次')
+        self.note.setText(f"不限业务日期 · 共查 {data['total']:,} 张仓单 · 需重新核对与其他待办可能重叠")
+        self.changed.emit()
+        if self.stale and self.isVisible():
+            QTimer.singleShot(0, self.refresh)
 
     def stop(self):
         self.reader.cancel()
         self.finish()
-        self.note.setText('待办查询已停止，未改变任何订单；点击刷新可重试。')
+        self.stale = True
+        self.note.setText('已停止本次读取，可刷新重试。')
+        self.changed.emit()
 
     def failed(self, text):
         self.finish()
-        self.note.setText('待办读取失败：' + text + '。点击刷新重试，工作区仍可使用。')
+        self.note.setToolTip(text)
+        self.note.setText('待办读取失败 · ' + ('仍显示上次有效结果，可刷新重试。' if self.data else '可刷新重试。'))
+        self.changed.emit()
 
-    def clean_overview(self):
-        w = self.host.followup
-        blockers = [QSignalBlocker(x) for x in (w.status, w.search, w.warehouse_filter)]
-        w.start.clear(); w.end.clear(); w.search.clear()
-        w.status.setCurrentIndex(0); w.warehouse_filter.setCurrentIndex(0)
-        w.checked.clear()
-        del blockers
-        return w
+    def open_orders(self, title, heads):
+        from lifecycle_home_ui import LifecycleWidget
+
+        d = QDialog(self.host)
+        d.setWindowTitle(title)
+        d.resize(1360, 850)
+        layout = QVBoxLayout(d)
+        panel = LifecycleWidget(self.host, scope=heads)
+        panel.start.clear()
+        panel.end.clear()
+        layout.addWidget(panel)
+        layout.addWidget(button('关闭', d.reject))
+        QTimer.singleShot(0, panel.query)
+        try:
+            d.exec()
+        finally:
+            panel.shutdown()
+            d.deleteLater()
+
+    def open_unfinished(self):
+        if self.data and self.data['unfinished']:
+            self.open_orders('全部未完成 · 限定首页所列仓单', self.data['unfinished'])
+            self.refresh()
 
     def open_group(self, key):
-        if not self.data:
+        if not self.data or not self.data['groups'][key]:
             return
         heads = self.data['groups'][key]
-        if not heads:
-            return
-        w = self.clean_overview()
         if key == 'attention':
-            from lifecycle_home_ui import LifecycleWidget
-            from PySide6.QtWidgets import QDialog
-            d = QDialog(self.host); d.setWindowTitle('需重新核对 · 限定首页所列订单'); d.resize(1360, 850)
-            layout = QVBoxLayout(d)
-            panel = LifecycleWidget(self.host, scope=heads)
-            panel.start.clear(); panel.end.clear()
-            layout.addWidget(panel)
-            layout.addWidget(button('关闭', d.reject))
-            QTimer.singleShot(0, panel.query)
+            self.open_orders('需重新核对 · 限定首页所列仓单', heads)
+        else:
+            from lifecycle_home_ui import StageDialog
+
+            d = StageDialog(self.host.followup, key, heads, inherit_filters=False)
             try:
                 d.exec()
             finally:
-                panel.shutdown(); d.deleteLater()
-        else:
-            w.open_stage(key, heads=heads)
+                d.deleteLater()
         self.refresh()
 
     def open_batch(self):
         if not self.data or not self.data['latest_batch']:
             return
         from lifecycle_home_ui import StageDialog
-        d = StageDialog(self.clean_overview(), 'jst')
+
+        d = StageDialog(self.host.followup, 'jst', inherit_filters=False)
         d.panel.batch_id = self.data['latest_batch']['batch_id']
         d.panel.scope = None
+        previous = getattr(self.host, '_large_io_dialog', None)
+        self.host._large_io_dialog = d
         try:
             d.exec()
         finally:
+            self.host._large_io_dialog = previous
             d.deleteLater()
         self.refresh()
 

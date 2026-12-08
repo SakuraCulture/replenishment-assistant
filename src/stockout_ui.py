@@ -74,7 +74,7 @@ class Page(QWidget):
         self.total=label('尚未取得本范围的完整分析结果','section');layout.addWidget(self.total)
         self.coverage=label('未采日期保持空白；需要连续日快照时请单独启用每日采集。','muted');self.coverage.setWordWrap(True);layout.addWidget(self.coverage)
         self.space=label('','muted');layout.addWidget(self.space)
-        tabs=QTabWidget();layout.addWidget(tabs,1)
+        self.tabs=tabs=QTabWidget();layout.addWidget(tabs,1)
         overview=QWidget();ov=QVBoxLayout(overview)
         ov.addWidget(label('每日观测趋势 · 逐日显示分子、分母与覆盖；缺采日期不补0。'))
         self.trend=QTableWidget();ov.addWidget(self.trend);tabs.addTab(overview,'总览与趋势')
@@ -149,7 +149,7 @@ class Page(QWidget):
         self.settings=value['settings']
         if 'views' in value:
             first=self.views_config is None;self.views_config=value['views'];self.populate_presets()
-            if first:self.set_dimensions(self.views_config['active'])
+            if first:self.set_dimensions(getattr(self,'restored_dimensions', self.views_config['active']))
             if value.get('views_error'):self.entry.status(value['views_error']+'；可继续查询分析数据')
         usage=value['space'];self.pending_cleanups=value['cleanups'];self.retry_cleanup.setEnabled(bool(self.pending_cleanups))
         self.space.setText(f"分析库 {usage['database']/1024**2:.1f} MiB · 自有原件 {usage['originals']/1024**2:.1f} MiB · 磁盘剩余 {usage['free']/1024**3:.1f} GiB（按记账与文件大小，不扫描全部原件）")
@@ -167,6 +167,8 @@ class Page(QWidget):
         index=self.runs.findData(previous);self.runs.setCurrentIndex(max(index,0));self.runs.blockSignals(False)
         self.controls()
         self.run_table.setRowCount(0)
+        if self.tabs.currentIndex() == 3:
+            self.load_run()
         self.refresh()
 
     def choose_stores(self):self.entry.start('choices',callback=self.stores_ready)

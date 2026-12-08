@@ -47,26 +47,3 @@ class HistoryReader(QObject):
             if self.proc.is_alive():self.proc.terminate();self.proc.join(2)
             self.conn.close();self.proc.close()
         self.proc=None;self.conn=None;self.active=None
-# Display-only status hashes. Results are replaced by workbench actions; this task
-# retains each old reference until finished, then generation validation discards it.
-# It never supplies a digest to signing or export.
-import hashlib,json
-from PySide6.QtCore import QThread
-import work_repository as wr
-import new_product_focus as focus
-
-class StatusHashes(QThread):
-    completed=Signal(object)
-    def __init__(self,items,new_focus,parent=None):
-        super().__init__(parent);self.items=items;self.focus=new_focus
-    def run(self):
-        result={}
-        for store,tree in self.items.items():
-            business={k:v for k,v in tree.items() if k not in ('created','task','version')}
-            if self.focus is not None:business={'result':business,'new_focus':focus.validate(self.focus)['revision']}
-            digest=hashlib.sha256();encoder=json.JSONEncoder(ensure_ascii=False,sort_keys=True,allow_nan=False,default=wr.encode_default)
-            for i,chunk in enumerate(encoder.iterencode(business)):
-                if i%2048==0 and self.isInterruptionRequested():return
-                digest.update(chunk.encode())
-            result[store]=digest.hexdigest()
-        self.completed.emit(result)

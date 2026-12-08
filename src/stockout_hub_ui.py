@@ -1,5 +1,5 @@
 """Compact hub controls; only the selected analysis page is constructed."""
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QDate, QSignalBlocker, Qt
 from PySide6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QTabBar,QComboBox,QCheckBox,QMessageBox,QFileDialog,QDialog,QDialogButtonBox,QLineEdit
 from ui_controls import button,label
 from stockout_common import WAREHOUSES,today
@@ -8,6 +8,8 @@ from stockout_common import WAREHOUSES,today
 class Page(QWidget):
     def __init__(self,host,entry):
         super().__init__(host);self.host,self.entry=host,entry;self.current=None;self.metadata_value={};self.last_error='';self.queries={}
+        saved_view = entry.view_preferences
+        self.queries.update(saved_view.get('queries', {}))
         from stockout_hub_service import MODES
         v=QVBoxLayout(self);v.setContentsMargins(8,4,8,4)
         row=QHBoxLayout();row.addWidget(label('缺货率','title'));self.mode=QComboBox()
@@ -46,19 +48,66 @@ class Page(QWidget):
         self.tabs.setCurrentIndex(1 if getattr(entry,'initial_kind','store')=='warehouse' else 0)
         self.tabs.currentChanged.connect(self.show_child);self.show_child(self.tabs.currentIndex())
         self.runs.currentIndexChanged.connect(self.show_run_state)
+        if saved_view.get('mode') in MODES:
+            self.mode.setCurrentIndex(self.mode.findData(saved_view['mode']))
+        if 'warehouses' in saved_view:
+            for wh, box in self.warehouses.items():
+                box.setChecked(wh in saved_view['warehouses'])
     def background_changed(self,value):
         self.entry.set_manual_background(value)
 
     def operating_report(self):
         date = self.queries.get('store', {}).get('end', today())
         self.host.timed_workbench.edit('business_daily', dates=[date, date], manual=True)
+    def save_child_view(self):
+        child = self.entry.children.get(self.current)
+        if child and child.page:
+            page = child.page
+            query = page.options()
+            if self.current == 'store':
+                query.update(dimensions=page.dimensions(), only_zero=page.only_zero.isChecked(),
+                             excluded=page.excluded.isChecked(), sku=page.sku.text(),
+                             tab=page.tabs.currentIndex())
+            else:
+                query['tab'] = page.tabs.currentIndex()
+            self.queries[self.current] = query
+
+    def snapshot_view(self):
+        self.save_child_view()
+        return {'queries': dict(self.queries), 'mode': self.mode.currentData(), 'warehouses': self.selected()}
+
+    def restore_child_view(self, page, kind):
+        query = self.queries.get(kind)
+        if query is None:
+            return
+        page.filters = query.get('filters', {}).copy()
+        for name in ('start', 'end'):
+            widget = getattr(page, name)
+            with QSignalBlocker(widget):
+                widget.setDate(QDate.fromString(query[name], 'yyyy-MM-dd'))
+        if kind == 'store':
+            with QSignalBlocker(page.view):
+                page.view.setCurrentIndex(max(0, page.view.findData(query['view'])))
+            for name in ('exclude_stopped', 'exclude_disabled', 'only_zero', 'excluded'):
+                widget = getattr(page, name)
+                with QSignalBlocker(widget):
+                    widget.setChecked(query[name])
+            page.sku.setText(query['sku'])
+            page.restored_dimensions = query['dimensions']
+            page.update_filter_note()
+        else:
+            page.search.setText(query.get('search', ''))
+        tab = query.get('tab', 0)
+        with QSignalBlocker(page.tabs):
+            page.tabs.setCurrentIndex(tab)
+
     def show_child(self,index):
         kind='store' if index==0 else 'warehouse'
         if self.current==kind:return
         if self.current:
             old=self.entry.children[self.current]
             if old.page:
-                self.queries[self.current]=old.page.options()
+                self.save_child_view()
                 old.discard_pending('已切换分析子页',foreground_only=True)
                 if old.worker and not old.background:old.pause('切换分析子页，正在安全暂停；可在原作业继续')
                 self.body.removeWidget(old.page);old.page.deleteLater();old.page=None;old.callback=None;old.generation+=1
@@ -68,12 +117,7 @@ class Page(QWidget):
         for i in (0,1):
             widget=child.page.layout().itemAt(i).widget()
             if widget:widget.hide()
-        if kind in self.queries:
-            query=self.queries[kind];child.page.filters=query.get('filters',{}).copy()
-            from PySide6.QtCore import QDate
-            for name in ('start','end'):
-                if query.get(name):
-                    widget=getattr(child.page,name);widget.blockSignals(True);widget.setDate(QDate.fromString(query[name],'yyyy-MM-dd'));widget.blockSignals(False)
+        self.restore_child_view(child.page, kind)
         # Collection/scheduling for new work is owned by the three explicit hub modes.
         for name in ('collect','stop','background','schedule'):
             widget=getattr(child.page,name,None)

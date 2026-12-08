@@ -68,7 +68,9 @@ class Entry(QObject):
     def status(self,message):
         import logging
         logging.debug('缺货分析状态：%s',message)
-        self.message=message;self.nav.setToolTip(message)
+        self.message = message
+        title = self.nav.property('navigationTitle')
+        self.nav.setToolTip(f'{title}\n{message}' if title else message)
         if self.page is not None:self.page.note.setText(message)
 
     def busy(self):

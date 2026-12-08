@@ -15,20 +15,23 @@ def home_navigation(app,win,out):
     report={'passed':False,**diagnostic()}
     try:
         home=win.sections.widget(0)
-        top={b.text():b for b in win.top_nav}
-        expected={'补货出单':1,'订单跟踪':3,'决策复查':2,'参数设置':4}
+        top=win.navigation.buttons
+        expected={'daily':1,'tracking':3,'decisions':2,'parameters':4}
         win.show_section(0)
-        win.resize(1366,900);QTest.qWait(120)
+        win.resize(1366,900)
+        deadline = time.monotonic() + 20
+        while win.home_tasks.busy and time.monotonic() < deadline:
+            QTest.qWait(25)
         buttons={b.text() for b in home.findChildren(QPushButton) if b.isVisible()}
-        kept={'继续已保存的今日草稿','全部未收齐订单','经营分析与报表','数据维护','定时补货','刷新待办'}
+        kept={'继续已保存草稿','开始日常补货','全部未完成订单','全部未收齐订单','数据维护','刷新待办'}
         assert kept<=buttons,buttons
-        assert not {'进入'+title for title in expected}&buttons,buttons
+        assert win.home_tasks.data is not None, win.home_tasks.note.text()
         assert win.grab().save(str(out/'首页清理后.png'))
         for title,index in expected.items():
             top[title].click()
             assert win.sections.currentIndex()==index,title
             checks[title]=index
-            top['首页'].click()
+            top['home'].click()
         report.update(passed=True,routes=checks,home_actions=sorted(buttons))
     except Exception:
         report['error']=traceback.format_exc()

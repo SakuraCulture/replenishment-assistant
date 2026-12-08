@@ -27,6 +27,29 @@ QHeaderView::section {background:#EAF1F2;border:none;border-bottom:1px solid #D5
 QTextBrowser {background:white;border:1px solid #DFE7E9;border-radius:8px;padding:10px;}
 QProgressBar {border:none;background:#DDE8E8;border-radius:4px;height:6px;}
 QProgressBar::chunk {background:#258978;border-radius:4px;}
+QFrame#supplyPlanNavigation {background:#E8F0F0;border-right:1px solid #D4E3E3;}
+QScrollArea#consoleNavigationScroll, QScrollArea#consoleNavigationScroll QWidget {background:#E8F0F0;}
+QToolButton#consoleNavigationGroup {border:none;padding:4px 2px;color:#536B70;font-weight:600;}
+QToolButton#consoleCollapse {background:#F8FBFB;border:1px solid #C9DAD9;border-radius:5px;padding:5px;}
+QPushButton#consoleNavigationItem {text-align:left;color:#193F40;background:transparent;border:1px solid transparent;padding:4px 7px;}
+QPushButton#consoleNavigationItem[compact="true"] {text-align:center;}
+QPushButton#consoleNavigationItem:hover, QPushButton#consoleNavigationItem:focus {background:#F4F9F8;border-color:#8FB5AE;}
+QPushButton#consoleNavigationItem[current="true"] {background:#CDE5E0;border-color:#A7CAC1;color:#12655C;font-weight:600;}
+QWidget#supplyPlanContents {background:#F3F6F7;}
+QFrame#consolePanel {background:#FFFFFF;border:1px solid #D9E5E6;border-radius:8px;}
+QLabel#consoleTitle {font-size:21pt;font-weight:600;color:#153C43;}
+QLabel#consoleHeading {font-size:13pt;font-weight:600;color:#153C43;}
+QLabel#consoleCardCaption, QLabel#consoleRowTitle {font-size:10pt;font-weight:600;color:#23484A;}
+QLabel#consoleNumber {font-size:17pt;font-weight:600;color:#176C63;}
+QLabel#consoleNumber[unknown="true"] {font-size:13pt;color:#526D73;}
+QLabel#consoleNote {font-size:9pt;color:#536D73;}
+QPushButton#consoleTaskCard {background:#EDF6F4;border-color:#D6E7E3;padding:0;}
+QPushButton#consoleTaskCard[attention="true"]:enabled {background:#FCF5E6;border-color:#E6D3AD;}
+QPushButton#consoleTaskCard:hover, QPushButton#consoleTaskCard:focus {background:#DDEFEA;border-color:#7AAD9F;}
+QPushButton#consoleTaskCard:disabled {background:#F3F6F6;border-color:#E2EAEA;}
+QToolButton#consoleStatusLink {background:transparent;border:1px solid transparent;border-radius:4px;padding:3px 4px;font-size:9pt;color:#3B585D;}
+QToolButton#consoleStatusLink:hover, QToolButton#consoleStatusLink:focus {background:#E5F1EE;border-color:#ACCCC3;}
+QPushButton#consoleRowButton {padding:3px 7px;font-size:9pt;color:#176C63;}
 '''
 
 def label(text,name=None):

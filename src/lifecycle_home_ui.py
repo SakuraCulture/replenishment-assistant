@@ -202,6 +202,8 @@ class LifecycleWidget(QWidget):
         self.checked.clear()
         self.query()
     def imported(self, receipt=None):
+        if hasattr(self.host, 'home_tasks'):
+            self.host.home_tasks.invalidate()
         self.host.status.setText('所选生命周期单据已保存；原签发未改变。')
         if hasattr(self.host,'jst_generator'):self.host.jst_generator.start()
         self.offer_payment_preview(receipt)
@@ -252,6 +254,8 @@ class LifecycleWidget(QWidget):
             file_results(self,files,'签发单已导出')
         except Exception as exc:warn(self,exc)
     def refresh_purchase_progress(self):
+        if hasattr(self.host, 'home_tasks'):
+            self.host.home_tasks.invalidate()
         if self.isVisible():
             self.query(keep_page=True)
         elif self.stage is None:
@@ -505,13 +509,13 @@ class LifecycleWidget(QWidget):
 
 class StageDialog(QDialog):
     """Focused task workspace; overview state remains in its existing widget."""
-    def __init__(self,overview,stage,scope=None):
+    def __init__(self,overview,stage,scope=None,*,inherit_filters=True):
         super().__init__(overview);self.overview=overview;self.stage=stage;self._completed=False;self.setWindowTitle(LifecycleWidget.STAGES[stage]+' · 环节工作页');self.resize(1360,850)
         v=QVBoxLayout(self);v.addWidget(button('← 返回订单跟踪总览',self.reject))
         if stage=='jst':
             from jst_results_ui import ResultsPage
-            self.setProperty('jstResults',True);self.panel=ResultsPage(overview.host,scope,self,order_kind=overview.order_kind.currentData());v.addWidget(self.panel,1)
-            if scope is None:
+            self.setProperty('jstResults',True);self.panel=ResultsPage(overview.host,scope,self,order_kind=overview.order_kind.currentData() if inherit_filters else 'normal_model');v.addWidget(self.panel,1)
+            if scope is None and inherit_filters:
                 from PySide6.QtCore import QDate
                 for target,value in ((self.panel.day,overview.start.text()),(self.panel.end,overview.end.text())):
                     blocker=QSignalBlocker(target);target.setDate(QDate.fromString(value,'yyyy-MM-dd'));del blocker
@@ -520,17 +524,23 @@ class StageDialog(QDialog):
             return
         v.addWidget(label('限定所选 '+str(len(scope))+' 单' if scope is not None else '沿用总览日期、仓及搜索；本页筛选不改总览。','muted'))
         self.panel=LifecycleWidget(overview.host,stage,scope,parent=self);v.addWidget(self.panel,1)
-        if scope is None:
+        if scope is None and inherit_filters:
             blocker = QSignalBlocker(self.panel.order_kind)
             self.panel.order_kind.setCurrentIndex(overview.order_kind.currentIndex())
             del blocker
         next_stage={'return':'operations','operations':'jst','payment':'receipt'}.get(stage)
         if next_stage:
             v.insertWidget(1,button('进入'+LifecycleWidget.STAGES[next_stage]+' →（沿用当前范围）',lambda:self.panel.open_stage(next_stage)))
-        for target,source in ((self.panel.start,overview.start),(self.panel.end,overview.end),(self.panel.search,overview.search)):target.setText(source.text())
-        blocker=QSignalBlocker(self.panel.warehouse_filter)
-        self.panel.warehouse_filter.setCurrentIndex(overview.warehouse_filter.currentIndex())
-        del blocker
+        if inherit_filters:
+            for target,source in ((self.panel.start,overview.start),(self.panel.end,overview.end),(self.panel.search,overview.search)):
+                target.setText(source.text())
+            blocker=QSignalBlocker(self.panel.warehouse_filter)
+            self.panel.warehouse_filter.setCurrentIndex(overview.warehouse_filter.currentIndex())
+            del blocker
+        else:
+            self.panel.start.clear()
+            self.panel.end.clear()
+            self.panel.search.clear()
         if scope:
             self.panel.checked={service.key(h):h for h in scope};blocker=QSignalBlocker(self.panel.status);self.panel.status.setCurrentText('本环节全部');del blocker
         QTimer.singleShot(0,lambda:self.panel.query(keep_page=True))

@@ -124,6 +124,8 @@ class AnalyticsWidget(QWidget):
         report=self.report;w=Worker(service.validate_basis,(self.host.work_repository.path,report),self);self.basis_worker=w
         def failed(message):
             if self.report is report and not self.close_pending:
+                if hasattr(self.host, 'home_console'):
+                    self.host.home_console.save_monitor('fulfilment', None)
                 self.stale=True;self.note.setText('数据有更新或核验未完成，请重新查询后导出。'+message);self.controls()
         w.failed.connect(failed)
         def finish():
@@ -205,6 +207,20 @@ class AnalyticsWidget(QWidget):
     def show_report(self,report,stage_index=None):
         self.stage_index = stages.display_index(report['rows']) if stage_index is None else stage_index
         self.report=report;self.drill=None;self.details=None;self.selected.clear();self.page=0;self.stale=False
+        totals = self.stage_index.get((), {}).get('ALL')
+        if hasattr(self.host, 'home_console'):
+            snapshot = None
+            if totals is not None and report.get('heads'):
+                from home_console_data import clock
+                q = report['query']
+                days = sorted({head['day'] for head in report['heads']})
+                dates = days[0] if len(days) == 1 else days[0] + ' 至 ' + days[-1]
+                scope = f"{dates} · {len({h['store'] for h in report['heads']})} 店"
+                if q.get('warehouse'):
+                    scope += ' · ' + q['warehouse']
+                snapshot = {'at': clock(), 'scope': scope,
+                            'values': {mode: stage_texts(totals, mode) for mode in ('skus', 'quantity', 'value')}}
+            self.host.home_console.save_monitor('fulfilment', snapshot)
         self.applied.setText(f"已查询 {report['query']['from']} 至 {report['query']['to']} · 生命周期范围：{lifecycle_scope.label(report['query'])} · 数据截至 {report['as_of']} · 按当时资料与清单")
         m=report['metrics'];self.note.setText(f"查询 {len(report['heads'])} 单，纳入 {m['included_orders']} 单。商品明细纳入 {m['included']:,} 条，排除 {m['excluded']:,} 条，准入待核 {m['pending']:,} 条。")
         self.workflow.set_report(None if report.get('_projection')=='overview' else report)

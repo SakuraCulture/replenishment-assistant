@@ -13,7 +13,14 @@ def needs_attention(row):
 
 def home_projection(records, batches):
     groups = {s: [] for s in ('return', 'operations', 'payment', 'receipt', 'attention')}
+    signed = {}
+    unfinished = []
     for row in records:
+        if row.get('next'):
+            unfinished.append(row)
+        if row.get('day'):
+            fields = ('oid', 'warehouse', 'revision', 'digest', 'snapshot_digest', 'store', 'saved')
+            signed.setdefault(row['day'], []).append({k: row[k] for k in fields if k in row})
         stage = {'jst_payment': 'payment', 'jst_generate': 'payment'}.get(row.get('next'), row.get('next'))
         if stage in groups:
             groups[stage].append(row)
@@ -21,7 +28,8 @@ def home_projection(records, batches):
             groups['attention'].append(row)
     active = next((b for b in batches if b['status'] in ('active', 'paused')
                    and sum(b['counts'].get(s, 0) for s in ('pending', 'failed'))), None)
-    return {'groups': groups, 'latest_batch': active, 'total': len(records)}
+    return {'groups': groups, 'latest_batch': active, 'total': len(records),
+            'signed': signed, 'unfinished': unfinished}
 
 
 def read_home(path, cache, cancel=None, progress=lambda _: None):

@@ -45,6 +45,7 @@ class Entry(BaseEntry):
         self.preferences=host.repository.folder/'analysis'/'stockout-background.json'
         self.manual_background=False
         self.selected_run=None
+        self.view_preferences = {}
         if self.preferences.is_file():
             try:self.manual_background=read_json(self.preferences,8192).get('continue_after_leaving') is True
             except (ValueError,OSError,AttributeError):pass
@@ -71,6 +72,8 @@ class Entry(BaseEntry):
         if self.page:self.page.tabs.setCurrentIndex(0 if kind=='store' else 1)
     def section_changed(self,index):
         if self.page is not None and index!=self.index:
+            self.view_preferences = self.page.snapshot_view()
+            self.initial_kind = self.page.current
             for child in self.children.values():
                 if child.page:
                     child.discard_pending('已离开缺货率',foreground_only=True)

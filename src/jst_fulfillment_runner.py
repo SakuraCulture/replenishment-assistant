@@ -219,28 +219,29 @@ class Runner(QObject):
         self.timer.start(0)
 
 
-def install(host, home_layout):
-    """Persistent entry points: collection runs without entering the payment scene."""
+def install(host):
     from ui_controls import button, label
+
     runner = Runner(host)
-    for layout in (home_layout, host.followup.layout()):
-        panel = QWidget(host)
-        row = QHBoxLayout(panel)
-        row.setContentsMargins(0, 0, 0, 0)
-        note = label('', 'muted')
-        action = button('核对回读付款资料', runner.open_review)
-        row.addWidget(note, 1)
-        row.addWidget(action)
-        layout.insertWidget(1, panel)
-        def refresh(n=note, b=action):
-            count = len(runner.pending)
-            text = f'{count} 单付款资料已读回，待人工确认付款' if count else runner.message
-            if runner.next_at:
-                next_check = datetime.fromtimestamp(runner.next_at / 1000, TZ)
-                text += f' · 下轮原单回查 {next_check:%m-%d %H:%M}（北京时间，每12小时）'
-            n.setText(text)
-            b.setText(f'核对回读付款资料（{count}）')
-            b.setEnabled(bool(count) and runner.worker is None and not runner.stopping)
-        runner.changed.connect(refresh)
-        refresh()
+    panel = QWidget(host)
+    row = QHBoxLayout(panel)
+    row.setContentsMargins(0, 0, 0, 0)
+    note = label('', 'muted')
+    action = button('核对回读付款资料', runner.open_review)
+    row.addWidget(note, 1)
+    row.addWidget(action)
+    host.followup.layout().insertWidget(1, panel)
+
+    def refresh():
+        count = len(runner.pending)
+        message = f'{count} 单付款资料已读回，待人工确认付款' if count else runner.message
+        if runner.next_at:
+            next_check = datetime.fromtimestamp(runner.next_at / 1000, TZ)
+            message += f' · 下轮原单回查 {next_check:%m-%d %H:%M}（北京时间，每12小时）'
+        note.setText(message)
+        action.setText(f'核对回读付款资料（{count}）')
+        action.setEnabled(bool(count) and runner.worker is None and not runner.stopping)
+
+    runner.changed.connect(refresh)
+    refresh()
     return runner
