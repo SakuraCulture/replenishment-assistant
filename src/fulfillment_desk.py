@@ -1,0 +1,245 @@
+"""One main-window workspace for the existing order and allocation views."""
+from PySide6.QtCore import QDate, QSignalBlocker, QTimer
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QVBoxLayout, QWidget
+
+import display_settings
+from console_layout import ResponsiveGrid, WorkspaceStack
+from daily_desk import row
+from fulfillment_layout import TITLES
+from history_tasks import HistoryReader
+from ui_controls import button, label
+import work_repository as wr
+
+
+STAGES = tuple(TITLES)
+
+
+class FulfillmentDesk(QWidget):
+    def __init__(self, host, parent=None):
+        super().__init__(parent)
+        self.host = host
+        self.reader = HistoryReader(host.work_repository.path, host.repository.folder / 'lifecycle_index.sqlite3', self)
+        self.save_timer = QTimer(self)
+        self.save_timer.setSingleShot(True)
+        self.save_timer.setInterval(400)
+        self.save_timer.timeout.connect(self.save_preferences)
+        self.pages = {}
+        self.task_actions_added = False
+        self.stage = None
+        self.task_dialog = QDialog(host)
+        self.task_dialog.setWindowTitle('订单履约作业')
+        self.task_dialog.resize(750, 220)
+        self.task_layout = QVBoxLayout(self.task_dialog)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(7)
+        self.nav = {}
+        for key in STAGES:
+            control = button(TITLES[key], lambda checked=False, s=key: self.switch(s))
+            control.setObjectName('fulfillmentStep')
+            self.nav[key] = control
+        layout.addWidget(ResponsiveGrid(list(self.nav.values()), 6, 111, spacing=6))
+        self.title = label(TITLES[None], 'consoleHeading')
+        self.context_note = label('', 'consoleNote')
+        layout.addLayout(row(self.title, None, self.context_note))
+        self.stack = WorkspaceStack()
+        layout.addWidget(self.stack, 1)
+        self.get_page(None)
+        self.mark_stage(None)
+
+    @property
+    def pref(self):
+        preferences = QApplication.instance().reading_settings
+        saved = preferences.get('fulfillment_layout')
+        if not isinstance(saved, dict):
+            saved = preferences['fulfillment_layout'] = {}
+        if not isinstance(saved.get('columns'), dict):
+            saved['columns'] = {}
+        return saved
+
+    def save_preferences(self):
+        try:
+            display_settings.save()
+        except OSError as exc:
+            self.host.statusBar().showMessage('订单履约布局暂未保存 · ' + str(exc), 5000)
+
+    @property
+    def current(self):
+        return self.pages[self.stage]
+
+    def get_page(self, stage):
+        if stage in self.pages:
+            return self.pages[stage]
+        if stage == 'jst':
+            from jst_results_ui import ResultsPage
+            page = ResultsPage(self.host, parent=self.stack, desk=self)
+            page.query_on_enter = True
+        else:
+            from lifecycle_home_ui import LifecycleWidget
+            page = LifecycleWidget(self.host, stage, parent=self.stack, desk=self)
+        self.pages[stage] = page
+        self.stack.addWidget(page)
+        return page
+
+    def mark_stage(self, stage):
+        self.stage = stage
+        for key, control in self.nav.items():
+            control.setProperty('current', key == stage)
+            control.style().unpolish(control)
+            control.style().polish(control)
+        self.title.setText(TITLES[stage] + '工作台' if stage else '')
+        self.title.setVisible(stage is not None)
+        self.context_note.setText('本环节筛选独立' if stage else '')
+        self.context_note.setVisible(stage is not None)
+
+    def update_nav_counts(self, counts):
+        for key in ('return', 'operations', 'payment', 'receipt'):
+            self.nav[key].setText(f"{TITLES[key]}  {counts.get(key, 0)}")
+        self.nav[None].setToolTip(f"已结束 {counts.get('finished', 0)} 单，可在总览或历史筛选查看。")
+
+    def scope_of(self, page):
+        if page is self.pages.get('jst'):
+            return (*page.date_range(), page.warehouse.currentText(), page.order_kind, page.search.text())
+        return (page.start.text().strip(), page.end.text().strip(), page.warehouse_filter.currentText(),
+                page.order_kind.currentData(), page.search.text())
+
+    def apply_scope(self, page, scope):
+        start, end, warehouse, kind, search = scope
+        if page is self.pages.get('jst'):
+            with QSignalBlocker(page.day), QSignalBlocker(page.end), QSignalBlocker(page.warehouse), QSignalBlocker(page.search):
+                for editor, value in ((page.day, start), (page.end, end)):
+                    editor.setDate(QDate.fromString(value, 'yyyy-MM-dd') if value else editor.minimumDate())
+                page.warehouse.setCurrentText(warehouse)
+                page.search.setText(search)
+            page.order_kind = kind
+            page.desk_layout.set_kind(kind)
+            return
+        with QSignalBlocker(page.warehouse_filter), QSignalBlocker(page.order_kind), QSignalBlocker(page.search):
+            page.start.setText(start)
+            page.end.setText(end)
+            page.warehouse_filter.setCurrentText(warehouse)
+            page.order_kind.setCurrentIndex(page.order_kind.findData(kind))
+            page.search.setText(search)
+
+    def switch(self, stage, *, source=None, heads=None, independent=False, batch_id=None, prepare_payment=False):
+        if self.host.closing or stage not in STAGES:
+            return
+        old = self.current
+        if old is self.pages.get('jst') and old.reviewing:
+            return
+        target = self.get_page(stage)
+        if target is old and source is None and heads is None and not batch_id and not independent:
+            return
+        if target is self.pages.get('jst') and (target.worker or target.reviewing):
+            if heads is not None or batch_id or independent:
+                QMessageBox.information(self, '库存分配正在作业', '可查看本次作业状态。请在作业结束后再切换分配范围。')
+            self.stack.setCurrentWidget(target)
+            self.mark_stage(stage)
+            return
+        if old is not target and old is not self.pages.get('jst') and self.reader.active is not None:
+            self.reader.cancel()
+            old.needs_query = True
+
+        # A view switch carries common filters, never the current row selection.
+        # Returning to the overview restores its own separate filters and page.
+        if independent:
+            kind = 'normal_model'
+            if heads:
+                kinds = {h.get('kind', 'normal_model') for h in heads}
+                kind = kinds.pop() if len(kinds) == 1 else 'all'
+            scope = ('', '', '全部仓', kind, '')
+        elif stage is None:
+            scope = self.scope_of(target)
+        else:
+            scope = self.scope_of(source or old)
+        changed = scope != self.scope_of(target)
+        if changed:
+            self.apply_scope(target, scope)
+        self.stack.setCurrentWidget(target)
+        self.mark_stage(stage)
+        if stage == 'jst':
+            if heads is not None or independent or batch_id or changed:
+                target.batch_id = batch_id
+                target.scope = list(heads) if heads is not None else None
+                target.scope_btn.setVisible(target.scope is not None)
+                target.auto_payment_scope = None
+                target.day_changed()
+                if heads:
+                    from jst_results import key
+                    target.chosen = {key(h) for h in heads}
+                    if prepare_payment:
+                        target.auto_payment_scope = set(target.chosen)
+            elif target.query_on_enter or not target.reading:
+                target.refresh()
+            target.query_on_enter = False
+            return
+
+        if heads is not None or independent:
+            target.fixed_scope = list(heads) if heads is not None else None
+            with QSignalBlocker(target.status), QSignalBlocker(target.layout_bridge.groups):
+                target.status.setCurrentIndex(0)
+                target.layout_bridge.groups.setCurrentRow(0)
+                if heads and stage:
+                    target.status.setCurrentText('本环节全部')
+            target.checked.clear()
+            target.initial_selection = bool(heads and stage)
+            if independent and stage is None:
+                target.checked.clear()
+            changed = True
+        # Only use measurements from a request that is still on screen.
+        target.query(keep_page=not changed, reuse=True)
+
+    def open_home(self, stage, heads=None, *, batch_id=None, unfinished=False):
+        self.host.tracking_tabs.setCurrentIndex(0)
+        self.switch(stage, heads=heads, independent=True, batch_id=batch_id)
+        self.host.show_section(3)
+        if stage is None and unfinished and heads is None:
+            self.current.all_pending()
+
+    def overview(self):
+        self.switch(None)
+
+    def entered(self):
+        if self.host.tracking_tabs.currentIndex() != 0:
+            return
+        stale = getattr(self.host, 'tracking_stale', False)
+        self.host.tracking_stale = False
+        shown = self.current
+        if self.stage == 'jst':
+            if shown.data is None and not shown.reading:
+                shown.refresh()
+        elif shown.needs_query or getattr(shown, 'applied_request', None) is None or stale:
+            shown.query(keep_page=True, reuse=not stale)
+
+    def open_tasks(self):
+        if not self.task_actions_added:
+            self.task_actions_added = True
+            self.task_layout.addLayout(row(
+                button('自动下单任务', self.open_auto_tasks),
+                button('翱象批次作业', self.host.aoxiang_workflows.open_queue),
+                button('核对回读付款资料', self.host.jst_fulfillment_runner.open_review)))
+            self.task_layout.addWidget(button('关闭', self.task_dialog.reject))
+        self.task_dialog.show()
+        self.task_dialog.raise_()
+
+    def open_auto_tasks(self):
+        self.get_page('jst').auto_tasks()
+
+    def prepare_close(self):
+        allocation = self.pages.get('jst')
+        if allocation is not None and allocation.worker:
+            # Keep the owning page and original export receipt alive to its
+            # safe cancellation boundary, just as the old results dialog did.
+            allocation.close_host_when_finished = True
+            allocation.stop()
+            return False
+        return True
+
+    def close_readers(self):
+        if self.save_timer.isActive():
+            self.save_timer.stop()
+            self.save_preferences()
+        self.reader.shutdown()
+        allocation = self.pages.get('jst')
+        if allocation is not None:
+            allocation.shutdown()

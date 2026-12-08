@@ -2,7 +2,7 @@
 import export_locations
 from pathlib import Path
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QComboBox, QLineEdit, QFileDialog, QMessageBox, QListWidget, QScrollArea, QWidget, QInputDialog, QGroupBox, QCheckBox, QPlainTextEdit
+from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QComboBox, QLineEdit, QFileDialog, QMessageBox, QListWidget, QScrollArea, QWidget, QInputDialog, QGroupBox, QCheckBox, QPlainTextEdit, QStackedWidget
 from ui_controls import button, label
 from business_ui import run, grid, Task
 from interaction_ui import confirm, review_rows
@@ -296,7 +296,38 @@ class Document(QDialog):
 class LifecycleDialog(QDialog):
     def __init__(self,parent,host,head,on_audit=None):
         super().__init__(parent);self.host=host;self.head=head;self.setWindowTitle('订单生命周期 · '+head['number']);self.resize(1400,820);v=QVBoxLayout(self);v.addWidget(label(head_text(head),'section'));self.note=label('');v.addWidget(self.note);self.imports=import_group(self,host,head,self.refresh);v.addWidget(self.imports)
-        v.addWidget(label('补货签发 → 门店回传 → 运营签发 → 聚水潭分配 → 门店付款 → 门店实际收货。新单据核对确认后空白/缺行按0；未导入整单不当作0。旧记录按旧口径保留。','muted'));search=QLineEdit();search.setPlaceholderText('筛选商品编码 / 名称 / 资料说明');v.addWidget(search);self.table,self.model=grid(self,service.HEADERS);v.addWidget(self.table,1);search.textChanged.connect(self.model.filter)
+        self.view_picker = QComboBox()
+        self.view_picker.addItems(['商品对照', '按数量查看环节', '按SKU款数查看环节', '按货值查看环节'])
+        v.addWidget(self.view_picker)
+        self.contents = QStackedWidget(self)
+        v.addWidget(self.contents, 1)
+        products = QWidget(self.contents)
+        product_layout = QVBoxLayout(products)
+        product_layout.setContentsMargins(0, 0, 0, 0)
+        tools = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('筛选商品编码／名称／资料说明')
+        self.differences = QComboBox()
+        self.differences.addItems(['全部商品', '门店减量', '运营增减', '付款数量变化', '收货数量变化', '分配减量'])
+        tools.addWidget(self.differences)
+        tools.addWidget(self.search, 1)
+        product_layout.addLayout(tools)
+        self.table, self.model = grid(products, service.HEADERS)
+        self.table.setColumnWidth(0, 130)
+        product_layout.addWidget(self.table, 1)
+        self.contents.addWidget(products)
+        summary = QWidget(self.contents)
+        summary_layout = QVBoxLayout(summary)
+        summary_layout.setContentsMargins(0, 0, 0, 0)
+        summary_layout.addWidget(label('货值注明原始口径。‘—’表示无可核事实或缺少可比依据。', 'muted'))
+        self.summary, self.summary_model = grid(summary, [])
+        for column, width in enumerate((106, 92, 142, 112, 94, 86, 85, 255)):
+            self.summary.setColumnWidth(column, width)
+        summary_layout.addWidget(self.summary, 1)
+        self.contents.addWidget(summary)
+        self.search.textChanged.connect(self.filter_products)
+        self.differences.currentIndexChanged.connect(self.filter_products)
+        self.view_picker.currentIndexChanged.connect(self.display_view)
         sources=QGroupBox('单据与依据');row=QHBoxLayout(sources);row.addWidget(button('查看决策依据',on_audit or (lambda:host.open_archive(head))));self.views={}
         for s in io.ALL_STAGES:self.views[s]=button('查看'+io.TITLES[s]+'版本',lambda checked=False,k=s:self.document(k));row.addWidget(self.views[s])
         self.payment_reference_btn=button('维护聚水潭内部订单号',self.payment_references);row.addWidget(self.payment_reference_btn)
@@ -313,9 +344,40 @@ class LifecycleDialog(QDialog):
         v.addWidget(corrections);zeros=QGroupBox('特殊情况：明确确认本环节整单为0');row=QHBoxLayout(zeros);self.zeros={}
         for s in io.ALL_STAGES:self.zeros[s]=button('确认'+io.TITLES[s]+'整单为0',lambda checked=False,k=s:self.recheck(k,True));row.addWidget(self.zeros[s])
         v.addWidget(zeros)
-        legacy=QGroupBox('历史兼容资料（不计为付款）');row=QHBoxLayout(legacy);row.addWidget(button('查看旧版门店回传',self.legacy_returns));row.addWidget(button('查看旧实际下单资料',self.legacy_purchases));row.addStretch();row.addWidget(button('关闭',self.reject));v.addWidget(legacy);self.refresh()
+        legacy=QGroupBox('历史兼容资料（不计为付款）');row=QHBoxLayout(legacy);row.addWidget(button('查看旧版门店回传',self.legacy_returns));row.addWidget(button('查看旧实际下单资料',self.legacy_purchases));row.addStretch();row.addWidget(button('关闭',self.reject));v.addWidget(legacy)
+        self.compact_actions(sources, ax, exports, corrections, zeros, legacy)
+        self.refresh()
+
+    def compact_actions(self, sources, purchases, exports, corrections, zeros, legacy):
+        from fulfillment_layout import menus, row
+        from PySide6.QtWidgets import QPushButton
+        actions = row(
+            menus('原单和依据', sources.findChildren(QPushButton) + [b for b in legacy.findChildren(QPushButton) if b.toolTip() != '关闭']),
+            menus('采购和收货', purchases.findChildren(QPushButton)),
+            menus('导入与更正', self.imports.findChildren(QPushButton) + corrections.findChildren(QPushButton)),
+            menus('报表与导出', exports.findChildren(QPushButton)),
+            menus('其他确认', zeros.findChildren(QPushButton)), None, button('关闭', self.reject),
+        )
+        self.layout().addLayout(actions)
+        for group in (self.imports, sources, purchases, exports, corrections, zeros, legacy):
+            group.hide()
     def refresh(self):
-        self.view=run(self,service.tracking_snapshot,(self.host.work_repository.path,self.head),'读取生命周期对照');self.model.headers=service.FLOW_HEADERS if self.view.get('flow_version')==2 else service.HEADERS;self.model.replace(service.flow_rows(self.view) if self.view.get('flow_version')==2 else self.view['rows']);next_stage=self.view['next'];status='已完成' if self.view['status']=='已收齐' else self.view['status'];self.note.setText(status+' · '+(self.view.get('note') or ('下一步：导入'+io.TITLES[next_stage] if next_stage else '资料已留存'))+('；已有旧版回传资料，原版本继续保留。' if self.view['legacy_return'] else ''))
+        from functools import partial
+        read = partial(service.tracking_snapshot, fulfillment=True)
+        self.view = run(self, read, (self.host.work_repository.path, self.head), '读取生命周期对照')
+        self.full_flow = self.view.get('flow_version') == 2
+        self.product_rows = service.flow_rows(self.view) if self.full_flow else self.view['rows']
+        self.model.headers = service.FLOW_HEADERS if self.full_flow else service.HEADERS
+        self.differences.model().item(2).setEnabled(self.full_flow)
+        if not self.full_flow and self.differences.currentIndex() == 2:
+            self.differences.setCurrentIndex(0)
+        self.filter_products()
+        self.display_view()
+        next_stage = self.view['next']
+        status = '已完成' if self.view['status'] == '已收齐' else self.view['status']
+        self.note.setText(status + ' · ' + (self.view.get('note') or ('下一步：导入'+io.TITLES[next_stage]
+                           if next_stage else '资料已留存')) + ('；已有旧版回传资料，原版本继续保留。'
+                           if self.view['legacy_return'] else ''))
         for s,b in self.views.items():b.setEnabled(bool(self.view['documents'].get(s)))
         for s,b in self.exports.items():b.setEnabled(bool(self.view['documents'].get(s)) and not self.head.get('deleted'))
         for s,b in self.rechecks.items():b.setEnabled(bool(self.view['documents'].get(s)) and not self.head.get('deleted'))
@@ -325,6 +387,63 @@ class LifecycleDialog(QDialog):
         self.ax_purchase.setEnabled(not self.head.get('deleted') and bool(self.view['documents']['payment']))
         self.ax_receipt.setEnabled(not self.head.get('deleted') and bool(self.view['documents']['payment'] or self.view.get('linked_purchase')))
         self.manual_edit.setEnabled(not self.head.get('deleted') and self.head['revision']==self.head.get('current_revision',self.head['revision']))
+    def filter_products(self, *_):
+        kind = self.differences.currentIndex()
+        rows = self.product_rows
+        if kind == 5:
+            reduced = set(self.view['reduced_skus'])
+            rows = [r for r in rows if r[0] in reduced]
+        elif kind:
+            columns = (7, 8, 9, 10) if self.full_flow else (6, None, 7, 8)
+            column = columns[kind-1]
+            if column is not None:
+                rows = [r for r in rows if r[column] is not None and (r[column] < 0 if kind == 1 else r[column] != 0)]
+        self.model.replace(rows)
+        self.model.filter(self.search.text())
+
+    def display_view(self, *_):
+        mode = self.view_picker.currentIndex()
+        self.contents.setCurrentIndex(int(bool(mode)))
+        if not mode:
+            return
+        from fulfillment_data import STAGE_NAMES
+        from fulfillment_layout import currency, quantity, text
+        from analytics_stage_totals import finite_number
+
+        metric, caption = (('quantity', '数量'), ('skus', 'SKU款数'), ('value', '货值'))[mode-1]
+        self.summary_model.headers = ['环节', '状态', '记录时间', caption, '差额', '转化率', '版本', '依据']
+        render = currency if metric == 'value' else quantity
+        facts = self.view['fulfillment_facts']
+        rows = []
+        prior = None
+        for stage, title in STAGE_NAMES.items():
+            fact = facts.get(stage, {})
+            state = fact.get('state') or ('已确认' if fact else '待核' if self.view['present'].get(stage) else '—')
+            source = fact.get('source') or ''
+            if stage == 'allocation':
+                source = source or '库存分配工作台可查原批与减量商品'
+            elif stage == 'purchase':
+                source = source or '采购与收货工具可查原单'
+            elif stage == 'return' and self.view.get('legacy_return') and not fact:
+                source = '原签发快照中的旧回传资料'
+            if metric == 'value' and fact.get('value') is not None:
+                origin = {'model': '原模型货值', 'signed': '签发货值', 'return': '签发价估值',
+                          'operations': '签发价估值', 'allocation': '分配采用价', 'jst_order': '聚水潭原单金额',
+                          'payment': '实际付款金额', 'receipt': '平台实收入库额'}.get(stage)
+                if origin:
+                    source = ' · '.join(filter(None, (origin, source)))
+            value = finite_number(fact.get(metric))
+            comparable = (prior is not None and value is not None
+                          and ((stage in ('return', 'operations') and not (metric == 'value' and fact.get('unpriced')))
+                               or (stage == 'receipt' and metric != 'value' and fact.get('purchase'))))
+            delta = value - prior if comparable else None
+            rate = f'{value/prior:.1%}' if comparable and prior else '—'
+            rows.append([title, state, text(fact.get('saved')), render(value) + ('（部分）' if
+                         metric == 'value' and value is not None and fact.get('unpriced') else ''),
+                         render(delta), rate, f"V{fact['version']:03d}" if fact.get('version') else '—', text(source)])
+            prior = value if metric != 'value' or not fact.get('unpriced') else None
+        self.summary_model.replace(rows)
+
     def payment_references(self):
         from payment_references_ui import edit_reference
         receipt=edit_reference(self,self.host,self.head)

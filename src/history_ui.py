@@ -111,7 +111,8 @@ class ArchiveDialog(QDialog):
             # Embedded detail is closed with the common outer window.
             from PySide6.QtWidgets import QPushButton
             for b in d.findChildren(QPushButton):
-                if b.text()=='关闭':b.hide()
+                if b.text() == '关闭' or b.toolTip() == '关闭':
+                    b.hide()
         except Exception as exc:QMessageBox.warning(self,'未打开订单依据',str(exc))
     def dispose(self):
         self.disposed=True;self.clear_tabs();self.debounce.stop();self.reader.shutdown();self.model.replace({'rows':[],'search':[]});self.selected=None

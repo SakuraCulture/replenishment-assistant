@@ -52,6 +52,9 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
     repo = repository(path); heads = repo.headers(order_kind=order_kind); cache = Path(cache); cache.parent.mkdir(parents=True, exist_ok=True)
     records = [];basis_tokens={};source=str(Path(path).resolve())
     track_platform=request.get('platform_tracking',False)
+    fulfilment = bool(request.get('_fulfillment'))
+    if fulfilment:
+        from fulfillment_data import document_facts
     if track_platform:import order_tracking_refs
     terms=request.get('search','').strip().lower().split()
     selected = [h for h in heads if (not start or h['day'] >= start) and (not end or h['day'] <= end)]
@@ -59,7 +62,7 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
     with closing(sqlite3.connect(cache)) as idx, closing(wr.read_connection(path, timeout=10)) as db:
         db.execute('BEGIN'); visibility = ao.states(db)
         managed=execution.managed(db,(h['oid'] for h in selected))
-        managed_heads=execution.heads(db,[h for h in selected if h['oid'] in managed],include_material=order_kind!='normal_model') if managed else []
+        managed_heads=execution.heads(db,[h for h in selected if h['oid'] in managed],include_material=order_kind!='normal_model',with_summary=fulfilment) if managed else []
         by_parent={}
         for h in managed_heads:by_parent.setdefault(h['oid'],[]).append(h)
         selected=[child for h in selected for child in (by_parent.get(h['oid'],[]) if h['oid'] in managed else [h])]
@@ -101,7 +104,7 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
         def document_key(identity):
             oid, _, warehouse, stage = identity
             prefix='lifecycle-v4' if track_platform and stage=='payment' else 'lifecycle-v2'
-            parts=[prefix,source,*identity,versions[identity]]
+            parts=[('fulfillment-3/'+prefix) if fulfilment else prefix,source,*identity,versions[identity]]
             if stage==JST_ORDER:
                 parts.append(active_generations.get((oid,warehouse)))
             return wr.dumps(parts)
@@ -122,7 +125,7 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
             needs_legacy = ((h['oid'], h['revision']) in legacy_keys and
                             (not wh or (h['oid'], h['revision'], wh, 'return') not in versions))
             checkpoint(cancel)
-            if order_kind == 'normal_model' and wh and h.get('snapshot_digest') and not needs_legacy:
+            if (order_kind == 'normal_model' or fulfilment) and wh and h.get('snapshot_digest') and not needs_legacy:
                 # The published warehouse head already establishes the scope.
                 # Document-derived status does not need archived product rows.
                 parts = [{'warehouse': wh, 'name': h['name']}]
@@ -165,6 +168,15 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
                     if cached and hashlib.sha256(cached[0].encode()).hexdigest()==cached[1]:summary=json.loads(cached[0])
                     else:
                         document=current(db,head,s,version);summary=document_summary(document)
+                        if fulfilment and summary:
+                            prices = None
+                            if s == 'operations' and not summary['pending']:
+                                prior_version = versions.get((*warehouse_revision(head), 'return'))
+                                if prior_version is not None:
+                                    prior = current(db, head, 'return', prior_version)
+                                    if prior and basis_token(prior) == summary['dependencies'].get('return'):
+                                        prices = prior['payload'].get('basis', {}).get('products')
+                            summary['fulfilment'] = document_facts(document, s, cancel, signed_products=prices)
                         if with_number:
                             from aoxiang_payment_preflight import payment_row_status
                             summary['purchase_issue']=payment_row_status(document,cancel)[1]
@@ -181,6 +193,20 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
                 parent_number=h.get('parent_number',h['number'])
                 record = {**h, 'warehouse': wh, 'name': part['name'], 'number': ao.number(parent_number, wh), 'parent_number': parent_number, 'current_revision': h.get('current_revision',h['revision']), 'visibility_token': vis.get('token', 0), 'present': present, 'status': status, 'next': next_stage, 'old_revision': old, 'legacy_return': bool(legacy), 'legacy_incomplete': bool(legacy and not legacy['complete']), 'wait_days': max(0, (date.fromisoformat(wr.today()) - date.fromisoformat(h['saved'][:10])).days)}
                 record.update(note=note,health=health,flow_version=2 if required else 1,shipment=shipment)
+                if fulfilment:
+                    signed = record.pop('signed_summary', None) or {}
+                    facts = {s: doc['fulfilment'] for s, doc in summaries.items() if health.get(s) and doc and doc.get('fulfilment')}
+                    if signed:
+                        facts['signed'] = {'value': signed.get('amount'), 'skus': signed.get('positive'),
+                                           'saved': head.get('saved'), 'version': head.get('child_revision', head['revision']),
+                                           'unpriced': signed.get('unpriced', 0),
+                                           'quantity': (facts.get('return') or {}).get('signed_quantity')}
+                        if signed.get('calculated_amount') is not None:
+                            facts['model'] = {'value': signed['calculated_amount'], 'skus': signed.get('calculated_positive')}
+                    purchase = (facts.get('receipt') or {}).get('purchase')
+                    if purchase:
+                        facts['purchase'] = purchase
+                    record['fulfilment_facts'] = facts
                 search = ' '.join(str(record[k]) for k in ('day', 'store', 'name', 'warehouse', 'number')).lower()
                 if track_platform:
                     payment=summaries['payment'] or {}
@@ -196,7 +222,20 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
         if heads != repo.headers(order_kind=order_kind): raise wr.Conflict('签发修订在查询期间变化，请刷新')
         with closing(wr.read_connection(path, timeout=10)) as fresh:
             now_managed=execution.managed(fresh,(h['oid'] for h in selected_parents))
-            if now_managed!=managed or (managed and execution.heads(fresh,[h for h in selected_parents if h['oid'] in managed],include_material=order_kind!='normal_model')!=managed_heads):raise wr.Conflict('仓单签发范围在查询期间变化，请刷新')
+            if now_managed != managed:
+                raise wr.Conflict('仓单签发范围在查询期间变化，请刷新')
+            if managed:
+                oldest = [h for h in selected_parents if h['oid'] in managed]
+                current_heads = execution.heads(fresh, oldest, include_material=order_kind!='normal_model',
+                                                with_names=not fulfilment)
+                if fulfilment:
+                    fields = ('oid', 'warehouse', 'revision', 'digest', 'snapshot_digest', 'execution_epoch')
+                    unchanged = [tuple(h[k] for k in fields) for h in current_heads] == [
+                        tuple(h[k] for k in fields) for h in managed_heads]
+                else:
+                    unchanged = current_heads == managed_heads
+                if not unchanged:
+                    raise wr.Conflict('仓单签发范围在查询期间变化，请刷新')
         idx.commit()
     counts = {s: sum(r['status'] == s for r in records) for s in (*STATUSES,'待运营签发')}
     for i, r in enumerate(records): r['list_position'] = i

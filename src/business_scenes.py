@@ -4,22 +4,25 @@ from ui_controls import button, label
 
 
 def tracking_page(host):
-    from lifecycle_home_ui import LifecycleWidget
+    from fulfillment_desk import FulfillmentDesk
     from order_analytics_ui import AnalyticsWidget
     from inventory_structure_ui import InventoryWidget
 
     orders = QWidget()
     v = QVBoxLayout(orders)
-    v.addWidget(label('订单跟踪', 'title'))
-    v.addWidget(label('总览看各单进度；进入回传处理、聚水潭出单、付款核对或收货核对，完成当前动作。', 'muted'))
     host.tracking_tabs = QTabWidget(orders)
-    host.followup = LifecycleWidget(host, parent=host.tracking_tabs)
+    host.tracking_tabs.setObjectName('fulfillmentTabs')
+    from PySide6.QtCore import Qt
+    host.tracking_tabs.setCornerWidget(label('订单履约工作台', 'consoleTitle'), Qt.Corner.TopLeftCorner)
+    host.fulfillment = FulfillmentDesk(host, host.tracking_tabs)
+    host.followup = host.fulfillment.pages[None]
     host.analytics = AnalyticsWidget(host)
-    host.tracking_tabs.addTab(host.followup,'流程处理')
+    host.tracking_tabs.addTab(host.fulfillment,'流程处理')
     host.tracking_tabs.addTab(host.analytics,'经营分析')
     host.inventory = InventoryWidget(host)
     host.tracking_tabs.addTab(host.inventory,'货盘结构')
     v.addWidget(host.tracking_tabs, 1)
+    host.tracking_tabs.currentChanged.connect(lambda _: host.fulfillment.entered() if orders.isVisible() else None)
     return orders
 
 
@@ -61,6 +64,12 @@ def install(host, nav):
 def open_tracking(host, number='', pending=False, *, all_warehouses=False):
     from PySide6.QtCore import QSignalBlocker
     widget = host.followup
+    desk = getattr(host, 'fulfillment', None)
+    if desk is not None:
+        desk.overview()
+        if number or pending:
+            widget.fixed_scope = None
+            widget.checked.clear()
     if hasattr(host,'tracking_tabs'):host.tracking_tabs.setCurrentIndex(0)
     if number or pending:
         widget.start.clear()

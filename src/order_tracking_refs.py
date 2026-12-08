@@ -66,6 +66,7 @@ def attach(path,db,records,cancel=None):
             elif p['receipt_state'] in ('NEEDS_REVIEW','VOIDED_REVIEW'):statuses.append('实收待核')
             elif p['state']!='BOUND' or p['number']!=linked:statuses.append('关联待核')
             elif status=='已完成':statuses.append('已完成待同步')
+            elif status == '部分入库':statuses.append('部分入库')
             else:statuses.append(PENDING['receipt'])
             if p['state']=='BOUND' and (p['payment_version'],p['payment_digest'])!=tracking['payment_basis']:
                 notes.append(p['number']+' · 原采购对应的付款依据待核')

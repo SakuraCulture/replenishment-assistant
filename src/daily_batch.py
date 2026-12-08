@@ -59,14 +59,9 @@ def project_purchase_progress(path,records,cancel):
                     note=reason or '请先核对翱象采购；确认平台未建单后可生成采购预览。')
 
 
-def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=False,metrics=None):
-    """Project warehouse-order progress, current generation and display filters.
-
-    Business connections are read-only. Only the disposable projection cache
-    may be updated. The returned scope and counts precede list pagination.
-    """
-    purchase_filter = request.get('stage_view') == 'payment' and request.get('stage_filter') == PURCHASE_FILTER
-    track_platform=purchase_filter or request.get('platform_tracking')
+def project(path, cache, request, cancel=None, progress=lambda _:None, *, metrics=None):
+    """Read stable order headers and their current business facts."""
+    track_platform = request.get('platform_tracking') or request.get('stage_filter') == PURCHASE_FILTER
     base=lifecycle_home.read(path,cache,{**request,'status':'','all_records':True,'_with_tokens':True,
                                        'platform_tracking':track_platform},cancel,progress,metrics=metrics)
     records=base['records']
@@ -80,6 +75,15 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
         for r in records:
             checkpoint(cancel);key=(r['oid'],r['warehouse']);g=current.get(key)
             r.update(gid=g[0] if g else None,locked=key in locks,generation_summary=g[1]['summary'] if g else None)
+            if g and request.get('_fulfillment'):
+                earlier = 'operations' if r['flow_version'] == 2 else 'return'
+                token = base['_basis_tokens'][r['oid'], r['warehouse']][earlier]
+                if token and token == g[1]['return'] and r['revision'] == g[1]['revision'] and r['health'].get(earlier):
+                    summary = g[1]['summary']
+                    r['fulfilment_facts']['allocation'] = {
+                        'skus': summary.get('positive'), 'quantity': summary.get('quantity'),
+                        'value': summary.get('amount'), 'unpriced': summary.get('issues'), 'saved': g[1].get('saved'),
+                    }
             if r['status']=='已收齐':r.update(status='已结束',next=None)
             elif r['next']=='payment':
                 r.update(status='待付款',next='payment')
@@ -102,13 +106,24 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
                     r['cancellation_review'] = authorization
     if track_platform:
         project_purchase_progress(path,records,cancel)
+    return records
+
+
+def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=False,metrics=None,projection=None):
+    """Apply the existing eligibility rules before display filters and pagination."""
+    purchase_filter = request.get('stage_view') == 'payment' and request.get('stage_filter') == PURCHASE_FILTER
+    records = project(path, cache, request, cancel, progress, metrics=metrics) if projection is None else projection
+    if projection is not None and request.get('_fulfillment') and request.get('search'):
+        from order_tracking_refs import matches
+        words = request['search'].strip().lower().split()
+        records = [r for r in records if matches(r, words)]
     counts={s:sum(r['status']==s for r in records) for s in (*STATUSES,*PURCHASE_STATUSES)}
     wh=request.get('warehouse');lock=request.get('lock');stage=request.get('status','')
     view=request.get('stage_view');kind=request.get('stage_filter');scope=request.get('scope')
     generation=request.get('jst_generation') if view=='payment' else None
     chosen={tuple(k) for k in scope} if scope is not None else None
     def in_scope(r):return chosen is None or (r['oid'],r['warehouse']) in chosen
-    def in_stage(r):
+    def in_stage(r, kind=kind):
         if not view:return True
         if view=='jst':
             if kind=='待生成':return r['next']=='payment' and not r['gid']
@@ -153,11 +168,21 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
             elif not tracking['payment_positive']:
                 purchase_excluded[key] = '正式付款数量为零'
             else:
-                r['preview_payment'] = {'version': version, 'digest': digest}
+                payment = {'version': version, 'digest': digest}
                 if r.get('cancellation_review'):
-                    r['preview_payment']['cancellation_review'] = r['cancellation_review']
-                eligible.append(r)
+                    payment['cancellation_review'] = r['cancellation_review']
+                eligible.append({**r, 'preview_payment': payment})
         matched = eligible
+    presentation = {}
+    extra_group = request.get('fulfillment_group')
+    if request.get('_fulfillment'):
+        from fulfillment_data import display_group, fulfillment_summary, sort_orders
+        same_scope = [r for r in records if in_scope(r) and in_stage(r, '本环节全部') and (not wh or r['warehouse'] == wh)]
+        matched = [r for r in matched if display_group(r, view, extra_group)]
+        matched = sort_orders(matched, request.get('fulfillment_sort'))
+        presentation = {'fulfillment': fulfillment_summary(same_scope, matched, view),
+                        'matched_keys': [(r['oid'], r['warehouse']) for r in matched],
+                        'selection_refs': [(r['oid'], r['warehouse'], r['revision'], r.get('digest'), r.get('execution_epoch')) for r in matched]}
     explanation={}
     if request.get('explain_filters'):
         # Reuse the same active-head projection. No source details, extra SQL,
@@ -181,11 +206,13 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
             if not in_generation(r):
                 actual=GENERATION_FILTERS['generated' if r['gid'] else 'missing']
                 add('jst_generation',f'聚水潭生成状态筛选：所选“{GENERATION_FILTERS[generation]}”，该单“{actual}”')
+            if extra_group and request.get('_fulfillment') and not display_group(r, view, extra_group):
+                add('fulfillment_group', '不符合当前快捷分组')
             if (r['oid'], r['warehouse']) in purchase_excluded:
                 add('purchase_preview', purchase_excluded[r['oid'], r['warehouse']])
             if reasons:excluded.append({**{k:r[k] for k in ('oid','number','store','name','warehouse','status')},'reason_codes':codes,'reasons':reasons})
         explanation={'filter_explanation':{'excluded_count':len(excluded),'excluded':excluded}}
-    result = {'records': matched, 'count': len(matched), 'counts': counts, 'scope': len(records), **explanation}
+    result = {'records': matched, 'count': len(matched), 'counts': counts, 'scope': len(records), **explanation, **presentation}
     if request.get('all_matched'):
         return result
     if purchase_filter:

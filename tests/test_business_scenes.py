@@ -39,11 +39,14 @@ class BusinessScenes(unittest.TestCase):
             b.click()
             self.assertEqual(w.sections.currentIndex(),target)
         self.assertTrue(w.sections.widget(3).isAncestorOf(w.followup))
-        self.assertIs(w.tracking_tabs.widget(0),w.followup)
+        self.assertIs(w.tracking_tabs.widget(0),w.fulfillment)
+        self.assertIs(w.fulfillment.pages[None],w.followup)
         self.assertIs(w.tracking_tabs.widget(1),w.analytics)
-        w.followup.records=[{'number':'sentinel'}];w.followup.checked={'sentinel':1}
+        retained = {'number': 'sentinel', 'oid': 'QA-scope', 'warehouse': '河北仓', 'revision': 1}
+        w.followup.records = [retained]
+        w.followup.checked = {'sentinel': retained}
         w.show_section(3);w.show_section(4);w.show_section(3)
-        self.assertEqual(w.followup.checked,{'sentinel':1})
+        self.assertEqual(w.followup.checked, {'sentinel': retained})
         self.assertIs(w.navigation.buttons['daily'], w.top_nav[1])
         w.tracking_stale=True;w.show_section(3);self.assertFalse(w.tracking_stale)
     def test_defaults_editor_has_no_current_apply(self):

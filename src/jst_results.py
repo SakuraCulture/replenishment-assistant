@@ -33,12 +33,20 @@ def connect(path):return sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro
 
 def project(p):
     m=review.metrics([(p['head'],r) for r in p['rows']]);flags={}
+    requested, supplied = Decimal(0), Decimal(0)
+    missing_quantity = False
     for r in p['rows']:
         want,q,price,amount=[review.number(r.get(k)) for k in ('demand','quantity','price','amount')]
         bits=flags.setdefault(r['sku'],[False,False,False])
         bits[0] |= q is not None and q>0;bits[1] |= want is not None and q is not None and q<want
         bits[2] |= any(n is None for n in (want,q,price,amount))
-    return {'amounts':{k:str(m[k]) for k in ('demand','allocated','reduced','increased')},'priced_rows':m['priced_rows'],'flags':flags,
+        if want is None or q is None:
+            missing_quantity = True
+        else:
+            requested += want
+            supplied += q
+    return {'quantities': None if missing_quantity else [str(requested), str(supplied)],
+            'amounts':{k:str(m[k]) for k in ('demand','allocated','reduced','increased')},'priced_rows':m['priced_rows'],'flags':flags,
             'position':p['position'],'saved':p['saved'],'bid':p['bid'],'head':p['head'],
             'return':p['basis']['dependencies'].get(p['basis']['stage']),'demand_stage':p['basis']['stage'],'signed_products':p.get('signed_products'),
             'batch_id':p.get('batch_id')}
@@ -46,21 +54,31 @@ def project(p):
 
 def aggregate(records):
     amounts={k:Decimal(0) for k in ('demand','allocated','reduced','increased')};flags={};priced=0
+    requested, supplied = Decimal(0), Decimal(0)
+    known_quantity = missing_quantity = 0
     for r in records:
         p=r.get('projection')
         if not p:continue
         for k in amounts:amounts[k]+=Decimal(p['amounts'][k])
         priced+=p['priced_rows']
+        values = p.get('quantities')
+        if values is None:
+            missing_quantity += 1
+        else:
+            requested += Decimal(values[0])
+            supplied += Decimal(values[1])
+            known_quantity += 1
         for sku,bits in p['flags'].items():
             current=flags.setdefault((r['head']['store'],sku),[False,False,False])
             for i,b in enumerate(bits):current[i] |= b
-    return {**amounts,'rate':amounts['allocated']/amounts['demand'] if amounts['demand'] else None,'priced_rows':priced,
+    return {**amounts,'quantities': (requested, supplied) if known_quantity else None,
+            'quantity_missing': missing_quantity, 'rate':amounts['allocated']/amounts['demand'] if amounts['demand'] else None,'priced_rows':priced,
             'sku':len(flags),'arranged':sum(b[0] for b in flags.values()),'reduced_sku':sum(b[1] for b in flags.values()),
             'unallocated':sum(not b[0] for b in flags.values()),'unknown':sum(b[2] for b in flags.values())}
 
 
 def cached_projection(idx,source_id,gid,digest,loader):
-    k=wr.dumps([4,source_id,gid,digest]);hit=idx.execute('SELECT payload,sha FROM jst_result_projection WHERE k=?',(k,)).fetchone()
+    k=wr.dumps([5,source_id,gid,digest]);hit=idx.execute('SELECT payload,sha FROM jst_result_projection WHERE k=?',(k,)).fetchone()
     if hit and hashlib.sha256(hit[0].encode()).hexdigest()==hit[1]:return wr.loads(hit[0])
     p=loader();value=project(p);raw=wr.dumps(value)
     idx.execute('INSERT OR REPLACE INTO jst_result_projection VALUES(?,?,?)',(k,raw,hashlib.sha256(raw.encode()).hexdigest()));idx.commit()
@@ -76,6 +94,16 @@ def return_token(db,h,p=None):
         legacy=legacy_return(db,h,p['signed_products'])
         if legacy and legacy['complete']:return basis_token(legacy)
     return None
+
+
+def generation_basis(db, head, gid, projection, healthy):
+    lock = orders.locked(db, head) == gid
+    current = (batches.state(db, projection['batch_id'], head['warehouse']) if projection.get('batch_id')
+               else orders.state(db, head['warehouse']))
+    token = return_token(db, head, projection)
+    valid = head['revision'] == projection['head']['revision'] and token == projection['return'] and healthy
+    stock_same = current and current[0] == projection['bid']
+    return lock, current, token, valid, stock_same
 
 
 def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=None,date_end=None,*,platform_tracking=False,order_kind='normal_model'):
@@ -148,11 +176,8 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
                 gid,digest,seq=hit
                 def loader(g=gid):
                     return orders.decode(db.execute('SELECT payload,digest FROM jst_generations WHERE gid=?',(g,)).fetchone())
-                p=cached_projection(idx,source_id,gid,digest,loader);lock=orders.locked(db,h)==gid
-                current=batches.state(db,p['batch_id'],h['warehouse']) if p.get('batch_id') else orders.state(db,h['warehouse'])
-                token=return_token(db,h,p)
-                valid=h['revision']==p['head']['revision'] and token==p['return'] and h['health'].get(demand)
-                stock_same=current and current[0]==p['bid']
+                p=cached_projection(idx,source_id,gid,digest,loader)
+                lock,current,token,valid,stock_same=generation_basis(db,h,gid,p,h['health'].get(demand))
                 item.update(gid=gid,generation_digest=digest,projection=p,locked=lock,sequence=seq,
                             state='ready' if valid and (stock_same or lock) else 'stale',
                             reason='可导出' if valid and (stock_same or lock) else '仓资料已更新，请核对当时分配' if valid else '回传或签发依据已变化，请重新核对',

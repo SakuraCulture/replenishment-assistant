@@ -1,0 +1,265 @@
+"""Read-only presentation of warehouse fulfilment facts and their coverage."""
+from decimal import Decimal
+
+from analytics_stage_totals import finite_number, number
+from business_flow import needs_attention
+from runtime_support import checkpoint
+
+
+GROUPS = {
+    None: (('all', '全部订单'), ('unfinished', '全部未完成'), ('attention', '异常待核'),
+           ('return', '待门店回传'), ('operations', '待运营签发'), ('payment', '付款／采购'),
+           ('receipt', '待收货'), ('finished', '已结束')),
+    'return': (('all', '本环节全部'), ('pending', '待回传'), ('done', '已回传'),
+               ('changes', '回传差异'), ('attention', '待重新核对')),
+    'operations': (('all', '本环节全部'), ('pending', '待运营签发'), ('done', '已运营签发'),
+                   ('increase', '运营增量'), ('decrease', '运营减量'), ('changes', '存在修正'),
+                   ('attention', '待重新核对')),
+    'payment': (('all', '本环节全部'), ('pending', '全部待办'), ('generation', '待生成订单'),
+                ('payment_check', '待付款核对'), ('confirmation', '待确认付款'),
+                ('purchase', '待建采购'), ('purchase_review', '采购结果待核'), ('preview', '可生成采购预览'),
+                ('done', '本环节已处理'), ('attention', '异常待核')),
+    'receipt': (('all', '本环节全部'), ('pending', '待收货'), ('partial', '部分收货'),
+                ('done', '已收齐'), ('changes', '收货差异'), ('attention', '待重新核对')),
+}
+STAGE_NAMES = {
+    'model': '模型建议', 'signed': '正式签发', 'return': '门店回传', 'operations': '运营签发',
+    'allocation': '库存分配', 'jst_order': '实际下单', 'payment': '实际付款',
+    'purchase': '翱象采购', 'receipt': '实际收货',
+}
+
+
+def document_facts(document, stage, cancel, signed_products=None):
+    """Use only explicitly saved quantities and monetary facts."""
+    payload = document['payload']
+    rows = payload['rows']
+    basis = payload.get('basis') or {}
+    if stage == 'return' and signed_products is None:
+        signed_products = basis.get('products')
+    quantity, missing = Decimal(0), 0
+    positive = set()
+    computed, priced, unpriced = Decimal(0), 0, 0
+    increases = decreases = False
+    for row in rows:
+        checkpoint(cancel)
+        value = number(row.get('base_quantity'))
+        if value is None:
+            missing += 1
+        else:
+            quantity += value
+            if value > 0:
+                positive.add(row['sku'])
+            if signed_products is not None and value > 0:
+                price = number(signed_products.get(row['sku'], {}).get('price'))
+                if price is None:
+                    unpriced += 1
+                else:
+                    priced += 1
+                    computed += value * price
+            if basis.get('ready') and payload.get('schema') == 2:
+                before = number(row.get('upstream_quantity'))
+                if before is not None or row.get('outside_basis'):
+                    increases |= value > (before or 0)
+                    decreases |= value < (before or 0)
+    value = str(computed) if priced or signed_products is not None and not positive and not missing else None
+    if stage in ('jst_order', 'payment'):
+        amounts = [number(row.get('amount')) for row in payload.get('raw_rows', rows)]
+        currencies = {str(row.get('currency') or '').upper() for row in payload.get('raw_rows', rows)}
+        if amounts and currencies <= {'CNY', 'RMB', '人民币', '元', '¥'} and all(a is not None for a in amounts):
+            value = str(sum(amounts))
+    file_names = list(dict.fromkeys(f.get('name', '') for f in payload.get('files', ()) if f.get('name')))
+    purchase, completed = None, None
+    raw = payload.get('raw_rows', rows)
+    if stage == 'receipt' and raw and all(row.get('adapter') == 'aoxiang_actual_receipt' for row in raw):
+        native = raw[0].get('aoxiang_receipt') or {}
+        completed = native.get('platform_completed_at')
+        observed = [number(r.get('amount')) for r in raw]
+        if all(n is not None for n in observed):
+            value = str(sum(observed))
+        if basis.get('ready') and not payload.get('aoxiang_payment_review') and native.get('order_id'):
+            ordered = [number(row.get('quantity')) for row in basis.get('products', {}).values()]
+            if ordered and all(n is not None for n in ordered):
+                purchase = {'quantity': str(sum(ordered)), 'skus': len(ordered)}
+    signed_quantity = None
+    if stage == 'return' and signed_products:
+        counts = [number(row.get('quantity')) for row in signed_products.values()]
+        if all(n is not None for n in counts):
+            signed_quantity = str(sum(counts))
+    return {'version': document['version'], 'saved': document.get('saved') or document.get('at'),
+            'skus': len(positive), 'quantity': str(quantity) if not missing else None,
+            'value': value, 'unpriced': unpriced, 'source': '、'.join(file_names[:2]),
+            'signed_quantity': signed_quantity,
+            'increase': increases and not missing, 'decrease': decreases and not missing,
+            'purchase': purchase, 'purchase_diff': bool(increases or decreases) if purchase else None,
+            'completed': completed}
+
+
+def detail_facts(view, snapshot_rows, signed, cancel):
+    from archive_orders import warehouse
+    from result_semantics import order_amount, order_quantity
+    from lifecycle_rules import basis_token
+
+    head = view['head']
+    rows = [r for r in snapshot_rows if warehouse(r) == head['warehouse']]
+    model_rows = [r for r in rows if (number(r.get('AS')) or 0) > 0]
+    model = {'quantity': sum((number(r['AS']) for r in model_rows), Decimal(0)),
+             'skus': len({r['E'] for r in model_rows}), 'source': '原签发快照中的模型建议',
+             'saved': head.get('saved')}
+    values = [number(r.get('BV')) for r in model_rows]
+    model.update(value=sum(v for v in values if v is not None) if any(v is not None for v in values) else None,
+                 unpriced=sum(v is None for v in values))
+
+    basis = {r['E']: {'price': r.get('V')} for r in rows if r['E'] in signed}
+    signed_value, signed_quantity = Decimal(0), Decimal(0)
+    priced = unpriced = 0
+    signed_skus = set()
+    for r in rows:
+        checkpoint(cancel)
+        q = number(order_quantity(r)) if r['E'] in signed else None
+        if q is None or q <= 0:
+            continue
+        signed_quantity += q
+        signed_skus.add(r['E'])
+        amount = number(order_amount(r))
+        if amount is not None:
+            signed_value += amount
+            priced += 1
+        else:
+            unpriced += 1
+    result = {'model': model if model_rows else {},
+              'signed': {'quantity': signed_quantity, 'skus': len(signed_skus),
+                         'value': signed_value if priced or not signed_skus else None, 'unpriced': unpriced,
+                         'version': head.get('child_revision', head['revision']), 'saved': head.get('saved'),
+                         'source': head['number']}}
+    returned = view['documents'].get('return')
+    for stage, doc in view['documents'].items():
+        if not doc or not view['health'].get(stage):
+            continue
+        prices = None
+        if stage == 'return':
+            prices = basis
+        elif stage == 'operations' and returned and view['health'].get('return'):
+            ops_basis = doc['payload'].get('basis') or {}
+            if (ops_basis.get('dependencies') or {}).get('return') == basis_token(returned):
+                prices = basis
+        result[stage] = document_facts(doc, stage, cancel, signed_products=prices)
+    if (result.get('receipt') or {}).get('purchase'):
+        result['purchase'] = result['receipt']['purchase']
+    return result
+
+
+def allocation_detail(db, view, cancel):
+    from jst_order_store import active, read_generation
+    from jst_results import generation_basis, project
+    from lifecycle_routes import demand_stage
+
+    head = view['head']
+    if head.get('deleted') or head['revision'] != head.get('current_revision', head['revision']):
+        return {}, []
+    gid = active(db, head)
+    if not gid:
+        return {}, []
+    checkpoint(cancel)
+    payload, _ = read_generation(db, gid)
+    if payload['head']['revision'] != head['revision']:
+        return {}, []
+    projected = project(payload)
+    demand = demand_stage(db, head)
+    lock, _, _, valid, same_stock = generation_basis(db, head, gid, projected, view['health'].get(demand))
+    label = '分配批次 ' + str(payload.get('batch_id') or '旧版单独分配')
+    if not (valid and (lock or same_stock)):
+        return {'state': '待核', 'source': label}, []
+    by_sku = projected['flags']
+    reduced = [sku for sku, flag in by_sku.items() if flag[1]]
+    values = projected['quantities']
+    return {'quantity': values[1] if values else None, 'skus': sum(flag[0] for flag in by_sku.values()),
+            'value': projected['amounts']['allocated'] if projected['priced_rows'] or not by_sku else None,
+            'unpriced': sum(flag[2] for flag in by_sku.values()),
+            'source': label, 'saved': payload.get('saved')}, reduced
+
+
+def facts(head, stage):
+    return head.get('fulfilment_facts', {}).get(stage) or {}
+
+
+def compare(head, earlier, later, metric):
+    a = finite_number(facts(head, earlier).get(metric))
+    b = finite_number(facts(head, later).get(metric))
+    return (a, b) if a is not None and b is not None else None
+
+
+def display_group(row, stage, group):
+    if not group or group in ('all', 'preview'):
+        return True
+    following = row.get('next')
+    tracking = row.get('platform_tracking') or {}
+    if group == 'attention':
+        return needs_attention(row) or row['status'] == '采购待核对' or tracking.get('receipt_state') == 'VOIDED_REVIEW'
+    if group == 'unfinished':
+        return following is not None
+    if group == 'finished':
+        return following is None
+    if stage is None:
+        return following in ('payment', 'jst_payment', 'jst_generate') if group == 'payment' else following == group
+    if group == 'done':
+        return bool(row.get('health', {}).get(stage)) if stage != 'receipt' else row['status'] == '已结束' and bool(row.get('health', {}).get(stage))
+    if group == 'pending':
+        return following in ('payment', 'jst_payment', 'jst_generate') if stage == 'payment' else following == stage
+    if group == 'partial':
+        return '部分入库' in str(tracking.get('receipt_status', ''))
+    if group == 'generation':
+        return following in ('payment', 'jst_generate') and not row.get('gid') and not tracking.get('jst_numbers') and not row.get('present', {}).get('payment')
+    if group == 'payment_check':
+        return following in ('payment', 'jst_payment') and not row.get('health', {}).get('payment') and bool(row.get('gid') or tracking.get('jst_numbers') or row.get('present', {}).get('payment'))
+    if group == 'confirmation':
+        from lifecycle_rules import JST_ORDER
+        return following == 'payment' and row.get('health', {}).get(JST_ORDER) and not row.get('health', {}).get('payment')
+    if group in ('purchase', 'purchase_review'):
+        return row['status'] == ('待建采购' if group == 'purchase' else '采购待核对')
+    if group in ('increase', 'decrease', 'changes'):
+        evidence = facts(row, stage)
+        if stage == 'receipt':
+            return bool(evidence.get('purchase_diff'))
+        if group == 'changes':
+            return evidence.get('increase') or evidence.get('decrease')
+        return bool(evidence.get(group))
+    return False
+
+
+def scoped_value(records, stage, metric='value'):
+    values = [finite_number(facts(row, stage).get(metric)) for row in records]
+    known = [value for value in values if value is not None]
+    partial = sum(bool(facts(row, stage).get('unpriced')) for row in records) if metric == 'value' else 0
+    return (str(sum(known)) if known else None, len(known), len(values), partial)
+
+
+def fulfillment_summary(scope, matched, stage):
+    counts = {group: sum(bool(display_group(row, stage, group)) for row in scope) for group, _ in GROUPS[stage]}
+    if stage == 'receipt' and not any(facts(row, 'receipt').get('purchase_diff') is not None for row in scope):
+        counts['changes'] = None
+    pending = [row for row in matched if row.get('next') is not None]
+    # A single original signed basis for each warehouse order. Never sum
+    # amounts from different stages of the same order into a pending total.
+    return {'counts': counts, 'stores': len({row['store'] for row in matched}),
+            'unfinished': len(pending), 'queue_value': scoped_value(pending, 'signed'),
+            'attention': sum(bool(display_group(row, stage, 'attention')) for row in matched),
+            'values': {s: {metric: scoped_value(matched, s, metric) for metric in ('value', 'quantity', 'skus')}
+                       for s in STAGE_NAMES}}
+
+
+SORTS = {
+    'recent': '按业务日期倒序', 'oldest': '按签发时间正序',
+    'store': '按门店排序', 'value': '按签发货值排序', 'attention': '异常待核优先',
+}
+
+
+def sort_orders(rows, order):
+    if order == 'oldest':
+        return sorted(rows, key=lambda row: (row.get('saved') or row['day'], row['list_position']))
+    if order == 'store':
+        return sorted(rows, key=lambda row: (row['name'], row['warehouse'], row['list_position']))
+    if order == 'value':
+        return sorted(rows, key=lambda row: (-(number(facts(row, 'signed').get('value')) or 0), row['list_position']))
+    if order == 'attention':
+        return sorted(rows, key=lambda row: (not display_group(row, None, 'attention'), row['list_position']))
+    return rows

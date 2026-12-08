@@ -230,7 +230,11 @@ def install(host):
     action = button('核对回读付款资料', runner.open_review)
     row.addWidget(note, 1)
     row.addWidget(action)
-    host.followup.layout().insertWidget(1, panel)
+    desk = getattr(host, 'fulfillment', None)
+    if desk is not None:
+        desk.task_layout.addWidget(panel)
+    else:
+        host.followup.layout().insertWidget(1, panel)
 
     def refresh():
         count = len(runner.pending)

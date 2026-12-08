@@ -35,6 +35,12 @@ QPushButton#consoleNavigationItem {text-align:left;color:#193F40;background:tran
 QPushButton#consoleNavigationItem:hover, QPushButton#consoleNavigationItem:focus {background:#F4F9F8;border-color:#8FB5AE;}
 QPushButton#consoleNavigationItem[current="true"] {background:#CDE5E0;border-color:#A7CAC1;color:#12655C;font-weight:600;}
 QWidget#supplyPlanContents {background:#F3F6F7;}
+QTabWidget#fulfillmentTabs::pane {border:0;}
+QTabWidget#fulfillmentTabs::tab-bar {alignment:right;}
+QPushButton#fulfillmentStep {padding:5px 9px;min-height:25px;}
+QPushButton#fulfillmentStep[current="true"] {background:#DDEDE9;border-color:#619C94;color:#12534C;font-weight:600;}
+QLabel#fulfillmentNumber {font-size:15pt;font-weight:650;color:#174C48;}
+QWidget#fulfillmentFooter {background:#E7EFEE;border:1px solid #D2E1E0;border-radius:6px;}
 QListWidget#dailyGroups::item {padding:4px 6px;}
 QFrame#dailyFooter {background:#E7EFEE;border:1px solid #D2E1E0;border-radius:6px;}
 QLabel#dailyNumber {font-size:17pt;font-weight:650;color:#174C48;}

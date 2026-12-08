@@ -162,6 +162,10 @@ class HomeTasks(QFrame):
         self.changed.emit()
 
     def open_orders(self, title, heads):
+        desk = getattr(self.host, 'fulfillment', None)
+        if desk is not None:
+            desk.open_home(None, heads)
+            return
         from lifecycle_home_ui import LifecycleWidget
 
         d = QDialog(self.host)
@@ -189,6 +193,10 @@ class HomeTasks(QFrame):
         if not self.data or not self.data['groups'][key]:
             return
         heads = self.data['groups'][key]
+        desk = getattr(self.host, 'fulfillment', None)
+        if desk is not None:
+            desk.open_home(None if key == 'attention' else key, heads)
+            return
         if key == 'attention':
             self.open_orders('需重新核对 · 限定首页所列仓单', heads)
         else:
@@ -203,6 +211,10 @@ class HomeTasks(QFrame):
 
     def open_batch(self):
         if not self.data or not self.data['latest_batch']:
+            return
+        desk = getattr(self.host, 'fulfillment', None)
+        if desk is not None:
+            desk.open_home('jst', batch_id=self.data['latest_batch']['batch_id'])
             return
         from lifecycle_home_ui import StageDialog
 

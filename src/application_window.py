@@ -105,7 +105,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         from stockout_hub import install as install_stockout
         install_stockout(self)
         from jst_task_ui import Generator
-        self.jst_generator=Generator(self,self.followup.layout())
+        self.jst_generator=Generator(self,self.fulfillment.task_layout)
         self.final_list_btn=button('最终清单 / 改量',self.open_final_list)
         from stock_diagnosis_ui import open_diagnosis
         self.diagnosis_btn=button('缺货与资金诊断',lambda:open_diagnosis(self))
@@ -335,8 +335,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             self.home_console.entered()
         if index == 2 and (not hasattr(self, 'archive_heads') or getattr(self, 'archive_stale', False)) and not getattr(self, 'archive_query_pending', False):
             self.refresh_archive()
-        if index==3 and hasattr(self,'followup') and (not self.followup.records or getattr(self,'tracking_stale',False)):
-            self.tracking_stale=False;self.followup.query(keep_page=True)
+        if index == 3 and hasattr(self, 'fulfillment'):
+            self.fulfillment.entered()
         if index==4:self.parameter_scene.refresh()
 
     def refresh_archive(self):
@@ -410,6 +410,10 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         axdialog=getattr(self,'_aoxiang_dialog',None)
         if axdialog is not None:
             self._aoxiang_close_requested=True;axdialog.close();event.ignore();return
+        desk = getattr(self, 'fulfillment', None)
+        if desk and not desk.prepare_close():
+            event.ignore()
+            return
         axmanager=getattr(self,'aoxiang_workflows',None)
         if axmanager and not axmanager.prepare_close():event.ignore();return
         catalogmanager=getattr(self,'catalog_sessions',None)
@@ -436,7 +440,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             if generator:generator.timer.stop()
             if axmanager:axmanager.shutdown()
             self.archive_timer.stop();self.history_reader.shutdown()
-            self.followup.shutdown()
+            self.fulfillment.close_readers()
             self.summary_pending=None
             if self.summary_task:self.summary_task.wait()
         elif axmanager:

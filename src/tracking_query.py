@@ -16,6 +16,7 @@ class Query:
                         self.path.parent/'aoxiang/workflows.sqlite3')
         self.connections = {}
         self.result = None
+        self.projection = None
         self.counters = Counters()
 
     def close(self):
@@ -51,28 +52,55 @@ class Query:
         started = time.perf_counter()
         before = self.counters.process().get('read_bytes')
         metrics = {'snapshot_decodes': 0, 'header_orders': 0, 'reused': False}
-        key = {k: v for k, v in request.items() if k not in ('page', '_reuse_tracking_query')}
+        select_all = request.get('_fulfillment_selection', False)
+        key = {k: v for k, v in request.items()
+               if k not in ('page', '_reuse_tracking_query', '_fulfillment_selection', '_fulfillment_chosen')}
         version = self._version()
         checkpoint(cancel)
         if (request.get('_reuse_tracking_query') and version is not None and
                 self.result is not None and self.result[:2] == (key, version)):
-            result = daily_batch.page(self.path, request, self.result[2])
+            result = {**self.result[2], 'page': 0} if select_all else daily_batch.page(self.path, request, self.result[2])
             if version == self._version():
                 metrics['reused'] = True
             else:
                 version = self._version()
         if not metrics['reused']:
             self.result = None
+            projection = None
+            if request.get('_fulfillment'):
+                scope = tuple(key.get(k) for k in ('from', 'to', 'order_kind', 'platform_tracking'))
+                if version is not None and self.projection is not None and self.projection[:2] == (scope, version):
+                    projection = self.projection[2]
+                    metrics['projection_reused'] = True
+                else:
+                    self.projection = None
+                    projection = daily_batch.project(self.path, self.cache, {**key, 'search': ''}, cancel, progress, metrics=metrics)
             matched = daily_batch.read(self.path, self.cache, key, cancel, progress,
-                                       defer_page=True, metrics=metrics)
-            result = daily_batch.page(self.path, request, matched)
+                                       defer_page=True, metrics=metrics, projection=projection)
+            result = {**matched, 'page': 0} if select_all else daily_batch.page(self.path, request, matched)
             checkpoint(cancel)
             after = self._version()
             if version is not None and after is not None:
                 if version != after:
                     raise wr.Conflict('仓单作业状态在查询期间变化，请刷新')
                 self.result = (key, version, matched)
+                if projection is not None:
+                    self.projection = (scope, version, projection)
         checkpoint(cancel)
+        chosen = request.get('_fulfillment_chosen')
+        if chosen and not metrics['reused'] and result.get('purchase_scope') is None:
+            from contextlib import closing
+            from order_keys import warehouse_revision
+            from warehouse_execution import validate
+            invalid = []
+            with closing(wr.read_connection(self.path)) as db:
+                for head in chosen:
+                    checkpoint(cancel)
+                    try:
+                        validate(db, head)
+                    except ValueError:
+                        invalid.append(warehouse_revision(head))
+            result = {**result, 'invalid_selection': invalid}
         read = self.counters.process().get('read_bytes')
         metrics.update(seconds=round(time.perf_counter()-started, 6),
                        logical_read_bytes=None if before is None or read is None else read-before,

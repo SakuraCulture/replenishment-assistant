@@ -93,6 +93,7 @@ WINDOW_SMOKES = {
     '--final-filters-smoke': 'final_filters_smoke',
     '--layout-smoke': 'layout_smoke',
     '--home-console-smoke': 'home_console_smoke',
+    '--fulfillment-smoke': 'fulfillment_smoke',
     '--payment-matching-smoke': 'payment_matching_smoke',
     '--payment-shop-names-smoke': 'payment_shop_names_smoke',
     '--payment-reference-smoke': 'payment_reference_smoke',

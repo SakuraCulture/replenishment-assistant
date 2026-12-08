@@ -31,7 +31,6 @@ class JstUI(unittest.TestCase):
         w.query();request=self.reader_mock.call_args.args[0];self.assertEqual(request['kind'],'daily_batch');self.assertNotIn('lock',request)
     def test_progress_cards_route_selected_orders_or_overview_filters(self):
         import order_lifecycle
-        from PySide6.QtCore import QTimer
         w = self.win.followup
         w.start.setText('2026-11-11'); w.end.setText('2026-11-17')
         w.search.setText('门店T'); w.warehouse_filter.setCurrentText('山东仓')
@@ -42,16 +41,20 @@ class JstUI(unittest.TestCase):
             w.checked = {order_lifecycle.key(h):h for h in selected}
             for title, stage in routes.items():
                 with self.subTest(title=title, selected=bool(selected)):
-                    observed = []
-                    def inspect():
-                        dialog = self.app.activeModalWidget()
-                        panel = dialog.panel
-                        observed.append((dialog.stage, panel.fixed_scope, list(panel.checked.values()),
-                                         panel.start.text(), panel.end.text(), panel.search.text(), panel.warehouse_filter.currentText()))
-                        dialog.reject()
-                    QTimer.singleShot(15, inspect)
-                    w.cards[title].click()
-                    self.assertEqual(observed, [(stage, selected or None, selected, '2026-11-11','2026-11-17','门店T','山东仓')])
+                    desk = self.win.fulfillment
+                    desk.overview()
+                    if selected:
+                        w.open_stage(stage)
+                    else:
+                        desk.nav[stage].click()
+                    panel = desk.current
+                    self.assertEqual(desk.stage, stage)
+                    self.assertEqual(panel.fixed_scope, selected or None)
+                    self.assertEqual((panel.start.text(), panel.end.text(), panel.search.text(), panel.warehouse_filter.currentText()),
+                                     ('2026-11-11', '2026-11-17', '门店T', '山东仓'))
+                    self.assertEqual(panel.checked, {})
+                    self.assertEqual(panel.initial_selection, bool(selected))
+        self.win.fulfillment.overview()
         with patch.object(w,'open_stage') as opened:
             w.cards['已结束'].click()
             opened.assert_not_called()

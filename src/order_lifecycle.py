@@ -510,10 +510,10 @@ def snapshot_state(head,route,docs,legacy,*,shipment=None):
             'status':status,'next':next_stage,'note':note,'health':health,'flow_version':2 if route==flow.CURRENT else 1}
 
 
-def snapshot(path, head, progress=lambda _: None, cancel=None, db=None, *, order=None,as_of=None,_comparison=True):
+def snapshot(path, head, progress=lambda _: None, cancel=None, db=None, *, order=None,as_of=None,_comparison=True,fulfillment=False):
     if db is None:
         with closing(purchases.connect(path)) as connection:
-            connection.execute('BEGIN'); return snapshot(path, head, progress, cancel, connection, order=order,as_of=as_of,_comparison=_comparison)
+            connection.execute('BEGIN'); return snapshot(path, head, progress, cancel, connection, order=order,as_of=as_of,_comparison=_comparison,fulfillment=fulfillment)
     if order is None:
         from warehouse_execution import get_order
         order=get_order(repository(path),head,view='export')
@@ -541,16 +541,25 @@ def snapshot(path, head, progress=lambda _: None, cancel=None, db=None, *, order
             missing='；'.join([missing,*notes]).strip('；')
             rows.append([sku, name, *nums, *diffs, maps['payment'].get(sku, {}).get('amount'), maps['payment'].get(sku, {}).get('currency'), missing])
     shipment = read_shipments(db,[head['oid']],cancel).get(key(head)) if not as_of and docs['payment'] else None
-    return {'rows':rows,**snapshot_state(head,route,docs,legacy,shipment=shipment)}
+    view = {'rows':rows,**snapshot_state(head,route,docs,legacy,shipment=shipment)}
+    if fulfillment and order is not None:
+        from fulfillment_data import allocation_detail, detail_facts
+        view['fulfillment_facts'] = detail_facts(view, order['payload']['result']['rows'], eligible, cancel)
+        allocation, view['reduced_skus'] = allocation_detail(db, view, cancel)
+        if allocation:
+            view['fulfillment_facts']['allocation'] = allocation
+    return view
 
 
-def tracking_snapshot(path, head, progress=lambda _: None, cancel=None):
+def tracking_snapshot(path, head, progress=lambda _: None, cancel=None, *, fulfillment=False):
     """Current order detail uses the same receipt routing as the tracking list."""
-    view = snapshot(path, head, progress, cancel)
+    view = snapshot(path, head, progress, cancel, fulfillment=fulfillment)
     if not head.get('deleted') and head['revision'] == head.get('current_revision', head['revision']):
         from order_tracking_refs import apply_receipt_progress, read_purchases
         links, _ = read_purchases(path, [head], cancel)
         view['linked_purchase'] = apply_receipt_progress(view, links.get(head['number'], []))
+        if fulfillment and view['linked_purchase']:
+            view['fulfillment_facts'].setdefault('purchase', {}).update(source=view['linked_purchase'])
     return view
 
 HEADERS = ['商品编码', '商品名称', '门店推荐数（签发时）', '门店确认数', '付款单商品数量', '实际收货数', '确认−推荐', '付款−确认', '收货−付款', '付款实际金额（源单）', '币种', '资料说明']
