@@ -286,6 +286,9 @@ def install_review(host):
 
 
 def refresh_review(host):
+    if hasattr(host, 'daily_desk'):
+        host.daily_desk.review.filter()
+        return
     if not hasattr(host, 'review_filter'):
         return
     selected = (None, 'blocking', 'review', 'ready')[host.review_filter.currentIndex()]

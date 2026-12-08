@@ -7,12 +7,14 @@ from collections import Counter
 from datetime import datetime
 from decimal import Decimal,InvalidOperation
 from pathlib import Path
+from time import time
 from PySide6.QtCore import Qt,Signal,QThread,QStandardPaths,QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QWidget,QMainWindow,QVBoxLayout,QHBoxLayout,QLabel,QFrame,QPushButton,
     QFileDialog,QComboBox,QCheckBox,QDoubleSpinBox,QSpinBox,QTableWidget,QTableWidgetItem,QHeaderView,
     QLineEdit,QStackedWidget,QMessageBox,QDialog,QProgressBar,QAbstractItemView,QScrollArea,QListWidget,QApplication)
 from ui_controls import FileCard,SalesFiles,label,button
+from daily_tables import Cell, CheckValue, ChoiceValue, StoreGrid, TextValue
 from ui_tasks import BatchWorker,BackgroundJobs
 from ui_session import SessionWindow
 import result_semantics as semantics
@@ -47,7 +49,7 @@ class BatchWindow(WarehouseUi,SessionWindow):
         self.progress=QProgressBar();self.progress.setRange(0,0);self.progress.setMaximumWidth(160);bottom.addWidget(self.progress)
         self.cancel_btn=button('停止',self.cancel_work);bottom.addWidget(self.cancel_btn);version_label=label(f'应用 {DISPLAY_VERSION} · 模型 {MODEL_VERSION}','muted');version_label.setWordWrap(False);bottom.addWidget(version_label);v.addLayout(bottom)
         self.initializing=False;self.restore_master();self.update_controls()
-        self.store_table.verticalHeader().setDefaultSectionSize(56)
+        self.store_table.verticalHeader().setDefaultSectionSize(31)
         for table in [self.task_table,self.overview,self.file_report]:table.verticalHeader().setDefaultSectionSize(46)
         from display_settings import install
         install(self)
@@ -77,9 +79,11 @@ class BatchWindow(WarehouseUi,SessionWindow):
         maintenance_scroll=QScrollArea();maintenance_scroll.setWidgetResizable(True);maintenance_scroll.setFrameShape(QFrame.Shape.NoFrame);maintenance_scroll.setWidget(advanced);maintenance_scroll.setMaximumHeight(165);maintenance_scroll.hide();toggle.toggled.connect(maintenance_scroll.setVisible);v.addWidget(maintenance_scroll)
         advanced_row=QHBoxLayout();advanced_row.addWidget(button('批量编辑本次完整参数',self.bulk_parameters));advanced_row.addWidget(button('管理参数方案',self.show_parameters));av.addLayout(advanced_row)
         av.addWidget(label('当前表格的“参数”可逐店查看实际值。默认参数与预案在顶部“参数设置”维护；保存默认不会暗中修改本次作业。','muted'))
-        self.store_table=QTableWidget(0,9);self.store_table.setHorizontalHeaderLabels(['选择','门店','数据检查','主仓','从仓','预算方式','本次预算（元）','参数','配置提示']);self.store_table.verticalHeader().hide();self.store_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers);self.store_table.setAlternatingRowColors(True)
-        for i,w in enumerate([50,235,165,140,140,140,145,110,190]):self.store_table.setColumnWidth(i,w)
-        self.store_table.horizontalHeader().setSectionResizeMode(8,QHeaderView.ResizeMode.Stretch);v.addWidget(self.store_table,1)
+        self.store_table = StoreGrid(self)
+        for i, width in enumerate((39, 147, 78, 79, 79, 91, 96, 112, 115, 99, 76, 88, 122, 103)):
+            self.store_table.setColumnWidth(i, width)
+        v.addWidget(self.store_table, 1)
+        self.store_table.doubleClicked.connect(self.open_store_cell)
         options=QHBoxLayout();self.exception=QCheckBox('启用已验收的一箱例外');self.exception.setChecked(True);self.exception.toggled.connect(self.mark_dirty);options.addWidget(self.exception);options.addStretch()
         options.addWidget(label('同时计算门店数（有空位自动继续下一店）'));self.concurrency=QSpinBox();self.concurrency.setRange(1,4);self.concurrency.setValue(2);options.addWidget(self.concurrency);v.addLayout(options)
         self.selection_note=label('请先导入数据。','muted');v.addWidget(self.selection_note)
@@ -147,7 +151,7 @@ class BatchWindow(WarehouseUi,SessionWindow):
         except Exception as exc:self.status.setText('读取完成；资料路径未保存：'+str(exc));return
         self.status.setText('检查完成。处理冲突后，进入门店与预算设置。');self.update_controls()
     def populate_stores(self):
-        self.initializing=True;self.store_widgets={};self.store_table.setRowCount(len(self.loaded['stores']))
+        self.initializing=True;self.store_table.setRowCount(0);self.store_widgets={}
         try:budgets=self.repository.budgets()
         except Exception as exc:budgets={};self.status.setText('历史预算无效，请重新填写：'+str(exc))
         try:routes=self.catalog_repository.routes()
@@ -157,20 +161,44 @@ class BatchWindow(WarehouseUi,SessionWindow):
             local={s:pair[1] for s,pair in self.loaded['row_counts'].items()}
         else:
             counts=Counter(d['B'] for d,m in self.loaded['normalized']);local=Counter(d['B'] for d,m in self.loaded['normalized'] if d['_source']=='地采商品')
-        for i,(s,name) in enumerate(self.loaded['stores'].items()):
-            blocked=self.loaded['blocked'].get(s,0);check=QCheckBox();check.setChecked(not blocked);check.setEnabled(not blocked);check.toggled.connect(self.selection_changed);self.store_table.setCellWidget(i,0,check)
-            self.store_table.setItem(i,1,QTableWidgetItem(name+'\n'+s));self.store_table.setItem(i,2,QTableWidgetItem(f'{blocked} 组冲突待处理' if blocked else f'{counts[s]} 行 · 地采 {local[s]}'))
-            mode=QComboBox();mode.addItems(['请选择预算方式','不限预算','限额补货']);amount=QLineEdit();amount.setPlaceholderText('限额时必填，0表示不补')
-            saved=budgets.get(s)
-            if saved:mode.setCurrentIndex(2 if saved['enabled'] else 1);amount.setText(f"{saved['amount']:.2f}")
-            amount.setEnabled(mode.currentIndex()==2)
-            self.store_table.setCellWidget(i,5,mode);self.store_table.setCellWidget(i,6,amount)
-            p=button('编辑参数',lambda checked=False,code=s:self.edit_parameters([code]));cell=QWidget();pv=QVBoxLayout(cell);pv.setContentsMargins(3,3,3,3);pv.setSpacing(2);state_label=label('');state_label.setWordWrap(False);pv.addWidget(state_label);pr=QHBoxLayout();pr.addWidget(p);pr.addWidget(button('查看生效参数',lambda checked=False,code=s:self.view_parameters(code)));pv.addLayout(pr);self.store_table.setCellWidget(i,7,cell);self.store_table.setRowHeight(i,72)
-            self.store_table.setItem(i,8,QTableWidgetItem('沿用上次预算' if saved else '请选择预算方式'))
-            self.store_widgets[s]={'row':i,'check':check,'mode':mode,'amount':amount,'params':p,'param_status':state_label,'saved':bool(saved)}
-            self.install_route_widgets(s,i,routes)
-            mode.currentIndexChanged.connect(lambda value,code=s:self.budget_changed(code));amount.textChanged.connect(lambda value,code=s:self.budget_changed(code))
-        self.initializing=False;self.selection_changed()
+        for i, (code, name) in enumerate(self.loaded['stores'].items()):
+            blocked = self.loaded['blocked'].get(code, 0)
+            check = CheckValue(not blocked, not blocked)
+            mode = ChoiceValue(tuple((title, j) for j, title in enumerate(('未设置', '不限预算', '限额补货'))))
+            amount = TextValue()
+            saved = budgets.get(code)
+            if saved:
+                mode.setCurrentIndex(2 if saved['enabled'] else 1)
+                amount.setText(f"{saved['amount']:.2f}")
+            amount.setEnabled(mode.currentIndex() == 2)
+            self.store_widgets[code] = {'row': i, 'check': check, 'mode': mode, 'amount': amount,
+                'params': TextValue(), 'param_status': TextValue(), 'saved': bool(saved), 'name': name,
+                'rows': counts.get(code, 0), 'local': local.get(code, 0), 'blocked': blocked}
+            self.install_route_widgets(code, routes)
+            check.toggled.connect(lambda _, c=code: self.store_selection_changed(c))
+            mode.currentIndexChanged.connect(lambda _, c=code: self.budget_changed(c))
+            amount.textChanged.connect(lambda _, c=code: self.budget_changed(c))
+        self.initializing = False
+        self.selection_changed()
+
+    def open_store_cell(self, index):
+        if index.column() in (1, 7):
+            code = self.store_table.key(index)
+            if code:
+                view = getattr(self, 'view_parameters', None)
+                (view or (lambda key: self.edit_parameters([key])))(code)
+
+    def store_selection_changed(self, code):
+        if self.initializing:
+            return
+        # Parameters are unchanged by selecting a row. Selection uses the most
+        # recent validation; the real calculation validates again at dispatch.
+        self._selection_only = True
+        try:
+            self.selection_changed()
+        finally:
+            self._selection_only = False
+
     def selected_store(self):return self.current_store
     def selected_codes(self):return [s for s,w in self.store_widgets.items() if w['check'].isChecked()]
     def selected_settings(self,s):
@@ -187,38 +215,109 @@ class BatchWindow(WarehouseUi,SessionWindow):
         return self.default_by_store.get(s,{})
     def budget_changed(self,s):
         if self.initializing:return
-        w=self.store_widgets[s];w['amount'].setEnabled(w['mode'].currentIndex()==2);w['saved']=False;self.invalidate([s]);self.selection_changed()
-    def selection_changed(self,*args):
-        if self.initializing:return
-        selected=self.selected_codes();total=0;limited=unlimited=invalid=0
-        for s,w in self.store_widgets.items():
+        w=self.store_widgets[s];w['amount'].setEnabled(w['mode'].currentIndex()==2);w['saved']=False;self.invalidate([s])
+        if hasattr(self,'refresh_parameter_label'):
+            self.refresh_parameter_label(s)
+        self.selection_changed(changed={s})
+    def selection_changed(self, *args, changed=None):
+        if self.initializing:
+            return
+        for code, entry in self.store_widgets.items():
+            if 'invalid' in entry and (getattr(self, '_selection_only', False) or changed is not None and code not in changed):
+                continue
             try:
-                settings=self.selected_settings(s);b=settings['budget'];message='本店本次不安排补货' if b==0 else '沿用上次预算' if w['saved'] else '设置就绪'
-                if s in selected:
-                    if b is None:unlimited+=1
-                    else:limited+=1;total+=b
+                settings = self.selected_settings(code)
+                budget = settings['budget']
+                entry.update(invalid=bool(entry['blocked']), budget=budget,
+                    message=f"{entry['blocked']} 组冲突待处理" if entry['blocked'] else
+                    '零预算 · 不安排' if budget == 0 else '设置就绪')
             except ValueError as exc:
-                message=str(exc)
-                if s in selected:invalid+=1
-            self.store_table.item(w['row'],8).setText(message)
-        hidden=sum(self.store_table.isRowHidden(self.store_widgets[s]['row']) for s in selected)
-        self.selection_note.setText(f'筛选外隐藏已选 {hidden} 家 · 已选 {len(selected)} 家｜限额 {limited} 家，预算合计 ¥{total:,.2f}｜不限预算 {unlimited} 家｜需补设置 {invalid} 家\n预算合计仅统计限额门店；未选门店不参与本次计算。')
-        self.ready=bool(selected) and not invalid and not self.input_dirty
-        self.calculate_btn.setText(f'开始计算 {len(selected)} 家门店');self.update_controls()
-    def select_all(self,on,visible_only=False):
-        for w in self.store_widgets.values():
-            if w['check'].isEnabled() and (not visible_only or not self.store_table.isRowHidden(w['row'])):w['check'].setChecked(on)
+                entry.update(invalid=True, budget=None, message=str(exc))
+        self.refresh_store_rows()
+        self.refresh_store_scope()
+
+    def refresh_store_rows(self):
+        if not hasattr(self, 'store_table'):
+            return
+        rows = {}
+        for code, entry in self.store_widgets.items():
+            checked, invalid = entry['check'].isChecked(), entry.get('invalid', False)
+            preset = getattr(self, 'store_presets', {}).get(code) or {}
+            primary, secondary = entry['primary'].currentData(), entry['secondary'].currentData()
+            source = preset.get('parameter_source') or {}
+            mode = entry['mode'].currentIndex()
+            raw = entry['amount'].text()
+            money = entry.get('budget') if not invalid else None
+            amount_text = raw if raw and mode == 2 else '—'
+            if money == 0 and mode == 2:
+                amount_text = '¥0.00'
+            elif money is not None and mode == 2:
+                amount_text = f'¥{money:,.2f}'
+            status = entry.get('message', '待检查')
+            plan = preset.get('name', '标准补货')
+            param_tip = entry['param_status'].toolTip()
+            overridden = bool(preset.get('base_config') and preset.get('config') != preset['base_config'])
+            status_text = entry['param_status'].text()
+            origin = ('历史快照' if getattr(self, 'readonly', False) or '· 历史快照' in status_text else
+                      source.get('kind') or ('门店默认' if '· 已保存默认' in status_text else '本次配置'))
+            rows[code] = (Cell('', int(checked)), Cell(entry['name'], tip=f"{entry['name']} · {code}"),
+                Cell(f"{entry['rows']:,}", entry['rows']),
+                Cell(primary or entry['primary'].currentText(), tip=entry['primary'].currentText()),
+                Cell(secondary or entry['secondary'].currentText(), tip=entry['secondary'].currentText()),
+                entry['mode'].currentText(), Cell(amount_text, float(money) if money is not None else None),
+                Cell(plan, tip=param_tip), Cell(status, tone='review' if invalid else 'ready'), code,
+                Cell(f"{entry['local']:,}", entry['local']), '双仓' if primary and secondary else '单仓' if primary else '—',
+                Cell(origin, tip=param_tip), '本次调整' if overridden else '—')
+        self.store_table.refresh(rows)
+
+    def refresh_store_scope(self, *, update_controls=True):
+        desk = getattr(self, 'daily_desk', None)
+        if desk is not None:
+            desk.filter_stores()
+        else:
+            text = self.store_search.text().strip().casefold()
+            keys = {code for code, row in self.store_widgets.items()
+                    if text in (code+' '+row['name']).casefold()
+                    and (not self.only_issues.isChecked() or row.get('invalid'))}
+            self.store_table.proxy.filter_keys(keys)
+        chosen = self.selected_codes()
+        rows = [self.store_widgets[c] for c in chosen]
+        valid = [w for w in rows if not w.get('invalid')]
+        limited = [w['budget'] for w in valid if w.get('budget') is not None]
+        hidden = len(set(chosen) - set(self.store_table.visible_keys()))
+        self.store_scope = {'selected': len(chosen), 'limited': len(limited), 'unlimited': len(valid)-len(limited),
+                            'invalid': len(rows)-len(valid), 'total': sum(limited), 'hidden': hidden}
+        self.selection_note.setText(
+            f"已选 {len(chosen)} 家 · 筛选外 {hidden} 家 · 限额 {len(limited)} 家 ¥{sum(limited):,.2f} · "
+            f"不限 {len(valid)-len(limited)} 家 · 配置待处理 {len(rows)-len(valid)} 家")
+        self.ready = bool(chosen) and len(rows) == len(valid) and not self.input_dirty
+        self.calculate_btn.setText(f'开始计算 {len(chosen)} 家')
+        if update_controls:
+            self.update_controls()
+
+    def select_all(self, on, visible_only=False):
+        keys = set(self.store_table.visible_keys()) if visible_only else self.store_widgets
+        previous = self.initializing
+        self.initializing = True
+        try:
+            for code in keys:
+                check = self.store_widgets[code]['check']
+                if check.isEnabled():
+                    check.setChecked(on)
+        finally:
+            self.initializing = previous
+        self.store_selection_changed(None)
+
     def show_selected_stores(self):
         from interaction_ui import show_rows
-        show_rows(self,'本次已选门店',['门店编码','门店名称','当前是否隐藏'],[[s,self.loaded['stores'][s],'是' if self.store_table.isRowHidden(self.store_widgets[s]['row']) else '否'] for s in self.selected_codes()])
-    def filter_stores(self,*args):
-        text=self.store_search.text().strip().lower()
-        for s,w in self.store_widgets.items():
-            invalid=bool(self.loaded['blocked'].get(s))
-            try:self.selected_settings(s)
-            except ValueError:invalid=True
-            self.store_table.setRowHidden(w['row'],text not in (s+' '+self.loaded['stores'][s]).lower() or (self.only_issues.isChecked() and not invalid))
-        self.selection_changed()
+        visible = set(self.store_table.visible_keys())
+        show_rows(self, '本次已选门店', ['门店编码','门店名称','当前是否隐藏'],
+                  [[code, self.store_widgets[code]['name'], '否' if code in visible else '是']
+                   for code in self.selected_codes()])
+
+    def filter_stores(self, *args):
+        self.refresh_store_scope(update_controls=False)
+
     def bulk_budget(self):
         codes=self.selected_codes()
         if not codes:QMessageBox.information(self,'先选择门店','请先勾选需要设置的门店。');return
@@ -329,7 +428,10 @@ class BatchWindow(WarehouseUi,SessionWindow):
             from app_defaults import WAREHOUSES
             self.__dict__.setdefault('warehouse_deletion_generations',{}).update(read_warehouse_epochs(self.work_repository.path,self.job_day,{s:WAREHOUSES for s in jobs}))
         for s,settings in jobs.items():
-            self.states[s].update(state='排队中',error='');self.results.pop(s,None)
+            self.states[s].update(state='排队中',error='')
+            self.states[s].pop('started_at', None)
+            self.states[s].pop('finished_at', None)
+            self.results.pop(s,None)
             if s==self.current_store:self.dirty=True;self.result=None
             try:
                 if not getattr(self,'explicit_defaults',False):
@@ -342,12 +444,22 @@ class BatchWindow(WarehouseUi,SessionWindow):
         worker.changed.connect(self.task_changed);worker.failed.connect(self.batch_failed);worker.finished.connect(self.job_finished)
         self.pages.setCurrentIndex(2);self.refresh_tables();self.update_controls();worker.start()
     def task_changed(self,store,state,result,error):
-        self.states[store].update(state=state,error=error)
-        if result:self.results[store]=result
+        task = self.states[store]
+        previous = task['state']
+        task.update(state=state,error=error)
+        if state == '计算中' and previous != state:
+            task['started_at'] = time()
+        if state in ('已完成', '计算失败', '已停止'):
+            task['finished_at'] = time()
+        if result:
+            self.results[store] = result
+            timings = result.get('task', {})
+            if timings.get('started') and timings.get('finished'):
+                task.update(started_at=timings['started'], finished_at=timings['finished'])
         self.refresh_tables();self.update_controls()
     def batch_failed(self,error):
         for s,state in self.states.items():
-            if state['state'] in {'排队中','计算中'}:state.update(state='计算失败',error=error)
+            if state['state'] in {'排队中','计算中'}:state.update(state='计算失败',error=error,finished_at=time())
         self.status.setText('批次遇到问题，已完成结果保留：'+error);self.refresh_tables()
     def retry_failed(self):self.retry_stores([s for s,state in self.states.items() if state['state']=='计算失败'])
     def retry_stores(self,codes):
@@ -380,15 +492,24 @@ class BatchWindow(WarehouseUi,SessionWindow):
         if isinstance(self.worker,BatchWorker) and self.worker.cancel.is_set():
             self.run_note.setText(f"停止请求已收到：不再启动新门店，等待正在运行的 {counts['计算中']} 家完成。已完成结果保留；请勿强制结束进程。")
         self.run_progress.setRange(0,max(task_total,1));self.run_progress.setValue(sum(counts[k] for k in ['已完成','计算失败','已停止']))
-        keys=list(self.states);finished=sum(s['state']=='已完成' for s in self.states.values());total=len(keys);self.task_table.setRowCount(task_total)
-        for i,s in enumerate(self.run_codes):
-            state=self.states[s];r=fields_for(self.results,s) if state['state']=='已完成' else None
-            for j,val in enumerate([state['name'],state['state'],f"¥{r['summary']['amount']:,.2f}" if r else '—',state['error']]):self.task_table.setItem(i,j,QTableWidgetItem(val))
-            if state['state'] in ('计算失败','已停止'):
-                b=button('重跑此任务',lambda checked=False,code=s:self.retry_stores([code]));b.setEnabled(s not in getattr(self,'_queued_retries',[]) and not self.input_dirty and not (self.worker and self.worker.cancel.is_set()));self.task_table.setCellWidget(i,4,b)
-            else:self.task_table.removeCellWidget(i,4)
+        desk = getattr(self,'daily_desk',None)
+        review = desk.review if desk is not None else None
+        selected_key = review.selected_key() if review is not None else None
+        keys=list(self.states);finished=sum(s['state']=='已完成' for s in self.states.values());total=len(keys)
+        if desk is None:
+            self.task_table.setRowCount(task_total)
+            for i,s in enumerate(self.run_codes):
+                state=self.states[s];r=fields_for(self.results,s) if state['state']=='已完成' else None
+                for j,val in enumerate([state['name'],state['state'],f"¥{r['summary']['amount']:,.2f}" if r else '—',state['error']]):self.task_table.setItem(i,j,QTableWidgetItem(val))
+                if state['state'] in ('计算失败','已停止'):
+                    b=button('重跑此任务',lambda checked=False,code=s:self.retry_stores([code]));b.setEnabled(s not in getattr(self,'_queued_retries',[]) and not self.input_dirty and not (self.worker and self.worker.cancel.is_set()));self.task_table.setCellWidget(i,4,b)
+                else:self.task_table.removeCellWidget(i,4)
         results={s:fields_for(self.results,s) for s in keys if self.states[s]['state']=='已完成'}
-        self.overview_codes=sorted(keys,key=lambda s:(0 if self.states[s]['state'] in {'计算失败','待重算'} else 1 if (results.get(s) or {}).get('summary',{}).get('holding_gaps',0) else 2,s));self.overview.setRowCount(len(keys))
+        if review is not None:
+            self.overview_codes = review.order_codes(keys, results)
+        else:
+            self.overview_codes=sorted(keys,key=lambda s:(0 if self.states[s]['state'] in {'计算失败','待重算'} else 1 if (results.get(s) or {}).get('summary',{}).get('holding_gaps',0) else 2,s))
+        self.overview.setRowCount(len(keys))
         totals=[0,0,0];unpriced=0;review_totals=[]
         self._risk_counts={s:v for s,v in getattr(self,'_risk_counts',{}).items() if results.get(s) is v[0]}
         for i,s in enumerate(self.overview_codes):
@@ -396,7 +517,10 @@ class BatchWindow(WarehouseUi,SessionWindow):
             if r:
                 a=r['summary'];b=r['budget'];gap=round(a['candidate_amount']-a['amount'],2);totals=[totals[0]+a['candidate_amount'],totals[1]+a['amount'],totals[2]+gap];unpriced+=a['unpriced']
                 values=[state['name'],state['state'],semantics.fmt(b['limit']) if b['enabled'] else '不限预算',semantics.fmt(a['candidate_amount']),semantics.fmt(a['amount']),semantics.fmt(a['must_amount']),semantics.fmt(a['amount']-a['must_amount']),semantics.fmt(gap),semantics.fmt(b.get('remaining')),str(a['holding_gaps']),f"{a['local']} / {a['excluded']}",state['error'] or f"待核 {a['issues']}；补货未计价 {a['unpriced']}"]
-                if head is not None:
+                if review is not None:
+                    metrics = review.projection(s, r)
+                    risks = head['risk_count'] if head is not None else metrics['risk'] if metrics else 0
+                elif head is not None:
                     risks=head['risk_count']
                 else:
                     cache=self._risk_counts
@@ -406,22 +530,43 @@ class BatchWindow(WarehouseUi,SessionWindow):
                 over=b.get('overrun',{})
                 if over.get('amount',0)>0:values[-1]+=f"；有限超支 {over['amount']:.2f} 元（商品 {over['sku']}）";values[8]=f"超 {over['amount']:.2f}"
             else:values=[state['name'],state['state']]+['—']*9+[state['error']]
+            money = None
             if r:
-                money=review_amounts.from_head(head) if head is not None else review_amounts.cached(self,r)
+                if head is not None:
+                    money = review_amounts.from_head(head)
+                elif review is None:
+                    money = review_amounts.cached(self,r)
+                elif metrics is not None:
+                    money = metrics['money']
+            if money is not None:
                 review_totals.append(money)
                 values += [review_amounts.amount_text(money,'manual')+'\n'+review_amounts.delta_text(money),review_amounts.amount_text(money,'new')]
-            else:values += ['—','—']
-            for j,val in enumerate(values):self.overview.setItem(i,j,QTableWidgetItem(val));self.overview.item(i,j).setToolTip(s+'\n'+str(val))
-            if r:
+            else:
+                values += ['—','—']
+            for j,val in enumerate(values):
+                item = self.overview.item(i,j)
+                if item is None:
+                    item = QTableWidgetItem()
+                    self.overview.setItem(i,j,item)
+                if item.text()!=val:
+                    item.setText(val)
+                item.setToolTip(s+'\n'+str(val))
+            if money is not None:
                 for j,key,help_text in [(12,'manual',review_amounts.MANUAL_HELP),(13,'new',review_amounts.NEW_HELP)]:
                     self.overview.item(i,j).setToolTip(s+'\n'+values[j]+'\n'+review_amounts.count_text(money,key)+'\n'+help_text+'\n点击查看对应商品（包括改为0和未安排的新品）。')
         for widget,value in zip(self.metrics,totals):widget.setText(f'{value:,.2f}' if finished else '—')
         self.review_amounts.set_summary(review_amounts.combine(review_totals) if review_totals else None)
         self.overview_note.setText(f'有效完成 {finished} / {total} 家。'+('部分完成，未完成或过期门店不计入合计。' if finished<total else '全部门店结果就绪。')+f' 补货未计价 {unpriced} 款。')
-        from business_flow_ui import refresh_review
-        refresh_review(self)
+        if review is not None:
+            review.render(results, review_totals, totals, finished, selected_key)
+        else:
+            from business_flow_ui import refresh_review
+            refresh_review(self)
     def open_overview(self,row,column):
-        s=self.overview_codes[row]
+        if 0 <= row < len(self.overview_codes) and column != 14:
+            self.open_overview_store(self.overview_codes[row], column)
+
+    def open_overview_store(self,s,column):
         if s not in self.results:
             self.status.setText(self.states[s]['error'] or '该店尚无结果，请先计算。');return
         self.current_store=s
@@ -433,6 +578,7 @@ class BatchWindow(WarehouseUi,SessionWindow):
         self.mode.setCurrentText(modes.get(column,'建议补货'));self.pages.setCurrentIndex(4);self.update_controls()
     def navigate(self,index):
         self.pages.setCurrentIndex(index)
+        if hasattr(self,'daily_desk'):return
         for i,b in enumerate(self.nav):b.setStyleSheet('font-weight:600;border:2px solid #176C63;' if i==index else '')
     def update_controls(self):
         if not hasattr(self,'cancel_btn'):return
@@ -448,7 +594,7 @@ class BatchWindow(WarehouseUi,SessionWindow):
         can_export=self.result is not None and not self.dirty and not busy;self.export_all.setEnabled(can_export);self.export_filtered.setEnabled(can_export)
         stopping=bool(batch and self.worker.cancel.is_set())
         self.stop_btn.setEnabled(batch and not stopping);self.stop_btn.setText('等待运行中门店结束…' if stopping else '停止剩余任务');self.retry_btn.setText(f"重试本批失败门店（{sum(s['state']=='计算失败' for s in self.states.values())}家）");self.retry_btn.setEnabled(not busy and not self.input_dirty and any(s['state']=='计算失败' for s in self.states.values()))
-        self.cancel_btn.setVisible(busy);self.cancel_btn.setText('停止剩余任务' if batch else '取消');self.progress.setVisible(busy and not batch)
+        self.cancel_btn.setVisible(busy and not (batch and hasattr(self,'daily_desk') and self.pages.currentIndex()==2));self.cancel_btn.setText('停止剩余任务' if batch else '取消');self.progress.setVisible(busy and not batch)
         self.cancel_btn.setEnabled(not stopping)
     def export_dialog(self):
         dialog=QDialog(self);dialog.setWindowTitle('导出本次补货结果');dialog.resize(660,520);v=QVBoxLayout(dialog);v.addWidget(label('勾选导出范围；未完成门店保留状态，只有有效结果生成补货明细。','muted'))

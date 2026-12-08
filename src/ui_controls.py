@@ -36,6 +36,14 @@ QPushButton#consoleNavigationItem[compact="true"] {text-align:center;}
 QPushButton#consoleNavigationItem:hover, QPushButton#consoleNavigationItem:focus {background:#F4F9F8;border-color:#8FB5AE;}
 QPushButton#consoleNavigationItem[current="true"] {background:#CDE5E0;border-color:#A7CAC1;color:#12655C;font-weight:600;}
 QWidget#supplyPlanContents {background:#F3F6F7;}
+QListWidget#dailyGroups::item {padding:4px 6px;}
+QFrame#dailyFooter {background:#E7EFEE;border:1px solid #D2E1E0;border-radius:6px;}
+QLabel#dailyNumber {font-size:17pt;font-weight:650;color:#174C48;}
+QPushButton#dailyStep {text-align:center;padding:4px 6px;min-height:27px;}
+QPushButton#dailyStep[current="true"] {background:#DDEDE9;border-color:#619C94;color:#12534C;font-weight:650;}
+QToolButton#dailyMenu {background:#FFFFFF;border:1px solid #C9DCDE;border-radius:5px;padding:4px 8px;}
+QToolButton#dailyMenu:hover,QToolButton#dailyMenu:checked {background:#E2F0EE;border-color:#8CB8B2;}
+QToolButton#dailyMenu:disabled {color:#849799;}
 QFrame#consolePanel {background:#FFFFFF;border:1px solid #D9E5E6;border-radius:8px;}
 QLabel#consoleTitle {font-size:21pt;font-weight:600;color:#153C43;}
 QLabel#consoleHeading {font-size:13pt;font-weight:600;color:#153C43;}

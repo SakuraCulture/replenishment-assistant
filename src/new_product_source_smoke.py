@@ -216,7 +216,12 @@ def start_smoke(app, win, args):
         click(win.nav[2])
         check(all(win.states[s]['state']=='已停止' for s in STORES),'重开后原批仍有三店可续作')
         for store in STORES:
-            i=win.run_codes.index(store);click(win.task_table.cellWidget(i,4))
+            desk=getattr(win,'daily_desk',None)
+            if desk:
+                wait(lambda:store in desk.execution.table.source.values, '执行表保留失败门店')
+                desk.execution.table.focus_key(store);click(desk.execution.once)
+            else:
+                i=win.run_codes.index(store);click(win.task_table.cellWidget(i,4))
             wait(lambda:win.worker is None and win.states[store]['state']=='已完成','原批重跑 '+store)
         restored=capture('草稿重开重跑')
         check(all(restored[s]['context']==original['contexts'][s] for s in STORES),

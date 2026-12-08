@@ -34,6 +34,8 @@ def signing_available(host,action,*,new_signature):
 
 
 def invalidate_home(host, *, signed):
+    if signed and hasattr(host, 'daily_desk'):
+        host.daily_desk.review.invalidate()
     tasks = getattr(host, 'home_tasks', None)
     if tasks is not None:
         tasks.invalidate()
@@ -178,6 +180,9 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         v.setContentsMargins(0, 0, 0, 0)
         v.addLayout(body, 1)
         self.browser_status.bind_console(self.home_console)
+        from daily_desk import DailyDesk
+        self.daily_desk = DailyDesk(self, work)
+        self.daily_desk.schedule()
         self.navigation.buttons['home'].setFocus()
         QTimer.singleShot(0, self.home_console.entered)
 
@@ -291,6 +296,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
     def open_holiday_scenes(self):
         from holiday_scene_ui import open_scenes
         open_scenes(self)
+        if hasattr(self, 'daily_desk'):
+            self.daily_desk.review.invalidate()
 
     def review_holiday_scenes(self):
         from holiday_scene_ui import show_results
@@ -322,6 +329,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
 
     def show_section(self,index):
         self.sections.setCurrentIndex(index)
+        if index == 1 and hasattr(self, 'daily_desk'):
+            self.daily_desk.schedule()
         if index == 0 and hasattr(self, 'home_console'):
             self.home_console.entered()
         if index == 2 and (not hasattr(self, 'archive_heads') or getattr(self, 'archive_stale', False)) and not getattr(self, 'archive_query_pending', False):
@@ -418,6 +427,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             # Otherwise an idle generator can start a thread after close, just
             # before its parent window is destroyed.
             self.closing=True
+            if hasattr(self, 'daily_desk'):
+                self.daily_desk.close()
             if hasattr(self, 'home_console'):
                 self.home_console.prepare_close()
                 self.home_tasks.reader.shutdown()
@@ -454,6 +465,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         super().update_controls()
         for name in ['aoxiang_setup_btn','aoxiang_fetch_btn','catalog_sync_btn']:
             if hasattr(self,name):getattr(self,name).setEnabled(not self.worker and not self.readonly and not self.closing)
+        if hasattr(self, 'daily_desk'):
+            self.daily_desk.schedule()
         if not hasattr(self,'issue_btn'):return
         ready=not self.worker and not self.readonly and not self.input_dirty
         if hasattr(self,'focus_import_btn'):
@@ -631,11 +644,14 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
                 if cell:cell.setText('有签发前调整待核对；请打开最终清单')
         if pending and hasattr(self,'overview_note'):self.overview_note.setText(self.overview_note.text()+f' · {len(pending)}店有最终调整待核对，不能直接签发。')
 
-    def confirm_normal(self):
+        if hasattr(self, 'daily_desk'):
+            self.daily_desk.schedule()
+
+    def confirm_normal(self, *, initial=None):
         if not signing_available(self,'签发',new_signature=True):return
         signing_feedback(self,'正在选择本次签发门店…')
         from interaction_ui import choose_stores
-        codes=choose_stores(self,'选择本轮执行门店与仓',self.states,self.selected_codes(),execution=True)
+        codes=choose_stores(self,'选择本轮执行门店与仓',self.states,self.selected_codes() if initial is None else initial,execution=True)
         if not codes:signing_feedback(self,'本次未发起签发：已取消选择门店，或尚未选择有效完成门店。');return
         from signing_guidance import require_applied
         if not require_applied(self,codes):signing_feedback(self,'本次未发起签发：请完成最终清单核对并应用，再重新点击签发。');return

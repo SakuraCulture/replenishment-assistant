@@ -11,6 +11,12 @@ from version_info import diagnostic
 from xlsx_exports import write_sheet,export_batch
 from data_contracts import InputBatch,StoreSettings,CalculationResult
 
+class NoReadableSales(ValueError):
+    def __init__(self, message, files):
+        super().__init__(message)
+        self.files = files
+
+
 def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None):
     paths=list(dict.fromkeys(str(Path(p).resolve()) for p in paths))
     catalogs=(products if checked is not None else copy.deepcopy(products)) if isinstance(products,dict) else None
@@ -38,7 +44,7 @@ def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None):
         for h in item['headers']:
             if h not in headers:headers.append(h)
         hashes[path]=item['hash']
-    if not groups:raise ValueError('没有可读取的补货建议：\n'+'\n'.join(Path(f['path']).name+'：'+f['error'] for f in files))
+    if not groups:raise NoReadableSales('没有可读取的补货建议：\n'+'\n'.join(Path(f['path']).name+'：'+f['error'] for f in files),files)
     duplicates=0;conflicts=[];selected=[]
     for (store,sku),records in groups.items():
         variants=[];seen=set()

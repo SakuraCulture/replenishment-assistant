@@ -1,5 +1,6 @@
 """Independent file checking and bounded, ordered spawn scheduling. No Qt/config writes."""
 from __future__ import annotations
+from datetime import date, datetime
 import copy,multiprocessing
 from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor,wait,FIRST_COMPLETED
@@ -30,7 +31,7 @@ def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None):
         if before!=engine.adapter.digest(Path(path)):raise ValueError('读取期间文件变化，请保存后重试。')
         ambiguous=set(sf.values()) & set(info['duplicate_unused_headers'])
         if ambiguous:raise ValueError('已映射表头重复：'+ '、'.join(sorted(ambiguous)))
-        staged=[];names={}
+        staged=[];names={};verified={}
         for raw in rows:
             code=code_for(raw)
             sku,sku_error=engine.adapter.identifier(raw.get(sf['sku']))
@@ -41,10 +42,26 @@ def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None):
             key=(code,sku if not sku_error else f"待核:{path}:{raw['_row']}")
             staged.append((key,{'values':values,'path':path,'sheet':sheet,'row':raw['_row']}))
             names.setdefault(code,str(raw.get(sf['store_name']) or code))
+            proof = verified.setdefault(code, {'rows':0, 'days':set()})
+            proof['rows'] += 1
+            for field in ('资料日期','数据日期','统计日期','业务日期'):
+                stated = raw.get(field)
+                if isinstance(stated, datetime):
+                    stated = stated.date()
+                if isinstance(stated, date):
+                    proof['days'].add(stated.isoformat())
+                elif isinstance(stated, str):
+                    try:
+                        proof['days'].add(date.fromisoformat(stated.strip()).isoformat())
+                    except ValueError:
+                        pass
         if not staged:raise ValueError('文件没有商品记录。')
         report.update(rows=sum(counts.values()) if store is not None else len(staged),
                       stores=len(counts) if store is not None else len(names))
-        if store is not None:report['rows_by_store']=counts
+        report['verified_stores'] = {code: {'rows': proof['rows'], 'days': sorted(proof['days'])}
+                                     for code, proof in verified.items()}
+        if store is not None:
+            report.update(rows_by_store=counts, source='翱象采集')
         return {'index':index,'report':report,'staged':staged,'names':names,'headers':sorted(heads|{'基础单位'}),'hash':before}
     except Cancelled:raise
     except Exception as exc:

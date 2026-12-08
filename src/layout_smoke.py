@@ -1,7 +1,7 @@
 """Isolated native layout and real sign-entry walkthrough; no live platforms."""
 import copy,json,time,traceback
 from pathlib import Path
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog,QMessageBox,QCheckBox,QPushButton
 from version_info import diagnostic,MODEL_VERSION
@@ -64,7 +64,7 @@ def start_smoke(app,win,args):
                     goods.append(d);rows.append((d,d['_meta']))
                 win.results[s]={'store':s,'store_name':name,'rows':goods,'config':{'parameters':{'cap_days':21}},'budget':{'enabled':False},'sources':{'fixture':'synthetic'},'summary':sem.summarize(goods)}
             win.loaded={'stores':stores,'normalized':rows,'blocked':{},'config':engine.config(),'warehouses':['山东仓'],'intake':{'conflicts':[]}};win.populate_stores()
-            win.states={s:{'state':'已完成','name':n} for s,n in stores.items()};win.input_dirty=False
+            win.states={s:{'state':'已完成','name':n,'error':''} for s,n in stores.items()};win.input_dirty=False
             win.current_store='QA1';win.result=win.results['QA1'];win.show_section(1);win.navigate(1)
             for width,height in [(1366,900),(1280,800)]:
                 win.resize(width,height);QTest.qWait(80)
@@ -72,7 +72,16 @@ def start_smoke(app,win,args):
                 geometry.append({'page':'stores','window':[win.width(),win.height()],'table_height':win.store_table.height(),'page_height':win.store_page.height()})
                 win.grab().save(str(out/f'stores-{width}.png'))
             require(not win.defaults_btn.isVisible(),'Low-frequency default/data-maintenance actions are folded by default')
-            win.store_parameters_toggle.click();QTest.qWait(40);require(win.defaults_btn.isVisible(),'All original maintenance controls remain reachable in expanded scroll panel');win.store_parameters_toggle.click()
+            if hasattr(win,'daily_desk'):
+                checks=[]
+                def close_maintenance():
+                    checks.append(win.defaults_btn.isVisible())
+                    app.activeModalWidget().reject()
+                QTimer.singleShot(100, close_maintenance)
+                win.daily_desk.stores.details()
+                require(checks==[True],'Original maintenance is available in its dialog')
+            else:
+                win.store_parameters_toggle.click();QTest.qWait(40);require(win.defaults_btn.isVisible(),'All original maintenance controls remain reachable in expanded scroll panel');win.store_parameters_toggle.click()
             before=copy.deepcopy(win.results);win.set_rows(win.result['rows'],True);win.navigate(4)
             for width,height in [(1366,900),(1280,800)]:
                 win.resize(width,height);QTest.qWait(80)
@@ -86,6 +95,13 @@ def start_smoke(app,win,args):
             require(win.table.height()>220,'Goods table remains usable with 12-point roomy display')
             win.grab().save(str(out/'goods-12pt.png'));display_settings.apply({'font':10,'density':'standard'})
             require(win.results==before,'Layout expand/collapse and navigation do not mutate results')
+            from warehouse_execution_ui import ExecutionSelection
+            def select_scope(modal):
+                if not isinstance(modal,ExecutionSelection):return False
+                for store,_,item,enabled in modal.items:
+                    item.setCheckState(Qt.CheckState.Checked if enabled and store=='QA1' else Qt.CheckState.Unchecked)
+                modal.go.click() if modal.go.isEnabled() else modal.reject()
+                return True
             win.preissue_drafts={'QA1':{'edits':{},'status':'待核对'}}
             for entry in ['sign','export']:
                 phase=[];timer=QTimer(win);timer.setInterval(30)
@@ -98,7 +114,7 @@ def start_smoke(app,win,args):
                         modal.reject()
                     elif isinstance(modal,FinalListDialog):
                         phase.append('final:'+','.join(modal.codes));modal.reject()
-                    elif isinstance(modal,QDialog):
+                    elif isinstance(modal,QDialog) and not select_scope(modal):
                         for c in modal.findChildren(QCheckBox):c.setChecked(c.text().startswith(stores['QA1']))
                         for b in modal.findChildren(QPushButton):
                             if b.text()=='下一步：核对归档':b.click();return
@@ -116,7 +132,12 @@ def start_smoke(app,win,args):
             timer=QTimer(win);timer.setInterval(30);signed=[]
             def accept_sign():
                 modal=app.activeModalWidget()
-                if isinstance(modal,QDialog):
+                if select_scope(modal):return
+                if isinstance(modal,QMessageBox):
+                    for b in modal.buttons():
+                        if b.text().startswith('确认归档 '):signed.append(True);b.click();return
+                    modal.reject()
+                elif isinstance(modal,QDialog):
                     for c in modal.findChildren(QCheckBox):c.setChecked(c.text().startswith(stores['QA1']))
                     for b in modal.findChildren(QPushButton):
                         if b.text().startswith('确认归档 '):signed.append(True);b.click();return

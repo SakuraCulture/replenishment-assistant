@@ -34,7 +34,7 @@ class Workbench(ParameterUi,BatchWindow):
         from parameter_maintenance_ui import edit_stores
         row.addWidget(button('设置所选门店补货参数',lambda:self.edit_parameters(self.selected_codes())))
         row.addWidget(button('设置所选门店通用参数',lambda:edit_stores(self,self,self.selected_codes(),'common','current')))
-        self.exception.hide();self.store_table.setColumnWidth(7,400);self.nav[1].setText('② 门店与参数')
+        self.exception.hide();self.nav[1].setText('② 门店与参数')
         self._hydrating=False;self.update_controls()
         if any(r['day']==wr.today() for r in self.work_repository.list_jobs()):self.status.setText('今天已有保存的作业，可从“作业记录”继续；新建内容不会自动覆盖。')
     def touch(self):
@@ -149,8 +149,8 @@ class Workbench(ParameterUi,BatchWindow):
     def set_store_ui(self,s,data):
         w=self.store_widgets[s];w['mode'].setCurrentIndex(data.get('mode',0));w['amount'].setText(data.get('amount',''));w['amount'].setEnabled(w['mode'].currentIndex()==2);w['check'].setChecked(bool(data.get('selected',True)) and not self.loaded['blocked'].get(s))
         for key in ['primary','secondary']:w[key].setCurrentIndex(max(0,w[key].findData(data.get(key))))
-    def selection_changed(self,*args):
-        super().selection_changed(*args)
+    def selection_changed(self,*args,**kwargs):
+        super().selection_changed(*args,**kwargs)
         if not self.initializing:self.touch()
     def invalidate(self,codes):
         super().invalidate(codes);self.touch()

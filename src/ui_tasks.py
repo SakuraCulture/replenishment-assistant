@@ -10,6 +10,7 @@ from export_progress import RowProgress
 class Worker(QThread):
     status=Signal(str);row_progress=Signal(int,int);success=Signal(object);failed=Signal(str);cancelled=Signal()
     commit_state=Signal(bool);business_event=Signal(object)
+    file_checks=Signal(object)
     def __init__(self,fn,args,parent):super().__init__(parent);self.fn=fn;self.args=args;self.cancel=threading.Event()
     def run(self):
         last=['准备操作']
@@ -33,6 +34,8 @@ class Worker(QThread):
         except Exception as e:
             try:logging.exception('操作失败')
             except Exception:pass
+            if isinstance(e, batch_service.NoReadableSales):
+                self.file_checks.emit(e.files)
             self.failed.emit(task_failure(e,last[0]))
 
 
@@ -67,6 +70,9 @@ class BackgroundJobs:
             w.status.connect(lambda message:self.status.setText(message) if active() else None)
             w.success.connect(lambda result:success(result) if active() else None)
             w.failed.connect(lambda message:self.failed(message) if active() else None)
+            desk = getattr(self,'daily_desk',None)
+            if desk is not None:
+                w.file_checks.connect(lambda reports:desk.prepare.failed_checks(reports) if active() else None)
         else:
             w.status.connect(self.status.setText);w.success.connect(success);w.failed.connect(self.failed)
         def rows(current,total):
