@@ -10,10 +10,12 @@ def tracking_page(host):
 
     orders = QWidget()
     v = QVBoxLayout(orders)
+    v.setContentsMargins(11, 6, 11, 5)
     host.tracking_tabs = QTabWidget(orders)
     host.tracking_tabs.setObjectName('fulfillmentTabs')
+    host.tracking_tabs.tabBar().setObjectName('fulfillmentContextTabs')
     from PySide6.QtCore import Qt
-    host.tracking_tabs.setCornerWidget(label('订单履约工作台', 'consoleTitle'), Qt.Corner.TopLeftCorner)
+    host.tracking_tabs.setCornerWidget(label('订单履约工作台', 'fulfillmentHeading'), Qt.Corner.TopLeftCorner)
     host.fulfillment = FulfillmentDesk(host, host.tracking_tabs)
     host.followup = host.fulfillment.pages[None]
     host.analytics = AnalyticsWidget(host)
@@ -65,11 +67,11 @@ def open_tracking(host, number='', pending=False, *, all_warehouses=False):
     from PySide6.QtCore import QSignalBlocker
     widget = host.followup
     desk = getattr(host, 'fulfillment', None)
-    if desk is not None:
+    if desk is not None and (number or pending):
         desk.overview()
-        if number or pending:
-            widget.fixed_scope = None
-            widget.checked.clear()
+        widget.fixed_scope = None
+        widget.checked.clear()
+        widget.layout_bridge.choose_group('unfinished' if pending else 'all')
     if hasattr(host,'tracking_tabs'):host.tracking_tabs.setCurrentIndex(0)
     if number or pending:
         widget.start.clear()

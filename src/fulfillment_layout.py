@@ -1,50 +1,71 @@
-"""Native layouts for the order list and its existing business actions."""
-from datetime import timedelta
-from functools import partial
-
+"""Fulfillment order lists and their scoped business actions."""
 from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QHeaderView, QListWidget, QMessageBox,
-    QPushButton, QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QHeaderView, QListWidget, QMessageBox, QPushButton, QStackedWidget, QTableWidgetItem, QWidget,
 )
 
-from daily_desk import Brief, Indicators, Sections, menu_button, panel, row, stash
-from fulfillment_data import GROUPS, SORTS, STAGE_NAMES, compare, display_group, facts
-from lifecycle_rules import JST_ORDER
-from ui_controls import button, label
 from analytics_stage_totals import finite_number
-import work_repository as wr
+from daily_desk import Brief, Sections, menu_button, panel, row, stash
+from fulfillment_data import GROUPS, STAGE_NAMES, compare, display_group, facts, scoped_value
+from fulfillment_detail import OrderDetails, current_value, receipt_comparison, stamp
+from fulfillment_query import OrderQuery
+from fulfillment_widgets import Metrics, compact_table, empty_panel
+from order_lifecycle import key as order_key
+from ui_controls import button, label
 
 
 TITLES = {
-    None: '履约总览', 'return': '门店回传', 'operations': '运营签发',
-    'jst': '库存分配', 'payment': '付款／采购', 'receipt': '收货核对',
+    None: '总览', 'return': '门店回传', 'operations': '运营签发',
+    'jst': '库存分配', 'payment': '付款／采购', 'receipt': '收货核对', 'history': '已结束订单',
 }
 KIND_NAMES = {'normal_model': '补货单', 'material': '物料单', 'policy': '政策订单', 'opening': '新店开业'}
-IDENTITY = [('selected', '选', 40), ('store', '门店', 170), ('warehouse', '仓', 70), ('day', '业务日期', 100)]
-LINKS = [('number', '补货单号', 235), ('online', '聚水潭内部单号', 145), ('purchase', '翱象采购单号', 168),
-         ('type', '订单类型', 100), ('signed_at', '正式签发时间', 165), ('note', '资料提示', 240)]
-COMMON = [('status', '当前进度', 115)]
+IDENTITY = [('selected', '选', 35), ('store', '门店', 154), ('warehouse', '仓', 59), ('day', '业务日期', 96)]
+LINKS = [('number', '补货单号', 230), ('online', '聚水潭内部单号', 137), ('purchase', '翱象采购单号', 160),
+         ('type', '单据类型', 92), ('signed_at', '签发时间', 145), ('note', '资料提示', 220)]
+STATUS = [('status', '当前环节', 111)]
 STAGE_COLUMNS = {
-    None: COMMON + [('signed_value', '签发货值', 102), ('attention', '待核', 58), ('waiting', '环节等待', 90)],
-    'return': COMMON + [('signed_value', '签发货值', 103), ('return_skus', '回传款次', 88), ('return_qty', '回传数量', 92),
-                        ('return_value', '回传货值', 103), ('return_rate', '回传率', 84)],
-    'operations': COMMON + [('return_qty', '回传数量', 92), ('ops_qty', '运营数量', 92), ('ops_delta', '数量差额', 92),
-                             ('ops_rate', '运营转化率', 98), ('ops_version', '运营版本', 90), ('ops_value', '运营货值', 96)],
-    'payment': COMMON + [('generated', '导入单', 90), ('payment_state', '付款资料', 112), ('paid', '实付金额', 102),
-                         ('purchase_state', '采购状态', 115)],
-    'receipt': COMMON + [('receipt_state', '收货状态', 108), ('purchase_qty', '采购数量', 90), ('receipt_qty', '实收数量', 90),
-                         ('receipt_skus', '实收款次', 88), ('receipt_at', '平台收货时间', 150),
-                         ('receipt_value', '平台实收入库额', 120)],
+    None: STATUS + [('stage_value', '阶段货值', 102), ('waiting', '等待', 56), ('next', '下一步', 104)],
+    'return': [('signed_value', '签发货值', 97), ('return_value', '回传货值', 97), ('return_rate', '回传率', 73),
+               ('return_delta', '回传差额', 96), ('status', '回传状态', 100)],
+    'operations': [('return_value', '回传货值', 97), ('ops_value', '运营货值', 97), ('ops_delta', '修正差额', 96),
+                   ('status', '运营状态', 103)],
+    'payment': [('trade', '原单金额', 95), ('payment_state', '付款状态', 90), ('purchase_state', '采购状态', 107),
+                ('next', '下一步', 104), ('attention', '待核', 59)],
+    'receipt': [('purchase_qty', '采购数量', 87), ('receipt_value', '平台实收入库额', 113), ('receipt_rate', '实收率', 72),
+                ('receipt_gap', '未收齐数量', 92), ('receipt_state', '收货状态', 101)],
+    'history': STATUS + [('stage_value', '留存货值', 100), ('signed_at', '签发时间', 146), ('attention', '待核', 58)],
+}
+OPTIONAL_COLUMNS = {
+    None: [('signed_value', '签发货值', 98), ('attention', '待核', 58)],
+    'return': [('return_skus', '回传款次', 83), ('return_qty', '回传数量', 88)],
+    'operations': [('return_qty', '回传数量', 88), ('ops_qty', '运营数量', 88),
+                   ('ops_rate', '运营转化率', 96), ('ops_version', '运营版本', 84)],
+    'payment': [('paid', '实付金额', 98), ('generated', '导入单', 87)],
+    'receipt': [('receipt_qty', '实收数量', 89), ('receipt_skus', '实收款次', 84), ('receipt_at', '收货时间', 150)],
+    'history': [('signed_value', '签发货值', 98), ('revision', '签发版本', 83)],
+}
+LEGACY_COLUMNS = {
+    'overview': ('status', 'signed_value', 'attention', 'waiting'),
+    'return': ('status', 'signed_value', 'return_skus', 'return_qty', 'return_value', 'return_rate'),
+    'operations': ('status', 'return_qty', 'ops_qty', 'ops_delta_qty', 'ops_rate', 'ops_version', 'ops_value'),
+    'payment': ('status', 'generated', 'payment_state', 'paid', 'purchase_state'),
+    'receipt': ('status', 'receipt_state', 'purchase_qty', 'receipt_qty', 'receipt_skus', 'receipt_at', 'receipt_value'),
+    'allocation': ('store', 'state', 'demand', 'allocated', 'reduced', 'reduced_sku', 'last_export', 'batch', 'rate', 'unallocated', 'jst'),
 }
 CARDS = {
-    None: ('查询范围', '未完成订单', '涉及门店', '待履约签发货值', '异常待核', '最长环节等待'),
-    'return': ('待回传', '有效回传', '正式签发', '门店回传', '回传差额', '回传率'),
-    'operations': ('待运营签发', '有效签发', '门店回传', '运营确认', '修正差额', '运营转化率'),
-    'payment': ('待生成导入单', '待付款核对', '待确认付款', '待建采购', '采购结果待核', '异常待核'),
-    'receipt': ('待收货', '部分收货', '已收齐', '采购数量', '平台实收入库额', '实收数量率'),
+    None: ('查询仓单', '未完成', '涉及门店', '异常待核'),
+    'return': ('待回传', '已回传', '正式签发货值', '回传差额'),
+    'operations': ('待运营签发', '门店回传货值', '运营签发货值', '运营修正差额'),
+    'payment': ('付款采购待办', '待付款资料核对', '待采购生成', '异常待核'),
+    'receipt': ('待收货', '部分收货', '尚未收齐数量', '实收数量率'),
+    'history': ('查询仓单', '已结束', '存在历史修订', '待重新核对'),
 }
+NUMERIC = frozenset(('stage_value', 'waiting', 'signed_value', 'return_value', 'return_rate', 'return_delta',
+                     'return_skus', 'return_qty', 'ops_value', 'ops_delta', 'ops_qty', 'ops_rate',
+                     'trade', 'paid', 'purchase_qty', 'receipt_value', 'receipt_rate', 'receipt_qty', 'receipt_skus', 'receipt_gap'))
+NEXT = {'return': '处理回传', 'operations': '运营签发', 'payment': '处理付款／采购',
+        'jst_payment': '核对付款', 'jst_generate': '准备分配', 'receipt': '核对收货'}
 
 
 def text(value):
@@ -52,16 +73,17 @@ def text(value):
 
 
 def amount(value):
-    return f'{finite_number(value):,.2f}' if finite_number(value) is not None else '—'
+    number = finite_number(value)
+    return f'{number:,.2f}' if number is not None else '—'
 
 
 def quantity(value):
-    n = finite_number(value)
-    return format(n.normalize(), 'f') if n is not None else '—'
+    number = finite_number(value)
+    return format(number.normalize(), 'f') if number is not None else '—'
 
 
 def currency(value, partial=False):
-    return '—' if value is None else '¥' + amount(value) + ('（部分）' if partial else '')
+    return '—' if finite_number(value) is None else '¥' + amount(value) + ('（部分）' if partial else '')
 
 
 def total_value(value, mode='value'):
@@ -83,12 +105,12 @@ def paired(rollup, left, right, mode):
 
 
 def stage_state(head, stage):
-    return '有效' if head.get('health', {}).get(stage) else '待重新核对' if head.get('present', {}).get(stage) else '未留存'
+    return '已核对' if head.get('health', {}).get(stage) else '待核对' if head.get('present', {}).get(stage) else '未留存'
 
 
 def menus(title, controls):
-    """Mirror the original button enablement and live scope/count text."""
     control = menu_button(title, [])
+    control.setObjectName('fulfillmentMenu')
     menu = control.menu()
 
     def populate():
@@ -101,8 +123,8 @@ def menus(title, controls):
                 action.setEnabled(item.isEnabled())
                 action.setToolTip(item.toolTip())
             else:
-                caption, execute = item
-                menu.addAction(caption, execute)
+                caption, callback = item
+                menu.addAction(caption, callback)
     menu.aboutToShow.connect(populate)
     return control
 
@@ -111,377 +133,469 @@ def original_buttons(page):
     return {b.text() or b.toolTip(): b for b in page.findChildren(QPushButton)}
 
 
-def configure_columns(desk, table, key, definitions, default_count):
-    header = table.header() if hasattr(table, 'header') else table.horizontalHeader()
-    table.setObjectName('fulfillmentTable')
-    saved = desk.pref.setdefault('columns', {}).setdefault(key, {})
-    widths = saved.get('widths') or {}
-    hidden = saved.get('hidden', [])
-    required = 2
-    for i, (_, _, width) in enumerate(definitions):
-        chosen = widths.get(str(i), width)
-        table.setColumnWidth(i, chosen if type(chosen) is int and 32 <= chosen <= 920 else width)
-        table.setColumnHidden(i, i >= required and (i in hidden if 'hidden' in saved else i >= default_count))
+def configure_columns(desk, table, key, definitions, default_count, *, defaults=None):
+    saved = desk.pref['columns'].setdefault(key, {})
+    if not isinstance(saved, dict):
+        saved = desk.pref['columns'][key] = {}
+    old = LEGACY_COLUMNS.get(key, ())
+    if key != 'allocation':
+        old = tuple(d[0] for d in IDENTITY) + old + tuple(d[0] for d in LINKS)
+    previous = saved.get('widths') if isinstance(saved.get('widths'), dict) else {}
+    widths = {old[int(i)]: v for i, v in previous.items() if isinstance(i, str) and i.isdigit() and int(i) < len(old)}
+    custom = saved.get('field_widths')
+    if isinstance(custom, dict):
+        widths.update(custom)
+    visibility = saved.get('field_visibility')
+    if not isinstance(visibility, dict):
+        visibility = {}
+        previous_hidden = saved.get('hidden')
+        if isinstance(previous_hidden, list) and key in LEGACY_COLUMNS:
+            old_defaults = 7 if key == 'allocation' else len(IDENTITY) + len(LEGACY_COLUMNS[key])
+            visibility = {name: i not in previous_hidden for i, name in enumerate(old)
+                          if (i not in previous_hidden) != (i < old_defaults)}
+    header = table.horizontalHeader() if hasattr(table, 'horizontalHeader') else table.header()
     header.setStretchLastSection(False)
     header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+    for i, (field, _, width) in enumerate(definitions):
+        chosen = widths.get(field)
+        table.setColumnWidth(i, chosen if type(chosen) is int and 32 <= chosen <= 920 else width)
+        visible_by_default = i in defaults if defaults is not None else i < default_count
+        required = 1 if key == 'allocation' else 2
+        table.setColumnHidden(i, i >= required and not visibility.get(field, visible_by_default))
 
     def remember(*_):
-        saved['widths'] = {str(i): table.columnWidth(i) for i in range(len(definitions)) if not table.isColumnHidden(i)}
-        saved['hidden'] = [i for i in range(len(definitions)) if table.isColumnHidden(i)]
+        dimensions = saved.get('field_widths')
+        if not isinstance(dimensions, dict):
+            dimensions = saved['field_widths'] = {}
+        dimensions.update({f: table.columnWidth(i) for i, (f, _, _) in enumerate(definitions) if not table.isColumnHidden(i)})
+        saved['field_visibility'] = {f: not table.isColumnHidden(i) for i, (f, _, _) in enumerate(definitions)}
         desk.save_timer.start()
 
     control = menu_button('字段', [])
+    control.setObjectName('fulfillmentMenu')
     menu = control.menu()
+
+    def toggle(shown, column):
+        table.setColumnHidden(column, not shown)
+        remember()
+
+    densities = {'compact': ('紧凑', 27), 'normal': ('标准', 30), 'roomy': ('宽松', 35)}
+
+    def set_density(mode):
+        _, height = densities[mode]
+        if hasattr(table, 'verticalHeader'):
+            table.verticalHeader().setDefaultSectionSize(height)
+        else:
+            table.setProperty('rowDensity', mode)
+            table.style().unpolish(table)
+            table.style().polish(table)
+            table.doItemsLayout()
+
+    current_density = saved.get('row_density')
+    set_density(current_density if current_density in densities else 'normal')
+
+    def store_density(mode):
+        set_density(mode)
+        saved['row_density'] = mode
+        desk.save_timer.start()
 
     def populate():
         menu.clear()
+        density = menu.addMenu('表格密度')
+        for mode, (caption, _) in densities.items():
+            action = density.addAction(caption)
+            action.setCheckable(True)
+            action.setChecked(saved.get('row_density', 'normal') == mode)
+            action.triggered.connect(lambda checked=False, m=mode: store_density(m))
+        menu.addSeparator()
         for i, (_, title, _) in enumerate(definitions):
             action = menu.addAction(title)
             action.setCheckable(True)
             action.setChecked(not table.isColumnHidden(i))
             action.setEnabled(i >= required)
+            action.toggled.connect(lambda shown, c=i: toggle(shown, c))
 
-            def changed(shown, column=i):
-                table.setColumnHidden(column, not shown)
-                remember()
-            action.toggled.connect(changed)
     menu.aboutToShow.connect(populate)
     header.sectionResized.connect(remember)
     return control
-
-
 class OrderLayout:
     def __init__(self, page, desk):
         self.page, self.desk = page, desk
         self.head = None
         self.report = None
-        self.key = page.stage or 'overview'
-        self.definitions = IDENTITY + STAGE_COLUMNS[page.stage] + LINKS
-        page.table.setColumnCount(len(self.definitions))
-        page.table.setHorizontalHeaderLabels([caption for _, caption, _ in self.definitions])
-        page.table.setAlternatingRowColors(True)
-        page.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        page.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        page.table.setWordWrap(False)
-        page.table.verticalHeader().hide()
-        page.table.verticalHeader().setDefaultSectionSize(31)
-        page.table.setMinimumWidth(300)
+        self.key = page.view or 'overview'
+        default = IDENTITY + STAGE_COLUMNS[page.view]
+        seen = {field for field, *_ in default}
+        self.definitions = default + [d for d in OPTIONAL_COLUMNS[page.view] + LINKS if d[0] not in seen]
+        table = page.table
+        table.setColumnCount(len(self.definitions))
+        table.setHorizontalHeaderLabels([caption for _, caption, _ in self.definitions])
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.verticalHeader().hide()
+        table.verticalHeader().setDefaultSectionSize(29)
+        compact_table(table)
         from daily_review import ReviewCheck
-        page.table.setItemDelegateForColumn(0, ReviewCheck(page.table))
-        buttons = original_buttons(page)
+        table.setItemDelegateForColumn(0, ReviewCheck(table))
+        self.buttons = original_buttons(page)
         page.legacy_layout_content = stash(page)
         root = page.layout()
-        root.setSpacing(7)
-        card_titles = CARDS[page.stage]
-        self.cards = Indicators(card_titles)
-        for metric in self.cards.values.values():
-            metric.setObjectName('fulfillmentNumber')
-        self.cards.setToolTip('指标按当前查询或分组统计。货值缺少可靠依据时显示横线；部分金额不补零。')
+        root.setSpacing(6)
+        self.cards = Metrics(CARDS[page.view], '指标按日期、供货仓、单据类型及关键词汇总。分组、排序和勾选只改变清单。')
         root.addWidget(self.cards)
-        self.scope = Brief()
-        root.addWidget(self.query_bar(buttons))
-        root.addWidget(page.bar)
-        root.addWidget(page.note)
-        root.addWidget(page.empty_actions)
-        root.addWidget(self.scope)
+        self.query_bar = OrderQuery(self)
+        self.sort = self.query_bar.sort
+        root.addWidget(self.query_bar)
+        self.message = Brief()
+        root.addWidget(self.message)
+        self.message.hide()
 
-        left, groups = panel('快捷分组')
+        left, groups = panel('当前环节筛选')
         self.groups = QListWidget()
-        self.groups.setObjectName('dailyGroups')
-        self.groups.addItems([title for _, title in GROUPS[page.stage]])
-        self.groups.setCurrentRow(1 if page.stage else 0)
-        if page.stage:
-            with QSignalBlocker(page.status):
-                page.status.setCurrentText('本环节全部')
+        self.groups.setObjectName('fulfillmentGroups')
+        self.groups.addItems([caption for _, caption in GROUPS[page.view]])
+        with QSignalBlocker(page.status):
+            page.status.setCurrentIndex(self.query_bar.default_status())
+        self.groups.setCurrentRow(0)
         self.groups.currentRowChanged.connect(self.change_group)
         groups.addWidget(self.groups, 1)
-        if page.stage is None:
-            groups.addWidget(menus('分配与历史', [
-                ('库存分配与订单生成', lambda: page.open_stage('jst')),
-                buttons['批次作业日志'], ('订单维护', self.open_maintenance),
-            ]))
-        center, main = panel()
-        right, details = panel('当前订单详情')
-        self.detail_text = label('选择一行查看订单。')
-        self.detail_text.setTextFormat(Qt.TextFormat.PlainText)
-        self.detail_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        details.addWidget(self.detail_text)
-        self.full = button('查看完整生命周期', self.open_detail)
-        details.addWidget(self.full)
-        self.next_btn = button('处理本单', self.next_order)
-        details.addWidget(self.next_btn)
-        if page.stage == 'receipt':
-            self.receipt_btn = button('查看采购及收货依据', lambda: page.open_receipt_record(self.head))
-            details.addWidget(self.receipt_btn)
-        details.addStretch(1)
-        split = Sections(desk, self.key, center, left=left, right=right, sizes=[168, 710, 300])
-        header = row(label('仓单清单', 'consoleHeading'), None, *split.controls(),
-                     configure_columns(desk, page.table, self.key, self.definitions, len(IDENTITY) + len(STAGE_COLUMNS[page.stage])))
-        if page.stage in ('return', 'operations'):
-            self.mode = QComboBox()
-            for caption, key in (('数量', 'quantity'), ('SKU 款次', 'skus'), ('货值', 'value')):
-                self.mode.addItem(caption, key)
-            if page.stage == 'return':
-                self.mode.setCurrentIndex(self.mode.findData('value'))
-            self.mode.setToolTip('切换本环节指标的统计口径。')
-            self.mode.currentIndexChanged.connect(self.update_cards)
-            header.addWidget(self.mode)
-        main.addLayout(header)
-        self.select_all = button('勾选筛选结果', page.select_filtered)
-        main.addLayout(row(buttons['勾选本页'], self.select_all, buttons['清空勾选'], None,
-                           buttons['上一页'], buttons['下一页']))
-        main.addWidget(page.table, 1)
-        root.addWidget(split, 1)
+        core, main = panel()
+        self.detail = OrderDetails(self)
+        self.full, self.next_btn = self.detail.full, self.detail.next_btn
+        self.sections = Sections(desk, self.key, core, left=left, right=self.detail, sizes=[155, 735, 291])
+        columns = configure_columns(desk, table, self.key, self.definitions, len(default))
+        main.addLayout(row(label('历史仓单' if page.view == 'history' else '仓单清单', 'consoleHeading'),
+                           None, *self.sections.controls(), columns))
+        self.select_all = button('勾选筛选', page.select_filtered)
+        main.addLayout(row(self.buttons['勾选本页'], self.select_all, self.buttons['清空勾选'],
+                           None, *self.auxiliary(), self.report_menu(), self.recovery_menu()))
+        self.body = QStackedWidget()
+        self.body.addWidget(table)
+        empty, self.empty_title, self.empty_text = empty_panel()
+        self.body.addWidget(empty)
+        main.addWidget(self.body, 1)
+        self.page_summary = Brief()
+        self.page_number = label('—', 'consoleNote')
+        self.prev, self.next_page = self.buttons['上一页'], self.buttons['下一页']
+        pagination = row(self.page_summary, self.prev, self.page_number, self.next_page)
+        pagination.setStretch(0, 1)
+        main.addLayout(pagination)
+        root.addWidget(self.sections, 1)
 
-        reports = [page.order_compare_btn, page.store_compare_btn, page.export_btn]
-        if page.stage:
-            from lifecycle_io import TITLES as documents
-            reports.append(buttons['导出' + documents[page.stage]])
-        if '导出原签发单' in buttons:
-            reports.append(buttons['导出原签发单'])
-        if page.stage is None:
-            reports.append(buttons['导出勾选签发单'])
-        reports_menu = menus('报表与导出', reports)
-        other, primary = self.footer_actions(buttons)
+        self.operation_scope = Brief()
+        self.primary = self.footer_actions()
         footer = QWidget()
         footer.setObjectName('fulfillmentFooter')
-        footer_layout = row(page.selected_label, None, reports_menu, other, *primary)
-        footer_layout.setContentsMargins(6, 3, 6, 3)
-        footer.setLayout(footer_layout)
+        scope = menus('操作范围', [('查看已勾选仓单', self.show_checked),
+                                  ('查看筛选外勾选', lambda: page.show_selection(True)),
+                                  ('查看当前筛选范围', self.show_filtered), page.excluded_btn])
+        actions = row(self.operation_scope, scope, *self.primary)
+        actions.setStretch(0, 1)
+        actions.setContentsMargins(7, 3, 7, 3)
+        footer.setLayout(actions)
         root.addWidget(footer)
-        self.primary = primary
-        page.table.currentCellChanged.connect(self.focus)
-        page.table.cellDoubleClicked.connect(lambda r, c: self.open_detail() if c else None)
+        table.currentCellChanged.connect(self.focus)
+        table.cellDoubleClicked.connect(lambda r, c: self.open_detail() if c else None)
+        self.query_bar.restore()
         self.focus()
+
+    def choose_group(self, name):
+        index = next((i for i, (g, _) in enumerate(GROUPS[self.page.view]) if name == g), None)
+        if index is not None:
+            with QSignalBlocker(self.groups):
+                self.groups.setCurrentRow(index)
 
     def change_group(self, _):
         with QSignalBlocker(self.page.status):
-            self.page.status.setCurrentText('本环节全部' if self.page.stage else '全部记录')
+            self.page.status.setCurrentIndex(self.query_bar.default_status())
         self.page.query(reuse=True)
 
-    def query_bar(self, buttons):
-        from PySide6.QtWidgets import QVBoxLayout
+    def report_menu(self):
         page = self.page
-        bar = QWidget()
-        layout = QVBoxLayout(bar)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
-        dates = menus('日期范围', [
-            ('今日订单', lambda: page.set_dates(wr.today(), wr.today())),
-            ('最近业务日期', page.latest_day),
-            ('最近 7 天', lambda: page.set_dates((wr_date() - timedelta(days=6)).isoformat(), wr.today())),
-            ('全部未完成 · 不限日期', page.all_pending),
-            ('全部历史 · 不限日期', lambda: page.set_dates('', '', history=True)),
-        ])
-        for field in (page.start, page.end):
-            field.setMaximumWidth(115)
-            field.returnPressed.connect(page.query)
-        local = [page.status] + ([page.generation_filter] if page.generation_filter is not None else [])
-        self.sort = QComboBox()
-        self.sort.setAccessibleName('排序')
-        for key, caption in SORTS.items():
-            self.sort.addItem(caption, key)
-        self.sort.currentIndexChanged.connect(lambda _: page.query(reuse=True))
-        layout.addLayout(row(dates, page.start, label('至'), page.end, page.warehouse_filter, page.order_kind, None,
-                             *local, self.sort))
-        page.search.setPlaceholderText('门店 / 补货单号 / 聚水潭内部单号 / 翱象采购单号')
-        self.clear_scope = button('解除所选范围', page.release_scope)
-        self.clear_scope.hide()
-        layout.addLayout(row(page.search, self.clear_scope, page.excluded_btn, buttons['查询']))
-        layout.itemAt(1).layout().setStretch(0, 1)
-        return bar
-
-    def footer_actions(self, buttons):
-        page = self.page
-        tools = [('查看已勾选仓单', lambda: page.show_selection(False)),
-                 ('查看筛选外勾选', lambda: page.show_selection(True)), None,
-                 page.recovery_btn]
+        controls = [page.order_compare_btn, page.store_compare_btn, page.export_btn]
+        if page.stage:
+            from lifecycle_io import TITLES as documents
+            controls.insert(0, self.buttons['导出' + documents[page.stage]])
+        if '导出原签发单' in self.buttons:
+            controls.insert(0, self.buttons['导出原签发单'])
         if page.stage is None:
-            tools += [buttons['批次作业日志'], ('履约后台任务', self.desk.open_tasks), ('库存分配与订单生成', lambda: page.open_stage('jst')),
-                      ('订单维护', self.open_maintenance)]
-            return menus('更多操作', tools), [buttons['批量导入混合环节单据'],
-                                              button('进入处理', self.apply_to_selection, True)]
-        tools.extend((buttons['手动更正勾选单'], ('履约后台任务', self.desk.open_tasks)))
-        if '聚水潭导入单' in buttons:
-            tools.append(buttons['聚水潭导入单'])
-        primary = page.primary_actions[:]
-        if page.stage == 'return':
-            primary.insert(0, buttons['采用回传并运营签发'])
+            controls.insert(0, self.buttons['导出勾选签发单'])
+        return menus('导出', controls)
+
+    def recovery_menu(self):
+        page = self.page
+        controls = [page.recovery_btn]
+        if page.stage:
+            controls.append(self.buttons['手动更正勾选单'])
+        controls += [('履约后台任务', self.desk.open_tasks)]
+        if page.stage is None:
+            controls += [self.buttons['批次作业日志'], ('订单维护', self.open_maintenance)]
+        return menus('作业', controls)
+
+    def auxiliary(self):
+        page = self.page
+        if page.view == 'history':
+            return []
+        if page.stage is None:
+            return [menus('导入', [self.buttons['批量导入混合环节单据']])]
+        controls = []
+        if page.stage in ('return', 'operations'):
+            controls.append(self.buttons['采用回传并运营签发'])
         if page.stage == 'operations':
-            tools.append(buttons['采用回传并运营签发'])
-            primary.insert(0, buttons['分配并准备付款'])
+            controls.append(self.buttons['分配并准备付款'])
+        if '聚水潭导入单' in self.buttons:
+            controls.append(self.buttons['聚水潭导入单'])
         if page.stage == 'payment':
-            tools += [buttons['使用聚水潭导入单作为付款来源'], buttons['原单取消付款重核'],
-                      buttons['核对聚水潭付款资料'], buttons['勾选单批量生成翱象采购预览'],
-                      ('核对回读付款资料', page.host.jst_fulfillment_runner.open_review),
-                      ('自动下单任务', self.desk.open_auto_tasks), ('翱象批次作业', page.host.aoxiang_workflows.open_queue)]
-            primary = [page.primary_actions[0], buttons['勾选单批量生成翱象采购预览'], buttons['核对聚水潭付款资料']]
+            controls += [page.primary_actions[0], self.buttons['使用聚水潭导入单作为付款来源'],
+                         self.buttons['原单取消付款重核'], ('核对回读付款资料', page.host.jst_fulfillment_runner.open_review),
+                         ('自动下单任务', self.desk.open_auto_tasks), ('翱象批次作业', page.host.aoxiang_workflows.open_queue)]
         if page.stage == 'receipt':
-            primary.append(buttons['勾选单批量同步翱象收货'])
-        return menus('环节工具', tools), primary
+            controls.append(page.primary_actions[0])
+        return [menus('环节工具', controls)] if controls else []
+
+    def footer_actions(self):
+        page = self.page
+        if page.view == 'history':
+            return [button('查看完整生命周期', self.open_detail, True)]
+        if page.stage is None:
+            return [button('进入处理', self.apply_to_selection, True)]
+        if page.stage == 'payment':
+            return [self.buttons['勾选单批量生成翱象采购预览'], self.buttons['核对聚水潭付款资料']]
+        if page.stage == 'receipt':
+            return [self.buttons['勾选单批量同步翱象收货']]
+        return [page.primary_actions[0]]
 
     def group_key(self):
-        return GROUPS[self.page.stage][max(0, self.groups.currentRow())][0]
+        return GROUPS[self.page.view][max(0, self.groups.currentRow())][0]
 
     def update_cards(self):
-        if self.report is None:
-            return
-        data = self.report
-        f = data['fulfillment']
-        counts, values = f['counts'], f['values']
-        stage = self.page.stage
+        stats = self.report['fulfillment']
+        counts, values = stats['counts'], stats['values']
+        stage = self.page.view
+        alerts = ()
+        count = lambda key: f"{counts[key]} 单"
         if stage is None:
+            nums = (f"{stats['orders']} 单", f"{stats['unfinished']} 单", f"{stats['stores']} 家", count('attention'))
+            alerts = ('异常待核',) if stats['attention'] else ()
             self.desk.update_nav_counts(counts)
-            value = f['queue_value']
-            card = self.cards.values['待履约签发货值']
-            card.setToolTip(f'按未结束仓单原签发货值统计。可核 {value[1]} / {value[2]} 张仓单。')
-            caption = card.parentWidget().layout().itemAt(0).widget()
-            caption.setText('待履约签发货值' + (' · 部分' if value[1] < value[2] or value[3] else ''))
-            self.cards.values['最长环节等待'].setToolTip('现有订单档案未统一记录进入当前环节的时间。')
-            nums = (f"{data['scope']} 单", f"{f['unfinished']} 单", f"{f['stores']} 家", currency(value[0]),
-                    f"{f['attention']} 单", '—')
+        elif stage == 'history':
+            nums = (f"{stats['orders']} 单", count('finished'), count('revised'), count('recheck'))
         elif stage == 'payment':
-            buying = self.group_key() in ('purchase', 'purchase_review', 'preview') or self.page.status.currentText() in (
+            buying = self.group_key() in ('purchase', 'purchase_review', 'preview', 'unbound') or self.page.status.currentText() in (
                 '待建采购', '采购待核对', '可生成采购预览')
-            self.primary[1].setVisible(buying)
-            self.primary[2].setVisible(not buying)
-            nums = tuple(f"{counts[x]} 单" for x in ('generation', 'payment_check', 'confirmation', 'purchase', 'purchase_review', 'attention'))
+            self.primary[0].setVisible(buying)
+            self.primary[1].setVisible(not buying)
+            nums = (count('pending'), count('payment_check'), count('purchase'), f"{stats['attention']} 单")
+            alerts = ('异常待核',) if stats['attention'] else ()
         elif stage == 'receipt':
-            _, rate = paired(values, 'purchase', 'receipt', 'quantity')
-            nums = (f"{counts['pending']} 单", f"{counts['partial']} 单", f"{counts['done']} 单",
-                    total_value(values['purchase']['quantity'], 'quantity'), total_value(values['receipt']['value']),
-                    f'{rate:.1%}' if rate is not None else '—')
+            delta, rate = paired(values, 'purchase', 'receipt', 'quantity')
+            nums = (count('pending'), count('partial'),
+                    quantity(max(0, -delta)) if delta is not None else '—', f'{rate:.1%}' if rate is not None else '—')
         else:
-            mode = self.mode.currentData()
-            earlier, later = ('return', 'operations') if stage == 'operations' else ('signed', 'return')
-            delta, rate = paired(values, earlier, later, mode)
-            nums = (f"{counts['pending']} 单", f"{counts['done']} 单", total_value(values[earlier][mode], mode),
-                    total_value(values[later][mode], mode),
-                    ('—' if delta is None else f'¥{delta:+,.2f}' if mode == 'value' else
-                     ('+' if delta > 0 else '') + quantity(delta)), f'{rate:.1%}' if rate is not None else '—')
-        self.cards.set(dict(zip(CARDS[stage], nums)))
+            left, right = ('return', 'operations') if stage == 'operations' else ('signed', 'return')
+            delta, _ = paired(values, left, right, 'value')
+            nums = (count('pending'), total_value(values[left]['value']),
+                    total_value(values[right]['value']), currency(delta)) if stage == 'operations' else (
+                    count('pending'), count('done'), total_value(values[left]['value']), currency(delta))
+        self.cards.set(dict(zip(CARDS[stage], nums)), alerts)
+
+    def show_message(self, message):
+        self.message.update_text(message)
+        self.message.setVisible(bool(message))
+
+    def show_empty(self, title, note=''):
+        self.empty_title.setText(title)
+        self.empty_text.setText(note)
+        self.body.setCurrentIndex(1)
+        self.detail.show_order(None)
+
+    def reading(self):
+        self.query_bar.refresh()
+        self.show_message('')
+        self.page_summary.update_text('正在查询仓单')
+        self.prev.setEnabled(False)
+        self.next_page.setEnabled(False)
+        if self.report is None or not self.page.records:
+            self.show_empty('正在查询仓单', '查询完成后会更新清单。')
+        self.selection_changed()
+
+    def failed(self, message):
+        self.report = None
+        self.cards.set(dict.fromkeys(CARDS[self.page.view], '—'))
+        self.show_empty('查询失败', '可调整条件或点「查询」重试。')
+        self.show_message(message)
+        self.focus()
+        self.prev.setEnabled(False)
+        self.next_page.setEnabled(False)
+        self.page_summary.update_text('')
+        self.page_number.setText('—')
 
     def render(self, data):
         page, table = self.page, self.page.table
         self.report = data
-        f = data['fulfillment']
         self.update_cards()
-        for i, (key, caption) in enumerate(GROUPS[page.stage]):
-            count = f['counts'][key]
+        counts = data['fulfillment']['counts']
+        for i, (key, caption) in enumerate(GROUPS[page.view]):
+            count = counts[key]
             self.groups.item(i).setText(f'{caption}  {count}' if count is not None and key != 'preview' else caption)
         previous = self.head
         with QSignalBlocker(table):
             table.setRowCount(len(page.records))
             for i, head in enumerate(page.records):
                 check = QTableWidgetItem()
-                check.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
-                from order_lifecycle import key
-                check.setCheckState(Qt.CheckState.Checked if key(head) in page.checked else Qt.CheckState.Unchecked)
+                check.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+                check.setCheckState(Qt.CheckState.Checked if order_key(head) in page.checked else Qt.CheckState.Unchecked)
                 table.setItem(i, 0, check)
                 values = self.row_values(head)
                 for c, (field, _, _) in enumerate(self.definitions[1:], 1):
-                    value = str(values.get(field) or '—')
-                    cell = QTableWidgetItem(value)
-                    cell.setToolTip(value)
-                    if field == 'status' and head.get('next') is None:
-                        cell.setForeground(QBrush(QColor('#176C63')))
-                    elif field == 'attention' and values.get('attention') == '待核':
+                    result = str(values.get(field) or '—')
+                    cell = QTableWidgetItem(result)
+                    cell.setToolTip(self.cell_tooltip(head, field, result))
+                    if field in NUMERIC:
+                        cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    if (field == 'attention' and result != '—') or (field.endswith('_state') and '待核' in result):
                         cell.setForeground(QBrush(QColor('#875811')))
                     table.setItem(i, c, cell)
             if page.records:
-                focused = next((i for i, h in enumerate(page.records) if previous and
-                                (h['oid'], h['warehouse']) == (previous['oid'], previous['warehouse'])), 0)
-                table.setCurrentCell(focused, 1)
-        self.clear_scope.setVisible(page.fixed_scope is not None)
-        self.scope.update_text(f'限定 {len(page.fixed_scope)} 张仓单' if page.fixed_scope is not None else '')
-        self.scope.setVisible(page.fixed_scope is not None)
+                focus = next((i for i, h in enumerate(page.records) if previous and order_key(h) == order_key(previous)), 0)
+                table.setCurrentCell(focus, 1)
+        pages = max(1, (data['count'] + 49)//50)
+        self.page_number.setText(f'{page.page + 1} / {pages}')
+        self.prev.setEnabled(page.page > 0)
+        self.next_page.setEnabled(page.page + 1 < pages)
+        self.page_summary.update_text(f"命中 {data['count']} 单 · 本页 {len(page.records)} 单")
+        if page.records:
+            self.body.setCurrentIndex(0)
+        elif not data['scope']:
+            self.show_empty('当前查询范围没有仓单', '可扩大日期范围或搜索指定补货单号。')
+        elif self.group_key() == 'pending':
+            self.show_empty('本环节当前没有待办', '切换分组可查看留存记录。')
+        else:
+            self.show_empty('当前筛选没有命中', '可调整分组、仓库或高级条件。')
+        self.query_bar.refresh()
+        self.query_bar.remember()
         self.focus()
 
     def row_values(self, head):
-        tr = head.get('platform_tracking') or {}
+        tracking = head.get('platform_tracking') or {}
         r, ops, pay, receipt = (facts(head, s) for s in ('return', 'operations', 'payment', 'receipt'))
         signed = facts(head, 'signed')
-        a, b = compare(head, 'return', 'operations', 'quantity') or (None, None)
+        _, current = current_value(head)
+        finished = head.get('next') is None
         returned = compare(head, 'signed', 'return', 'value')
+        adjusted = compare(head, 'return', 'operations', 'value')
+        compare_returns = returned and not (r.get('unpriced') or signed.get('unpriced'))
+        compare_ops = adjusted and not (r.get('unpriced') or ops.get('unpriced'))
+        gap, rate = receipt_comparison(head)
         purchase = head.get('platform_purchase') or {}
-        return {'store': head['name'], 'warehouse': head['warehouse'], 'day': head['day'], 'number': head['number'],
-                'online': '、'.join(tr.get('jst_numbers', [])), 'purchase': '、'.join(tr.get('ax_numbers', [])),
-                'type': KIND_NAMES.get(head.get('kind'), '补货单'), 'status': head['status'], 'note': head.get('note'),
-                'signed_value': amount(signed.get('value')) + ('（部分）' if signed.get('unpriced') else ''),
-                'signed_at': (head.get('saved') or '')[:19].replace('T', ' '),
-                'attention': '待核' if display_group(head, self.page.stage, 'attention') else '—',
+
+        def partial(fact):
+            return amount(fact.get('value')) + ('（部分）' if fact.get('value') is not None and fact.get('unpriced') else '')
+
+        return {'store': head['name'], 'warehouse': head['warehouse'], 'day': head['day'],
+                'number': head['number'], 'online': '、'.join(tracking.get('jst_numbers', [])),
+                'purchase': '、'.join(tracking.get('ax_numbers', [])), 'type': KIND_NAMES.get(head.get('kind'), '补货单'),
+                'status': head['status'], 'next': NEXT.get(head.get('next'), '查看归档' if finished else '—'),
+                'note': head.get('note'), 'stage_value': partial(current),
+                'signed_at': stamp(head.get('saved')), 'revision': f"V{head.get('child_revision') or head['revision']:03d}",
+                'attention': '待核' if display_group(head, self.page.view, 'attention') else '—',
+                'signed_value': partial(signed), 'return_value': partial(r),
                 'return_skus': quantity(r.get('skus')), 'return_qty': quantity(r.get('quantity')),
-                'return_value': amount(r.get('value')) + ('（部分）' if r.get('unpriced') else ''),
-                'return_rate': f'{returned[1]/returned[0]:.1%}' if returned and returned[0] and not r.get('unpriced')
-                    and not signed.get('unpriced') else '—', 'ops_qty': quantity(ops.get('quantity')),
-                'ops_value': amount(ops.get('value')), 'ops_version': f"V{ops['version']:03d}" if ops else '—',
-                'ops_delta': quantity(b-a) if a is not None else '—', 'ops_rate': f'{b/a:.1%}' if a else '—',
+                'return_delta': amount(returned[1] - returned[0]) if compare_returns else '—',
+                'return_rate': f'{returned[1]/returned[0]:.1%}' if compare_returns and returned[0] else '—',
+                'ops_qty': quantity(ops.get('quantity')), 'ops_value': partial(ops),
+                'ops_version': f"V{ops['version']:03d}" if ops else '—',
+                'ops_delta': amount(adjusted[1] - adjusted[0]) if compare_ops else '—',
+                'ops_rate': f'{adjusted[1]/adjusted[0]:.1%}' if compare_ops and adjusted[0] else '—',
                 'generated': '已生成' if head.get('gid') else '未生成', 'payment_state': stage_state(head, 'payment'),
-                'paid': amount(pay.get('value')), 'purchase_state': purchase.get('status') or
-                    ('已关联' if tr.get('linked_purchase') else '受理待确认' if tr.get('await_binding') else '—'),
-                'receipt_state': tr.get('receipt_status'), 'receipt_skus': quantity(receipt.get('skus')),
-                'purchase_qty': quantity(facts(head, 'purchase').get('quantity')),
-                'receipt_qty': quantity(receipt.get('quantity')), 'receipt_at': text(receipt.get('completed')),
-                'receipt_value': amount(receipt.get('value'))}
+                'trade': amount(facts(head, 'jst_order').get('value')), 'paid': amount(pay.get('value')),
+                'purchase_state': purchase.get('status') or ('已关联' if tracking.get('linked_purchase') else
+                    '受理待核' if tracking.get('await_binding') else head['status'] if head['status'] in ('待建采购', '采购待核对') else '—'),
+                'receipt_state': tracking.get('receipt_status'), 'receipt_skus': quantity(receipt.get('skus')),
+                'purchase_qty': quantity(facts(head, 'purchase').get('quantity')), 'receipt_qty': quantity(receipt.get('quantity')),
+                'receipt_at': stamp(receipt.get('completed')), 'receipt_rate': f'{rate:.1%}' if rate is not None else '—',
+                'receipt_gap': quantity(gap), 'receipt_value': amount(receipt.get('value'))}
+
+    def cell_tooltip(self, head, field, rendered):
+        if field == 'waiting':
+            return '现有订单档案未统一记录进入当前环节的时间。'
+        if field == 'stage_value':
+            key, _ = current_value(head)
+            return STAGE_NAMES[key] + ' · ' + rendered if key else '缺少可靠货值依据'
+        if field in ('attention', 'next') and head.get('note'):
+            return str(head['note'])
+        return rendered
 
     def focus(self, *_):
         n, records = self.page.table.currentRow(), self.page.records
-        self.head = records[n] if 0 <= n < len(records) and self.page.table.isEnabled() else None
-        self.full.setEnabled(self.head is not None)
+        if self.page.table.isEnabled():
+            self.head = records[n] if 0 <= n < len(records) else None
+            self.detail.show_order(self.head)
         self.selection_changed()
-        active = self.head is not None and self.head['warehouse'] != '旧版未标仓' and self.next_applies(self.head)
-        self.next_btn.setVisible(self.head is not None and active)
-        if hasattr(self, 'receipt_btn'):
-            self.receipt_btn.setEnabled(self.head is not None)
-        if self.head is None:
-            self.detail_text.setText('选择一行查看订单。')
-            return
-        h = self.head
-        ids = self.row_values(h)
-        child = h.get('child_revision', h.get('revision'))
-        lines = [f"{h['name']} · {h['warehouse']}", f"{h['day']} · {ids['type']} · {h['status']}",
-                 f"补货单号  {h['number']}", f"签发版本  V{child:03d}",
-                 '聚水潭  '+text(ids['online']), '翱象采购  '+text(ids['purchase']), '']
-        for key, name in STAGE_NAMES.items():
-            saved = facts(h, key)
-            state = '已签发' if key == 'signed' else '已留存' if saved else stage_state(h, key)
-            if not saved and key == 'allocation':
-                state = '请在库存分配核对' if h.get('gid') else '—'
-            if not saved and key == 'purchase':
-                state = '已关联' if h.get('platform_tracking', {}).get('linked_purchase') else '—'
-            if saved:
-                if saved.get('version'):
-                    state += f" · V{saved['version']:03d}"
-                if saved.get('quantity') is not None:
-                    state += f" · 数量 {quantity(saved['quantity'])}"
-                date = (saved.get('saved') or '')[:16].replace('T', ' ')
-                if date:
-                    state += ' · '+date
-            lines.append(name + '  ' + state)
-        if ids['note']:
-            lines.extend(('', ids['note']))
-        self.detail_text.setText('\n'.join(lines))
 
     def selection_changed(self):
-        if self.page.stage is None:
-            self.primary[-1].setEnabled(any(self.next_applies(h) for h in self.page.checked.values())
-                                        or bool(not self.page.checked and self.head and self.next_applies(self.head)))
+        page = self.page
+        checked = list(page.checked.values())
+        if checked:
+            outside = sum((h['oid'], h['warehouse']) not in page.matched_keys for h in checked)
+            limit = ' · 筛选外 '+str(outside)+' 张' if outside else ''
+            stores = {h.get('store') for h in checked} - {None, ''}
+            summary = (f"已勾选 {len(checked)} 张" + (f" · {len(stores)} 家" if stores else '') + limit
+                       + f" · 签发货值 {total_value(scoped_value(checked, 'signed'))}")
+        elif self.head and self.next_applies(self.head) and page.view is None:
+            summary = '当前仓单 · ' + self.head['name'] + ' · ' + self.head['warehouse']
+        elif page.fixed_scope is not None:
+            summary = f'限定 {len(page.fixed_scope)} 张仓单 · 已勾选 0 张'
+        else:
+            summary = '已勾选 0 张'
+        self.operation_scope.update_text(summary)
+        ready = page.table.isEnabled()
+        if page.view == 'history':
+            self.primary[-1].setEnabled(ready and self.head is not None)
+        elif page.stage is None:
+            self.primary[-1].setEnabled(ready and bool(any(self.next_applies(h) for h in checked)
+                                        or not checked and self.head and self.next_applies(self.head)))
+        elif page.stage in ('payment', 'receipt'):
+            for command in self.primary:
+                command.setEnabled(ready and bool(checked))
+        self.buttons['勾选本页'].setEnabled(ready and bool(page.records))
+        self.buttons['清空勾选'].setEnabled(bool(checked))
+
+    def show_checked(self):
+        from readable_ui import details
+        records = list(self.page.checked.values())
+        details(self.page, '勾选的仓单范围', ['补货单号', '门店', '仓', '业务日期', '当前进度'],
+                [[h[k] for k in ('number', 'name', 'warehouse', 'day', 'status')] for h in records],
+                self.operation_scope.original + '。可执行范围以具体操作的核对结果为准。')
+
+    def show_filtered(self):
+        report = self.report
+        if not report or not self.page.table.isEnabled():
+            return
+        from readable_ui import details
+        rows = self.page.records
+        synopsis = (f"当前筛选 {report['count']} 张仓单 · {report['filtered_stores']} 家门店"
+                    + f" · 签发货值 {total_value(report['filtered_value'])}。下表展示当前页，可执行范围以原业务预检为准。")
+        details(self.page, '当前筛选范围', ['补货单号', '门店', '仓', '业务日期', '当前进度'],
+                [[h[k] for k in ('number', 'name', 'warehouse', 'day', 'status')] for h in rows], synopsis)
 
     def next_applies(self, head):
+        if self.page.view == 'history' or head['warehouse'] == '旧版未标仓':
+            return False
         stage = self.page.stage
         next_step = head.get('next')
         if stage is None:
             return next_step is not None
         if stage == 'payment':
             return next_step in ('payment', 'jst_payment', 'jst_generate')
-        return next_step == stage or stage == 'receipt' and (head.get('platform_purchase') or {}).get('payment_review')
+        return next_step == stage or stage == 'receipt' and bool((head.get('platform_purchase') or {}).get('payment_review'))
 
     def open_detail(self):
-        if self.head is not None:
+        if self.head is not None and self.page.table.isEnabled():
             self.page.open_comparison(self.head)
 
     def next_order(self):
-        if self.head is not None and self.next_applies(self.head):
+        if self.head is not None and self.page.table.isEnabled() and self.next_applies(self.head):
             self.page.next(self.head)
 
     def apply_to_selection(self):
@@ -489,39 +603,14 @@ class OrderLayout:
         if not page.checked:
             self.next_order()
             return
-        rows = list(page.checked.values())
         mapping = {'jst_generate': 'jst', 'jst_payment': 'payment'}
-        stages = {mapping.get(h['next'], h['next']) for h in rows}
+        orders = list(page.checked.values())
+        stages = {mapping.get(h['next'], h['next']) for h in orders}
         if len(stages) != 1 or None in stages:
-            QMessageBox.information(page, '选择处理环节', '勾选范围含不同环节或已结束仓单。请按环节筛选后重新勾选。')
+            QMessageBox.information(page, '选择处理环节', '勾选中有多个履约环节或已结束仓单，请按本次处理范围重新勾选。')
             return
-        page.open_stage(stages.pop(), rows)
+        page.open_stage(stages.pop(), orders)
 
     def open_maintenance(self):
-        from data_maintenance_ui import remove
-        from order_migration_ui import open_migration
-        page = self.page
-        heads = tuple(page.checked.values())
-        dialog = QDialog(page)
-        dialog.setWindowTitle('订单维护')
-        dialog.resize(670, 350)
-        layout = QVBoxLayout(dialog)
-        layout.addWidget(label('订单维护', 'section'))
-        scope = f"已勾选 {len(heads)} 张仓单"
-        if heads:
-            scope += ' · ' + '、'.join(sorted({h['warehouse'] for h in heads})) + ' · ' + min(h['day'] for h in heads) + ' 至 ' + max(h['day'] for h in heads)
-        layout.addWidget(label(scope, 'consoleNote'))
-        layout.addLayout(row(button('批次作业日志', page.logs), button('恢复并继续原操作', page.recover_operation)))
-        layout.addWidget(button('完整订单迁移／导入与参数导出', lambda: open_migration(dialog, page.host)))
-        layout.addStretch()
-        layout.addWidget(label('永久删除 · 进入原删除预检', 'consoleRowTitle'))
-        delete = button('彻底删除勾选订单…', lambda: remove(dialog, page.host, heads))
-        delete.setEnabled(bool(heads))
-        layout.addLayout(row(delete, None, button('关闭', dialog.reject)))
-        dialog.exec()
-        dialog.deleteLater()
-
-
-def wr_date():
-    from datetime import date
-    return date.fromisoformat(wr.today())
+        from fulfillment_maintenance import show
+        show(self.page)

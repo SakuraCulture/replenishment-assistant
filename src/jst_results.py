@@ -106,7 +106,7 @@ def generation_basis(db, head, gid, projection, healthy):
     return lock, current, token, valid, stock_same
 
 
-def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=None,date_end=None,*,platform_tracking=False,order_kind='normal_model'):
+def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=None,date_end=None,*,platform_tracking=False,order_kind='normal_model',batch_details=False):
     date.fromisoformat(day);checkpoint(cancel)
     cache=Path(cache);cache.parent.mkdir(parents=True,exist_ok=True)
     def home_progress(p):progress(RowProgress('读取本批订单',p['done'],p['total']))
@@ -164,6 +164,9 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
             item={'head':h,'gid':None,'projection':None,'state':'pending','reason':'等待生成','locked':False,'last_export':'—','sequence':None}
             if key(h) in automatic:item['auto_internal']=automatic[key(h)]
             token=return_token(db,h);task=tasks.get(key(h));hit=active.get(key(h))
+            if batch_details:
+                member = batch_members.get(key(h)) if batch_members else None
+                item['assignment_task'] = {'status': member['status'], 'message': member['message']} if member else task
             demand=demand_stage(db,h)
             if not h['present'].get(demand):
                 item.update(state='waiting',reason='尚未确认'+TITLES[demand]+'，请先处理该环节')
@@ -214,7 +217,13 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
     for r in records:
         h=r['head'];g=grouped.setdefault(h['store'],{'store':h['store'],'name':h['name'],'records':[]});g['records'].append(r)
     for g in grouped.values():g['metrics']=aggregate([r for r in g['records'] if r['state'] in ('ready','zero')])
+    display = {}
+    if batch_details:
+        display['batch_headers'] = batches.listing(path, cancel=cancel)
+        if batch_id:
+            display['batch_stock_keys'] = {wh: values[0] for wh, values in batch_context['states'].items()}
     return {'day':day,'date_end':date_end,'batch_id':batch_id,'batch_label':batch_context['label'] if batch_id else None,
+            **display,
             'batch_pending':sum(m['status'] in ('pending','failed') for m in batch_context['members']) if batch_id else 0,
             'scope':scope,'records':records,'groups':list(grouped.values()),
             'metrics':aggregate([r for r in records if r['state'] in ('ready','zero')]),

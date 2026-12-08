@@ -1,121 +1,219 @@
-"""Allocation presentation mounted on the original result and export actions."""
+"""Inventory allocation with explicit date and stored-batch views."""
 from PySide6.QtCore import QDate, QSignalBlocker, Qt
-from PySide6.QtWidgets import QComboBox, QListWidget, QWidget
+from PySide6.QtWidgets import QComboBox, QDialog, QListWidget, QListWidgetItem, QSizePolicy, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget
 
-from daily_desk import Brief, Indicators, Sections, panel, row, stash
-from fulfillment_layout import configure_columns, menus, original_buttons, quantity
+from daily_desk import Brief, Sections, panel, row, stash
+from fulfillment_detail import form_fields, stamp
+from fulfillment_layout import configure_columns, currency, menus, original_buttons, quantity
+from fulfillment_widgets import Metrics, compact_query, compact_table, date_caption, date_edit, empty_panel, read_dates
 from ui_controls import button, label
 import jst_results as service
 import jst_review as review
 import work_repository as wr
 
 
-COLUMN_DEFS = (
-    ('store', '门店／仓单', 240), ('state', '准备情况', 186), ('demand', '运营需求金额', 113),
-    ('allocated', '已分配金额', 102), ('reduced', '减少金额', 95), ('reduced_sku', '减量 SKU', 83),
-    ('last_export', '最近导出', 145), ('batch', '分配批次', 105), ('rate', '金额满足率', 105),
-    ('unallocated', '未安排 SKU', 95), ('jst', '自动下单状态', 135),
+COLUMNS = (
+    ('store', '门店／仓单', 189), ('state', '执行状态', 162), ('demand', '需求货值', 95),
+    ('allocated', '分配货值', 96), ('reduced', '减少金额', 92), ('reduced_sku', '减量SKU', 80),
+    ('last_export', '最近导出', 128), ('batch', '分配批次', 99), ('rate', '金额满足率', 97),
+    ('unallocated', '未安排SKU', 96), ('jst', '自动下单状态', 129),
 )
-GROUPS = (('all', '当前范围全部'), ('pending', '待分配订单'), ('ready', '有效分配结果'),
-          ('reduced', '存在减量'), ('recover', '待核／需恢复'))
-CAPTIONS = ('待分配仓单', '运营需求货值', '实际分配货值', '减少货值',
-            '金额满足率', '减量 SKU', '未安排 SKU', '金额待核')
+ORDER_FILTERS = ('全部订单', '待分配', '已分配', '存在减量', '结果待核')
+BATCH_FILTERS = ('全部分配批次', '当前批次', '未完成批次', '待恢复批次', '历史批次')
+BATCH_STATES = {'active': '进行中', 'paused': '已暂停', 'complete': '已处理'}
+TASK_STATES = {'pending': '待处理', 'failed': '失败待核', 'done': '已处理', 'cancelled': '已结束',
+               'waiting': '等待', 'blocked': '待处理', 'needs_review': '待核'}
+CAPTIONS = ('涉及仓单', '需求货值', '有效分配货值', '金额满足率')
 
 
 class AllocationLayout:
     def __init__(self, page, desk):
         self.page, self.desk = page, desk
-        self.page_no = 0
-        self.pages = 1
-        self.cached = None
+        self.page_no, self.pages = 0, 1
+        self.batch_headers = None
+        self.records_by_key = {}
         buttons = original_buttons(page)
         page.legacy_layout_content = stash(page)
         root = page.layout()
-        root.setSpacing(7)
-        self.cards = Indicators(CAPTIONS, columns=8)
-        self.cards.setToolTip('按当前筛选的有效分配汇总。金额满足率为已分配货值 ÷ 运营确认需求货值。')
+        root.setSpacing(6)
+        self.cards = Metrics(CAPTIONS, '按日期范围或所选实际批次内的全部仓单汇总。可核金额按有效分配计算。')
         root.addWidget(self.cards)
-        self.quantity_note = Brief()
-        root.addWidget(self.quantity_note)
-        dates = menus('日期范围', [
+        self.dates = menus('业务日期', [
             ('今日订单', lambda: self.set_dates(wr.today(), wr.today())),
-            ('全部日期', lambda: self.set_dates('', '')),
+            ('不限日期', lambda: self.set_dates('', '')),
+            ('自定义日期', self.custom_dates),
         ])
         self.kind = QComboBox()
-        for caption, kind in (('补货单', 'normal_model'), ('物料单', 'material'), ('全部类型', 'all'),
-                              ('政策订单', 'policy'), ('新店开业', 'opening')):
-            self.kind.addItem(caption, kind)
+        for name, kind in (('补货单', 'normal_model'), ('物料单', 'material'), ('全部类型', 'all'),
+                           ('政策订单', 'policy'), ('新店开业', 'opening')):
+            self.kind.addItem(name, kind)
         self.kind.currentIndexChanged.connect(self.change_kind)
-        for editor in (page.day, page.end):
-            editor.setMaximumWidth(145)
-        root.addLayout(row(dates, page.day, label('至'), page.end, page.warehouse, self.kind, page.scope_btn, None, page.refresh_btn))
-        root.addWidget(page.search)
-        root.addWidget(page.scope_note)
-        root.addWidget(page.progress)
-        page.status.setMaximumHeight(36)
-        root.addWidget(page.status)
-        root.addWidget(page.counts)
-        left, groups = panel('分配范围')
-        groups.addWidget(page.all_batches_btn)
-        groups.addWidget(page.batch_btn)
-        self.groups = QListWidget()
-        self.groups.setObjectName('dailyGroups')
-        self.groups.addItems([caption for _, caption in GROUPS])
-        self.groups.setCurrentRow(0)
-        self.groups.currentRowChanged.connect(self.group_changed)
-        groups.addWidget(self.groups, 1)
-        groups.addWidget(menus('原批与恢复', [page.continue_btn, page.recovery_btn, page.reallocate_btn]))
-        middle, main = panel()
-        right, details = panel('分配详情')
-        self.focus = label('选中一张仓单查看本次分配。')
+        query = QWidget()
+        compact_query(query, page.search)
+        page.refresh_btn.setText('刷新')
+        query_row = row(self.dates, page.warehouse, self.kind, page.search, page.scope_btn, page.refresh_btn, spacing=5)
+        query_row.setStretch(query_row.indexOf(page.search), 1)
+        query.setLayout(query_row)
+        root.addWidget(query)
+
+        left, filters = panel('分配范围')
+        page.all_batches_btn.setText('按业务日期查询')
+        filters.addWidget(page.all_batches_btn)
+        self.batch_filter = QComboBox()
+        self.batch_filter.addItems(BATCH_FILTERS)
+        self.batch_filter.currentIndexChanged.connect(self.show_batches)
+        filters.addWidget(self.batch_filter)
+        self.batch_list = QListWidget()
+        self.batch_list.setObjectName('fulfillmentGroups')
+        self.batch_list.itemClicked.connect(self.activate)
+        self.batch_list.itemActivated.connect(self.activate)
+        filters.addWidget(self.batch_list, 1)
+
+        core, main = panel()
+        details, aside = panel('分配依据')
+        self.focus = label('在清单中选择仓单。', 'consoleNote')
         self.focus.setTextFormat(Qt.TextFormat.PlainText)
         self.focus.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        details.addWidget(self.focus)
-        self.detail_btn = button('查看分配商品和待核依据', self.open_detail)
+        aside.addWidget(self.focus)
+        form, self.details = form_fields(('实际分配批次', '库存快照', '需求版本', '分配货值', '减量', '执行进度', '历史下单标记', '最近导出'))
+        aside.addLayout(form)
+        self.detail_btn = button('分配商品和原始依据', self.open_detail)
         self.detail_btn.setEnabled(False)
-        details.addWidget(self.detail_btn)
-        details.addWidget(menus('订单生成', [page.one_click_btn, page.auto_prepare_btn, page.auto_tasks_btn, page.auto_profiles_btn]))
-        details.addWidget(menus('付款核对', [page.payment_all_btn, page.payment_selected_btn]))
-        details.addWidget(page.tools_btn)
+        aside.addWidget(self.detail_btn)
+        aside.addWidget(label('导出目录', 'consoleRowTitle'))
         folder = Brief(page.folder.text())
         page.folder.textChanged.connect(folder.update_text)
-        details.addWidget(label('本次导出目录', 'consoleNote'))
-        details.addWidget(folder)
-        details.addStretch(1)
-        split = Sections(desk, 'allocation', middle, left=left, right=right, sizes=[171, 700, 298])
-        page.table.setColumnCount(len(COLUMN_DEFS))
-        page.table.setHeaderLabels([title for _, title, _ in COLUMN_DEFS])
-        columns = configure_columns(desk, page.table, 'allocation', COLUMN_DEFS, 7)
-        main.addLayout(row(label('门店／仓单分配结果', 'consoleHeading'), None, *split.controls(), columns))
+        aside.addWidget(folder)
+        aside.addStretch(1)
+
+        self.sections = Sections(desk, 'allocation', core, left=left, right=details, sizes=[165, 735, 285])
+        compact_table(page.table)
+        page.table.setColumnCount(len(COLUMNS))
+        page.table.setHeaderLabels([caption for _, caption, _ in COLUMNS])
+        header = page.table.header()
+        for visual, logical in enumerate((0, 2, 3, 5, 8, 1, 4, 6, 7, 9, 10)):
+            header.moveSection(header.visualIndex(logical), visual)
+        columns = configure_columns(desk, page.table, 'allocation', COLUMNS, len(COLUMNS), defaults={0, 1, 2, 3, 5, 8})
+        self.mode = Brief()
+        heading = row(self.mode, *self.sections.controls(), columns)
+        heading.setStretch(0, 1)
+        main.addLayout(heading)
+        self.orders = QComboBox()
+        self.orders.addItems(ORDER_FILTERS)
+        self.orders.currentIndexChanged.connect(page.filter_changed)
+        self.select_page = button('勾选本页', self.check_page)
+        exports = menus('导出', [page.all_btn, page.selected_btn, page.evidence_btn, None, page.folder_btn, page.open_btn])
+        selection = menus('勾选', [self.select_page, buttons['勾选筛选结果'], buttons['清空勾选']])
+        ordering = menus('订单生成', [page.one_click_btn, page.auto_prepare_btn, page.auto_tasks_btn])
+        recovery = menus('恢复', [page.continue_btn, page.recovery_btn, page.retry_btn, page.stop_btn,
+                                 ('查看作业消息', self.show_export_status)])
+        more = menus('环节工具', [page.batch_btn, page.reallocate_btn, page.payment_all_btn, page.payment_selected_btn,
+                                  page.auto_profiles_btn, page.tools_btn])
+        main.addLayout(row(self.orders, selection, exports, None, ordering, recovery, more))
+        self.body = QStackedWidget()
+        self.body.addWidget(page.table)
+        empty, self.empty_title, self.empty_text = empty_panel()
+        self.body.addWidget(empty)
+        main.addWidget(self.body, 1)
+        self.result_note = Brief()
         self.page_number = label('1 / 1', 'consoleNote')
-        main.addLayout(row(buttons['勾选筛选结果'], buttons['清空勾选'], None,
-                           button('上一页', lambda: self.turn(-1)), self.page_number, button('下一页', lambda: self.turn(1))))
-        main.addWidget(page.table, 1)
-        root.addWidget(split, 1)
-        exports = menus('报表与导出', [page.selected_btn, page.evidence_btn, None, page.folder_btn, page.open_btn,
-                                  page.retry_btn, page.stop_btn,
-                                  ('查看作业消息', lambda: self.show_export_status())])
-        work = menus('作业', [page.continue_btn, page.recovery_btn, page.reallocate_btn, None, page.auto_tasks_btn,
-                             page.payment_all_btn, page.payment_selected_btn, None,
-                             ('查看已勾选仓单', self.show_selection),
-                             ('查看筛选外勾选', lambda: self.show_selection(True))])
+        self.previous = button('上一页', lambda: self.turn(-1))
+        self.following = button('下一页', lambda: self.turn(1))
+        pagination = row(self.result_note, self.previous, self.page_number, self.following)
+        pagination.setStretch(0, 1)
+        main.addLayout(pagination)
+        root.addWidget(self.sections, 1)
+
+        page.progress.setMaximumHeight(6)
+        root.addWidget(page.progress)
+        page.status.setWordWrap(False)
+        page.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.summary = Brief()
+        self.inspect_btn = button('操作范围', self.inspect_scope)
+        page.continue_btn.setText('继续原分配批次')
+        for control in (page.prepare_btn, page.continue_btn):
+            control.setObjectName('primary')
         footer = QWidget()
         footer.setObjectName('fulfillmentFooter')
-        footer.setLayout(row(page.selection, None, exports, work, page.all_btn, page.prepare_btn))
-        footer.layout().setContentsMargins(6, 3, 6, 3)
+        actions = row(self.summary, self.inspect_btn, page.prepare_btn, page.continue_btn)
+        actions.setStretch(0, 1)
+        actions.setContentsMargins(7, 3, 7, 3)
+        footer.setLayout(actions)
+        root.addLayout(row(page.status, spacing=0))
         root.addWidget(footer)
         page.table.currentItemChanged.connect(self.show_detail)
+        self.restore()
+        self.refresh_scope()
+        self.show_empty('正在查询分配结果')
+
+    def restore(self):
+        values = self.desk.pref.get('allocation_query') or {}
+        page = self.page
+        if not isinstance(values, dict):
+            values = {}
+        try:
+            start, end = read_dates(values.get('start',''), values.get('end',''))
+        except (ValueError, AttributeError):
+            start = end = ''
+        self.apply_dates(start, end)
+        with QSignalBlocker(page.warehouse), QSignalBlocker(page.search), QSignalBlocker(self.orders):
+            page.warehouse.setCurrentIndex(max(0, page.warehouse.findText(values.get('warehouse') or '全部仓')))
+            search = values.get('search')
+            page.search.setText(search if isinstance(search, str) else '')
+            group = values.get('order_filter', 0)
+            self.orders.setCurrentIndex(group if type(group) is int and 0 <= group < len(ORDER_FILTERS) else 0)
+        kind = values.get('kind')
+        if self.kind.findData(kind) != -1:
+            page.order_kind = kind
         self.set_kind(page.order_kind)
 
-    def set_dates(self, start, end):
+    def remember(self):
         page = self.page
-        if page.worker or page.reviewing:
+        if page.scope is not None or page.batch_id:
             return
-        page.batch_id = None
+        start, end = page.date_range()
+        record = dict(start=start, end=end, warehouse=page.warehouse.currentText(), search=page.search.text(),
+                      kind=page.order_kind, order_filter=self.orders.currentIndex())
+        if self.desk.pref.get('allocation_query') != record:
+            self.desk.pref['allocation_query'] = record
+            self.desk.save_timer.start()
+
+    def apply_dates(self, start, end):
+        page = self.page
         with QSignalBlocker(page.day), QSignalBlocker(page.end):
             for edit, value in ((page.day, start), (page.end, end)):
                 edit.setDate(QDate.fromString(value, 'yyyy-MM-dd') if value else edit.minimumDate())
-        page.day_changed()
+
+    def set_dates(self, start, end):
+        if self.page.worker or self.page.reviewing:
+            return
+        self.page.batch_id = None
+        self.apply_dates(start, end)
+        self.page.day_changed()
+
+    def custom_dates(self):
+        page = self.page
+        dialog = QDialog(page)
+        dialog.setWindowTitle('分配查询日期')
+        layout = QVBoxLayout(dialog)
+        date_from, date_to = page.date_range()
+        start, end = date_edit(date_from, '起始 YYYY-MM-DD'), date_edit(date_to, '截止 YYYY-MM-DD')
+        layout.addLayout(row(start, label('～'), end))
+        error = label('', 'consoleNote')
+        layout.addWidget(error)
+
+        def apply():
+            try:
+                first, last = read_dates(start.text(), end.text())
+            except ValueError:
+                error.setText('请输入有效日期，起始日期应早于或等于截止日期。')
+                return
+            dialog.accept()
+            self.set_dates(first, last)
+
+        layout.addLayout(row(None, button('应用', apply, True), button('取消', dialog.reject)))
+        dialog.exec()
+        dialog.deleteLater()
 
     def set_kind(self, kind):
         with QSignalBlocker(self.kind):
@@ -128,109 +226,243 @@ class AllocationLayout:
         self.page.scope_btn.hide()
         self.page.day_changed()
 
-    def group_changed(self):
-        self.page_no = 0
-        self.page.filter_changed()
+    def refresh_scope(self):
+        page = self.page
+        start, end = page.date_range()
+        self.dates.setText(date_caption(start, end))
+        self.dates.setToolTip('业务日期范围')
+        self.dates.setEnabled(not page.batch_id and not (page.worker or page.reviewing))
+        mode = '实际批次 ' + page.batch_id[:8] if page.batch_id else '按业务日期查询'
+        if page.scope is not None:
+            mode += f' · 限定 {len(page.scope)} 张'
+        self.mode.update_text(mode)
+        if page.data is None:
+            return
+        headers = page.data.get('batch_headers', [])
+        if self.batch_headers != headers:
+            self.batch_headers = headers
+            self.show_batches()
+        else:
+            self.mark_current_batch()
+        self.remember()
+
+    def mark_current_batch(self):
+        with QSignalBlocker(self.batch_list):
+            item = next((self.batch_list.item(i) for i in range(self.batch_list.count())
+                         if self.batch_list.item(i).data(Qt.ItemDataRole.UserRole) == self.page.batch_id), None)
+            self.batch_list.setCurrentItem(item)
+
+    def show_batches(self, *_):
+        self.batch_list.clear()
+        group = self.batch_filter.currentIndex()
+        for header in self.batch_headers or []:
+            counts = header['counts']
+            remaining = counts.get('pending', 0) + counts.get('failed', 0)
+            status = header['status']
+            batch_id = header['batch_id']
+            if group and not (group == 1 and (batch_id == self.page.batch_id or status == 'active')
+                              or group == 2 and remaining or group == 3 and status == 'paused' and remaining
+                              or group == 4 and status == 'complete'):
+                continue
+            caption = BATCH_STATES.get(status, status)
+            created = stamp(header['created'])
+            item = QListWidgetItem(created[5:] + '  ' + caption)
+            item.setData(Qt.ItemDataRole.UserRole, batch_id)
+            item.setToolTip(header['label'] + '\n批次 ' + batch_id + f'\n{caption} · 待处理 {remaining} 张')
+            self.batch_list.addItem(item)
+        if not self.batch_list.count():
+            item = QListWidgetItem('没有符合条件的批次')
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.batch_list.addItem(item)
+        self.mark_current_batch()
+
+    def activate(self, item):
+        batch = item.data(Qt.ItemDataRole.UserRole)
+        if batch:
+            self.page.activate_batch(batch)
 
     def included(self, record):
-        group = GROUPS[max(0, self.groups.currentRow())][0]
-        if group == 'all':
+        group = self.orders.currentIndex()
+        if group == 0:
             return True
-        if group == 'pending':
-            return record['state'] not in ('ready', 'zero')
-        if group == 'ready':
-            return record['state'] in ('ready', 'zero')
-        if group == 'recover':
-            return record['state'] == 'stale' or bool(record.get('locked'))
+        state = record['state']
+        if group == 1:
+            return state in ('pending', 'waiting')
+        if group == 2:
+            return state in ('ready', 'zero')
+        if group == 4:
+            return state == 'stale'
         projection = record.get('projection')
         return bool(projection and any(bits[1] for bits in projection['flags'].values()))
 
     def visible_groups(self, groups):
-        limit = 50
-        self.pages = max(1, (len(groups) + limit - 1) // limit)
-        self.page_no = min(self.page_no, self.pages - 1)
-        self.page_number.setText(f'{self.page_no + 1} / {self.pages}')
-        return groups[self.page_no * limit:(self.page_no + 1) * limit]
+        self.pages = max(1, (len(groups)+49)//50)
+        self.page_no = min(self.page_no, self.pages-1)
+        self.page_number.setText(f'{self.page_no+1} / {self.pages}')
+        self.previous.setEnabled(self.page_no > 0)
+        self.following.setEnabled(self.page_no + 1 < self.pages)
+        return groups[self.page_no*50:(self.page_no+1)*50]
 
-    def turn(self, n):
-        target = min(self.pages - 1, max(0, self.page_no + n))
+    def turn(self, amount):
+        target = min(self.pages-1, max(0, self.page_no+amount))
         if target != self.page_no:
             self.page_no = target
             self.page.render()
 
-    def quantities(self, projection, record=None):
-        if not projection:
-            return ['—', '—', '—', '—']
-        rate = projection['rate']
-        if record is None:
-            return ['—', f'{rate:.1%}' if rate is not None else '—', str(projection['unallocated']), '—']
-        return [(record.get('batch_id') or '')[:8] or '—', f'{rate:.1%}' if rate is not None else '—',
-                str(projection['unallocated']), '已关联内部单号' if record.get('auto_internal') else '—']
+    def check_page(self):
+        from jst_results_ui import CHECKED
+        table = self.page.table
+        for i in range(table.topLevelItemCount()):
+            table.topLevelItem(i).setCheckState(0, CHECKED)
 
-    def refresh(self, rows):
-        scope = tuple(service.key(r['head']) for r in rows)
-        if self.cached and self.cached[:2] == (id(self.page.data), scope):
-            totals = self.cached[2]
-        else:
-            totals = service.aggregate([r for r in rows if r['state'] in ('ready', 'zero')])
-            self.cached = (id(self.page.data), scope, totals)
-        rate = totals['rate']
-        has_basis = any(r.get('projection') for r in rows if r['state'] in ('ready', 'zero'))
-        values = (f"{sum(r['state'] not in ('ready', 'zero') for r in rows)} 单",
-                  *(('¥' + review.amount_text(totals, name)) if has_basis and (totals['priced_rows'] or not totals['sku']) else '—'
-                    for name in ('demand', 'allocated', 'reduced')),
-                  f'{rate:.1%}' if rate is not None else '—',
-                  str(totals['reduced_sku']), str(totals['unallocated']), str(totals['unknown']))
+    def align_values(self, group):
+        for item in (group, *(group.child(i) for i in range(group.childCount()))):
+            for col in (2, 3, 4, 5, 8, 9):
+                item.setTextAlignment(col, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+    def quantities(self, projection, record=None):
+        rate = projection['rate']
+        values = [f'{rate:.1%}' if rate is not None else '—', str(projection['unallocated'])]
+        if record is None:
+            return ['—', *values, '—']
+        return [(record.get('batch_id') or '')[:8] or '—', *values,
+                '已关联内部单号' if record.get('auto_internal') else '—']
+
+    def refresh(self, _rows):
+        data = self.page.data
+        metric = data['metrics']
+        rate = metric['rate']
+        self.records_by_key = {service.key(r['head']): r for r in data['records']}
+        priced = metric['priced_rows']
+        known_zero = any(r.get('projection') for r in data['records'] if r['state'] == 'zero') and not metric['sku']
+        values = (f"{len(data['records'])} 单", *(('¥' + review.amount_text(metric, k) if priced or known_zero else '—')
+                                                for k in ('demand', 'allocated')),
+                  f'{rate:.1%}' if rate is not None else '—')
         self.cards.set(dict(zip(CAPTIONS, values)))
-        amounts = totals['quantities']
-        if amounts:
-            need, given = amounts
-            quantity_rate = f'{given/need:.1%}' if need else '—'
-            text = f'运营需求 {quantity(need)} · 实配 {quantity(given)} · 数量满足率 {quantity_rate}'
-            if totals['quantity_missing']:
-                text += f" · {totals['quantity_missing']} 单无完整数量依据"
+        quantities = metric['quantities']
+        if quantities:
+            need, actual = quantities
+            self.cards.setToolTip(f"按日期或实际批次汇总。运营需求 {quantity(need)}，实配 {quantity(actual)}，"
+                                  f"待核 {metric['unknown']} 款。金额满足率按已计价范围计算。")
+        self.remember()
+
+    def show_empty(self, title, description=''):
+        self.empty_title.setText(title)
+        self.empty_text.setText(description)
+        self.body.setCurrentIndex(1)
+        self.show_detail(None)
+
+    def display_results(self, visible_rows):
+        page = self.page
+        self.result_note.update_text(f"查询 {len(page.records)} 单 · 命中 {len(visible_rows)} 单 / "
+                                     f"{len({r['head']['store'] for r in visible_rows})} 家")
+        if visible_rows:
+            self.body.setCurrentIndex(0)
+            self.show_detail(page.table.currentItem())
+            return
+        if not page.records:
+            self.show_empty('当前查询没有仓单', '可扩大日期或选择其他实际分配批次。')
         else:
-            text = '有效分配数量  —'
-        self.quantity_note.update_text(text)
+            self.show_empty('当前筛选没有命中', '可调整门店、供货仓及状态筛选。')
 
     def show_detail(self, item, *_):
         from jst_results_ui import ROLE
-        scope = item.data(0, ROLE) if item is not None else None
+        choice = item.data(0, ROLE) if item is not None else None
+        found = self.records_by_key.get(tuple(choice)) if isinstance(choice, list) else None
         self.detail_btn.setEnabled(item is not None)
-        if not isinstance(scope, list):
-            self.focus.setText(item.text(0) + '\n' + item.text(1) if item else '选中一张仓单查看本次分配。')
+        if not found:
+            self.focus.setText(item.text(0) if item is not None else '在清单中选择一张仓单。')
+            for caption, value in self.details.values():
+                caption.hide()
+                value.hide()
             return
-        selected = next((r for r in self.page.records if service.key(r['head']) == tuple(scope)), None)
-        if selected is None:
-            return
-        head = selected['head']
-        projection = selected.get('projection') or {}
-        basis = '已保存分配的采用仓资料' if projection else '待分配或待核'
-        self.focus.setText('\n'.join((
-            f"{head['name']} · {head['warehouse']}", head['number'], selected['reason'],
-            '分配批次  ' + (selected.get('batch_id') or '—'),
-            f"分配顺序  {selected.get('sequence') or projection.get('position') or '—'}",
-            '库存依据  ' + basis,
-            '历史下单标记  ' + ('有' if selected['locked'] else '无'),
-            '最近导出  ' + selected['last_export'],
-            '聚水潭内部单号  ' + str(selected.get('auto_internal') or '—'),
-        )))
+        head = found['head']
+        self.focus.setText(head['name'] + ' · ' + head['warehouse'] + '\n' + head['day'] + ' · ' + head['number'])
+        projection = found.get('projection') or {}
+        demand = projection.get('return') or {}
+        version = demand.get('version')
+        basis = projection.get('bid') or (self.page.data or {}).get('batch_stock_keys', {}).get(head['warehouse'])
+        task = found.get('assignment_task') or {}
+        status = TASK_STATES.get(task.get('status'), task.get('status')) or ''
+        flag = projection.get('flags') or {}
+        amounts = projection.get('amounts', {})
+        priced = projection.get('priced_rows')
+        partial = any(bits[2] for bits in flag.values())
+        data = {
+            '实际分配批次': found.get('batch_id') or self.page.batch_id or '—',
+            '库存快照': basis or '—',
+            '需求版本': ('运营签发' if projection.get('demand_stage') == 'operations' else '门店回传') + f' V{version:03d}' if type(version) is int else '—',
+            '分配货值': currency(amounts.get('allocated'), partial) if priced and found['state'] == 'ready' else
+                        currency(0) if found['state'] == 'zero' else '—',
+            '减量': f'{sum(bits[1] for bits in flag.values())} 款' if projection else '—',
+            '执行进度': ' · '.join(filter(None, (status, task.get('message') or found['reason']))),
+            '历史下单标记': '有' if found['locked'] else '无',
+            '最近导出': found['last_export'],
+        }
+        for key, (caption, item) in self.details.items():
+            caption.show()
+            item.show()
+            item.setText(data[key])
 
-    def show_selection(self, outside=False):
-        from readable_ui import details
-        visible = {service.key(r['head']) for r in self.page.visible_records()} if outside else set()
-        rows = [(r['head'], r['reason']) for r in self.page.records
-                if service.key(r['head']) in self.page.chosen - visible]
-        details(self.page, '筛选范围外的已勾选仓单' if outside else '已勾选仓单',
-                ['补货单号', '门店', '仓', '业务日期', '分配进度'],
-                [[h['number'], h['name'], h['warehouse'], h['day'], reason] for h, reason in rows],
-                f'共 {len(rows)} 张。变更分配批次或日期范围后重新选择。')
+    def update_actions(self, visible, all_exports, chosen_exports):
+        page = self.page
+        busy = bool(page.worker or page.reviewing or page.reading)
+        batch = bool(page.batch_id)
+        page.continue_btn.setVisible(batch)
+        page.prepare_btn.setVisible(not batch)
+        page.all_batches_btn.setEnabled(batch and not busy)
+        self.batch_list.setEnabled(not busy)
+        self.dates.setEnabled(not batch and not busy)
+        self.select_page.setEnabled(bool(visible) and not busy)
+        outside = len(page.chosen - visible)
+        scope = (f'实际批次 {page.batch_id[:8]}' if batch else '日期范围') + f' · 已勾选 {len(page.chosen)} 张'
+        if outside:
+            scope += f' · 筛选外 {outside} 张'
+        eligible = chosen_exports if page.chosen else all_exports
+        self.summary.update_text(scope + f' · 可导出 {eligible} 份')
+        self.inspect_btn.setEnabled(page.data is not None and not busy)
+
+    def inspect_scope(self):
+        page = self.page
+        dialog = QDialog(page)
+        dialog.setWindowTitle('库存分配 · 操作范围')
+        layout = QVBoxLayout(dialog)
+        choice = QComboBox()
+        choice.addItems(['已勾选仓单', '当前筛选结果'])
+        if page.batch_id:
+            choice.addItem('当前实际分配批次')
+        if not page.chosen:
+            choice.setCurrentIndex(1)
+        layout.addWidget(choice)
+        summary = label('', 'consoleNote')
+        layout.addWidget(summary)
+        from business_ui import grid
+        table, model = grid(dialog, ['补货单号', '门店', '仓', '导出资格', '处理依据'])
+        layout.addWidget(table, 1)
+        layout.addLayout(row(None, button('关闭', dialog.reject)))
+
+        def update():
+            index = choice.currentIndex()
+            visible = page.visible_records() if index == 1 else [
+                r for r in page.records if index == 2 or service.key(r['head']) in page.chosen]
+            entries = [r for r in visible if r.get('gid') and r['state'] == 'ready']
+            total = service.aggregate(entries)
+            money = currency(total['allocated'], bool(total['unknown'])) if total['priced_rows'] else '—'
+            stores = len({r['head']['store'] for r in visible})
+            summary.setText(f'{len(visible)} 张仓单 · {stores} 家门店 · 可导出 {len(entries)} 份 · 可核分配货值 {money}')
+            model.replace([[r['head']['number'], r['head']['name'], r['head']['warehouse'],
+                            '可导出' if r.get('gid') and r['state'] == 'ready' else '暂不可导出', r['reason']] for r in visible])
+
+        choice.currentIndexChanged.connect(update)
+        update()
+        dialog.resize(820, 415)
+        dialog.exec()
+        dialog.deleteLater()
 
     def show_export_status(self):
-        from PySide6.QtWidgets import QDialog, QTextBrowser, QVBoxLayout
         dialog = QDialog(self.page)
         dialog.setWindowTitle('库存分配与导出 · 作业消息')
-        dialog.resize(650, 395)
+        dialog.resize(650, 365)
         layout = QVBoxLayout(dialog)
         output = QTextBrowser()
         output.setPlainText(self.page.status.text())

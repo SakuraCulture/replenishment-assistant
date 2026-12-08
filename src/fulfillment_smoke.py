@@ -113,10 +113,19 @@ def start_smoke(app, win, args):
             timer.start()
             dpi = win.devicePixelRatioF()
             report['dpi'] = dpi
-            win.resize(1366, 900)
+            viewport = os.environ.get('YOUTUAN_QA_VIEWPORT')
+            if viewport:
+                width, height = (int(part) for part in viewport.split('x'))
+                win.resize(round(width/dpi), round(height/dpi))
+            else:
+                win.resize(1366, 900)
+            report['initial_window'] = [win.width(), win.height()]
+            report['available_screen'] = [win.screen().size().width(), win.screen().size().height()]
             win.show_section(3)
             overview = win.followup
             desk = getattr(win, 'fulfillment', None)
+            if desk:
+                overview.layout_bridge.choose_group('all')
             with QSignalBlocker(overview.warehouse_filter):
                 overview.start.clear()
                 overview.end.clear()
@@ -152,6 +161,15 @@ def start_smoke(app, win, args):
                         and sum(h['warehouse'] == '山东仓' for h in overview.checked.values()) > 0, '同一门店双仓单各自选择')
                 overview.select_page(False)
 
+            if viewport:
+                layout = overview.layout_bridge
+                require(layout.primary[-1].isVisible() and overview.table.height() >= 120,
+                        '目标窗口的操作栏及主表可使用')
+                report['actual_viewport'] = [round(win.width()*dpi), round(win.height()*dpi)]
+                report['table_geometry'] = [layout.sections.width(), overview.table.width(), overview.table.height()]
+                if mode == 'layout':
+                    report['passed'] = True
+                    return
             if mode == 'load':
                 report['passed'] = True
                 return
@@ -179,7 +197,7 @@ def start_smoke(app, win, args):
 
             overview.warehouse_filter.setCurrentText('河北仓')
             wait(lambda: settled(overview) and overview.applied_request['warehouse'] == '河北仓', '选定河北仓')
-            overview.cards['待回传'].click()
+            desk.nav['return'].click()
             return_view = desk.current
             wait(lambda: settled(return_view), '进入主工作台门店回传')
             require(return_view is not overview and return_view.warehouse_filter.currentText() == '河北仓', '继承总览仓库')
@@ -189,6 +207,43 @@ def start_smoke(app, win, args):
             overview.warehouse_filter.setCurrentIndex(0)
             desk.overview()
             wait(lambda: settled(overview), '返回总览恢复条件')
+            bridge = overview.layout_bridge
+            totals = {key: item.original for key, item in bridge.cards.values.items()}
+            bridge.choose_group('backlog')
+            overview.query(reuse=True)
+            wait(lambda: settled(overview), '跨日积压分组')
+            require(all(row['day'] < overview.applied_request['fulfillment_today'] and row['next'] for row in overview.records),
+                    '跨日积压只取早于今日的未完成仓单')
+            require(totals == {key: item.original for key, item in bridge.cards.values.items()},
+                    '切换局部筛选不改变查询范围内的指标')
+            bridge.choose_group('all')
+            overview.query(reuse=True)
+            wait(lambda: settled(overview), '恢复全部查询')
+            require(len(desk.nav) == 7 and bridge.detail.tabs.count() == 3, '顶部七个环节及右侧三个详情页签')
+            require('分配' not in ' '.join(bridge.groups.item(i).text() for i in range(bridge.groups.count())),
+                    '内部快捷筛选没有重复履约导航')
+            for idx,name in enumerate(('12-业务摘要','13-生命周期','14-单据与依据')):
+                bridge.detail.tabs.setCurrentIndex(idx)
+                require(bridge.detail.head['number'] == overview.records[overview.table.currentRow()]['number'],
+                        '详情与当前仓单关联')
+                shot(name)
+            bridge.detail.tabs.setCurrentIndex(0)
+            from PySide6.QtWidgets import QLineEdit
+
+            def apply_advanced(dialog):
+                dates = dialog.findChildren(QLineEdit)
+                dates[0].setText('2026-11-03')
+                dates[1].setText('2026-11-04')
+                next(b for b in dialog.findChildren(QPushButton) if b.text() == '应用').click()
+                return True
+
+            inspect_modal(bridge.query_bar.advanced, '高级筛选', apply_advanced)
+            wait(lambda: settled(overview) and overview.applied_request['from'] == '2026-11-03'
+                 and overview.applied_request['to'] == '2026-11-04', '高级日期范围准确生效')
+            require(all('2026-11-03' <= h['day'] <= '2026-11-04' for h in overview.records),
+                    '高级日期条件限制实际查询结果')
+            bridge.query_bar.set_dates('', '')
+            wait(lambda: settled(overview) and overview.applied_request['from'] == '', '取消日期范围可重新查全部')
             for code, filename in (('return', '02-门店回传'), ('operations', '03-运营签发'),
                                   ('jst', '04-库存分配'), ('payment', '05-付款采购'), ('receipt', '06-收货核对')):
                 desk.switch(code)
@@ -197,6 +252,7 @@ def start_smoke(app, win, args):
                     page.timer.stop()
                     wait(lambda: page.data is not None and not page.reading, '读取分配日期范围和冻结结果')
                     require(page.batch_id is None, '业务日期范围不自动切换到分配批次')
+                    require(page.desk_layout.batch_list.count() >= 1, '库存分配展示真实原批次')
                     if len(page.records) and page.table.topLevelItemCount():
                         page.table.setCurrentItem(page.table.topLevelItem(0))
                         page.select_visible()
@@ -206,6 +262,9 @@ def start_smoke(app, win, args):
                                 '分配局部筛选保留原勾选及筛选外提示')
                         page.search.clear()
                         page.clear_selection()
+                        group = page.table.topLevelItem(0)
+                        group.setExpanded(True)
+                        page.table.setCurrentItem(group.child(0))
                 else:
                     wait(lambda: settled(page), '内嵌工作区 ' + code)
                     require(any(b.isVisible() for b in page.layout_bridge.primary), '环节主要操作可见 ' + code)
@@ -221,6 +280,16 @@ def start_smoke(app, win, args):
                                   (d.scope[0]['oid'], d.scope[0]['warehouse']) == (order['oid'], order['warehouse']))
                     page.select_page(False)
 
+            desk.nav['history'].click()
+            history = desk.current
+            wait(lambda: settled(history), '独立已结束订单查询')
+            require(history.view == 'history' and history.count > 0 and all(
+                head['next'] is None for head in history.records), '已结束订单按已留存终态分组')
+            require(history.layout_bridge.primary[0].text() == '查看完整生命周期', '历史主要操作为查看依据')
+            shot('15-已结束订单')
+            history.layout_bridge.choose_group('all')
+            history.query(reuse=True)
+            wait(lambda: settled(history) and history.count == report['orders'], '历史页面可查询全部仓单')
             desk.overview()
             wait(lambda: settled(overview), '返回总览')
             overview.table.item(0, 0).setCheckState(Qt.CheckState.Checked)
@@ -248,6 +317,18 @@ def start_smoke(app, win, args):
                 page.timer.stop()
                 wait(lambda: page.data is not None and not page.reading, '首页进入原分配批次')
                 require(page.batch_id == batch['batch_id'], '首页保留准确的原分配批次编号')
+                if page.table.topLevelItemCount():
+                    store = page.table.topLevelItem(0)
+                    store.setExpanded(True)
+                    page.table.setCurrentItem(store.child(0))
+                shot('17-原分配批次')
+                page.clear_batch()
+                wait(lambda: page.data is not None and not page.reading and page.batch_id is None, '明确返回日期查询模式')
+                offered = next(page.desk_layout.batch_list.item(i) for i in range(page.desk_layout.batch_list.count())
+                               if page.desk_layout.batch_list.item(i).data(Qt.ItemDataRole.UserRole) == batch['batch_id'])
+                page.desk_layout.activate(offered)
+                wait(lambda: page.data is not None and not page.reading and page.batch_id == batch['batch_id'],
+                     '左栏进入指定原批次')
             from business_scenes import open_tracking
             open_tracking(win, pending=True, all_warehouses=True)
             wait(lambda: settled(overview) and overview.applied_request['status'] == '全部未完成', '恢复全部未完成查询')
@@ -273,7 +354,14 @@ def start_smoke(app, win, args):
                 require(not sections.panes[side].isHidden(), '侧栏可重新展开 ' + side)
             header = overview.table.horizontalHeader()
             header.resizeSection(1, 195)
-            require(desk.pref['columns']['overview']['widths']['1'] == 195, '履约主表记住列宽')
+            require(desk.pref['columns']['overview']['field_widths']['store'] == 195, '履约主表按字段记住列宽')
+            initial_width = overview.table.width()
+            for side in ('left', 'right'):
+                if sections.buttons[side].isChecked():
+                    sections.buttons[side].click()
+            QTest.qWait(70)
+            require(overview.table.width() > initial_width, '收起两栏后空间交给主表')
+            shot('16-展开主表')
             win.showNormal()
             win.resize(1080, 740)
             QTest.qWait(110)
@@ -285,7 +373,7 @@ def start_smoke(app, win, args):
                 page = desk.current
                 if code == 'jst':
                     wait(lambda: page.data is not None and not page.reading, '小窗口分配查询完成')
-                    buttons = (page.all_btn, page.prepare_btn)
+                    buttons = (page.prepare_btn, page.continue_btn)
                 else:
                     wait(lambda: settled(page), '小窗口查询完成 ' + code)
                     buttons = page.layout_bridge.primary

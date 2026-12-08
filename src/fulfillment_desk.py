@@ -7,8 +7,7 @@ from console_layout import ResponsiveGrid, WorkspaceStack
 from daily_desk import row
 from fulfillment_layout import TITLES
 from history_tasks import HistoryReader
-from ui_controls import button, label
-import work_repository as wr
+from ui_controls import button
 
 
 STAGES = tuple(TITLES)
@@ -18,6 +17,7 @@ class FulfillmentDesk(QWidget):
     def __init__(self, host, parent=None):
         super().__init__(parent)
         self.host = host
+        self.setObjectName('fulfillmentDesk')
         self.reader = HistoryReader(host.work_repository.path, host.repository.folder / 'lifecycle_index.sqlite3', self)
         self.save_timer = QTimer(self)
         self.save_timer.setSingleShot(True)
@@ -32,16 +32,13 @@ class FulfillmentDesk(QWidget):
         self.task_layout = QVBoxLayout(self.task_dialog)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(7)
+        layout.setSpacing(5)
         self.nav = {}
         for key in STAGES:
             control = button(TITLES[key], lambda checked=False, s=key: self.switch(s))
             control.setObjectName('fulfillmentStep')
             self.nav[key] = control
-        layout.addWidget(ResponsiveGrid(list(self.nav.values()), 6, 111, spacing=6))
-        self.title = label(TITLES[None], 'consoleHeading')
-        self.context_note = label('', 'consoleNote')
-        layout.addLayout(row(self.title, None, self.context_note))
+        layout.addWidget(ResponsiveGrid(list(self.nav.values()), 7, 87, spacing=3))
         self.stack = WorkspaceStack()
         layout.addWidget(self.stack, 1)
         self.get_page(None)
@@ -76,7 +73,8 @@ class FulfillmentDesk(QWidget):
             page.query_on_enter = True
         else:
             from lifecycle_home_ui import LifecycleWidget
-            page = LifecycleWidget(self.host, stage, parent=self.stack, desk=self)
+            page = LifecycleWidget(self.host, None if stage == 'history' else stage, parent=self.stack,
+                                   desk=self, history=stage == 'history')
         self.pages[stage] = page
         self.stack.addWidget(page)
         return page
@@ -87,15 +85,13 @@ class FulfillmentDesk(QWidget):
             control.setProperty('current', key == stage)
             control.style().unpolish(control)
             control.style().polish(control)
-        self.title.setText(TITLES[stage] + '工作台' if stage else '')
-        self.title.setVisible(stage is not None)
-        self.context_note.setText('本环节筛选独立' if stage else '')
-        self.context_note.setVisible(stage is not None)
 
     def update_nav_counts(self, counts):
         for key in ('return', 'operations', 'payment', 'receipt'):
             self.nav[key].setText(f"{TITLES[key]}  {counts.get(key, 0)}")
-        self.nav[None].setToolTip(f"已结束 {counts.get('finished', 0)} 单，可在总览或历史筛选查看。")
+        self.nav['history'].setText(f"{TITLES['history']}  {counts.get('finished', 0)}")
+        for key in ('return', 'operations', 'payment', 'receipt', 'history'):
+            self.nav[key].setToolTip('按总览查询范围汇总')
 
     def scope_of(self, page):
         if page is self.pages.get('jst'):
@@ -148,7 +144,7 @@ class FulfillmentDesk(QWidget):
                 kinds = {h.get('kind', 'normal_model') for h in heads}
                 kind = kinds.pop() if len(kinds) == 1 else 'all'
             scope = ('', '', '全部仓', kind, '')
-        elif stage is None:
+        elif stage in (None, 'history') or stage == 'jst' and target.batch_id and source is None:
             scope = self.scope_of(target)
         else:
             scope = self.scope_of(source or old)
@@ -176,11 +172,9 @@ class FulfillmentDesk(QWidget):
 
         if heads is not None or independent:
             target.fixed_scope = list(heads) if heads is not None else None
-            with QSignalBlocker(target.status), QSignalBlocker(target.layout_bridge.groups):
-                target.status.setCurrentIndex(0)
-                target.layout_bridge.groups.setCurrentRow(0)
-                if heads and stage:
-                    target.status.setCurrentText('本环节全部')
+            with QSignalBlocker(target.status):
+                target.status.setCurrentIndex(target.layout_bridge.query_bar.default_status())
+            target.layout_bridge.choose_group('all' if heads or stage is None else 'pending')
             target.checked.clear()
             target.initial_selection = bool(heads and stage)
             if independent and stage is None:

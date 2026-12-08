@@ -80,10 +80,10 @@ class ResultsPage(QWidget):
         row.addWidget(self.retry_btn);row.addWidget(self.stop_btn);self.tools_btn=button('其他订单操作',self.tools);row.addWidget(self.tools_btn);v.addLayout(row)
         self.day.dateChanged.connect(self.day_changed);self.end.dateChanged.connect(self.day_changed);self.search.textChanged.connect(self.filter_changed);self.warehouse.currentIndexChanged.connect(self.filter_changed)
         self.timer=QTimer(self);self.timer.setInterval(3000);self.timer.timeout.connect(self.poll);self.timer.start()
+        for field in (self.day, self.end):
+            field.setDateRange(QDate(1, 1, 1), QDate(9999, 12, 31))
+            field.setSpecialValueText('不限日期')
         if desk is not None:
-            for field in (self.day, self.end):
-                field.setDateRange(QDate(1, 1, 1), QDate(9999, 12, 31))
-                field.setSpecialValueText('不限日期')
             from fulfillment_allocation import AllocationLayout
             self.desk_layout = AllocationLayout(self, desk)
         else:
@@ -91,16 +91,15 @@ class ResultsPage(QWidget):
         self.controls()
 
     def date_range(self):
-        if self.desk is None:
-            return self.day.text(), self.end.text()
         return tuple('' if field.date() == field.minimumDate() else field.date().toString('yyyy-MM-dd')
                      for field in (self.day, self.end))
 
     def controls(self):
         busy=self.worker is not None or self.reviewing;ready=self.data is not None and not self.closing
         visible={service.key(r['head']) for r in self.visible_records()} if self.data else set()
-        n=len(service.export_plan(self.data,visible)['entries']) if self.data else 0
-        m=len(service.export_plan(self.data,self.chosen)['entries']) if self.data else 0
+        transferable = {service.key(r['head']) for r in self.records if r.get('gid') and r['state'] == 'ready'}
+        n=len(transferable & visible)
+        m=len(transferable & self.chosen)
         self.all_btn.setText(f'导出当前筛选（{n}份）');self.selected_btn.setText(f'导出勾选（{m}份）')
         self.all_btn.setEnabled(ready and not busy and n>0);self.selected_btn.setEnabled(ready and not busy and m>0)
         evidence_rows=self.stock_evidence_records()
@@ -134,6 +133,8 @@ class ResultsPage(QWidget):
         self.continue_btn.setToolTip('先选择分配批次；继续使用其冻结库存和原顺序')
         if not n:self.all_btn.setToolTip('当前筛选没有有效生成单；请准备批次或核对待处理原因')
         self.stop_btn.setEnabled(self.worker is not None and not self.worker.cancel.is_set());self.retry_btn.setEnabled(bool(self.remaining) and not busy and not self.closing)
+        if self.desk_layout is not None:
+            self.desk_layout.update_actions(visible, n, m)
 
     def refresh(self):
         if self.closing or self.worker or self.reviewing:return
@@ -142,13 +143,18 @@ class ResultsPage(QWidget):
         date_text = (start or '不限起日') + ' 至 ' + (end or '不限止日')
         self.scope_note.setText(('分配批次 '+self.batch_id[:8]+' · 冻结库存、原分配顺序' if self.batch_id else date_text+' · 日期范围（可包含多个分配批次）')+(' · 限定所选 '+str(len(self.scope))+' 单' if self.scope is not None else ''))
         if self.data is None:self.progress.show();self.progress.setRange(0,0)
-        self.reader.request({'kind':'jst_results','day':start or '0001-01-01','date_end':end or '9999-12-31','batch_id':self.batch_id,'scope':[list(service.key(h)) for h in self.scope] if self.scope is not None else None,'platform_tracking':True,'order_kind':self.order_kind},self.ready,self.failed_read,self.read_progress)
+        if self.desk_layout is not None:
+            self.desk_layout.refresh_scope()
+        self.reader.request({'kind':'jst_results','day':start or '0001-01-01','date_end':end or '9999-12-31','batch_id':self.batch_id,'scope':[list(service.key(h)) for h in self.scope] if self.scope is not None else None,'platform_tracking':True,'order_kind':self.order_kind,'batch_details':self.desk_layout is not None},self.ready,self.failed_read,self.read_progress)
     def poll(self):
         if self.isVisible() and not self.worker and not self.reading and not self.closing and not self.reviewing:self.refresh()
     def read_progress(self,p):
         if self.data is None:self.progress.setRange(0,max(1,p['total']));self.progress.setValue(p['done']);self.status.setText(p['text'])
     def failed_read(self,message):
         self.reading=False;self.data=None;self.records=[];self.count=0;self.chosen.clear();self.table.clear();self.total.setText('结果读取失败，请刷新');self.status.setText(message);self.progress.setRange(0,1);self.controls()
+        if self.desk_layout is not None:
+            self.progress.hide()
+            self.desk_layout.show_empty('分配结果读取失败', '可点「刷新」后重试。')
     def ready(self,data):
         if self.closing:return
         changed=data!=self.data;old={r['gid'] for r in self.records if r['state']=='ready'};new={r['gid'] for r in data['records'] if r['state']=='ready'}
@@ -184,6 +190,8 @@ class ResultsPage(QWidget):
         if changed_selection:
             self.status.setText(f'{len(changed_selection)} 张已勾选仓单的签发依据已变化，请刷新后重新勾选。')
         self.progress.hide();self.controls()
+        if self.desk_layout is not None:
+            self.desk_layout.refresh_scope()
         if getattr(self,'auto_payment_scope',None) and self.isVisible():
             QTimer.singleShot(0,self.prepare_payment_automatically)
 
@@ -206,7 +214,7 @@ class ResultsPage(QWidget):
     def day_changed(self,*_):
         if self.desk_layout is not None:
             self.desk_layout.page_no = 0
-            self.desk_layout.cached = None
+            self.desk_layout.show_empty('正在查询分配结果')
         self.reader.cancel();self.data=None;self.records=[];self.table.clear();self.clear_selection()
         if self.desk_layout is None:
             self.remaining = []
@@ -242,6 +250,9 @@ class ResultsPage(QWidget):
             self.desk_layout.refresh(visible_rows)
         self.counts.setText(f"查询范围 {len(self.records)} 单；当前筛选 {len(visible_rows)} 单 / {len({r['head']['store'] for r in visible_rows})} 店 · 可导出 {sum(r['state']=='ready' for r in visible_rows)} 份；金额只计有效分配，缺价单列待核。")
         expanded={self.table.topLevelItem(i).data(0,ROLE) for i in range(self.table.topLevelItemCount()) if self.table.topLevelItem(i).isExpanded()}
+        current = self.table.currentItem()
+        identity = current.data(0, ROLE) if current is not None else None
+        selected = None
         scroll=self.table.verticalScrollBar().value();block=QSignalBlocker(self.table);self.table.clear();self.building=True
         visible={service.key(r['head']) for r in visible_rows}
         groups = [(g, [r for r in g['records'] if service.key(r['head']) in visible]) for g in self.data['groups']]
@@ -255,6 +266,8 @@ class ResultsPage(QWidget):
                 for i, value in enumerate(self.desk_layout.quantities(m), 7):
                     top.setText(i, value)
             self.table.addTopLevelItem(top);top.setData(0,ROLE,g['store']);top.setFlags(top.flags()|Qt.ItemFlag.ItemIsAutoTristate|Qt.ItemFlag.ItemIsUserCheckable)
+            if identity == g['store']:
+                selected = top
             for r in rs:
                 m=service.aggregate([r]);reason=r['reason']+(' · 已关联自动下单' if r.get('auto_internal') else ' · 有历史下单标记' if r['locked'] else '')
                 child=QTreeWidgetItem([r['head']['warehouse']+' · '+r['head']['number'],reason,*[review.amount_text(m,k) if r['projection'] else '待处理' for k in ('demand','allocated','reduced')],str(m['reduced_sku']) if r['projection'] else '—',r['last_export']])
@@ -263,10 +276,16 @@ class ResultsPage(QWidget):
                         child.setText(i, value)
                 top.addChild(child);child.setData(0,ROLE,list(service.key(r['head'])));child.setFlags(child.flags()|Qt.ItemFlag.ItemIsUserCheckable);child.setCheckState(0,CHECKED if service.key(r['head']) in self.chosen else Qt.CheckState.Unchecked)
                 for c in range(self.table.columnCount()):child.setToolTip(c,child.text(c))
+                if identity == child.data(0, ROLE):
+                    selected = child
             top.setExpanded(g['store'] in expanded or self.desk_layout is not None and len(groups) <= 8)
+            if self.desk_layout is not None:
+                self.desk_layout.align_values(top)
+        if self.desk_layout is not None and selected is not None:
+            self.table.setCurrentItem(selected)
         self.table.verticalScrollBar().setValue(scroll);self.building=False;del block
         if self.desk_layout is not None:
-            self.desk_layout.show_detail(self.table.currentItem())
+            self.desk_layout.display_results(visible_rows)
     def checked(self,*_):
         if self.building:return
         if self.desk_layout is None:
@@ -400,9 +419,21 @@ class ResultsPage(QWidget):
             if not rows:QMessageBox.information(self,'尚无分配批次','回传确认后，先点击“准备新分配批次”。');return
             titles=[r['label']+' · '+{'active':'进行中','paused':'已暂停','complete':'已处理'}.get(r['status'],r['status'])+' · '+r['batch_id'][:8] for r in rows]
             choice,ok=QInputDialog.getItem(self,'选择原分配批次','选择后查看该批全部订单，替代当前日期及勾选限制；继续、重分配均沿用原库存。',titles,0,False)
-            if ok:self.batch_id=rows[titles.index(choice)]['batch_id'];self.scope=None;self.scope_btn.hide();self.day_changed()
+            if ok:
+                self.activate_batch(rows[titles.index(choice)]['batch_id'])
         except Exception as exc:self.status.setText(str(exc))
-    def clear_batch(self):self.batch_id=None;self.day_changed()
+    def activate_batch(self, batch_id):
+        if self.worker or self.reviewing or batch_id == self.batch_id:
+            return
+        self.batch_id = batch_id
+        self.scope = None
+        self.scope_btn.hide()
+        self.day_changed()
+
+    def clear_batch(self):
+        if not self.worker and not self.reviewing:
+            self.batch_id = None
+            self.day_changed()
     def recover_state(self):
         if self.worker or self.reviewing or not self.batch_id:return
         from business_ui import run

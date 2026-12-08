@@ -7,20 +7,19 @@ from runtime_support import checkpoint
 
 
 GROUPS = {
-    None: (('all', '全部订单'), ('unfinished', '全部未完成'), ('attention', '异常待核'),
-           ('return', '待门店回传'), ('operations', '待运营签发'), ('payment', '付款／采购'),
-           ('receipt', '待收货'), ('finished', '已结束')),
-    'return': (('all', '本环节全部'), ('pending', '待回传'), ('done', '已回传'),
-               ('changes', '回传差异'), ('attention', '待重新核对')),
-    'operations': (('all', '本环节全部'), ('pending', '待运营签发'), ('done', '已运营签发'),
-                   ('increase', '运营增量'), ('decrease', '运营减量'), ('changes', '存在修正'),
-                   ('attention', '待重新核对')),
-    'payment': (('all', '本环节全部'), ('pending', '全部待办'), ('generation', '待生成订单'),
-                ('payment_check', '待付款核对'), ('confirmation', '待确认付款'),
-                ('purchase', '待建采购'), ('purchase_review', '采购结果待核'), ('preview', '可生成采购预览'),
-                ('done', '本环节已处理'), ('attention', '异常待核')),
-    'receipt': (('all', '本环节全部'), ('pending', '待收货'), ('partial', '部分收货'),
-                ('done', '已收齐'), ('changes', '收货差异'), ('attention', '待重新核对')),
+    None: (('all', '全部订单'), ('unfinished', '全部未完成'), ('today', '今日新增'),
+           ('backlog', '跨日积压'), ('attention', '异常待核'), ('recheck', '需重新核对')),
+    'return': (('pending', '全部待办'), ('missing', '尚未回传'), ('recheck', '回传待核'),
+               ('done', '已回传'), ('revised', '存在修订'), ('changes', '存在回传差异'), ('all', '本环节全部')),
+    'operations': (('pending', '待运营签发'), ('done', '已运营签发'),
+                   ('changes', '存在运营调整'), ('recheck', '资料待核'), ('all', '本环节全部')),
+    'payment': (('pending', '全部待办'), ('payment_check', '待付款资料核对'), ('confirmation', '待付款确认'),
+                ('purchase', '待采购生成'), ('purchase_review', '采购待复核'), ('unbound', '平台结果待确认'),
+                ('preview', '可生成采购预览'), ('generation', '待生成导入单'), ('all', '本环节全部')),
+    'receipt': (('pending', '全部待办'), ('missing', '尚未收货'), ('partial', '部分收货'),
+                ('changes', '收货差异待核'), ('done', '已收齐'), ('recheck', '待重新核对'), ('all', '本环节全部')),
+    'history': (('finished', '已结束'), ('all', '全部历史订单'),
+                ('revised', '存在历史修订'), ('recheck', '待重新核对')),
 }
 STAGE_NAMES = {
     'model': '模型建议', 'signed': '正式签发', 'return': '门店回传', 'operations': '运营签发',
@@ -188,25 +187,50 @@ def compare(head, earlier, later, metric):
     return (a, b) if a is not None and b is not None else None
 
 
-def display_group(row, stage, group):
+def needs_recheck(row, stage=None):
+    present, healthy = row.get('present', {}), row.get('health', {})
+    documents = (stage,) if stage in ('return', 'operations', 'payment', 'receipt') else ('return', 'operations', 'payment', 'receipt')
+    changed = any(present.get(k) and healthy.get(k) is False for k in documents)
+    tracking = row.get('platform_tracking') or {}
+    return bool(changed or ('return' in documents and row.get('legacy_incomplete'))
+                or ('payment' in documents and row.get('cancelled_payment_hold'))
+                or ('receipt' in documents and tracking.get('receipt_needs_review')))
+
+
+def display_group(row, stage, group, today=None):
     if not group or group in ('all', 'preview'):
         return True
     following = row.get('next')
     tracking = row.get('platform_tracking') or {}
+    evidence = facts(row, stage)
     if group == 'attention':
-        return needs_attention(row) or row['status'] == '采购待核对' or tracking.get('receipt_state') == 'VOIDED_REVIEW'
+        return needs_attention(row) or needs_recheck(row) or row['status'] == '采购待核对'
+    if group == 'recheck':
+        return needs_recheck(row, stage)
     if group == 'unfinished':
         return following is not None
     if group == 'finished':
         return following is None
-    if stage is None:
-        return following in ('payment', 'jst_payment', 'jst_generate') if group == 'payment' else following == group
+    if group == 'today':
+        return row['day'] == today
+    if group == 'backlog':
+        return following is not None and bool(today and row['day'] < today)
+    if group == 'revised':
+        return bool(row.get('old_revision') or (evidence.get('version') or 0) > 1)
     if group == 'done':
-        return bool(row.get('health', {}).get(stage)) if stage != 'receipt' else row['status'] == '已结束' and bool(row.get('health', {}).get(stage))
+        return (bool(row.get('health', {}).get(stage)) if stage != 'receipt'
+                else row['status'] == '已结束' and bool(row.get('health', {}).get(stage)))
     if group == 'pending':
-        return following in ('payment', 'jst_payment', 'jst_generate') if stage == 'payment' else following == stage
+        if stage == 'payment':
+            return following in ('payment', 'jst_payment', 'jst_generate') or needs_recheck(row, stage)
+        if stage == 'receipt':
+            return following == 'receipt' or tracking.get('receipt_partial') or needs_recheck(row, stage)
+        return following == stage or needs_recheck(row, stage)
+    if group == 'missing':
+        return following == stage and not row.get('present', {}).get(stage) and (
+            stage != 'receipt' or not tracking.get('receipt_partial'))
     if group == 'partial':
-        return '部分入库' in str(tracking.get('receipt_status', ''))
+        return bool(tracking.get('receipt_partial'))
     if group == 'generation':
         return following in ('payment', 'jst_generate') and not row.get('gid') and not tracking.get('jst_numbers') and not row.get('present', {}).get('payment')
     if group == 'payment_check':
@@ -216,13 +240,10 @@ def display_group(row, stage, group):
         return following == 'payment' and row.get('health', {}).get(JST_ORDER) and not row.get('health', {}).get('payment')
     if group in ('purchase', 'purchase_review'):
         return row['status'] == ('待建采购' if group == 'purchase' else '采购待核对')
-    if group in ('increase', 'decrease', 'changes'):
-        evidence = facts(row, stage)
-        if stage == 'receipt':
-            return bool(evidence.get('purchase_diff'))
-        if group == 'changes':
-            return evidence.get('increase') or evidence.get('decrease')
-        return bool(evidence.get(group))
+    if group == 'unbound':
+        return bool(tracking.get('await_binding')) and not tracking.get('linked_purchase')
+    if group == 'changes':
+        return bool(evidence.get('purchase_diff')) if stage == 'receipt' else bool(evidence.get('increase') or evidence.get('decrease'))
     return False
 
 
@@ -233,18 +254,24 @@ def scoped_value(records, stage, metric='value'):
     return (str(sum(known)) if known else None, len(known), len(values), partial)
 
 
-def fulfillment_summary(scope, matched, stage):
-    counts = {group: sum(bool(display_group(row, stage, group)) for row in scope) for group, _ in GROUPS[stage]}
+def fulfillment_summary(scope, stage, today=None):
+    groups = (g for g, _ in GROUPS[stage])
+    counts = {group: sum(bool(display_group(row, stage, group, today)) for row in scope) for group in groups}
     if stage == 'receipt' and not any(facts(row, 'receipt').get('purchase_diff') is not None for row in scope):
         counts['changes'] = None
-    pending = [row for row in matched if row.get('next') is not None]
-    # A single original signed basis for each warehouse order. Never sum
-    # amounts from different stages of the same order into a pending total.
-    return {'counts': counts, 'stores': len({row['store'] for row in matched}),
+    if stage is None:
+        counts.update((key, sum(row.get('next') in steps for row in scope)) for key, steps in (
+            ('return', ('return',)), ('operations', ('operations',)),
+            ('payment', ('payment', 'jst_payment', 'jst_generate')), ('receipt', ('receipt',)),
+            ('finished', (None,))))
+    pending = [row for row in scope if row.get('next') is not None]
+    modes = ('value', 'quantity', 'skus')
+    sources = {'return': ('signed', 'return'), 'operations': ('return', 'operations'),
+               'receipt': ('purchase', 'receipt')}.get(stage, ())
+    return {'counts': counts, 'orders': len(scope), 'stores': len({row['store'] for row in scope}),
             'unfinished': len(pending), 'queue_value': scoped_value(pending, 'signed'),
-            'attention': sum(bool(display_group(row, stage, 'attention')) for row in matched),
-            'values': {s: {metric: scoped_value(matched, s, metric) for metric in ('value', 'quantity', 'skus')}
-                       for s in STAGE_NAMES}}
+            'attention': sum(bool(display_group(row, stage, 'attention')) for row in scope),
+            'values': {s: {metric: scoped_value(scope, s, metric) for metric in modes} for s in sources}}
 
 
 SORTS = {

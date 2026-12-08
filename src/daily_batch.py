@@ -176,11 +176,15 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
     presentation = {}
     extra_group = request.get('fulfillment_group')
     if request.get('_fulfillment'):
-        from fulfillment_data import display_group, fulfillment_summary, sort_orders
+        from fulfillment_data import display_group, fulfillment_summary, scoped_value, sort_orders
+        display_view = request.get('fulfillment_view') or view
+        business_today = request.get('fulfillment_today') or wr.today()
         same_scope = [r for r in records if in_scope(r) and in_stage(r, '本环节全部') and (not wh or r['warehouse'] == wh)]
-        matched = [r for r in matched if display_group(r, view, extra_group)]
+        matched = [r for r in matched if display_group(r, display_view, extra_group, business_today)]
         matched = sort_orders(matched, request.get('fulfillment_sort'))
-        presentation = {'fulfillment': fulfillment_summary(same_scope, matched, view),
+        presentation = {'fulfillment': fulfillment_summary(same_scope, display_view, business_today),
+                        'filtered_stores': len({r['store'] for r in matched}),
+                        'filtered_value': scoped_value(matched, 'signed'),
                         'matched_keys': [(r['oid'], r['warehouse']) for r in matched],
                         'selection_refs': [(r['oid'], r['warehouse'], r['revision'], r.get('digest'), r.get('execution_epoch')) for r in matched]}
     explanation={}
@@ -206,7 +210,7 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
             if not in_generation(r):
                 actual=GENERATION_FILTERS['generated' if r['gid'] else 'missing']
                 add('jst_generation',f'聚水潭生成状态筛选：所选“{GENERATION_FILTERS[generation]}”，该单“{actual}”')
-            if extra_group and request.get('_fulfillment') and not display_group(r, view, extra_group):
+            if extra_group and request.get('_fulfillment') and not display_group(r, display_view, extra_group, business_today):
                 add('fulfillment_group', '不符合当前快捷分组')
             if (r['oid'], r['warehouse']) in purchase_excluded:
                 add('purchase_preview', purchase_excluded[r['oid'], r['warehouse']])

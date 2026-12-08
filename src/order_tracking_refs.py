@@ -79,4 +79,9 @@ def attach(path,db,records,cancel=None):
         elif tracking['await_binding']:state='待绑定'
         else:state='收货记录待核' if local_errors else '未记录收货'
         tracking['receipt_status']=state
+        tracking['receipt_partial'] = '部分入库' in statuses
+        tracking['receipt_needs_review'] = ('实收待核' in statuses or
+                                           tracking['receipt_saved'] and not head['health'].get('receipt'))
+        tracking['receipt_observed_at'] = next((p['observed_at'] for p in purchases
+                                               if p['number'] == linked and p['observed_at']), None)
         tracking['detail']='\n'.join(dict.fromkeys(notes))
