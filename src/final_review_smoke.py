@@ -2,7 +2,7 @@
 import copy,time
 from PySide6.QtCore import Qt,QTimer
 from PySide6.QtTest import QTest,QAbstractItemModelTester
-from PySide6.QtWidgets import QApplication,QTableView
+from PySide6.QtWidgets import QApplication,QLineEdit,QPushButton,QTableView
 from preissue_ui import FinalListDialog,PackInput
 import result_semantics as sem
 import preissue
@@ -24,8 +24,38 @@ def exercise(host,store,sku,out,wait):
     d=FinalListDialog(host,list(host.results));d.show();QApplication.processEvents()
     tests=[QAbstractItemModelTester(m,QAbstractItemModelTester.FailureReportingMode.Fatal) for m in (d.model,d.proxy)]
     times=[]
+    def run_modal(open_dialog, configure):
+        def configure_active():
+            modal = QApplication.activeModalWidget()
+            try:
+                if modal is None:
+                    raise AssertionError('Expected a modal final-list dialog')
+                configure(modal)
+            except Exception as exc:
+                errors.append(repr(exc))
+                if modal is not None:
+                    modal.reject()
+        QTimer.singleShot(40, configure_active)
+        open_dialog()
+        if errors:
+            raise AssertionError(errors)
+
+    def choose_reason(modal):
+        if modal.windowTitle() != '设置改量原因':
+            raise AssertionError('Adjustment reason dialog did not open')
+        modal.findChild(QLineEdit).setText('经营判断')
+        submit = next(b for b in modal.findChildren(QPushButton) if b.text() == '设为后续改量默认原因')
+        submit.click()
+
+    def choose_filter(field, value):
+        def configure(modal):
+            combo = modal.legacy[field]
+            combo.setCurrentIndex(combo.findData(value))
+            modal.accept()
+        run_modal(d.business_btn.click, configure)
+
     try:
-        d.reason.setCurrentText('经营判断');i=d.model.positions[(store,sku)];step=d.model.entries[i][1]['BD'];d.stores.setCurrentIndex(d.stores.findData(store))
+        run_modal(d.edit_reason, choose_reason);i=d.model.positions[(store,sku)];step=d.model.entries[i][1]['BD'];d.stores.setCurrentIndex(d.stores.findData(store))
         for n in range(30):
             d.scope.setCurrentText('可调整');d.filter();QApplication.processEvents();d.table.sortByColumn(9,Qt.SortOrder.DescendingOrder if n%2 else Qt.SortOrder.AscendingOrder)
             index=d.proxy.mapFromSource(d.model.index(i,9));d.table.setCurrentIndex(index);d.table.selectRow(index.row());d.table.edit(index);QApplication.processEvents()
@@ -45,9 +75,9 @@ def exercise(host,store,sku,out,wait):
         p=preissue.preview(host.results[store],d.model.edits[store],host.job_day,lists=d.model.lists[store]);m=d.model.money.summary(store)
         if float(m['total'])!=p['result']['summary']['amount']:raise AssertionError('live store money differs from core preview')
         d.grab().save(str(out/'final-live-money.png'))
-        d.facets.more_btn.click();d.facets.fields['group'].setCurrentText('往期新品');QApplication.processEvents()
+        choose_filter('group', '往期新品');QApplication.processEvents()
         if d.proxy.rowCount()!=1:raise AssertionError('expected one synthetic previous-month new candidate')
-        d.facets.fields['adjustment'].setCurrentText('人工改量');QApplication.processEvents()
+        choose_filter('adjustment', '人工改量');QApplication.processEvents()
         if d.proxy.rowCount()!=0:raise AssertionError('independent group and adjustment filters did not intersect')
         d.grab().save(str(out/'combined-filters.png'));d.facets.reset();QApplication.processEvents()
         d.scope.setCurrentText('风险待确认');d.preview();wait(lambda:d.task is None)

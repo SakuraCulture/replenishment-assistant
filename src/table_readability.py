@@ -91,11 +91,19 @@ class TableReading(QObject):
             for c in range(model.columnCount()):table.setColumnWidth(c,max(60,round(table.columnWidth(c)*size/self.last_size)))
         self.last_size=size;self.applying=False
     def menu(self,point):
-        menu=QMenu(self.table);menu.addAction('查看当前行完整内容',lambda:full_row(self.table))
-        def copy():
-            hs,values=row_values(self.table)
-            QApplication.clipboard().setText('\n'.join(f'{h}：{v if v is not None else ""}' for h,v in zip(hs,values)))
-        menu.addAction('复制当前行全部字段',copy);menu.exec(self.table.viewport().mapToGlobal(point))
+        open_row_menu(self.table, self.table.viewport().mapToGlobal(point))
+
+
+def open_row_menu(table, global_position):
+    menu = QMenu(table)
+    menu.addAction('查看当前行完整内容', lambda: full_row(table))
+
+    def copy():
+        headers, values = row_values(table)
+        QApplication.clipboard().setText('\n'.join(f'{h}：{v if v is not None else ""}' for h, v in zip(headers, values)))
+
+    menu.addAction('复制当前行全部字段', copy)
+    menu.exec(global_position)
 
 
 def install(table):

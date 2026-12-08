@@ -1,0 +1,132 @@
+"""Calculation and interaction regressions specific to the final decision workbench."""
+import copy
+from decimal import Decimal
+import unittest
+
+from final_list_bulk_ui import adjusted, plan
+import final_list_insights as insights
+from preissue_ui import FinalModel
+from test_preissue import row, result
+import test_preissue_ui as existing_ui
+
+
+class AdjustmentTests(unittest.TestCase):
+    def test_percent_operations_use_current_overlay_and_exact_pack_rounding(self):
+        r = result([row('a', 24, 24, 2)])
+        model = FinalModel({'S1': r}, {'S1': {'edits': {'a': {'quantity': 48, 'reason': '前次调整'}}}}, lambda *_: None)
+        original = copy.deepcopy((model.edits, r))
+        change = plan(model, [0], 'percent_up', 50, '本次调整')
+        self.assertEqual(change['rows'][0][4:7], [48, 72, Decimal(24)])
+        self.assertEqual(change['after_amount'] - change['before_amount'], Decimal(48))
+        self.assertEqual(change['edits']['S1']['a']['reason'], '本次调整')
+        self.assertEqual((model.edits, r), original)
+        product = r['rows'][0]
+        self.assertEqual(adjusted(product, Decimal(48), 'percent_of', Decimal(25), 'nearest')[1], 24)
+        self.assertEqual(adjusted(product, Decimal(48), 'percent_of', Decimal(25), 'down')[1], 0)
+        self.assertEqual(adjusted(product, Decimal(48), 'percent_down', Decimal(50), 'up')[1], 24)
+        self.assertEqual(adjusted(product, Decimal(24), 'add_units', Decimal(13), 'nearest')[1], 48)
+        self.assertEqual(adjusted(product, Decimal(24), 'subtract_units', Decimal(1), 'down')[1], 0)
+
+    def test_depth_and_holding_include_every_inbound_unit_and_keep_bounds(self):
+        product = dict(row('a', 24, 12, 2), K=1, L=7, AN=2, AM=1.5, J=900)
+        self.assertEqual(insights.effective_daily(product), Decimal(3))
+        self.assertEqual(adjusted(product, Decimal(24), 'days_up', Decimal(4), 'nearest')[1], 36)
+        self.assertEqual(adjusted(product, Decimal(24), 'days_down', Decimal(4), 'nearest')[1], 12)
+        self.assertEqual(adjusted(product, Decimal(0), 'depth_target', Decimal(10), 'nearest')[:2], (Decimal(22), 24))
+        self.assertEqual(adjusted(product, Decimal(0), 'depth_min', Decimal(10), 'down')[1], 24)
+        self.assertEqual(adjusted(product, Decimal(48), 'depth_min', Decimal(10), 'down')[1], 48)
+        self.assertEqual(adjusted(product, Decimal(24), 'depth_max', Decimal(10), 'up')[1], 12)
+        self.assertEqual(adjusted(product, Decimal(0), 'depth_max', Decimal(10), 'up')[1], 0)
+        self.assertEqual(adjusted(product, Decimal(0), 'held_target', Decimal(30), 'nearest')[1], 24)
+        self.assertEqual(adjusted(product, Decimal(0), 'held_min', Decimal(9), 'down')[1], 12)
+        _, q, warning = adjusted(product, Decimal(24), 'held_max', Decimal(7), 'up')
+        self.assertEqual(q, 0)
+        self.assertIn('清零后仍超出', warning)
+        fractional = dict(product, K=0, L=0, BD=.1)
+        for mode, current, target in (
+            ('held_min', Decimal('0.30000000000000004'), Decimal('.2')),
+            ('held_max', Decimal('0.29999999999999993'), Decimal('.5')),
+        ):
+            self.assertEqual(adjusted(fractional, current, mode, target, 'nearest')[1], float(current))
+        # Stock/holding adjustments do not require positive demand, while depth adjustments do.
+        product['AN'] = 0
+        self.assertEqual(adjusted(product, Decimal(0), 'held_min', Decimal(9), 'down')[1], 12)
+        with self.assertRaisesRegex(ValueError, '有效日均'):
+            adjusted(product, Decimal(0), 'depth_target', Decimal(10), 'nearest')
+
+    def test_uncomputable_rows_keep_their_quantity_and_are_never_written(self):
+        products = [dict(row('a', 24, 12, 2), AN=2, AM=1),
+                    dict(row('b', 2, 1, 2), AN=0),
+                    dict(row('c', 1, 1, 2), BD=0)]
+        r = result(products)
+        model = FinalModel({'S1':r}, {}, lambda *_: None)
+        change = plan(model, [0, 1, 2], 'depth_target', 1, '保护期改量', allow_skips=True)
+        self.assertEqual(change['keys'], [('S1', 'a')])
+        self.assertEqual(change['skipped'], {1, 2})
+        self.assertIn('有效日均需求', change['rows'][1][17])
+        self.assertIn('箱规', change['rows'][2][17])
+        self.assertEqual(set(change['edits']['S1']), {'a'})
+        self.assertEqual([model.qty(i) for i in range(3)], [24, 2, 1])
+
+    def test_batch_edits_still_go_through_original_budget_gate(self):
+        import preissue
+        r = result([row('a', 24, 12, 2)], budget=48)
+        m = FinalModel({'S1':r}, {}, lambda *_: None)
+        batch = plan(m, [0], 'percent_up', '50', '增加库存', allow_skips=True)
+        self.assertTrue(batch['changed'])
+        preparation = preissue.preview(r, batch['edits']['S1'], '2026-12-08')
+        self.assertTrue(preparation['errors'])
+        self.assertFalse(preparation['can_apply'])
+
+
+class WorkbenchUiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        existing_ui.FinalUiTests.setUpClass.__func__(cls)
+
+    setUp = existing_ui.FinalUiTests.setUp
+    tearDown = existing_ui.FinalUiTests.tearDown
+    create = existing_ui.FinalUiTests.create
+    wait_task = existing_ui.FinalUiTests.wait_task
+
+    def test_view_switch_and_filters_do_not_change_store_money_or_selection(self):
+        self.host.results['S1'] = result([
+            dict(row('a', 24, 24, 2), D='饮料', F='0001', J=30, AG=7, AH=3, AN=2, AM=1.5),
+            dict(row('b', 12, 12, 2), D='食品', F='0002', J=1, AG=7, AH=3, AN=1, AM=1),
+        ])
+        dialog = self.create()
+        dialog.check_visible(True)
+        before = dialog.overview.labels['total'].text()
+        cover = dialog.overview.labels['coverage'].text()
+        self.assertEqual(cover, '9.0天')
+        dialog.column_view.setCurrentText('风险核对')
+        self.assertFalse(dialog.table.isColumnHidden(14))
+        dialog.column_view.setCurrentText('资金治理')
+        self.assertFalse(dialog.table.isColumnHidden(26))
+        self.assertTrue(dialog.table.isColumnHidden(14))
+        dialog.search.setText('0002')
+        dialog.filter()
+        self.app.processEvents()
+        self.assertEqual(dialog.proxy.rowCount(), 1)
+        self.assertEqual(len(dialog.model.checked), 2)
+        self.assertIn('筛选外1款', dialog.metrics.text())
+        self.assertEqual(dialog.overview.labels['total'].text(), before)
+        self.assertEqual(dialog.overview.labels['coverage'].text(), cover)
+        dialog.table.setCurrentIndex(dialog.proxy.index(0, 4))
+        self.assertIn('食品', dialog.detail_text.toPlainText())
+
+    def test_quick_risk_counts_reacted_to_edit_in_place(self):
+        self.host.results['S1'] = result([dict(row(), K=0, L=0, AN=1, AM=1, AG=6, AH=4, J=20)])
+        d = self.create()
+        self.app.processEvents()
+        self.assertEqual(d.quick_counts['out_unplanned'], 0)
+        d.model.reason = '暂不补货'
+        resets = []
+        d.model.modelReset.connect(lambda: resets.append(True))
+        self.assertTrue(d.model.setData(d.model.index(0, 9), 0))
+        self.app.processEvents()
+        self.assertEqual(d.quick_counts['out_unplanned'], 1)
+        d.model.replace_edits({'S1': {}}, cleared=[('S1', 'a')])
+        self.app.processEvents()
+        self.assertEqual(d.quick_counts['out_unplanned'], 0)
+        self.assertEqual(resets, [])
