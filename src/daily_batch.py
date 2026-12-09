@@ -176,13 +176,14 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
     presentation = {}
     extra_group = request.get('fulfillment_group')
     if request.get('_fulfillment'):
-        from fulfillment_data import display_group, fulfillment_summary, scoped_value, sort_orders
+        from fulfillment_data import display_group, fulfillment_summary, navigation_counts, scoped_value, sort_orders
         display_view = request.get('fulfillment_view') or view
         business_today = request.get('fulfillment_today') or wr.today()
         same_scope = [r for r in records if in_scope(r) and in_stage(r, '本环节全部') and (not wh or r['warehouse'] == wh)]
         matched = [r for r in matched if display_group(r, display_view, extra_group, business_today)]
         matched = sort_orders(matched, request.get('fulfillment_sort'))
         presentation = {'fulfillment': fulfillment_summary(same_scope, display_view, business_today),
+                        'navigation_counts': navigation_counts(r for r in records if not wh or r['warehouse'] == wh),
                         'filtered_stores': len({r['store'] for r in matched}),
                         'filtered_value': scoped_value(matched, 'signed'),
                         'matched_keys': [(r['oid'], r['warehouse']) for r in matched],

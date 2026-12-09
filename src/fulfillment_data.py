@@ -1,4 +1,5 @@
 """Read-only presentation of warehouse fulfilment facts and their coverage."""
+from collections import Counter
 from decimal import Decimal
 
 from analytics_stage_totals import finite_number, number
@@ -256,16 +257,22 @@ def scoped_value(records, stage, metric='value'):
     return (str(sum(known)) if known else None, len(known), len(values), partial)
 
 
+def navigation_counts(scope):
+    by_stage = Counter(row.get('next') for row in scope)
+    return {
+        'return': by_stage['return'], 'operations': by_stage['operations'],
+        'payment': sum(by_stage[stage] for stage in ('payment', 'jst_payment', 'jst_generate')),
+        'receipt': by_stage['receipt'], 'finished': by_stage[None],
+    }
+
+
 def fulfillment_summary(scope, stage, today=None):
     groups = (g for g, _ in GROUPS[stage])
     counts = {group: sum(bool(display_group(row, stage, group, today)) for row in scope) for group in groups}
     if stage == 'receipt' and not any(facts(row, 'receipt').get('purchase_diff') is not None for row in scope):
         counts['changes'] = None
     if stage is None:
-        counts.update((key, sum(row.get('next') in steps for row in scope)) for key, steps in (
-            ('return', ('return',)), ('operations', ('operations',)),
-            ('payment', ('payment', 'jst_payment', 'jst_generate')), ('receipt', ('receipt',)),
-            ('finished', (None,))))
+        counts.update(navigation_counts(scope))
     pending = [row for row in scope if row.get('next') is not None]
     modes = ('value', 'quantity', 'skus')
     sources = {'return': ('signed', 'return'), 'operations': ('return', 'operations'),

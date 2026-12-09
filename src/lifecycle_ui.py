@@ -184,7 +184,14 @@ class Review(QDialog):
         self.category.setCurrentText(category)
     def allow_save(self):self.save.setEnabled(self.complete.isChecked() and self.extra_ack.isChecked())
     @staticmethod
-    def display_rows(rows):return [[r[0],r[-1],*r[2:-1]] for r in rows]
+    def display_rows(rows):
+        from fulfillment_layout import quantity
+        display = []
+        for number, _, sku, name, upstream, current, difference, note, saved, amount, stage in rows:
+            amounts = [quantity(value) if value is not None else None for value in
+                       (upstream, current, difference, saved, amount)]
+            display.append([number, stage, sku, name, *amounts[:3], note, *amounts[3:]])
+        return display
     def select_order(self,index):
         self.scope_tree.setCurrentItem(self.scope_tree.topLevelItem(0))
         self.search.setText(self.overview_model.rows[index.row()][0])

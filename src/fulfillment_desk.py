@@ -91,7 +91,7 @@ class FulfillmentDesk(QWidget):
             self.nav[key].setText(f"{TITLES[key]}  {counts.get(key, 0)}")
         self.update_history_count(counts.get('finished',0))
         for key in ('return','operations','payment','receipt'):
-            self.nav[key].setToolTip('按总览查询范围汇总')
+            self.nav[key].setToolTip('按业务日期、仓库、订单类型和搜索条件汇总')
 
     def update_history_count(self, count):
         control = self.nav['history']

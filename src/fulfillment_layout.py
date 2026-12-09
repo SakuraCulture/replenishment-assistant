@@ -374,10 +374,12 @@ class OrderLayout:
         stage = self.page.view
         alerts = ()
         count = lambda key: f"{counts[key]} 单"
+        navigation = self.report.get('navigation_counts')
+        if navigation is not None and stage != 'history':
+            self.desk.update_nav_counts(navigation)
         if stage is None:
             nums = (f"{stats['orders']} 单", f"{stats['unfinished']} 单", f"{stats['stores']} 家", count('attention'))
             alerts = ('异常待核',) if stats['attention'] else ()
-            self.desk.update_nav_counts(counts)
         elif stage == 'history':
             nums = (f"{stats['orders']} 单", count('finished'), count('revised'), count('recheck'))
             self.desk.update_history_count(counts['finished'])
