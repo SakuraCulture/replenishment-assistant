@@ -4,10 +4,10 @@ from PySide6.QtWidgets import QDialog, QFormLayout, QLineEdit, QVBoxLayout, QWid
 
 from configuration_ui import Board, fit_dialog
 from daily_desk import Brief, menu_button, row
-from product_catalog import Query
+from product_catalog import CONFIG_FIELDS, Query, has_price_filter, price_sites, price_summary, sort_prices
 from product_catalog_filters import Filters, combo, fill
 from product_catalog_tasks import LatestRead
-from product_catalog_ui import Pager, summary_row
+from product_catalog_ui import Pager, summary_row, warehouse_prices
 from product_bounds_ui import Bounds, TYPES, matches_kind
 from product_strategy_editor import Effective
 from product_strategy_scope import execution_issue, period
@@ -19,7 +19,8 @@ from ui_controls import button, label
 COLUMNS = (('check','选',34), ('name','商品名称',232), ('store','门店',160), ('minimum','指定下限',83),
            ('maximum','指定上限',83), ('effective','有效下限／上限',126), ('unit','库存单位',71),
            ('period','有效期',158), ('status','策略状态',88), ('issue','执行资料',120), ('reason','经营原因',150),
-           ('policy','策略名称',150), ('sku','商品编码',116), ('nature','限制类型',114))
+           ('policy','策略名称',150), ('sku','商品编码',116), ('nature','限制类型',114),('hb_price','河北采购价',128),('sd_price','山东采购价',128),
+           ('quote_hit','采购价命中',145))
 
 
 def overlaps(group):
@@ -53,7 +54,10 @@ def search_all(entries, within, effective, catalog, day, spec, controls, cancel)
     keys = set(effective)
     if catalog and spec != Query():
         scope = {sku for code,sku in keys if not store or code==store}
-        configured = {sku for (code,sku),value in effective.items() if value != (None,None) and (not store or code==store)}
+        field = CONFIG_FIELDS.get(spec.attribute)
+        index = ('minimum','maximum').index(field) if field else None
+        configured = {sku for (code,sku),value in effective.items() if (not store or code==store)
+                      and (value != (None,None) if index is None else value[index] is not None)}
         products = set(catalog.query(spec, configured=configured, scope=scope, cancel=cancel))
     else:
         products = None
@@ -71,7 +75,7 @@ def search_all(entries, within, effective, catalog, day, spec, controls, cancel)
             continue
         item = catalog.products.get(p['sku']) if catalog else None
         if products is not None and p['sku'] not in products:
-            if item is not None or not (spec.attribute == '待核' or spec.search and spec.search.casefold() in
+            if item is not None or not (spec.attribute == '待核' and not has_price_filter(spec) or spec.search and spec.search.casefold() in
                                        (p['sku']+' '+p['product']).casefold() and spec == Query(search=spec.search,exact=spec.exact)):
                 continue
         if group=='overlap' and p['id'] not in within:
@@ -81,6 +85,10 @@ def search_all(entries, within, effective, catalog, day, spec, controls, cancel)
         bounds = effective[p['store'],p['sku']] if kind == 'conflict' else (p.get('minimum'),p.get('maximum'))
         if matches_kind(bounds, kind, execution_issue(item,p)):
             out.append(p['id'])
+    if catalog and spec.price_order:
+        ordered = sort_prices(catalog,{entries[key]['sku'] for key in out},spec,cancel)
+        indices = {sku:index for index,sku in enumerate(ordered)}
+        out.sort(key=lambda key:indices[entries[key]['sku']])
     return out
 
 
@@ -183,6 +191,9 @@ class AllStrategies(QWidget):
     def query(self):
         if not self.ready:
             return
+        if self.filters.price_error:
+            self.note.update_text(self.filters.price_error)
+            return
         args = (self.entries, self.overlap_ids, self.effective, self.owner.manager.data, self.owner.day,
                 self.filters.query(), (self.store.currentData(), self.state.currentData(), self.board.group(),
                                         self.period.currentData(), self.reason.text().strip().casefold(),self.time_window,
@@ -200,6 +211,7 @@ class AllStrategies(QWidget):
     def render(self):
         self.pages.total(len(self.visible))
         catalog = self.owner.manager.data
+        spec = self.filters.query()
         rows = []
         for ident in self.pages.subset(self.visible):
             p = self.entries[ident]
@@ -208,8 +220,11 @@ class AllStrategies(QWidget):
             bounds = self.effective[p['store'],p['sku']]
             rows.append((ident, ('',product.name if product else p['product'],store,p.get('minimum'),p.get('maximum'),
                 range_text(*bounds),p['unit'],period(p),status(p,self.owner.day),
-                execution_issue(product,p) or '具备配置资料',p['reason'],p['name'],p['sku'],nature(*bounds))))
+                execution_issue(product,p) or '具备配置资料',p['reason'],p['name'],p['sku'],nature(*bounds),*warehouse_prices(product),
+                price_summary(price_sites(product,spec),lack='—') if product and has_price_filter(spec) else '—')))
         self.board.replace(rows)
+        if spec.price_order:
+            self.board.proxy.sort(-1)
 
     def date_filter(self):
         dialog = QDialog(self)

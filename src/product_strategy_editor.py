@@ -1,16 +1,22 @@
 """Optional effective dates and the explicit multi-store configuration dialog."""
 from collections.abc import Sequence
 
-from PySide6.QtCore import QDate, Signal
+from PySide6.QtCore import QDate, QTimer, Qt, Signal
 from PySide6.QtWidgets import QCheckBox, QDateEdit, QDialog, QFormLayout, QLineEdit, QMessageBox, QVBoxLayout, QWidget
 
+from business_ui import run
 from configuration_ui import Board, fit_dialog, heading
 from daily_desk import Brief, row
 from policy_editor_ui import Picker as StoreList
 from product_bounds_ui import FIELDS, batch_bounds, display, edit_value
 from product_catalog_filters import combo, fill
 from product_catalog_picker import EditableRows, Picker, configure_edits
-from product_catalog_ui import Pager
+from product_catalog_tasks import LatestRead
+from product_catalog import price_sites, price_summary
+from product_catalog_ui import Pager, Publications, labels, warehouse_prices
+from product_purchase_price import short_warehouse, valuation
+from product_strategy_batch import CombinationRows, Scope, assign, draft_values, make_requests, read_scope
+from scheduled_snapshots import subset
 from ui_controls import button, label
 
 AUTO = 'keep'
@@ -121,182 +127,319 @@ class Effective(QWidget):
         self.toggle()
 
 
+STORE_FILTERS = (('province','全部省份'),('city','全部城市'),('district','全部区县'),
+                 ('store_type','全部店型'),('status','全部经营状态'))
+
+
 class StorePicker(QDialog):
-    def __init__(self, parent, stores, *, preselected=()):
+    def __init__(self, parent, stores, *, preselected=(), plans=(), configured=()):
         super().__init__(parent)
         self.setWindowTitle('选择门店')
         self.result_values = ()
         layout = QVBoxLayout(self)
-        self.picker = StoreList('门店', ('门店名称','门店编码','省市','店型','经营状态'), self)
+        self.picker = StoreList('门店', ('门店名称','门店编码','省市区县','店型','经营状态'), self)
         self.picker.set_rows([(code, (p.get('name', code), code, ' / '.join(filter(None, (
-            p.get('province'),p.get('city')))), p.get('store_type') or '—', p.get('status') or '—'))
+            p.get('province'),p.get('city'),p.get('district')))), p.get('store_type') or '—', p.get('status') or '—'))
             for code,p in stores.items()])
         self.picker.select(preselected)
+        fields = {}
+        filters = row()
+        for field,title in STORE_FILTERS:
+            values = sorted({p[field] for p in stores.values() if p.get(field)})
+            fields[field] = combo(((title,''), *((value,value) for value in values)))
+            filters.addWidget(fields[field],1)
+        groups = [('全部分组',None),('已配置商品策略',frozenset(configured)),
+                  ('未配置商品策略',frozenset(stores)-frozenset(configured))]
+        groups.extend((p['name'],frozenset(item['code'] for item in p['stores'])) for p in plans)
+        membership = combo(groups)
+
+        def filter_stores(*_):
+            group = membership.currentData()
+            values = {key:box.currentData() for key,box in fields.items() if box.currentData()}
+            self.picker.predicate = lambda code: (group is None or code in group) and all(
+                stores[code].get(key)==value for key,value in values.items())
+            self.picker.rebuild()
+
+        for box in (*fields.values(),membership):
+            box.currentIndexChanged.connect(filter_stores)
+        self.picker.filters.addWidget(membership)
+        layout.addLayout(filters)
         layout.addWidget(self.picker, 1)
-        layout.addLayout(row(None, button('确认选择',self.apply,True)))
+        layout.addLayout(row(None,button('取消',self.reject),button('确认选择',self.apply,True)))
         fit_dialog(self, 1080, 690)
 
     def apply(self):
         self.result_values = tuple(self.picker.checked)
-        if self.result_values:
-            self.accept()
+        self.accept()
 
 
-class CombinationRows(Sequence):
-    def __init__(self, stores, products):
-        self.stores, self.products = stores, products
-
-    def __len__(self):
-        return len(self.stores) * len(self.products)
-
-    def __getitem__(self, index):
-        if isinstance(index, slice):
-            return [self[i] for i in range(*index.indices(len(self)))]
-        if not 0 <= index < len(self):
-            raise IndexError
-        group, sku = divmod(index, len(self.products))
-        return self.stores[group], self.products[sku]
+MODES = (('全部统一配置','uniform'),('按商品配置','sku'),
+         ('按门店配置','store'),('逐组合配置','pair'))
 
 
-def special_requests(stores, products, mode, values, default, rules, reason, overlay, progress, cancel):
-    from runtime_support import checkpoint
-    from product_strategies import has_bounds
-    if not isinstance(default, dict):
-        default = {'minimum': default} if default else {}
-    rows = []
-    for idx, (store, sku) in enumerate(CombinationRows(stores, products)):
-        if idx % 256 == 0:
-            checkpoint(cancel)
-        key = {'store':store, 'sku':sku, 'pair':(store,sku)}.get(mode)
-        specific = values.get(key, {})
-        if not isinstance(specific, dict):
-            specific = {'minimum': specific}
-        quantities = {**default, **specific}
-        edits = {field:edit_value(quantities[field], title) for field,title in FIELDS if quantities.get(field)}
-        if not edits or (overlay and not has_bounds(edits)):
-            raise ValueError(f'请明确本组合要设置或清除的库存限制 · {store} / {sku}')
-        request = {'store':store, 'sku':sku, **edits, 'reason':reason, **rules}
-        if not overlay:
-            request['import_match'] = '自动'
-        rows.append(request)
-    return rows
+class BatchRows(EditableRows):
+    def data(self,index,role=Qt.ItemDataRole.DisplayRole):
+        value = super().data(index,role)
+        if role == Qt.ItemDataRole.EditRole and value in ('混合值','未修改','—'):
+            return ''
+        return value
 
 
 class SpecialEditor(QDialog):
-    def __init__(self, owner, preselected=()):
+    def __init__(self, owner, preselected=(), products=(), initial='uniform'):
         super().__init__(owner)
         self.owner = owner
-        self.stores = tuple(preselected)
-        self.products = ()
-        self.values = {name:{} for name in ('store','sku','pair')}
-        self.rules, self.overlay = {}, False
+        self.stores = tuple(dict.fromkeys(preselected))
+        self.products = tuple(dict.fromkeys(products))
+        self.specs = {}
+        self.scope,self.previous,self.floors = Scope(),{},{}
+        self.draft = {}
+        self.resolving = False
+        self.render_timer = QTimer(self)
+        self.render_timer.setSingleShot(True)
+        self.render_timer.timeout.connect(self.render)
+        self.reader = LatestRead(self)
+        self.reader.ready.connect(self.adopt_scope)
         self.setWindowTitle('商品经营策略 · 批量专项配置')
         self.setObjectName('productStrategySpecial')
         layout = QVBoxLayout(self)
+        layout.setSpacing(6)
         self.note = Brief()
         heading(layout, '批量专项配置', (button('导入 Excel', self.import_book),))
+        self.publications = Publications(owner.manager,self)
+        layout.addWidget(self.publications)
         self.store_button = button('选择门店', self.choose_stores)
         self.product_button = button('选择商品', self.choose_products)
         pick = row(self.store_button, self.product_button)
         pick.addWidget(self.note,1)
         layout.addLayout(pick)
+        self.scope_note = Brief()
+        layout.addWidget(self.scope_note)
         self.reason = QLineEdit()
         self.reason.setMaxLength(200)
-        self.reason.setPlaceholderText('经营原因')
-        self.default = QLineEdit()
-        self.default.setPlaceholderText('统一下限')
-        self.default_maximum = QLineEdit()
-        self.default_maximum.setPlaceholderText('统一上限')
-        self.default_maximum.setObjectName('productSpecialMaximum')
-        self.mode = combo((('统一设量','uniform'),('按门店设量','store'),('按商品设量','sku'),('逐组合独立设量','pair')))
-        self.mode.currentIndexChanged.connect(self.render)
-        layout.addLayout(row(self.mode, self.default, self.default_maximum, self.reason, button('批量设置上下限', self.uniform)))
-        layout.addWidget(Brief('逐项留空沿用统一设置。统一设置留空保留原值，输入「清除」移除该项限制。'))
+        self.reason.setPlaceholderText('新增策略须填写经营原因，修改已有策略可沿用原原因')
+        self.mode = combo(MODES)
+        self.mode.setObjectName('productBatchQuantityMode')
+        self.mode.setCurrentIndex(self.mode.findData(initial))
+        self.mode.currentIndexChanged.connect(self.mode_changed)
+        self.apply_fields = button('设置上下限', lambda:self.owner.perform(self.uniform))
+        self.clear_upper = button('清除上限', lambda:self.owner.perform(lambda:self.uniform(clear_upper=True)))
+        self.stop = button('停用策略', lambda:self.owner.perform(self.disable))
+        layout.addLayout(row(self.mode, self.apply_fields, self.clear_upper,self.stop,None))
+        layout.addWidget(Brief('双击新下限或新上限逐项调整，空白保留已有待改量，输入「清除」移除该侧限制。模式切换会保留待修改。'))
         self.period = Effective(owner.day, preserve=True, overlay=True)
         layout.addWidget(self.period)
-        columns = (('name','指定门店／商品',300),('unit','库存单位',114),('amount','指定下限',128),
-                   ('maximum','指定上限',128))
-        self.board = Board(self,'productSpecial','专项设量',columns,selectable=False,model_factory=EditableRows)
-        configure_edits(self.board, 2, 3)
+        columns = (('name','门店／商品',247),('unit','库存单位',65),('old_min','当前下限',82),
+                   ('old_max','当前上限',82),('new_min','新下限',80),('new_max','新上限',80),
+                   ('state','待改性质',78),('hb_price','河北采购价',134),('sd_price','山东采购价',134),
+                   ('actual','本批实际供货仓',124),('scope','覆盖组合',85),('sku','商品编码',116),
+                   ('category','商品类目',113),('tags','商品标签',138),('hit','采购价命中',148),
+                   ('value','待改上下限货值',175),('issue','资料待核',155))
+        self.board = Board(self,'productSpecial','库存目标配置',columns,selectable=False,model_factory=BatchRows,
+                           field_views={'库存配置':('name','unit','old_min','old_max','new_min','new_max','state',
+                                                 'scope','hb_price','sd_price'),
+                                        '商品与目标货值':('name','sku','unit','category','tags','hb_price','sd_price',
+                                                       'actual','hit','value','issue')})
+        if 'fields' not in self.board.pref:
+            self.board.set_fields(self.board.field_views['库存配置'],save=False)
+        configure_edits(self.board,4,5)
         self.board.model.field_edited.connect(self.changed)
-        layout.addWidget(self.board, 1)
+        self.board.focused.connect(self.actions)
+        self.price_note = Brief()
+        layout.addWidget(self.board,1)
+        layout.addWidget(self.price_note)
         self.pages = Pager()
         self.pages.moved.connect(self.render)
-        self.confirm = button('核对差异', self.apply, True)
-        layout.addLayout(row(self.pages,None, button('取消',self.reject),self.confirm))
-        self.render()
-        fit_dialog(self, 1120, 720)
+        self.confirm = button('核对全部待修改', lambda:self.owner.perform(self.apply), True)
+        self.clear = button('清空待修改',self.clear_draft)
+        layout.addLayout(row(label('经营原因'),self.reason))
+        layout.addLayout(row(self.pages,None,self.clear,button('取消',self.reject),self.confirm))
+        owner.manager.loaded.connect(self.catalog_changed)
+        self.resolve()
+        fit_dialog(self,1180,780)
+
+    def done(self, result):
+        self.reader.stop()
+        self.render_timer.stop()
+        super().done(result)
 
     def choose_stores(self):
-        picker = StorePicker(self, self.owner.stores, preselected=self.stores)
-        if picker.exec() == QDialog.DialogCode.Accepted:
+        from replenishment_plans import Repository
+        plans = Repository(self.owner.repo.path).list()
+        picker = StorePicker(self,self.owner.stores,preselected=self.stores,plans=plans,
+                             configured=self.owner.configured_stores)
+        if picker.exec() == QDialog.DialogCode.Accepted and picker.result_values!=self.stores:
             self.stores = picker.result_values
-            self.pages.index = 0
-            self.render()
+            self.resolve()
+
+    def current_results(self):
+        host = self.owner.host
+        return host.results if host.job_day==self.owner.day else {}
 
     def choose_products(self):
-        picker = Picker(self, self.owner.host, quantities=dict.fromkeys(self.products, ''))
+        picker = Picker(self,self.owner.host,preselected=self.products,
+                        actual_prices=bool(self.current_results()),choice_specs=self.specs,allow_empty=True)
         if picker.exec() == QDialog.DialogCode.Accepted:
-            self.products = tuple(picker.result_values)
-            self.pages.index = 0
-            self.render()
+            selected = tuple(picker.result_values)
+            specs = picker.result_specs
+            if selected!=self.products or specs!=self.specs:
+                self.products,self.specs = selected,specs
+                self.resolve()
 
     def import_book(self):
         self.owner.perform(self.owner.import_book)
 
-    def changed(self, key, column, value):
-        group = self.values[self.mode.currentData()]
-        field = FIELDS[column-2][0]
-        edits = group.setdefault(key, {})
-        if value:
-            edits[field] = value
-        else:
-            edits.pop(field, None)
-        if not edits:
-            group.pop(key, None)
+    def resolve(self):
+        self.resolving = True
+        self.scope_note.update_text('正在读取已选组合及策略版本…')
+        self.pages.index = 0
+        self.actions()
+        results = self.current_results() if self.specs else {}
+        retained = subset(results,[code for code in self.stores if code in results])
+        args = (self.owner.repo,self.stores,self.products,dict(self.specs),self.owner.manager.data,
+                retained,self.owner.day)
+        self.reader.submit(lambda cancel:read_scope(*args,cancel))
 
-    def defaults(self):
-        return {'minimum':self.default.text().strip(), 'maximum':self.default_maximum.text().strip()}
-
-    def uniform(self):
-        count = len(CombinationRows(self.stores,self.products))
-        changes = batch_bounds(self, count)
-        if not changes:
+    def adopt_scope(self, data, error):
+        self.resolving = False
+        if error:
+            self.scope,self.previous,self.floors = Scope(),{},{}
+            self.render()
+            self.scope_note.update_text('已选范围读取待核 · '+error)
             return
-        for field, editor in (('minimum',self.default), ('maximum',self.default_maximum)):
-            if field in changes:
-                editor.setText(display(changes[field]))
-                for edits in self.values.get(self.mode.currentData(), {}).values():
-                    edits.pop(field, None)
+        self.scope,self.previous,self.floors = data
+        self.render()
+
+    def catalog_changed(self, _):
+        # Catalogue changes update the display while the user-selected identities stay fixed.
+        self.render()
+
+    def mode_changed(self, *_):
+        self.pages.index = 0
+        self.render()
+
+    def targets(self, key=None):
+        mode = self.mode.currentData()
+        if key is None and mode!='uniform':
+            key = self.board.current()
+        return self.scope.section(mode,key) if (mode=='uniform' or key is not None) else ()
+
+    def amend(self, pairs, fields):
+        total = len(pairs)
+        if not total or not fields:
+            return
+        args = (self.draft,pairs,fields,self.previous,self.owner.manager.data,self.scope.warehouses,self.owner.day)
+        if total>800:
+            self.draft = run(self,lambda *work:assign(*work,total=total),args,
+                             f'更新 {total:,} 个待修改组合')
+        else:
+            self.draft = assign(*args,lambda _:None,None)
+        self.render_timer.start(0)
+
+    def changed(self,key,column,value):
+        def update():
+            if value and value not in ('混合值','未修改','—'):
+                field,title = FIELDS[column-4]
+                self.amend(self.targets(key),{field:edit_value(value,title)})
+        self.owner.perform(update)
+        self.render_timer.start(0)
+
+    def uniform(self, *, clear_upper=False):
+        targets = self.targets()
+        if not isinstance(targets,CombinationRows) and not isinstance(targets,tuple):
+            targets = tuple(targets)
+        fields = batch_bounds(self,len(targets),clear_upper=clear_upper)
+        if fields:
+            self.amend(targets,fields)
+
+    def disable(self):
+        targets = self.targets()
+        count = len(targets) if isinstance(targets,Sequence) else None
+        if count is None:
+            targets = tuple(targets)
+            count = len(targets)
+        if count and QMessageBox.question(self,'停用所选策略',
+              f'把当前范围中的 {count:,} 个组合加入待停用。保存前会核对现有策略与版本。')==QMessageBox.StandardButton.Yes:
+            self.amend(targets,{'enabled':False})
+
+    def clear_draft(self):
+        self.draft.clear()
         self.render()
 
     def render(self, *_):
-        scope = CombinationRows(self.stores,self.products)
-        self.note.update_text(f'{len(self.stores):,} 家门店 · {len(self.products):,} 款 · {len(scope):,} 个组合')
+        scope = self.scope
         mode = self.mode.currentData()
-        keys = {'store': self.stores, 'sku':self.products, 'pair':scope}.get(mode, ())
+        keys = {'store':scope.stores,'sku':scope.products,'pair':scope.rows,'uniform':(None,) if scope.theoretical else ()}[mode]
         self.pages.total(len(keys))
         catalog = self.owner.manager.data
         rows = []
         for key in self.pages.subset(keys):
             store = key[0] if mode=='pair' else key if mode=='store' else ''
             sku = key[1] if mode=='pair' else key if mode=='sku' else ''
-            info = catalog.products.get(sku) if catalog and sku else None
-            name = ' / '.join(filter(None, (self.owner.stores.get(store, {}).get('name',store),
-                                            info.name if info else sku)))
-            edits = self.values.get(mode, {}).get(key, {})
-            rows.append((key, (name, (info.unit or '待核') if info else '',
-                               edits.get('minimum', ''), edits.get('maximum', ''))))
-        self.board.model.editable = {key for key,_ in rows}
+            item = catalog.products.get(sku) if catalog and sku else None
+            name = ' / '.join(filter(None,(self.owner.stores.get(store,{}).get('name',store),
+                                          item.name if item else sku)))
+            pairs = scope.section(mode,key)
+            if mode in ('store','sku'):
+                pairs = tuple(pairs)
+            old_low,old_high,low,high,stage = draft_values(pairs,self.floors,self.draft)
+            prices = warehouse_prices(item) if sku else ('—','—')
+            actual = scope.warehouses.get((store,sku),'')
+            category = tags = hit = value = issue = '—'
+            if item:
+                category = ' / '.join(dict.fromkeys(' › '.join(filter(None,site.category)) for site in item.sites.values()))
+                tags = ' / '.join(short_warehouse(w)+' '+labels(site) for w,site in item.sites.items())
+                issue = item.identity_issue or ' · '.join(item.issues) or '已核对'
+                spec = self.specs.get(sku)
+                if spec:
+                    hit = price_summary(price_sites(item,spec,actual=actual or None),lack='当前价不再命中')
+                if mode=='pair' and (editing := self.draft.get((store,sku))):
+                    lows = editing.fields.get('minimum')
+                    highs = editing.fields.get('maximum')
+                    value = ' · '.join(short_warehouse(wh)+' '+' ／ '.join(
+                        output if field in editing.fields else '沿用' for field,output in
+                        zip(('minimum','maximum'),valuation((lows,highs),site.purchase)))
+                        for wh,site in item.sites.items() if not actual or wh==actual)
+            rows.append((key,(name or '本次所选门店与商品',item.unit or '待核' if item else '按SKU',
+                              old_low,old_high,low,high,stage,*prices,actual or '—',len(pairs),
+                              sku or '—',category,tags,hit,value,issue)))
+        self.board.model.editable = {key for key, values in rows if values[2]!='—'}
         self.board.replace(rows)
-        self.confirm.setEnabled(bool(scope))
+        self.note.update_text(f'已选 {len(self.stores):,} 家门店 · {len(self.products):,} 款商品')
+        outside = sum(not scope.includes(pair) for pair in self.draft)
+        if not self.resolving:
+            self.scope_note.update_text(
+                f'理论 {scope.theoretical:,} 组 · 实际 {len(scope.rows):,} 组 · '
+                f'不符合 {scope.excluded:,} 组 · 供货仓或采购价待核 {scope.unresolved:,} 组 · '
+                f'待修改 {len(self.draft):,} 组（选择外 {outside:,}）')
+        self.actions()
+
+    def actions(self, *_):
+        if not hasattr(self,'confirm'):
+            return
+        targets = self.mode.currentData()=='uniform' or self.board.current() is not None
+        ready = not self.resolving and bool(self.scope.rows) and targets
+        for control in (self.apply_fields,self.clear_upper,self.stop):
+            control.setEnabled(ready)
+        self.clear.setEnabled(bool(self.draft))
+        self.confirm.setEnabled(bool(self.draft) and not self.resolving)
+        if self.specs:
+            self.price_note.update_text(
+                '实际供货仓范围按选取时的留存计算确定。刷新采购价时保留已选组合；重新选择后才核对新范围。')
+        else:
+            self.price_note.update_text('采购价按商品库存单位展示，可在差异预览查看分仓目标货值。')
 
     def apply(self):
-        try:
-            self.rules, self.overlay = self.period.values()
-            if not self.reason.text().strip():
-                raise ValueError('请填写经营原因')
-        except ValueError as exc:
-            QMessageBox.warning(self,'专项配置待核',str(exc))
-        else:
+        rules,overlay = self.period.values()
+        if overlay and any(edit.fields.get('enabled') is False for edit in self.draft.values()):
+            raise ValueError('待停用策略请单独保存。本次新增临时策略须设置库存上下限。')
+        requests = run(self,make_requests,(self.draft,rules,self.reason.text().strip(),overlay),
+                       '核对待修改范围')
+        scope = self.scope
+        context = {'stores': len(self.stores), 'products':len(self.products),
+                   'theoretical':scope.theoretical,'actual':len(scope.rows),'excluded':scope.excluded,
+                   'unresolved':scope.unresolved,'outside':sum(not scope.includes(pair) for pair in self.draft),
+                   'clear_absent':len(self.draft)-len(requests),
+                   'warehouses':{pair:edit.warehouse for pair,edit in self.draft.items() if edit.warehouse}}
+        if self.owner.review(requests,parent=self,context=context):
             self.accept()

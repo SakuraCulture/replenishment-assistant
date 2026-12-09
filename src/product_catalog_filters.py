@@ -10,12 +10,14 @@ from configuration_ui import fit_dialog
 from daily_desk import Brief, row
 from preissue import decimal
 from product_catalog import Query
+import product_purchase_price as purchase
 from ui_controls import button, label
 
 COVERAGE = (('全部供货仓', ''), *((wh+'有资料', wh) for wh in WAREHOUSES),
             ('两仓均有资料', '双仓'), *((f'仅{wh}', '仅'+wh) for wh in WAREHOUSES))
 ATTRIBUTES = (('全部经营属性', ''), ('必卖', '必卖'), ('非必卖', '非必卖'), ('动态新品', '动态新品'),
-              ('运营静态新品', '静态新品'), ('已有指定策略', '已配置'), ('无指定策略', '未配置'), ('资料待核', '待核'))
+              ('运营静态新品', '静态新品'), ('已有指定策略', '已配置'), ('无指定策略', '未配置'),
+              ('已配置下限', '已配置下限'), ('已配置上限', '已配置上限'), ('资料待核', '待核'))
 
 
 def combo(options=()):
@@ -56,7 +58,7 @@ class Advanced(QDialog):
                      getattr(spec, key))
         self.add(form, 'state', '平台商品状态', (('全部', ''), *((v, v) for v in ('启用','备用','禁用'))), spec.state)
         self.ranges = {}
-        for key, title in (('price','采购单价区间'), ('box','标准装箱数量区间'), ('outbound','最小出库量区间')):
+        for key, title in (('box','标准装箱数量区间'), ('outbound','最小出库量区间')):
             low, high = (QLineEdit('' if n is None else str(n)) for n in getattr(spec, key))
             low.setPlaceholderText('最低')
             high.setPlaceholderText('最高')
@@ -165,12 +167,14 @@ def row_widget(*items):
 class Filters(QWidget):
     changed = Signal()
 
-    def __init__(self, parent=None, *, compact=False):
+    def __init__(self, parent=None, *, compact=False, actual_prices=False):
         super().__init__(parent)
         self.data = None
         self.batch = None
         self.tag_values = {}
         self.advanced_values = {}
+        self.custom_price = (None,None)
+        self.price_error = ''
         body = QVBoxLayout(self)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(4)
@@ -188,11 +192,39 @@ class Filters(QWidget):
         self.reset_button = button('清空筛选', self.reset)
         if compact:
             body.addLayout(row(self.search, self.exact, self.reset_button))
-            body.addLayout(row(self.category, self.tags_button, self.attribute, self.extra, None))
-            self.coverage.hide()
+            body.addLayout(row(self.category,self.tags_button,self.coverage,self.attribute,self.extra,None))
         else:
             body.addLayout(row(self.search, self.exact, self.category, self.tags_button,
                                self.coverage, self.attribute, self.extra, self.reset_button))
+        self.price_range = combo((('全部采购价',''),('自定义区间','custom'),
+                            *((title,f'band{index}') for index,(title,_,_) in enumerate(purchase.RANGES)),
+                            ('采购价缺失','missing'),('采购价待核','pending')))
+        self.price_range.setObjectName('catalogPurchasePriceRange')
+        self.price_range.setMinimumContentsLength(8)
+        self.price_scope = combo((('任一仓采购价',purchase.ANY), *((w+'采购价',w) for w in WAREHOUSES),
+                                  ('两仓采购价均命中',purchase.BOTH),
+                                  *((('本批实际供货仓',purchase.ACTUAL),) if actual_prices else ())))
+        self.price_scope.setObjectName('catalogPurchasePriceWarehouse')
+        self.price_scope.setMinimumContentsLength(9)
+        self.price_order = combo((('默认排序',''),('采购价升序','asc'),('采购价降序','desc')))
+        self.price_order.setToolTip('任一仓或双仓价格排序取命中仓中最低的已核采购价，待核及缺价列在最后。')
+        self.price_edits = QLineEdit(),QLineEdit()
+        for value,placeholder in zip(self.price_edits,('最低价','最高价')):
+            value.setPlaceholderText(placeholder)
+            value.setFixedWidth(73)
+            value.editingFinished.connect(self.price_changed)
+        low,high = self.price_edits
+        self.price_to = label('至')
+        self.price_units = label('元／库存单位')
+        body.addLayout(row(label('采购价'),self.price_range,self.price_scope,self.price_order,None,
+                           low,self.price_to,high,self.price_units))
+        self.price_hint = Brief()
+        self.price_hint.hide()
+        body.addWidget(self.price_hint)
+        self.price_range.currentIndexChanged.connect(self.price_changed)
+        self.price_scope.currentIndexChanged.connect(self.price_changed)
+        self.price_order.currentIndexChanged.connect(self.notify)
+        self.price_controls()
         self.caption = Brief()
         self.caption.hide()
         body.addWidget(self.caption)
@@ -210,10 +242,51 @@ class Filters(QWidget):
         # Qt may wrap a tuple as a list when it passes through a QVariant.
         self.caption_text()
 
+    def price_controls(self):
+        mode = self.price_range.currentData()
+        for widget in (*self.price_edits,self.price_to,self.price_units):
+            widget.setVisible(mode=='custom')
+        if mode == 'custom':
+            self.price_hint.update_text(self.price_error or '自定义区间含最低和最高，空白端表示不限。')
+        elif mode and mode.startswith('band'):
+            self.price_hint.update_text('快捷价格段含最低价，最高价归到下一段。')
+        elif self.price_scope.currentData()==purchase.ACTUAL:
+            self.price_hint.update_text('先列出任一仓候选；实际目标以已选门店的本批留存供货仓逐组合核对。')
+        self.price_hint.setVisible(mode=='custom' or bool(mode and mode.startswith('band'))
+                                   or self.price_scope.currentData()==purchase.ACTUAL)
+
+    def price_changed(self, *_):
+        self.price_error = ''
+        if self.price_range.currentData()=='custom':
+            try:
+                bounds = tuple(purchase.number(edit.text()) if edit.text().strip() else None for edit in self.price_edits)
+                if any(value is None and edit.text().strip() for value,edit in zip(bounds,self.price_edits)):
+                    raise ValueError('请填写非负采购价。')
+                if all(v is not None for v in bounds) and bounds[0]>bounds[1]:
+                    raise ValueError('最低采购价须小于或等于最高采购价。')
+                self.custom_price = bounds
+            except ValueError as exc:
+                self.price_error = str(exc)
+        self.price_controls()
+        self.notify()
+
+    def price_query(self):
+        mode = self.price_range.currentData()
+        scope = self.price_scope.currentData()
+        if mode in ('pending','missing'):
+            return {'price_scope':scope,'price_state':mode}
+        if mode=='custom':
+            return {'price_scope':scope,'price':self.custom_price}
+        if mode and mode.startswith('band'):
+            _,low,high = purchase.RANGES[int(mode[4:])]
+            return {'price_scope':scope,'price':(low,high),'price_high_open':True}
+        return {'price_scope':scope}
+
     def query(self):
         return Query(search=self.search.text(), exact=self.exact.isChecked(), category=tuple(self.category.currentData() or ()),
                      coverage=self.coverage.currentData() or '', attribute=self.attribute.currentData() or '',
-                     batch=self.batch, **self.tag_values, **self.advanced_values)
+                     batch=self.batch, price_order=self.price_order.currentData(), **self.price_query(),
+                     **self.tag_values, **self.advanced_values)
 
     def set_batch(self, codes):
         self.batch = frozenset(codes)
@@ -235,7 +308,7 @@ class Filters(QWidget):
             text.append(scopes.get('warehouse') or '任一仓命中')
         keys = ('model', 'unit', 'state', 'packing', 'kind')
         text.extend(scopes[key] for key in keys if scopes.get(key))
-        for key, title in (('price','采购价'), ('box','装箱'), ('outbound','最小出库')):
+        for key, title in (('box','装箱'), ('outbound','最小出库')):
             if any(v is not None for v in scopes.get(key, ())):
                 low, high = scopes[key]
                 text.append(f'{title} {low if low is not None else "不限"}–{high if high is not None else "不限"}')
@@ -261,6 +334,9 @@ class Filters(QWidget):
         self.advanced_values.clear()
         self.search.clear()
         self.exact.setChecked(False)
-        for box in (self.coverage, self.category, self.attribute):
+        for editor in self.price_edits:
+            editor.clear()
+        self.custom_price = (None,None)
+        for box in (self.coverage,self.category,self.attribute,self.price_range,self.price_scope,self.price_order):
             box.setCurrentIndex(0)
-        self.notify()
+        self.price_changed()

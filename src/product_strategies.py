@@ -291,6 +291,8 @@ def maintenance_request(request, by_pair, day):
     previous = by_pair.get(pair, ())
     if 'pair_version' in request and request['pair_version'] != pair_version(previous):
         raise ValueError('本组合已有变更，请刷新后重新核对')
+    if request.get('import_match') == '批量停用':
+        raise ValueError('批量停用需匹配一条当前有效策略；请到单店或单商品视图核对具体策略版本')
     if not request.get('import_match') or request.get('id'):
         return request
     if not request.get('end') and (not request.get('start') or request['start'] <= day):
@@ -387,12 +389,17 @@ class Repository:
         with closing(read_connection(self.path)) as db:
             return read(db, stores, day, sku=sku, requests=requests)
 
-    def configured(self, day, store=None):
+    def configured(self, day, store=None, field=None):
+        if field not in (None,'minimum','maximum'):
+            raise ValueError('无效的商品限制字段')
         with closing(read_connection(self.path)) as db:
             if not exists(db):
                 return set()
             sql = f'SELECT DISTINCT sku FROM {TABLE} WHERE enabled=1 AND starts<=? AND (ends IS NULL OR ends>=?) AND (json_extract(payload, \'$.minimum\') IS NOT NULL OR json_extract(payload, \'$.maximum\') IS NOT NULL)'
             args = (day, day)
+            if field is not None:
+                sql += ' AND json_extract(payload, ?) IS NOT NULL'
+                args += ('$.'+field,)
             if store is not None:
                 sql += ' AND store=?'
                 args += (store,)

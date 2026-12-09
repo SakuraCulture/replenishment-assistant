@@ -307,8 +307,10 @@ class StockLimitAcceptance(TestCase):
 
     def test_T22_batch_only_upper_keeps_lower_and_validity(self):
         p,=self.saved(request(48,12))
-        from product_strategy_editor import special_requests
-        requests=special_requests([STORE],[SKU],'uniform',{}, {'maximum':'24'}, {},'库存控制',False,lambda _:None,None)
+        from product_strategy_batch import Edit, make_requests
+        draft = {(STORE,SKU):Edit({'maximum':'24'},((p['id'],p['revision']),),p['unit'],
+                                  active=((p['id'],p['revision']),))}
+        requests = make_requests(draft,{},'库存控制',False,lambda _:None,None)
         updated,=self.saved(*requests)
         self.assertEqual((updated['id'],updated['start'],updated['minimum'],updated['maximum']),(p['id'],p['start'],12,24))
 

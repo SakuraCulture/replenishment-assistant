@@ -210,11 +210,12 @@ class Board(QWidget):
 
     def __init__(self, parent, key, title, columns, groups=(), *, selectable=True,
                  details=None, action=None, action_text='查看详情', field_views=None,
-                 model_factory=SelectionModel, selection_actions=None):
+                 model_factory=SelectionModel, selection_actions=None, panel_thresholds=(865,745)):
         super().__init__(parent)
         self.key = key
         self.pref = preferences(key)
         self.groups = tuple(groups)
+        self.panel_thresholds = panel_thresholds
         self.field_views = field_views or {}
         self.fields = tuple(col[0] for col in columns)
         self.sort_column = 1 if selectable else 0
@@ -348,7 +349,7 @@ class Board(QWidget):
         self.save_timer.start()
 
     def fit(self):
-        for name, widget, threshold in (('groups', self.group_panel, 865), ('summary', self.summary, 745)):
+        for name,widget,threshold in zip(('groups','summary'),(self.group_panel,self.summary),self.panel_thresholds):
             if widget:
                 widget.setVisible(self.pref.get(name, self.width() >= threshold))
 

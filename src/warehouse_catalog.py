@@ -26,8 +26,10 @@ ARCHIVE_REQUIRED=[ARCHIVE_ALIASES.get(key,key) for key in REQUIRED]+[
 ARCHIVE_EXTRA=('主仓实际库存','标准装箱数量',newness.CREATED,newness.FIRST_INBOUND)
 # Optional fields from the published reports. The calculation table still uses FIELDS.
 CATALOG_IDENTITY_FIELDS = ('商品条码', '条码', '库存单位', '基础单位', '商品单位')
+from product_purchase_price import CATALOG_FIELDS as PURCHASE_PRICE_FIELDS
+
 CATALOG_DETAILS = (
-    '采购单价', '采购价', '成本价', '颜色及规格', '商品规格', '商品属性', '属性1-整箱/拆零',
+    '采购单价', '采购价', '成本价', *PURCHASE_PRICE_FIELDS, '颜色及规格', '商品规格', '商品属性', '属性1-整箱/拆零',
     '是否实体', '小包装数量', '整箱中包sku', '整箱中包69码',
     '一级类目', '二级类目', '三级类目', '一级分类', '二级分类', '三级分类',
 )
@@ -140,6 +142,7 @@ def import_catalog(path,warehouse,progress=lambda s:None,cancel=None,*,evidence=
     if before!=engine.adapter.digest(path):raise ValueError('读取期间文件发生变化，请重新导入')
     data={'schema':1,'warehouse':warehouse,'source_path':str(path),'source_sha256':before,'sheet':sheet,'imported_at':datetime.now().isoformat(timespec='seconds'),'items':items,'revision':revision(items)}
     data['catalog_details'] = detail_fields
+    data['purchase_price_fields'] = True
     if archive:
         data.update(kind='jst_full_archive',first_inbound_column=newness.FIRST_INBOUND in heads,
                     source_rows=len(rows),quarantined=pending,quarantine_count=len(pending),
