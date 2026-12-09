@@ -380,6 +380,7 @@ class OrderLayout:
             self.desk.update_nav_counts(counts)
         elif stage == 'history':
             nums = (f"{stats['orders']} 单", count('finished'), count('revised'), count('recheck'))
+            self.desk.update_history_count(counts['finished'])
         elif stage == 'payment':
             buying = self.group_key() in ('purchase', 'purchase_review', 'preview', 'unbound') or self.page.status.currentText() in (
                 '待建采购', '采购待核对', '可生成采购预览')

@@ -89,9 +89,14 @@ class FulfillmentDesk(QWidget):
     def update_nav_counts(self, counts):
         for key in ('return', 'operations', 'payment', 'receipt'):
             self.nav[key].setText(f"{TITLES[key]}  {counts.get(key, 0)}")
-        self.nav['history'].setText(f"{TITLES['history']}  {counts.get('finished', 0)}")
-        for key in ('return', 'operations', 'payment', 'receipt', 'history'):
+        self.update_history_count(counts.get('finished',0))
+        for key in ('return','operations','payment','receipt'):
             self.nav[key].setToolTip('按总览查询范围汇总')
+
+    def update_history_count(self, count):
+        control = self.nav['history']
+        control.setText(f"{TITLES['history']}  {count}" if count else TITLES['history'])
+        control.setToolTip('最近查询范围内已结束的仓单数' if count else '查看已结束的历史仓单')
 
     def scope_of(self, page):
         if page is self.pages.get('jst'):

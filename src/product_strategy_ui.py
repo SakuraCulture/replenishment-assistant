@@ -110,6 +110,7 @@ def open_for_store(host, code=None, *, new_scope=None):
 PREVIEW_HEADERS = ('门店','商品','操作','单位','原指定下限／上限','新指定下限／上限',
                    '原有效区间','新有效区间','限制类型','实际生效期','重叠策略','经营原因','资料校验',
                    '商品编码','采购价','计价依据及版本','原目标货值','新目标货值','目标货值变化')
+PREVIEW_WIDTHS = (115,152,96,52,128,128,106,106,110,148,146,145,93,110,160,240,185,185,190)
 
 
 def nature_change(pair):
@@ -232,7 +233,7 @@ class Preview(QDialog):
         layout.addWidget(Brief('目标货值采用同一份当前分仓采购价比较。最低和最高货值分别按该仓单价乘以目标数量。'))
         self.table, self.model = grid(self, PREVIEW_HEADERS)
         self.table.setObjectName('productStrategyDiffTable')
-        set_widths(self.table, (115,152,96,52,128,128,106,106,110,148,146,145,93,110,160,240,185,185,190))
+        set_widths(self.table, PREVIEW_WIDTHS)
         self.table_views = menu_button('字段视图', (
             ('配置差异', lambda:self.columns(range(14))),
             ('采购价与目标货值', lambda:self.columns((0,1,3,13,14,16,17,18))),
@@ -241,6 +242,10 @@ class Preview(QDialog):
         layout.addLayout(row(None,self.table_views))
         self.columns(range(14))
         layout.addWidget(self.table, 1)
+        self.quote_detail = label('', 'consoleNote')
+        self.quote_detail.setWordWrap(True)
+        self.quote_detail.hide()
+        layout.addWidget(self.quote_detail)
         self.pages = Pager()
         self.pages.moved.connect(self.render)
         self.pages.total(len(changes))
@@ -280,8 +285,13 @@ class Preview(QDialog):
 
     def columns(self, visible):
         visible = set(visible)
-        for column in range(len(PREVIEW_HEADERS)):
+        self.quote_view = bool(visible.intersection((14,15,16,17,18)))
+        for column, width in enumerate(PREVIEW_WIDTHS):
             self.table.setColumnHidden(column,column not in visible)
+            if column in visible and self.table.columnWidth(column)<width:
+                self.table.setColumnWidth(column,width)
+        if hasattr(self,'quote_detail'):
+            self.focus(self.table.currentIndex())
 
     def render(self):
         changes = self.proposal['changes']
@@ -291,7 +301,9 @@ class Preview(QDialog):
                                               self.catalog,self.context.get('warehouses')))
 
     def focus(self, index, *_):
-        if 0<=index.row()<len(self.current_page):
+        valid = 0<=index.row()<len(self.current_page)
+        self.quote_detail.setVisible(valid and self.quote_view)
+        if valid:
             p = self.current_page[index.row()]['values']
             pair = self.pair_map[p['store'],p['sku']]
             timelines = ' · '.join(f'{day} {policies.range_text(*old)} → {policies.range_text(*new)}'
@@ -299,6 +311,11 @@ class Preview(QDialog):
             fields = (timelines or '有效区间无变化', '经营原因 '+p['reason'], '重叠 '+(newest_names(pair['overlap']) or '无'))
             self.detail.update_text(' · '.join(fields))
             self.detail.setToolTip('\n'.join(fields))
+            if self.quote_view:
+                warehouse = self.context.get('warehouses',{}).get((p['store'],p['sku']),'')
+                price,source,old,new,delta = target_difference(pair,price_evidence(self.catalog,p['sku'],warehouse))
+                self.quote_detail.setText(f'采购价  {price}\n原目标货值  {old}\n新目标货值  {new}\n货值变化  {delta}')
+                self.quote_detail.setToolTip(source)
 
     def impact(self):
         from product_strategy_impact import preview
