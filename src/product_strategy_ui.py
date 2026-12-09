@@ -1,32 +1,30 @@
-"""Product operating policies in the existing configuration workbench."""
-from contextlib import closing
+"""Product strategy workspace, shared previews, and version history."""
+from contextlib import ExitStack, closing
 from sqlite3 import Error as SqliteError
 
-from PySide6.QtCore import QSettings, Qt, QTimer
-from PySide6.QtWidgets import (QComboBox, QDialog, QFileDialog, QHBoxLayout, QLineEdit, QMessageBox,
-                               QPushButton, QVBoxLayout, QWidget)
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtWidgets import QDialog, QFileDialog, QLineEdit, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
 from business_ui import grid, run
-from configuration_ui import Board, fit_dialog
-from daily_desk import Brief, menu_button
+from configuration_ui import Tabs, fit_dialog, heading
+from daily_desk import Brief, menu_button, row
 from fulfillment_widgets import Metrics
-from product_strategy_editor import BatchEditor, Editor
-import product_strategies as policies
-import product_strategies_io as spreadsheets
+from product_catalog_tasks import LatestRead, manager
+from product_catalog_ui import Pager, summary_row
+from product_strategy_all import AllStrategies
+from product_strategy_editor import SpecialEditor, special_requests, time_text
+from product_strategy_scope import ALL, PRODUCT, STORE, ScopeView
 from result_semantics import fmt
 from runtime_support import Cancelled, checkpoint
 from store_profiles import FIELDS, Repository as StoreRepository
 from ui_controls import button, label
-from work_repository import read_connection, today
+from work_repository import Conflict, read_connection, today
+import product_strategies as policies
+import product_strategies_io as spreadsheets
 
 TAB = '商品经营策略'
-COLUMNS = (
-    ('check', '选', 34), ('name', '策略名称', 155), ('minimum', '最低持有量', 105),
-    ('store', '适用门店', 140), ('product', '商品名称', 175), ('sku', '商品编码', 115), ('unit', '库存单位', 78),
-    ('start', '生效日期', 103), ('end', '失效日期', 103), ('status', '状态', 77), ('reason', '经营原因', 160),
-)
-VIEW_HEADERS = ('门店', '门店编码', '商品编码', '商品名称', '有效下限', '单位', '命中策略与版本')
-VIEW_WIDTHS = (145, 92, 106, 174, 96, 64, 322)
+VIEW_HEADERS = ('门店','门店编码','商品编码','商品名称','有效下限','单位','命中策略与版本')
+VIEW_WIDTHS = (145,92,106,174,96,64,322)
 
 
 def set_widths(table, widths):
@@ -40,45 +38,40 @@ def readonly_rows(parent, title, headers, rows, note, widths):
     dialog.setWindowTitle(title)
     layout = QVBoxLayout(dialog)
     layout.addWidget(label(title, 'consoleHeading'))
-    layout.addWidget(label(note, 'muted'))
-    table, _ = grid(dialog, headers, rows)
+    layout.addWidget(Brief(note))
+    table, model = grid(dialog, headers)
     set_widths(table, widths)
     table.horizontalHeader().setStretchLastSection(True)
     layout.addWidget(table, 1)
+    pager = Pager()
+    def render():
+        pager.total(len(rows))
+        model.replace(pager.subset(rows))
+    pager.moved.connect(render)
+    render()
     close = QPushButton('关闭')
     close.clicked.connect(dialog.reject)
-    layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
-    fit_dialog(dialog, 1330, 590)
+    layout.addLayout(row(pager, None, close))
+    fit_dialog(dialog, 1330, 610)
     dialog.exec()
-
-
-def entry_label(entry):
-    return f"{entry['name']} V{entry['revision']:03d}" if entry.get('revision') else entry['name']+'（本次预览）'
 
 
 def roster(path):
     snapshot = StoreRepository(path).snapshot()
     blank = dict.fromkeys(FIELDS, '')
-    blank.update(template=None, target=None)
-    stores = {code: {**blank, 'name': name, 'code': code} for code, name in snapshot['directory'].items()}
-    stores.update(snapshot['profiles'])
+    blank.update(template=None,target=None)
+    stores = {code: {**blank,'name':name,'code':code} for code,name in snapshot['directory'].items()}
+    for code, p in snapshot['profiles'].items():
+        stores[code] = {**stores.get(code, blank), **p, 'code': code}
+    # Keep existing configured stores eligible for maintenance when the directory is incomplete.
+    for code, config in snapshot.get('configs', {}).items():
+        stores.setdefault(code, {**blank, 'name': config.get('name') or code, 'code':code})
     return stores
 
 
-def context(path, catalog_repository, loaded, progress, cancel):
-    from product_strategy_identity import index
-    stores = roster(path)
-    checkpoint(cancel)
-    progress('读取已确认的门店、商品编码与库存单位')
-    catalogs = catalog_repository.catalogs()
-    values = index(catalogs, loaded, cancel)
-    return stores, values
-
-
-def filing(path, target, sha, progress, cancel):
-    from source_archive import export
-    with closing(read_connection(path)) as db:
-        return export(db, sha, target, cancel=cancel)
+def entry_label(entry):
+    label_text = entry.get('name') or entry['sku']
+    return f"{label_text} V{entry['revision']:03d}" if entry.get('revision') else label_text+'（本次预览）'
 
 
 def newest_names(entries):
@@ -91,352 +84,290 @@ def effective_table(rows, stores):
             for store, sku, amount, rules in rows]
 
 
+def filing(path, target, sha, progress, cancel):
+    from source_archive import export
+    with closing(read_connection(path)) as db:
+        return export(db, sha, target, cancel=cancel)
+
+
 def open_for_store(host, code=None, *, new_scope=None):
     from configuration_home import open_view
-    open_view(host, 'parameters', TAB)
+    open_view(host,'parameters',TAB)
     page = host.configuration_scenes['parameters'].tabs.views[TAB]
-    page.store_scope = code or ''
-    page.search.setText(code or '')
-    page.filter()
-    page.board.group_list.setCurrentRow(1 if code and new_scope is None else 0)
-    if new_scope:
-        page.perform(lambda: page.edit('new', new_scope))
+    current = page.views.show_page(STORE)
+    chosen = code or ((new_scope or (None,))[0])
+    if chosen:
+        current.preferred_scope = chosen
+        current.roster()
+    if new_scope and len(new_scope)>1:
+        page.perform(lambda:page.special(new_scope))
+
+
+PREVIEW_HEADERS = ('门店','商品','操作','单位','原指定','新指定','原有效','新有效','实际生效期','重叠策略','经营原因','资料校验')
+
+
+def preview_change_rows(changes, pairs, stores):
+    for change in changes:
+        old,new = change['before'],change['values']
+        pair = pairs[new['store'],new['sku']]
+        operation = ('新建临时覆盖' if new['end'] and pair['existing'] else '新增') if old is None else (
+            '调整版本' if old['enabled'] == new['enabled'] else '恢复' if new['enabled'] else '停用')
+        yield (stores.get(new['store'],{}).get('name',new['store']), new['product'], operation,new['unit'],
+               old['minimum'] if old else '—',new['minimum'],pair['before'] if pair['before'] is not None else '—',
+               pair['after'] if pair['after'] is not None else '—',time_text(new['start'],new['end']),
+               newest_names(pair['overlap']) or '—',new['reason'],'已通过' if new['enabled'] else '保留历史资料')
 
 
 class Preview(QDialog):
-    def __init__(self, parent, proposal, parser_errors, actor='', source=False):
-        super().__init__(parent)
-        self.setWindowTitle('商品经营策略 · 差异预览')
+    def __init__(self, workspace, proposal, errors, actor, *, imported=False):
+        super().__init__(workspace)
+        self.workspace, self.proposal = workspace, proposal
+        self.setWindowTitle('商品经营策略 · 配置差异预览')
         self.setObjectName('productStrategyPreview')
-        self.proposal = proposal
-        self.errors = [*parser_errors, *proposal['notices']]
-        pairs = proposal['pairs']
+        self.errors = [*errors, *proposal['notices']]
+        changes, pairs = proposal['changes'], proposal['pairs']
+        self.pair_map = {(r['store'],r['sku']):r for r in pairs}
         layout = QVBoxLayout(self)
-        valid = len({r['store'] for r in pairs})
-        items = len({r['sku'] for r in pairs})
-        existing = sum(len(r['existing']) for r in pairs)
-        overlap = sum(len(r['overlap']) for r in pairs)
-        changed = sum(bool(r['effective_changes']) for r in pairs)
-        metrics = Metrics(('适用门店', '涉及商品', '门店商品组合', '有下限变化'), '预览本次明确选择的组合')
-        metrics.set({'适用门店': f'{valid} 家', '涉及商品': f'{items} 款',
-                     '门店商品组合':len(pairs), '有下限变化': changed})
+        metrics = Metrics(('涉及门店','涉及商品','将保存版本','待修正'), '本次策略配置差异')
+        metrics.set({'涉及门店':f"{len({r['store'] for r in pairs}):,} 家",
+                     '涉及商品':f"{len({r['sku'] for r in pairs}):,} 款",
+                     '将保存版本':len(changes),'待修正':len(self.errors)})
         layout.addWidget(metrics)
-        invalid_stores = sum('门店身份' in r['reason'] for r in self.errors)
-        invalid_products = sum('商品身份' in r['reason'] for r in self.errors)
-        layout.addWidget(label(f"已有策略 {existing} 条 · 重叠 {overlap} 条 · 将保存 {len(proposal['changes'])} 条"
-                               f" · 无效门店 {invalid_stores} · 商品待核 {invalid_products} · 待修正 {len(self.errors)} 行", 'muted'))
-        layout.addWidget(label('预览业务日期 '+proposal['day']+'。同一日期重叠的有效下限取最大值。', 'muted'))
-        rows = []
-        for r in pairs:
-            timeline = '；'.join(f'{d}  {fmt(old)} → {fmt(new)}' for d, old, new in r['effective_changes'])
-            rows.append((r['store'], r['sku'], fmt(r['before']), fmt(r['after']), newest_names(r['overlap']) or '—',
-                         timeline or '生效下限无变化'))
-        main, _ = grid(self, ('门店编码','商品编码','当日原下限','当日新下限','重叠策略','有效期内的变化'), rows)
-        main.setObjectName('productStrategyDiffTable')
-        set_widths(main, (114, 120, 105, 105, 196, 265))
-        main.horizontalHeader().setStretchLastSection(True)
-        layout.addWidget(main, 1)
+        note = f"{proposal['day']} · 下限同日重叠取最大值 · {sum(bool(p['overlap']) for p in pairs):,} 个有重叠的组合"
+        layout.addWidget(Brief(note))
+        self.table, self.model = grid(self, PREVIEW_HEADERS)
+        self.table.setObjectName('productStrategyDiffTable')
+        set_widths(self.table, (125,166,94,55,72,72,74,74,155,146,145,93))
+        layout.addWidget(self.table, 1)
+        self.pages = Pager()
+        self.pages.moved.connect(self.render)
+        self.pages.total(len(changes))
+        self.detail = Brief('选中一行可查看实际生效边界、经营原因与重叠策略。')
+        layout.addLayout(summary_row(self.detail,self.pages))
+        self.table.selectionModel().currentChanged.connect(self.focus)
+        self.render()
         if self.errors:
-            errors, _ = grid(self, ('原表行','门店编码','商品编码','待处理原因'),
-                             [(x['line'],x['store'],x['sku'],x['reason']) for x in self.errors])
-            set_widths(errors, (82, 116, 116, 440))
-            errors.horizontalHeader().setStretchLastSection(True)
-            layout.addWidget(errors, 1)
-        footer = QHBoxLayout()
+            self.error_table, self.error_model = grid(self, ('原表行','门店编码','商品编码','待修正原因'))
+            set_widths(self.error_table, (76,132,132,540))
+            self.error_table.horizontalHeader().setStretchLastSection(True)
+            layout.addWidget(self.error_table,1)
+            error_pages = Pager()
+            error_pages.total(len(self.errors))
+            def render_errors():
+                error_pages.total(len(self.errors))
+                self.error_model.replace([(p['line'],p['store'],p['sku'],p['reason']) for p in error_pages.subset(self.errors)])
+            error_pages.moved.connect(render_errors)
+            render_errors()
+            layout.addLayout(row(label('待修正记录','consoleHeading'),None,error_pages))
         self.actor = QLineEdit(actor)
-        self.actor.setPlaceholderText('维护人')
         self.actor.setMaxLength(60)
-        if not self.errors and proposal['changes']:
-            footer.addWidget(label('维护人'))
-            footer.addWidget(self.actor)
-        footer.addStretch()
-        if self.errors and source:
-            footer.addWidget(button('导出失败记录', lambda: parent.perform(lambda: parent.export('errors', self.errors))))
-        footer.addWidget(button('返回', self.reject))
+        self.actor.setPlaceholderText('维护人员')
         self.save = button('确认保存策略', self.accept, True)
-        self.save.setEnabled(not self.errors and bool(proposal['changes']) and bool(actor.strip()))
-        self.actor.textChanged.connect(lambda value: self.save.setEnabled(
-            not self.errors and bool(proposal['changes']) and bool(value.strip())))
-        footer.addWidget(self.save)
-        layout.addLayout(footer)
-        fit_dialog(self, 1120, 625)
+        self.save.setEnabled(bool(actor.strip() and changes and not self.errors))
+        self.actor.textChanged.connect(lambda value:self.save.setEnabled(bool(value.strip() and changes and not self.errors)))
+        controls = [button('补货影响预览', self.impact), None]
+        if self.errors:
+            controls.append(button('导出待修正记录', lambda:workspace.perform(lambda:workspace.export('errors',self.errors))))
+        if changes and not self.errors:
+            controls.extend([label('维护人员'),self.actor])
+        controls.extend([button('返回修改',self.reject), self.save])
+        layout.addLayout(row(*controls))
+        if imported:
+            layout.addWidget(Brief('保存后保留本次导入原件和原表行号。'))
+        fit_dialog(self, 1450, 720)
+
+    def render(self):
+        changes = self.proposal['changes']
+        self.pages.total(len(changes))
+        self.current_page = self.pages.subset(changes)
+        self.model.replace(preview_change_rows(self.current_page,self.pair_map,self.workspace.stores))
+
+    def focus(self, index, *_):
+        if 0<=index.row()<len(self.current_page):
+            p = self.current_page[index.row()]['values']
+            pair = self.pair_map[p['store'],p['sku']]
+            timelines = ' · '.join(f'{day} {fmt(old)} → {fmt(new)}' for day,old,new in pair['effective_changes'])
+            fields = (timelines or '有效下限无变化', '经营原因 '+p['reason'], '重叠 '+(newest_names(pair['overlap']) or '无'))
+            self.detail.update_text(' · '.join(fields))
+            self.detail.setToolTip('\n'.join(fields))
+
+    def impact(self):
+        from product_strategy_impact import preview
+        host = self.workspace.host
+        def show():
+            rows = run(self, preview, (self.proposal, host.job_day, host.results), '核对已留存的补货影响依据')
+            readonly_rows(self, '补货影响预览', ('门店','商品','库存资料日期','仓资料版本','理论保障缺口',
+                          '理论新增需求','估算新增货值','箱规或供应限制'), rows,
+                          '基于已留存数据估算下限变化；下一次作业结果以实际计算为准。',
+                          (105,122,140,165,112,112,115,250))
+        self.workspace.perform(show)
+
+
+def prepare_data(repo, cache, day, requests, stores, progress, cancel):
+    checkpoint(cancel)
+    old_by_id = {row['id']:row for row in repo.list(requests=requests)}
+    product_ids = {r.get('sku') or old_by_id.get(r.get('id'), {}).get('sku') for r in requests}
+    requires_catalog = any(r.get('enabled') is not False or not r.get('id') or
+                           any(field in r and r[field] != old_by_id.get(r.get('id'), {}).get(field)
+                               for field in ('minimum','name','reason','start','end'))
+                           for r in requests)
+    catalog = cache.load(day,progress,cancel,include_originals=False) if requires_catalog else None
+    products = catalog.validation(product_ids) if catalog else {}
+    proposal = repo.preview(requests, stores, products, day)
+    return proposal, products, catalog.signatures if catalog else None
+
+
+def save_checked(repo,cache,proposal,stores,products,signatures,operator,source,progress,cancel):
+    from app_defaults import WAREHOUSES
+    from catalog_write_lock import acquire
+    with ExitStack() as stack:
+        if signatures is not None:
+            for warehouse in WAREHOUSES:
+                stack.enter_context(acquire(cache.repository.folder,warehouse,cancel))
+            if cache.signatures() != signatures:
+                raise Conflict('仓商品资料在预览后已变化，请重新核对。')
+        return repo.save(proposal,stores,products,operator,source,progress,cancel)
 
 
 class ProductStrategies(QWidget):
     def __init__(self, host):
         super().__init__(host)
-        self.host = host
+        self.host, self.manager = host, manager(host)
         self.repo = policies.Repository(host.work_repository.path)
-        self.entries, self.stores, self.visible = {}, {}, []
         self.day = today()
-        self.store_scope = ''
+        self.stores = {}
+        self.configured_stores = set()
+        self.loader = LatestRead(self)
+        self.loader.ready.connect(self.accept_roster)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0,0,0,0)
-        layout.setSpacing(6)
-        self.metrics = Metrics(('生效策略','涉及门店','涉及商品','即将到期'), '当前策略，截止日含当日')
-        layout.addWidget(self.metrics)
-        bar = QHBoxLayout()
-        self.search = QLineEdit()
-        self.search.setClearButtonEnabled(True)
-        self.search.setPlaceholderText('搜索策略名称／门店／商品名称或编码')
-        bar.addWidget(self.search, 2)
-        self.date = QLineEdit()
-        self.date.setClearButtonEnabled(True)
-        self.date.setPlaceholderText('有效日期')
-        self.date.setToolTip('查询日期格式为 YYYY-MM-DD')
-        self.date.setMaximumWidth(170)
-        bar.addWidget(self.date)
-        self.reason = QLineEdit()
-        self.reason.setClearButtonEnabled(True)
-        self.reason.setPlaceholderText('经营原因')
-        bar.addWidget(self.reason, 1)
-        bar.addWidget(button('清空筛选', self.clear_filters))
-        layout.addLayout(bar)
-        view = {'维护字段': tuple(key for key,_,_ in COLUMNS),
-                '有效期核对': ('name','store','sku','minimum','unit','start','end','status')}
-        groups = (('all','全部策略'), *((name,name) for name in policies.STATES))
-        self.board = Board(self, 'productStrategies', '指定最低持有量清单', COLUMNS, groups,
-                           details=True, action=lambda: self.perform(lambda: self.edit('edit')),
-                           action_text='编辑当前策略', field_views=view)
-        self.board.toolbar.insertWidget(1, menu_button('导出 / 模板', [
-            ('下载维护模板', lambda: self.perform(lambda: self.export('template'))),
-            ('导出全部策略', lambda: self.perform(lambda: self.export('all'))),
-            ('导出当前筛选', lambda: self.perform(lambda: self.export('filtered'))),
-            ('导出当前有效下限', lambda: self.perform(lambda: self.export('effective'))),
-        ]))
-        self.board.toolbar.insertWidget(2, button('查看有效下限', lambda: self.perform(self.show_effective)))
-        maintenance = menu_button('更多维护', [
-            ('复制当前策略', lambda: self.perform(lambda: self.edit('copy'))),
-            ('查看历史版本', lambda: self.perform(self.history)),
+        layout.setSpacing(5)
+        io = menu_button('导入／导出', [
+            ('导入 Excel',lambda:self.perform(self.import_book)), ('下载维护模板',lambda:self.perform(lambda:self.export('template',()))),
+            ('导出全部策略',lambda:self.perform(self.export_all)), ('导出当前范围',lambda:self.perform(self.export_scope)),
         ])
-        self.board.toolbar.insertWidget(3, maintenance)
-        layout.addWidget(self.board, 1)
+        heading(layout, TAB, (button('批量专项配置',lambda:self.perform(self.special)),io))
+        self.views = Tabs(self, ((STORE,lambda:ScopeView(self,by_store=True)), (PRODUCT,lambda:ScopeView(self,by_store=False)),
+                                 (ALL,lambda:AllStrategies(self))))
+        layout.addWidget(self.views,1)
         self.note = Brief()
         layout.addWidget(self.note)
-        footer = QHBoxLayout()
-        self.scope = Brief()
-        footer.addWidget(self.scope, 1)
-        self.import_button = button('批量导入', lambda: self.perform(self.import_book))
-        self.edit_button = button('编辑', lambda: self.perform(lambda: self.edit('edit')))
-        self.bulk_button = button('批量调整', lambda: self.perform(self.bulk))
-        self.stop = button('停用', lambda: self.perform(lambda: self.activate(False)))
-        self.restore = button('恢复', lambda: self.perform(lambda: self.activate(True)))
-        self.add = button('新建策略', lambda: self.perform(lambda: self.edit('new')), True)
-        for control in (self.import_button, self.edit_button, self.bulk_button, self.stop, self.restore, self.add):
-            footer.addWidget(control)
-        layout.addLayout(footer)
-        self.board.focused.connect(self.selection)
-        self.board.grouped.connect(self.filter)
-        self.board.model.changed.connect(self.selection)
-        self.board.table.doubleClicked.connect(lambda *_: self.perform(lambda: self.edit('edit')))
-        timer = self.timer = QTimer(self)
-        timer.setSingleShot(True)
-        timer.setInterval(160)
-        timer.timeout.connect(self.filter)
-        for widget in (self.search, self.reason, self.date):
-            widget.textChanged.connect(lambda _: timer.start())
+        self.manager.loaded.connect(self.adopt_catalog)
 
     def perform(self, action):
         try:
             return action()
         except Cancelled:
             return None
-        except (OSError, ValueError, RuntimeError) as exc:
-            QMessageBox.warning(self, TAB, str(exc))
-            return None
-        except SqliteError as exc:
-            QMessageBox.warning(self, TAB, str(exc))
+        except (RuntimeError, ValueError, OSError, SqliteError) as exc:
+            QMessageBox.warning(self,'商品经营策略',str(exc))
             return None
 
     def entered(self):
-        def refresh():
-            self.stores = roster(self.repo.path)
-            self.entries = {p['id']: p for p in self.repo.list()}
-            self.filter()
-        self.perform(refresh)
+        self.day = today()
+        self.read_stores()
+        self.views.entered()
+        if self.manager.data:
+            self.adopt_catalog(self.manager.data)
 
-    def clear_filters(self):
-        self.store_scope = ''
-        for widget in (self.search, self.reason, self.date):
-            widget.clear()
-        self.board.group_list.setCurrentRow(0)
-        self.filter()
+    def read_stores(self):
+        repo = self.repo
+        self.loader.submit(lambda _: (roster(repo.path), repo.scoped_keys('store')))
 
-    def store_name(self, p):
-        return self.stores.get(p['store'], {}).get('name') or p['store']
-
-    def filter(self, *_):
-        try:
-            end = policies.end_date(self.date.text())
-        except ValueError:
-            self.note.update_text('有效日请使用 YYYY-MM-DD。')
+    def accept_roster(self,data,error):
+        if error:
+            self.note.update_text('门店档案读取待核 · '+error)
             return
-        self.day = end or today()
-        group = self.board.group()
-        terms = self.search.text().casefold().split()
-        reasons = self.reason.text().casefold().split()
-        entries = self.entries.values()
-        current = [p for p in entries if policies.status(p, self.day) == '生效中']
-        self.metrics.set({'生效策略':len(current), '涉及门店':f"{len({p['store'] for p in current})} 家",
-                          '涉及商品':f"{len({p['sku'] for p in current})} 款",
-                          '即将到期':sum(policies.expiring(p, self.day) for p in current)})
-        self.visible = []
-        for p in entries:
-            if self.store_scope and p['store'] != self.store_scope:
-                continue
-            state = policies.status(p, self.day)
-            if ((end and group in ('all','生效中','即将到期') and state != '生效中')
-                or group == '即将到期' and not policies.expiring(p, self.day)
-                or group not in ('all','即将到期') and state != group):
-                continue
-            field = ' '.join((p['name'],self.store_name(p),p['store'],p['sku'],p['product'])).casefold()
-            if all(word in field for word in terms) and all(word in p['reason'].casefold() for word in reasons):
-                self.visible.append(p)
-        rows = [(p['id'], ['',p['name'],p['minimum'],self.store_name(p),p['product'],p['sku'],p['unit'],
-                           p['start'],p['end'] or '长期有效',policies.status(p,self.day),p['reason']]) for p in self.visible]
-        self.board.replace(rows, self.entries)
-        detail = ('按 '+self.day+' 查看生效状态 · 14 天内到期计入即将到期'
-                  if self.entries else '暂无商品经营策略。可新建，或下载模板后批量导入。')
-        self.note.update_text(f'限定门店 {self.store_scope} · '+detail if self.store_scope else detail)
+        self.stores,self.configured_stores = data
+        for view in self.views.views.values():
+            view.roster()
 
-    def selected(self):
-        keys = self.board.model.checked
-        if not keys and self.board.current():
-            keys = (self.board.current(),)
-        return [self.entries[ident] for ident in sorted(keys) if ident in self.entries]
+    def adopt_catalog(self,catalog):
+        for view in self.views.views.values():
+            view.catalog(catalog)
 
-    def selection(self, *_):
-        focused = self.entries.get(self.board.current())
-        self.scope.update_text(self.board.selection_caption())
-        chosen = self.selected()
-        self.edit_button.setEnabled(bool(focused))
-        self.bulk_button.setEnabled(bool(chosen))
-        self.stop.setEnabled(any(p['enabled'] for p in chosen))
-        self.restore.setEnabled(any(not p['enabled'] for p in chosen))
-        if not focused:
-            self.board.summary.set_details('策略详情', (), False)
-            return
-        matches = [p for p in self.entries.values() if p['id'] != focused['id'] and p['enabled']
-                   and focused['enabled'] and policies.overlap(p, focused)]
-        maximum = policies.active_max([focused, *matches], self.day)
-        self.board.summary.set_details(focused['name'], (
-            ('门店', self.store_name(focused)+' · '+focused['store']), ('商品', focused['product']+' · '+focused['sku']),
-            ('指定下限', f"{focused['minimum']:g} {focused['unit']}"),
-            ('有效期', focused['start']+' 至 '+(focused['end'] or '长期有效')),
-            ('当前状态', policies.status(focused, self.day)), ('当日有效下限', fmt(maximum)),
-            ('当前版本', f"V{focused['revision']:03d}"), ('经营原因', focused['reason']),
-            ('重叠策略', newest_names(matches) or '—'), ('创建时间', focused['created']),
-            ('更新维护', focused['saved']+' · '+focused['operator']),
-        ), True)
-
-    def actor(self):
-        return QSettings().value('productHoldingOperator', '', str)
-
-    def load_context(self):
-        return run(self, context, (self.repo.path, self.host.catalog_repository, self.host.loaded), '读取门店和商品资料')
-
-    def edit(self, mode, scope=()):
-        focused = self.entries.get(self.board.current()) if mode != 'new' else None
-        if mode != 'new' and not focused:
-            return
-        stores, products = self.load_context()
-        if mode == 'copy':
-            focused = {**focused, 'name': focused['name'][:96]+' 副本'}
-        scoped = scope or ((self.store_scope,) if self.store_scope else ())
-        editor = Editor(self, stores, products, self.day, self.actor(), focused, edit=mode=='edit', store_scope=scoped)
-        if editor.exec() == QDialog.DialogCode.Accepted:
-            self.review(editor.requests, stores, products, actor=editor.actor.text())
-
-    def bulk(self):
-        rows = self.selected()
-        if not rows:
-            return
-        dialog = BatchEditor(self, rows, self.actor())
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            stores, products = self.load_context()
-            self.review(dialog.requests(), stores, products, actor=dialog.actor.text())
-
-    def activate(self, enabled):
-        requests = [{'id': p['id'], 'expected': p['revision'], 'enabled': enabled} for p in self.selected()
-                    if p['enabled'] != enabled]
-        if requests:
-            stores, products = self.load_context() if enabled else (self.stores, {})
-            self.review(requests, stores, products, actor=self.actor())
-
-    def review(self, requests, stores, products, *, actor='', source=None, errors=()):
-        def prepare(progress, cancel):
-            checkpoint(cancel)
-            return self.repo.preview(requests, stores, products, self.day)
-        proposal = run(self, prepare, (), '核对指定商品最低持有量')
-        dialog = Preview(self, proposal, errors, actor, source=bool(source))
+    def special(self, preselected=()):
+        dialog = SpecialEditor(self,preselected)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        mode = dialog.mode.currentData()
+        requests = run(self,special_requests,(dialog.stores,dialog.products,mode,dialog.values.get(mode,{}),
+                       dialog.default.text().strip(),dialog.rules,dialog.reason.text().strip(),dialog.overlay),
+                       '读取本次明确选择的专项组合')
+        self.review(requests)
+
+    def review(self, requests, *, source=None, errors=()):
+        stores = self.stores
+        proposal,products,signatures = run(self,prepare_data,(self.repo,self.manager.cache,self.day,requests,stores),
+                                           '核对指定商品最低持有量')
+        actor = QSettings().value('productHoldingOperator','',str)
+        dialog = Preview(self,proposal,errors,actor,imported=bool(source))
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
         operator = dialog.actor.text().strip()
-        saved = run(self, self.repo.save, (proposal, stores, products, operator, source), '保存商品经营策略')
-        if saved:
-            QSettings().setValue('productHoldingOperator', operator)
-            self.entered()
-            self.note.update_text(f'已保存 {len(saved)} 条策略版本。后续新算按其业务日期解析。')
-            desk = getattr(self.host, 'daily_desk', None)
-            if desk:
-                self.host.__dict__.pop('_product_holding_scope_cache', None)
-                desk.schedule()
+        saved = run(self,save_checked,(self.repo,self.manager.cache,proposal,stores,products,signatures,operator,source),
+                    '保存商品经营策略')
+        if not saved:
+            return False
+        QSettings().setValue('productHoldingOperator',operator)
+        self.read_stores()
+        for view in self.views.views.values():
+            if view.isVisible():
+                view.refresh()
+        self.note.update_text(f'已保存 {len(saved):,} 条策略版本。后续作业按业务日期采用。')
+        self.host.__dict__.pop('_product_holding_scope_cache',None)
+        self.host.daily_desk.schedule()
+        return True
 
     def import_book(self):
-        path, _ = QFileDialog.getOpenFileName(self, '批量导入商品经营策略', '', 'Excel (*.xlsx)')
+        path,_ = QFileDialog.getOpenFileName(self,'批量导入商品经营策略','','Excel (*.xlsx)')
         if path:
-            requests, errors, source = run(self, spreadsheets.scan, (path,), '读取策略 Excel')
+            requests, errors, source = run(self,spreadsheets.scan,(path,),'读取策略 Excel')
             if not requests and not errors:
-                raise ValueError('维护表没有可导入记录')
-            stores, products = self.load_context()
-            self.review(requests, stores, products, actor=self.actor(), source=source, errors=errors)
+                raise ValueError('维护表没有记录。')
+            self.review(requests,source=source,errors=errors)
 
-    def current_effective(self, *, filtered=False):
-        scope = {(p['store'],p['sku']) for p in self.visible} if filtered else None
-        return effective_table([x for x in policies.effective_rows(self.entries.values(), self.day)
-                                if scope is None or (x[0],x[1]) in scope], self.stores)
+    def export_all(self):
+        def fetch(progress,cancel):
+            checkpoint(cancel)
+            return self.repo.list()
+        return self.export('all',run(self,fetch,(),'读取全部商品经营策略'))
 
-    def show_effective(self):
-        readonly_rows(self, '门店商品有效最低持有量', VIEW_HEADERS, self.current_effective(filtered=True),
-                      '业务日期 '+self.day+' · 按当前筛选命中的门店商品组合取全部有效策略', VIEW_WIDTHS)
+    def export_scope(self):
+        view = self.views.views.get(self.views.key)
+        current = (view.rows() if self.views.key==ALL else
+                   [view.matching[key][2] for key in view.in_filter if view.matching[key][2]]) if view else ()
+        self.export('filtered',current)
 
-    def export(self, mode, rows=None):
+    def export(self, mode, rows):
         filenames = {'template':'指定商品最低持有量维护模板','all':'全部商品经营策略','filtered':'筛选商品经营策略',
-                     'effective':'当前有效最低持有量','errors':'商品经营策略失败记录'}
-        path, _ = QFileDialog.getSaveFileName(self, filenames[mode], filenames[mode]+'.xlsx', 'Excel (*.xlsx)')
-        if not path:
-            return
-        if rows is None:
-            rows = {'template':lambda: (), 'all':lambda: list(self.entries.values()), 'filtered':lambda: self.visible,
-                    'effective':lambda: [(self.day, *r) for r in self.current_effective()]}[mode]()
-        value = run(self, spreadsheets.export, (path, mode, rows, self.day), '导出商品策略 Excel')
-        self.note.update_text('已导出 '+value)
+                     'effective':'当前有效最低持有量','errors':'商品经营策略待修正记录'}
+        path,_ = QFileDialog.getSaveFileName(self, filenames[mode],filenames[mode]+'.xlsx','Excel (*.xlsx)')
+        if path:
+            value = run(self,spreadsheets.export,(path,mode,rows,self.day),'导出策略 Excel')
+            self.note.update_text('已导出 '+value)
 
-    def history(self):
-        ident = self.board.current()
-        if not ident:
-            return
-        rows = self.repo.history(ident)
-        dialog = QDialog(self)
-        dialog.setWindowTitle('商品经营策略 · 历史版本')
-        layout = QVBoxLayout(dialog)
-        headers = ('版本','操作','策略名称','下限','库存单位','生效日','失效日','经营原因','维护人','时间','导入原件')
-        table, _ = grid(dialog, headers, [(f"V{p['revision']:03d}",p['action'],p['name'],p['minimum'],p['unit'],
-                       p['start'],p['end'] or '长期有效',p['reason'],p['operator'],p['saved'],
-                       p.get('source',{}).get('name','—')) for p in rows])
-        set_widths(table, (72,63,141,70,80,110,110,180,90,160,195))
-        layout.addWidget(table, 1)
-        actions = QHBoxLayout()
-        actions.addStretch()
-        def import_source():
-            row = table.currentIndex().row()
-            source = rows[row].get('source') if row >= 0 else None
+    def history(self, ident):
+        def fetch(progress,cancel):
+            checkpoint(cancel)
+            return self.repo.history(ident)
+        records = run(self,fetch,(),'读取策略历史版本')
+        dlg = QDialog(self)
+        dlg.setWindowTitle('商品经营策略 · 历史版本')
+        layout = QVBoxLayout(dlg)
+        headers = ('版本','操作','策略名称','下限','库存单位','有效期','经营原因','维护人','时间','导入原件','单位依据')
+        table, _ = grid(dlg, headers, [(f"V{p['revision']:03d}",p['action'],p['name'],p['minimum'],p['unit'],
+                        time_text(p['start'],p['end']),p['reason'],p['operator'],p['saved'],
+                        p.get('source',{}).get('name','—'),str(p.get('unit_evidence') or '—')) for p in records])
+        set_widths(table,(73,68,150,76,76,172,160,88,141,138,256))
+        layout.addWidget(table,1)
+        def original():
+            position = table.currentIndex().row()
+            source = records[position].get('source') if position>=0 else None
             if source:
-                target, _ = QFileDialog.getSaveFileName(dialog, '导出历史导入原件', source['name'], 'Excel (*.xlsx)')
+                target,_ = QFileDialog.getSaveFileName(dlg,'导出已留存的导入原件',source['name'],'Excel (*.xlsx)')
                 if target:
-                    run(dialog, filing, (self.repo.path, target, source['sha']), '导出原始维护表')
-        actions.addWidget(button('导出所选版本导入原件', lambda: self.perform(import_source)))
-        actions.addWidget(button('关闭', dialog.reject))
-        layout.addLayout(actions)
-        fit_dialog(dialog, 1140, 490)
-        dialog.exec()
+                    run(dlg,filing,(self.repo.path,target,source['sha']),'导出原始维护表')
+        layout.addLayout(row(None,button('导出所选版本的原件',lambda:self.perform(original)),button('关闭',dlg.reject)))
+        fit_dialog(dlg,1320,550)
+        dlg.exec()

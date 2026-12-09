@@ -1,238 +1,276 @@
-"""Store and product selection for an explicitly scoped stocking target."""
-from PySide6.QtCore import QDate, Qt
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDateEdit, QDialog, QFormLayout, QHBoxLayout,
-                               QHeaderView, QLabel, QLineEdit, QTableWidget,
-                               QTableWidgetItem, QVBoxLayout, QWidget)
+"""Optional effective dates and the explicit multi-store configuration dialog."""
+from collections.abc import Sequence
 
-from configuration_ui import fit_dialog
-from policy_editor_ui import Picker, field
-from store_profiles import select
-from table_readability import install
+from PySide6.QtCore import QDate, Signal
+from PySide6.QtWidgets import QCheckBox, QDateEdit, QDialog, QFormLayout, QLineEdit, QMessageBox, QVBoxLayout, QWidget
+
+from configuration_ui import Board, fit_dialog, heading
+from daily_desk import Brief, row
+from policy_editor_ui import Picker as StoreList
+from product_catalog_filters import combo, fill
+from product_catalog_picker import EditableRows, Picker, amount_dialog, configure_edits
+from product_catalog_ui import Pager
 from ui_controls import button, label
 
+AUTO = 'keep'
+PERIODS = (('按原有效期；新策略立即长期有效', AUTO), ('立即生效 · 长期有效','long'),
+           ('立即生效 · 指定截止日期','end'), ('指定日期开始 · 长期有效','start'),
+           ('指定日期开始 · 指定截止日期','range'))
 
-class Editor(QDialog):
-    def __init__(self, parent, stores, products, day, actor='', initial=None, *, edit=False, store_scope=()):
+
+def time_text(start, end):
+    return f'{start} 至 {end}（含）' if end else f'{start} 起长期有效'
+
+
+class Effective(QWidget):
+    changed = Signal()
+
+    def __init__(self, day, *, preserve=True, overlay=True, parent=None):
         super().__init__(parent)
-        self.setObjectName('productStrategyEditor')
-        self.setWindowTitle('编辑商品经营策略' if edit else '新建商品经营策略')
-        self.stores, self.products, self.entry = stores, products, initial if edit else None
-        self.saved_quantities = {initial['sku']: (initial['unit'], str(initial['minimum']))} if initial else {}
-        self.requests, self.store_picker, self.product_picker = None, None, None
-        self.setMinimumWidth(0)
+        self.day = day
+        self.prefers_preserve = preserve
         layout = QVBoxLayout(self)
-        layout.setSpacing(7)
-        layout.addWidget(label('指定商品最低持有量', 'consoleHeading'))
-        layout.addWidget(label('按当前库存与有效在途保障补后目标。最终安排由准入、箱规、供货及预算决定。', 'muted'))
-        if edit:
-            layout.addWidget(label(f"{stores.get(initial['store'], {}).get('name') or initial['store']} · "
-                                   f"{initial['product']}（{initial['sku']}） · V{initial['revision']:03d}"))
-            body = layout
-        else:
-            from configuration_ui import Tabs
-            self.picks = Tabs(self, (
-                ('选择门店', self.store_page),
-                ('选择商品', self.product_page),
-                ('目标与有效期', self.quantities_page),
-            ))
-            layout.addWidget(self.picks, 1)
-            # Each page is populated once; the selection remains an explicit list.
-            for page in ('选择门店','选择商品','目标与有效期'):
-                self.picks.show_page(page)
-            initial_stores = tuple(store_scope) or ((initial['store'],) if initial else ())
-            self.store_picker.select(initial_stores)
-            if initial:
-                self.product_picker.select((initial['sku'],))
-            self.picks.show_page('选择门店')
-            body = self.value_layout
-        if edit:
-            self.quantities(body)
-            self.fill_lines((initial['sku'],))
-        form = QFormLayout()
-        self.name = field(form, '策略名称', QLineEdit(initial['name'] if initial else ''))
+        layout.setContentsMargins(0,0,0,0)
+        layout.setSpacing(4)
+        self.advanced = button('高级生效设置', self.toggle)
+        self.advanced.setCheckable(True)
+        self.tip = Brief('保留原策略日期；新增默认立即生效、长期有效' if preserve else '默认立即生效、长期有效')
+        period_bar = row(self.advanced)
+        period_bar.addWidget(self.tip, 1)
+        layout.addLayout(period_bar)
+        self.extras = QWidget()
+        layout.addWidget(self.extras)
+        form = QFormLayout(self.extras)
+        form.setContentsMargins(0,0,0,2)
+        self.mode = combo(PERIODS if preserve else PERIODS[1:])
+        self.mode.setObjectName('productStrategyEffectiveMode')
+        form.addRow('生效方式', self.mode)
+        self.start = self.date(day)
+        self.end = self.date(day)
+        form.addRow('开始日期', self.start)
+        form.addRow('截止日期（含当日）', self.end)
+        self.name = QLineEdit()
         self.name.setMaxLength(100)
-        self.start = field(form, '生效业务日期', self.date_editor(initial['start'] if initial else day))
-        self.end = self.date_editor((initial or {}).get('end') or day)
-        self.long_term = QCheckBox('长期有效')
-        self.long_term.setChecked(not (initial or {}).get('end'))
-        self.end.setEnabled(not self.long_term.isChecked())
-        self.long_term.toggled.connect(self.end.setDisabled)
-        expiry = QHBoxLayout()
-        expiry.addWidget(self.end)
-        expiry.addWidget(self.long_term)
-        expiry.addStretch()
-        form.addRow('失效日期（含当日）', expiry)
-        self.reason = field(form, '经营原因', QLineEdit(initial['reason'] if initial else ''))
-        self.reason.setPlaceholderText('例如：重点引流、门店要求、节假日保障')
-        self.reason.setMaxLength(200)
-        self.actor = field(form, '维护人', QLineEdit(actor))
-        self.actor.setMaxLength(60)
-        body.addLayout(form)
-        self.feedback = QLabel()
-        self.feedback.setObjectName('muted')
-        self.feedback.setWordWrap(True)
-        layout.addWidget(self.feedback)
-        actions = QHBoxLayout()
-        self.scope = label('', 'muted')
-        actions.addWidget(self.scope, 1)
-        if not edit:
-            self.next = button('下一步', self.next_page)
-            actions.addWidget(self.next)
-            self.store_picker.selection_changed.connect(self.selection_changed)
-            self.product_picker.selection_changed.connect(self.selection_changed)
-            self.selection_changed()
-        actions.addWidget(button('取消', self.reject))
-        self.review_button = button('预览策略影响', self.validate, True)
-        actions.addWidget(self.review_button)
-        layout.addLayout(actions)
-        fit_dialog(self, 1090 if not edit else 860, 700 if not edit else 550)
+        self.name.setPlaceholderText('留空使用原名称或由系统生成')
+        form.addRow('策略名称（可选）', self.name)
+        self.overlay = QCheckBox('新增临时覆盖，保留原策略')
+        self.overlay.setVisible(overlay)
+        if overlay:
+            form.addRow(self.overlay)
+        self.has_overlay = overlay
+        self.extras.hide()
+        self.mode.currentIndexChanged.connect(self.show_dates)
+        self.overlay.toggled.connect(self.overlay_changed)
+        self.show_dates()
 
     @staticmethod
-    def date_editor(value):
-        editor = QDateEdit(QDate.fromString(value, Qt.DateFormat.ISODate))
+    def date(day):
+        value = QDate.fromString(day, 'yyyy-MM-dd')
+        editor = QDateEdit(value)
         editor.setDisplayFormat('yyyy-MM-dd')
         editor.setCalendarPopup(True)
         return editor
 
-    def store_page(self):
-        picker = self.store_picker = Picker('门店', ('门店名称', '编码', '省份', '城市', '区县', '店型'), self)
-        picker.set_rows(((c, (p['name'], c, p['province'], p['city'], p['district'], p['store_type']))
-                         for c, p in self.stores.items()))
-        controls = {}
-        for key, title in (('province','全部省份'), ('city','全部城市'), ('store_type','全部店型')):
-            choice = QComboBox()
-            choice.addItem(title, '')
-            for v in sorted({p[key] for p in self.stores.values() if p[key]}):
-                choice.addItem(v, v)
-            picker.filters.addWidget(choice)
-            controls[key] = choice
-        def filter_stores(*_):
-            keys = {p['code'] for p in select(self.stores.values(),
-                    {key: widget.currentData() for key, widget in controls.items()})}
-            picker.predicate = keys.__contains__
-            picker.rebuild()
-        for choice in controls.values():
-            choice.currentIndexChanged.connect(filter_stores)
-        return picker
+    def toggle(self, *_):
+        self.extras.setVisible(self.advanced.isChecked())
 
-    def product_page(self):
-        picker = self.product_picker = Picker('商品', ('商品名称','商品编码','条码','库存单位','来源／待核'), self)
-        picker.search.setPlaceholderText('搜索商品编码、条码或名称')
-        picker.set_rows((sku, (p['name'], sku, '、'.join(p['barcodes']), p['unit'],
-                              p.get('issue') or ' / '.join(p['warehouses']) or '本批资料'))
-                        for sku, p in self.products.items())
-        return picker
+    def overlay_changed(self, checked):
+        if checked and self.mode.currentData() not in ('end','range'):
+            self.mode.setCurrentIndex(self.mode.findData('end'))
+        self.show_dates()
 
-    def quantities_page(self):
-        widget = QWidget(self)
-        self.value_layout = QVBoxLayout(widget)
-        controls = QHBoxLayout()
-        self.uniform = QLineEdit()
-        self.uniform.setPlaceholderText('统一最低持有量')
-        self.uniform.setMaximumWidth(175)
-        controls.addWidget(self.uniform)
-        controls.addWidget(button('填入所选商品', self.set_uniform))
-        controls.addStretch()
-        self.value_layout.addLayout(controls)
-        self.quantities(self.value_layout)
-        return widget
+    def show_dates(self, *_):
+        mode = self.mode.currentData()
+        form = self.extras.layout()
+        form.setRowVisible(self.start, mode in ('start','range'))
+        form.setRowVisible(self.end, mode in ('end','range'))
+        self.tip.update_text(dict((value, title) for title,value in PERIODS)[mode])
+        self.changed.emit()
 
-    def quantities(self, layout):
-        self.table = QTableWidget(0, 4)
-        self.table.setObjectName('productStrategyQuantities')
-        self.table.setHorizontalHeaderLabels(('商品名称', '商品编码', '库存单位', '最低持有量'))
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for i, width in ((1,145),(2,105),(3,125)):
-            self.table.setColumnWidth(i, width)
-        install(self.table)
-        layout.addWidget(self.table, 1)
+    def values(self):
+        if not self.advanced.isChecked():
+            return {}, False
+        mode = self.mode.currentData()
+        overlay = self.has_overlay and self.overlay.isChecked()
+        if overlay and mode not in ('end','range'):
+            raise ValueError('新增临时覆盖需指定截止日期')
+        out = {}
+        if mode != AUTO:
+            out['start'] = self.start.date().toString('yyyy-MM-dd') if mode in ('start','range') else self.day
+            out['end'] = self.end.date().toString('yyyy-MM-dd') if mode in ('end','range') else None
+            if out['end'] and out['end'] < out['start']:
+                raise ValueError('截止日期须等于或晚于生效日期')
+        if self.name.text().strip():
+            out['name'] = self.name.text().strip()
+        return out, overlay
 
-    def current_cells(self):
-        return {self.table.item(row, 1).text(): (self.table.item(row, 2).text(), self.table.item(row, 3).text())
-                for row in range(self.table.rowCount())}
+    def set_day(self, day):
+        if day != self.day:
+            for editor in (self.start,self.end):
+                if editor.date().toString('yyyy-MM-dd') == self.day:
+                    editor.setDate(QDate.fromString(day,'yyyy-MM-dd'))
+            self.day = day
 
-    def fill_lines(self, keys):
-        self.saved_quantities.update(self.current_cells())
-        self.table.setRowCount(len(keys))
-        for row, sku in enumerate(keys):
-            product = self.products.get(sku, {})
-            unit, count = self.saved_quantities.get(sku, ('', ''))
-            unit = product.get('unit') or unit
-            name = product.get('name') or (self.entry or {}).get('product') or sku
-            for col, value in enumerate((name, sku, unit, count)):
-                item = QTableWidgetItem(value)
-                if col < 2 or col == 2 and product.get('unit'):
-                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self.table.setItem(row, col, item)
-
-    def selection_changed(self):
-        keys = tuple(self.product_picker.checked)
-        if self.table.rowCount() != len(keys) or tuple(self.current_cells()) != keys:
-            self.fill_lines(keys)
-        self.scope.setText(f'{len(self.store_picker.checked)} 家 × {len(keys)} 款')
-        self.scope.setToolTip('最终范围按此处选定的门店编码保存')
-
-    def next_page(self):
-        current = self.picks.key
-        self.picks.show_page({'选择门店':'选择商品','选择商品':'目标与有效期',
-                              '目标与有效期':'选择门店'}[current])
-
-    def set_uniform(self):
-        for row in range(self.table.rowCount()):
-            self.table.item(row, 3).setText(self.uniform.text())
-
-    def validate(self):
-        if self.entry:
-            stores = (self.entry['store'],)
-            identity = {'id': self.entry['id'], 'expected': self.entry['revision']}
-        else:
-            stores = tuple(self.store_picker.checked)
-            identity = {}
-        selected = self.current_cells()
-        if not stores or not selected:
-            self.feedback.setText('请至少勾选一家门店和一款商品。')
-            return
-        if not self.name.text().strip() or not self.reason.text().strip() or not self.actor.text().strip():
-            if not self.entry:
-                self.picks.show_page('目标与有效期')
-            self.feedback.setText('请填写策略名称、经营原因及维护人。')
-            return
-        fields = {'name': self.name.text(), 'start': self.start.date().toString(Qt.DateFormat.ISODate),
-                  'end': None if self.long_term.isChecked() else self.end.date().toString(Qt.DateFormat.ISODate),
-                  'reason': self.reason.text()}
-        self.requests = [{**fields, **identity, 'store': store, 'sku': sku, 'unit': unit, 'minimum': count}
-                         for store in stores for sku, (unit, count) in selected.items()]
-        self.accept()
+    def reset(self):
+        self.mode.setCurrentIndex(0)
+        self.overlay.setChecked(False)
+        self.name.clear()
+        self.advanced.setChecked(False)
+        self.toggle()
 
 
-class BatchEditor(QDialog):
-    def __init__(self, parent, rows, actor):
+class StorePicker(QDialog):
+    def __init__(self, parent, stores, *, preselected=()):
         super().__init__(parent)
-        self.rows = rows
-        self.setObjectName('productStrategyBatch')
-        self.setWindowTitle('批量调整商品经营策略')
+        self.setWindowTitle('选择门店')
+        self.result_values = ()
         layout = QVBoxLayout(self)
-        layout.addWidget(label(f'调整 {len(rows):,} 条所选策略', 'consoleHeading'))
-        layout.addWidget(label('空白字段沿用保存值。最低持有量可填 0。', 'muted'))
-        form = QFormLayout()
-        self.count = field(form, '统一最低持有量', QLineEdit())
-        self.start = field(form, '生效业务日期', QLineEdit())
-        self.end = field(form, '失效日期', QLineEdit())
-        self.start.setPlaceholderText('YYYY-MM-DD')
-        self.end.setPlaceholderText('YYYY-MM-DD 或 长期有效')
-        self.reason = field(form, '经营原因', QLineEdit())
-        self.actor = field(form, '维护人', QLineEdit(actor))
-        layout.addLayout(form)
-        actions = QHBoxLayout()
-        actions.addStretch()
-        actions.addWidget(button('取消', self.reject))
-        actions.addWidget(button('预览变更', self.accept, True))
-        layout.addLayout(actions)
-        fit_dialog(self, 670, 390)
+        self.picker = StoreList('门店', ('门店名称','门店编码','省市','店型','经营状态'), self)
+        self.picker.set_rows([(code, (p.get('name', code), code, ' / '.join(filter(None, (
+            p.get('province'),p.get('city')))), p.get('store_type') or '—', p.get('status') or '—'))
+            for code,p in stores.items()])
+        self.picker.select(preselected)
+        layout.addWidget(self.picker, 1)
+        layout.addLayout(row(None, button('确认选择',self.apply,True)))
+        fit_dialog(self, 1080, 690)
 
-    def requests(self):
-        fields = {k: widget.text().strip() for k, widget in (('minimum', self.count), ('start', self.start),
-                  ('end', self.end), ('reason', self.reason)) if widget.text().strip()}
-        if fields.get('end') == '长期有效':
-            fields['end'] = None
-        return [{**fields, 'id': p['id'], 'expected': p['revision']} for p in self.rows]
+    def apply(self):
+        self.result_values = tuple(self.picker.checked)
+        if self.result_values:
+            self.accept()
+
+
+class CombinationRows(Sequence):
+    def __init__(self, stores, products):
+        self.stores, self.products = stores, products
+
+    def __len__(self):
+        return len(self.stores) * len(self.products)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        if not 0 <= index < len(self):
+            raise IndexError
+        group, sku = divmod(index, len(self.products))
+        return self.stores[group], self.products[sku]
+
+
+def special_requests(stores, products, mode, values, default, rules, reason, overlay, progress, cancel):
+    from runtime_support import checkpoint
+    from product_catalog_picker import valid_amount
+    rows = []
+    for idx, (store, sku) in enumerate(CombinationRows(stores, products)):
+        if idx % 256 == 0:
+            checkpoint(cancel)
+        key = {'store':store, 'sku':sku, 'pair':(store,sku)}.get(mode)
+        minimum = values.get(key, default)
+        if not minimum or not valid_amount(minimum):
+            raise ValueError(f'请输入有效的最低持有量 · {store} / {sku}')
+        request = {'store':store, 'sku':sku, 'minimum':minimum, 'reason':reason, **rules}
+        if not overlay:
+            request['import_match'] = '自动'
+        rows.append(request)
+    return rows
+
+
+class SpecialEditor(QDialog):
+    def __init__(self, owner, preselected=()):
+        super().__init__(owner)
+        self.owner = owner
+        self.stores = tuple(preselected)
+        self.products = ()
+        self.values = {name:{} for name in ('store','sku','pair')}
+        self.rules, self.overlay = {}, False
+        self.setWindowTitle('商品经营策略 · 批量专项配置')
+        self.setObjectName('productStrategySpecial')
+        layout = QVBoxLayout(self)
+        self.note = Brief()
+        heading(layout, '批量专项配置', (button('导入 Excel', self.import_book),))
+        self.store_button = button('选择门店', self.choose_stores)
+        self.product_button = button('选择商品', self.choose_products)
+        pick = row(self.store_button, self.product_button)
+        pick.addWidget(self.note,1)
+        layout.addLayout(pick)
+        self.reason = QLineEdit()
+        self.reason.setMaxLength(200)
+        self.reason.setPlaceholderText('经营原因')
+        self.default = QLineEdit()
+        self.default.setPlaceholderText('统一下限')
+        self.mode = combo((('统一设量','uniform'),('按门店设量','store'),('按商品设量','sku'),('逐组合独立设量','pair')))
+        self.mode.currentIndexChanged.connect(self.render)
+        layout.addLayout(row(self.mode, self.default, self.reason, button('批量设量', self.uniform)))
+        self.period = Effective(owner.day, preserve=True, overlay=True)
+        layout.addWidget(self.period)
+        columns = (('name','指定门店／商品',300),('unit','库存单位',114),('amount','指定下限',128))
+        self.board = Board(self,'productSpecial','专项设量',columns,selectable=False,model_factory=EditableRows)
+        configure_edits(self.board, 2)
+        self.board.model.edited.connect(self.changed)
+        layout.addWidget(self.board, 1)
+        self.pages = Pager()
+        self.pages.moved.connect(self.render)
+        self.confirm = button('核对差异', self.apply, True)
+        layout.addLayout(row(self.pages,None, button('取消',self.reject),self.confirm))
+        self.render()
+        fit_dialog(self, 1120, 720)
+
+    def choose_stores(self):
+        picker = StorePicker(self, self.owner.stores, preselected=self.stores)
+        if picker.exec() == QDialog.DialogCode.Accepted:
+            self.stores = picker.result_values
+            self.pages.index = 0
+            self.render()
+
+    def choose_products(self):
+        picker = Picker(self, self.owner.host, quantities=dict.fromkeys(self.products, ''))
+        if picker.exec() == QDialog.DialogCode.Accepted:
+            self.products = tuple(picker.result_values)
+            self.pages.index = 0
+            self.render()
+
+    def import_book(self):
+        self.owner.perform(self.owner.import_book)
+
+    def changed(self, key, value):
+        group = self.values[self.mode.currentData()]
+        if value:
+            group[key] = value
+        else:
+            group.pop(key,None)
+
+    def uniform(self):
+        if (value := amount_dialog(self)) is not None:
+            mode = self.mode.currentData()
+            self.default.setText(value)
+            if mode in self.values:
+                self.values[mode].clear()
+            self.render()
+
+    def render(self, *_):
+        scope = CombinationRows(self.stores,self.products)
+        self.note.update_text(f'{len(self.stores):,} 家门店 · {len(self.products):,} 款 · {len(scope):,} 个组合')
+        mode = self.mode.currentData()
+        keys = {'store': self.stores, 'sku':self.products, 'pair':scope}.get(mode, ())
+        self.pages.total(len(keys))
+        catalog = self.owner.manager.data
+        rows = []
+        for key in self.pages.subset(keys):
+            store = key[0] if mode=='pair' else key if mode=='store' else ''
+            sku = key[1] if mode=='pair' else key if mode=='sku' else ''
+            info = catalog.products.get(sku) if catalog and sku else None
+            name = ' / '.join(filter(None, (self.owner.stores.get(store, {}).get('name',store),
+                                            info.name if info else sku)))
+            rows.append((key, (name, (info.unit or '待核') if info else '', self.values.get(mode, {}).get(key, ''))))
+        self.board.model.editable = {key for key,_ in rows}
+        self.board.replace(rows)
+        self.confirm.setEnabled(bool(scope))
+
+    def apply(self):
+        try:
+            self.rules, self.overlay = self.period.values()
+            if not self.reason.text().strip():
+                raise ValueError('请填写经营原因')
+        except ValueError as exc:
+            QMessageBox.warning(self,'专项配置待核',str(exc))
+        else:
+            self.accept()

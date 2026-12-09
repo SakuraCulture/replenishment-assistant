@@ -209,7 +209,8 @@ class Board(QWidget):
     grouped = Signal()
 
     def __init__(self, parent, key, title, columns, groups=(), *, selectable=True,
-                 details=None, action=None, action_text='查看详情', field_views=None):
+                 details=None, action=None, action_text='查看详情', field_views=None,
+                 model_factory=SelectionModel, selection_actions=None):
         super().__init__(parent)
         self.key = key
         self.pref = preferences(key)
@@ -232,9 +233,8 @@ class Board(QWidget):
         layout.addLayout(toolbar)
         self.toolbar = toolbar
         if selectable:
-            toolbar.addWidget(menu_button('选择', [
-                ('勾选筛选结果', self.check_filtered), ('清空勾选', self.clear),
-            ]))
+            actions = [('勾选筛选结果', self.check_filtered), ('清空勾选', self.clear)]
+            toolbar.addWidget(menu_button('选择', actions if selection_actions is None else selection_actions))
         if groups:
             toolbar.addWidget(button('分组', lambda: self.toggle('groups')))
         if details:
@@ -256,7 +256,7 @@ class Board(QWidget):
         else:
             self.group_panel = None
         headers = [title for _, title, _ in columns]
-        self.model = SelectionModel(headers, self, selectable)
+        self.model = model_factory(headers, self, selectable)
         self.table = QTableView()
         self.table.setObjectName(key+'Table')
         self.proxy = QSortFilterProxyModel(self)

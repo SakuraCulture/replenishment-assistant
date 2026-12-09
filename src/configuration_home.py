@@ -9,6 +9,9 @@ def open_view(host, route, tab=None):
         if route == 'parameters':
             from configuration_strategy_ui import StrategyPage
             page = StrategyPage(host)
+        elif route == 'product-catalog':
+            from product_catalog_ui import CatalogPage
+            page = CatalogPage(host)
         elif route == 'admission':
             from configuration_admission_ui import AdmissionPage
             page = AdmissionPage(host)

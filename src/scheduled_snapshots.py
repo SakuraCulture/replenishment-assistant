@@ -28,10 +28,9 @@ def projection(result, focus):
     if result.get('product_holding'):
         from product_holding import impact
         frozen = result['effective_settings']['product_holding']
-        rules = [p for rows in frozen['items'].values() for p in rows]
-        extra = {'product_holding': impact(result), 'product_strategy_scope': {
-            'stores': 1, 'rules': len(rules), 'products': len(frozen['items']),
-            'versions': sorted({p['revision'] for p in rules})}}
+        # Keep the scheduled list view lightweight; this is display metadata only.
+        from product_strategies import synopsis
+        extra = {'product_holding': impact(result), 'product_strategy_scope': synopsis(frozen,result)}
     return {**extra, 'summary': result['summary'], 'budget': result['budget'],
             'risk_count': sum(bool(result_semantics.inbound_risk(row)) for row in rows),
             'money': {k: str(v) if k in review_amounts.MONEY_KEYS else v

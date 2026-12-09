@@ -5,22 +5,16 @@ from time import monotonic
 
 from business_ui import run
 from product_holding import impact
-from product_strategies import Repository, effective_rows
+from product_strategies import Repository, effective_rows, synopsis
 from product_strategy_ui import VIEW_HEADERS, VIEW_WIDTHS, effective_table, readonly_rows, set_widths
 from runtime_support import Cancelled, checkpoint
 from scheduled_snapshots import head_for
 
 
-def synopsis(frozen):
-    items = (frozen or {}).get('items', {})
-    records = [p for entries in items.values() for p in entries]
-    return {'stores': int(bool(records)), 'rules': len(records), 'products': len(items),
-            'versions': sorted({p['revision'] for p in records})}
-
-
 def scopes(host, codes):
     day = host.job_day
-    key = day, tuple(codes)
+    catalog = getattr(getattr(host,'public_products',None),'data',None)
+    key = day, tuple(codes), id(catalog)
     cache = getattr(host, '_product_holding_scope_cache', None)
     if cache and cache[0] == key and monotonic() - cache[1] < 5:
         return cache[2]
@@ -30,6 +24,14 @@ def scopes(host, codes):
     for (store, sku, _, rules) in effective_rows(active, day):
         entries[store]['items'][sku] = rules
     records = {code: synopsis(entry) for code, entry in entries.items()}
+    if catalog:
+        for code, entry in entries.items():
+            waiting = 0
+            for sku, rules in entry['items'].items():
+                item = catalog.products.get(sku)
+                units = {p['unit'] for p in rules}
+                waiting += (item is None or bool(item.identity_issue) or not item.unit or units!={item.unit})
+            records[code]['waiting'] = waiting
     host._product_holding_scope_cache = key, monotonic(), records
     return records
 
@@ -41,8 +43,17 @@ def store_status(host, code, current=None):
     if result is not None:
         return result.get('product_strategy_scope', synopsis(None)), '本批留存'
     if code in host.results:
-        frozen = host.results[code].get('effective_settings', {}).get('product_holding')
-        return synopsis(frozen), '本批留存'
+        current = host.results[code]
+        batch, cached = getattr(host, '_product_holding_result_scope_cache', (None, {}))
+        if batch != id(host.results):
+            cached = {}
+            host._product_holding_result_scope_cache = (id(host.results), cached)
+        frozen = current.get('effective_settings', {}).get('product_holding')
+        token = id(current), id(frozen), current.get('task', {}).get('finished'), host.job_day
+        cached_scope = cached.get(code, ())
+        if not cached_scope or cached_scope[0] != token:
+            cached_scope = cached[code] = (token, synopsis(frozen, current))
+        return cached_scope[1], '本批留存'
     saved = getattr(host, '_calculation_settings', {})
     if code in saved and state in ('排队中','等待内存','计算中','计算失败','已停止'):
         return synopsis(saved[code].get('product_holding')), '本批留存'
@@ -56,8 +67,16 @@ def batch_text(host, codes):
         return '待确定本批门店范围'
     try:
         live = scopes(host, codes) if not host.readonly else {}
-        stats = [store_status(host, code, live.get(code)) for code in codes]
-        return f"涉及 {sum(part['stores'] for part, _ in stats)} 家 · {sum(part['products'] for part, _ in stats)} 个门店商品组合"
+        stats = [store_status(host, code, live.get(code))[0] for code in codes]
+        store_count = sum(part['stores'] for part in stats)
+        total = sum(part['products'] for part in stats)
+        unique = len({sku for part in stats for sku in part.get('skus', ())})
+        coverage = f'{unique:,} 款 · ' if all('skus' in part for part in stats) else ''
+        pending = sum(part.get('waiting', 0) for part in stats)
+        versions = sorted({v for part in stats for v in part['versions']})
+        label = '、'.join(f'V{version:03d}' for version in versions)
+        return (f'涉及 {store_count:,} 家 · {coverage}{total:,} 个门店商品组合 · 已识别待核 {pending:,} 项'
+                + (' · ' + label if label else ''))
     except (OSError, ValueError, SqliteError) as exc:
         return '商品策略读取待核 · '+str(exc)
 
@@ -66,7 +85,10 @@ def store_text(host, code):
     try:
         data, source = store_status(host, code)
         versions = '、'.join(f'V{v:03d}' for v in data['versions'])
-        return f"{source} {data['rules']} 条 · {data['products']} 款" + (' · '+versions if versions else '')
+        caption = f"{source} {data['rules']} 条 · {data['products']} 款"
+        if data.get('waiting'):
+            caption += f" · 待核 {data['waiting']} 款"
+        return caption + (' · '+versions if versions else '')
     except (OSError, ValueError, SqliteError) as exc:
         return '商品策略读取待核 · '+str(exc)
 

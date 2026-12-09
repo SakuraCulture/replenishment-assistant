@@ -1,4 +1,4 @@
-"""Windows workflow screenshots from the real application on an isolated test database."""
+"""Exercise the native catalog and strategy workspaces with isolated settings."""
 from contextlib import closing
 from datetime import date, timedelta
 import json
@@ -8,97 +8,68 @@ import sys
 import time
 import traceback
 
-from openpyxl import Workbook
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QDate, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QLabel
 
-import batch_service
-from configuration_home import open_view
-from history_ui import ArchiveDialog
-from preissue_ui import FinalListDialog
-import product_strategies as policies
-from product_strategy_ui import TAB
-import result_semantics as sem
-from version_info import diagnostic
-import warehouse_catalog
 from app_defaults import WAREHOUSES
+from configuration_home import open_view
+from product_strategies import Repository, active_max
+from product_strategy_scope import ALL, NEW_AMOUNT, PRODUCT, STORE
+from product_strategy_ui import TAB
+from version_info import diagnostic
+from warehouse_catalog import revision
 
 
-def seed(win, root):
+def stores(win):
     from aoxiang_directory import atomic_json, directory_version
-    from store_parameter_import import base
     from store_profiles import Repository, prepare
+    rows = [{'code':code,'name':name,'source_rows':[i]} for i,(code,name) in enumerate(
+        [('QA01','义堂店（验收）'),('QA02','琅琊古城店（验收）'),('QA03','五莲店（验收）')],2)]
+    target = win.work_repository.path.parent/'aoxiang/store-directory.json'
+    atomic_json(target,{'schema':1,'items':rows,'version':directory_version(rows)})
+    repo = Repository(win.work_repository.path)
+    repo.commit(repo.initialize_plan(),'验收人员')
+    repo.commit(prepare(repo.snapshot(),[
+        {'code':x['code'],'values':{'province':'山东省','city':'临沂市' if i<2 else '日照市',
+                                   'district':'验收区','store_type':'标准店' if i!=2 else 'MINI','status':'营业中'}}
+        for i,x in enumerate(rows)]),'验收人员')
 
-    stores = {'QA01':'演示义堂店','QA02':'演示琅琊古城店'}
-    directory = [{'code':code,'name':name,'source_rows':[n]} for n,(code,name) in enumerate(stores.items(),2)]
-    atomic_json(win.work_repository.path.parent/'aoxiang/store-directory.json',
-                {'schema':1,'items':directory,'version':directory_version(directory)})
-    profiles = Repository(win.work_repository.path)
-    profiles.commit(profiles.initialize_plan(),'验收人员')
-    changes = [{'code':code,'values':{'province':'山东省','city':'临沂市','district':'演示区',
-                                    'store_type':'标准店' if index==0 else 'MINI','status':'营业中'}}
-               for index,code in enumerate(stores)]
-    profiles.commit(prepare(profiles.snapshot(),changes),'验收人员')
-    configs = {code:base() for code in stores}
-    for i, record in enumerate(configs.values()):
-        record['ui'].update(primary='河北仓' if not i else '山东仓',secondary='山东仓' if not i else '河北仓',
-                            mode=1 if not i else 2,amount='' if not i else '80')
-    win.work_repository.save_stores(configs)
-    products = [('000101','演示矿泉水1.5L',2,6),('000102','演示柠檬饮料500ml',3,4),
-                ('000103','演示饮用水550ml',2,1),('000104','演示气泡水330ml',3,2)]
-    catalogs = {}
-    for warehouse in WAREHOUSES:
-        path = root / (warehouse+'.xlsx')
-        with closing(Workbook()) as book:
-            s = book.active
-            s.append([*warehouse_catalog.REQUIRED,'商品标签','商品名称','商品单位','商品条码'])
-            for i,(sku,name,price,step) in enumerate(products):
-                s.append([sku,'饮品',price,step,'启用',120 if i!=1 else 8,'',name,'件',str(6900000000000+i)])
-            book.save(path)
-        value = warehouse_catalog.import_catalog(path,warehouse)
-        win.catalog_repository.save(value)
-        win.current_warehouse_adopted(value)
-        catalogs[warehouse] = value
-    path = root/'门店补货建议.xlsx'
-    with closing(Workbook()) as book:
-        s = book.active
-        s.append(['仓库/门店编码','仓库/门店名称','商品编码','商品名称','商品条码','基础单位',
-                  '日销','周销','月销','可用库存','在途库存','缺货天数（天）','补货状态'])
-        for code,name in stores.items():
-            for i,(sku,product,_,_) in enumerate(products):
-                speed, count, inbound = ((1,8,4),(0,1,1),(2,0,0),(0,30,0))[i]
-                s.append([code,name,sku,product,str(6900000000000+i),'件',speed,speed*7,speed*30,count,inbound,0,'正常'])
-        book.save(path)
-    input_data = batch_service.load([str(path)],win.catalog_repository)
-    win.loaded_ok(input_data)
-    repo = policies.Repository(win.work_repository.path)
-    day = win.job_day
-    earlier = (date.fromisoformat(day)-timedelta(days=6)).isoformat()
-    later = (date.fromisoformat(day)+timedelta(days=4)).isoformat()
-    known = {sku:{'name':name,'unit':'件'} for sku,name,_,_ in products}
-    entries = [
-        dict(name='长期 · 饮品基础保障',store='QA01',sku='000101',unit='件',minimum=12,start=earlier,
-             end=None,reason='重点引流商品'),
-        dict(name='节日 · 饮用水保障',store='QA01',sku='000103',unit='件',minimum=36,start=day,
-             end=later,reason='高频缺货商品'),
-        dict(name='门店 · 气泡水陈列保障',store='QA02',sku='000104',unit='件',minimum=24,start=earlier,
-             end=None,reason='门店经营要求'),
-    ]
-    proposal = repo.preview(entries,stores,known,day)
-    assert len(repo.save(proposal,stores,known,'验收人员'))==3
-    return repo, stores
+
+def example(wh, day):
+    is_hb = wh == WAREHOUSES[0]
+    items = {}
+    for i in range(1,226):
+        sku = f'{i:06}'
+        name = {1:'验收饮用水 1.5L',2:'验收柠檬茶 500ml',3:'验收纯净水 550ml',4:'验收待核商品'}.get(i,f'验收商品 {i:03}')
+        items[sku] = {'商品编码':sku,'商品名称':name,'分类':'饮品' if i<5 else '休闲食品',
+                      '出库箱规':6 if is_hb else 12,'标准装箱数量':12 if is_hb else 24,'基本售价':2.8,
+                      '商品状态':'启用','可用数':120,'商品单位':'瓶' if i!=4 else '',
+                      '商品条码':f'6912345{i:06}' if i!=4 else '',
+                      '商品标签':('必卖清单,重点' if is_hb else '重点') if i<=3 else '',
+                      '采购单价':2.1 if is_hb else 2.3,'颜色及规格':'单瓶','虚拟分类':'',
+                      '首次入库时间':day}
+    return {'schema':1,'warehouse':wh,'revision':revision(items),'items':items,
+            'imported_at':day+'T19:40:00','catalog_details':['采购单价','颜色及规格'],
+            'source_path':f'{wh}-本地验收.xlsx','source_sha256':'fixture','sheet':'Sheet1',
+            'kind':'jst_full_archive','first_inbound_column':True,'source_rows':len(items),
+            'quarantined':[],'quarantine_count':0}
+
+
+def image_mode(root):
+    path = root/'read-only-inputs.json'
+    return json.loads(path.read_text('utf-8')) if path.is_file() else None
 
 
 def start_smoke(app, win, args):
     root = Path(args[0]).resolve()
-    if (Path(app.data_root).resolve() != root/'settings' or win.work_repository.path.resolve()!=root/'settings/workbench.sqlite3'
+    if (Path(app.data_root).resolve() != root/'settings'
+        or win.work_repository.path.resolve() != root/'settings/workbench.sqlite3'
         or Path(os.environ['LOCALAPPDATA']).resolve() != root/'local'
         or json.loads((root/'synthetic.json').read_text('utf-8')) != {'synthetic':True,'live_platform':False}):
-        raise ValueError('需要隔离的合成验收资料')
+        raise ValueError('需要隔离的本地验收资料。')
     mode = args[1] if len(args)>1 else 'workflow'
-    report = {**diagnostic(), 'passed':False, 'mode':mode,'frozen':bool(getattr(sys,'frozen',False)),
-              'checks':[], 'images':[]}
+    report = {**diagnostic(),'passed':False,'mode':mode,
+              'frozen':bool(getattr(sys,'frozen',False)), 'checks':[], 'images':[]}
     faults = []
 
     def check(condition, message):
@@ -106,180 +77,229 @@ def start_smoke(app, win, args):
             raise AssertionError(message)
         report['checks'].append(message)
 
-    def wait(predicate, message, timeout=24):
-        until = time.monotonic()+timeout
-        while time.monotonic()<until and not predicate() and not faults:
-            QTest.qWait(25)
-        check(predicate() and not faults, message if not faults else message+' '+str(faults))
+    def wait(condition, message, seconds=24):
+        until = time.monotonic()+seconds
+        while time.monotonic()<until and not condition() and not faults:
+            QTest.qWait(20)
+        check(condition() and not faults, message if not faults else message+' '+str(faults))
 
     def shot(name, widget=win):
-        app.processEvents()
-        check(widget.grab().save(str(root/(name+'.png'))),'截图 '+name)
+        QTest.qWait(70)
+        assert widget.grab().save(str(root/(name+'.png'))), name
         report['images'].append(name+'.png')
 
-    def modal(action, handlers):
-        remaining = list(handlers)
+    def modal(action, match, handle):
         prior = app.activeModalWidget()
+        taken = []
         timer = QTimer()
-        timer.setInterval(25)
-        end = time.monotonic()+16
+        started = time.monotonic()
         def visit():
-            d = app.activeModalWidget()
-            if d is None or d is prior:
+            dialog = app.activeModalWidget()
+            if dialog is None or dialog is prior or dialog in taken:
                 return
-            if remaining and (remaining[0][0] in d.windowTitle() or remaining[0][0]==d.objectName()):
-                _, handle = remaining.pop(0)
+            if match in (dialog.objectName(),dialog.windowTitle()):
+                taken.append(dialog)
+                timer.stop()
                 try:
-                    handle(d)
+                    handle(dialog)
                 except Exception:
                     faults.append(traceback.format_exc())
-                    d.reject()
-            elif time.monotonic()>end:
-                faults.append('意外窗口 '+d.windowTitle())
-                d.reject()
+                    dialog.reject()
+            elif time.monotonic()-started>30:
+                faults.append('意外窗口 '+dialog.windowTitle())
+                dialog.reject()
         timer.timeout.connect(visit)
-        timer.start()
+        timer.start(25)
         try:
             action()
         finally:
             timer.stop()
-        assert not remaining and not faults, ([item[0] for item in remaining],faults)
+        assert taken and not faults, (match,faults)
 
-    def prep_modal(d):
-        shot('07-本批生效策略',d)
-        d.reject()
+    def edit(view, key, amount):
+        model = view.board.model
+        assert key in model.keys, (key, model.keys)
+        assert model.setData(model.index(model.keys.index(key), NEW_AMOUNT), str(amount), Qt.ItemDataRole.EditRole)
 
     def exercise():
+        import catalog_sync_ui
+        from catalog_sync import SyncProgress
+        from product_catalog import Query
+        from product_catalog_filters import Tags
+        source = image_mode(root)
+        original = catalog_sync_ui.collect_scoped
+        repo = Repository(win.work_repository.path)
+        day = win.job_day
         try:
-            for name in ('scheduled','aoxiang_workflows','jst_generator','timed_workbench'):
-                getattr(win,name).timer.stop()
-            win.scheduled.trigger_stop.set()
-            if win.scheduled.trigger_thread:
-                win.scheduled.trigger_thread.join(5)
-            wait(lambda:not win.scheduled.reader,'本机隔离资料库启动')
-            dpi = win.devicePixelRatioF()
-            win.resize(round(1920/dpi),round(1080/dpi))
-            report['dpi'] = dpi
-            repo, stores = seed(win,root)
+            app.setQuitOnLastWindowClosed(False)
+            stores(win)
+            win.showMaximized()
+            report['dpi'] = win.devicePixelRatioF()
+            if not source:
+                for wh in WAREHOUSES:
+                    value = example(wh,day)
+                    win.catalog_repository.save(value)
+                    win.current_warehouse_adopted(value)
+            open_view(win,'product-catalog')
+            catalog_page = win.configuration_scenes['product-catalog']
+            browser = catalog_page.browser
+            wait(lambda: bool(browser.keys) and not browser.query_pending,'目录离线读取持久缓存', 65 if source else 24)
+            if source:
+                from business_ui import run
+                run(win,browser.manager.cache.observe,(source['sales'],),'读取真实翱象单位依据')
+                initial = browser.manager.data
+                browser.start()
+                wait(lambda: browser.manager.data is not initial and not browser.manager.data.enrichment_pending
+                     and any(p.observation for p in browser.manager.data.products.values())
+                     and not browser.query_pending,'真实翱象单位和条码核对',70)
+            catalog = browser.manager.data
+            if source:
+                available = [sku for sku,p in catalog.products.items() if len(p.sites)==2 and p.unit and not p.identity_issue and
+                             all(not w.quarantined and w.raw.get('商品状态')=='启用' for w in p.sites.values())]
+                compare = next(sku for sku in available if catalog.products[sku].sites['河北仓'].tags !=
+                               catalog.products[sku].sites['山东仓'].tags and
+                               catalog.products[sku].sites['河北仓'].outbound != catalog.products[sku].sites['山东仓'].outbound)
+                a,b,c = [compare,*[sku for sku in sorted(available) if sku!=compare][:2]]
+                bad = next(sku for sku,p in catalog.products.items() if not p.unit and not p.identity_issue)
+            else:
+                a,b,c,bad = '000001','000002','000003','000004'
+            shot('06-公共商品目录')
+            filters = browser.filters
+            category = catalog.products[a].sites[WAREHOUSES[0]].category
+            filters.category.setCurrentIndex(filters.category.findData(category))
+            wait(lambda: not browser.query_pending and a in browser.in_scope,'按真实原始类目筛选')
+            shot('08-原始商品类目筛选')
+
+            def tags(dlg):
+                known = sorted(catalog.products[a].sites[WAREHOUSES[0]].tags or catalog.choices['tags'])
+                if len(known)<2:
+                    known = sorted(catalog.choices['tags'])[:2]
+                for idx in range(dlg.include.count()):
+                    if dlg.include.item(idx).text() in known[:2]:
+                        dlg.include.item(idx).setCheckState(Qt.CheckState.Checked)
+                dlg.mode.setCurrentIndex(dlg.mode.findData('all'))
+                dlg.scope.setCurrentIndex(dlg.scope.findData(WAREHOUSES[0]))
+                shot('09-标签组合与分仓范围',dlg)
+                dlg.apply()
+            modal(filters.show_tags,'商品标签组合筛选',tags)
+            wait(lambda: not browser.query_pending,'标签查询返回')
+            filters.reset()
+            filters.search.setText(a)
+            wait(lambda: not browser.query_pending and a in browser.in_scope,'精确编码定位分仓差异')
+            browser.board.focus(a)
+            modal(browser.details,catalog.products[a].name,lambda d:(shot('10-分仓标签价格和箱规',d),d.reject()))
+            filters.search.setText(bad)
+            wait(lambda: not browser.query_pending and bad in browser.in_scope,'目录保留单位缺失的商品')
+            browser.board.focus(bad)
+            modal(browser.details,catalog.products[bad].name,lambda d:(shot('13-原始资料待核',d),d.reject()))
+            filters.reset()
+
+            if not source:
+                after = example(WAREHOUSES[0],day)
+                after['items'][a]['商品标签'] = '必卖清单,重点,新增核对标签'
+                after['revision'] = revision(after['items'])
+                invoked = []
+                def collect(session, folder, path, warehouses, purpose, resume, scope, progress, cancel, **kwargs):
+                    invoked.append((tuple(warehouses),purpose,kwargs.get('report_unavailable')))
+                    progress(SyncProgress('河北仓正在刷新', {'kind':'unavailable','warehouse':'山东仓','message':'隔离验证：连接不可用'}))
+                    win.catalog_repository.save(after)
+                    progress(SyncProgress('河北仓刷新完成', {'kind':'adopted','ack':{'warehouse':'河北仓'},'catalog':after}))
+                    return None
+                catalog_sync_ui.collect_scoped = collect
+                browser.publications.manager.refresh(WAREHOUSES)
+                wait(lambda: win.worker is None and browser.manager.refresh_status.get('河北仓', ('',))[0]=='已刷新',
+                     '公共目录双仓入口复用日常补货服务')
+                wait(lambda: browser.manager.data.meta['河北仓']['revision']==after['revision'],
+                     '成功发布后自动重建索引')
+                check(invoked==[(WAREHOUSES,'default_catalog',True)] and
+                      browser.manager.data.meta['山东仓']['revision']==catalog.meta['山东仓']['revision'],
+                      '失败仓保留最近成功资料')
+                shot('07-双仓刷新一仓成功一仓待核')
+                catalog_sync_ui.collect_scoped = original
+            else:
+                shot('07-双仓公共资料版本与刷新入口')
+
             open_view(win,'parameters',TAB)
-            page = win.configuration_scenes['parameters'].tabs.views[TAB]
-            check(page.board.model.rowCount()==3,'补货策略中心显示真实存储的策略')
-            def edit_new(d):
-                d.store_picker.select(stores)
-                d.picks.show_page('选择商品')
-                d.product_picker.search.setText('6900000000000')
-                d.product_picker.rebuild()
-                check(d.product_picker.matches==['000101'],'按条码定位同编码跨仓商品')
-                d.product_picker.search.clear()
-                d.product_picker.rebuild()
-                d.product_picker.select(('000101','000102'))
-                d.picks.show_page('目标与有效期')
-                d.name.setText('重点商品 · 每周库存保障')
-                d.reason.setText('提升引流商品可售水平')
-                d.actor.setText('验收人员')
-                d.table.item(0,3).setText('24')
-                d.table.item(1,3).setText('18')
-                shot('02-新建策略',d)
-                d.review_button.click()
-            def confirm_new(d):
-                check(len(d.proposal['pairs'])==4 and len(d.proposal['changes'])==4
-                      and any(x['overlap'] for x in d.proposal['pairs']),'多门店多商品差异显示重叠')
-                shot('03-创建差异预览',d)
-                d.save.click()
-            modal(page.add.click,[('productStrategyEditor',edit_new),('productStrategyPreview',confirm_new)])
-            check(len(repo.list())==7,'通过原生入口按四个门店商品组合保存')
-            entry = next(p for p in repo.list() if p['store']=='QA01' and p['sku']=='000101' and p['minimum']==24)
-            page.board.focus(entry['id'])
-            def edit_one(d):
-                check(d.entry['revision']==1,'编辑读取当前保存版本')
-                d.table.item(0,3).setText('30')
-                shot('04-编辑已有策略',d)
-                d.review_button.click()
-            modal(lambda:page.perform(lambda:page.edit('edit')),
-                  [('productStrategyEditor',edit_one),('productStrategyPreview',lambda d:d.save.click())])
-            check(repo.history(entry['id'])[0]['minimum']==30,'单条编辑保留历史版本')
-            chosen = [p['id'] for p in repo.list() if p['sku']=='000102']
-            page.board.model.checked = set(chosen)
-            page.board.model.selection_changed()
-            def edit_batch(d):
-                d.count.setText('20')
-                shot('05-批量调整',d)
-                d.accept()
-            def preview_batch(d):
-                check(len(d.proposal['pairs'])==2,'批量调整作用于勾选的两个策略')
-                shot('06-批量差异预览',d)
-                d.save.click()
-            modal(page.bulk_button.click,[('productStrategyBatch',edit_batch),('productStrategyPreview',preview_batch)])
-            page.board.clear()
-            page.board.focus(entry['id'])
-            QTest.qWait(90)
-            summary = page.board.summary
-            live = [child for child in summary.content.findChildren(QLabel)
-                    if child.isVisible()]
-            check(len(live)==summary.form.count(),'策略详情只渲染当前选中行')
-            shot('01-商品经营策略主界面')
-            win.show_section(1)
-            win.navigate(0)
-            controls = win.daily_desk.prepare.controls
-            QTest.qWait(115)
-            win.daily_desk.prepare.controls_scroll.ensureWidgetVisible(controls.strategy_button)
-            check(controls.strategy_button.isEnabled() and '2 家' in controls.strategy_note.original,'数据准备按两店显示生效策略摘要')
-            modal(controls.strategy_button.click,[('本批生效商品经营策略',prep_modal)])
-            win.navigate(1)
-            win.store_table.focus_key('QA01')
-            QTest.qWait(90)
-            wait(lambda:'3 款' in win.daily_desk.stores.product_status.original,'门店与参数显示本店策略数量')
-            shot('08-门店与参数策略摘要')
-            win.start_calculation()
-            wait(lambda:win.worker is None and len(win.results)==2,'从日常工作台真实启动两店计算',50)
-            check(sorted(p['minimum'] for p in win.results['QA01']['effective_settings']['product_holding']['items']['000101'])==[12,30],
-                  '作业结果留存采用策略')
-            record = next(row for row in win.results['QA01']['rows'] if row['E']=='000101')
-            check(record['_product_holding']['minimum']==30 and sem.order_quantity(record)==18,
-                  '河北仓一款只形成一次下限，实际扣除现货及在途后安排 18 件')
-            win.navigate(4)
-            QTest.qWait(125)
-            modal(win.daily_desk.review.strategy_impact.click,
-                  [('productStrategyImpact',lambda d:(shot('09-商品策略影响摘要',d),d.reject()))])
-            final = FinalListDialog(win,tuple(stores))
-            final.show()
-            final.column_view.setCurrentText('商品经营策略')
-            final.quick_list.setCurrentItem(final.quick_items['product_holding'])
-            QTest.qWait(100)
-            check(final.proxy.rowCount()==6,'最终清单专项分组只显示命中策略商品')
-            shot('10-最终清单策略专项字段',final)
-            final.reject()
-            final.deleteLater()
-            expected = win.orders.head(win.job_day,'QA01')
-            check(expected is None,'测试签发前无原单')
-            payload = win.snapshot()
-            win.orders.confirm(payload,['QA01'],None,{'QA01':None})
-            head = win.orders.head(win.job_day,'QA01')
-            head = {**head,'warehouse':'河北仓','store_name':stores['QA01']}
-            archive = ArchiveDialog(win,head)
-            archive.show()
-            wait(lambda:archive.selected is not None,'读取本次真实签发快照')
-            archive.open_evidence('000101')
-            audit = archive.children_views[2]
-            wait(lambda:audit.loaded_key is not None and '提高至' in audit.reason.text(),'历史决策显示当时实际采用的目标')
-            shot('11-历史决策策略依据',archive)
-            audit.select_scope('数量形成过程')
-            wait(lambda:audit.loaded_key and audit.loaded_key[0]=='数量形成过程','历史数量节点读回')
-            names = [e[0] for e in audit.model.rows]
-            check(names.index('策略介入前自动安排') < names.index('指定策略经箱规与供货')
-                  < names.index('商品策略预算后安排'),'历史按实际顺序呈现原安排、供货与预算后节点')
-            shot('12-历史数量形成过程',archive)
-            archive.reject()
+            workspace = win.configuration_scenes['parameters'].tabs.views[TAB]
+            scope = workspace.views.views[STORE]
+            wait(lambda: scope.ready and scope.scope=='QA01','按门店查看现有配置')
+            scope.reason.setText('门店货架常备保障')
+            def select(dlg):
+                wait(lambda: not dlg.browser.query_pending and bool(dlg.browser.keys),'统一选择器可用')
+                dlg.browser.check((a,b))
+                dlg.browser.filters.search.setText(a)
+                wait(lambda: not dlg.browser.query_pending and a in dlg.browser.in_scope,'筛选后已选仍保留')
+                check(b in dlg.browser.checked and b not in dlg.browser.in_scope,'跨筛选保留稳定选择')
+                for sku,amount in ((a,24),(b,18)):
+                    model = dlg.selection
+                    assert model.setData(model.index(model.keys.index(sku),4),str(amount),Qt.ItemDataRole.EditRole)
+                shot('11-统一选择器逐商品直接设量',dlg)
+                dlg.apply()
+            modal(scope.add_entries,'sharedProductPicker',select)
+            wait(lambda: len(scope.in_filter)==2,'当前门店承接选择结果和数量')
+            shot('04-普通长期策略直接配置')
+
+            def save(name):
+                def handler(dlg):
+                    check(not dlg.errors,'差异预览无校验错误')
+                    if name:
+                        shot(name,dlg)
+                    dlg.actor.setText('验收人员')
+                    dlg.save.click()
+                return handler
+
+            modal(scope.save,'productStrategyPreview',save('12-配置差异预览'))
+            wait(lambda:scope.ready and len(scope.saved)==2,'按门店保存两个策略')
+            original_a = next(p for p in scope.saved.values() if p['sku']==a)
+            shot('01-按门店管理生效策略')
+
+            other = workspace.views.show_page(PRODUCT)
+            other.set_scope(a)
+            wait(lambda:other.ready and original_a['id'] in other.saved,'按商品读取相同台账和版本')
+            other.board.group_list.setCurrentRow(2)
+            wait(lambda:('QA02',a) in other.matching and ('QA03',a) in other.matching,'仅为当前商品查询未配置门店')
+            edit(other,('QA02',a),36)
+            edit(other,('QA03',a),48)
+            other.reason.setText('按门店客群设不同库存目标')
+            modal(other.save,'productStrategyPreview',save(None))
+            wait(lambda:other.ready and len(other.saved)==3,'同商品按店分别维护 24、36、48')
+            other.board.group_list.setCurrentRow(0)
+            wait(lambda: original_a['id'] in other.in_filter,'按商品展示已配置门店')
+            shot('02-按商品管理生效策略')
+            edit(other, original_a['id'],12)
+            modal(other.save,'productStrategyPreview',save(None))
+            wait(lambda:other.ready and next(p['minimum'] for p in other.saved.values() if p['id']==original_a['id'])==12,
+                 '长期下限以原策略 V002 取代24')
+            check([p['minimum'] for p in repo.history(original_a['id'])]==[12,24],'原版本仍可追溯')
+
+            other.board.focus(original_a['id'])
+            other.board.model.checked.clear()
+            other.reason.setText('短期活动库存保障')
+            other.period.advanced.click()
+            other.period.overlay.setChecked(True)
+            end = (date.fromisoformat(day)+timedelta(days=2)).isoformat()
+            other.period.end.setDate(QDate.fromString(end,'yyyy-MM-dd'))
+            edit(other,original_a['id'],30)
+            shot('05-高级生效设置临时覆盖')
+            modal(other.save,'productStrategyPreview',save(None))
+            wait(lambda:other.ready and len(other.saved)==4,'临时策略与长期策略并存')
+            current = repo.list(('QA01',),sku=a)
+            check(active_max(current,end)==30 and active_max(current,(date.fromisoformat(end)+timedelta(days=1)).isoformat())==12,
+                  '失效日包含当日，次日恢复长期目标')
+            all_view = workspace.views.show_page(ALL)
+            wait(lambda:all_view.ready and len(all_view.visible)==5,'全部策略读取同一份版本台账')
+            shot('03-全部策略与重叠检查')
+            check(not win.results and not win.run_codes and not win.orders.head(day,'QA01'),'策略保存未启动计算或签发')
             report['passed'] = True
         except Exception:
             report['error'] = traceback.format_exc()
             shot('未通过-'+mode)
         finally:
+            catalog_sync_ui.collect_scoped = original
             (root/(mode+'.json')).write_text(json.dumps(report,ensure_ascii=False,indent=2),'utf-8')
             win.job_dirty = False
             win._discard_close = True
             win.close()
-            QTimer.singleShot(750,lambda:app.exit(0 if report['passed'] else 1))
-
+            QTimer.singleShot(650,lambda:app.exit(0 if report['passed'] else 1))
     app.setQuitOnLastWindowClosed(False)
-    QTimer.singleShot(350,exercise)
+    QTimer.singleShot(330,exercise)

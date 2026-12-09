@@ -41,6 +41,7 @@ def install(host, nav):
     from configuration_home import maintenance_tools, open_view
     host.configuration_scenes = {}
     settings = button('补货策略中心', lambda: open_view(host, 'parameters'))
+    nav.addWidget(button('商品目录', lambda: open_view(host, 'product-catalog')))
     nav.addWidget(button('商品准入管理', lambda: open_view(host, 'admission')))
     nav.addWidget(button('补货计划库', lambda: open_view(host, 'plans')))
     nav.addWidget(button('配置高级维护', lambda: maintenance_tools(host)))

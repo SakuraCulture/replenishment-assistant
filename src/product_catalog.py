@@ -1,0 +1,515 @@
+"""Shared, read-only product index over successfully published warehouse data."""
+from collections import Counter, defaultdict
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Lock
+
+from admission import tags
+from app_defaults import WAREHOUSES
+from input_adapter import digest, identifier, numeric
+from priority_list import CATALOG_TAG
+from product_strategy_identity import codes, warehouse_refs
+from runtime_support import checkpoint
+from warehouse_catalog import CATALOG_DETAILS, CATALOG_IDENTITY_FIELDS
+from work_repository import read_connection
+import new_product_focus as focus
+import warehouse_newness as newness
+
+
+def text(value):
+    return '' if value is None else str(value).strip()
+
+
+def first(row, *fields):
+    return next((row[key] for key in fields if key in row and not newness.blank(row[key])), None)
+
+
+def taxonomy(row):
+    category = text(row.get('分类'))
+    levels = tuple(text(first(row, label+'类目', label+'分类')) for label in ('一级', '二级', '三级'))
+    if any(levels):
+        return levels
+    # Values such as “学习/办公用品” are whole category names in the source.
+    return (category,) if category else ()
+
+
+def optional_number(value):
+    result = numeric(value)
+    return result if result is not None and result >= 0 else None
+
+
+@dataclass(slots=True)
+class WarehouseProduct:
+    raw: dict
+    quarantined: bool
+    category: tuple
+    tags: frozenset | None
+    unit: str
+    barcodes: tuple
+    model: str
+    price: float | None
+    outbound: float | None
+    box: float | None
+    dynamic: bool | None
+    static: bool | None
+    dynamic_note: str
+
+    @property
+    def must_sell(self):
+        return CATALOG_TAG in self.tags if self.tags is not None else None
+
+    @property
+    def packing(self):
+        return text(self.raw.get('属性1-整箱/拆零'))
+
+    @property
+    def kind(self):
+        # A report's logistics mode (“整进整出”) does not identify the SKU type.
+        value = text(self.raw.get('商品属性'))
+        return value if value in ('组合商品', '组合装', '组合', '整箱商品', '整箱', '单品') else ''
+
+
+@dataclass(slots=True)
+class Product:
+    sku: str
+    name: str
+    sites: dict
+    unit: str
+    barcodes: tuple
+    identity_issue: str
+    issues: tuple
+    search: str
+    observation: dict | None
+
+    def issue_for(self, stored_unit):
+        if self.identity_issue:
+            return self.identity_issue
+        if not self.unit:
+            return '库存单位待核；请核对商品资料或已验收的翱象补货建议'
+        if stored_unit and self.unit != stored_unit:
+            return f'库存单位已从「{stored_unit}」变为「{self.unit}」，请核对后重新设定'
+        statuses = [text(site.raw.get('商品状态')) for site in self.sites.values() if not site.quarantined]
+        if statuses and all(value == '禁用' for value in statuses):
+            return '各仓资料均标为禁用'
+        return ''
+
+
+@dataclass(frozen=True, slots=True)
+class Query:
+    search: str = ''
+    exact: bool = False
+    category: tuple = ()
+    model: str = ''
+    tags: frozenset = frozenset()
+    excluded: frozenset = frozenset()
+    tag_mode: str = 'any'
+    coverage: str = ''
+    warehouse: str = ''
+    price: tuple = (None, None)
+    box: tuple = (None, None)
+    unit: str = ''
+    outbound: tuple = (None, None)
+    packing: str = ''
+    kind: str = ''
+    attribute: str = ''
+    state: str = ''
+    batch: frozenset | None = None
+
+
+def in_range(value, bounds):
+    lower, upper = bounds
+    if lower is None and upper is None:
+        return True
+    return value is not None and (lower is None or value >= lower) and (upper is None or value <= upper)
+
+
+class Catalog:
+    def __init__(self, publications, details, day, mapping, static_profile=None, observations=None,
+                 signatures=None, errors=None, cancel=None):
+        self.day = day
+        self.signatures = signatures or {}
+        self.errors = errors or {}
+        self.static_profile = static_profile
+        self.meta = {}
+        self.products = {}
+        barcode_products = defaultdict(set)
+        from warehouse_catalog import metadata
+        by_sku = defaultdict(dict)
+        static_members = focus.members(static_profile) if static_profile else None
+        for warehouse in WAREHOUSES:
+            catalog = publications.get(warehouse)
+            if not catalog:
+                continue
+            self.meta[warehouse] = metadata(catalog)
+            legacy = details.get(warehouse, {})
+            quarantined = catalog.get('quarantined', ())
+            for pos, row in enumerate((*catalog['items'].values(), *quarantined)):
+                if pos % 256 == 0:
+                    checkpoint(cancel)
+                sku = row['商品编码']
+                record = {**row, **legacy[sku]} if sku in legacy else row
+                retired = sku not in catalog['items']
+                basis = newness.source(catalog, record) if not retired else None
+                result = newness.decide(basis, day) if basis is not None else None
+                note = (newness.MISSING_COLUMN if result is None else
+                        result['excluded_reason'] or result['screening_issue'] or result['issue'])
+                dynamic = (None if result is None or (note and not result['excluded_reason']) else result['new'])
+                static = None if static_members is None or retired else (
+                    sku in static_members and not newness.exclusion(record.get('商品状态'),
+                        record.get(newness.VIRTUAL_CATEGORY), category=record.get('分类')))
+                identity = warehouse_refs(record)
+                model = text(record.get('补货模型分类')) or (
+                    text(mapping.get(text(record.get('分类')))) if mapping else '')
+                label_set = frozenset(tags(record['商品标签'])) if '商品标签' in record else None
+                by_sku[sku][warehouse] = WarehouseProduct(
+                    record, retired, taxonomy(record), label_set, identity.get('unit', ''),
+                    tuple(identity.get('barcodes', ())), model, optional_number(first(record, '采购单价', '采购价')),
+                    optional_number(record.get('出库箱规')), optional_number(record.get('标准装箱数量')),
+                    dynamic, static, note)
+        for pos, (sku, sites) in enumerate(by_sku.items()):
+            if pos % 256 == 0:
+                checkpoint(cancel)
+            units = {text(site.raw.get(field)) for site in sites.values()
+                     for field in ('库存单位','基础单位','商品单位') if text(site.raw.get(field))}
+            barcodes = [set(site.barcodes) for site in sites.values() if site.barcodes]
+            observed = (observations or {}).get(sku)
+            if observed:
+                units.update(observed['units'])
+                if observed['barcodes']:
+                    barcodes.append(set(observed['barcodes']))
+            identity = ''
+            if len(units) > 1:
+                identity = '同一商品编码的库存单位不一致'
+            if len(barcodes) > 1 and not set.intersection(*barcodes):
+                identity = '同一商品编码的已核条码不一致'
+            if all(site.quarantined for site in sites.values()):
+                identity = '各仓原始档案均待核'
+            ordered_sites = sorted(sites, key=lambda wh: self.meta[wh].get('imported_at',''), reverse=True)
+            name = next((text(sites[wh].raw['商品名称']) for wh in ordered_sites
+                         if text(sites[wh].raw.get('商品名称'))), sku)
+            all_barcodes = tuple(sorted(set().union(*barcodes)))
+            for value in all_barcodes:
+                barcode_products[value].add(sku)
+            unit = next(iter(units)) if len(units) == 1 else ''
+            pending = [str(site.raw['reason']) for site in sites.values() if site.quarantined]
+            if not unit:
+                pending.append('库存单位缺失' if not units else '库存单位冲突')
+            if not all_barcodes:
+                pending.append('商品条码未提供')
+            for warehouse, site in sites.items():
+                if not any(site.category):
+                    pending.append(warehouse+'类目未知')
+                if site.tags is None:
+                    pending.append(warehouse+'标签列未留存')
+                if site.price is None:
+                    pending.append(warehouse+'采购单价未提供')
+            self.products[sku] = Product(
+                sku, name, sites, unit, all_barcodes, identity, tuple(dict.fromkeys(pending)),
+                ' '.join([name, sku, *all_barcodes, *(text(site.raw.get('商品名称')) for site in sites.values())]).casefold(),
+                observed)
+        for matches in barcode_products.values():
+            if len(matches) > 1:
+                for sku in matches:
+                    item = self.products[sku]
+                    reason = '同一条码对应多个商品编码，身份待核'
+                    item.identity_issue = '；'.join(filter(None, (item.identity_issue, reason)))
+        self.choices = defaultdict(set)
+        for item in self.products.values():
+            if item.unit:
+                self.choices['unit'].add(item.unit)
+            for site in item.sites.values():
+                if site.category:
+                    self.choices['category'].add(site.category)
+                self.choices['tags'].update(site.tags or ())
+                for key in ('model', 'packing', 'kind'):
+                    if value := getattr(site, key):
+                        self.choices[key].add(value)
+        self.waiting = sum(bool(p.identity_issue or p.issues) for p in self.products.values())
+
+    def validation(self, keys):
+        values = {}
+        for sku in set(keys):
+            if (item := self.products.get(sku)) is None:
+                continue
+            issue = item.identity_issue
+            if not issue and not item.unit:
+                issue = '库存单位待核；请核对原表或翱象补货建议'
+            if not issue and self.errors.keys() & item.sites.keys():
+                issue = '仓商品资料校验待核；请重读本地资料'
+            evidence = {warehouse: self.meta[warehouse]['revision'] for warehouse, site in item.sites.items()
+                        if site.unit}
+            if item.observation and item.observation['units']:
+                evidence['翱象补货建议'] = item.observation['evidence']
+            values[sku] = {'name':item.name, 'unit':item.unit, 'issue':issue, 'unit_evidence':evidence}
+        return values
+
+    def query(self, spec, *, configured=(), scope=None, cancel=None):
+        result = []
+        if spec.batch is not None:
+            scope = spec.batch if scope is None else set(spec.batch).intersection(scope)
+        terms = spec.search.casefold().split()
+        exact = spec.search.strip().casefold()
+        for pos, sku in enumerate(self.products if scope is None else scope):
+            if pos % 256 == 0:
+                checkpoint(cancel)
+            item = self.products.get(sku)
+            if item is None:
+                continue
+            if terms:
+                if spec.exact and exact not in (value.casefold() for value in (sku, item.name, *item.barcodes)):
+                    continue
+                if not spec.exact and not all(term in item.search for term in terms):
+                    continue
+            if matches(item, spec, configured):
+                result.append(sku)
+        return result
+
+
+def matches(item, spec, configured):
+    sites = item.sites
+    if spec.coverage == '双仓' and len(sites) != 2:
+        return False
+    if spec.coverage.startswith('仅') and (len(sites) != 1 or spec.coverage[1:] not in sites):
+        return False
+    if spec.coverage in WAREHOUSES and spec.coverage not in sites:
+        return False
+    if spec.attribute == '待核' and not (item.issues or item.identity_issue):
+        return False
+    if spec.attribute in ('已配置', '未配置') and (item.sku in configured) != (spec.attribute == '已配置'):
+        return False
+    if spec.unit and spec.unit != item.unit:
+        return False
+    if spec.warehouse == '两仓均命中' and len(sites) != 2:
+        return False
+    if spec.warehouse in WAREHOUSES:
+        candidates = [sites[spec.warehouse]] if spec.warehouse in sites else []
+    else:
+        candidates = sites.values()
+    check_all = spec.warehouse == '两仓均命中'
+    return (all if check_all else any)(matches_warehouse(site, spec) for site in candidates)
+
+
+def matches_warehouse(site, spec):
+    if spec.category and site.category[:len(spec.category)] != spec.category:
+        return False
+    if spec.model and site.model != spec.model:
+        return False
+    if spec.state and site.raw.get('商品状态') != spec.state:
+        return False
+    if spec.packing and site.packing != spec.packing or spec.kind and site.kind != spec.kind:
+        return False
+    if not all((in_range(site.price, spec.price), in_range(site.box, spec.box),
+                in_range(site.outbound, spec.outbound))):
+        return False
+    if spec.tags or spec.excluded or spec.tag_mode == 'none':
+        existing = site.tags
+        if existing is None or existing & spec.excluded:
+            return False
+        if spec.tag_mode == 'none' and existing:
+            return False
+        if spec.tags and (not spec.tags <= existing if spec.tag_mode == 'all' else not spec.tags & existing):
+            return False
+    return {
+        '必卖': site.must_sell is True, '非必卖': site.must_sell is False,
+        '动态新品': site.dynamic is True, '静态新品': site.static is True,
+    }.get(spec.attribute, True)
+
+
+def parse_codes(values, available, cancel=None):
+    counts = Counter()
+    invalid = []
+    for pos, value in enumerate(values):
+        if pos % 256 == 0:
+            checkpoint(cancel)
+        sku, error = identifier(value)
+        if error:
+            invalid.append((text(value), error))
+        else:
+            counts[sku] += 1
+    matched = tuple(sku for sku in counts if sku in available)
+    unmatched = tuple(sku for sku in counts if sku not in available)
+    duplicates = tuple((sku, count) for sku, count in counts.items() if count > 1)
+    return matched, unmatched, duplicates, invalid
+
+
+def category_mapping(path):
+    with closing(read_connection(path)) as db:
+        present = db.execute("SELECT 1 FROM sqlite_schema WHERE name='global_category_mapping'").fetchone()
+        raw = db.execute('SELECT payload FROM global_category_mapping WHERE id=1').fetchone() if present else None
+    if raw:
+        from work_repository import loads
+        return loads(raw[0])['mapping']
+    from parameter_maintenance import mapping_snapshot
+    return mapping_snapshot(path)['mapping']
+
+
+def old_details(catalog, cancel):
+    """Use only the original file with the published checksum for older caches."""
+    if 'catalog_details' in catalog:
+        return {}
+    from portable_assets import resolve
+    import openpyxl
+    path = resolve(catalog.get('source_path') or '')
+    expected = catalog.get('source_sha256')
+    if not expected or not path.is_file():
+        return {}
+    if digest(path) != expected:
+        raise ValueError('原表校验值变化；沿用已发布字段')
+    extras = {}
+    with closing(openpyxl.load_workbook(path, read_only=True, data_only=True, keep_links=False)) as book:
+        sheet = book[catalog['sheet']]
+        sheet.reset_dimensions()
+        rows = sheet.values
+        headers = next(rows, ())
+        keys = [(index, text(h)) for index, h in enumerate(headers) if text(h) in (*CATALOG_DETAILS, *CATALOG_IDENTITY_FIELDS)]
+        duplicates = {field for field, count in Counter(field for _, field in keys).items() if count > 1}
+        keys = [(index, field) for index, field in keys if field not in duplicates]
+        if keys:
+            code_column = [text(h) for h in headers].index('商品编码')
+            for position, row in enumerate(rows):
+                if position % 256 == 0:
+                    checkpoint(cancel)
+                if code_column >= len(row):
+                    continue
+                sku, error = identifier(row[code_column])
+                if error or sku not in catalog['items']:
+                    continue
+                values = {field: newness.json_cell(row[index]) for index, field in keys
+                          if index < len(row) and not newness.blank(row[index])}
+                if values:
+                    extras[sku] = values
+    if digest(path) != expected:
+        raise ValueError('读取期间原表变化；沿用已发布字段')
+    return extras
+
+
+class Cache:
+    """One in-process index. warehouse_catalog persists and publishes all warehouse data."""
+    def __init__(self, repository, path):
+        self.repository = repository
+        self.path = Path(path)
+        self.focus_repository = focus.Repository(repository.folder)
+        self.lock = Lock()
+        self.publications = {}
+        self.stamps = {}
+        self.details = {}
+        self.pending_details = set()
+        self.errors = {}
+        self.source_errors = {}
+        self.observations = {}
+        self.observation_revision = 0
+        self.key = None
+        self.value = None
+
+    def signatures(self):
+        from sqlite3 import Error as SqliteError
+        values = {}
+        for warehouse in WAREHOUSES:
+            try:
+                values[warehouse] = self.repository.published_identity(warehouse)
+            except (OSError, ValueError, SqliteError) as exc:
+                values[warehouse] = ('无法读取',str(exc))
+        return values
+
+    def load(self, day, progress=lambda _: None, cancel=None, *, retry=False, include_originals=True):
+        from sqlite3 import Error as SqliteError
+        with self.lock:
+            checkpoint(cancel)
+            signatures = self.signatures()
+            for warehouse, signature in signatures.items():
+                if signature[0] == '无法读取':
+                    self.errors[warehouse] = signature[1]
+                    self.stamps[warehouse] = signature
+                    continue
+                if warehouse in self.stamps and signature == self.stamps[warehouse] and not retry:
+                    continue
+                progress('读取'+warehouse+'最近成功发布资料')
+                try:
+                    head = self.repository.snapshots((warehouse,))[0].get(warehouse)
+                except (OSError, ValueError, SqliteError) as exc:
+                    self.errors[warehouse] = str(exc)
+                else:
+                    if head is None and warehouse in self.publications:
+                        self.errors[warehouse] = '本地有效资料文件不可用，保留上次已读资料'
+                    else:
+                        self.errors.pop(warehouse, None)
+                        if head:
+                            self.publications[warehouse] = head
+                            self.source_errors.pop(warehouse, None)
+                            self.details[warehouse] = {}
+                            self.pending_details.discard(warehouse)
+                            if 'catalog_details' not in head:
+                                self.pending_details.add(warehouse)
+                self.stamps[warehouse] = signature
+            if include_originals:
+                for warehouse in sorted(self.pending_details):
+                    progress('校验'+warehouse+'已发布原表并补读扩展字段')
+                    try:
+                        self.details[warehouse] = old_details(self.publications[warehouse], cancel)
+                    except (OSError, ValueError, KeyError) as exc:
+                        self.source_errors[warehouse] = str(exc)
+                    self.pending_details.discard(warehouse)
+            focus_error = ''
+            try:
+                recent = self.focus_repository.load()
+            except (OSError, ValueError, KeyError) as exc:
+                recent = None
+                focus_error = str(exc)
+            mapping_error = ''
+            try:
+                mapping = category_mapping(self.path)
+            except (OSError, ValueError, KeyError, SqliteError) as exc:
+                mapping = None
+                mapping_error = str(exc)
+            key = (day, tuple(self.stamps.items()), tuple(self.errors.items()), tuple(self.source_errors.items()),
+                   (recent or {}).get('revision'), focus_error, mapping, mapping_error, self.observation_revision,
+                   tuple(sorted(self.pending_details)))
+            if self.key != key or retry:
+                progress('建立商品名称、类目与分仓标签索引')
+                new = Catalog(self.publications, self.details, day, mapping, recent, self.observations,
+                              dict(self.stamps), dict(self.errors), cancel)
+                new.source_errors = dict(self.source_errors)
+                new.focus_error = focus_error
+                new.mapping_error = mapping_error
+                new.enrichment_pending = bool(self.pending_details)
+                self.value, self.key = new, key
+            return self.value
+
+    def observe(self, path, progress, cancel):
+        from file_intake import check_file
+        progress('读取翱象补货建议中的真实单位和条码')
+        result = check_file(0, str(path), cancel=cancel)
+        if result['report']['error']:
+            raise ValueError(result['report']['error'])
+        observed = {}
+        for pos, ((store, sku), entry) in enumerate(result['staged']):
+            if pos % 256 == 0:
+                checkpoint(cancel)
+            row = entry['values']
+            if identifier(row.get('商品编码')) != (sku, None):
+                continue
+            unit = text(row.get('基础单位'))
+            barcodes = codes(row.get('商品条码')) | codes(row.get('条码'))
+            if not unit and not barcodes:
+                continue
+            data = observed.setdefault(sku, {'units':set(), 'barcodes':set(), 'stores':set(), 'days':set()})
+            if unit:
+                data['units'].add(unit)
+            data['barcodes'].update(barcodes)
+            data['stores'].add(store)
+            data['days'].update(result['report']['verified_stores'][store]['days'])
+        if not observed:
+            raise ValueError('这份补货建议中没有可核对的库存单位或商品条码')
+        for data in observed.values():
+            data['evidence'] = {'file': Path(path).name, 'sha256':result['hash'],
+                                'stores':sorted(data.pop('stores')), 'dates':sorted(data.pop('days'))}
+        with self.lock:
+            self.observations = observed
+            self.observation_revision += 1
+        return len(observed)
+
+    def clear_observations(self):
+        with self.lock:
+            self.observations = {}
+            self.observation_revision += 1

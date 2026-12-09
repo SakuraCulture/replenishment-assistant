@@ -90,6 +90,8 @@ class WarehouseUi:
     def current_warehouse_adopted(self,catalog):
         if getattr(self,'closing',False) or getattr(self,'readonly',False):return
         wh=catalog['warehouse']
+        if public := getattr(self, 'public_products', None):
+            public.schedule()
         if self.catalogs.get(wh)==catalog:return
         self.catalogs={**self.catalogs,wh:catalog};self.refresh_catalog_labels()
         desk = getattr(self,'daily_desk',None)

@@ -1,5 +1,5 @@
 """Warehouse data and rule controls for the existing preparation stage."""
-from PySide6.QtCore import QTimer, Slot
+from PySide6.QtCore import QTimer, Signal, Slot
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QFrame, QVBoxLayout
 
@@ -39,6 +39,8 @@ def refresh_requested(host, owner, warehouses, scope, progress, cancel):
 
 
 class DataControls(QFrame):
+    catalog_refresh_changed = Signal(str, str, str)
+
     def __init__(self, desk, legacy_details):
         super().__init__()
         self.desk, self.host = desk, desk.host
@@ -208,12 +210,12 @@ class DataControls(QFrame):
 
         h = self.host
         if h.worker or h.readonly or h.closing or getattr(h, '_large_io_dialog', None):
-            return
+            return False
         if h.results and not confirm(h, '刷新当前仓商品资料',
                 '将更新所选仓的当前商品资料。已有结果沿用本批留存依据，换用最新资料需重新检查。'):
-            return
+            return False
         if h.worker or h.readonly or h.closing:
-            return
+            return False
         self.refresh_scope = tuple(warehouses)
         self.final_warehouses.clear()
         for warehouse in warehouses:
@@ -221,6 +223,7 @@ class DataControls(QFrame):
         scope = warehouses if configured(h.repository.folder) else ()
         h.job(refresh_requested, (h, manager(h).session, warehouses, scope), self.sync_complete,
               business_event=self.sync_event, on_failed=self.sync_failed, on_cancelled=self.sync_cancelled)
+        return True
 
     def set_status(self, warehouse, text, *, tone='', detail='', final=False):
         status = self.catalog_rows[warehouse]['status']
@@ -232,6 +235,7 @@ class DataControls(QFrame):
             status.style().polish(status)
         if final:
             self.final_warehouses.add(warehouse)
+        self.catalog_refresh_changed.emit(warehouse, text, detail)
 
     @Slot(object)
     def sync_event(self, event):

@@ -21,6 +21,7 @@ SCHEMA = (
         id TEXT PRIMARY KEY, store TEXT NOT NULL, sku TEXT NOT NULL, enabled INTEGER NOT NULL,
         starts TEXT NOT NULL, ends TEXT, revision INTEGER NOT NULL, payload TEXT NOT NULL)''',
     f'CREATE INDEX IF NOT EXISTS product_holding_scope ON {TABLE}(store, sku, enabled, starts, ends)',
+    f'CREATE INDEX IF NOT EXISTS product_holding_sku ON {TABLE}(sku, store, enabled, starts, ends)',
     '''CREATE TABLE IF NOT EXISTS product_holding_versions(
         id TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(id, revision))''',
 )
@@ -55,18 +56,41 @@ def overlap(first, second):
             and max(first['start'], second['start']) <= min(first['end'] or '9999-12-31', second['end'] or '9999-12-31'))
 
 
-def read(db, stores=None, day=None):
-    if stores is not None and not stores:
-        return []
-    if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (TABLE,)).fetchone():
+def exists(db):
+    return bool(db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (TABLE,)).fetchone())
+
+
+def read(db, stores=None, day=None, *, sku=None, requests=None):
+    if (stores is not None and not stores) or not exists(db):
         return []
     predicates, args = [], []
     if stores is not None:
         predicates.append('store IN (SELECT value FROM json_each(?))')
         args.append(dumps(list(stores)))
+    if sku is not None:
+        predicates.append('sku=?')
+        args.append(sku)
     if day is not None:
         predicates.append('enabled=1 AND starts<=? AND (ends IS NULL OR ends>=?)')
         args.extend((day, day))
+    if requests is not None:
+        ids = {text(r.get('id')) for r in requests if r.get('id')}
+        pairs = set()
+        for request in requests:
+            try:
+                pairs.add((code(request.get('store')), code(request.get('sku'))))
+            except ValueError:
+                pass
+        rows = db.execute(f'''
+            SELECT p.payload FROM json_each(?) AS pair CROSS JOIN {TABLE} AS p
+            WHERE p.store=json_extract(pair.value,'$[0]') AND p.sku=json_extract(pair.value,'$[1]')
+            UNION
+            SELECT p.payload FROM json_each(?) AS wanted CROSS JOIN {TABLE} AS original
+            JOIN {TABLE} AS p ON p.store=original.store AND p.sku=original.sku
+            WHERE original.id=wanted.value
+        ''', (dumps(sorted(pairs)), dumps(sorted(ids))))
+        return sorted((loads(payload) for payload, in rows),
+                      key=lambda p: (p['store'], p['sku'], p['start'], p['id']))
     where = ' WHERE ' + ' AND '.join(predicates) if predicates else ''
     return [loads(payload) for payload, in db.execute(
         f'SELECT payload FROM {TABLE}{where} ORDER BY store, sku, starts, id', args)]
@@ -91,6 +115,23 @@ def effective_rows(policies, day):
             for (store, sku), rows in grouped(row for row in policies if status(row, day) == '生效中').items()]
 
 
+def synopsis(frozen, result=None):
+    items = (frozen or {}).get('items', {})
+    records = [p for entries in items.values() for p in entries]
+    result = result or {}
+    pending = set(result.get('product_holding_identity', {}))
+    pending.update(result.get('product_holding', {}).get('unmatched', {}))
+    for sku, rules in items.items():
+        if len({p['unit'] for p in rules}) > 1:
+            pending.add(sku)
+    for row in result.get('rows', ()):
+        audit = row.get('_product_holding')
+        if audit and ('待核' in audit.get('reason', '') or '库存单位' in audit.get('reason', '')):
+            pending.add(row['E'])
+    return {'stores': int(bool(records)), 'rules': len(records), 'products': len(items),
+            'skus': sorted(items), 'waiting': len(pending), 'versions': sorted({p['revision'] for p in records})}
+
+
 def attach(db, jobs, day):
     """Read one set of revisions for the whole run inside its read transaction."""
     day = end_date(day)
@@ -103,7 +144,7 @@ def attach(db, jobs, day):
         frozen['items'][sku] = rows
 
 
-def prepare_one(request, current, stores, products):
+def prepare_one(request, current, stores, products, day):
     before = None
     if ident := request.get('id'):
         before = current.get(ident)
@@ -111,13 +152,16 @@ def prepare_one(request, current, stores, products):
             raise ValueError('策略版本已变化，请刷新后重新预览')
     values = {**(before or {}), **{field: request[field] for field in FIELDS if field in request}}
     normalized = {key: text(values.get(key)) for key in ('name', 'reason')}
-    if any(not v or len(v) > n for v, n in zip(normalized.values(), (100, 200))):
-        raise ValueError('请填写策略名称（1～100 字）及经营原因（1～200 字）')
     normalized.update(store=code(values.get('store')), sku=code(values.get('sku')))
+    if not normalized['name']:
+        normalized['name'] = ('指定最低持有量 · '+normalized['sku'])[:100]
+    if not normalized['reason'] or len(normalized['reason']) > 200 or len(normalized['name']) > 100:
+        raise ValueError('请填写经营原因（1～200 字）；策略名称可留空，最多 100 字')
     normalized['enabled'] = values.get('enabled', True)
     if type(normalized['enabled']) is not bool:
         raise ValueError('启用状态无效')
-    normalized.update(start=end_date(values.get('start')), end=end_date(values.get('end')))
+    normalized.update(start=end_date(values.get('start')) or (day if before is None else before['start']),
+                      end=end_date(values.get('end')))
     if not normalized['start'] or normalized['end'] and normalized['end'] < normalized['start']:
         raise ValueError('请填写有效的起止业务日期，截止日期需等于或晚于生效日期')
     amount = decimal(values.get('minimum'), '最低持有量')
@@ -138,11 +182,13 @@ def prepare_one(request, current, stores, products):
     if disabling:
         normalized.update(product=before['product'], unit=before['unit'])
     else:
-        unit = text(values.get('unit')) or product.get('unit', '')
-        if not unit or len(unit) > 24:
-            raise ValueError('库存单位待核 · '+sku+'，请按实际库存单位填写')
-        known_unit = product.get('unit')
-        if known_unit and known_unit != unit:
+        known_unit = product.get('unit', '')
+        unit = text(values.get('unit')) or known_unit
+        if not known_unit or not unit or len(unit) > 24:
+            raise ValueError('库存单位待核 · '+sku+'，请核对已有仓资料或翱象补货建议')
+        if before and before['unit'] != known_unit:
+            raise ValueError('库存单位已变化 · '+sku+'，请停用原策略并按核对后的单位新建')
+        if known_unit != unit:
             raise ValueError('库存单位与商品资料不一致 · '+sku+' · 当前 '+known_unit)
         normalized.update(product=product.get('name') or sku, unit=unit)
     return before, normalized
@@ -164,16 +210,49 @@ def transitions(before, after, day):
     return changes
 
 
+def pair_version(rows):
+    return tuple(sorted((p['id'], p['revision']) for p in rows))
+
+
+def maintenance_request(request, by_pair, day):
+    # Match existing intervals only when the Excel operation allows it.
+    if not request.get('import_match') and 'pair_version' not in request:
+        return request
+    pair = code(request.get('store')), code(request.get('sku'))
+    previous = by_pair.get(pair, ())
+    if 'pair_version' in request and request['pair_version'] != pair_version(previous):
+        raise ValueError('本组合已有变更，请刷新后重新核对')
+    if not request.get('import_match') or request.get('id'):
+        return request
+    if not request.get('end') and (not request.get('start') or request['start'] <= day):
+        matches = [p for p in previous if p['enabled'] and p['start'] <= day and not p['end']]
+        if not matches and any(status(p, day) == '生效中' for p in previous):
+            raise ValueError('已有生效的临时或重叠策略，请填写编号版本，或明确选择新增')
+    else:
+        interval = request.get('start') or day, request.get('end')
+        matches = [p for p in previous if p['enabled'] and (p['start'], p['end']) == interval]
+    if len(matches) > 1:
+        raise ValueError('同一组合匹配多条已有策略，请填写明确的策略编号和版本')
+    if not matches and request.get('import_match') == '修改':
+        raise ValueError('未匹配可修改的策略，请填写原策略编号和版本')
+    if matches:
+        old = matches[0]
+        return {**request, 'id':old['id'], 'expected':old['revision']}
+    return request
+
+
 def prepare(policies, requests, stores, products, day):
     current = {row['id']: row for row in policies}
     by_pair = grouped(policies)
     notices, revisions, touched, changes = [], [], set(), []
-    identifiers = Counter(req.get('id') for req in requests if req.get('id'))
-    keys = Counter()
+    identifiers, keys = Counter(), Counter()
     for index, request in enumerate(requests, 1):
         line = request.get('line', index)
         try:
-            before, value = prepare_one(request, current, stores, products)
+            request = maintenance_request(request, by_pair, day)
+            before, value = prepare_one(request, current, stores, products, day)
+            if before:
+                identifiers[before['id']] += 1
             identity = (value['store'], value['sku'], value['name'].casefold(), value['start'], value['end'], value['enabled'])
             keys[identity] += 1
             revisions.append((line, before, value, identity))
@@ -218,9 +297,28 @@ class Repository:
     def __init__(self, path):
         self.path = Path(path)
 
-    def list(self, stores=None, day=None):
+    def list(self, stores=None, day=None, *, sku=None, requests=None):
         with closing(read_connection(self.path)) as db:
-            return read(db, stores, day)
+            return read(db, stores, day, sku=sku, requests=requests)
+
+    def configured(self, day, store=None):
+        with closing(read_connection(self.path)) as db:
+            if not exists(db):
+                return set()
+            sql = f'SELECT DISTINCT sku FROM {TABLE} WHERE enabled=1 AND starts<=? AND (ends IS NULL OR ends>=?)'
+            args = (day, day)
+            if store is not None:
+                sql += ' AND store=?'
+                args += (store,)
+            return {sku for sku, in db.execute(sql, args)}
+
+    def scoped_keys(self, axis):
+        if axis not in ('store', 'sku'):
+            raise ValueError('商品策略查询范围无效')
+        with closing(read_connection(self.path)) as db:
+            if not exists(db):
+                return set()
+            return {key for key, in db.execute(f'SELECT DISTINCT {axis} FROM {TABLE}')}
 
     def history(self, ident):
         with closing(read_connection(self.path)) as db:
@@ -230,7 +328,7 @@ class Repository:
                 'SELECT payload FROM product_holding_versions WHERE id=? ORDER BY revision DESC', (ident,))]
 
     def preview(self, requests, stores, products, day=None):
-        return prepare(self.list(), requests, stores, products, day or today())
+        return prepare(self.list(requests=requests), requests, stores, products, day or today())
 
     def save(self, proposal, stores, products, operator, source=None, progress=lambda _: None, cancel=None):
         operator = text(operator)
@@ -242,7 +340,7 @@ class Repository:
             return []
         stamp = now()
         with transaction(self.path, cancel, operation='product_holding.save', progress=progress) as db:
-            latest = prepare(read(db), proposal['requests'], stores, products, proposal['day'])
+            latest = prepare(read(db, requests=proposal['requests']), proposal['requests'], stores, products, proposal['day'])
             if latest != proposal:
                 raise Conflict('策略或重叠范围在预览后已变化，请重新核对')
             for statement in SCHEMA:
@@ -266,6 +364,10 @@ class Repository:
                           if not before['enabled'] and values['enabled'] else '编辑') if before else '新建'
                 entry = {**values, 'id': ident, 'revision': revision, 'created': before['created'] if before else stamp,
                          'saved': stamp, 'operator': operator, 'action': action}
+                proof = (products.get(entry['sku'], {}).get('unit_evidence') if entry['enabled']
+                         else (before or {}).get('unit_evidence'))
+                if proof:
+                    entry['unit_evidence'] = proof
                 if source_info:
                     entry['source'] = {**source_info, 'line': change['line']}
                 payload = dumps(entry)

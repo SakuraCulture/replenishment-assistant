@@ -20,7 +20,7 @@ COLUMNS = (
     ('经营原因', 'reason'), ('库存单位', 'unit'), ('策略名称', 'name'),
     ('策略编号', 'id'), ('版本', 'revision'), ('操作', 'operation'),
 )
-REQUIRED = {'门店编码', '商品编码', '最低持有量', '生效日期', '经营原因'}
+REQUIRED = {'门店编码', '商品编码'}
 LONG = '长期有效'
 
 
@@ -56,22 +56,24 @@ def scan(path, progress=lambda _: None, cancel=None):
                 ident = text(values.pop('id', ''))
                 operation = text(values.pop('operation', ''))
                 revision = values.pop('revision', None)
-                if operation not in ('', '启用', '停用'):
-                    raise ValueError('操作列仅接受启用、停用或留空')
-                if not ident and (revision is not None or operation == '停用'):
-                    raise ValueError('修改或停用已有策略须填写原策略编号及版本')
+                if operation not in ('', '新增', '修改', '启用', '停用'):
+                    raise ValueError('操作列仅接受新增、修改、启用、停用或留空')
+                if not ident and (revision is not None or operation in ('启用','停用')):
+                    raise ValueError('启用或停用已有策略须填写原策略编号及版本')
+                if ident and operation == '新增':
+                    raise ValueError('明确新增时请将策略编号和版本留空')
                 if ident:
                     version = decimal(revision, '版本')
                     if version <= 0 or version != int(version):
                         raise ValueError('版本须为有效正整数')
                     values.update(id=ident, expected=int(version))
-                elif not text(values.get('name')):
-                    values['name'] = text(values.get('reason'))[:100]
+                elif operation != '新增':
+                    values['import_match'] = operation or '自动'
                 if 'start' in values:
                     values['start'] = end_date(values['start'])
                 if 'end' in values:
                     values['end'] = None if values['end'] == LONG else end_date(values['end'])
-                if operation:
+                if operation in ('启用', '停用'):
                     values['enabled'] = operation == '启用'
                 requests.append({'line': number, **values})
             except (ValueError, OverflowError) as exc:
@@ -98,10 +100,11 @@ def export(path, mode, rows, day, progress=lambda _: None, cancel=None):
                 write_table(book, SHEET, tuple(title for title, _ in COLUMNS), ())
                 write_table(book, '填写说明', ('字段', '规则'), (
                     ('目标口径', '使用补货计算库存单位。最小出库单位由实际供货仓规则决定。'),
-                    ('新建', '使用已有门店编码和商品编码。数量、生效日、经营原因必填。编码列使用文本格式。'),
-                    ('库存单位', '商品资料唯一可确认的单位可自动带入，也可按实际库存单位填写。'),
+                    ('新建', '使用已有门店编码和商品编码。数量和经营原因必填，空白生效日使用当前业务日期。编码列使用文本格式。'),
+                    ('库存单位', '单位只采用目录中已核对的库存单位。单位待核时请先核对资料。'),
                     ('有效期', '使用 YYYY-MM-DD，失效日包含当天。新建留空失效日表示长期有效。'),
-                    ('更新', '通过导出的策略编号和版本定位原策略。留空保留原值，填 0 表示下限为 0。'),
+                    ('更新', '优先使用策略编号及版本。留空编号可匹配唯一长期策略（或明确的起止区间），多条命中需核对。填 0 表示下限为 0。'),
+                    ('明确新增', '操作列填写「新增」可创建新的策略。预览会展示与旧记录的重叠。'),
                     ('改为长期', '在失效日期列填写「长期有效」。'),
                     ('停用 / 恢复', '保留策略编号和版本，在操作列填写「停用」或「启用」。'),
                     ('预览', '同店同商品有多条有效下限时取最大值，导入预览显示重叠。'),

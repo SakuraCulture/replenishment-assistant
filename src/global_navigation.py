@@ -26,6 +26,7 @@ GROUPS = (
     )),
     ('administration', '基础管理', (
         ('stores', '门店档案', '门店档案'),
+        ('product-catalog', '商品目录', '商品目录'),
         ('parameters', '补货策略中心', '补货策略中心'),
         ('admission', '商品准入管理', '商品准入管理'),
         ('timed', '定时工作台', '定时工作台'),
