@@ -1,6 +1,4 @@
 """Optional effective dates and the explicit multi-store configuration dialog."""
-from collections.abc import Sequence
-
 from PySide6.QtCore import QDate, QTimer, Qt, Signal
 from PySide6.QtWidgets import QCheckBox, QDateEdit, QDialog, QFormLayout, QLineEdit, QMessageBox, QVBoxLayout, QWidget
 
@@ -15,7 +13,7 @@ from product_catalog_tasks import LatestRead
 from product_catalog import price_sites, price_summary
 from product_catalog_ui import Pager, Publications, labels, warehouse_prices
 from product_purchase_price import short_warehouse, valuation
-from product_strategy_batch import CombinationRows, Scope, assign, draft_values, make_requests, read_scope
+from product_strategy_batch import Scope, assign, draft_values, make_requests, read_scope
 from scheduled_snapshots import subset
 from ui_controls import button, label
 
@@ -351,18 +349,13 @@ class SpecialEditor(QDialog):
 
     def uniform(self, *, clear_upper=False):
         targets = self.targets()
-        if not isinstance(targets,CombinationRows) and not isinstance(targets,tuple):
-            targets = tuple(targets)
         fields = batch_bounds(self,len(targets),clear_upper=clear_upper)
         if fields:
             self.amend(targets,fields)
 
     def disable(self):
         targets = self.targets()
-        count = len(targets) if isinstance(targets,Sequence) else None
-        if count is None:
-            targets = tuple(targets)
-            count = len(targets)
+        count = len(targets)
         if count and QMessageBox.question(self,'停用所选策略',
               f'把当前范围中的 {count:,} 个组合加入待停用。保存前会核对现有策略与版本。')==QMessageBox.StandardButton.Yes:
             self.amend(targets,{'enabled':False})
@@ -385,8 +378,6 @@ class SpecialEditor(QDialog):
             name = ' / '.join(filter(None,(self.owner.stores.get(store,{}).get('name',store),
                                           item.name if item else sku)))
             pairs = scope.section(mode,key)
-            if mode in ('store','sku'):
-                pairs = tuple(pairs)
             old_low,old_high,low,high,stage = draft_values(pairs,self.floors,self.draft)
             prices = warehouse_prices(item) if sku else ('—','—')
             actual = scope.warehouses.get((store,sku),'')

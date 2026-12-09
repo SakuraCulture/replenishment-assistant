@@ -58,9 +58,9 @@ class Scope:
         if mode == 'pair':
             return (key,) if self.includes(key) else ()
         if mode == 'store':
-            return ((key,sku) for sku in self.products if self.includes((key,sku)))
+            return tuple((key,sku) for sku in self.products if self.includes((key,sku)))
         if mode == 'sku':
-            return ((store,key) for store in self.stores if self.includes((store,key)))
+            return tuple((store,key) for store in self.stores if self.includes((store,key)))
         return self.rows
 
 

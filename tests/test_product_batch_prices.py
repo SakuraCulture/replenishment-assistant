@@ -79,6 +79,8 @@ class SharedDraft(unittest.TestCase):
 
     def test_multi_axis_changes_do_not_modify_other_fields_or_pairs(self):
         scope = Scope(('X','Y'),('A','B'))
+        self.assertEqual(len(scope.section('sku','A')),2)
+        self.assertEqual(len(scope.section('store','X')),2)
         original = {('X','A'):(12,24),('Y','A'):(8,12)}
         opts = ({},self.catalog,{},DAY,NOP,None)
         draft = assign({},scope.rows,{'maximum':'36'},*opts)
