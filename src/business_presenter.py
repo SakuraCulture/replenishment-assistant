@@ -174,8 +174,9 @@ def quantity_stages(d,final_label='最终签发量'):
         from product_holding import explain
         stages[2:4] = [
             ('策略介入前候选', floor['candidate_before'], '已包含当时日常结果及原有业务规则'),
-            ('指定策略经箱规与供货', floor.get('supply_candidate', candidate), explain(d)),
             ('策略介入前自动安排', floor.get('before_automatic'), '按原预算分配的数量'),
+            ('指定策略经箱规与供货', floor.get('supply_arrangement', floor.get('before_automatic')),
+             '原自动安排加上可由归属仓供应的增量。'+explain(d)),
             ('商品策略预算后安排', floor.get('automatic'), '仅使用原安排后的可用预算'),
         ]
     return stages

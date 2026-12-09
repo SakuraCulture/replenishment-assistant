@@ -250,7 +250,11 @@ class StoreProductTests(TestCase):
         d = historical['payload']['result']['rows'][0]
         self.assertEqual(d['_product_holding']['policies'][0]['revision'],1)
         rows = business_presenter.historical(repo,historical,'数量形成过程',SKU)
-        self.assertTrue(any(row[0]=='指定策略经箱规与供货' for row in rows))
+        stages = [title for title, _, _ in business_presenter.quantity_stages(d)]
+        self.assertLess(stages.index('策略介入前自动安排'),stages.index('指定策略经箱规与供货'))
+        quantities = {title:float(value) for title,value,_,_ in rows}
+        self.assertEqual(quantities['指定策略经箱规与供货'],
+                         quantities['策略介入前自动安排'] + d['_product_holding']['arranged_extra'])
         self.assertIn('重点商品库存保障',str(business_presenter.historical(repo,historical,'商品完整计算依据',SKU)))
         scoped = warehouse_execution.project(historical['payload'],'河北仓')
         self.assertEqual(scoped['result']['effective_settings']['product_holding']['items'][SKU][0]['minimum'],24)

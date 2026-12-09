@@ -61,7 +61,9 @@ def product(row, focus):
     reason = decision(row)
     if row.get('_product_holding'):
         from product_holding import explain
-        reason = ' · '.join(filter(None, (explain(row), reason)))
+        primary, _, tail = reason.partition(' · ')
+        ordinary = tail if primary == '指定最低持有量' else reason
+        reason = ' · '.join(filter(None, (explain(row), ordinary)))
     qualification = row.get('_qualification_reason')
     qualified = known(row, 'BI') if qualification not in ('周转待核', '计算异常待核') else None
     turnaround, threshold = known(row, 'P'), known(row, 'AI')

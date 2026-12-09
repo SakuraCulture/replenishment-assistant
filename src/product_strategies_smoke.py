@@ -265,7 +265,9 @@ def start_smoke(app, win, args):
             shot('11-历史决策策略依据',archive)
             audit.select_scope('数量形成过程')
             wait(lambda:audit.loaded_key and audit.loaded_key[0]=='数量形成过程','历史数量节点读回')
-            check(any(e[0]=='指定策略经箱规与供货' for e in audit.model.rows),'历史保留实际策略介入节点')
+            names = [e[0] for e in audit.model.rows]
+            check(names.index('策略介入前自动安排') < names.index('指定策略经箱规与供货')
+                  < names.index('商品策略预算后安排'),'历史按实际顺序呈现原安排、供货与预算后节点')
             shot('12-历史数量形成过程',archive)
             archive.reject()
             report['passed'] = True

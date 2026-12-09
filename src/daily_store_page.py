@@ -65,6 +65,11 @@ class StoresPage:
         right, info = panel('门店生效配置')
         self.name = label('', 'consoleRowTitle')
         info.addWidget(self.name)
+        from product_holding_workbench import open_batch
+        self.product_status = Brief()
+        self.product_button = button('查看本店商品策略', lambda: open_batch(h, (tables.key(),)) if tables.key() else None)
+        info.addWidget(self.product_status)
+        info.addWidget(self.product_button)
         self.fields = {}
         for field in ('数据检查', '主仓 / 从仓', '本次预算', '参数方案与来源', '门店默认预算', '当前供货策略', '本店经营档案', '适用节日场景'):
             info.addWidget(label(field, 'consoleCardCaption'))
@@ -78,11 +83,6 @@ class StoresPage:
         info.addWidget(self.view)
         info.addWidget(self.edit_one)
         info.addWidget(h.scene_scope_btn)
-        from product_holding_workbench import open_batch
-        self.product_status = Brief()
-        self.product_button = button('查看本店商品策略', lambda: open_batch(h, (tables.key(),)) if tables.key() else None)
-        info.addWidget(self.product_status)
-        info.addWidget(self.product_button)
         info.addStretch()
         from daily_desk import scroll_pane
         areas = Sections(desk, 'stores', middle, left=left, right=scroll_pane(right), sizes=[166, 686, 290])

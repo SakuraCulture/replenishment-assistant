@@ -218,7 +218,7 @@ def apply(result, cancel=None):
         candidate = packs(d['_candidate_qty'], step) * step + allowed
         limited = allowed - placed
         audit.update(arranged_extra=scalar(placed), arranged_value=money_value(placed * price),
-                     supply_candidate=scalar(candidate), automatic=scalar(after),
+                     supply_candidate=scalar(candidate), supply_arrangement=scalar(current+allowed), automatic=scalar(after),
                      budget_limited=scalar(limited), budget_limited_value=money_value(limited * price))
         if limited:
             audit['reason'] = '；'.join(filter(None, (audit['reason'], '剩余预算不足')))
