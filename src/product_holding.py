@@ -4,6 +4,7 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
 import allocation
 import result_semantics as sem
+import product_stock_limits as stock_limits
 from preissue import exact_amount, money_value, quantity, scalar
 from quantity_contract import packs
 from runtime_support import checkpoint
@@ -47,16 +48,20 @@ def bounded_float(value):
 
 
 def evaluate(row, entries, day, identity_problem=None):
+    entries = [p for p in entries if p.get('minimum') is not None]
     minimum = max(p['minimum'] for p in entries)
     selected = [p for p in entries if p['minimum'] == minimum]
     unit = selected[0]['unit']
     model_target = sem.pre_round_target(row)
+    cap = row.get('_product_limit')
     basis = {'day': day, 'warehouse': row.get('AU'), 'policies': entries,
              'minimum': minimum, 'unit': unit, 'model_target': model_target,
              'effective_target': max(model_target, minimum) if model_target is not None else None,
              'model_demand': row.get('AQ') if sem.numeric(row.get('AQ')) else None,
              'qualification': row.get('_qualification_reason'), 'reason': '',
              'arranged_extra': 0, 'arranged_value': 0}
+    if cap and basis['effective_target'] is not None:
+        basis['effective_target'] = min(basis['effective_target'], cap['upper'])
     k, inbound = row.get('K'), row.get('L')
     if minimum == 0:
         basis.update(floor_gap=0, extra_theory=0, extra_value=0)
@@ -68,7 +73,7 @@ def evaluate(row, entries, day, identity_problem=None):
     gap = max(Decimal(0), dec(minimum) - position)
     basis.update(position=bounded_float(position), floor_gap=bounded_float(gap))
     supplied_unit = str(row.get('G') or row.get('_meta', {}).get('product_identity', {}).get('unit') or '').strip()
-    reason = identity_problem or sem.exclusion_reason(row)
+    reason = identity_problem or sem.exclusion_reason(row) or (cap or {}).get('problem')
     if identity_problem or supplied_unit != unit or any(p['unit'] != unit for p in entries):
         reason = reason or '库存单位与策略不一致或未留存，待核'
         basis.pop('position', None)
@@ -99,9 +104,14 @@ def evaluate(row, entries, day, identity_problem=None):
     eligible = (dec(original) if row.get('BI') == 1 and row.get('AW') == '可计算' and original is not None
                 else candidate)
     demand = max(eligible, gap)
-    extra = demand - eligible
+    if cap:
+        demand = min(demand,dec(cap['room']))
+    extra = max(Decimal(0),demand - eligible)
     try:
         rounded = exact_pack(gap, step)
+        if cap and rounded > dec(cap['legal']):
+            rounded = dec(cap['legal'])
+            basis['reason'] = '指定最高持有量与箱规限制，保障下限本次未满足'
         quantity(rounded, step)
     except (ValueError, ArithmeticError) as exc:
         basis['reason'] = '策略箱规数量待核 · ' + str(exc)
@@ -110,7 +120,7 @@ def evaluate(row, entries, day, identity_problem=None):
     basis.update(eligible_demand=bounded_float(eligible), demand=bounded_float(demand),
                  extra_theory=bounded_float(extra), extra_value=money_value(extra * price),
                  candidate_before=bounded_float(candidate), rounded_floor=bounded_float(rounded),
-                 rounded_extra=bounded_float(rounded-gap) if wanted else 0,
+                 rounded_extra=bounded_float(max(Decimal(0),rounded-gap)) if wanted else 0,
                  requested_extra=bounded_float(wanted), supply_limited=0, budget_limited=0,
                  budget_limited_value=0)
     if not wanted:
@@ -147,6 +157,8 @@ def gap_info(row, final=None):
 
 def applies(row, key, final=None):
     info = row.get('_product_holding')
+    if key in stock_limits.GROUPS:
+        return key in stock_limits.flags(row, final)
     if not info or key not in GROUPS:
         return False
     if key == 'product_holding':
@@ -179,6 +191,8 @@ def apply(result, cancel=None):
             continue
         checkpoint(cancel)
         matched.add(sku)
+        if not any(p.get('minimum') is not None for p in items[sku]):
+            continue
         issue = '门店商品来源重复，商品身份待核' if sku in duplicates else issues.get(sku)
         audit, addition = evaluate(d, items[sku], frozen['day'], issue)
         executed = sem.order_quantity(d)
@@ -249,6 +263,7 @@ def apply(result, cancel=None):
     for d, audit in ledger:
         if not audit['reason'] and sem.numeric(d.get('_budget_gap')) and d['_budget_gap'] and gap_info(d)[0]:
             audit['reason'] = '剩余预算不足'
+    stock_limits.validate(result,cancel=cancel)
     result['summary'] = sem.summarize(result['rows'])
     return result
 
@@ -272,10 +287,10 @@ def restore(result):
 def explain(row):
     info = row.get('_product_holding')
     if not info:
-        return ''
+        return stock_limits.explain(row)
     start, target = info['model_target'], info['effective_target']
     title = '指定最低持有量 ' + sem.fmt(info['minimum']) + info['unit']
-    if start is not None and target > start:
+    if start is not None and target is not None and target > start:
         title += f" · 库存目标由 {sem.fmt(start)} 提高至 {sem.fmt(target)}{info['unit']}"
     shortage, detail = gap_info(row)
     parts = [title]
@@ -283,13 +298,15 @@ def explain(row):
         parts.append(f'尚差 {sem.fmt(shortage)}{info["unit"]}')
     if detail:
         parts.append(detail)
+    if limit := stock_limits.explain(row):
+        parts.append(limit)
     return ' · '.join(parts)
 
 
 def evidence(row):
     info = row.get('_product_holding')
     if not info:
-        return []
+        return stock_limits.evidence(row)
     known = [(title, sem.fmt(info[key]), '元' if key in MONEY else info['unit'], '当时留存')
              for key, title in AUDIT_FIELDS if info.get(key) is not None]
     reasons = [(f"{policy['name']} V{policy['revision']:03d}", sem.fmt(policy['minimum']), policy['unit'],
@@ -297,7 +314,7 @@ def evidence(row):
                for policy in info['policies']]
     gap, why = gap_info(row)
     pending = [('策略未满足', sem.fmt(gap), info['unit'], why)] if why else []
-    return [*reasons, *known, *pending]
+    return [*reasons, *known, *pending, *stock_limits.evidence(row)]
 
 
 def impact(result):
@@ -311,7 +328,34 @@ def impact(result):
             counts[reason] += 1
     for x in unknown.values():
         counts[x['reason']] += 1
+    capped = [d for d in result['rows'] if d.get('_product_limit')]
+    limits = [d['_product_limit'] for d in capped]
+    flags = Counter(flag for _,flag in {(d['E'],flag) for d in capped for flag in stock_limits.flags(d)})
+    automatic = [d.get('_preissue',{}).get('automatic_quantity',sem.order_quantity(d)) for d in capped]
+    automatic_value = [d.get('_preissue',{}).get('automatic_amount',sem.order_amount(d)) for d in capped]
+    manual_delta = [d.get('_preissue',{}).get('delta') for d in capped]
+    manual_value = []
+    for row in capped:
+        edit = row.get('_preissue',{})
+        if sem.numeric(edit.get('amount')) and sem.numeric(edit.get('automatic_amount')):
+            manual_value.append(edit['amount']-edit['automatic_amount'])
+    counts.update(a['problem'] for a in limits if a['problem'])
+    def total(values):
+        return sum(value for value in values if sem.numeric(value))
     return {
+        'ceilings':len({d['E'] for d in capped}),
+        'reduced':len({d['E'] for d in capped if d['_product_limit'].get('theoretical_cut')}),
+        'candidate_reduced':flags['product_limit_reduced'],
+        'theoretical_cut':sum(a.get('theoretical_cut',0) for a in limits),
+        'theoretical_cut_value':sum(a.get('theoretical_cut_value') or 0 for a in limits),
+        'candidate_cut':sum(a.get('candidate_cut',0)+a.get('later_cut',0) for a in limits),
+        'over':flags['product_limit_over'], 'carton':flags['product_limit_carton'],
+        'stop':flags['product_limit_stop'], 'conflicts':flags['product_limit_conflict'],
+        'manual':flags['product_limit_manual'],
+        'capped_automatic':total(automatic), 'capped_automatic_value':total(automatic_value),
+        'manual_delta':total(manual_delta), 'manual_delta_value':total(manual_value),
+        'capped_final':total(sem.order_quantity(d) for d in capped),
+        'capped_final_value':total(sem.order_amount(d) for d in capped),
         'hits': len(audits),
         'raised': sum(a['model_target'] is not None and a['effective_target'] > a['model_target'] for a in audits),
         'extra': sum(bool(a.get('extra_theory')) for a in audits),

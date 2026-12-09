@@ -8,11 +8,12 @@ from configuration_ui import Board, fit_dialog
 from daily_desk import Brief, row
 from product_catalog import Query
 from product_catalog_filters import Filters, combo, fill
-from product_catalog_picker import EditableRows, Picker, amount_dialog, configure_edits
+from product_bounds_ui import TYPES, batch_bounds, display, matches_kind
+from product_catalog_picker import EditableRows, Picker, configure_edits
 from product_catalog_tasks import LatestRead
 from product_catalog_ui import Pager, summary_row
 from product_strategy_editor import Effective, StorePicker, time_text
-from product_strategies import active_max, grouped, pair_version, status
+from product_strategies import active_max, active_range, grouped, has_bounds, nature, pair_version, range_text, status
 from ui_controls import button, label
 
 STORE = '按门店管理'
@@ -22,9 +23,10 @@ GROUPS = (('configured','已配置策略'), ('all','全部'), ('missing','未配
           ('temporary','临时策略'), ('stopped','已停用'), ('issue','资料待核'))
 STORE_AXES = (('province','全部省份'),('city','全部城市'),('store_type','全部店型'),('status','全部经营状态'))
 COLUMNS = (('check','选',34), ('name','商品名称',250), ('code','编码',120), ('unit','库存单位',76),
-           ('specified','原指定下限',98), ('effective','当前有效下限',108), ('new','调整后下限',105),
-           ('period','有效期',168), ('state','策略状态',94), ('issue','执行资料',112))
-NEW_AMOUNT = 6
+           ('specified','原指定下限',94), ('effective','有效下限／上限',126), ('new','调整后下限',96),
+           ('new_maximum','调整后上限',96), ('period','有效期',153), ('state','策略状态',85),
+           ('issue','执行资料',112), ('specified_maximum','原指定上限',94), ('nature','限制类型',116))
+NEW_AMOUNT, NEW_MAXIMUM = 6, 7
 
 
 def period(entry):
@@ -67,6 +69,9 @@ class ScopeView(QWidget):
         layout.setContentsMargins(0,0,0,0)
         self.scope_note = Brief()
         self.scope_button = None
+        self.bound_kind = combo(TYPES)
+        self.bound_kind.setMinimumContentsLength(8)
+        self.bound_kind.currentIndexChanged.connect(self.queue)
         if by_store:
             self.store_search = combo()
             self.store_search.setEditable(True)
@@ -82,6 +87,7 @@ class ScopeView(QWidget):
             self.scope_group.currentIndexChanged.connect(self.roster)
             scope_bar = row(label('当前门店'), self.store_search, self.scope_group)
             scope_bar.addWidget(self.scope_note, 1)
+            scope_bar.addWidget(self.bound_kind)
             layout.addLayout(scope_bar)
         else:
             self.scope_button = button('定位商品', self.choose_product, True)
@@ -90,6 +96,7 @@ class ScopeView(QWidget):
             self.sku_input.returnPressed.connect(lambda: self.owner.perform(self.open_code))
             scope_bar = row(self.scope_button, self.sku_input)
             scope_bar.addWidget(self.scope_note, 1)
+            scope_bar.addWidget(self.bound_kind)
             layout.addLayout(scope_bar)
         self.product_filters = None
         self.store_filters = {}
@@ -116,10 +123,14 @@ class ScopeView(QWidget):
                            details=True, model_factory=EditableRows, selection_actions=[
                              ('勾选本页', lambda: self.check(self.pages.subset(self.in_filter))),
                              ('勾选筛选结果', lambda: self.check(self.in_filter)), ('清空选择',self.clear_check)])
-        if 'fields' not in self.board.pref:
-            self.board.set_fields(('name','unit','effective','new','period','state'), save=False)
-        configure_edits(self.board, NEW_AMOUNT)
-        self.board.model.edited.connect(self.changed)
+        fields = self.board.pref.get('fields')
+        if fields is None:
+            fields = ('name','unit','effective','new','new_maximum','period','state')
+        elif 'new' in fields and 'new_maximum' not in fields:
+            fields = (*fields,'new_maximum')
+        self.board.set_fields(fields, save=False)
+        configure_edits(self.board, NEW_AMOUNT, NEW_MAXIMUM)
+        self.board.model.field_edited.connect(self.changed)
         self.board.model.changed.connect(self.update_actions)
         self.board.grouped.connect(self.queue)
         self.board.focused.connect(self.summary)
@@ -136,13 +147,14 @@ class ScopeView(QWidget):
         self.period = Effective(owner.day)
         layout.addWidget(self.period)
         self.add = button('添加商品' if by_store else '添加门店', self.add_entries)
-        self.uniform_btn = button('批量设量', lambda: self.owner.perform(self.uniform))
+        self.uniform_btn = button('批量设置上下限', lambda: self.owner.perform(self.uniform))
+        self.clear_upper_btn = button('清除指定上限', lambda: self.owner.perform(lambda: self.uniform(clear_upper=True)))
         self.stop_btn = button('停用', lambda: self.owner.perform(lambda: self.activate(False)))
         self.recover_btn = button('恢复', lambda: self.owner.perform(lambda: self.activate(True)))
         self.save_btn = button('核对并保存', lambda: self.owner.perform(self.save), True)
         self.history_btn = button('历史变更', lambda: self.owner.perform(self.history))
         self.clear_btn = button('清除待改量', self.clear)
-        layout.addLayout(row(self.add, self.uniform_btn, self.stop_btn, self.recover_btn, self.history_btn,
+        layout.addLayout(row(self.add, self.uniform_btn, self.clear_upper_btn, self.stop_btn, self.recover_btn, self.history_btn,
                              None, self.clear_btn, self.save_btn))
         self.scope_note.update_text('请选择门店' if by_store else '请选择要维护的商品')
         self.update_actions()
@@ -253,8 +265,10 @@ class ScopeView(QWidget):
             store = self.owner.stores.get(self.scope, {})
             caption = store.get('name', self.scope)
         if self.ready:
-            caption += (f' · 已配置 {len(self.by_pair):,} 项 · 生效 {sum(status(p,self.owner.day)=="生效中" for p in self.saved.values()):,}'
-                        f' 条 · 临时 {sum(bool(p["end"]) for p in self.saved.values()):,} 条')
+            live = [p for p in self.saved.values() if has_bounds(p)]
+            configured = len({(p['store'],p['sku']) for p in live})
+            caption += (f' · 已配置 {configured:,} 项 · 生效 {sum(status(p,self.owner.day)=="生效中" for p in live):,}'
+                        f' 条 · 临时 {sum(bool(p["end"]) for p in live):,} 条')
         self.scope_note.update_text(caption)
 
     def queue(self, *_):
@@ -266,10 +280,16 @@ class ScopeView(QWidget):
     def candidates(self, group):
         drafts = self.items[self.scope]
         if group == 'missing':
+            others = drafts if self.by_store else self.owner.stores
+            for other in others:
+                pair = self.pair_for(other)
+                records = self.by_pair.get(pair, ())
+                if not any(has_bounds(record) for record in records):
+                    yield (*pair, records[-1]) if records else pair
             if self.by_store:
-                yield from ((self.scope, sku) for sku in drafts if (self.scope, sku) not in self.by_pair)
-            else:
-                yield from ((store, self.scope) for store in self.owner.stores if (store, self.scope) not in self.by_pair)
+                for pair, records in self.by_pair.items():
+                    if pair[1] not in drafts and not any(has_bounds(record) for record in records):
+                        yield (*pair, records[-1])
             return
         for pair, rows in self.by_pair.items():
             for entry in rows:
@@ -286,7 +306,9 @@ class ScopeView(QWidget):
         self.scope_heading()
         spec = self.product_filters.query() if self.by_store else None
         group = self.board.group()
-        configured = {sku for store,sku in self.by_pair if active_max(self.by_pair[store,sku],self.owner.day) is not None}
+        effective = {pair: active_range(entries,self.owner.day) for pair, entries in self.by_pair.items()}
+        configured = {sku for (_,sku),bounds in effective.items() if bounds != (None,None)}
+        kind = self.bound_kind.currentData()
         queries = (set(cat.query(spec, configured=configured, scope={sku for _,sku in self.by_pair} |
                                  set(self.items[self.scope]))) if self.by_store and cat and narrowed(spec) else None)
         search = self.search.text().casefold().split() if not self.by_store else ()
@@ -304,6 +326,8 @@ class ScopeView(QWidget):
                 continue
             if any(profile.get(key) != value for key,value in store_filters.items()):
                 continue
+            if group in ('active','configured') and entry and not has_bounds(entry) and entry['id'] not in self.drafts[self.scope]:
+                continue
             if group == 'active' and (not entry or status(entry,self.owner.day) != '生效中'):
                 continue
             if group == 'temporary' and (not entry or not entry['end']):
@@ -311,6 +335,11 @@ class ScopeView(QWidget):
             if group == 'stopped' and (not entry or entry['enabled']):
                 continue
             if group == 'issue' and product and not execution_issue(product, entry):
+                continue
+            bounds = effective.get((store,sku), (None,None))
+            if bounds == (None,None) and entry and kind not in ('conflict','stop'):
+                bounds = entry.get('minimum'),entry.get('maximum')
+            if not matches_kind(bounds, kind, execution_issue(product,entry)):
                 continue
             key = entry['id'] if entry else (store, sku)
             matches_rows[key] = (store,sku,entry)
@@ -336,25 +365,30 @@ class ScopeView(QWidget):
             item = data.products.get(sku) if data else None
             name = (item.name if item else entry['product'] if entry else sku) if self.by_store else (
                 self.owner.stores.get(store, {}).get('name',store))
-            amount = self.drafts[self.scope].get(key, '')
-            target = active_max(self.by_pair.get((store,sku),()), day)
-            rows.append((key, ('',name, sku if self.by_store else store, (entry or {}).get('unit') or (item.unit if item else '') or '待核',
-                               entry['minimum'] if entry else '未设置', '未设置' if target is None else target, amount,
-                               period(entry), status(entry,day) if entry else '待新增',
-                               execution_issue(item,entry) or '具备配置资料')))
+            changes = self.drafts[self.scope].get(key, {})
+            target = active_range(self.by_pair.get((store,sku),()), day)
+            saved = entry or {}
+            rows.append((key, ('', name, sku if self.by_store else store, saved.get('unit') or (item.unit if item else '') or '待核',
+                               saved.get('minimum'), range_text(*target), display(changes.get('minimum', '')),
+                               display(changes.get('maximum', '')), period(entry), status(entry,day) if entry else '待新增',
+                               execution_issue(item,entry) or '具备配置资料', saved.get('maximum'), nature(*target))))
         self.board.replace(rows)
 
-    def change(self, key, amount):
-        if amount:
-            self.drafts[self.scope][key] = amount
+    def change(self, key, amount, side='minimum'):
+        pending = self.drafts[self.scope].setdefault(key, {})
+        if amount == '':
+            pending.pop(side, None)
+        else:
+            pending[side] = None if amount == '清除' else amount
+        if pending:
             if target := self.target(key):
                 self.draft_versions[self.scope].setdefault(key, pair_version(self.by_pair.get(target[:2], ())))
         else:
-            self.drafts[self.scope].pop(key,None)
-            self.draft_versions[self.scope].pop(key,None)
+            self.drafts[self.scope].pop(key, None)
+            self.draft_versions[self.scope].pop(key, None)
 
-    def changed(self, key, amount):
-        self.change(key, amount)
+    def changed(self, key, column, amount):
+        self.change(key, amount, 'minimum' if column == NEW_AMOUNT else 'maximum')
         self.update_actions()
 
     def check(self, keys):
@@ -376,6 +410,7 @@ class ScopeView(QWidget):
         active = bool(self.scope and self.ready)
         self.add.setEnabled(active and bool(self.owner.manager.data) and bool(self.owner.stores))
         self.uniform_btn.setEnabled(active and bool(selected or self.board.current() is not None))
+        self.clear_upper_btn.setEnabled(active and bool(selected or self.board.current() in self.saved))
         self.stop_btn.setEnabled(active and bool(self.chosen_policies(True)))
         self.recover_btn.setEnabled(active and bool(self.chosen_policies(False)))
         self.history_btn.setEnabled(active and self.board.current() in self.saved)
@@ -394,8 +429,11 @@ class ScopeView(QWidget):
         fields = [('门店', self.owner.stores.get(store, {}).get('name',store)), ('商品',item.name if item else sku),
                   ('商品编码',sku), ('策略库存单位',(entry or {}).get('unit') or (item.unit if item else '待核')),
                   ('执行资料',execution_issue(item,entry) or '具备配置资料')]
+        bounds = active_range(self.by_pair.get((store,sku),()), self.owner.day)
+        fields.extend((('有效下限／上限', range_text(*bounds)), ('限制类型', nature(*bounds))))
         if entry:
-            fields.extend((('原指定下限',entry['minimum']),('有效期',period(entry)),('经营原因',entry['reason']),
+            fields.extend((('原指定下限／上限',range_text(entry.get('minimum'),entry.get('maximum'))),
+                           ('有效期',period(entry)),('经营原因',entry['reason']),
                            ('策略版本',f"V{entry['revision']:03d}"),('维护记录',entry['saved']+' · '+entry['operator'])))
         self.board.summary.set_details('当前策略', fields)
         self.update_actions()
@@ -418,7 +456,8 @@ class ScopeView(QWidget):
     def add_entries(self):
         if self.by_store:
             active = {sku: active_max(rows,self.owner.day) for (_,sku),rows in self.by_pair.items()}
-            amounts = {sku:self.drafts[self.scope].get((self.scope, sku),'') for sku in self.items[self.scope]}
+            amounts = {sku:self.drafts[self.scope].get((self.scope, sku),{}).get('minimum') or ''
+                       for sku in self.items[self.scope]}
             dialog = Picker(self,self.owner.host, current=active, quantities=amounts, store=self.scope)
         else:
             dialog = StorePicker(self,self.owner.stores, preselected=self.items[self.scope])
@@ -451,17 +490,20 @@ class ScopeView(QWidget):
     def chosen_policies(self, enabled):
         return [p for key in self.chosen_keys() if (p := self.saved.get(key)) and p['enabled'] == enabled]
 
-    def uniform(self):
+    def uniform(self, *, clear_upper=False):
         selected = self.chosen_keys()
         if not selected:
             return
-        if (amount := amount_dialog(self)) is None:
+        changes = batch_bounds(self, len(selected), clear_upper=clear_upper)
+        if not changes:
             return
         skipped = 0
         for key in selected:
             target = self.target(key)
             if target and self.editable(*target):
-                self.change(key,amount)
+                if target[2] or has_bounds(changes):
+                    for field, amount in changes.items():
+                        self.change(key,amount,field)
             else:
                 skipped += 1
         self.render()
@@ -491,7 +533,7 @@ class ScopeView(QWidget):
         if extra or reason:
             keys.update(self.chosen_keys())
         if not keys:
-            raise ValueError('请先修改最低持有量。')
+            raise ValueError('请先设置库存上限或下限。')
         requests = []
         seen_pairs = set()
         for key in sorted(keys, key=str):
@@ -499,14 +541,14 @@ class ScopeView(QWidget):
             if not target:
                 raise ValueError('待修改的策略版本已经变化，请重新选择。')
             store, sku, entry = target
-            quantity = edits.get(key, str(entry['minimum']) if entry else '')
-            if not quantity:
-                raise ValueError('请先填写新增组合的最低持有量 · '+store+' / '+sku)
-            req = {'store':store,'sku':sku,'minimum':quantity, **extra,
+            quantities = edits.get(key, {})
+            if (overlay or not entry) and not has_bounds(quantities):
+                raise ValueError('请为新增策略填写至少一项库存限制 · '+store+' / '+sku)
+            req = {'store':store,'sku':sku,**quantities, **extra,
                    'pair_version': self.draft_versions[self.scope].get(key, pair_version(self.by_pair.get((store,sku),())))}
             if overlay:
                 if (store,sku) in seen_pairs:
-                    raise ValueError('新增临时覆盖时，每个门店商品组合请选择一行。')
+                    raise ValueError('新增临时策略时，每个门店商品组合请选择一行。')
                 seen_pairs.add((store,sku))
             if entry and not overlay:
                 req.update(id=entry['id'], expected=entry['revision'])

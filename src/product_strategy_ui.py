@@ -14,7 +14,6 @@ from product_catalog_ui import Pager, summary_row
 from product_strategy_all import AllStrategies
 from product_strategy_editor import SpecialEditor, special_requests, time_text
 from product_strategy_scope import ALL, PRODUCT, STORE, ScopeView
-from result_semantics import fmt
 from runtime_support import Cancelled, checkpoint
 from store_profiles import FIELDS, Repository as StoreRepository
 from ui_controls import button, label
@@ -23,8 +22,8 @@ import product_strategies as policies
 import product_strategies_io as spreadsheets
 
 TAB = '商品经营策略'
-VIEW_HEADERS = ('门店','门店编码','商品编码','商品名称','有效下限','单位','命中策略与版本')
-VIEW_WIDTHS = (145,92,106,174,96,64,322)
+VIEW_HEADERS = ('门店','门店编码','商品编码','商品名称','有效下限','有效上限','单位','命中策略与版本')
+VIEW_WIDTHS = (145,92,106,174,85,85,64,322)
 
 
 def set_widths(table, widths):
@@ -79,9 +78,9 @@ def newest_names(entries):
 
 
 def effective_table(rows, stores):
-    return [(stores.get(store, {}).get('name', store), store, sku, rules[0]['product'], amount,
+    return [(stores.get(store, {}).get('name', store), store, sku, rules[0]['product'], *bounds,
              rules[0]['unit'] if len({p['unit'] for p in rules}) == 1 else '单位待核', newest_names(rules))
-            for store, sku, amount, rules in rows]
+            for store, sku, bounds, rules in rows]
 
 
 def filing(path, target, sha, progress, cancel):
@@ -103,18 +102,28 @@ def open_for_store(host, code=None, *, new_scope=None):
         page.perform(lambda:page.special(new_scope))
 
 
-PREVIEW_HEADERS = ('门店','商品','操作','单位','原指定','新指定','原有效','新有效','实际生效期','重叠策略','经营原因','资料校验')
+PREVIEW_HEADERS = ('门店','商品','操作','单位','原指定下限／上限','新指定下限／上限',
+                   '原有效区间','新有效区间','限制类型','实际生效期','重叠策略','经营原因','资料校验')
+
+
+def nature_change(pair):
+    old = policies.nature(pair['before'],pair['upper_before'])
+    new = policies.nature(pair['after'],pair['upper_after'])
+    return new if old==new else f'{old} → {new}'
 
 
 def preview_change_rows(changes, pairs, stores):
     for change in changes:
         old,new = change['before'],change['values']
         pair = pairs[new['store'],new['sku']]
-        operation = ('新建临时覆盖' if new['end'] and pair['existing'] else '新增') if old is None else (
+        operation = ('新增临时策略' if new['end'] and pair['existing'] else '新增') if old is None else (
             '调整版本' if old['enabled'] == new['enabled'] else '恢复' if new['enabled'] else '停用')
         yield (stores.get(new['store'],{}).get('name',new['store']), new['product'], operation,new['unit'],
-               old['minimum'] if old else '—',new['minimum'],pair['before'] if pair['before'] is not None else '—',
-               pair['after'] if pair['after'] is not None else '—',time_text(new['start'],new['end']),
+               policies.range_text((old or {}).get('minimum'),(old or {}).get('maximum')),
+               policies.range_text(new.get('minimum'),new.get('maximum')),
+               policies.range_text(pair['before'],pair['upper_before']),
+               policies.range_text(pair['after'],pair['upper_after']),
+               nature_change(pair),time_text(new['start'],new['end']),
                newest_names(pair['overlap']) or '—',new['reason'],'已通过' if new['enabled'] else '保留历史资料')
 
 
@@ -133,11 +142,11 @@ class Preview(QDialog):
                      '涉及商品':f"{len({r['sku'] for r in pairs}):,} 款",
                      '将保存版本':len(changes),'待修正':len(self.errors)})
         layout.addWidget(metrics)
-        note = f"{proposal['day']} · 下限同日重叠取最大值 · {sum(bool(p['overlap']) for p in pairs):,} 个有重叠的组合"
+        note = f"{proposal['day']} · 同日下限取最大值 · 上限取最小值 · {sum(bool(p['overlap']) for p in pairs):,} 个有重叠的组合"
         layout.addWidget(Brief(note))
         self.table, self.model = grid(self, PREVIEW_HEADERS)
         self.table.setObjectName('productStrategyDiffTable')
-        set_widths(self.table, (125,166,94,55,72,72,74,74,155,146,145,93))
+        set_widths(self.table, (115,152,96,52,138,138,106,106,110,148,146,145,93))
         layout.addWidget(self.table, 1)
         self.pages = Pager()
         self.pages.moved.connect(self.render)
@@ -186,8 +195,9 @@ class Preview(QDialog):
         if 0<=index.row()<len(self.current_page):
             p = self.current_page[index.row()]['values']
             pair = self.pair_map[p['store'],p['sku']]
-            timelines = ' · '.join(f'{day} {fmt(old)} → {fmt(new)}' for day,old,new in pair['effective_changes'])
-            fields = (timelines or '有效下限无变化', '经营原因 '+p['reason'], '重叠 '+(newest_names(pair['overlap']) or '无'))
+            timelines = ' · '.join(f'{day} {policies.range_text(*old)} → {policies.range_text(*new)}'
+                                   for day,old,new in pair['range_changes'])
+            fields = (timelines or '有效区间无变化', '经营原因 '+p['reason'], '重叠 '+(newest_names(pair['overlap']) or '无'))
             self.detail.update_text(' · '.join(fields))
             self.detail.setToolTip('\n'.join(fields))
 
@@ -196,10 +206,12 @@ class Preview(QDialog):
         host = self.workspace.host
         def show():
             rows = run(self, preview, (self.proposal, host.job_day, host.results), '核对已留存的补货影响依据')
-            readonly_rows(self, '补货影响预览', ('门店','商品','库存资料日期','仓资料版本','理论保障缺口',
-                          '理论新增需求','估算新增货值','箱规或供应限制'), rows,
-                          '基于已留存数据估算下限变化；下一次作业结果以实际计算为准。',
-                          (105,122,140,165,112,112,115,250))
+            readonly_rows(self, '补货影响预览', ('门店','商品','库存资料日期','仓资料版本','库存位置','已超上限',
+                          '允许新增空间','按箱规最多可补','超上限库存估值','上限估算说明',
+                          '理论保障缺口','理论新增需求差额','估算新增货值','保障估算说明'),
+                          [(*r[:4], *r[8:], *r[4:8]) for r in rows],
+                          '使用留存的库存、有效在途和当时基本售价。金额为库存估值或理论变动，正式安排以实际作业为准。',
+                          (95,115,124,135,88,92,102,112,110,180,108,112,114,190))
         self.workspace.perform(show)
 
 
@@ -209,7 +221,7 @@ def prepare_data(repo, cache, day, requests, stores, progress, cancel):
     product_ids = {r.get('sku') or old_by_id.get(r.get('id'), {}).get('sku') for r in requests}
     requires_catalog = any(r.get('enabled') is not False or not r.get('id') or
                            any(field in r and r[field] != old_by_id.get(r.get('id'), {}).get(field)
-                               for field in ('minimum','name','reason','start','end'))
+                               for field in ('minimum','maximum','name','reason','start','end'))
                            for r in requests)
     catalog = cache.load(day,progress,cancel,include_originals=False) if requires_catalog else None
     products = catalog.validation(product_ids) if catalog else {}
@@ -246,7 +258,7 @@ class ProductStrategies(QWidget):
             ('导入 Excel',lambda:self.perform(self.import_book)), ('下载维护模板',lambda:self.perform(lambda:self.export('template',()))),
             ('导出全部策略',lambda:self.perform(self.export_all)), ('导出当前范围',lambda:self.perform(self.export_scope)),
         ])
-        heading(layout, TAB, (button('批量专项配置',lambda:self.perform(self.special)),io))
+        heading(layout, '指定商品库存上下限', (button('批量专项配置',lambda:self.perform(self.special)),io))
         self.views = Tabs(self, ((STORE,lambda:ScopeView(self,by_store=True)), (PRODUCT,lambda:ScopeView(self,by_store=False)),
                                  (ALL,lambda:AllStrategies(self))))
         layout.addWidget(self.views,1)
@@ -292,14 +304,14 @@ class ProductStrategies(QWidget):
             return
         mode = dialog.mode.currentData()
         requests = run(self,special_requests,(dialog.stores,dialog.products,mode,dialog.values.get(mode,{}),
-                       dialog.default.text().strip(),dialog.rules,dialog.reason.text().strip(),dialog.overlay),
+                       dialog.defaults(),dialog.rules,dialog.reason.text().strip(),dialog.overlay),
                        '读取本次明确选择的专项组合')
         self.review(requests)
 
     def review(self, requests, *, source=None, errors=()):
         stores = self.stores
         proposal,products,signatures = run(self,prepare_data,(self.repo,self.manager.cache,self.day,requests,stores),
-                                           '核对指定商品最低持有量')
+                                           '核对指定商品库存上下限')
         actor = QSettings().value('productHoldingOperator','',str)
         dialog = Preview(self,proposal,errors,actor,imported=bool(source))
         if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -340,8 +352,8 @@ class ProductStrategies(QWidget):
         self.export('filtered',current)
 
     def export(self, mode, rows):
-        filenames = {'template':'指定商品最低持有量维护模板','all':'全部商品经营策略','filtered':'筛选商品经营策略',
-                     'effective':'当前有效最低持有量','errors':'商品经营策略待修正记录'}
+        filenames = {'template':'指定商品库存上下限维护模板','all':'全部商品经营策略','filtered':'筛选商品经营策略',
+                     'effective':'当前有效库存上下限','errors':'商品经营策略待修正记录'}
         path,_ = QFileDialog.getSaveFileName(self, filenames[mode],filenames[mode]+'.xlsx','Excel (*.xlsx)')
         if path:
             value = run(self,spreadsheets.export,(path,mode,rows,self.day),'导出策略 Excel')
@@ -355,11 +367,11 @@ class ProductStrategies(QWidget):
         dlg = QDialog(self)
         dlg.setWindowTitle('商品经营策略 · 历史版本')
         layout = QVBoxLayout(dlg)
-        headers = ('版本','操作','策略名称','下限','库存单位','有效期','经营原因','维护人','时间','导入原件','单位依据')
-        table, _ = grid(dlg, headers, [(f"V{p['revision']:03d}",p['action'],p['name'],p['minimum'],p['unit'],
+        headers = ('版本','操作','策略名称','下限','上限','库存单位','有效期','经营原因','维护人','时间','导入原件','单位依据')
+        table, _ = grid(dlg, headers, [(f"V{p['revision']:03d}",p['action'],p['name'],p.get('minimum'),p.get('maximum'),p['unit'],
                         time_text(p['start'],p['end']),p['reason'],p['operator'],p['saved'],
                         p.get('source',{}).get('name','—'),str(p.get('unit_evidence') or '—')) for p in records])
-        set_widths(table,(73,68,150,76,76,172,160,88,141,138,256))
+        set_widths(table,(73,68,150,76,76,76,172,160,88,141,138,256))
         layout.addWidget(table,1)
         def original():
             position = table.currentIndex().row()

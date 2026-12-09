@@ -21,6 +21,7 @@ from ui_review_filters import ReviewFilters
 import final_list_filters as business_filters
 import final_list_insights as insights
 import product_holding as holding_policy
+import product_stock_limits as stock_limits
 
 HEADERS = (
     '勾选', '门店', '归属仓', '商品编码', '商品名称', '可用库存', '在途', '箱规 / 单位',
@@ -29,12 +30,14 @@ HEADERS = (
     '目标深度（天）', '基本售价', '现货货值', '在途货值', '补后货值', '调整金额', '条码',
     '必采状态', '商品类目', '库存单位',
     *(heading for _, heading, _ in holding_policy.FINAL_COLUMNS),
+    *(heading for _, heading, _ in stock_limits.AUDIT_FIELDS),
 )
 CHECK, STORE, WAREHOUSE, SKU, NAME, QUANTITY, REASON, RISK = 0, 1, 2, 3, 4, 9, 13, 14
 ROW_FIELDS = {2: 'AU', 3: 'E', 4: 'D', 5: 'K', 6: 'L', 18: 'I', 19: 'J', 23: 'V', 28: 'F', 30: '_category', 31: 'G'}
-LIVE_COLUMNS = frozenset((9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27))
+STOCK_LIMIT_START = 32 + len(holding_policy.FINAL_COLUMNS)
+LIVE_COLUMNS = frozenset((9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27, len(HEADERS)-2, len(HEADERS)-1))
 LIVE_GROUPS = frozenset(('planned', 'out_unplanned', 'under', 'over', 'high_value', 'pack_over', 'must_gap', 'edited', 'risk',
-                         'product_holding_covered', 'product_holding_gap'))
+                         'product_holding_covered', 'product_holding_gap', 'product_limit_manual'))
 ROLLUP_KEYS = ('items', 'units', 'coverage_value', 'coverage_daily', 'covered', 'risk')
 
 
@@ -182,6 +185,11 @@ class FinalModel(QAbstractTableModel):
         store, row = self.entries[i]
         if column in ROW_FIELDS:
             return row.get(ROW_FIELDS[column])
+        if column >= STOCK_LIMIT_START:
+            key = stock_limits.AUDIT_FIELDS[column-STOCK_LIMIT_START][0]
+            if key == 'lower' and not row.get('_product_limit'):
+                return row.get('_product_holding',{}).get('minimum')
+            return stock_limits.value(row,key,self.qty(i))
         if column >= 32:
             key = holding_policy.FINAL_COLUMNS[column-32][0]
             info = row.get('_product_holding', {})
@@ -305,6 +313,10 @@ class FinalModel(QAbstractTableModel):
             from restock_policy import guard_new
             guard_new(self.results[store], row, 'manual', quantity)
             old = self.edit_for(i)
+            from product_stock_limits import manual_excess
+            excess = manual_excess(row,quantity)
+            if excess and excess['problem']:
+                raise ValueError(excess['problem'])
             if self.lists[store].get(old.get('list_revision'), {}).get('kind') == 'new':
                 guard_new(self.results[store], row, 'new', quantity)
         except ValueError as exc:
@@ -317,7 +329,14 @@ class FinalModel(QAbstractTableModel):
         adjustment = {**old, 'quantity': quantity, 'kind': 'manual', 'reason': reason, 'warehouse': row['AU'],
                       'sequence': self.sequence, 'edited_at': wr.now()}
         if column == QUANTITY:
-            adjustment.pop('batch_adjustment', None)
+            adjustment.pop('batch_adjustment',None)
+            adjustment.pop('stock_limit_override',None)
+            if excess:
+                adjustment['stock_limit_override'] = True
+                if old.get('list_revision'):
+                    for field in ('list_revision','target','strategy','source'):
+                        adjustment.pop(field,None)
+                    adjustment['reason'] = self.reason
         self.edits[store][row['E']] = adjustment
         self.sequence += 1
         self.invalid.pop(key, None)
@@ -965,16 +984,25 @@ class FinalListDialog(AsyncDialog):
                     cell.setCheckState(Qt.CheckState.Unchecked)
                 cell.setFlags(flags)
                 cell.setData(Qt.ItemDataRole.UserRole, risk.get('id'))
+                cell.setData(Qt.ItemDataRole.UserRole+1, risk['kind'])
+                if risk['kind']=='product_upper':
+                    cell.setToolTip('请逐项核对上限、拟签发和原因，再勾选此人工例外。')
                 self.review.setItem(i, 0, cell)
                 kind = {'zero': '人工不补', 'cap': '超库存额度', 'unknown': '无法评估',
-                        'budget': '有限超支', 'mandatory_holding': '必采持有不足'}.get(risk['kind'], risk['kind'])
+                        'budget': '有限超支', 'mandatory_holding': '必采持有不足',
+                        'product_upper': '人工突破库存上限'}.get(risk['kind'], risk['kind'])
                 data = (self.results[store]['store_name'] + ' / ' + risk.get('sku', '整店'), kind, risk['text'])
                 for column, text in enumerate(data, 1):
                     self.review.setItem(i, column, QTableWidgetItem(text))
+                if risk['kind']=='product_upper':
+                    self.review.setRowHeight(i,max(self.review.rowHeight(i),3*self.review.fontMetrics().height()+6))
         self.review_toggle.setVisible(bool(rows))
         self.review_toggle.setText(f'风险明细 {len(rows):,}' if rows else '风险明细')
         self.review_toggle.setChecked(bool(rows) and self.height() >= 620)
-        self.status(f'已核对 {len(value)} 家门店 · {len(rows):,} 项需处理。' if rows
+        count = sum(r['kind']=='product_upper' for _,r in rows)
+        hint = f' · {count:,} 项人工上限例外请逐项勾选' if count else ''
+        self.confirm_all.setText('确认其余例外' if count else '确认本次全部例外')
+        self.status(f'已核对 {len(value)} 家门店 · {len(rows):,} 项需处理{hint}。' if rows
                     else f'已核对 {len(value)} 家门店，可以应用最终数量。')
         self.risk_checked()
 
@@ -982,7 +1010,7 @@ class FinalListDialog(AsyncDialog):
         with QSignalBlocker(self.review):
             for i in range(self.review.rowCount()):
                 cell = self.review.item(i, 0)
-                if cell.data(Qt.ItemDataRole.UserRole):
+                if cell.data(Qt.ItemDataRole.UserRole) and (not on or cell.data(Qt.ItemDataRole.UserRole+1)!='product_upper'):
                     cell.setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
         self.risk_checked()
 

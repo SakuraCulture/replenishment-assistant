@@ -6,6 +6,7 @@ from coverage_metrics import DEFINITIONS, forecast_daily
 from mandatory_holding import gap as mandatory_gap
 import preissue
 import product_holding as holding_policy
+import product_stock_limits as stock_limits
 import result_semantics as sem
 
 
@@ -23,6 +24,7 @@ GROUPS = {
     'pack_over': '箱规导致深度超标',
     'must_gap': '必采持有不足',
     **holding_policy.GROUPS,
+    **stock_limits.GROUPS,
     'new': '新品',
     'edited': '已人工调整',
     'checked': '已勾选商品',
@@ -178,6 +180,12 @@ def decision(basis, row, quantity, edit, blocked, invalid=''):
             if edit and shortage and basis.automatic is not None and q is not None and q < basis.automatic:
                 why = '本次调整后，指定商品最低持有量目标未满足'
             risks.append(why or '指定商品最低持有量待核')
+    if cap := row.get('_product_limit'):
+        flags.update(stock_limits.flags(row, quantity))
+        if cap['problem']:
+            risks.append(cap['problem'])
+        elif 'product_limit_manual' in flags:
+            risks.append(stock_limits.value(row,'reason',quantity))
     if basis.center and row.get('_must_sell') and not row.get('_mandatory_holding'):
         risks.append('必采最低持有依据未留存')
     if basis.fresh:

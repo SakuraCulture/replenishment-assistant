@@ -7,8 +7,9 @@ from PySide6.QtWidgets import QCheckBox, QDateEdit, QDialog, QFormLayout, QLineE
 from configuration_ui import Board, fit_dialog, heading
 from daily_desk import Brief, row
 from policy_editor_ui import Picker as StoreList
+from product_bounds_ui import FIELDS, batch_bounds, display, edit_value
 from product_catalog_filters import combo, fill
-from product_catalog_picker import EditableRows, Picker, amount_dialog, configure_edits
+from product_catalog_picker import EditableRows, Picker, configure_edits
 from product_catalog_ui import Pager
 from ui_controls import button, label
 
@@ -53,10 +54,11 @@ class Effective(QWidget):
         self.name.setMaxLength(100)
         self.name.setPlaceholderText('留空使用原名称或由系统生成')
         form.addRow('策略名称（可选）', self.name)
-        self.overlay = QCheckBox('新增临时覆盖，保留原策略')
+        self.overlay = QCheckBox('新增临时策略，保留原策略')
         self.overlay.setVisible(overlay)
         if overlay:
             form.addRow(self.overlay)
+            form.addRow(Brief('重叠上限取小。需要临时放宽时，将原上限和恢复上限按互不重叠的日期段维护，再添加临时上限。'))
         self.has_overlay = overlay
         self.extras.hide()
         self.mode.currentIndexChanged.connect(self.show_dates)
@@ -93,7 +95,7 @@ class Effective(QWidget):
         mode = self.mode.currentData()
         overlay = self.has_overlay and self.overlay.isChecked()
         if overlay and mode not in ('end','range'):
-            raise ValueError('新增临时覆盖需指定截止日期')
+            raise ValueError('新增临时策略需指定截止日期')
         out = {}
         if mode != AUTO:
             out['start'] = self.start.date().toString('yyyy-MM-dd') if mode in ('start','range') else self.day
@@ -158,16 +160,22 @@ class CombinationRows(Sequence):
 
 def special_requests(stores, products, mode, values, default, rules, reason, overlay, progress, cancel):
     from runtime_support import checkpoint
-    from product_catalog_picker import valid_amount
+    from product_strategies import has_bounds
+    if not isinstance(default, dict):
+        default = {'minimum': default} if default else {}
     rows = []
     for idx, (store, sku) in enumerate(CombinationRows(stores, products)):
         if idx % 256 == 0:
             checkpoint(cancel)
         key = {'store':store, 'sku':sku, 'pair':(store,sku)}.get(mode)
-        minimum = values.get(key, default)
-        if not minimum or not valid_amount(minimum):
-            raise ValueError(f'请输入有效的最低持有量 · {store} / {sku}')
-        request = {'store':store, 'sku':sku, 'minimum':minimum, 'reason':reason, **rules}
+        specific = values.get(key, {})
+        if not isinstance(specific, dict):
+            specific = {'minimum': specific}
+        quantities = {**default, **specific}
+        edits = {field:edit_value(quantities[field], title) for field,title in FIELDS if quantities.get(field)}
+        if not edits or (overlay and not has_bounds(edits)):
+            raise ValueError(f'请明确本组合要设置或清除的库存限制 · {store} / {sku}')
+        request = {'store':store, 'sku':sku, **edits, 'reason':reason, **rules}
         if not overlay:
             request['import_match'] = '自动'
         rows.append(request)
@@ -197,15 +205,20 @@ class SpecialEditor(QDialog):
         self.reason.setPlaceholderText('经营原因')
         self.default = QLineEdit()
         self.default.setPlaceholderText('统一下限')
+        self.default_maximum = QLineEdit()
+        self.default_maximum.setPlaceholderText('统一上限')
+        self.default_maximum.setObjectName('productSpecialMaximum')
         self.mode = combo((('统一设量','uniform'),('按门店设量','store'),('按商品设量','sku'),('逐组合独立设量','pair')))
         self.mode.currentIndexChanged.connect(self.render)
-        layout.addLayout(row(self.mode, self.default, self.reason, button('批量设量', self.uniform)))
+        layout.addLayout(row(self.mode, self.default, self.default_maximum, self.reason, button('批量设置上下限', self.uniform)))
+        layout.addWidget(Brief('逐项留空沿用统一设置。统一设置留空保留原值，输入「清除」移除该项限制。'))
         self.period = Effective(owner.day, preserve=True, overlay=True)
         layout.addWidget(self.period)
-        columns = (('name','指定门店／商品',300),('unit','库存单位',114),('amount','指定下限',128))
+        columns = (('name','指定门店／商品',300),('unit','库存单位',114),('amount','指定下限',128),
+                   ('maximum','指定上限',128))
         self.board = Board(self,'productSpecial','专项设量',columns,selectable=False,model_factory=EditableRows)
-        configure_edits(self.board, 2)
-        self.board.model.edited.connect(self.changed)
+        configure_edits(self.board, 2, 3)
+        self.board.model.field_edited.connect(self.changed)
         layout.addWidget(self.board, 1)
         self.pages = Pager()
         self.pages.moved.connect(self.render)
@@ -231,20 +244,31 @@ class SpecialEditor(QDialog):
     def import_book(self):
         self.owner.perform(self.owner.import_book)
 
-    def changed(self, key, value):
+    def changed(self, key, column, value):
         group = self.values[self.mode.currentData()]
+        field = FIELDS[column-2][0]
+        edits = group.setdefault(key, {})
         if value:
-            group[key] = value
+            edits[field] = value
         else:
-            group.pop(key,None)
+            edits.pop(field, None)
+        if not edits:
+            group.pop(key, None)
+
+    def defaults(self):
+        return {'minimum':self.default.text().strip(), 'maximum':self.default_maximum.text().strip()}
 
     def uniform(self):
-        if (value := amount_dialog(self)) is not None:
-            mode = self.mode.currentData()
-            self.default.setText(value)
-            if mode in self.values:
-                self.values[mode].clear()
-            self.render()
+        count = len(CombinationRows(self.stores,self.products))
+        changes = batch_bounds(self, count)
+        if not changes:
+            return
+        for field, editor in (('minimum',self.default), ('maximum',self.default_maximum)):
+            if field in changes:
+                editor.setText(display(changes[field]))
+                for edits in self.values.get(self.mode.currentData(), {}).values():
+                    edits.pop(field, None)
+        self.render()
 
     def render(self, *_):
         scope = CombinationRows(self.stores,self.products)
@@ -260,7 +284,9 @@ class SpecialEditor(QDialog):
             info = catalog.products.get(sku) if catalog and sku else None
             name = ' / '.join(filter(None, (self.owner.stores.get(store, {}).get('name',store),
                                             info.name if info else sku)))
-            rows.append((key, (name, (info.unit or '待核') if info else '', self.values.get(mode, {}).get(key, ''))))
+            edits = self.values.get(mode, {}).get(key, {})
+            rows.append((key, (name, (info.unit or '待核') if info else '',
+                               edits.get('minimum', ''), edits.get('maximum', ''))))
         self.board.model.editable = {key for key,_ in rows}
         self.board.replace(rows)
         self.confirm.setEnabled(bool(scope))

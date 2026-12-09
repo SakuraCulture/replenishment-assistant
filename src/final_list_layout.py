@@ -11,22 +11,25 @@ from PySide6.QtWidgets import (
 
 from final_list_insights import COVERAGE_HELP, GROUP_HELP, GROUPS, number_text
 from product_holding import FINAL_COLUMNS, evidence as product_evidence
+from product_stock_limits import AUDIT_FIELDS as LIMIT_COLUMNS, exception_text, manual_excess
 from table_readability import fit_window, full_row, install
 from ui_controls import button, label
 
 
+LIMIT_START = 32 + len(FINAL_COLUMNS)
+LIMIT_FIELDS = tuple(range(LIMIT_START, LIMIT_START+len(LIMIT_COLUMNS)))
 COLUMN_ORDER = (0, 4, 1, 2, 3, 28, 30, 29, 18, 19, 20, 5, 6, 21, 22, 7, 31, 23, 8, 9, 10, 11, 12,
-                15, 24, 25, 26, 27, 14, 13, 16, 17, *range(32,32+len(FINAL_COLUMNS)))
+                15, 24, 25, 26, 27, 14, 13, 16, 17, 33, *LIMIT_FIELDS, *(column for column in range(32,LIMIT_START) if column != 33))
 COLUMN_WIDTHS = (47, 99, 66, 130, 168, 68, 50, 82, 73, 86, 76, 100, 100, 175, 265, 92, 90,
                  110, 64, 64, 85, 103, 103, 85, 96, 96, 96, 95, 130, 87, 115, 88,
-                 *(width for _, _, width in FINAL_COLUMNS))
+                 *(width for _, _, width in (*FINAL_COLUMNS,*LIMIT_COLUMNS)))
 BASE_COLUMNS = frozenset((0, 4, 9))
 VIEWS = {
     '常规补货': (1, 2, 19, 5, 6, 7, 8, 15),
     '库存深度': (1, 2, 20, 5, 6, 21, 22, 8, 12, 15),
     '资金治理': (1, 2, 23, 24, 25, 11, 26, 27),
     '风险核对': (1, 2, 5, 21, 22, 15, 7, 29, 14, 13),
-    '商品经营策略': (1, 2, 31, *range(32,32+len(FINAL_COLUMNS))),
+    '商品经营策略': (1, 2, 31, *range(32,LIMIT_START), *LIMIT_FIELDS),
     '全部字段': tuple(range(len(COLUMN_WIDTHS))),
 }
 
@@ -484,6 +487,10 @@ def assemble(dialog, delegate):
     money_layout.addWidget(d.money_table, 1)
     money_layout.addWidget(button('返回工作台', d.money_dialog.accept))
     install(d.review)
+    d.review.setColumnWidth(0,70)
+    d.review.setColumnWidth(1,174)
+    d.review.setColumnWidth(2,145)
+    d.review.horizontalHeader().setStretchLastSection(True)
     install(d.money_table)
     fit_window(d.money_dialog, 1060, 530)
 
@@ -575,9 +582,16 @@ def detail_html(model, index):
     original = model.money.rows[model.key(index)]
     body += section('模型决策', (('自动安排', model.automatic(index)), ('首要依据', sem.explanation(original) or '未留存'),
                                    ('净需求', original.get('AQ')), ('取整前保护目标', sem.pre_round_target(original))))
-    if row.get('_product_holding'):
+    if row.get('_product_holding') or row.get('_product_limit'):
         facts = [(title, amount+' '+unit) for title, amount, unit, _ in product_evidence(row)]
-        facts.append(('本次拟签发策略结论', model.column_value(index, 32+len(FINAL_COLUMNS)-1) or '目标已覆盖'))
+        if row.get('_product_holding'):
+            facts.append(('本次保障结论', model.column_value(index, LIMIT_START-1) or '目标已覆盖'))
+        if row.get('_product_limit'):
+            facts.extend((('本次拟签发后的库存位置',model.column_value(index,LIMIT_FIELDS[-2])),
+                          ('本次上限结论',model.column_value(index,LIMIT_FIELDS[-1]) or '在有效范围内')))
+            proof = manual_excess(row,model.qty(index))
+            if proof and not proof['problem']:
+                facts.append(('人工上限例外明细',exception_text(proof)))
         body += section('商品经营策略', facts)
     body += section('人工调整', (
         ('拟签发数量', model.qty(index)), ('较自动差额', model.column_value(index, 10)),

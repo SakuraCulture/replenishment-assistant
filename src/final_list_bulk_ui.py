@@ -120,6 +120,12 @@ def plan(model, indices, mode, amount, reason, rounding='nearest', *, allow_skip
             if model.blocks[i]:
                 raise ValueError(model.blocks[i])
             raw, next_qty, problem = adjusted(row, before_number, mode, amount, rounding)
+            if row.get('_product_limit'):
+                from product_stock_limits import cap_quantity
+                legal = cap_quantity(row,next_qty)
+                if legal < preissue.decimal(next_qty):
+                    next_qty = preissue.quantity(legal,row['BD'])
+                    problem = '按指定最高持有量及箱规调整'
             guard_new(model.results[store], row, 'manual', next_qty)
             old = model.edits[store].get(sku, {})
             if model.lists[store].get(old.get('list_revision'), {}).get('kind') == 'new':
@@ -143,6 +149,7 @@ def plan(model, indices, mode, amount, reason, rounding='nearest', *, allow_skip
                     'warehouse': warehouse, 'sequence': sequence, 'edited_at': now,
                     'batch_adjustment': {'mode': mode, 'theoretical': str(raw)},
                 }
+                updates[store][sku].pop('stock_limit_override',None)
                 sequence += 1
                 changed_keys.append((store, sku))
                 changed_rows.setdefault(store, []).append(position)

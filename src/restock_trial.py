@@ -30,6 +30,8 @@ def prepare(loaded, jobs, current, bases, drafts, configs, profile, day, progres
         selections=auto.get('new_products',{}).get('selection',{}) if after['new_stocking'] else {}
         if after['new_stocking'] and not (auto.get('new_products') and not auto['new_products'].get('automatic')):
             automatic=copy.deepcopy(base);new_products.seed_monthly(automatic,settings.get('monthly_first_fill'),cancel,budget=settings.get('budget'))
+            from product_stock_limits import limit_candidates
+            limit_candidates(automatic,cancel=cancel)
             if automatic.get('budget',{}).get('enabled'):
                 import allocation
                 automatic['budget']=allocation.apply(automatic['rows'],automatic['budget']['limit'],lambda:checkpoint(cancel))

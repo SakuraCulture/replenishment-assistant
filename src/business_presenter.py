@@ -27,7 +27,7 @@ NAMES = {
     'CV':'阶段波动诊断','_category':'商品分类','_source':'资料匹配结果',
     '_meta':'来源与校验','_audit':'一箱例外依据','_inbound_cap':'在途保底限制',
     '_preissue':'签发前调整','_budget_overrun':'预算末尾补足','_new_requested':'新品首铺申请量',
-    '_mandatory_holding':'必采最低持有依据','_product_holding':'指定商品最低持有量依据',
+    '_mandatory_holding':'必采最低持有依据','_product_holding':'指定商品最低持有量依据','_product_limit':'指定商品最高持有量依据',
     'effective_settings':'实际设置','parameter_config':'参数配置','parameters':'模型参数',
     'weight_profiles':'分类权重','profile_parameters':'分类超参','category_profiles':'分类映射',
     'warehouses':'仓周期','exception':'一箱例外','budget':'门店预算','supply_route':'供货设置',
@@ -179,6 +179,11 @@ def quantity_stages(d,final_label='最终签发量'):
              '原自动安排加上可由归属仓供应的增量。'+explain(d)),
             ('商品策略预算后安排', floor.get('automatic'), '仅使用原安排后的可用预算'),
         ]
+    if cap := d.get('_product_limit'):
+        stages[2:2] = [
+            ('库存上限处理前候选', cap.get('candidate_before'), '按当时留存的候选数量'),
+            ('库存上限处理后候选', cap.get('candidate'), cap.get('reason') or '按门店商品控制新增量'),
+        ]
     return stages
 
 
@@ -265,7 +270,7 @@ def historical(repo,order,scope,sku,cancel=None,*,selected=None):
                  ['核心理由',normal_exports.decision(d),'','详见数量形成过程']]
         a=d.get('_preissue')
         if a:rows += [['人工 / 清单调整',value_text(a.get('delta')),str(d.get('G') or '库存单位'),a.get('reason','')]]
-        if d.get('_product_holding'):
+        if d.get('_product_holding') or d.get('_product_limit'):
             from product_holding import evidence
             rows += evidence(d)
         rows += [field_row(d,k,'当时快照') for k in ('J','K','L','AG','AH','BD')]

@@ -356,7 +356,7 @@ def explanation(d, *, signed=False):
         if text==d.get('BM') and not issue_text(d):
             text=d.get('_qualification_reason','')
         text=' · '.join(filter(None,(labels,basis,text)))
-    if d.get('_product_holding'):
+    if d.get('_product_holding') or d.get('_product_limit'):
         from product_holding import explain
         if text == d.get('BM') and not issue_text(d):
             text = ' · '.join(filter(None, ('原模型建议 '+fmt(d.get('AS')), d.get('_qualification_reason'))))

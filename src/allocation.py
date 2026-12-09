@@ -35,7 +35,11 @@ def apply(rows,budget,checkpoint=lambda:None,*,allow_overrun=True,reserved=0):
         except ValueError as exc:raise ValueError('预算前建议不符合最小出库单位，不能安全分配：'+str(d.get('E'))+'；'+str(exc)) from exc
         floor=d.get('_mandatory_holding',{})
         minimum=pack_count(floor['required_quantity'],step) if floor.get('state')=='已核验' and d.get('_must_sell') else 0
-        if minimum>packs:raise ValueError('必采候选量低于最低持有需求：'+str(d.get('E')))
+        if minimum>packs:
+            cap=d.get('_product_limit')
+            if not cap or packs!=pack_count(cap['legal'],step):
+                raise ValueError('必采候选量低于最低持有需求：'+str(d.get('E')))
+            minimum=packs
         valid.append({'i':i,'step':dec(step),'price':dec(price),'cost':dec(step)*dec(price),'packs':int(packs),'minimum':minimum,'bought':0})
     def key(x):
         d=rows[x['i']];held=dec(stock(d))+x['step']*x['bought'];r=rate(d)

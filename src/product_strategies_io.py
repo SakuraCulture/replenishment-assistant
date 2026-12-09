@@ -18,7 +18,7 @@ COLUMNS = (
     ('门店编码', 'store'), ('商品编码', 'sku'), ('商品名称', 'product'),
     ('最低持有量', 'minimum'), ('生效日期', 'start'), ('失效日期', 'end'),
     ('经营原因', 'reason'), ('库存单位', 'unit'), ('策略名称', 'name'),
-    ('策略编号', 'id'), ('版本', 'revision'), ('操作', 'operation'),
+    ('策略编号', 'id'), ('版本', 'revision'), ('操作', 'operation'), ('最高持有量', 'maximum'),
 )
 REQUIRED = {'门店编码', '商品编码'}
 LONG = '长期有效'
@@ -39,9 +39,10 @@ def scan(path, progress=lambda _: None, cancel=None):
         sheet.reset_dimensions()
         rows = sheet.iter_rows()
         headings = [text(c.value) for c in next(rows, ())]
-        recognized = dict(COLUMNS)
-        keys = [title for title in headings if title in recognized]
-        if len(keys) != len(set(keys)) or not REQUIRED <= set(keys):
+        recognized = {**dict(COLUMNS), '截止日期':'end'}
+        keys = [recognized[title] for title in headings if title in recognized]
+        required = {recognized[title] for title in REQUIRED}
+        if len(keys) != len(set(keys)) or not required <= set(keys):
             raise ValueError('维护表缺少必填列或表头重复，请下载维护模板')
         for number, row in enumerate(rows, 2):
             checkpoint(cancel)
@@ -69,6 +70,9 @@ def scan(path, progress=lambda _: None, cancel=None):
                     values.update(id=ident, expected=int(version))
                 elif operation != '新增':
                     values['import_match'] = operation or '自动'
+                for side in ('minimum','maximum'):
+                    if values.get(side) == '清除':
+                        values[side] = None
                 if 'start' in values:
                     values['start'] = end_date(values['start'])
                 if 'end' in values:
@@ -84,8 +88,8 @@ def scan(path, progress=lambda _: None, cancel=None):
 
 def row_of(policy, day):
     keys = ('store', 'sku', 'product', 'minimum', 'start', 'end', 'reason', 'unit', 'name', 'id', 'revision')
-    return [*(policy[key] if key != 'end' else policy[key] or LONG for key in keys),
-            '启用' if policy['enabled'] else '停用', status(policy, day),
+    return [*(policy.get(key) if key != 'end' else policy[key] or LONG for key in keys),
+            '启用' if policy['enabled'] else '停用', policy.get('maximum'), status(policy, day),
             policy['operator'], policy['created'], policy['saved']]
 
 
@@ -100,18 +104,19 @@ def export(path, mode, rows, day, progress=lambda _: None, cancel=None):
                 write_table(book, SHEET, tuple(title for title, _ in COLUMNS), ())
                 write_table(book, '填写说明', ('字段', '规则'), (
                     ('目标口径', '使用补货计算库存单位。最小出库单位由实际供货仓规则决定。'),
-                    ('新建', '使用已有门店编码和商品编码。数量和经营原因必填，空白生效日使用当前业务日期。编码列使用文本格式。'),
+                    ('新建', '使用已有门店编码和商品编码。库存上下限至少填写一侧，经营原因必填，空白生效日使用当前业务日期。编码列使用文本格式。'),
                     ('库存单位', '单位只采用目录中已核对的库存单位。单位待核时请先核对资料。'),
                     ('有效期', '使用 YYYY-MM-DD，失效日包含当天。新建留空失效日表示长期有效。'),
-                    ('更新', '优先使用策略编号及版本。留空编号可匹配唯一长期策略（或明确的起止区间），多条命中需核对。填 0 表示下限为 0。'),
+                    ('更新', '优先使用策略编号及版本。留空编号可匹配唯一长期策略（或明确的起止区间），多条命中需核对。空白保留原值。数值 0 按实际记录，最高持有量为 0 时停止新增自动补货。'),
                     ('明确新增', '操作列填写「新增」可创建新的策略。预览会展示与旧记录的重叠。'),
+                    ('清除限制', '需要清除的数量列填写「清除」。两侧同时清除时在两列分别填写。'),
                     ('改为长期', '在失效日期列填写「长期有效」。'),
                     ('停用 / 恢复', '保留策略编号和版本，在操作列填写「停用」或「启用」。'),
-                    ('预览', '同店同商品有多条有效下限时取最大值，导入预览显示重叠。'),
+                    ('预览', '同店同商品有效下限取最大值，有效上限取最小值。重叠期间存在上下限冲突时阻止保存。'),
                 ))
             elif mode == 'effective':
-                write_table(book, '有效下限', ('业务日期','门店编码','商品编码','商品名称','库存单位',
-                            '有效最低持有量','命中策略及版本'), rows, cancel=cancel, row_count=len(rows))
+                write_table(book, '有效上下限', ('业务日期','门店','门店编码','商品编码','商品名称',
+                            '有效最低持有量','有效最高持有量','库存单位','命中策略及版本'), rows, cancel=cancel, row_count=len(rows))
             elif mode == 'errors':
                 write_table(book, '失败记录', ('原表行','门店编码','商品编码','待处理原因'),
                             ((x['line'], x['store'], x['sku'], x['reason']) for x in rows), cancel=cancel, row_count=len(rows))

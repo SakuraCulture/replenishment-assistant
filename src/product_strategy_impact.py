@@ -2,6 +2,7 @@
 from decimal import Decimal
 
 from product_holding import evaluate
+from product_stock_limits import facts, packed_limit
 from result_semantics import numeric
 from runtime_support import checkpoint
 
@@ -41,6 +42,21 @@ def impact_row(row, related, pair, day, identity):
     return new['floor_gap'], str(extra), f'{cost:,.2f}', limit
 
 
+def upper_impact(row, related, pair, identity):
+    upper = pair.get('upper_after')
+    if upper is None:
+        return ('—','—','—','—','—','有效上限未设置')
+    basis = facts((row,), [{**related[0], 'minimum':pair['after'],'maximum':upper}],identity or '')
+    if reason := basis['problem']:
+        return ('—','—','—','—','—',reason)
+    position = Decimal(str(basis['position']))
+    excess = max(Decimal(0),position-Decimal(str(upper)))
+    legal,box_reason = packed_limit(basis['room'],row)
+    price = row.get('V')
+    value = f'{excess*Decimal(str(price)):,.2f}' if numeric(price) and price>0 else '—'
+    return (basis['position'],str(excess),basis['room'],legal,value,box_reason or '按库存位置估算')
+
+
 def preview(proposal, job_day, results, progress, cancel):
     pairs = proposal['pairs']
     day = proposal['day']
@@ -51,10 +67,10 @@ def preview(proposal, job_day, results, progress, cancel):
     rows = []
     wanted = {}
     for pair in pairs:
-        if pair['before'] != pair['after']:
+        if pair['before'] != pair['after'] or pair['upper_before'] != pair['upper_after']:
             wanted.setdefault(pair['store'], {})[pair['sku']] = pair
     if not wanted:
-        return [('—','—','—','—','—','—','—','当前业务日的有效下限无变化。')]
+        return [('—',)*13+('当前业务日的有效库存区间无变化。',)]
     progress('复用当前留存作业的库存、有效在途及计算依据')
     for store, products in wanted.items():
         checkpoint(cancel)
@@ -70,8 +86,12 @@ def preview(proposal, job_day, results, progress, cancel):
         for sku,pair in products.items():
             row = saved.get(sku)
             revision = (row or {}).get('_meta',{}).get('product_revision')
-            estimate = impact_row(row, related.get((store,sku)), pair, day,
-                                  result.get('product_holding_identity',{}).get(sku)) if row and revision else None
-            rows.append((store,sku,date or '—',revision or '—',*(estimate or (
-                '—','—','—','暂不可计算 · 缺少可核对的库存、在途、价格或模型依据'))))
+            source = related[store,sku]
+            identity = result.get('product_holding_identity',{}).get(sku) if result else None
+            has_floor = pair['before'] is not None or pair['after'] is not None
+            floor = impact_row(row,source,pair,day,identity) if row and revision and has_floor else None
+            upper = upper_impact(row,source,pair,identity) if row and revision else None
+            rows.append((store,sku,date or '—',revision or '—',
+                         *(floor or ('—','—','—','缺少保障估算依据' if has_floor else '')),
+                         *(upper or ('—','—','—','—','—','暂不可计算 · 缺少可核对的库存或在途依据'))))
     return rows

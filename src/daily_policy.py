@@ -65,6 +65,8 @@ def restore(result):
         if link and 'before' in link:
             for k in FIELDS:d.pop(k,None)
             d.update(link['before'])
+        if link and 'stock_limit_before' in link:
+            d['_product_limit'] = link['stock_limit_before']
     result['budget']=state['original_budget']
     result['summary']=sem.summarize(result['rows'])
 
@@ -151,6 +153,17 @@ def apply(result, cancel=None):
         if top.get('strict') and not top.get('round_up') and wanted>goal:
             issue(top,'整箱超过批准量，暂不追加')
             continue
+        cap=d.get('_product_limit')
+        if cap and wanted>dec(cap['legal']):
+            from product_stock_limits import update_theory
+            wanted_before=wanted
+            wanted=dec(cap['legal'])
+            info['stock_limit_before']=cap
+            d['_product_limit']=cap={**cap,'later_cut':float(wanted_before-wanted)}
+            update_theory(d,top['goal'])
+            issue(top,cap['reason'])
+            if wanted<=daily:
+                continue
         extra=wanted-base
         if limits:
             room=max(Decimal(0),dec(budget['limit'])-spent-added)

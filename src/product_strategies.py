@@ -14,7 +14,7 @@ from work_repository import Conflict, dumps, loads, now, read_connection, today
 from workbench_writer import transaction
 
 TABLE = 'product_holding_policies'
-FIELDS = ('name', 'store', 'sku', 'product', 'unit', 'minimum', 'start', 'end', 'reason', 'enabled')
+FIELDS = ('name', 'store', 'sku', 'product', 'unit', 'minimum', 'maximum', 'start', 'end', 'reason', 'enabled')
 STATES = ('生效中', '待生效', '即将到期', '已到期', '已停用')
 SCHEMA = (
     f'''CREATE TABLE IF NOT EXISTS {TABLE}(
@@ -103,16 +103,52 @@ def grouped(policies):
     return pairs
 
 
+def has_bounds(row):
+    return row.get('minimum') is not None or row.get('maximum') is not None
+
+
+def range_for(entries):
+    lower = max((row['minimum'] for row in entries if row.get('minimum') is not None), default=None)
+    upper = min((row['maximum'] for row in entries if row.get('maximum') is not None), default=None)
+    return lower, upper
+
+
+def active_range(rows, day):
+    entries = [row for row in rows if has_bounds(row) and status(row, day) == '生效中']
+    return range_for(entries)
+
+
 def active_max(rows, day):
-    applicable = [row for row in rows if status(row, day) == '生效中']
+    applicable = [row for row in rows if has_bounds(row) and status(row, day) == '生效中']
     if len({row['unit'] for row in applicable}) > 1:
         return '单位待核'
-    return max((row['minimum'] for row in applicable), default=None)
+    return range_for(applicable)[0]
+
+
+def conflicted(lower, upper):
+    return lower is not None and upper is not None and lower > upper
+
+
+def nature(lower, upper):
+    if conflicted(lower, upper):
+        return '策略冲突'
+    if upper == 0:
+        return '停止新增补货'
+    if lower is not None and upper is not None:
+        return '固定目标' if lower == upper else '区间控制'
+    if upper is not None:
+        return '库存限制'
+    return '库存保障' if lower is not None else '模型自主'
+
+
+def range_text(lower, upper):
+    show = lambda value: '未设置' if value is None else str(value)
+    return f'{show(lower)} / {show(upper)}'
 
 
 def effective_rows(policies, day):
-    return [(store, sku, active_max(rows, day), rows)
-            for (store, sku), rows in grouped(row for row in policies if status(row, day) == '生效中').items()]
+    active = (row for row in policies if has_bounds(row) and status(row, day) == '生效中')
+    return [(store, sku, active_range(rows, day), rows) for (store, sku), rows in grouped(active).items()]
 
 
 def synopsis(frozen, result=None):
@@ -121,15 +157,21 @@ def synopsis(frozen, result=None):
     result = result or {}
     pending = set(result.get('product_holding_identity', {}))
     pending.update(result.get('product_holding', {}).get('unmatched', {}))
+    counts = Counter()
     for sku, rules in items.items():
-        if len({p['unit'] for p in rules}) > 1:
+        low, high = range_for(rules)
+        counts.update({'floor':low is not None, 'ceiling':high is not None,
+                       'interval':low is not None and high is not None, 'stop':high==0,
+                       'conflict':conflicted(low,high)})
+        if len({p['unit'] for p in rules if has_bounds(p)}) > 1 or conflicted(low,high):
             pending.add(sku)
     for row in result.get('rows', ()):
-        audit = row.get('_product_holding')
-        if audit and ('待核' in audit.get('reason', '') or '库存单位' in audit.get('reason', '')):
+        audit = row.get('_product_holding') or {}
+        cap = row.get('_product_limit') or {}
+        if cap.get('problem') or '待核' in audit.get('reason', '') or '库存单位' in audit.get('reason', ''):
             pending.add(row['E'])
-    return {'stores': int(bool(records)), 'rules': len(records), 'products': len(items),
-            'skus': sorted(items), 'waiting': len(pending), 'versions': sorted({p['revision'] for p in records})}
+    return {'stores': int(bool(records)), 'rules':len(records), 'products':len(items), **counts,
+            'skus':sorted(items), 'waiting':len(pending), 'versions':sorted({p['revision'] for p in records})}
 
 
 def attach(db, jobs, day):
@@ -139,7 +181,7 @@ def attach(db, jobs, day):
         raise ValueError('缺少商品经营策略的作业日期')
     for settings in jobs.values():
         settings.pop('product_holding', None)
-    for (store, sku), rows in grouped(read(db, jobs, day)).items():
+    for (store, sku), rows in grouped(p for p in read(db, jobs, day) if has_bounds(p)).items():
         frozen = jobs[store].setdefault('product_holding', {'schema': 1, 'day': day, 'items': {}})
         frozen['items'][sku] = rows
 
@@ -154,7 +196,7 @@ def prepare_one(request, current, stores, products, day):
     normalized = {key: text(values.get(key)) for key in ('name', 'reason')}
     normalized.update(store=code(values.get('store')), sku=code(values.get('sku')))
     if not normalized['name']:
-        normalized['name'] = ('指定最低持有量 · '+normalized['sku'])[:100]
+        normalized['name'] = ('指定商品库存上下限 · '+normalized['sku'])[:100]
     if not normalized['reason'] or len(normalized['reason']) > 200 or len(normalized['name']) > 100:
         raise ValueError('请填写经营原因（1～200 字）；策略名称可留空，最多 100 字')
     normalized['enabled'] = values.get('enabled', True)
@@ -164,16 +206,20 @@ def prepare_one(request, current, stores, products, day):
                       end=end_date(values.get('end')))
     if not normalized['start'] or normalized['end'] and normalized['end'] < normalized['start']:
         raise ValueError('请填写有效的起止业务日期，截止日期需等于或晚于生效日期')
-    amount = decimal(values.get('minimum'), '最低持有量')
-    if amount < 0 or amount > 2**53-1:
-        raise ValueError('最低持有量须为可精确记录的非负库存数量')
-    normalized['minimum'] = scalar(amount)
+    for key, title in (('minimum','最低持有量'), ('maximum','最高持有量')):
+        raw = values.get(key)
+        amount = None if raw is None else decimal(raw, title)
+        if amount is not None and (amount < 0 or amount > 2**53-1):
+            raise ValueError(title+'须为可精确记录的非负库存数量')
+        normalized[key] = None if amount is None else scalar(amount)
+    if before is None and not has_bounds(normalized):
+        raise ValueError('请至少设置一侧库存限制')
     if before and any(normalized[key] != before[key] for key in ('store', 'sku')):
         raise ValueError('已保存的门店和商品身份固定，可复制策略后重新选定')
     store, sku = normalized['store'], normalized['sku']
     # An obsolete SKU can always be stopped, even after its catalog entry disappears.
     disabling = before and not normalized['enabled'] and all(
-        normalized[key] == before[key] for key in ('name', 'reason', 'start', 'end', 'minimum'))
+        normalized[key] == before.get(key) for key in ('name', 'reason', 'start', 'end', 'minimum', 'maximum'))
     if store not in stores and not disabling:
         raise ValueError('门店身份无效 · '+store)
     product = products.get(sku, {})
@@ -194,20 +240,43 @@ def prepare_one(request, current, stores, products, day):
     return before, normalized
 
 
+def after_end(day):
+    if day and day < '9999-12-31':
+        return (date.fromisoformat(day) + timedelta(days=1)).isoformat()
+    return None
+
+
+def boundaries(rows):
+    for row in rows:
+        if row['enabled'] and has_bounds(row):
+            yield row['start']
+            if until := after_end(row['end']):
+                yield until
+
+
 def transitions(before, after, day):
-    """Compare the effective floor on every affected date boundary."""
-    dates = {day}
-    for row in (*before, *after):
-        if row['enabled']:
-            dates.add(row['start'])
-            if row['end'] and row['end'] < '9999-12-31':
-                dates.add((date.fromisoformat(row['end']) + timedelta(days=1)).isoformat())
     changes = []
-    for moment in sorted(dates):
-        old, new = active_max(before, moment), active_max(after, moment)
+    for moment in sorted({day, *boundaries(before), *boundaries(after)}):
+        old, new = active_range(before, moment), active_range(after, moment)
         if old != new:
             changes.append((moment, old, new))
     return changes
+
+
+def conflicts_in(rows, edited=()):
+    active = [row for row in rows if row['enabled'] and has_bounds(row)]
+    edited = set(edited)
+    dates = sorted(set(boundaries(active)))
+    conflicts = []
+    for i, day in enumerate(dates):
+        members = [row for row in active if status(row, day) == '生效中']
+        lower, upper = range_for(members)
+        if not conflicted(lower, upper) or (edited and not any(id(row) in edited for row in members)):
+            continue
+        end = (date.fromisoformat(dates[i+1]) - timedelta(days=1)).isoformat() if i+1 < len(dates) else None
+        sources = [row for row in members if row.get('minimum')==lower or row.get('maximum')==upper]
+        conflicts.append({'start':day, 'end':end, 'lower':lower, 'upper':upper, 'sources':sources})
+    return conflicts
 
 
 def pair_version(rows):
@@ -253,7 +322,8 @@ def prepare(policies, requests, stores, products, day):
             before, value = prepare_one(request, current, stores, products, day)
             if before:
                 identifiers[before['id']] += 1
-            identity = (value['store'], value['sku'], value['name'].casefold(), value['start'], value['end'], value['enabled'])
+            identity = (value['store'], value['sku'], value['name'].casefold(), value['start'], value['end'],
+                        value['enabled'], value['minimum'], value['maximum'])
             keys[identity] += 1
             revisions.append((line, before, value, identity))
         except (TypeError, ValueError, OverflowError) as exc:
@@ -262,13 +332,13 @@ def prepare(policies, requests, stores, products, day):
         pair = value['store'], value['sku']
         duplicate = (identifiers[before['id']] > 1 if before else keys[identity] > 1)
         already = not before and any(
-            all(old[key] == value[key] for key in FIELDS) for old in by_pair.get(pair, ()))
+            all(old.get(key) == value.get(key) for key in FIELDS) for old in by_pair.get(pair, ()))
         if duplicate or already:
             notices.append({'line': line, 'store': pair[0], 'sku': pair[1],
                             'reason': '同一策略重复填写' if duplicate else '相同策略已保存，请从原策略进入编辑'})
             continue
         touched.add(pair)
-        if before is None or any(before[key] != value[key] for key in FIELDS):
+        if before is None or any(before.get(key) != value.get(key) for key in FIELDS):
             changes.append({'line': line, 'before': before, 'values': value})
     after = {key: list(by_pair[key]) for key in touched}
     for change in changes:
@@ -278,18 +348,34 @@ def prepare(policies, requests, stores, products, day):
             rows.remove(before)
         rows.append(value)
     rows = []
+    change_by_pair = defaultdict(list)
+    for change in changes:
+        value = change['values']
+        change_by_pair[value['store'],value['sku']].append(change)
     for store, sku in sorted(touched):
         pair = store, sku
         old, new = by_pair[pair], after[pair]
-        modified = [value for value in new if value not in old]
+        modified = [change['values'] for change in change_by_pair[pair]]
         conflicts = []
         for value in modified:
             if value['enabled']:
                 conflicts.extend(other for other in new if other is not value and other['enabled'] and overlap(value, other))
         cited = {d.get('id') or (d['name'], d['start'], d['end']): d for d in conflicts}
-        rows.append({'store': store, 'sku': sku, 'existing': old, 'overlap': list(cited.values()),
-                     'before': active_max(old, day), 'after': active_max(new, day),
-                     'effective_changes': transitions(old, new, day)})
+        enabled_changes = [id(value) for value in modified if value['enabled'] and has_bounds(value)]
+        problems = conflicts_in(new, enabled_changes) if enabled_changes else []
+        for issue in problems:
+            named = '、'.join(p['name'] + (f" V{p['revision']:03d}" if p.get('revision') else '（本次）')
+                             for p in issue['sources'])
+            reason = (f"库存上下限冲突 · 下限 {issue['lower']} > 上限 {issue['upper']} · "
+                      f"{issue['start']} 至 {issue['end'] or '长期'} · {named}。请返回调整对应策略或有效期。")
+            notices.append({'line':change_by_pair[pair][0]['line'], 'store':store,'sku':sku,'reason':reason})
+        low_before, high_before = active_range(old, day)
+        low_after, high_after = active_range(new, day)
+        timeline = transitions(old, new, day)
+        rows.append({'store':store, 'sku':sku, 'existing':old, 'overlap':list(cited.values()),
+                     'before':low_before, 'after':low_after, 'upper_before':high_before,'upper_after':high_after,
+                     'conflicts':problems, 'range_changes':timeline,
+                     'effective_changes':[(d,a[0],b[0]) for d,a,b in timeline if a[0]!=b[0]]})
     return {'day': day, 'requests': requests, 'notices': notices, 'changes': changes, 'pairs': rows}
 
 
@@ -305,7 +391,7 @@ class Repository:
         with closing(read_connection(self.path)) as db:
             if not exists(db):
                 return set()
-            sql = f'SELECT DISTINCT sku FROM {TABLE} WHERE enabled=1 AND starts<=? AND (ends IS NULL OR ends>=?)'
+            sql = f'SELECT DISTINCT sku FROM {TABLE} WHERE enabled=1 AND starts<=? AND (ends IS NULL OR ends>=?) AND (json_extract(payload, \'$.minimum\') IS NOT NULL OR json_extract(payload, \'$.maximum\') IS NOT NULL)'
             args = (day, day)
             if store is not None:
                 sql += ' AND store=?'

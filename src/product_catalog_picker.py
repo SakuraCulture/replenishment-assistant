@@ -14,14 +14,15 @@ from ui_controls import button, label
 
 class EditableRows(SelectionModel):
     edited = Signal(object, object)
+    field_edited = Signal(object, int, object)
 
     def __init__(self, headers, parent, selectable=True):
         super().__init__(headers, parent, selectable)
-        self.amount_column = -1
+        self.amount_columns = ()
         self.editable = set()
 
     def can_edit(self, index):
-        return index.isValid() and index.column() == self.amount_column and self.keys[index.row()] in self.editable
+        return index.isValid() and index.column() in self.amount_columns and self.keys[index.row()] in self.editable
 
     def flags(self, index):
         flags = super().flags(index)
@@ -42,6 +43,7 @@ class EditableRows(SelectionModel):
             self.rows[index.row()] = values
             self.dataChanged.emit(index, index, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole])
             self.edited.emit(key, value)
+            self.field_edited.emit(key, index.column(), value)
             return True
         return super().setData(index, value, role)
 
@@ -70,8 +72,8 @@ def valid_amount(value):
         return False
 
 
-def configure_edits(board, column):
-    board.model.amount_column = column
+def configure_edits(board, *columns):
+    board.model.amount_columns = columns
     board.table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked |
                                QAbstractItemView.EditTrigger.SelectedClicked |
                                QAbstractItemView.EditTrigger.EditKeyPressed)
@@ -145,7 +147,7 @@ class Picker(QDialog):
         if self.selection_amounts:
             self.selected_table.setColumnHidden(1, True)
             self.selected_table.setColumnHidden(5, True)
-            self.selection.amount_column = 4
+            self.selection.amount_columns = (4,)
             self.selection.edited.connect(self.change_amount)
             self.selected_table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked |
                                                 QAbstractItemView.EditTrigger.SelectedClicked |

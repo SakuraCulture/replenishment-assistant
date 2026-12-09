@@ -5,7 +5,7 @@ from time import monotonic
 
 from business_ui import run
 from product_holding import impact
-from product_strategies import Repository, effective_rows, synopsis
+from product_strategies import Repository, conflicted, effective_rows, range_for, synopsis
 from product_strategy_ui import VIEW_HEADERS, VIEW_WIDTHS, effective_table, readonly_rows, set_widths
 from runtime_support import Cancelled, checkpoint
 from scheduled_snapshots import head_for
@@ -30,7 +30,8 @@ def scopes(host, codes):
             for sku, rules in entry['items'].items():
                 item = catalog.products.get(sku)
                 units = {p['unit'] for p in rules}
-                waiting += (item is None or bool(item.identity_issue) or not item.unit or units!={item.unit})
+                waiting += (conflicted(*range_for(rules)) or item is None or bool(item.identity_issue)
+                            or not item.unit or units!={item.unit})
             records[code]['waiting'] = waiting
     host._product_holding_scope_cache = key, monotonic(), records
     return records
@@ -62,6 +63,12 @@ def store_status(host, code, current=None):
     return (current if current is not None else scopes(host, (code,))[code]), '准备采用'
 
 
+def counts_text(stats):
+    total = lambda key: sum(part.get(key,0) for part in stats)
+    return (f"下限 {total('floor'):,} · 上限 {total('ceiling'):,} · 区间 {total('interval'):,}"
+            f" · 停补 {total('stop'):,} · 冲突 {total('conflict'):,} · 待核 {total('waiting'):,}")
+
+
 def batch_text(host, codes):
     if not codes:
         return '待确定本批门店范围'
@@ -72,10 +79,9 @@ def batch_text(host, codes):
         total = sum(part['products'] for part in stats)
         unique = len({sku for part in stats for sku in part.get('skus', ())})
         coverage = f'{unique:,} 款 · ' if all('skus' in part for part in stats) else ''
-        pending = sum(part.get('waiting', 0) for part in stats)
         versions = sorted({v for part in stats for v in part['versions']})
         label = '、'.join(f'V{version:03d}' for version in versions)
-        return (f'涉及 {store_count:,} 家 · {coverage}{total:,} 个门店商品组合 · 已识别待核 {pending:,} 项'
+        return (f'涉及 {store_count:,} 家 · {coverage}{total:,} 个门店商品组合 · '+counts_text(stats)
                 + (' · ' + label if label else ''))
     except (OSError, ValueError, SqliteError) as exc:
         return '商品策略读取待核 · '+str(exc)
@@ -85,9 +91,7 @@ def store_text(host, code):
     try:
         data, source = store_status(host, code)
         versions = '、'.join(f'V{v:03d}' for v in data['versions'])
-        caption = f"{source} {data['rules']} 条 · {data['products']} 款"
-        if data.get('waiting'):
-            caption += f" · 待核 {data['waiting']} 款"
+        caption = f"{source} {data['rules']} 条 · {data['products']} 款 · "+counts_text([data])
         return caption + (' · '+versions if versions else '')
     except (OSError, ValueError, SqliteError) as exc:
         return '商品策略读取待核 · '+str(exc)
@@ -133,7 +137,7 @@ def open_batch(host, codes):
     facts = effective_table([(store,sku,minimum,matches) for _,store,sku,minimum,matches in records], host.states)
     rows = [(saved[0], *row) for saved, row in zip(records, facts)]
     readonly_rows(host, '本批生效商品经营策略', ('采用依据', *VIEW_HEADERS), rows,
-                  f'{day} · {len(codes)} 家门店 · {len(rows)} 个门店商品组合 · 逐组合取同日有效下限的最大值',
+                  f'{day} · {len(codes)} 家门店 · {len(rows)} 个门店商品组合 · 同日下限取最大值，上限取最小值',
                   (94, *VIEW_WIDTHS))
 
 
@@ -159,8 +163,9 @@ def caption(values):
     data = [x for x in values.values() if x]
     if not data:
         return '本批暂无商品经营策略结果'
-    return (f"命中 {sum(x['hits'] for x in data)} 个组合 · 理论追加 ¥{sum(x['extra_value'] for x in data):,.2f}"
-            f" · 自动追加 ¥{sum(x['arranged_value'] for x in data):,.2f} · 未满足／待核 {sum(x['unmet'] for x in data)} 项")
+    total = lambda field: sum(x.get(field,0) for x in data)
+    return (f"下限 {total('hits'):,} · 上限 {total('ceilings'):,} · 自动追加 ¥{total('arranged_value'):,.2f}"
+            f" · 理论限制货值 ¥{total('theoretical_cut_value'):,.2f} · 未满足／待核 {total('unmet'):,} 项")
 
 
 def show_impact(host, codes):
@@ -181,25 +186,56 @@ def show_impact(host, codes):
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QDialog, QPushButton, QVBoxLayout
     from business_ui import grid
-    from configuration_ui import fit_dialog
+    from configuration_ui import Tabs, fit_dialog
+    from daily_desk import Brief
     from fulfillment_widgets import Metrics
-    from ui_controls import label
     dialog = QDialog(host)
     dialog.setWindowTitle('商品经营策略影响摘要')
     dialog.setObjectName('productStrategyImpact')
     layout = QVBoxLayout(dialog)
-    cards = Metrics(('命中组合','提高库存目标','理论追加货值','自动追加货值','未满足／待核'), '本次已完成门店')
-    cards.set({'命中组合': overall['hits'], '提高库存目标': overall['raised'],
-               '理论追加货值': f"¥{overall['extra_value']:,.2f}", '自动追加货值': f"¥{overall['arranged_value']:,.2f}",
-               '未满足／待核': overall['unmet']})
-    layout.addWidget(cards)
-    layout.addWidget(label('自动追加取自预算安排记录。拟签发包含已应用的人工调整。跨商品数量按库存单位合计。', 'muted'))
-    headers = ('门店','命中组合','提高目标','额外需求组合','额外理论量','额外理论货值','自动追加量',
-               '自动追加货值','预算未满足货值','命中商品拟签发量','命中商品拟签发货值','未满足／待核','未满足原因')
-    table, _ = grid(dialog, headers, rows)
-    table.setObjectName('productStrategyImpactTable')
-    set_widths(table, (145,72,72,98,92,105,94,104,120,120,125,103,240))
-    layout.addWidget(table, 1)
+    def panel(kind, cards_data, note, fields, widths, values):
+        from PySide6.QtWidgets import QWidget
+        page = QWidget()
+        content = QVBoxLayout(page)
+        cards = Metrics(tuple(cards_data), '本次已完成门店')
+        cards.set(cards_data)
+        content.addWidget(cards)
+        content.addWidget(Brief(note))
+        table, _ = grid(page, fields, values)
+        table.setObjectName('productStrategyImpact'+kind)
+        set_widths(table, widths)
+        content.addWidget(table, 1)
+        return page
+
+    def guarantees():
+        return panel('Table', {'下限命中':overall['hits'], '提高库存目标':overall['raised'],
+                       '理论追加货值':f"¥{overall['extra_value']:,.2f}", '自动追加货值':f"¥{overall['arranged_value']:,.2f}",
+                       '未满足／待核':overall['unmet']},
+                     '自动追加取自实际预算安排。拟签发量包含已应用的人工调整。',
+                     ('门店','命中组合','提高目标','额外需求组合','额外理论量','额外理论货值','自动追加量',
+                      '自动追加货值','预算未满足货值','拟签发量','拟签发货值','未满足／待核','未满足原因'),
+                     (145,78,78,108,98,115,100,113,124,106,108,112,240), rows)
+
+    def limits():
+        columns = (('ceilings','命中上限'),('reduced','理论减量组合'),('theoretical_cut','理论需求减量'),
+                   ('theoretical_cut_value','理论减量货值'),('candidate_cut','可安排候选减量'),
+                   ('over','库存已超上限'),('carton','箱规阻断'),('stop','停止补货'),('conflicts','冲突'),
+                   ('capped_automatic','自动安排数量'),('capped_automatic_value','自动安排货值'),
+                   ('manual','人工超限组合'),('manual_delta','人工调整数量'),('manual_delta_value','人工调整货值'),
+                   ('capped_final','最终拟签发数'),('capped_final_value','最终拟签发货值'))
+        def amounts(value):
+            return [value.get(key,0) for key,_ in columns]
+        values = [('合计', *amounts(overall))] + [(host.states[code]['name'], *amounts(value))
+                                               for code,value in data.items() if value]
+        return panel('Limits', {'上限命中':overall['ceilings'], '理论减量组合':overall['reduced'],
+                                '库存已超上限':overall['over'], '箱规阻断':overall['carton'],
+                                '停止补货':overall['stop'], '人工超限':overall['manual']},
+                     '减量货值按当时基本售价估算。自动安排含箱规和预算。人工调整以自动数量为基准。数量按各商品库存单位合计。',
+                     ('门店',*(title for _,title in columns)), (145,*(116 for _ in columns)), values)
+
+    tabs = Tabs(dialog, (('库存保障',guarantees),('库存限制',limits)))
+    layout.addWidget(tabs, 1)
+    tabs.show_page('库存限制' if overall['ceilings'] else '库存保障')
     close = QPushButton('关闭')
     close.clicked.connect(dialog.reject)
     layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)

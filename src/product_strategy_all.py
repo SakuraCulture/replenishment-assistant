@@ -8,16 +8,18 @@ from product_catalog import Query
 from product_catalog_filters import Filters, combo, fill
 from product_catalog_tasks import LatestRead
 from product_catalog_ui import Pager, summary_row
+from product_bounds_ui import Bounds, TYPES, matches_kind
 from product_strategy_editor import Effective
 from product_strategy_scope import execution_issue, period
-from product_strategies import active_max, grouped, overlap, status
+from product_strategies import active_range, grouped, nature, overlap, range_text, status
 from runtime_support import checkpoint
 from ui_controls import button, label
 
 
 COLUMNS = (('check','选',34), ('name','商品名称',232), ('store','门店',160), ('minimum','指定下限',83),
-           ('effective','有效下限',86), ('unit','库存单位',75), ('period','有效期',180), ('status','策略状态',88),
-           ('issue','执行资料',120), ('reason','经营原因',150), ('policy','策略名称',150), ('sku','商品编码',116))
+           ('maximum','指定上限',83), ('effective','有效下限／上限',126), ('unit','库存单位',71),
+           ('period','有效期',158), ('status','策略状态',88), ('issue','执行资料',120), ('reason','经营原因',150),
+           ('policy','策略名称',150), ('sku','商品编码',116), ('nature','限制类型',114))
 
 
 def overlaps(group):
@@ -41,17 +43,17 @@ def read_all(repo, day, cancel):
     for index,(pair, entries) in enumerate(by_pair.items()):
         if index % 256 == 0:
             checkpoint(cancel)
-        records[pair] = active_max(entries,day)
+        records[pair] = active_range(entries,day)
         within.update(overlaps(entries))
     return {r['id']:r for r in rows},records,within
 
 
 def search_all(entries, within, effective, catalog, day, spec, controls, cancel):
-    store, state, group, period_type, reason, interval = controls
+    store, state, group, period_type, reason, interval, kind = controls
     keys = set(effective)
     if catalog and spec != Query():
         scope = {sku for code,sku in keys if not store or code==store}
-        configured = {sku for (code,sku),value in effective.items() if value is not None and (not store or code==store)}
+        configured = {sku for (code,sku),value in effective.items() if value != (None,None) and (not store or code==store)}
         products = set(catalog.query(spec, configured=configured, scope=scope, cancel=cancel))
     else:
         products = None
@@ -76,7 +78,9 @@ def search_all(entries, within, effective, catalog, day, spec, controls, cancel)
             continue
         if group=='issue' and item and not (item.issues or execution_issue(item,p)):
             continue
-        out.append(p['id'])
+        bounds = effective[p['store'],p['sku']] if kind == 'conflict' else (p.get('minimum'),p.get('maximum'))
+        if matches_kind(bounds, kind, execution_issue(item,p)):
+            out.append(p['id'])
     return out
 
 
@@ -109,16 +113,19 @@ class AllStrategies(QWidget):
         self.reason = QLineEdit()
         self.reason.setPlaceholderText('经营原因／策略名称')
         self.date_btn = button('有效期区间', self.date_filter)
-        layout.addLayout(row(self.store,self.state,self.period,self.date_btn,self.reason))
-        for control in (self.store,self.state,self.period):
+        self.bound_kind = combo(TYPES)
+        layout.addLayout(row(self.store,self.state,self.period,self.bound_kind,self.date_btn,self.reason))
+        for control in (self.store,self.state,self.period,self.bound_kind):
             control.currentIndexChanged.connect(self.queue)
         self.reason.textChanged.connect(self.queue)
         groups = (('all','全部策略'),('overlap','重叠策略'),('issue','资料待核'))
         self.board = Board(self,'allProductPolicies','全部策略清单',COLUMNS,groups,details=True,
                            selection_actions=[('勾选本页',lambda:self.check(self.pages.subset(self.visible))),
                                               ('勾选筛选结果',lambda:self.check(self.visible)),('清空选择',self.clear)])
-        if 'fields' not in self.board.pref:
-            self.board.set_fields(('name','store','minimum','effective','period','status'),save=False)
+        fields = self.board.pref.get('fields', ('name','store','minimum','maximum','effective','period','status'))
+        if 'minimum' in fields and 'maximum' not in fields:
+            fields = (*fields,'maximum')
+        self.board.set_fields(fields,save=False)
         self.board.grouped.connect(self.queue)
         self.board.focused.connect(self.summary)
         self.board.model.changed.connect(self.actions)
@@ -134,7 +141,7 @@ class AllStrategies(QWidget):
         export = menu_button('导出', [
             ('筛选策略', lambda:self.owner.perform(lambda:self.owner.export('filtered', self.rows()))),
             ('全部策略', lambda:self.owner.perform(lambda:self.owner.export('all', self.entries.values()))),
-            ('当前有效下限', lambda:self.owner.perform(lambda:self.effective_view(True))),
+            ('当前有效库存上下限', lambda:self.owner.perform(lambda:self.effective_view(True))),
         ])
         layout.addLayout(row(self.edit,self.stop,self.recover,self.hist,None,export))
         self.actions()
@@ -178,7 +185,8 @@ class AllStrategies(QWidget):
             return
         args = (self.entries, self.overlap_ids, self.effective, self.owner.manager.data, self.owner.day,
                 self.filters.query(), (self.store.currentData(), self.state.currentData(), self.board.group(),
-                                        self.period.currentData(), self.reason.text().strip().casefold(),self.time_window))
+                                        self.period.currentData(), self.reason.text().strip().casefold(),self.time_window,
+                                        self.bound_kind.currentData()))
         self.filter_loader.submit(lambda cancel:search_all(*args,cancel))
 
     def filtered(self, values, error):
@@ -197,9 +205,10 @@ class AllStrategies(QWidget):
             p = self.entries[ident]
             product = catalog.products.get(p['sku']) if catalog else None
             store = self.owner.stores.get(p['store'],{}).get('name',p['store'])
-            rows.append((ident, ('',product.name if product else p['product'],store,p['minimum'],
-                self.effective[p['store'],p['sku']],p['unit'],period(p),status(p,self.owner.day),
-                execution_issue(product,p) or '具备配置资料',p['reason'],p['name'],p['sku'])))
+            bounds = self.effective[p['store'],p['sku']]
+            rows.append((ident, ('',product.name if product else p['product'],store,p.get('minimum'),p.get('maximum'),
+                range_text(*bounds),p['unit'],period(p),status(p,self.owner.day),
+                execution_issue(product,p) or '具备配置资料',p['reason'],p['name'],p['sku'],nature(*bounds))))
         self.board.replace(rows)
 
     def date_filter(self):
@@ -231,6 +240,8 @@ class AllStrategies(QWidget):
         p = self.entries.get(self.board.current())
         fields = [] if p is None else [
             ('商品编码',p['sku']),('策略名称',p['name']),('库存单位',p['unit']),('适用门店',p['store']),
+            ('指定下限／上限',range_text(p.get('minimum'),p.get('maximum'))),
+            ('有效下限／上限',range_text(*self.effective[p['store'],p['sku']])),
             ('经营原因',p['reason']),('有效期',period(p)),('版本',f"V{p['revision']:03d}"),
             ('维护人',p['operator']),('更新时间',p['saved']),
             ('重叠策略','有' if p['id'] in self.overlap_ids else '无')]
@@ -271,10 +282,11 @@ class AllStrategies(QWidget):
         dialog.setWindowTitle('调整已选策略')
         layout = QVBoxLayout(dialog)
         layout.addWidget(label(f'所选 {len(rows):,} 条策略', 'consoleHeading'))
-        amount,reason = QLineEdit(),QLineEdit()
-        amount.setPlaceholderText('留空保留原数量')
+        bounds = Bounds(dialog)
+        layout.addWidget(bounds)
+        reason = QLineEdit()
         reason.setPlaceholderText('留空保留原理由')
-        layout.addLayout(row(label('最低持有量'),amount,label('经营原因'),reason))
+        layout.addLayout(row(label('经营原因'),reason))
         validity = Effective(self.owner.day,overlay=False)
         layout.addWidget(validity)
         layout.addLayout(row(None,button('核对差异',dialog.accept,True)))
@@ -282,8 +294,7 @@ class AllStrategies(QWidget):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         extra,_ = validity.values()
-        if amount.text().strip():
-            extra['minimum'] = amount.text().strip()
+        extra.update(bounds.values())
         if reason.text().strip():
             extra['reason'] = reason.text().strip()
         if extra:
@@ -309,4 +320,4 @@ class AllStrategies(QWidget):
         if export:
             self.owner.export('effective', [(self.owner.day,*r) for r in rows])
         else:
-            readonly_rows(self,'门店商品有效最低持有量',VIEW_HEADERS,rows,self.owner.day,VIEW_WIDTHS)
+            readonly_rows(self,'门店商品有效库存上下限',VIEW_HEADERS,rows,self.owner.day,VIEW_WIDTHS)
