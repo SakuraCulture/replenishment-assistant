@@ -78,8 +78,14 @@ class StoresPage:
         info.addWidget(self.view)
         info.addWidget(self.edit_one)
         info.addWidget(h.scene_scope_btn)
+        from product_holding_workbench import open_batch
+        self.product_status = Brief()
+        self.product_button = button('查看本店商品策略', lambda: open_batch(h, (tables.key(),)) if tables.key() else None)
+        info.addWidget(self.product_status)
+        info.addWidget(self.product_button)
         info.addStretch()
-        areas = Sections(desk, 'stores', middle, left=left, right=right, sizes=[166, 686, 290])
+        from daily_desk import scroll_pane
+        areas = Sections(desk, 'stores', middle, left=left, right=scroll_pane(right), sizes=[166, 686, 290])
         for control in areas.controls():
             main.itemAt(0).layout().addWidget(control)
         page.addWidget(areas, 1)
@@ -173,6 +179,9 @@ class StoresPage:
         code = h.store_table.key()
         entry = h.store_widgets.get(code)
         self.view.setEnabled(bool(entry))
+        self.product_button.setEnabled(bool(entry))
+        from product_holding_workbench import store_text
+        self.product_status.update_text(store_text(h, code) if entry else '待选择门店')
         self.edit_one.setEnabled(bool(entry) and not h.worker and not h.readonly)
         if not entry:
             self.name.setText('选择一行查看配置')

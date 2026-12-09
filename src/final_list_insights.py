@@ -5,6 +5,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from coverage_metrics import DEFINITIONS, forecast_daily
 from mandatory_holding import gap as mandatory_gap
 import preissue
+import product_holding as holding_policy
 import result_semantics as sem
 
 
@@ -21,6 +22,7 @@ GROUPS = {
     'high_value': '高货值补货商品',
     'pack_over': '箱规导致深度超标',
     'must_gap': '必采持有不足',
+    **holding_policy.GROUPS,
     'new': '新品',
     'edited': '已人工调整',
     'checked': '已勾选商品',
@@ -169,6 +171,13 @@ def decision(basis, row, quantity, edit, blocked, invalid=''):
     if mandatory_gap(row, quantity):
         flags.add('must_gap')
         risks.append('必采最低持有不足')
+    if row.get('_product_holding'):
+        flags.update(key for key in holding_policy.GROUPS if holding_policy.applies(row, key, quantity))
+        if 'product_holding_gap' in flags:
+            shortage, why = holding_policy.gap_info(row, quantity)
+            if edit and shortage and basis.automatic is not None and q is not None and q < basis.automatic:
+                why = '本次调整后，指定商品最低持有量目标未满足'
+            risks.append(why or '指定商品最低持有量待核')
     if basis.center and row.get('_must_sell') and not row.get('_mandatory_holding'):
         risks.append('必采最低持有依据未留存')
     if basis.fresh:

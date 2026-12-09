@@ -59,6 +59,9 @@ def product(row, focus):
     signed_amount = sem.order_amount(row)
     signed = sem.orderable(row)
     reason = decision(row)
+    if row.get('_product_holding'):
+        from product_holding import explain
+        reason = ' · '.join(filter(None, (explain(row), reason)))
     qualification = row.get('_qualification_reason')
     qualified = known(row, 'BI') if qualification not in ('周转待核', '计算异常待核') else None
     turnaround, threshold = known(row, 'P'), known(row, 'AI')
@@ -231,6 +234,9 @@ def evidence(repo, order, scope, sku, selected, cancel):
                                  if known(selected,k) is not None]
         output['constraints'].extend([['商品准入',reason,'','按签发时留存']
                                       for reason in [sem.exclusion_reason(selected)] if reason])
+        if selected.get('_product_holding'):
+            from product_holding import evidence as strategy_evidence
+            output['constraints'].extend(strategy_evidence(selected))
     if scope == '签发前调整':
         adjustment = selected.get('_preissue') or {}
         if adjustment:
@@ -252,5 +258,8 @@ def evidence(repo, order, scope, sku, selected, cancel):
         output['supplement'] = demand_rows(result, selected, version) + [
             field_row(selected,k) for k in ('BJ','BK','AR','BS','BR','BU')
             if k in selected] + qualification_rows(selected)
+        if selected.get('_product_holding'):
+            from product_holding import evidence as strategy_evidence
+            output['supplement'].extend(strategy_evidence(selected))
     checkpoint(cancel)
     return output

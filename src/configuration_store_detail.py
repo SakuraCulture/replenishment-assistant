@@ -1,4 +1,5 @@
 """Single-store detail using the existing owners of each configuration value."""
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QMessageBox, QVBoxLayout, QWidget
 
 from business_ui import grid
@@ -97,6 +98,7 @@ class DetailSection(QWidget):
             'supply': [('编辑主从仓与预算', lambda: edit_routes(self, self.host, [self.code],
                                                                detail.page.snapshot['configs']))],
             'strategy': [('编辑完整策略', lambda: full_strategy(self, self.host, self.code)),
+                         ('维护商品经营策略', self.product_strategies),
                          ('查看本次已采用', lambda: full_strategy(self, self.host, self.code,
                                                                    readonly=True, current_only=True))],
             'admission': [('维护二类医疗资质', lambda: open_editor(self, self.host, self.code, section='qualification')),
@@ -162,10 +164,25 @@ class DetailSection(QWidget):
                          ('本次作业预算', budget(current), '本次作业')))
         return rows
 
+    def product_strategies(self):
+        from product_strategy_ui import open_for_store
+        self.detail.accept()
+        QTimer.singleShot(0, self.host, lambda: open_for_store(self.host, self.code))
+
     def strategy(self):
+        from product_strategies import Repository, effective_rows
+        from work_repository import today
         from store_defaults import fallback_preset
         preset = self.record.get('preset') or fallback_preset()
         result = [('参数方案', preset_caption(preset), '门店长期策略')]
+        active_day = today()
+        product_rules = Repository(self.detail.page.repo.path).list((self.code,), active_day)
+        pairs = effective_rows(product_rules, active_day)
+        result.append(('商品经营策略', f'{len(product_rules)} 条 · {len(pairs)} 款', active_day))
+        for _, sku, minimum, rules in pairs:
+            version = '、'.join(f"{p['name']} V{p['revision']:03d}" for p in rules)
+            unit = '／'.join(dict.fromkeys(p['unit'] for p in rules))
+            result.append((f"{rules[0]['product']}（{sku}）", f'最低持有 {minimum:g} {unit}', version))
         try:
             active = effective(preset, mapping_snapshot(self.detail.page.repo.path))
             result.extend((field, value, '门店长期策略') for field, value in strategy_summary(active['config']))

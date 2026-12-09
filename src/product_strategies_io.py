@@ -1,0 +1,124 @@
+"""Excel maintenance using explicit strategy IDs and the existing source archive."""
+from contextlib import closing
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from uuid import uuid4
+
+import openpyxl
+
+from export_files import publish_new
+from preissue import decimal
+from product_strategies import end_date, status, text
+from runtime_support import checkpoint
+from xlsx_exports import stream_book, write_table
+
+SHEET = '商品经营策略'
+COLUMNS = (
+    ('门店编码', 'store'), ('商品编码', 'sku'), ('商品名称', 'product'),
+    ('最低持有量', 'minimum'), ('生效日期', 'start'), ('失效日期', 'end'),
+    ('经营原因', 'reason'), ('库存单位', 'unit'), ('策略名称', 'name'),
+    ('策略编号', 'id'), ('版本', 'revision'), ('操作', 'operation'),
+)
+REQUIRED = {'门店编码', '商品编码', '最低持有量', '生效日期', '经营原因'}
+LONG = '长期有效'
+
+
+def scan(path, progress=lambda _: None, cancel=None):
+    path = Path(path)
+    if path.suffix.lower() != '.xlsx':
+        raise ValueError('请选择 .xlsx 维护文件')
+    raw = path.read_bytes()
+    source = {'file': {'name': path.name, 'sha': sha256(raw).hexdigest()}, 'content': raw}
+    requests, notices = [], []
+    progress('读取商品经营策略维护表')
+    with closing(openpyxl.load_workbook(BytesIO(raw), read_only=True, data_only=False, keep_links=False)) as book:
+        if SHEET not in book:
+            raise ValueError('请选择使用「'+SHEET+'」表头的维护文件')
+        sheet = book[SHEET]
+        sheet.reset_dimensions()
+        rows = sheet.iter_rows()
+        headings = [text(c.value) for c in next(rows, ())]
+        recognized = dict(COLUMNS)
+        keys = [title for title in headings if title in recognized]
+        if len(keys) != len(set(keys)) or not REQUIRED <= set(keys):
+            raise ValueError('维护表缺少必填列或表头重复，请下载维护模板')
+        for number, row in enumerate(rows, 2):
+            checkpoint(cancel)
+            cells = {title: cell for title, cell in zip(headings, row)
+                     if title in recognized and (cell.value == 0 or text(cell.value))}
+            if not any(cell.value == 0 or text(cell.value) for cell in row):
+                continue
+            values = {recognized[title]: cell.value for title, cell in cells.items()}
+            try:
+                if any(c.data_type in ('f', 'e') for c in cells.values()):
+                    raise ValueError('维护字段请填写实际值')
+                ident = text(values.pop('id', ''))
+                operation = text(values.pop('operation', ''))
+                revision = values.pop('revision', None)
+                if operation not in ('', '启用', '停用'):
+                    raise ValueError('操作列仅接受启用、停用或留空')
+                if not ident and (revision is not None or operation == '停用'):
+                    raise ValueError('修改或停用已有策略须填写原策略编号及版本')
+                if ident:
+                    version = decimal(revision, '版本')
+                    if version <= 0 or version != int(version):
+                        raise ValueError('版本须为有效正整数')
+                    values.update(id=ident, expected=int(version))
+                elif not text(values.get('name')):
+                    values['name'] = text(values.get('reason'))[:100]
+                if 'start' in values:
+                    values['start'] = end_date(values['start'])
+                if 'end' in values:
+                    values['end'] = None if values['end'] == LONG else end_date(values['end'])
+                if operation:
+                    values['enabled'] = operation == '启用'
+                requests.append({'line': number, **values})
+            except (ValueError, OverflowError) as exc:
+                notices.append({'line': number, 'store': text(values.get('store')), 'sku': text(values.get('sku')),
+                                'reason': str(exc)})
+    return requests, notices, source
+
+
+def row_of(policy, day):
+    keys = ('store', 'sku', 'product', 'minimum', 'start', 'end', 'reason', 'unit', 'name', 'id', 'revision')
+    return [*(policy[key] if key != 'end' else policy[key] or LONG for key in keys),
+            '启用' if policy['enabled'] else '停用', status(policy, day),
+            policy['operator'], policy['created'], policy['saved']]
+
+
+def export(path, mode, rows, day, progress=lambda _: None, cancel=None):
+    target = Path(path).resolve()
+    if target.suffix.lower() != '.xlsx' or target.exists():
+        raise ValueError('请选择尚未存在的 .xlsx 文件')
+    temp = target.with_name('.商品策略-' + uuid4().hex + '.xlsx')
+    try:
+        with stream_book() as book:
+            if mode == 'template':
+                write_table(book, SHEET, tuple(title for title, _ in COLUMNS), ())
+                write_table(book, '填写说明', ('字段', '规则'), (
+                    ('目标口径', '使用补货计算库存单位。最小出库单位由实际供货仓规则决定。'),
+                    ('新建', '使用已有门店编码和商品编码。数量、生效日、经营原因必填。编码列使用文本格式。'),
+                    ('库存单位', '商品资料唯一可确认的单位可自动带入，也可按实际库存单位填写。'),
+                    ('有效期', '使用 YYYY-MM-DD，失效日包含当天。新建留空失效日表示长期有效。'),
+                    ('更新', '通过导出的策略编号和版本定位原策略。留空保留原值，填 0 表示下限为 0。'),
+                    ('改为长期', '在失效日期列填写「长期有效」。'),
+                    ('停用 / 恢复', '保留策略编号和版本，在操作列填写「停用」或「启用」。'),
+                    ('预览', '同店同商品有多条有效下限时取最大值，导入预览显示重叠。'),
+                ))
+            elif mode == 'effective':
+                write_table(book, '有效下限', ('业务日期','门店编码','商品编码','商品名称','库存单位',
+                            '有效最低持有量','命中策略及版本'), rows, cancel=cancel, row_count=len(rows))
+            elif mode == 'errors':
+                write_table(book, '失败记录', ('原表行','门店编码','商品编码','待处理原因'),
+                            ((x['line'], x['store'], x['sku'], x['reason']) for x in rows), cancel=cancel, row_count=len(rows))
+            else:
+                write_table(book, SHEET, (*[title for title, _ in COLUMNS], '状态', '维护人', '创建时间', '更新时间'),
+                            (row_of(x, day) for x in rows), cancel=cancel, row_count=len(rows))
+            progress('保存商品经营策略 Excel')
+            book.save(temp)
+        checkpoint(cancel)
+        publish_new(temp, target)
+    finally:
+        temp.unlink(missing_ok=True)
+    return str(target)

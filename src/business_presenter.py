@@ -27,7 +27,7 @@ NAMES = {
     'CV':'阶段波动诊断','_category':'商品分类','_source':'资料匹配结果',
     '_meta':'来源与校验','_audit':'一箱例外依据','_inbound_cap':'在途保底限制',
     '_preissue':'签发前调整','_budget_overrun':'预算末尾补足','_new_requested':'新品首铺申请量',
-    '_mandatory_holding':'必采最低持有依据',
+    '_mandatory_holding':'必采最低持有依据','_product_holding':'指定商品最低持有量依据',
     'effective_settings':'实际设置','parameter_config':'参数配置','parameters':'模型参数',
     'weight_profiles':'分类权重','profile_parameters':'分类超参','category_profiles':'分类映射',
     'warehouses':'仓周期','exception':'一箱例外','budget':'门店预算','supply_route':'供货设置',
@@ -169,6 +169,15 @@ def quantity_stages(d,final_label='最终签发量'):
     if d.get('_mandatory_holding'):
         from mandatory_holding import explanation
         stages[2]=('预算前候选量',candidate,explanation(d))
+    floor = d.get('_product_holding')
+    if floor and floor.get('requested_extra'):
+        from product_holding import explain
+        stages[2:4] = [
+            ('策略介入前候选', floor['candidate_before'], '已包含当时日常结果及原有业务规则'),
+            ('指定策略经箱规与供货', floor.get('supply_candidate', candidate), explain(d)),
+            ('策略介入前自动安排', floor.get('before_automatic'), '按原预算分配的数量'),
+            ('商品策略预算后安排', floor.get('automatic'), '仅使用原安排后的可用预算'),
+        ]
     return stages
 
 
@@ -255,6 +264,9 @@ def historical(repo,order,scope,sku,cancel=None,*,selected=None):
                  ['核心理由',normal_exports.decision(d),'','详见数量形成过程']]
         a=d.get('_preissue')
         if a:rows += [['人工 / 清单调整',value_text(a.get('delta')),str(d.get('G') or '库存单位'),a.get('reason','')]]
+        if d.get('_product_holding'):
+            from product_holding import evidence
+            rows += evidence(d)
         rows += [field_row(d,k,'当时快照') for k in ('J','K','L','AG','AH','BD')]
         rows += qualification_rows(d)+demand_rows(r,d,version)+warehouse_newness_rows(d)
         rows += [['复查提示','所有数据来自当时记录','','未留存的阶段不推测；原字母与完整资料在详细依据中']]

@@ -6,6 +6,7 @@ WINDOW_SMOKES = {
     '--policy-deletion-smoke': 'policy_deletion_smoke',
     '--store-profile-smoke': 'store_profile_smoke',
     '--configuration-workbench-smoke': 'configuration_workbench_smoke',
+    '--product-strategies-smoke': 'product_strategies_smoke',
     '--holiday-scene-smoke': 'holiday_scene_smoke',
     '--special-orders-smoke': 'special_smoke',
     '--poisson-display-smoke': 'poisson_display_smoke',

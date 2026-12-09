@@ -24,7 +24,15 @@ def projection(result, focus):
     rows = result['rows']
     try:warehouses=warehouse_orders.summaries(result, focus)
     except ValueError:warehouses=None
-    return {'summary': result['summary'], 'budget': result['budget'],
+    extra = {}
+    if result.get('product_holding'):
+        from product_holding import impact
+        frozen = result['effective_settings']['product_holding']
+        rules = [p for rows in frozen['items'].values() for p in rows]
+        extra = {'product_holding': impact(result), 'product_strategy_scope': {
+            'stores': 1, 'rules': len(rules), 'products': len(frozen['items']),
+            'versions': sorted({p['revision'] for p in rules})}}
+    return {**extra, 'summary': result['summary'], 'budget': result['budget'],
             'risk_count': sum(bool(result_semantics.inbound_risk(row)) for row in rows),
             'money': {k: str(v) if k in review_amounts.MONEY_KEYS else v
                       for k, v in review_amounts.summarize(rows).items()},

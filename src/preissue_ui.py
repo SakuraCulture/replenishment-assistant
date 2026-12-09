@@ -20,6 +20,7 @@ import new_product_focus
 from ui_review_filters import ReviewFilters
 import final_list_filters as business_filters
 import final_list_insights as insights
+import product_holding as holding_policy
 
 HEADERS = (
     '勾选', '门店', '归属仓', '商品编码', '商品名称', '可用库存', '在途', '箱规 / 单位',
@@ -27,11 +28,13 @@ HEADERS = (
     '补后深度/天', '清单目标', '清单超目标量', '周销', '月销', '有效日均', '补前深度（天）',
     '目标深度（天）', '基本售价', '现货货值', '在途货值', '补后货值', '调整金额', '条码',
     '必采状态', '商品类目', '库存单位',
+    *(heading for _, heading, _ in holding_policy.FINAL_COLUMNS),
 )
 CHECK, STORE, WAREHOUSE, SKU, NAME, QUANTITY, REASON, RISK = 0, 1, 2, 3, 4, 9, 13, 14
 ROW_FIELDS = {2: 'AU', 3: 'E', 4: 'D', 5: 'K', 6: 'L', 18: 'I', 19: 'J', 23: 'V', 28: 'F', 30: '_category', 31: 'G'}
 LIVE_COLUMNS = frozenset((9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27))
-LIVE_GROUPS = frozenset(('planned', 'out_unplanned', 'under', 'over', 'high_value', 'pack_over', 'must_gap', 'edited', 'risk'))
+LIVE_GROUPS = frozenset(('planned', 'out_unplanned', 'under', 'over', 'high_value', 'pack_over', 'must_gap', 'edited', 'risk',
+                         'product_holding_covered', 'product_holding_gap'))
 ROLLUP_KEYS = ('items', 'units', 'coverage_value', 'coverage_daily', 'covered', 'risk')
 
 
@@ -179,6 +182,18 @@ class FinalModel(QAbstractTableModel):
         store, row = self.entries[i]
         if column in ROW_FIELDS:
             return row.get(ROW_FIELDS[column])
+        if column >= 32:
+            key = holding_policy.FINAL_COLUMNS[column-32][0]
+            info = row.get('_product_holding', {})
+            if key in ('gap','unmet'):
+                gap, reason = holding_policy.gap_info(row, self.qty(i))
+                edit = self.edit_for(i)
+                if key == 'gap':
+                    return gap
+                if gap and edit and sem.numeric(self.automatic(i)) and self.qty(i) < self.automatic(i):
+                    return '人工减量 · '+(edit.get('reason') or '待填写调整原因')
+                return reason
+            return info.get(key)
         if column == STORE:
             return self.results[store]['store_name']
         if column == 7:
@@ -232,7 +247,8 @@ class FinalModel(QAbstractTableModel):
             if role == Qt.ItemDataRole.CheckStateRole:
                 return Qt.CheckState.Checked if self.key(i) in self.checked else Qt.CheckState.Unchecked
             return None
-        if role == Qt.ItemDataRole.TextAlignmentRole and column in (5,6,8,9,10,11,12,15,16,17,18,19,20,21,22,23,24,25,26,27):
+        numeric_columns = (5,6,8,9,10,11,12,15,16,17,18,19,20,21,22,23,24,25,26,27)
+        if role == Qt.ItemDataRole.TextAlignmentRole and (column in numeric_columns or 32 <= column < len(HEADERS) - 1):
             return int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
         if role == Qt.ItemDataRole.ForegroundRole:
             choice = self.decisions[i]
@@ -306,7 +322,7 @@ class FinalModel(QAbstractTableModel):
         self.sequence += 1
         self.invalid.pop(key, None)
         self.update_row(key)
-        self.notify(QUANTITY, 27, [i])
+        self.notify(QUANTITY, None, [i])
         self.changed(True)
         return True
 
@@ -324,7 +340,7 @@ class FinalModel(QAbstractTableModel):
                 keys.update((store, sku) for sku in self.edits[store])
         for key in keys:
             self.update_row(key)
-        self.notify(QUANTITY, 27, (self.positions[key] for key in keys if key in self.positions))
+        self.notify(QUANTITY, None, (self.positions[key] for key in keys if key in self.positions))
         self.changed(True)
 
     def notify(self, first=0, last=None, rows=None):

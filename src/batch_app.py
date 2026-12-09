@@ -410,7 +410,7 @@ class BatchWindow(WarehouseUi,SessionWindow):
             if fresh:
                 from policy_progress import attach
                 try:attach(self.work_repository.path,fresh,self.job_day)
-                except Exception as exc:self.failed('门店政策核对失败：'+str(exc));return
+                except Exception as exc:self.failed('本批作业规则核对失败：'+str(exc));return
         if not retry:self.run_codes=list(jobs)
         else:self.run_codes=list(dict.fromkeys([*self.run_codes,*jobs]))
         if not reuse:

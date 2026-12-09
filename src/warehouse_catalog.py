@@ -85,7 +85,8 @@ def import_catalog(path,warehouse,progress=lambda s:None,cancel=None,*,evidence=
     archive=info['alternate']
     if evidence is not None and (not archive or newness.FIRST_INBOUND not in heads):
         raise ValueError('本次自动同步需要包含首次入库时间的全商品档案')
-    used=set(FIELDS)|{'商品标签','标准装箱数量',newness.VIRTUAL_CATEGORY}
+    identity_fields = ('商品条码', '条码', '库存单位', '基础单位', '商品单位')
+    used=set(FIELDS)|{'商品标签','标准装箱数量',newness.VIRTUAL_CATEGORY,*identity_fields}
     if archive:
         used.update(ARCHIVE_ALIASES.values());used.update(ARCHIVE_EXTRA)
         if any(k in heads and v in heads for k,v in ARCHIVE_ALIASES.items()):
@@ -101,8 +102,9 @@ def import_catalog(path,warehouse,progress=lambda s:None,cancel=None,*,evidence=
         seen[sku]=raw['_row']
         row={k:raw.get(ARCHIVE_ALIASES.get(k,k) if archive else k) for k in FIELDS}
         row.update(商品编码=sku,_row=raw['_row'])
-        if '商品单位' in heads:
-            row['商品单位']=raw.get('商品单位')
+        for field in identity_fields:
+            if field in heads:
+                row[field]=newness.json_cell(raw.get(field))
         if archive:
             if row['商品状态'] not in ('启用','备用','禁用'):
                 raise ValueError(f"第{raw['_row']}行商品状态无法识别：{sku}")
@@ -431,10 +433,12 @@ def prepare_records(sales_table,catalogs,progress=lambda s:None,cancel=None,*,ta
 
 
 def _prepare_catalogs(catalogs,load,*,validate_catalogs=True):
+    from product_strategy_identity import warehouse_refs
     results={};base=None
     for wh,catalog in catalogs.items():
         if validate_catalogs:validate(catalog)
         loaded=load(wh,catalog)
+        identities = {}
         for d,m in loaded['normalized']:
             row=catalog['items'].get(d['E'])
             m.update(product_file=catalog['source_path'],product_sheet=catalog['sheet'],product_revision=catalog['revision'])
@@ -442,6 +446,11 @@ def _prepare_catalogs(catalogs,load,*,validate_catalogs=True):
             m['first_fill']=basis(catalog,wh,d['E'])
             if row:
                 m.update(product_row=row['_row'],warehouse_available=engine.adapter.numeric(row.get('可用数')))
+                if d['E'] not in identities:
+                    identities[d['E']] = warehouse_refs(row)
+                product_identity = identities[d['E']]
+                if product_identity:
+                    m['product_identity'] = product_identity
                 inbound=newness.source(catalog,row)
                 if inbound is not None:m['first_inbound_source']=inbound
                 elif reason:=newness.exclusion(row.get('商品状态'),row.get(newness.VIRTUAL_CATEGORY),category=row.get('分类')):

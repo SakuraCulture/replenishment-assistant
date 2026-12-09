@@ -99,6 +99,12 @@ class DataControls(QFrame):
         self.body.addLayout(row(label('适用活动', 'consoleRowTitle'), None, compact(h.scene_btn)))
         self.scene_note = Brief()
         self.body.addWidget(self.scene_note)
+        from product_holding_workbench import open_batch
+        self.strategy_button = compact(button('查看本批生效策略', lambda: open_batch(h, self.strategy_stores)))
+        self.strategy_stores = ()
+        self.body.addLayout(row(label('商品经营策略', 'consoleRowTitle'), None, self.strategy_button))
+        self.strategy_note = Brief()
+        self.body.addWidget(self.strategy_note)
         self.body.addStretch()
 
     def section(self, name, *actions):
@@ -461,3 +467,7 @@ class DataControls(QFrame):
                 applied.append(f"{scene['title']} V{scene['version']} · {len(affected)} 家")
         summary = ' / '.join(applied) if applied else ('无适用活动' if chosen else '待确定本批门店范围')
         self.scene_note.update_text(h.job_day+' · '+summary)
+        from product_holding_workbench import batch_text
+        self.strategy_stores = tuple(h.selected_codes()) if h.store_widgets else tuple(planned)
+        self.strategy_button.setEnabled(bool(self.strategy_stores))
+        self.strategy_note.update_text(batch_text(h, self.strategy_stores))

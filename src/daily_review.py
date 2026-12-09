@@ -207,6 +207,11 @@ class ReviewPage(QObject):
         self.open_store = button('查看该店商品', self.open_detail)
         side.addWidget(self.open_store)
         side.addWidget(h.final_list_btn)
+        from product_holding_workbench import show_impact
+        self.strategy_impact = button('查看策略影响摘要', lambda: show_impact(h, tuple(h.results)))
+        self.strategy_note = Brief()
+        side.addWidget(self.strategy_note)
+        side.addWidget(self.strategy_impact)
         for category, items in (
             ('调整补货策略', (h.issue_policy_btn,)),
             ('经营诊断', (h.inventory_btn, h.diagnosis_btn)),
@@ -220,7 +225,8 @@ class ReviewPage(QObject):
         side.addWidget(self.receipt_note)
         side.addWidget(label('工具打开后核对作用范围', 'consoleNote'))
         side.addStretch()
-        regions = Sections(desk, 'review', middle, left=left, right=tools, sizes=[178,700,285])
+        from daily_desk import scroll_pane
+        regions = Sections(desk, 'review', middle, left=left, right=scroll_pane(tools), sizes=[178,700,285])
         for option in regions.controls():
             main.itemAt(0).layout().addWidget(option)
         columns = desk.column_menu(self.table, 'review', VIEWS[0][1], required=PINNED_COLUMNS)
@@ -391,6 +397,13 @@ class ReviewPage(QObject):
         footer = h.signing_footer
         self.receipt_note.update_text(footer.summary.text() if footer.receipt else '')
         self.receipt_note.setVisible(bool(footer.receipt))
+        from product_holding_workbench import caption, read_impact
+        values = read_impact(h, tuple(h.results))
+        has_strategy = any(values.values())
+        self.strategy_impact.setVisible(has_strategy)
+        self.strategy_note.setVisible(has_strategy)
+        if has_strategy:
+            self.strategy_note.update_text(caption(values))
         self.detail()
 
     def selected_key(self):

@@ -125,6 +125,10 @@ class Page(QWidget):
             ('导出维护表', lambda: self.call(self.export_profiles)),
             ('导出筛选名单', lambda: self.call(self.export_scope)),
         ]))
+        self.board.toolbar.insertWidget(2, menu_button('商品经营策略', [
+            ('查看所选门店生效策略', lambda: self.call(self.product_strategy)),
+            ('用筛选结果新建策略', lambda: self.call(lambda: self.product_strategy(for_filter=True))),
+        ]))
         layout.addWidget(self.board, 1)
 
         self.feedback = Brief('')
@@ -445,6 +449,16 @@ class Page(QWidget):
             from configuration_store_detail import StoreDetail
             StoreDetail(self, row['code']).exec()
             self.refresh()
+
+    def product_strategy(self, *, for_filter=False):
+        from product_strategy_ui import open_for_store
+        if for_filter:
+            codes = tuple(self.board.model.keys)
+            if not codes or self.board.group() == 'pending':
+                raise ValueError('请选择有效的门店档案筛选结果')
+            open_for_store(self.host, new_scope=codes)
+        elif current := self.current_profile():
+            open_for_store(self.host, current['code'])
 
     def profile_history(self):
         if row := self.current_profile():

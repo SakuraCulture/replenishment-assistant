@@ -10,20 +10,23 @@ from PySide6.QtWidgets import (
 )
 
 from final_list_insights import COVERAGE_HELP, GROUP_HELP, GROUPS, number_text
+from product_holding import FINAL_COLUMNS, evidence as product_evidence
 from table_readability import fit_window, full_row, install
 from ui_controls import button, label
 
 
 COLUMN_ORDER = (0, 4, 1, 2, 3, 28, 30, 29, 18, 19, 20, 5, 6, 21, 22, 7, 31, 23, 8, 9, 10, 11, 12,
-                15, 24, 25, 26, 27, 14, 13, 16, 17)
+                15, 24, 25, 26, 27, 14, 13, 16, 17, *range(32,32+len(FINAL_COLUMNS)))
 COLUMN_WIDTHS = (47, 99, 66, 130, 168, 68, 50, 82, 73, 86, 76, 100, 100, 175, 265, 92, 90,
-                 110, 64, 64, 85, 103, 103, 85, 96, 96, 96, 95, 130, 87, 115, 88)
+                 110, 64, 64, 85, 103, 103, 85, 96, 96, 96, 95, 130, 87, 115, 88,
+                 *(width for _, _, width in FINAL_COLUMNS))
 BASE_COLUMNS = frozenset((0, 4, 9))
 VIEWS = {
     '常规补货': (1, 2, 19, 5, 6, 7, 8, 15),
     '库存深度': (1, 2, 20, 5, 6, 21, 22, 8, 12, 15),
     '资金治理': (1, 2, 23, 24, 25, 11, 26, 27),
     '风险核对': (1, 2, 5, 21, 22, 15, 7, 29, 14, 13),
+    '商品经营策略': (1, 2, 31, *range(32,32+len(FINAL_COLUMNS))),
     '全部字段': tuple(range(len(COLUMN_WIDTHS))),
 }
 
@@ -572,6 +575,10 @@ def detail_html(model, index):
     original = model.money.rows[model.key(index)]
     body += section('模型决策', (('自动安排', model.automatic(index)), ('首要依据', sem.explanation(original) or '未留存'),
                                    ('净需求', original.get('AQ')), ('取整前保护目标', sem.pre_round_target(original))))
+    if row.get('_product_holding'):
+        facts = [(title, amount+' '+unit) for title, amount, unit, _ in product_evidence(row)]
+        facts.append(('本次拟签发策略结论', model.column_value(index, 32+len(FINAL_COLUMNS)-1) or '目标已覆盖'))
+        body += section('商品经营策略', facts)
     body += section('人工调整', (
         ('拟签发数量', model.qty(index)), ('较自动差额', model.column_value(index, 10)),
         ('原因', model.edit_for(index).get('reason') or '—'),

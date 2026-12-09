@@ -35,6 +35,7 @@ class RowMetadata(_RowMetadataRequired,total=False):
     product_sheet:str
     product_revision:str
     warehouse_available:Cell
+    product_identity:dict[str,Any]
     routing:dict[str,Any]
 
 NormalizedRecord:TypeAlias=tuple[ModelRow,RowMetadata]
@@ -66,12 +67,18 @@ class _StoreSettingsRequired(TypedDict):
     exception:bool
     budget:float|int|None
 
+class ProductHoldingSnapshot(TypedDict):
+    schema:int
+    day:str
+    items:dict[str,list[dict[str,Any]]]
+
 class StoreSettings(_StoreSettingsRequired,total=False):
     admission:dict[str,Any]
     supply_route:dict[str,str|None]
     parameter_config:ParameterConfig
     preset:dict[str,Any]
     parameter_signature:str
+    product_holding:ProductHoldingSnapshot
 
 class _InputBatchRequired(TypedDict):
     normalized:list[NormalizedRecord]
@@ -111,6 +118,8 @@ class CalculationResult(_CalculationResultRequired,total=False):
     catalogs:dict[str,dict[str,Any]]
     supply_route:dict[str,str|None]
     import_audit:dict[str,Any]
+    product_holding:dict[str,Any]
+    product_holding_identity:dict[str,str]
     version:dict[str,Any]
     task:dict[str,int|float]
 

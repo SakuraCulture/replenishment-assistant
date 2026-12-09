@@ -185,7 +185,9 @@ class Summary(QFrame):
         self.title.update_text(title)
         self.title.setToolTip(title)
         while self.form.count():
-            self.form.takeAt(0).widget().deleteLater()
+            previous = self.form.takeAt(0).widget()
+            previous.hide()
+            previous.deleteLater()
         if not fields:
             self.form.addWidget(label('在清单中选择一行。', 'muted'), 0, 0, 1, 2)
         for index, (caption, value) in enumerate(fields):

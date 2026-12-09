@@ -156,6 +156,14 @@ def row_risks(base, row, q, source):
         risks.append(_risk('mandatory_holding',base,row,q,source,'低于必采最低持有基数；即使零月销仍有缺货风险，请核对本次人工例外'))
     elif amount == 0 and holding(row) == 0 and any(sem.numeric(row.get(k)) and row[k]>0 for k in ('H','I','J')):
         risks.append(_risk('zero', base, row, q, source, '取消最低持有：有销量且可用/在途双零，存在缺货风险'))
+    if row.get('_product_holding') and amount < before:
+        from product_holding import gap_info
+        gap, _ = gap_info(row, q)
+        if gap:
+            floor = row['_product_holding']
+            text = (f"本次调整后，指定商品最低持有量目标未满足。"
+                    f"目标 {floor['minimum']:g}{floor['unit']}，预计库存位置 {floor['position']+q:g}{floor['unit']}，尚差 {gap:g}{floor['unit']}。")
+            risks.append(_risk('product_holding',base,row,q,source,text))
     if amount > before:
         params = base.get('effective_settings',{}).get('parameter_config',{}).get('parameters') or base.get('config',{}).get('parameters',{})
         days = params.get('cap_days',21)

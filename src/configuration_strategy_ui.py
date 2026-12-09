@@ -14,6 +14,7 @@ from configuration_ui import Board, Tabs, heading
 from daily_desk import Brief, menu_button
 from fulfillment_widgets import Metrics
 from interaction_ui import show_rows
+from product_strategy_ui import ProductStrategies, TAB as PRODUCT_STRATEGIES
 from replenishment_plans import Repository as PlanRepository
 from settings_maintenance_ui import open_history
 from store_profiles import Repository
@@ -33,6 +34,7 @@ class StrategyPage(QWidget):
         self.tabs = Tabs(self, (
             ('门店策略', lambda: StoreStrategies(host)),
             ('参数方案库', lambda: Presets(host)),
+            (PRODUCT_STRATEGIES, lambda: ProductStrategies(host)),
             ('全局规则', lambda: GlobalRules(host)),
             ('变更记录', lambda: StrategyHistory(host)),
         ))

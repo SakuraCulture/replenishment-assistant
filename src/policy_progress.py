@@ -168,6 +168,8 @@ def attach(path,jobs,day):
         for settings in jobs.values():
             settings.pop('holiday_scenes',None)
         freeze_scenes(db,jobs,day)
+        from product_strategies import attach as attach_product_holding
+        attach_product_holding(db, jobs, day)
     for store,settings in jobs.items():
         settings.pop('daily_policies',None)
         if store in frozen:settings['daily_policies']=frozen[store]

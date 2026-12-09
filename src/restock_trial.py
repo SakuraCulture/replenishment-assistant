@@ -13,7 +13,7 @@ def prepare(loaded, jobs, current, bases, drafts, configs, profile, day, progres
         progress(RowProgress('准备策略对照：'+old['store_name'],pos,len(configs)))
         settings=copy.deepcopy(jobs[store]);settings['parameter_config']=copy.deepcopy(cfg);settings['parameter_signature']=parameter_schema.signature(cfg)
         prior=old.get('effective_settings',{})
-        for key in ('monthly_first_fill','warehouse_new_day','daily_policies','holiday_scenes'):
+        for key in ('monthly_first_fill','warehouse_new_day','daily_policies','holiday_scenes','product_holding'):
             if key in prior:settings[key]=prior[key]
             else:settings.pop(key,None)
         auto=preissue.original(old);recomputed=before['extreme_restore']!=after['extreme_restore']
@@ -37,6 +37,9 @@ def prepare(loaded, jobs, current, bases, drafts, configs, profile, day, progres
             if settings.get('daily_policies'):
                 import daily_policy
                 daily_policy.apply(automatic,cancel)
+            if settings.get('product_holding'):
+                from product_holding import apply as apply_holding
+                apply_holding(automatic, cancel)
         else:automatic=new_products.apply(base,selections,cancel,progress)
         overlay=drafts.get(store) or old.get('preissue',{})
         edits=copy.deepcopy(overlay.get('edits',{}));rows=preissue.identity(automatic)

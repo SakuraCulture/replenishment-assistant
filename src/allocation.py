@@ -12,12 +12,13 @@ def stock(d):return max(d.get('K',0),0)+max(d.get('L',0),0)
 def rate(d):
     return d['AN']*d['AM'] if number(d.get('AN')) and number(d.get('AM')) and d['AN']*d['AM']>0 else None
 
-def apply(rows,budget,checkpoint=lambda:None,*,allow_overrun=True):
+def apply(rows,budget,checkpoint=lambda:None,*,allow_overrun=True,reserved=0):
     """rows have validated _candidate_qty/_candidate_amount and _must_sell tags."""
     if isinstance(budget,bool):raise ValueError('预算必须为金额')
     limit=dec(budget)
     if not limit.is_finite() or limit<0 or limit!=limit.quantize(Decimal('.01')):raise ValueError('预算必须为非负金额，最多两位小数')
-    remaining=limit;valid=[];unpriced=[]
+    if reserved and allow_overrun:raise ValueError('使用余款的安排须按原预算上限执行')
+    available=max(Decimal(0),limit-dec(reserved));remaining=available;valid=[];unpriced=[]
     for i,d in enumerate(rows):
         d.pop('_quantity_normalization',None)
         d.pop('_budget_overrun',None)
@@ -65,7 +66,7 @@ def apply(rows,budget,checkpoint=lambda:None,*,allow_overrun=True):
         fill([x for x in valid if bool(rows[x['i']].get('_must_sell'))==mandatory],'ordinary')
     # Keep the original target allocation intact. Only then consider ONE extra
     # outbound unit, with the original priority/tie key, under the 105% ceiling.
-    extra=None;ceiling=limit*Decimal('1.05') if allow_overrun else limit
+    extra=None;ceiling=limit*Decimal('1.05') if allow_overrun else available
     if allow_overrun and limit>0:
         candidates=[x for x in valid if x['bought']<x['ordinary'] and x['cost']>remaining and limit-remaining+x['cost']<=ceiling]
         if candidates:
@@ -85,9 +86,9 @@ def apply(rows,budget,checkpoint=lambda:None,*,allow_overrun=True):
         if d.get('_budget_overrun'):d['_budget_reason']+='；末尾追加一个最小出库单位，有限超支'
     for d in rows:
         d['_holding_gap']=mandatory_gap(d,d.get('_allocated_qty')) or bool(d.get('_budget_gap',0)>0 and number(d.get('_allocated_qty')) and d['_allocated_qty']==0 and number(d.get('K')) and number(d.get('L')) and stock(d)==0 and real_sales(d))
-    spent=limit-remaining
+    spent=available-remaining
     actual=sum((dec(d.get('_allocated_amount_exact','0')) for d in rows),Decimal(0))
-    if spent!=actual or spent>ceiling or spent>limit and extra is None:raise RuntimeError('预算核对失败，未生成可执行清单')
+    if spent!=actual or spent>ceiling or spent>available and extra is None:raise RuntimeError('预算核对失败，未生成可执行清单')
     must_spent=sum((dec(rows[x['i']].get('_allocated_amount_exact','0')) for x in valid if rows[x['i']].get('_must_sell')),Decimal(0))
     report={'enabled':True,'limit':float(limit),'spent':float(spent),'remaining':float(remaining),'spent_exact':str(spent),
         'must_spent':float(must_spent),'other_spent':float(spent-must_spent),'deferred':sum(d.get('_budget_gap',0)>0 for d in rows),

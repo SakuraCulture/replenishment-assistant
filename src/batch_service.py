@@ -118,6 +118,10 @@ def load(paths,products,progress=lambda s:None,cancel=None):
 def calculate_store(loaded:InputBatch,store:str,settings:StoreSettings,profile,progress=lambda _:None,cancel=None) -> CalculationResult:
     engine.checkpoint(cancel)
     started=time.time()
+    identity_issues = {}
+    if settings.get('product_holding'):
+        from product_strategy_identity import conflicts
+        identity_issues = conflicts(loaded, store, set(settings['product_holding']['items']), settings.get('supply_route'))
     if loaded.get('catalogs'):loaded=warehouse_catalog.route_store(loaded,store,settings.get('supply_route'))
     if settings.get('parameter_config'):
         import parameter_schema
@@ -134,6 +138,11 @@ def calculate_store(loaded:InputBatch,store:str,settings:StoreSettings,profile,p
     if settings.get('daily_policies'):
         from daily_policy import apply
         apply(result,cancel)
+    if settings.get('product_holding'):
+        from product_holding import apply as apply_holding
+        if identity_issues:
+            result['product_holding_identity'] = identity_issues
+        apply_holding(result, cancel)
     result['import_audit']=loaded.get('import_audit',{})
     return result
 
