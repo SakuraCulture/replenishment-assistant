@@ -154,7 +154,8 @@ def start_smoke(app, win, args):
                      and not browser.query_pending,'真实翱象单位和条码核对',70)
             catalog = browser.manager.data
             if source:
-                available = [sku for sku,p in catalog.products.items() if len(p.sites)==2 and p.unit and not p.identity_issue and
+                available = [sku for sku,p in catalog.products.items() if len(p.sites)==2 and p.unit and
+                             p.name!=sku and not p.identity_issue and
                              all(not w.quarantined and w.raw.get('商品状态')=='启用' for w in p.sites.values())]
                 compare = next(sku for sku in available if catalog.products[sku].sites['河北仓'].tags !=
                                catalog.products[sku].sites['山东仓'].tags and
@@ -233,6 +234,10 @@ def start_smoke(app, win, args):
                 for sku,amount in ((a,24),(b,18)):
                     model = dlg.selection
                     assert model.setData(model.index(model.keys.index(sku),4),str(amount),Qt.ItemDataRole.EditRole)
+                header = dlg.selected_table.horizontalHeader()
+                quantity_right = header.sectionViewportPosition(4) + header.sectionSize(4)
+                check(quantity_right <= dlg.selected_table.viewport().width(),
+                      '可见选品栏内完整显示可编辑的新下限列')
                 shot('11-统一选择器逐商品直接设量',dlg)
                 dlg.apply()
             modal(scope.add_entries,'sharedProductPicker',select)

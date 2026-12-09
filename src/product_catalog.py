@@ -186,8 +186,9 @@ class Catalog:
             if all(site.quarantined for site in sites.values()):
                 identity = '各仓原始档案均待核'
             ordered_sites = sorted(sites, key=lambda wh: self.meta[wh].get('imported_at',''), reverse=True)
-            name = next((text(sites[wh].raw['商品名称']) for wh in ordered_sites
-                         if text(sites[wh].raw.get('商品名称'))), sku)
+            warehouse_names = [text(sites[wh].raw.get('商品名称')) for wh in ordered_sites]
+            observed_name = (observed or {}).get('name','')
+            name = next((label for label in warehouse_names if label and label != sku), observed_name or sku)
             all_barcodes = tuple(sorted(set().union(*barcodes)))
             for value in all_barcodes:
                 barcode_products[value].add(sku)
@@ -197,6 +198,8 @@ class Catalog:
                 pending.append('库存单位缺失' if not units else '库存单位冲突')
             if not all_barcodes:
                 pending.append('商品条码未提供')
+            if name == sku:
+                pending.append('商品名称未提供')
             for warehouse, site in sites.items():
                 if not any(site.category):
                     pending.append(warehouse+'类目未知')
@@ -491,9 +494,12 @@ class Cache:
                 continue
             unit = text(row.get('基础单位'))
             barcodes = codes(row.get('商品条码')) | codes(row.get('条码'))
-            if not unit and not barcodes:
+            name = text(row.get('商品名称'))
+            if not unit and not barcodes and not name:
                 continue
-            data = observed.setdefault(sku, {'units':set(), 'barcodes':set(), 'stores':set(), 'days':set()})
+            data = observed.setdefault(sku, {'units':set(), 'barcodes':set(), 'stores':set(), 'days':set(), 'names':set()})
+            if name and name != sku:
+                data['names'].add(name)
             if unit:
                 data['units'].add(unit)
             data['barcodes'].update(barcodes)
@@ -502,6 +508,8 @@ class Cache:
         if not observed:
             raise ValueError('这份补货建议中没有可核对的库存单位或商品条码')
         for data in observed.values():
+            names = data.pop('names')
+            data['name'] = next(iter(names)) if len(names) == 1 else ''
             data['evidence'] = {'file': Path(path).name, 'sha256':result['hash'],
                                 'stores':sorted(data.pop('stores')), 'dates':sorted(data.pop('days'))}
         with self.lock:

@@ -1,7 +1,7 @@
 """Stable cross-filter product selection with optional business-specific row edits."""
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QFrame, QInputDialog, QTableView, QVBoxLayout,
+    QAbstractItemView, QApplication, QDialog, QFrame, QInputDialog, QTableView, QVBoxLayout,
 )
 
 from business_ui import grid
@@ -129,14 +129,19 @@ class Picker(QDialog):
         if self.selection_amounts:
             headings.extend(('当前下限','新下限','资料检查'))
         self.selected_table, _ = grid(panel, headings)
+        self.selected_table.setObjectName('selectedProductQuantities' if self.selection_amounts else 'selectedProducts')
         self.selected_table.setSelectionMode(QTableView.SelectionMode.ExtendedSelection)
         self.selection = EditableRows(headings, panel, False)
         self.selected_table.setModel(self.selection)
         self.selected_table.verticalHeader().hide()
         self.selected_table.horizontalHeader().setStretchLastSection(False)
         self.selected_table.horizontalHeader().setMinimumSectionSize(46)
-        for col, width in enumerate((130, 87, 57, 60, 68, 122)[:len(headings)]):
-            self.selected_table.setColumnWidth(col, width)
+        reading = self.selected_table.reading_controller
+        reading.apply()
+        saved = getattr(QApplication.instance(),'reading_settings',{}).get('tables',{})
+        if reading.key not in saved:
+            for col,width in enumerate((120,87,60,61,73,122)[:len(headings)]):
+                self.selected_table.setColumnWidth(col,width)
         if self.selection_amounts:
             self.selected_table.setColumnHidden(1, True)
             self.selected_table.setColumnHidden(5, True)
