@@ -90,15 +90,21 @@ class WarehouseUi:
     def current_warehouse_adopted(self,catalog):
         if getattr(self,'closing',False) or getattr(self,'readonly',False):return
         wh=catalog['warehouse']
+        if public := getattr(self, 'public_products', None):
+            public.schedule()
         if self.catalogs.get(wh)==catalog:return
         self.catalogs={**self.catalogs,wh:catalog};self.refresh_catalog_labels()
+        desk = getattr(self,'daily_desk',None)
+        if desk is not None:
+            desk.review.catalogs_current = None
+            desk.schedule()
         if self.loaded and getattr(self,'_calculation_input',None) is self.loaded:
             # Checks and retries of the accepted calculation still own the old inputs.
             return
         self.refresh_current_priority()
         self.file_changed()
-    def show_catalog(self,warehouse):
-        catalog=self.catalogs.get(warehouse)
+    def show_catalog(self,warehouse,*,catalogs=None):
+        catalog=(self.catalogs if catalogs is None else catalogs).get(warehouse)
         if not catalog:QMessageBox.information(self,'尚未导入',warehouse+'尚无保存的商品资料。');return
         dialog=QDialog(self);dialog.setWindowTitle(warehouse+' · 已保存资料');dialog.resize(1040,650);v=QVBoxLayout(dialog)
         counts=Counter(str(r.get('商品状态')) for r in catalog['items'].values());v.addWidget(label(f"{warehouse} · {len(catalog['items']):,}款 · {' · '.join(k+' '+str(n)+'款' for k,n in counts.items())}",'section'))
@@ -110,25 +116,28 @@ class WarehouseUi:
             for j,k in enumerate(fields):table.setItem(i,j,QTableWidgetItem(semantics.fmt(r.get(k))))
         search.textChanged.connect(lambda text:[table.setRowHidden(i,text.lower() not in (str(r.get('商品编码',''))+' '+str(r.get('商品名称',''))).lower()) for i,r in enumerate(rows)])
         v.addWidget(button('关闭',dialog.accept));dialog.exec()
-    def show_recent(self,warehouse):
+    def show_recent(self,warehouse,*,catalogs=None):
         from warehouse_new_ui import NewWarehouseProducts
         from work_repository import today
-        NewWarehouseProducts(self,warehouse,self.catalogs.get(warehouse),today()).exec()
-    def install_route_widgets(self,store,row,saved):
-        primary=QComboBox();primary.addItem('请选择主仓',None);secondary=QComboBox();secondary.addItem('无从仓',None)
-        for wh in warehouse_catalog.WAREHOUSES:
-            text=wh if wh in self.catalogs else wh+'（未导入）';primary.addItem(text,wh);secondary.addItem(text,wh)
-        route=saved.get(store,{})
-        for widget,key in [(primary,'primary'),(secondary,'secondary')]:
-            index=widget.findData(route.get(key));widget.setCurrentIndex(max(index,0))
-        enabled=bool(self.loaded.get('catalogs'));primary.setEnabled(enabled);secondary.setEnabled(enabled)
-        self.store_table.setCellWidget(row,3,primary);self.store_table.setCellWidget(row,4,secondary)
-        self.store_widgets[store].update(primary=primary,secondary=secondary)
-        primary.currentIndexChanged.connect(lambda *_:self.route_changed(store));secondary.currentIndexChanged.connect(lambda *_:self.route_changed(store))
+        value=(self.catalogs if catalogs is None else catalogs).get(warehouse)
+        NewWarehouseProducts(self,warehouse,value,today()).exec()
+    def install_route_widgets(self, store, saved):
+        from daily_tables import ChoiceValue
+        choices = tuple((wh if wh in self.catalogs else wh+'（未导入）', wh)
+                        for wh in warehouse_catalog.WAREHOUSES)
+        primary = ChoiceValue((('请选择主仓', None), *choices))
+        secondary = ChoiceValue((('无从仓', None), *choices))
+        route = saved.get(store, {})
+        for field, name in ((primary, 'primary'), (secondary, 'secondary')):
+            field.setCurrentIndex(max(0, field.findData(route.get(name))))
+            field.setEnabled(bool(self.loaded.get('catalogs')))
+            field.currentIndexChanged.connect(lambda *_: self.route_changed(store))
+        self.store_widgets[store].update(primary=primary, secondary=secondary)
     def route_changed(self,store):
         if self.initializing:return
-        self.invalidate([store]);self.selection_changed()
+        self.invalidate([store])
         if hasattr(self,'refresh_parameter_label'):self.refresh_parameter_label(store)
+        self.selection_changed(changed={store})
     def route_for(self,store):
         w=self.store_widgets[store]
         return warehouse_catalog.validate_route({'primary':w['primary'].currentData(),'secondary':w['secondary'].currentData()},self.loaded['catalogs'])

@@ -2,13 +2,11 @@
 import copy
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QTableWidget,
-    QTableWidgetItem, QLineEdit, QDialog, QFormLayout, QComboBox, QCheckBox, QMessageBox, QToolButton, QMenu)
+    QTableWidgetItem, QLineEdit, QComboBox, QMessageBox, QToolButton, QMenu)
 from ui_controls import label, button
 from parameter_ui import ParameterDialog
 import parameter_schema as schema
 import store_defaults
-import work_repository as wr
-from app_defaults import WAREHOUSES
 
 
 class ParameterScene(QWidget):
@@ -17,8 +15,7 @@ class ParameterScene(QWidget):
         self.host = host
         v = QVBoxLayout(self)
         title=QHBoxLayout();title.addWidget(label('参数设置', 'title'));title.addStretch()
-        self.reset_btn=button('全部初始化（开发测试）',lambda:__import__('application_reset_ui').request_reset(host))
-        title.addWidget(self.reset_btn);v.addLayout(title)
+        v.addLayout(title)
         v.addWidget(label('先选门店，再明确应用到本次作业，或保存供以后使用。历史签发不会变化。', 'muted'))
         self.search = QLineEdit()
         self.search.setPlaceholderText('搜索门店名称或编码')
@@ -208,73 +205,7 @@ class ParameterScene(QWidget):
         export_parameters(self,self.host,self.require(),kind='common_parameters')
 
     def edit_routes(self):
-        codes = self.require()
-        if not codes:
-            return
-        d = QDialog(self)
-        d.setWindowTitle('保存门店默认主从仓与预算')
-        v = QVBoxLayout(d)
-        v.addWidget(label('范围：' + '、'.join(codes) + '。仅修改勾选项；不应用到当前作业。'))
-        form = QFormLayout()
-        primary, secondary = QComboBox(), QComboBox()
-        primary.addItem('未指定', None)
-        secondary.addItem('无从仓', None)
-        for wh in WAREHOUSES:
-            primary.addItem(wh, wh)
-            secondary.addItem(wh, wh)
-        routes = QCheckBox('修改默认主从仓')
-        form.addRow(routes)
-        form.addRow('默认主仓', primary)
-        form.addRow('默认从仓', secondary)
-        budget = QCheckBox('修改默认预算')
-        mode = QComboBox()
-        mode.addItems(['未指定', '不限预算', '限定预算'])
-        amount = QLineEdit()
-        first = self.saved.get(codes[0], {}).get('ui', {})
-        primary.setCurrentIndex(max(0, primary.findData(first.get('primary'))))
-        secondary.setCurrentIndex(max(0, secondary.findData(first.get('secondary'))))
-        mode.setCurrentIndex(first.get('mode', 0))
-        amount.setText(str(first.get('amount', '')))
-        form.addRow(budget)
-        form.addRow('默认预算方式', mode)
-        form.addRow('默认预算金额', amount)
-        v.addLayout(form)
-        row = QHBoxLayout()
-        row.addWidget(button('取消', d.reject))
-        row.addWidget(button('核对并保存默认', d.accept, True))
-        v.addLayout(row)
-        if d.exec() != QDialog.DialogCode.Accepted or not (routes.isChecked() or budget.isChecked()):
-            return
-        try:
-            old = self.host.work_repository.stores()
-            if any(old.get(s) != self.saved.get(s) for s in codes):
-                raise ValueError('门店默认已变化，请刷新后重新核对')
-            if budget.isChecked() and mode.currentIndex() == 2:
-                from decimal import Decimal
-                number = Decimal(amount.text())
-                if not number.is_finite() or number < 0:
-                    raise ValueError('预算须为非负有限数字')
-            values = {}
-            differences = []
-            for code in codes:
-                before = old.get(code, {}).get('ui') or (self.host.store_ui(code) if code in self.host.store_widgets else {})
-                ui = copy.deepcopy(before)
-                if routes.isChecked():
-                    ui.update(primary=primary.currentData(), secondary=secondary.currentData())
-                if budget.isChecked():
-                    ui.update(mode=mode.currentIndex(), amount=amount.text().strip())
-                p = self.preset(code)
-                values[code] = store_defaults.record(p, p['config'], ui, old.get(code), include_budget=budget.isChecked(), saved=wr.now(),preserve_implicit=True)
-                for k in ('primary', 'secondary', 'mode', 'amount'):
-                    if before.get(k) != values[code]['ui'].get(k):
-                        differences.append([code, {'primary':'主仓','secondary':'从仓','mode':'预算方式（0未指定/1不限/2限额）','amount':'预算金额'}[k], before.get(k), values[code]['ui'].get(k)])
-            from interaction_ui import review_rows
-            if not review_rows(self, '核对门店默认变化', ['门店', '项目', '原值', '新值'], differences,
-                               '仅保存以后使用的默认；当前作业和历史签发不变。', '保存门店默认'):
-                return
-            self.host.work_repository.save_stores(values,expected={s:old.get(s) for s in codes})
-            self.host.saved_store_defaults = {**old, **values}
+        from store_supply_ui import edit_routes
+        if edit_routes(self, self.host, self.require(), self.saved):
             self.refresh()
             self.note.setText('门店默认已保存。当前作业未应用。')
-        except Exception as exc:
-            QMessageBox.warning(self, '未保存', str(exc))

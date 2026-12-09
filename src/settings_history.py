@@ -21,7 +21,7 @@ def history(repo):
         return [dict(id=i, at=t, action=a, before=wr.loads(b), after=wr.loads(c))
                 for i,t,a,b,c in db.execute('SELECT * FROM settings_history ORDER BY rowid DESC')]
 
-def page(repo,before=None,limit=50,progress=lambda _:None,cancel=None):
+def page(repo,before=None,limit=50,progress=lambda _:None,cancel=None,*,code=None):
     """Bounded list metadata. Full immutable before/after values load on selection."""
     if type(limit) is not int or not 1<=limit<=100:raise ValueError('历史分页范围无效')
     if before is not None and (type(before) is not int or before<=0):raise ValueError('历史分页游标无效')
@@ -30,7 +30,15 @@ def page(repo,before=None,limit=50,progress=lambda _:None,cancel=None):
     with closing(repo.connect()) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='settings_history'").fetchone():return {'items':[],'next':None}
         sql='SELECT rowid,id,at,action,(SELECT count(*) FROM json_each(after_data)) FROM settings_history'
-        rows=list(db.execute(sql+(' WHERE rowid<?' if before is not None else '')+' ORDER BY rowid DESC LIMIT ?',((*([before] if before is not None else []),limit+1))))
+        conditions, args = [], []
+        if before is not None:
+            conditions.append('rowid<?')
+            args.append(before)
+        if code is not None:
+            conditions.append('EXISTS (SELECT 1 FROM json_each(after_data) WHERE key=?)')
+            args.append(code)
+        where = ' WHERE ' + ' AND '.join(conditions) if conditions else ''
+        rows=list(db.execute(sql+where+' ORDER BY rowid DESC LIMIT ?', (*args, limit+1)))
     checkpoint(cancel)
     return {'items':[dict(cursor=n,id=i,at=t,action=a,stores=s) for n,i,t,a,s in rows[:limit]],'next':rows[limit-1][0] if len(rows)>limit else None}
 

@@ -49,7 +49,7 @@ class QuickSettings(QDialog):
         self.accept()
 
 
-def open_quick(parent,host,codes,scope='defaults'):
+def open_quick(parent,host,codes,scope='defaults',*,available_only=False):
     if not codes:
         QMessageBox.information(parent,'请选择门店','请先勾选需要批量设置的门店。');return
     if scope!='defaults' and (host.readonly or host.worker is not None):
@@ -59,7 +59,7 @@ def open_quick(parent,host,codes,scope='defaults'):
     try:
         data={'sources':{},'scoped':True,'formats':['批量设置：未选择的项目保持各店原值'],
               'rows':[{'code':s,'name':'','values':d.values(),'source':'界面批量设置'} for s in codes]}
-        snapshot=imports.capture(host,data);check=imports.Preview(parent,host,data,snapshot,scope)
+        snapshot=imports.capture(host,data);check=imports.Preview(parent,host,data,snapshot,scope,available_only=available_only)
         check.setWindowTitle('核对批量设置');check.scope.setEnabled(False)
         if check.exec()==QDialog.DialogCode.Accepted:
             imports.commit(host,data,snapshot,scope,check.prepared,

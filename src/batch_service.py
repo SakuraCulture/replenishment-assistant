@@ -11,6 +11,12 @@ from version_info import diagnostic
 from xlsx_exports import write_sheet,export_batch
 from data_contracts import InputBatch,StoreSettings,CalculationResult
 
+class NoReadableSales(ValueError):
+    def __init__(self, message, files):
+        super().__init__(message)
+        self.files = files
+
+
 def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None):
     paths=list(dict.fromkeys(str(Path(p).resolve()) for p in paths))
     catalogs=(products if checked is not None else copy.deepcopy(products)) if isinstance(products,dict) else None
@@ -38,7 +44,7 @@ def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None):
         for h in item['headers']:
             if h not in headers:headers.append(h)
         hashes[path]=item['hash']
-    if not groups:raise ValueError('没有可读取的补货建议：\n'+'\n'.join(Path(f['path']).name+'：'+f['error'] for f in files))
+    if not groups:raise NoReadableSales('没有可读取的补货建议：\n'+'\n'.join(Path(f['path']).name+'：'+f['error'] for f in files),files)
     duplicates=0;conflicts=[];selected=[]
     for (store,sku),records in groups.items():
         variants=[];seen=set()
@@ -112,6 +118,10 @@ def load(paths,products,progress=lambda s:None,cancel=None):
 def calculate_store(loaded:InputBatch,store:str,settings:StoreSettings,profile,progress=lambda _:None,cancel=None) -> CalculationResult:
     engine.checkpoint(cancel)
     started=time.time()
+    identity_issues = {}
+    if settings.get('product_holding'):
+        from product_strategy_identity import conflicts
+        identity_issues = conflicts(loaded, store, set(settings['product_holding']['items']), settings.get('supply_route'))
     if loaded.get('catalogs'):loaded=warehouse_catalog.route_store(loaded,store,settings.get('supply_route'))
     if settings.get('parameter_config'):
         import parameter_schema
@@ -121,13 +131,20 @@ def calculate_store(loaded:InputBatch,store:str,settings:StoreSettings,profile,p
         loaded=admission.apply(loaded,store,settings['admission'])
     day=settings.get('warehouse_new_day') or (settings.get('admission') or {}).get('day')
     result=engine.run_calculation(loaded,store,settings['warehouses'],settings['exception'],settings['budget'],profile,
-        progress,cancel,monthly_first_fill=settings.get('monthly_first_fill'),warehouse_new_day=day,holiday_scenes=settings.get('holiday_scenes'))
+        progress,cancel,monthly_first_fill=settings.get('monthly_first_fill'),warehouse_new_day=day,
+        holiday_scenes=settings.get('holiday_scenes'),holding_policies=settings.get('product_holding'),
+        holding_identity=identity_issues)
     if loaded.get('catalogs'):result.update(catalogs=loaded['catalogs'],supply_route=loaded['supply_route'])
     result['version']=diagnostic();result['task']={'pid':os.getpid(),'started':started,'finished':time.time()}
     result['effective_settings']=copy.deepcopy(settings)
     if settings.get('daily_policies'):
         from daily_policy import apply
         apply(result,cancel)
+    if settings.get('product_holding'):
+        from product_holding import apply as apply_holding
+        if identity_issues:
+            result['product_holding_identity'] = identity_issues
+        apply_holding(result, cancel)
     result['import_audit']=loaded.get('import_audit',{})
     return result
 

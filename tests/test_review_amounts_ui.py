@@ -27,16 +27,30 @@ class ReviewMoneyUiTests(unittest.TestCase):
         w.results={'S1':r,'S2':other};w.states={s:{'state':'已完成','name':x['store_name'],'error':''} for s,x in w.results.items()}
         w.loaded={'stores':{s:x['store_name'] for s,x in w.results.items()},'intake':{'conflicts':[]}};w.current_store='S1';w.result=r;w.dirty=False
         w.refresh_tables()
+        self.wait_for_amounts()
+
+    def wait_for_amounts(self):
+        from time import monotonic
+        from PySide6.QtTest import QTest
+        deadline=monotonic()+5
+        w=self.win
+        while any(state['state']=='已完成' and w.daily_desk.review.projection(s,w.results[s]) is None
+                  for s,state in w.states.items()):
+            if monotonic()>deadline:self.fail('未收到门店金额摘要')
+            QTest.qWait(15)
+
     def tearDown(self):
         import shiboken6
-        self.win.stop_filtered_summary();shiboken6.delete(self.win);self.env.stop();self.tmp.cleanup()
+        self.win.daily_desk.close();self.win.stop_filtered_summary();shiboken6.delete(self.win);self.env.stop();self.tmp.cleanup()
     def test_summary_click_filters_zero_and_overlap(self):
         w=self.win;before=copy.deepcopy(w.results)
         self.assertEqual(w.review_amounts.values['manual'].text(),'10.00')
         self.assertIn('-20.00',w.review_amounts.details['manual'].text())
         self.assertEqual(w.review_amounts.values['new'].text(),'10.00')
-        self.assertEqual(w.overview.horizontalHeader().visualIndex(12),5)
-        self.assertEqual(w.overview.horizontalHeader().visualIndex(13),6)
+        self.assertTrue(w.overview.isColumnHidden(12))
+        w.daily_desk.review.view.setCurrentText('全部字段')
+        self.assertFalse(w.overview.isColumnHidden(12))
+        self.assertFalse(w.overview.isColumnHidden(13))
         i=w.overview_codes.index('S1');w.open_overview(i,12)
         self.assertEqual(w.mode.currentText(),'人工改量商品')
         self.assertEqual({d['E'] for d in w.visible_rows()},{'a','new'})
@@ -53,7 +67,7 @@ class ReviewMoneyUiTests(unittest.TestCase):
         self.assertEqual(w.overview.item(w.overview_codes.index('S1'),12).text(),'—')
         w.states['S2']['state']='计算失败';w.refresh_tables()
         self.assertEqual(w.review_amounts.values['new'].text(),'—')
-        w.results['S1']=copy.deepcopy(self.original);w.states['S1']['state']='已完成';w.preissue_drafts={};w.refresh_tables()
+        w.results['S1']=copy.deepcopy(self.original);w.states['S1']['state']='已完成';w.preissue_drafts={};w.refresh_tables();self.wait_for_amounts()
         self.assertEqual(w.review_amounts.values['manual'].text(),'0.00')
         self.assertEqual(w.review_amounts.values['new'].text(),'6.00')
     def test_detail_is_store_scope_search_does_not_recount(self):

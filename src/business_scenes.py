@@ -3,40 +3,33 @@ from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QTabWidget
 from ui_controls import button, label
 
 
-def clear_layout(layout, keep=()):
-    while layout.count():
-        item = layout.takeAt(0)
-        if item.widget():
-            widget = item.widget()
-            if widget not in keep:
-                widget.hide()
-                widget.deleteLater()
-        elif item.layout():
-            clear_layout(item.layout(), keep)
-            item.layout().deleteLater()
-
-
 def tracking_page(host):
-    from lifecycle_home_ui import LifecycleWidget
+    from fulfillment_desk import FulfillmentDesk
     from order_analytics_ui import AnalyticsWidget
     from inventory_structure_ui import InventoryWidget
 
     orders = QWidget()
     v = QVBoxLayout(orders)
-    v.addWidget(label('订单跟踪', 'title'))
-    v.addWidget(label('总览看各单进度；进入回传处理、聚水潭出单、付款核对或收货核对，完成当前动作。', 'muted'))
+    v.setContentsMargins(11, 6, 11, 5)
     host.tracking_tabs = QTabWidget(orders)
-    host.followup = LifecycleWidget(host, parent=host.tracking_tabs)
+    host.tracking_tabs.setObjectName('fulfillmentTabs')
+    host.tracking_tabs.tabBar().setObjectName('fulfillmentContextTabs')
+    host.tracking_tabs.tabBar().setDrawBase(False)
+    from PySide6.QtCore import Qt
+    host.tracking_tabs.setCornerWidget(label('订单履约工作台', 'fulfillmentHeading'), Qt.Corner.TopLeftCorner)
+    host.fulfillment = FulfillmentDesk(host, host.tracking_tabs)
+    host.followup = host.fulfillment.pages[None]
     host.analytics = AnalyticsWidget(host)
-    host.tracking_tabs.addTab(host.followup,'流程处理')
+    host.tracking_tabs.addTab(host.fulfillment,'流程处理')
     host.tracking_tabs.addTab(host.analytics,'经营分析')
     host.inventory = InventoryWidget(host)
     host.tracking_tabs.addTab(host.inventory,'货盘结构')
     v.addWidget(host.tracking_tabs, 1)
+    host.tracking_tabs.currentChanged.connect(lambda _: host.fulfillment.entered() if orders.isVisible() else None)
     return orders
 
 
-def install(host, home_layout, nav):
+def install(host, nav):
     """Keep established section IDs so historical and smoke callers stay valid."""
     host.sections.addWidget(tracking_page(host))  # 3
     from parameter_scene import ParameterScene
@@ -44,8 +37,14 @@ def install(host, home_layout, nav):
     host.sections.addWidget(host.parameter_scene)  # 4
     host.top_nav[1].setText('补货出单')
     host.top_nav[2].setText('决策复查')
-    tracking = button('订单跟踪', lambda: host.show_section(3))
-    settings = button('参数设置', lambda: host.show_section(4))
+    tracking = button('订单跟踪', lambda: open_tracking(host))
+    from configuration_home import maintenance_tools, open_view
+    host.configuration_scenes = {}
+    settings = button('补货策略中心', lambda: open_view(host, 'parameters'))
+    nav.addWidget(button('商品目录', lambda: open_view(host, 'product-catalog')))
+    nav.addWidget(button('商品准入管理', lambda: open_view(host, 'admission')))
+    nav.addWidget(button('补货计划库', lambda: open_view(host, 'plans')))
+    nav.addWidget(button('配置高级维护', lambda: maintenance_tools(host)))
     nav.insertWidget(2, tracking)
     nav.insertWidget(4, settings)
     host.top_nav.extend([tracking, settings])
@@ -61,21 +60,8 @@ def install(host, home_layout, nav):
     from special_schedule import install as install_special_schedule
     install_special_schedule(host)
 
-    clear_layout(home_layout, (host.home_status, host.recent))
-    home_layout.addWidget(label('今天要完成什么？', 'title'))
-    home_layout.addWidget(host.home_status)
-    from business_flow_ui import HomeTasks
-    host.home_tasks = HomeTasks(host)
-    home_layout.addWidget(host.home_tasks)
-    row = QHBoxLayout()
-    row.addWidget(button('继续已保存的今日草稿', host.resume_today))
-    row.addWidget(button('全部未收齐订单', lambda: open_tracking(host, pending=True)))
     from order_analytics_ui import open_analytics
-    row.addWidget(button('经营分析与报表', lambda: open_analytics(host)))
-    row.addStretch()
-    row.addWidget(button('数据维护', host.storage_copy))
-    home_layout.addLayout(row)
-    home_layout.addWidget(label('签发、门店回传、门店付款、门店实际收货分别保存；原签发和当时依据可随时复查。使用指南：F1。', 'muted'))
+    nav.addWidget(button('经营分析与报表', lambda: open_analytics(host)))
     host.nav[3].setText('④ 核对与签发')
     host.issue_btn.setText('确认签发')
     host.merchant_btn.setText('确认签发并导出')
@@ -84,14 +70,26 @@ def install(host, home_layout, nav):
     install_review(host)
 
 
-def open_tracking(host, number='', pending=False):
+def open_tracking(host, number='', pending=False, *, all_warehouses=False):
     from PySide6.QtCore import QSignalBlocker
     widget = host.followup
+    desk = getattr(host, 'fulfillment', None)
+    if desk is not None and (number or pending):
+        desk.overview()
+        widget.fixed_scope = None
+        widget.checked.clear()
+        widget.layout_bridge.choose_group('unfinished' if pending else 'all')
     if hasattr(host,'tracking_tabs'):host.tracking_tabs.setCurrentIndex(0)
     if number or pending:
         widget.start.clear()
         widget.end.clear()
         widget.search.setText(number)
+        if all_warehouses:
+            warehouse = QSignalBlocker(widget.warehouse_filter)
+            kind = QSignalBlocker(widget.order_kind)
+            widget.warehouse_filter.setCurrentIndex(0)
+            widget.order_kind.setCurrentIndex(widget.order_kind.findData('normal_model'))
+            del warehouse, kind
         blocker = QSignalBlocker(widget.status)
         widget.status.setCurrentIndex(1 if pending else 0)
         del blocker

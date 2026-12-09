@@ -1,4 +1,6 @@
 """One adoption boundary into the existing check/import path; existing state stays until success."""
+from pathlib import Path
+
 from PySide6.QtCore import QSignalBlocker
 from PySide6.QtWidgets import QMessageBox
 import batch_service
@@ -29,6 +31,10 @@ def adopt(host, value):
         except Exception as exc:
             host.failed(str(exc))
             return
+        accepted = {str(Path(path).resolve()) for path in paths}
+        for report in loaded['intake']['files']:
+            if report['path'] in accepted:
+                report['source'] = '翱象采集'
         with QSignalBlocker(host.sales):
             host.sales.paths = paths
             host.sales.refresh()

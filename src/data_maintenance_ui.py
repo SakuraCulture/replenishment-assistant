@@ -13,7 +13,7 @@ def hub(host):
     d=QDialog(host);d.setWindowTitle('数据与任务维护');v=QVBoxLayout(d)
     v.addWidget(label('按要处理的问题选择入口','section'))
     def go(fn):d.accept();fn()
-    v.addWidget(button('维护门店默认 / 撤销参数导入',lambda:go(lambda:host.show_section(4))))
+    v.addWidget(button('维护门店默认 / 撤销参数导入',lambda:go(lambda:__import__('configuration_home').open_view(host,'parameters','变更记录'))))
     v.addWidget(button('更新或恢复仓商品资料',lambda:go(lambda:(host.show_section(1),host.navigate(0)))))
     v.addWidget(button('查看批次 / 重跑失败任务',lambda:go(host.aoxiang_workflows.open_queue)))
     v.addWidget(button('结束当前计算批次并新建',lambda:go(host.end_batch)))

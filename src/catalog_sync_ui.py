@@ -9,7 +9,7 @@ from runtime_support import Cancelled
 from catalog_session_ui import manager
 from catalog_sync_bundle import ComponentIntegrityError
 from catalog_bundle_ui import show_result
-from catalog_sync import run_sync
+from catalog_sync import SyncProgress, run_sync
 from interaction_ui import confirm
 from app_defaults import WAREHOUSES
 
@@ -52,14 +52,41 @@ def shutdown(client,progress=lambda _:None,cancel=None):
         time.sleep(.15)
 
 
-def collect_scoped(owner,folder,dbpath,warehouses,purpose,resume,scope,progress=lambda _:None,cancel=None,*,allocation_preview=False):
-    client=owner.acquire_wait(scope,cancel,progress)
+def collect_scoped(owner, folder, dbpath, warehouses, purpose, resume, scope,
+                   progress=lambda _: None, cancel=None, *, allocation_preview=False, report_unavailable=False):
+    client = owner.acquire_wait(scope, cancel, progress)
     try:
         client.start()
-        return run_sync(client,folder,dbpath,warehouses,purpose,resume,progress=progress,cancel=cancel,
+        if report_unavailable:
+            warehouses = refreshable_warehouses(client, warehouses, progress)
+            if not warehouses:
+                return None
+        return run_sync(client, folder, dbpath, warehouses, purpose, resume, progress=progress, cancel=cancel,
                         allocation_preview=allocation_preview)
     finally:
-        shutdown(client,progress)
+        shutdown(client, progress)
+
+
+def refreshable_warehouses(client, warehouses, progress):
+    state = client.request('sync.status', include_batches=False)
+    accounts = {item['warehouse']: item for item in state.get('accounts', ())}
+    rebind = state.get('rebind_required', {})
+    ready = []
+    for warehouse in warehouses:
+        account = accounts.get(warehouse)
+        if rebind.get(warehouse):
+            detail = '本仓账号绑定待重新核验'
+        elif not account or not account.get('mappingVerified'):
+            detail = '请在聚水潭连接设置中核验本仓账号'
+        elif not account.get('enabled'):
+            detail = '本仓自动同步已停用'
+        else:
+            ready.append(warehouse)
+            continue
+        progress(SyncProgress(f'{warehouse} · {detail}', {
+            'kind': 'unavailable', 'warehouse': warehouse, 'message': detail,
+        }))
+    return ready
 
 
 def account_scoped(owner,command,values,progress=lambda _:None,cancel=None):

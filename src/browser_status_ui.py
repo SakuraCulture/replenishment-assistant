@@ -2,7 +2,8 @@
 import time
 import shiboken6
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QWidget,QHBoxLayout,QLabel
+from PySide6.QtWidgets import QWidget, QHBoxLayout, QLabel, QToolButton
+from console_layout import ResponsiveGrid
 from aoxiang_ui_common import Call
 
 INTERVAL_MS=3000
@@ -37,22 +38,92 @@ class BrowserStatus(QWidget):
         self.host=host;self.workers={};self.dots={};self.labels={};self.states={}
         self.paused=False;self.close_requested=False
         self.setObjectName('browserConnectionIndicators')
-        row=QHBoxLayout(self);row.setContentsMargins(4,0,8,0);row.setSpacing(7)
-        caption=QLabel('浏览器连接');caption.setStyleSheet('color:#657981; font-size:12px;');row.addWidget(caption)
-        for name in ['翱象','山东仓','河北仓']:
-            dot=QLabel('●');dot.setFixedWidth(12);row.addWidget(dot)
-            text=QLabel();text.setStyleSheet('color:#425d67; font-size:12px;');text.setWordWrap(False);row.addWidget(text)
-            self.dots[name]=dot;self.labels[name]=text;self.set_state(name,'NOT_CONNECTED')
-            if name!='河北仓':row.addSpacing(10)
-        host.statusBar().setSizeGripEnabled(False)
-        host.statusBar().addPermanentWidget(self)
-        startup=getattr(host,'browser_startup',None)
+        self.console = None
+        row = QHBoxLayout(self)
+        row.setContentsMargins(5, 1, 5, 1)
+        startup = getattr(host, 'browser_startup', None)
+        details = startup.open_details if startup else None
+        self.transport = self.link('浏览器状态待读取', details)
+        indicators = [self.transport]
+        for name in ('翱象', '山东仓', '河北仓'):
+            entry = QWidget()
+            status = QHBoxLayout(entry)
+            status.setContentsMargins(1, 0, 1, 0)
+            status.setSpacing(4)
+            dot = QLabel('●')
+            dot.setFixedWidth(11)
+            text = self.link(name, details)
+            status.addWidget(dot)
+            status.addWidget(text)
+            status.addStretch()
+            self.dots[name], self.labels[name] = dot, text
+            self.set_state(name, 'NOT_CONNECTED')
+            indicators.append(entry)
+        self.ai = self.link('AI 协助未连接', self.open_ai)
+        self.background = self.link('后台状态待读取', self.open_background)
+        indicators.extend([self.ai, self.background])
         if startup:
-            from ui_controls import button
-            row.addWidget(button('连接检查 / 修复',startup.open_details))
+            indicators.append(self.link('连接检查／修复', details))
             startup.changed.connect(self.render)
+        row.addWidget(ResponsiveGrid(indicators, len(indicators), 98, spacing=3))
+        host.statusBar().setSizeGripEnabled(False)
+        host.statusBar().addPermanentWidget(self, 1)
+        gateway = getattr(host, 'automation', None)
+        if gateway:
+            gateway.changed.connect(self.set_ai)
+            self.set_ai()
         self.timer=QTimer(self);self.timer.setInterval(INTERVAL_MS);self.timer.timeout.connect(self.refresh);self.timer.start()
         self.initial=QTimer(self);self.initial.setSingleShot(True);self.initial.timeout.connect(self.refresh);self.initial.start(0)
+
+    def link(self, title, command):
+        control = QToolButton()
+        control.setObjectName('consoleStatusLink')
+        control.setText(title)
+        control.setToolTip(title)
+        if command is not None:
+            control.clicked.connect(command)
+        return control
+
+    def bind_console(self, console):
+        self.console = console
+
+    def open_ai(self):
+        from automation_ui import settings
+        if hasattr(self.host, 'automation'):
+            settings(self.host)
+
+    def open_background(self):
+        if self.console is not None:
+            self.console.show_jobs()
+
+    def set_ai(self):
+        g = self.host.automation
+        title = 'AI 作业中' if g.active else 'AI 接口已启用' if g.enabled else 'AI 协助未连接'
+        self.ai.setText(title)
+        self.ai.setToolTip(title + ' · 点击打开 AI 协助。接口启用后由客户端核对当前作业。')
+
+    def set_background(self, running, queued, known, error=''):
+        if error:
+            text = '后台队列需处理'
+        elif running:
+            text = f'后台运行 {running} 项'
+        else:
+            text = '后台有待运行任务' if queued else '后台空闲' if known else '后台状态待读取'
+        self.background.setText(text)
+        self.background.setToolTip(' · '.join(filter(None, (text, error, '点击查看后台作业中心。'))))
+
+    def set_transport(self):
+        states = list(self.states.values())
+        if not states:
+            return
+        checked = states.count('CONNECTED')
+        if checked:
+            text = '浏览器已连接' if checked == len(states) == 3 else f'浏览器已连接 {checked}/3'
+        else:
+            text = '浏览器' + next(STATES[s][0] for s in ('CONNECTING', 'UNKNOWN', 'DISCONNECTED', 'NOT_CONNECTED') if s in states)
+        self.transport.setText(text)
+        self.transport.setToolTip('浏览器传输状态。' + '、'.join(f'{n} {STATES[s][0]}' for n, s in self.states.items()) +
+                                  '。平台身份核验见各仓和翱象状态。')
 
     def owner(self,kind):
         manager=getattr(self.host,'aoxiang_workflows' if kind=='ax' else 'catalog_sessions',None)
@@ -68,6 +139,9 @@ class BrowserStatus(QWidget):
         checked=startup.presentation(name,state,getattr(owner,'client',None)) if startup else None
         if checked:
             text,color,detail=checked;tip=name+'：'+detail+'\n登录核验仅代表最近检查时刻；业务执行前仍核验账号与范围。'
+        elif state == 'CONNECTED':
+            text += ' · 待核验'
+        self.set_transport()
         self.dots[name].setStyleSheet(f'color:{color};font-size:12px;')
         self.labels[name].setText(name+' '+text);self.labels[name].setAccessibleName(name+'浏览器连接'+text)
         if state=='DISCONNECTED' and not checked:tip+='\n请点击“连接检查 / 修复”查看原因并重试；原任务不会自动重发。'

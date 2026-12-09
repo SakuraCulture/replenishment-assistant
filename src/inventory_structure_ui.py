@@ -78,6 +78,8 @@ class InventoryWidget(QWidget):
         def checked(valid):
             if not valid and self.report is report:
                 self.report=None;self.details=[];self.drill=None;self.trend.set_rounds([])
+                if hasattr(self.host, 'home_console'):
+                    self.host.home_console.save_monitor('inventory', None)
                 for model in (self.model,self.dmodel,self.structure_model):set_grid(model,[],[])
                 self.cards.setText('签发或删除状态已变化，请重新查询。');self.quality.setText('旧缓存已停止展示。');self.note.setText('分析需刷新。');self.controls()
         self.start_task(verify,(),checked)
@@ -117,6 +119,17 @@ class InventoryWidget(QWidget):
         set_grid(self.model,exports.ROUND_HEADERS,[[fmt(v) for v in exports.round_values(r,q['view'])] for r in report['rounds']]);self.table.setColumnWidth(1,220)
         for i in range(len(exports.ROUND_HEADERS)):self.table.setColumnWidth(i,200 if i in (4,5,16,17,18) else 175 if i in (1,6,7,8,9,10,13,14) else 130)
         for i in range(8):self.structure_table.setColumnWidth(i,180 if i in (1,4,5) else 130)
+        if hasattr(self.host, 'home_console') and not report.get('preview') and o['dates']:
+            from home_console_data import clock
+            total = o['total']
+            dates = o['dates']
+            date_range = dates[0] if len(dates) == 1 else f'{min(dates)} 至 {max(dates)}'
+            scope = f"{date_range} · {o['stores']} 店 · " + ('各店最近' if q['overview']=='latest' else '结束日')
+            self.host.home_console.save_monitor('inventory', {
+                'at': clock(), 'scope': scope, 'view': q['view'], 'partial': total['value'] is None,
+                'scope_key': (q['from'], q['to'], q['overview'], tuple(q['stores']), tuple(o['dates']), report['data_stamp']),
+                'value': total['value'] if total['value'] is not None else total['known_value'] or None,
+            })
         self.note.setText(f"已完成 {len(report['rounds'])} 个门店轮次；双击一轮展开，原历史不变。");self.controls()
     def open_round(self,index):
         if not self.report or self.worker:return

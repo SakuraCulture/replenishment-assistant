@@ -13,8 +13,16 @@ from lifecycle_rules import JST_ORDER
 
 class LifecycleWidget(QWidget):
     STAGES={'return':'回传处理','operations':'运营签发','jst':'聚水潭导入单','payment':'付款核对','receipt':'收货核对'}
-    def __init__(self,host,stage=None,scope=None,*,parent=None):
-        super().__init__(host if parent is None else parent);self.host=host;self.stage=stage;self.fixed_scope=scope;self.records=[];self.page=0;self.checked={};self.reader=HistoryReader(host.work_repository.path,host.repository.folder/'lifecycle_index.sqlite3',self)
+    def __init__(self,host,stage=None,scope=None,*,parent=None,desk=None,history=False):
+        super().__init__(host if parent is None else parent);self.host=host;self.stage=stage;self.fixed_scope=scope;self.records=[];self.page=0;self.checked={}
+        self.desk = desk
+        self.view = 'history' if history else stage
+        self.reader = desk.reader if desk is not None else HistoryReader(host.work_repository.path,host.repository.folder/'lifecycle_index.sqlite3',self)
+        self.needs_query = True
+        self.initial_selection = False
+        self.matched_keys = set()
+        self.selection_refs = set()
+        self.choice_epoch = 0
         changed=getattr(getattr(host,'aoxiang_workflows',None),'purchase_links_changed',None)
         if changed is not None:changed.connect(self.refresh_purchase_progress)
         v=QVBoxLayout(self);v.setContentsMargins(0,0,0,0);v.addWidget(label(self.STAGES.get(stage,'日批次总览 · 看进度，进入对应环节处理'),'section'));filters=QHBoxLayout();self.start=QLineEdit(wr.today());self.end=QLineEdit(wr.today())
@@ -121,6 +129,77 @@ class LifecycleWidget(QWidget):
         actions=QHBoxLayout();self.recovery_btn=button('恢复并继续原操作',self.recover_operation);actions.addWidget(self.recovery_btn)
         if self.stage in TITLES:actions.addWidget(button('手动更正勾选单',self.correct_stage))
         v.addLayout(actions)
+        if desk is not None:
+            from fulfillment_layout import OrderLayout
+            self.layout_bridge = OrderLayout(self, desk)
+
+    def set_dates(self, start, end, *, history=False):
+        self.start.setText(start)
+        self.end.setText(end)
+        if history:
+            with QSignalBlocker(self.status):
+                self.status.setCurrentText('本环节全部' if self.stage else '全部记录')
+        self.query(reuse=True)
+
+    def latest_day(self):
+        from contextlib import closing
+        with closing(wr.read_connection(self.host.work_repository.path)) as db:
+            seen = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='normal_orders'").fetchone()
+            day = db.execute('SELECT MAX(day) FROM normal_orders').fetchone()[0] if seen else None
+        self.set_dates(day or wr.today(), day or wr.today())
+
+    def release_scope(self):
+        self.fixed_scope = None
+        self.checked.clear()
+        self.initial_selection = False
+        self.query(reuse=True)
+
+    def current_filter(self):
+        scope = self.layout_bridge.group_key()
+        request = {'_fulfillment': True, 'fulfillment_group': scope, 'fulfillment_view': self.view,
+                   'fulfillment_today': wr.today(), 'fulfillment_sort': self.layout_bridge.sort.currentData()}
+        if self.stage == 'payment' and scope == 'preview':
+            request['stage_filter'] = daily_batch.PURCHASE_FILTER
+        return request
+
+    def show_selection(self, outside=False):
+        from readable_ui import details
+        heads = [h for h in self.checked.values() if not outside or (h['oid'], h['warehouse']) not in self.matched_keys]
+        name = '筛选范围外的已勾选仓单' if outside else '已勾选仓单'
+        details(self, name, ['补货单号', '门店', '仓', '业务日期', '当前进度'],
+                [[h[k] for k in ('number', 'name', 'warehouse', 'day', 'status')] for h in heads],
+                f'共 {len(heads)} 张，按仓单身份保留选择。')
+
+    def select_filtered(self):
+        if not getattr(self, 'applied_request', None) or not self.count or not self.table.isEnabled():
+            return
+        if self.applied_request.get('stage_filter') == daily_batch.PURCHASE_FILTER:
+            self.select_purchases()
+            return
+        request = dict(self.applied_request)
+        epoch = self.choice_epoch
+        self.layout_bridge.select_all.setEnabled(False)
+
+        def finished(data):
+            if self.choice_epoch != epoch:
+                self.selection_label()
+                return
+            if request != self.applied_request or {tuple(r) for r in data['selection_refs']} != self.selection_refs:
+                self.note.setText('筛选仓单或版本已变化，请刷新后重新勾选。')
+                self.layout_bridge.show_message(self.note.text())
+            else:
+                self.checked.update((service.key(head), head) for head in data['records'])
+                with QSignalBlocker(self.table):
+                    for row in range(self.table.rowCount()):
+                        self.table.item(row, 0).setCheckState(Qt.CheckState.Checked)
+            self.selection_label()
+
+        def failed(message):
+            self.note.setText('无法勾选筛选结果 · ' + message)
+            self.layout_bridge.show_message(self.note.text())
+            self.selection_label()
+
+        self.reader.request({**request, '_fulfillment_selection': True, '_reuse_tracking_query': True}, finished, failed)
 
     def correct_stage(self):
         selected=list(self.checked.values())
@@ -188,7 +267,13 @@ class LifecycleWidget(QWidget):
         except Exception as exc:warn(self,exc)
     def open_stage(self,stage,heads=None,use_selection=True):
         if stage is None:return
-        d=StageDialog(self,stage,heads if heads is not None else (list(self.checked.values()) or self.fixed_scope) if use_selection else None)
+        scope = heads if heads is not None else (list(self.checked.values()) or self.fixed_scope) if use_selection else None
+        if self.desk is not None:
+            self.desk.switch(stage, source=self, heads=scope)
+            self.host.tracking_tabs.setCurrentIndex(0)
+            self.host.show_section(3)
+            return
+        d=StageDialog(self,stage,scope)
         previous=getattr(self.host,'_large_io_dialog',None)
         if stage=='jst':self.host._large_io_dialog=d
         try:d.exec()
@@ -202,6 +287,8 @@ class LifecycleWidget(QWidget):
         self.checked.clear()
         self.query()
     def imported(self, receipt=None):
+        if hasattr(self.host, 'home_tasks'):
+            self.host.home_tasks.invalidate()
         self.host.status.setText('所选生命周期单据已保存；原签发未改变。')
         if hasattr(self.host,'jst_generator'):self.host.jst_generator.start()
         self.offer_payment_preview(receipt)
@@ -226,6 +313,11 @@ class LifecycleWidget(QWidget):
     def logs(self):
         from jst_ui import Logs
         d=Logs(self,self.host,self.start.text().strip(),self.end.text().strip());d.exec();d.deleteLater()
+    def logs_for(self, head):
+        from jst_ui import Logs
+        dialog = Logs(self, self.host, head['day'], head['day'], search=head['number'])
+        dialog.exec()
+        dialog.deleteLater()
     def dragEnterEvent(self,event):
         from pathlib import Path
         urls=event.mimeData().urls()
@@ -252,14 +344,24 @@ class LifecycleWidget(QWidget):
             file_results(self,files,'签发单已导出')
         except Exception as exc:warn(self,exc)
     def refresh_purchase_progress(self):
+        if hasattr(self.host, 'home_tasks'):
+            self.host.home_tasks.invalidate()
         if self.isVisible():
             self.query(keep_page=True)
         elif self.stage is None:
             self.host.tracking_stale=True
 
     def query(self,*_,keep_page=False,reuse=False):
-        if self.host.closing:return
-        if not keep_page:self.page=0;self.checked.clear()
+        if self.host.closing:
+            return
+        if self.desk is not None and getattr(self.desk, 'pages', {}).get(self.desk.stage) is not self:
+            self.needs_query = True
+            return
+        self.needs_query = False
+        if not keep_page:
+            self.page = 0
+            if self.desk is None:
+                self.checked.clear()
         self.purchase_scope = None
         self.purchase_count = 0
         self.excluded_records=[];self.excluded_btn.setText('查看未显示订单（0）');self.excluded_btn.setEnabled(False)
@@ -270,9 +372,15 @@ class LifecycleWidget(QWidget):
         request['_reuse_tracking_query'] = reuse
         if self.generation_filter is not None:
             request['jst_generation']=self.generation_filter.currentData()
+        if self.desk is not None:
+            request.update(self.current_filter())
+            if self.checked:
+                request['_fulfillment_chosen'] = list(self.checked.values())
+            self.layout_bridge.select_all.setEnabled(False)
+            self.layout_bridge.reading()
         self.reader.request(request,lambda data,r=request:self.query_ready(data,r),self.failed,self.progress)
     def query_ready(self,data,request):
-        self.applied_request = {k: v for k, v in request.items() if k != '_reuse_tracking_query'}
+        self.applied_request = {k: v for k, v in request.items() if k not in ('_reuse_tracking_query', '_fulfillment_chosen')}
         if data.get('tracking_metrics'):
             from performance_log import tracking_query
             tracking_query(data['tracking_metrics'])
@@ -286,6 +394,8 @@ class LifecycleWidget(QWidget):
             active = {service.key(h): h['preview_payment'] for h in self.purchase_scope}
             invalid = [key for key, h in self.checked.items()
                        if key not in active or active[key] != h.get('preview_payment')]
+        elif self.desk is not None:
+            invalid = [tuple(key) for key in data.get('invalid_selection', ())]
         elif self.checked and not data.get('tracking_metrics', {}).get('reused'):
             from contextlib import closing
             import warehouse_execution
@@ -297,6 +407,16 @@ class LifecycleWidget(QWidget):
                         invalid.append(key)
         for key in invalid:self.checked.pop(key,None)
         self.records=data['records'];self.page=data['page'];self.count=data['count'];self.bar.hide();self.table.setEnabled(True)
+        if self.desk is not None:
+            self.matched_keys = {tuple(x) for x in data.get('matched_keys', ())}
+            self.selection_refs = {tuple(x) for x in data.get('selection_refs', ())}
+            if self.initial_selection:
+                from fulfillment_data import display_group
+                self.checked = {service.key(h): h for h in self.fixed_scope or ()
+                                if (h['oid'], h['warehouse'], h['revision'], h.get('digest'),
+                                    h.get('execution_epoch')) in self.selection_refs
+                                and display_group(h, self.stage, 'pending')}
+                self.initial_selection = False
         self.excluded_records=data.get('filter_explanation',{}).get('excluded',[])
         generation_excluded={(h['oid'],h['warehouse']) for h in self.excluded_records if 'jst_generation' in h['reason_codes']}
         removed=0
@@ -316,6 +436,12 @@ class LifecycleWidget(QWidget):
             if k=='待付款':
                 count+=sum(data['counts'].get(state,0) for state in daily_batch.PURCHASE_STATUSES)
             b.setText(('付款 / 采购' if k=='待付款' else k)+'\n'+str(count))
+        if self.desk is not None:
+            self.layout_bridge.render(data)
+            if invalid or removed:
+                self.layout_bridge.show_message(f'已移除 {len(invalid) + removed} 张状态或版本变化的勾选仓单。')
+            self.selection_label()
+            return
         blocker=QSignalBlocker(self.table);self.table.setRowCount(len(self.records))
         for i,h in enumerate(self.records):
             c=QTableWidgetItem();c.setFlags(Qt.ItemFlag.ItemIsEnabled|Qt.ItemFlag.ItemIsUserCheckable);c.setCheckState(Qt.CheckState.Checked if service.key(h) in self.checked else Qt.CheckState.Unchecked);self.table.setItem(i,0,c)
@@ -388,14 +514,27 @@ class LifecycleWidget(QWidget):
             self.purchase_selection_btn.setEnabled(False)
         self.excluded_records=[];self.excluded_btn.setText('查看未显示订单（0）');self.excluded_btn.setEnabled(False)
         self.records=[];self.table.setRowCount(0);self.bar.setRange(0,1);self.bar.setValue(0);self.note.setText('查询失败：'+message+'；可重新查询');self.table.setEnabled(True);self.applied_request=None;self.order_compare_btn.setEnabled(False);self.store_compare_btn.setEnabled(False)
+        if self.desk is not None:
+            self.matched_keys.clear()
+            self.layout_bridge.select_all.setEnabled(False)
+            self.layout_bridge.failed(message)
     def check(self,item):
         if item.column()!=0 or item.row()>=len(self.records):return
         h=self.records[item.row()]
+        self.choice_epoch += 1
         if item.checkState()==Qt.CheckState.Checked:self.checked[service.key(h)]=h
         else:self.checked.pop(service.key(h),None)
         self.selection_label()
     def selection_label(self):
-        self.selected_label.setText(f'已勾选 {len(self.checked)} 单');self.export_btn.setEnabled(bool(self.checked))
+        text = f'已勾选 {len(self.checked)} 单'
+        if self.desk is not None and hasattr(self, 'layout_bridge'):
+            outside = sum((h['oid'], h['warehouse']) not in self.matched_keys for h in self.checked.values())
+            if outside:
+                text += f'（筛选外 {outside} 单）'
+            self.layout_bridge.select_all.setEnabled(bool(self.matched_keys) and self.table.isEnabled())
+            self.layout_bridge.selection_changed()
+        self.selected_label.setText(text)
+        self.export_btn.setEnabled(bool(self.checked))
         enabled=bool(self.checked) or bool(getattr(self,'count',0) and getattr(self,'applied_request',None))
         self.order_compare_btn.setEnabled(enabled);self.store_compare_btn.setEnabled(enabled)
         if self.purchase_selection_btn is not None:
@@ -419,19 +558,34 @@ class LifecycleWidget(QWidget):
         self.selection_label()
 
     def select_page(self,on):
-        if not on:self.checked.clear()
+        if on and self.desk is not None and not self.table.isEnabled():
+            return
+        if not on:
+            self.checked.clear()
+            self.initial_selection = False
+            self.choice_epoch += 1
         for i in range(self.table.rowCount()):self.table.item(i,0).setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
         self.selection_label()
     def turn(self,n):self.page=max(0,self.page+n);self.query(keep_page=True,reuse=True)
     def all_pending(self):
         self.start.clear();self.end.clear();b=QSignalBlocker(self.status)
-        if self.stage:self.status.setCurrentIndex(0)
-        else:self.status.setCurrentText('全部未完成')
+        if self.stage:
+            self.status.setCurrentIndex(0)
+        else:
+            self.status.setCurrentText('全部未完成')
+        if self.desk is not None:
+            self.layout_bridge.choose_group('pending' if self.stage else 'unfinished')
         del b;self.query()
     def export(self):export_selected(self,self.host,sorted(self.checked.values(),key=lambda h:h['list_position']))
     def open_comparison(self,head):
         try:self.host.open_archive(head,'lifecycle');self.query(keep_page=True)
         except Exception as exc:warn(self,exc)
+    def open_purchase_record(self, head):
+        from aoxiang_receipt_ui import open_receipts
+        platform = head.get('platform_purchase') or {}
+        if open_receipts(self, self.host, head, focus=platform.get('purchase_id')):
+            self.query(keep_page=True)
+
     def open_receipt_record(self,head):
         tracking=head.get('platform_tracking',{})
         try:
@@ -489,7 +643,9 @@ class LifecycleWidget(QWidget):
         if result:
             self.offer_payment_preview(result)
             self.query(keep_page=True)
-    def shutdown(self):self.reader.shutdown()
+    def shutdown(self):
+        if self.desk is None:
+            self.reader.shutdown()
 
     def aoxiang_prepare(self,heads=None):
         from aoxiang_workflow_ui import prepare_selected
@@ -505,32 +661,39 @@ class LifecycleWidget(QWidget):
 
 class StageDialog(QDialog):
     """Focused task workspace; overview state remains in its existing widget."""
-    def __init__(self,overview,stage,scope=None):
+    def __init__(self,overview,stage,scope=None,*,inherit_filters=True):
         super().__init__(overview);self.overview=overview;self.stage=stage;self._completed=False;self.setWindowTitle(LifecycleWidget.STAGES[stage]+' · 环节工作页');self.resize(1360,850)
         v=QVBoxLayout(self);v.addWidget(button('← 返回订单跟踪总览',self.reject))
         if stage=='jst':
             from jst_results_ui import ResultsPage
-            self.setProperty('jstResults',True);self.panel=ResultsPage(overview.host,scope,self,order_kind=overview.order_kind.currentData());v.addWidget(self.panel,1)
-            if scope is None:
+            self.setProperty('jstResults',True);self.panel=ResultsPage(overview.host,scope,self,order_kind=overview.order_kind.currentData() if inherit_filters else 'normal_model');v.addWidget(self.panel,1)
+            if scope is None and inherit_filters:
                 from PySide6.QtCore import QDate
                 for target,value in ((self.panel.day,overview.start.text()),(self.panel.end,overview.end.text())):
-                    blocker=QSignalBlocker(target);target.setDate(QDate.fromString(value,'yyyy-MM-dd'));del blocker
+                    with QSignalBlocker(target):
+                        target.setDate(QDate.fromString(value, 'yyyy-MM-dd') if value else target.minimumDate())
                 self.panel.search.setText(overview.search.text())
                 self.panel.warehouse.setCurrentText(overview.warehouse_filter.currentText())
             return
         v.addWidget(label('限定所选 '+str(len(scope))+' 单' if scope is not None else '沿用总览日期、仓及搜索；本页筛选不改总览。','muted'))
         self.panel=LifecycleWidget(overview.host,stage,scope,parent=self);v.addWidget(self.panel,1)
-        if scope is None:
+        if scope is None and inherit_filters:
             blocker = QSignalBlocker(self.panel.order_kind)
             self.panel.order_kind.setCurrentIndex(overview.order_kind.currentIndex())
             del blocker
         next_stage={'return':'operations','operations':'jst','payment':'receipt'}.get(stage)
         if next_stage:
             v.insertWidget(1,button('进入'+LifecycleWidget.STAGES[next_stage]+' →（沿用当前范围）',lambda:self.panel.open_stage(next_stage)))
-        for target,source in ((self.panel.start,overview.start),(self.panel.end,overview.end),(self.panel.search,overview.search)):target.setText(source.text())
-        blocker=QSignalBlocker(self.panel.warehouse_filter)
-        self.panel.warehouse_filter.setCurrentIndex(overview.warehouse_filter.currentIndex())
-        del blocker
+        if inherit_filters:
+            for target,source in ((self.panel.start,overview.start),(self.panel.end,overview.end),(self.panel.search,overview.search)):
+                target.setText(source.text())
+            blocker=QSignalBlocker(self.panel.warehouse_filter)
+            self.panel.warehouse_filter.setCurrentIndex(overview.warehouse_filter.currentIndex())
+            del blocker
+        else:
+            self.panel.start.clear()
+            self.panel.end.clear()
+            self.panel.search.clear()
         if scope:
             self.panel.checked={service.key(h):h for h in scope};blocker=QSignalBlocker(self.panel.status);self.panel.status.setCurrentText('本环节全部');del blocker
         QTimer.singleShot(0,lambda:self.panel.query(keep_page=True))

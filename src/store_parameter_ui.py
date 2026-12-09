@@ -109,7 +109,7 @@ def commit(host, data, snapshot, scope, prepared, persist=None):
 
 
 class Preview(QDialog):
-    def __init__(self, parent, host, data, snapshot, scope):
+    def __init__(self, parent, host, data, snapshot, scope, *, available_only=False):
         super().__init__(parent)
         self.setWindowTitle('批量导入门店参数 · 核对后应用')
         self.resize(1120, 700)
@@ -117,14 +117,24 @@ class Preview(QDialog):
         v = QVBoxLayout(self)
         v.addWidget(label('；'.join(data.get('formats', ['旧模板：空白保持原值']))+'。0按实际值处理；全部校验通过后才可应用。', 'section'))
         self.scope = QComboBox()
+        self.available_only = available_only
+        can_apply = (not host.readonly and host.worker is None and
+                     all(row['code'] in snapshot['current'] for row in data['rows']))
         for text, key in SCOPES:
-            self.scope.addItem(text, key)
-        self.scope.setCurrentIndex(self.scope.findData(scope))
+            if not available_only or key == 'defaults' or can_apply:
+                self.scope.addItem(text, key)
+        index = self.scope.findData(scope)
+        self.scope.setCurrentIndex(index if index >= 0 else 0)
+        if available_only and self.scope.count() == 1:
+            self.scope.setEnabled(False)
         v.addWidget(self.scope)
         self.note = label('', 'muted')
         self.note.setWordWrap(True)
         v.addWidget(self.note)
-        table, self.model = grid(self, ['门店编码', '门店名称', '参数', '原值', '新值', '来源'], [])
+        headers = ['门店编码', '门店名称', '参数', '原值', '新值', '来源']
+        if available_only:
+            headers += ['原参数来源', '保存后参数来源']
+        table, self.model = grid(self, headers, [])
         search = QLineEdit()
         search.setPlaceholderText('搜索门店、参数或校验错误')
         search.textChanged.connect(self.model.filter)
@@ -145,6 +155,9 @@ class Preview(QDialog):
         v.addLayout(row)
         self.scope.currentIndexChanged.connect(self.refresh)
         self.refresh()
+        if available_only:
+            from configuration_ui import fit_dialog
+            fit_dialog(self, 1120, 700)
 
     def refresh(self):
         scope = self.scope.currentData()
@@ -152,17 +165,42 @@ class Preview(QDialog):
         errors = list(self.prepared['errors'])
         if scope != 'defaults' and (self.host.readonly or self.host.worker is not None):
             errors.append('当前正在计算或为历史只读作业；请改为仅保存默认，或结束计算后再导入。')
-        self.model.replace(self.prepared['rows'] + [['校验错误', '', message, '', '', ''] for message in errors])
+        rows = self.prepared['rows']
+        if self.available_only:
+            from configuration_data import source
+            from parameter_presets import detach_if_changed
+            projected = []
+            for row in rows:
+                code = row[0]
+                is_default = scope == 'defaults' or row[2].startswith('默认 / ')
+                original = self.snapshot['saved' if is_default else 'current'].get(code)
+                final = (self.prepared.get('saved_plan', self.prepared) if is_default else self.prepared)['values'].get(code)
+                previous = source(original['preset']) if original else '系统自动填写'
+                proposed = (detach_if_changed(final) if is_default else final)
+                published = source(proposed['preset']) if proposed else previous
+                projected.append([*row, previous, published])
+            rows = projected
+        error_rows = [['校验错误', '', message, '', '', ''] + (['', ''] if self.available_only else [])
+                      for message in errors]
+        self.model.replace([*rows, *error_rows])
         target = '保存的默认参数；未保存门店从标准方案开始' if scope == 'defaults' else '本次门店实际生效参数'
         resets=sum(len(r.get('reset_fields',[])) for r in self.data['rows'])
         self.note.setText(f'以{target}为原值。共{len(self.data["rows"])}店，{len(self.prepared["changed"])}店有变更/新增；空白默认/继承项 {resets} 项，请逐项核对。\n'
                           + ('本次作业及已有结果不改变。' if scope == 'defaults' else '仅变化门店的结果失效，重算后生效。') + '历史签发不变。\n'+'\n'.join(self.data.get('notices',[])))
-        self.error.setText(f'{len(errors)}项错误，整批不能应用；完整错误在上表中，可搜索“校验错误”。' if errors else '校验通过；请核对生效范围和逐店差异。' if self.prepared['changed'] else '当前范围没有参数变化，无需重复应用；如要修改本次作业，请核对上方生效范围。')
+        self.error.setText(f'{len(errors)} 项校验错误，整批不能应用。' if errors else
+                           '校验通过，请核对生效范围和逐店差异。' if self.prepared['changed'] else
+                           '当前范围没有参数变化。')
+        if self.available_only:
+            total = len(self.data['rows'])
+            changed = len(self.prepared['changed'])
+            self.note.setText(f'涉及 {total} 家 · 变化 {changed} 家 · {len(rows)} 项字段差异 · '
+                              + (f'校验失败 {len(errors)} 项，等待修正。' if errors else f'无变化 {total-changed} 家。')
+                              + '\n' + self.note.text())
         self.go.setText({'defaults': '确认保存门店默认', 'current': '确认应用本次作业', 'both': '确认应用并保存默认'}[scope])
         self.go.setEnabled(not errors and bool(self.prepared['changed']))
 
 
-def import_parameters(parent, host, scope='defaults',kind='warehouse_cycles'):
+def import_parameters(parent, host, scope='defaults',kind='warehouse_cycles', *, available_only=False):
     dialog = ImportDialog(parent, kind, title='导入门店设置（兼容旧模板）', multiple=True)
     if dialog.exec() != QDialog.DialogCode.Accepted:
         return
@@ -171,7 +209,7 @@ def import_parameters(parent, host, scope='defaults',kind='warehouse_cycles'):
         if any(f[0]=='category_profiles' for row in data['rows'] for f in row['values']):
             raise ValueError('旧表含门店分类映射。本版映射全局共用，请删除这些导入列/工作表，并在“全局分类映射”单独核对维护；本次未改任何参数。')
         snapshot = capture(host, data)
-        check = Preview(parent, host, data, snapshot, scope)
+        check = Preview(parent, host, data, snapshot, scope, available_only=available_only)
         if check.exec() != QDialog.DialogCode.Accepted:
             return
         run(parent, verify_sources, (data,), '确认参数文件未变化')

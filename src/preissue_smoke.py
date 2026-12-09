@@ -74,7 +74,11 @@ def start_smoke(app,win,args):
         delta=sum((Decimal(str(sem.order_amount(d)))-Decimal(str(d['_preissue']['automatic_amount'])) for d in manual),Decimal(0))
         grouped=normal_exports.groups(r,win.new_focus)
         new=sum((Decimal(str(sem.order_amount(d))) for k in ('本月新品','往期新品') for d in grouped[k] if sem.numeric(sem.order_amount(d))),Decimal(0))
-        win.refresh_tables();i=win.overview_codes.index(s)
+        win.refresh_tables()
+        desk=getattr(win,'daily_desk',None)
+        if desk:
+            wait(lambda:desk.review.projection(s,win.results[s]) is not None)
+        i=win.overview_codes.index(s)
         if win.overview.item(i,12).text()!=f'{total:,.2f}\n较自动安排 {delta:+,.2f} 元':raise AssertionError('manual money cell differs')
         if win.overview.item(i,13).text()!=f'{new:,.2f}':raise AssertionError('new money cell differs')
         win.navigate(3);win.grab().save(str(out/(name+'-overview.png')))

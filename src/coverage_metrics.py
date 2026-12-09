@@ -26,10 +26,17 @@ def number(value):
     return n if n.is_finite() else None
 
 
+def forecast_daily(base, trend):
+    """Combine the frozen base forecast with its recorded trend factor."""
+    if base is None or trend is None:
+        return None
+    return base * trend
+
+
 def item(row):
     o = row.get('observations', {})
     base, trend, k, inbound, depth, lead = (number(o.get(x)) for x in ('AN','AM','K','L','AG','AH'))
-    d = base * trend if base is not None and trend is not None else None
+    d = forecast_daily(base, trend)
     reasons = []
     if row.get('scope') != '纳入': reasons.append('未纳入分析：' + '；'.join(row.get('reasons', []) or [row.get('scope', '待核')]))
     if not row.get('unit'): reasons.append('库存单位未留存')

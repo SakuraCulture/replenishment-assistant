@@ -11,18 +11,19 @@ from order_keys import expected_current_revision
 from result_semantics import fmt,order_quantity,order_amount,explanation
 import new_products
 import history_snapshot
-from runtime_support import Cancelled
+from runtime_support import Cancelled, checkpoint
 
 SCHEMA=3
 import archive_orders as ao
 import warehouse_execution as execution
 
-def revision_options(path, day, store, warehouse, displayed_revision):
+def revision_options(path, day, store, warehouse, displayed_revision, oid=None):
     """List revisions for the selected warehouse, with the old parent fallback."""
     with closing(wr.read_connection(path)) as db:
         parent = db.execute(
-            "SELECT oid FROM normal_orders WHERE day=? AND store=? AND kind='normal_model'",
-            (day, store),
+            "SELECT oid FROM normal_orders WHERE day=? AND store=? AND " +
+            ('oid=?' if oid else "kind='normal_model'"),
+            (day, store, oid) if oid else (day, store),
         ).fetchone()
         revisions = execution.heads(db, [{'oid': parent[0]}], history=True) if parent else []
     matching = [head for head in revisions if head['warehouse'] == warehouse]
@@ -36,14 +37,14 @@ def revision_options(path, day, store, warehouse, displayed_revision):
     ]
 
 
-def detail_head(path, day, store, warehouse, revision):
+def detail_head(path, day, store, warehouse, revision, oid=None):
     """Resolve a selected source revision before requesting its verified detail."""
     repo = repository(path)
     with closing(repo.work.connect()) as db:
         row = db.execute(
             'SELECT o.oid,o.number,o.current,r.digest,r.saved FROM normal_orders o '
-            'JOIN normal_revisions r ON o.oid=r.oid WHERE o.day=? AND o.store=? AND r.revision=?',
-            (day, store, revision),
+            'JOIN normal_revisions r ON o.oid=r.oid WHERE o.day=? AND o.store=? AND r.revision=?' +
+            (' AND o.oid=?' if oid else ''), (day, store, revision, oid) if oid else (day, store, revision),
         ).fetchone()
     if row is None:
         raise ValueError('归档修订不存在')
@@ -84,9 +85,21 @@ def _product_search(row):
     return (row['E']+' '+str(row.get('D',''))).lower()
 
 
-def project(order):
-    rows=order['payload']['result']['rows']
-    return {'head':{k:v for k,v in order.items() if k!='payload'},
+def project(order, cancel=None):
+    from history_trace import product
+    from new_product_focus import members
+    from result_semantics import saved_model_version
+    payload = order['payload']
+    result = payload['result']
+    rows = result['rows']
+    focus = members(payload.get('new_focus'))
+    trace = []
+    for row in rows:
+        if len(trace) % 256 == 0:
+            checkpoint(cancel)
+        trace.append(product(row, focus))
+    return {'trace':trace, 'model_version':saved_model_version(result, payload.get('model_version')),
+        'head':{k:v for k,v in order.items() if k!='payload'},
         'summary':order['payload']['result']['summary'],
         'warehouses':[ao.warehouse(d) for d in rows],
         'rows':[[fmt(v) for v in (d['E'],d.get('D'),new_products.category(d),d.get('AS'),d.get('_candidate_qty'),order_quantity(d),order_amount(d),explanation(d))] for d in rows],
@@ -150,7 +163,7 @@ def cached(path,cache,head,detail=False,cancel=None):
             source=check.execute('SELECT digest FROM normal_revisions WHERE oid=? AND revision=?',(head['oid'],head['revision'])).fetchone()
             if not source or source[0]!=head['digest']:raise ValueError('归档已删除或变化，请刷新')
         idx=Index(cache);k=key(path,head);hit=idx.get(k,detail)
-        if hit is not None:return hit
+        if hit is not None and (not detail or 'trace' in hit['projection']):return hit
         before=identity(path)
         repo=repository(path)
         if detail:
@@ -163,7 +176,7 @@ def cached(path,cache,head,detail=False,cancel=None):
                 import storage_chunks
                 raw=check.execute('SELECT payload FROM normal_revisions WHERE oid=? AND revision=?',(head['oid'],head['revision'])).fetchone()
                 work_revision=storage_chunks.load(raw[0],check,paths=[('work_revision',)]).get(('work_revision',))
-            view=project(order)
+            view=project(order, cancel)
             search=view['search']
         else:
             try:
@@ -186,13 +199,41 @@ def cached(path,cache,head,detail=False,cancel=None):
     return {'record':record,'search':search,'projection':view}
 
 
-def execute(path,cache,request,cancel,progress):
+class EvidenceCache:
+    def __init__(self, fence):
+        self.fence = fence
+        self.key = None
+        self.order = None
+        self.rows = {}
+
+    def load(self, repo, head):
+        stamp = self.fence()
+        key = tuple(head.get(k) for k in ('oid','warehouse','revision','digest','snapshot_digest','execution_epoch'))
+        if stamp is not None and self.key == (stamp, key):
+            return self.order
+        self.order, self.rows, self.key = None, {}, None
+        order = execution.get_order(repo, head)
+        if order is None or order['digest'] != head['digest']:
+            raise ValueError('归档来源已变化，请刷新')
+        wh = head.get('warehouse')
+        if wh:
+            order = {**order, 'warehouse':wh}
+        rows = (r for r in order['payload']['result']['rows'] if not wh or ao.warehouse(r)==wh)
+        for row in rows:
+            self.rows.setdefault(str(row['E']), row)
+        self.order = order
+        if stamp is not None and stamp == self.fence():
+            self.key = (stamp, key)
+        return order
+
+
+def execute(path,cache,request,cancel,progress,*,evidence_cache=None):
     if request.get('kind')=='business_home':
         from business_flow import read_home
         return read_home(path,cache,cancel,progress)
     if request.get('kind')=='jst_results':
         import jst_results
-        return jst_results.read(path,cache,request['day'],request.get('scope'),lambda p:progress({'text':str(p),'done':p.current,'total':p.total}),cancel,request.get('batch_id'),request.get('date_end'),platform_tracking=request.get('platform_tracking',False),order_kind=request.get('order_kind','normal_model'))
+        return jst_results.read(path,cache,request['day'],request.get('scope'),lambda p:progress({'text':str(p),'done':p.current,'total':p.total}),cancel,request.get('batch_id'),request.get('date_end'),platform_tracking=request.get('platform_tracking',False),order_kind=request.get('order_kind','normal_model'),batch_details=request.get('batch_details',False))
     if request.get('kind')=='daily_batch':
         import daily_batch
         return daily_batch.read(path,cache,request,cancel,progress)
@@ -243,13 +284,28 @@ def execute(path,cache,request,cancel,progress):
         wh=head.get('warehouse')
         if wh:
             indices=[i for i,w in enumerate(view['warehouses']) if w==wh]
-            view['rows']=[view['rows'][i] for i in indices];view['search']=[view['search'][i] for i in indices]
+            for projection in ('rows','search','trace','warehouses'):
+                view[projection] = [view[projection][i] for i in indices]
             meta=cached(path,cache,head,cancel=cancel)['record']
             view['summary']=next((c['summary'] for c in meta['children'] if c['warehouse']==wh),{'amount':0,'positive':0})
             view['head'].update(warehouse=wh,parent_number=view['head']['number'],number=ao.number(view['head']['number'],wh))
         with closing(repo.work.connect()) as db:state=ao.states(db).get((head['oid'],wh),{'deleted':False,'token':0})
         view['head'].update(deleted=state['deleted'],visibility_token=state['token'],current_revision=expected_current_revision(head))
         return view
+    if kind=='trace_lifecycle':
+        from history_trace import lifecycle_payload
+        from order_lifecycle import tracking_snapshot
+        data = cached(path,cache,head,True,cancel)['projection']
+        source = [p for p in data['trace'] if not head.get('warehouse') or p['warehouse']==head['warehouse']]
+        view = tracking_snapshot(path,head,cancel=cancel,fulfillment=True,trace=True)
+        return lifecycle_payload(view, source)
+    if kind=='trace_evidence':
+        from history_trace import evidence
+        checkpoint(cancel)
+        frozen = evidence_cache or EvidenceCache(lambda: None)
+        order = frozen.load(repo, head)
+        sku = request.get('sku', '')
+        return evidence(repo,order,request['scope'],sku,frozen.rows.get(sku),cancel)
     # Audit and formal export always retrieve and validate the source, not cache.
     order=execution.get_order(repo,head)
     if order is None or order['digest']!=head['digest']:raise ValueError('归档来源已变化，请刷新')
@@ -296,6 +352,7 @@ def execute(path,cache,request,cancel,progress):
 def worker_main(conn,cancel,path,cache):
     from tracking_query import Query
     tracking = Query(path, cache)
+    evidence_cache = EvidenceCache(tracking._version)
     try:
         while True:
             task=conn.recv()
@@ -307,7 +364,7 @@ def worker_main(conn,cancel,path,cache):
                 if request['kind'] == 'daily_batch' and not request.get('all_matched'):
                     result = tracking.read(request, cancel, progress)
                 else:
-                    result = execute(path, cache, request, cancel, progress)
+                    result = execute(path, cache, request, cancel, progress, evidence_cache=evidence_cache)
                 conn.send((token,'done',result))
             except Exception as exc:conn.send((token,'error',str(exc)))
             gc.collect()

@@ -24,7 +24,14 @@ def projection(result, focus):
     rows = result['rows']
     try:warehouses=warehouse_orders.summaries(result, focus)
     except ValueError:warehouses=None
-    return {'summary': result['summary'], 'budget': result['budget'],
+    extra = {}
+    if result.get('product_holding'):
+        from product_holding import impact
+        frozen = result['effective_settings']['product_holding']
+        # Keep the scheduled list view lightweight; this is display metadata only.
+        from product_strategies import synopsis
+        extra = {'product_holding': impact(result), 'product_strategy_scope': synopsis(frozen,result)}
+    return {**extra, 'summary': result['summary'], 'budget': result['budget'],
             'risk_count': sum(bool(result_semantics.inbound_risk(row)) for row in rows),
             'money': {k: str(v) if k in review_amounts.MONEY_KEYS else v
                       for k, v in review_amounts.summarize(rows).items()},

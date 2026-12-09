@@ -13,8 +13,8 @@ def title(p):return '系统默认参数（不可删除）' if p['id']=='standard
 
 
 class PresetLibrary(QDialog):
-    def __init__(self,host):
-        super().__init__(host);self.host=host;self.repo=host.work_repository
+    def __init__(self,host, *, reorganized=False):
+        super().__init__(host);self.host=host;self.repo=host.work_repository;self.reorganized=reorganized
         self.setWindowTitle('参数预案');self.resize(1000,650)
         v=QVBoxLayout(self);v.addWidget(label('完整参数预案 · 分类参数、通用参数、分仓备货与到货天数','section'))
         v.addWidget(label('分类映射全局共用。保存修改用于后续采用；当前作业、历史签发不变。主从仓与预算在门店独立设置。','muted'))
@@ -36,6 +36,10 @@ class PresetLibrary(QDialog):
         p=self.current()
         if p:
             from parameter_ui import ParameterDialog
+            if self.reorganized:
+                from configuration_actions import view_preset
+                view_preset(self.host, p)
+                return
             ParameterDialog(self.host,p['config'],p,scope=title(p),readonly=True).exec()
     def create(self):self.edit(True,preset={**pp.resolve(self.data,'standard'),'name':'新参数预案'})
     def edit(self,copying=False,preset=None):
@@ -45,6 +49,9 @@ class PresetLibrary(QDialog):
             QMessageBox.information(self,'系统默认只读','请使用“复制新建”。系统默认参数始终保留。');return
         from parameter_ui import ParameterDialog
         d=ParameterDialog(self.host,p['config'],p,scope='所选参数预案 · '+title(p),intent='plan')
+        if self.reorganized:
+            from configuration_actions import strategy_tabs
+            strategy_tabs(d)
         d.setWindowTitle('复制新建参数预案' if copying else '编辑参数预案')
         name=QLineEdit(p['name']+' 副本' if copying else p['name']);name.setPlaceholderText('参数预案名称');d.layout().insertWidget(0,name)
         from PySide6.QtWidgets import QPushButton
@@ -132,7 +139,7 @@ def commit_preset_selection(host,codes,p,data,scope,current,save_default=False):
         if s in host.store_widgets:host.refresh_parameter_label(s)
 
 
-def choose_preset(parent,host,codes,scope='current'):
+def choose_preset(parent,host,codes,scope='current',*,preset_id=None):
     if not codes:
         QMessageBox.information(parent,'请选择门店','请先勾选需要应用参数方案的门店。');return
     if scope=='current' and (host.readonly or host.worker is not None or any(s not in host.store_widgets for s in codes)):
@@ -147,6 +154,12 @@ def choose_preset(parent,host,codes,scope='current'):
     for p in pp.visible(data).values():choices.addItem(title(p),p['id'])
     if not choices.count():
         QMessageBox.information(parent,'尚无参数方案','请先在“参数预案”中新建。未保存门店参数时，计算准备会自动填写。');return
+    if preset_id is not None:
+        index = choices.findData(preset_id)
+        if index < 0:
+            QMessageBox.warning(parent, '参数方案待核', '所选方案已停用或删除，请刷新。')
+            return
+        choices.setCurrentIndex(index)
     v.addWidget(choices)
     summary=label('');summary.setWordWrap(True);v.addWidget(summary,1)
     def refresh_summary():summary.setText(preset_summary(pp.resolve(data,choices.currentData())))
@@ -171,28 +184,35 @@ def choose_preset(parent,host,codes,scope='current'):
     except Exception as exc:QMessageBox.warning(parent,'参数方案未应用',str(exc))
 
 
-def delete_store_defaults(scene):
-    codes=scene.require()
+def delete_configurations(parent, host, codes):
     if not codes:return
-    repo=scene.host.work_repository;data=pp.snapshot(repo)
+    repo=host.work_repository;data=pp.snapshot(repo)
     codes=[s for s in codes if s in data['stores']]
-    if not codes:QMessageBox.information(scene,'没有可删除的配置','所选门店没有保存的配置；当前作业中的临时设置不在这里删除。');return
+    if not codes:QMessageBox.information(parent,'没有可删除的配置','所选门店没有保存的配置；当前作业中的临时设置不在这里删除。');return
     rows=[]
     for s in codes:
         r=data['stores'][s];u=r['ui'];budget=u.get('amount','') if u.get('mode')==2 else '不限预算' if u.get('mode')==1 else '未指定'
         rows.append([r.get('name') or s,s,u.get('primary') or '未指定',u.get('secondary') or '无',budget,'整条删除'])
-    if not review_rows(scene,'删除整条门店配置',['门店','门店编码','主仓','从仓','预算','处理'],rows,
+    if not review_rows(parent,'删除整条门店配置',['门店','门店编码','主仓','从仓','预算','处理'],rows,
         '删除所选门店整条已保存配置：补货参数、通用参数、策略、默认预案绑定、主从仓及预算。删除后从已保存配置列表移除。门店目录、独立资质/拒收记录、公共预案、当前作业及历史订单不变。新作业自动填写内置参数，供货仓和预算需重新核对；补货预案的门店名单及明确指定参数保留。','确认删除整条配置'):return
     try:
         from business_ui import run
         def remove(progress=lambda _:None,cancel=None):
             progress('正在删除所选门店整条配置…');return pp.remove_store_configurations(repo,codes,data)
-        removed=run(scene,remove,(),'删除门店配置',cancellable=False)
-        scene.host.saved_store_defaults=repo.stores()
+        removed=run(parent,remove,(),'删除门店配置',cancellable=False)
+        host.saved_store_defaults=repo.stores()
         for s in codes:
-            if s in scene.host.store_widgets:scene.host.refresh_parameter_label(s)
-        scene.scope.setCurrentIndex(0);scene.refresh();scene.note.setText(f'已删除 {len(removed)} 家门店整条配置；当前作业和历史订单未改变。')
-    except Exception as exc:QMessageBox.warning(scene,'门店配置未删除',str(exc))
+            if s in host.store_widgets:host.refresh_parameter_label(s)
+        return removed
+    except Exception as exc:QMessageBox.warning(parent,'门店配置未删除',str(exc))
+
+
+def delete_store_defaults(scene):
+    removed = delete_configurations(scene, scene.host, scene.require())
+    if removed:
+        scene.scope.setCurrentIndex(0)
+        scene.refresh()
+        scene.note.setText(f'已删除 {len(removed)} 家门店整条配置。')
 
 
 def copy_store_default(scene):

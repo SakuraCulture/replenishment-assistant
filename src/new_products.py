@@ -65,6 +65,7 @@ def seed_monthly(result, context, cancel=None,*,budget=None):
         actual=max(q,floor['required_quantity']) if floor.get('state')=='已核验' else q
         source=(LABELS[selected_source['mode']]+'入选，满足门店首铺资格' if explicit else
                 '归属仓45天新品，且满足现有门店首铺资格' if basis else '本月关注且满足现有新品资格')
+        d.pop('_product_limit',None)
         d.update(_new_requested=q,_candidate_qty=actual,_candidate_amount=float(Decimal(str(actual))*Decimal(str(d['V']))),
                  _execution_qty=actual,_execution_amount=float(Decimal(str(actual))*Decimal(str(d['V']))),
                  _new_stockout_basis=source+'，自动使用归属仓首铺量',
@@ -79,21 +80,26 @@ def seed_monthly(result, context, cancel=None,*,budget=None):
 
 def original(result):
     """Rebuild the model/budget base lazily when automatic first-fill is edited."""
-    if result.get('daily_policy'):
+    if result.get('daily_policy') or result.get('product_holding'):
         import daily_policy
+        import product_holding
         result=copy.deepcopy(result)
+        product_holding.restore(result)
         daily_policy.restore(result)
     if not result.get('new_products',{}).get('automatic'):return result
     out=copy.deepcopy(result)
     for d in out['rows']:
         evidence=d.pop('_monthly_first_fill',None)
         if not evidence:continue
+        d.pop('_product_limit',None)
         if evidence.get('rule')!=AUTO_RULE or set(evidence.get('original_fields',{}))!=set(FIRST_FILL_KEYS):raise ValueError('自动首铺原始依据不完整，请重新计算')
         for k,saved in evidence['original_fields'].items():
             if saved['present']:d[k]=saved['value']
             else:d.pop(k,None)
     budget_input=out.get('monthly_first_fill',{}).get('budget_input')
     out.pop('new_products',None);out.pop('monthly_first_fill',None)
+    from product_stock_limits import limit_candidates
+    limit_candidates(out)
     if out.get('budget',{}).get('enabled'):
         for d in out['rows']:d.pop('_allocated_amount_exact',None)
         out['budget']=allocation.apply(out['rows'],out['budget']['limit'] if budget_input is None else budget_input)
@@ -139,8 +145,11 @@ def apply(base, selections, cancel=None, progress=lambda s:None):
         guard_new(base)
     result=copy.deepcopy(base)
     import daily_policy
+    import product_holding
+    product_holding.restore(result)
     daily_policy.restore(result)
-    if not selections:return daily_policy.apply(result,cancel)
+    if not selections:
+        return product_holding.apply(daily_policy.apply(result,cancel), cancel)
     by_code={d['E']:d for d in result['rows']}
     if len(by_code)!=len(result['rows']):raise ValueError('门店商品编码重复，不能选新品')
     progress('正在校验新品，并重新分配本店总预算…')
@@ -154,16 +163,19 @@ def apply(base, selections, cancel=None, progress=lambda s:None):
         requested=q
         floor=d.get('_mandatory_holding',{})
         if floor.get('state')=='已核验':q=max(q,floor['required_quantity'])
+        d.pop('_product_limit',None)
         d['_new_requested']=requested;d['_candidate_qty']=q
         d['_new_stockout_basis']='原缺货天数为空，按用户确认口径视为0识别新品' if d.get('N') in (None,'') else '原缺货天数为0'
         d['_candidate_amount']=float(Decimal(str(q))*Decimal(str(d['V'])))
         # Unlimited execution is explicit; AS/BV retain the model's zero suggestion.
         d['_execution_qty']=q;d['_execution_amount']=d['_candidate_amount']
+    from product_stock_limits import limit_candidates
+    limit_candidates(result,cancel=cancel)
     if result.get('budget',{}).get('enabled'):
         result['budget']=allocation.apply(result['rows'],base['budget']['limit'],lambda:checkpoint(cancel))
     result['new_products']={'selection':copy.deepcopy(selections),'rule':'J/K/L numeric zero; N numeric zero or blank treated as zero; raw N retained; explicit selection','priority':allocation.POLICY}
     result['summary']=sem.summarize(result['rows'])
-    return daily_policy.apply(result,cancel)
+    return product_holding.apply(daily_policy.apply(result,cancel), cancel)
 
 
 def changes(before, after):

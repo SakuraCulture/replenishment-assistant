@@ -128,6 +128,8 @@ def ordinary_decision(d):
         if adjustment['kind']=='manual':return '人工不补' if adjustment['quantity']==0 else '人工增量' if adjustment['delta']>0 else '人工减量'
         return {'new':'新品补足','plan':'计划补足','promotion':'活动补足'}[adjustment['kind']]
     if adjustment.get('kind')=='manual' and adjustment.get('quantity')==0:return '人工不补'
+    if d.get('_product_limit', {}).get('reason'):return '指定最高持有量'
+    if d.get('_product_holding', {}).get('arranged_extra', 0)>0:return '指定最低持有量'
     if d.get('_budget_overrun'):return '预算补足'
     if d.get('_budget_gap',0)>0:return '预算限量' if sem.orderable(d) else '预算暂缓'
     if d.get('_mandatory_holding',{}).get('added_quantity',0)>0 and sem.orderable(d):return '必采最低持有'

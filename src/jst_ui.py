@@ -621,9 +621,9 @@ def detail(parent,host,heads):
 
 
 class Logs(QDialog):
-    def __init__(self,parent,host,start,end):
+    def __init__(self,parent,host,start,end,*,search=''):
         super().__init__(parent);self.host=host;self.start=start;self.end=end;self.page=0;self.setWindowTitle('日批次作业日志');self.resize(1120,720);v=QVBoxLayout(self)
-        self.search=QLineEdit();self.search.setPlaceholderText('门店 / 补货单号 / 仓 / 动作 / 结果');v.addWidget(self.search)
+        self.search=QLineEdit(search);self.search.setPlaceholderText('门店 / 补货单号 / 仓 / 动作 / 结果');v.addWidget(self.search)
         row=QHBoxLayout();row.addWidget(button('查询',self.query));row.addWidget(button('上一页',lambda:self.turn(-1)));row.addWidget(button('下一页',lambda:self.turn(1)));row.addWidget(button('导出当前查询日志',self.export));v.addLayout(row)
         self.table,self.model=grid(self,['业务日期','操作时间','门店','仓','单号','环节','动作']);v.addWidget(self.table,1)
         from PySide6.QtWidgets import QCheckBox

@@ -71,6 +71,15 @@ def project(payload, warehouse, *, rows=None):
         count=sum(bool(r.get('_holiday_scene')) for r in rows)
         scoped.pop('holiday_scene',None)
         if count:scoped['holiday_scene']={'day':frozen['day'],'matched':count}
+    if result.get('product_holding'):
+        settings = scoped['effective_settings'] = dict(scoped['effective_settings'])
+        frozen = settings.pop('product_holding')
+        items = {sku: rules for sku, rules in frozen['items'].items() if sku in selected}
+        scoped.pop('product_holding', None)
+        scoped.pop('product_holding_identity', None)
+        if items:
+            settings['product_holding'] = {**frozen, 'items': items}
+            scoped['product_holding'] = {'day': frozen['day'], 'unmatched': {}}
     for name in ('must_list_audit','allocation_audit'):
         if name in scoped:scoped[name]=[a for a in result[name] if not a.get('sku') or a['sku'] in selected]
     listing=result.get('must_list') or {}
@@ -230,7 +239,7 @@ def _head(parent,warehouse,revision,digest,saved,child_revision=None,snapshot_di
         'digest':digest,'saved':saved,'child_revision':child_revision or revision,'snapshot_digest':snapshot_digest,'execution_epoch':epoch}
 
 
-def heads(db,parent_headers=None,*,history=False,with_names=True,include_material=False):
+def heads(db,parent_headers=None,*,history=False,with_names=True,include_material=False,with_summary=False):
     selected=None if parent_headers is None else {h['oid'] for h in parent_headers}
     sql="SELECT oid,day,store,number,current,kind FROM normal_orders WHERE kind IN ('normal_model','material','policy','opening')" if include_material else "SELECT oid,day,store,number,current,kind FROM normal_orders WHERE kind='normal_model'"
     args=()
@@ -244,12 +253,16 @@ def heads(db,parent_headers=None,*,history=False,with_names=True,include_materia
         if has_parent(db,oid):
             for warehouse,current,child,state_value,epoch in db.execute('SELECT warehouse,source_revision,child_revision,state,epoch FROM warehouse_execution_heads WHERE oid=?',(oid,)):
                 if state_value!='active':continue
-                sql='SELECT source_revision,identity_digest,saved,child_revision,snapshot_digest'+(',payload' if with_names else '')+' FROM warehouse_execution_revisions WHERE oid=? AND warehouse=?'+('' if history else ' AND source_revision=?')+' ORDER BY source_revision DESC'
+                sql='SELECT source_revision,identity_digest,saved,child_revision,snapshot_digest'+(',payload' if with_names or with_summary else '')+' FROM warehouse_execution_revisions WHERE oid=? AND warehouse=?'+('' if history else ' AND source_revision=?')+' ORDER BY source_revision DESC'
                 for revision,digest,saved,seq,snapshot_digest,*payload in db.execute(sql,(oid,warehouse) if history else (oid,warehouse,current)):
                     h=_head(parent,warehouse,revision,digest,saved,seq,snapshot_digest,epoch);h['current_revision']=current
-                    if with_names:
-                        names=chunks.load(payload[0],db,paths=[('result','store_name')],binding=snapshot_digest)
-                        h['name']=names.get(('result','store_name'),parent['store'])
+                    if with_names or with_summary:
+                        fields = ([('result', 'store_name')] if with_names else []) + ([('result', 'summary')] if with_summary else [])
+                        stored = chunks.load(payload[0], db, paths=fields, binding=snapshot_digest)
+                        if with_names:
+                            h['name'] = stored.get(('result', 'store_name'), parent['store'])
+                        if with_summary:
+                            h['signed_summary'] = stored.get(('result', 'summary')) or {}
                     result.append(h)
         else:
             sql='SELECT revision,digest,saved,payload FROM normal_revisions WHERE oid=?'+('' if history else ' AND revision=?')+' ORDER BY revision DESC'

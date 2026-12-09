@@ -152,10 +152,22 @@ def _risk(kind, result, row, q, source, text):
 
 def row_risks(base, row, q, source):
     risks = []; before = decimal(sem.order_quantity(row)); amount = decimal(q)
+    if row.get('_product_limit'):
+        from product_stock_limits import exception_text, manual_excess
+        if (proof := manual_excess(row,q)) and not proof['problem']:
+            risks.append(_risk('product_upper',base,row,q,source,'人工突破库存上限 · '+exception_text(proof)))
     if mandatory_gap(row,q):
         risks.append(_risk('mandatory_holding',base,row,q,source,'低于必采最低持有基数；即使零月销仍有缺货风险，请核对本次人工例外'))
     elif amount == 0 and holding(row) == 0 and any(sem.numeric(row.get(k)) and row[k]>0 for k in ('H','I','J')):
         risks.append(_risk('zero', base, row, q, source, '取消最低持有：有销量且可用/在途双零，存在缺货风险'))
+    if row.get('_product_holding') and amount < before:
+        from product_holding import gap_info
+        gap, _ = gap_info(row, q)
+        if gap:
+            floor = row['_product_holding']
+            text = (f"本次调整后，指定商品最低持有量目标未满足。"
+                    f"目标 {floor['minimum']:g}{floor['unit']}，预计库存位置 {floor['position']+q:g}{floor['unit']}，尚差 {gap:g}{floor['unit']}。")
+            risks.append(_risk('product_holding',base,row,q,source,text))
     if amount > before:
         params = base.get('effective_settings',{}).get('parameter_config',{}).get('parameters') or base.get('config',{}).get('parameters',{})
         days = params.get('cap_days',21)
@@ -180,6 +192,8 @@ def preview(result, edits, day, *, lists=None, expected=None, cancel=None, progr
     checkpoint(cancel)
     if expected is not None and digest(result) != expected:raise ValueError('结果已变化，请重新核对')
     base = original(result); source = digest(base); by_code = identity(base)
+    from product_stock_limits import manual_excess, validate as verify_limits
+    verify_limits(base,cancel=cancel)
     if result.get('preissue') and source != result['preissue']['source']:
         raise ValueError('原自动结果已变化，不能沿用旧调整')
     unknown = set(edits)-set(by_code)
@@ -209,6 +223,13 @@ def preview(result, edits, day, *, lists=None, expected=None, cancel=None, progr
             if lists[ref]['kind']=='new':guard_new(base,d,'new',q)
         reason=str(e.get('reason','')).strip()
         if not reason or len(reason)>200:raise ValueError(d['E']+'：请填写1～200字调整原因')
+        proof = manual_excess(d,q)
+        if proof and (proof['problem'] or kind!='manual' or ref or e.get('batch_adjustment')
+                      or e.get('stock_limit_override') is not True):
+            reason_text = proof['problem'] or '请在单商品行录入数量和经营原因，并核对库存上限例外'
+            raise ValueError(d['E']+'：'+reason_text)
+        if not proof:
+            e.pop('stock_limit_override',None)
         before=sem.order_quantity(d); changed_qty=decimal(q)!=decimal(before)
         # List membership is retained even when the target is already satisfied.
         if not changed_qty and kind=='manual' and q!=0 and not ref:continue
@@ -223,6 +244,8 @@ def preview(result, edits, day, *, lists=None, expected=None, cancel=None, progr
                'source':copy.deepcopy(e.get('source')),'target':e.get('target'),'strategy':e.get('strategy'),
                'original_fields':{k:{'present':k in d,'value':copy.deepcopy(d.get(k))} for k in EXEC_FIELDS},
                'original_order':list(d)}
+        if proof:
+            audit['stock_limit_exception'] = proof
         if changed_qty:
             x.update(_candidate_qty=q,_candidate_amount=money_value(money),_execution_qty=q,_execution_amount=money_value(money),
                      _budget_gap=0,_holding_gap=mandatory_gap(d,q) or bool(q==0 and holding(d)==0 and any(sem.numeric(d.get(k)) and d[k]>0 for k in ('H','I','J'))),
@@ -297,11 +320,15 @@ def validate_result(result, day, *, cancel=None):
     state=result.get('preissue')
     if not state:
         if any('_preissue' in d for d in result['rows']):raise ValueError('调整行缺少整店校验依据')
+        from product_stock_limits import validate as verify_limits
+        verify_limits(result,cancel=cancel)
         return
     if state.get('day')!=day:raise ValueError('人工调整属于其他业务日期，请重新复核')
     prepared=preview(result,state['edits'],day,lists=state.get('lists',{}),cancel=cancel)
     rebuilt=finalize(prepared,state['confirmed'])
     if digest(rebuilt)!=digest(result):raise ValueError('最终数量、金额或调整依据校验不一致，请重新核对')
+    from product_stock_limits import validate as verify_limits
+    verify_limits(result,confirmed=True,cancel=cancel)
 
 
 def validate_payload(payload, codes, *, cancel=None):
@@ -326,6 +353,9 @@ def list_edits(result, listing, strategy, target=None, scopes=('zero',), *, repl
         t=item.get('target') if item.get('target') is not None else target
         current=out[sku]['quantity'] if sku in out else sem.order_quantity(d)
         q=max(decimal(current),decimal(target_quantity(d,strategy,t)))
+        if d.get('_product_limit'):
+            from product_stock_limits import cap_quantity
+            q=cap_quantity(d,q)
         from restock_policy import guard_new
         try:guard_new(result,d,listing['kind'],q)
         except ValueError as exc:pending.append({'sku':sku,'reason':str(exc)});continue

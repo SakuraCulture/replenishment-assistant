@@ -22,6 +22,9 @@ def contribution(base, view):
     out=money.empty();out.update(total=Decimal(0),total_unknown=0,new_delta=Decimal(0),new_delta_unknown=0)
     amount=sem.order_amount(view);before=sem.order_amount(base)
     known=sem.numeric(amount);old_known=sem.numeric(before)
+    enabled = base.get('_source') == '资料匹配' and sem.work_eligible(base)
+    out.update(delta_all=Decimal(str(amount))-Decimal(str(before)) if known and old_known else Decimal(0),
+               delta_all_unknown=int(enabled and (not known or not old_known)))
     if known:out['total']=Decimal(str(amount))
     elif view.get('_source')=='资料匹配' and sem.work_eligible(view):out['total_unknown']=1
     for key,active in [('manual',money.is_manual(view)),('new',money.is_new(view))]:
@@ -40,7 +43,7 @@ class DraftReview:
     def __init__(self,results,edits,lists):
         self.base={s:rules.original(r) for s,r in results.items()};self.edits=edits;self.lists=lists
         self.rows={(s,d['E']):d for s,r in self.base.items() for d in r['rows']}
-        self.views={};self.parts={};self.totals={s:{**money.empty(), 'total':Decimal(0),'total_unknown':0,'new_delta':Decimal(0),'new_delta_unknown':0} for s in results}
+        self.views={};self.parts={};self.totals={s:{**money.empty(), 'total':Decimal(0),'total_unknown':0,'delta_all':Decimal(0),'delta_all_unknown':0,'new_delta':Decimal(0),'new_delta_unknown':0} for s in results}
         for key in self.rows:self.update(key)
     def update(self,key):
         s,sku=key;base=self.rows[key];view=project(base,self.edits[s].get(sku),self.lists[s]);part=contribution(base,view)

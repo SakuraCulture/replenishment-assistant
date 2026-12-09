@@ -1,11 +1,12 @@
 """Home/work/archive shell. Workbench remains a persistent live instance."""
 import export_locations
-import copy,hashlib,json
+import copy
 from functools import partial
 from pathlib import Path
 from PySide6.QtCore import Qt,QTimer,QSignalBlocker
-from PySide6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QStackedWidget,QTableWidget,QTableWidgetItem,QLineEdit,QDialog,QMessageBox,QTextBrowser,QComboBox,QFileDialog,QCheckBox,QInputDialog
+from PySide6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QTableWidget,QTableWidgetItem,QLineEdit,QDialog,QMessageBox,QTextBrowser,QComboBox,QFileDialog,QCheckBox,QInputDialog,QPushButton
 from ui_controls import label,button
+from console_layout import WorkspaceStack
 from workbench import Workbench
 import work_repository as wr
 import normal_orders,normal_exports,new_products,new_product_focus as focus
@@ -32,6 +33,17 @@ def signing_available(host,action,*,new_signature):
     return reason is None
 
 
+def invalidate_home(host, *, signed):
+    if signed and hasattr(host, 'daily_desk'):
+        host.daily_desk.review.invalidate()
+    tasks = getattr(host, 'home_tasks', None)
+    if tasks is not None:
+        tasks.invalidate()
+    console = getattr(host, 'home_console', None)
+    if signed and console is not None:
+        console.clear_monitors()
+
+
 class ApplicationWindow(ArchiveBatchActions,Workbench):
     def __init__(self):
         self.new_bases={};self.new_focus=None;self.offered_focus=None;self.source_modes={};self.preissue_drafts={};self.execution_warehouses={};self.warehouse_deletion_generations={}
@@ -39,8 +51,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.orders=normal_orders.Repository(self.work_repository)
         from history_tasks import HistoryReader
         self.history_reader=HistoryReader(self.work_repository.path,self.repository.folder/'archive_index.sqlite3',self)
-        self.archive_orders=[];self.recent_orders=[];self.archive_page=0;self.archive_all=[];self.archive_matches=[]
-        self.status_hashes={};self.status_hash_task=None
+        self.archive_orders=[];self.archive_page=0;self.archive_all=[];self.archive_matches=[]
         self.archive_timer=QTimer(self);self.archive_timer.setSingleShot(True);self.archive_timer.setInterval(275);self.archive_timer.timeout.connect(self.query_archive)
         self.focus_repository=focus.Repository(self.repository.folder)
         try:self.offered_focus=self.focus_repository.load()
@@ -49,14 +60,10 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         work=self.takeCentralWidget();root=QWidget();v=QVBoxLayout(root);v.setContentsMargins(8,6,8,6);nav=QHBoxLayout();self.top_nav=[]
         for i,title in enumerate(['首页','工作页','订单管理']):
             b=button(title,lambda checked=False,n=i:self.show_section(n));self.top_nav.append(b);nav.addWidget(b)
-        nav.addStretch();nav.addWidget(button('导出设置',lambda:export_locations.ExportSettingsDialog(self).exec()));v.addLayout(nav);self.sections=QStackedWidget();v.addWidget(self.sections,1);self.setCentralWidget(root)
-        home=QWidget();hv=QVBoxLayout(home);hv.setContentsMargins(36,26,36,26);hv.addWidget(label('今天的补货，从这里开始','title'));self.home_status=label('','section');hv.addWidget(self.home_status)
-        from data_maintenance_ui import hub
-        hr=QHBoxLayout();hr.addWidget(button('进入工作页',lambda:self.show_section(1),True));hr.addWidget(button('继续已保存的今日草稿',self.resume_today));hr.addWidget(button('查询历史正常单',lambda:self.show_section(2)));hr.addWidget(button('数据与任务维护',lambda:hub(self)));hv.addLayout(hr)
-        hv.addWidget(label('计算后确认归档即签发；门店确认单按仓导出。回传、付款、实际收货在订单生命周期中独立留存。','muted'))
-        self.recent=QTableWidget();self.recent.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers);self.recent.cellDoubleClicked.connect(lambda i,c:self.open_archive(self.recent_orders[i]));hv.addWidget(self.recent,1)
-        self.recent.hide();hv.removeWidget(self.recent)
-        self.sections.addWidget(home);self.sections.addWidget(work)
+        nav.addStretch();nav.addWidget(button('导出设置',lambda:export_locations.ExportSettingsDialog(self).exec()));v.addLayout(nav);self.sections=WorkspaceStack();v.addWidget(self.sections,1);self.setCentralWidget(root)
+        placeholder = QWidget()
+        self.sections.addWidget(placeholder)
+        self.sections.addWidget(work)
         archive=QWidget();av=QVBoxLayout(archive);av.addWidget(label('决策复查 · 查当时事实与数量变化','title'));self.archive_search=QLineEdit();self.archive_search.setPlaceholderText('查询日期 / 门店 / 单号 / 商品编码或名称');self.archive_search.textChanged.connect(self.filter_archive);av.addWidget(self.archive_search)
         filters=QHBoxLayout();self.archive_day=QComboBox();self.archive_day.addItem('全部日期','');self.archive_store=QComboBox();self.archive_store.addItem('全部门店','');filters.addWidget(label('业务日期'));filters.addWidget(self.archive_day);filters.addWidget(label('门店'));filters.addWidget(self.archive_store,1);filters.addWidget(button('清空条件',self.clear_archive_filters));av.addLayout(filters)
         self.archive_warehouse=QComboBox();self.archive_warehouse.addItem('全部仓','');self.archive_warehouse.addItems(['河北仓','山东仓','旧版未标仓']);filters.addWidget(self.archive_warehouse);self.archive_warehouse.currentIndexChanged.connect(self.filter_archive)
@@ -78,27 +85,30 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.mode.addItems(['动销补货','新品候选','新品推荐','缺货恢复及其他','在途衔接风险'])
         self.save_job_btn.setText('保存草稿');self.history_btn.setText('草稿记录');self.batch_export.setText('导出本批内部明细');self.export_all.setText('导出本店全量内部明细');self.export_filtered.setText('导出筛选内部明细')
         self.source_selectors={}
-        sources=QHBoxLayout();sources.addWidget(label('手工新品来源（自动保存）','section'))
+        self.source_card=QWidget()
+        sources=QHBoxLayout(self.source_card)
+        sources.setContentsMargins(0,0,0,0)
+        sources.addWidget(label('手工新品来源（自动保存）','section'))
         for wh in product_sources.WAREHOUSES:
             selector=QComboBox();selector.setObjectName('newProductSource'+wh);selector.setAccessibleName(wh+'手工新品来源')
             for mode,title in product_sources.LABELS.items():selector.addItem(title,mode)
             selector.activated.connect(lambda _,w=wh:self.change_source(w))
             self.source_selectors[wh]=selector
             sources.addWidget(label(wh));sources.addWidget(selector)
-        self.new_product_layout.addLayout(sources)
+        self.new_product_layout.addWidget(self.source_card)
         focusrow=QHBoxLayout();self.focus_import_btn=button("导入运营静态清单",self.import_focus);focusrow.addWidget(self.focus_import_btn);self.focus_empty_btn=button("确认空清单",self.empty_focus);focusrow.addWidget(self.focus_empty_btn)
         focusrow.addWidget(button('查看本次新品清单',self.view_sources));self.new_product_layout.addLayout(focusrow)
         self.focus_label=label("","muted");self.focus_label.setMinimumHeight(self.focus_label.fontMetrics().lineSpacing()*2+4)
         self.new_product_layout.addWidget(self.focus_label)
         self.refresh_focus();self.update_controls();self.show_section(0)
         from usability import install
-        install(self,hv)
+        install(self)
         from business_scenes import install as install_scenes
-        install_scenes(self,hv,nav)
+        install_scenes(self,nav)
         from stockout_hub import install as install_stockout
         install_stockout(self)
         from jst_task_ui import Generator
-        self.jst_generator=Generator(self,self.followup.layout())
+        self.jst_generator=Generator(self,self.fulfillment.task_layout)
         self.final_list_btn=button('最终清单 / 改量',self.open_final_list)
         from stock_diagnosis_ui import open_diagnosis
         self.diagnosis_btn=button('缺货与资金诊断',lambda:open_diagnosis(self))
@@ -127,9 +137,9 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         daily=QHBoxLayout();daily.addWidget(self.aoxiang_fetch_btn);daily.addWidget(label('先选择门店获取数据，也可在下方拖入补货建议文件。','muted'),1);self.import_page.layout().insertLayout(1,daily)
         self.batch_export.setObjectName('');self.batch_export.style().unpolish(self.batch_export);self.batch_export.style().polish(self.batch_export)
         from aoxiang_workflow_ui import install as install_aoxiang_workflows
-        install_aoxiang_workflows(self,hv)
+        install_aoxiang_workflows(self)
         from jst_fulfillment_runner import install as install_fulfillment
-        self.jst_fulfillment_runner=install_fulfillment(self,hv)
+        self.jst_fulfillment_runner=install_fulfillment(self)
         from automation_ui import install as install_automation
         install_automation(self)
         from browser_status_ui import BrowserStatus
@@ -137,11 +147,47 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.browser_startup=StartupConnections(self)
         self.browser_status=BrowserStatus(self)
         from scheduled_ui import Manager as ScheduledManager
-        self.scheduled=ScheduledManager(self,hv)
+        self.scheduled=ScheduledManager(self)
         from timed_workbench_ui import Manager as TimedWorkbench
         self.timed_workbench=TimedWorkbench(self,nav)
-        hv.addStretch(1)
-        self.home_tasks.refresh_timer.start(0)
+        from business_flow_ui import HomeTasks
+        from global_navigation import Sidebar
+        from home_console import Console
+        self.home_tasks = HomeTasks(self)
+        self.home_console = Console(self, self.home_tasks)
+        self.sections.removeWidget(placeholder)
+        placeholder.deleteLater()
+        self.sections.insertWidget(0, self.home_console)
+        self.sections.setCurrentIndex(0)
+
+        # Existing installers provide their real actions; the sidebar owns their placement.
+        entries = {nav.itemAt(i).widget().text(): nav.itemAt(i).widget() for i in range(nav.count())
+                   if isinstance(nav.itemAt(i).widget(), QPushButton)}
+        entries['数据维护'] = button('数据维护', self.home_console.open_maintenance)
+        help_button = QPushButton('显示与帮助')
+        help_button.setMenu(next(a.menu() for a in self.menuBar().actions() if a.text() == '显示与帮助'))
+        self.menuBar().hide()
+        entries['显示与帮助'] = help_button
+        v.removeWidget(self.sections)
+        self.navigation = Sidebar(self, entries)
+        while nav.count():
+            item = nav.takeAt(0)
+            if item.widget() and item.widget() not in self.navigation.buttons.values():
+                item.widget().deleteLater()
+        v.takeAt(0)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        body.addWidget(self.navigation)
+        body.addWidget(self.sections, 1)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.addLayout(body, 1)
+        self.browser_status.bind_console(self.home_console)
+        from daily_desk import DailyDesk
+        self.daily_desk = DailyDesk(self, work)
+        self.daily_desk.schedule()
+        self.navigation.buttons['home'].setFocus()
+        QTimer.singleShot(0, self.home_console.entered)
 
     def open_aoxiang_fetch(self):
         from aoxiang_fetch_ui import open_fetch
@@ -188,6 +234,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             note += '\n' + self.source_defaults_error
         self.focus_label.setText('两仓共用运营静态清单 · '+text+'\n'+note)
         self.focus_label.setToolTip(note+('\n'+p['revision'] if p else ''))
+        if hasattr(self,'daily_desk'):
+            self.daily_desk.schedule()
 
     def change_source(self,wh):
         mode = self.source_selectors[wh].currentData()
@@ -205,10 +253,14 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             self.selection_changed()
         self.status.setText(wh+'手工新品来源已保存为「'+product_sources.LABELS[mode]+'」。')
 
-    def source_context(self,catalogs):
+    def source_context_basis(self,catalogs):
         modes={w:combo.currentData() for w,combo in self.source_selectors.items()}
         key=(self.job_day,tuple(modes.items()),(self.offered_focus or {}).get('revision'),
              tuple((w,c.get('revision'),c.get('kind'),c.get('first_inbound_column')) for w,c in catalogs.items()))
+        return key,modes
+
+    def source_context(self,catalogs):
+        key,modes=self.source_context_basis(catalogs)
         cache=getattr(self,'_source_context_cache',None)
         if not cache or key!=cache[0]:
             cache=(key,product_sources.freeze(self.job_day,modes,self.offered_focus,catalogs))
@@ -253,6 +305,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
     def open_holiday_scenes(self):
         from holiday_scene_ui import open_scenes
         open_scenes(self)
+        if hasattr(self, 'daily_desk'):
+            self.daily_desk.review.invalidate()
 
     def review_holiday_scenes(self):
         from holiday_scene_ui import show_results
@@ -283,14 +337,15 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         table.resizeColumnsToContents();table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
 
     def show_section(self,index):
-        if index==0 and self.sections.currentIndex()==1 and self.loaded and not self.worker and not self.job_dirty:
-            self.reset_job()
         self.sections.setCurrentIndex(index)
-        if index==0 and hasattr(self,'home_tasks'):self.home_tasks.refresh()
-        if index in (0,2) and (not self.archive_all or getattr(self,'archive_stale',False)):
+        if index == 1 and hasattr(self, 'daily_desk'):
+            self.daily_desk.schedule()
+        if index == 0 and hasattr(self, 'home_console'):
+            self.home_console.entered()
+        if index == 2 and (not hasattr(self, 'archive_heads') or getattr(self, 'archive_stale', False)) and not getattr(self, 'archive_query_pending', False):
             self.refresh_archive()
-        if index==3 and hasattr(self,'followup') and (not self.followup.records or getattr(self,'tracking_stale',False)):
-            self.tracking_stale=False;self.followup.query(keep_page=True)
+        if index == 3 and hasattr(self, 'fulfillment'):
+            self.fulfillment.entered()
         if index==4:self.parameter_scene.refresh()
 
     def refresh_archive(self):
@@ -302,13 +357,12 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.archive_query_pending=True;self.archive_table.setEnabled(False)
         for b in self.archive_export_buttons:b.setEnabled(False)
         self.archive_page=0;self.archive_note.setText('正在读取归档摘要 / 商品索引…（可继续使用工作页）')
-        self.home_status.setText('归档摘要加载中；工作区可继续使用。')
         self.history_reader.request({'kind':'list','search':self.archive_search.text(),'day':self.archive_day.currentData() or '', 'from':self.archive_from.text().strip(),'to':self.archive_to.text().strip(), 'store':self.archive_store.currentData() or '', 'warehouse':self.archive_warehouse.currentText() if self.archive_warehouse.currentIndex() else '', 'trash':self.sections.currentIndex()==2 and bool(self.archive_trash.currentIndex())},self.archive_ready,self.archive_failed,
             lambda p:self.archive_note.setText(f"正在读取归档 {p['done']} / {p['total']}；尚未完成的查询不代表无结果"))
 
     def archive_failed(self,message):
         self.archive_query_pending=False;self.archive_stale=True
-        self.archive_note.setText('归档未加载：'+message+'；可点击刷新重试');self.home_status.setText('归档未加载，请在历史页刷新重试。')
+        self.archive_note.setText('归档未加载：'+message+'；可点击刷新重试')
 
     def archive_ready(self,data):
         self.archive_all=data['records'];self.archive_matches=data['matches'];self.archive_heads=data['heads']
@@ -320,7 +374,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             selected=combo.currentData();blocker=QSignalBlocker(combo);combo.clear()
             for text,value in choices:combo.addItem(text,value)
             combo.setCurrentIndex(max(0,combo.findData(selected)));del blocker
-        self.recent_orders=[r for r in self.archive_all if not r.get('deleted')][:10];self.fill_orders(self.recent,self.recent_orders);self.render_archive_page();self.refresh_home_status()
+        self.render_archive_page()
 
     def clear_archive_filters(self):
         self.archive_from.clear();self.archive_to.clear()
@@ -340,29 +394,11 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             self.archive_checked.clear();self.render_archive_page();self.archive_selection_note.setText('查询条件已变化，已清空勾选；请在新结果中选择')
         self.archive_note.setText('等待查询…');self.archive_timer.start()
 
-    def refresh_home_status(self):
-        heads={(r['day'],r['store']):r for r in getattr(self,'archive_heads',[])}
-        today=[r for r in self.archive_all if r['day']==wr.today() and not r.get('deleted')];ready=[s for s,x in self.states.items() if x['state']=='已完成']
-        missing={s:self.results[s] for s in ready if heads.get((self.job_day,s)) and not self.valid_status_hash(s)}
-        pending=sum(not heads.get((self.job_day,s)) or (self.valid_status_hash(s) and self.status_hashes[s][2]!=heads[(self.job_day,s)]['digest']) for s in ready)
-        self.home_status.setText(f"{wr.today()} · 今日已归档 {len({r['store'] for r in today})} 店 / {len(today)} 仓单 / ¥{sum(r['summary']['amount'] for r in today):,.2f}\n工作区日期 {self.job_day} · 待确认 {pending} 店"+(f' · 正在核对 {len(missing)} 店签发状态' if missing else '')+f" · 未完成/需处理 {len(self.states)-len(ready)} 店 · {'任务运行中' if self.worker else '有未保存草稿' if self.job_dirty else '工作区就绪'}")
-        self.status_hashes={s:v for s,v in self.status_hashes.items() if s in self.results and v[0] is self.results[s] and v[1] is self.new_focus}
-        if missing and self.status_hash_task is None:
-            from history_tasks import StatusHashes
-            task=StatusHashes(missing,self.new_focus,self);self.status_hash_task=task
-            def ready_hashes(values):
-                for s,h in values.items():
-                    if self.results.get(s) is task.items[s] and self.new_focus is task.focus:self.status_hashes[s]=(task.items[s],task.focus,h)
-            def finished():
-                self.status_hash_task=None;task.deleteLater()
-                if not self.closing:self.refresh_home_status()
-            task.completed.connect(ready_hashes);task.finished.connect(finished);task.start()
-
-    def valid_status_hash(self,s):
-        cached=self.status_hashes.get(s)
-        return bool(cached and cached[0] is self.results.get(s) and cached[1] is self.new_focus)
-
     def closeEvent(self,event):
+        daily=getattr(self,'daily_desk',None)
+        if daily and not daily.prepare.controls.prepare_close():
+            event.ignore()
+            return
         startup=getattr(self,'browser_startup',None)
         if startup and not startup.prepare_close():event.ignore();return
         stockout=getattr(self,'stockout_hub',None) or getattr(self,'stockout',None)
@@ -387,6 +423,10 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         axdialog=getattr(self,'_aoxiang_dialog',None)
         if axdialog is not None:
             self._aoxiang_close_requested=True;axdialog.close();event.ignore();return
+        desk = getattr(self, 'fulfillment', None)
+        if desk and not desk.prepare_close():
+            event.ignore()
+            return
         axmanager=getattr(self,'aoxiang_workflows',None)
         if axmanager and not axmanager.prepare_close():event.ignore();return
         catalogmanager=getattr(self,'catalog_sessions',None)
@@ -404,16 +444,18 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             # Otherwise an idle generator can start a thread after close, just
             # before its parent window is destroyed.
             self.closing=True
-            if hasattr(self,'home_tasks'):self.home_tasks.reader.shutdown()
+            if hasattr(self, 'daily_desk'):
+                self.daily_desk.close()
+            if hasattr(self, 'home_console'):
+                self.home_console.prepare_close()
+                self.home_tasks.reader.shutdown()
             if hasattr(self,'automation'):self.automation.disable()
             if generator:generator.timer.stop()
             if axmanager:axmanager.shutdown()
             self.archive_timer.stop();self.history_reader.shutdown()
-            self.followup.shutdown()
+            self.fulfillment.close_readers()
             self.summary_pending=None
             if self.summary_task:self.summary_task.wait()
-            if self.status_hash_task:
-                self.status_hash_task.requestInterruption();self.status_hash_task.wait()
         elif axmanager:
             if startup:startup.resume()
             if stockout:stockout.resume_after_cancelled_close()
@@ -440,6 +482,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         super().update_controls()
         for name in ['aoxiang_setup_btn','aoxiang_fetch_btn','catalog_sync_btn']:
             if hasattr(self,name):getattr(self,name).setEnabled(not self.worker and not self.readonly and not self.closing)
+        if hasattr(self, 'daily_desk'):
+            self.daily_desk.schedule()
         if not hasattr(self,'issue_btn'):return
         ready=not self.worker and not self.readonly and not self.input_dirty
         if hasattr(self,'focus_import_btn'):
@@ -617,11 +661,14 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
                 if cell:cell.setText('有签发前调整待核对；请打开最终清单')
         if pending and hasattr(self,'overview_note'):self.overview_note.setText(self.overview_note.text()+f' · {len(pending)}店有最终调整待核对，不能直接签发。')
 
-    def confirm_normal(self):
+        if hasattr(self, 'daily_desk'):
+            self.daily_desk.schedule()
+
+    def confirm_normal(self, *, initial=None):
         if not signing_available(self,'签发',new_signature=True):return
         signing_feedback(self,'正在选择本次签发门店…')
         from interaction_ui import choose_stores
-        codes=choose_stores(self,'选择本轮执行门店与仓',self.states,self.selected_codes(),execution=True)
+        codes=choose_stores(self,'选择本轮执行门店与仓',self.states,self.selected_codes() if initial is None else initial,execution=True)
         if not codes:signing_feedback(self,'本次未发起签发：已取消选择门店，或尚未选择有效完成门店。');return
         from signing_guidance import require_applied
         if not require_applied(self,codes):signing_feedback(self,'本次未发起签发：请完成最终清单核对并应用，再重新点击签发。');return
@@ -648,7 +695,10 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         count = sum(len(h.get('warehouse_heads', ())) for h in receipt['orders'])
         message = f'已自动归档 {count} 张仓单，可以导出签发单。'
         signing_feedback(self,message)
-        try:self.refresh_job_label();self.refresh_archive()
+        try:
+            invalidate_home(self, signed=True)
+            self.refresh_job_label()
+            self.refresh_archive()
         except Exception as exc:signing_feedback(self,message+' 列表刷新未完成，请到订单跟踪点击查询：'+(str(exc) or type(exc).__name__))
 
     def export_current(self,codes=None):
@@ -727,6 +777,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         message = f"已导出 {len(receipt['paths'])} 份，请查看导出结果。"
         signing_feedback(self, message)
         try:
+            invalidate_home(self, signed=receipt['signed'])
             if receipt['signed']:self.refresh_job_label()
             # The historical product index is loaded on its own page.
             self.archive_stale = True
@@ -797,7 +848,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         i=self.archive_table.currentRow()
         if i>=0:self.open_archive(self.archive_orders[i])
 
-    def open_archive(self,record,initial_tab='signed',sku=''):
+    def open_archive(self,record,initial_tab='overview',sku=''):
         from history_ui import ArchiveDialog
         dialog=ArchiveDialog(self,record,initial_tab,sku);dialog.exec();dialog.dispose();dialog.deleteLater()
 

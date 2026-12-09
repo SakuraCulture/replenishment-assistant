@@ -27,6 +27,87 @@ QHeaderView::section {background:#EAF1F2;border:none;border-bottom:1px solid #D5
 QTextBrowser {background:white;border:1px solid #DFE7E9;border-radius:8px;padding:10px;}
 QProgressBar {border:none;background:#DDE8E8;border-radius:4px;height:6px;}
 QProgressBar::chunk {background:#258978;border-radius:4px;}
+QFrame#supplyPlanNavigation {background:#E8F0F0;border-right:1px solid #D4E3E3;}
+QScrollArea#consoleNavigationScroll, QScrollArea#consoleNavigationScroll QWidget {background:#E8F0F0;}
+QToolButton#consoleNavigationGroup {border:none;padding:4px 2px;color:#536B70;font-weight:600;}
+QToolButton#consoleCollapse {background:#F8FBFB;border:1px solid #C9DAD9;border-radius:5px;padding:5px;}
+QPushButton#consoleNavigationItem {text-align:left;color:#193F40;background:transparent;border:1px solid transparent;padding:4px 10px;}
+QPushButton#consoleNavigationItem:hover, QPushButton#consoleNavigationItem:focus {background:#F4F9F8;border-color:#8FB5AE;}
+QPushButton#consoleNavigationItem[current="true"] {background:#CDE5E0;border-color:#A7CAC1;color:#12655C;font-weight:600;}
+QWidget#supplyPlanContents {background:#F3F6F7;}
+QTabWidget#fulfillmentTabs::pane {border:0;}
+QTabWidget#fulfillmentTabs::tab-bar {alignment:right;}
+QTabBar#fulfillmentContextTabs::tab {background:transparent;border:0;border-bottom:2px solid transparent;border-radius:4px;padding:6px 10px;color:#526C71;}
+QTabBar#fulfillmentContextTabs::tab:hover {background:#E9F2F0;}
+QTabBar#fulfillmentContextTabs::tab:selected {background:#E4F0ED;color:#125F56;font-weight:600;border-bottom-color:#4F998D;}
+QLabel#fulfillmentHeading {font-size:17pt;font-weight:650;color:#153C43;padding:2px 2px;}
+QWidget#fulfillmentDesk QPushButton {padding:4px 8px;}
+QWidget#fulfillmentDesk QPushButton#primary {padding:6px 12px;}
+QWidget#fulfillmentDesk QPushButton#fulfillmentStep {padding:4px 7px;min-height:21px;background:#F5F8F8;border-color:#E2E9EB;}
+QWidget#fulfillmentDesk QPushButton#fulfillmentStep:hover {background:#EDF5F3;border-color:#A5C9C3;}
+QWidget#fulfillmentDesk QPushButton#fulfillmentStep[current="true"] {background:#DCEDE9;border-color:#83BCB1;color:#12534C;font-weight:600;}
+QWidget#fulfillmentQuery QLineEdit,QWidget#fulfillmentQuery QComboBox {padding:4px 6px;min-height:17px;}
+QToolButton#fulfillmentMenu {background:#FFFFFF;border:1px solid #D6E3E4;border-radius:5px;padding:4px 6px;}
+QToolButton#fulfillmentMenu:hover {background:#E5F1EF;border-color:#92BDB7;}
+QFrame#fulfillmentMetrics {background:#FFF;border:1px solid #DEE8E8;border-radius:7px;}
+QFrame#fulfillmentMetric {border-right:1px solid #EBF1F1;}
+QLabel#fulfillmentCaption {font-size:9pt;color:#536D73;}
+QLabel#fulfillmentNumber {font-size:15pt;font-weight:650;color:#174C48;}
+QLabel#fulfillmentNumber[warning="true"] {color:#875811;}
+QWidget#fulfillmentFooter {background:#EAF2F1;border:1px solid #D8E6E4;border-radius:6px;}
+QWidget#fulfillmentDesk QHeaderView::section,QWidget#fulfillmentMaintenance QHeaderView::section {padding:5px 4px;background:#EDF3F3;}
+QTreeView#fulfillmentOrders::item {min-height:30px;}
+QTreeView#fulfillmentOrders[rowDensity="compact"]::item {min-height:27px;}
+QTreeView#fulfillmentOrders[rowDensity="roomy"]::item {min-height:35px;}
+QListWidget#fulfillmentGroups {background:#FFFFFF;border:0;outline:0;}
+QListWidget#fulfillmentGroups::item {padding:5px 6px;border-radius:4px;}
+QListWidget#fulfillmentGroups::item:selected {background:#DDEDE9;color:#16564F;}
+QWidget#fulfillmentDetails {background:#FFFFFF;}
+QLabel#fulfillmentOrderStatus {color:#16655D;font-weight:650;}
+QTabWidget#fulfillmentDetailsTabs::pane {border:0;border-top:1px solid #DFE9E9;}
+QTabBar#fulfillmentDetailTabsBar::tab {background:transparent;border:0;border-bottom:2px solid transparent;border-radius:4px;padding:5px 4px;color:#526C71;font-size:9pt;}
+QTabBar#fulfillmentDetailTabsBar::tab:hover {background:#E9F2F0;}
+QTabBar#fulfillmentDetailTabsBar::tab:selected {background:#E4F0ED;color:#125F56;font-weight:600;border-bottom-color:#4F998D;}
+QWidget#fulfillmentDesk QPushButton#fulfillmentSmallAction {padding:2px 5px;color:#176C63;}
+QWidget#fulfillmentDesk QPushButton#fulfillmentChip {padding:2px 7px;color:#426963;background:#EAF3F1;border-color:#CBDDD9;}
+QFrame#fulfillmentDanger {background:#FBF4F2;border:1px solid #ECDCD7;border-radius:6px;}
+QLabel#fulfillmentRiskTitle {color:#9A4032;font-weight:650;}
+QPushButton#fulfillmentRiskAction:enabled {color:#9A4032;border-color:#DFBFB6;}
+QListWidget#dailyGroups::item {padding:4px 6px;}
+QFrame#dailyFooter {background:#E7EFEE;border:1px solid #D2E1E0;border-radius:6px;}
+QLabel#dailyNumber {font-size:17pt;font-weight:650;color:#174C48;}
+QPushButton#dailyStep {text-align:center;padding:4px 6px;min-height:27px;}
+QPushButton#dailyStep[current="true"] {background:#DDEDE9;border-color:#619C94;color:#12534C;font-weight:650;}
+QToolButton#dailyMenu {background:#FFFFFF;border:1px solid #C9DCDE;border-radius:5px;padding:4px 8px;}
+QToolButton#dailyMenu:hover,QToolButton#dailyMenu:checked {background:#E2F0EE;border-color:#8CB8B2;}
+QToolButton#dailyMenu:disabled {color:#849799;}
+QFrame#consolePanel {background:#FFFFFF;border:1px solid #D9E5E6;border-radius:8px;}
+QFrame#consoleJobDivider {background:#E4EDED;}
+QLabel#consoleTitle {font-size:21pt;font-weight:600;color:#153C43;}
+QLabel#consoleHeading {font-size:13pt;font-weight:600;color:#153C43;}
+QTabWidget#configurationParameterTabs::pane {border:0;border-top:1px solid #D5E2E4;}
+QTabBar#configurationParameterTabBar::tab {background:transparent;color:#526C71;border:0;border-bottom:2px solid transparent;padding:5px 8px;}
+QTabBar#configurationParameterTabBar::tab:selected {background:#E4F0ED;color:#125F56;border-bottom-color:#4F998D;font-weight:600;}
+QDialog#configurationParameterEditor QDoubleSpinBox {padding:2px 5px;min-height:16px;margin:1px;}
+QLabel#consoleCardCaption, QLabel#consoleRowTitle {font-size:10pt;font-weight:600;color:#23484A;}
+QLabel#consoleNumber {font-size:17pt;font-weight:600;color:#176C63;}
+QLabel#consoleNumber[unknown="true"] {font-size:13pt;color:#526D73;}
+QLabel#consoleNote {font-size:9pt;color:#536D73;}
+QPushButton#dailyPrepareAction {padding:3px 7px;}
+QPushButton#dailyPrepareAction[accent="true"]:enabled {background:#176C63;color:white;border-color:#176C63;font-weight:600;}
+QPushButton#dailyPrepareAction[accent="true"]:hover {background:#12574F;}
+QFrame#dailyPrepareControls {background:#FFFFFF;border:1px solid #D9E5E6;border-radius:8px;}
+QFrame#dailyPrepareControls QComboBox {padding:3px 5px;min-height:19px;}
+QFrame#dailyPrepareControls QToolButton#dailyMenu {padding:2px 5px;}
+QLabel#dailyPrepareStatus[tone="ready"] {color:#176C63;}
+QLabel#dailyPrepareStatus[tone="review"] {color:#875811;}
+QPushButton#consoleTaskCard {background:#EDF6F4;border-color:#D6E7E3;padding:0;}
+QPushButton#consoleTaskCard[attention="true"]:enabled {background:#FCF5E6;border-color:#E6D3AD;}
+QPushButton#consoleTaskCard:hover, QPushButton#consoleTaskCard:focus {background:#DDEFEA;border-color:#7AAD9F;}
+QPushButton#consoleTaskCard:disabled {background:#F3F6F6;border-color:#E2EAEA;}
+QToolButton#consoleStatusLink {background:transparent;border:1px solid transparent;border-radius:4px;padding:3px 4px;font-size:9pt;color:#3B585D;}
+QToolButton#consoleStatusLink:hover, QToolButton#consoleStatusLink:focus {background:#E5F1EE;border-color:#ACCCC3;}
+QPushButton#consoleRowButton {padding:3px 7px;font-size:9pt;color:#176C63;}
 '''
 
 def label(text,name=None):

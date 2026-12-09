@@ -147,7 +147,8 @@ def preview(loaded,store):
         rows.append(x)
     return rows
 
-def run_calculation(loaded:InputBatch,store:str,warehouses:WarehouseCycles,enabled:bool,budget=None,profile=None,progress=lambda s:None,cancel=None,*,monthly_first_fill=None,warehouse_new_day=None,holiday_scenes=None) -> CalculationResult:
+def run_calculation(loaded:InputBatch,store:str,warehouses:WarehouseCycles,enabled:bool,budget=None,profile=None,progress=lambda s:None,cancel=None,*,monthly_first_fill=None,warehouse_new_day=None,holiday_scenes=None,
+                    holding_policies=None,holding_identity=None) -> CalculationResult:
     from restock_policy import values
     extreme_restore=values(loaded['config'])['extreme_restore']
     rows=[copy.deepcopy(x) for x in loaded['normalized'] if x[0]['B']==store]
@@ -201,7 +202,8 @@ def run_calculation(loaded:InputBatch,store:str,warehouses:WarehouseCycles,enabl
         'created':datetime.now().isoformat(timespec='seconds'),'checks':checks,'summary':summarize(result)}
     if loaded.get('supply_route'):
         report['supply_route']=loaded['supply_route']
-    return apply_budget(report,budget,profile,progress,cancel,monthly_first_fill=monthly_first_fill,holiday_scenes=holiday_scenes)
+    return apply_budget(report,budget,profile,progress,cancel,monthly_first_fill=monthly_first_fill,
+                        holiday_scenes=holiday_scenes,holding_policies=holding_policies,holding_identity=holding_identity)
 
 def catalog_membership(row, item_key, warehouses, members):
     if row.get('_source') == '地采商品':
@@ -221,7 +223,8 @@ def catalog_membership(row, item_key, warehouses, members):
     return None
 
 
-def apply_budget(result,budget=None,profile=None,progress=lambda s:None,cancel=None,*,monthly_first_fill=None,holiday_scenes=None):
+def apply_budget(result,budget=None,profile=None,progress=lambda s:None,cancel=None,*,monthly_first_fill=None,
+                 holiday_scenes=None,holding_policies=None,holding_identity=None):
     import priority_list
     if profile is not None:priority_list.validate_calculation_profile(profile)
     if budget is not None and profile is None:raise ValueError('启用预算前请先同步供货仓商品资料')
@@ -254,6 +257,9 @@ def apply_budget(result,budget=None,profile=None,progress=lambda s:None,cancel=N
     if holiday_scenes:
         from holiday_supply import apply as apply_scene
         apply_scene(result,holiday_scenes,cancel)
+    if holding_policies:
+        from product_stock_limits import limit_candidates
+        limit_candidates(result,holding_policies,holding_identity,cancel)
     progress('正在按门店预算分配必卖与其他商品…' if budget is not None else '正在标记必卖清单…')
     result['budget']=allocation.apply(result['rows'],budget,lambda:checkpoint(cancel)) if budget is not None else {'enabled':False}
     by_code={row_key(d):d for d in result['rows']}

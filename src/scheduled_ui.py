@@ -34,7 +34,7 @@ def ask(parent,title,text):
 
 
 class Manager(QObject):
-    def __init__(self,host,layout):
+    def __init__(self,host,layout=None):
         super().__init__(host);self.host=host;self.folder=host.work_repository.path.parent
         self.repo=sr.Repository(host.work_repository.path);self.lock=sr.SchedulerLock(self.folder)
         self.dispatch=Dispatch(self.repo)
@@ -42,7 +42,6 @@ class Manager(QObject):
         self.queued_for_execution=False
         self.owner=self.lock.acquire();self.worker=None;self.reader=None;self.publisher=None;self.cancel=None;self.running_id=None;self.closing=False
         self.dialog=None;self.status=label('定时补货：尚未设置','muted');self.schedules=[];self.recent=[]
-        row=QHBoxLayout();row.addWidget(self.status,1);row.addWidget(button('定时补货',self.open));layout.insertLayout(2,row)
         self.host.import_page.layout().insertWidget(1,button('定时补货 · 设置与运行记录',self.open))
         from catalog_session_ui import manager
         self.catalog_owner=manager(host).session

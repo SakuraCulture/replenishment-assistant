@@ -25,6 +25,10 @@ def adopt(parent,host,heads):
 def forward(parent,host,heads):
     if not heads:
         QMessageBox.information(parent,'请先勾选','勾选运营已确认的仓单；分配后直接准备付款，无需搬表。');return
+    desk = getattr(parent, 'desk', None)
+    if desk is not None:
+        desk.switch('jst', source=parent, heads=heads, prepare_payment=True)
+        return
     from lifecycle_home_ui import StageDialog
     from jst_results import key
     d=StageDialog(parent,'jst',heads)

@@ -82,7 +82,19 @@ class BatchArchive(unittest.TestCase):
             cache = Query(work.path,folder/'query.sqlite3')
             try:
                 request = {'platform_tracking':True, 'stage_view':'receipt', 'stage_filter':'待处理'}
+                scope = {'kind': 'daily_batch', 'platform_tracking': True, '_fulfillment': True,
+                         'fulfillment_group': 'all', 'status': '全部未完成'}
+                before = work.path.read_bytes(), state.read_bytes()
+                overview = cache.read(scope, None, lambda _: None)
+                self.assertEqual(overview['count'], 2)
+                tracking = {h['warehouse']: h['platform_tracking'] for h in overview['records']}
+                self.assertTrue(tracking['河北仓']['await_binding'])
+                self.assertFalse(tracking['河北仓']['linked_purchase'])
+                self.assertEqual(tracking['河北仓']['receipt_status'], '待绑定')
+                self.assertIsNone(tracking['河北仓']['receipt_observed_at'])
+                self.assertFalse(tracking['山东仓']['await_binding'])
                 self.assertEqual(cache.read(request,None,lambda _:None)['count'],0)
+                self.assertEqual((work.path.read_bytes(), state.read_bytes()), before)
                 purchase['binding'] = {'orderId':number, 'status':'待提交'}
                 with closing(sqlite3.connect(state)) as db, db:
                     db.execute('UPDATE purchase_creates SET state=?,platform_order=?,payload=?', ('BOUND',number,wr.dumps(purchase)))
@@ -91,10 +103,22 @@ class BatchArchive(unittest.TestCase):
                 waiting, = result['records']
                 self.assertEqual((waiting['number'],waiting['status'],waiting['next']), (head['number'],'待收货','receipt'))
                 self.assertEqual(waiting['platform_tracking']['receipt_status'], '待收货')
+                self.assertIsNone(waiting['platform_tracking']['receipt_observed_at'])
                 self.assertFalse(waiting['health']['payment'])
                 self.assertFalse(waiting['present']['receipt'])
                 view = order_lifecycle.tracking_snapshot(work.path,head)
                 self.assertEqual((view['status'],view['linked_purchase']), ('待收货',number))
+                timestamp = '2026-12-04T12:05:00Z'
+                with closing(sqlite3.connect(state)) as db, db:
+                    db.execute('CREATE TABLE purchase_receipts(id TEXT PRIMARY KEY,payload TEXT)')
+                    db.execute('INSERT INTO purchase_receipts VALUES(?,?)', ('purchase-1', wr.dumps({
+                        'state': 'IDLE', 'summary': {'status': '部分入库', 'observedAt': timestamp},
+                    })))
+                partial, = cache.read(request, None, lambda _: None)['records']
+                self.assertEqual(partial['platform_tracking']['receipt_observed_at'], timestamp)
+                self.assertTrue(partial['platform_tracking']['receipt_partial'])
+                with closing(sqlite3.connect(state)) as db, db:
+                    db.execute('DELETE FROM purchase_receipts WHERE id=?', ('purchase-1',))
                 duplicate = {**purchase, 'binding':{'orderId':number+'-2','status':'待提交'}}
                 with closing(sqlite3.connect(state)) as db, db:
                     db.execute('INSERT INTO purchase_creates VALUES(?,?,?,?)',

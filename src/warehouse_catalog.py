@@ -24,6 +24,14 @@ ARCHIVE_ALIASES={'商品名称':'商品名','分类':'产品分类','商品状�
 ARCHIVE_REQUIRED=[ARCHIVE_ALIASES.get(key,key) for key in REQUIRED]+[
     '商品名','商品创建日期','商品标签','主仓实际库存']
 ARCHIVE_EXTRA=('主仓实际库存','标准装箱数量',newness.CREATED,newness.FIRST_INBOUND)
+# Optional fields from the published reports. The calculation table still uses FIELDS.
+CATALOG_IDENTITY_FIELDS = ('商品条码', '条码', '库存单位', '基础单位', '商品单位')
+CATALOG_DETAILS = (
+    '采购单价', '采购价', '成本价', '颜色及规格', '商品规格', '商品属性', '属性1-整箱/拆零',
+    '是否实体', '小包装数量', '整箱中包sku', '整箱中包69码',
+    '一级类目', '二级类目', '三级类目', '一级分类', '二级分类', '三级分类',
+)
+
 ORPHAN_REASON='备用、可用数为0，商品名、基本售价、建档时间均缺失'
 ORPHAN_STOCK_REASON='备用商品有仓库存，商品名、基本售价、建档时间均缺失'
 
@@ -85,7 +93,9 @@ def import_catalog(path,warehouse,progress=lambda s:None,cancel=None,*,evidence=
     archive=info['alternate']
     if evidence is not None and (not archive or newness.FIRST_INBOUND not in heads):
         raise ValueError('本次自动同步需要包含首次入库时间的全商品档案')
-    used=set(FIELDS)|{'商品标签','标准装箱数量',newness.VIRTUAL_CATEGORY}
+    identity_fields = CATALOG_IDENTITY_FIELDS
+    used=set(FIELDS)|{'商品标签','标准装箱数量',newness.VIRTUAL_CATEGORY,*identity_fields}
+    detail_fields = [field for field in CATALOG_DETAILS if field in heads and field not in info['duplicate_unused_headers']]
     if archive:
         used.update(ARCHIVE_ALIASES.values());used.update(ARCHIVE_EXTRA)
         if any(k in heads and v in heads for k,v in ARCHIVE_ALIASES.items()):
@@ -101,8 +111,12 @@ def import_catalog(path,warehouse,progress=lambda s:None,cancel=None,*,evidence=
         seen[sku]=raw['_row']
         row={k:raw.get(ARCHIVE_ALIASES.get(k,k) if archive else k) for k in FIELDS}
         row.update(商品编码=sku,_row=raw['_row'])
-        if '商品单位' in heads:
-            row['商品单位']=raw.get('商品单位')
+        for field in identity_fields:
+            if field in heads:
+                row[field]=newness.json_cell(raw.get(field))
+        for field in detail_fields:
+            if not newness.blank(raw.get(field)):
+                row[field]=newness.json_cell(raw[field])
         if archive:
             if row['商品状态'] not in ('启用','备用','禁用'):
                 raise ValueError(f"第{raw['_row']}行商品状态无法识别：{sku}")
@@ -125,6 +139,7 @@ def import_catalog(path,warehouse,progress=lambda s:None,cancel=None,*,evidence=
             source=first_fill_fields[0];row[FIRST_FILL_FIELD]=raw.get(source);row['_first_fill_source_field']=source
     if before!=engine.adapter.digest(path):raise ValueError('读取期间文件发生变化，请重新导入')
     data={'schema':1,'warehouse':warehouse,'source_path':str(path),'source_sha256':before,'sheet':sheet,'imported_at':datetime.now().isoformat(timespec='seconds'),'items':items,'revision':revision(items)}
+    data['catalog_details'] = detail_fields
     if archive:
         data.update(kind='jst_full_archive',first_inbound_column=newness.FIRST_INBOUND in heads,
                     source_rows=len(rows),quarantined=pending,quarantine_count=len(pending),
@@ -275,6 +290,20 @@ class Repository:
 
     def catalogs(self):
         return self.snapshots()[0]
+
+    def published_identity(self, warehouse):
+        # A current publication is atomically replaced. Resolve legacy heads from
+        # the original SQLite pointer so unrelated database writes never invalidate it.
+        path = self._file(warehouse)
+        try:
+            with path.open('rb') as stream:
+                stat = os.fstat(stream.fileno())
+                local = _history_identity(stat)
+                modern = stream.read(64).replace(b'\r\n', b'\n').startswith(_CURRENT_PREFIX)
+        except FileNotFoundError:
+            stat, local, modern = None, None, False
+        legacy = None if modern else self._legacy_stock(warehouse, stat.st_mtime if stat else None, False)
+        return local, legacy[1] if legacy else None
 
     def current_digest(self,warehouse):
         return self._current(warehouse,load=False)[1]
@@ -431,10 +460,12 @@ def prepare_records(sales_table,catalogs,progress=lambda s:None,cancel=None,*,ta
 
 
 def _prepare_catalogs(catalogs,load,*,validate_catalogs=True):
+    from product_strategy_identity import warehouse_refs
     results={};base=None
     for wh,catalog in catalogs.items():
         if validate_catalogs:validate(catalog)
         loaded=load(wh,catalog)
+        identities = {}
         for d,m in loaded['normalized']:
             row=catalog['items'].get(d['E'])
             m.update(product_file=catalog['source_path'],product_sheet=catalog['sheet'],product_revision=catalog['revision'])
@@ -442,6 +473,11 @@ def _prepare_catalogs(catalogs,load,*,validate_catalogs=True):
             m['first_fill']=basis(catalog,wh,d['E'])
             if row:
                 m.update(product_row=row['_row'],warehouse_available=engine.adapter.numeric(row.get('可用数')))
+                if d['E'] not in identities:
+                    identities[d['E']] = warehouse_refs(row)
+                product_identity = identities[d['E']]
+                if product_identity:
+                    m['product_identity'] = product_identity
                 inbound=newness.source(catalog,row)
                 if inbound is not None:m['first_inbound_source']=inbound
                 elif reason:=newness.exclusion(row.get('商品状态'),row.get(newness.VIRTUAL_CATEGORY),category=row.get('分类')):

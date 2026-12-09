@@ -31,31 +31,34 @@ class JstUI(unittest.TestCase):
         w.query();request=self.reader_mock.call_args.args[0];self.assertEqual(request['kind'],'daily_batch');self.assertNotIn('lock',request)
     def test_progress_cards_route_selected_orders_or_overview_filters(self):
         import order_lifecycle
-        from PySide6.QtCore import QTimer
         w = self.win.followup
         w.start.setText('2026-11-11'); w.end.setText('2026-11-17')
         w.search.setText('门店T'); w.warehouse_filter.setCurrentText('山东仓')
-        heads = [dict(oid='T1', warehouse=wh, number='BH-T-'+code, revision=1)
+        heads = [dict(oid='T1', store='T', warehouse=wh, number='BH-T-'+code, revision=1)
                  for wh, code in [('山东仓','SD'),('河北仓','HB')]]
         routes = {'待回传':'return', '待运营签发':'operations', '待付款':'payment', '待收货':'receipt'}
         for selected in ([], heads):
             w.checked = {order_lifecycle.key(h):h for h in selected}
             for title, stage in routes.items():
                 with self.subTest(title=title, selected=bool(selected)):
-                    observed = []
-                    def inspect():
-                        dialog = self.app.activeModalWidget()
-                        panel = dialog.panel
-                        observed.append((dialog.stage, panel.fixed_scope, list(panel.checked.values()),
-                                         panel.start.text(), panel.end.text(), panel.search.text(), panel.warehouse_filter.currentText()))
-                        dialog.reject()
-                    QTimer.singleShot(15, inspect)
-                    w.cards[title].click()
-                    self.assertEqual(observed, [(stage, selected or None, selected, '2026-11-11','2026-11-17','门店T','山东仓')])
-        with patch.object(w,'open_stage') as opened:
-            w.cards['已结束'].click()
-            opened.assert_not_called()
-            self.assertEqual(w.status.currentText(),'已结束')
+                    desk = self.win.fulfillment
+                    desk.overview()
+                    if selected:
+                        w.open_stage(stage)
+                    else:
+                        desk.nav[stage].click()
+                    panel = desk.current
+                    self.assertEqual(desk.stage, stage)
+                    self.assertEqual(panel.fixed_scope, selected or None)
+                    self.assertEqual((panel.start.text(), panel.end.text(), panel.search.text(), panel.warehouse_filter.currentText()),
+                                     ('2026-11-11', '2026-11-17', '门店T', '山东仓'))
+                    self.assertEqual(panel.checked, {})
+                    self.assertEqual(panel.initial_selection, bool(selected))
+        desk = self.win.fulfillment
+        desk.overview()
+        desk.nav['history'].click()
+        self.assertEqual(desk.current.view, 'history')
+        self.assertEqual(desk.current.layout_bridge.group_key(), 'finished')
     def test_stage_workspace_has_only_its_own_actions_and_keeps_overview(self):
         from PySide6.QtWidgets import QPushButton
         from lifecycle_home_ui import StageDialog
@@ -71,7 +74,8 @@ class JstUI(unittest.TestCase):
         from lifecycle_home_ui import StageDialog
         w=self.win.followup;w.start.setText('2026-10-30');w.search.setText('门店A');w.warehouse_filter.setCurrentText('河北仓')
         d=StageDialog(w,'jst');self.app.processEvents();p=d.panel
-        self.assertEqual(p.day.text(),'2026-10-30');self.assertEqual(p.end.text(),w.end.text());self.assertEqual(p.search.text(),'门店A');self.assertEqual(p.warehouse.currentText(),'河北仓')
+        self.assertEqual(p.date_range(), ('2026-10-30', w.end.text()))
+        self.assertEqual(p.search.text(),'门店A');self.assertEqual(p.warehouse.currentText(),'河北仓')
         self.assertNotIn('下单锁定',[p.table.headerItem().text(i) for i in range(p.table.columnCount())])
         self.assertIsNone(p.scope);self.assertEqual(p.all_btn.text(),'导出当前筛选（0份）');self.assertTrue(d.property('jstResults'))
         self.assertEqual(self.reader_mock.call_args.args[0]['kind'],'jst_results')
