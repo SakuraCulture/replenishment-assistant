@@ -93,6 +93,14 @@ QLabel#consoleCardCaption, QLabel#consoleRowTitle {font-size:10pt;font-weight:60
 QLabel#consoleNumber {font-size:17pt;font-weight:600;color:#176C63;}
 QLabel#consoleNumber[unknown="true"] {font-size:13pt;color:#526D73;}
 QLabel#consoleNote {font-size:9pt;color:#536D73;}
+QPushButton#dailyPrepareAction {padding:3px 7px;}
+QPushButton#dailyPrepareAction[accent="true"]:enabled {background:#176C63;color:white;border-color:#176C63;font-weight:600;}
+QPushButton#dailyPrepareAction[accent="true"]:hover {background:#12574F;}
+QFrame#dailyPrepareControls {background:#FFFFFF;border:1px solid #D9E5E6;border-radius:8px;}
+QFrame#dailyPrepareControls QComboBox {padding:3px 5px;min-height:19px;}
+QFrame#dailyPrepareControls QToolButton#dailyMenu {padding:2px 5px;}
+QLabel#dailyPrepareStatus[tone="ready"] {color:#176C63;}
+QLabel#dailyPrepareStatus[tone="review"] {color:#875811;}
 QPushButton#consoleTaskCard {background:#EDF6F4;border-color:#D6E7E3;padding:0;}
 QPushButton#consoleTaskCard[attention="true"]:enabled {background:#FCF5E6;border-color:#E6D3AD;}
 QPushButton#consoleTaskCard:hover, QPushButton#consoleTaskCard:focus {background:#DDEFEA;border-color:#7AAD9F;}

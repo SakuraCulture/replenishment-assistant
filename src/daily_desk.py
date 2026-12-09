@@ -133,7 +133,7 @@ class Indicators(QWidget):
 
 
 class Sections(QWidget):
-    def __init__(self, owner, key, middle, *, left=None, right=None, sizes=None):
+    def __init__(self, owner, key, middle, *, left=None, right=None, sizes=None, right_show_width=920):
         super().__init__()
         self.owner, self.key = owner, key
         self.setObjectName('dailySections' + key)
@@ -143,6 +143,7 @@ class Sections(QWidget):
         self.split.setChildrenCollapsible(False)
         self.panes, self.buttons = {}, {}
         self.right_auto = saved.get("right_auto", "hidden" not in saved)
+        self.right_show_width = right_show_width
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -189,7 +190,7 @@ class Sections(QWidget):
         if not self.right_auto or 'right' not in self.panes:
             return
         side = self.panes['right']
-        show = event.size().width() >= 920
+        show = event.size().width() >= self.right_show_width
         if side.isHidden() == show:
             side.setVisible(show)
             if show:

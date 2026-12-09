@@ -61,9 +61,11 @@ class BatchWorker(QThread):
 
 
 class BackgroundJobs:
-    def job(self,fn,args,success):
+    def job(self,fn,args,success,*,business_event=None,on_failed=None,on_cancelled=None):
         if self.worker:return
         w=Worker(fn,args,self);self.worker=w;self.progress.setRange(0,0);self.update_controls()
+        if business_event is not None:
+            w.business_event.connect(business_event)
         if fn is batch_service.load:
             # Queued check-file signals may arrive after cancellation. Other task flows stay unchanged.
             def active():return self.worker is w and not w.cancel.is_set() and not self.closing
@@ -74,12 +76,14 @@ class BackgroundJobs:
             if desk is not None:
                 w.file_checks.connect(lambda reports:desk.prepare.failed_checks(reports) if active() else None)
         else:
-            w.status.connect(self.status.setText);w.success.connect(success);w.failed.connect(self.failed)
+            w.status.connect(self.status.setText);w.success.connect(success)
+            w.failed.connect(on_failed if on_failed is not None else self.failed)
         def rows(current,total):
             if self.worker is not w or self.closing:return
             self.progress.setRange(0,max(total,1) if total or current else 0);self.progress.setValue(current)
         w.row_progress.connect(rows)
-        w.cancelled.connect(lambda:self.status.setText('操作已停止。分店导出时已完成文件会保留，请查看目标目录中的部分导出说明。'))
+        w.cancelled.connect(on_cancelled if on_cancelled is not None else lambda:
+                            self.status.setText('操作已停止。分店导出时已完成文件会保留，请查看目标目录中的部分导出说明。'))
         w.finished.connect(self.job_finished);w.start()
 
     def job_finished(self):

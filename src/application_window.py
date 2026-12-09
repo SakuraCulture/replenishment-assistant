@@ -85,14 +85,17 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.mode.addItems(['动销补货','新品候选','新品推荐','缺货恢复及其他','在途衔接风险'])
         self.save_job_btn.setText('保存草稿');self.history_btn.setText('草稿记录');self.batch_export.setText('导出本批内部明细');self.export_all.setText('导出本店全量内部明细');self.export_filtered.setText('导出筛选内部明细')
         self.source_selectors={}
-        sources=QHBoxLayout();sources.addWidget(label('手工新品来源（自动保存）','section'))
+        self.source_card=QWidget()
+        sources=QHBoxLayout(self.source_card)
+        sources.setContentsMargins(0,0,0,0)
+        sources.addWidget(label('手工新品来源（自动保存）','section'))
         for wh in product_sources.WAREHOUSES:
             selector=QComboBox();selector.setObjectName('newProductSource'+wh);selector.setAccessibleName(wh+'手工新品来源')
             for mode,title in product_sources.LABELS.items():selector.addItem(title,mode)
             selector.activated.connect(lambda _,w=wh:self.change_source(w))
             self.source_selectors[wh]=selector
             sources.addWidget(label(wh));sources.addWidget(selector)
-        self.new_product_layout.addLayout(sources)
+        self.new_product_layout.addWidget(self.source_card)
         focusrow=QHBoxLayout();self.focus_import_btn=button("导入运营静态清单",self.import_focus);focusrow.addWidget(self.focus_import_btn);self.focus_empty_btn=button("确认空清单",self.empty_focus);focusrow.addWidget(self.focus_empty_btn)
         focusrow.addWidget(button('查看本次新品清单',self.view_sources));self.new_product_layout.addLayout(focusrow)
         self.focus_label=label("","muted");self.focus_label.setMinimumHeight(self.focus_label.fontMetrics().lineSpacing()*2+4)
@@ -231,6 +234,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             note += '\n' + self.source_defaults_error
         self.focus_label.setText('两仓共用运营静态清单 · '+text+'\n'+note)
         self.focus_label.setToolTip(note+('\n'+p['revision'] if p else ''))
+        if hasattr(self,'daily_desk'):
+            self.daily_desk.schedule()
 
     def change_source(self,wh):
         mode = self.source_selectors[wh].currentData()
@@ -248,10 +253,14 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             self.selection_changed()
         self.status.setText(wh+'手工新品来源已保存为「'+product_sources.LABELS[mode]+'」。')
 
-    def source_context(self,catalogs):
+    def source_context_basis(self,catalogs):
         modes={w:combo.currentData() for w,combo in self.source_selectors.items()}
         key=(self.job_day,tuple(modes.items()),(self.offered_focus or {}).get('revision'),
              tuple((w,c.get('revision'),c.get('kind'),c.get('first_inbound_column')) for w,c in catalogs.items()))
+        return key,modes
+
+    def source_context(self,catalogs):
+        key,modes=self.source_context_basis(catalogs)
         cache=getattr(self,'_source_context_cache',None)
         if not cache or key!=cache[0]:
             cache=(key,product_sources.freeze(self.job_day,modes,self.offered_focus,catalogs))
@@ -386,6 +395,10 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.archive_note.setText('等待查询…');self.archive_timer.start()
 
     def closeEvent(self,event):
+        daily=getattr(self,'daily_desk',None)
+        if daily and not daily.prepare.controls.prepare_close():
+            event.ignore()
+            return
         startup=getattr(self,'browser_startup',None)
         if startup and not startup.prepare_close():event.ignore();return
         stockout=getattr(self,'stockout_hub',None) or getattr(self,'stockout',None)

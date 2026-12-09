@@ -101,8 +101,8 @@ class WarehouseUi:
             return
         self.refresh_current_priority()
         self.file_changed()
-    def show_catalog(self,warehouse):
-        catalog=self.catalogs.get(warehouse)
+    def show_catalog(self,warehouse,*,catalogs=None):
+        catalog=(self.catalogs if catalogs is None else catalogs).get(warehouse)
         if not catalog:QMessageBox.information(self,'尚未导入',warehouse+'尚无保存的商品资料。');return
         dialog=QDialog(self);dialog.setWindowTitle(warehouse+' · 已保存资料');dialog.resize(1040,650);v=QVBoxLayout(dialog)
         counts=Counter(str(r.get('商品状态')) for r in catalog['items'].values());v.addWidget(label(f"{warehouse} · {len(catalog['items']):,}款 · {' · '.join(k+' '+str(n)+'款' for k,n in counts.items())}",'section'))
@@ -114,10 +114,11 @@ class WarehouseUi:
             for j,k in enumerate(fields):table.setItem(i,j,QTableWidgetItem(semantics.fmt(r.get(k))))
         search.textChanged.connect(lambda text:[table.setRowHidden(i,text.lower() not in (str(r.get('商品编码',''))+' '+str(r.get('商品名称',''))).lower()) for i,r in enumerate(rows)])
         v.addWidget(button('关闭',dialog.accept));dialog.exec()
-    def show_recent(self,warehouse):
+    def show_recent(self,warehouse,*,catalogs=None):
         from warehouse_new_ui import NewWarehouseProducts
         from work_repository import today
-        NewWarehouseProducts(self,warehouse,self.catalogs.get(warehouse),today()).exec()
+        value=(self.catalogs if catalogs is None else catalogs).get(warehouse)
+        NewWarehouseProducts(self,warehouse,value,today()).exec()
     def install_route_widgets(self, store, saved):
         from daily_tables import ChoiceValue
         choices = tuple((wh if wh in self.catalogs else wh+'（未导入）', wh)

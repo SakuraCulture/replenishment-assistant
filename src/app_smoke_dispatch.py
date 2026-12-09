@@ -27,6 +27,7 @@ WINDOW_SMOKES = {
     '--monthly-first-fill-smoke': 'monthly_first_fill_smoke',
     '--new-product-source-smoke': 'new_product_source_smoke',
     '--warehouse-archive-smoke': 'warehouse_archive_smoke',
+    '--daily-prepare-controls-smoke': 'daily_prepare_controls_smoke',
     '--paid-return-reallocation-smoke': 'paid_return_reallocation_smoke',
     '--warehouse-stockout-export-smoke': 'warehouse_stockout_export_smoke',
     '--business-repairs-smoke': 'business_repairs_smoke',

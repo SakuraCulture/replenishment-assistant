@@ -68,33 +68,12 @@ class Preparation:
         main.addWidget(self.search)
         main.addWidget(self.grid, 1)
         main.addWidget(self.range)
-        shared, side = panel('仓库与经营资料')
-        self.catalogs = {}
-        import warehouse_catalog
-        for name in warehouse_catalog.WAREHOUSES:
-            card, info = panel()
-            info.addWidget(label(name, 'consoleRowTitle'))
-            latest, pinned = label('', 'consoleNote'), label('', 'consoleNote')
-            info.addWidget(latest)
-            info.addWidget(pinned)
-            options = [('更新资料', h.catalog_buttons[name]),
-                       ('查看当前商品资料', lambda w=name: h.show_catalog(w)),
-                       ('查看 45 天新品', lambda w=name: h.show_recent(w)),
-                       ('查看本批采用信息', lambda w=name: self.catalog_detail(w))]
-            info.addWidget(menu_button('仓资料操作', options))
-            side.addWidget(card)
-            self.catalogs[name] = latest, pinned
-        side.addWidget(label('本次经营规则', 'consoleHeading'))
-        self.plan = self.rule(side, '补货计划', h.plan_btn)
-        self.scene = self.rule(side, '节假日与活动', h.scene_btn)
-        self.product = self.rule(side, '新品来源', menu_button('新品操作', [
-            ('查看作业所用清单', self.new_products), ('新品来源维护', self.details),
-        ]))
-        self.priority = self.rule(side, '必卖清单', menu_button('必卖操作', [
-            ('查看各仓清单', h.show_priority), ('备份必卖清单', h.backup_priority),
-        ]))
-        side.addStretch()
-        body = Sections(desk, 'prepare', middle, right=shared, sizes=[625, 330])
+        from daily_prepare_controls import DataControls
+        self.controls = DataControls(desk, self.details)
+        body = Sections(desk, 'prepare', middle, right=self.controls, sizes=[625, 368],
+                        right_show_width=625)
+        self.controls_scroll = body.panes['right']
+        self.controls_scroll.setMinimumWidth(316)
         main.itemAt(0).layout().addWidget(body.controls()[0])
         content.addWidget(body, 1)
         self.actions = QWidget()
@@ -105,59 +84,12 @@ class Preparation:
         h.next_btn.setIcon(QIcon())
         main.itemAt(0).layout().addWidget(desk.column_menu(self.grid, 'prepare', range(7), required=(0,4)))
 
-    def rule(self, layout, name, tool):
-        value = label('', 'consoleNote')
-        line = row(label(name, 'consoleRowTitle'), None, tool)
-        layout.addLayout(line)
-        layout.addWidget(value)
-        return value
-
     def details(self):
         self.desk.popup('原文件、读取结果与共享资料维护', self.legacy, size=(1070, 805))
 
     def failed_checks(self, reports):
         self.check_errors = {report['path']:report['error'] for report in reports if report.get('error')}
         self.desk.schedule()
-
-    def latest(self):
-        h = self.host
-        if not (h.loaded or {}).get('intake', {}).get('frozen'):
-            return h.catalogs
-        return self.desk.review.catalogs_current
-
-    def product_context(self):
-        h = self.host
-        snapshot = getattr(h,'_calculation_settings',{})
-        context = next((s.get('monthly_first_fill') for s in snapshot.values()
-                        if s.get('monthly_first_fill')),None)
-        if context is None:
-            cached = getattr(h, '_source_context_cache', None)
-            if cached and not h.readonly and not (h.loaded or {}).get('intake', {}).get('frozen'):
-                context = cached[1]
-        return context
-
-    def new_products(self):
-        h = self.host
-        context = self.product_context()
-        if context is None:
-            if h.readonly:
-                self.details()
-            else:
-                h.view_sources()
-            return
-        from interaction_ui import show_rows
-        import new_product_sources as source
-        show_rows(h, '作业所用新品清单', ['项目','模式 / 商品编码','日期 / 仓','版本 / 依据'], source.list_rows(context))
-
-    def catalog_detail(self, warehouse):
-        from interaction_ui import show_rows
-        h = self.host
-        current = (self.latest() or {}).get(warehouse) or {}
-        adopted = (h.loaded or {}).get('catalogs', {}).get(warehouse) or {}
-        rows = [[name, value.get('revision', '未留存'), value.get('imported_at', '未留存'),
-                 value.get('source_path', '未留存'), value.get('source_sha256', '未留存')]
-                for name, value in (('当前最新', current), ('本批采用', adopted))]
-        show_rows(h, warehouse+'资料来源与版本', ['范围','版本','更新时间','原文件','SHA-256'], rows)
 
     def filter(self, *_):
         text, stage = self.search.text().strip().casefold(), self.filters.currentIndex()
@@ -284,61 +216,4 @@ class Preparation:
         unresolved = sum(entry.get('choice') is None for entry in loaded.get('intake',{}).get('conflicts', ()))
         self.summary = (f'{ready} 家就绪 · {waiting} 家待获取 · {exceptions} 家门店待核 · '
                         f'{len(errors)} 份失败 · {unknown} 份待识别 · 冲突 {unresolved} 组 · 去重 {duplicates} 行')
-        latest_catalogs = self.latest()
-        for wh, (latest, pinned) in self.catalogs.items():
-            current = (latest_catalogs or {}).get(wh)
-            source = loaded.get('catalogs', {}).get(wh)
-            latest.setText('当前 · 正在读取本机版本' if latest_catalogs is None else self.catalog_text('当前', current))
-            pinned.setText(self.catalog_text('本批', source))
-            latest.setToolTip(str(current.get('source_path', '')) if current else '')
-            pinned.setToolTip(str(source.get('source_path', '')) if source else '')
-        self.plan.setText(f"{plan['name']} · {len(planned)} 家 · {plan.get('version', plan.get('revision', '版本见详情'))}"
-                          if plan else '未采用补货计划')
-        self.plan.setToolTip(h.plan_note.toolTip())
-        chosen = set(h.selected_codes()) or set(planned)
-        applied = []
-        for scene in self.desk.review.scenes:
-            affected = {item['store'] for item in scene['lines']} & chosen
-            if affected:
-                applied.append(f"{scene['title']} V{scene['version']} · {len(affected)} 家 · {scene['start']} 至 {scene['end']}")
-        self.scene.setText(applied[0] if len(applied)==1 else f'{len(applied)} 个适用场景' if applied else '查看本批业务日及适用范围')
-        self.scene.setToolTip('\n'.join(applied))
-        import new_product_sources as sources
-        context = self.product_context() or {}
-        profile = context.get('focus') if context else (h.new_focus if h.readonly else h.offered_focus)
-        selected_sources = context.get('warehouses',{})
-        options = []
-        for wh in self.catalogs:
-            source = selected_sources.get(wh) or {}
-            mode = source.get('mode') or (None if h.readonly else h.source_selectors[wh].currentData())
-            description = sources.LABELS.get(mode, '原作业未留存')
-            revision = source.get('revision')
-            if mode == sources.STATIC and profile:
-                import new_product_focus as focus
-                description += f" · {len(focus.members(profile)):,} 款"
-                revision = profile['revision']
-            elif mode == sources.DYNAMIC and 'members' in source:
-                description += f" · {len(source['members']):,} 款"
-            if revision:
-                description += f' · {revision[:12]}'
-            options.append(f'{wh} {description}')
-        self.product.setText('\n'.join(options))
-        self.product.setToolTip(h.focus_label.text())
-        must = (h.profile or {}).get('warehouses',{})
-        self.priority.setText('\n'.join(f"{wh} {must[wh]['count']:,} 款 · {must[wh]['catalog_revision'][:12]}"
-                                        for wh in self.catalogs if wh in must)
-                              or ('旧版清单 · 详情见来源' if h.profile else '必卖资料待检查'))
-        self.priority.setToolTip(h.profile_label.text())
-
-    @staticmethod
-    def catalog_text(label, catalog):
-        if not catalog:
-            return label+' · 未留存'
-        count = catalog.get('count')
-        if count is None and 'items' in catalog:
-            count = len(catalog['items'])
-        number = f'{count:,} 款' if count is not None else '款数未留存'
-        pending = catalog.get('quarantine_count')
-        stamp = str(catalog.get('imported_at') or '时间未留存')[:16].replace('T', ' ')
-        return f"{label} · {number}" + (f' · 待核 {pending} 行' if pending else '') + (
-            f"\n{stamp} · {str(catalog.get('revision', '未留存'))[:14]}")
+        self.controls.refresh(loaded, plan, planned)
