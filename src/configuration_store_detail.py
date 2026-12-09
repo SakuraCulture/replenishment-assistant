@@ -108,7 +108,8 @@ class DetailSection(QWidget):
         }
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.table, self.model = grid(self, ('资料项', '当前记录', '来源'))
+        self.table, self.model = grid(self, ('资料项', '当前记录', '来源'),
+                                      preferred_widths=(245, 360, 170))
         self.table.setObjectName('storeDetail'+kind)
         table_header = self.table.horizontalHeader()
         table_header.setStretchLastSection(True)
@@ -170,7 +171,7 @@ class DetailSection(QWidget):
         QTimer.singleShot(0, self.host, lambda: open_for_store(self.host, self.code))
 
     def strategy(self):
-        from product_strategies import Repository, effective_rows
+        from product_strategies import Repository, effective_rows, range_text
         from work_repository import today
         from store_defaults import fallback_preset
         preset = self.record.get('preset') or fallback_preset()
@@ -179,10 +180,12 @@ class DetailSection(QWidget):
         product_rules = Repository(self.detail.page.repo.path).list((self.code,), active_day)
         pairs = effective_rows(product_rules, active_day)
         result.append(('商品经营策略', f'{len(product_rules)} 条 · {len(pairs)} 款', active_day))
-        for _, sku, minimum, rules in pairs:
-            version = '、'.join(f"{p['name']} V{p['revision']:03d}" for p in rules)
-            unit = '／'.join(dict.fromkeys(p['unit'] for p in rules))
-            result.append((f"{rules[0]['product']}（{sku}）", f'最低持有 {minimum:g} {unit}', version))
+        for _, sku, bounds, rules in pairs:
+            version = '、'.join(f"{rule['name']} V{rule['revision']:03d}" for rule in rules)
+            units = {rule['unit'] for rule in rules}
+            unit = rules[0]['unit'] if len(units) == 1 else '单位待核'
+            value = f'下限／上限  {range_text(*bounds)}  {unit}'
+            result.append((f"{rules[0]['product']}（{sku}）", value, version))
         try:
             active = effective(preset, mapping_snapshot(self.detail.page.repo.path))
             result.extend((field, value, '门店长期策略') for field, value in strategy_summary(active['config']))

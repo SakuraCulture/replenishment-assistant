@@ -21,11 +21,11 @@ class GridModel(QAbstractTableModel):
     def headerData(self,i,orientation,role=Qt.ItemDataRole.DisplayRole):
         if role==Qt.ItemDataRole.DisplayRole:return self.headers[i] if orientation==Qt.Orientation.Horizontal else self.indices[i]+1
 
-def grid(parent,headers,rows=()):
+def grid(parent,headers,rows=(), *, preferred_widths=()):
     model=GridModel(headers,rows,parent);table=QTableView(parent);table.setModel(model);table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers);table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
     for i in range(len(headers)):table.setColumnWidth(i,200 if i else 240)
     from table_readability import install
-    install(table)
+    install(table, preferred_widths=preferred_widths)
     return table,model
 
 class Task(QDialog):

@@ -31,8 +31,9 @@ def full_row(table):
 
 
 class TableReading(QObject):
-    def __init__(self,table):
+    def __init__(self,table, preferred_widths=()):
         super().__init__(table);self.table=table;self.last_size=None;self.headers=None;self.applying=False;self.generation=None;self.key=None
+        self.preferred_widths = preferred_widths
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.timeout.connect(self.apply)
         self.save_timer=QTimer(self);self.save_timer.setSingleShot(True);self.save_timer.setInterval(500);self.save_timer.timeout.connect(self.save_widths)
         table.horizontalHeader().sectionResized.connect(self.width_changed)
@@ -84,6 +85,8 @@ class TableReading(QObject):
             for c,title in enumerate(headers):
                 units=28 if any(k in title for k in ('原因','说明','风险','内容','依据','路径')) else 22 if any(k in title for k in ('名称','单号','原值','新值')) else 16 if any(k in title for k in ('编码','时间','日期','参数')) else 12
                 width=min(480,max(70,units*fm.averageCharWidth(),fm.horizontalAdvance(title)+24))
+                if c < len(self.preferred_widths):
+                    width = max(width, self.preferred_widths[c])
                 if len(saved)==len(headers) and type(saved[c]) is int:width=min(1600,max(60,saved[c]))
                 table.setColumnWidth(c,width)
             self.headers=headers
@@ -106,6 +109,7 @@ def open_row_menu(table, global_position):
     menu.exec(global_position)
 
 
-def install(table):
-    if not hasattr(table,'reading_controller'):table.reading_controller=TableReading(table)
+def install(table, *, preferred_widths=()):
+    if not hasattr(table,'reading_controller'):
+        table.reading_controller = TableReading(table, preferred_widths)
     return table.reading_controller
