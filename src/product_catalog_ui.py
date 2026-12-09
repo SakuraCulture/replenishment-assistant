@@ -28,6 +28,7 @@ COLUMNS = (('name', '商品名称', 270), ('sku','商品编码',119), ('coverage
            ('barcode','商品条码',140), ('model','模型分类',90), ('issue','资料检查',105),
            ('hb_price','河北采购价',123), ('sd_price','山东采购价',123), ('price_hits','采购价命中',150))
 PRICE_FIELDS = ('name','sku','unit','hb_price','sd_price','price_hits','category')
+PICK_PRICE_FIELDS = ('name','sku','hb_price','sd_price')
 CHECK = ('check','选',33)
 PAGE_SIZE = 100
 
@@ -260,17 +261,20 @@ class Browser(QWidget):
             self.filters.attribute.setToolTip('策略状态按当前业务日期任一门店有有效策略判断')
         main.addWidget(self.filters)
         self.filters.changed.connect(self.queue)
+        primary_fields = PICK_PRICE_FIELDS if picker else PRICE_FIELDS
         self.board = Board(self, 'productSelector' if picker else 'productCatalog', '商品清单',
                            (CHECK, *COLUMNS) if picker and not single else COLUMNS, GROUPS,
                            selectable=picker and not single, details=not picker or single,
+                           panel_thresholds=(1220,1070) if picker else (1030,1260),
                            selection_actions=[('勾选本页', self.check_page), ('勾选筛选结果', self.check_all),
                                               ('清空选择', self.clear_checked)],
-                           field_views={'常用': PRICE_FIELDS, '原始类目与标签': ('name','sku','coverage','unit','category','tags'),
+                           field_views={'常用':primary_fields,'采购价与匹配仓':('name','sku','hb_price','sd_price','price_hits'),
+                                        '原始类目与标签': ('name','sku','coverage','unit','category','tags'),
                                         '资料核对':tuple(col[0] for col in COLUMNS)})
         if 'fields' not in self.board.pref:
-            self.board.set_fields(PRICE_FIELDS,save=False)
+            self.board.set_fields(primary_fields,save=False)
         elif not {'hb_price','sd_price'}.intersection(self.board.visible_fields):
-            self.board.toolbar.insertWidget(1,button('查看采购价列',lambda:self.board.set_fields(PRICE_FIELDS)))
+            self.board.toolbar.insertWidget(1,button('查看采购价列',lambda:self.board.set_fields(primary_fields)))
         self.board.grouped.connect(self.queue)
         self.board.focused.connect(self.focus)
         self.board.table.doubleClicked.connect(self.activate)

@@ -313,7 +313,8 @@ def price_sites(item, spec, *, actual=None, require_match=True):
                 not purchase.matches(site.purchase,spec.price,spec.price_state,spec.price_high_open)):
             continue
         sites.append((warehouse,site.purchase))
-    if require_match and spec.price_scope == purchase.BOTH and len(sites)!=len(WAREHOUSES):
+    if require_match and spec.price_scope == purchase.BOTH and (
+            len(sites)!=len(WAREHOUSES) or any(price.amount is None for _,price in sites)):
         return ()
     return tuple(sites)
 

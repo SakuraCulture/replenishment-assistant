@@ -50,6 +50,7 @@ class Bounds(QWidget):
         for key, title in FIELDS:
             choice = combo((('保持原值','keep'), ('设置数量','set'), ('清除限制','clear')))
             choice.setObjectName('productBoundMode_'+key)
+            choice.setMinimumContentsLength(7)
             amount = QLineEdit()
             amount.setObjectName('productBoundAmount_'+key)
             amount.setPlaceholderText('按商品库存单位填写，可填 0')

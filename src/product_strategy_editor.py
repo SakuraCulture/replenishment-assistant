@@ -141,17 +141,21 @@ class StorePicker(QDialog):
         self.picker.set_rows([(code, (p.get('name', code), code, ' / '.join(filter(None, (
             p.get('province'),p.get('city'),p.get('district')))), p.get('store_type') or '—', p.get('status') or '—'))
             for code,p in stores.items()])
+        for column,width in enumerate((65,162,92,175,72,95)):
+            self.picker.table.setColumnWidth(column,width)
         self.picker.select(preselected)
         fields = {}
         filters = row()
         for field,title in STORE_FILTERS:
             values = sorted({p[field] for p in stores.values() if p.get(field)})
             fields[field] = combo(((title,''), *((value,value) for value in values)))
+            fields[field].setMinimumContentsLength(6)
             filters.addWidget(fields[field],1)
         groups = [('全部分组',None),('已配置商品策略',frozenset(configured)),
                   ('未配置商品策略',frozenset(stores)-frozenset(configured))]
         groups.extend((p['name'],frozenset(item['code'] for item in p['stores'])) for p in plans)
         membership = combo(groups)
+        membership.setMinimumContentsLength(9)
 
         def filter_stores(*_):
             group = membership.currentData()
@@ -220,6 +224,7 @@ class SpecialEditor(QDialog):
         self.reason.setPlaceholderText('新增策略须填写经营原因，修改已有策略可沿用原原因')
         self.mode = combo(MODES)
         self.mode.setObjectName('productBatchQuantityMode')
+        self.mode.setMinimumContentsLength(10)
         self.mode.setCurrentIndex(self.mode.findData(initial))
         self.mode.currentIndexChanged.connect(self.mode_changed)
         self.apply_fields = button('设置上下限', lambda:self.owner.perform(self.uniform))

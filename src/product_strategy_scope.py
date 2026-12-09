@@ -232,7 +232,7 @@ class ScopeView(QWidget):
         picker.deleteLater()
 
     def open_batch(self):
-        checked = [self.target(key) for key in self.chosen_keys()]
+        checked = [self.target(key) for key in self.board.model.checked]
         stores = tuple(dict.fromkeys(row[0] for row in checked if row))
         skus = tuple(dict.fromkeys(row[1] for row in checked if row))
         if self.scope:

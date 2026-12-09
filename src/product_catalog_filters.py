@@ -207,6 +207,7 @@ class Filters(QWidget):
         self.price_scope.setObjectName('catalogPurchasePriceWarehouse')
         self.price_scope.setMinimumContentsLength(9)
         self.price_order = combo((('默认排序',''),('采购价升序','asc'),('采购价降序','desc')))
+        self.price_order.setMinimumContentsLength(7)
         self.price_order.setToolTip('任一仓或双仓价格排序取命中仓中最低的已核采购价，待核及缺价列在最后。')
         self.price_edits = QLineEdit(),QLineEdit()
         for value,placeholder in zip(self.price_edits,('最低价','最高价')):
