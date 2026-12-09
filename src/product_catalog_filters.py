@@ -103,6 +103,7 @@ class Tags(QDialog):
         layout = QVBoxLayout(self)
         layout.addWidget(self.mode)
         self.scope = combo((('任一仓命中', ''), *((w,w) for w in WAREHOUSES), ('两仓均命中','两仓均命中')))
+        self.scope.setMinimumContentsLength(8)
         self.scope.setCurrentIndex(max(0, self.scope.findData(spec.warehouse)))
         layout.addLayout(row(label('标签范围'), self.scope, None))
         self.search = QLineEdit()

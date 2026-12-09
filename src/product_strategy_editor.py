@@ -1,4 +1,6 @@
 """Optional effective dates and the explicit multi-store configuration dialog."""
+from functools import partial
+
 from PySide6.QtCore import QDate, QTimer, Qt, Signal
 from PySide6.QtWidgets import QCheckBox, QDateEdit, QDialog, QFormLayout, QLineEdit, QMessageBox, QVBoxLayout, QWidget
 
@@ -333,7 +335,7 @@ class SpecialEditor(QDialog):
             return
         args = (self.draft,pairs,fields,self.previous,self.owner.manager.data,self.scope.warehouses,self.owner.day)
         if total>800:
-            self.draft = run(self,lambda *work:assign(*work,total=total),args,
+            self.draft = run(self,partial(assign,total=total),args,
                              f'更新 {total:,} 个待修改组合')
         else:
             self.draft = assign(*args,lambda _:None,None)
