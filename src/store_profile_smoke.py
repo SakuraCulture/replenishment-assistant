@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QFileDialog, QInputDialog, QPushButton, QTableView
+from PySide6.QtWidgets import QFileDialog, QInputDialog, QPushButton, QTableView, QToolButton
 
 from version_info import diagnostic
 
@@ -25,8 +25,20 @@ ACTOR = '档案实机验收'
 def press(parent, caption):
     control = next((button for button in parent.findChildren(QPushButton)
                     if button.isVisible() and caption in (button.text(), button.accessibleName())), None)
-    assert control is not None and control.isEnabled(), caption
-    QTest.mouseClick(control, Qt.MouseButton.LeftButton)
+    if control is not None:
+        assert control.isEnabled(), caption
+        QTest.mouseClick(control, Qt.MouseButton.LeftButton)
+        return
+    for tool in parent.findChildren(QToolButton):
+        menu = tool.menu()
+        if tool.isVisible() and menu:
+            menu.aboutToShow.emit()
+            for action in menu.actions():
+                if action.text() == caption:
+                    assert action.isEnabled(), caption
+                    action.trigger()
+                    return
+    raise AssertionError(caption)
 
 
 def wait(predicate, what, seconds=45):
@@ -135,7 +147,14 @@ def exercise_profiles(app, win, out, checks):
               lambda d: template_dialog(d, reference, first))
 
     def select_store(code):
-        page.table.selectRow(next(i for i, item in enumerate(page.visible) if item['code'] == code))
+        if hasattr(page, 'board'):
+            page.board.clear()
+            assert page.board.focus(code)
+            model = page.board.model
+            assert model.setData(model.index(model.keys.index(code), 0), Qt.CheckState.Checked,
+                                 Qt.ItemDataRole.CheckStateRole)
+        else:
+            page.table.selectRow(next(i for i, item in enumerate(page.visible) if item['code'] == code))
 
     def edit_fields(dialog):
         for key, value in {'province': '河北省', 'city': '石家庄市', 'district': '示例区',
@@ -302,7 +321,7 @@ def exercise_replenishment(app, win, out, fixture, phase, report):
         route_settings = win.work_repository.stores()
         seed_archive(win)
         assert win.work_repository.stores() == route_settings
-        press(win, '补货出单')
+        press(win, '日常补货')
         win.sales.add_paths([str(fixture/'sales.xlsx')])
         win.start_load()
         wait(lambda: win.worker is None, '人工读取资料')
@@ -432,7 +451,7 @@ def start_smoke(app, win, args):
             if manager.trigger_thread:
                 manager.trigger_thread.join(5)
                 assert not manager.trigger_thread.is_alive()
-            wait(lambda: not manager.reader and not win.archive_query_pending, '等待启动读取')
+            wait(lambda: not manager.reader and not getattr(win, 'archive_query_pending', False), '等待启动读取')
             if phase == 'profiles':
                 make_configs(win)
                 exercise_profiles(app, win, out, result['checks'])

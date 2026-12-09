@@ -85,6 +85,10 @@ QFrame#consolePanel {background:#FFFFFF;border:1px solid #D9E5E6;border-radius:8
 QFrame#consoleJobDivider {background:#E4EDED;}
 QLabel#consoleTitle {font-size:21pt;font-weight:600;color:#153C43;}
 QLabel#consoleHeading {font-size:13pt;font-weight:600;color:#153C43;}
+QTabWidget#configurationParameterTabs::pane {border:0;border-top:1px solid #D5E2E4;}
+QTabBar#configurationParameterTabBar::tab {background:transparent;color:#526C71;border:0;border-bottom:2px solid transparent;padding:5px 8px;}
+QTabBar#configurationParameterTabBar::tab:selected {background:#E4F0ED;color:#125F56;border-bottom-color:#4F998D;font-weight:600;}
+QDialog#configurationParameterEditor QDoubleSpinBox {padding:2px 5px;min-height:16px;margin:1px;}
 QLabel#consoleCardCaption, QLabel#consoleRowTitle {font-size:10pt;font-weight:600;color:#23484A;}
 QLabel#consoleNumber {font-size:17pt;font-weight:600;color:#176C63;}
 QLabel#consoleNumber[unknown="true"] {font-size:13pt;color:#526D73;}

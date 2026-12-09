@@ -26,15 +26,15 @@ class PercentInput(NumberInput):
         return state,text,pos
 
 class ParameterDialog(QDialog):
-    def __init__(self,parent,config,preset,trial=None,scope='',readonly=False,store_configs=None,intent='current'):
+    def __init__(self,parent,config,preset,trial=None,scope='',readonly=False,store_configs=None,intent='current',*,show_choices=True):
         super().__init__(parent);self.setWindowTitle('完整参数 · '+scope);self.resize(1050,760);self.config=copy.deepcopy(config);self.preset=copy.deepcopy(preset);self.action=None;self.repository=parent.work_repository
         self.initial_config=copy.deepcopy(config);self.readonly=readonly;self.managing=not scope.startswith('所选') and not readonly;self.store_configs=store_configs or {};self.intent=intent
         v=QVBoxLayout(self);v.addWidget(label(scope+(' · 只读，不应用或保存。' if readonly else ' · 方案保存/停用立即生效，不应用到门店。' if self.managing else ' · 未应用的编辑仅在此窗口；应用整个表单，预算和主从仓保留。多店以第一家显示，应用前逐店核对差异。'),'muted'))
         if intent=='defaults':v.itemAt(0).widget().setText(scope+' · 仅保存后续作业使用的默认；当前作业和历史签发不变。多店以第一家显示，保存前逐店核对完整差异。')
         if len(self.store_configs)>1 and any(c!=config for c in self.store_configs.values()):v.addWidget(label('注意：所选门店参数不完全相同；应用将统一完整参数，请核对每店差异。','section'))
-        row=QHBoxLayout();self.choices=QComboBox();self.presets=[p for p in self.repository.presets() if not p.get('builtin')]
+        row=QHBoxLayout();self.choices=QComboBox();self.presets=[p for p in self.repository.presets() if not p.get('builtin')] if show_choices and not readonly else []
         for p in self.presets:self.choices.addItem(f"{p['name']} v{p['version']}"+(' · 内置已验收基线' if p['builtin'] else ' · 自定义，效果需试算'),p)
-        row.addWidget(self.choices,1);self.load_btn=button('用此方案填充表单',self.load_selected);row.addWidget(self.load_btn);self.retire_btn=button('停用此方案版本',self.archive_selected);row.addWidget(self.retire_btn);self.retire_btn.setVisible(self.managing);self.load_btn.setVisible(not readonly);self.choices.setVisible(not readonly);v.addLayout(row)
+        row.addWidget(self.choices,1);self.load_btn=button('用此方案填充表单',self.load_selected);row.addWidget(self.load_btn);self.retire_btn=button('停用此方案版本',self.archive_selected);row.addWidget(self.retire_btn);self.retire_btn.setVisible(self.managing);self.load_btn.setVisible(not readonly and show_choices);self.choices.setVisible(not readonly and show_choices);v.addLayout(row)
         self.choices.currentIndexChanged.connect(lambda:self.retire_btn.setEnabled(bool(self.choices.currentData()) and self.choices.currentData()['id']!='standard'));self.retire_btn.setEnabled(bool(self.choices.currentData()) and self.choices.currentData()['id']!='standard')
         self.source_note=label('','muted');self.source_note.setWordWrap(True);v.addWidget(self.source_note)
         self.tabs=QTabWidget();v.addWidget(self.tabs,1)
@@ -96,13 +96,17 @@ class ParameterDialog(QDialog):
             for table in (self.param_table,self.weight_table,self.profile_table,self.mapping,self.warehouses):
                 table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
                 for w in table.findChildren(QDoubleSpinBox)+table.findChildren(QComboBox)+table.findChildren(QCheckBox):w.setEnabled(False)
+    def active_parameter_page(self):
+        current = self.tabs.currentWidget()
+        return current.currentWidget() if isinstance(current, QTabWidget) else current
+
     def tab_changed(self,index):
-        current=self.tabs.widget(index)
+        current=self.active_parameter_page()
         if current in (self.effective,self.effective_now):self.refresh_effective()
         elif current is self.profile_table and hasattr(self,'profile_rows'):
             row=max(0,self.profile_table.currentRow());key=self.profile_rows[row][1]
             self.help.setPlainText(help_text(('profile_parameters',self.profile_rows[row][0],key)))
-        elif current.objectName()=='parameterImportSource':self.help.setPlainText('这里保留当时完整注入的原表字段和处理依据。后续编辑不会回写此来源；当前实际值请在“生效核对”中查看。')
+        elif current is not None and current.objectName()=='parameterImportSource':self.help.setPlainText('这里保留当时完整注入的原表字段和处理依据。后续编辑不会回写此来源；当前实际值请在“生效核对”中查看。')
     def undo_form(self):
         from interaction_ui import confirm
         if confirm(self,'撤销本次表单修改','恢复打开编辑器时的值；不保存门店默认或修改计划。'):
@@ -111,7 +115,7 @@ class ParameterDialog(QDialog):
         from system_standard import restore,VERSION
         from interaction_ui import review_rows
         from interaction_rules import configuration_changes
-        current=self.tabs.currentWidget()
+        current=self.active_parameter_page()
         groups={self.param_table:'parameters',self.weight_table:'weight_profiles',self.profile_table:'profile_parameters',self.mapping:'category_profiles',self.warehouses:'warehouses'}
         group=groups.get(current)
         if not group:QMessageBox.information(self,'请选择参数分组','请进入通用参数、分类权重、分类超参、分类映射或各仓周期页。');return

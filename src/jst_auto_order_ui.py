@@ -195,7 +195,7 @@ class Profiles(QDialog):
         open_names(self,self.host)
 
 
-def profiles(parent,host,heads=()):
+def profiles(parent,host,heads=(), *, focus=None):
     if getattr(host,'closing',False):
         return
     known={code:state.get('name',code) for code,state in getattr(host,'states',{}).items()}
@@ -204,7 +204,7 @@ def profiles(parent,host,heads=()):
     data=notify(parent,lambda:run(parent,delivery.directory,(host.work_repository.path,known),'读取门店与配送资料'))
     if data is None or getattr(host,'closing',False):
         return
-    first=(heads[0]['store'],heads[0]['warehouse']) if heads else None
+    first=(heads[0]['store'],heads[0]['warehouse']) if heads else focus
     dialog=Profiles(parent,host,known,data,first)
     try:
         dialog.exec()

@@ -17,10 +17,16 @@ def key(store,warehouse):return ITEM+digest([store,warehouse])
 def connect(path):return sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro',uri=True,timeout=3)
 def has(db,table):return bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone())
 
-def records(db):
+def records(db, *, store=None):
     if not has(db,'lifecycle_mappings'):return {}
     values={}
-    for name,raw in db.execute("SELECT name,payload FROM lifecycle_mappings WHERE stage='payment' AND substr(name,1,?)=? ORDER BY name",(len(ITEM),ITEM)):
+    if store is None:
+        rows = db.execute("SELECT name,payload FROM lifecycle_mappings WHERE stage='payment' AND substr(name,1,?)=? ORDER BY name",
+                          (len(ITEM), ITEM))
+    else:
+        rows = db.execute("SELECT name,payload FROM lifecycle_mappings WHERE stage='payment' AND name IN (?,?)",
+                          tuple(key(store, warehouse) for warehouse in WAREHOUSES))
+    for name,raw in rows:
         value=wr.loads(raw)
         if not isinstance(value,dict) or value.get('warehouse') not in WAREHOUSES or not isinstance(value.get('store'),str) or name!=key(value['store'],value['warehouse']) or not isinstance(value.get('name'),str) or not isinstance(value.get('version'),str):
             raise ValueError('聚水潭店铺名称资料身份无效，请在独立维护入口核对')

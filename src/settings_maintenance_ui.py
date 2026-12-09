@@ -53,19 +53,21 @@ def confirm_plan(parent,host,plan):
     QMessageBox.information(parent,'默认设置已保存','以后重新检查文件时，沿用默认的门店将带入新值。当前明确修改/历史恢复的配置保留；要改本次，请使用“编辑本次作业参数”并重算。')
     return True
 
-def open_history(parent,host):
+def open_history(parent,host, *, code=None):
     from PySide6.QtCore import QSignalBlocker
     from business_ui import run
     from runtime_support import Cancelled
     d=QDialog(parent);d.setWindowTitle('默认设置变更记录');d.resize(900,620);v=QVBoxLayout(d)
-    v.addWidget(label('撤销只还原未被后续修改的门店；恢复旧配置会先比较当前值。升级前未留存的旧值不能恢复。'))
+    v.addWidget(label(('门店编码 '+code+' · 查看此门店留存的默认变更。') if code else
+                      '撤销只还原未被后续修改的门店；恢复旧配置会先比较当前值。升级前未留存的旧值不能恢复。'))
     choices=QComboBox();v.addWidget(choices)
     table,model=grid(d,['门店编码','设置项','变更前','变更后']);fit_diff_grid(table);v.addWidget(table,1)
     cursors=[None];state={'next':None,'entry':None}
     navigation=QHBoxLayout();previous=button('上一页',lambda:turn(False));following=button('下一页',lambda:turn(True))
     navigation.addWidget(previous);navigation.addWidget(following);v.addLayout(navigation)
     def load():
-        try:data=run(d,history.page,(host.work_repository,cursors[-1]),'读取默认设置变更记录')
+        from functools import partial
+        try:data=run(d,partial(history.page, code=code),(host.work_repository,cursors[-1]),'读取默认设置变更记录')
         except Cancelled:return False
         if getattr(host,'closing',False):return False
         state['next']=data['next'];state['entry']=None
@@ -83,13 +85,26 @@ def open_history(parent,host):
         try:e=run(d,history.entry,(host.work_repository,identity),'读取所选设置变更') if identity else None
         except Cancelled:e=None
         if getattr(host,'closing',False):return
-        state['entry']=e;model.replace(diffs({'values':e['after'],'expected':e['before']}) if e else [])
+        state['entry']=e
+        if not e:
+            model.replace([])
+        elif code:
+            model.replace(diffs({'values': {code:e['after'].get(code)}, 'expected': {code:e['before'].get(code)}}))
+        else:
+            model.replace(diffs({'values':e['after'],'expected':e['before']}))
     choices.currentIndexChanged.connect(show)
     def apply(restore):
         e=state['entry']
         if e and confirm_plan(d,host,history.plan(host.work_repository,e,restore=restore)):load()
-    row=QHBoxLayout();row.addWidget(button('撤销此批变更',lambda:apply(False)));row.addWidget(button('恢复为此批保存后的配置',lambda:apply(True)));row.addWidget(button('关闭',d.accept));v.addLayout(row)
-    if load():d.exec()
+    row=QHBoxLayout()
+    if not code:
+        row.addWidget(button('撤销此批变更',lambda:apply(False)))
+        row.addWidget(button('恢复为此批保存后的配置',lambda:apply(True)))
+    row.addWidget(button('关闭',d.accept));v.addLayout(row)
+    if load():
+        from configuration_ui import fit_dialog
+        fit_dialog(d, 900, 620)
+        d.exec()
     d.deleteLater()
 
 def reset_defaults(parent,host,codes):

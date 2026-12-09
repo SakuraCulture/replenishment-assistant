@@ -161,9 +161,13 @@ class ShopNames(QDialog):
         if self.busy:event.ignore();return
         super().closeEvent(event)
 
-def open_names(parent,host):
+def open_names(parent,host, *, focus=None):
     if getattr(host,'closing',False):return
     d=ShopNames(parent,host)
+    if focus:
+        d.search.setText(focus)
+        if focus in d.codes:
+            d.table.setCurrentCell(d.codes.index(focus), 3)
     try:
         if not getattr(host,'closing',False):d.exec()
     finally:d.deleteLater()

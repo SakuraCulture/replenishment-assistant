@@ -87,7 +87,7 @@ class PatchDialog(QDialog):
         except (ValueError,KeyError) as exc:QMessageBox.warning(self,'参数未应用',str(exc))
 
 
-def edit_stores(parent,host,codes,section='store',scope='defaults'):
+def edit_stores(parent,host,codes,section='store',scope='defaults',*,available_only=False):
     if not codes:return
     try:
         skeleton={'rows':[{'code':c} for c in codes]}
@@ -99,7 +99,7 @@ def edit_stores(parent,host,codes,section='store',scope='defaults'):
         form=PatchDialog(parent,configs,section)
         if form.exec()!=QDialog.DialogCode.Accepted:return
         data=pm.selection_data(codes,form.changes,snapshot['names'])
-        check=store_ui.Preview(parent,host,data,snapshot,scope)
+        check=store_ui.Preview(parent,host,data,snapshot,scope,available_only=available_only)
         check.setWindowTitle('核对所选参数变化')
         if check.exec()!=QDialog.DialogCode.Accepted:return
         store_ui.commit(host,data,snapshot,check.scope.currentData(),check.prepared,

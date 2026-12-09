@@ -81,7 +81,8 @@ class ProfileEditor(QDialog):
         super().__init__(parent)
         self.setWindowTitle('新增门店档案' if not profile else '编辑门店档案')
         self.setObjectName('storeProfileEditor')
-        self.resize(660, 535)
+        from configuration_ui import fit_dialog
+        fit_dialog(self, 660, 535)
         self.snapshot, self.mode, self.proposal = snapshot, mode, None
         values = profile or seed or {}
         form = QFormLayout(self)
@@ -208,7 +209,8 @@ class TemplateList(QDialog):
         super().__init__(parent)
         self.setWindowTitle('门店模板管理')
         self.setObjectName('storeReferenceTemplateList')
-        self.resize(1060, 560)
+        from configuration_ui import fit_dialog
+        fit_dialog(self, 1060, 560)
         self.repo = repo
         v = QVBoxLayout(self)
         line = QHBoxLayout()
@@ -218,15 +220,18 @@ class TemplateList(QDialog):
         line.addStretch()
         v.addLayout(line)
         self.table, self.model = grid(self, ('模板名称', '适用门店类型', '参考SKU数',
-                                            '版本', '状态', '说明', '维护人员', '更新时间'))
+                                            '版本', '引用门店', '状态', '说明', '维护人员', '更新时间'))
         v.addWidget(self.table, 1)
         self.table.doubleClicked.connect(lambda *_: self.edit())
         v.addWidget(button('关闭', self.reject))
         self.refresh()
 
     def refresh(self):
-        self.templates = list(self.repo.snapshot()['templates'].values())
-        self.model.replace([(row['name'], row['store_type'], row['reference'], row['revision'],
+        from collections import Counter
+        snapshot = self.repo.snapshot()
+        linked = Counter(row['template']['id'] for row in snapshot['profiles'].values() if row['template'])
+        self.templates = list(snapshot['templates'].values())
+        self.model.replace([(row['name'], row['store_type'], row['reference'], row['revision'], linked[row['id']],
                              '启用' if row['enabled'] else '停用', row['notes'],
                              row['operator'], row['saved']) for row in self.templates])
 

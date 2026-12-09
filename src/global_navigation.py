@@ -16,6 +16,7 @@ GROUPS = (
         ('policy', '政策订单', '政策订单'),
         ('opening', '新店开业', '新店开业'),
         ('material', '物料订单', '物料单'),
+        ('plans', '补货计划库', '补货计划库'),
     )),
     ('execution', '执行与经营治理', (
         ('tracking', '订单跟踪', '订单跟踪'),
@@ -25,7 +26,8 @@ GROUPS = (
     )),
     ('administration', '基础管理', (
         ('stores', '门店档案', '门店档案'),
-        ('parameters', '参数设置', '参数设置'),
+        ('parameters', '补货策略中心', '补货策略中心'),
+        ('admission', '商品准入管理', '商品准入管理'),
         ('timed', '定时工作台', '定时工作台'),
     )),
     ('tools', '系统工具', (
@@ -34,10 +36,11 @@ GROUPS = (
         ('ai_tasks', 'AI 任务', 'AI任务'),
         ('exports', '导出设置', '导出设置'),
         ('maintenance', '数据维护', '数据维护'),
+        ('configuration-tools', '配置高级维护', '配置高级维护'),
         ('help', '显示与帮助', '显示与帮助'),
     )),
 )
-SECTION_ROUTES = {0: 'home', 1: 'daily', 2: 'decisions', 4: 'parameters'}
+SECTION_ROUTES = {0: 'home', 1: 'daily', 2: 'decisions', 4: 'configuration-tools'}
 
 
 class Sidebar(QFrame):
@@ -167,10 +170,8 @@ class Sidebar(QFrame):
             route = 'tracking' if self.host.tracking_tabs.currentIndex() == 0 else 'analytics'
         elif index == getattr(self.host.stockout_hub, 'index', None):
             route = 'stockout'
-        elif self.host.sections.currentWidget() is getattr(self.host, 'store_profile_scene', None):
-            route = 'stores'
         else:
-            route = SECTION_ROUTES.get(index)
+            route = getattr(self.host.sections.currentWidget(), 'configuration_route', SECTION_ROUTES.get(index))
         if self.active == route:
             return
         for key in (self.active, route):

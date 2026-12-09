@@ -1,10 +1,11 @@
 """Independent store-profile workspace. It only reads existing replenishment settings."""
 import getpass
 from collections import Counter
+from sqlite3 import Error as SQLiteError
 
 from PySide6.QtCore import QSignalBlocker
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QGridLayout,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
     QHBoxLayout, QInputDialog, QLineEdit, QMessageBox, QVBoxLayout, QWidget,
 )
 
@@ -15,8 +16,15 @@ from store_profile_dialogs import (
     BatchEditor, ProfileEditor, TemplateList, as_text, history,
 )
 from store_profile_xlsx import read_edits, write
-from store_profiles import FIELDS, REQUIRED, Repository, missing, prepare, select
+from store_profiles import FIELDS, REQUIRED, STATUSES, Repository, missing, prepare, select
 from ui_controls import button, label
+from configuration_data import budget, preset_caption, store_context, supply
+from configuration_ui import Board, fit_dialog, heading
+from daily_desk import Brief, menu_button
+from fulfillment_widgets import Metrics
+
+
+PRIMARY_CAPTIONS = {'province': '全部省份', 'store_type': '全部店型', 'status': '全部状态'}
 
 
 FILTER_LABELS = {
@@ -40,6 +48,8 @@ def open_page(host):
 
 
 class Page(QWidget):
+    configuration_route = 'stores'
+
     def __init__(self, host):
         super().__init__(host)
         self.host = host
@@ -48,100 +58,168 @@ class Page(QWidget):
         self.visible = []
         self.filters = {}
         self.active_filters = {}
+        self.contexts = {}
+        self.summary_code = None
         self.setObjectName('storeProfilePage')
         layout = QVBoxLayout(self)
-        top = QHBoxLayout()
-        top.addWidget(label('门店档案', 'title'))
-        top.addStretch()
-        top.addWidget(button('刷新', lambda: self.call(self.refresh)))
-        top.addWidget(button('查看门店分布', lambda: self.call(self.distribution)))
-        top.addWidget(button('门店模板管理', lambda: self.call(self.templates)))
-        layout.addLayout(top)
-        self.summary = label('', 'section')
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(6)
+        self.buttons = {}
+        for title, action in (
+            ('批量初始化', self.initialize), ('待核门店', self.pending),
+            ('新增门店档案', self.add),
+            ('编辑门店档案', self.edit), ('查看档案历史', self.profile_history),
+        ):
+            self.buttons[title] = button(title, lambda checked=False, fn=action: self.call(fn))
+        tools = menu_button('维护工具', [
+            ('批量初始化', self.buttons['批量初始化']),
+            ('待核门店', self.buttons['待核门店']),
+            ('新增门店档案', self.buttons['新增门店档案']),
+            ('查看门店分布', lambda: self.call(self.distribution)),
+            ('查看档案历史', self.buttons['查看档案历史']),
+        ])
+        for entry in ('批量初始化', '待核门店', '新增门店档案', '查看档案历史'):
+            self.buttons[entry].setParent(self)
+            self.buttons[entry].hide()
+        heading(layout, '门店档案', (
+            button('刷新', lambda: self.call(self.refresh)),
+            button('门店模板管理', lambda: self.call(self.templates)),
+            tools,
+        ))
+        self.metrics = Metrics(('目录门店', '已建档', '待完善', '目录外待核'), '门店档案覆盖与完善情况')
+        layout.addWidget(self.metrics)
+        self.summary = Brief('')
+        self.summary.setObjectName('muted')
         layout.addWidget(self.summary)
         layout.addLayout(self.filter_controls())
-        self.feedback = label('', 'muted')
-        layout.addWidget(self.feedback)
 
-        actions = QHBoxLayout()
-        controls = (
-            ('批量初始化', self.initialize), ('待核门店', self.pending),
-            ('新增门店档案', self.add), ('查看门店详情', self.details),
-            ('编辑门店档案', self.edit), ('查看档案历史', self.profile_history),
+        columns = (
+            ('checked', '选', 38), ('name', '门店名称', 180), ('code', '门店编码', 119),
+            ('province', '省份', 85), ('city', '城市', 87), ('district', '区县', 85),
+            ('store_type', '店型', 83), ('template', '参考模板', 136),
+            ('reference', '参考SKU', 75), ('target', '目标SKU', 78),
+            ('status', '经营状态', 87), ('completeness', '档案状态', 93),
+            ('supply', '供货关系', 135), ('budget', '默认预算', 105), ('policy', '参数方案', 140),
         )
-        self.buttons = {}
-        for caption, callback in controls:
-            control = button(caption, lambda checked=False, f=callback: self.call(f),
-                             caption == '新增门店档案')
-            self.buttons[caption] = control
-            actions.addWidget(control)
-        layout.addLayout(actions)
-        headers = ('门店编码', '门店名称', '省份', '城市', '区县', '门店类型', '参考模板名称',
-                   '参考SKU数', '目标SKU数', '经营状态', '档案状态')
-        self.table, self.model = grid(self, headers)
-        self.table.setObjectName('storeProfileTable')
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        views = {
+            '经营档案': ('name', 'code', 'city', 'store_type', 'target', 'status', 'completeness'),
+            '地理分布': ('name', 'code', 'province', 'city', 'district', 'store_type'),
+            '经营目标': ('name', 'code', 'template', 'reference', 'target', 'store_type'),
+            '供应配置': ('name', 'code', 'supply', 'budget', 'policy'),
+            '档案完整性': ('name', 'code', 'status', 'completeness', 'template', 'target'),
+            '全部字段': tuple(col[0] for col in columns),
+        }
+        groups = (('all', '全部门店'), ('incomplete', '档案待完善'), ('pending', '目录外待核'),
+                  *((status, status) for status in STATUSES), ('unset', '目标未设置'))
+        self.board = Board(self, 'storeProfiles', '门店清单', columns, groups, details=True,
+                           action=self.details, action_text='查看完整档案', field_views=views)
+        if 'fields' not in self.board.pref:
+            self.board.set_fields(views['经营档案'], save=False)
+        self.table, self.model = self.board.table, self.board.model
         self.table.doubleClicked.connect(lambda *_: self.call(self.details))
-        self.table.selectionModel().selectionChanged.connect(self.actions_state)
-        layout.addWidget(self.table, 1)
+        self.board.focused.connect(self.actions_state)
+        self.board.model.changed.connect(self.actions_state)
+        self.board.grouped.connect(self.filter)
+        self.board.toolbar.insertWidget(1, menu_button('导入 / 导出', [
+            ('批量导入', lambda: self.call(self.import_book)),
+            ('导出维护表', lambda: self.call(self.export_profiles)),
+            ('导出筛选名单', lambda: self.call(self.export_scope)),
+        ]))
+        layout.addWidget(self.board, 1)
+
+        self.feedback = Brief('')
+        self.feedback.setObjectName('muted')
+        layout.addWidget(self.feedback)
+        self.scope_note = Brief('')
+        self.scope_note.setObjectName('muted')
+        self.batch_button = button('批量设置', lambda: self.call(self.batch))
+        self.adopt_button = button('批量采用参考值', lambda: self.call(self.adopt))
+        self.export_button = button('导出筛选名单', lambda: self.call(self.export_scope), True)
         footer = QHBoxLayout()
-        footer.addWidget(button('选择筛选结果', self.table.selectAll))
-        footer.addWidget(button('清空选择', self.table.clearSelection))
-        footer.addWidget(button('批量设置', lambda: self.call(self.batch)))
-        footer.addWidget(button('批量采用参考值', lambda: self.call(self.adopt)))
-        footer.addWidget(button('批量导入', lambda: self.call(self.import_book)))
-        footer.addWidget(button('导出维护表', lambda: self.call(self.export_profiles)))
-        footer.addWidget(button('导出筛选名单', lambda: self.call(self.export_scope), True))
+        footer.addWidget(self.scope_note, 1)
+        footer.addWidget(self.buttons['编辑门店档案'])
+        for control in (self.batch_button, self.adopt_button, self.export_button):
+            footer.addWidget(control)
         layout.addLayout(footer)
 
     def filter_controls(self):
-        panel = QGridLayout()
-        groups = (
-            ('province', 'city', 'district', 'store_type', 'template', 'status', 'query'),
-            ('completeness', 'missing', 'reference_min', 'reference_max', 'target_min', 'target_max', 'unset'),
-        )
-        for level, keys in enumerate(groups):
-            for col, key in enumerate(keys):
-                caption = FILTER_LABELS[key]
-                if key == 'unset':
-                    widget = QCheckBox(caption)
-                    widget.toggled.connect(self.filter)
-                    panel.addWidget(widget, 2*level+1, col)
+        query = QHBoxLayout()
+        visible = ('query', 'province', 'store_type', 'status')
+        for key, caption in FILTER_LABELS.items():
+            if key == 'unset':
+                widget = QCheckBox(caption)
+                widget.toggled.connect(self.filter)
+            elif key == 'query' or key.endswith(('_min', '_max')):
+                widget = QLineEdit()
+                widget.setPlaceholderText('搜索名称 / 编码' if key == 'query' else '可留空')
+                widget.textChanged.connect(self.filter)
+                if key == 'query':
+                    widget.setClearButtonEnabled(True)
+            else:
+                widget = QComboBox()
+                widget.setToolTip(caption)
+                widget.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+                widget.setMinimumContentsLength(6)
+                widget.currentIndexChanged.connect(self.filter)
+            widget.setAccessibleName(caption)
+            self.filters[key] = widget
+            if key in visible:
+                query.addWidget(widget, int(key == 'query'))
+            else:
+                widget.setParent(self)
+                widget.hide()
+        self.advanced = QDialog(self)
+        self.advanced.setWindowTitle('门店档案 · 高级筛选')
+        form = QFormLayout(self.advanced)
+        for key, widget in self.filters.items():
+            if key not in visible:
+                form.addRow(FILTER_LABELS[key], widget)
+                widget.show()
+        form.addRow(button('完成', self.advanced.accept))
+        query.addWidget(button('更多筛选', self.open_advanced))
+        query.addWidget(button('清空筛选', self.clear_filters))
+        return query
+
+    def open_advanced(self):
+        fit_dialog(self.advanced, 500, 560)
+        self.advanced.exec()
+
+    def clear_filters(self):
+        for widget in self.filters.values():
+            with QSignalBlocker(widget):
+                if isinstance(widget, QLineEdit):
+                    widget.clear()
+                elif isinstance(widget, QCheckBox):
+                    widget.setChecked(False)
                 else:
-                    widget = QLineEdit() if '_min' in key or '_max' in key or key == 'query' else QComboBox()
-                    if isinstance(widget, QLineEdit):
-                        widget.textChanged.connect(self.filter)
-                    else:
-                        widget.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-                        widget.setMinimumContentsLength(7)
-                        widget.currentIndexChanged.connect(self.filter)
-                    heading = label(caption, 'muted')
-                    heading.setBuddy(widget)
-                    panel.addWidget(heading, 2*level, col)
-                    panel.addWidget(widget, 2*level+1, col)
-                widget.setAccessibleName(caption)
-                self.filters[key] = widget
-        return panel
+                    widget.setCurrentIndex(0)
+        with QSignalBlocker(self.board.group_list):
+            self.board.group_list.setCurrentRow(0)
+        self.filter()
 
     def call(self, action):
         try:
             return action()
         except Cancelled:
-            self.feedback.setText('已取消')
+            self.feedback.update_text('已取消')
         except Exception as exc:
             QMessageBox.warning(self, '门店档案', str(exc))
 
     def refresh(self):
         self.snapshot = self.repo.snapshot()
+        self.contexts.clear()
+        self.summary_code = None
         profiles = list(self.snapshot['profiles'].values())
         complete = sum(not missing(row) for row in profiles)
         rate = f'{complete/len(profiles):.0%}' if profiles else '—'
         targets = [row['target'] for row in profiles if row['target'] is not None]
         target_summary = f'{len(targets)} 家 · 合计 {sum(targets):,}' if targets else '暂无'
-        self.summary.setText(
-            f"目录门店 {len(self.snapshot['directory'])} · 已建档 {len(profiles)} · "
-            f"档案完整 {complete}（{rate}） · 待完善 {len(profiles)-complete} · "
-            f"目录外待核 {len(self.snapshot['pending'])} · 目标SKU {target_summary}")
+        directory = self.snapshot['directory']
+        covered = len(self.snapshot['profiles'].keys() & directory.keys())
+        coverage = f'{covered/len(directory):.0%}' if directory else '—'
+        self.metrics.set({'目录门店': len(directory), '已建档': len(profiles),
+                          '待完善': len(profiles)-complete, '目录外待核': len(self.snapshot['pending'])})
+        self.summary.update_text(f'目录建档覆盖 {coverage} · 档案完整 {complete} 家（{rate}） · 目标SKU {target_summary}')
         options = {key: [(value, value) for value in sorted({row[key] for row in profiles if row[key]})]
                    for key in ('province', 'city', 'district', 'store_type', 'status')}
         templates = {row['template']['id']: row['template']['name'] for row in profiles if row['template']}
@@ -154,7 +232,7 @@ class Page(QWidget):
             selected = box.currentData()
             block = QSignalBlocker(box)
             box.clear()
-            box.addItem('全部', '')
+            box.addItem(PRIMARY_CAPTIONS.get(key, '全部'), '')
             for title, value in values:
                 box.addItem(title, value)
             box.setCurrentIndex(max(0, box.findData(selected)))
@@ -174,40 +252,100 @@ class Page(QWidget):
         if self.snapshot is None:
             return
         values = self._filters()
+        group = self.board.group()
+        if group == 'incomplete':
+            values['completeness'] = '待完善'
+        elif group == 'unset':
+            values['unset'] = True
+        elif group in STATUSES:
+            values['status'] = group
         try:
             self.visible = select(self.snapshot['profiles'].values(), values)
         except ValueError as exc:
-            self.feedback.setText(str(exc))
+            self.feedback.update_text(str(exc))
             self.table.setEnabled(False)
             self.active_filters = None
             self.actions_state()
             return
         self.active_filters = values
+        pending = group == 'pending'
         self.table.setEnabled(True)
-        self.model.replace([self.table_row(row) for row in self.visible])
-        self.feedback.setText(f'当前筛选 {len(self.visible)} 家。 ' + self.snapshot['directory_error'])
-        self.actions_state()
+        if pending:
+            self.visible = []
+            words = values.get('query', '').lower().split()
+            rows = [(item['code'], ('', '／'.join(item['names']) or item['code'], item['code'],
+                                  '', '', '', '', '', '', '', '', '目录外待核', '', '', ''))
+                    for item in self.snapshot['pending']
+                    if all(word in (' '.join(item['names']) + ' ' + item['code']).lower() for word in words)]
+        else:
+            rows = [(row['code'], self.table_row(row)) for row in self.visible]
+        self.board.replace(rows, self.snapshot['profiles'])
+        self.feedback.update_text(('在维护工具中核对原编码并补档。' if pending else '') + self.snapshot['directory_error'])
 
-    @staticmethod
-    def table_row(row):
+    def table_row(self, row):
         template = row['template'] or {}
-        return (row['code'], row['name'], row['province'], row['city'], row['district'], row['store_type'],
-                f"{template['name']} · V{template['revision']}" if template else '未关联',
-                as_text(template.get('reference')), as_text(row['target']),
-                row['status'], '待完善' if missing(row) else '档案完整')
+        config = self.snapshot['configs'].get(row['code']) or {}
+        ui = config.get('ui', {})
+        preset = config.get('preset', {})
+        return ('', row['name'], row['code'], row['province'], row['city'], row['district'], row['store_type'],
+                f"{template['name']} · V{template['revision']:03d}" if template else '未关联',
+                template.get('reference', '未设置'),
+                row['target'] if row['target'] is not None else '未设置',
+                row['status'], '待完善' if missing(row) else '档案完整',
+                supply(ui), budget(ui), preset_caption(preset) if preset and not preset.get('implicit_default') else '未设置')
 
     def selected(self):
-        if self.active_filters is None:
+        if self.active_filters is None or self.board.group() == 'pending':
             return []
-        return [self.visible[index.row()] for index in self.table.selectionModel().selectedRows()
-                if 0 <= index.row() < len(self.visible)]
+        return [row for key, row in self.snapshot['profiles'].items()
+                if key in self.board.model.checked]
+
+    def current_profile(self):
+        if self.snapshot is None or self.active_filters is None or self.board.group() == 'pending':
+            return None
+        return self.snapshot['profiles'].get(self.board.current())
+
+    def context(self, code):
+        if code not in self.contexts:
+            self.contexts[code] = store_context(self.repo.path, code)
+        return self.contexts[code]
 
     def actions_state(self, *_):
-        single = len(self.selected()) == 1
-        for key in ('查看门店详情', '编辑门店档案', '查看档案历史'):
-            self.buttons[key].setEnabled(single)
-        self.buttons['批量初始化'].setEnabled(bool(self.snapshot and not self.snapshot['directory_error']))
-        self.buttons['待核门店'].setEnabled(bool(self.snapshot and not self.snapshot['directory_error']))
+        current = self.current_profile()
+        for key in ('编辑门店档案', '查看档案历史'):
+            self.buttons[key].setEnabled(current is not None)
+        ready = bool(self.snapshot and not self.snapshot['directory_error'])
+        self.buttons['批量初始化'].setEnabled(ready)
+        self.buttons['待核门店'].setEnabled(ready)
+        selected = bool(self.selected()) if self.snapshot else False
+        self.batch_button.setEnabled(selected)
+        self.adopt_button.setEnabled(selected)
+        self.export_button.setEnabled(self.active_filters is not None and self.board.group() != 'pending')
+        self.scope_note.update_text(self.board.selection_caption())
+        code = current['code'] if current else ''
+        if code == self.summary_code:
+            return
+        self.summary_code = code
+        title, summary = '门店档案摘要', []
+        if current:
+            title = current['name'] + ' · 档案'
+            ui = (self.snapshot['configs'].get(code) or {}).get('ui', {})
+            preset = (self.snapshot['configs'].get(code) or {}).get('preset', {})
+            template = current.get('template') or {}
+            summary = [('门店编码', code), ('经营状态', current['status']),
+                       ('门店类型', current['store_type']), ('参考模板', as_text(current['template'])),
+                       ('模板参考SKU', template.get('reference')), ('单店目标SKU', current['target']),
+                       ('缺失字段', '、'.join(FIELDS[key] for key in missing(current)) or '已完善'),
+                       ('供货关系', supply(ui)), ('默认补货预算', budget(ui)),
+                       ('参数方案', preset_caption(preset) if preset and not preset.get('implicit_default') else '未设置')]
+            try:
+                details = self.context(code)
+                summary.extend((('二类医疗资质', details['qualification_state']),
+                                ('有效拒收', f"{details['refusals']} 款"),
+                                ('配送资料', f"已维护 {sum(bool(v) for v in details['shipping'].values())} / 2 仓")))
+            except (OSError, ValueError, RuntimeError, SQLiteError) as exc:
+                summary.append(('准入及配送资料', str(exc)))
+        self.board.summary.set_details(title, summary, current is not None)
 
     def distribution(self):
         profiles = self.snapshot['profiles'].values()
@@ -225,11 +363,11 @@ class Page(QWidget):
 
     def _commit(self, proposal, actor):
         if not proposal['changes']:
-            self.feedback.setText('当前档案已是所填值')
+            self.feedback.update_text('当前档案已是所填值')
             return
         saved = run(self, self.repo.commit, (proposal, actor), '保存门店档案')
         self.refresh()
-        self.feedback.setText(f'已保存 {len(saved)} 家门店档案')
+        self.feedback.update_text(f'已保存 {len(saved)} 家门店档案')
 
     def preview(self, proposal, actor=None, read_errors=()):
         differences = []
@@ -243,11 +381,12 @@ class Page(QWidget):
         differences.extend((error['row'] or '', error['code'], '—', '—', '—', error['reason'])
                            for error in errors)
         count = len(proposal['changes'])
+        field_count = len(differences) - len(errors)
         if not differences:
-            self.feedback.setText('没有需保存的档案变更')
+            self.feedback.update_text('没有需保存的档案变更')
             return
         action = f'确认保存 {count} 家有效变更' if count else None
-        note = f'{count} 家可保存 · {len(errors)} 条异常。确认范围以表内「可保存」为准。'
+        note = f'{count} 家可保存 · {field_count} 项字段变化 · {len(errors)} 条异常 · 确认范围以表内「可保存」为准。'
         if not review_rows(self, '核对门店档案变更', ('原表行', '门店编码', '变更字段', '原值',
                                                     '新值', '核对结果'), differences, note, action):
             return
@@ -269,7 +408,8 @@ class Page(QWidget):
         self._editor(mode='create')
 
     def edit(self):
-        self._editor(self.selected()[0])
+        if row := self.current_profile():
+            self._editor(row)
 
     def pending(self):
         rows = self.snapshot['pending']
@@ -301,27 +441,14 @@ class Page(QWidget):
         dialog.exec()
 
     def details(self):
-        row = self.selected()[0]
-        code = row['code']
-        config = self.snapshot['configs'].get(code)
-        ui = (config or {}).get('ui', {})
-        plan_names = sorted({plan for plan, _ in self.snapshot['plans'].get(code, ())})
-        budget = {1: '不限预算', 2: ui.get('amount')}.get(ui.get('mode'), '未明确')
-        values = [('门店编码', code), *((title, as_text(row[key])) for key, title in FIELDS.items()),
-                  ('模板参考SKU数', as_text((row['template'] or {}).get('reference'))),
-                  ('档案状态', '待完善' if missing(row) else '档案完整'),
-                  ('缺失字段', '、'.join(FIELDS[key] for key in missing(row))),
-                  ('版本', row['revision']), ('生效时间', row['effective']),
-                  ('维护人员', row['operator']), ('更新时间', row['saved']),
-                  ('单店补货配置', '已保存' if config else '—'),
-                  ('主仓 / 从仓', f"{as_text(ui.get('primary'))} / {as_text(ui.get('secondary'))}"),
-                  ('门店预算', as_text(budget)),
-                  ('补货参数方案', (config or {}).get('preset', {}).get('name', '—')),
-                  ('关联补货预案', '、'.join(plan_names))]
-        show_rows(self, '门店详情 · '+row['name'], ('项目', '值'), values)
+        if row := self.current_profile():
+            from configuration_store_detail import StoreDetail
+            StoreDetail(self, row['code']).exec()
+            self.refresh()
 
     def profile_history(self):
-        history(self, self.repo, self.selected()[0]['code'])
+        if row := self.current_profile():
+            history(self, self.repo, row['code'])
 
     def batch(self):
         selected = self.selected()
@@ -356,17 +483,17 @@ class Page(QWidget):
         target, _ = QFileDialog.getSaveFileName(self, '保存门店清单', name, 'Excel (*.xlsx)')
         if target:
             result = run(self, write, (target, profiles, filters), '导出门店资料')
-            self.feedback.setText(f'已导出 {len(profiles)} 家 · {result}')
+            self.feedback.update_text(f'已导出 {len(profiles)} 家 · {result}')
 
     def export_profiles(self):
         self._export('门店档案维护.xlsx', list(self.snapshot['profiles'].values()))
 
     def export_scope(self):
-        if self.active_filters is None:
-            raise ValueError('请先修正筛选条件')
+        if self.active_filters is None or self.board.group() == 'pending':
+            raise ValueError('请切换到有效的档案筛选范围')
         filters = []
         for key, value in self.active_filters.items():
             widget = self.filters[key]
-            shown = widget.currentText() if isinstance(widget, QComboBox) else '是' if value is True else value
+            shown = widget.itemText(widget.findData(value)) if isinstance(widget, QComboBox) and widget.findData(value) >= 0 else '是' if value is True else value
             filters.append((FILTER_LABELS[key], shown))
         self._export('门店筛选名单.xlsx', list(self.visible), filters)

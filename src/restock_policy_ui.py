@@ -34,7 +34,7 @@ class Review(QDialog):
         row=QHBoxLayout();cancel=button('取消，保持原结果',self.reject);cancel.setDefault(True);row.addWidget(cancel);self.go=button('确认应用到草稿',self.accept,True);row.addWidget(self.go);v.addLayout(row)
         self.go.setEnabled(not trial['errors'] and not trial['risks']);self.risk_check.toggled.connect(lambda on:self.go.setEnabled(not trial['errors'] and (on or not trial['risks'])))
 
-def open_policy(parent,host,codes,*,scope='current',post=False):
+def open_policy(parent,host,codes,*,scope='current',post=False,available_only=False):
     if not codes:return
     if host.worker or host.closing or scope!='defaults' and host.readonly:return
     d=SwitchDialog(parent,len(codes),scope,post)
@@ -47,7 +47,7 @@ def open_policy(parent,host,codes,*,scope='current',post=False):
         if prepared['errors']:raise ValueError('；'.join(prepared['errors']))
         if not prepared['changed']:QMessageBox.information(parent,'无需修改','所选门店开关已经是该状态。');return
         if not post:
-            review=imports.Preview(parent,host,data,snapshot,scope)
+            review=imports.Preview(parent,host,data,snapshot,scope,available_only=available_only)
             accepted=review.exec()==QDialog.DialogCode.Accepted
             chosen_scope=review.scope.currentData();chosen=review.prepared;review.deleteLater()
             if accepted:imports.commit(host,data,snapshot,chosen_scope,chosen)

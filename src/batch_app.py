@@ -78,7 +78,7 @@ class BatchWindow(WarehouseUi,SessionWindow):
         self.store_parameters_toggle=toggle;v.addWidget(toggle)
         maintenance_scroll=QScrollArea();maintenance_scroll.setWidgetResizable(True);maintenance_scroll.setFrameShape(QFrame.Shape.NoFrame);maintenance_scroll.setWidget(advanced);maintenance_scroll.setMaximumHeight(165);maintenance_scroll.hide();toggle.toggled.connect(maintenance_scroll.setVisible);v.addWidget(maintenance_scroll)
         advanced_row=QHBoxLayout();advanced_row.addWidget(button('批量编辑本次完整参数',self.bulk_parameters));advanced_row.addWidget(button('管理参数方案',self.show_parameters));av.addLayout(advanced_row)
-        av.addWidget(label('当前表格的“参数”可逐店查看实际值。默认参数与预案在顶部“参数设置”维护；保存默认不会暗中修改本次作业。','muted'))
+        av.addWidget(label('当前表格的“参数”可逐店查看实际值。默认参数在“补货策略中心”维护，门店编排在“补货计划库”维护；保存默认不会暗中修改本次作业。','muted'))
         self.store_table = StoreGrid(self)
         for i, width in enumerate((39, 147, 78, 79, 79, 91, 96, 112, 115, 99, 76, 88, 122, 103)):
             self.store_table.setColumnWidth(i, width)
