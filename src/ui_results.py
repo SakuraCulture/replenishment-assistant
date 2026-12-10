@@ -23,7 +23,7 @@ import review_filters
 import engine
 import priority_list
 from version_info import VERSION
-from warehouse_routing import DEMAND_ROUTING_NOTE, DEMAND_ROUTING_VERSION
+from warehouse_routing import demand_routing_note
 
 
 from ui_controls import label,button
@@ -242,8 +242,7 @@ class ResultsView:
         elif d.get('_inbound_cap'):content+='<p>已有在途：追加保底已受库存额度限制，不重新补回。原库存额度口径保持不变。</p>'
         route=semantics.routing(d)
         if route:
-            note = (DEMAND_ROUTING_NOTE if route.get('version') == DEMAND_ROUTING_VERSION else
-                    '归属依据为当时的资料匹配、商品状态及仓库余量。')
+            note = demand_routing_note(route.get('version'))
             content+=group('需求归属',[('主仓',route['primary']),('从仓',route['secondary'] or '无'),('需求归属仓',route['assigned']),('主仓判断',route['primary_state']),('主仓可用数',route['primary_stock']),('从仓判断',route['secondary_state']),('从仓可用数',route['secondary_stock'])])+'<p>'+esc(route['reason'])+'</p><p>'+esc(note)+'</p>'
         if not d.get('_preview'):content+=group('本次执行',[('执行补货',semantics.order_quantity(d)),('执行金额',semantics.order_amount(d))])+group('计算参考（未按状态排除）',[('计算建议',semantics.quantity(d)),('计算金额',semantics.amount_value(d)),('按计算建议持有天数',semantics.coverage(d))])
         if d.get('_budget_active'):

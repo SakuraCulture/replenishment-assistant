@@ -270,7 +270,7 @@ class StockLimitAcceptance(TestCase):
         loaded['warehouse_rows']['河北仓'][0][1]['warehouse_available']=0
         settings={**self.job(),'supply_route':{'primary':'河北仓','secondary':'山东仓'}}
         d,=batch_service.calculate_store(loaded,STORE,settings,None)['rows']
-        self.assertEqual((d['AU'],sem.order_quantity(d)),('河北仓',12))
+        self.assertEqual((d['AU'],sem.order_quantity(d)),('山东仓',12))
 
     def test_carton_and_upper_limit_before_real_stock_allocation(self):
         from jst_allocation import allocate

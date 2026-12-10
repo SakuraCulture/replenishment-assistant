@@ -78,12 +78,14 @@ class MonthlyFirstFill(unittest.TestCase):
         self.assertEqual(sem.order_quantity(row),24);self.assertEqual(row['_meta']['first_fill']['raw'],19)
     def test_assigned_secondary_warehouse_supplies_its_own_quantity(self):
         loaded,_=self.load()
-        primary=self.calculate(loaded,secondary='河北仓')['rows'][0]
+        primary=self.calculate(loaded)['rows'][0]
         self.assertEqual((primary['AU'],sem.order_quantity(primary)),('山东仓',18))
-        loaded,_=self.load(primary_sku='0002')
-        row=self.calculate(loaded,secondary='河北仓')['rows'][0]
-        self.assertEqual(row['AU'],'河北仓');self.assertEqual(sem.order_quantity(row),30)
-        self.assertEqual(row['_meta']['first_fill']['warehouse'],'河北仓')
+        for primary_sku in ('0001', '0002'):
+            with self.subTest(primary_sku=primary_sku):
+                loaded,_=self.load(primary_sku=primary_sku)
+                row=self.calculate(loaded,secondary='河北仓')['rows'][0]
+                self.assertEqual((row['AU'],sem.order_quantity(row)),('河北仓',30))
+                self.assertEqual(row['_meta']['first_fill']['warehouse'],'河北仓')
     def test_nonmonthly_and_no_focus_do_not_automatically_fill(self):
         loaded,_=self.load()
         for profile in (None,monthly(codes=()),monthly('2026-10')):

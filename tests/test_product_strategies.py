@@ -208,7 +208,7 @@ class StoreProductTests(TestCase):
         for warehouse, pairs in data['warehouse_rows'].items():
             primary = warehouse == '河北仓'
             pairs[0][0].update(AU=warehouse, O=None if primary else 12, F='6953213102631')
-            pairs[0][1].update(warehouse_available=0 if primary else 100,
+            pairs[0][1].update(warehouse_available=0,
                                product_identity={'barcodes':['100' if primary else '200'], 'unit':'件'})
             pairs[1][0].update(E='@718678309', F='6953213102631', _source='地采商品', AU='地采')
             pairs[1][1].update(match='资料未匹配', blocking=['待补商品资料'])

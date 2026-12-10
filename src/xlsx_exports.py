@@ -10,7 +10,7 @@ from openpyxl.utils import get_column_letter
 from result_semantics import *
 from display_fields import COLUMNS,IMPORT_HEADERS,import_audit_rows,single_headers,single_values,batch_headers
 from runtime_support import checkpoint
-from warehouse_routing import DEMAND_ROUTING_NOTE, DEMAND_ROUTING_VERSION
+from warehouse_routing import demand_routing_note
 import export_progress as ep
 
 # Immutable style objects shared by cells; never mutate after assignment.
@@ -82,9 +82,7 @@ def _with_header(headers,rows):
 
 
 def route_note(result):
-    if (result.get('version') or {}).get('routing_version') == DEMAND_ROUTING_VERSION:
-        return DEMAND_ROUTING_NOTE
-    return '归属依据为当时的资料匹配、商品状态及仓库余量。'
+    return demand_routing_note((result.get('version') or {}).get('routing_version'))
 
 
 def export_xlsx(result,path,rows=None,scope='本次全部结果',cancel=None,progress=lambda s:None,*,model_version=None):

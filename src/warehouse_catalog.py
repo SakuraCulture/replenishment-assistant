@@ -520,11 +520,16 @@ def route_store(loaded: InputBatch, store: str, route) -> InputBatch:
         other = other_rows[i] if secondary else None
         main_meta = main[1]
         other_meta = other[1] if other else {}
-        target = select_demand_warehouse(primary, secondary, main_meta['match'], other_meta.get('match'))
+        target = select_demand_warehouse(primary, secondary, main, other)
         row, meta = copy.deepcopy(main if target == primary else other)
         if meta['match'] == MATCHED:
             row['AU'] = target
-            reason = '主仓有商品档案，需求归属主仓' if target == primary else '主仓无商品档案，需求归属从仓'
+            if target == primary:
+                reason = '主仓有商品档案，需求归属主仓'
+            elif main_meta['match'] == UNMATCHED:
+                reason = '主仓无商品档案，需求归属从仓'
+            else:
+                reason = '主仓无可用库存，从仓同编码商品有货，需求归属从仓'
         elif row['_source'] == '地采商品':
             row['AU'] = '地采'
             reason = '所选供货仓无此商品档案，按本次地采处理' if secondary else f'本次仅由{primary}供货，该仓无此商品档案，按本次地采处理'

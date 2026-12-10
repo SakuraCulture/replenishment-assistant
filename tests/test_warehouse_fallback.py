@@ -45,21 +45,52 @@ class WarehouseFallbackTests(unittest.TestCase):
                 self.assertEqual(m['routing']['version'],DEMAND_ROUTING_VERSION)
             self.assertEqual(loaded,before)
 
-    def test_catalog_presence_precedes_secondary_stock(self):
+    def test_fallback_requires_confirmed_zero_and_a_usable_secondary(self):
         loaded,route=fixture()
-        for row, meta in loaded['warehouse_rows']['山东仓']:
-            if row['E'] == 'both_empty':
-                meta['warehouse_available'] = 99
+        for sku, main_stock, other_stock, price, step, expected in (
+                ('both_empty', 0, 2, 3, 3, '山东仓'),
+                ('both_empty', 0, 0, 3, 3, '河北仓'),
+                ('both_empty', 0, None, 3, 3, '河北仓'),
+                ('both_empty', 1, 99, 3, 3, '河北仓'),
+                ('both_empty', None, 99, 3, 3, '河北仓'),
+                ('both_empty', 0, 99, 3, 0, '河北仓'),
+                ('both_empty', 0, 99, None, 3, '河北仓'),
+                ('child_disabled', 0, 99, 3, 3, '河北仓'),
+                ('both_main_disabled', 0, 99, 3, 3, '河北仓')):
+            with self.subTest(sku=sku, main=main_stock, other=other_stock, price=price, step=step):
+                data=copy.deepcopy(loaded)
+                _, main_meta=next((d,m) for d,m in data['warehouse_rows']['河北仓'] if d['E']==sku)
+                other, other_meta=next((d,m) for d,m in data['warehouse_rows']['山东仓'] if d['E']==sku)
+                main_meta['warehouse_available']=main_stock
+                other_meta['warehouse_available']=other_stock
+                other.update(V=price,O=step)
+                d,m=next((d,m) for d,m in wc.route_store(data,'QA',route)['normalized'] if d['E']==sku)
+                expected_fields=(expected,3,3) if expected=='山东仓' else (expected,2,6)
+                self.assertEqual((d['AU'],d['V'],d['O']),expected_fields)
+                self.assertEqual(m['routing']['version'],DEMAND_ROUTING_VERSION)
+                if expected=='山东仓':
+                    self.assertIn('主仓无可用库存',m['routing']['reason'])
         rows={d['E']:(d,m) for d,m in wc.route_store(loaded,'QA',route)['normalized']}
-        for sku in ('both_empty','child_disabled','main_available','main_unknown','both_main_disabled'):
-            d,m=rows[sku]
-            self.assertEqual((d['AU'],d['V'],d['O']),('河北仓',2,6))
-            self.assertEqual(m['routing']['version'],DEMAND_ROUTING_VERSION)
         d,m=rows['child_only']
         self.assertEqual((d['AU'],d['V'],d['O']),('山东仓',3,3))
         self.assertIn('主仓无商品档案',m['routing']['reason'])
         self.assertEqual(rows['local'][0]['_source'],'地采商品')
         self.assertEqual(rows['local'][0]['AU'],'地采')
+
+    def test_selected_secondary_has_full_demand_on_its_signed_warehouse_order(self):
+        from archive_orders import history_groups
+
+        loaded,route=fixture()
+        alternate_meta=next(m for d,m in loaded['warehouse_rows']['山东仓'] if d['E']=='both_empty')
+        alternate_meta['warehouse_available']=2
+        settings={'supply_route':route,'warehouses':{'河北仓':[9,4],'山东仓':[13,7]},'exception':True,'budget':None}
+        result=bs.calculate_store(loaded,'QA',settings,None)
+        chosen=next(d for d in result['rows'] if d['E']=='both_empty')
+        self.assertEqual((chosen['AU'],chosen['V'],chosen['BD'],chosen['AH']),('山东仓',3,3,7))
+        self.assertGreater(engine.order_quantity(chosen),2)
+        signed=history_groups(result,None)
+        self.assertIn(chosen,signed['山东仓']['中心仓动销补货清单'])
+        self.assertNotIn(chosen,signed['河北仓']['中心仓动销补货清单'])
 
     def test_primary_fields_cycles_calculation_and_exclusion(self):
         loaded,route=fixture();settings={'supply_route':route,'warehouses':{'河北仓':[9,4],'山东仓':[13,7]},'exception':True,'budget':None}

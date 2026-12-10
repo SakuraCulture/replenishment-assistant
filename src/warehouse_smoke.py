@@ -6,6 +6,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication,QPushButton,QMessageBox
 import batch_service,engine
 from version_info import diagnostic
+from warehouse_routing import DEMAND_ROUTING_NOTE
 
 def start_smoke(app,win,args):
     fixture,out=map(Path,args[:2]);out.mkdir(parents=True,exist_ok=True)
@@ -59,7 +60,7 @@ def start_smoke(app,win,args):
             elif step==40 and win.proxy.rowCount()==1:
                 win.show_detail(win.proxy.index(0,0))
                 win.details.anchorClicked.emit(QUrl('technical'))
-                assert '需求归属仓' in win.details.toPlainText() and '仓可用数用于签发后的库存分配' in win.details.toPlainText()
+                assert '需求归属仓' in win.details.toPlainText() and DEMAND_ROUTING_NOTE in win.details.toPlainText()
                 state['checks'].append('packaged process computation uses per-store priority, zero-stock primary keeps demand; disabled excluded')
                 state['step']=41
             elif step==41:
