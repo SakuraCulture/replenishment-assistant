@@ -156,6 +156,26 @@ def start_smoke(app, win, args):
             require(any(r['title'] == '平台受理待核' for r in console.exceptions.rows[0]), '异常中心读取已有采购待核记录')
             require(win.history_reader.generation == 0, '打开首页无决策复查全量归档查询')
             capture('常规', 1366, 880)
+            console.readiness_btn.click()
+            from production_readiness import PARTIAL, READY
+            from production_readiness_ui import Readiness
+            readiness = win.findChild(Readiness)
+            wait(lambda: bool(readiness and readiness.rows) or bool(readiness and not readiness.busy))
+            states = {row.name: row.state for row in readiness.rows}
+            require(states and len(states) >= 14, f'生产就绪检查返回所需范围 · {readiness.summary.text()}')
+            require(states['本地业务库'] == READY and states['翱象'] == PARTIAL,
+                    '无在线会话时隔离的本地数据库仍可作业')
+            require(readiness.action.isVisible() and readiness.action.isEnabled(), '未就绪项可以定位现有修复入口')
+            require(readiness.grab().save(str(out / (name + '-生产就绪检查.png'))), '已截取生产就绪检查原生窗口')
+            readiness.reject()
+            require(not readiness.isVisible(), '收起就绪检查后仍可继续作业')
+            names = [decision.title for decision in console.decisions.decisions.values()]
+            if names:
+                board = console.decisions
+                board.search.setText('验收无匹配待办')
+                require(not board.more.isVisible() and all(button.text().endswith(' 0') for button in board.filters.values()),
+                        '搜索只影响展示，各分类命中数随关键词变化')
+                board.search.clear()
             job_panel = console.jobs.parentWidget()
             more = console.jobs.more_button
             refresh_jobs = next(b for b in job_panel.findChildren(QPushButton) if b.text() == '重新检查后台')

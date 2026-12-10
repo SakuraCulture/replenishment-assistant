@@ -44,7 +44,9 @@ class FulfillmentUI(unittest.TestCase):
         dialog=Orders(self.host,self.host,self.fixture.keys)
         try:
             self.assertEqual(dialog.table.rowCount(),1)
-            self.assertEqual(dialog.table.item(0,12).text(),'待人工确认付款')
+            column = next(i for i in range(dialog.table.columnCount())
+                          if dialog.table.horizontalHeaderItem(i).text() == '付款资料')
+            self.assertEqual(dialog.table.item(0,column).text(),'待人工确认付款')
             self.assertTrue(dialog.allocation.isEnabled())
             self.assertFalse(dialog.auto_allocation.isChecked())
         finally:dialog.deleteLater()
@@ -90,10 +92,12 @@ class FulfillmentUI(unittest.TestCase):
             dialog.warehouse_filter.setCurrentText('河北仓')
             dialog.search.setText('bh-test-6')
             with patch('catalog_session_ui.manager'), patch('jst_auto_order_ui.run',return_value=None) as run, \
-                    patch('jst_auto_order_ui.confirm_import',return_value=True) as confirm:
+                    patch.object(QMessageBox,'question') as confirm:
+                self.assertIn('可提交 1 张', dialog.authorization.text())
                 dialog.buttons['submit'].click()
-                self.assertEqual(confirm.call_args.args[1], rows[6:7])
+                confirm.assert_not_called()
                 self.assertEqual(run.call_args.args[2][1], [rows[6]['online']])
+                self.assertEqual(run.call_args.args[2][4], {rows[6]['online']:rows[6]['sequence']})
             dialog.search.setText('没有结果的门店')
             self.assertFalse(dialog.selected())
             self.assertFalse(dialog.buttons['submit'].isEnabled())
@@ -243,14 +247,12 @@ class FulfillmentUI(unittest.TestCase):
         self.host.followup=QWidget(self.host)
         self.host.followup.query=Mock()
         QVBoxLayout(self.host.followup)
-        home=QWidget(self.host)
-        layout=QVBoxLayout(home)
         self.host.status=SimpleNamespace(setText=lambda _:None)
-        runner=install(self.host,layout)
+        runner=install(self.host)
         try:
             runner.refresh_pending()
             buttons=[w for w in self.host.findChildren(QPushButton) if w.text().startswith('核对回读付款资料')]
-            self.assertEqual(len(buttons),2)
+            self.assertEqual(len(buttons),1)
             self.assertTrue(all(w.isEnabled() and '（1）' in w.text() for w in buttons))
             with patch('jst_fulfillment_ui.review',return_value=None) as review:
                 buttons[0].click()

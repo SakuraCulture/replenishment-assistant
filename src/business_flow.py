@@ -34,7 +34,7 @@ def home_projection(records, batches):
         elif stage == 'payment' and not row.get('locked') and not tracking.get('jst_numbers') and not health.get('payment'):
             demand = 'operations' if row.get('flow_version') == 2 else 'return'
             if health.get(demand):
-                production['platform' if row.get('gid') else 'allocation'].append(row)
+                production['platform' if row.get('generation_current', bool(row.get('gid'))) else 'allocation'].append(row)
     active = next((b for b in batches if b['status'] in ('active', 'paused')
                    and sum(b['counts'].get(s, 0) for s in ('pending', 'failed'))), None)
     return {'groups': groups, 'latest_batch': active, 'total': len(records),

@@ -126,6 +126,17 @@ class GenerationDialog(QDialog):
         inputs.setMaximumHeight(265)
         body = QWidget(inputs)
         inputs.setWidget(body)
+        controls = QHBoxLayout()
+        self.scope_hint = label(f'{len(heads)} 张待核仓单', 'section')
+        controls.addWidget(self.scope_hint, 1)
+        self.basis_btn = button('资料与分配顺序', lambda: None)
+        self.basis_btn.toggled.connect(inputs.setVisible)
+        self.basis_btn.setCheckable(True)
+        self.basis_btn.setChecked(True)
+        controls.addWidget(self.basis_btn)
+        self.preview_btn=button('重新预览' if self.guided else '预览库存分配',self.preview,not self.guided)
+        controls.addWidget(self.preview_btn)
+        root.addLayout(controls)
         root.addWidget(inputs)
         v=QVBoxLayout(body);v.setContentsMargins(0,0,4,0)
         v.addWidget(label('刷新所选仓的聚水潭库存，在本次所选仓单内按顺序分配。' if fresh else '按本批仓资料及顺序核对库存分配。','section'))
@@ -145,7 +156,7 @@ class GenerationDialog(QDialog):
         self.restore_order_btn=button('恢复回传时间顺序',self.restore_order);options.addWidget(self.restore_order_btn)
         self.order_note=label('默认按回传确认时间；预览后列表显示实际执行顺序。','muted');options.addWidget(self.order_note,1)
         self.correction=QCheckBox('仅重新分配本批所选可更正仓单，未选单保留占用');options.addWidget(self.correction);v.addLayout(options);self.order_mode.currentIndexChanged.connect(self.invalidate);self.correction.setChecked(correction);self.correction.setVisible(correction);self.correction.setEnabled(False)
-        preview_actions=QHBoxLayout();self.preview_btn=button('重新预览' if self.guided else '预览库存分配',self.preview,not self.guided);preview_actions.addWidget(self.preview_btn)
+        preview_actions=QHBoxLayout()
         self.recovery_btn=button('恢复分配状态',self.recover_state);preview_actions.addWidget(self.recovery_btn)
         self.evidence_btn=button('导出本批采用仓资料',self.export_stock_evidence);self.evidence_btn.setObjectName('exportAllocationStockEvidence');self.evidence_btn.setToolTip('导出预览或原批实际采用的仓资料和库存依据，不读取当前默认资料替代。');preview_actions.addWidget(self.evidence_btn);v.addLayout(preview_actions)
         self.summary=label('选择仓资料后预览。确认生成时固定库存和分配顺序。','muted')
@@ -340,6 +351,8 @@ class GenerationDialog(QDialog):
         self.previewing=True
         self.preview_btn.setEnabled(False)
         self.generate_btn.setEnabled(False)
+        self.generate_btn.setToolTip('等待当前范围的有效库存分配预览。')
+        self.scope_hint.setText('正在核对分配范围…')
         self.plan=None
         self.accept_issues.setChecked(False)
         self.stock_records_btn.hide()
@@ -371,7 +384,10 @@ class GenerationDialog(QDialog):
                 self.catalogs.update(self.plan['payload']['new_batch']['stocks']);self.describe()
             v=self.plan['payload']
             stock_pending=[{'head':h} for h in heads if not self.batch_id and h['warehouse'] in self.stock_failures]
-            self.show_order(v['plans'],[*v['skipped'],*stock_pending]);self.review.replace(v['plans'])
+            self.show_order(v['plans'],[*v['skipped'],*stock_pending]);self.review.replace(v['plans'], '本次确认范围')
+            self.scope_hint.setText(f"可确认分配 {len(v['plans'])} 张 · 未纳入 {len(v['skipped'])+len(stock_pending)} 张")
+            if v['plans'] and not v['skipped'] and not stock_pending and not any(p.get('previous_payment') for p in v['plans']):
+                self.basis_btn.setChecked(False)
             self.order_note.setText('上方列表即本次预览执行顺序；跳过单列在末尾，不参与分配。')
             payment_corrections=sum(bool(p.get('previous_payment')) for p in v['plans'])
             redo_stocks = sorted({p['head']['warehouse'] for p in v['plans'] if p.get('reserve_other_orders')})
@@ -388,6 +404,7 @@ class GenerationDialog(QDialog):
                 self.summary.setText(self.summary.text() + '\n确认后保存本次分配及库存占用。需要更正的旧分配及下游资料按原规则处理。')
                 self.accept_issues.setVisible(any(p['summary']['issues'] for p in v['plans']))
             self.generate_btn.setEnabled(bool(v['plans']));self.accept_issues.setChecked(False)
+            self.generate_btn.setToolTip('确认后保存所列分配及库存占用。' if v['plans'] else '本次暂无可保存记录，请核对跳过或待刷新的仓单。')
         except Cancelled:
             self.summary.setText('本次库存分配预览已取消。')
             self.review.replace([],'本次预览已取消')

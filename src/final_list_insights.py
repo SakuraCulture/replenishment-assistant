@@ -29,9 +29,15 @@ GROUPS = {
     'edited': '已人工调整',
     'checked': '已勾选商品',
     'risk': '风险及待核商品',
+    'planned_clear': '拟签发正常',
+    'business_review': '经营待核',
+    'execution_blocked': '执行阻断',
 }
 
 GROUP_HELP = {
+    'planned_clear': '拟签发大于 0，当前商品无待核标记。以正式核对为准。',
+    'business_review': '查看现有经营风险。选中商品可核对具体数量、金额及计算依据。',
+    'execution_blocked': '资料或数量阻止安排出货。选中商品查看原因，再修正数量或原资料。',
     'out': '可用库存小于或等于 0。到货之前，在途不等于现货。',
     'under': '预计持有天数低于商品当时的保护期（备货天数 + 到货天数）。',
     'over': '预计持有天数高于商品当时的保护期。',

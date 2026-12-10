@@ -388,16 +388,21 @@ class OrderLayout:
         self.next_scope.show()
         self.selection_changed()
 
+    def prepared_allocation(self):
+        if not self.saved_handoff or self.saved_handoff[0] != 'jst':
+            return None
+        center = self.page.host.production_tasks
+        keys = {center.allocation_pending.get((h['oid'], h['warehouse'])) for h in self.saved_handoff[1]}
+        return center.allocation_routes.get(next(iter(keys))) if len(keys) == 1 else None
+
     def follow_handoff(self):
         if self.saved_handoff:
             stage, heads = self.saved_handoff
-            if stage == 'jst':
-                center = self.page.host.production_tasks
-                keys = {center.allocation_pending.get((h['oid'], h['warehouse'])) for h in heads}
-                if len(keys) == 1 and (reopen := center.allocation_routes.get(next(iter(keys)))):
-                    reopen()
-                    return
-            self.desk.open_handoff(stage, heads, allocate=stage == 'jst')
+            reopen = self.prepared_allocation()
+            if reopen:
+                reopen()
+            else:
+                self.desk.open_handoff(stage, heads, allocate=stage == 'jst')
 
     def resume_original(self):
         heads = list(self.page.checked.values())
@@ -599,7 +604,7 @@ class OrderLayout:
                     if needs_recheck(h, page.stage)]
         self.recovery.setVisible(ready and page.view != 'history' and bool(affected))
         self.recovery.setToolTip('；'.join(h['note'] for h in affected if h.get('note')))
-        self.next_scope.setEnabled(ready and self.saved_handoff is not None)
+        self.next_scope.setEnabled(bool(self.saved_handoff and (ready or self.prepared_allocation())))
         if page.view == 'history':
             self.primary[-1].setEnabled(ready and self.head is not None)
         elif page.stage is None:

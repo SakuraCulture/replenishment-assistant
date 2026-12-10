@@ -2,7 +2,7 @@
 from functools import partial
 
 from PySide6.QtCore import QEvent, Qt
-from PySide6.QtWidgets import QApplication, QButtonGroup, QFrame, QHBoxLayout, QVBoxLayout
+from PySide6.QtWidgets import QApplication, QButtonGroup, QFrame, QHBoxLayout, QLineEdit, QVBoxLayout
 
 from business_decisions import CATEGORIES, Decision, ax_decisions, jst_decisions, order_refs
 from console_layout import ResponsiveGrid
@@ -62,6 +62,7 @@ class Board(QFrame):
     def __init__(self, host, refresh):
         super().__init__(host)
         self.host = host
+        self.refresh_decisions = refresh
         self.category = CATEGORIES[0]
         self.decisions = {}
         self.visible_rows = None
@@ -76,6 +77,13 @@ class Board(QFrame):
         box.setSpacing(6)
         title = QHBoxLayout()
         title.addWidget(label('业务待办', 'consoleHeading'), 1)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('搜索门店、仓单或待办')
+        self.search.setAccessibleName('搜索业务待办')
+        self.search.setClearButtonEnabled(True)
+        self.search.setMaximumWidth(340)
+        self.search.textChanged.connect(self.filter)
+        title.addWidget(self.search, 2)
         title.addWidget(button('刷新待办', refresh))
         box.addLayout(title)
         group = QButtonGroup(self)
@@ -117,14 +125,23 @@ class Board(QFrame):
         self.category = category
         self.render(ready=self.initialized)
 
+    def filter(self):
+        self.limit = 5
+        self.render(ready=self.initialized)
+
     def expand(self):
         self.limit += 20
-        self.render()
+        self.render(ready=self.initialized)
 
     def render(self, *, ready=True):
         counts = dict.fromkeys(CATEGORIES, 0)
         visible = []
+        query = self.search.text().casefold().split()
         for row in self.decisions.values():
+            if query:
+                text = ' '.join(str(x) for x in (row.title, row.scope, row.action, *row.search_values)).casefold()
+                if not all(term in text for term in query):
+                    continue
             counts[row.category] += 1
             if row.category == self.category:
                 visible.append(row)
@@ -132,7 +149,7 @@ class Board(QFrame):
             control.setText(f'{name} {counts[name]}' if ready or counts[name] else name)
         self.more.setText(f'展开其余 {len(visible) - self.limit} 项')
         self.more.setVisible(len(visible) > self.limit)
-        state = (self.category, ready, [(d.key, d.title, d.scope, d.action) for d in visible[:self.limit]])
+        state = (self.category, ready, bool(query), [(d.key, d.title, d.scope, d.action) for d in visible[:self.limit]])
         if self.visible_rows == state:
             return
         self.visible_rows = state
@@ -144,6 +161,8 @@ class Board(QFrame):
             text = {'需要我处理': '当前没有需要决定的业务事项。',
                     '系统处理中': '当前没有处理中的作业。', '等待外部': '当前没有等待外部的事项。',
                     '已完成': '今日暂无已完成仓单。'}[self.category]
+            if query and ready:
+                text = '当前分类没有匹配的待办。可以更换关键字或分类。'
             self.rows.addWidget(label(text if ready else '正在读取业务记录…', 'consoleNote'))
         for decision in visible[:self.limit]:
             content = QFrame(self)
@@ -155,6 +174,7 @@ class Board(QFrame):
             words.addWidget(label(decision.title, 'consoleRowTitle'))
             scope = label(decision.scope, 'consoleNote')
             scope.setWordWrap(True)
+            scope.setTextFormat(Qt.TextFormat.PlainText)
             words.addWidget(scope)
             line.addLayout(words, 1)
             if decision.route:
@@ -164,9 +184,17 @@ class Board(QFrame):
 
     def open(self, key):
         decision = self.decisions.get(key)
+        self.notice.dismiss()
         if decision and decision.route:
-            self.notice.dismiss()
             decision.route()
+        else:
+            self.host.statusBar().showMessage('这项待办已更新，请从当前有效范围继续。', 8000)
+            self.refresh_decisions()
+
+
+def search_orders(heads):
+    return tuple({value for row in heads for key in ('store', 'name', 'warehouse', 'number')
+                  if (value := row.get(key))})
 
 
 def project(console):
@@ -189,7 +217,7 @@ def project(console):
         route = route or partial(host.fulfillment.open_handoff, stage, heads)
         reference = order_refs(heads)
         rows.append(Decision((kind, reference), title, f'{len(heads)} 张仓单 · {count} 家门店' + description,
-                             action, route, category))
+                             action, route, category, search_values=search_orders(heads)))
 
     ready, signing = [], []
     when = host.job_day
@@ -228,9 +256,11 @@ def project(console):
         scoped = [r for outcome, r in platform if outcome == slot]
         if scoped:
             keys = tuple(r['online'] for r in scoped)
+            refs = {r['ref'] for r in scoped}
             reference = tuple(sorted((r['online'], r['gid']) for r in scoped))
             rows.append(Decision((f'jst-{slot}', reference), title, f'{len(keys)} 张仓单 · 聚水潭原作业范围',
-                                 action, partial(open_jst, host, keys, slot), notice=slot in ('original', 'submit')))
+                                 action, partial(open_jst, host, keys, slot), notice=slot in ('original', 'submit'),
+                                 search_values=(*keys, *search_orders(h for h in owners if (h['oid'], h['warehouse']) in refs))))
 
     occupied = set()
     for job, scopes in ax_decisions(ax, owners):
@@ -249,7 +279,8 @@ def project(console):
                 scope += f" · 采购金额 ¥{scopes['ready_amount']:,.2f}"
             rows.append(Decision(('ax', job['id'], state, identity), title, scope, action,
                                  partial(host.aoxiang_workflows.open_queue, job['id'], guided=state == 'ready'),
-                                 category, notice=state == 'ready'))
+                                 category, notice=state == 'ready',
+                                 search_values=search_orders((i.get('head') or i.get('basis') or {} for i in items))))
 
     by_key = lambda h: (h['oid'], h['warehouse'])
     add_orders('return', groups.get('return', ()), '门店回传待核对', '核对门店回传', 'return')
@@ -286,7 +317,7 @@ def project(console):
     for item in host.production_tasks.items:
         if item.state in ACTIVE:
             rows.append(Decision(('work', item.id), item.title, ' · '.join(filter(None, (item.scope, item.message))),
-                                 '查看原作业', item.route, working))
+                                 '查看原作业', item.route, outside if item.state == 'WAITING' else working))
         elif item.state in ('FAILED','PARTIAL') and item.recover:
             rows.append(Decision(('retry', item.key or item.id), item.title + '需处理', item.message,
                                  '处理原作业', item.recover))

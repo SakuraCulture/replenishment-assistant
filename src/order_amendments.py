@@ -172,7 +172,9 @@ def prepare(path, head, stage, expected, changes, operator, reason, evidence=Non
         plan['digest'] = store.fingerprint(plan['payload'])
         plan['changed'] = True
         plan.pop('source_evidence', None)
-    return {'changes': differences, 'write': {'plans': [plan], 'files': files}}
+    from payment_correction import collect
+    return {'changes': differences, 'write': {'plans': [plan], 'files': files},
+            'payment_effects': collect(path, [plan], cancel)}
 
 
 def validate(db, plan):

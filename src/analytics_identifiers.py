@@ -81,10 +81,11 @@ def external(path, heads, cancel=None, *, tracking=False, quantity=False):
         accepted=(" OR COALESCE(json_extract(c.payload,'$.receipt.taskId'),"
                   "json_extract(c.payload,'$.taskId')) IS NOT NULL") if tracking else ''
         confirmed_qty = "json_extract(c.payload,'$.intent.totalQuantity')" if quantity else 'NULL'
+        confirmed_amount = "json_extract(c.payload,'$.intent.totalAmount')" if quantity else 'NULL'
         query=("SELECT c.id,c.state,c.platform_order,json_extract(c.payload,'$.intent.basis'),json_extract(c.payload,'$.binding'),"+
-               receipt_columns+','+confirmed_qty+" FROM purchase_creates c"+join+" WHERE (c.platform_order IS NOT NULL"+accepted+
+               receipt_columns+','+confirmed_qty+','+confirmed_amount+" FROM purchase_creates c"+join+" WHERE (c.platform_order IS NOT NULL"+accepted+
                ") AND json_extract(c.payload,'$.intent.basis.number') IN (SELECT value FROM json_each(?)) ORDER BY c.rowid")
-        for id,state,number,raw_basis,raw_binding,receipt_state,receipt_status,observed_at,confirmed in db.execute(query,(json.dumps(list(lookup)),)):
+        for id,state,number,raw_basis,raw_binding,receipt_state,receipt_status,observed_at,confirmed,amount in db.execute(query,(json.dumps(list(lookup)),)):
             checkpoint(cancel); basis=json.loads(raw_basis or '{}')
             head=lookup.get(basis.get('number'))
             if not head:continue
@@ -102,7 +103,8 @@ def external(path, heads, cancel=None, *, tracking=False, quantity=False):
                 'payment_version':basis.get('paymentVersion'),'payment_digest':basis.get('paymentDigest'),
                 'proof':digest(binding)})
             if tracking:result[head['number']][-1].update(observed_at=observed_at,receipt_state=receipt_state)
-            if quantity and state == 'BOUND' and status != '已作废':result[head['number']][-1]['quantity'] = confirmed
+            if quantity and state == 'BOUND' and status != '已作废':
+                result[head['number']][-1].update(quantity=confirmed, amount=amount)
     return result
 
 

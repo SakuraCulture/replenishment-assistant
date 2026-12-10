@@ -303,6 +303,16 @@ class FollowUp(TestCase):
                     job = case.workflow.receipt([record])
                     case.workflow.observe_schedule(pid, case.ax.observations[pid])
                     old = lifecycle.history(case.path, h, 'payment')[0]
+                    from lifecycle_facts import current
+                    from payment_correction import collect, LINKED
+                    with closing(wr.read_connection(case.path)) as db:
+                        proposed = current(db, h, 'payment')
+                    proposed['payload']['rows'][0]['amount'] = str(Decimal(package['intent']['totalAmount']) + Decimal('1.23'))
+                    change, = collect(case.path, [{**proposed, 'head': h, 'stage': 'payment', 'changed': True, 'expected': 1}])
+                    self.assertTrue(change['linked'])
+                    self.assertIn(record['binding']['orderId'], change['values'][3])
+                    self.assertIn('¥1.23', change['values'][6])
+                    self.assertEqual(change['values'][-1], LINKED)
                     new, = case.manual(wh, 'payment', QUANTITY[wh],
                                        Decimal(package['intent']['totalAmount'])+Decimal('1.23'), include_zero=False)
                     self.assertEqual(new['version'], 2)

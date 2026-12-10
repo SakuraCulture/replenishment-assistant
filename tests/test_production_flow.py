@@ -20,6 +20,20 @@ class ProductionScopeTests(unittest.TestCase):
                 later = read(None, None, request, defer_page=True, projection=[{**first, **changed}, second])
                 self.assertEqual(later['records'], [])
 
+    def test_revised_demand_replaces_outdated_submit_with_allocation(self):
+        from business_decisions import jst_decisions
+        from business_flow import home_projection
+
+        head = {'oid':'order', 'warehouse':'河北仓', 'gid':'original-allocation', 'next':'payment',
+                'health':{'operations':True}, 'flow_version':2, 'generation_current':False}
+        backend = {'ref':('order','河北仓'), 'gid':'original-allocation', 'stage':'PREVIEWED', 'internal':None}
+        self.assertEqual(jst_decisions([backend],[head]), [])
+        self.assertEqual(home_projection([head],[])['production']['allocation'],[head])
+        live = {**head,'generation_current':True}
+        self.assertEqual(jst_decisions([backend],[live]), [('submit',backend)])
+        uncertain = {**backend,'stage':'IMPORT_UNKNOWN'}
+        self.assertEqual(jst_decisions([uncertain],[head]), [('original',uncertain)])
+
     def test_only_verified_store_sources_can_prove_unchanged_inputs(self):
         loaded = {'intake': {'hashes': {'shared': 'sha-shared', 'two': 'sha-two'},
                              'files': [{'path': 'shared', 'verified_stores': {'A': {}, 'B': {}}},

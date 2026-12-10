@@ -81,15 +81,16 @@ def project(path, cache, request, cancel=None, progress=lambda _:None, *, metric
         for r in records:
             checkpoint(cancel);key=(r['oid'],r['warehouse']);g=current.get(key)
             r.update(gid=g[0] if g else None,locked=key in locks,generation_summary=g[1]['summary'] if g else None)
-            if g and request.get('_fulfillment'):
-                earlier = 'operations' if r['flow_version'] == 2 else 'return'
-                token = base['_basis_tokens'][r['oid'], r['warehouse']][earlier]
-                if token and token == g[1]['return'] and r['revision'] == g[1]['revision'] and r['health'].get(earlier):
-                    summary = g[1]['summary']
-                    r['fulfilment_facts']['allocation'] = {
-                        'skus': summary.get('positive'), 'quantity': summary.get('quantity'),
-                        'value': summary.get('amount'), 'unpriced': summary.get('issues'), 'saved': g[1].get('saved'),
-                    }
+            earlier = 'operations' if r['flow_version'] == 2 else 'return'
+            token = base['_basis_tokens'][key][earlier]
+            r['generation_current'] = bool(g and token and token == g[1]['return']
+                                           and r['revision'] == g[1]['revision'] and r['health'].get(earlier))
+            if r['generation_current'] and request.get('_fulfillment'):
+                summary = g[1]['summary']
+                r['fulfilment_facts']['allocation'] = {
+                    'skus': summary.get('positive'), 'quantity': summary.get('quantity'),
+                    'value': summary.get('amount'), 'unpriced': summary.get('issues'), 'saved': g[1].get('saved'),
+                }
             if r['status']=='已收齐':r.update(status='已结束',next=None)
             elif r['next']=='payment':
                 r.update(status='待付款',next='payment')

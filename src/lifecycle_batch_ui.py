@@ -406,6 +406,8 @@ class BatchImport(QDialog):
             self.review.layout().insertWidget(0,label(f"本批拟保存 {total} 份；仅留存待核 {pending} 份；未纳入 {len(omitted)} 项。"+('\n未纳入：'+'；'.join(omitted) if omitted else ''),'section'))
             from operations_rework import show_review
             show_review(self, self.review, self.plan)
+            from payment_correction import present
+            present(self, self.review, self.plan.get('payment_effects'), self.host)
             for b in self.review.findChildren(QPushButton):
                 if b.text()=='取消':b.setText('返回文件范围');b.clicked.disconnect();b.clicked.connect(lambda:self.pages.setCurrentIndex(0))
             self.pages.addWidget(self.review);self.pages.setCurrentWidget(self.review)

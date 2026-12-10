@@ -209,7 +209,8 @@ class LifecycleWidget(QWidget):
             QMessageBox.information(self,'手动更正','请勾选一张仓单。')
             return
         from order_amendments_ui import open_editor
-        if open_editor(self,self.host,selected[0],self.stage):self.query(keep_page=True)
+        if receipt := open_editor(self,self.host,selected[0],self.stage):
+            self.imported(receipt)
 
     def recover_operation(self, *, heads=None):
         from lifecycle_recovery_ui import show
@@ -240,12 +241,32 @@ class LifecycleWidget(QWidget):
         self._review_platform_payment(list(self.checked.values()))
 
     def review_cancelled_payment(self):
+        from contextlib import closing
+        from jst_auto_order_store import read as original_record
+        from jst_auto_order_ui import open_background_orders
+        from jst_cancellation import read as cancelled_case
         from jst_cancellation_ui import review
+        from payment_evidence import same_head
         heads = list(self.checked.values())
         if len(heads) != 1:
-            QMessageBox.information(self,'选择原仓单','请勾选一张原单已取消的仓单核对付款。')
+            QMessageBox.information(self,'选择原仓单','请勾选一张原单或付款待重核的仓单。')
             return
-        if review(self,self.host,heads[0]):
+        head, = heads
+        try:
+            with closing(wr.read_connection(self.host.work_repository.path, timeout=.15)) as db:
+                db.execute('BEGIN')
+                case = cancelled_case(db, head)
+                if case and case.get('legacy'):
+                    original = original_record(db, case['online'])
+                    if not original or not same_head(head, original['payload']['head']):
+                        raise wr.Conflict('原任务身份需复核。请在单据历史按原线上单号查询。')
+        except Exception as error:
+            warn(self, error)
+            return
+        if case and case.get('legacy'):
+            open_background_orders(self, self.host, (case['online'],))
+            return
+        if review(self,self.host,head):
             self.query(keep_page=True)
 
     def _review_platform_payment(self,heads):

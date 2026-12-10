@@ -143,7 +143,9 @@ class Console(QScrollArea):
         self.refresh_btn.setAccessibleName('刷新首页数据和待办')
         self.resume_btn = button('继续已保存草稿', host.resume_today)
         self.start_btn = button('开始日常补货', self.open_daily, True)
-        actions = ResponsiveGrid([self.refresh_btn, self.resume_btn, self.start_btn], 3, 124)
+        from production_readiness_ui import open_readiness
+        self.readiness_btn = button('生产就绪检查', lambda: open_readiness(host))
+        actions = ResponsiveGrid([self.readiness_btn, self.refresh_btn, self.resume_btn, self.start_btn], 4, 114)
         layout.addWidget(ResponsiveGrid([title, actions], 2, 354, spacing=15))
 
         from business_decision_ui import Board

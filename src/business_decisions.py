@@ -17,6 +17,7 @@ class Decision:
     route: object
     category: str = '需要我处理'
     notice: bool = False
+    search_values: tuple = ()
 
 
 CATEGORIES = ('需要我处理', '系统处理中', '等待外部', '已完成')
@@ -66,6 +67,8 @@ def jst_decisions(records, heads):
             # Superseded local previews are replaced through the new allocation.
             continue
         elif stage == 'PREVIEWED' and not record['internal']:
+            if not head.get('generation_current', True):
+                continue
             slot = 'submit'
         elif stage in ('REVIEW', 'IMPORT_FAILED', 'MANUAL_HANDOFF'):
             slot = 'review'
@@ -101,7 +104,8 @@ def ax_decisions(jobs, heads):
             if job['kind'] == 'prepare' and state == 'PREPARED' and item.get('package') and job['state'] not in ACTIVE:
                 payment = (active.get('platform_tracking') or {}).get('payment_basis')
                 expected = item.get('expected_payment')
-                if expected and payment is not None and tuple(payment) != (expected.get('version'), expected.get('digest')):
+                if expected and (not active.get('health', {}).get('payment')
+                                 or tuple(payment or ()) != (expected.get('version'), expected.get('digest'))):
                     groups['review'].append(item)
                 else:
                     groups['ready'].append(item)

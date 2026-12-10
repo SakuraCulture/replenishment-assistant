@@ -324,10 +324,15 @@ class QueueDialog(QDialog):
             selection.addWidget(widget)
         selection.addStretch()
         v.addLayout(selection)
-        self.table = QTableWidget(0, 9)
+        self.table = QTableWidget(0, 13)
         self.table.setHorizontalHeaderLabels(['选择', '门店', '仓', '补货单号', '本项状态',
-                                              '数量 / 采购金额 / 原付款 / 差额', '平台采购单', '提示', '单项操作'])
+                                               '数量', '平台采购单', '提示', '单项操作',
+                                               '采购金额', '金额差额', '款数', '原付款金额'])
         header = self.table.horizontalHeader()
+        for visual, logical in enumerate((0,1,2,11,5,9,10,4,8,12,3,6,7)):
+            header.moveSection(header.visualIndex(logical), visual)
+        for column,width in enumerate((52,155,66,178,145,68,126,225,150,104,94,55,104)):
+            self.table.setColumnWidth(column,width)
         header.setSectionsClickable(True)
         header.sectionClicked.connect(self.toggle_batch_header)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -350,6 +355,14 @@ class QueueDialog(QDialog):
         row = QHBoxLayout()
         row.addWidget(button('查看 / 配置本批收货同步', self.open_receipts))
         row.addWidget(button('关闭（已排队作业继续）', self.accept))
+        evidence = button('平台标识及依据', lambda: None)
+        evidence.setCheckable(True)
+        def toggle_evidence(enabled):
+            for column in (12,3,6,7):
+                self.table.setColumnHidden(column, not enabled)
+        evidence.toggled.connect(toggle_evidence)
+        toggle_evidence(False)
+        row.addWidget(evidence)
         self.retry_btn=button('重跑全部失败项',self.retry_all);row.addWidget(self.retry_btn)
         self.new_batch_btn=button('结束本批并新建',self.finish_new);row.addWidget(self.new_batch_btn)
         self.end_local_btn=button('结束所选本地准备',self.end_local);row.addWidget(self.end_local_btn)
@@ -418,6 +431,8 @@ class QueueDialog(QDialog):
         positions = self.checked_uploads()
         available = self.upload_available and not self.authorizing
         self.upload_btn.setEnabled(bool(available and positions))
+        self.upload_btn.setToolTip('确认后登记当前勾选范围并创建待提交采购单。' if available and positions else
+                                     '等待原作业就绪，或勾选通过核对且未授权的采购预览。')
         self.authorization.setVisible(bool(self.current and self.current['kind'] == 'prepare'))
         if not self.current or self.current['kind'] != 'prepare':
             return
@@ -425,9 +440,10 @@ class QueueDialog(QDialog):
         amount = sum((Decimal(i.get('amount') or 0) for i in items), Decimal(0))
         payment = sum((Decimal(i.get('payment_amount', i.get('amount')) or 0) for i in items), Decimal(0))
         quantity = sum((Decimal(i.get('quantity') or 0) for i in items), Decimal(0))
-        self.authorization.setText(f'本次可确认 {len(items)} 张 · 数量 {quantity:,.0f} · 原付款 ¥{payment:,.2f} · '
-                                   f'采购 ¥{amount:,.2f} · 舍入差额 ¥{amount-payment:+,.2f}\n'
-                                   '确认后只创建为待提交采购单。已授权、待核和未勾选仓单不进入本次范围。')
+        originals = sum(bool(i.get('order_id') or i.get('key') in self.authorized_keys) for i in self.current['items'])
+        pending = sum(i['state'] in ('FAILED','REVIEW') for i in self.current['items'])
+        self.authorization.setText(f'可确认 {len(items)} 张 · 已授权或有原单 {originals} 张 · 待核 {pending} 张\n'
+                                   f'数量 {quantity:,f} · 采购 ¥{amount:,.2f} · 原付款 ¥{payment:,.2f} · 舍入差额 ¥{amount-payment:+,.2f}')
 
     def open_receipts(self):
         if not self.current:
@@ -525,11 +541,10 @@ class QueueDialog(QDialog):
                 is_queued=i['item_id'] in job.get('verification_queue', [])
                 if is_queued:state_text='已排入原单核对'
                 if i['key'] in self.authorized_keys:state_text='已确认创建 · 查看原上传批次'
-                amounts = (' / '.join(str(summary.get(k, '—')) for k in ('quantity','amount','payment_amount','rounding_delta'))
-                           if summary else '—')
                 values = [i.get('display_name') or h.get('name') or h.get('store'), h.get('warehouse'), h.get('number'), state_text,
-                          amounts, (i.get('result') or {}).get('binding', {}).get('orderId') or i.get('order_id', '—'),
-                          item_message(i,job['kind'])]
+                          summary.get('quantity', '—'), (i.get('result') or {}).get('binding', {}).get('orderId') or i.get('order_id', '—'),
+                          item_message(i,job['kind']), '', summary.get('amount', '—'), summary.get('rounding_delta', '—'),
+                          summary.get('sku_count', '—'), summary.get('payment_amount', '—')]
                 for c, x in enumerate(values, 1):
                     item = QTableWidgetItem(str(x));item.setToolTip(str(x));self.table.setItem(n, c, item)
                 if job['kind']=='upload' and i['state'] in ('FAILED','REVIEW','ACCEPTED','BOUND') and not i.get('rebuild_to') and not i.get('source_deleted'):
@@ -541,7 +556,6 @@ class QueueDialog(QDialog):
                     b=button('继续核对采购结果' if job['kind']=='upload' else '核对原任务并继续' if i['state']=='REVIEW' else '重跑此任务',lambda checked=False,pos=n:self.retry([pos]))
                     b.setEnabled(job['state']!='CANCELLED');self.table.setCellWidget(n,8,b)
                 else:self.table.removeCellWidget(n,8)
-            for c, width in enumerate((48, 132, 65, 178, 171, 217, 126, 220, 150)):self.table.setColumnWidth(c, width)
             blocker.unblock()
             self.detail_controls()
             self.check_controls()

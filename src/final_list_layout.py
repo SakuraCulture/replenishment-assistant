@@ -28,7 +28,7 @@ VIEWS = {
     '常规补货': (1, 2, 19, 5, 6, 7, 8, 15),
     '库存深度': (1, 2, 20, 5, 6, 21, 22, 8, 12, 15),
     '资金治理': (1, 2, 23, 24, 25, 11, 26, 27),
-    '风险核对': (1, 2, 5, 21, 22, 15, 7, 29, 14, 13),
+    '风险核对': (1, 2, 11, 14, 13, 5, 21, 22, 15, 7, 29),
     '商品经营策略': (1, 2, 31, *range(32,LIMIT_START), *LIMIT_FIELDS),
     '全部字段': tuple(range(len(COLUMN_WIDTHS))),
 }
@@ -318,6 +318,15 @@ def assemble(dialog, delegate):
     body.addLayout(top)
     d.overview = Overview(d)
     body.addWidget(d.overview)
+    from console_layout import ResponsiveGrid
+    d.review_buttons = {}
+    for key, caption in (('business_review', '经营待核'), ('execution_blocked', '执行阻断'),
+                         ('planned_clear', '拟签发正常'), ('edited', '已人工调整'), ('all', '全部商品')):
+        control = button(caption, lambda checked=False, group=key: d.open_review_group(group))
+        control.setObjectName('businessDecisionFilter')
+        control.setAccessibleName(caption)
+        d.review_buttons[key] = control
+    body.addWidget(ResponsiveGrid(list(d.review_buttons.values()), 5, 96))
 
     d.splitter = QSplitter(Qt.Orientation.Horizontal)
     d.splitter.setChildrenCollapsible(False)
@@ -470,6 +479,7 @@ def assemble(dialog, delegate):
     d.preview_btn = button('核对修改与预算', d.preview)
     d.apply_btn = button('应用最终数量', d.apply, True)
     d.apply_btn.setEnabled(False)
+    d.apply_btn.setToolTip('请先核对修改与预算。若有例外，处理后再应用本批最终数量。')
     for widget in (d.draft_btn, d.preview_btn, d.apply_btn):
         commit_buttons.addWidget(widget)
     bottom.addWidget(d.commit_controls)

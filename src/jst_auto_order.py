@@ -734,7 +734,9 @@ def _process(path, browser, order, action, cancel, *, expected_binding=None, inc
         raise Check('请先预览并确认本次原文件')
     from daily_order_rounds import require_jst_dispatch
     with closing(wr.read_connection(path)) as db:
+        db.execute('BEGIN')
         require_jst_dispatch(db,order)
+        _require_plan(db,order['payload'])
     fresh=browser.action('stage_import',order)
     if not _same_order(_preview_for_submit(order,fresh),order['proof']) or not fresh.get('permit'):
         raise Check('平台预览或目标店铺已变化，请重新预览')

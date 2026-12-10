@@ -36,7 +36,7 @@ CHECK, STORE, WAREHOUSE, SKU, NAME, QUANTITY, REASON, RISK = 0, 1, 2, 3, 4, 9, 1
 ROW_FIELDS = {2: 'AU', 3: 'E', 4: 'D', 5: 'K', 6: 'L', 18: 'I', 19: 'J', 23: 'V', 28: 'F', 30: '_category', 31: 'G'}
 STOCK_LIMIT_START = 32 + len(holding_policy.FINAL_COLUMNS)
 LIVE_COLUMNS = frozenset((9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27, len(HEADERS)-2, len(HEADERS)-1))
-LIVE_GROUPS = frozenset(('planned', 'out_unplanned', 'under', 'over', 'high_value', 'pack_over', 'must_gap', 'edited', 'risk',
+LIVE_GROUPS = frozenset(('planned', 'out_unplanned', 'under', 'over', 'high_value', 'pack_over', 'must_gap', 'edited', 'risk', 'planned_clear', 'business_review', 'execution_blocked',
                          'product_holding_covered', 'product_holding_gap', 'product_limit_manual'))
 ROLLUP_KEYS = ('items', 'units', 'coverage_value', 'coverage_daily', 'covered', 'risk')
 
@@ -395,8 +395,18 @@ class FinalFilter(QSortFilterProxyModel):
             flags.add('all')
         if key in model.checked:
             flags.add('checked')
-        if view.risks or key in model.risks:
+        review = bool(view.risks or key in model.risks)
+        blocked = key in model.invalid or bool(model.blocks[i] and model.basis[i].work
+                                               and model.entries[i][1].get('_source') != '地采商品')
+        if review:
             flags.add('risk')
+        if blocked:
+            flags.add('execution_blocked')
+        elif review:
+            if key not in model.confirmed:
+                flags.add('business_review')
+        elif 'planned' in flags:
+            flags.add('planned_clear')
         threshold = self.business.get('high_value_threshold')
         if threshold is not None and view.amount is not None and view.amount > 0 and view.amount >= threshold:
             flags.add('high_value')
@@ -545,6 +555,13 @@ class FinalListDialog(AsyncDialog):
         self.commit_controls.setEnabled(not self.task)
         self.update_state()
 
+    def open_review_group(self, group):
+        self.quick_list.setCurrentItem(self.quick_items[group])
+        if group in ('business_review', 'execution_blocked'):
+            self.column_view.setCurrentText('风险核对')
+        if self.proxy.rowCount():
+            self.table.setCurrentIndex(self.proxy.index(0, NAME))
+
     def quick_changed(self, current, previous):
         if current is None:
             return
@@ -692,6 +709,10 @@ class FinalListDialog(AsyncDialog):
                 detail = insights.GROUP_HELP.get(key)
                 item.setToolTip(0, hint + ('\n' + detail if detail else ''))
                 item.setToolTip(1, hint)
+        for key, control in self.review_buttons.items():
+            caption = '全部商品' if key == 'all' else insights.GROUPS[key]
+            control.setText(f'{caption} {self.quick_counts[key]:,}')
+            control.setToolTip(insights.GROUP_HELP.get(key, caption) + ' · 按当前门店、仓及筛选统计。')
         self.model.changed_keys.clear()
         self.model.revised.clear()
 
@@ -742,6 +763,10 @@ class FinalListDialog(AsyncDialog):
         else:
             text = '可编辑'
         self.state_label.setText(text)
+        self.apply_btn.setToolTip('应用本批最终数量，保存后从审核页签发。' if self.apply_btn.isEnabled()
+                                  else '修正非法数量后重新核对。' if self.model.invalid
+                                  else '请先处理核对结果中的阻断和例外。' if self.prepared is not None
+                                  else '请先核对修改与预算。')
 
     def risk_count(self, stores):
         count = sum(self.model.rollups[s]['risk'] for s in stores)

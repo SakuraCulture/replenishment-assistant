@@ -7,13 +7,15 @@ from lifecycle_stages import TITLES
 def prepare(path, documents, scope, payment_index, source_company, remember,
             progress=lambda _: None, cancel=None):
     """Build the existing plan. Confirmation and commit remain separate."""
+    from payment_correction import collect
+
     if payment_index:
-        return payment_matching.prepare(
-            path, documents, scope, payment_index, source_company, remember, progress, cancel,
-        )
-    from operations_rework import impact
-    plan = lifecycle_batch.prepare(path, documents, scope, progress, cancel)
-    return impact(path, plan, progress, cancel)
+        plan = payment_matching.prepare(path, documents, scope, payment_index, source_company, remember, progress, cancel)
+    else:
+        from operations_rework import impact
+        plan = impact(path, lifecycle_batch.prepare(path, documents, scope, progress, cancel), progress, cancel)
+    effects = collect(path, plan['plans'], cancel)
+    return {**plan, 'payment_effects':effects} if effects else plan
 
 
 def review_scope(plan, documents, excluded):

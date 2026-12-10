@@ -4,7 +4,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (QAbstractScrollArea, QComboBox, QDialog, QFileDialog, QFormLayout,
-    QHBoxLayout, QLineEdit, QMenu, QMessageBox, QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout)
+    QHBoxLayout, QLineEdit, QMenu, QMessageBox, QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout)
 
 from business_ui import grid, run
 from interaction_ui import confirm, review_rows
@@ -288,8 +288,14 @@ class Orders(QDialog):
         self.table.setMinimumSize(0,0)
         self.table.setSizeAdjustPolicy(QAbstractScrollArea.SizeAdjustPolicy.AdjustIgnored)
         self.table.verticalHeader().setDefaultSectionSize(max(27,self.table.fontMetrics().height()+9))
-        for column,width in enumerate((41,132,56,177,110,49,58,90,100,84,188,105,133,125,290)):
+        for column,width in enumerate((50,147,64,177,110,54,68,99,106,91,188,105,135,125,290)):
             self.table.setColumnWidth(column,width)
+        header = self.table.horizontalHeader()
+        for visual, logical in enumerate((0,1,2,5,6,8,9,12,7,3,4,10,11,13,14)):
+            header.moveSection(header.visualIndex(logical), visual)
+        evidence_columns = (3,4,10,11,13,14)
+        for column in evidence_columns:
+            self.table.setColumnHidden(column, True)
         self.table.itemChanged.connect(self.controls)
         pane.addWidget(self.table,1)
 
@@ -300,11 +306,23 @@ class Orders(QDialog):
         summary.addWidget(self.note,1)
         self.details_btn=button('查看作业明细',self.show_details)
         summary.addWidget(self.details_btn)
+        evidence = button('平台标识及依据', lambda: None)
+        evidence.setCheckable(True)
+        def toggle_evidence(enabled):
+            for column in evidence_columns:
+                self.table.setColumnHidden(column, not enabled)
+        evidence.toggled.connect(toggle_evidence)
+        summary.addWidget(evidence)
         pane.addLayout(summary)
 
         self.buttons={'probe':self.more_action('核对平台账号和店铺',lambda:self.perform('probe'))}
         self.export=self.more_action('保存核对用 XLS',self.save_file)
         self.redo_btn=self.more_action('核对取消并重做',self.redo)
+        redo = QToolButton(self)
+        redo.setDefaultAction(self.redo_btn)
+        redo.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        redo.setToolTip('勾选一张原仓单，核实平台已取消后才能登记重做。')
+        summary.addWidget(redo)
         self.batch_redo_btn=self.more_action('批量登记重做',self.batch_redo)
         self.manual_btn=self.more_action('人工处理',self.open_manual)
         self.more_menu.addSeparator()
@@ -500,11 +518,20 @@ class Orders(QDialog):
         for action,count in counts.items():
             self.buttons[action].setEnabled(free and bool(count))
         submit = self.eligible(rows, 'submit')
-        total = sum((self.amount_delta(record) for record in submit if self.amount_delta(record) is not None), Decimal(0))
-        self.authorization.setText(
-            f'本次可提交 {len(submit)} 张 · 已勾选但不提交 {len(rows)-len(submit)} 张 · '
-            f'平台较分配金额差额 ¥{total:+,.2f}。提交后按原线上单号核对。' if submit else
-            '已受理或结果待核的原单可直接核对。完成平台预览后可确认提交。')
+        originals = sum(bool(r['internal']) for r in rows)
+        pending = len(rows) - len(submit) - originals
+        qty = sum((Decimal(str(r.get('quantity') or 0)) for r in submit), Decimal(0))
+        known = [(Decimal(str(r['preview_amount'])), delta) for r in submit
+                 if (delta := self.amount_delta(r)) is not None]
+        amount = sum((a for a, _ in known), Decimal(0))
+        delta = sum((d for _, d in known), Decimal(0))
+        partial = '（部分待核）' if len(known) < len(submit) else ''
+        execution = (f' · 数量 {qty:,f} · 平台金额 ¥{amount:,.2f} · 较分配差额 ¥{delta:+,.2f}{partial}'
+                     if submit else '')
+        self.authorization.setText(f'可提交 {len(submit)} 张 · 有原单 {originals} 张 · 其余待处理 {pending} 张' + execution)
+        self.buttons['submit'].setToolTip('确认后提交勾选范围中的就绪仓单。' if submit else
+                                           '请勾选有效预览。已有原单可直接核对，依据更新时需重做分配。')
+        self.buttons['recover'].setToolTip('沿原平台单号核对。请勾选已有原单或结果待核的仓单。')
         self.more_btn.setEnabled(not self.busy)
         hidden_checked=len(self.selected(visible_only=False))-len(rows)
         hint=f'显示 {self.visible_count}/{len(self.records)} 张 · 已勾选 {len(rows)} 张'

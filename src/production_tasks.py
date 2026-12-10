@@ -183,7 +183,12 @@ class Center(QObject):
 
     def success(self, item, result):
         if item.outcome:
-            item.state, item.message = item.outcome(result)
+            try:
+                item.state, item.message = item.outcome(result)
+            except Exception:
+                import logging
+                logging.exception('后台作业结果摘要生成失败')
+                item.state, item.message = 'REVIEW', '作业已退出，请查看原作业核对已保存的结果'
         else:
             item.state, item.message = 'COMPLETE', '作业已完成，可返回原页面查看'
 
@@ -207,16 +212,16 @@ class Center(QObject):
         item.ended = monotonic()
         item.worker = None
         item.outcome = None
+        self.items = self.items[:100] + [i for i in self.items[100:] if i.worker]
+        self.schedule()
+        if self.closing:
+            QTimer.singleShot(0, self.host, self.host.close)
         from performance_log import background_task
         queued, elapsed = item.elapsed()
         background_task(queued, elapsed, item.state)
         if not self.host.closing:
             self.notice(item.title, item.message)
             self.decisions_changed.emit()
-        self.items = self.items[:100] + [i for i in self.items[100:] if i.worker]
-        self.schedule()
-        if self.closing:
-            QTimer.singleShot(0, self.host, self.host.close)
 
     def stop(self, item):
         if item.can_stop:
