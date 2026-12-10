@@ -77,7 +77,7 @@ def configuration_for_new(client, progress, cancel=None):
     return client.request('configuration')
 
 
-def manifest(job, state_root, *, allow_empty=False, allow_active=False):
+def manifest(job, state_root, *, allow_empty=False, allow_active=False, only=None):
     """Accept only complete validated files in the command's original order, even after interruption."""
     record, command = job.get('record'), job['command']
     if not record or record['state'] in ACTIVE and not allow_active:
@@ -97,6 +97,8 @@ def manifest(job, state_root, *, allow_empty=False, allow_active=False):
             if allow_empty:
                 entry.update(error=entry['error'] or record.get('error'),task_id=item.get('task_id'))
             omitted.append(entry)
+            continue
+        if only is not None and code not in only:
             continue
         result = item['result']
         if (result['warehouse_code'] != code or result['run_id'] != item['run_id'] or

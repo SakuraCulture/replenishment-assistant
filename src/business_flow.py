@@ -38,7 +38,7 @@ def home_projection(records, batches):
     active = next((b for b in batches if b['status'] in ('active', 'paused')
                    and sum(b['counts'].get(s, 0) for s in ('pending', 'failed'))), None)
     return {'groups': groups, 'latest_batch': active, 'total': len(records),
-            'signed': signed, 'unfinished': unfinished, 'production': production}
+            'signed': signed, 'unfinished': unfinished, 'production': production, 'heads': records}
 
 
 def read_home(path, cache, cancel=None, progress=lambda _: None):

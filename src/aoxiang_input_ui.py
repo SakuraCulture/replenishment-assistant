@@ -60,12 +60,12 @@ def adopt(host, value, *, guided=False, merge=False, background=False, on_adopte
             host.sales.refresh()
         flow = getattr(host, 'production', None)
         if flow is not None:
-            flow.calculate_after_check = guided
+            flow.calculate_after_check = guided and not background
             flow.record_acquisition(value)
         if background:
-            if flow is not None and (host.sections.currentIndex()!=1 or host.pages.currentIndex()!=0):
-                flow.calculate_after_check = False
             host.loaded_ok(loaded, stay_current=True)
+            if guided and flow is not None:
+                flow.calc_after_load = tuple(item['warehouse_code'] for item in value['files'])
         else:
             host.loaded_ok(loaded)
         omitted = len(value.get('omitted', ()))

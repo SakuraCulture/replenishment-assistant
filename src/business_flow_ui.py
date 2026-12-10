@@ -105,6 +105,8 @@ class HomeTasks(QFrame):
 
     def invalidate(self):
         self.stale = True
+        if not self.busy:
+            QTimer.singleShot(0, self, self.refresh_if_due)
 
     def refresh(self):
         if self.host.closing or self.busy:
@@ -157,7 +159,7 @@ class HomeTasks(QFrame):
         self.batch_btn.setToolTip(batch.get('label', '') if batch else '暂无未完成分配批次')
         self.note.setText(f"不限业务日期 · 共查 {data['total']:,} 张仓单 · 需重新核对与其他待办可能重叠")
         self.changed.emit()
-        if self.stale and self.isVisible():
+        if self.stale and not self.host.closing:
             QTimer.singleShot(0, self.refresh)
 
     def stop(self):

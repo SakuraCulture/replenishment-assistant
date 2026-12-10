@@ -160,11 +160,15 @@ class Workbench(ParameterUi,BatchWindow):
                 p=self.preset_for(s);p['config']['exception']=self.exception.isChecked();self.store_presets[s]=p;self.refresh_parameter_label(s)
         super().mark_dirty(*args)
     def task_changed(self,*args):super().task_changed(*args);self.touch()
-    def start_calculation(self,codes=None,*,retry=False):
+    def start_calculation(self,codes=None,*,retry=False,background=False):
         if self.readonly:return
         if self._mapping_error:
-            QMessageBox.warning(self,'请先统一分类映射',self._mapping_error);return
-        super().start_calculation(codes,retry=retry);self.touch()
+            if background:
+                self.status.setText('请先统一分类映射：'+self._mapping_error)
+            else:
+                QMessageBox.warning(self,'请先统一分类映射',self._mapping_error)
+            return
+        super().start_calculation(codes,retry=retry,background=background);self.touch()
     def snapshot(self):
         loaded=None
         if self.loaded:

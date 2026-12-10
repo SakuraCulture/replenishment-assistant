@@ -267,9 +267,12 @@ def acquisitions(folder):
 
 
 def read_sections(path, folder, ax_path):
+    from business_decisions import policy_revision_drafts, read_platform
+
     readers = {'stockout': lambda: stockout_snapshot(folder), 'special': lambda: special_plans(path),
                'ax': lambda: read_ax(ax_path), 'reports': lambda: report_runs(folder),
-               'stockout_runs': lambda: stockout_runs(folder), 'fetch': lambda:acquisitions(folder)}
+               'stockout_runs': lambda: stockout_runs(folder), 'fetch': lambda:acquisitions(folder),
+               'platform': lambda: read_platform(path, ax_path), 'policy_drafts': lambda: policy_revision_drafts(path)}
     values, errors = {}, {}
     for key, read in readers.items():
         try:

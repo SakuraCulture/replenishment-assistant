@@ -394,7 +394,7 @@ class BatchWindow(WarehouseUi,SessionWindow):
         self._calculation_scope = object()
         self._calculation_prepared = set()
         self.__dict__.pop('_calculation_profile',None)
-    def start_calculation(self,codes=None,*,retry=False):
+    def start_calculation(self,codes=None,*,retry=False,background=False):
         if self.worker or self.input_dirty or not self.loaded:return
         codes=self.selected_codes() if codes is None or isinstance(codes,bool) else codes
         reuse=retry and getattr(self,'_calculation_input',None) is not None and '_calculation_profile' in self.__dict__
@@ -444,7 +444,9 @@ class BatchWindow(WarehouseUi,SessionWindow):
         worker.deletion_generations={s:getattr(self,'deletion_generations',{}).get(s,0) for s in jobs}
         worker.warehouse_deletion_generations={s:getattr(self,'warehouse_deletion_generations',{}).get(s,{}) for s in jobs}
         worker.changed.connect(self.task_changed);worker.failed.connect(self.batch_failed);worker.finished.connect(self.job_finished)
-        self.pages.setCurrentIndex(2);self.refresh_tables();self.update_controls()
+        if not background:
+            self.pages.setCurrentIndex(2)
+        self.refresh_tables();self.update_controls()
         center = getattr(self,'production_tasks',None)
         if center:
             scope, store_codes = self._calculation_scope, tuple(jobs)

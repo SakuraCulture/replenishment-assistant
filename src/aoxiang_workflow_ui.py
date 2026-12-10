@@ -300,6 +300,9 @@ class QueueDialog(QDialog):
         super().__init__(parent)
         self.manager, self.id, self.current = manager, id, None
         self.inherited_preview = id if guided else None
+        self.authorizing = False
+        self.authorized_keys = set()
+        self.upload_available = False
         self.setWindowTitle('翱象批次作业 · 按门店和仓查看')
         self.resize(1160, 720)
         v = QVBoxLayout(self)
@@ -310,6 +313,9 @@ class QueueDialog(QDialog):
         self.summary = label('')
         self.summary.setWordWrap(True)
         v.addWidget(self.summary)
+        self.authorization = label('', 'muted')
+        self.authorization.setWordWrap(True)
+        v.addWidget(self.authorization)
         selection = QHBoxLayout()
         self.select_all_btn = button('勾选本批可选项', lambda: self.set_batch_checks(True))
         self.clear_checks_btn = button('清空勾选', lambda: self.set_batch_checks(False))
@@ -318,9 +324,9 @@ class QueueDialog(QDialog):
             selection.addWidget(widget)
         selection.addStretch()
         v.addLayout(selection)
-        self.table = QTableWidget(0, 8)
-        self.table.setHorizontalHeaderLabels(['选择', '门店', '仓', '补货单号', '本项状态', '款数 / 采购金额', '平台采购单', '提示'])
-        self.table.setColumnCount(9);self.table.setHorizontalHeaderItem(8,QTableWidgetItem('单项操作'))
+        self.table = QTableWidget(0, 9)
+        self.table.setHorizontalHeaderLabels(['选择', '门店', '仓', '补货单号', '本项状态',
+                                              '数量 / 采购金额 / 原付款 / 差额', '平台采购单', '提示', '单项操作'])
         header = self.table.horizontalHeader()
         header.setSectionsClickable(True)
         header.sectionClicked.connect(self.toggle_batch_header)
@@ -333,7 +339,7 @@ class QueueDialog(QDialog):
         self.reason_btn=button('查看原因与下一步', self.failure_reason);row.addWidget(self.reason_btn)
         self.manual_btn=button('人工处理',self.manual_purchase);row.addWidget(self.manual_btn)
         self.table.itemSelectionChanged.connect(self.detail_controls)
-        self.upload_btn = button('确认上传勾选的采购预览', self.upload, True)
+        self.upload_btn = button('确认创建待提交采购单', self.upload, True)
         self.resume_btn = button('继续本批原未完任务', self.resume)
         self.recover_btn = button('恢复并继续原任务',self.recover_original)
         self.selected_btn = button('仅执行勾选项', self.execute_selected)
@@ -396,6 +402,32 @@ class QueueDialog(QDialog):
         header = self.table.horizontalHeaderItem(0)
         header.setText('全选' if selected < available else '清空' if selected else '选择')
         header.setToolTip('点击勾选本批所有可选项，包含滚动区域之外的订单；全选后再次点击清空。')
+        self.update_authorization()
+
+    def is_upload_ready(self, item):
+        return (item['state'] == 'PREPARED' and item.get('package') and not item.get('rebuild_to')
+                and not item.get('source_deleted') and item['key'] not in self.authorized_keys)
+
+    def checked_uploads(self):
+        if not self.current or self.current['kind'] != 'prepare':
+            return []
+        return [row for row, item in enumerate(self.current['items']) if self.is_upload_ready(item)
+                and self.table.item(row, 0) and self.table.item(row, 0).checkState() == Qt.CheckState.Checked]
+
+    def update_authorization(self):
+        positions = self.checked_uploads()
+        available = self.upload_available and not self.authorizing
+        self.upload_btn.setEnabled(bool(available and positions))
+        self.authorization.setVisible(bool(self.current and self.current['kind'] == 'prepare'))
+        if not self.current or self.current['kind'] != 'prepare':
+            return
+        items = [self.current['items'][n].get('summary') or {} for n in positions]
+        amount = sum((Decimal(i.get('amount') or 0) for i in items), Decimal(0))
+        payment = sum((Decimal(i.get('payment_amount', i.get('amount')) or 0) for i in items), Decimal(0))
+        quantity = sum((Decimal(i.get('quantity') or 0) for i in items), Decimal(0))
+        self.authorization.setText(f'本次可确认 {len(items)} 张 · 数量 {quantity:,.0f} · 原付款 ¥{payment:,.2f} · '
+                                   f'采购 ¥{amount:,.2f} · 舍入差额 ¥{amount-payment:+,.2f}\n'
+                                   '确认后只创建为待提交采购单。已授权、待核和未勾选仓单不进入本次范围。')
 
     def open_receipts(self):
         if not self.current:
@@ -422,6 +454,8 @@ class QueueDialog(QDialog):
                 self.jobs.setCurrentIndex(self.jobs.findData(selected))
             self.id = selected
             job = next((j for j in jobs if j['id'] == selected), None)
+            old_authorized = self.authorized_keys
+            self.authorized_keys = self.manager.store.authorized_keys(selected) if job and job['kind'] == 'prepare' else set()
             active = bool(self.manager.worker and self.manager.worker.job['id'] == selected)
             self.note.setText(self.manager.message)
             self.stop_btn.setEnabled(active)
@@ -436,7 +470,10 @@ class QueueDialog(QDialog):
             self.selected_btn.setEnabled(bool(job and job['state'] not in ('RUNNING','CANCELLED') and not active and any(i['state'] in ('PENDING','FAILED','REVIEW') for i in job['items'])))
             self.delete_local_btn.setEnabled(bool(job and not active and any(local_preparation(i,job['kind']) for i in job['items'])))
             self.cancel_btn.setEnabled(bool(job and job['state'] in ('QUEUED', 'PAUSED', 'YIELDED', 'FAILED')) and not active)
-            self.upload_btn.setEnabled(bool(job and job['kind'] == 'prepare' and not active and (job['state'] in ('READY', 'COMPLETED_WITH_ERRORS', 'CANCELLED') or (job['state']=='PAUSED' and 'dispatch_keys' in job and not any(i['key'] in job['dispatch_keys'] and i['state'] not in DONE_ITEM for i in job['items']))) and any(i['state']=='PREPARED' for i in job['items'])))
+            self.upload_available = bool(job and job['kind'] == 'prepare' and not active and
+                (job['state'] in ('READY', 'COMPLETED_WITH_ERRORS', 'CANCELLED') or
+                 job['state']=='PAUSED' and 'dispatch_keys' in job and not any(
+                     i['key'] in job['dispatch_keys'] and i['state'] not in DONE_ITEM for i in job['items'])))
             self.end_local_btn.setEnabled(bool(job and not active and any(can_end_local(job,i) for i in job['items'])))
             self.rebuild_btn.setEnabled(bool(job and job['kind'] in ('prepare','upload') and job['state']!='RUNNING' and not self.manager.worker))
             if not job:
@@ -448,12 +485,14 @@ class QueueDialog(QDialog):
             done = sum(i['state'] in DONE_ITEM for i in job['items'])
             self.bar.setRange(0, len(job['items']));self.bar.setValue(done)
             self.bar.setFormat(f'已检查 {done} / {len(job["items"])} 单 · 就绪/成功 {counts(job)["success"]} 单')
-            self.summary.setText(task_summary(job) + '\n停止、结束只影响本地后续动作；已经上传的采购单不会撤销。')
-            if self.current and self.current['sequence'] == job['sequence']:
+            self.summary.setText(task_summary(job))
+            if (self.current and self.current['id'] == job['id'] and self.current['sequence'] == job['sequence']
+                    and old_authorized == self.authorized_keys):
+                self.update_authorization()
                 return
             checked = {self.current['items'][i]['key'] for i in range(self.table.rowCount()) if self.current and i<len(self.current['items']) and getattr(self,'rendered_id',None)==job['id'] and self.table.item(i, 0) and self.table.item(i, 0).checkState() == Qt.CheckState.Checked}
             if self.inherited_preview == job['id'] and job['kind'] == 'prepare':
-                checked.update(i['key'] for i in job['items'] if i['state'] == 'PREPARED')
+                checked.update(i['key'] for i in job['items'] if self.is_upload_ready(i))
             self.rendered_id=job['id']
             self.current = job
             blocker = QSignalBlocker(self.table)
@@ -467,6 +506,8 @@ class QueueDialog(QDialog):
                 h = i.get('head') or i.get('basis') or {}
                 selectable = (i['state'] in ('PREPARED','PENDING','FAILED','REVIEW','BOUND','ACCEPTED','VOIDED')
                               or i.get('rebuild_to') or local_preparation(i,job['kind']))
+                if i['key'] in self.authorized_keys:
+                    selectable = False
                 check = QTableWidgetItem()
                 check.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable if selectable else Qt.ItemFlag.ItemIsEnabled)
                 check.setCheckState(Qt.CheckState.Checked if selectable and i['key'] in checked else Qt.CheckState.Unchecked)
@@ -483,8 +524,11 @@ class QueueDialog(QDialog):
                 elif not i.get('ended_locally') and local_preparation(i,job['kind']) and (i.get('error') or {}).get('code')=='PURCHASE_ALREADY_RESERVED':state_text='重复本地预览，可结束'
                 is_queued=i['item_id'] in job.get('verification_queue', [])
                 if is_queued:state_text='已排入原单核对'
+                if i['key'] in self.authorized_keys:state_text='已确认创建 · 查看原上传批次'
+                amounts = (' / '.join(str(summary.get(k, '—')) for k in ('quantity','amount','payment_amount','rounding_delta'))
+                           if summary else '—')
                 values = [i.get('display_name') or h.get('name') or h.get('store'), h.get('warehouse'), h.get('number'), state_text,
-                          f"{summary.get('sku_count', '—')} / {summary.get('amount', '—')}", (i.get('result') or {}).get('binding', {}).get('orderId') or i.get('order_id', '—'),
+                          amounts, (i.get('result') or {}).get('binding', {}).get('orderId') or i.get('order_id', '—'),
                           item_message(i,job['kind'])]
                 for c, x in enumerate(values, 1):
                     item = QTableWidgetItem(str(x));item.setToolTip(str(x));self.table.setItem(n, c, item)
@@ -497,7 +541,7 @@ class QueueDialog(QDialog):
                     b=button('继续核对采购结果' if job['kind']=='upload' else '核对原任务并继续' if i['state']=='REVIEW' else '重跑此任务',lambda checked=False,pos=n:self.retry([pos]))
                     b.setEnabled(job['state']!='CANCELLED');self.table.setCellWidget(n,8,b)
                 else:self.table.removeCellWidget(n,8)
-            for c, width in enumerate((50, 140, 70, 235, 160, 120, 170, 280, 175)):self.table.setColumnWidth(c, width)
+            for c, width in enumerate((48, 132, 65, 178, 171, 217, 126, 220, 150)):self.table.setColumnWidth(c, width)
             blocker.unblock()
             self.detail_controls()
             self.check_controls()
@@ -583,25 +627,46 @@ class QueueDialog(QDialog):
         except Exception as exc:QMessageBox.warning(self, '未打开采购明细', str(exc))
 
     def upload(self):
-        if not self.current:return
+        if not self.current or not self.upload_available or self.authorizing:
+            return
         prepared_id, expected_sequence = self.current['id'], self.current['sequence']
-        positions = [i for i in range(self.table.rowCount()) if self.table.item(i, 0).checkState() == Qt.CheckState.Checked and self.current['items'][i]['state'] == 'PREPARED']
-        if any(self.table.item(i,0).checkState()==Qt.CheckState.Checked and self.current['items'][i]['state']!='PREPARED' for i in range(self.table.rowCount())):
-            QMessageBox.information(self,'选择就绪预览','所选含未就绪任务；请只勾选成功的采购预览再上传。');return
+        positions = self.checked_uploads()
         if not positions:
-            QMessageBox.information(self, '先选择范围', '请勾选要上传的成功采购预览。');return
-        items = [self.current['items'][i] for i in positions]
-        amount = sum((Decimal(i['summary']['amount']) for i in items), Decimal(0))
-        names = '\n'.join(i['head']['name'] + ' · ' + i['head']['warehouse'] + ' · ' + i['head']['number'] for i in items[:12])
-        if len(items) > 12: names += f'\n其余 {len(items)-12} 单见已勾选列表。'
-        payment_amount = sum((Decimal(i['summary'].get('payment_amount', i['summary']['amount'])) for i in items), Decimal(0))
-        text = f'将上传勾选的 {len(items)} 张采购单，原付款金额 {payment_amount} 元，采购金额 {amount} 元，舍入差额 {amount-payment_amount} 元。\n{names}\n\n单价四舍五入到两位，原付款记录不变。仅创建为待提交，不自动提交或审核；未勾选及失败项不会上传。'
-        if QMessageBox.question(self, '确认批量上传采购', text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:return
+            return
+
+        def queued(job):
+            self.manager.tick()
+            if self.id == prepared_id:
+                self.id = job['id']
+                self.current = None
+                self.refresh()
+
+        def finished(_):
+            self.authorizing = False
+            self.check_controls()
+            if not self.isVisible():
+                self.accept()
+
         try:
             self.manager.ensure_owner()
-            job = self.manager.store.upload(prepared_id, positions, expected_sequence)
-            self.id = job['id'];self.current = None;self.manager.tick();self.refresh()
-        except Exception as exc:QMessageBox.warning(self, '未开始上传', str(exc))
+            args = (prepared_id, positions, expected_sequence)
+            if center := getattr(self.manager.host, 'production_tasks', None):
+                def authorize(batch_id, selected, sequence, progress, cancel):
+                    from runtime_support import checkpoint
+                    checkpoint(cancel)
+                    return self.manager.store.upload(batch_id, selected, sequence)
+
+                self.authorizing = True
+                self.update_authorization()
+                item = center.submit(authorize, args, '核对采购授权并登记上传', scope=f'{len(positions)} 张仓单',
+                                     success=queued, failed=lambda text: self.note.setText('未开始上传 · '+text),
+                                     finished=finished, route=lambda: self.manager.open_queue(prepared_id), cancellable=False)
+                if item is None:
+                    finished(None)
+            else:
+                queued(self.manager.store.upload(*args))
+        except Exception as exc:
+            self.note.setText('未开始上传 · '+str(exc))
 
     def rebuild_selected(self):
         if not self.current:return
@@ -695,7 +760,12 @@ class QueueDialog(QDialog):
         try:self.manager.ensure_owner();self.manager.store.cancel_queued(self.id);self.refresh()
         except Exception as exc:QMessageBox.warning(self, '未取消', str(exc))
 
-    def done(self, result):self.timer.stop();super().done(result)
+    def done(self, result):
+        if self.authorizing:
+            self.hide()
+        else:
+            self.timer.stop()
+            super().done(result)
 
 
 class ReceiptSelection(ComponentDialog):
@@ -907,24 +977,44 @@ def queue_preview_after_payment(host, heads):
         values = list({(h['oid'],h['warehouse']):h for h in (resolve_head(path,x) for x in heads)}.values())
         rows = inspect_scope(path, manager.store.folder, values, progress=progress, cancel=cancel)
         ready = [{**r['head'], 'preview_payment':r['payment']} for r in rows if r['state']=='ready']
-        job = enqueue(manager.store, ready, progress=progress, cancel=cancel) if (
-            0 < len(ready)==len(rows)<=MAX_ORDERS and len(groups(path,ready))==1) else None
-        return {'rows': rows, 'job':job}
+        jobs = []
+        count = 0
+        if len(values) <= MAX_ORDERS and len(groups(path, values)) == 1:
+            if ready:
+                jobs.append(enqueue(manager.store, ready, progress=progress, cancel=cancel))
+                count += len(ready)
+            for row in rows:
+                if row['state'] == 'original' and row.get('batch') and row['head'].get('preview_payment'):
+                    updated = replace_unsubmitted_preview(path, manager.store, row, cancel)
+                    if updated:
+                        jobs.append(updated)
+                        count += 1
+        return {'rows': rows, 'jobs':jobs, 'ready':count}
 
     def route():
-        if job := original.get('job'):
-            manager.open_queue(job['id'], guided=True)
+        if jobs := original.get('jobs'):
+            manager.open_queue(jobs[0]['id'], guided=True)
         else:
             prepare_selected(host,host,heads,saved=True)
 
     def ready(value):
         original.update(value)
-        if value['job']:
+        for ref in {(h['oid'], h['warehouse']) for h in heads}:
+            for key in tuple(center.decisions):
+                if key[:3] == ('payment-issue', *ref):
+                    center.decisions.pop(key)
+        if value['jobs']:
             manager.tick()
+        blocked = [r for r in value['rows'] if r['state'] == 'blocked' or r.get('requires_review')]
+        if blocked:
+            publish_payment_issues(host, blocked)
 
     def outcome(value):
-        if value['job']:
-            return 'COMPLETE', f'{len(value["rows"])} 张付款已核对，采购预览进入原队列'
+        if value['jobs']:
+            count = value['ready']
+            missing = len(value['rows']) - count
+            return ('PARTIAL' if missing else 'COMPLETE',
+                    f'{count} 张进入采购预览 · {missing} 张继续在原付款仓单核对')
         return 'REVIEW', '采购范围需人工核对，可返回原付款仓单处理'
 
     try:
@@ -933,7 +1023,48 @@ def queue_preview_after_payment(host, heads):
         center.notice('采购预览待核', str(exc))
         return
     return center.submit(prepare, (), '按已保存付款准备采购预览', scope=f'{len(heads)} 张仓单',
-                         route=route, success=ready, outcome=outcome)
+                         route=route, recover=route, success=ready, outcome=outcome)
+
+
+def replace_unsubmitted_preview(path, store, row, cancel):
+    from aoxiang_payment_preflight import preflight_payment
+
+    head = row['head']
+    job = store.get(row['batch'])
+    item = next((item for item in job['items'] if item['key'] == head['number']), None)
+    if not item or job['kind'] != 'prepare' or item.get('expected_payment') == head['preview_payment']:
+        return None
+    try:
+        facts = preflight_payment(path, head, expected=head['preview_payment'], require_quantity=True, cancel=cancel)
+        return store.rebuild_selected(job['id'], [item['key']], job['sequence'],
+                                      [{**head, 'preview_payment':facts['payment']}], unsubmitted=True)
+    except ValueError as exc:
+        row.update(requires_review=True, message=str(exc))
+        return None
+
+
+def publish_payment_issues(host, rows):
+    from functools import partial
+    from business_decisions import Decision
+
+    center = host.production_tasks
+    for row in rows:
+        head = row['head']
+        token = head.get('preview_payment') or {}
+        ref = (head['oid'], head['warehouse'])
+        identity = ('payment-issue', *ref, token.get('version'), token.get('digest'))
+        for key in tuple(center.decisions):
+            if key[:3] == identity[:3]:
+                center.decisions.pop(key)
+
+        def current(head=head):
+            data = host.home_tasks.data
+            return data is None or any(r['oid'] == head['oid'] and r['warehouse'] == head['warehouse']
+                                       and r['revision'] == head['revision'] for r in data['unfinished'])
+
+        center.publish_decision(Decision(identity, '付款资料需核对', head['number']+' · '+row['message'],
+                                         '处理本仓付款', partial(host.fulfillment.open_handoff, 'payment', [head]),
+                                         notice=True), current)
 
 
 def install(host):

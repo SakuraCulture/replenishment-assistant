@@ -540,6 +540,7 @@ class ResultsPage(QWidget):
             return
         if receipt.get('prepare_platform') and receipt.get('generated_heads'):
             self.queue_platform(receipt['generated_heads'], True)
+        self.host.home_tasks.invalidate()
         self.refresh()
     def tools(self):
         if not self.data or self.worker:return
@@ -744,7 +745,8 @@ class ResultsPage(QWidget):
                     return ('PARTIAL' if ready and ready<len(keys) else 'REVIEW',
                             f'{ready}/{len(keys)} 张预览就绪，可打开原作业核对')
                 center.submit(service, (path, keys, manager(host).session, 'preview'), title,
-                              scope=f'{len(keys)} 张生成仓单', route=open_result, outcome=outcome)
+                              scope=f'{len(keys)} 张生成仓单', route=open_result, outcome=outcome,
+                              finished=lambda _: host.home_console.read_metadata())
             self.refresh()
 
         def outcome(value):

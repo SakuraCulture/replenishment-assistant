@@ -97,7 +97,11 @@ class FetchDialog(ComponentDialog):
         self.guided = guided
         self.guided_start = guided and bool(self.plan_stores)
         self.guided_job = None
-        self.guided_adoption_attempted = False
+        self.guided_offers = set()
+        self.adoption_timer = QTimer(self)
+        self.adoption_timer.setSingleShot(True)
+        self.adoption_timer.setInterval(450)
+        self.adoption_timer.timeout.connect(self.adopt_guided)
         self.current = None
         self.checks = []
         self.adoption = None
@@ -294,9 +298,11 @@ class FetchDialog(ComponentDialog):
     def start_checked(self,data):
         self._checking_new_fetch=False
         job, history, configuration, created = data
-        if created and self.guided:
+        original_codes = job['command']['scope']['warehouse_codes']
+        authorized = created or (job['context']['day'] == self.day and set(original_codes) == set(self.selected_codes()))
+        if authorized and self.guided:
             self.guided_job = job['id']
-            self.guided_adoption_attempted = False
+            self.guided_offers.clear()
         self.created((job, history, configuration))
         if not created:
             self.status.setText(self.status.text() + ' · 所选门店已有未完成原采集，请在这里核对或继续。')
@@ -471,13 +477,28 @@ class FetchDialog(ComponentDialog):
             self.pause_pending = False
             self.pause_fetch()
             return
+        self.adopt_guided()
+
+    def adopt_guided(self):
         job = self.current
-        if (job and job['id'] == self.guided_job and not self.guided_adoption_attempted
-                and job['state'] in {'SUCCEEDED', 'COMPLETED_WITH_ERRORS'}):
-            states = {i['state'] for i in (job.get('record') or {}).get('items', [])}
-            if 'SUCCEEDED' in states and states <= {'SUCCEEDED', 'FAILED', 'ENDED'}:
-                self.guided_adoption_attempted = True
-                self.adopt_original(job['id'])
+        if self.worker or self._closing or not job or job['id'] != self.guided_job:
+            return
+        managed = getattr(self,'managed_background',False)
+        if not managed and job['state'] not in {'SUCCEEDED', 'COMPLETED_WITH_ERRORS'}:
+            return
+        codes = {i['warehouse_code'] for i in (job.get('record') or {}).get('items', ())
+                 if i['state'] == 'SUCCEEDED'} - self.guided_offers
+        if not codes:
+            return
+        if managed:
+            host = self.parentWidget()
+            if host.closing or host.production_tasks.closing or not self.guided_context():
+                return
+            if host.worker:
+                self.adoption_timer.start()
+                return
+        self.guided_offers.update(codes)
+        self.adopt_original(job['id'], partial=managed and job['state'] in ACTIVE, only=codes)
 
     def resume_fetch(self):
         if not self.current:
@@ -535,9 +556,9 @@ class FetchDialog(ComponentDialog):
             return
         self.adopt_original(self.current['id'], partial=partial, intentional=True)
 
-    def adopt_original(self, command_id, *, partial=False, intentional=False):
+    def adopt_original(self, command_id, *, partial=False, intentional=False, only=None):
         def operation(progress):
-            value = manifest(self.jobs.get(command_id), self.folder / 'component-state', allow_active=partial)
+            value = manifest(self.jobs.get(command_id), self.folder / 'component-state', allow_active=partial, only=only)
             freeze_manifest(value, self.folder)
             return value
         def success(value):
@@ -685,6 +706,7 @@ def open_fetch(host, *, guided=False, codes=None, merge=False, original=None):
         def build():
             view = FetchDialog(host,host.repository.folder,host.job_day,guided=guided,codes=codes,original=original)
             adopted = set()
+            view.guided_context = lambda: context == current_context()
 
             def adopt_ready(value, intentional):
                 if host.closing or center.closing:
@@ -707,7 +729,7 @@ def open_fetch(host, *, guided=False, codes=None, merge=False, original=None):
                     return
                 partial = (view.current or {}).get('state') in ACTIVE
                 append = same_context and (merge or partial or bool(adopted))
-                start_next = guided and host.sections.currentIndex()==1 and host.pages.currentIndex()==0
+                start_next = guided and same_context
 
                 def checked():
                     nonlocal context
@@ -716,7 +738,8 @@ def open_fetch(host, *, guided=False, codes=None, merge=False, original=None):
                     if view._closing or view._can_close:
                         return
                     view.status.setText(f'{len(adopted)} 份原采集文件已检查。'
-                                        + ('仍在采集的门店可稍后采用。' if partial else '可返回本批工作台继续。'))
+                                        + ('已就绪门店进入计算，其余继续采集。' if partial and start_next else
+                                           '已就绪门店进入计算。' if start_next else '可返回本批工作台继续。'))
 
                 from aoxiang_input_ui import adopt
                 if not same_context and partial:

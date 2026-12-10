@@ -105,6 +105,9 @@ QPushButton#consoleTaskCard {background:#EDF6F4;border-color:#D6E7E3;padding:0;}
 QPushButton#consoleTaskCard[attention="true"]:enabled {background:#FCF5E6;border-color:#E6D3AD;}
 QPushButton#consoleTaskCard:hover, QPushButton#consoleTaskCard:focus {background:#DDEFEA;border-color:#7AAD9F;}
 QPushButton#consoleTaskCard:disabled {background:#F3F6F6;border-color:#E2EAEA;}
+QPushButton#businessDecisionFilter {background:#FFFFFF;border-color:#D6E7E3;padding:4px 8px;}
+QPushButton#businessDecisionFilter:checked {background:#D9EBE6;border-color:#7AAD9F;color:#125850;font-weight:600;}
+QPushButton#businessDecisionFilter:hover {border-color:#7AAD9F;}
 QToolButton#consoleStatusLink {background:transparent;border:1px solid transparent;border-radius:4px;padding:3px 4px;font-size:9pt;color:#3B585D;}
 QToolButton#consoleStatusLink:hover, QToolButton#consoleStatusLink:focus {background:#E5F1EE;border-color:#ACCCC3;}
 QPushButton#consoleRowButton {padding:3px 7px;font-size:9pt;color:#176C63;}

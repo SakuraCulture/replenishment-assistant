@@ -69,6 +69,7 @@ class Item:
 
 class Center(QObject):
     changed = Signal()
+    decisions_changed = Signal()
 
     def __init__(self, host):
         super().__init__(host)
@@ -80,6 +81,20 @@ class Center(QObject):
         self.closing = False
         self.dispatch_pending = False
         self.history = []
+        self.decisions = {}
+        self.allocation_pending = {}
+        self.allocation_routes = {}
+
+    def publish_decision(self, decision, valid):
+        self.decisions[decision.key] = (decision, valid)
+        self.decisions_changed.emit()
+
+    def business_decisions(self):
+        for key, (decision, valid) in tuple(self.decisions.items()):
+            if valid():
+                yield decision
+            else:
+                self.decisions.pop(key, None)
 
     def track(self, worker, title, *, scope='', route=None, recover=None, resources=(),
               outcome=None, cancellable=True, key=None):
@@ -197,6 +212,7 @@ class Center(QObject):
         background_task(queued, elapsed, item.state)
         if not self.host.closing:
             self.notice(item.title, item.message)
+            self.decisions_changed.emit()
         self.items = self.items[:100] + [i for i in self.items[100:] if i.worker]
         self.schedule()
         if self.closing:
@@ -212,15 +228,16 @@ class Center(QObject):
         self.host.statusBar().showMessage(f'{title} · {message}', 12000)
         self.changed.emit()
 
-    def show_view(self, key, factory):
+    def show_view(self, key, factory, *, visible=True):
         view = self.views.get(key)
         if view is None:
             view = factory()
             self.views[key] = view
             view.managed_background = True
             view.finished.connect(lambda _: self.remove_view(key, view))
-        view.show()
-        view.raise_()
+        if visible:
+            view.show()
+            view.raise_()
         return view
 
     def remove_view(self, key, view):

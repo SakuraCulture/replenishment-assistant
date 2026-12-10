@@ -9,14 +9,22 @@ def adopt(parent,host,heads):
     if not heads:
         QMessageBox.information(parent,'请先勾选','勾选要采用回传的仓单；每单独立保留原回传。');return
     try:
-        plan=run(parent,operations_flow.adopt_plan,(host.work_repository.path,heads),'采用已确认回传')
+        from operations_rework import impact, show_review
+
+        def prepare(path, selected, progress, cancel):
+            return impact(path, operations_flow.adopt_plan(path, selected, progress, cancel), progress, cancel)
+
+        plan=run(parent,prepare,(host.work_repository.path,heads),'采用已确认回传')
         # A deliberate replacement gets the same difference review as returns.
-        if any(p['changed'] and (p['expected'] or getattr(parent, 'desk', None) is not None)
-               for p in plan['plans']):
+        if plan.get('operations_effects') or any(
+                p['changed'] and (p['expected'] or getattr(parent, 'desk', None) is not None) for p in plan['plans']):
             d=Review(parent,plan)
+            show_review(parent,d,plan)
             try:
                 if not d.exec():return
             finally:d.deleteLater()
+        if not plan['plans']:
+            return
         result=commit(parent,host,plan)
         parent.imported(result)
         return result

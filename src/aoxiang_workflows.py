@@ -86,6 +86,16 @@ class Workflows:
         with self.db() as db:
             return [json.loads(r[0]) for r in db.execute('SELECT payload FROM ax_workflows WHERE rowid IN (SELECT rowid FROM ax_workflows ORDER BY rowid DESC LIMIT ?) OR state IN (?,?,?,?) ORDER BY rowid', (limit, *ACTIVE))]
 
+    def authorized_keys(self, prepared_id):
+        with self.db() as db:
+            return self._authorized_keys(db, prepared_id)
+
+    @staticmethod
+    def _authorized_keys(db, prepared_id):
+        return {key for (key,) in db.execute("""SELECT json_extract(item.value,'$.key')
+            FROM ax_workflows, json_each(payload,'$.items') AS item
+            WHERE json_extract(payload,'$.prepared_id')=?""", (prepared_id,))}
+
     def next_queued(self, *, timeout=10):
         with self.db(timeout=timeout) as db:
             for row in db.execute("SELECT payload FROM ax_workflows WHERE state IN ('QUEUED','YIELDED') ORDER BY rowid"):
@@ -170,10 +180,16 @@ class Workflows:
                         return old
                     if set(previous) & set(current):
                         raise ValueError('部分预览已确认上传，请继续原上传批次；剩余单据须单独选择')
+            if self.business_path:
+                from aoxiang_payment_preflight import preflight_payment
+                for item in items:
+                    if item.get('expected_payment'):
+                        preflight_payment(self.business_path, item['head'], expected=item['expected_payment'],
+                                          require_quantity=True)
             return self._new(db, 'upload', items, prepared_id=prepared_id, confirmed_sequence=expected_sequence,
                              upload_policy='submit_all_then_observe',max_inflight=None)
 
-    def rebuild_selected(self,id,keys,expected_sequence,heads):
+    def rebuild_selected(self,id,keys,expected_sequence,heads,*,unsubmitted=False):
         """Durable explicit replacement plan; never silently repeats an upload."""
         from aoxiang_workflow_state import reconcile
         from aoxiang_rebuild_guard import require_rebuildable, MESSAGE
@@ -183,6 +199,9 @@ class Workflows:
             if old['state']=='RUNNING':raise ValueError('请先停止所选原任务并等待当前动作安全退出')
             selected=[i for i in old['items'] if i['key'] in keys]
             if not keys or len(set(keys))!=len(keys) or len(selected)!=len(keys):raise ValueError('所选任务范围已变化')
+            if unsubmitted and (old['kind'] != 'prepare' or set(keys) & self._authorized_keys(db,id)
+                                or any(i['state'] != 'PREPARED' or i.get('submission_started') for i in selected)):
+                raise ValueError('原预览已有授权或状态已变化，请核对原任务。')
             successors={i.get('rebuild_to') for i in selected}
             if len(successors)==1 and None not in successors:
                 require_rebuildable(self.folder,self.business_path,{p for i in selected if (p:=_purchase_id(i))},set())
@@ -201,6 +220,10 @@ class Workflows:
                 if purchase_id:prior_ids.add(purchase_id)
                 items.append({'key':h['number'],'head':{k:copy.deepcopy(h[k]) for k in HEAD_FIELDS},
                               'rebuild':{'operation_id':uuid.uuid4().hex,'purchase_id':purchase_id,'batch_id':id,'item_id':item['item_id']}})
+                if h.get('preview_payment'):
+                    items[-1]['expected_payment'] = copy.deepcopy(h['preview_payment'])
+                    if h.get('execution_epoch'):
+                        items[-1]['head']['execution_epoch'] = h['execution_epoch']
             if self.business_path:
                 from aoxiang_order_guard import require_orders
                 require_orders(self.business_path,items)

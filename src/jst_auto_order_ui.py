@@ -1,4 +1,5 @@
 """Qt selection, confirmation and task results for 聚水潭 automatic orders."""
+from decimal import Decimal
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Qt
@@ -13,7 +14,7 @@ from jst_auto_order_store import RELEASED, STAGES, list_orders, save_profiles
 from jst_auto_order_template import CONTACT
 import jst_delivery_profiles as delivery
 import jst_delivery_profiles_xlsx as delivery_xlsx
-from jst_order_dialogs import confirm_import, failure_rows, show_job_details
+from jst_order_dialogs import failure_rows, show_job_details
 from runtime_support import Cancelled
 from table_readability import fit_window
 from ui_controls import button, label
@@ -274,7 +275,11 @@ class Orders(QDialog):
         toolbar.addWidget(self.more_btn)
         pane.addLayout(toolbar)
 
-        headers=('选择','门店','仓','补货单号','聚水潭店铺','款数','数量','分配金额','平台预览金额','线上单号','内部单号','下单状态','付款资料','处理提示')
+        self.authorization = label('', 'muted')
+        self.authorization.setWordWrap(True)
+        pane.addWidget(self.authorization)
+
+        headers=('选择','门店','仓','补货单号','聚水潭店铺','款数','数量','分配金额','平台预览金额','金额差额','线上单号','内部单号','下单状态','付款资料','处理提示')
         self.table=QTableWidget(0,len(headers))
         self.table.setHorizontalHeaderLabels(headers)
         self.table.setSortingEnabled(False)
@@ -283,7 +288,7 @@ class Orders(QDialog):
         self.table.setMinimumSize(0,0)
         self.table.setSizeAdjustPolicy(QAbstractScrollArea.SizeAdjustPolicy.AdjustIgnored)
         self.table.verticalHeader().setDefaultSectionSize(max(27,self.table.fontMetrics().height()+9))
-        for column,width in enumerate((49,153,67,188,148,61,63,94,108,218,113,143,139,330)):
+        for column,width in enumerate((41,132,56,177,110,49,58,90,100,84,188,105,133,125,290)):
             self.table.setColumnWidth(column,width)
         self.table.itemChanged.connect(self.controls)
         pane.addWidget(self.table,1)
@@ -312,7 +317,7 @@ class Orders(QDialog):
         self.auto_allocation.toggled.connect(self.configure_allocation)
 
         footer=QHBoxLayout()
-        for action,title in (('preview','平台预览'),('submit','确认导入'),('recover','核对原单')):
+        for action,title in (('preview','更新平台预览'),('submit','确认提交平台订单'),('recover','核对原平台订单')):
             control=button(title,lambda checked=False,a=action:self.perform(a),action=='submit')
             self.buttons[action]=control
             footer.addWidget(control)
@@ -416,7 +421,7 @@ class Orders(QDialog):
             elif r['stage'] not in ('IMPORT_UNKNOWN','IMPORT_FAILED'):
                 reason = (state or {}).get('message') or reason
             values=(r['name'] or r['store'],r['warehouse'],r['number'],r['shop'],r['sku_count'],r['quantity'],
-                    r['amount'],r['preview_amount'],r['online'],r['internal'],r['stage_label'],
+                    r['amount'],r['preview_amount'],self.amount_delta(r),r['online'],r['internal'],r['stage_label'],
                     payment_label,reason)
             for j,value in enumerate(values,1):
                 cell=QTableWidgetItem(str(value if value is not None else '—'))
@@ -482,18 +487,24 @@ class Orders(QDialog):
         stages={r['stage'] for r in rows}
         free=not self.busy and bool(rows)
         self.buttons['probe'].setEnabled(free and 'MANUAL_HANDOFF' not in stages and not any(r.get('historical') for r in rows))
-        if self.guided:
-            recover_first = bool(stages & {'IMPORT_UNKNOWN', 'AUDIT_UNKNOWN'})
-            for key, primary in (('recover', recover_first), ('submit', not recover_first)):
-                control = self.buttons[key]
-                name = 'primary' if primary else ''
-                if control.objectName() != name:
-                    control.setObjectName(name)
-                    control.style().unpolish(control)
-                    control.style().polish(control)
         counts={action:len(self.eligible(rows,action)) for action in ('preview','submit','recover')}
+        primary = ('submit' if counts['submit'] else 'recover' if stages & {'IMPORT_UNKNOWN', 'AUDIT_UNKNOWN'}
+                   else 'preview' if counts['preview'] else 'recover')
+        for key in counts:
+            control = self.buttons[key]
+            name = 'primary' if key == primary else ''
+            if control.objectName() != name:
+                control.setObjectName(name)
+                control.style().unpolish(control)
+                control.style().polish(control)
         for action,count in counts.items():
             self.buttons[action].setEnabled(free and bool(count))
+        submit = self.eligible(rows, 'submit')
+        total = sum((self.amount_delta(record) for record in submit if self.amount_delta(record) is not None), Decimal(0))
+        self.authorization.setText(
+            f'本次可提交 {len(submit)} 张 · 已勾选但不提交 {len(rows)-len(submit)} 张 · '
+            f'平台较分配金额差额 ¥{total:+,.2f}。提交后按原线上单号核对。' if submit else
+            '已受理或结果待核的原单可直接核对。完成平台预览后可确认提交。')
         self.more_btn.setEnabled(not self.busy)
         hidden_checked=len(self.selected(visible_only=False))-len(rows)
         hint=f'显示 {self.visible_count}/{len(self.records)} 张 · 已勾选 {len(rows)} 张'
@@ -510,6 +521,15 @@ class Orders(QDialog):
         self.batch_redo_btn.setEnabled(free and len(rows)>1 and any(
             not r.get('historical') and r['stage']!='MANUAL_HANDOFF' for r in rows))
         self.manual_btn.setEnabled(free and len(rows)==1 and 'WITHDRAWN' not in stages)
+
+    @staticmethod
+    def amount_delta(row):
+        from decimal import InvalidOperation
+
+        try:
+            return Decimal(str(row['preview_amount'])) - Decimal(str(row['amount']))
+        except (InvalidOperation, TypeError):
+            return None
 
     def open_manual(self):
         rows=self.selected()
@@ -669,8 +689,6 @@ class Orders(QDialog):
         if self.busy or not rows or not self.buttons[action].isEnabled():
             return
         approved={r['online']:r['sequence'] for r in rows}
-        if action=='submit' and not confirm_import(self,rows):
-            return
         from catalog_session_ui import manager
         owner=manager(self.host).session
         self.busy=True
@@ -718,6 +736,8 @@ class Orders(QDialog):
 
         def finished(_):
             self.busy = False
+            if console := getattr(self.host, 'home_console', None):
+                console.read_metadata()
             if self.host.closing or center.closing:
                 return
             self.reload()
@@ -761,7 +781,7 @@ class Orders(QDialog):
             super().closeEvent(event)
 
 
-def open_background_orders(parent, host, focus=(), failures=(), *, guided=False, on_redo=None):
+def open_background_orders(parent, host, focus=(), failures=(), *, guided=False, on_redo=None, confirmation=False):
     center = getattr(host, 'production_tasks', None)
     if center is None:
         targets = open_orders(parent, host, focus, failures, guided=guided)
@@ -772,6 +792,8 @@ def open_background_orders(parent, host, focus=(), failures=(), *, guided=False,
     def build():
         dialog = Orders(host, host, focus, failures, guided=guided)
         dialog.parallel = True
+        if confirmation:
+            dialog.setWindowTitle('聚水潭订单提交核对')
         if on_redo:
             dialog.finished.connect(lambda _:
                 on_redo(dialog.batch_redo_targets or ([dialog.redo_target] if dialog.redo_target else [])))

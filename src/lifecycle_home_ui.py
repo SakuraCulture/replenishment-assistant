@@ -293,6 +293,13 @@ class LifecycleWidget(QWidget):
         if hasattr(self.host,'jst_generator'):self.host.jst_generator.start()
         if receipt and self.desk is not None:
             self.layout_bridge.set_handoff(receipt)
+            revisions = [item for item in receipt if item['stage'] == 'operations' and item['changed'] and item.get('head')]
+            if revisions and not self.host.closing:
+                from jst_ui import generate
+                heads = [item['head'] for item in revisions]
+                versions = tuple((item['head']['oid'], item['head']['warehouse'], item['version']) for item in revisions)
+                generate(self, self.host, heads, fresh=True, guided=True,
+                         on_receipt=self.desk.get_page('jst').allocation_saved, automatic_versions=versions)
         self.offer_payment_preview(receipt)
         self.query(keep_page=True)
 

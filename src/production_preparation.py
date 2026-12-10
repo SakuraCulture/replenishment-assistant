@@ -29,6 +29,24 @@ class PreparationFlow:
         self.fetch_attempted = False
         self.replacement_pending = False
         self.acquisition_issues = {}
+        self.reviewed = {}
+        self.signed = {}
+        self.calc_after_load = None
+
+    def record_signatures(self, orders):
+        from warehouse_execution import warehouses
+
+        for order in orders:
+            store = order['store']
+            result = self.host.results.get(store)
+            if result is None:
+                continue
+            prior, saved, _ = self.signed.get(store, (None, set(), False))
+            saved = (saved if prior is result else set()) | {h['warehouse'] for h in order.get('warehouse_heads', ())}
+            eligible = set(warehouses({'result':result, 'new_focus':self.host.new_focus}))
+            self.signed[store] = (result, saved, bool(eligible and eligible <= saved))
+            if eligible and not eligible <= saved:
+                self.reviewed[store] = result
 
     def record_acquisition(self, manifest):
         for item in manifest['files']:
@@ -161,9 +179,10 @@ class PreparationFlow:
                 h.sales.paths = paths
                 h.sales.refresh()
             self.replacement_pending = True
-            h.loaded_ok(loaded)
+            h.loaded_ok(loaded, stay_current=True)
             changed = sum(h.states[s]['state'] != '已完成' for s in owned)
             h.status.setText(f'已检查替换资料 · {changed} 家待处理，原版本可在资料历史查看。')
+            self.calc_after_load = tuple(owned)
 
         h.job(batch_service.load, (paths, products), accepted)
 
@@ -205,18 +224,22 @@ class PreparationFlow:
         else:
             self.calculate()
 
-    def calculate(self):
+    def calculate(self, *, background=False, codes=None):
         h = self.host
         if h.closing or h.readonly or h.production is not self or h.worker or not h.loaded or h.input_dirty:
             return
         ready, reasons = self.eligibility()
+        if codes is not None:
+            ready = [code for code in ready if code in codes]
         if ready:
-            h.start_calculation(ready)
+            h.start_calculation(ready, background=background)
             self.continue_to_review = isinstance(h.worker, BatchWorker)
             if self.continue_to_review:
                 self.replacement_pending = False
             if self.continue_to_review and reasons:
                 h.status.setText(f'{len(ready)} 家已进入计算 · {len(reasons)} 家待处理，详见门店与参数。')
+        elif background:
+            return
         elif any(h.states.get(code, {}).get('state') == '已完成' for code in self.work_scope()):
             h.navigate(3)
             h.status.setText('已打开完成结果' + (f' · {len(reasons)} 家仍待处理' if reasons else '。'))
@@ -243,6 +266,10 @@ class PreparationFlow:
 
     def finished(self, worker):
         h = self.host
+        if self.calc_after_load is not None:
+            codes, self.calc_after_load = self.calc_after_load, None
+            if not worker.cancel.is_set():
+                QTimer.singleShot(0, h, lambda: self.calculate(background=True, codes=codes))
         if isinstance(worker, BatchWorker):
             if self.continue_to_review and not h.worker:
                 self.continue_to_review = False
@@ -253,7 +280,8 @@ class PreparationFlow:
         elif self.calculate_after_check:
             self.calculate_after_check = False
             if not worker.cancel.is_set() and h.loaded and not h.input_dirty:
-                QTimer.singleShot(0, self.advance)
+                QTimer.singleShot(0, lambda: self.advance() if h.sections.currentIndex() == 1 else
+                                  self.calculate(background=True))
 
     def refresh(self, primary, local, hint):
         h = self.host

@@ -396,6 +396,8 @@ class BatchImport(QDialog):
                 self.review.layout().insertWidget(0,label(('本批指定付款来源：'+name if scope else '本批按文件证据自动认单，不修改企业身份及门店资料。')+'；'+('确认保存时同时保留本次认单对应，供重复导入和金额更正使用。' if self.remember_matching.isChecked() else '本次不新增认单对应关系。'),'muted'))
             total, pending, omitted = review_scope(self.plan, self.documents, self.excluded)
             self.review.layout().insertWidget(0,label(f"本批拟保存 {total} 份；仅留存待核 {pending} 份；未纳入 {len(omitted)} 项。"+('\n未纳入：'+'；'.join(omitted) if omitted else ''),'section'))
+            from operations_rework import show_review
+            show_review(self, self.review, self.plan)
             for b in self.review.findChildren(QPushButton):
                 if b.text()=='取消':b.setText('返回文件范围');b.clicked.disconnect();b.clicked.connect(lambda:self.pages.setCurrentIndex(0))
             self.pages.addWidget(self.review);self.pages.setCurrentWidget(self.review)
@@ -415,7 +417,7 @@ class BatchImport(QDialog):
         box.setInformativeText(reason if len(reason)<=420 else reason[:420]+'…\n完整原因可展开详细信息查看。')
         box.setDetailedText(detail);box.setStandardButtons(QMessageBox.StandardButton.Ok);box.exec()
     def save(self):
-        if self.busy:return
+        if self.busy or not self.plan['plans']:return
         from lifecycle_ui import commit
         try:
             self.busy=True;self.receipt=commit(self,self.host,self.plan)

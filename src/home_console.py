@@ -120,6 +120,7 @@ class Console(QScrollArea):
         self.meta_updated = None
         self.last_value_change = None
         self._retire = False
+        self.metadata_reread = False
         self.setObjectName('supplyPlanConsole')
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setWidgetResizable(True)
@@ -145,6 +146,12 @@ class Console(QScrollArea):
         actions = ResponsiveGrid([self.refresh_btn, self.resume_btn, self.start_btn], 3, 124)
         layout.addWidget(ResponsiveGrid([title, actions], 2, 354, spacing=15))
 
+        from business_decision_ui import Board
+        self.decisions = Board(host, self.refresh)
+        layout.addWidget(self.decisions)
+        tasks.setParent(self)
+        tasks.hide()
+
         self.kpis = {}
         for key, title in (('signed', '今日已签发订单'), ('stores', '今日已签发门店'), ('amount', '今日签发货值'),
                            ('unfinished', '未完成订单'), ('stockout', '最新门店缺货率'), ('attention', '异常待核仓单')):
@@ -155,7 +162,6 @@ class Console(QScrollArea):
             box.addWidget(scope)
             self.kpis[key] = card, number, scope
         layout.addWidget(ResponsiveGrid([x[0] for x in self.kpis.values()], 6, 145))
-        layout.addWidget(tasks)
 
         timelines, timelines_layout = panel('计划执行日程')
         self.plans = Listing('计划执行日程', self.open_row, empty='正在读取已保存日程…')
@@ -235,6 +241,7 @@ class Console(QScrollArea):
         self.ui_timer.start()
         runner.changed.connect(self.refresh_live)
         host.aoxiang_workflows.changed.connect(self.refresh_live)
+        host.production_tasks.decisions_changed.connect(self.refresh_decisions)
         self.render_kpis()
 
     def open_daily(self):
@@ -258,6 +265,7 @@ class Console(QScrollArea):
         if self.host.closing:
             return
         self.update_footer()
+        self.refresh_decisions()
         if self.isVisible() or getattr(getattr(self.host,'production_tasks',None),'window',None) and self.host.production_tasks.window.isVisible():
             if self.meta_updated is None or monotonic() - self.meta_updated >= 30:
                 self.read_metadata()
@@ -271,7 +279,10 @@ class Console(QScrollArea):
         self.refresh_live()
 
     def read_metadata(self):
-        if self._retire or self.host.closing or self.summary_reader:
+        if self._retire or self.host.closing:
+            return
+        if self.summary_reader:
+            self.metadata_reread = True
             return
         host = self.host
         folder, path, ax_path = host.repository.folder, host.work_repository.path, host.aoxiang_workflows.store.path
@@ -296,10 +307,19 @@ class Console(QScrollArea):
         self.summary_reader.deleteLater()
         self.summary_reader = None
         self.refresh_live()
+        if self.metadata_reread:
+            self.metadata_reread = False
+            self.read_metadata()
 
     def task_data_changed(self):
         self.read_value()
         self.refresh_live()
+
+    def refresh_decisions(self):
+        if self._retire or self.host.closing or not hasattr(self.host, 'fulfillment'):
+            return
+        from business_decision_ui import project
+        self.decisions.set_decisions(project(self), ready=self.tasks.data is not None and 'platform' in self.metadata)
 
     def read_value(self):
         day = self.host.job_day
@@ -625,6 +645,7 @@ class Console(QScrollArea):
         self.payment_btn.setEnabled(bool(pending) and not runner.worker and not runner.stopping)
         self.exceptions.render(exceptions, '暂无已识别的待核事项' if ready and orders is not None and not self.errors
                                else '待核记录待读取')
+        self.refresh_decisions()
 
     def prepare_close(self):
         self._retire = True

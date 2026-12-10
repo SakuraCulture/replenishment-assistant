@@ -391,6 +391,12 @@ class OrderLayout:
     def follow_handoff(self):
         if self.saved_handoff:
             stage, heads = self.saved_handoff
+            if stage == 'jst':
+                center = self.host.production_tasks
+                keys = {center.allocation_pending.get((h['oid'], h['warehouse'])) for h in heads}
+                if len(keys) == 1 and (reopen := center.allocation_routes.get(next(iter(keys)))):
+                    reopen()
+                    return
             self.desk.open_handoff(stage, heads, allocate=stage == 'jst')
 
     def resume_original(self):
@@ -601,9 +607,20 @@ class OrderLayout:
                                         or not checked and self.head and self.next_applies(self.head)))
         elif page.stage == 'operations':
             adopt = self.buttons['采用回传并运营签发']
-            adopt.setEnabled(ready and bool(checked) and all(h.get('health', {}).get('return') for h in checked))
+            available = ready and bool(checked) and all(h.get('health', {}).get('return') for h in checked)
+            adopt.setEnabled(available)
             adopt.setToolTip('按已勾选仓单采用有效回传。回传待核时可先查看原回传或导入运营文件。')
-            page.primary_actions[0].setEnabled(ready)
+            importing = page.primary_actions[0]
+            importing.setEnabled(ready)
+            importing.setText('导入新版运营需求' if any(h.get('present', {}).get('operations') for h in checked) else '导入运营签发单')
+            next_visible = self.saved_handoff is not None and self.next_scope.isVisibleTo(page)
+            for control, primary in ((adopt, available and not next_visible),
+                                     (importing, not available and not next_visible)):
+                name = 'primary' if primary else ''
+                if control.objectName() != name:
+                    control.setObjectName(name)
+                    control.style().unpolish(control)
+                    control.style().polish(control)
         elif page.stage == 'payment':
             purchase, paid = self.primary
             relevant = [h for h in checked if h.get('status') in ('待建采购', '采购待核对')]

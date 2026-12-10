@@ -582,7 +582,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         if result:self.new_bases.pop(store,None)
         super().task_changed(store,state,result,error)
 
-    def start_calculation(self,codes=None,*,retry=False):
+    def start_calculation(self,codes=None,*,retry=False,background=False):
         if not retry and not self.worker and any(w.currentData()==product_sources.STATIC for w in self.source_selectors.values()):
             try:self.offered_focus=self.focus_repository.load()
             except (OSError,ValueError) as exc:self.failed('无法核对运营静态清单：'+str(exc));return
@@ -604,17 +604,23 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
                     if (previous.get('mode'),previous.get('revision'),old['day'])!=(following['mode'],following['revision'],current['day']):
                         changes.append(f"{store} · {wh} · {product_sources.LABELS.get(previous.get('mode'),'原版本')} {str(previous.get('revision') or '')[:10]} → {product_sources.LABELS[following['mode']]} {str(following['revision'] or '')[:10]}")
             if changes:
+                if background:
+                    self.status.setText('新品来源已有变化，请核对版本后继续计算。')
+                    return
                 from interaction_ui import confirm
                 if not confirm(self,'采用本次新品来源并重算','所选门店将按以下版本重新计算。已签发单保留原版本。\n'+'\n'.join(changes)):return
         from workbench_actions import recalculation_impact
         impact=recalculation_impact(self.results,targets);chosen=impact['new_products']
+        if background and (chosen or impact['manual']):
+            self.status.setText('已有人工选品或数量调整，请核对后再重算。')
+            return
         if chosen and not self.worker:
             box=QMessageBox(self);box.setObjectName('newSelectionReset');box.setWindowTitle('重新计算前确认新品选择');box.setText('以下门店重新计算后将清空本次新品选择，请按新数据和参数重新选品；已归档单据保持原修订。\n'+'、'.join(chosen));cancel=box.addButton('取消',QMessageBox.ButtonRole.RejectRole);accept=box.addButton('重新计算并重选新品',QMessageBox.ButtonRole.AcceptRole);box.setDefaultButton(cancel);box.exec()
             if box.clickedButton() is not accept:return
         originals=impact['manual']
         if originals and not self.worker:
             if QMessageBox.question(self,'重新计算与最终调整', '重新计算会生成新的自动结果，原人工调整保留为待核对草稿，确认风险需重新核对。已签发历史不变。\n'+'、'.join(originals),QMessageBox.StandardButton.Ok|QMessageBox.StandardButton.Cancel,QMessageBox.StandardButton.Cancel)!=QMessageBox.StandardButton.Ok:return
-        super().start_calculation(codes,retry=retry)
+        super().start_calculation(codes,retry=retry,background=background)
         if self.worker:
             for s,r in originals.items():self.preissue_drafts[s]={'edits':copy.deepcopy(r['preissue']['edits']),'lists':copy.deepcopy(r['preissue'].get('lists',{})),'day':self.job_day,'status':'重算后待复核'}
 
@@ -683,6 +689,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         else:
             # Publish all selected stores together after every guard passes.
             self.results={**self.results,**outcome['results']}
+            self.production.reviewed.update(outcome['results'])
             for s in codes:self.preissue_drafts.pop(s,None)
             self.current_store=codes[0];self.result=self.results[codes[0]];self.dirty=False;self.set_rows(self.result['rows'],True);self.refresh_tables();self.touch();self.update_controls()
             self.status.setText('最终数量已应用到本次草稿；原模型和未选商品不变。请核对后确认签发。')
@@ -727,6 +734,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         except Cancelled:self.status.setText('已取消核对，原正常单与草稿保留。');return
         except Exception as exc:self.failed('归档操作未完成，请在历史记录核对状态：'+str(exc));return
         self.saved_time=receipt['saved'];self.job_dirty=False;self.tracking_stale=True
+        self.production.record_signatures(receipt['orders'])
         count = sum(len(h.get('warehouse_heads', ())) for h in receipt['orders'])
         message = f'已自动归档 {count} 张仓单，可以导出签发单。'
         signing_feedback(self,message)
@@ -808,6 +816,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
 
     def delivery_done(self,receipt,*,inline=False):
         self.tracking_stale=True
+        self.production.record_signatures(receipt.get('orders', ()))
         if receipt['signed']:
             self.saved_time=receipt['saved'];self.job_dirty=False
         message = f"已导出 {len(receipt['paths'])} 份，请查看导出结果。"
