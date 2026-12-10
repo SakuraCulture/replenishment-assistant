@@ -16,6 +16,9 @@ from ui_controls import button, label
 from ui_work_io import Session, request
 
 
+PRODUCT_FIELDS_FOR_SIGNING = {'AU', 'BD', 'G', 'V', '_category', '_budget_gap'}
+
+
 class SigningReview(MerchantSelection):
     def __init__(self, host, session, stores):
         super().__init__(host, initial_stores=stores or None)
@@ -142,10 +145,12 @@ class SigningReview(MerchantSelection):
         summaries, detail = normal_delivery.export_review_details(data)
         if self.preview[1]:
             summaries.insert(0, '确认将保存本日草稿、签发所选仓单并写入所列目录。同名文件会覆盖。')
-        if data['truncated']:
-            summaries.insert(0, f'共 {data["total"]} 条差异，当前显示前 {len(data["rows"])} 条，可导出完整差异。')
+        changes = [row for row in data['rows']
+                   if row[1] != '商品字段' or row[4] in PRODUCT_FIELDS_FOR_SIGNING]
+        if data['total'] > len(changes):
+            summaries.insert(0, f'当前预览 {len(changes)} 条签发差异。全部 {data["total"]} 条可导出核对。')
         self.breakdown.setPlainText('\n'.join(summaries))
-        self.model.replace(list(readable_changes(data['rows'])) + [
+        self.model.replace(list(readable_changes(changes)) + [
             ['', '草稿覆盖', '', path_title(k), '', v, ''] for k, v, _ in fields(detail)])
         self.differences.setVisible(bool(self.model.rows))
 
