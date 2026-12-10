@@ -21,7 +21,7 @@ from product_strategy_editor import SpecialEditor, time_text
 from product_strategy_identity import SKU_UNIT, unit_label, unit_name, unit_names
 from product_strategy_scope import ALL, PRODUCT, STORE, ScopeView
 from runtime_support import Cancelled, checkpoint
-from store_profiles import FIELDS, Repository as StoreRepository
+from store_profiles import Repository as StoreRepository
 from ui_controls import button, label
 from work_repository import Conflict, read_connection, today
 import product_strategies as policies
@@ -62,16 +62,9 @@ def readonly_rows(parent, title, headers, rows, note, widths):
 
 
 def roster(path):
+    from store_profile_query import roster as store_roster, schedule_scopes
     snapshot = StoreRepository(path).snapshot()
-    blank = dict.fromkeys(FIELDS, '')
-    blank.update(template=None,target=None)
-    stores = {code: {**blank,'name':name,'code':code} for code,name in snapshot['directory'].items()}
-    for code, p in snapshot['profiles'].items():
-        stores[code] = {**stores.get(code, blank), **p, 'code': code}
-    # Keep existing configured stores eligible for maintenance when the directory is incomplete.
-    for code, config in snapshot.get('configs', {}).items():
-        stores.setdefault(code, {**blank, 'name': config.get('name') or code, 'code':code})
-    return stores
+    return store_roster(snapshot, schedules=schedule_scopes(path, snapshot['plan_records']))
 
 
 def entry_label(entry):

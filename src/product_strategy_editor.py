@@ -129,7 +129,8 @@ class Effective(QWidget):
 
 
 STORE_FILTERS = (('province','全部省份'),('city','全部城市'),('district','全部区县'),
-                 ('store_type','全部店型'),('status','全部经营状态'))
+                 ('store_type','全部店型'),('status','全部经营状态'),
+                 ('primary','全部主供仓'),('frequency','全部定时频次'))
 
 
 class StorePicker(QDialog):
@@ -163,8 +164,8 @@ class StorePicker(QDialog):
         def filter_stores(*_):
             group = membership.currentData()
             values = {key:box.currentData() for key,box in fields.items() if box.currentData()}
-            self.picker.predicate = lambda code: (group is None or code in group) and all(
-                stores[code].get(key)==value for key,value in values.items())
+            from store_profile_query import matches
+            self.picker.predicate = lambda code: (group is None or code in group) and matches(stores[code], values)
             self.picker.rebuild()
 
         for box in (*fields.values(),membership):

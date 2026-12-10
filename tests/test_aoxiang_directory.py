@@ -21,6 +21,17 @@ class DirectoryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = directory.Directory(self.root / 'settings')
 
+    def test_file_sync_keeps_last_valid_directory_and_records_failure(self):
+        path = self.workbook([('甲店', '忽略', '00001')])
+        data = directory.import_for_settings(self.root, path)
+        self.assertEqual(data['changes']['added'], ['00001'])
+        invalid = self.root / 'bad.xlsx'
+        invalid.write_text('不是 Excel', encoding='utf-8')
+        with self.assertRaises(zipfile.BadZipFile):
+            directory.import_for_settings(self.root, invalid)
+        self.assertEqual(directory.load_for_settings(self.root), data)
+        self.assertEqual(directory.sync_status(self.root)['file'], 'bad.xlsx')
+
     def tearDown(self):
         self.temp.cleanup()
 

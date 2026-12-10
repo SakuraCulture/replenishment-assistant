@@ -117,6 +117,9 @@ class Editor(QDialog):
         layout.addWidget(box)
         if original:
             self.populate(original)
+        elif self.kind == 'opening' and parent.store_scope:
+            self.stores.setText(parent.store_scope)
+            self.stores.setReadOnly(True)
 
     def save_csv_template(self):
         filename,_=QFileDialog.getSaveFileName(self,'保存旧货盘模板','政策单_旧货盘.csv','CSV (*.csv)')
@@ -147,6 +150,9 @@ class Editor(QDialog):
     def populate(self,data):
         if data['kind']!=self.kind:
             raise ValueError('文件业务类型与当前工作台不符')
+        parent = self.parent()
+        if self.kind == 'opening' and parent.store_scope and data['stores'] != [parent.store_scope]:
+            raise ValueError('方案文件的门店须与当前档案编码一致')
         self.extra=dict(data)
         self.name.setText(data['title'])
         self.stores.setText(','.join(data['stores']))
@@ -204,7 +210,7 @@ class ClaimWorker(QThread):
 
 
 class Desk(QDialog):
-    def __init__(self,host,kind,*,legacy_policy=False,embedded=False):
+    def __init__(self,host,kind,*,legacy_policy=False,embedded=False,store=''):
         super().__init__(host.sections if embedded else host)
         self.embedded=embedded
         self.workspace=None
@@ -212,6 +218,7 @@ class Desk(QDialog):
             self.setWindowFlags(Qt.WindowType.Widget)
         self.legacy_policy=legacy_policy
         self.host,self.kind,self.path=host,kind,host.work_repository.path
+        self.store_scope = store if kind == 'opening' else ''
         self.view=None
         self.claim_worker=None
         self.packages=[]
@@ -244,6 +251,13 @@ class Desk(QDialog):
         else:
             button(top,'刷新原单',self.refresh)
         layout.addLayout(top)
+        if self.store_scope:
+            scope = QHBoxLayout()
+            scope.addWidget(QLabel('当前开业门店 · '+self.store_scope),1)
+            button(scope,'查看门店档案',self.open_store_profile)
+            layout.addLayout(scope)
+        elif kind == 'opening':
+            button(top,'查看门店档案',self.open_store_profile)
         if kind=='policy':
             from policy_editor_ui import focus_outline
             focus_outline(self)
@@ -669,6 +683,9 @@ class Desk(QDialog):
     def reload(self,wanted=None,*,keep_scope=False):
         history=self.kind=='policy' and self.show_deleted.isChecked()
         data=sp.all_plans(self.path,self.kind,deleted=history)
+        if self.store_scope:
+            with sp.connection(self.path) as db:
+                data=[item for item in data if self.store_scope in sp.read(db,item[0],item[2])['stores']]
         if not keep_scope or not any(key==wanted for key,_,_ in data):
             self.policy_scope=None
             self.preview_channel='手动'
@@ -680,6 +697,20 @@ class Desk(QDialog):
         self.plans.blockSignals(False)
         selected=self.refresh_policy_list(data) if self.kind=='policy' else None
         self.refresh(selected_round=selected)
+
+    def open_store_profile(self):
+        code = self.store_scope
+        if not code and self.plans.currentData():
+            with sp.connection(self.path) as db:
+                code, = sp.read(db,self.key())['stores']
+        if not code:
+            self.status.setText('先选择已有开业主单，或在门店档案选择筹备门店。')
+            return
+        from store_profile_ui import open_page
+        page = open_page(self.host, code)
+        self.close()
+        if code not in page.snapshot['profiles']:
+            page.feedback.update_text(f'该开业门店尚未建档 · {code}')
 
     def refresh_policy_list(self,data):
         import policy_overview as overview
@@ -1293,7 +1324,7 @@ class Desk(QDialog):
         self.run(action)
 
 
-def open_desk(host,kind):
+def open_desk(host,kind,*,store=''):
     if kind=='policy':
         desk=getattr(host,'policy_workspace',None)
         if desk is None:
@@ -1302,7 +1333,7 @@ def open_desk(host,kind):
         host.show_section(host.sections.indexOf(desk))
         desk.tabs.setCurrentWidget(desk.policy_list_page)
         return desk
-    desk=Desk(host,kind)
+    desk=Desk(host,kind,store=store)
     desk.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
     desk.show()
     desk.raise_()

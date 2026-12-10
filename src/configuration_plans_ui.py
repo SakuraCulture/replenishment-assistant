@@ -41,6 +41,7 @@ class Plans(QWidget):
         super().__init__(host)
         self.host, self.path = host, host.work_repository.path
         self.plans, self.links = {}, {}
+        self.store_focus = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
@@ -105,9 +106,17 @@ class Plans(QWidget):
     def current(self):
         return self.plans.get(self.board.current())
 
+    def focus_store(self, code):
+        self.store_focus = code
+        self.board.group_list.setCurrentRow(0)
+        self.search.setText(code)
+        self.filter()
+
     def filter(self, *_):
         group = self.board.group()
         words = self.search.text().lower().split()
+        if self.store_focus != self.search.text():
+            self.store_focus = None
         adopted = (self.host.active_plan or {}).get('id')
         rows = []
         for pid, plan in self.plans.items():
@@ -117,7 +126,9 @@ class Plans(QWidget):
             if group == 'legacy' and per_store or group == 'per_store' and not per_store:
                 continue
             terms = (' '.join([plan['name'], *(s['name']+' '+s['code'] for s in plan['stores'])])).lower()
-            if not all(word in terms for word in words):
+            if self.store_focus and not any(s['code'] == self.store_focus for s in plan['stores']):
+                continue
+            if not self.store_focus and not all(word in terms for word in words):
                 continue
             rows.append((pid, (plan['name'], f"V{plan['revision']:03d}", len(plan['stores']),
                                '逐店选择方案' if per_store else '旧版勾选参数', len(self.links.get(pid, ())),

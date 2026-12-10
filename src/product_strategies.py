@@ -416,6 +416,15 @@ class Repository:
                 return set()
             return {key for key, in db.execute(f'SELECT DISTINCT {axis} FROM {TABLE}')}
 
+    def active_stores(self, day):
+        with closing(read_connection(self.path)) as db:
+            if not exists(db):
+                return set()
+            return {key for key, in db.execute(f'''SELECT DISTINCT store FROM {TABLE}
+                WHERE enabled=1 AND starts<=? AND (ends IS NULL OR ends>=?)
+                AND (json_extract(payload, '$.minimum') IS NOT NULL
+                     OR json_extract(payload, '$.maximum') IS NOT NULL)''', (day, day))}
+
     def history(self, ident):
         with closing(read_connection(self.path)) as db:
             if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='product_holding_versions'").fetchone():
