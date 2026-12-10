@@ -23,7 +23,7 @@ from configuration_data import budget, preset_caption, store_context, supply
 from configuration_ui import Board, SelectionModel, fit_dialog, heading
 from daily_desk import Brief, menu_button
 from fulfillment_widgets import Metrics
-from store_directory_ui import DirectorySync, recent_failure, time_text
+from store_directory_ui import DirectorySync, recent_failure, show_history, time_text
 
 
 PRIMARY_CAPTIONS = {'province': '全部省份', 'store_type': '全部店型', 'status': '全部状态',
@@ -112,7 +112,7 @@ class Page(QWidget):
         status = QHBoxLayout()
         self.directory_note = Brief()
         status.addWidget(self.directory_note, 1)
-        status.addWidget(button('查看同步记录', lambda: self.call(self.sync_directory)))
+        status.addWidget(button('查看同步记录', lambda: self.call(self.directory_history)))
         layout.addLayout(status)
         self.metrics = Metrics(('目录门店', '已建档', '营业中', '筹备中', '待完善', '目录外待核'), '门店档案覆盖与完善情况')
         layout.addWidget(self.metrics)
@@ -153,6 +153,10 @@ class Page(QWidget):
         if 'fields' not in self.board.pref:
             self.board.set_fields(views['经营档案'], save=False)
         self.table, self.model = self.board.table, self.board.model
+        reading = self.table.reading_controller
+        reading.initial_widths = tuple(width for _, _, width in columns)
+        reading.headers = None
+        reading.apply()
         self.table.doubleClicked.connect(lambda *_: self.call(self.details))
         self.board.focused.connect(self.actions_state)
         self.board.model.changed.connect(self.actions_state)
@@ -262,6 +266,10 @@ class Page(QWidget):
     def sync_directory(self):
         self.refresh()
         DirectorySync(self).exec()
+
+    def directory_history(self):
+        self.refresh()
+        show_history(self, self.snapshot['directory_file'], self.repo.path.parent)
 
     def check_page(self):
         table = self.table

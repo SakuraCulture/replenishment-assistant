@@ -107,6 +107,7 @@ class DetailSection(QWidget):
             'supply': [('编辑主从仓与预算', lambda: edit_routes(self, self.host, [self.code],
                                                                detail.page.snapshot['configs']))],
             'strategy': [('编辑完整策略', lambda: full_strategy(self, self.host, self.code)),
+                         ('定位补货策略中心', self.strategy_center),
                          ('查看补货计划库', self.plans),
                          ('查看本次已采用', lambda: full_strategy(self, self.host, self.code,
                                                                    readonly=True, current_only=True))],
@@ -136,7 +137,7 @@ class DetailSection(QWidget):
                 self, self.host, lambda: [self.code], detail.edit,
                 kinds={'store_routes', 'store_budget'}, exports=False)))
         for title, action in actions[kind]:
-            leaves = title in ('查看补货计划库', '维护商品经营策略')
+            leaves = title in ('查看补货计划库', '维护商品经营策略', '定位补货策略中心')
             control = button(title, lambda checked=False, fn=action, close=leaves: self.detail.edit(fn, reload=not close),
                              title == actions[kind][0][0])
             if title == '查看本次已采用':
@@ -222,6 +223,18 @@ class DetailSection(QWidget):
             open_view(self.host, 'plans', '补货计划')
             page = self.host.configuration_scenes['plans'].tabs.views['补货计划']
             page.focus_store(self.code)
+
+        self.detail.leave(locate)
+
+    def strategy_center(self):
+        from configuration_home import open_view
+
+        def locate():
+            open_view(self.host, 'parameters', '门店策略')
+            page = self.host.configuration_scenes['parameters'].tabs.views['门店策略']
+            page.clear_filters()
+            page.search.setText(self.code)
+            page.board.focus(self.code)
 
         self.detail.leave(locate)
 

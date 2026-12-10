@@ -25,6 +25,20 @@ def recent_failure(folder, directory):
     return failure if failure.get('at', '') > (directory or {}).get('saved_at', '') else {}
 
 
+def show_history(parent, data, folder):
+    rows = []
+    if data:
+        rows.append(('成功目录', time_text(data.get('saved_at')), data.get('source', {}).get('name', '已保存目录'),
+                     data['version']))
+        for key, caption in (('added', '新增'), ('changed', '身份资料变化'), ('removed', '移出目录')):
+            rows.extend((caption, '', code, '') for code in data.get('changes', {}).get(key, ()))
+    failure = aoxiang_directory.sync_status(folder)
+    if failure:
+        rows.append(('最近失败', time_text(failure.get('at')), failure.get('file', ''), failure.get('reason', '')))
+    note = '' if rows else '尚无同步记录。可通过「同步门店目录」导入全量目录。'
+    show_rows(parent, '门店目录同步记录', ('结果', '时间（北京时间）', '文件或门店编码', '版本或原因'), rows, note)
+
+
 class DirectorySync(QDialog):
     def __init__(self, page):
         super().__init__(page)
@@ -129,14 +143,4 @@ class DirectorySync(QDialog):
         self.refresh()
 
     def history(self):
-        data = self.directory
-        rows = []
-        if data:
-            rows.append(('成功目录', time_text(data.get('saved_at')), data.get('source', {}).get('name', '已保存目录'),
-                         data['version']))
-            for key, caption in (('added', '新增'), ('changed', '身份资料变化'), ('removed', '移出目录')):
-                rows.extend((caption, '', code, '') for code in data.get('changes', {}).get(key, ()))
-        failure = aoxiang_directory.sync_status(self.folder)
-        if failure:
-            rows.append(('最近失败', time_text(failure.get('at')), failure.get('file', ''), failure.get('reason', '')))
-        show_rows(self, '门店目录同步记录', ('结果', '时间（北京时间）', '文件或门店编码', '版本或原因'), rows)
+        show_history(self, self.directory, self.folder)

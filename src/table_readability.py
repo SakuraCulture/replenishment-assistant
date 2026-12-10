@@ -34,6 +34,7 @@ class TableReading(QObject):
     def __init__(self,table, preferred_widths=()):
         super().__init__(table);self.table=table;self.last_size=None;self.headers=None;self.applying=False;self.generation=None;self.key=None
         self.preferred_widths = preferred_widths
+        self.initial_widths = ()
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.timeout.connect(self.apply)
         self.save_timer=QTimer(self);self.save_timer.setSingleShot(True);self.save_timer.setInterval(500);self.save_timer.timeout.connect(self.save_widths)
         table.horizontalHeader().sectionResized.connect(self.width_changed)
@@ -87,6 +88,8 @@ class TableReading(QObject):
                 width=min(480,max(70,units*fm.averageCharWidth(),fm.horizontalAdvance(title)+24))
                 if c < len(self.preferred_widths):
                     width = max(width, self.preferred_widths[c])
+                if c < len(self.initial_widths):
+                    width = max(self.initial_widths[c], fm.horizontalAdvance(title) + 20)
                 if len(saved)==len(headers) and type(saved[c]) is int:width=min(1600,max(60,saved[c]))
                 table.setColumnWidth(c,width)
             self.headers=headers
