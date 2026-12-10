@@ -213,9 +213,11 @@ def execute_batch(repository,batch,destination,progress=lambda s:None,cancel=Non
                 by_child=selected_heads(repository,heads,warehouses)
                 for item in receipt['files']:item['head']=warehouse_identity(by_child[item['store'],item['warehouse']],item['warehouse'])
                 receipt['state']='修订身份已准备，等待提交'
+                receipt['pending_signature'] = True
                 if not receipts.update(repository.work.path,receipt):
                     raise OSError('提交前未能保存确切修订身份，未开始签发；'+receipt['warnings'][-1])
             orders=repository.confirm(payload,[p['store'] for p in plans],batch['head']['revision'] if batch['head'] else None,{p['store']:p['old']['revision'] if p['old'] else None for p in plans},progress=progress,cancel=cancel,headers_only=True,prepared_heads=remember,warehouses=warehouses)
+            receipt.pop('pending_signature', None)
             receipt['signature']='所选正常单已归档，修订保留'
         else:
             heads={h['store']:h for h in repository.headers() if h['day']==payload['day']}

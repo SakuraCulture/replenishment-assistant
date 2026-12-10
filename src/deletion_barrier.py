@@ -24,10 +24,16 @@ def schema(db):
     if 'scopes' not in {r[1] for r in db.execute('PRAGMA table_info(deletion_component_outbox)')}:db.execute("ALTER TABLE deletion_component_outbox ADD COLUMN scopes TEXT NOT NULL DEFAULT '[]'")
     db.execute('CREATE TABLE IF NOT EXISTS warehouse_component_packages(package_id TEXT PRIMARY KEY,oid TEXT NOT NULL,warehouse TEXT NOT NULL)')
 
+def tombstoned(db,oid,warehouse=None):
+    if has(db,'deleted_order_tokens') and db.execute('SELECT 1 FROM deleted_order_tokens WHERE oid=?',(oid,)).fetchone():
+        return True
+    return bool(warehouse and has(db,'deleted_warehouse_tokens') and db.execute(
+        'SELECT 1 FROM deleted_warehouse_tokens WHERE oid=? AND warehouse=?',(oid,warehouse)).fetchone())
+
+
 def active(db,oid,warehouse=None):
-    if has(db,'deleted_order_tokens') and db.execute('SELECT 1 FROM deleted_order_tokens WHERE oid=?',(oid,)).fetchone():return False
+    if tombstoned(db,oid,warehouse):return False
     if warehouse:
-        if has(db,'deleted_warehouse_tokens') and db.execute('SELECT 1 FROM deleted_warehouse_tokens WHERE oid=? AND warehouse=?',(oid,warehouse)).fetchone():return False
         import warehouse_execution
         if not warehouse_execution.is_active(db,oid,warehouse):return False
     return has(db,'normal_orders') and bool(db.execute('SELECT 1 FROM normal_orders WHERE oid=?',(oid,)).fetchone())
