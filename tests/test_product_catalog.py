@@ -157,9 +157,12 @@ class CatalogAcceptance(TestCase):
     def test_T23_exact_code_and_distinct_barcodes_do_not_merge_other_skus(self):
         self.catalogs.save(archive(SD,row(barcode='6923299'),row('X',barcode='69880002')))
         catalog = self.cache.load(DAY)
-        self.assertIn('条码不一致',catalog.products['0001'].identity_issue)
-        self.assertIn('多个商品编码',catalog.products['0002'].identity_issue)
-        self.assertIn('多个商品编码',catalog.products['X'].identity_issue)
+        self.assertIn('各仓条码不同', ' '.join(catalog.products['0001'].issues))
+        self.assertIn('多个商品编码', ' '.join(catalog.products['0002'].issues))
+        self.assertIn('多个商品编码', ' '.join(catalog.products['X'].issues))
+        self.assertFalse(any(v['issue'] for v in catalog.validation(('0001','0002','X')).values()))
+        saved = self.save([self.req(sku='0002'), self.req(sku='X')])
+        self.assertEqual({p['sku'] for p in saved}, {'0002','X'})
         self.assertEqual(set(catalog.query(Query(search='69880002',exact=True))),{'0002','X'})
         self.assertEqual(set(catalog.products['0001'].sites),set(WAREHOUSES))
 

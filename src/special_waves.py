@@ -18,6 +18,7 @@ import warehouse_execution
 import work_repository as wr
 from catalog_write_lock import acquire
 from jst_order_store import digest
+from quantity_contract import default_outbound_step
 from special_plans import now, instant, uid, text, number
 
 ZERO=Decimal(0)
@@ -243,7 +244,7 @@ def prepare(db,path,body,*,at=None,limit=800,selection=None,advice=None):
             if units.get(wh,{}).get(sku)!=line['unit']:
                 raise ValueError('仓库存单位不明或不一致')
             price=number(item.get('基本售价'),'仓商品单价')
-            step=number(item.get('出库箱规') if line.get('strict') else line.get('minimum','1'),'出库单位')
+            step=number(default_outbound_step(item.get('出库箱规')) if line.get('strict') else line.get('minimum','1'),'出库单位')
             if step<=0 or (wh,sku) not in balances or balances[wh,sku]<0:
                 raise ValueError('出库单位或仓有效余额待核')
             if sku in unknown.get(wh,{}):

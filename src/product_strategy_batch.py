@@ -7,7 +7,7 @@ from app_defaults import WAREHOUSES
 from product_catalog import price_sites
 from product_strategy_identity import row_units, unit_names
 from product_strategies import active_range, grouped, has_bounds, pair_version, status
-from result_semantics import numeric, work_eligible
+from result_semantics import work_eligible
 from runtime_support import checkpoint
 
 
@@ -66,7 +66,7 @@ class Scope:
 
 
 def warehouse_evidence(store, result, wanted, catalog, cancel):
-    """Require a retained, exact routing decision with known available stock."""
+    """Use the retained ownership, catalog version, and exact SKU evidence."""
     confirmed = {}
     ambiguous = set()
     for n,row in enumerate(result.get('rows', ())):
@@ -78,9 +78,8 @@ def warehouse_evidence(store, result, wanted, catalog, cancel):
         site = catalog.products.get(sku)
         meta = row.get('_meta') or {}
         route = meta.get('routing') or {}
-        stock = meta.get('warehouse_available')
         if (warehouse not in WAREHOUSES or row.get('_source')!='资料匹配' or not work_eligible(row)
-                or route.get('assigned')!=warehouse or not numeric(stock) or stock<=0
+                or route.get('assigned')!=warehouse
                 or not site or site.identity_issue or warehouse not in site.sites
                 or site.sites[warehouse].quarantined
                 or len(row_units(row) | unit_names((site.unit, site.sites[warehouse].unit))) > 1

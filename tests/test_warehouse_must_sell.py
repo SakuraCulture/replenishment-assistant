@@ -66,7 +66,7 @@ class WarehouseMustSell(unittest.TestCase):
 
     def test_routing_to_secondary_uses_secondary_tag_and_respects_disabled(self):
         catalogs = snapshots()
-        catalogs[SD]['items'][SKUS[0]]['可用数'] = 0
+        del catalogs[SD]['items'][SKUS[0]]
         catalogs[HB]['items'][SKUS[0]]['商品状态'] = '禁用'
         save_catalog_revision(catalogs[SD])
         save_catalog_revision(catalogs[HB])
@@ -149,10 +149,12 @@ class WarehouseMustSell(unittest.TestCase):
         import data_maintenance as maintenance
 
         catalogs = snapshots()
-        catalogs[SD]['items'][SKUS[0]].update({'商品标签': '必卖清单', '可用数': 0})
-        save_catalog_revision(catalogs[SD])
+        catalogs[SD]['items'][SKUS[0]]['商品标签'] = '必卖清单'
+        del catalogs[HB]['items'][SKUS[1]]
+        for catalog in catalogs.values():
+            save_catalog_revision(catalog)
         profile = priority_list.catalog_profile(catalogs)
-        result = calculate(catalogs, SD, profile, secondary=HB)
+        result = calculate(catalogs, HB, profile, secondary=SD)
         self.assertEqual([r['AU'] for r in result['rows']], [HB, SD])
         day = work_repository.today()
         payload = {'schema': 1, 'day': day, 'model_version': MODEL_VERSION, 'input_dirty': False,

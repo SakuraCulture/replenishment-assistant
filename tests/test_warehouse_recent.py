@@ -155,7 +155,7 @@ class ArchiveCatalog(unittest.TestCase):
                                       ('@not-sold','2026-11-22','启用',0,'',None,30)])
         sd=self.import_file('山东仓',[(CODE,'2026-10-07','启用',0,'',None,30)])
         both={'河北仓':hb,'山东仓':sd}
-        hb_run=calculate(both,'山东仓','河北仓')
+        hb_run=calculate(both,'河北仓','山东仓')
         hb_row=hb_run['rows'][0]
         self.assertEqual([d['E'] for d in hb_run['rows']],[CODE])
         self.assertEqual((hb_row['AU'],sem.order_quantity(hb_row),hb_row['AS']),('河北仓',18,0))

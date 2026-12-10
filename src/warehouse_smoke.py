@@ -51,7 +51,7 @@ def start_smoke(app,win,args):
                 assert all(s['state']=='已完成' for s in win.states.values()),win.states
                 a={d['E']:d for d in win.results['QA_A']['rows']};b={d['E']:d for d in win.results['QA_B']['rows']}
                 assert a['both']['AU']=='河北仓' and b['both']['AU']=='山东仓'
-                assert a['both_empty']['AU']=='山东仓' and engine.order_quantity(a['both_empty'])>0
+                assert a['both_empty']['AU']=='河北仓' and engine.order_quantity(a['both_empty'])>0
                 assert engine.order_quantity(a['both_disabled'])==0
                 win.navigate(3);snap('03_需求结果');win.open_overview(0,0)
                 # Open an actual zero-stock ownership detail using the visible proxy row.
@@ -59,8 +59,8 @@ def start_smoke(app,win,args):
             elif step==40 and win.proxy.rowCount()==1:
                 win.show_detail(win.proxy.index(0,0))
                 win.details.anchorClicked.emit(QUrl('technical'))
-                assert '需求归属仓' in win.details.toPlainText() and '从仓无货仍保留需求' in win.details.toPlainText()
-                state['checks'].append('packaged process computation uses per-store priority, zero-stock secondary demand survives; disabled excluded')
+                assert '需求归属仓' in win.details.toPlainText() and '仓可用数用于签发后的库存分配' in win.details.toPlainText()
+                state['checks'].append('packaged process computation uses per-store priority, zero-stock primary keeps demand; disabled excluded')
                 state['step']=41
             elif step==41:
                 snap('04_双仓无货仍有需求')

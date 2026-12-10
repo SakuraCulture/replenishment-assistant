@@ -1,6 +1,6 @@
 """A store/SKU inventory-position floor applied over the ordinary calculation."""
 from collections import Counter
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from decimal import Decimal, ROUND_CEILING
 
 import allocation
 import result_semantics as sem
@@ -120,20 +120,9 @@ def evaluate(row, entries, day, identity_problem=None):
                  extra_theory=bounded_float(extra), extra_value=money_value(extra * price),
                  candidate_before=bounded_float(candidate), rounded_floor=bounded_float(rounded),
                  rounded_extra=bounded_float(max(Decimal(0),rounded-gap)) if wanted else 0,
-                 requested_extra=bounded_float(wanted), supply_limited=0, budget_limited=0,
+                 requested_extra=bounded_float(wanted), budget_limited=0,
                  budget_limited_value=0)
-    if not wanted:
-        return basis, Decimal(0)
-    available = row.get('_meta', {}).get('warehouse_available')
-    if not sem.numeric(available):
-        basis.update(reason='归属仓实际可用库存待核', supply_limited=bounded_float(wanted))
-        return basis, Decimal(0)
-    capacity = max(Decimal(0), ((dec(available) - candidate) / step).to_integral_value(rounding=ROUND_FLOOR)) * step
-    addition = min(wanted, capacity)
-    basis.update(warehouse_available=available, supply_limited=bounded_float(wanted-addition))
-    if addition < wanted:
-        basis['reason'] = '归属仓可用库存不足一箱' if not capacity else '归属仓实际可用库存不足'
-    return basis, addition
+    return basis, wanted
 
 
 def gap_info(row, final=None):

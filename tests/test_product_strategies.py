@@ -193,35 +193,32 @@ class StoreProductTests(TestCase):
         self.assertEqual(sem.order_quantity(result['rows'][0]),6)
         self.assertEqual(Decimal(result['budget']['spent_exact']),Decimal('12'))
 
-    def test_T13_insufficient_warehouse_supply_records_block(self):
+    def test_T13_floor_has_no_available_warehouse_stock_gate(self):
         self.saved(wanted())
-        d = self.calc({'O':12,'meta_warehouse_available':13})['rows'][0]
-        self.assertEqual(sem.order_quantity(d),12)
-        self.assertEqual(d['_product_holding']['supply_limited'],12)
-        self.assertIn('库存不足',product_holding.gap_info(d)[1])
-        d = self.calc({'O':12,'meta_warehouse_available':11})['rows'][0]
-        self.assertEqual(sem.order_quantity(d),0)
-        self.assertIn('不足一箱',product_holding.gap_info(d)[1])
+        for available in (0, 11, 13, None):
+            with self.subTest(available=available):
+                d = self.calc({'O':12,'meta_warehouse_available':available})['rows'][0]
+                self.assertEqual(sem.order_quantity(d),24)
+                self.assertEqual(product_holding.gap_info(d),(0,''))
 
-    def test_T14_dual_route_and_conflicting_barcodes_use_one_identity(self):
-        self.saved(wanted())
-        data = mock_input()
+    def test_T14_exact_primary_sku_wins_despite_shared_barcode(self):
+        self.saved(wanted(10, maximum=11))
+        data = mock_input({'K':1, 'O':None}, second=True)
         data.update(catalogs={'河北仓':{},'山东仓':{}},warehouse_rows={w:copy.deepcopy(data['normalized']) for w in ('河北仓','山东仓')})
         for warehouse, pairs in data['warehouse_rows'].items():
-            pairs[0][0]['AU'] = warehouse
-            pairs[0][0]['O'] = 6 if warehouse=='河北仓' else 12
+            primary = warehouse == '河北仓'
+            pairs[0][0].update(AU=warehouse, O=None if primary else 12, F='6953213102631')
+            pairs[0][1].update(warehouse_available=0 if primary else 100,
+                               product_identity={'barcodes':['100' if primary else '200'], 'unit':'件'})
+            pairs[1][0].update(E='@718678309', F='6953213102631', _source='地采商品', AU='地采')
+            pairs[1][1].update(match='资料未匹配', blocking=['待补商品资料'])
         route = {'primary':'河北仓','secondary':'山东仓'}
         settings = {**self.job(), 'supply_route':route}
-        d, = batch_service.calculate_store(data,STORE,settings,None)['rows']
-        self.assertEqual((d['AU'],sem.order_quantity(d)),('河北仓',24))
-        data['warehouse_rows']['河北仓'][0][1]['warehouse_available']=0
-        d, = batch_service.calculate_store(data,STORE,settings,None)['rows']
-        self.assertEqual((d['AU'],d['BD'],sem.order_quantity(d)),('山东仓',12,24))
-        for barcode, pairs in zip(('100','200'),data['warehouse_rows'].values()):
-            pairs[0][1]['product_identity']={'barcodes':[barcode], 'unit':'件'}
-        d, = batch_service.calculate_store(data,STORE,settings,None)['rows']
-        self.assertEqual(sem.order_quantity(d),0)
-        self.assertIn('跨仓身份待核',product_holding.gap_info(d)[1])
+        confirmed, local = batch_service.calculate_store(data,STORE,settings,None)['rows']
+        self.assertEqual((confirmed['AU'],confirmed['BD'],sem.order_quantity(confirmed)),('河北仓',1,9))
+        self.assertFalse(confirmed['_product_limit']['problem'])
+        self.assertEqual((local['E'],local['AU']), ('@718678309','地采'))
+        self.assertFalse(sem.orderable(local))
 
     def test_T15_preissue_reduction_keeps_reason_and_confirmation(self):
         self.saved(wanted())
@@ -251,9 +248,9 @@ class StoreProductTests(TestCase):
         self.assertEqual(d['_product_holding']['policies'][0]['revision'],1)
         rows = business_presenter.historical(repo,historical,'数量形成过程',SKU)
         stages = [title for title, _, _ in business_presenter.quantity_stages(d)]
-        self.assertLess(stages.index('策略介入前自动安排'),stages.index('指定策略经箱规与供货'))
+        self.assertLess(stages.index('策略介入前自动安排'),stages.index('指定策略按箱规调整'))
         quantities = {title:float(value) for title,value,_,_ in rows}
-        self.assertEqual(quantities['指定策略经箱规与供货'],
+        self.assertEqual(quantities['指定策略按箱规调整'],
                          quantities['策略介入前自动安排'] + d['_product_holding']['arranged_extra'])
         self.assertIn('重点商品库存保障',str(business_presenter.historical(repo,historical,'商品完整计算依据',SKU)))
         scoped = warehouse_execution.project(historical['payload'],'河北仓')

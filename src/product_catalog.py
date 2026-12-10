@@ -12,6 +12,7 @@ from app_defaults import WAREHOUSES
 from input_adapter import digest, identifier, numeric
 from priority_list import CATALOG_TAG
 from product_strategy_identity import WAREHOUSE_UNIT_FIELDS, codes, unit_name, unit_names, warehouse_refs
+from quantity_contract import default_outbound_step
 from runtime_support import checkpoint
 from warehouse_catalog import CATALOG_DETAILS, CATALOG_IDENTITY_FIELDS
 from work_repository import read_connection
@@ -176,7 +177,7 @@ class Catalog:
                 by_sku[sku][warehouse] = WarehouseProduct(
                     record, retired, taxonomy(record), label_set, identity.get('unit', ''),
                     tuple(identity.get('barcodes', ())), model,
-                    optional_number(record.get('出库箱规')), optional_number(record.get('标准装箱数量')),
+                    optional_number(default_outbound_step(record.get('出库箱规'))), optional_number(record.get('标准装箱数量')),
                     dynamic, static, note)
         for pos, (sku, sites) in enumerate(by_sku.items()):
             if pos % 256 == 0:
@@ -191,8 +192,6 @@ class Catalog:
             identity = ''
             if len(units) > 1:
                 identity = '同一商品编码的库存单位不一致'
-            if len(barcodes) > 1 and not set.intersection(*barcodes):
-                identity = '同一商品编码的已核条码不一致'
             if all(site.quarantined for site in sites.values()):
                 identity = '各仓原始档案均待核'
             ordered_sites = sorted(sites, key=lambda wh: self.meta[wh].get('imported_at',''), reverse=True)
@@ -204,6 +203,8 @@ class Catalog:
                 barcode_products[value].add(sku)
             unit = next(iter(units)) if len(units) == 1 else ''
             pending = [str(site.raw['reason']) for site in sites.values() if site.quarantined]
+            if len(barcodes) > 1 and not set.intersection(*barcodes):
+                pending.append('各仓条码不同，按商品编码识别')
             if not all_barcodes:
                 pending.append('商品条码未提供')
             if name == sku:
@@ -221,8 +222,9 @@ class Catalog:
             if len(matches) > 1:
                 for sku in matches:
                     item = self.products[sku]
-                    reason = '同一条码对应多个商品编码，身份待核'
-                    item.identity_issue = '；'.join(filter(None, (item.identity_issue, reason)))
+                    reason = '同一条码对应多个商品编码，按编码区分'
+                    if reason not in item.issues:
+                        item.issues = (*item.issues, reason)
         self.choices = defaultdict(set)
         for pos,item in enumerate(self.products.values()):
             if pos % 256 == 0:

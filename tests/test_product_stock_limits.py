@@ -270,7 +270,25 @@ class StockLimitAcceptance(TestCase):
         loaded['warehouse_rows']['河北仓'][0][1]['warehouse_available']=0
         settings={**self.job(),'supply_route':{'primary':'河北仓','secondary':'山东仓'}}
         d,=batch_service.calculate_store(loaded,STORE,settings,None)['rows']
-        self.assertEqual((d['AU'],sem.order_quantity(d)),('山东仓',12))
+        self.assertEqual((d['AU'],sem.order_quantity(d)),('河北仓',12))
+
+    def test_carton_and_upper_limit_before_real_stock_allocation(self):
+        from jst_allocation import allocate
+
+        self.saved(request(11, 10))
+        for available in (None, 0, 2):
+            with self.subTest(available=available):
+                result = self.calc({'O':3, 'meta_warehouse_available':available})
+                row = result['rows'][0]
+                self.assertEqual((self.execution(result), row['_product_limit']['legal']), (9, 9))
+                self.assertIn('箱规', row['_product_holding']['reason'])
+        demand = [{'sku':SKU, 'base_quantity':self.execution(result)}]
+        item = {'商品状态':'启用', '出库箱规':3, '基本售价':2, '可用数':0}
+        empty, = allocate(demand, {SKU:item}, {})
+        self.assertEqual((empty['quantity'], empty['missing'], empty['reason']), ('0', '9', '无可用库存'))
+        item.update(可用数=2)
+        partial, = allocate(demand, {SKU:item}, {})
+        self.assertEqual((partial['quantity'], partial['missing']), ('2', '7'))
 
     def test_T20_explicit_manual_excess_and_server_side_confirmation(self):
         self.saved(request(24))

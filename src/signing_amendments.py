@@ -21,6 +21,7 @@ from admission import execution_evidence, snapshot
 from jst_allocation import number, status_issue
 from jst_order_guards import saved_execution_reason
 from platform_import_files import author
+from quantity_contract import default_outbound_step
 from runtime_support import CommitProgress, checkpoint
 from sqlite_write import begin
 
@@ -97,7 +98,7 @@ def _apply(rows, changes, head, items, audit):
             if not requested:raise ValueError('新增签发商品须有正数数量：'+sku)
             unit=str(item.get('商品单位') or '库存单位')
             price=number(item.get('基本售价'),'基本售价')
-            step=number(item.get('出库箱规') or 1,'箱规')
+            step=number(default_outbound_step(item.get('出库箱规')),'箱规')
             if not price or step<1 or step!=step.to_integral_value():
                 raise ValueError(sku+' 的基本售价或出库箱规待核')
             before={'B':head['store'],'C':item.get('分类'),'D':item.get('商品名称') or edit.get('name') or sku,

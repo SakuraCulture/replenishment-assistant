@@ -23,6 +23,7 @@ import review_filters
 import engine
 import priority_list
 from version_info import VERSION
+from warehouse_routing import DEMAND_ROUTING_NOTE, DEMAND_ROUTING_VERSION
 
 
 from ui_controls import label,button
@@ -241,7 +242,9 @@ class ResultsView:
         elif d.get('_inbound_cap'):content+='<p>已有在途：追加保底已受库存额度限制，不重新补回。原库存额度口径保持不变。</p>'
         route=semantics.routing(d)
         if route:
-            content+=group('需求归属',[('主仓',route['primary']),('从仓',route['secondary'] or '无'),('需求归属仓',route['assigned']),('主仓判断',route['primary_state']),('主仓可用数',route['primary_stock']),('从仓判断',route['secondary_state']),('从仓可用数',route['secondary_stock'])])+'<p>'+esc(route['reason'])+'</p><p>此阶段只确定归属，不拆单、不按仓库存限量或预占；从仓无货仍保留需求。禁用和停采按执行规则处理。</p>'
+            note = (DEMAND_ROUTING_NOTE if route.get('version') == DEMAND_ROUTING_VERSION else
+                    '归属依据为当时的资料匹配、商品状态及仓库余量。')
+            content+=group('需求归属',[('主仓',route['primary']),('从仓',route['secondary'] or '无'),('需求归属仓',route['assigned']),('主仓判断',route['primary_state']),('主仓可用数',route['primary_stock']),('从仓判断',route['secondary_state']),('从仓可用数',route['secondary_stock'])])+'<p>'+esc(route['reason'])+'</p><p>'+esc(note)+'</p>'
         if not d.get('_preview'):content+=group('本次执行',[('执行补货',semantics.order_quantity(d)),('执行金额',semantics.order_amount(d))])+group('计算参考（未按状态排除）',[('计算建议',semantics.quantity(d)),('计算金额',semantics.amount_value(d)),('按计算建议持有天数',semantics.coverage(d))])
         if d.get('_budget_active'):
             content+=group('资金分配',[('预算前执行量',d.get('_candidate_qty')),('预算前金额',d.get('_candidate_amount')),('缺口数量',d.get('_budget_gap')),('最低持有缺口','有' if d.get('_holding_gap') else '无')])+'<p>'+esc(d.get('_budget_reason'))+'</p>'

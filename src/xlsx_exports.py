@@ -10,6 +10,7 @@ from openpyxl.utils import get_column_letter
 from result_semantics import *
 from display_fields import COLUMNS,IMPORT_HEADERS,import_audit_rows,single_headers,single_values,batch_headers
 from runtime_support import checkpoint
+from warehouse_routing import DEMAND_ROUTING_NOTE, DEMAND_ROUTING_VERSION
 import export_progress as ep
 
 # Immutable style objects shared by cells; never mutate after assignment.
@@ -80,6 +81,12 @@ def _with_header(headers,rows):
     yield from rows
 
 
+def route_note(result):
+    if (result.get('version') or {}).get('routing_version') == DEMAND_ROUTING_VERSION:
+        return DEMAND_ROUTING_NOTE
+    return '归属依据为当时的资料匹配、商品状态及仓库余量。'
+
+
 def export_xlsx(result,path,rows=None,scope='本次全部结果',cancel=None,progress=lambda s:None,*,model_version=None):
     """Application's native offline exporter. Text identifiers/formula-looking input stay text."""
     path=Path(path).resolve();raw_rows=result['rows'] if rows is None else rows;rows=working_rows(raw_rows)
@@ -111,7 +118,7 @@ def export_xlsx(result,path,rows=None,scope='本次全部结果',cancel=None,pro
         for p,h in result['sources'].items():info.extend([['输入文件',p],['SHA256',h]])
         if result.get('effective_settings'):info.append(['本店实际生效完整参数',json.dumps(result['effective_settings'],ensure_ascii=False)])
         if result.get('catalogs'):
-            info.extend([['主从仓配置',json.dumps(result['supply_route'],ensure_ascii=False)],['仓资料快照',json.dumps(result['catalogs'],ensure_ascii=False)],['选仓口径','主仓禁用/可用数<=0/无该商品时转从仓；从仓无货仍保留需求归属，不拆单、不限量、不扣减仓库存；未知可用数不当0']])
+            info.extend([['主从仓配置',json.dumps(result['supply_route'],ensure_ascii=False)],['仓资料快照',json.dumps(result['catalogs'],ensure_ascii=False)],['选仓口径',route_note(result)]])
         sheet('运行概览',['项目','内容'],info,{1:30,2:100})
         if result.get('import_audit'):sheet('导入记录',IMPORT_HEADERS,import_audit_rows(result),{4:70})
         headers=single_headers()
@@ -199,7 +206,7 @@ def export_batch(results,statuses,path,per_store=False,progress=lambda s:None,ca
                          [s+' / 安全库存公式',safety_stock_formula(recorded_version)]])
             if r.get('effective_settings'):info.append([s+' / 方案与实际生效配置',json.dumps(r['effective_settings'],ensure_ascii=False)])
             info.extend([[s+' / 参数',json.dumps(r['config'],ensure_ascii=False)],[s+' / 仓参数',json.dumps(r['warehouses'],ensure_ascii=False)],[s+' / 一箱例外',r['enabled']],[s+' / 必卖清单',json.dumps(r['must_list'],ensure_ascii=False)],[s+' / 输入校验',json.dumps(r['sources'],ensure_ascii=False)]])
-            if r.get('catalogs'):info.extend([[s+' / 主从仓',json.dumps(r['supply_route'],ensure_ascii=False)],[s+' / 仓资料快照',json.dumps(r['catalogs'],ensure_ascii=False)],[s+' / 选仓口径','可用数>0优先主仓；主仓禁用/无货/无商品则归属从仓，从仓无货不清零需求；不拆单、不限量、不扣减仓库存']])
+            if r.get('catalogs'):info.extend([[s+' / 主从仓',json.dumps(r['supply_route'],ensure_ascii=False)],[s+' / 仓资料快照',json.dumps(r['catalogs'],ensure_ascii=False)],[s+' / 选仓口径',route_note(r)]])
         write_sheet(book,'版本及参数',['项目','内容'],info)
         tmp=path.with_name('.'+uuid.uuid4().hex+'.xlsx')
         try:

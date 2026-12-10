@@ -67,7 +67,7 @@ class BasicSalePrice(unittest.TestCase):
 
     def test_actual_warehouse_price_evidence_does_not_require_a_unit_label(self):
         data = catalog({'A':item('A', 28, 商品单位='')}, {})
-        held = routed('X', 'A', HB)
+        held = routed('X', 'A', HB,warehouse_available=0)
         self.assertEqual(warehouse_evidence('X', {'rows':[held]}, {'A'}, data, None), {'A': HB})
         held['G'] = '箱'
         self.assertEqual(warehouse_evidence('X', {'rows':[held]}, {'A'}, data, None), {})

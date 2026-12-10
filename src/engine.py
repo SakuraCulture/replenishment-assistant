@@ -12,6 +12,7 @@ import allocation
 import mandatory_holding
 import new_products
 from admission import default_exclusions
+from quantity_contract import BLANK_OUTBOUND_NOTE, default_outbound_step
 
 from version_info import VERSION,MODEL_VERSION,diagnostic
 from runtime_support import Cancelled,checkpoint
@@ -148,7 +149,7 @@ def preview(loaded,store):
     return rows
 
 def run_calculation(loaded:InputBatch,store:str,warehouses:WarehouseCycles,enabled:bool,budget=None,profile=None,progress=lambda s:None,cancel=None,*,monthly_first_fill=None,warehouse_new_day=None,holiday_scenes=None,
-                    holding_policies=None,holding_identity=None) -> CalculationResult:
+                    holding_policies=None) -> CalculationResult:
     from restock_policy import values
     extreme_restore=values(loaded['config'])['extreme_restore']
     rows=[copy.deepcopy(x) for x in loaded['normalized'] if x[0]['B']==store]
@@ -163,6 +164,10 @@ def run_calculation(loaded:InputBatch,store:str,warehouses:WarehouseCycles,enabl
         checkpoint(cancel)
         if i%300==0:progress(f'正在计算 {i:,} / {len(rows):,} 件商品…')
         if d['_source']=='资料匹配':
+            outbound = default_outbound_step(d.get('O'))
+            if outbound != d.get('O'):
+                d['O'] = outbound
+                m.setdefault('notes', []).append(BLANK_OUTBOUND_NOTE)
             depth,lead=warehouses.get(d['AU'],(-1,-1))
             if depth<0 or lead<0 or depth+lead<=0:m['blocking'].append('所属仓的备货/到货天数未配置')
             else:d.update(AG=depth,AH=lead)
@@ -203,7 +208,7 @@ def run_calculation(loaded:InputBatch,store:str,warehouses:WarehouseCycles,enabl
     if loaded.get('supply_route'):
         report['supply_route']=loaded['supply_route']
     return apply_budget(report,budget,profile,progress,cancel,monthly_first_fill=monthly_first_fill,
-                        holiday_scenes=holiday_scenes,holding_policies=holding_policies,holding_identity=holding_identity)
+                        holiday_scenes=holiday_scenes,holding_policies=holding_policies)
 
 def catalog_membership(row, item_key, warehouses, members):
     if row.get('_source') == '地采商品':
@@ -224,7 +229,7 @@ def catalog_membership(row, item_key, warehouses, members):
 
 
 def apply_budget(result,budget=None,profile=None,progress=lambda s:None,cancel=None,*,monthly_first_fill=None,
-                 holiday_scenes=None,holding_policies=None,holding_identity=None):
+                 holiday_scenes=None,holding_policies=None):
     import priority_list
     if profile is not None:priority_list.validate_calculation_profile(profile)
     if budget is not None and profile is None:raise ValueError('启用预算前请先同步供货仓商品资料')
@@ -259,7 +264,7 @@ def apply_budget(result,budget=None,profile=None,progress=lambda s:None,cancel=N
         apply_scene(result,holiday_scenes,cancel)
     if holding_policies:
         from product_stock_limits import limit_candidates
-        limit_candidates(result,holding_policies,holding_identity,cancel)
+        limit_candidates(result,holding_policies,cancel=cancel)
     progress('正在按门店预算分配必卖与其他商品…' if budget is not None else '正在标记必卖清单…')
     result['budget']=allocation.apply(result['rows'],budget,lambda:checkpoint(cancel)) if budget is not None else {'enabled':False}
     by_code={row_key(d):d for d in result['rows']}
