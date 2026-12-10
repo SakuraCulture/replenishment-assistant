@@ -11,13 +11,14 @@ def adopt(parent,host,heads):
     try:
         plan=run(parent,operations_flow.adopt_plan,(host.work_repository.path,heads),'采用已确认回传')
         # A deliberate replacement gets the same difference review as returns.
-        if any(p['expected'] and p['changed'] for p in plan['plans']):
+        if any(p['changed'] and (p['expected'] or getattr(parent, 'desk', None) is not None)
+               for p in plan['plans']):
             d=Review(parent,plan)
             try:
                 if not d.exec():return
             finally:d.deleteLater()
         result=commit(parent,host,plan)
-        parent.imported()
+        parent.imported(result)
         return result
     except Exception as exc:warn(parent,exc)
 

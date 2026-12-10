@@ -68,6 +68,8 @@ class Preparation:
         main.addWidget(self.search)
         main.addWidget(self.grid, 1)
         main.addWidget(self.range)
+        self.guidance = Brief()
+        main.addWidget(self.guidance)
         from daily_prepare_controls import DataControls
         self.controls = DataControls(desk, self.details)
         body = Sections(desk, 'prepare', middle, right=self.controls, sizes=[625, 368],
@@ -77,11 +79,19 @@ class Preparation:
         main.itemAt(0).layout().addWidget(body.controls()[0])
         content.addWidget(body, 1)
         self.actions = QWidget()
-        actions = row(h.conflict_btn, h.load_btn, h.next_btn)
+        self.calculate = button('获取资料并计算', lambda: h.production.begin(), True)
+        self.calculate.setObjectName('primary')
+        self.calculate.setAccessibleName('获取资料并计算')
+        self.calculate.setProperty('productionAction', 'prepareCalculate')
+        self.ready_only = button('只计算已就绪门店', lambda: h.production.calculate())
+        self.ready_only.setVisible(False)
+        actions = row(h.conflict_btn, h.load_btn, h.next_btn, self.ready_only, self.calculate)
         self.actions.setLayout(actions)
-        h.next_btn.setText('下一步 · 门店配置')
-        h.next_btn.setObjectName('primary')
+        h.next_btn.setText('门店与参数')
+        h.next_btn.setObjectName('')
         h.next_btn.setIcon(QIcon())
+        h.aoxiang_fetch_btn.setObjectName('')
+        h.aoxiang_fetch_btn.setText('翱象取数 / 恢复')
         main.itemAt(0).layout().addWidget(desk.column_menu(self.grid, 'prepare', range(7), required=(0,4)))
 
     def details(self):
@@ -93,7 +103,7 @@ class Preparation:
 
     def filter(self, *_):
         text, stage = self.search.text().strip().casefold(), self.filters.currentIndex()
-        phases = (None, {'已就绪'}, {'待获取'}, {'待检查', '待识别'}, {'重复资料待核', '读取失败', '资料待核'})
+        phases = (None, {'已就绪'}, {'待获取'}, {'待检查', '待识别'}, {'重复资料待核', '读取失败', '资料待核', '配置待核'})
         keys = {key for key, item in self.records.items()
                 if text in (item['name']+' '+key).casefold() and (not stage or item['status'] in phases[stage])}
         self.grid.proxy.filter_keys(keys)
@@ -124,7 +134,11 @@ class Preparation:
         if index.column() == 6 and item['status'] == '重复资料待核':
             self.host.conflict_btn.click()
         elif index.column() == 6 and item['status'] == '待获取':
-            self.host.aoxiang_fetch_btn.click()
+            from aoxiang_fetch_ui import open_fetch
+            open_fetch(self.host, codes=[key], merge=True)
+        elif index.column() == 6 and item['status'] == '配置待核':
+            self.host.navigate(1)
+            self.host.store_table.focus_key(key)
         elif item['paths']:
             from interaction_ui import show_rows
             show_rows(self.host, item['name']+' · 资料明细', ['项目','值'],
@@ -170,13 +184,16 @@ class Preparation:
             acquired += present
             blocked = loaded.get('blocked', {}).get(code, 0)
             if not present:
-                status, note = '待获取', '计划范围内尚无已识别资料'
+                status, note = '待获取', h.production.acquisition_issues.get(code, '计划范围内尚无已识别资料')
                 waiting += 1
             elif blocked:
                 status, note = '重复资料待核', f'{blocked} 组冲突待选择原件'
                 exceptions += 1
             elif h.input_dirty:
                 status, note = '待检查', '当前文件或共享资料已变化'
+            elif w.get('invalid'):
+                status, note = '配置待核', w['message']
+                exceptions += 1
             else:
                 status, note = '已就绪', ''
                 ready += 1
@@ -198,7 +215,7 @@ class Preparation:
             grid_rows = {}
             for key, value in records.items():
                 qty, status = value['rows'], value['status']
-                operation = {'待获取': '重新获取', '重复资料待核': '处理冲突'}.get(status, '查看详情')
+                operation = {'待获取': '获取本店', '重复资料待核': '处理冲突', '配置待核': '核对门店配置'}.get(status, '查看详情')
                 tone = 'ready' if status == '已就绪' else 'blocked' if status == '读取失败' else 'review'
                 grid_rows[key] = (Cell(value['name'], tip=(key if not key.startswith('file:') else key[5:])),
                     value['source'], value['day'], Cell(f'{qty:,}' if qty is not None else '—', qty),
@@ -217,3 +234,4 @@ class Preparation:
         self.summary = (f'{ready} 家就绪 · {waiting} 家待获取 · {exceptions} 家门店待核 · '
                         f'{len(errors)} 份失败 · {unknown} 份待识别 · 冲突 {unresolved} 组 · 去重 {duplicates} 行')
         self.controls.refresh(loaded, plan, planned)
+        h.production.refresh(self.calculate, self.ready_only, self.guidance)

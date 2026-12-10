@@ -76,7 +76,7 @@ def review_feedback(item, record, active, selected):
 
 
 class FetchDialog(ComponentDialog):
-    def __init__(self, parent, folder, day, *, client_factory=ProcessClient):
+    def __init__(self, parent, folder, day, *, client_factory=ProcessClient, guided=False, codes=None):
         super().__init__(parent)
         self.setWindowTitle('获取翱象补货建议')
         self.resize(1040, 760)
@@ -89,7 +89,12 @@ class FetchDialog(ComponentDialog):
         self.jobs = None
         self.configuration = None
         self.pending_maintenance = None
-        self.plan_stores=[i['code'] for i in (getattr(parent,'active_plan',None) or {}).get('stores',[])]
+        self.plan_stores = list(codes) if codes is not None else [
+            i['code'] for i in (getattr(parent,'active_plan',None) or {}).get('stores',[])]
+        self.guided = guided
+        self.guided_start = guided and bool(self.plan_stores)
+        self.guided_job = None
+        self.guided_adoption_attempted = False
         self.current = None
         self.checks = []
         self.adoption = None
@@ -102,7 +107,8 @@ class FetchDialog(ComponentDialog):
         self.poll.setInterval(900)
         self.poll.timeout.connect(self.refresh_job)
         layout = QVBoxLayout(self)
-        layout.addWidget(label('选门店 → 获取文件 → 采用并检查；当前计算结果在采用前保持不动。', 'section'))
+        title = '获取本批门店资料并计算' if guided else '获取翱象补货建议'
+        layout.addWidget(label(title, 'section'))
         self.identity = label('正在读取本机已保存配置…', 'muted')
         layout.addWidget(self.identity)
         row = QHBoxLayout()
@@ -129,7 +135,8 @@ class FetchDialog(ComponentDialog):
         self.policy.addItem('今日已有合格文件则复用，缺少的再获取', 'reuse')
         self.policy.addItem('重新采集最新文件（明确刷新）', 'refresh')
         options.addWidget(self.policy, 1)
-        self.start_btn = button('获取所选门店补货建议', self.start_fetch, True)
+        self.start_btn = button('获取所选并计算' if guided else '获取所选门店补货建议',
+                                self.start_fetch, True)
         options.addWidget(self.start_btn)
         self.reexport_btn=button('结束所选旧项并另建',self.reexport_fetch)
         self.reexport_btn.setToolTip('安全结束所选门店的旧采集项，再创建新导出；其他门店、旧文件和已采用数据保留。')
@@ -237,6 +244,7 @@ class FetchDialog(ComponentDialog):
         if self.worker or self._closing:
             return
         codes, policy = self.selected_codes(), self.policy.currentData()
+        self.guided_start = False
         if not codes:
             return
         self.poll.stop()
@@ -248,18 +256,34 @@ class FetchDialog(ComponentDialog):
             self.ensure_client()
             self.jobs.synchronize(self.client)
             configuration=configuration_for_new(self.client,progress)
+            if self.guided:
+                for pending in self.jobs.unfinished():
+                    command = pending['command']
+                    if (pending['purpose'] == 'replenishment'
+                            and command['operation'] == 'replenishment.export'
+                            and command['account_binding']['merchant_code'] == configuration.get('account_binding', {}).get('merchant_code')
+                            and set(codes).intersection(command['scope']['warehouse_codes'])):
+                        return (self.jobs.get(pending['id']),
+                                self.jobs.recent(include_unfinished=True, exclude_analysis=True), configuration, False)
             job = prepare(self.jobs, configuration, codes, policy, day=self.day)
             try:
                 self.jobs.dispatch(self.client, job['id'])
             except ComponentError:
                 # The intention and transport error remain available; next action queries/replays this exact ID.
                 pass
-            return self.jobs.get(job['id']), self.jobs.recent(include_unfinished=True,exclude_analysis=True),configuration
+            return (self.jobs.get(job['id']),
+                    self.jobs.recent(include_unfinished=True,exclude_analysis=True), configuration, True)
         self.run(operation, self.start_checked)
 
     def start_checked(self,data):
         self._checking_new_fetch=False
-        self.created(data)
+        job, history, configuration, created = data
+        if created and self.guided:
+            self.guided_job = job['id']
+            self.guided_adoption_attempted = False
+        self.created((job, history, configuration))
+        if not created:
+            self.status.setText(self.status.text() + ' · 所选门店已有未完成原采集，请在这里核对或继续。')
 
     def created(self, data):
         job, history, *configuration = data
@@ -404,6 +428,12 @@ class FetchDialog(ComponentDialog):
         self.run(operation, self.show_job)
 
     def on_idle(self):
+        if self.guided_start:
+            self.guided_start = False
+            if (self.start_btn.isEnabled()
+                    and set(self.selected_codes()) == set(self.plan_stores)):
+                self.start_fetch()
+                return
         if self.pending_maintenance is not None:
             plan, self.pending_maintenance = self.pending_maintenance, None
             if plan['action']=='reexport':
@@ -424,6 +454,14 @@ class FetchDialog(ComponentDialog):
         if self.pause_pending:
             self.pause_pending = False
             self.pause_fetch()
+            return
+        job = self.current
+        if (job and job['id'] == self.guided_job and not self.guided_adoption_attempted
+                and job['state'] in {'SUCCEEDED', 'COMPLETED_WITH_ERRORS'}):
+            states = {i['state'] for i in (job.get('record') or {}).get('items', [])}
+            if 'SUCCEEDED' in states and states <= {'SUCCEEDED', 'FAILED', 'ENDED'}:
+                self.guided_adoption_attempted = True
+                self.adopt_original(job['id'])
 
     def resume_fetch(self):
         if not self.current:
@@ -478,7 +516,9 @@ class FetchDialog(ComponentDialog):
                 f'仍有 {missing} 家未取得合格文件，本次不会进入检查计算。是否仅采用已验收门店？',
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
-        command_id = self.current['id']
+        self.adopt_original(self.current['id'])
+
+    def adopt_original(self, command_id):
         def operation(progress):
             value = manifest(self.jobs.get(command_id), self.folder / 'component-state')
             freeze_manifest(value, self.folder)
@@ -599,12 +639,12 @@ class FetchDialog(ComponentDialog):
         self.close_btn.setEnabled(not self._closing)
 
 
-def open_fetch(host):
+def open_fetch(host, *, guided=False, codes=None, merge=False):
     if host.worker or host.readonly or host.closing:
         return
     host.auto_check.stop()
-    dialog = FetchDialog(host, host.repository.folder, host.job_day)
+    dialog = FetchDialog(host, host.repository.folder, host.job_day, guided=guided, codes=codes)
     may_adopt = show_modal(host, dialog)
     if may_adopt and dialog.adoption and not host.closing:
         from aoxiang_input_ui import adopt
-        adopt(host, dialog.adoption)
+        adopt(host, dialog.adoption, guided=guided, merge=merge)

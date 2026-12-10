@@ -241,9 +241,13 @@ class Manager(QObject):
         if signature!=self.order_signature:
             self.store.reconcile_deleted();self.store.retire_receipt_sources();self.order_signature=signature
 
-    def open_queue(self, id=None):
+    def open_queue(self, id=None, *, guided=False):
         self.reconcile_orders()
-        QueueDialog(self.host, self, id).exec()
+        dialog = QueueDialog(self.host, self, id, guided=guided)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def ensure_owner(self, *, for_maintenance=False):
         if self.close_requested or getattr(self.host,'closing',False):raise ValueError('程序正在安全关闭，请等待关闭完成后重新打开')
@@ -252,9 +256,10 @@ class Manager(QObject):
 
 
 class QueueDialog(QDialog):
-    def __init__(self, parent, manager, id=None):
+    def __init__(self, parent, manager, id=None, *, guided=False):
         super().__init__(parent)
         self.manager, self.id, self.current = manager, id, None
+        self.inherited_preview = id if guided else None
         self.setWindowTitle('翱象批次作业 · 按门店和仓查看')
         self.resize(1160, 720)
         v = QVBoxLayout(self)
@@ -305,7 +310,7 @@ class QueueDialog(QDialog):
         v.addLayout(row)
         row=QHBoxLayout();row.addWidget(self.selected_btn);row.addWidget(self.recover_btn)
         self.delete_local_btn=button('删除勾选本地任务',self.delete_local);row.addWidget(self.delete_local_btn)
-        self.rebuild_btn=button('结束所选任务并重建预览',self.rebuild_selected);row.addWidget(self.rebuild_btn)
+        self.rebuild_btn=button('更新所选采购预览',self.rebuild_selected);row.addWidget(self.rebuild_btn)
         self.upload_policy=label('按勾选顺序连续提交；已受理任务并行处理，无本地数量上限')
         self.upload_policy.setObjectName('uploadConcurrencyPolicy');self.upload_policy.setWordWrap(True)
         self.upload_policy.setToolTip('不等上一单在平台处理完成才提交下一单；共享浏览器页面操作统一调度，核对结果按原订单保存。补货计算并发设置不受影响。');row.addWidget(self.upload_policy,1)
@@ -324,6 +329,7 @@ class QueueDialog(QDialog):
                 self.set_batch_checks(False)
 
     def set_batch_checks(self, checked):
+        self.inherited_preview = None
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
         with QSignalBlocker(self.table):
             for row in range(self.table.rowCount()):
@@ -333,8 +339,10 @@ class QueueDialog(QDialog):
         self.check_controls()
 
     def check_controls(self, changed=None):
-        if changed is not None and changed.column() != 0:
-            return
+        if changed is not None:
+            if changed.column() != 0:
+                return
+            self.inherited_preview = None
         selected = available = 0
         if self.current:
             for row in range(self.table.rowCount()):
@@ -405,6 +413,8 @@ class QueueDialog(QDialog):
             if self.current and self.current['sequence'] == job['sequence']:
                 return
             checked = {self.current['items'][i]['key'] for i in range(self.table.rowCount()) if self.current and i<len(self.current['items']) and getattr(self,'rendered_id',None)==job['id'] and self.table.item(i, 0) and self.table.item(i, 0).checkState() == Qt.CheckState.Checked}
+            if self.inherited_preview == job['id'] and job['kind'] == 'prepare':
+                checked.update(i['key'] for i in job['items'] if i['state'] == 'PREPARED')
             self.rendered_id=job['id']
             self.current = job
             blocker = QSignalBlocker(self.table)
@@ -564,7 +574,11 @@ class QueueDialog(QDialog):
         text=('按当前有效签发和付款核对重建范围：\n'+names+
               '\n\n仅已证明未上传或已核实作废且无待处理实收的原任务可重建。'
               '其余订单请继续核对原采购。新预览需另行确认上传。')
-        if QMessageBox.question(self,'确认结束并重建采购预览',text,QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+        # Local preparation still runs the durable component's no-upload proof
+        # inside rebuild_selected. A prior upload needs its own review.
+        if self.current['kind'] != 'prepare':
+            if QMessageBox.question(self,'核对原采购并更新预览',text,QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:
+                return
         try:
             from business_ui import run
             from aoxiang_rebuild import current_heads
@@ -572,8 +586,10 @@ class QueueDialog(QDialog):
             with self.manager.maintenance():
                 heads=run(self,current_heads,(self.manager.host.work_repository.path,selected),'核对仍有效的原仓单')
                 job=self.manager.store.rebuild_selected(batch_id,keys,sequence,heads)
-            self.id=job['id'];self.current=None;self.manager.retry_queue();self.refresh()
-        except Exception as exc:QMessageBox.warning(self,'未重建',str(exc))
+            self.id=job['id'];self.current=None;self.inherited_preview=job['id'];self.manager.retry_queue();self.refresh()
+        except Exception as exc:
+            self.note.setText('采购预览待处理 · '+str(exc))
+            self.note.setToolTip(str(exc))
 
     def retry(self,positions):
         try:
@@ -749,7 +765,7 @@ def open_receipt_selection(parent, host, heads=None):
     if proceed and dialog.created_job:host.aoxiang_workflows.open_queue(dialog.created_job['id'])
 
 
-def prepare_selected(parent, host, heads, *, saved=False):
+def prepare_selected(parent, host, heads, *, saved=False, guided=False):
     if host.closing:
         return
     if not heads:
@@ -765,7 +781,7 @@ def prepare_selected(parent, host, heads, *, saved=False):
     heads=choose(parent,host.work_repository.path,heads)
     if not heads:return
     from aoxiang_preview_ui import PreviewScope
-    dialog = PreviewScope(parent, host, heads, saved=saved)
+    dialog = PreviewScope(parent, host, heads, saved=saved, guided=guided)
     try:
         dialog.refresh()
         if host.closing:
@@ -776,7 +792,7 @@ def prepare_selected(parent, host, heads, *, saved=False):
         dialog.deleteLater()
     if job and not host.closing:
         host.aoxiang_workflows.tick()
-        host.aoxiang_workflows.open_queue(job['id'])
+        host.aoxiang_workflows.open_queue(job['id'], guided=guided)
     return job
 
 

@@ -1,6 +1,6 @@
 """One continuous workspace for file recognition, association and atomic save."""
 from pathlib import Path
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QStackedWidget,QWidget,
     QTableWidget,QTableWidgetItem,QComboBox,QFileDialog,QMessageBox,QPushButton,QCompleter,QCheckBox,QLineEdit,QPlainTextEdit)
 from ui_controls import button,label
@@ -13,10 +13,11 @@ import lifecycle_diagnostics as diagnostics
 
 
 class BatchImport(QDialog):
-    def __init__(self,parent,host,stage=None,scope=None):
+    def __init__(self,parent,host,stage=None,scope=None,*,guided=False):
         super().__init__(parent);self.host=host;self.stage=stage;self.scope=scope
         self.paths=[];self.documents=[];self.issues=[];self.excluded=[];self.heads=[];self.receipt=None;self.review=None;self.busy=False
         self.payment_index=None;self.read_ready=False;self.files=[];self.targets=[]
+        self.guided = guided
         self.setObjectName('lifecycleBatchImport');self.setWindowTitle('批量导入单据');self.resize(1240,820);self.setAcceptDrops(True)
         root=QVBoxLayout(self);self.identity=label(f'限定范围：所选 {len(scope)} 张仓单；付款表自动认单，识别后核对保存。' if scope is not None else '付款表自动认单：先按原单身份，再按店铺名称缩小范围；多张候选请选择。','section');root.addWidget(self.identity)
         if scope is not None:self.identity.setToolTip('\n'.join(h['number'] for h in scope))
@@ -111,6 +112,16 @@ class BatchImport(QDialog):
         except Cancelled:self.note.setText('读取已取消，未保存任何单据。可重新读取。')
         except Exception as exc:self.note.setText('读取未完成：'+str(exc))
         finally:self.busy=False
+        if (self.guided and self.read_ready and not self.issues and self.documents
+                and all(self.chosen_target(combo) for combo in self.targets)):
+            from lifecycle_duplicates import find
+            if not any(find(d['scan']['rows']) for d in self.documents):
+                QTimer.singleShot(0, self.preview_identified)
+
+    def preview_identified(self):
+        if self.isVisible() and self.pages.currentIndex() == 0 and not self.busy:
+            self.preview()
+
     def numbered_targets(self,documents):
         return self.scope if self.scope is not None else run(self,batch.import_targets,(self.host.work_repository.path,documents),'读取可关联订单')
     def populate(self):
@@ -419,9 +430,8 @@ class BatchImport(QDialog):
         if not self.busy:super().reject()
 
 
-def import_batch(parent,host,stage=None,scope=None,paths=None):
-    dialog=BatchImport(parent,host,stage,scope)
+def import_batch(parent,host,stage=None,scope=None,paths=None,*,guided=False):
+    dialog=BatchImport(parent,host,stage,scope,guided=guided)
     if paths:
-        from PySide6.QtCore import QTimer
         QTimer.singleShot(0,lambda:dialog.add_paths(paths))
     dialog.exec();result=dialog.receipt;dialog.deleteLater();return result

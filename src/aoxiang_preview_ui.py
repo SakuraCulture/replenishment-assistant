@@ -1,5 +1,6 @@
 """Confirm the exact paid warehouse-order scope for an AX preview."""
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QTableWidget, QTableWidgetItem, QVBoxLayout
 
 from aoxiang_preview_scope import MAX_ORDERS, enqueue, inspect_scope
@@ -9,12 +10,13 @@ from ui_controls import button, label
 
 
 class PreviewScope(QDialog):
-    def __init__(self, parent, host, heads, *, saved=False):
+    def __init__(self, parent, host, heads, *, saved=False, guided=False):
         super().__init__(parent)
         self.host = host
         self.manager = host.aoxiang_workflows
         self.heads = list(heads)
         self.saved = saved
+        self.auto_prepare = saved and guided
         self.ready_heads = []
         self.busy = False
         self.created_job = None
@@ -88,6 +90,14 @@ class PreviewScope(QDialog):
         self.note.setText(
             f'每批最多 {MAX_ORDERS} 张仓单，请从付款核对页缩小范围后分批处理。' if n > MAX_ORDERS
             else '生成采购预览后，核对数量和金额再确认上传。')
+        if self.auto_prepare:
+            self.auto_prepare = False
+            if 0 < n == len(rows) <= MAX_ORDERS:
+                QTimer.singleShot(0, self.prepare_ready)
+
+    def prepare_ready(self):
+        if self.isVisible() and self.prepare_btn.isEnabled():
+            self.prepare()
 
     def original(self, row):
         if self.busy or self.host.closing:

@@ -16,7 +16,9 @@ def tracking_page(host):
     host.tracking_tabs.tabBar().setObjectName('fulfillmentContextTabs')
     host.tracking_tabs.tabBar().setDrawBase(False)
     from PySide6.QtCore import Qt
-    host.tracking_tabs.setCornerWidget(label('订单履约工作台', 'fulfillmentHeading'), Qt.Corner.TopLeftCorner)
+    heading = label('订单履约工作台', 'fulfillmentHeading')
+    heading.setWordWrap(False)
+    host.tracking_tabs.setCornerWidget(heading, Qt.Corner.TopLeftCorner)
     host.fulfillment = FulfillmentDesk(host, host.tracking_tabs)
     host.followup = host.fulfillment.pages[None]
     host.analytics = AnalyticsWidget(host)
@@ -110,6 +112,8 @@ class SigningFooter(QWidget):
         row.addWidget(self.summary, 1)
         self.results = button('查看导出结果', self.show_result)
         self.folder = button('打开导出目录', self.open_folder)
+        self.followup = button('处理本轮回传', self.open_followup, True)
+        self.followup.setVisible(False)
         row.addWidget(self.results)
         row.addWidget(self.folder)
         self.setFixedHeight(max(self.results.sizeHint().height(), self.folder.sizeHint().height()) + 4)
@@ -122,6 +126,18 @@ class SigningFooter(QWidget):
         self.summary.setText(signing_export_summary(receipt))
         self.results.setEnabled(True)
         self.folder.setEnabled(bool(receipt.get('files')))
+        self.followup.setVisible(bool(self.successful_heads()))
+
+    def successful_heads(self):
+        from export_receipts import finished_file
+        return [f['head'] for f in (self.receipt or {}).get('files', ())
+                if f.get('head') and finished_file(f)]
+
+    def open_followup(self):
+        self.refresh_receipt()
+        heads = self.successful_heads()
+        if heads:
+            self.host.fulfillment.open_handoff('return', heads)
 
     def refresh_receipt(self):
         from export_recovery import load

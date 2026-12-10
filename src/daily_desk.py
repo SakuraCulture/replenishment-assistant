@@ -286,6 +286,7 @@ class DailyDesk(QObject):
         top_layout.setSpacing(2)
         title = label('日常补货工作台', 'consoleTitle')
         title.setStyleSheet('font-size:17pt;')
+        title.setWordWrap(False)
         top_layout.addLayout(row(title, None, h.history_btn, h.save_job_btn, menu_button('更多操作', controls)))
         self.batch = Brief()
         top_layout.addWidget(self.batch)

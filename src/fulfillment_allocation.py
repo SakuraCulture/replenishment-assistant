@@ -107,7 +107,7 @@ class AllocationLayout:
         ordering = menus('订单生成', [page.one_click_btn, page.auto_prepare_btn, page.auto_tasks_btn])
         recovery = menus('恢复', [page.continue_btn, page.recovery_btn, page.retry_btn, page.stop_btn,
                                  ('查看作业消息', self.show_export_status)])
-        more = menus('环节工具', [page.batch_btn, page.reallocate_btn, page.payment_all_btn, page.payment_selected_btn,
+        more = menus('环节工具', [page.batch_btn, page.payment_all_btn, page.payment_selected_btn,
                                   page.auto_profiles_btn, page.tools_btn])
         main.addLayout(row(self.orders, selection, exports, None, ordering, recovery, more))
         self.body = QStackedWidget()
@@ -135,7 +135,11 @@ class AllocationLayout:
             control.setObjectName('primary')
         footer = QWidget()
         footer.setObjectName('fulfillmentFooter')
-        actions = row(self.summary, self.inspect_btn, page.prepare_btn, page.continue_btn)
+        page.prepare_btn.setText('计算库存分配')
+        self.platform_btn = button('准备平台下单预览', lambda: page.open_platform_preview())
+        self.platform_btn.setEnabled(False)
+        actions = row(self.summary, self.inspect_btn, page.reallocate_btn,
+                      self.platform_btn, page.prepare_btn, page.continue_btn)
         actions.setStretch(0, 1)
         actions.setContentsMargins(7, 3, 7, 3)
         footer.setLayout(actions)

@@ -130,11 +130,11 @@ def freeze_manifest(value, folder):
     return str(target)
 
 
-def verify_loaded(value, loaded):
+def verify_loaded(value, loaded, *, extra_paths=()):
     hashes = loaded['intake']['hashes']
     reports = loaded['intake']['files']
     expected = [item['file'] for item in value['files']]
-    if [r['path'] for r in reports] != expected:
+    if [r['path'] for r in reports] != expected + list(extra_paths):
         raise ValueError('检查后的文件顺序变化，原工作区保留')
     for item, report in zip(value['files'], reports):
         if report['error'] or hashes.get(item['file']) != item['sha256']:

@@ -6,6 +6,10 @@ def warehouse_revision(head):
     return (head['oid'], head['revision'], head['warehouse'])
 
 
+def execution_reference(head):
+    return (head['oid'], head['warehouse'], head['revision'], head.get('digest'), head.get('execution_epoch'))
+
+
 def expected_current_revision(head):
     """Current revision captured at selection in the head's own scope."""
     return head.get('current_revision', head['revision'])

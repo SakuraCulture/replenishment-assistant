@@ -520,10 +520,14 @@ class Workbench(QDialog):
         self.detail.setMaximumHeight(130)
         run_layout.addWidget(self.detail)
         actions = QHBoxLayout()
+        self.run_actions = {}
         for title, fn in (('查看缺项', self.show_missing), ('补日报资料', self.supply), ('暂停本次', self.pause),
                           ('继续原运行', self.resume), ('按新资料另跑', self.repeat), ('打开成品', self.open_file),
                           ('打开目录', self.open_folder)):
-            actions.addWidget(button(title, lambda checked=False, call=fn:self.guard(call)))
+            control = button(title, lambda checked=False, call=fn:self.guard(call), title == '继续原运行')
+            self.run_actions[title] = control
+            actions.addWidget(control)
+        self.set_run_actions()
         run_layout.addLayout(actions)
         paging = QHBoxLayout()
         paging.addWidget(button('上一页', lambda:self.turn(-50)))
@@ -573,8 +577,7 @@ class Workbench(QDialog):
             if r['id'] == existing:
                 self.runs.selectRow(i)
                 break
-        if self.runs.currentRow() >= 0:
-            self.select()
+        self.select()
         if self.tabs.currentIndex()==2:self.guard(self.refresh_collections)
 
     def refresh_collections(self):
@@ -674,14 +677,31 @@ class Workbench(QDialog):
         item = self.run_rows[i]
         return self.manager.repo.inspect(item['id'])
 
+    def set_run_actions(self, run=None, artifact=None):
+        context = run or {}
+        state = context.get('state')
+        checks = {'查看缺项': bool(run), '补日报资料': context.get('plan', {}).get('type') == 'business_daily',
+                  '暂停本次': state in ('QUEUED', 'WAITING'), '继续原运行': state in ('WAITING', 'REVIEW', 'PAUSED'),
+                  '按新资料另跑': bool(run) and state != 'RUNNING',
+                  '打开成品': bool(artifact and artifact.get('published_at')), '打开目录': bool(artifact)}
+        for key, control in self.run_actions.items():
+            control.setEnabled(checks[key])
+        self.run_actions['继续原运行'].setToolTip('沿用原运行号、业务日期和计划范围；可按缺项补资料后继续。')
+
     def select(self):
         if self.runs.currentRow() >= 0:
             self.guard(self.show_missing)
+        else:
+            self.detail.clear()
+            self.set_run_actions()
 
     def show_missing(self):
         run, artifact = self.run()
         self.manager.selected_run = run['id']
-        parts = [run['message'], '最晚等到 ' + run['deadline'][:16].replace('T', ' '), '运行号 ' + run['id']]
+        self.set_run_actions(run, artifact)
+        dates = ' 至 '.join(dict.fromkeys(run['dates']))
+        parts = [run['message'], f"原计划 {run['plan']['name']} · 业务日 {dates}",
+                 '最晚等到 ' + run['deadline'][:16].replace('T', ' '), '运行号 ' + run['id']]
         if artifact:
             parts.extend([artifact['path'], 'SHA-256 ' + artifact['sha256']])
         self.detail.setPlainText('\n'.join(parts))

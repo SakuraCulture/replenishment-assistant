@@ -106,7 +106,7 @@ def generation_basis(db, head, gid, projection, healthy):
     return lock, current, token, valid, stock_same
 
 
-def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=None,date_end=None,*,platform_tracking=False,order_kind='normal_model',batch_details=False):
+def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=None,date_end=None,*,platform_tracking=False,order_kind='normal_model',batch_details=False,scope_refs=None):
     date.fromisoformat(day);checkpoint(cancel)
     cache=Path(cache);cache.parent.mkdir(parents=True,exist_ok=True)
     def home_progress(p):progress(RowProgress('读取本批订单',p['done'],p['total']))
@@ -118,7 +118,10 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
     date_end=date_end or day;date.fromisoformat(date_end)
     base=lifecycle_home.read(path,cache,{'from':day,'to':date_end,'all_records':True,'platform_tracking':platform_tracking,'order_kind':order_kind},cancel,home_progress)
     selected={tuple(k) for k in scope} if scope is not None else None
-    heads=[h for h in base['records'] if (selected is None or key(h) in selected) and (batch_members is None or key(h) in batch_members)]
+    from order_keys import execution_reference
+    refs = {tuple(ref) for ref in scope_refs} if scope_refs is not None else None
+    heads=[h for h in base['records'] if (selected is None or key(h) in selected)
+           and (batch_members is None or key(h) in batch_members) and (refs is None or execution_reference(h) in refs)]
     source_id=identity(path);records=[]
     with closing(connect(path)) as db,closing(sqlite3.connect(cache)) as idx:
         db.execute('BEGIN')

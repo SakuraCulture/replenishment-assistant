@@ -16,6 +16,7 @@ from new_product_focus_ui import FocusMapping,confirm_focus
 from new_product_ui import NewProductDialog
 from result_semantics import fmt,order_quantity,order_amount,explanation
 from archive_batch_ui import ArchiveBatchActions
+from production_preparation import PreparationFlow
 
 
 def signing_feedback(host,message):
@@ -121,6 +122,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         detail_layout=self.pages.widget(4).layout();back=detail_layout.itemAt(0).widget();detail_layout.removeWidget(back);detail_layout.removeWidget(self.detail_new_btn)
         detail_actions=QHBoxLayout();detail_actions.addWidget(back);detail_actions.addWidget(self.final_detail_btn);detail_actions.addWidget(self.detail_new_btn);detail_layout.insertLayout(0,detail_actions)
         self.detail_policy_btn=button('调整本店补货策略',lambda:self.choose_restock_policy(True));detail_actions.addWidget(self.detail_policy_btn)
+        self.production = PreparationFlow(self)
         self.auto_check=QTimer(self);self.auto_check.setSingleShot(True);self.auto_check.setInterval(400);self.auto_check.timeout.connect(self.check_added_files);self.sales.changed.connect(self.auto_check.start)
         from business_flow_ui import disclosure
         toggle,maintenance,mv=disclosure('连接配置与维护（首次使用或配置变化时）',self.import_page)
@@ -198,7 +200,26 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         open_setup(self)
 
     def check_added_files(self):
-        if not self.worker and not self.closing and not self.readonly and self.sales.paths and (self.products.path if self.master_legacy.isChecked() else self.catalogs):self.start_load()
+        if not self.worker and not self.closing and not self.readonly and self.sales.paths and self.production.has_catalog():
+            self.production.auto_check = self.pages.currentIndex() == 0
+            self.start_load()
+
+    def file_changed(self, *args):
+        if not self.initializing and hasattr(self, 'production'):
+            self.production.capture()
+        super().file_changed(*args)
+
+    def start_load(self):
+        if hasattr(self, 'production'):
+            self.production.capture()
+        super().start_load()
+
+    def job_finished(self):
+        worker = self.worker
+        super().job_finished()
+        if worker is not None and hasattr(self, 'production'):
+            self.production.auto_check = False
+            self.production.finished(worker)
 
 
     def storage_copy(self):
@@ -483,6 +504,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         for name in ['aoxiang_setup_btn','aoxiang_fetch_btn','catalog_sync_btn']:
             if hasattr(self,name):getattr(self,name).setEnabled(not self.worker and not self.readonly and not self.closing)
         if hasattr(self, 'daily_desk'):
+            self.daily_desk.prepare.calculate.setEnabled(not self.worker and not self.readonly and not self.closing)
             self.daily_desk.schedule()
         if not hasattr(self,'issue_btn'):return
         ready=not self.worker and not self.readonly and not self.input_dirty
@@ -511,6 +533,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         return p
 
     def restore_job(self,record,owned=False):
+        self.production = PreparationFlow(self)
         clone=(lambda value:value) if owned else copy.deepcopy
         self.execution_warehouses=clone(record['payload'].get('execution_warehouses',{}))
         self.warehouse_deletion_generations=clone(record['payload'].get('warehouse_deletion_generations',{}))
@@ -519,6 +542,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.new_bases=clone(record['payload'].get('new_product_bases',{}));self.new_focus=clone(record['payload'].get('new_focus'));super().restore_job(record,owned=owned);self.refresh_focus();self.selection_changed()
 
     def reset_job(self):
+        if hasattr(self, 'production'):
+            self.production = PreparationFlow(self)
         self._review_amounts_cache={};self._risk_counts={}
         self.new_focus=None;self.new_bases={};self.preissue_drafts={};self.execution_warehouses={};self.warehouse_deletion_generations={}
         self.load_source_defaults()
@@ -528,10 +553,17 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         except Exception as exc:self.offered_focus=None;self.status.setText("新品关注清单未加载："+str(exc))
         self.refresh_focus()
     def loaded_ok(self,loaded):
+        existing_drafts = dict(self.preissue_drafts)
         for s,r in self.results.items():
-            if r.get('preissue'):self.preissue_drafts[s]={'edits':copy.deepcopy(r['preissue']['edits']),'lists':copy.deepcopy(r['preissue'].get('lists',{})),'day':self.job_day,'status':'输入变化后待复核'}
-        self.new_bases={};super().loaded_ok(loaded);self.refresh_focus();self.selection_changed()
-        if not self.closing:self.navigate(1)
+            if r.get('preissue') and s not in self.preissue_drafts:
+                self.preissue_drafts[s]={'edits':copy.deepcopy(r['preissue']['edits']),'lists':copy.deepcopy(r['preissue'].get('lists',{})),'day':self.job_day,'status':'输入变化后待复核'}
+        flow = self.production
+        self.new_bases={};super().loaded_ok(loaded)
+        flow.restore_unchanged()
+        self.preissue_drafts.update(existing_drafts)
+        self.refresh_focus();self.selection_changed()
+        if not self.closing:
+            flow.checked(flow.calculate_after_check, flow.auto_check)
     def task_changed(self,store,state,result,error):
         if store not in self.states:return
         worker=self.sender()
@@ -765,12 +797,13 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             from readable_ui import failure
             failure(self, '操作未完成', exc)
 
-    def show_delivery_receipt(self, task):
+    def show_delivery_receipt(self, task, *, inline=False):
         from export_recovery import load
         self.signing_footer.update_receipt(load(self.work_repository.path, task))
-        self.signing_footer.show_result()
+        if not inline:
+            self.signing_footer.show_result()
 
-    def delivery_done(self,receipt):
+    def delivery_done(self,receipt,*,inline=False):
         self.tracking_stale=True
         if receipt['signed']:
             self.saved_time=receipt['saved'];self.job_dirty=False
@@ -781,7 +814,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             if receipt['signed']:self.refresh_job_label()
             # The historical product index is loaded on its own page.
             self.archive_stale = True
-            self.show_delivery_receipt(receipt['export_task'])
+            self.show_delivery_receipt(receipt['export_task'], inline=inline)
         except Exception as exc:
             signing_feedback(self, message + ' 结果展示未完成。')
             from readable_ui import failure

@@ -141,7 +141,7 @@ class Console(QScrollArea):
         self.refresh_btn = button('刷新首页数据', self.refresh)
         self.refresh_btn.setAccessibleName('刷新首页数据和待办')
         self.resume_btn = button('继续已保存草稿', host.resume_today)
-        self.start_btn = button('开始日常补货', lambda: host.show_section(1), True)
+        self.start_btn = button('开始日常补货', self.open_daily, True)
         actions = ResponsiveGrid([self.refresh_btn, self.resume_btn, self.start_btn], 3, 124)
         layout.addWidget(ResponsiveGrid([title, actions], 2, 354, spacing=15))
 
@@ -233,6 +233,16 @@ class Console(QScrollArea):
         runner.changed.connect(self.refresh_live)
         host.aoxiang_workflows.changed.connect(self.refresh_live)
         self.render_kpis()
+
+    def open_daily(self):
+        host = self.host
+        host.show_section(1)
+        if host.worker:
+            return
+        if not host.input_dirty and any(s['state'] == '已完成' for s in host.states.values()):
+            host.navigate(3)
+        else:
+            host.navigate(0)
 
     def entered(self):
         self.tasks.refresh_if_due()
@@ -448,7 +458,13 @@ class Console(QScrollArea):
         elif target in ('timed_runs', 'report_runs'):
             if target == 'report_runs':
                 host.timed_workbench.selected_run = key
-            host.timed_workbench.open().tabs.setCurrentIndex(0 if target == 'report_runs' else 2)
+                host.timed_workbench.open().tabs.setCurrentIndex(0)
+            elif key:
+                host.scheduled.open_history()
+                if host.scheduled.dialog:
+                    host.scheduled.dialog.select_run(key)
+            else:
+                host.timed_workbench.open().tabs.setCurrentIndex(2)
         elif target == 'stockout':
             if key:
                 host.stockout_hub.selected_run = key
@@ -520,6 +536,14 @@ class Console(QScrollArea):
         self.show_monitors()
         self.update_footer()
         h = self.host
+        if h.worker:
+            daily_title = '返回本轮补货作业'
+        elif not h.input_dirty and any(row['state'] == '已完成' for row in h.states.values()):
+            daily_title = '继续审核本轮结果'
+        else:
+            daily_title = '开始日常补货'
+        self.start_btn.setText(daily_title)
+        self.start_btn.setAccessibleName(daily_title)
         current = self.running()
         ax_plans, ax_jobs, ax_exceptions = self.metadata.get('ax', ([], [], []))
         runner = h.jst_fulfillment_runner
@@ -539,7 +563,7 @@ class Console(QScrollArea):
             status = run['state']
             complete = sum(item.get('state') == 'READY' for item in run.get('stores', []))
             row = plan_row(run.get('updated', run.get('at', run.get('created'))), '定时补货', f"{complete}/{len(run.get('stores', []))} 家门店",
-                           'timed_runs', STATES.get(status, status), note=run.get('message', ''))
+                           'timed_runs', STATES.get(status, status), key=run['id'], note=run.get('message', ''))
             scheduled.append({**row, 'status': status})
         history = [*ax_jobs, *scheduled, *self.metadata.get('reports', []), *self.metadata.get('stockout_runs', [])]
         history.sort(key=lambda row: (row['status'] not in ('RUNNING', 'QUEUED', 'WAITING', 'YIELDED'),

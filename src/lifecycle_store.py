@@ -83,6 +83,9 @@ def has_formal_document(db, oid, warehouse, stage):
 def save_receipt(head, stage, version, changed, digest):
     receipt = {'number': head['number'], 'revision': head['revision'],
                'stage': stage, 'version': version, 'changed': changed}
+    if stage in ('return', 'operations'):
+        receipt['head'] = {k: head[k] for k in ('oid', 'warehouse', 'revision', 'current_revision', 'digest',
+                           'execution_epoch', 'day', 'number', 'store', 'name', 'kind') if k in head}
     if stage == 'payment':
         receipt['payment_head'] = {k: v for k, v in head.items() if k != 'products'}
         receipt['payment_digest'] = digest

@@ -35,6 +35,7 @@ def summaries(result,profile):
     import result_semantics as sem
     return [{'warehouse':wh,'moving':len(g['中心仓动销补货清单'])+len(g.get('政策单',())),
              'new':len(g['本月新品'])+len(g['往期新品']),
+             'quantity':sum(sem.order_quantity(d) for rows in g.values() for d in rows if sem.orderable(d)),
              'amount':round(sum(sem.order_quantity(d)*d['V'] for rows in g.values() for d in rows if sem.orderable(d) and sem.numeric(d.get('V'))),2)}
             for wh,g in partitions(result,profile).items()]
 

@@ -213,7 +213,7 @@ def profiles(parent,host,heads=(), *, focus=None):
 
 
 class Orders(QDialog):
-    def __init__(self,parent,host,focus=(),failures=()):
+    def __init__(self,parent,host,focus=(),failures=(),*,guided=False):
         super().__init__(parent)
         self.path=host.work_repository.path
         self.host=host
@@ -326,6 +326,20 @@ class Orders(QDialog):
         self.status_filter.currentIndexChanged.connect(self.filter_rows)
         self.set_job(f'{len(failures)} 张制表待处理' if failures else '暂无作业结果',failure_rows(failures))
         self.reload()
+        if guided:
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(0,self.preview_inherited)
+
+    def preview_inherited(self):
+        if not self.isVisible() or self.busy or not self.focus or self.host.closing:
+            return
+        rows = [r for r in self.selected() if r['online'] in self.focus]
+        uncertain = [r for r in rows if r['stage'] in ('IMPORT_UNKNOWN', 'AUDIT_UNKNOWN')]
+        fresh = [r for r in rows if r['stage'] == 'PREPARED']
+        if uncertain:
+            self.perform('recover', scoped=uncertain)
+        if fresh and self.isVisible() and not self.host.closing:
+            self.perform('preview', scoped=fresh)
 
     def more_action(self,title,callback):
         option=self.more_menu.addAction(title)
@@ -626,8 +640,8 @@ class Orders(QDialog):
             if target.suffix.lower()!='.xls':target=target.with_suffix('.xls')
             notify(self,lambda:run(self,service.export_file,(self.path,r['online'],target),'保存核对文件'))
 
-    def perform(self,action):
-        rows=self.eligible(self.selected(),action)
+    def perform(self,action,*,scoped=None):
+        rows=self.eligible(self.selected() if scoped is None else scoped,action)
         if self.busy or not rows or not self.buttons[action].isEnabled():
             return
         approved={r['online']:r['sequence'] for r in rows}
@@ -650,8 +664,8 @@ class Orders(QDialog):
             self.reload()
 
 
-def open_orders(parent,host,focus=(),failures=()):
-    dialog=Orders(parent,host,focus,failures)
+def open_orders(parent,host,focus=(),failures=(),*,guided=False):
+    dialog=Orders(parent,host,focus,failures,guided=guided)
     try:
         dialog.exec()
         return dialog.batch_redo_targets or ([dialog.redo_target] if dialog.redo_target else [])

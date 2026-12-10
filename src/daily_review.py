@@ -221,6 +221,7 @@ class ReviewPage(QObject):
         side.addWidget(label('签发与导出', 'consoleRowTitle'))
         side.addWidget(h.signing_footer.results)
         side.addWidget(h.signing_footer.folder)
+        side.addWidget(h.signing_footer.followup)
         self.receipt_note = Brief()
         side.addWidget(self.receipt_note)
         side.addWidget(label('工具打开后核对作用范围', 'consoleNote'))
@@ -255,10 +256,18 @@ class ReviewPage(QObject):
         tips.setToolTip(COVERAGE_HELP)
         page.addWidget(regions, 1)
         self.selected_sign = button('签发所选', lambda: h.confirm_normal(initial=[s for s in h.overview_codes if s in self.checked]))
+        self.sign = button('审核并签发', self.review_signing, True)
         self.actions = QWidget()
-        self.actions.setLayout(row(menu_button('更多', [(h.batch_export.text(),h.batch_export), ('返回门店配置', lambda: h.navigate(1))]),
-                                   self.selected_sign, h.issue_btn, h.merchant_btn))
+        self.actions.setLayout(row(menu_button('更多', [
+            (h.batch_export.text(), h.batch_export), ('仅签发所选', self.selected_sign),
+            ('仅确认归档', h.issue_btn), ('分步签发并导出', h.merchant_btn),
+            ('返回门店配置', lambda: h.navigate(1)),
+        ]), self.sign))
         self.identity = None
+
+    def review_signing(self):
+        from signing_review_ui import open_review
+        open_review(self.h, {code for code in self.checked if self.h.states[code]['state'] == '已完成'})
 
     def change_view(self, index):
         if index < 0:
@@ -395,6 +404,7 @@ class ReviewPage(QObject):
         h = self.h
         self.observe()
         footer = h.signing_footer
+        self.sign.setEnabled(h.merchant_btn.isEnabled())
         self.receipt_note.update_text(footer.summary.text() if footer.receipt else '')
         self.receipt_note.setVisible(bool(footer.receipt))
         from product_holding_workbench import caption, read_impact

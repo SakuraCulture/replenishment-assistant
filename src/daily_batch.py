@@ -9,6 +9,7 @@ from jst_task_store import latest_statuses
 from lifecycle_rules import JST_ORDER
 from runtime_support import checkpoint
 from query_scope import oid_batches
+from order_keys import execution_reference
 
 STATUSES=('待回传','待运营签发','待付款','待收货','已结束')
 PURCHASE_BUILD='待建采购'
@@ -122,7 +123,10 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
     view=request.get('stage_view');kind=request.get('stage_filter');scope=request.get('scope')
     generation=request.get('jst_generation') if view=='payment' else None
     chosen={tuple(k) for k in scope} if scope is not None else None
-    def in_scope(r):return chosen is None or (r['oid'],r['warehouse']) in chosen
+    refs = {tuple(ref) for ref in request['scope_refs']} if request.get('scope_refs') is not None else None
+    def in_scope(r):
+        return (chosen is None or (r['oid'],r['warehouse']) in chosen) and (
+            refs is None or execution_reference(r) in refs)
     def in_stage(r, kind=kind):
         if not view:return True
         if view=='jst':
@@ -187,7 +191,11 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
                         'filtered_stores': len({r['store'] for r in matched}),
                         'filtered_value': scoped_value(matched, 'signed'),
                         'matched_keys': [(r['oid'], r['warehouse']) for r in matched],
-                        'selection_refs': [(r['oid'], r['warehouse'], r['revision'], r.get('digest'), r.get('execution_epoch')) for r in matched]}
+                        'selection_refs': [execution_reference(r) for r in matched]}
+        if request.get('initial_scope_refs') is not None:
+            initial = {tuple(ref) for ref in request['initial_scope_refs']}
+            presentation['initial_heads'] = [r for r in matched if execution_reference(r) in initial
+                                             and display_group(r, display_view, 'pending', business_today)]
     explanation={}
     if request.get('explain_filters'):
         # Reuse the same active-head projection. No source details, extra SQL,
@@ -197,7 +205,9 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
         for r in records:
             checkpoint(cancel);reasons=[];codes=[]
             def add(code,text):codes.append(code);reasons.append(text)
-            if not in_scope(r):add('scope','限定范围：未在所选订单中')
+            if not in_scope(r):
+                add('scope', '签发修订或执行依据已变化，请从当前仓单重新发起' if refs is not None and
+                    (r['oid'],r['warehouse']) in chosen else '不在本次限定仓单范围')
             if not in_stage(r):
                 text='环节筛选：不符合“'+titles.get(view,view)+' / '+str(kind or '本环节全部')+'”'
                 if view=='operations' and kind!='待处理' and r.get('flow_version',1)==1:

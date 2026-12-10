@@ -112,7 +112,8 @@ class PolicyWorkspace:
         self.overview_detail = read_only()
         detail_layout.addWidget(self.overview_detail)
         detail_layout.addStretch(1)
-        detail_layout.addWidget(button('继续处理政策', desk.open_policy, True))
+        self.continue_policy = button('继续处理政策', self.open_recommended, True)
+        detail_layout.addWidget(self.continue_policy)
         self.detail_pane = scroll_pane(detail)
         self.detail_pane.setMinimumWidth(192)
         split = QSplitter(Qt.Orientation.Horizontal)
@@ -145,6 +146,11 @@ class PolicyWorkspace:
             summary = f'{cells[0]}\n{cells[1]}\n相关政策 {len(keys)} 项'
         else:
             summary = '请选择政策或门店。'
+        recommendation = self.recommendation(keys[0]) if len(keys) == 1 else None
+        self.continue_policy.setEnabled(bool(keys))
+        self.continue_policy.setText(recommendation[0] if recommendation else '继续处理政策')
+        if recommendation:
+            summary += '\n下一步 · '+recommendation[0]
         self.overview_detail.setText(summary)
         stats = desk.policy_stats.values()
         active = {key for (key,),data,_ in desk.policy_entries if data[4]=='有效期内'}
@@ -161,6 +167,21 @@ class PolicyWorkspace:
         if desk.tabs.currentWidget() is desk.policy_list_page:
             desk.revise_button.setEnabled(len(keys)==1 and not desk.show_deleted.isChecked() and
                                          desk.policy_group.currentIndex()==0)
+
+    def recommendation(self, key):
+        stats = self.desk.policy_stats.get(key, {})
+        if stats.get('issue') or stats.get('review'):
+            return '核对原执行依据', self.desk.round_page
+        if stats.get('orders', 0) > stats.get('linked', 0):
+            return '核对原仓单与 PO', self.desk.packet_page
+        if stats.get('gaps') or stats.get('unsigned'):
+            return '继续核对分配范围', self.desk.round_page
+        return '查看政策目标', self.target_page
+
+    def open_recommended(self):
+        key = self.desk.open_policy()
+        if key:
+            self.desk.tabs.setCurrentWidget(self.recommendation(key)[1])
 
     def build_targets(self):
         page = QWidget()
@@ -314,8 +335,14 @@ class PolicyWorkspace:
             gap_caption = str(gaps)+('（已核）' if stats.get('unsigned') or stats.get('review') else '') if known else '待计算'
             self.round_metrics.set({'本轮目标': stats.get('targets','待计算'), '有效 PO': stats.get('linked','待核'),
                                     '仍有差额': gap_caption, '依据待核': stats.get('review','待核')})
-            self.scope_summary.update_text('有效 PO 关联后分配完毕；实收独立核对。' if body.get('execution')=='daily'
-                                           else '复用本轮仓资料、原范围及占用依据。')
+            label = f'采用 {version_title(body["version"])} · '
+            chosen = desk.policy_scope
+            if chosen is not None:
+                label += f'已选 {len(chosen)} 项店品'
+            else:
+                label += f'政策全部 {len(body["lines"])} 项店品'
+            self.scope_summary.update_text(label + (' · 有效 PO 关联后分配完毕' if body.get('execution')=='daily'
+                                                   else ' · 继续原轮次时采用冻结库存'))
         if current in (desk.packet_page,desk.purchase_page):
             if body and self.execution is None and not self.execution_error:
                 try:

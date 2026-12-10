@@ -283,13 +283,18 @@ class OrderLayout:
         root.addWidget(self.sections, 1)
 
         self.operation_scope = Brief()
+        self.saved_handoff = None
+        self.recovery = button('核对并继续原作业', self.resume_original)
+        self.recovery.hide()
+        self.next_scope = button('继续处理本批', self.follow_handoff, True)
+        self.next_scope.hide()
         self.primary = self.footer_actions()
         footer = QWidget()
         footer.setObjectName('fulfillmentFooter')
         scope = menus('操作范围', [('查看已勾选仓单', self.show_checked),
                                   ('查看筛选外勾选', lambda: page.show_selection(True)),
                                   ('查看当前筛选范围', self.show_filtered), page.excluded_btn])
-        actions = row(self.operation_scope, scope, *self.primary)
+        actions = row(self.operation_scope, scope, self.recovery, *self.primary, self.next_scope)
         actions.setStretch(0, 1)
         actions.setContentsMargins(7, 3, 7, 3)
         footer.setLayout(actions)
@@ -366,6 +371,34 @@ class OrderLayout:
         if page.stage == 'receipt':
             return [self.buttons['勾选单批量同步翱象收货']]
         return [page.primary_actions[0]]
+
+    def set_handoff(self, receipt):
+        groups = {}
+        for item in receipt:
+            stage, head = item['stage'], item.get('head')
+            if head and stage in ('return', 'operations'):
+                groups.setdefault(stage, []).append(head)
+        if not groups:
+            return
+        stage = 'operations' if 'operations' in groups else 'return'
+        target, caption = ('jst', '计算本批库存分配') if stage == 'operations' else ('operations', '核对本批运营签发')
+        self.saved_handoff = (target, groups[stage])
+        self.next_scope.setText(caption)
+        self.next_scope.setToolTip(f'继续本次已保存的 {len(groups[stage])} 张仓单。')
+        self.next_scope.show()
+        self.selection_changed()
+
+    def follow_handoff(self):
+        if self.saved_handoff:
+            stage, heads = self.saved_handoff
+            self.desk.open_handoff(stage, heads, allocate=stage == 'jst')
+
+    def resume_original(self):
+        heads = list(self.page.checked.values())
+        if not heads and self.head:
+            heads = [self.head]
+        if heads:
+            self.page.recover_operation(heads=heads)
 
     def group_key(self):
         return GROUPS[self.page.view][max(0, self.groups.currentRow())][0]
@@ -555,14 +588,37 @@ class OrderLayout:
             summary = '已勾选 0 张'
         self.operation_scope.update_text(summary)
         ready = page.table.isEnabled()
+        from fulfillment_data import needs_recheck
+        affected = [h for h in (checked or ([self.head] if self.head else []))
+                    if needs_recheck(h, page.stage)]
+        self.recovery.setVisible(ready and page.view != 'history' and bool(affected))
+        self.recovery.setToolTip('；'.join(h['note'] for h in affected if h.get('note')))
+        self.next_scope.setEnabled(ready and self.saved_handoff is not None)
         if page.view == 'history':
             self.primary[-1].setEnabled(ready and self.head is not None)
         elif page.stage is None:
             self.primary[-1].setEnabled(ready and bool(any(self.next_applies(h) for h in checked)
                                         or not checked and self.head and self.next_applies(self.head)))
-        elif page.stage in ('payment', 'receipt'):
-            for command in self.primary:
-                command.setEnabled(ready and bool(checked))
+        elif page.stage == 'operations':
+            adopt = self.buttons['采用回传并运营签发']
+            adopt.setEnabled(ready and bool(checked) and all(h.get('health', {}).get('return') for h in checked))
+            adopt.setToolTip('按已勾选仓单采用有效回传。回传待核时可先查看原回传或导入运营文件。')
+            page.primary_actions[0].setEnabled(ready)
+        elif page.stage == 'payment':
+            purchase, paid = self.primary
+            relevant = [h for h in checked if h.get('status') in ('待建采购', '采购待核对')]
+            if checked:
+                purchase.setVisible(bool(relevant))
+                paid.setVisible(len(relevant) < len(checked))
+            purchase.setEnabled(ready and bool(relevant))
+            paid.setEnabled(ready and bool(checked) and len(relevant) < len(checked))
+        elif page.stage == 'receipt':
+            self.primary[0].setEnabled(ready and bool(checked))
+            self.primary[0].setToolTip('按所选仓单关联的原采购同步实收；无法关联的仓单可点详情核对。')
+        elif page.stage == 'return':
+            self.primary[0].setEnabled(ready)
+            title = '导入新版门店回传' if any(h.get('present', {}).get('return') for h in checked) else '导入门店回传单'
+            self.primary[0].setText(title)
         self.buttons['勾选本页'].setEnabled(ready and bool(page.records))
         self.buttons['清空勾选'].setEnabled(bool(checked))
 
@@ -609,12 +665,24 @@ class OrderLayout:
             self.next_order()
             return
         mapping = {'jst_generate': 'jst', 'jst_payment': 'payment'}
-        orders = list(page.checked.values())
-        stages = {mapping.get(h['next'], h['next']) for h in orders}
-        if len(stages) != 1 or None in stages:
-            QMessageBox.information(page, '选择处理环节', '勾选中有多个履约环节或已结束仓单，请按本次处理范围重新勾选。')
+        groups = {}
+        for head in page.checked.values():
+            stage = head.get('next')
+            if stage:
+                groups.setdefault(mapping.get(stage, stage), []).append(head)
+        if not groups:
             return
-        page.open_stage(stages.pop(), orders)
+        if len(groups) == 1:
+            stage = next(iter(groups))
+        else:
+            from PySide6.QtWidgets import QInputDialog
+            choices = {f'{TITLES[stage]} · {len(heads)} 张': stage for stage, heads in groups.items()}
+            choice, accepted = QInputDialog.getItem(page, '选择本次处理环节', '已勾选仓单的当前进度',
+                                                     list(choices), 0, False)
+            if not accepted:
+                return
+            stage = choices[choice]
+        self.desk.open_handoff(stage, groups[stage])
 
     def open_maintenance(self):
         from fulfillment_maintenance import show
