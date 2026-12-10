@@ -1093,14 +1093,19 @@ class Desk(QDialog):
     def timed_records(self):
         def action():
             records=special_schedule.records(self.path,self.key())
+            with sp.connection(self.path) as db:
+                adopted=dict(db.execute('SELECT wave,version FROM special_runs WHERE plan=?',(self.key(),)))
             dialog=QDialog(self)
             dialog.setWindowTitle('定时分配记录')
             from table_readability import fit_window
             fit_window(dialog,960,550)
             layout=QVBoxLayout(dialog)
-            listing=table(['轮次','采用版本','时间（北京时间）','状态','处理结果'])
+            listing=table(['轮次','原安排版本','实际采用','时间（北京时间）','状态','处理结果'])
             listing.setAccessibleName('定时分配记录列表')
-            fill(listing,[(wave,f"V{doc['view']['version']:03d}",doc.get('due','政策起始时间')[:19],state,message)
+            for i,width in enumerate((60,95,95,185,95)):
+                listing.setColumnWidth(i,width)
+            fill(listing,[(wave,f"V{doc['view']['version']:03d}",f'V{adopted[wave]:03d}' if state=='已处理' and wave in adopted else '—',
+                           doc.get('due','政策起始时间')[:19].replace('T',' '),state,message)
                           for wave,doc,state,message in records])
             layout.addWidget(listing,1)
             note=QLabel('选择待复核项，可按原范围读取最新资料并确认差额。' if records else '当前政策没有定时分配记录。')

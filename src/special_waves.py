@@ -427,7 +427,7 @@ def claim(path,previewed,*,before_commit=None):
                                    'approved_effect':payload(view),
                                    **({'selection':view['selection']} if 'selection' in view else {}),
                                    **({'advice':view['advice']} if 'advice' in view else {})})))
-            if advice and advice.get('channel')=='定时':
+            if previewed.get('channel')=='定时' or advice and advice.get('channel')=='定时':
                 ticket=db.execute("SELECT body FROM special_tickets WHERE plan=? AND wave=? AND state='待复核'",
                                   (body['plan'],view['wave'])).fetchone()
                 if ticket:

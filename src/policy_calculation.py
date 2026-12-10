@@ -48,7 +48,8 @@ def preview(path, manager, plan, selection=None, *, expected=None, wave=None, ch
         advice = advice_service.collect(path, manager, body, following, sources, progress=progress, cancel=cancel,
                                         channel=channel, refresh=refresh, retry=retry)
         advice_service.save_observations(path, body, advice)
-    return prepare(path, plan, selection=selection, advice=advice, expected=body['version'], wave=following)
+    ticket = prepare(path, plan, selection=selection, advice=advice, expected=body['version'], wave=following)
+    return {**ticket, 'channel': channel}
 
 
 def fact(advice, row):

@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import daily_policy
+import policy_calculation
 import policy_execution
 import policy_progress as progress
 import policy_revision as revision
@@ -237,6 +238,23 @@ class PolicyRevision(unittest.TestCase):
         current, original=schedule.records(self.path,before['plan'])
         self.assertEqual((current[1]['view']['version'],original[1]['view']['version']),(2,1))
         self.assertEqual(original[2],'原安排已留档')
+
+    def test_confirming_revised_timed_scope_links_original_ticket_to_new_run(self):
+        before=self.publish([('A','BOX',12,'')],daily=False)
+        source=waves.preview(self.path,before['plan'])
+        due=(plans.instant(plans.now())+timedelta(hours=1)).isoformat()
+        schedule.register(self.path,source,due=due)
+        after=self.revise(before,self.raw([('A','BOX',24,''),('A','K1',2,'')],daily=False))
+        schedule.dispatch(self.path)
+        chosen=schedule.review_scope(after,source['view'])
+        preview=policy_calculation.preview(self.path,None,after['plan'],chosen,channel='定时')
+        waves.claim(self.path,preview)
+        _, rule, state, message=schedule.records(self.path,before['plan'])[0]
+        self.assertEqual(rule['view']['version'],1)
+        self.assertEqual(state,'已处理')
+        self.assertIn('采用 V002',message)
+        with plans.connection(self.path) as db:
+            self.assertEqual(db.execute('SELECT version FROM special_runs WHERE plan=?',(after['plan'],)).fetchone(),(2,))
 
     def test_paid_and_received_facts_stay_under_original_version(self):
         before=self.publish([('E','PART',4,'')],daily=False)
