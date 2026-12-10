@@ -309,8 +309,11 @@ class PolicyWorkspace:
             self.overview_state()
         if body:
             stats = desk.policy_stats.get(body['plan'],{})
+            gaps = stats.get('gaps',0)
+            known = stats.get('covered',0)+gaps
+            gap_caption = str(gaps)+('（已核）' if stats.get('unsigned') or stats.get('review') else '') if known else '待计算'
             self.round_metrics.set({'本轮目标': stats.get('targets','待计算'), '有效 PO': stats.get('linked','待核'),
-                                    '仍有差额': stats.get('gaps','待计算'), '依据待核': stats.get('review','待核')})
+                                    '仍有差额': gap_caption, '依据待核': stats.get('review','待核')})
             self.scope_summary.update_text('有效 PO 关联后分配完毕；实收独立核对。' if body.get('execution')=='daily'
                                            else '复用本轮仓资料、原范围及占用依据。')
         if current in (desk.packet_page,desk.purchase_page):
