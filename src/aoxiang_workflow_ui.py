@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, Signal, QTimer, Qt, QSignalBlocker
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QComboBox, QLabel, QProgressBar,
-                             QTableWidget, QTableWidgetItem, QMessageBox, QSpinBox, QLineEdit, QPushButton, QCheckBox)
+                             QTableWidget, QTableWidgetItem, QMessageBox, QSpinBox, QLineEdit, QPushButton, QCheckBox, QToolButton, QMenu)
 from ui_controls import button, label
 from aoxiang_session import SessionGate, SessionOwner
 from aoxiang_workflows import Workflows, DONE_ITEM
@@ -304,9 +304,8 @@ class QueueDialog(QDialog):
         self.authorized_keys = set()
         self.upload_available = False
         self.setWindowTitle('翱象批次作业 · 按门店和仓查看')
-        self.resize(1160, 720)
         v = QVBoxLayout(self)
-        v.addWidget(label('采购先预览再确认上传；上传依次进行，平台处理可重叠；收货按原采购单查询。', 'section'))
+        v.addWidget(label('采购批次与原单核对', 'section'))
         self.jobs = QComboBox()
         self.jobs.currentIndexChanged.connect(self.selected)
         v.addWidget(self.jobs)
@@ -340,42 +339,65 @@ class QueueDialog(QDialog):
         self.table.itemChanged.connect(self.check_controls)
         v.addWidget(self.table, 1)
         row = QHBoxLayout()
-        self.preview_btn=button('查看采购预览', self.details);row.addWidget(self.preview_btn)
-        self.reason_btn=button('查看原因与下一步', self.failure_reason);row.addWidget(self.reason_btn)
-        self.manual_btn=button('人工处理',self.manual_purchase);row.addWidget(self.manual_btn)
+        self.preview_btn = button('查看采购预览', self.details)
+        row.addWidget(self.preview_btn)
+        self.reason_btn = button('查看原因与下一步', self.failure_reason)
+        row.addWidget(self.reason_btn)
+        self.manual_btn = button('人工处理', self.manual_purchase)
+        row.addWidget(self.manual_btn)
         self.table.itemSelectionChanged.connect(self.detail_controls)
-        self.upload_btn = button('确认创建待提交采购单', self.upload, True)
-        self.resume_btn = button('继续本批原未完任务', self.resume)
-        self.recover_btn = button('恢复并继续原任务',self.recover_original)
-        self.selected_btn = button('仅执行勾选项', self.execute_selected)
-        self.stop_btn = button('停止本批剩余动作', lambda:manager.stop(self.id))
-        self.cancel_btn = button('取消本批未开始的剩余任务', self.cancel)
-        for b in (self.upload_btn, self.resume_btn, self.stop_btn, self.cancel_btn): row.addWidget(b)
-        v.addLayout(row)
-        row = QHBoxLayout()
-        row.addWidget(button('查看 / 配置本批收货同步', self.open_receipts))
-        row.addWidget(button('关闭（已排队作业继续）', self.accept))
-        evidence = button('平台标识及依据', lambda: None)
+        row.addStretch()
+        evidence = QPushButton('平台标识及依据')
         evidence.setCheckable(True)
+
         def toggle_evidence(enabled):
-            for column in (12,3,6,7):
+            for column in (12, 3, 6, 7):
                 self.table.setColumnHidden(column, not enabled)
+
         evidence.toggled.connect(toggle_evidence)
         toggle_evidence(False)
         row.addWidget(evidence)
-        self.retry_btn=button('重跑全部失败项',self.retry_all);row.addWidget(self.retry_btn)
-        self.new_batch_btn=button('结束本批并新建',self.finish_new);row.addWidget(self.new_batch_btn)
-        self.end_local_btn=button('结束所选本地准备',self.end_local);row.addWidget(self.end_local_btn)
+        tools = QToolButton(self)
+        tools.setText('更多操作')
+        tools.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(tools)
+        tools.setMenu(menu)
+        self.selected_btn = menu.addAction('仅执行勾选项', self.execute_selected)
+        self.retry_btn = menu.addAction('重跑全部失败项', self.retry_all)
+        self.resume_btn = menu.addAction('继续本批原未完任务', self.resume)
+        self.cancel_btn = menu.addAction('取消本批未开始的剩余任务', self.cancel)
+        menu.addSeparator()
+        self.new_batch_btn = menu.addAction('结束本批并新建', self.finish_new)
+        self.end_local_btn = menu.addAction('结束所选本地准备', self.end_local)
+        self.delete_local_btn = menu.addAction('删除勾选本地任务', self.delete_local)
+        row.addWidget(tools)
         v.addLayout(row)
-        row=QHBoxLayout();row.addWidget(self.selected_btn);row.addWidget(self.recover_btn)
-        self.delete_local_btn=button('删除勾选本地任务',self.delete_local);row.addWidget(self.delete_local_btn)
-        self.rebuild_btn=button('更新所选采购预览',self.rebuild_selected);row.addWidget(self.rebuild_btn)
-        self.upload_policy=label('按勾选顺序连续提交；已受理任务并行处理，无本地数量上限')
-        self.upload_policy.setObjectName('uploadConcurrencyPolicy');self.upload_policy.setWordWrap(True)
-        self.upload_policy.setToolTip('不等上一单在平台处理完成才提交下一单；共享浏览器页面操作统一调度，核对结果按原订单保存。补货计算并发设置不受影响。');row.addWidget(self.upload_policy,1)
-        row.addStretch();v.addLayout(row)
+
+        self.upload_policy = label('按勾选顺序连续提交 · 已受理任务并行处理 · 无本地数量上限', 'muted')
+        self.upload_policy.setObjectName('uploadConcurrencyPolicy')
+        self.upload_policy.setToolTip('共享浏览器页面统一调度，按原采购任务核对结果。')
+        v.addWidget(self.upload_policy)
+        commands = QHBoxLayout()
+        commands.addWidget(button('本批收货同步', self.open_receipts))
+        self.rebuild_btn = button('更新所选采购预览', self.rebuild_selected)
+        self.rebuild_btn.setToolTip('勾选仍可重做的预览，按原仓单及当前付款重新核对。')
+        commands.addWidget(self.rebuild_btn)
+        self.recover_btn = button('恢复并继续原任务', self.recover_original)
+        commands.addWidget(self.recover_btn)
+        self.stop_btn = button('停止本批剩余动作', lambda: manager.stop(self.id))
+        commands.addWidget(self.stop_btn)
+        commands.addStretch()
+        self.upload_btn = button('确认创建待提交采购单', self.upload, True)
+        commands.addWidget(self.upload_btn)
+        close_btn = QPushButton('收起')
+        close_btn.setToolTip('收起窗口后，已排队作业仍会继续。')
+        close_btn.clicked.connect(self.accept)
+        commands.addWidget(close_btn)
+        v.addLayout(commands)
         self.bar = QProgressBar();v.addWidget(self.bar)
         self.note = label('');self.note.setWordWrap(True);v.addWidget(self.note)
+        from table_readability import fit_window
+        fit_window(self,1160,720)
         self.timer = QTimer(self);self.timer.setInterval(1000);self.timer.timeout.connect(self.refresh);self.timer.start()
         self.check_controls()
         self.refresh()
@@ -475,6 +497,7 @@ class QueueDialog(QDialog):
             active = bool(self.manager.worker and self.manager.worker.job['id'] == selected)
             self.note.setText(self.manager.message)
             self.stop_btn.setEnabled(active)
+            self.stop_btn.setVisible(active)
             self.retry_btn.setText('继续核对未完成采购' if job and job['kind']=='upload' else '重跑全部失败项')
             self.retry_btn.setEnabled(bool(job and job['state']!='CANCELLED' and (not active or job['kind']=='upload') and any(
                 i['state'] in (('FAILED','REVIEW','ACCEPTED') if job['kind']=='upload' else ('FAILED',)) for i in job['items'])))
@@ -482,6 +505,7 @@ class QueueDialog(QDialog):
             self.resume_btn.setEnabled(bool(job and job['state'] in ('PAUSED', 'FAILED')) and not active)
             self.resume_btn.setText('继续上次勾选范围' if job and 'dispatch_keys' in job else '继续整批未完任务')
             self.recover_btn.setEnabled(bool(job and recoverable(job) and not active))
+            self.recover_btn.setVisible(self.recover_btn.isEnabled())
             self.recover_btn.setToolTip('核对并继续原任务身份；已取消的未开始项重新排队，成功项保留，不另建平台采购单。')
             self.selected_btn.setEnabled(bool(job and job['state'] not in ('RUNNING','CANCELLED') and not active and any(i['state'] in ('PENDING','FAILED','REVIEW') for i in job['items'])))
             self.delete_local_btn.setEnabled(bool(job and not active and any(local_preparation(i,job['kind']) for i in job['items'])))
@@ -509,6 +533,10 @@ class QueueDialog(QDialog):
             checked = {self.current['items'][i]['key'] for i in range(self.table.rowCount()) if self.current and i<len(self.current['items']) and getattr(self,'rendered_id',None)==job['id'] and self.table.item(i, 0) and self.table.item(i, 0).checkState() == Qt.CheckState.Checked}
             if self.inherited_preview == job['id'] and job['kind'] == 'prepare':
                 checked.update(i['key'] for i in job['items'] if self.is_upload_ready(i))
+            cursor = self.table.currentRow()
+            previous = self.current['items'] if self.current and self.current['id']==job['id'] else ()
+            current_key = previous[cursor]['item_id'] if 0 <= cursor < len(previous) else None
+            position = self.table.verticalScrollBar().value()
             self.rendered_id=job['id']
             self.current = job
             blocker = QSignalBlocker(self.table)
@@ -556,6 +584,11 @@ class QueueDialog(QDialog):
                     b=button('继续核对采购结果' if job['kind']=='upload' else '核对原任务并继续' if i['state']=='REVIEW' else '重跑此任务',lambda checked=False,pos=n:self.retry([pos]))
                     b.setEnabled(job['state']!='CANCELLED');self.table.setCellWidget(n,8,b)
                 else:self.table.removeCellWidget(n,8)
+            if job['items']:
+                row = next((n for n,i in enumerate(job['items']) if i['item_id'] == current_key), 0)
+                self.table.setCurrentCell(row, 1)
+                if current_key:
+                    self.table.verticalScrollBar().setValue(position)
             blocker.unblock()
             self.detail_controls()
             self.check_controls()
@@ -567,6 +600,7 @@ class QueueDialog(QDialog):
         item=self.current['items'][n] if self.current and 0<=n<len(self.current['items']) else None
         self.preview_btn.setEnabled(bool(item and item.get('package')))
         self.reason_btn.setEnabled(bool(item and item.get('error')))
+        self.reason_btn.setVisible(self.reason_btn.isEnabled())
         self.manual_btn.setEnabled(bool(item and item.get('package') and item.get('head')))
 
     def manual_purchase(self):

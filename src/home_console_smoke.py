@@ -166,6 +166,8 @@ def start_smoke(app, win, args):
             require(states['本地业务库'] == READY and states['翱象'] == PARTIAL,
                     '无在线会话时隔离的本地数据库仍可作业')
             require(readiness.action.isVisible() and readiness.action.isEnabled(), '未就绪项可以定位现有修复入口')
+            if list(win.work_repository.path.parent.glob('workbench.before-*.sqlite3')):
+                require(states['已有备份'] == READY, '已找到账套升级备份且可以独立读取')
             require(readiness.grab().save(str(out / (name + '-生产就绪检查.png'))), '已截取生产就绪检查原生窗口')
             readiness.reject()
             require(not readiness.isVisible(), '收起就绪检查后仍可继续作业')
