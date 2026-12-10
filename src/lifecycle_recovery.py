@@ -99,7 +99,7 @@ def begin(path,plan,cancel=None):
     # Only persist values needed by the unchanged commit validators. Large
     # display differences, duplicated signed products and process proofs are
     # rebuilt/verified when recovering; they are never treated as authority.
-    frozen={k:v for k,v in plan.items() if k!='plans'}
+    frozen={k:v for k,v in plan.items() if k not in ('plans','operations_effects')}
     frozen['plans']=[{k:({a:b for a,b in v.items() if a!='products'} if k=='head' else v)
                       for k,v in p.items() if k not in ('_read_proofs','differences','calibration')}
                      for p in plan['plans']]

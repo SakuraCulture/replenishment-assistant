@@ -334,10 +334,12 @@ class LifecycleWidget(QWidget):
     def dropEvent(self,event):
         from lifecycle_batch_ui import import_batch
         if self.stage=='jst':QMessageBox.information(self,'更新仓资料','先点“生成勾选聚水潭订单”，在分配窗口选择仓后拖入对应资料，避免混淆仓。');return
-        receipt = import_batch(self,self.host,self.stage,scope=list(self.checked.values()) or self.fixed_scope,
-                               paths=[u.toLocalFile() for u in event.mimeData().urls()],
-                               guided=self.desk is not None and self.stage in ('return', 'operations'))
-        if receipt:
+        paths = [u.toLocalFile() for u in event.mimeData().urls()]
+        scope = list(self.checked.values()) or self.fixed_scope
+        if self.desk is not None:
+            import_batch(self,self.host,self.stage,scope=scope,paths=paths,on_saved=self.imported,
+                         guided=self.stage in ('return','operations'))
+        elif receipt := import_batch(self,self.host,self.stage,scope=scope,paths=paths):
             self.imported(receipt)
         event.acceptProposedAction()
     def export_signed(self):

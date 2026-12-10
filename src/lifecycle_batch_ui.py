@@ -19,9 +19,17 @@ class BatchImport(QDialog):
         self.payment_index=None;self.read_ready=False;self.files=[];self.targets=[]
         self.guided = guided
         self.setObjectName('lifecycleBatchImport');self.setWindowTitle('批量导入单据');self.resize(1240,820);self.setAcceptDrops(True)
-        root=QVBoxLayout(self);self.identity=label(f'限定范围：所选 {len(scope)} 张仓单；付款表自动认单，识别后核对保存。' if scope is not None else '付款表自动认单：先按原单身份，再按店铺名称缩小范围；多张候选请选择。','section');root.addWidget(self.identity)
+        title = io.TITLES.get(stage, '生命周期单据')
+        target = f'所选 {len(scope)} 张仓单' if scope is not None else '按文件关联原仓单'
+        root=QVBoxLayout(self);self.identity=label(f'{title} · {target}','section');root.addWidget(self.identity)
         if scope is not None:self.identity.setToolTip('\n'.join(h['number'] for h in scope))
-        root.addWidget(label('拖入回传、付款、收货文件，可同批混合。只填写本环节事实；上环节自动读取本批资料或已有资料。','muted'))
+        hint = {
+            'payment': '按原单身份识别付款资料。存在多张候选时，请按实际付款选择原单。',
+            'operations': '导入整张运营签发单，核对数量、原仓单及修订影响后保存。',
+            'return': '导入整张门店回传单，核对原签发版本及业务差异后保存。',
+            'receipt': '导入整张实际收货单，按原采购及实际收货范围核对。',
+        }.get(stage, '可同批拖入不同环节的单据。系统按原仓单识别范围，并按上下游顺序核对。')
+        root.addWidget(label(hint,'muted'))
         self.pages=QStackedWidget();root.addWidget(self.pages,1);queue=QWidget();v=QVBoxLayout(queue);self.pages.addWidget(queue)
         row=QHBoxLayout();row.addWidget(button('选择文件',self.choose));row.addWidget(button('重新读取全部文件',self.reload))
         from lifecycle_ui import template
@@ -451,10 +459,11 @@ def import_batch(parent,host,stage=None,scope=None,paths=None,*,guided=False,on_
             d.task_resources = ('files',)
             d.return_task = reopen
             d.finished.connect(lambda _:on_saved(d.receipt) if d.receipt else None)
-            if paths:
-                QTimer.singleShot(0,d,lambda:d.add_paths(paths))
             return d
-        return reopen()
+        dialog = reopen()
+        if paths:
+            QTimer.singleShot(0,dialog,lambda:dialog.add_paths(paths))
+        return dialog
     dialog=BatchImport(parent,host,stage,scope,guided=guided)
     if paths:
         QTimer.singleShot(0,lambda:dialog.add_paths(paths))

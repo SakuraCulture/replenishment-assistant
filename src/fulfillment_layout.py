@@ -392,7 +392,7 @@ class OrderLayout:
         if self.saved_handoff:
             stage, heads = self.saved_handoff
             if stage == 'jst':
-                center = self.host.production_tasks
+                center = self.page.host.production_tasks
                 keys = {center.allocation_pending.get((h['oid'], h['warehouse'])) for h in heads}
                 if len(keys) == 1 and (reopen := center.allocation_routes.get(next(iter(keys)))):
                     reopen()
