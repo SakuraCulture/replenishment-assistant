@@ -116,7 +116,7 @@ def technical(parent,text,caption='查看技术详情'):
     toggle=QCheckBox(caption);body=QPlainTextEdit();body.setReadOnly(True);body.setPlainText(str(text));body.setMaximumHeight(180);body.hide();toggle.toggled.connect(body.setVisible)
     return toggle,body
 
-def file_results(parent,paths,title='导出完成',note=''):
+def file_result_dialog(parent,paths,title='导出完成',note=''):
     paths=list(paths);d=QDialog(parent);d.setWindowTitle(title);d.resize(1000,600);v=QVBoxLayout(d)
     v.addWidget(label(f'已生成 {len(paths)} 个文件','section'))
     if note:v.addWidget(label(note,'muted'))
@@ -131,7 +131,10 @@ def file_results(parent,paths,title='导出完成',note=''):
     table.clicked.connect(lambda _:location.setText(str(selected())))
     row=QHBoxLayout();row.addWidget(button('打开文件',lambda:open_item()));row.addWidget(button('打开所在目录',lambda:open_item(True)));row.addWidget(button('关闭',d.accept));v.addLayout(row)
     if paths:table.selectRow(0)
-    d.exec()
+    return d
+
+def file_results(parent,paths,title='导出完成',note=''):
+    file_result_dialog(parent,paths,title,note).exec()
 
 def failure_message(exc):
     raw=str(exc)

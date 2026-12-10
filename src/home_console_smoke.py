@@ -169,7 +169,7 @@ def start_smoke(app, win, args):
                 require(more.isVisible() and more.y() < refresh_jobs.y() < console.jobs.y()
                         and more.x() == refresh_jobs.x() and more.width() == refresh_jobs.width(),
                         '全部记录与后台检查入口在任务列表上方等宽对齐')
-                require(bool(modal(more, '后台作业记录')), '查看全部打开原后台作业记录')
+                require(bool(modal(more, '后台作业中心')), '查看全部打开统一后台作业中心')
             console.ensureWidgetVisible(grid)
             QTest.qWait(20)
             require(job_panel.grab().save(str(out / (name + '-后台作业中心.png'))), '已截取后台作业中心')
