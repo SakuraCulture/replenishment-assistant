@@ -271,7 +271,9 @@ class Document(QDialog):
         row.insertWidget(0,self.duplicate_audit);self.versions.currentIndexChanged.connect(self.update_duplicate_audit)
         self.versions.currentIndexChanged.connect(self.show_version);self.reload_versions()
     def reload_versions(self):
-        self.docs=run(self,service.history,(self.host.work_repository.path,self.head,self.stage),'读取单据版本')
+        from functools import partial
+        self.docs=run(self,partial(service.history,mark_effective=True),
+                      (self.host.work_repository.path,self.head,self.stage),'读取单据版本')
         self.versions.clear()
         for d in self.docs:
             self.versions.addItem(f"第{d['version']}版 · {d['saved']}"+(' · 手动更正' if d['payload'].get('manual_correction') else ''),d)
@@ -290,11 +292,14 @@ class Document(QDialog):
         if d:details(self,'重复商品采用记录',['商品编码','采用结果','原文件','工作表','Excel行号','原数量','原单位','原金额','币种'],audit_rows(d['payload'].get('raw_rows',[])),'数量和金额整行采用；未采用行不累加。原始文件仍完整保留，可从单据版本下载。')
     def show_version(self):
         d=self.versions.currentData(); self.files.clear()
-        self.edit_btn.setEnabled(bool(d) and self.versions.currentIndex()==0 and not self.head.get('deleted')
+        self.edit_btn.setEnabled(bool(d) and d['effective'] and self.versions.currentIndex()==0 and not self.head.get('deleted')
                                  and not (self.head.get('kind')=='material' and self.stage in ('return','operations')))
         audit=d['payload'].get('manual_correction') if d else None
-        self.correction_note.setText(f"经办人 {audit['operator']} · 原版本 {audit['prior']['version']} · {audit['reason']}" if audit else '')
-        self.correction_note.setVisible(bool(audit))
+        note=f"经办人 {audit['operator']} · 原版本 {audit['prior']['version']} · {audit['reason']}" if audit else ''
+        if d and not d['effective']:
+            note='历史依据 · 只读'+(' · '+note if note else '')
+        self.correction_note.setText(note)
+        self.correction_note.setVisible(bool(note))
         self.model.replace([[r['sku'],r['name'],r['base_quantity'],r['quantity'],r['unit'],r['amount'],r['currency'],r['document_number'],r['document_date'],'；'.join(s['file']+'/'+s['sheet']+':'+str(s['row']) for s in r['sources']), '；'.join(str(x) for x in (r.get('processing_note'),r.get('note')) if x)] for r in d['payload']['rows']] if d else [])
         if d:
             for f in d.get('attachments',d['payload']['files']):self.files.addItem(f['name'],f)
@@ -428,7 +433,9 @@ class LifecycleDialog(QDialog):
                            if self.view['legacy_return'] else ''))
         for s,b in self.views.items():b.setEnabled(bool(self.view['documents'].get(s)))
         for s,b in self.exports.items():b.setEnabled(bool(self.view['documents'].get(s)) and not self.head.get('deleted'))
-        for s,b in self.rechecks.items():b.setEnabled(bool(self.view['documents'].get(s)) and not self.head.get('deleted'))
+        for s,b in self.rechecks.items():
+            b.setEnabled(bool(self.view['documents'].get(s)) and not self.head.get('deleted')
+                         and not (s == 'receipt' and self.view.get('retained_receipt')))
         for s,b in self.zeros.items():b.setEnabled(not self.head.get('deleted'))
         self.imports.setEnabled(not self.head.get('deleted'));self.export_confirmation.setEnabled(not self.head.get('deleted'))
         self.payment_reference_btn.setEnabled(not self.head.get('deleted') and bool(self.view['documents']['payment']))

@@ -54,6 +54,9 @@ def attach(path,db,records,cancel=None):
         else:tracking['jst_source']='未提供'
         purchases=links.get(number,[])
         tracking['ax_numbers']=list(dict.fromkeys(p['number'] for p in purchases if p['number']))
+        retained=head.get('retained_receipt')
+        if retained and retained['number'] not in tracking['ax_numbers']:
+            tracking['ax_numbers'].append(retained['number'])
         tracking['await_binding']=any(not p['number'] for p in purchases)
         linked=apply_receipt_progress(head,purchases)
         tracking['linked_purchase']=bool(linked)
@@ -75,7 +78,11 @@ def attach(path,db,records,cancel=None):
             if p['state']=='BOUND' and (p['payment_version'],p['payment_digest'])!=tracking['payment_basis']:
                 notes.append(p['number']+' · 原采购对应的付款依据待核')
             notes.append(p['number']+' · '+status+(' · 观察 '+observed_at if observed_at else ''))
-        if tracking['receipt_saved']:
+        if retained:
+            state='原实收已归档 · 付款待核'
+            if '已作废' in statuses:
+                state+=' · 作废待核'
+        elif tracking['receipt_saved']:
             if head['health'].get('receipt'):
                 state='实收已归档'+(' · 作废待核' if '已作废' in statuses else '')
             else:state='实收待核'
@@ -84,7 +91,7 @@ def attach(path,db,records,cancel=None):
         else:state='收货记录待核' if local_errors else '未记录收货'
         tracking['receipt_status']=state
         tracking['receipt_partial'] = '部分入库' in statuses
-        tracking['receipt_needs_review'] = ('实收待核' in statuses or
+        tracking['receipt_needs_review'] = (bool(retained) or '实收待核' in statuses or
                                            tracking['receipt_saved'] and not head['health'].get('receipt'))
         tracking['receipt_observed_at'] = receipt_observed_at
         tracking['detail']='\n'.join(dict.fromkeys(notes))

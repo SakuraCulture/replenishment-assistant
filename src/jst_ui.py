@@ -2,6 +2,7 @@
 from pathlib import Path
 from decimal import Decimal
 from contextlib import closing
+from functools import partial
 import sqlite3
 from PySide6.QtGui import QIcon
 from PySide6.QtCore import Qt,QTimer
@@ -111,6 +112,7 @@ class GenerationDialog(QDialog):
         super().__init__(parent);self.batch_id=batch_id;self.correction_mode=correction;self.host=host;self.path=host.work_repository.path;self.heads=list(heads);self.plan=None;self.worker=None;self.export_worker=None;self.export_queue=[];self.saved=[];self.close_pending=False;self.committing=False;self.catalogs={};self.receipt=None;self.setObjectName('jstGeneration')
         self._completed=False;self.stop_requested=False
         self.fresh=fresh
+        self.replace_allocations = fresh
         self.guided = guided
         self.frozen_selection = None
         self.stock_failures={}
@@ -139,7 +141,9 @@ class GenerationDialog(QDialog):
         root.addLayout(controls)
         root.addWidget(inputs)
         v=QVBoxLayout(body);v.setContentsMargins(0,0,4,0)
-        v.addWidget(label('刷新所选仓的聚水潭库存，在本次所选仓单内按顺序分配。' if fresh else '按本批仓资料及顺序核对库存分配。','section'))
+        self.stock_intro=label('刷新所选仓的聚水潭库存，在本次所选仓单内按顺序分配。' if fresh
+                               else '按本批仓资料及顺序核对库存分配。','section')
+        v.addWidget(self.stock_intro)
         top=QHBoxLayout();self.warehouse=QComboBox();self.warehouse.addItems(warehouse_catalog.WAREHOUSES);top.addWidget(self.warehouse)
         self.update_btn=button('更新该仓当前资料',self.choose);top.addWidget(self.update_btn);self.default_btn=button('读取当前仓资料',self.defaults);top.addWidget(self.default_btn);top.addWidget(button('下载仓资料模板',self.template));v.addLayout(top)
         self.sync_btn=button('从聚水潭刷新当前仓资料',self.sync_catalog);v.addWidget(self.sync_btn)
@@ -165,12 +169,12 @@ class GenerationDialog(QDialog):
         self.cached_btn = button('用本机最近仓资料重新预览', self.preview_cached)
         self.cached_btn.setToolTip('按本机当前资料的真实时间和版本预览，确认后才保存分配。')
         self.cached_btn.setVisible(self.guided and self.fresh)
-        v.addWidget(self.cached_btn)
         v = root
         self.review=AllocationReview(self);v.addWidget(self.review,1)
         self.accept_issues=QCheckBox('已核对缺口及待核原因，同意待核商品本次不安排');v.addWidget(self.accept_issues)
         self.auto_export=QCheckBox('每单保存后立即导出，后续继续生成');self.auto_export.setChecked(False);v.addWidget(self.auto_export)
-        self.bar=QProgressBar();self.bar.setRange(0,1);v.addWidget(self.bar);self.status=label('待预览','muted');self.status.setWordWrap(True);v.addWidget(self.status)
+        self.bar=QProgressBar();self.bar.setRange(0,1);v.addWidget(self.bar);self.status=label('待预览','muted');self.status.setWordWrap(True)
+        feedback=QHBoxLayout();feedback.addWidget(self.status,1);feedback.addWidget(self.cached_btn);v.addLayout(feedback)
         actions=QHBoxLayout();self.generate_btn=button('确认生成',self.generate,True);self.generate_btn.setEnabled(False);actions.addWidget(self.generate_btn);self.stop_btn=button('停止剩余任务',self.stop);self.stop_btn.setEnabled(False);actions.addWidget(self.stop_btn);close_button=button('关闭',self.reject);close_button.setObjectName('');close_button.setIcon(QIcon());close_button.setText('关闭');actions.addWidget(close_button);v.addLayout(actions)
         self.completed=QListWidget();self.completed.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);self.completed.setMaximumHeight(115);v.addWidget(self.completed)
         self.completed.hide()
@@ -196,6 +200,7 @@ class GenerationDialog(QDialog):
         if self.worker or self.previewing or self.batch_id:
             return
         self.fresh = False
+        self.stock_intro.setText('按本机最近仓资料和本次所选顺序核对库存分配。')
         self.stock_failures = {}
         self.stock_receipts = {}
         self.cached_btn.hide()
@@ -331,10 +336,11 @@ class GenerationDialog(QDialog):
 
     def preview_failed(self,message,*,stock=False):
         self.plan=None
+        self.scope_hint.setText('库存分配预览未完成')
         self.review.replace([],'库存分配预览未完成')
         self.generate_btn.setEnabled(False)
         self.summary.setText('库存分配预览未完成。\n'+message)
-        self.status.setText('待重新预览')
+        self.status.setText(message)
         self.stock_records_btn.setVisible(stock)
         if self.guided or getattr(self,'parallel_workflow',False):
             return
@@ -350,6 +356,7 @@ class GenerationDialog(QDialog):
         if self.previewing or self.worker or self.export_worker:return
         self.previewing=True
         self.preview_btn.setEnabled(False)
+        self.cached_btn.setEnabled(False)
         self.generate_btn.setEnabled(False)
         self.generate_btn.setToolTip('等待当前范围的有效库存分配预览。')
         self.scope_hint.setText('正在核对分配范围…')
@@ -363,6 +370,7 @@ class GenerationDialog(QDialog):
             heads=[self.order_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.order_list.count())]
             self.describe()
             if not self.batch_id and (self.guided or not self.fresh) and not self.recover_pending(heads):
+                self.scope_hint.setText('待核对原分配批次')
                 return
             heads = [self.order_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.order_list.count())]
             if self.batch_id:
@@ -380,7 +388,8 @@ class GenerationDialog(QDialog):
                         self.preview_failed(reason or '本次没有可预览的仓单。',stock=bool(self.stock_failures))
                         return
                 else:
-                    self.plan=run(self,batches.preview_new,(self.path,heads,None,manual_order),'预览新批库存分配')
+                    from_local = partial(batches.preview_new, replace_allocations=self.replace_allocations)
+                    self.plan=run(self,from_local,(self.path,heads,None,manual_order),'预览新批库存分配')
                 self.catalogs.update(self.plan['payload']['new_batch']['stocks']);self.describe()
             v=self.plan['payload']
             stock_pending=[{'head':h} for h in heads if not self.batch_id and h['warehouse'] in self.stock_failures]
@@ -406,6 +415,7 @@ class GenerationDialog(QDialog):
             self.generate_btn.setEnabled(bool(v['plans']));self.accept_issues.setChecked(False)
             self.generate_btn.setToolTip('确认后保存所列分配及库存占用。' if v['plans'] else '本次暂无可保存记录，请核对跳过或待刷新的仓单。')
         except Cancelled:
+            self.scope_hint.setText('本次预览已取消')
             self.summary.setText('本次库存分配预览已取消。')
             self.review.replace([],'本次预览已取消')
             self.status.setText('可重新预览')
@@ -416,6 +426,7 @@ class GenerationDialog(QDialog):
             self.previewing=False
             self.apply_mode()
             self.preview_btn.setEnabled(True)
+            self.cached_btn.setEnabled(True)
             if getattr(self, 'background_preview', False):
                 self.preview_ready()
     def export_stock_evidence(self):

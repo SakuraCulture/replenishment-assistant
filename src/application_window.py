@@ -110,7 +110,9 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         install_stockout(self)
         from jst_task_ui import Generator
         self.jst_generator=Generator(self,self.fulfillment.task_layout)
-        self.final_list_btn=button('最终清单 / 改量',self.open_final_list)
+        self.final_list_btn=button('最终清单 / 改量',
+                                   lambda: self.open_final_list(initial=self.daily_desk.review.checked_codes()))
+        self.final_list_btn.setToolTip('沿用审核表的门店勾选，打开后可核对范围。')
         from stock_diagnosis_ui import open_diagnosis
         self.diagnosis_btn=button('缺货与资金诊断',lambda:open_diagnosis(self))
         actions.insertWidget(0,self.diagnosis_btn)
@@ -673,10 +675,15 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         if d.exec()==QDialog.DialogCode.Accepted:self.open_final_list(listing=d.selected)
         d.deleteLater()
 
-    def open_final_list(self,use_current=False,listing=None,*,codes=None):
+    def open_final_list(self,use_current=False,listing=None,*,codes=None,initial=None):
         if self.worker or self.readonly or self.input_dirty or self.job_day!=wr.today():return
         from interaction_ui import choose_stores
-        if codes is None:codes=[self.current_store] if use_current is True and self.states.get(self.current_store,{}).get('state')=='已完成' else choose_stores(self,'选择最终清单门店',self.states,self.selected_codes())
+        if codes is None:
+            if use_current is True and self.states.get(self.current_store,{}).get('state')=='已完成':
+                codes=[self.current_store]
+            else:
+                codes=choose_stores(self,'选择最终清单门店',self.states,
+                                    self.selected_codes() if initial is None else initial)
         if not codes:return
         from preissue_ui import FinalListDialog
         d=FinalListDialog(self,codes,listing)

@@ -13,6 +13,7 @@ from lifecycle_rules import JST_ORDER, basis_token, document_summary
 from lifecycle_stages import CURRENT as ALL_STAGES, STATUSES, progress_state
 from jst_shipping import read as read_shipments
 from order_keys import warehouse_revision
+import receipt_history
 import warehouse_execution as execution
 from normal_orders import read_repository as repository
 from runtime_support import checkpoint
@@ -85,12 +86,15 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
                         identity=(o,r,w,stage)
                         if versions.get(identity,0)<=floor:
                             versions.pop(identity,None)
+        retained_candidates = set()
         if 'warehouse_stage_heads' in tables:
             for marks, oids in oid_batches(h['oid'] for h in selected):
                 for oid, revision, warehouse, stage, floor in db.execute(
                     'SELECT oid,source_revision,warehouse,stage,floor FROM warehouse_stage_heads WHERE oid IN ('+marks+')',oids):
                     identity=(oid,revision,warehouse,stage)
                     if versions.get(identity,0)<=floor:
+                        if stage == 'receipt' and identity in versions:
+                            retained_candidates.add(identity)
                         versions.pop(identity,None)
         shipments = read_shipments(db,(o for o,r,w,s in versions if s=='payment'),cancel)
         older=set()
@@ -187,12 +191,23 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
                     summaries[s]=summary
                 required=routes.get((h['oid'],h['revision']),0)>=2 or present['operations']
                 if request.get('_with_tokens'):basis_tokens[h['oid'],wh]={s:basis_token(d) for s,d in summaries.items()}
+                retained = (receipt_history.retained(db,head,summaries['payment'])
+                            if (*warehouse_revision(head),'receipt') in retained_candidates else None)
+                if retained:
+                    document, reference = retained
+                    summary = document_summary(document)
+                    if fulfilment:
+                        summary['fulfilment'] = document_facts(document,'receipt',cancel)
+                    summaries['receipt'] = summary
+                    present['receipt'] = True
                 shipment = shipments.get(warehouse_revision(head))
                 status,next_stage,note,health=progress_state(summaries,legacy,required,shipment=shipment)
                 old = (h['oid'],wh) in older
                 parent_number=h.get('parent_number',h['number'])
                 record = {**h, 'warehouse': wh, 'name': part['name'], 'number': ao.number(parent_number, wh), 'parent_number': parent_number, 'current_revision': h.get('current_revision',h['revision']), 'visibility_token': vis.get('token', 0), 'present': present, 'status': status, 'next': next_stage, 'old_revision': old, 'legacy_return': bool(legacy), 'legacy_incomplete': bool(legacy and not legacy['complete']), 'wait_days': max(0, (date.fromisoformat(wr.today()) - date.fromisoformat(h['saved'][:10])).days)}
                 record.update(note=note,health=health,flow_version=2 if required else 1,shipment=shipment)
+                if retained:
+                    record.update(retained_receipt=reference,note=receipt_history.note(reference))
                 if fulfilment:
                     signed = record.pop('signed_summary', None) or {}
                     facts = {s: doc['fulfilment'] for s, doc in summaries.items() if health.get(s) and doc and doc.get('fulfilment')}
@@ -206,6 +221,8 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
                     purchase = (facts.get('receipt') or {}).get('purchase')
                     if purchase:
                         facts['purchase'] = purchase
+                    if retained:
+                        facts.setdefault('purchase', {})['source'] = reference['number']
                     record['fulfilment_facts'] = facts
                 search = ' '.join(str(record[k]) for k in ('day', 'store', 'name', 'warehouse', 'number')).lower()
                 if track_platform:

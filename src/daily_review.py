@@ -255,7 +255,7 @@ class ReviewPage(QObject):
         tips = self.table.horizontalHeaderItem(DEPTH)
         tips.setToolTip(COVERAGE_HELP)
         page.addWidget(regions, 1)
-        self.selected_sign = button('签发所选', lambda: h.confirm_normal(initial=[s for s in h.overview_codes if s in self.checked]))
+        self.selected_sign = button('签发所选', lambda: h.confirm_normal(initial=self.checked_codes()))
         self.sign = button('审核并签发', self.review_signing, True)
         self.actions = QWidget()
         self.actions.setLayout(row(menu_button('更多', [
@@ -264,6 +264,9 @@ class ReviewPage(QObject):
             ('返回门店配置', lambda: h.navigate(1)),
         ]), self.sign))
         self.identity = None
+
+    def checked_codes(self):
+        return [code for code in self.h.overview_codes if code in self.checked]
 
     def review_signing(self):
         from signing_review_ui import open_review
