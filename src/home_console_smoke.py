@@ -21,6 +21,7 @@ def start_smoke(app, win, args):
         raise ValueError('首页验收目录与应用资料目录不一致')
     name = args[1]
     initial = time.monotonic()
+    app.setQuitOnLastWindowClosed(False)
     report = {'passed': False, 'synthetic': True, 'live_platform': False, **diagnostic(),
               'dpi': win.devicePixelRatioF(), 'checks': [], 'geometry': []}
 
@@ -334,10 +335,25 @@ def start_smoke(app, win, args):
             report['error'] = traceback.format_exc()
             win.grab().save(str(out / (name + '-failure.png')))
         finally:
-            (out / (name + '-report.json')).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+            def save_report():
+                (out / (name + '-report.json')).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+            save_report()
             win.job_dirty = False
             win._discard_close = True
+            from application_runtime import current
+            from application_exit import running_threads, retained_sessions
+            runtime = current()
+            deadline = time.monotonic() + 25
+            def drained():
+                busy = win.isVisible() or running_threads(runtime) or retained_sessions(runtime)
+                if busy and time.monotonic() < deadline:
+                    QTimer.singleShot(50, drained)
+                    return
+                if busy:
+                    report.update(passed=False, error='退出仍在等待后台作业安全结束')
+                    save_report()
+                app.exit(0 if report['passed'] else 1)
             win.close()
-            QTimer.singleShot(250, lambda: app.exit(0 if report['passed'] else 1))
+            QTimer.singleShot(0, drained)
 
     QTimer.singleShot(350, run)

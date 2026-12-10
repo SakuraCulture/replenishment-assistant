@@ -47,12 +47,21 @@ class ProjectionTests(unittest.TestCase):
         fixture = LifecycleTests(); fixture.setUp()
         try:
             before = fixture.old_tables()
-            for stage in ('return', 'payment', 'receipt'):
+            for stage in ('return', 'payment'):
                 p = flow.read_home(fixture.path, fixture.root / 'home-read.sqlite')
                 matching = [r for r in p['groups'][stage] if r['warehouse'] == '河北仓']
                 self.assertEqual(len(matching), 1)
                 fixture.save(stage)
             p = flow.read_home(fixture.path, fixture.root / 'home-read.sqlite')
+            paid, = [r for r in p['groups']['payment'] if r['warehouse'] == '河北仓']
+            self.assertTrue(paid['health']['payment'])
+            self.assertEqual(paid['status'], '待建采购')
+            self.assertFalse(any(r['warehouse'] == '河北仓' for r in p['groups']['receipt']))
+            fixture.save('receipt')
+            p = flow.read_home(fixture.path, fixture.root / 'home-read.sqlite')
+            completed, = [r for r in p['heads'] if r['warehouse'] == '河北仓']
+            self.assertIsNone(completed['next'])
+            self.assertTrue(completed['health']['receipt'])
             self.assertFalse(any(r['warehouse'] == '河北仓' for r in p['groups']['receipt']))
             self.assertEqual(fixture.old_tables(), before)
         finally:
@@ -107,7 +116,7 @@ class InterfaceTests(unittest.TestCase):
 
     def test_nested_stage_keeps_fixed_scope_and_filter_reset_keeps_scope(self):
         from lifecycle_home_ui import LifecycleWidget
-        heads = [dict(oid='fixed', warehouse='山东仓')]
+        heads = [dict(oid='fixed', warehouse='山东仓', revision=1, digest='signed')]
         panel = LifecycleWidget(self.win, 'return', heads)
         panel.start.setText('2026-11-01'); panel.search.setText('测试')
         with patch('lifecycle_home_ui.StageDialog') as dialog:
@@ -130,7 +139,7 @@ class InterfaceTests(unittest.TestCase):
         w = self.win; w.loaded_ok(fixture())
         for code in ('A', 'B'):
             w.store_widgets[code]['mode'].setCurrentIndex(1)
-            r = batch_service.calculate_store(w.loaded, code, w.selected_settings(code), w.profile)
+            r = batch_service.calculate_store(w.loaded, code, w.selected_settings(code), None)
             w.results[code] = r; w.states[code]['state'] = '已完成'
         w.states['B']['state'] = '待重算'
         w.refresh_tables(); before = copy.deepcopy(w.results); order = list(w.overview_codes)
