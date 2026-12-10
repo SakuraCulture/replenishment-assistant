@@ -285,9 +285,10 @@ def project(console):
     by_key = lambda h: (h['oid'], h['warehouse'])
     add_orders('return', groups.get('return', ()), '门店回传待核对', '核对门店回传', 'return')
     add_orders('operations', groups.get('operations', ()), '运营需求待确认', '核对运营需求', 'operations')
-    allocation = evidence.get('production', {}).get('allocation', ())
-    add_orders('allocation', [h for h in allocation if by_key(h) not in host.production_tasks.allocation_pending],
-               '库存待分配', '准备分配预览', 'jst', route=partial(start_allocation, host, allocation))
+    allocation = [h for h in evidence.get('production', {}).get('allocation', ())
+                  if by_key(h) not in host.production_tasks.allocation_pending]
+    add_orders('allocation', allocation, '库存待分配', '准备分配预览', 'jst',
+               route=partial(start_allocation, host, allocation))
     platform_ready = [h for h in evidence.get('production', {}).get('platform', ()) if by_key(h) not in sessions]
     add_orders('platform', platform_ready, '仓单分配已确认', '准备平台预览', 'jst')
     purchase = [h for h in evidence.get('production', {}).get('purchase', ()) if by_key(h) not in occupied]

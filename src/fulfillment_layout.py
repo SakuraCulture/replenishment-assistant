@@ -284,6 +284,7 @@ class OrderLayout:
 
         self.operation_scope = Brief()
         self.saved_handoff = None
+        self.handoff_operations = ()
         self.recovery = button('核对并继续原作业', self.resume_original)
         self.recovery.hide()
         self.next_scope = button('继续处理本批', self.follow_handoff, True)
@@ -383,6 +384,8 @@ class OrderLayout:
         stage = 'operations' if 'operations' in groups else 'return'
         target, caption = ('jst', '计算本批库存分配') if stage == 'operations' else ('operations', '核对本批运营签发')
         self.saved_handoff = (target, groups[stage])
+        self.handoff_operations = tuple((item['head']['oid'], item['head']['warehouse'], item['version'])
+                                        for item in receipt if item['stage']=='operations' and item.get('head'))
         self.next_scope.setText(caption)
         self.next_scope.setToolTip(f'继续本次已保存的 {len(groups[stage])} 张仓单。')
         self.next_scope.show()
@@ -392,8 +395,12 @@ class OrderLayout:
         if not self.saved_handoff or self.saved_handoff[0] != 'jst':
             return None
         center = self.page.host.production_tasks
-        keys = {center.allocation_pending.get((h['oid'], h['warehouse'])) for h in self.saved_handoff[1]}
-        return center.allocation_routes.get(next(iter(keys))) if len(keys) == 1 else None
+        from order_keys import execution_reference
+        heads = self.saved_handoff[1]
+        key = ('allocation', None, False, tuple(execution_reference(h) for h in heads), self.handoff_operations)
+        if all(center.allocation_pending.get((h['oid'], h['warehouse'])) == key for h in heads):
+            return center.allocation_routes.get(key)
+        return None
 
     def follow_handoff(self):
         if self.saved_handoff:

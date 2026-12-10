@@ -34,6 +34,28 @@ class ProductionScopeTests(unittest.TestCase):
         uncertain = {**backend,'stage':'IMPORT_UNKNOWN'}
         self.assertEqual(jst_decisions([uncertain],[head]), [('original',uncertain)])
 
+    def test_prepared_allocation_never_expands_or_replaces_original_scope(self):
+        from types import SimpleNamespace
+        from fulfillment_layout import OrderLayout
+        from order_keys import execution_reference
+
+        a = dict(oid='one', warehouse='河北仓', revision=1, digest='signed')
+        b = dict(a, warehouse='山东仓')
+        ops = (('one', '河北仓', 3),)
+        base = ('allocation', None, False)
+        exact = (*base, (execution_reference(a),), ops)
+        expanded = (*base, (execution_reference(a), execution_reference(b)), ops)
+        newer = (*base, exact[3], (('one', '河北仓', 4),))
+        pending = {('one', '河北仓'):exact}
+        route = lambda: None
+        center = SimpleNamespace(allocation_pending=pending, allocation_routes={key:route for key in (exact,expanded,newer)})
+        ctrl = SimpleNamespace(saved_handoff=('jst', [a]), handoff_operations=ops,
+                               page=SimpleNamespace(host=SimpleNamespace(production_tasks=center)))
+        self.assertIs(OrderLayout.prepared_allocation(ctrl), route)
+        for key in (expanded,newer):
+            pending[('one','河北仓')] = key
+            self.assertIsNone(OrderLayout.prepared_allocation(ctrl))
+
     def test_only_verified_store_sources_can_prove_unchanged_inputs(self):
         loaded = {'intake': {'hashes': {'shared': 'sha-shared', 'two': 'sha-two'},
                              'files': [{'path': 'shared', 'verified_stores': {'A': {}, 'B': {}}},
