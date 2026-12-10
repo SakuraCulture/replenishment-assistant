@@ -53,6 +53,22 @@ class UnifiedDispatchTests(TestCase):
         self.due()
         self.assertEqual({r['id'] for r in self.reports.runs()},ids)
 
+    def test_old_restock_task_without_options_does_not_block_other_tasks(self):
+        restock = self.task('restock','restock',presets={'0':{'id':'monday','stores':[{'code':'T','name':'测试店'}]}})
+        report = self.report('following-report')
+        self.dispatch.plans.save(self.schedule([restock, report], restock['id']))
+        self.now += timedelta(minutes=1)
+        self.due()
+        run, = self.restock.workbench_candidates()
+        self.assertEqual(run['schedule']['plan_id'], 'monday')
+        self.assertEqual(run['schedule']['workers'], 2)
+        self.assertEqual(run['schedule']['_dispatch']['preset'], restock['presets']['0'])
+        self.assertEqual([r['plan']['name'] for r in self.reports.runs()], ['following-report'])
+        self.dispatch = Dispatch(self.restock)
+        self.due()
+        self.assertEqual([r['id'] for r in self.restock.workbench_candidates()], [run['id']])
+        self.assertEqual(len(self.reports.runs()), 1)
+
     def test_only_ready_normal_runs_first_before_opted_in_retry(self):
         first,second,third=(self.report(key,retry) for key,retry in
                             (('等待前置',False),('允许补跑',True),('保持失败',False)))
