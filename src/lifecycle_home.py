@@ -103,7 +103,7 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
 
         def document_key(identity):
             oid, _, warehouse, stage = identity
-            prefix='lifecycle-v4' if track_platform and stage=='payment' else 'lifecycle-v2'
+            prefix='lifecycle-v5' if track_platform and stage=='payment' else 'lifecycle-v2'
             parts=[('fulfillment-3/'+prefix) if fulfilment else prefix,source,*identity,versions[identity]]
             if stage==JST_ORDER:
                 parts.append(active_generations.get((oid,warehouse)))
@@ -179,7 +179,7 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
                             summary['fulfilment'] = document_facts(document, s, cancel, signed_products=prices)
                         if with_number:
                             from aoxiang_payment_preflight import payment_row_status
-                            summary['purchase_issue']=payment_row_status(document,cancel)[1]
+                            summary['purchase_issue_code'], summary['purchase_issue'] = payment_row_status(document,cancel)
                             summary['jst_numbers']=order_tracking_refs.payment_numbers(document)
                         del document
                         text=json.dumps(summary,ensure_ascii=False)
@@ -212,7 +212,8 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
                     payment=summaries['payment'] or {}
                     record['platform_tracking']={'jst_numbers':payment.get('jst_numbers',[]),
                         'payment_basis':(payment.get('version'),payment.get('digest')),
-                        'purchase_issue':payment.get('purchase_issue',''),'payment_positive':payment.get('positive',0),'receipt_saved':bool(summaries['receipt'])}
+                        'purchase_issue':payment.get('purchase_issue',''),'purchase_issue_code':payment.get('purchase_issue_code',''),
+                        'payment_positive':payment.get('positive',0),'receipt_saved':bool(summaries['receipt'])}
                     records.append(record)
                 elif all(t in search for t in terms):records.append(record)
             progress({'done': n+1, 'total': len(selected)})

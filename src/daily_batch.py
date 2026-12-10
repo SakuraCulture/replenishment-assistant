@@ -25,6 +25,11 @@ def project_purchase_progress(path,records,cancel):
     for head in records:
         checkpoint(cancel)
         tracking=head.get('platform_tracking') or {}
+        if (tracking.get('purchase_issue_code') == 'PAYMENT_PENDING' and not tracking.get('linked_purchase')
+                and not head['present'].get('receipt') and head['next'] not in ('return', 'operations')
+                and head.get('kind', 'normal_model') == 'normal_model'):
+            head.update(status=PURCHASE_REVIEW, next='payment', note=tracking['purchase_issue'])
+            continue
         if (head['next']!='receipt' or head['present'].get('receipt')
                 or head.get('kind','normal_model')!='normal_model' or head['warehouse'] not in ('山东仓','河北仓')
                 or tracking.get('linked_purchase')):

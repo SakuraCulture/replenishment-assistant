@@ -88,8 +88,9 @@ def start_smoke(app, win, args):
         QTest.qWait(140)
         console.verticalScrollBar().setValue(0)
         QTest.qWait(20)
-        require(all(card.rect().contains(text.geometry()) for card in win.home_tasks.buttons.values()
-                    for text in card.findChildren(QLabel)), f'{label} 待办标题、数值和范围均在卡片内')
+        board = console.decisions
+        require(all(control.width() >= control.fontMetrics().horizontalAdvance(control.text())
+                    for control in board.filters.values()), f'{label} 业务待办四种状态完整显示')
         require(all(win.rect().contains(QRect(cell.mapTo(win, QPoint()), cell.size()))
                     for cell in win.browser_status.findChildren(QToolButton)),
                 f'{label} 底栏状态及修复入口均在窗口内')
@@ -107,7 +108,7 @@ def start_smoke(app, win, args):
                 f'{label} 侧栏名称宽度充足')
         report['geometry'].append({'mode': label, 'requested': [width,height] if width else 'maximized',
                                    'logical': [win.width(),win.height()], 'viewport': [view.width(),view.height()],
-                                   'navigation': win.navigation.width(), 'todo_columns': win.home_tasks.cards.columns,
+                                   'navigation': win.navigation.width(), 'todo_columns': len(board.filters),
                                    'vertical_scroll_limit': console.verticalScrollBar().maximum()})
         require(win.grab().save(str(out / (name + '-' + label + '.png'))), f'已截取 {label} 原生主窗口')
 

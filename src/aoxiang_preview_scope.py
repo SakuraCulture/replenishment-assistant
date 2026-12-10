@@ -5,7 +5,7 @@ import sqlite3
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
-from aoxiang_payment_preflight import preflight_payment
+from aoxiang_payment_preflight import PaymentPreparationError, preflight_payment
 from runtime_support import checkpoint
 
 MAX_ORDERS = 256
@@ -155,6 +155,8 @@ def inspect_scope(path, folder, heads, progress=lambda _: None, cancel=None):
                     facts = preflight_payment(path, head, expected=head.get('preview_payment'),
                                               require_quantity=True, cancel=cancel, db=db)
                     state = {'state': 'ready', 'message': '可生成采购预览', 'payment': facts['payment']}
+                except PaymentPreparationError as exc:
+                    state = {'state': 'blocked', 'message': str(exc), 'code':exc.code}
                 except ValueError as exc:
                     state = {'state': 'blocked', 'message': str(exc)}
             result.append({'head': head, **state})

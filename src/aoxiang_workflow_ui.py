@@ -1005,7 +1005,8 @@ def queue_preview_after_payment(host, heads):
                     center.decisions.pop(key)
         if value['jobs']:
             manager.tick()
-        blocked = [r for r in value['rows'] if r['state'] == 'blocked' or r.get('requires_review')]
+        blocked = [r for r in value['rows'] if (r['state'] == 'blocked' or r.get('requires_review'))
+                   and r.get('code') != 'PAYMENT_ZERO_QUANTITY']
         if blocked:
             publish_payment_issues(host, blocked)
 

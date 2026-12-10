@@ -260,6 +260,11 @@ def project(console):
     platform_ready = [h for h in evidence.get('production', {}).get('platform', ()) if by_key(h) not in sessions]
     add_orders('platform', platform_ready, '仓单分配已确认', '准备平台预览', 'jst')
     purchase = [h for h in evidence.get('production', {}).get('purchase', ()) if by_key(h) not in occupied]
+    payment_issues = [h for h in purchase if (h.get('platform_tracking') or {}).get('purchase_issue_code') == 'PAYMENT_PENDING']
+    if payment_issues and not any(row.key[0] == 'payment-issue' for row in rows):
+        add_orders('payment-correction', payment_issues, '付款资料需核对', '处理原付款仓单', 'payment',
+                   description=' · 实付数量、金额或币种需核对')
+    purchase = [h for h in purchase if h not in payment_issues]
     add_orders('purchase', purchase, '采购资料待核对', '核对已付款范围', 'payment')
     payment = [h for h in groups.get('payment', ()) if h.get('next') == 'jst_payment' and
                (h.get('platform_tracking') or {}).get('jst_numbers') and not (h.get('health') or {}).get('payment')]

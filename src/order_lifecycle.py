@@ -418,7 +418,11 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                 if has_material(db) and is_material(db, p['head']['oid']):
                     raise ValueError('物料单请沿原申请更正，不能覆盖物料分配依据')
             # Saving store demand leaves the original execution and reservation in place.
-            if p['stage']=='operations' and p['changed']:guard_operations(db,p['head'])
+            if p['stage']=='operations' and p['changed']:
+                guard_operations(db,p['head'])
+                if p.get('check_external_execution'):
+                    from operations_rework import guard_original_facts
+                    guard_original_facts(db,p['head'])
             if p['stage']=='payment':guard_payment(db,p)
             if p['stage']=='receipt' and p['payload'].get('aoxiang_payment_review'):
                 from aoxiang_receipt_scope import validate_review
