@@ -3,6 +3,10 @@ from pathlib import Path
 
 class Cancelled(Exception):pass
 
+
+class ResourceWait(str):
+    """Progress while an existing resource owner still holds the lease."""
+
 def checkpoint(cancel):
     if cancel and cancel.is_set():raise Cancelled('已取消')
 

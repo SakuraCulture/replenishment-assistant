@@ -495,7 +495,7 @@ class ResultsPage(QWidget):
             with closing(sqlite3.connect(self.path)) as db:c=batches.context(db,bid,load_stock=False)
             heads=[m['head'] for m in c['members'] if service.key(m['head']) in self.chosen and m['status']=='done'] if correction else [m['head'] for m in c['members'] if m['status'] in ('pending','failed')]
             if not heads:QMessageBox.information(self,'没有适用任务','本批没有未完成任务，或没有勾选可重新分配的已生成单；请展开仓单查看准备情况。');return
-            jst_ui.generate(self,self.host,heads,bid,correction)
+            jst_ui.generate(self,self.host,heads,bid,correction,on_receipt=self.allocation_saved)
         except Exception as exc:self.status.setText(str(exc))
         finally:self.reviewing=False;self.controls();self.refresh()
     def prepare(self, *, redo=False):
@@ -514,6 +514,9 @@ class ResultsPage(QWidget):
                 return
             self.reviewing=True;self.controls()
             try:
+                if getattr(self.host,'production_tasks',None):
+                    jst_ui.generate(self,self.host,heads,fresh=True,guided=guided,on_receipt=self.allocation_saved)
+                    return
                 receipt=jst_ui.generate(self,self.host,heads,fresh=True,guided=guided)
                 if receipt and (receipt['generated'] or receipt['zero']):
                     if receipt.get('prepare_platform') and not getattr(self, 'auto_payment_scope', None):
@@ -530,7 +533,14 @@ class ResultsPage(QWidget):
             selected=[r for r in self.visible_records() if service.key(r['head']) in self.chosen]
             if selected and all((r.get('gid') or r.get('original_zero')) and r.get('batch_id') for r in selected) and any(r['state']=='stale' for r in selected):self.reallocate();return
             QMessageBox.information(self,'没有可加入新批的订单','有效生成单可直接导出。回传已变化时，请勾选并按原批重新分配。已有下游单据时请先核对对应环节。');return
-        jst_ui.generate(self,self.host,[r['head'] for r in rows]);self.refresh()
+        jst_ui.generate(self,self.host,[r['head'] for r in rows],on_receipt=self.allocation_saved);self.refresh()
+
+    def allocation_saved(self, receipt):
+        if self.closing or self.host.closing or not getattr(self.host,'production_tasks',None):
+            return
+        if receipt.get('prepare_platform') and receipt.get('generated_heads'):
+            self.queue_platform(receipt['generated_heads'], True)
+        self.refresh()
     def tools(self):
         if not self.data or self.worker:return
         import jst_ui
@@ -644,6 +654,11 @@ class ResultsPage(QWidget):
         from jst_auto_order import prepare
         from jst_auto_order_ui import notify, open_orders
         from platform_order_scope import choose
+        if getattr(self.host, 'production_tasks', None):
+            selected = choose(self, self.path, rows, lambda row:row['head'])
+            if selected:
+                self.queue_platform(selected, guided)
+            return
         self.reviewing = True
         self.controls()
         try:
@@ -669,6 +684,9 @@ class ResultsPage(QWidget):
         import jst_auto_order
         from jst_auto_order_ui import notify,open_orders
         if self.worker or self.reviewing:return
+        if getattr(self.host, 'production_tasks', None):
+            self.prepare_platform(jst_auto_order.selection(self.visible_records(),self.chosen))
+            return
         self.reviewing=True;self.controls()
         def prepare():
             selected=jst_auto_order.selection(self.visible_records(),self.chosen)
@@ -685,11 +703,58 @@ class ResultsPage(QWidget):
         finally:self.reviewing=False;self.refresh()
 
     def auto_tasks(self):
-        from jst_auto_order_ui import notify,open_orders
+        from jst_auto_order_ui import notify,open_orders,open_background_orders
         if self.worker or self.reviewing:return
+        if getattr(self.host, 'production_tasks', None):
+            open_background_orders(self, self.host, on_redo=self.focus_redo)
+            return
         self.reviewing=True;self.controls()
         try:self.focus_redo(notify(self,lambda:open_orders(self,self.host)))
         finally:self.reviewing=False;self.refresh()
+
+    def queue_platform(self, selected, preflight):
+        from functools import partial
+        from catalog_session_ui import manager
+        from jst_auto_order import prepare
+        from jst_auto_order_ui import open_background_orders
+        from jst_fulfillment import run_order_actions
+        from jst_order_dialogs import failure_rows, show_job_details
+
+        host, center, path = self.host, self.host.production_tasks, self.path
+        records = {}
+        source = tuple(row['head']['number'] for row in selected)
+        title = '准备聚水潭平台预览' if preflight else '按仓单制表'
+
+        def open_result():
+            if records.get('ready'):
+                open_background_orders(self, host, records['ready'], records['failed'],
+                                       guided=preflight, on_redo=self.focus_redo)
+            elif records.get('failed'):
+                show_job_details(host, failure_rows(records['failed']))
+
+        def prepared(value):
+            records.update(value)
+            if host.closing or center.closing:
+                return
+            if value['ready'] and preflight:
+                keys = tuple(value['ready'])
+                service = partial(run_order_actions, queued=True)
+                def outcome(rows):
+                    ready = sum(bool(row.get('ok')) and row['stage']=='PREVIEWED' for row in rows)
+                    return ('PARTIAL' if ready and ready<len(keys) else 'REVIEW',
+                            f'{ready}/{len(keys)} 张预览就绪，可打开原作业核对')
+                center.submit(service, (path, keys, manager(host).session, 'preview'), title,
+                              scope=f'{len(keys)} 张生成仓单', route=open_result, outcome=outcome)
+            self.refresh()
+
+        def outcome(value):
+            good, blocked = len(value['ready']), len(value['failed'])
+            return ('PARTIAL' if good and blocked else 'FAILED' if blocked else 'COMPLETE',
+                    f'{good} 张制表成功 · {blocked} 张待核')
+
+        center.submit(prepare, (path, list(selected)), '按所选仓单制表',
+                      scope=f'{len(source)} 张仓单', route=open_result, outcome=outcome,
+                      success=prepared, resources=('files',))
 
     def focus_redo(self,heads):
         if not heads:return

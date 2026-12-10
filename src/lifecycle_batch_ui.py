@@ -82,6 +82,8 @@ class BatchImport(QDialog):
     def dropEvent(self,event):
         if not self.busy:self.add_paths([u.toLocalFile() for u in event.mimeData().urls()]);event.acceptProposedAction()
     def add_paths(self,paths):
+        if self.busy:
+            return
         if self.pages.currentIndex()!=0:
             QMessageBox.information(self,'请先返回文件范围','预览已固定，先返回再加入文件。');return
         self.paths=list(dict.fromkeys([*self.paths,*[str(Path(p).resolve()) for p in paths]]));self.reload()
@@ -406,6 +408,8 @@ class BatchImport(QDialog):
         # can be another order and is never evidence about the failure source.
         detail=title+'\n'+reason
         self.selection_note.setPlainText(detail)
+        if getattr(self,'parallel_workflow',False) and (not self.isVisible() or not self.isActiveWindow()):
+            return
         box=QMessageBox(self);box.setIcon(QMessageBox.Icon.Warning);box.setWindowTitle(title)
         box.setText('本次核对未完成，尚未保存单据。' if title=='尚未进入核对页' else '保存未完成，请核对单据历史和以下原因后再重试。')
         box.setInformativeText(reason if len(reason)<=420 else reason[:420]+'…\n完整原因可展开详细信息查看。')
@@ -428,10 +432,30 @@ class BatchImport(QDialog):
         if receipt:self.receipt=receipt;self.accept()
     def reject(self):
         if not self.busy:super().reject()
+        elif getattr(self,'parallel_workflow',False):self.hide()
 
 
-def import_batch(parent,host,stage=None,scope=None,paths=None,*,guided=False):
+def import_batch(parent,host,stage=None,scope=None,paths=None,*,guided=False,on_saved=None):
+    center = getattr(host,'production_tasks',None)
+    if center and on_saved is not None:
+        from order_keys import execution_reference
+        key = ('lifecycle-import',stage,tuple(execution_reference(h) for h in scope or ()))
+        def reopen():
+            return center.show_view(key, create)
+        def create():
+            d=BatchImport(host,host,stage,scope,guided=guided)
+            d.parallel_workflow = True
+            d.task_scope = f'{len(scope)} 张仓单' if scope is not None else '按文件原单关联'
+            d.task_resources = ('files',)
+            d.return_task = reopen
+            d.finished.connect(lambda _:on_saved(d.receipt) if d.receipt else None)
+            if paths:
+                QTimer.singleShot(0,d,lambda:d.add_paths(paths))
+            return d
+        return reopen()
     dialog=BatchImport(parent,host,stage,scope,guided=guided)
     if paths:
         QTimer.singleShot(0,lambda:dialog.add_paths(paths))
-    dialog.exec();result=dialog.receipt;dialog.deleteLater();return result
+    dialog.exec();result=dialog.receipt;dialog.deleteLater()
+    if result and on_saved is not None:on_saved(result)
+    return result

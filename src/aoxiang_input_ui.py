@@ -7,15 +7,22 @@ import batch_service
 from aoxiang_acquisition import verify_loaded
 
 
-def adopt(host, value, *, guided=False, merge=False):
+def adopt(host, value, *, guided=False, merge=False, background=False, on_adopted=None, confirm_parent=None):
     if host.worker or host.readonly or host.closing:
         return False
     products = host.products.path if host.master_legacy.isChecked() else host.catalog_repository if host.catalogs else None
     if not products:
-        QMessageBox.information(host, '先准备商品资料', '采集文件已保留。请先导入对应仓商品资料，再从翱象采集记录采用本次文件。')
+        text = '采集文件已保留。请先导入对应仓商品资料，再从翱象采集记录采用本次文件。'
+        if background:
+            host.production_tasks.notice('先准备商品资料', text)
+        else:
+            QMessageBox.information(host, '先准备商品资料', text)
         return False
     if not merge and (host.results or host.sales.paths or host.loaded and not guided):
-        answer = QMessageBox.question(host, '采用本次采集文件',
+        if background and (confirm_parent is None or not confirm_parent.isActiveWindow()):
+            host.production_tasks.notice('门店资料已验收','当前已有待审草稿，可返回日常补货核对采用范围。')
+            return False
+        answer = QMessageBox.question(confirm_parent or host, '采用本次采集文件',
             f'将用本次 {len(value["files"])} 份已验收文件替换当前补货建议批次。检查通过后原结果和人工调整需要重新计算。\n原草稿和签发历史保留。是否继续？',
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
         if answer != QMessageBox.StandardButton.Yes:
@@ -34,7 +41,11 @@ def adopt(host, value, *, guided=False, merge=False):
         try:
             verify_loaded(value, loaded, extra_paths=existing)
         except Exception as exc:
-            host.failed(str(exc))
+            if background:
+                host.status.setText(str(exc))
+                host.production_tasks.notice('采集文件待核', str(exc))
+            else:
+                host.failed(str(exc))
             return
         accepted = {str(Path(path).resolve()) for path in incoming}
         prior_source = {f['path']: f['source'] for f in (host.loaded or {}).get('intake', {}).get('files', ())
@@ -51,12 +62,19 @@ def adopt(host, value, *, guided=False, merge=False):
         if flow is not None:
             flow.calculate_after_check = guided
             flow.record_acquisition(value)
-        host.loaded_ok(loaded)
+        if background:
+            if flow is not None and (host.sections.currentIndex()!=1 or host.pages.currentIndex()!=0):
+                flow.calculate_after_check = False
+            host.loaded_ok(loaded, stay_current=True)
+        else:
+            host.loaded_ok(loaded)
         omitted = len(value.get('omitted', ()))
         note = f'翱象 {len(incoming)} 份文件已检查并采用'
         if omitted:
             note += f' · {omitted} 家取数未通过，见原采集记录'
         host.status.setText(note + ' · 已解析门店参数。')
+        if on_adopted:
+            on_adopted()
     # Keep exact function identity: Worker retains originals and applies its existing cancellation guard.
     host.job(batch_service.load, (paths, products), success)
     return True

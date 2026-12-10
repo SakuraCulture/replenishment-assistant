@@ -287,7 +287,10 @@ class DataControls(QFrame):
     def sync_failed(self, message):
         self.finish_refresh('刷新待核', message)
         if not self.host.closing:
-            self.host.failed(message)
+            if getattr(self.host, 'production_tasks', None):
+                self.host.status.setToolTip(message)
+            else:
+                self.host.failed(message)
 
     @Slot()
     def sync_cancelled(self):

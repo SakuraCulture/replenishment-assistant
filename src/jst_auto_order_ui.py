@@ -338,6 +338,8 @@ class Orders(QDialog):
         uncertain = [r for r in rows if r['stage'] in ('IMPORT_UNKNOWN', 'AUDIT_UNKNOWN')]
         fresh = [r for r in rows if r['stage'] == 'PREPARED']
         if uncertain:
+            if getattr(self, 'parallel', False):
+                self.pending_inherited = tuple(r['online'] for r in fresh)
             self.perform('recover', scoped=uncertain)
         if fresh and self.isVisible() and not self.host.closing:
             self.perform('preview', scoped=fresh)
@@ -621,6 +623,10 @@ class Orders(QDialog):
     def pull_allocation(self):
         rows=self.selected()
         if self.busy or not rows:return
+        if getattr(self, 'parallel', False):
+            from jst_fulfillment_ui import queue_payment_pull
+            queue_payment_pull(self, self.host, tuple(row['online'] for row in rows))
+            return
         self.busy=True;self.controls()
         try:
             from jst_fulfillment_ui import pull_and_review
@@ -651,7 +657,7 @@ class Orders(QDialog):
             notify(self,lambda:run(self,service.export_file,(self.path,r['online'],target),'保存核对文件'))
 
     def recover_unknown(self, keys):
-        if self.busy or not self.isVisible() or self.host.closing:
+        if self.busy or self.host.closing or not (self.isVisible() or getattr(self, 'parallel', False)):
             return
         rows = [row for row in self.records if row['online'] in keys
                 and row['stage'] in ('IMPORT_UNKNOWN', 'AUDIT_UNKNOWN')]
@@ -669,6 +675,9 @@ class Orders(QDialog):
         owner=manager(self.host).session
         self.busy=True
         self.controls()
+        if getattr(self, 'parallel', False):
+            self.queue_action(action, rows, owner, approved)
+            return
         result = None
         try:
             from jst_fulfillment import run_order_actions
@@ -686,6 +695,89 @@ class Orders(QDialog):
             if keys:
                 from PySide6.QtCore import QTimer
                 QTimer.singleShot(0, self, lambda: self.recover_unknown(keys))
+
+    def queue_action(self, action, rows, owner, approved):
+        from functools import partial
+        from PySide6.QtCore import QTimer
+        from jst_fulfillment import run_order_actions
+        center = self.host.production_tasks
+        keys = tuple(r['online'] for r in rows)
+        title = self.buttons[action].text()
+        unknown = set()
+
+        def ready(result):
+            changes = {r['replaces']: r['online'] for r in result if r.get('replaces')}
+            self.focus = [changes.get(key, key) for key in self.focus]
+            self.remember_job(action, result, rows)
+            if self.guided and action == 'submit':
+                unknown.update(r['online'] for r in result if r['stage'] in ('IMPORT_UNKNOWN','AUDIT_UNKNOWN'))
+
+        def failed(message):
+            self.set_job('作业遇到异常 · 可从原任务继续核对',
+                         [(r['warehouse'], r['number'], r['online'], '待核', str(message)) for r in rows])
+
+        def finished(_):
+            self.busy = False
+            if self.host.closing or center.closing:
+                return
+            self.reload()
+            if unknown:
+                QTimer.singleShot(0, self, lambda: self.recover_unknown(unknown))
+                return
+            pending = getattr(self, 'pending_inherited', ())
+            self.pending_inherited = ()
+            if pending:
+                fresh = [r for r in self.records if r['online'] in pending and r['stage'] == 'PREPARED']
+                self.perform('preview', scoped=fresh)
+            if not self.busy and not self.isVisible():
+                self.reject()
+
+        def state(result):
+            good = sum(bool(r.get('ok')) for r in result)
+            remaining = len(keys) - good
+            followup = sum(bool(r.get('payment')) and r['payment'].get('state') == 'READY' for r in result)
+            status = 'PARTIAL' if good and remaining else 'REVIEW' if remaining or followup else 'COMPLETE'
+            return status, f'{good}/{len(keys)} 张仓单已核对 · {remaining} 张待核 · {followup} 张付款待确认'
+
+        item = center.submit(partial(run_order_actions, queued=True), (self.path, keys, owner, action, approved),
+                             title, scope=f'{len(keys)} 张仓单 · '+ '、'.join(dict.fromkeys(r['warehouse'] for r in rows)),
+                             route=lambda:open_background_orders(self.host, self.host, keys), success=ready,
+                             failed=failed, finished=finished, outcome=state)
+        if item is None:
+            self.busy = False
+            self.controls()
+
+    def reject(self):
+        if getattr(self, 'parallel', False) and self.busy:
+            self.hide()
+        else:
+            super().reject()
+
+    def closeEvent(self, event):
+        if getattr(self, 'parallel', False) and self.busy:
+            self.hide()
+            event.ignore()
+        else:
+            super().closeEvent(event)
+
+
+def open_background_orders(parent, host, focus=(), failures=(), *, guided=False, on_redo=None):
+    center = getattr(host, 'production_tasks', None)
+    if center is None:
+        targets = open_orders(parent, host, focus, failures, guided=guided)
+        if on_redo:
+            on_redo(targets)
+        return
+
+    def build():
+        dialog = Orders(host, host, focus, failures, guided=guided)
+        dialog.parallel = True
+        if on_redo:
+            dialog.finished.connect(lambda _:
+                on_redo(dialog.batch_redo_targets or ([dialog.redo_target] if dialog.redo_target else [])))
+        return dialog
+
+    return center.show_view(('jst-orders', tuple(focus)), build)
 
 
 def open_orders(parent,host,focus=(),failures=(),*,guided=False):

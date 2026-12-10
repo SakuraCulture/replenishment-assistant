@@ -207,6 +207,8 @@ class Review(QDialog):
         if hasattr(self,'view_scope'):self.view_scope.setText(f'当前查看 {self.model.rowCount()} 行；确认保存范围仍为本批全部 {self.review_count} 份。切换门店、环节和筛选不会缩小保存范围。')
 
 def commit(parent,host,plan):
+    if getattr(parent,'parallel_workflow',False):
+        return run(parent,service.commit,(host.work_repository.path,plan),'保存完整单据')
     task=Task(parent,service.commit,(host.work_repository.path,plan),'保存完整单据')
     def boundary(message):
         if message==service.COMMIT_BOUNDARY:task.cancellable=False;task.cancel_btn.setEnabled(False);task.cancel_btn.setText('正在提交，暂不能取消')

@@ -49,7 +49,7 @@ class SessionGate:
             return self.background
 
     def wait_background(self, cancel, progress):
-        from runtime_support import checkpoint
+        from runtime_support import checkpoint, ResourceWait
         deadline = time.monotonic() + 900
         ticket = object()
         with self.condition:
@@ -62,7 +62,7 @@ class SessionGate:
                         return self.background
                     if time.monotonic() >= deadline:
                         raise ValueError('翱象浏览器仍由原作业占用，可继续本次任务')
-                    progress('等待翱象浏览器可用 · 前方 '+str(self.waiters.index(ticket))+' 个后台请求')
+                    progress(ResourceWait('等待翱象浏览器可用 · 前方 '+str(self.waiters.index(ticket))+' 个后台请求'))
                     self.condition.wait(.5)
             finally:
                 self.waiters.remove(ticket)

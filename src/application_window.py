@@ -152,6 +152,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.scheduled=ScheduledManager(self)
         from timed_workbench_ui import Manager as TimedWorkbench
         self.timed_workbench=TimedWorkbench(self,nav)
+        from production_tasks import Center
+        self.production_tasks = Center(self)
         from business_flow_ui import HomeTasks
         from global_navigation import Sidebar
         from home_console import Console
@@ -416,6 +418,10 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.archive_note.setText('等待查询…');self.archive_timer.start()
 
     def closeEvent(self,event):
+        center=getattr(self,'production_tasks',None)
+        if center and not center.prepare_close():
+            event.ignore()
+            return
         daily=getattr(self,'daily_desk',None)
         if daily and not daily.prepare.controls.prepare_close():
             event.ignore()
@@ -478,6 +484,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             self.summary_pending=None
             if self.summary_task:self.summary_task.wait()
         elif axmanager:
+            if center:center.resume()
             if startup:startup.resume()
             if stockout:stockout.resume_after_cancelled_close()
             if warehouse_stockout:warehouse_stockout.resume_after_cancelled_close()
@@ -552,7 +559,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         try:self.offered_focus=self.focus_repository.load()
         except Exception as exc:self.offered_focus=None;self.status.setText("新品关注清单未加载："+str(exc))
         self.refresh_focus()
-    def loaded_ok(self,loaded):
+    def loaded_ok(self,loaded,*,stay_current=False):
         existing_drafts = dict(self.preissue_drafts)
         for s,r in self.results.items():
             if r.get('preissue') and s not in self.preissue_drafts:
@@ -562,7 +569,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         flow.restore_unchanged()
         self.preissue_drafts.update(existing_drafts)
         self.refresh_focus();self.selection_changed()
-        if not self.closing:
+        if not self.closing and not stay_current:
             flow.checked(flow.calculate_after_check, flow.auto_check)
     def task_changed(self,store,state,result,error):
         if store not in self.states:return
@@ -576,10 +583,6 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         super().task_changed(store,state,result,error)
 
     def start_calculation(self,codes=None,*,retry=False):
-        scheduled=getattr(self,'scheduled',None)
-        if scheduled and scheduled.worker:
-            QMessageBox.information(self,'定时补货正在执行','请先在“定时补货”中暂停本次任务，再开始人工计算。已完成结果会保留。')
-            return
         if not retry and not self.worker and any(w.currentData()==product_sources.STATIC for w in self.source_selectors.values()):
             try:self.offered_focus=self.focus_repository.load()
             except (OSError,ValueError) as exc:self.failed('无法核对运营静态清单：'+str(exc));return

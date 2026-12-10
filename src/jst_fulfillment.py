@@ -474,12 +474,13 @@ def pull_order_payment(path, keys, browser, progress=lambda _: None, cancel=None
     return results
 
 
-def run_order_actions(path, keys, owner, action, approved=None, progress=lambda _: None, cancel=None):
-    return automatic.run_browser(path, keys, owner, action, approved, progress, cancel, prepare_payment=pull_order_payment)
+def run_order_actions(path, keys, owner, action, approved=None, progress=lambda _: None, cancel=None, *, queued=False):
+    return automatic.run_browser(path, keys, owner, action, approved, progress, cancel,
+                                 prepare_payment=pull_order_payment, queued=queued)
 
 
 def run_browser(path, keys, owner, progress=lambda _: None, cancel=None, *, retained_only=False, order_details=False,
-                round_deadline=None):
+                round_deadline=None, queued=False):
     from catalog_sync_client import ComponentError
     checkpoint(cancel)
     reader = pull_order_payment if order_details else pull
@@ -503,7 +504,8 @@ def run_browser(path, keys, owner, progress=lambda _: None, cancel=None, *, reta
                     break
         return results
     try:
-        lease = owner.acquire()
+        lease = (owner.acquire_wait((), cancel, progress)
+                 if queued and hasattr(owner, 'acquire_wait') else owner.acquire())
     except ComponentError as exc:
         raise automatic._client_error(exc) from None
     return _read_with_lease(reader, path, keys, lease, False, progress, cancel)
@@ -532,8 +534,8 @@ def run_background(path, keys, owner, progress=lambda _: None, cancel=None):
     return run_browser(path, keys, owner, progress, cancel, retained_only=True)
 
 
-def run_order_payment(path, keys, owner, progress=lambda _: None, cancel=None, *, retained_only=False):
-    return run_browser(path, keys, owner, progress, cancel, retained_only=retained_only, order_details=True)
+def run_order_payment(path, keys, owner, progress=lambda _: None, cancel=None, *, retained_only=False, queued=False):
+    return run_browser(path, keys, owner, progress, cancel, retained_only=retained_only, order_details=True, queued=queued)
 
 
 def retry_order_payment(path, keys, owner, progress=lambda _: None, cancel=None):
@@ -545,9 +547,10 @@ def read_background_round(path, keys, owner, deadline, historical, progress=lamb
                        order_details=not historical, round_deadline=deadline)
 
 
-def verify_order_before_commit(path, guards, owner, progress=lambda _: None, cancel=None):
+def verify_order_before_commit(path, guards, owner, progress=lambda _: None, cancel=None, *, queued=False):
     expected = {guard['online']: guard['digest'] for guard in guards}
-    for row in run_order_payment(path, list(expected), owner, progress, cancel):
+    options = {"queued": True} if queued else {}
+    for row in run_order_payment(path, list(expected), owner, progress, cancel, **options):
         if row['state'] != 'READY' or row['digest'] != expected[row['online']]:
             raise wr.Conflict(row.get('message', '') + '。原单付款资料已变化或无法再次核实，请重新打开核对。')
 

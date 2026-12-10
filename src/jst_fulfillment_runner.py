@@ -94,19 +94,6 @@ class Runner(QObject):
             self.timer.start(5 * 60 * 1000)
             self.status('本地回查计划暂不可读，5 分钟后再检查：' + str(exc))
             return
-        if getattr(h, 'worker', None):
-            self.wait_for(h.worker)
-            return
-        from lifecycle_home_ui import StageDialog
-        modal = QApplication.activeModalWidget()
-        if modal:
-            if isinstance(modal, StageDialog) and modal.stage in ('payment', 'receipt'):
-                entries = [(key, kind) for key, kind in entries if kind == 'lock']
-            else:
-                entries = []
-            if not entries:
-                self.wait_for(modal)
-                return
         remaining_backoff = self.next_read - time.monotonic()
         if remaining_backoff > 0:
             self.timer.start(min(self.timer.interval(), int(remaining_backoff * 1000) + 1))
@@ -184,6 +171,12 @@ class Runner(QObject):
         self.refresh_pending()
         if not self.pending:
             return
+        if getattr(self.host,'production_tasks',None):
+            from jst_fulfillment_ui import queue_payment_pull
+            def saved(_):
+                self.refresh_pending()
+                self.host.tracking_stale = True
+            return queue_payment_pull(self.host,self.host,list(self.pending),on_saved=saved)
         from jst_fulfillment_ui import review
         from lifecycle_ui import warn
         try:

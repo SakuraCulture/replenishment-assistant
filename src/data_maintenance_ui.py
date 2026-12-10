@@ -169,7 +169,7 @@ def _check_delete_scope(parent, host, session, heads):
     from catalog_session_ui import manager as catalog_manager
     from datetime import datetime
     from jst_auto_order import recover_for_deletion
-    from jst_auto_order_ui import open_orders
+    from jst_auto_order_ui import open_background_orders
     from stockout_common import TZ
 
     attempts, entries = {}, {}
@@ -190,7 +190,7 @@ def _check_delete_scope(parent, host, session, heads):
             heads = value
             continue
         if action == 'open':
-            open_orders(parent, host, focus=[value])
+            open_background_orders(parent, host, focus=[value])
             continue
         batch = {key:task['sequence'] for key, task in pending.items() if value in (None, key)}
         try:

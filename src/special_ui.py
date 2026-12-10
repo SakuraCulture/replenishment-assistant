@@ -8,7 +8,7 @@ import io
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QDateTime, QSignalBlocker, Qt
+from PySide6.QtCore import QDateTime, QSignalBlocker, QTimer, Qt
 from PySide6.QtWidgets import (QCheckBox,QComboBox,QDateTimeEdit,QDialog,QDialogButtonBox,QFileDialog,QFormLayout,QHBoxLayout,
     QHeaderView,QInputDialog,QLabel,QLineEdit,QMessageBox,QPlainTextEdit,QPushButton,QSpinBox,QTabWidget,
     QTableWidget,QTableWidgetItem,QVBoxLayout,QWidget)
@@ -918,6 +918,8 @@ class Desk(QDialog):
                 if self.embedded and editor is DailyPlanEditor:
                     from policy_workbench_editor import PolicyWorkbenchEditor
                     editor=PolicyWorkbenchEditor
+                    if getattr(self.host,'production_tasks',None):
+                        return self.open_policy_edit(editor, Catalog, body, import_first, draft_version)
                 from business_ui import run
                 def load_catalog(path, progress, cancel):
                     progress('读取本地商品与门店资料')
@@ -969,6 +971,70 @@ class Desk(QDialog):
                 if self.kind=='policy' and not self.legacy_policy:
                     self.show_policy_targets()
         self.run(action)
+
+    def open_policy_edit(self, editor, catalog_type, body, import_first, draft_version):
+        from PySide6.QtWidgets import QApplication
+        host, center = self.host, self.host.production_tasks
+        key = ('policy-editor', body['plan'] if body else None, body['version'] if body else 0)
+        loaded = {}
+        actor = self.actor.text()
+
+        def publish(dialog):
+            value, reason, draft = dialog.value, dialog.reason.text(), dialog.draft_token
+            if not body:
+                value['execution'] = 'daily'
+
+            def commit(progress, cancel):
+                from runtime_support import checkpoint
+                checkpoint(cancel)
+                return sp.publish(self.path,value,actor,plan=body['plan'] if body else None,
+                                  expected=body['version'] if body else 0,reason=reason,draft=draft)
+
+            def show_saved():
+                host.show_section(host.sections.indexOf(self))
+                if loaded.get('saved'):
+                    self.reload(loaded['saved'])
+                    self.show_policy_targets()
+
+            center.submit(commit, (), '批准修订' if body else '发布政策', scope=dialog.name.text(),
+                          route=show_saved, success=lambda plan:loaded.update(saved=plan),
+                          outcome=lambda _:('COMPLETE','政策版本已保存，可查看正式目标'))
+
+        def create():
+            dialog = editor(self, loaded['catalog'], body)
+            dialog.parallel_workflow = True
+            dialog.protect_editor_while_waiting = True
+            dialog.return_task = reopen
+            dialog.task_scope = body['title'] if body else '新建政策'
+            if draft_version is not None:
+                dialog.load_previous_targets(loaded['historical'])
+            if import_first:
+                QTimer.singleShot(0,dialog,lambda:dialog.import_file(True))
+            dialog.accepted.connect(lambda:publish(dialog))
+            return dialog
+
+        def reopen():
+            if 'catalog' in loaded or key in center.views:
+                return center.show_view(key, create)
+
+        def read(progress, cancel):
+            value = {'catalog': catalog_type(self.path)}
+            if draft_version is not None:
+                with sp.connection(self.path) as db:
+                    value['historical'] = sp.read(db,body['plan'],draft_version)
+            return value
+
+        def ready(value):
+            loaded.update(value)
+            active = QApplication.activeWindow()
+            if (self.isVisible() and active in (None, host, self)
+                    and not QApplication.activeModalWidget() and not center.closing):
+                reopen()
+
+        if key in center.views:
+            return reopen()
+        return center.submit(read, (), '读取政策配置',scope=body['title'] if body else '新建政策',
+                             key=key,route=reopen,success=ready)
 
     def observe(self):
         def action():
@@ -1246,12 +1312,12 @@ class Desk(QDialog):
     def native_jst(self):
         def action():
             from jst_auto_order import prepare
-            from jst_auto_order_ui import open_orders
+            from jst_auto_order_ui import open_background_orders
             p=self.selected()
             with sp.connection(self.path) as db:
                 h=settle.head(db,p)
             result=prepare(self.path,[{'gid':p['gid'],'head':h}])
-            open_orders(self,self.host,result['ready'],result['failed'])
+            open_background_orders(self,self.host,result['ready'],result['failed'])
             self.refresh()
         self.run(action)
 
@@ -1330,8 +1396,8 @@ def open_desk(host,kind,*,store=''):
         if desk is None:
             desk=host.policy_workspace=Desk(host,kind,embedded=True)
             host.sections.addWidget(desk)
+            desk.tabs.setCurrentWidget(desk.policy_list_page)
         host.show_section(host.sections.indexOf(desk))
-        desk.tabs.setCurrentWidget(desk.policy_list_page)
         return desk
     desk=Desk(host,kind,store=store)
     desk.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)

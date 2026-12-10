@@ -35,7 +35,8 @@ class PreparationFlow:
             self.acquisition_issues.pop(item['warehouse_code'], None)
         for item in manifest.get('omitted', ()):
             error = item.get('error') or {}
-            self.acquisition_issues[item['warehouse_code']] = error.get('message') or '原采集未取得合格文件'
+            self.acquisition_issues[item['warehouse_code']] = (error.get('message') or
+                ('原采集尚未完成' if item['state'] in {'PENDING','QUEUED','RUNNING'} else '原采集未取得合格文件'))
 
     def plan_scope(self):
         return [entry['code'] for entry in (self.host.active_plan or {}).get('stores', ())]
@@ -245,12 +246,10 @@ class PreparationFlow:
         if isinstance(worker, BatchWorker):
             if self.continue_to_review and not h.worker:
                 self.continue_to_review = False
-                if not h.closing and h.pages.currentIndex() == 2 and any(
-                        row['state'] == '已完成' for row in h.states.values()):
-                    h.navigate(3)
+                if not h.closing and any(row['state'] == '已完成' for row in h.states.values()):
                     failed = sum(row['state'] in ('计算失败', '已停止') for row in h.states.values())
                     _, reasons = self.eligibility()
-                    h.status.setText(f'计算结果已就绪 · {failed} 家失败或停止 · {len(reasons)} 家待处理')
+                    h.status.setText(f'计算结果已就绪 · 可查看已完成结果 · {failed} 家失败或停止 · {len(reasons)} 家待处理')
         elif self.calculate_after_check:
             self.calculate_after_check = False
             if not worker.cancel.is_set() and h.loaded and not h.input_dirty:

@@ -64,7 +64,10 @@ class ComponentDialog(QDialog):
                     ticket.release()
                 self._can_close = True
                 self._closing = False
-                self.close()
+                if getattr(self,'managed_background',False):
+                    self.done(QDialog.DialogCode.Rejected)
+                else:
+                    self.close()
             else:
                 QTimer.singleShot(600, self.finish_close)
         else:
@@ -77,6 +80,11 @@ class ComponentDialog(QDialog):
         from readable_ui import failure_message,failure
         self.status.setText('未完成：' + failure_message(text));self.status.setToolTip(text)
         if not self._closing:
+            if getattr(self,'managed_background',False):
+                context = getattr(self,'host',None) or self.parentWidget()
+                if tasks := getattr(context,'production_tasks',None):
+                    tasks.notice(self.windowTitle(), self.status.text())
+                return
             failure(self, '翱象操作未完成', text)
 
     def ensure_client(self):
@@ -113,11 +121,22 @@ class ComponentDialog(QDialog):
             event.accept()
             return
         event.ignore()
+        if self.keep_work_open():
+            self.hide()
+            return
         self._closing = True
         self.poll.stop()
         self.status.setText('正在停止本窗口任务并安全交接；保留共享连接，不会关闭你的 Edge。')
         self.update_buttons()
         self.finish_close()
+
+    def keep_work_open(self):
+        return False
+
+    def prepare_workbench_close(self):
+        self.shutdown_view = True
+        if not self._closing:
+            self.close()
 
     def finish_close(self):
         if not self.worker:

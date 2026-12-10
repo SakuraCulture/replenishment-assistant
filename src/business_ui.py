@@ -1,6 +1,6 @@
 """Reusable read-only business grids and cancellable background operations."""
 import time
-from PySide6.QtCore import Qt,QAbstractTableModel,QModelIndex,QTimer,Slot
+from PySide6.QtCore import Qt,QAbstractTableModel,QModelIndex,QTimer,Slot,QEventLoop
 from PySide6.QtWidgets import QDialog,QVBoxLayout,QHBoxLayout,QTableView,QLineEdit,QProgressBar,QAbstractItemView
 from ui_controls import label,button
 from ui_tasks import Worker
@@ -55,6 +55,10 @@ class Task(QDialog):
 def run(parent,fn,args,title,cancellable=True,*,on_business_event=None):
     host=parent
     while host is not None and not hasattr(host,'work_repository'):host=host.parentWidget()
+    if getattr(parent, 'parallel_workflow', False):
+        owner = getattr(parent, 'host', host)
+        if center := getattr(owner, 'production_tasks', None):
+            return wait_for_work(center,parent,fn,args,title,cancellable,on_business_event)
     task=Task(parent,fn,args,title,cancellable,on_business_event=on_business_event);previous=getattr(host,'_large_io_dialog',None) if host else None
     if host:host._large_io_dialog=task
     try:
@@ -65,3 +69,38 @@ def run(parent,fn,args,title,cancellable=True,*,on_business_event=None):
     if host and host.closing:QTimer.singleShot(0,host.close)
     if error:raise error
     return result
+
+
+def wait_for_work(center, parent, fn, args, title, cancellable, on_business_event):
+    """Keep a legacy *scoped* editor's result flow without an application-modal wait."""
+    state = {}
+    loop = QEventLoop()
+
+    def failed(error):
+        state['error'] = error
+
+    def finished(item):
+        if item.state == 'CANCELLED':
+            state['cancelled'] = True
+        loop.quit()
+
+    item = center.submit(fn, args, title, scope=getattr(parent,'task_scope',''),
+                         route=getattr(parent,'return_task',None),
+                         resources=getattr(parent,'task_resources',()),
+                         success=lambda result:state.update(result=result), failed=failed, finished=finished,
+                         business_event=on_business_event, cancellable=cancellable)
+    if item is None:
+        raise Cancelled('应用正在安全关闭')
+    protect_editor = getattr(parent, "protect_editor_while_waiting", False) and parent.isEnabled()
+    if protect_editor:
+        parent.setEnabled(False)
+    try:
+        loop.exec()
+    finally:
+        if protect_editor:
+            parent.setEnabled(True)
+    if state.get('cancelled'):
+        raise Cancelled('已停止后续动作')
+    if 'error' in state:
+        raise RuntimeError(state['error'])
+    return state.get('result')

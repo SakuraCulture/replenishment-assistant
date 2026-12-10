@@ -817,10 +817,13 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
 
 
 @contextmanager
-def browser_session(owner, progress, cancel):
+def browser_session(owner, progress, cancel, *, queued=False):
     checkpoint(cancel)
     try:
-        lease=owner.acquire()
+        # The installed order protocol requires an exclusive lease. Catalog
+        # collection has its own verified per-warehouse capability.
+        lease = (owner.acquire_wait((), cancel, progress)
+                 if queued and hasattr(owner, 'acquire_wait') else owner.acquire())
     except ComponentError as exc:
         raise _client_error(exc) from None
     try:
@@ -835,8 +838,9 @@ def browser_session(owner, progress, cancel):
             time.sleep(.2)
 
 
-def run_browser(path, keys, owner, action, approved=None, progress=lambda _:None, cancel=None, *, prepare_payment=None):
-    with browser_session(owner, progress, cancel) as browser:
+def run_browser(path, keys, owner, action, approved=None, progress=lambda _:None, cancel=None, *,
+                prepare_payment=None, queued=False):
+    with browser_session(owner, progress, cancel, queued=queued) as browser:
         return process(path, keys, browser, action, progress, cancel, approved=approved, prepare_payment=prepare_payment)
 
 

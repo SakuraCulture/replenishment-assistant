@@ -52,6 +52,14 @@ class PreviewScope(QDialog):
         self.prepare_btn.setEnabled(False)
         self.reload_btn.setEnabled(False)
         self.busy = True
+        if center := getattr(self.host, 'production_tasks', None):
+            def done(_):
+                self.busy = False
+                self.reload_btn.setEnabled(True)
+            center.submit(inspect_scope, (self.host.work_repository.path, self.manager.store.folder, self.heads),
+                          '核对付款和原采购记录', scope=f'{len(self.heads)} 张仓单',
+                          success=self.show_rows, failed=self.note.setText, finished=done)
+            return
         try:
             store = self.manager.store
             rows = run(self, inspect_scope, (self.host.work_repository.path, store.folder, self.heads), '核对付款和原采购记录')
@@ -114,6 +122,20 @@ class PreviewScope(QDialog):
         self.busy = True
         self.prepare_btn.setEnabled(False)
         self.reload_btn.setEnabled(False)
+        if center := getattr(self.host, 'production_tasks', None):
+            from aoxiang_workflow_ui import submit_preview
+            heads = tuple(self.ready_heads)
+            try:
+                def complete(_):
+                    self.busy = False
+                    self.reload_btn.setEnabled(True)
+                submit_preview(self.host, heads, success=self.preview_registered, failed=self.note.setText, finished=complete)
+            except (OSError, ValueError) as exc:
+                self.busy = False
+                self.note.setText(str(exc))
+                self.reload_btn.setEnabled(True)
+                self.prepare_btn.setEnabled(True)
+            return
         try:
             self.manager.ensure_owner()
             self.created_job = run(self, enqueue, (self.manager.store, self.ready_heads), '按所选仓单准备采购预览')
@@ -129,3 +151,9 @@ class PreviewScope(QDialog):
     def reject(self):
         if not self.busy:
             super().reject()
+        elif getattr(self.host, 'production_tasks', None):
+            self.hide()
+
+    def preview_registered(self, value):
+        self.created_job = value
+        self.note.setText('已登记采购预览，可在后台作业中心查看。')

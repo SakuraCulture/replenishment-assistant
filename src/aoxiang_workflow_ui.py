@@ -71,7 +71,7 @@ class Manager(QObject):
         self.order_signature=None
         self.gate = SessionGate()
         self.session = SessionOwner(lambda: self.client_factory(component_root(), self.store.folder / 'component-state'))
-        self.session_closer = None
+        self.session_closer = self.queue_reader = None
         self.worker = self.token = None
         self.stopping = self.explicit_stop = self.close_requested = False
         self.message = '翱象队列空闲；周期同步默认未启用'
@@ -110,15 +110,46 @@ class Manager(QObject):
         self.message = text
         self.changed.emit()
 
-    def tick(self):
-        if self.owner is None or self.worker or self.stopping or self.maintenance_depth or self.gate.yielding or getattr(self.host, 'closing', False) or getattr(self.host,'_data_location_preparing',False) or getattr(self.host,'_large_io_dialog',None):
-            return
+    def can_dispatch(self):
+        return not (self.owner is None or self.worker or self.stopping or self.maintenance_depth
+                    or self.gate.yielding or getattr(self.host, 'closing', False)
+                    or getattr(self.host, '_data_location_preparing', False))
+
+    def scan_queue(self, _=None):
         try:
             if self.recovering:
-                self.store.recover(timeout=0);self.recovering=False
+                self.store.recover(timeout=0)
+                self.recovering = False
             self.reconcile_orders()
             self.store.enqueue_due(timeout=0)
-            job = self.store.next_queued(timeout=0)
+            return self.store.next_queued(timeout=0), None
+        except Exception as exc:
+            return None, exc
+
+    def tick(self):
+        if not self.can_dispatch() or self.queue_reader:
+            return
+        if not getattr(self.host, 'production_tasks', None):
+            self.dispatch_queue(self.scan_queue())
+            return
+        reader = self.queue_reader = Call(self.scan_queue, self)
+        reader.succeeded.connect(self.dispatch_queue)
+        reader.finished.connect(self.finish_queue_read)
+        reader.start()
+
+    def finish_queue_read(self):
+        reader, self.queue_reader = self.queue_reader, None
+        reader.deleteLater()
+        if self.close_requested:
+            QTimer.singleShot(0, self.host, self.host.close)
+
+    def dispatch_queue(self, result):
+        if not self.can_dispatch():
+            return
+        job, error = result
+        try:
+            if error:
+                raise error
             if self.busy:
                 self.busy=False;self.status('数据库已恢复可用，后台队列继续检查原任务')
             if not job:
@@ -148,7 +179,7 @@ class Manager(QObject):
 
     def retry_queue(self):
         if self.close_requested or getattr(self.host,'closing',False) or self.maintenance_depth:return
-        if self.worker:self.status('当前任务尚在运行，请等待安全结束');return
+        if self.worker or self.queue_reader:self.status('当前任务尚在运行，请等待安全结束');return
         try:
             if self.owner is None:
                 owner=sqlite3.connect(self.store.folder/'scheduler.lock.sqlite3',timeout=0)
@@ -165,7 +196,8 @@ class Manager(QObject):
     @contextmanager
     def maintenance(self):
         self.ensure_owner(for_maintenance=True)
-        if self.worker or self.gate.yielding:raise ValueError('平台任务尚未安全退出，请先停止或关闭平台操作窗口')
+        if self.worker or self.queue_reader or self.gate.yielding:
+            raise ValueError('原作业尚未完成本次安全检查，请稍后重试')
         self.maintenance_depth+=1
         previous=self.message
         self.status('正在维护本地数据，后台轮询暂缓；结束后自动恢复检查')
@@ -178,10 +210,14 @@ class Manager(QObject):
     def finished(self):
         previous, self.worker = self.worker, None
         self.token = None
-        if previous.job['kind'] == 'upload':
+        if previous.job['kind'] in ('upload', 'receipt'):
             self.purchase_links_changed.emit()
         previous.deleteLater()
         self.status('本轮翱象作业已安全结束；可在队列查看逐单结果')
+        if center := getattr(self.host, 'production_tasks', None):
+            center.notice(KINDS[previous.job['kind']], '本批已结束，可从后台作业中心查看原批次、成功范围及待处理项')
+        if console := getattr(self.host, 'home_console', None):
+            console.read_metadata()
         if self.close_requested:
             QTimer.singleShot(0, self.host.close)
 
@@ -197,7 +233,7 @@ class Manager(QObject):
         self.stopping = True
         self.close_requested = True
         self.stop()
-        if self.worker is not None or self.session_closer is not None:
+        if self.worker is not None or self.session_closer is not None or self.queue_reader is not None:
             return False
         if self.session.client is None:
             return True
@@ -242,6 +278,10 @@ class Manager(QObject):
             self.store.reconcile_deleted();self.store.retire_receipt_sources();self.order_signature=signature
 
     def open_queue(self, id=None, *, guided=False):
+        center = getattr(self.host, 'production_tasks', None)
+        if center:
+            return center.show_view(('ax-workflow', id),
+                                    lambda: QueueDialog(self.host, self, id, guided=guided))
         self.reconcile_orders()
         dialog = QueueDialog(self.host, self, id, guided=guided)
         try:
@@ -369,7 +409,6 @@ class QueueDialog(QDialog):
 
     def refresh(self):
         try:
-            self.manager.reconcile_orders()
             jobs = self.manager.store.list()
             if self.id and all(j['id']!=self.id for j in jobs):
                 try:jobs.insert(0,self.manager.store.get(self.id))
@@ -664,7 +703,7 @@ class ReceiptSelection(ComponentDialog):
         super().__init__(parent)
         self.host, self.heads = host, heads
         self.folder = Path(host.repository.folder) / 'aoxiang'
-        self.init_client(host, client_factory)
+        self.init_client(host, client_factory, control_only=bool(getattr(host, 'production_tasks', None)))
         self.started = False;self.worker = None;self._closing = self._can_close = self._close_done = False
         self.records = [];self.created_job = None
         self.poll = QTimer(self)
@@ -724,7 +763,9 @@ class ReceiptSelection(ComponentDialog):
             s=schedules.get(r['id'],{});plan=('已完成停止' if s.get('terminal') else str(s['interval_seconds']//60)+'分钟' if s.get('enabled') else '未启用')
             if s.get('final_pending'):plan+=' · 最终同步待办'
             from aoxiang_receipt_ui import STATES as RECEIPT_STATES
-            values=[r['target']['displayName']+' / '+r['basis']['warehouse'],r['basis']['number'],r['binding']['orderId'],plan,r.get('ineligible_reason') or r.get('platform_status','')+' · '+RECEIPT_STATES.get(r['receipt_state'],r['receipt_state'])]
+            target=r.get('target') or (r.get('intent') or {}).get('target') or {}
+            store=target.get('displayName') or r['basis']['store']
+            values=[store+' / '+r['basis']['warehouse'],r['basis']['number'],r['binding']['orderId'],plan,r.get('ineligible_reason') or r.get('platform_status','')+' · '+RECEIPT_STATES.get(r['receipt_state'],r['receipt_state'])]
             for c,x in enumerate(values,1):self.table.setItem(n,c,QTableWidgetItem(x))
         for c,w in enumerate((50,190,270,180,150,160)):self.table.setColumnWidth(c,w)
         self.filter()
@@ -746,6 +787,10 @@ class ReceiptSelection(ComponentDialog):
     def enqueue(self):
         try:
             self.host.aoxiang_workflows.ensure_owner()
+            if center := getattr(self.host, 'production_tasks', None):
+                enqueue_receipts(self.host, self.selected())
+                self.close()
+                return
             self.created_job=self.host.aoxiang_workflows.store.receipt(self.selected());self.close()
         except Exception as exc:QMessageBox.warning(self,'未加入队列',str(exc))
 
@@ -760,9 +805,38 @@ class ReceiptSelection(ComponentDialog):
 
 
 def open_receipt_selection(parent, host, heads=None):
+    if center := getattr(host, 'production_tasks', None):
+        scope = tuple((h['oid'], h['warehouse']) for h in heads or ())
+        return center.show_view(('ax-receipt-selection', scope), lambda:ReceiptSelection(host,host,heads))
     dialog=ReceiptSelection(parent,host,heads)
     proceed=show_modal(host,dialog)
     if proceed and dialog.created_job:host.aoxiang_workflows.open_queue(dialog.created_job['id'])
+
+
+def enqueue_receipts(host, records):
+    from runtime_support import checkpoint
+    if not records:
+        raise ValueError('请勾选已关联采购单')
+    manager = host.aoxiang_workflows
+    manager.ensure_owner()
+    ready = {}
+
+    def enqueue(progress, cancel):
+        checkpoint(cancel)
+        return manager.store.receipt(records)
+
+    def registered(job):
+        ready['id'] = job['id']
+        manager.tick()
+        if console := getattr(host, 'home_console', None):
+            console.read_metadata()
+
+    def show():
+        manager.open_queue(ready.get('id'))
+
+    return host.production_tasks.submit(enqueue, (), '登记实收同步',
+                                        scope=f'{len(records)} 张采购单', route=show, success=registered,
+                                        outcome=lambda _:('COMPLETE','已交给原翱象队列，可收起当前窗口'))
 
 
 def prepare_selected(parent, host, heads, *, saved=False, guided=False):
@@ -771,6 +845,9 @@ def prepare_selected(parent, host, heads, *, saved=False, guided=False):
     if not heads:
         QMessageBox.information(parent, '先选择范围', '请先勾选已确认付款的仓单。')
         return
+    center = getattr(host, 'production_tasks', None)
+    if center and saved and guided:
+        return queue_preview_after_payment(host, heads)
     from platform_order_scope import choose
     from special_settlement import resolve_head
     try:
@@ -781,6 +858,13 @@ def prepare_selected(parent, host, heads, *, saved=False, guided=False):
     heads=choose(parent,host.work_repository.path,heads)
     if not heads:return
     from aoxiang_preview_ui import PreviewScope
+    if center:
+        key = ('ax-preview-scope', tuple((h['oid'],h['warehouse'],h['revision']) for h in heads))
+        def make_view():
+            view = PreviewScope(host,host,heads,saved=saved)
+            QTimer.singleShot(0, view, view.refresh)
+            return view
+        return center.show_view(key, make_view)
     dialog = PreviewScope(parent, host, heads, saved=saved, guided=guided)
     try:
         dialog.refresh()
@@ -794,6 +878,62 @@ def prepare_selected(parent, host, heads, *, saved=False, guided=False):
         host.aoxiang_workflows.tick()
         host.aoxiang_workflows.open_queue(job['id'], guided=guided)
     return job
+
+
+def submit_preview(host, heads, *, success=None, failed=None, finished=None):
+    from aoxiang_preview_scope import enqueue
+    manager = host.aoxiang_workflows
+    manager.ensure_owner()
+    original = {}
+    def ready(value):
+        original.update(value)
+        manager.tick()
+        if success:
+            success(value)
+    return host.production_tasks.submit(enqueue, (manager.store, heads), '登记翱象采购预览',
+                                        scope=f'{len(heads)} 张仓单', success=ready, failed=failed, finished=finished,
+                                        route=lambda:manager.open_queue(original.get('id')))
+
+
+def queue_preview_after_payment(host, heads):
+    from aoxiang_preview_scope import MAX_ORDERS, enqueue, inspect_scope
+    from platform_order_scope import groups
+    from special_settlement import resolve_head
+    manager, center = host.aoxiang_workflows, host.production_tasks
+    path = host.work_repository.path
+    original = {}
+
+    def prepare(progress, cancel):
+        values = list({(h['oid'],h['warehouse']):h for h in (resolve_head(path,x) for x in heads)}.values())
+        rows = inspect_scope(path, manager.store.folder, values, progress=progress, cancel=cancel)
+        ready = [{**r['head'], 'preview_payment':r['payment']} for r in rows if r['state']=='ready']
+        job = enqueue(manager.store, ready, progress=progress, cancel=cancel) if (
+            0 < len(ready)==len(rows)<=MAX_ORDERS and len(groups(path,ready))==1) else None
+        return {'rows': rows, 'job':job}
+
+    def route():
+        if job := original.get('job'):
+            manager.open_queue(job['id'], guided=True)
+        else:
+            prepare_selected(host,host,heads,saved=True)
+
+    def ready(value):
+        original.update(value)
+        if value['job']:
+            manager.tick()
+
+    def outcome(value):
+        if value['job']:
+            return 'COMPLETE', f'{len(value["rows"])} 张付款已核对，采购预览进入原队列'
+        return 'REVIEW', '采购范围需人工核对，可返回原付款仓单处理'
+
+    try:
+        manager.ensure_owner()
+    except ValueError as exc:
+        center.notice('采购预览待核', str(exc))
+        return
+    return center.submit(prepare, (), '按已保存付款准备采购预览', scope=f'{len(heads)} 张仓单',
+                         route=route, success=ready, outcome=outcome)
 
 
 def install(host):

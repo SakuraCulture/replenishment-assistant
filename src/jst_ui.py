@@ -272,6 +272,9 @@ class GenerationDialog(QDialog):
             self.setWindowTitle('按原批计算库存分配')
             return True
         from jst_batch_recovery_ui import RecoveryDialog
+        if getattr(self,'parallel_workflow',False) and (not self.isVisible() or not self.isActiveWindow()):
+            self.status.setText('涉及不同的原分配批次，返回本窗口核对后重新预览。')
+            return False
         self.invalidate();d=RecoveryDialog(self,groups)
         try:
             if not d.exec():self.status.setText('已返回；原批任务和库存未改动。');return False
@@ -308,7 +311,7 @@ class GenerationDialog(QDialog):
         self.summary.setText('库存分配预览未完成。\n'+message)
         self.status.setText('待重新预览')
         self.stock_records_btn.setVisible(stock)
-        if self.guided:
+        if self.guided or getattr(self,'parallel_workflow',False):
             return
         prompt=QMessageBox(QMessageBox.Icon.Warning,'库存分配预览未完成',message,QMessageBox.StandardButton.Ok,self)
         prompt.setTextFormat(Qt.TextFormat.PlainText)
@@ -327,6 +330,8 @@ class GenerationDialog(QDialog):
         self.accept_issues.setChecked(False)
         self.stock_records_btn.hide()
         self.summary.setText('正在准备库存分配预览…')
+        for control in (self.update_btn,self.default_btn,self.sync_btn,self.order_mode,self.restore_order_btn,self.order_list):
+            control.setEnabled(False)
         try:
             heads=[self.order_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.order_list.count())]
             self.describe()
@@ -378,6 +383,7 @@ class GenerationDialog(QDialog):
             self.preview_failed(str(exc) or type(exc).__name__)
         finally:
             self.previewing=False
+            self.apply_mode()
             self.preview_btn.setEnabled(True)
     def export_stock_evidence(self):
         if self.worker or self.export_worker:return
@@ -411,9 +417,23 @@ class GenerationDialog(QDialog):
             if not confirm(self,'确认生成聚水潭订单',f"将按预览顺序生成{len(v['plans'])}单，保存库存预留与待核对付款草稿；并不表示已经付款。\n"+'\n'.join(p['head']['number']+'：'+p['summary']['amount']+'元' for p in v['plans'])+payment_notice):return
         self.folder=export_locations.initial_directory(self);self.saved=[];self.completed.clear();self.completed.show();self.receipt=None;self.stop_requested=False
         w=Worker(batches.execute,(self.path,self.plan,self.accept_issues.isChecked()),self);self.worker=w
-        w.status.connect(self.status.setText);w.row_progress.connect(self.progress);w.commit_state.connect(self.boundary);w.business_event.connect(self.saved_order);w.success.connect(self.generation_done);w.failed.connect(lambda s:warn(self,RuntimeError(s)));w.cancelled.connect(lambda:self.status.setText('已停止，已保存订单保留'));w.finished.connect(self.worker_finished)
+        w.status.connect(self.status.setText);w.row_progress.connect(self.progress);w.commit_state.connect(self.boundary);w.business_event.connect(self.saved_order);w.success.connect(self.generation_done);w.cancelled.connect(lambda:self.status.setText('已停止，已保存订单保留'));w.finished.connect(self.worker_finished)
         for b in (self.generate_btn,self.preview_btn,self.update_btn,self.default_btn,self.order_mode,self.restore_order_btn,self.correction,self.order_list,self.auto_export,self.sync_btn,self.evidence_btn):b.setEnabled(False)
-        self.completed_selection();self.stop_btn.setEnabled(True);w.start()
+        self.completed_selection();self.stop_btn.setEnabled(True)
+        if getattr(self,'parallel_workflow',False):
+            w.failed.connect(self.status.setText)
+            self.host.production_tasks.track(w,'保存库存分配',scope=self.task_scope,route=self.return_task,
+                                             resources=('allocation-commit',),outcome=self.allocation_outcome)
+        else:
+            w.failed.connect(lambda s:warn(self,RuntimeError(s)))
+            w.start()
+
+    @staticmethod
+    def allocation_outcome(result):
+        good = len(result['generated']) + len(result['zero'])
+        failed = len(result['errors'])
+        state = 'PARTIAL' if good and (failed or result['cancelled']) else 'CANCELLED' if result['cancelled'] else 'FAILED' if failed else 'COMPLETE'
+        return state, f'{good} 张仓单已保存 · {failed} 张待处理'
     def progress(self,n,total):self.bar.show();self.bar.setRange(0,max(1,total) if total else 0);self.bar.setValue(n)
     def boundary(self,on):
         self.committing=on;self.stop_btn.setEnabled(not on);self.stop_btn.setText('正在提交，暂不能停止' if on else '停止剩余任务')
@@ -429,7 +449,15 @@ class GenerationDialog(QDialog):
         if self.export_worker or not self.export_queue:return
         gid=self.export_queue.pop(0);w=Worker(jst_exports.export_checked,(self.path,[gid],self.folder),self);self.export_worker=w
         self.completed_selection()
-        w.success.connect(self.export_done);w.failed.connect(lambda s:warn(self,RuntimeError(s)));w.finished.connect(self.export_finished);w.start()
+        w.success.connect(self.export_done)
+        w.finished.connect(self.export_finished)
+        if getattr(self,'parallel_workflow',False):
+            w.failed.connect(self.status.setText)
+            self.host.production_tasks.track(w,'导出分配结果',scope=self.task_scope,route=self.return_task,
+                                             resources=('files',),cancellable=False)
+        else:
+            w.failed.connect(lambda message:warn(self,RuntimeError(message)))
+            w.start()
     def export_done(self,r):
         for f in r['files']:
             for i in range(self.completed.count()):
@@ -446,6 +474,8 @@ class GenerationDialog(QDialog):
     def generation_done(self,r):
         plans=self.plan['payload']['plans'] if self.plan else []
         committed=[p for p in plans if p['gid'] in r['generated'] or p['head']['number'] in r['zero']]
+        if getattr(self,'parallel_workflow',False):
+            r['generated_heads'] = [{'head':p['head'],'gid':p['gid']} for p in committed if p['gid'] in r['generated']]
         self.review.replace(committed,'本次已保存分配结果（含零分配）')
         self.summary.setText(f"已保存 {len(committed)} / {len(plans)} 张仓单；取消、失败或尚未处理的预览不计入上方结果。")
         self.batch_id=r.get('batch_id',self.batch_id);self.receipt=r;self.status.setText(f"已保存{len(r['generated'])}单，零分配{len(r['zero'])}单，失败/未处理{len(r['errors'])}项，停止：{r['cancelled']}。"+'；'.join(x['error'] for x in r['errors'])+r.get('audit_warning',''))
@@ -471,13 +501,33 @@ class GenerationDialog(QDialog):
         if self.worker or self.export_worker or not self.receipt or not self.receipt['generated']:
             return
         self.receipt['prepare_platform'] = True
-        self.accept()
+        if getattr(self,'parallel_workflow',False):
+            self.publish_receipt()
+            self.host.production_tasks.open()
+        else:
+            self.accept()
+
+    def publish_receipt(self):
+        receipt = self.receipt
+        if receipt is None:
+            return
+        stage = (id(receipt), bool(receipt.get('prepare_platform')))
+        if stage != getattr(self,'sent_receipt',None):
+            self.sent_receipt = stage
+            self.on_receipt(receipt)
 
     def worker_finished(self):
         w=self.worker;self.worker=None;w.deleteLater();self.committing=False;self.stop_btn.setEnabled(False)
         for b in (self.preview_btn,self.update_btn,self.default_btn,self.order_mode,self.restore_order_btn,self.correction,self.order_list,self.auto_export,self.sync_btn,self.evidence_btn):b.setEnabled(True)
         self.apply_mode();self.bar.hide();self.completed_selection()
         self.plan=None;self.generate_btn.setEnabled(False)
+        if getattr(self,'parallel_workflow',False):
+            if self.guided and self.receipt and self.receipt['generated']:
+                self.next_platform.show()
+                if not (self.receipt['errors'] or self.receipt['cancelled'] or self.stock_failures):
+                    self.receipt['prepare_platform'] = True
+            self.publish_receipt()
+            return
         if self.close_pending and not self.export_worker:self._completed=True;self.accept()
         elif self.guided and not self.export_worker and self.receipt and self.receipt['generated'] and not self.host.closing:
             if self.receipt['errors'] or self.receipt['cancelled'] or self.stock_failures:
@@ -496,16 +546,36 @@ class GenerationDialog(QDialog):
         if not ids:QMessageBox.information(self,'请选择已生成单','在下方完成列表选择要导出的订单，可多选。');return
         self.folder=export_locations.initial_directory(self);self.export_queue.extend(g for g in ids if g not in self.export_queue);self.dispatch_export()
     def reject(self):
+        if getattr(self,'parallel_workflow',False) and (self.previewing or self.worker or self.export_worker):
+            self.hide()
+            return
         if self.worker or self.export_worker:self.close_pending=True;self.stop();return
         self._completed=True
         super().reject()
     def closeEvent(self,event):
-        if self.worker or self.export_worker:self.reject();event.ignore()
+        if self.previewing or self.worker or self.export_worker:
+            self.reject();event.ignore()
+        elif getattr(self,'parallel_workflow',False):
+            self.reject();event.accept()
         else:self._completed=True;event.accept()
 
 
-def generate(parent,host,heads,batch_id=None,correction=False,*,fresh=False,guided=False):
+def generate(parent,host,heads,batch_id=None,correction=False,*,fresh=False,guided=False,on_receipt=None):
     if not heads:QMessageBox.information(parent,'请选择订单','先勾选要生成的店仓订单。');return
+    center = getattr(host,'production_tasks',None)
+    if center and on_receipt is not None:
+        from order_keys import execution_reference
+        key = ('allocation',batch_id,correction,tuple(execution_reference(h) for h in heads))
+        def reopen():
+            return center.show_view(key,create)
+        def create():
+            dialog = GenerationDialog(host,host,heads,batch_id,correction,fresh=fresh,guided=guided)
+            dialog.parallel_workflow = True
+            dialog.task_scope = f'{len(heads)} 张仓单'
+            dialog.return_task = reopen
+            dialog.on_receipt = on_receipt
+            return dialog
+        return reopen()
     d=GenerationDialog(parent,host,heads,batch_id,correction,fresh=fresh,guided=guided);previous=getattr(host,'_large_io_dialog',None);host._large_io_dialog=d
     try:
         d.exec()

@@ -228,10 +228,8 @@ class LifecycleWidget(QWidget):
         self.query()
     def import_stage(self,stage):
         from lifecycle_batch_ui import import_batch
-        receipt = import_batch(self,self.host,stage,scope=list(self.checked.values()) or self.fixed_scope,
-                               guided=self.desk is not None and stage in ('return', 'operations'))
-        if receipt:
-            self.imported(receipt)
+        import_batch(self,self.host,stage,scope=list(self.checked.values()) or self.fixed_scope,
+                     guided=self.desk is not None and stage in ('return', 'operations'),on_saved=self.imported)
     def review_payment(self):
         from jst_ui import payment
         heads=list(self.checked.values())
@@ -252,13 +250,11 @@ class LifecycleWidget(QWidget):
 
     def _review_platform_payment(self,heads):
         from jst_fulfillment_jobs import originals_for_scope
-        from jst_fulfillment_ui import pull_and_review
+        from jst_fulfillment_ui import queue_payment_pull
         if not heads:QMessageBox.information(self,'选择付款核对范围','请勾选需要核对的原仓单。');return
         try:
             keys=originals_for_scope(self.host.work_repository.path,heads)
-            receipt = pull_and_review(self,self.host,keys)
-            if receipt:
-                self.imported(receipt)
+            queue_payment_pull(self,self.host,keys,on_saved=self.imported)
         except Exception as exc:warn(self,exc)
     def retry_generation(self):
         from business_ui import run
@@ -631,11 +627,14 @@ class LifecycleWidget(QWidget):
         if not self.stage:self.open_stage({'jst_generate':'jst','jst_payment':'payment'}.get(s,s),[head]);return
         if s in ('jst_generate','jst_payment'):
             from jst_ui import generate,payment
-            if s=='jst_generate':generate(self,self.host,[head])
+            if s=='jst_generate':generate(self,self.host,[head],on_receipt=lambda _:self.query(keep_page=True))
             else:self.offer_payment_preview(payment(self,self.host,head))
             self.query(keep_page=True);return
         shipment=head.get('shipment') or {}
         if s=='payment' and shipment.get('online') and head['health'].get('payment'):
+            if getattr(self.host,'production_tasks',None):
+                self._review_platform_payment([head])
+                return
             from business_ui import run
             from catalog_session_ui import manager
             from jst_fulfillment import run_order_payment
