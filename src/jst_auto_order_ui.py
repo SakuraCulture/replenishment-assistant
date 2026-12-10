@@ -218,6 +218,7 @@ class Orders(QDialog):
         self.path=host.work_repository.path
         self.host=host
         self.focus=list(focus)
+        self.guided = guided
         self.records=[]
         self.visible_count=0
         self.busy=False
@@ -479,6 +480,15 @@ class Orders(QDialog):
         stages={r['stage'] for r in rows}
         free=not self.busy and bool(rows)
         self.buttons['probe'].setEnabled(free and 'MANUAL_HANDOFF' not in stages and not any(r.get('historical') for r in rows))
+        if self.guided:
+            recover_first = bool(stages & {'IMPORT_UNKNOWN', 'AUDIT_UNKNOWN'})
+            for key, primary in (('recover', recover_first), ('submit', not recover_first)):
+                control = self.buttons[key]
+                name = 'primary' if primary else ''
+                if control.objectName() != name:
+                    control.setObjectName(name)
+                    control.style().unpolish(control)
+                    control.style().polish(control)
         counts={action:len(self.eligible(rows,action)) for action in ('preview','submit','recover')}
         for action,count in counts.items():
             self.buttons[action].setEnabled(free and bool(count))
@@ -640,6 +650,14 @@ class Orders(QDialog):
             if target.suffix.lower()!='.xls':target=target.with_suffix('.xls')
             notify(self,lambda:run(self,service.export_file,(self.path,r['online'],target),'保存核对文件'))
 
+    def recover_unknown(self, keys):
+        if self.busy or not self.isVisible() or self.host.closing:
+            return
+        rows = [row for row in self.records if row['online'] in keys
+                and row['stage'] in ('IMPORT_UNKNOWN', 'AUDIT_UNKNOWN')]
+        if rows:
+            self.perform('recover', scoped=rows)
+
     def perform(self,action,*,scoped=None):
         rows=self.eligible(self.selected() if scoped is None else scoped,action)
         if self.busy or not rows or not self.buttons[action].isEnabled():
@@ -651,6 +669,7 @@ class Orders(QDialog):
         owner=manager(self.host).session
         self.busy=True
         self.controls()
+        result = None
         try:
             from jst_fulfillment import run_order_actions
             result=notify(self,lambda:run(self,run_order_actions,
@@ -662,6 +681,11 @@ class Orders(QDialog):
         finally:
             self.busy=False
             self.reload()
+        if self.guided and action=='submit' and result:
+            keys = {item['online'] for item in result if item['stage'] in ('IMPORT_UNKNOWN', 'AUDIT_UNKNOWN')}
+            if keys:
+                from PySide6.QtCore import QTimer
+                QTimer.singleShot(0, self, lambda: self.recover_unknown(keys))
 
 
 def open_orders(parent,host,focus=(),failures=(),*,guided=False):
