@@ -28,13 +28,14 @@ def monthly(month='2026-11',codes=('0001',)):
 class MonthlyFirstFill(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name);self.serial=0
-    def load(self,fields=('新店新品首铺数量',),values=(18,),*,status='启用',tag='',sales=None):
+    def load(self,fields=('新店新品首铺数量',),values=(18,),*,status='启用',tag='',sales=None,primary_sku='0001'):
         self.serial+=1;catalogs={}
         for wh,stock in [('山东仓',0),('河北仓',100)]:
             path=self.root/f'{self.serial}-{wh}.xlsx';book=openpyxl.Workbook();sheet=book.active
             sheet.append(wc.REQUIRED+['商品名称','商品标签']+list(fields))
             quantities=list(values) if wh=='山东仓' else [30]*len(fields)
-            sheet.append(['0001','饮品',2,6,status,stock,'合成新品',tag]+quantities);book.save(path);book.close()
+            sku = primary_sku if wh=='山东仓' else '0001'
+            sheet.append([sku,'饮品',2,6,status,stock,'合成新品',tag]+quantities);book.save(path);book.close()
             before=hashlib.sha256(path.read_bytes()).hexdigest();catalogs[wh]=wc.import_catalog(path,wh)
             self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),before)
         row={'仓库/门店编码':'S1','仓库/门店名称':'合成店','商品编码':'0001','商品名称':'合成新品','日销':0,'周销':0,'月销':0,'可用库存':0,'在途库存':0,'缺货天数（天）':0,'补货状态':'正常'}
@@ -76,7 +77,11 @@ class MonthlyFirstFill(unittest.TestCase):
         loaded,_=self.load(values=(19,));row=self.calculate(loaded)['rows'][0]
         self.assertEqual(sem.order_quantity(row),24);self.assertEqual(row['_meta']['first_fill']['raw'],19)
     def test_assigned_secondary_warehouse_supplies_its_own_quantity(self):
-        loaded,_=self.load();row=self.calculate(loaded,secondary='河北仓')['rows'][0]
+        loaded,_=self.load()
+        primary=self.calculate(loaded,secondary='河北仓')['rows'][0]
+        self.assertEqual((primary['AU'],sem.order_quantity(primary)),('山东仓',18))
+        loaded,_=self.load(primary_sku='0002')
+        row=self.calculate(loaded,secondary='河北仓')['rows'][0]
         self.assertEqual(row['AU'],'河北仓');self.assertEqual(sem.order_quantity(row),30)
         self.assertEqual(row['_meta']['first_fill']['warehouse'],'河北仓')
     def test_nonmonthly_and_no_focus_do_not_automatically_fill(self):
