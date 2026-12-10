@@ -121,7 +121,10 @@ class ActualInputTests(unittest.TestCase):
                 self.assertFalse(errors)
                 self.assertEqual(host.sales.paths, paths)
                 self.assertEqual(list(host.loaded['stores']), ['W2', 'W1'])
-                self.assertEqual(diff(clean(manual), clean(host.loaded)), [])
+                adopted = clean(host.loaded)
+                for report in adopted['intake']['files']:
+                    self.assertEqual(report.pop('source'), '翱象采集')
+                self.assertEqual(diff(clean(manual), adopted), [])
                 self.assertTrue(all(w['mode'].currentIndex() == 0 for w in host.store_widgets.values()), 'Missing budgets must not become unlimited')
                 with closing(sqlite3.connect(host.work_repository.path)) as db:
                     retained = dict(db.execute('SELECT sha,content FROM source_files').fetchall())
