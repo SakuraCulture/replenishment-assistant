@@ -146,7 +146,9 @@ class Center(QObject):
         busy = set().union(*(item.resources for item in self.items if item.worker and item.started))
         if getattr(getattr(self.host, 'scheduled', None), 'worker', None):
             busy.add('calculation')
-        for item in sorted((i for i in self.items if i.worker and not i.started), key=lambda i:i.created):
+        for item in reversed(self.items):
+            if not item.worker or item.started:
+                continue
             if not item.worker.cancel.is_set() and busy & item.resources:
                 item.message = '等待同类本地作业完成'
                 continue

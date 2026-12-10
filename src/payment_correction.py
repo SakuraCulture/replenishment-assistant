@@ -20,13 +20,12 @@ LINKED = '核对原采购与实际收货。数量或商品变化时先核实原�
 def totals(document):
     if not document:
         return None, None
-    payload = document['payload']
-    if payload.get('pending'):
-        return None, None
+    rows = document['payload']['rows']
     def add(field):
-        values = [row.get(field) for row in payload['rows']]
-        return sum((Decimal(str(v)) for v in values), Decimal(0)) if all(v is not None for v in values) else None
-    return add('base_quantity'), add('amount')
+        values = [row.get(field) for row in rows]
+        return sum((Decimal(str(v)) for v in values), Decimal(0)) if values and all(v is not None for v in values) else None
+    currencies = {row.get('currency') for row in rows if row.get('amount') is not None}
+    return add('base_quantity'), add('amount') if currencies == {'CNY'} else None
 
 
 def show_pair(values):
@@ -63,8 +62,10 @@ def collect(path, entries, cancel=None):
             receipt = current(db, head, 'receipt', include_superseded=True)
             new = totals(entry)
             candidates = purchases or [None]
-            original = show_pair(totals(before))
-            after = f"V{entry['expected']+1:03d} · {show_pair(new)}"
+            before_pending = bool(before and before['payload'].get('pending'))
+            after_pending = bool(entry['payload'].get('pending'))
+            original = show_pair(totals(before)) + ('（仅留存待核）' if before_pending else '')
+            after = f"V{entry['expected']+1:03d} · {show_pair(new)}" + ('（仅留存待核）' if after_pending else '')
             received = (f"V{receipt['version']:03d} · {show_pair(totals(receipt))}" if receipt else '尚无本机实收')
             for item in candidates:
                 link = item or {}
@@ -84,7 +85,7 @@ def collect(path, entries, cancel=None):
                 diff = tuple(a-b if a is not None and b is not None else None for a,b in zip(new, prior))
                 values.append({'head':head, 'batch':task.get('batch'), 'linked':bool(number), 'values':(
                     head['number'], f"V{entry['expected']:03d} · {original}", after, reference,
-                    show_pair(prior), received, show_pair(diff), action)})
+                    show_pair(prior), received, show_pair(diff) + ('（待核）' if after_pending else ''), action)})
     return values
 
 

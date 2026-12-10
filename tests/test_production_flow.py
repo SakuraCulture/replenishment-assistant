@@ -56,6 +56,35 @@ class ProductionScopeTests(unittest.TestCase):
             pending[('one','河北仓')] = key
             self.assertIsNone(OrderLayout.prepared_allocation(ctrl))
 
+    def test_equal_clock_ticks_keep_fifo_after_summary_failure(self):
+        from time import monotonic
+        from unittest.mock import patch
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication, QMainWindow
+        from production_tasks import Center
+
+        app = QApplication.instance() or QApplication([])
+        host = QMainWindow()
+        host.closing = False
+        center = Center(host)
+        calls = []
+        def run(name, progress, cancel):
+            calls.append(name)
+            return name
+        def outcome(_):
+            raise RuntimeError('summary failure')
+        with patch('production_tasks.monotonic', return_value=monotonic()):
+            first = center.submit(run, ('first',), 'first', resources=('shared',), outcome=outcome)
+            second = center.submit(run, ('second',), 'second', resources=('shared',))
+        with self.assertLogs(level='ERROR'):
+            deadline = monotonic() + 5
+            while monotonic() < deadline and (first.worker or second.worker):
+                QTest.qWait(10)
+        self.assertEqual((calls,first.state,second.state), (['first','second'],'REVIEW','COMPLETE'))
+        self.assertIsNone(first.worker)
+        self.assertIsNone(second.worker)
+        app.processEvents()
+
     def test_only_verified_store_sources_can_prove_unchanged_inputs(self):
         loaded = {'intake': {'hashes': {'shared': 'sha-shared', 'two': 'sha-two'},
                              'files': [{'path': 'shared', 'verified_stores': {'A': {}, 'B': {}}},
