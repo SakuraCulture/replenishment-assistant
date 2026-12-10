@@ -344,6 +344,31 @@ class StockLimitAcceptance(TestCase):
         sample.cache.load(catalog_fixture.DAY)
         self.assertEqual(sample.repo.list()[0],saved)
 
+    def test_unnamed_inventory_unit_can_fill_floor_and_limit_cartons(self):
+        products = {SKU: {'name':'验收饮品', 'unit':''}}
+        proposal = self.repo.preview([request(22,14,unit='')], self.stores, products, DAY)
+        self.assertFalse(proposal['notices'])
+        entry, = self.repo.save(proposal, self.stores, products, '验收')
+        self.assertEqual(entry['unit'], '')
+
+        needs_floor = self.calc({'K':2,'L':1,'O':6,'G':None})
+        ceiling = self.calc({**SELLING,'G':'—'})
+        self.assertEqual((self.execution(needs_floor), self.execution(ceiling)), (12, 6))
+        self.assertEqual(needs_floor['rows'][0]['_product_holding']['unit'], 'SKU单位')
+        self.assertEqual(ceiling['rows'][0]['_product_limit']['room'], 10)
+        self.assertEqual(ceiling['rows'][0]['_product_limit']['problem'], '')
+
+        blocked = self.calc({'K':2,'L':1,'O':6,'G':None,'meta_export_status':'停采'})
+        self.assertEqual(self.execution(blocked), 0)
+        self.assertIn('停采', blocked['rows'][0]['_product_holding']['reason'])
+
+        update = {'id':entry['id'], 'expected':1, 'minimum':None, 'maximum':0}
+        proposal = self.repo.preview([update], self.stores, products, DAY)
+        self.repo.save(proposal, self.stores, products, '验收')
+        stopped = self.calc({**SELLING,'G':None})
+        self.assertEqual(self.execution(stopped), 0)
+        self.assertIn('最高持有量为0', stopped['rows'][0]['_product_limit']['reason'])
+
     def test_T26_changed_inventory_unit_blocks_quantity_without_applying_other_unsafe_rules(self):
         self.saved(request(24))
         result=self.calc({**SELLING,'G':'箱'})

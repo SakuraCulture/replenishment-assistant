@@ -18,6 +18,7 @@ from product_catalog import CONFIG_FIELDS, has_price_filter, parse_codes, price_
 import product_catalog_price as pricing
 from product_catalog_filters import Filters
 from product_catalog_tasks import LatestRead, manager
+from product_strategy_identity import SKU_UNIT
 from runtime_support import Cancelled, checkpoint
 from ui_controls import button, label
 
@@ -59,7 +60,7 @@ def display(product, spec=None):
     states = ('身份待核' if product.identity_issue else '资料待核' if product.issues else '已核对')
     name = '身份待核 · '+product.sku if '同一商品编码' in product.identity_issue else product.name
     return (name, product.sku, '双仓' if len(sites)==2 else next(iter(sites)),
-            product.unit or '待核',
+            product.unit or ('待核' if product.identity_issue else SKU_UNIT),
             joined((' › '.join(filter(None, site.category)) for site in sites.values())),
             joined((f'{wh[:2]} · {labels(site)}' for wh, site in sites.items())),
             joined(product.barcodes), joined(site.model for site in sites.values()), states,
@@ -76,7 +77,7 @@ def summary_row(summary, *controls):
 def detail(product, catalog):
     output = [
         ('商品编码', product.sku), ('已核条码', joined(product.barcodes)),
-        ('策略库存单位', value(product.unit)),
+        ('策略库存单位', product.unit or ('待核' if product.identity_issue else SKU_UNIT)),
     ]
     if product.observation:
         proof = product.observation['evidence']

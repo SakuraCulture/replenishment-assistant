@@ -133,19 +133,26 @@ class CatalogAcceptance(TestCase):
         stopped, = self.save([{'id':saved['id'],'expected':1,'enabled':False}])
         self.assertFalse(stopped['enabled'])
 
-    def test_T17_T18_unknown_units_and_unit_changes_do_not_create_new_effective_quantities(self):
+    def test_T17_T18_missing_unit_allows_save_and_confirmed_change_still_requires_review(self):
         current, = self.save([self.req()])
-        first = self.cache.load(DAY)
-        invalid = self.repo.preview([{**self.req(sku='0004'),'unit':'件'}],STORES,first.validation(('0004',)),DAY)
-        self.assertIn('库存单位待核',invalid['notices'][0]['reason'])
+        unnamed, = self.save([{**self.req(sku='0004'),'maximum':48}])
+        self.assertEqual((unnamed['unit'], unnamed['minimum'], unnamed['maximum']), ('',24,48))
+        self.assertFalse(self.cache.load(DAY).products['0004'].issue_for(''))
+
+        self.catalogs.save(archive(HB,row(unit='—'),row('0004',unit='',barcode='')))
+        self.catalogs.save(archive(SD,row(unit='')))
+        confirmed, = self.save([{'id':current['id'],'expected':1,'minimum':18}])
+        self.assertEqual(confirmed['unit'], '瓶')
+        self.assertEqual(confirmed['unit_evidence'], current['unit_evidence'])
+
         self.catalogs.save(archive(HB,row(unit='箱'),row('0004',unit='',barcode='')))
         self.catalogs.save(archive(SD,row(unit='箱')))
         latest = self.cache.load(DAY)
         self.assertIn('从「瓶」变为「箱」',latest.products['0001'].issue_for('瓶'))
-        invalid = self.repo.preview([{'id':current['id'],'expected':1,'minimum':12}],STORES,
+        invalid = self.repo.preview([{'id':current['id'],'expected':2,'minimum':12}],STORES,
                                     latest.validation(('0001',)),DAY)
         self.assertIn('库存单位已变化',invalid['notices'][0]['reason'])
-        self.assertEqual(self.repo.list()[0]['unit'],'瓶')
+        self.assertEqual(self.repo.list(sku='0001'), [confirmed])
 
     def test_T23_exact_code_and_distinct_barcodes_do_not_merge_other_skus(self):
         self.catalogs.save(archive(SD,row(barcode='6923299'),row('X',barcode='69880002')))

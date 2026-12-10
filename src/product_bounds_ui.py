@@ -53,7 +53,7 @@ class Bounds(QWidget):
             choice.setMinimumContentsLength(7)
             amount = QLineEdit()
             amount.setObjectName('productBoundAmount_'+key)
-            amount.setPlaceholderText('按商品库存单位填写，可填 0')
+            amount.setPlaceholderText('按商品 SKU 数量填写，可填 0')
             amount.setEnabled(False)
             choice.currentIndexChanged.connect(lambda _, c=choice, a=amount: a.setEnabled(c.currentData() == 'set'))
             self.controls[key] = choice, amount
@@ -81,7 +81,7 @@ def batch_bounds(parent, count, *, clear_upper=False):
     dialog.setWindowTitle('清除指定上限' if clear_upper else '批量设置库存上下限')
     dialog.setObjectName('productBoundsBatch')
     layout = QVBoxLayout(dialog)
-    layout.addWidget(Brief(f'已选 {count:,} 项 · 数量按各商品的库存单位设置'))
+    layout.addWidget(Brief(f'已选 {count:,} 项 · 按商品 SKU 数量设置，单位名称可缺省'))
     bounds = Bounds(dialog, clear_upper=clear_upper)
     layout.addWidget(bounds)
     layout.addWidget(Brief('上限设为 0 会停止新增自动补货。清除上限后按其余有效策略计算。'))

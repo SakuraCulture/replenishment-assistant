@@ -9,6 +9,7 @@ from configuration_ui import Board, SelectionModel, fit_dialog, heading
 from daily_desk import Brief, row
 from preissue import decimal
 from product_catalog_ui import Browser, Pager, summary_row
+from product_strategy_identity import SKU_UNIT
 from ui_controls import button, label
 import product_catalog_price as pricing
 
@@ -50,7 +51,7 @@ class EditableRows(SelectionModel):
 
 
 def amount_dialog(parent):
-    value, ok = QInputDialog.getText(parent, '批量设量', '最低持有量（按各商品经确认的库存单位）')
+    value, ok = QInputDialog.getText(parent, '批量设量', '最低持有量（按商品 SKU 数量填写）')
     if not ok:
         return None
     try:
@@ -188,10 +189,10 @@ class Picker(QDialog):
             name, unit = self.browser.known.get(sku, (sku, ''))
             if product:
                 name, unit = product.name, product.unit
-                issue = product.identity_issue or ('库存单位待核' if not unit else '')
+                issue = product.identity_issue
             else:
                 issue = '已选商品当前资料缺失'
-            row_data = (name, sku, unit or '待核')
+            row_data = (name, sku, unit or ('待核' if issue else SKU_UNIT))
             if self.selection_amounts:
                 amount = self.quantities.get(sku, '')
                 if product and not issue:
@@ -229,7 +230,7 @@ class Picker(QDialog):
         picked = self.selected_keys()
         keys = picked or (self.browser.checked-self.browser.in_scope if self.outside.isChecked() else self.browser.checked)
         data = self.browser.data
-        available = {sku for sku in keys if data and sku in data.products and data.products[sku].unit
+        available = {sku for sku in keys if data and sku in data.products
                      and not data.products[sku].identity_issue}
         self.quantities.update(dict.fromkeys(available, value))
         self.show_selection()

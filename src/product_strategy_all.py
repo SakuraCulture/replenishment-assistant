@@ -10,6 +10,7 @@ from product_catalog_tasks import LatestRead
 from product_catalog_ui import Pager, summary_row, warehouse_prices
 from product_bounds_ui import Bounds, TYPES, matches_kind
 from product_strategy_editor import Effective
+from product_strategy_identity import SKU_UNIT, unit_name
 from product_strategy_scope import execution_issue, period
 from product_strategies import active_range, grouped, nature, overlap, range_text, status
 from runtime_support import checkpoint
@@ -219,7 +220,7 @@ class AllStrategies(QWidget):
             store = self.owner.stores.get(p['store'],{}).get('name',p['store'])
             bounds = self.effective[p['store'],p['sku']]
             rows.append((ident, ('',product.name if product else p['product'],store,p.get('minimum'),p.get('maximum'),
-                range_text(*bounds),p['unit'],period(p),status(p,self.owner.day),
+                range_text(*bounds),unit_name(p.get('unit')) or SKU_UNIT,period(p),status(p,self.owner.day),
                 execution_issue(product,p) or '具备配置资料',p['reason'],p['name'],p['sku'],nature(*bounds),*warehouse_prices(product),
                 price_summary(price_sites(product,spec),lack='—') if product and has_price_filter(spec) else '—')))
         self.board.replace(rows)
@@ -254,7 +255,7 @@ class AllStrategies(QWidget):
     def summary(self):
         p = self.entries.get(self.board.current())
         fields = [] if p is None else [
-            ('商品编码',p['sku']),('策略名称',p['name']),('库存单位',p['unit']),('适用门店',p['store']),
+            ('商品编码',p['sku']),('策略名称',p['name']),('库存单位',unit_name(p.get('unit')) or SKU_UNIT),('适用门店',p['store']),
             ('指定下限／上限',range_text(p.get('minimum'),p.get('maximum'))),
             ('有效下限／上限',range_text(*self.effective[p['store'],p['sku']])),
             ('经营原因',p['reason']),('有效期',period(p)),('版本',f"V{p['revision']:03d}"),

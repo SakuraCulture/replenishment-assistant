@@ -13,6 +13,7 @@ from product_catalog_picker import EditableRows, Picker, configure_edits
 from product_catalog_tasks import LatestRead
 from product_catalog_ui import Pager, summary_row, warehouse_prices
 from product_strategy_editor import Effective, STORE_FILTERS, StorePicker, time_text
+from product_strategy_identity import SKU_UNIT, unit_names, unit_name
 from product_catalog_price import valuation
 from product_strategies import active_max, active_range, grouped, has_bounds, nature, pair_version, range_text, status
 from ui_controls import button, label
@@ -276,7 +277,7 @@ class ScopeView(QWidget):
         data = self.owner.manager.data
         if not self.by_store:
             item = data.products.get(self.scope) if data else None
-            caption = (f"{item.name} · {item.sku} · {item.unit or '库存单位待核'} · {' / '.join(item.sites)}"
+            caption = (f"{item.name} · {item.sku} · {item.unit or SKU_UNIT} · {' / '.join(item.sites)}"
                        if item else self.scope or '请选择要维护的商品')
         else:
             store = self.owner.stores.get(self.scope, {})
@@ -377,8 +378,8 @@ class ScopeView(QWidget):
 
     def editable(self, store, sku, entry):
         product = self.owner.manager.data.products.get(sku) if self.owner.manager.data else None
-        return bool(product and product.unit and not product.identity_issue and (
-            not entry or entry['unit'] == product.unit))
+        return bool(product and not product.identity_issue
+                    and len(unit_names((product.unit, (entry or {}).get('unit')))) <= 1)
 
     def render(self):
         self.pages.total(len(self.in_filter))
@@ -396,7 +397,8 @@ class ScopeView(QWidget):
             changes = self.drafts[self.scope].get(key, {})
             target = active_range(self.by_pair.get((store,sku),()), day)
             saved = entry or {}
-            rows.append((key, ('', name, sku if self.by_store else store, saved.get('unit') or (item.unit if item else '') or '待核',
+            unit = unit_name(saved.get('unit')) or (item.unit or SKU_UNIT if item else '待核')
+            rows.append((key, ('', name, sku if self.by_store else store, unit,
                                saved.get('minimum'), range_text(*target), display(changes.get('minimum', '')),
                                display(changes.get('maximum', '')), period(entry), status(entry,day) if entry else '待新增',
                                execution_issue(item,entry) or '具备配置资料', saved.get('maximum'), nature(*target),
@@ -458,8 +460,9 @@ class ScopeView(QWidget):
         store, sku, entry = record
         catalog = self.owner.manager.data
         item = catalog.products.get(sku) if catalog else None
+        unit = unit_name((entry or {}).get('unit')) or (item.unit or SKU_UNIT if item else '待核')
         fields = [('门店', self.owner.stores.get(store, {}).get('name',store)), ('商品',item.name if item else sku),
-                  ('商品编码',sku), ('策略库存单位',(entry or {}).get('unit') or (item.unit if item else '待核')),
+                  ('商品编码',sku), ('策略库存单位',unit),
                   ('执行资料',execution_issue(item,entry) or '具备配置资料')]
         bounds = active_range(self.by_pair.get((store,sku),()), self.owner.day)
         fields.extend((('有效下限／上限', range_text(*bounds)), ('限制类型', nature(*bounds))))

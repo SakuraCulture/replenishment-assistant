@@ -11,7 +11,7 @@ from admission import tags
 from app_defaults import WAREHOUSES
 from input_adapter import digest, identifier, numeric
 from priority_list import CATALOG_TAG
-from product_strategy_identity import codes, warehouse_refs
+from product_strategy_identity import WAREHOUSE_UNIT_FIELDS, codes, unit_name, unit_names, warehouse_refs
 from runtime_support import checkpoint
 from warehouse_catalog import CATALOG_DETAILS, CATALOG_IDENTITY_FIELDS
 from work_repository import read_connection
@@ -93,9 +93,8 @@ class Product:
     def issue_for(self, stored_unit):
         if self.identity_issue:
             return self.identity_issue
-        if not self.unit:
-            return '库存单位待核；请核对商品资料或已验收的翱象补货建议'
-        if stored_unit and self.unit != stored_unit:
+        stored_unit = unit_name(stored_unit)
+        if self.unit and stored_unit and self.unit != stored_unit:
             return f'库存单位已从「{stored_unit}」变为「{self.unit}」，请核对后重新设定'
         statuses = [text(site.raw.get('商品状态')) for site in self.sites.values() if not site.quarantined]
         if statuses and all(value == '禁用' for value in statuses):
@@ -182,12 +181,11 @@ class Catalog:
         for pos, (sku, sites) in enumerate(by_sku.items()):
             if pos % 256 == 0:
                 checkpoint(cancel)
-            units = {text(site.raw.get(field)) for site in sites.values()
-                     for field in ('库存单位','基础单位','商品单位') if text(site.raw.get(field))}
+            units = unit_names(site.raw.get(field) for site in sites.values() for field in WAREHOUSE_UNIT_FIELDS)
             barcodes = [set(site.barcodes) for site in sites.values() if site.barcodes]
             observed = (observations or {}).get(sku)
             if observed:
-                units.update(observed['units'])
+                units.update(unit_names(observed['units']))
                 if observed['barcodes']:
                     barcodes.append(set(observed['barcodes']))
             identity = ''
@@ -206,8 +204,6 @@ class Catalog:
                 barcode_products[value].add(sku)
             unit = next(iter(units)) if len(units) == 1 else ''
             pending = [str(site.raw['reason']) for site in sites.values() if site.quarantined]
-            if not unit:
-                pending.append('库存单位缺失' if not units else '库存单位冲突')
             if not all_barcodes:
                 pending.append('商品条码未提供')
             if name == sku:
@@ -256,13 +252,11 @@ class Catalog:
             if (item := self.products.get(sku)) is None:
                 continue
             issue = item.identity_issue
-            if not issue and not item.unit:
-                issue = '库存单位待核；请核对原表或翱象补货建议'
             if not issue and self.errors.keys() & item.sites.keys():
                 issue = '仓商品资料校验待核；请重读本地资料'
             evidence = {warehouse: self.meta[warehouse]['revision'] for warehouse, site in item.sites.items()
                         if site.unit}
-            if item.observation and item.observation['units']:
+            if item.observation and unit_names(item.observation['units']):
                 evidence['翱象补货建议'] = item.observation['evidence']
             values[sku] = {'name':item.name, 'unit':item.unit, 'issue':issue, 'unit_evidence':evidence}
         return values
@@ -575,7 +569,7 @@ class Cache:
             row = entry['values']
             if identifier(row.get('商品编码')) != (sku, None):
                 continue
-            unit = text(row.get('基础单位'))
+            unit = unit_name(row.get('基础单位'))
             barcodes = codes(row.get('商品条码')) | codes(row.get('条码'))
             name = text(row.get('商品名称'))
             if not unit and not barcodes and not name:

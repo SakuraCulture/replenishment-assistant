@@ -16,6 +16,7 @@ from product_catalog import price_sites, price_summary
 from product_catalog_ui import Pager, Publications, labels, warehouse_prices
 from product_catalog_price import short_warehouse, valuation
 from product_strategy_batch import Scope, assign, draft_values, make_requests, read_scope
+from product_strategy_identity import SKU_UNIT
 from scheduled_snapshots import subset
 from ui_controls import button, label
 
@@ -398,7 +399,8 @@ class SpecialEditor(QDialog):
                         output if field in editing.fields else '沿用' for field,output in
                         zip(('minimum','maximum'),valuation((lows,highs),site.sale_price)))
                         for wh,site in item.sites.items() if not actual or wh==actual)
-            rows.append((key,(name or '本次所选门店与商品',item.unit or '待核' if item else '按SKU',
+            unit = item.unit or ('待核' if item.identity_issue else SKU_UNIT) if item else '按SKU'
+            rows.append((key,(name or '本次所选门店与商品',unit,
                               old_low,old_high,low,high,stage,*prices,actual or '—',len(pairs),
                               sku or '—',category,tags,hit,value,issue)))
         self.board.model.editable = {key for key, values in rows if values[2]!='—'}

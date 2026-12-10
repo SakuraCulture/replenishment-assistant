@@ -8,7 +8,7 @@ import unittest
 from app_defaults import WAREHOUSES
 from product_catalog import Catalog, Query, price_sites
 from product_catalog_price import ACTUAL, BOTH, basic_sale_price, matches, resolve_purchase, valuation
-from product_strategy_batch import Scope, assign, draft_values, make_requests, read_scope
+from product_strategy_batch import Scope, assign, draft_values, make_requests, read_scope, warehouse_evidence
 from product_strategies import Repository
 from product_strategy_ui import price_evidence, target_difference
 from work_repository import Repository as WorkRepository
@@ -63,7 +63,14 @@ class BasicSalePrice(unittest.TestCase):
         self.assertEqual(data.query(Query(price=(7,9))),['C'])
         self.assertEqual(data.query(Query(price=(50,50))),[])
         self.assertEqual(data.products['C'].sites[HB].sale_price.caption,'8 元')
-        self.assertIn('库存单位待核',data.validation(('C',))['C']['issue'])
+        self.assertEqual(data.validation(('C',))['C']['issue'], '')
+
+    def test_actual_warehouse_price_evidence_does_not_require_a_unit_label(self):
+        data = catalog({'A':item('A', 28, 商品单位='')}, {})
+        held = routed('X', 'A', HB)
+        self.assertEqual(warehouse_evidence('X', {'rows':[held]}, {'A'}, data, None), {'A': HB})
+        held['G'] = '箱'
+        self.assertEqual(warehouse_evidence('X', {'rows':[held]}, {'A'}, data, None), {})
 
     def test_original_procurement_evidence_keeps_packaging_conversion(self):
         verified = resolve_purchase(item('A',None,采购单价=120,采购价单位='箱',标准装箱数量=12,商品属性='整箱商品'),'瓶','瓶')

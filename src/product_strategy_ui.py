@@ -18,6 +18,7 @@ from product_catalog_ui import Pager, summary_row
 from product_catalog_price import BASIC_SALE_FIELD, Price, money, short_warehouse, valuation
 from product_strategy_all import AllStrategies
 from product_strategy_editor import SpecialEditor, time_text
+from product_strategy_identity import SKU_UNIT, unit_label, unit_name, unit_names
 from product_strategy_scope import ALL, PRODUCT, STORE, ScopeView
 from runtime_support import Cancelled, checkpoint
 from store_profiles import FIELDS, Repository as StoreRepository
@@ -84,7 +85,7 @@ def newest_names(entries):
 
 def effective_table(rows, stores):
     return [(stores.get(store, {}).get('name', store), store, sku, rules[0]['product'], *bounds,
-             rules[0]['unit'] if len({p['unit'] for p in rules}) == 1 else '单位待核', newest_names(rules))
+             unit_label(unit_names(p.get('unit') for p in rules)), newest_names(rules))
             for store, sku, bounds, rules in rows]
 
 
@@ -191,7 +192,7 @@ def preview_change_rows(changes, pairs, stores, catalog=None, warehouses=None):
         pair = pairs[new['store'],new['sku']]
         operation = ('新增临时策略' if new['end'] and pair['existing'] else '新增') if old is None else (
             '调整版本' if old['enabled'] == new['enabled'] else '恢复' if new['enabled'] else '停用')
-        yield (stores.get(new['store'],{}).get('name',new['store']), new['product'], operation,new['unit'],
+        yield (stores.get(new['store'],{}).get('name',new['store']), new['product'], operation,unit_name(new.get('unit')) or SKU_UNIT,
                policies.range_text((old or {}).get('minimum'),(old or {}).get('maximum')),
                policies.range_text(new.get('minimum'),new.get('maximum')),
                policies.range_text(pair['before'],pair['upper_before']),
@@ -487,7 +488,7 @@ class ProductStrategies(QWidget):
         dlg.setWindowTitle('商品经营策略 · 历史版本')
         layout = QVBoxLayout(dlg)
         headers = ('版本','操作','策略名称','下限','上限','库存单位','有效期','经营原因','维护人','时间','导入原件','单位依据')
-        table, _ = grid(dlg, headers, [(f"V{p['revision']:03d}",p['action'],p['name'],p.get('minimum'),p.get('maximum'),p['unit'],
+        table, _ = grid(dlg, headers, [(f"V{p['revision']:03d}",p['action'],p['name'],p.get('minimum'),p.get('maximum'),unit_name(p.get('unit')) or SKU_UNIT,
                         time_text(p['start'],p['end']),p['reason'],p['operator'],p['saved'],
                         p.get('source',{}).get('name','—'),str(p.get('unit_evidence') or '—')) for p in records])
         set_widths(table,(73,68,150,76,76,76,172,160,88,141,138,256))
