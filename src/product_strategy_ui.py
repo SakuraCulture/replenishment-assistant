@@ -15,7 +15,7 @@ from daily_desk import Brief, menu_button, row
 from fulfillment_widgets import Metrics
 from product_catalog_tasks import LatestRead, manager
 from product_catalog_ui import Pager, summary_row
-from product_purchase_price import Price, money, short_warehouse, valuation
+from product_catalog_price import BASIC_SALE_FIELD, Price, money, short_warehouse, valuation
 from product_strategy_all import AllStrategies
 from product_strategy_editor import SpecialEditor, time_text
 from product_strategy_scope import ALL, PRODUCT, STORE, ScopeView
@@ -109,7 +109,7 @@ def open_for_store(host, code=None, *, new_scope=None):
 
 PREVIEW_HEADERS = ('门店','商品','操作','单位','原指定下限／上限','新指定下限／上限',
                    '原有效区间','新有效区间','限制类型','实际生效期','重叠策略','经营原因','资料校验',
-                   '商品编码','采购价','计价依据及版本','原目标货值','新目标货值','目标货值变化')
+                   '商品编码','基本售价','计价依据及版本','原目标货值','新目标货值','目标货值变化')
 PREVIEW_WIDTHS = (115,152,96,52,128,128,106,106,110,148,146,145,93,110,160,240,185,185,190)
 
 
@@ -123,14 +123,14 @@ def price_evidence(catalog,sku,warehouse=''):
     item = catalog.products.get(sku) if catalog else None
     if not item:
         return ()
-    return tuple((wh,item.sites[wh].purchase,catalog.meta[wh].get('revision','')) for wh in
+    return tuple((wh,item.sites[wh].sale_price,catalog.meta[wh].get('revision','')) for wh in
                  ((warehouse,) if warehouse else WAREHOUSES) if wh in item.sites)
 
 
 def target_difference(pair, evidence):
     before = pair['before'],pair['upper_before']
     after = pair['after'],pair['upper_after']
-    prices = evidence or (('',Price(),''),)
+    prices = evidence or (('',Price(label=BASIC_SALE_FIELD),''),)
     captions = ([],[],[],[],[])
     for w,price,revision in prices:
         prefix = short_warehouse(w)+' ' if w else ''
@@ -224,20 +224,20 @@ class Preview(QDialog):
         if context:
             layout.addWidget(Brief(
                 f"已选 {context['stores']:,} 家 / {context['products']:,} 款 · 理论 {context['theoretical']:,} 组 · "
-                f"实际 {context['actual']:,} 组 · 不符合 {context['excluded']:,} · 实际仓或价待核 {context['unresolved']:,}"
+                f"实际 {context['actual']:,} 组 · 不符合 {context['excluded']:,} · 实际仓或售价待核 {context['unresolved']:,}"
                 f" · 本次含选择外待改 {context['outside']:,} 组"))
             layout.addWidget(Brief(
                 f"可变更 {counts['changed']:,} 组 · 新增 {counts['added']:,} · 修改 {counts['updated']:,} · "
                 f"无变化 {counts['unchanged']:,} · 冲突 {counts['conflict']:,} · 单位或商品待核 {counts['unit']:,}"
-                f" · 采购价待核 {counts['price']:,} · 其他无法执行 {counts['error']:,}"))
-        layout.addWidget(Brief('目标货值采用同一份当前分仓采购价比较。最低和最高货值分别按该仓单价乘以目标数量。'))
+                f" · 基本售价待核 {counts['price']:,} · 其他无法执行 {counts['error']:,}"))
+        layout.addWidget(Brief('调整前后均按当前分仓基本售价估算。最低和最高目标货值分别按该仓门店售价乘以目标数量。'))
         self.table, self.model = grid(self, PREVIEW_HEADERS)
         self.table.setObjectName('productStrategyDiffTable')
         set_widths(self.table, PREVIEW_WIDTHS)
         self.table_views = menu_button('字段视图', (
             ('配置差异', lambda:self.columns(range(14))),
-            ('采购价与目标货值', lambda:self.columns((0,1,3,13,14,16,17,18))),
-            ('采购价依据', lambda:self.columns((0,1,3,13,14,15))),
+            ('基本售价与目标货值', lambda:self.columns((0,1,3,13,14,16,17,18))),
+            ('基本售价依据', lambda:self.columns((0,1,3,13,14,15))),
             ('全部字段', lambda:self.columns(range(len(PREVIEW_HEADERS))))))
         layout.addLayout(row(None,self.table_views))
         self.columns(range(14))
@@ -314,7 +314,7 @@ class Preview(QDialog):
             if self.quote_view:
                 warehouse = self.context.get('warehouses',{}).get((p['store'],p['sku']),'')
                 price,source,old,new,delta = target_difference(pair,price_evidence(self.catalog,p['sku'],warehouse))
-                self.quote_detail.setText(f'采购价  {price}\n原目标货值  {old}\n新目标货值  {new}\n货值变化  {delta}')
+                self.quote_detail.setText(f'基本售价  {price}\n原目标货值  {old}\n新目标货值  {new}\n货值变化  {delta}')
                 self.quote_detail.setToolTip(source)
 
     def impact(self):

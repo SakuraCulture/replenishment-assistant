@@ -16,7 +16,7 @@ from runtime_support import checkpoint
 from warehouse_catalog import CATALOG_DETAILS, CATALOG_IDENTITY_FIELDS
 from work_repository import read_connection
 import new_product_focus as focus
-import product_purchase_price as purchase
+import product_catalog_price as pricing
 import warehouse_newness as newness
 
 
@@ -56,7 +56,8 @@ class WarehouseProduct:
     dynamic: bool | None
     static: bool | None
     dynamic_note: str
-    purchase: purchase.Price = purchase.Price()
+    purchase: pricing.Price = pricing.Price()
+    sale_price: pricing.Price = pricing.Price(label=pricing.BASIC_SALE_FIELD)
 
     @property
     def price(self):
@@ -114,7 +115,7 @@ class Query:
     coverage: str = ''
     warehouse: str = ''
     price: tuple = (None, None)
-    price_scope: str = purchase.ANY
+    price_scope: str = pricing.ANY
     price_state: str = ''
     price_high_open: bool = False
     price_order: str = ''
@@ -233,9 +234,10 @@ class Catalog:
             price_issues = []
             for warehouse,site in item.sites.items():
                 issue = item.identity_issue or ('本仓商品档案待核' if site.quarantined else '')
-                site.purchase = purchase.resolve(site.raw,item.unit,site.unit,identity_issue=issue)
-                if site.purchase.status!='verified':
-                    price_issues.append(warehouse+('缺采购价' if site.purchase.status=='missing' else '采购价待核'))
+                site.purchase = pricing.resolve_purchase(site.raw,item.unit,site.unit,identity_issue=issue)
+                site.sale_price = pricing.basic_sale_price(site.raw,site.unit or item.unit)
+                if site.sale_price.status!='verified':
+                    price_issues.append(warehouse+('缺基本售价' if site.sale_price.status=='missing' else '基本售价待核'))
             item.issues = (*item.issues,*price_issues)
             if item.unit:
                 self.choices['unit'].add(item.unit)
@@ -298,7 +300,7 @@ def has_price_filter(spec):
 
 def price_sites(item, spec, *, actual=None, require_match=True):
     """The matching warehouses retain their own price, label and SKU evidence."""
-    if spec.price_scope == purchase.ACTUAL and actual is not None:
+    if spec.price_scope == pricing.ACTUAL and actual is not None:
         warehouses = (actual,)
     elif spec.price_scope in WAREHOUSES:
         warehouses = (spec.price_scope,)
@@ -310,18 +312,18 @@ def price_sites(item, spec, *, actual=None, require_match=True):
         if site is None or spec.warehouse in WAREHOUSES and warehouse!=spec.warehouse:
             continue
         if require_match and (not matches_warehouse(site,spec) or
-                not purchase.matches(site.purchase,spec.price,spec.price_state,spec.price_high_open)):
+                not pricing.matches(site.sale_price,spec.price,spec.price_state,spec.price_high_open)):
             continue
-        sites.append((warehouse,site.purchase))
-    if require_match and spec.price_scope == purchase.BOTH and (
+        sites.append((warehouse,site.sale_price))
+    if require_match and spec.price_scope == pricing.BOTH and (
             len(sites)!=len(WAREHOUSES) or any(price.amount is None for _,price in sites)):
         return ()
     return tuple(sites)
 
 
-def price_summary(prices, *, lack='暂无可核采购价'):
+def price_summary(prices, *, lack='暂无可核基本售价'):
     prices = tuple(prices)
-    return ' / '.join(f'{purchase.short_warehouse(w)} {price.caption}' for w,price in prices) if prices else lack
+    return ' / '.join(f'{pricing.short_warehouse(w)} {price.caption}' for w,price in prices) if prices else lack
 
 
 def sort_prices(catalog, keys, spec, cancel=None, *, warehouse=None, descending=None):
@@ -429,7 +431,7 @@ def category_mapping(path):
 
 def old_details(catalog, cancel):
     """Use only the original file with the published checksum for older caches."""
-    field_names = (*CATALOG_DETAILS,*CATALOG_IDENTITY_FIELDS) if 'catalog_details' not in catalog else purchase.CATALOG_FIELDS
+    field_names = (*CATALOG_DETAILS,*CATALOG_IDENTITY_FIELDS) if 'catalog_details' not in catalog else pricing.CATALOG_FIELDS
     if 'catalog_details' in catalog and catalog.get('purchase_price_fields'):
         return {}
     from portable_assets import resolve

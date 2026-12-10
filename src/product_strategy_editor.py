@@ -14,7 +14,7 @@ from product_catalog_picker import EditableRows, Picker, configure_edits
 from product_catalog_tasks import LatestRead
 from product_catalog import price_sites, price_summary
 from product_catalog_ui import Pager, Publications, labels, warehouse_prices
-from product_purchase_price import short_warehouse, valuation
+from product_catalog_price import short_warehouse, valuation
 from product_strategy_batch import Scope, assign, draft_values, make_requests, read_scope
 from scheduled_snapshots import subset
 from ui_controls import button, label
@@ -236,9 +236,9 @@ class SpecialEditor(QDialog):
         layout.addWidget(self.period)
         columns = (('name','门店／商品',247),('unit','库存单位',65),('old_min','当前下限',82),
                    ('old_max','当前上限',82),('new_min','新下限',80),('new_max','新上限',80),
-                   ('state','待改性质',78),('hb_price','河北采购价',134),('sd_price','山东采购价',134),
+                   ('state','待改性质',78),('hb_price','河北基本售价',134),('sd_price','山东基本售价',134),
                    ('actual','本批实际供货仓',124),('scope','覆盖组合',85),('sku','商品编码',116),
-                   ('category','商品类目',113),('tags','商品标签',138),('hit','采购价命中',148),
+                   ('category','商品类目',113),('tags','商品标签',138),('hit','售价命中',148),
                    ('value','待改上下限货值',175),('issue','资料待核',155))
         self.board = Board(self,'productSpecial','库存目标配置',columns,selectable=False,model_factory=BatchRows,
                            field_views={'库存配置':('name','unit','old_min','old_max','new_min','new_max','state',
@@ -396,7 +396,7 @@ class SpecialEditor(QDialog):
                     highs = editing.fields.get('maximum')
                     value = ' · '.join(short_warehouse(wh)+' '+' ／ '.join(
                         output if field in editing.fields else '沿用' for field,output in
-                        zip(('minimum','maximum'),valuation((lows,highs),site.purchase)))
+                        zip(('minimum','maximum'),valuation((lows,highs),site.sale_price)))
                         for wh,site in item.sites.items() if not actual or wh==actual)
             rows.append((key,(name or '本次所选门店与商品',item.unit or '待核' if item else '按SKU',
                               old_low,old_high,low,high,stage,*prices,actual or '—',len(pairs),
@@ -408,7 +408,7 @@ class SpecialEditor(QDialog):
         if not self.resolving:
             self.scope_note.update_text(
                 f'理论 {scope.theoretical:,} 组 · 实际 {len(scope.rows):,} 组 · '
-                f'不符合 {scope.excluded:,} 组 · 供货仓或采购价待核 {scope.unresolved:,} 组 · '
+                f'不符合 {scope.excluded:,} 组 · 供货仓或基本售价待核 {scope.unresolved:,} 组 · '
                 f'待修改 {len(self.draft):,} 组（选择外 {outside:,}）')
         self.actions()
 
@@ -423,9 +423,9 @@ class SpecialEditor(QDialog):
         self.confirm.setEnabled(bool(self.draft) and not self.resolving)
         if self.specs:
             self.price_note.update_text(
-                '实际供货仓范围按选取时的留存计算确定。刷新采购价时保留已选组合；重新选择后才核对新范围。')
+                '实际供货仓范围按选取时的留存计算确定。刷新基本售价时保留已选组合；重新选择后才核对新范围。')
         else:
-            self.price_note.update_text('采购价按商品库存单位展示，可在差异预览查看分仓目标货值。')
+            self.price_note.update_text('基本售价来自各仓商品资料，可在差异预览查看按门店售价估算的分仓目标货值。')
 
     def apply(self):
         rules,overlay = self.period.values()

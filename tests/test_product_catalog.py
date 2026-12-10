@@ -50,7 +50,7 @@ class CatalogAcceptance(TestCase):
         missing = row('0004',name='待核用品',unit='',barcode='',price=None)
         missing.pop('商品标签')
         self.catalogs.save(archive(HB,row(),row('0002',name='纯净水',tags='',barcode='69880002'),missing))
-        self.catalogs.save(archive(SD,row(tags='主推,常备',price=4),row('0003',name='矿泉水',barcode='69880003',tags='非必卖',
+        self.catalogs.save(archive(SD,row(tags='主推,常备',price=4,基本售价=5.5),row('0003',name='矿泉水',barcode='69880003',tags='非必卖',
                                                                   分类='学习/办公用品', 一级类目='食品',二级类目='茶水')))
         self.cache = Cache(self.catalogs,self.path)
 
@@ -95,6 +95,7 @@ class CatalogAcceptance(TestCase):
         self.assertIn(SD,retained.errors)
         self.assertEqual(retained.meta[SD]['revision'],before['revision'])
         self.assertEqual(retained.products['0001'].sites[SD].price,4)
+        self.assertEqual(retained.products['0001'].sites[SD].sale_price.amount,5.5)
 
     def test_T11_T12_T13_T14_search_uses_exact_identity_and_warehouse_tag_semantics(self):
         catalog = self.cache.load(DAY)
@@ -111,8 +112,8 @@ class CatalogAcceptance(TestCase):
         hb, sd = (catalog.products['0001'].sites[wh] for wh in WAREHOUSES)
         self.assertTrue(hb.must_sell)
         self.assertFalse(sd.must_sell)
-        self.assertEqual(catalog.query(Query(price=(3.5,None),warehouse=HB)),[])
-        self.assertEqual(catalog.query(Query(price=(3.5,None),warehouse=SD)),['0001'])
+        self.assertEqual(catalog.query(Query(price=(5,None),warehouse=HB)),[])
+        self.assertEqual(catalog.query(Query(price=(5,None),warehouse=SD)),['0001'])
 
     def test_T16_T19_T20_T21_catalog_change_does_not_edit_saved_records(self):
         saved, = self.save([self.req()])

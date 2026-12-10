@@ -113,7 +113,7 @@ def read_scope(repo, stores, skus, specs, catalog, results, day, cancel):
                 item = catalog.products[sku]
                 site = item.sites[warehouse]
                 spec = specs[sku]
-                if site.purchase.amount is None:
+                if site.sale_price.amount is None:
                     unresolved += 1
                 elif price_sites(item,spec,actual=warehouse):
                     accepted.append((store,sku))

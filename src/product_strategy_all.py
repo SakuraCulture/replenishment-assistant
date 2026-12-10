@@ -19,8 +19,8 @@ from ui_controls import button, label
 COLUMNS = (('check','选',34), ('name','商品名称',232), ('store','门店',160), ('minimum','指定下限',83),
            ('maximum','指定上限',83), ('effective','有效下限／上限',126), ('unit','库存单位',71),
            ('period','有效期',158), ('status','策略状态',88), ('issue','执行资料',120), ('reason','经营原因',150),
-           ('policy','策略名称',150), ('sku','商品编码',116), ('nature','限制类型',114),('hb_price','河北采购价',128),('sd_price','山东采购价',128),
-           ('quote_hit','采购价命中',145))
+           ('policy','策略名称',150), ('sku','商品编码',116), ('nature','限制类型',114),('hb_price','河北基本售价',128),('sd_price','山东基本售价',128),
+           ('quote_hit','售价命中',145))
 
 
 def overlaps(group):

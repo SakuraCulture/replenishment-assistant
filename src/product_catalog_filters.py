@@ -10,7 +10,7 @@ from configuration_ui import fit_dialog
 from daily_desk import Brief, row
 from preissue import decimal
 from product_catalog import Query
-import product_purchase_price as purchase
+import product_catalog_price as pricing
 from ui_controls import button, label
 
 COVERAGE = (('全部供货仓', ''), *((wh+'有资料', wh) for wh in WAREHOUSES),
@@ -197,19 +197,19 @@ class Filters(QWidget):
         else:
             body.addLayout(row(self.search, self.exact, self.category, self.tags_button,
                                self.coverage, self.attribute, self.extra, self.reset_button))
-        self.price_range = combo((('全部采购价',''),('自定义区间','custom'),
-                            *((title,f'band{index}') for index,(title,_,_) in enumerate(purchase.RANGES)),
-                            ('采购价缺失','missing'),('采购价待核','pending')))
-        self.price_range.setObjectName('catalogPurchasePriceRange')
-        self.price_range.setMinimumContentsLength(8)
-        self.price_scope = combo((('任一仓采购价',purchase.ANY), *((w+'采购价',w) for w in WAREHOUSES),
-                                  ('两仓采购价均命中',purchase.BOTH),
-                                  *((('本批实际供货仓',purchase.ACTUAL),) if actual_prices else ())))
-        self.price_scope.setObjectName('catalogPurchasePriceWarehouse')
-        self.price_scope.setMinimumContentsLength(9)
-        self.price_order = combo((('默认排序',''),('采购价升序','asc'),('采购价降序','desc')))
-        self.price_order.setMinimumContentsLength(7)
-        self.price_order.setToolTip('任一仓或双仓价格排序取命中仓中最低的已核采购价，待核及缺价列在最后。')
+        self.price_range = combo((('全部基本售价',''),('自定义区间','custom'),
+                            *((title,f'band{index}') for index,(title,_,_) in enumerate(pricing.RANGES)),
+                            ('基本售价缺失','missing'),('基本售价待核','pending')))
+        self.price_range.setObjectName('catalogBasicSalePriceRange')
+        self.price_range.setMinimumContentsLength(9)
+        self.price_scope = combo((('任一仓基本售价',pricing.ANY), *((w+'基本售价',w) for w in WAREHOUSES),
+                                  ('两仓售价均命中',pricing.BOTH),
+                                  *((('本批实际供货仓',pricing.ACTUAL),) if actual_prices else ())))
+        self.price_scope.setObjectName('catalogBasicSalePriceWarehouse')
+        self.price_scope.setMinimumContentsLength(10)
+        self.price_order = combo((('默认排序',''),('基本售价升序','asc'),('基本售价降序','desc')))
+        self.price_order.setMinimumContentsLength(8)
+        self.price_order.setToolTip('任一仓或双仓价格排序取命中仓中最低的有效基本售价，待核及缺价列在最后。')
         self.price_edits = QLineEdit(),QLineEdit()
         for value,placeholder in zip(self.price_edits,('最低价','最高价')):
             value.setPlaceholderText(placeholder)
@@ -217,8 +217,10 @@ class Filters(QWidget):
             value.editingFinished.connect(self.price_changed)
         low,high = self.price_edits
         self.price_to = label('至')
-        self.price_units = label('元／库存单位')
-        body.addLayout(row(label('采购价'),self.price_range,self.price_scope,self.price_order,None,
+        self.price_units = label('元')
+        price_label = label('基本售价')
+        price_label.setToolTip('读取各供货仓商品资料中给门店的基本售价。')
+        body.addLayout(row(price_label,self.price_range,self.price_scope,self.price_order,None,
                            low,self.price_to,high,self.price_units))
         self.price_hint = Brief()
         self.price_hint.hide()
@@ -252,20 +254,20 @@ class Filters(QWidget):
             self.price_hint.update_text(self.price_error or '自定义区间含最低和最高，空白端表示不限。')
         elif mode and mode.startswith('band'):
             self.price_hint.update_text('快捷价格段含最低价，最高价归到下一段。')
-        elif self.price_scope.currentData()==purchase.ACTUAL:
+        elif self.price_scope.currentData()==pricing.ACTUAL:
             self.price_hint.update_text('先列出任一仓候选；实际目标以已选门店的本批留存供货仓逐组合核对。')
         self.price_hint.setVisible(mode=='custom' or bool(mode and mode.startswith('band'))
-                                   or self.price_scope.currentData()==purchase.ACTUAL)
+                                   or self.price_scope.currentData()==pricing.ACTUAL)
 
     def price_changed(self, *_):
         self.price_error = ''
         if self.price_range.currentData()=='custom':
             try:
-                bounds = tuple(purchase.number(edit.text()) if edit.text().strip() else None for edit in self.price_edits)
+                bounds = tuple(pricing.number(edit.text()) if edit.text().strip() else None for edit in self.price_edits)
                 if any(value is None and edit.text().strip() for value,edit in zip(bounds,self.price_edits)):
-                    raise ValueError('请填写非负采购价。')
+                    raise ValueError('请填写非负基本售价。')
                 if all(v is not None for v in bounds) and bounds[0]>bounds[1]:
-                    raise ValueError('最低采购价须小于或等于最高采购价。')
+                    raise ValueError('最低售价须小于或等于最高售价。')
                 self.custom_price = bounds
             except ValueError as exc:
                 self.price_error = str(exc)
@@ -280,7 +282,7 @@ class Filters(QWidget):
         if mode=='custom':
             return {'price_scope':scope,'price':self.custom_price}
         if mode and mode.startswith('band'):
-            _,low,high = purchase.RANGES[int(mode[4:])]
+            _,low,high = pricing.RANGES[int(mode[4:])]
             return {'price_scope':scope,'price':(low,high),'price_high_open':True}
         return {'price_scope':scope}
 

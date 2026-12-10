@@ -1,14 +1,13 @@
-"""Normalize procurement prices only when their inventory-unit basis is known."""
+"""Warehouse basic sale prices and original procurement evidence."""
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
-
-from app_defaults import WAREHOUSES
 
 BASIS_FIELDS = ('库存单位采购价','基础单位采购价','库存单位采购单价')
 ITEM_FIELDS = ('采购单价','采购价','单品采购价','整箱采购价','组合商品采购价')
 UNIT_FIELDS = ('采购单价单位','采购价单位','采购计价单位','采购单位')
 FACTOR_FIELDS = ('每采购单位库存数','采购单位包含库存单位数','每采购单位折合库存单位数量')
 CATALOG_FIELDS = (*BASIS_FIELDS, '单品采购价','整箱采购价','组合商品采购价', *UNIT_FIELDS,*FACTOR_FIELDS)
+BASIC_SALE_FIELD = '基本售价'
 ANY, BOTH, ACTUAL = 'any','both','actual'
 RANGES = (('1元以下',0,1), ('1–3元',1,3), ('3–5元',3,5), ('5–10元',5,10),
           ('10–20元',10,20), ('20–50元',20,50), ('50–100元',50,100), ('100元及以上',100,None))
@@ -24,6 +23,7 @@ class Price:
     factor: Decimal | None = None
     amount: Decimal | None = None
     reason: str = ''
+    label: str = '采购价'
 
     @property
     def status(self):
@@ -32,20 +32,22 @@ class Price:
     @property
     def caption(self):
         if self.amount is not None:
-            return f'{format_quantity(self.amount)} 元/{self.unit}'
+            unit = f'/{self.unit}' if self.unit else ''
+            return f'{format_quantity(self.amount)} 元{unit}'
         if self.field:
             return f'待核 · 原值 {self.raw}'
-        return '缺采购价'
+        return f'缺{self.label}'
 
     @property
     def source(self):
         if not self.field:
-            return '仓资料未提供采购价'
+            return f'仓资料未提供{self.label}'
         if self.amount is None:
             return f'{self.field} {self.raw} · {self.reason}'
         basis = self.price_unit or self.unit
         conversion = f' · 1{basis}＝{format_quantity(self.factor)}{self.unit}' if self.factor != 1 else ''
-        return f'{self.field} {self.raw} 元/{basis}'+conversion
+        unit = f'/{basis}' if basis else ''
+        return f'{self.field} {self.raw} 元{unit}'+conversion
 
 
 def fields(record, keys):
@@ -65,7 +67,19 @@ def format_quantity(number):
     return f'{number:.6f}'.rstrip('0').rstrip('.')
 
 
-def resolve(record, unit, site_unit, *, identity_issue=''):
+def basic_sale_price(record, unit=''):
+    """The selling price of this SKU is the warehouse's basic price as published."""
+    value = record.get(BASIC_SALE_FIELD)
+    raw = '' if value is None else str(value).strip()
+    if not raw:
+        return Price(unit=unit, label=BASIC_SALE_FIELD)
+    amount = number(raw)
+    if amount is None:
+        return Price(BASIC_SALE_FIELD, raw, unit, reason='基本售价须为有效的非负数', label=BASIC_SALE_FIELD)
+    return Price(BASIC_SALE_FIELD, raw, unit, unit, Decimal(1), amount, label=BASIC_SALE_FIELD)
+
+
+def resolve_purchase(record, unit, site_unit, *, identity_issue=''):
     candidates = next((values for group in (BASIS_FIELDS,ITEM_FIELDS[:2],*( (f,) for f in ITEM_FIELDS[2:]))
                        if (values:=fields(record,group))),[])
     if not candidates:

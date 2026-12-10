@@ -1,4 +1,4 @@
-"""Regression of precise draft targeting and verified purchase-price scope."""
+"""Regression of precise draft targeting and warehouse basic sale price scope."""
 from dataclasses import replace
 from decimal import Decimal
 from tempfile import TemporaryDirectory
@@ -7,9 +7,10 @@ import unittest
 
 from app_defaults import WAREHOUSES
 from product_catalog import Catalog, Query, price_sites
-from product_purchase_price import ACTUAL, BOTH, matches, resolve, valuation
+from product_catalog_price import ACTUAL, BOTH, basic_sale_price, matches, resolve_purchase, valuation
 from product_strategy_batch import Scope, assign, draft_values, make_requests, read_scope
 from product_strategies import Repository
+from product_strategy_ui import price_evidence, target_difference
 from work_repository import Repository as WorkRepository
 
 
@@ -19,7 +20,7 @@ NOP = lambda _: None
 
 
 def item(sku, price, **extra):
-    return {'商品编码':sku,'商品名称':'商品 '+sku,'商品单位':'瓶','分类':'饮料','采购单价':price,
+    return {'商品编码':sku,'商品名称':'商品 '+sku,'商品单位':'瓶','分类':'饮料','基本售价':price,'采购单价':50,
             '商品状态':'启用','商品标签':'重点','商品属性':'单品',**extra}
 
 
@@ -34,27 +35,45 @@ def routed(store,sku,wh,**override):
                       'routing':{'assigned':wh},'warehouse_available':10,**override}}
 
 
-class PurchasePrice(unittest.TestCase):
+class BasicSalePrice(unittest.TestCase):
     def test_boundaries_and_legitimate_zero(self):
-        value = resolve(item('A',0),'瓶','瓶')
+        value = basic_sale_price(item('A',0),'瓶')
         self.assertTrue(matches(value,(0,1),high_open=True))
         self.assertFalse(matches(value,(1,3),high_open=True))
-        actual = resolve(item('A',3),'瓶','瓶')
+        actual = basic_sale_price(item('A',3),'瓶')
         self.assertFalse(matches(actual,(1,3),high_open=True))
         self.assertTrue(matches(actual,(3,5),high_open=True))
         self.assertTrue(matches(actual,(3,3)))
-        self.assertNotEqual(resolve(item('A',None),'瓶','瓶').status,value.status)
+        self.assertNotEqual(basic_sale_price(item('A',None),'瓶').status,value.status)
         self.assertEqual(valuation((0,None),value),('¥0.00','未限制'))
 
-    def test_box_conversion_and_pending(self):
-        verified = resolve(item('A',120,采购价单位='箱',标准装箱数量=12,商品属性='整箱商品'),'瓶','瓶')
+    def test_publication_sale_price_is_independent_of_procurement_cost_and_packaging(self):
+        record = item('A',28,采购单价=120,采购价单位='箱',标准装箱数量=12,商品属性='整箱商品')
+        basic = basic_sale_price(record, '瓶')
+        cost = resolve_purchase(record, '瓶', '瓶')
+        self.assertEqual((basic.amount,cost.amount),(28,10))
+        self.assertTrue(matches(basic,(20,40)))
+        self.assertEqual(basic.source,'基本售价 28 元/瓶')
+        self.assertEqual(valuation((12,24),basic),('¥336.00','¥672.00'))
+
+    def test_missing_or_invalid_sale_is_not_replaced_by_procurement_cost(self):
+        data = catalog({'A':item('A',None),'B':item('B','待确认'),'C':item('C',8,商品单位='')}, {})
+        self.assertEqual(data.query(Query(price_state='missing')),['A'])
+        self.assertEqual(data.query(Query(price_state='pending')),['B'])
+        self.assertEqual(data.query(Query(price=(7,9))),['C'])
+        self.assertEqual(data.query(Query(price=(50,50))),[])
+        self.assertEqual(data.products['C'].sites[HB].sale_price.caption,'8 元')
+        self.assertIn('库存单位待核',data.validation(('C',))['C']['issue'])
+
+    def test_original_procurement_evidence_keeps_packaging_conversion(self):
+        verified = resolve_purchase(item('A',None,采购单价=120,采购价单位='箱',标准装箱数量=12,商品属性='整箱商品'),'瓶','瓶')
         self.assertEqual((verified.amount,verified.factor),(10,12))
         self.assertEqual(valuation((None,3),verified),('未设置','¥30.00'))
-        pending = resolve(item('A',120,商品属性='组合商品',标准装箱数量=12),'瓶','瓶')
+        pending = resolve_purchase(item('A',None,采购单价=120,商品属性='组合商品',标准装箱数量=12),'瓶','瓶')
         self.assertEqual(pending.status,'pending')
         self.assertFalse(matches(pending,(0,121)))
         self.assertEqual(valuation((None,1),pending),('未设置','暂不可计算'))
-        conflict = resolve(item('A',120,采购价单位='箱',标准装箱数量=12,每采购单位库存数=6),'瓶','瓶')
+        conflict = resolve_purchase(item('A',None,采购单价=120,采购价单位='箱',标准装箱数量=12,每采购单位库存数=6),'瓶','瓶')
         self.assertEqual(conflict.status,'pending')
 
     def test_exact_warehouse_and_joint_tag_predicates(self):
@@ -67,6 +86,17 @@ class PurchasePrice(unittest.TestCase):
         self.assertEqual(price_sites(data.products['A'],spec)[0][0],SD)
         self.assertEqual(data.query(replace(spec,price_order='desc')),['D','A','B'])
 
+    def test_diff_uses_same_sale_price_and_revision_as_selected_warehouse(self):
+        data = catalog({'A':item('A',58,采购单价=22)}, {'A':item('A',28,采购单价=60)})
+        spec = Query(price=(20,50))
+        self.assertEqual(price_sites(data.products['A'],spec),((SD,data.products['A'].sites[SD].sale_price),))
+        pair = {'before':6,'upper_before':12,'after':6,'upper_after':18}
+        price, source, old, new, change = target_difference(pair,price_evidence(data,'A',SD))
+        self.assertEqual((price,source),('山东 28 元/瓶','山东 基本售价 28 元/瓶 · 山东仓-1'))
+        self.assertIn('¥336.00',old)
+        self.assertIn('¥504.00',new)
+        self.assertIn('+¥168.00',change)
+
 
 class SharedDraft(unittest.TestCase):
     def setUp(self):
@@ -74,7 +104,8 @@ class SharedDraft(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.db = WorkRepository(Path(folder.name)).path
         self.repo = Repository(self.db)
-        self.catalog = catalog({'A':item('A',18),'B':item('B',30)}, {'A':item('A',22),'B':item('B',25)})
+        self.catalog = catalog({'A':item('A',18,采购单价=22),'B':item('B',30)},
+                               {'A':item('A',22,采购单价=18),'B':item('B',25)})
         self.stores = {'X':{},'Y':{},'Z':{}}
 
     def test_multi_axis_changes_do_not_modify_other_fields_or_pairs(self):

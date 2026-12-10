@@ -26,7 +26,7 @@ ARCHIVE_REQUIRED=[ARCHIVE_ALIASES.get(key,key) for key in REQUIRED]+[
 ARCHIVE_EXTRA=('主仓实际库存','标准装箱数量',newness.CREATED,newness.FIRST_INBOUND)
 # Optional fields from the published reports. The calculation table still uses FIELDS.
 CATALOG_IDENTITY_FIELDS = ('商品条码', '条码', '库存单位', '基础单位', '商品单位')
-from product_purchase_price import CATALOG_FIELDS as PURCHASE_PRICE_FIELDS
+from product_catalog_price import CATALOG_FIELDS as PURCHASE_PRICE_FIELDS
 
 CATALOG_DETAILS = (
     '采购单价', '采购价', '成本价', *PURCHASE_PRICE_FIELDS, '颜色及规格', '商品规格', '商品属性', '属性1-整箱/拆零',

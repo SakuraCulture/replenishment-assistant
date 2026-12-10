@@ -15,7 +15,7 @@ from configuration_ui import Board, fit_dialog, heading
 from console_layout import ResponsiveGrid
 from daily_desk import Brief, menu_button, row
 from product_catalog import CONFIG_FIELDS, has_price_filter, parse_codes, price_sites, price_summary, sort_prices, text
-import product_purchase_price as purchase
+import product_catalog_price as pricing
 from product_catalog_filters import Filters
 from product_catalog_tasks import LatestRead, manager
 from runtime_support import Cancelled, checkpoint
@@ -26,7 +26,7 @@ GROUPS = (('', '全部商品'), ('必卖', '必卖商品'), ('动态新品', '�
 COLUMNS = (('name', '商品名称', 270), ('sku','商品编码',119), ('coverage','目录来源',90),
            ('unit','库存单位',82), ('category','原始类目',102), ('tags','各仓标签',138),
            ('barcode','商品条码',140), ('model','模型分类',90), ('issue','资料检查',105),
-           ('hb_price','河北采购价',123), ('sd_price','山东采购价',123), ('price_hits','采购价命中',150))
+           ('hb_price','河北基本售价',123), ('sd_price','山东基本售价',123), ('price_hits','售价命中',150))
 PRICE_FIELDS = ('name','sku','unit','hb_price','sd_price','price_hits','category')
 PICK_PRICE_FIELDS = ('name','sku','hb_price','sd_price')
 CHECK = ('check','选',33)
@@ -50,7 +50,7 @@ def short_date(date):
 
 
 def warehouse_prices(product):
-    return tuple(product.sites[w].purchase.caption if product and w in product.sites else '无仓资料'
+    return tuple(product.sites[w].sale_price.caption if product and w in product.sites else '无仓资料'
                  for w in WAREHOUSES)
 
 
@@ -94,8 +94,8 @@ def detail(product, catalog):
             (warehouse, f"{value(original.get('商品状态'))} · {revision[:8]}"),
             ('原始类目 / 模型分类', joined(site.category) + ' / ' + str(value(site.model))),
             ('仓条码 / 仓单位', joined(site.barcodes) + ' / ' + str(value(site.unit))),
-            ('采购价（库存单位）', site.purchase.caption), ('采购价依据', site.purchase.source),
-            ('采购价版本', revision or '未留存版本'), ('基本售价', value(original.get('基本售价'))),
+            ('基本售价', site.sale_price.caption), ('基本售价依据', site.sale_price.source),
+            ('基本售价版本', revision or '未留存版本'),
             ('最小出库量 / 装箱', f"{value(site.outbound)} / {value(site.box)}"),
             ('商品规格', value(original.get('颜色及规格') or original.get('商品规格'))),
             ('整箱／拆零属性', value(site.packing)), ('原始标签', labels(site)),
@@ -268,13 +268,13 @@ class Browser(QWidget):
                            panel_thresholds=(1220,1070) if picker else (1030,1260),
                            selection_actions=[('勾选本页', self.check_page), ('勾选筛选结果', self.check_all),
                                               ('清空选择', self.clear_checked)],
-                           field_views={'常用':primary_fields,'采购价与匹配仓':('name','sku','hb_price','sd_price','price_hits'),
+                           field_views={'常用':primary_fields,'基本售价与匹配仓':('name','sku','hb_price','sd_price','price_hits'),
                                         '原始类目与标签': ('name','sku','coverage','unit','category','tags'),
                                         '资料核对':tuple(col[0] for col in COLUMNS)})
         if 'fields' not in self.board.pref:
             self.board.set_fields(primary_fields,save=False)
         elif not {'hb_price','sd_price'}.intersection(self.board.visible_fields):
-            self.board.toolbar.insertWidget(1,button('查看采购价列',lambda:self.board.set_fields(primary_fields)))
+            self.board.toolbar.insertWidget(1,button('查看基本售价列',lambda:self.board.set_fields(primary_fields)))
         self.board.grouped.connect(self.queue)
         self.board.focused.connect(self.focus)
         self.board.table.doubleClicked.connect(self.activate)
@@ -383,7 +383,7 @@ class Browser(QWidget):
         for sku in self.choice_specs.keys() - self.checked:
             del self.choice_specs[sku]
         spec = self.spec
-        if not self.query_pending and spec and spec.price_scope == purchase.ACTUAL and has_price_filter(spec):
+        if not self.query_pending and spec and spec.price_scope == pricing.ACTUAL and has_price_filter(spec):
             for sku in new_keys & self.in_scope:
                 self.choice_specs[sku] = spec
 

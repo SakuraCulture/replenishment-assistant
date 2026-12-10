@@ -10,7 +10,7 @@ from daily_desk import Brief, row
 from preissue import decimal
 from product_catalog_ui import Browser, Pager, summary_row
 from ui_controls import button, label
-import product_purchase_price as purchase
+import product_catalog_price as pricing
 
 
 class EditableRows(SelectionModel):
@@ -215,7 +215,7 @@ class Picker(QDialog):
         else:
             checked = self.browser.checked
             resolving_actual = (self.browser.query_pending and
-                                self.browser.filters.price_scope.currentData()==purchase.ACTUAL)
+                                self.browser.filters.price_scope.currentData()==pricing.ACTUAL)
             self.choose.setEnabled(bool(checked or self.allow_empty) and not self.browser.filters.price_error and not resolving_actual)
             self.note.update_text(f'已选 {len(checked):,} 款 · 筛选外 {len(checked - self.browser.in_scope):,} 款')
 

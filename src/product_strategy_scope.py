@@ -13,7 +13,7 @@ from product_catalog_picker import EditableRows, Picker, configure_edits
 from product_catalog_tasks import LatestRead
 from product_catalog_ui import Pager, summary_row, warehouse_prices
 from product_strategy_editor import Effective, STORE_FILTERS, StorePicker, time_text
-from product_purchase_price import valuation
+from product_catalog_price import valuation
 from product_strategies import active_max, active_range, grouped, has_bounds, nature, pair_version, range_text, status
 from ui_controls import button, label
 
@@ -27,7 +27,7 @@ COLUMNS = (('check','选',34), ('name','商品名称',221), ('code','编码',120
            ('specified','原指定下限',94), ('effective','有效下限／上限',116), ('new','调整后下限',91),
            ('new_maximum','调整后上限',91), ('period','有效期',153), ('state','策略状态',85),
            ('issue','执行资料',112), ('specified_maximum','原指定上限',94), ('nature','限制类型',116),
-           ('hb_price','河北采购价',126),('sd_price','山东采购价',126),('quote_hit','采购价命中',145))
+           ('hb_price','河北基本售价',126),('sd_price','山东基本售价',126),('quote_hit','售价命中',145))
 NEW_AMOUNT, NEW_MAXIMUM = 6, 7
 
 
@@ -125,7 +125,7 @@ class ScopeView(QWidget):
                            '门店商品策略清单' if by_store else '商品门店策略清单', columns, GROUPS,
                            details=True,model_factory=EditableRows,panel_thresholds=(1030,1310),
                            field_views={'库存配置':('name','unit','effective','new','new_maximum','state'),
-                                        '分仓采购价':('name','unit','hb_price','sd_price','quote_hit','issue')},
+                                        '分仓基本售价':('name','unit','hb_price','sd_price','quote_hit','issue')},
                            selection_actions=[
                              ('勾选本页', lambda: self.check(self.pages.subset(self.in_filter))),
                              ('勾选筛选结果', lambda: self.check(self.in_filter)), ('清空选择',self.clear_check)])
@@ -465,8 +465,8 @@ class ScopeView(QWidget):
         fields.extend((('有效下限／上限', range_text(*bounds)), ('限制类型', nature(*bounds))))
         if item:
             for warehouse,site in item.sites.items():
-                low,high = valuation(bounds,site.purchase)
-                fields.extend(((warehouse+'采购价',site.purchase.caption),(warehouse+'目标货值',low+' ／ '+high)))
+                low,high = valuation(bounds,site.sale_price)
+                fields.extend(((warehouse+'基本售价',site.sale_price.caption),(warehouse+'目标货值',low+' ／ '+high)))
         if entry:
             fields.extend((('原指定下限／上限',range_text(entry.get('minimum'),entry.get('maximum'))),
                            ('有效期',period(entry)),('经营原因',entry['reason']),
