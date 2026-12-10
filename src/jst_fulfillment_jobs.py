@@ -146,13 +146,23 @@ def due_payment_locks(path, *, now=None, limit=10, online=None):
 
 
 def originals_for_scope(path, heads):
+    """Resolve selected warehouse revisions before queuing original payment reads."""
+    from payment_evidence import same_head
+    from purchases import validate_head
+
     with closing(wr.read_connection(path, timeout=.15)) as db:
         db.execute('BEGIN')
         keys = []
         for head in heads:
-            row = db.execute('SELECT online FROM jst_auto_orders WHERE oid=? AND warehouse=? AND internal IS NOT NULL',
-                             (head['oid'], head['warehouse'])).fetchone() if orders.exists(db) else None
-            if row is None:
+            original = orders.read_warehouse_order(db, head)
+            if not original or not original['internal']:
                 raise ValueError(head['number'] + ' 尚未绑定聚水潭内部订单号')
-            keys.append(row[0])
-        return keys
+            source = original['payload']['head']
+            if (not same_head(head, source) or generations.active(db, source) != original['gid']
+                    or head.get('gid', original['gid']) != original['gid']):
+                raise wr.Conflict(head['number'] + ' 的签发或分配已变化，请刷新后核对原仓单')
+            validate_head(db, source)
+            if original['stage'] == 'CANCELLED':
+                raise ValueError(head['number'] + ' 原单已取消，请从原单与付款重核处理')
+            keys.append(original['online'])
+        return list(dict.fromkeys(keys))

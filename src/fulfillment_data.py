@@ -15,7 +15,8 @@ GROUPS = {
     'operations': (('pending', '待运营签发'), ('done', '已运营签发'),
                    ('changes', '存在运营调整'), ('recheck', '资料待核'), ('all', '本环节全部')),
     'payment': (('pending', '全部待办'), ('payment_check', '待付款资料核对'), ('confirmation', '待付款确认'),
-                ('purchase', '待采购生成'), ('purchase_review', '采购待复核'), ('unbound', '平台结果待确认'),
+                ('original_hold', '原单与付款重核'), ('purchase', '待采购生成'),
+                ('purchase_review', '采购待复核'), ('unbound', '平台结果待确认'),
                 ('preview', '可生成采购预览'), ('generation', '待生成导入单'), ('all', '本环节全部')),
     'receipt': (('pending', '全部待办'), ('missing', '尚未收货'), ('partial', '部分收货'),
                 ('changes', '收货差异待核'), ('done', '已收齐'), ('recheck', '待重新核对'), ('all', '本环节全部')),
@@ -238,6 +239,8 @@ def display_group(row, stage, group, today=None):
         return following in ('payment', 'jst_generate') and not row.get('gid') and not tracking.get('jst_numbers') and not row.get('present', {}).get('payment')
     if group == 'payment_check':
         return following in ('payment', 'jst_payment') and not row.get('health', {}).get('payment') and bool(row.get('gid') or tracking.get('jst_numbers') or row.get('present', {}).get('payment'))
+    if group == 'original_hold':
+        return bool(row.get('cancelled_payment_hold'))
     if group == 'confirmation':
         from lifecycle_rules import JST_ORDER
         return following == 'payment' and row.get('health', {}).get(JST_ORDER) and not row.get('health', {}).get('payment')

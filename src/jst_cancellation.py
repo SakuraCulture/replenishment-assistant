@@ -114,7 +114,7 @@ def payment_state(db, head, payment):
         return '', None
     online = case['online']
     if case.get('legacy'):
-        return PAYMENT_REVIEW+'。请在聚水潭自动下单任务重新核对原单。', None
+        return '历史记录提示原单取消，付款待重新核对。请按原平台单号核实状态。', None
     execution = case['successor'] or online
     review = latest_review(db, online)
     if review and review['revision'] == head['revision'] and review['execution_online'] == execution:
