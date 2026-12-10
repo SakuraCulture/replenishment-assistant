@@ -64,8 +64,12 @@ class Preparation:
         ])
         main.addLayout(row(label('门店补货资料', 'consoleHeading'), None, tools))
         self.add_button = button('添加补货文件', h.sales.choose)
+        self.replace_button = button('替换所选资料', self.replace_selected)
+        self.replace_button.setEnabled(False)
         main.addLayout(row(h.aoxiang_fetch_btn, self.add_button, self.filters, None))
-        main.addWidget(self.search)
+        search = row(self.search, self.replace_button)
+        search.setStretch(0, 1)
+        main.addLayout(search)
         main.addWidget(self.grid, 1)
         main.addWidget(self.range)
         self.guidance = Brief()
@@ -112,6 +116,32 @@ class Preparation:
     def refresh_range(self, *_):
         selected = self.grid.selectionModel().selectedRows()
         self.range.update_text(f'显示 {self.grid.proxy.rowCount()} 项 · 已选 {len(selected)} 项')
+        self.replace_button.setEnabled(bool(self.selected_sources()) and not self.host.worker
+                                       and not self.host.input_dirty and not self.host.readonly)
+
+    def selected_sources(self):
+        return set(path for row in self.grid.selectionModel().selectedRows()
+                   for path in self.records.get(self.grid.key(row), {}).get('paths', ()))
+
+    def replace_selected(self):
+        from PySide6.QtWidgets import QFileDialog
+        paths = self.selected_sources()
+        if not paths:
+            return
+        prior = self.host.loaded['intake']['files']
+        owners = {code for f in prior if f['path'] in paths for code in f.get('verified_stores', ())}
+        if not owners:
+            self.host.status.setText('请在清单中选择门店资料已识别的记录。')
+            return
+        names = '、'.join(self.host.loaded['stores'][code] for code in sorted(owners))
+        shared = set(self.grid.key(index) for index in self.grid.selectionModel().selectedRows()) != owners
+        if shared:
+            from interaction_ui import confirm
+            if not confirm(self.host, '核对共用源文件范围', f'这些原件包含 {len(owners)} 家门店。替换后将核对同一批门店的新版资料。\n{names}'):
+                return
+        chosen, _ = QFileDialog.getOpenFileNames(self.host, '选择替换资料', '', 'Excel (*.xlsx)')
+        if chosen:
+            self.host.production.replace_sources(paths, chosen)
 
     def selected_details(self):
         from interaction_ui import show_rows
@@ -235,3 +265,4 @@ class Preparation:
                         f'{len(errors)} 份失败 · {unknown} 份待识别 · 冲突 {unresolved} 组 · 去重 {duplicates} 行')
         self.controls.refresh(loaded, plan, planned)
         h.production.refresh(self.calculate, self.ready_only, self.guidance)
+        self.refresh_range()

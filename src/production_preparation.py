@@ -1,7 +1,9 @@
 """Follow the operator's selected daily scope through check, calculation and review."""
 from collections import defaultdict
 
-from PySide6.QtCore import QTimer
+from pathlib import Path
+
+from PySide6.QtCore import QSignalBlocker, QTimer
 
 from ui_tasks import BatchWorker
 
@@ -25,6 +27,7 @@ class PreparationFlow:
         self.calculate_after_check = False
         self.continue_to_review = False
         self.fetch_attempted = False
+        self.replacement_pending = False
         self.acquisition_issues = {}
 
     def record_acquisition(self, manifest):
@@ -102,6 +105,67 @@ class PreparationFlow:
         if h.results:
             h.refresh_tables()
 
+    def replace_sources(self, sources, replacements):
+        import batch_service
+        h = self.host
+        if not h.loaded or h.input_dirty or h.worker or h.readonly or h.closing:
+            return
+        existing = list(h.sales.paths)
+        sources = set(sources)
+        replacements = list(dict.fromkeys(str(Path(path).resolve()) for path in replacements))
+        if not sources or not replacements or not sources <= set(existing):
+            return
+        if set(replacements).intersection(set(existing) - sources):
+            h.status.setText('所选新文件已用于其他门店资料，请先核对文件范围。')
+            return
+        prior = h.loaded['intake']
+        owned = {code for f in prior['files'] if f['path'] in sources
+                 for code in f.get('verified_stores', ())}
+        if not owned:
+            h.status.setText('所选资料尚未确认门店身份，请先检查原文件。')
+            return
+        paths = list(existing)
+        index = min(paths.index(path) for path in sources)
+        paths = [path for path in paths if path not in sources]
+        paths[index:index] = replacements
+        products = h.products.path if h.master_legacy.isChecked() else h.catalog_repository
+        self.capture()
+        self.auto_check = h.pages.currentIndex() == 0
+        h.auto_check.stop()
+
+        def accepted(loaded):
+            untouched = set(existing) - sources
+            for source in untouched:
+                if prior['hashes'].get(source) != loaded['intake']['hashes'].get(source):
+                    h.status.setText('其他原文件也发生变化。请重新检查，它们尚未纳入本次替换。')
+                    self.before_check = None
+                    return
+            if (h.loaded.get('warehouse_catalog_versions') != loaded.get('warehouse_catalog_versions')
+                    or h.loaded.get('catalogs') != loaded.get('catalogs')):
+                h.status.setText('当前仓资料版本也发生变化。请先核对本批采用的仓资料。')
+                self.before_check = None
+                return
+            files = [f for f in loaded['intake']['files'] if f['path'] in replacements]
+            identified = {code for f in files for code in f.get('verified_stores', ())}
+            if (len(files) != len(replacements) or any(f['error'] for f in files)
+                    or identified != owned):
+                h.status.setText('门店范围或文件校验未通过，已保留本批原资料。请核对原文件与新版的门店范围。')
+                self.before_check = None
+                return
+            previous_source = {f['path']: f['source'] for f in prior['files'] if f.get('source')}
+            for f in loaded['intake']['files']:
+                if f['path'] not in replacements and f['path'] in previous_source:
+                    f['source'] = previous_source[f['path']]
+            with QSignalBlocker(h.sales):
+                h.sales.paths = paths
+                h.sales.refresh()
+            self.replacement_pending = True
+            h.loaded_ok(loaded)
+            changed = sum(h.states[s]['state'] != '已完成' for s in owned)
+            h.status.setText(f'已检查替换资料 · {changed} 家待处理，原版本可在资料历史查看。')
+
+        h.job(batch_service.load, (paths, products), accepted)
+
     def has_catalog(self):
         h = self.host
         return bool(h.products.path if h.master_legacy.isChecked() else h.catalogs)
@@ -148,6 +212,8 @@ class PreparationFlow:
         if ready:
             h.start_calculation(ready)
             self.continue_to_review = isinstance(h.worker, BatchWorker)
+            if self.continue_to_review:
+                self.replacement_pending = False
             if self.continue_to_review and reasons:
                 h.status.setText(f'{len(ready)} 家已进入计算 · {len(reasons)} 家待处理，详见门店与参数。')
         elif any(h.states.get(code, {}).get('state') == '已完成' for code in self.work_scope()):
@@ -207,6 +273,8 @@ class PreparationFlow:
             note = f'{len(ready)} 家可计算' + (f' · {len(reasons)} 家待处理' if reasons else '')
             if self.missing_plan_codes():
                 label = '补齐资料并计算'
+            elif self.replacement_pending and ready:
+                label = '更新并重算'
             elif not ready and any(h.states.get(code, {}).get('state') == '已完成' for code in self.work_scope()):
                 label = '核对已完成结果'
             if reasons:
