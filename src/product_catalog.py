@@ -119,6 +119,7 @@ class Query:
     price_state: str = ''
     price_high_open: bool = False
     price_order: str = ''
+    price_basis: str = 'sale'
     box: tuple = (None, None)
     unit: str = ''
     outbound: tuple = (None, None)
@@ -307,10 +308,11 @@ def price_sites(item, spec, *, actual=None, require_match=True):
         site = item.sites.get(warehouse)
         if site is None or spec.warehouse in WAREHOUSES and warehouse!=spec.warehouse:
             continue
+        price = site.purchase if spec.price_basis == 'purchase' else site.sale_price
         if require_match and (not matches_warehouse(site,spec) or
-                not pricing.matches(site.sale_price,spec.price,spec.price_state,spec.price_high_open)):
+                not pricing.matches(price,spec.price,spec.price_state,spec.price_high_open)):
             continue
-        sites.append((warehouse,site.sale_price))
+        sites.append((warehouse,price))
     if require_match and spec.price_scope == pricing.BOTH and (
             len(sites)!=len(WAREHOUSES) or any(price.amount is None for _,price in sites)):
         return ()

@@ -22,8 +22,9 @@ def next_wave(db, plan):
 
 
 def current_bodies(db):
-    return [plans.read(db, key, version) for key, _, version in
-            sorted(plans.plan_headers(db, 'policy'))]
+    bodies = (plans.read(db, key, version) for key, _, version in
+              sorted(plans.plan_headers(db, 'policy')))
+    return [body for body in bodies if plans.execution_state(body) == '执行中']
 
 
 def preview(path, manager, plan, selection=None, *, expected=None, wave=None, channel='手动',
@@ -32,6 +33,7 @@ def preview(path, manager, plan, selection=None, *, expected=None, wave=None, ch
     with plans.connection(path) as db:
         plans.require_active(db, plan)
         body = plans.read(db, plan)
+        plans.require_executable(body)
         if body.get('execution')=='daily':raise ValueError('此政策随日常补货执行')
         following = next_wave(db, plan)
         if expected is not None and body['version'] != expected or wave is not None and wave != following:

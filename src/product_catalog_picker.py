@@ -83,7 +83,7 @@ def configure_edits(board, *columns):
 
 class Picker(QDialog):
     def __init__(self, parent, host, *, single=False, current=None, quantities=None, store=None,
-                 preselected=(), actual_prices=False, choice_specs=None, allow_empty=False):
+                 preselected=(), actual_prices=False, choice_specs=None, allow_empty=False, price_basis='sale'):
         super().__init__(parent)
         self.setWindowTitle('选择商品')
         self.setObjectName('sharedProductPicker')
@@ -95,7 +95,8 @@ class Picker(QDialog):
         self.result_values = None
         self.result_specs = {}
         layout = QVBoxLayout(self)
-        self.browser = Browser(host, self, picker=True, single=single, store=store, actual_prices=actual_prices)
+        self.browser = Browser(host, self, picker=True, single=single, store=store, actual_prices=actual_prices,
+                               price_basis=price_basis)
         self.browser.choice_specs.update(choice_specs or {})
         heading(layout, '选择商品', (button('核对单位／条码', self.browser.observations),
                                    button('查看完整资料', self.browser.details)))

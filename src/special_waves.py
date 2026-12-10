@@ -332,6 +332,7 @@ def preview(path,plan,*,limit=800,selection=None,advice=None,expected=None,wave=
     with plans.connection(path) as db:
         plans.require_active(db,plan)
         body=plans.read(db,plan)
+        plans.require_executable(body)
         if expected is not None and body['version']!=expected:
             raise wr.Conflict('政策版本已变更，请重新选择')
         view,_=prepare(db,path,body,limit=limit,selection=selection,advice=advice)
@@ -387,6 +388,7 @@ def claim(path,previewed,*,before_commit=None):
                 return json.loads(old[1])['orders']
             plans.require_active(db,original['plan'])
             body=plans.read(db,original['plan'])
+            plans.require_executable(body)
             if body.get('execution')=='daily':raise ValueError('已并入日常，不能重复下单')
             if not plans.enabled(db,body['kind']):
                 raise ValueError('当前仅开放预览，须先启用该专项执行')
@@ -430,9 +432,15 @@ def claim(path,previewed,*,before_commit=None):
                                   (body['plan'],view['wave'])).fetchone()
                 if ticket:
                     scheduled=wr.loads(ticket[0])['view']
-                    if scheduled['version']==view['version'] and scheduled.get('selection')==view.get('selection'):
+                    from special_schedule import review_scope
+                    try:
+                        old_scope=review_scope(body,scheduled)
+                    except ValueError:
+                        old_scope=[]
+                    if old_scope==view.get('selection'):
                         db.execute("UPDATE special_tickets SET state='已处理',message=? WHERE plan=? AND wave=?",
-                                   ('已人工核对差额并确认 '+str(len(orders))+' 张仓单',body['plan'],view['wave']))
+                                   (f'原安排 V{scheduled["version"]:03d} · 复核后采用 V{view["version"]:03d} · '
+                                    f'{len(orders)} 张仓单',body['plan'],view['wave']))
             if before_commit:
                 before_commit()
             return orders

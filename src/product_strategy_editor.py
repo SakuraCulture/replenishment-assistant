@@ -133,7 +133,7 @@ STORE_FILTERS = (('province','全部省份'),('city','全部城市'),('district'
 
 
 class StorePicker(QDialog):
-    def __init__(self, parent, stores, *, preselected=(), plans=(), configured=()):
+    def __init__(self, parent, stores, *, preselected=(), plans=(), configured=None):
         super().__init__(parent)
         self.setWindowTitle('选择门店')
         self.result_values = ()
@@ -152,8 +152,10 @@ class StorePicker(QDialog):
             fields[field] = combo(((title,''), *((value,value) for value in values)))
             fields[field].setMinimumContentsLength(6)
             filters.addWidget(fields[field],1)
-        groups = [('全部分组',None),('已配置商品策略',frozenset(configured)),
-                  ('未配置商品策略',frozenset(stores)-frozenset(configured))]
+        groups = [('全部分组',None)]
+        if configured is not None:
+            groups.extend((('已配置商品策略',frozenset(configured)),
+                           ('未配置商品策略',frozenset(stores)-frozenset(configured))))
         groups.extend((p['name'],frozenset(item['code'] for item in p['stores'])) for p in plans)
         membership = combo(groups)
         membership.setMinimumContentsLength(9)

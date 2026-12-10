@@ -50,8 +50,9 @@ def short_date(date):
     return date.replace('T',' ')[5:16] if date else '未留存时间'
 
 
-def warehouse_prices(product):
-    return tuple(product.sites[w].sale_price.caption if product and w in product.sites else '无仓资料'
+def warehouse_prices(product, *, purchase=False):
+    return tuple((product.sites[w].purchase if purchase else product.sites[w].sale_price).caption
+                 if product and w in product.sites else '无仓资料'
                  for w in WAREHOUSES)
 
 
@@ -64,7 +65,7 @@ def display(product, spec=None):
             joined((' › '.join(filter(None, site.category)) for site in sites.values())),
             joined((f'{wh[:2]} · {labels(site)}' for wh, site in sites.items())),
             joined(product.barcodes), joined(site.model for site in sites.values()), states,
-            *warehouse_prices(product),
+            *warehouse_prices(product, purchase=spec is not None and spec.price_basis == 'purchase'),
             price_summary(price_sites(product,spec),lack='—') if spec and has_price_filter(spec) else '—')
 
 
@@ -232,7 +233,8 @@ class Browser(QWidget):
     added = Signal(object)
     focused = Signal(str)
 
-    def __init__(self, host, parent=None, *, picker=False, single=False, store=None, actual_prices=False):
+    def __init__(self, host, parent=None, *, picker=False, single=False, store=None, actual_prices=False,
+                 price_basis='sale'):
         super().__init__(parent)
         self.host, self.manager = host, manager(host)
         self.picker, self.single, self.store = picker, single, store
@@ -255,7 +257,7 @@ class Browser(QWidget):
         main.setContentsMargins(0, 0, 0, 0)
         self.publications = Publications(self.manager, self)
         main.addWidget(self.publications)
-        self.filters = Filters(self, actual_prices=actual_prices)
+        self.filters = Filters(self, actual_prices=actual_prices, price_basis=price_basis)
         if store:
             self.filters.attribute.setToolTip('策略状态按当前门店、当前业务日期的有效策略判断')
         else:
@@ -263,19 +265,25 @@ class Browser(QWidget):
         main.addWidget(self.filters)
         self.filters.changed.connect(self.queue)
         primary_fields = PICK_PRICE_FIELDS if picker else PRICE_FIELDS
+        price_title = self.filters.price_title
+        columns = COLUMNS
+        if price_basis == 'purchase':
+            columns = tuple((key, title.replace('基本售价', '采购价').replace('售价命中', '采购价命中'), width)
+                            for key, title, width in COLUMNS)
+            primary_fields = (*primary_fields, 'price_hits')
         self.board = Board(self, 'productSelector' if picker else 'productCatalog', '商品清单',
-                           (CHECK, *COLUMNS) if picker and not single else COLUMNS, GROUPS,
+                           (CHECK, *columns) if picker and not single else columns, GROUPS,
                            selectable=picker and not single, details=not picker or single,
                            panel_thresholds=(1220,1070) if picker else (1030,1260),
                            selection_actions=[('勾选本页', self.check_page), ('勾选筛选结果', self.check_all),
                                               ('清空选择', self.clear_checked)],
-                           field_views={'常用':primary_fields,'基本售价与匹配仓':('name','sku','hb_price','sd_price','price_hits'),
+                           field_views={'常用':primary_fields,price_title+'与匹配仓':('name','sku','hb_price','sd_price','price_hits'),
                                         '原始类目与标签': ('name','sku','coverage','unit','category','tags'),
                                         '资料核对':tuple(col[0] for col in COLUMNS)})
         if 'fields' not in self.board.pref:
             self.board.set_fields(primary_fields,save=False)
         elif not {'hb_price','sd_price'}.intersection(self.board.visible_fields):
-            self.board.toolbar.insertWidget(1,button('查看基本售价列',lambda:self.board.set_fields(primary_fields)))
+            self.board.toolbar.insertWidget(1,button('查看'+price_title+'列',lambda:self.board.set_fields(primary_fields)))
         self.board.grouped.connect(self.queue)
         self.board.focused.connect(self.focus)
         self.board.table.doubleClicked.connect(self.activate)

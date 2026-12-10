@@ -223,6 +223,7 @@ class Picker(QWidget):
 class PolicyEditor(QDialog):
     STEPS = ('定目标', '选门店', '选商品', '配置执行', '核对发布')
     PRODUCT_PICKER = Picker
+    allow_warehouse_revision = False
 
     def __init__(self, parent, catalog, original=None):
         super().__init__(parent)
@@ -576,9 +577,11 @@ class PolicyEditor(QDialog):
                 try:
                     warehouse, item = self.catalog.supply(row['store'], row['sku'], row.get('warehouse'))
                     previous = self.details.get((row['store'], row['sku']), {})
-                    if 'id' in previous and warehouse != previous['warehouse']:
+                    if ('id' in previous and warehouse != previous['warehouse'] and
+                            not self.allow_warehouse_revision):
                         raise ValueError('本行已发布，须保留原供货仓')
-                    if mode==plans.LINE_PLAN and 'id' in previous and bool(previous['auto_warehouse'])!= (not row.get('warehouse')):
+                    if (mode==plans.LINE_PLAN and 'id' in previous and not self.allow_warehouse_revision
+                            and bool(previous['auto_warehouse']) != (not row.get('warehouse'))):
                         raise ValueError('已发布行须保留原供货方式。随日常的行请留空，指定仓的行请填原仓')
                     if not daily and item.get('商品单位') and item['商品单位'] != row['unit']:
                         raise ValueError('库存单位与供货仓档案不一致')
@@ -617,6 +620,8 @@ class PolicyEditor(QDialog):
                 clean = {k: v for k, v in row.items() if k not in ('conflict','duplicate','error')}
                 if 'id' in previous:
                     clean = {**previous, **clean}
+                    if self.allow_warehouse_revision:
+                        clean = self.catalog.target(dict(clean, warehouse=row.get('warehouse')), {}, daily=True)
                 self.line_edits.pop((key,mode), None)
                 clean['source_file'] = source
                 self.details[key] = clean

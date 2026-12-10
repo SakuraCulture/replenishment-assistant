@@ -168,7 +168,7 @@ def row_widget(*items):
 class Filters(QWidget):
     changed = Signal()
 
-    def __init__(self, parent=None, *, compact=False, actual_prices=False):
+    def __init__(self, parent=None, *, compact=False, actual_prices=False, price_basis='sale'):
         super().__init__(parent)
         self.data = None
         self.batch = None
@@ -176,6 +176,9 @@ class Filters(QWidget):
         self.advanced_values = {}
         self.custom_price = (None,None)
         self.price_error = ''
+        self.price_basis = price_basis
+        self.price_title = '采购价' if price_basis == 'purchase' else '基本售价'
+        title = self.price_title
         body = QVBoxLayout(self)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(4)
@@ -197,19 +200,19 @@ class Filters(QWidget):
         else:
             body.addLayout(row(self.search, self.exact, self.category, self.tags_button,
                                self.coverage, self.attribute, self.extra, self.reset_button))
-        self.price_range = combo((('全部基本售价',''),('自定义区间','custom'),
+        self.price_range = combo((('全部'+title,''),('自定义区间','custom'),
                             *((title,f'band{index}') for index,(title,_,_) in enumerate(pricing.RANGES)),
-                            ('基本售价缺失','missing'),('基本售价待核','pending')))
+                            (title+'缺失','missing'),(title+'待核','pending')))
         self.price_range.setObjectName('catalogBasicSalePriceRange')
         self.price_range.setMinimumContentsLength(9)
-        self.price_scope = combo((('任一仓基本售价',pricing.ANY), *((w+'基本售价',w) for w in WAREHOUSES),
-                                  ('两仓售价均命中',pricing.BOTH),
+        self.price_scope = combo((('任一仓'+title,pricing.ANY), *((w+title,w) for w in WAREHOUSES),
+                                  ('两仓价格均命中',pricing.BOTH),
                                   *((('本批实际供货仓',pricing.ACTUAL),) if actual_prices else ())))
         self.price_scope.setObjectName('catalogBasicSalePriceWarehouse')
         self.price_scope.setMinimumContentsLength(10)
-        self.price_order = combo((('默认排序',''),('基本售价升序','asc'),('基本售价降序','desc')))
+        self.price_order = combo((('默认排序',''),(title+'升序','asc'),(title+'降序','desc')))
         self.price_order.setMinimumContentsLength(8)
-        self.price_order.setToolTip('任一仓或双仓价格排序取命中仓中最低的有效基本售价，待核及缺价列在最后。')
+        self.price_order.setToolTip(f'任一仓或双仓价格排序取命中仓中最低的有效{title}，待核及缺价列在最后。')
         self.price_edits = QLineEdit(),QLineEdit()
         for value,placeholder in zip(self.price_edits,('最低价','最高价')):
             value.setPlaceholderText(placeholder)
@@ -218,8 +221,9 @@ class Filters(QWidget):
         low,high = self.price_edits
         self.price_to = label('至')
         self.price_units = label('元')
-        price_label = label('基本售价')
-        price_label.setToolTip('读取各供货仓商品资料中给门店的基本售价。')
+        price_label = label(title)
+        price_label.setToolTip('读取可核验的库存单位采购价。' if price_basis == 'purchase'
+                               else '读取各供货仓商品资料中给门店的基本售价。')
         body.addLayout(row(price_label,self.price_range,self.price_scope,self.price_order,None,
                            low,self.price_to,high,self.price_units))
         self.price_hint = Brief()
@@ -265,9 +269,9 @@ class Filters(QWidget):
             try:
                 bounds = tuple(pricing.number(edit.text()) if edit.text().strip() else None for edit in self.price_edits)
                 if any(value is None and edit.text().strip() for value,edit in zip(bounds,self.price_edits)):
-                    raise ValueError('请填写非负基本售价。')
+                    raise ValueError(f'请填写非负{self.price_title}。')
                 if all(v is not None for v in bounds) and bounds[0]>bounds[1]:
-                    raise ValueError('最低售价须小于或等于最高售价。')
+                    raise ValueError('最低价格须小于或等于最高价格。')
                 self.custom_price = bounds
             except ValueError as exc:
                 self.price_error = str(exc)
@@ -289,7 +293,8 @@ class Filters(QWidget):
     def query(self):
         return Query(search=self.search.text(), exact=self.exact.isChecked(), category=tuple(self.category.currentData() or ()),
                      coverage=self.coverage.currentData() or '', attribute=self.attribute.currentData() or '',
-                     batch=self.batch, price_order=self.price_order.currentData(), **self.price_query(),
+                     batch=self.batch, price_order=self.price_order.currentData(), price_basis=self.price_basis,
+                     **self.price_query(),
                      **self.tag_values, **self.advanced_values)
 
     def set_batch(self, codes):

@@ -18,6 +18,8 @@ LINE_PLAN = '逐店逐款'
 LINE_KINDS = {'新增数量':'increment', '持有下限':'holding', '额外新增':'extra'}
 SCOPES = ('store', 'warehouse', 'account', 'shop', 'merchant', 'supplier', 'currency', 'settlement')
 POLICY_DELETION = '政策删除'
+POLICY_DRAFT = '政策编辑草稿'
+POLICY_STATES = ('执行中', '已暂停', '已终止')
 
 
 class PolicyDeleted(wr.Conflict):
@@ -120,6 +122,16 @@ def is_deleted(db, plan):
 def require_active(db, plan):
     if is_deleted(db, plan):
         raise PolicyDeleted('该政策已删除，可在「查看已删除政策」中核对原单据')
+
+
+def execution_state(body):
+    return body.get('execution_state', POLICY_STATES[0])
+
+
+def require_executable(body):
+    state = execution_state(body)
+    if state != POLICY_STATES[0]:
+        raise ValueError(f'政策{state}，可继续核对已生成的原仓单')
 
 
 def delete_policy(path, plan, version, actor, *, progress=None, cancel=None):
@@ -263,6 +275,13 @@ def normalize(raw):
         if total>number(raw['quota'],'总配额'):
             raise ValueError('超出政策总配额 '+text(total-number(raw['quota'],'总配额'))+' 件')
     extra = {}
+    state = execution_state(raw)
+    if state not in POLICY_STATES or state != POLICY_STATES[0] and kind != 'policy':
+        raise ValueError('政策执行状态无效')
+    if state == '已终止' and any(Decimal(line['target']) for line in lines):
+        raise ValueError('终止政策须将剩余目标全部取消')
+    if state != POLICY_STATES[0]:
+        extra['execution_state'] = state
     if mode==LINE_PLAN:
         extra['policy_editor']=True
     elif kind == 'policy' and raw.get('policy_editor'):
@@ -270,7 +289,7 @@ def normalize(raw):
         clock = time.fromisoformat(raw.get('observation_time', '09:00'))
         if clock.tzinfo or clock.second or clock.microsecond:
             raise ValueError('每日核对时间须使用北京时间小时和分钟')
-        extra = {'policy_editor': True, 'observation_time': clock.isoformat(timespec='minutes')}
+        extra.update(policy_editor=True, observation_time=clock.isoformat(timespec='minutes'))
     if kind=='policy' and raw.get('execution')=='daily':
         positive=[(r['store'],r['sku']) for r in lines if Decimal(r['target'])]
         if len(set(positive))!=len(positive):raise ValueError('同一政策下每店同款只能设置一个目标')
@@ -283,10 +302,10 @@ def normalize(raw):
                 single_purchase=bool(raw.get('single_purchase',True)),sequence=stores)
 
 
-def publish(path,raw,actor,*,plan=None,expected=0,reason='首次发布'):
+def publish(path,raw,actor,*,plan=None,expected=0,reason='首次发布',draft=None):
     body=normalize(raw)
-    required(actor,'批准人')
-    required(reason,'发布或修订依据')
+    actor = required(actor,'批准人')
+    reason = required(reason,'发布或修订依据')
     plan=plan or uuid.uuid4().hex
     with connection(path,True) as db:
         old=db.execute('SELECT kind,version FROM special_plans WHERE plan=?',(plan,)).fetchone()
@@ -300,11 +319,17 @@ def publish(path,raw,actor,*,plan=None,expected=0,reason='首次发布'):
             if previous.get('execution')!=body.get('execution'):
                 if previous.get('execution')=='daily' or db.execute('SELECT 1 FROM special_runs WHERE plan=?',(plan,)).fetchone():
                     raise ValueError('已有执行记录或已纳入日常，请沿原方式处理')
+            if body['kind'] == 'policy' and previous.get('execution') != 'daily':
+                from policy_revision import validate_independent_revision
+                validate_independent_revision(db, previous, body)
             old_lines={r['id']:r for r in previous['lines']}
             revised={r['id']:r for r in body['lines']}
             initial={r['id']:Decimal(r['target']) for r in read(db,plan,1)['lines']}
             if set(old_lines)-{r['id'] for r in body['lines']}:
                 raise ValueError('原行必须保留，免供请以原行数量零并记录批准原因')
+            fixed = ('sku', 'unit', *SCOPES)
+            if body['mode'] == LINE_PLAN:
+                fixed = tuple(key for key in fixed if key != 'warehouse')
             for line in body['lines']:
                 origin=old_lines.get(line['id'])
                 replace=line.get('replaces')
@@ -316,7 +341,9 @@ def publish(path,raw,actor,*,plan=None,expected=0,reason='首次发布'):
                         raise ValueError('换品须指向同店同单位的原行，并保留批准减供的原款')
                     if origin and origin.get('replaces')!=replace:
                         raise ValueError('已发布替代行不能改变对应原行')
-                if origin and any(origin[key]!=line[key] for key in ('store','sku','warehouse','unit',*SCOPES)):
+                # Daily plans route each signed order under its frozen version.
+                # Independent plans bind warehouse/account/packaging to an inventory claim.
+                if origin and any(origin[key]!=line[key] for key in fixed):
                     raise ValueError('替代商品须追加新行并标注替代的原行，原行须保留')
         elif any(r.get('replaces') for r in body['lines']):
             raise ValueError('首次货盘没有已发布的可替代原行，请通过批准修订登记换品')
@@ -325,6 +352,12 @@ def publish(path,raw,actor,*,plan=None,expected=0,reason='首次发布'):
         db.execute('INSERT INTO special_plans VALUES(?,?,?,?) ON CONFLICT(plan) DO UPDATE SET version=excluded.version,title=excluded.title',
                    (plan,body['kind'],version,body['title']))
         db.execute('INSERT INTO special_versions VALUES(?,?,?,?,?,?,?)',(plan,version,now(),actor,reason,digest(body),wr.dumps(body)))
+        if draft is not None:
+            key, sha = draft
+            if key in (plan, uid(POLICY_DRAFT, actor)):
+                old_draft = latest(db, key, POLICY_DRAFT)
+                if old_draft and old_draft['sha'] == sha:
+                    record(db, key, POLICY_DRAFT, {'published': plan, 'version': version}, actor)
     return plan
 
 

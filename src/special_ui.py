@@ -204,8 +204,12 @@ class ClaimWorker(QThread):
 
 
 class Desk(QDialog):
-    def __init__(self,host,kind,*,legacy_policy=False):
-        super().__init__(host)
+    def __init__(self,host,kind,*,legacy_policy=False,embedded=False):
+        super().__init__(host.sections if embedded else host)
+        self.embedded=embedded
+        self.workspace=None
+        if embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
         self.legacy_policy=legacy_policy
         self.host,self.kind,self.path=host,kind,host.work_repository.path
         self.view=None
@@ -217,15 +221,16 @@ class Desk(QDialog):
         self.preview_page=0
         self.setWindowTitle(sp.KINDS[kind]+'工作台')
         from table_readability import fit_window
-        fit_window(self,1170,740)
+        if not embedded:
+            fit_window(self,1170,740)
         layout=QVBoxLayout(self)
         top=QHBoxLayout()
         self.plans=QComboBox()
         self.plans.setMinimumWidth(155 if kind=='policy' else 210)
         self.plans.setAccessibleName('已发布政策' if kind=='policy' else '已发布主单')
         top.addWidget(self.plans)
-        button(top,'新建'+sp.KINDS[kind],lambda:self.edit(False))
-        self.revise_button=button(top,'批准修订',lambda:self.edit(True))
+        self.new_button=button(top,'新建政策' if embedded else '新建'+sp.KINDS[kind],lambda:self.edit(False))
+        self.revise_button=button(top,'修订政策' if embedded else '批准修订',lambda:self.edit(True))
         self.actor=QLineEdit(getpass.getuser())
         self.actor.setMaximumWidth(130)
         self.actor.setAccessibleName('经办人')
@@ -253,7 +258,7 @@ class Desk(QDialog):
             layout.addLayout(imports)
         self.tabs=QTabWidget()
         layout.addWidget(self.tabs,1)
-        page=QWidget()
+        page=self.round_page=QWidget()
         p=QVBoxLayout(page)
         toolbar=QHBoxLayout()
         self.confirm_button=button(toolbar,'门店确认',self.confirm)
@@ -312,7 +317,7 @@ class Desk(QDialog):
             paging.addWidget(self.preview_count)
             p.addLayout(paging)
         self.tabs.addTab(page,'目标与差额' if kind=='policy' else '目标与本轮分配')
-        packet=QWidget()
+        packet=self.packet_page=QWidget()
         p=QVBoxLayout(packet)
         bar=QHBoxLayout()
         button(bar,'聚水潭原任务',self.native_jst)
@@ -330,12 +335,12 @@ class Desk(QDialog):
             flow.addStretch()
             p.addLayout(flow)
         self.orders=table(['轮次','包序','仓单号','供货仓','不同SKU','件数','商品额','线上号','平台原号','原单状态','付款版本']
-                          +(['下一步'] if kind=='policy' else []))
+                          +(['采用版本'] if embedded else [])+(['下一步'] if kind=='policy' else []))
         self.orders.setAccessibleName('本政策轮次和执行仓单')
         if kind=='policy':self.orders.cellDoubleClicked.connect(self.continue_package)
         p.addWidget(self.orders)
         self.tabs.addTab(packet,'轮次与单据' if kind=='policy' else '子单与付款')
-        group=QWidget()
+        group=self.purchase_page=QWidget()
         p=QVBoxLayout(group)
         bar=QHBoxLayout()
         button(bar,'查看组级收货',self.group_status)
@@ -356,6 +361,9 @@ class Desk(QDialog):
         layout.addWidget(self.status)
         self.status.setAccessibleName('当前作业状态')
         self.plans.currentIndexChanged.connect(self.policy_changed)
+        if embedded:
+            from policy_workspace import PolicyWorkspace
+            self.workspace=PolicyWorkspace(self,layout,top,imports)
         self.reload()
         if kind=='policy' and not legacy_policy:
             self.tabs.setCurrentWidget(self.policy_list_page)
@@ -430,6 +438,8 @@ class Desk(QDialog):
                 stats=self.policy_stats[keys[0]]
                 if not overview.includes(stats,self.policy_filter.currentText()):continue
                 title,version,window,mode,status,n,_=row
+                if self.workspace and self.workspace.time_filter.currentIndex() and status!=self.workspace.time_filter.currentText():
+                    continue
                 row=(f'{title} · {version}',*overview.cells(stats),status,n,mode,window.replace('T',' '))
             self.pending_rows.append((keys,row))
         fill(self.policy_list,[row for _,row in self.pending_rows])
@@ -439,6 +449,8 @@ class Desk(QDialog):
         if self.pending_rows:
             self.policy_list.selectRow(index)
         self.update_policy_delete()
+        if self.workspace:
+            self.workspace.overview_state()
 
     def change_policy_history(self, checked):
         if checked:
@@ -508,20 +520,30 @@ class Desk(QDialog):
                 key=keys[0]
             self.preview_search.clear()
             self.plans.setCurrentIndex(self.plans.findData(key))
-            self.tabs.setCurrentIndex(0)
-            self.preview_button.setFocus()
+            self.show_policy_targets()
             return key
 
     def policy_documents(self):
         if not self.open_policy():return
-        if self.round_note.isHidden():self.tabs.setCurrentIndex(1)
+        if self.embedded or self.round_note.isHidden():self.tabs.setCurrentWidget(self.packet_page)
         else:self.preview()
+
+    def show_policy_targets(self):
+        self.tabs.setCurrentWidget(self.workspace.target_page if self.workspace else self.round_page)
+        if not self.workspace:
+            self.preview_button.setFocus()
+
+    def reject(self):
+        if self.embedded:
+            self.tabs.setCurrentWidget(self.policy_list_page)
+        else:
+            super().reject()
 
     def select_policy(self,key):
         index=self.plans.findData(key)
         if index>=0:
             self.plans.setCurrentIndex(index)
-            self.tabs.setCurrentIndex(0)
+            self.show_policy_targets()
 
     def related_policy(self):
         row=self.displayed_policy_row()
@@ -686,7 +708,9 @@ class Desk(QDialog):
                 if self.show_deleted.isChecked():
                     status='已删除'
                 else:
-                    status='已到期' if current>=sp.instant(body['end']) else '未到时段' if current<sp.instant(body['start']) else '有效期内'
+                    state=sp.execution_state(body)
+                    status=state if state!='执行中' else ('已到期' if current>=sp.instant(body['end'])
+                                                         else '未到时段' if current<sp.instant(body['start']) else '有效期内')
                 row=(title,f'V{version}',f'{body["start"][:16]} 至 {body["end"][:16]}',body['mode'],status,len(body['stores']),len(body['lines']))
                 for line in body['lines']:
                     if line.get('store_name') and not names.get(line['store'],{}).get('name'):
@@ -722,6 +746,8 @@ class Desk(QDialog):
         self.preview_rows=[]
         self.page_rows=[]
         self.detail.clear()
+        if self.workspace:
+            self.workspace.bind(None)
         if self.kind=='policy':
             self.policy_controls(False)
         with sp.connection(self.path) as db:
@@ -751,7 +777,7 @@ class Desk(QDialog):
             for p in self.packages:
                 obs=sp.latest(db,p['oid'],'原单')
                 paid=sp.latest(db,p['oid'],'付款')
-                wave=db.execute('SELECT wave FROM special_runs WHERE run=?',(p['run'],)).fetchone()[0]
+                wave, version=db.execute('SELECT wave,version FROM special_runs WHERE run=?',(p['run'],)).fetchone()
                 pos=db.execute('SELECT position FROM special_packages WHERE oid=?',(p['oid'],)).fetchone()[0]
                 data.append([wave,pos,p['number'],p['scope']['warehouse'],len(p['items']),sum(Decimal(x['quantity']) for x in p['items']),
                              sum(Decimal(x['amount']) for x in p['items']),p['online'],obs['body']['internal'] if obs else '',
@@ -759,6 +785,8 @@ class Desk(QDialog):
                              ('原款 V'+str(paid['version'])+' 待人工重核' if obs and paid and (paid['body']['source']!=obs['sha'] or obs['body']['status']=='已取消')
                               else paid['version'] if paid else '待人工核对')])
                 if self.kind=='policy':
+                    if self.embedded:
+                        data[-1].append(f'V{version:03d}')
                     if '撤销' in str(data[-1][9]) or (obs and obs['body']['status']=='已取消'):
                         next_action='核对原仓单'
                     elif settle.policy_received(db,p):
@@ -805,10 +833,16 @@ class Desk(QDialog):
             self.status.setText(f"主单 {key} · V{body['version']} · {len(body['lines'])} 个目标行 · {len(data)} 张仓单。"+suffix)
             if self.kind=='policy':
                 daily=body.get('execution')=='daily'
-                self.confirm_button.setVisible(body['mode']!=sp.LINE_PLAN)
+                self.confirm_button.setVisible(body['mode']!=sp.LINE_PLAN and not self.embedded)
                 self.preview_button.setText('查看日常政策进度' if daily else '预览本轮' if self.legacy_policy else '计算或继续本轮')
                 deleted=sp.is_deleted(db,key)
                 self.policy_controls(not deleted,daily)
+                self.confirm_button.setEnabled(not deleted and body['mode']!=sp.LINE_PLAN)
+                state=sp.execution_state(body)
+                if state!='执行中':
+                    for control in (self.claim_button,self.schedule_button,self.scope_button,self.refresh_selected,self.resume_selected):
+                        control.setEnabled(False)
+                    self.preview_button.setEnabled(daily)
                 for b in (self.claim_button,self.schedule_button,self.scope_button,self.refresh_selected,self.resume_selected):
                     b.setVisible(not daily)
                 if daily:
@@ -816,6 +850,8 @@ class Desk(QDialog):
                         ' · V'+str(body['version'])+' · '+(summary if not self.legacy_policy else '随日常补货执行'))
                 if deleted:
                     self.status.setText('已删除 · '+body['title']+f" · V{body['version']} · 可查阅原单据")
+                if self.workspace:
+                    self.workspace.bind(body)
             if data:self.orders.selectRow(0)
 
     def toggle(self,checked):
@@ -833,32 +869,74 @@ class Desk(QDialog):
         if ok:
             download_template(self,self.status,sp.LINE_PLAN,detail=options[name])
 
-    def edit(self,revision,legacy=False):
+    def edit(self,revision,legacy=False,import_first=False,draft_version=None):
         def action():
             body=None
             if revision:
-                with sp.connection(self.path) as db:body=sp.read(db,self.key())
+                key=self.key()
+                if self.embedded and self.tabs.currentWidget() is self.policy_list_page:
+                    key=self.deletable_policy()
+                    if not key:return
+                with sp.connection(self.path) as db:body=sp.read(db,key)
             if self.kind=='policy' and (body and body['mode']==sp.LINE_PLAN or
                     not legacy and not self.legacy_policy and (not body or body.get('policy_editor'))):
                 from daily_plan_editor import DailyPlanEditor
                 from policy_editor_ui import PolicyEditor
                 from policy_targets import Catalog
                 editor=DailyPlanEditor if not body or body['mode']==sp.LINE_PLAN else PolicyEditor
-                dialog=editor(self,Catalog(self.path),body)
+                if self.embedded and editor is DailyPlanEditor:
+                    from policy_workbench_editor import PolicyWorkbenchEditor
+                    editor=PolicyWorkbenchEditor
+                from business_ui import run
+                def load_catalog(path, progress, cancel):
+                    progress('读取本地商品与门店资料')
+                    return Catalog(path)
+                catalog=run(self,load_catalog,(self.path,),'读取政策配置') if self.embedded else Catalog(self.path)
+                dialog=editor(self,catalog,body)
             else:
                 dialog=Editor(self,body)
+            legacy_draft=None
+            if self.embedded and body and body['mode']!=sp.LINE_PLAN:
+                from policy_workspace import legacy_draft_controls
+                legacy_draft=legacy_draft_controls(self,dialog,body)
+            if import_first:
+                from PySide6.QtCore import QTimer
+                QTimer.singleShot(0,lambda:dialog.import_file(True))
+            if draft_version is not None:
+                with sp.connection(self.path) as db:
+                    historical=sp.read(db,body['plan'],draft_version)
+                dialog.load_previous_targets(historical)
             if dialog.exec():
                 if self.kind=='policy' and not body:dialog.value['execution']='daily'
-                key=sp.publish(self.path,dialog.value,self.actor.text(),plan=body['plan'] if body else None,
-                               expected=body['version'] if body else 0,reason=dialog.reason.text())
+                value=dialog.value
+                if body:
+                    value.setdefault('execution_state',sp.execution_state(body))
+                if body and self.embedded and body['mode']!=sp.LINE_PLAN:
+                    from policy_workspace import approve_legacy
+                    if not approve_legacy(self,body,value,dialog.reason.text(),draft=legacy_draft):
+                        return
+                def commit(path, progress, cancel):
+                    progress('保存正式政策版本')
+                    from runtime_support import checkpoint
+                    checkpoint(cancel)
+                    return sp.publish(path,value,actor,plan=body['plan'] if body else None,
+                                      expected=body['version'] if body else 0,reason=reason,
+                                      draft=draft)
+                actor,reason,draft=self.actor.text(),dialog.reason.text(),getattr(dialog,'draft_token',None)
+                if legacy_draft and legacy_draft['record']:
+                    draft=legacy_draft['key'],legacy_draft['record']['sha']
+                if self.embedded:
+                    from business_ui import run
+                    key=run(self,commit,(self.path,),'批准修订' if body else '发布政策')
+                else:
+                    key=commit(self.path,lambda _:None,None)
                 if self.kind=='policy' and self.show_deleted.isChecked():
                     with QSignalBlocker(self.show_deleted):
                         self.show_deleted.setChecked(False)
                     self.policy_group.setEnabled(True)
                 self.reload(key)
                 if self.kind=='policy' and not self.legacy_policy:
-                    self.tabs.setCurrentIndex(0)
-                    self.preview_button.setFocus()
+                    self.show_policy_targets()
         self.run(action)
 
     def observe(self):
@@ -1020,9 +1098,10 @@ class Desk(QDialog):
             from table_readability import fit_window
             fit_window(dialog,960,550)
             layout=QVBoxLayout(dialog)
-            listing=table(['轮次','时间（北京时间）','状态','处理结果'])
+            listing=table(['轮次','采用版本','时间（北京时间）','状态','处理结果'])
             listing.setAccessibleName('定时分配记录列表')
-            fill(listing,[(wave,doc.get('due','政策起始时间')[:19],state,message) for wave,doc,state,message in records])
+            fill(listing,[(wave,f"V{doc['view']['version']:03d}",doc.get('due','政策起始时间')[:19],state,message)
+                          for wave,doc,state,message in records])
             layout.addWidget(listing,1)
             note=QLabel('选择待复核项，可按原范围读取最新资料并确认差额。' if records else '当前政策没有定时分配记录。')
             note.setWordWrap(True)
@@ -1042,14 +1121,16 @@ class Desk(QDialog):
             if dialog.exec():
                 wave,doc,_,_=records[listing.currentRow()]
                 with sp.connection(self.path) as db:
-                    version=sp.read(db,self.key())['version']
+                    body=sp.read(db,self.key())
                     from policy_calculation import next_wave
                     current_wave=next_wave(db,self.key())
-                if (doc['view']['version'],wave)!=(version,current_wave):
-                    raise ValueError('政策已修订或本轮已分配，原定时记录可查。请安排当前版本的下一轮。')
-                self.policy_scope=doc['view'].get('selection')
+                if wave!=current_wave:
+                    raise ValueError('原轮次已分配，可查看原记录。')
+                sp.require_executable(body)
+                from special_schedule import review_scope
+                self.policy_scope=review_scope(body,doc['view'])
                 self.preview_channel='定时'
-                self.tabs.setCurrentIndex(0)
+                self.tabs.setCurrentWidget(self.round_page)
                 self.preview()
         self.run(action)
 
@@ -1208,6 +1289,14 @@ class Desk(QDialog):
 
 
 def open_desk(host,kind):
+    if kind=='policy':
+        desk=getattr(host,'policy_workspace',None)
+        if desk is None:
+            desk=host.policy_workspace=Desk(host,kind,embedded=True)
+            host.sections.addWidget(desk)
+        host.show_section(host.sections.indexOf(desk))
+        desk.tabs.setCurrentWidget(desk.policy_list_page)
+        return desk
     desk=Desk(host,kind)
     desk.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
     desk.show()
