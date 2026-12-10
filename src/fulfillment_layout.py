@@ -339,7 +339,7 @@ class OrderLayout:
         if page.stage is None:
             return [menus('导入', [self.buttons['批量导入混合环节单据']])]
         controls = []
-        if page.stage in ('return', 'operations'):
+        if page.stage == 'return':
             controls.append(self.buttons['采用回传并运营签发'])
         if page.stage == 'operations':
             controls.append(self.buttons['分配并准备付款'])
@@ -359,6 +359,8 @@ class OrderLayout:
             return [button('查看完整生命周期', self.open_detail, True)]
         if page.stage is None:
             return [button('进入处理', self.apply_to_selection, True)]
+        if page.stage == 'operations':
+            return [self.buttons['采用回传并运营签发'], page.primary_actions[0]]
         if page.stage == 'payment':
             return [self.buttons['勾选单批量生成翱象采购预览'], self.buttons['核对聚水潭付款资料']]
         if page.stage == 'receipt':
