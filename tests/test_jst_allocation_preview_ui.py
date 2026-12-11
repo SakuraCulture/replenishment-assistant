@@ -1,0 +1,134 @@
+"""Table and task state must agree when a warehouse refresh fails."""
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import tempfile
+from time import monotonic
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import openpyxl
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QMainWindow
+
+from jst_orders import active, get
+from jst_ui import generate
+from production_tasks import Center
+from test_order_redo_p1 import Dual
+from warehouse_catalog import Repository, REQUIRED
+
+
+class AllocationPreviewUI(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.case = Dual(Path(folder), operations=True)
+        for warehouse in self.case.heads:
+            self.case.manual(warehouse, 'return', 24)
+            self.case.manual(warehouse, 'operations', 24)
+
+        self.host = QMainWindow()
+        self.host.work_repository = self.case.work
+        self.host.repository = SimpleNamespace(folder=self.case.path.parent)
+        self.host.closing = False
+        self.center = self.host.production_tasks = Center(self.host)
+        self.saved = []
+        self.requests = []
+        self.unavailable = {'山东仓'}
+        self.enterContext(patch('catalog_session_ui.manager', return_value=SimpleNamespace(session=object())))
+        self.enterContext(patch('catalog_sync_ui.collect_scoped', side_effect=self.collect))
+        self.enterContext(patch('export_locations.initial_directory', return_value=folder))
+
+    def tearDown(self):
+        for dialog in tuple(self.center.views.values()):
+            dialog.reject()
+        self.host.close()
+        self.app.processEvents()
+
+    def collect(self, owner, folder, path, warehouses, purpose, resume, scope, progress, cancel, *, allocation_preview):
+        warehouse, = warehouses
+        self.assertEqual(scope, warehouses)
+        self.assertTrue(allocation_preview)
+        self.requests.append(warehouse)
+        item = {'account': {'warehouse': warehouse}}
+        if warehouse in self.unavailable:
+            item.update(error={'code': 'CONTROL_NOT_READY', 'message': '网页控件未就绪，未执行操作'})
+        else:
+            catalog = self.case.catalogs[warehouse]
+            item.update(adoption=dict(warehouse=warehouse, purpose=purpose, apply_id='test-adoption',
+                                      revision=catalog['revision'], source_sha256=catalog['source_sha256']))
+        return {'batch': {'purpose': purpose, 'items': [item]}, 'stopped': False}
+
+    def wait(self, condition):
+        deadline = monotonic() + 8
+        while not condition() and monotonic() < deadline:
+            QTest.qWait(10)
+        self.assertTrue(condition())
+
+    def preview_task(self):
+        return next(item for item in self.center.items if item.title == '刷新聚水潭库存并预览分配')
+
+    def test_failed_refresh_can_be_replaced_with_a_local_file_without_publishing_it(self):
+        warehouse = '山东仓'
+        head = self.case.heads[warehouse]
+        dialog = generate(self.host, self.host, [head], fresh=True, guided=True, on_receipt=self.saved.append)
+        self.wait(lambda: bool(self.center.items) and not dialog.previewing)
+        task = self.preview_task()
+        self.assertEqual(task.state, 'FAILED')
+        self.assertIn('山东仓：网页控件未就绪', task.message)
+        self.assertIsNone(dialog.plan)
+        self.assertFalse(dialog.generate_btn.isEnabled())
+        self.assertTrue(dialog.manual_btn.isVisible() and dialog.manual_btn.isEnabled())
+
+        dialog.manual_btn.click()
+        folder = self.case.root
+        source = folder / '山东仓本次库存.xlsx'
+        product = {**self.case.catalogs[warehouse]['items']['00000'], '可用数': 14}
+        book = openpyxl.Workbook()
+        fields = [*REQUIRED, '商品名称', '商品标签']
+        book.active.append(fields)
+        book.active.append([product[field] for field in fields])
+        book.save(source)
+        book.close()
+        with patch('PySide6.QtWidgets.QFileDialog.getOpenFileName', return_value=(str(source), '')):
+            dialog.update_btn.click()
+        self.assertIn(source.name, dialog.source.text())
+
+        current = Repository(self.case.path.parent)
+        before = current.current_digest(warehouse)
+        dialog.preview_btn.click()
+        plan, = dialog.plan['payload']['plans']
+        self.assertEqual(plan['rows'][0]['quantity'], '14')
+        with closing(sqlite3.connect(self.case.path)) as db:
+            self.assertIsNone(active(db, head))
+        self.assertEqual(self.requests, [warehouse])
+        dialog.generate_btn.click()
+        self.wait(lambda: bool(self.saved) and dialog.worker is None)
+        receipt, = self.saved
+        gid, = receipt['generated']
+        self.assertFalse(receipt.get('prepare_platform'))
+        self.assertEqual(get(self.case.path, gid)['rows'][0]['quantity'], '14')
+        self.assertEqual(current.current_digest(warehouse), before)
+        self.assertEqual(self.requests, [warehouse])
+
+    def test_partial_preview_keeps_ready_warehouse_and_retries_only_failed_one(self):
+        heads = [self.case.heads[wh] for wh in ('河北仓', '山东仓')]
+        dialog = generate(self.host, self.host, heads, fresh=True, guided=True, on_receipt=self.saved.append)
+        self.wait(lambda: bool(self.center.items) and not dialog.previewing)
+        self.assertEqual(self.preview_task().state, 'PARTIAL')
+        self.assertIn('山东仓：网页控件未就绪', self.preview_task().message)
+        self.assertEqual([p['head']['warehouse'] for p in dialog.plan['payload']['plans']], ['河北仓'])
+        self.assertTrue(dialog.generate_btn.isEnabled())
+
+        self.unavailable.clear()
+        dialog.preview_btn.click()
+        task = self.preview_task()
+        self.assertEqual(task.state, 'REVIEW')
+        self.assertIn('2 张仓单', task.message)
+        self.assertEqual(self.requests, ['河北仓', '山东仓', '山东仓'])
+        with closing(sqlite3.connect(self.case.path)) as db:
+            self.assertTrue(all(active(db, head) is None for head in heads))

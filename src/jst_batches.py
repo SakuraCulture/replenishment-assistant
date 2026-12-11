@@ -95,7 +95,7 @@ def release_unfinished(path, groups, progress=lambda _:None, cancel=None):
 
 
 def preview_new(path, heads, catalogs=None, manual_order=False, progress=lambda _: None, cancel=None, *,
-                stock_receipts=None, replace_allocations=False):
+                stock_receipts=None, stock_overrides=None, replace_allocations=False):
     """No writes/reservations; selecting the same file explicitly is allowed."""
     checkpoint(cancel); stocks = {}; states = {}; batch_id = uuid.uuid4().hex
     if not replace_allocations:
@@ -109,6 +109,10 @@ def preview_new(path, heads, catalogs=None, manual_order=False, progress=lambda 
         current_catalogs,versions=wc.Repository(Path(path).parent).snapshots()
         versions={wh:versions[wh] for wh in warehouses}
         catalogs=current_catalogs
+    if stock_overrides:
+        if stock_receipts is not None or current_catalogs is None:
+            raise ValueError('本次库存文件只能与本机仓资料一起预览。')
+        catalogs = catalogs | stock_overrides
     if stock_receipts is not None:
         if current_catalogs is None or set(stock_receipts) != set(warehouses):
             raise ValueError('本批缺少对应仓的本次库存刷新回执')

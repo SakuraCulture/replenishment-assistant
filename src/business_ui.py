@@ -52,13 +52,13 @@ class Task(QDialog):
         if self.complete:event.accept()
         else:self.reject();event.ignore()
 
-def run(parent,fn,args,title,cancellable=True,*,on_business_event=None):
+def run(parent,fn,args,title,cancellable=True,*,on_business_event=None,outcome=None):
     host=parent
     while host is not None and not hasattr(host,'work_repository'):host=host.parentWidget()
     if getattr(parent, 'parallel_workflow', False):
         owner = getattr(parent, 'host', host)
         if center := getattr(owner, 'production_tasks', None):
-            return wait_for_work(center,parent,fn,args,title,cancellable,on_business_event)
+            return wait_for_work(center,parent,fn,args,title,cancellable,on_business_event,outcome)
     task=Task(parent,fn,args,title,cancellable,on_business_event=on_business_event);previous=getattr(host,'_large_io_dialog',None) if host else None
     if host:host._large_io_dialog=task
     try:
@@ -71,7 +71,7 @@ def run(parent,fn,args,title,cancellable=True,*,on_business_event=None):
     return result
 
 
-def wait_for_work(center, parent, fn, args, title, cancellable, on_business_event):
+def wait_for_work(center, parent, fn, args, title, cancellable, on_business_event, outcome):
     """Keep a legacy *scoped* editor's result flow without an application-modal wait."""
     state = {}
     loop = QEventLoop()
@@ -88,7 +88,7 @@ def wait_for_work(center, parent, fn, args, title, cancellable, on_business_even
                          route=getattr(parent,'return_task',None),
                          resources=getattr(parent,'task_resources',()),
                          success=lambda result:state.update(result=result), failed=failed, finished=finished,
-                         business_event=on_business_event, cancellable=cancellable)
+                         business_event=on_business_event, cancellable=cancellable, outcome=outcome)
     if item is None:
         raise Cancelled('应用正在安全关闭')
     protect_editor = getattr(parent, "protect_editor_while_waiting", False) and parent.isEnabled()
