@@ -212,6 +212,15 @@ class LifecycleWidget(QWidget):
         if receipt := open_editor(self,self.host,selected[0],self.stage):
             self.imported(receipt)
 
+    def adjust_operations(self):
+        checked = list(self.checked.values())
+        focused = self.layout_bridge.head if self.desk is not None else None
+        if len(checked) > 1 or not (checked or focused):
+            QMessageBox.information(self, '调整运营需求', '请只选择当前环节的一张仓单。')
+            return
+        from order_amendments_ui import open_editor
+        open_editor(self, self.host, checked[0] if checked else focused, 'operations', on_saved=self.imported)
+
     def recover_operation(self, *, heads=None):
         from lifecycle_recovery_ui import show
         exact_scope = heads if heads is not None else list(self.checked.values()) or self.fixed_scope

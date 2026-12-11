@@ -3,6 +3,7 @@ from decimal import Decimal
 import preissue as rules
 import result_semantics as sem
 import review_amounts as money
+from runtime_support import checkpoint
 
 
 def project(base, edit, lists):
@@ -40,16 +41,18 @@ def contribution(base, view):
 
 class DraftReview:
     """One initial scan; one changed SKU updates its store totals in O(1)."""
-    def __init__(self,results,edits,lists):
+    def __init__(self,results,edits,lists,cancel=None):
         self.base={s:rules.original(r) for s,r in results.items()};self.edits=edits;self.lists=lists
         self.rows={(s,d['E']):d for s,r in self.base.items() for d in r['rows']}
-        self.views={};self.parts={};self.totals={s:{**money.empty(), 'total':Decimal(0),'total_unknown':0,'delta_all':Decimal(0),'delta_all_unknown':0,'new_delta':Decimal(0),'new_delta_unknown':0} for s in results}
-        for key in self.rows:self.update(key)
+        self.views={};self.totals={s:{**money.empty(), 'total':Decimal(0),'total_unknown':0,'delta_all':Decimal(0),'delta_all_unknown':0,'new_delta':Decimal(0),'new_delta_unknown':0} for s in results}
+        for i,key in enumerate(self.rows):
+            if i % 256 == 0:checkpoint(cancel)
+            self.update(key)
     def update(self,key):
         s,sku=key;base=self.rows[key];view=project(base,self.edits[s].get(sku),self.lists[s]);part=contribution(base,view)
-        previous=self.parts.get(key,{})
+        previous=contribution(base,self.views[key]) if key in self.views else {}
         for k,v in part.items():self.totals[s][k]+=v-previous.get(k,0)
-        self.parts[key]=part;self.views[key]=view
+        self.views[key]=view
     def summary(self,store=None):
         keys=self.totals.keys() if not store else [store];out={k:sum((self.totals[s][k] for s in keys),Decimal(0) if isinstance(v,Decimal) else 0) for k,v in next(iter(self.totals.values())).items()}
         return {k:v.quantize(Decimal('.01')) if isinstance(v,Decimal) else v for k,v in out.items()}

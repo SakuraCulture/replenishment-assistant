@@ -366,7 +366,8 @@ class OrderLayout:
         if page.stage is None:
             return [button('进入处理', self.apply_to_selection, True)]
         if page.stage == 'operations':
-            return [self.buttons['采用回传并运营签发'], page.primary_actions[0]]
+            self.adjust_operations = button('调整运营需求', page.adjust_operations)
+            return [self.adjust_operations, self.buttons['采用回传并运营签发'], page.primary_actions[0]]
         if page.stage == 'payment':
             return [self.buttons['勾选单批量生成翱象采购预览'], self.buttons['核对聚水潭付款资料']]
         if page.stage == 'receipt':
@@ -622,6 +623,10 @@ class OrderLayout:
             available = ready and bool(checked) and all(h.get('health', {}).get('return') for h in checked)
             adopt.setEnabled(available)
             adopt.setToolTip('按已勾选仓单采用有效回传。回传待核时可先查看原回传或导入运营文件。')
+            exact = checked[0] if len(checked) == 1 else self.head if not checked else None
+            self.adjust_operations.setEnabled(ready and bool(exact and
+                (exact.get('health', {}).get('return') or exact.get('present', {}).get('operations'))))
+            self.adjust_operations.setToolTip('按一张仓单的原运营记录或已确认回传调整，保存前核对差异。')
             importing = page.primary_actions[0]
             importing.setEnabled(ready)
             importing.setText('导入新版运营需求' if any(h.get('present', {}).get('operations') for h in checked) else '导入运营签发单')

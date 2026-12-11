@@ -56,7 +56,7 @@ class FinalUiTests(unittest.TestCase):
         self.assertNotIn('a',d.model.edits['S1']);self.assertEqual(d.model.edits['S1']['b']['quantity'],24)
     def test_filter_hidden_selection_stays(self):
         d=self.create();d.check_visible(True);d.search.setText('合成商品a');d.filter()
-        self.assertEqual(d.proxy.rowCount(),1);self.assertEqual(len(d.model.checked),2);self.assertIn('筛选外1',d.metrics.text())
+        self.assertEqual(d.proxy.rowCount(),1);self.assertEqual(len(d.model.checked),2);self.assertIn('筛选外 1 条',d.metrics.text())
         self.assertEqual(d.chosen(),[0]);d.selection_scope.setCurrentIndex(1);self.assertEqual(d.chosen(),[0,1])
     def test_live_money_scope_new_and_manual_overlap(self):
         from decimal import Decimal

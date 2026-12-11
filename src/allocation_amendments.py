@@ -49,8 +49,9 @@ def read(path, head, stage, progress=lambda _:None, cancel=None):
     checkpoint(cancel); head=lifecycle.full_head(path,head)
     with closing(wr.read_connection(path)) as db:
         db.execute('BEGIN')
-        old,*_,token=_scope(db,head)
+        old, _, stock, _, _, _, token = _scope(db, head)
         return {'token':token,'version':old['gid'],'saved':old['saved'],
+                'stock_basis': stock['bid'],
                 'rows':[{**r,'base_quantity':r['quantity']} for r in old['rows']]}
 
 

@@ -123,7 +123,7 @@ class WorkbenchUiTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(dialog.proxy.rowCount(), 1)
         self.assertEqual(len(dialog.model.checked), 2)
-        self.assertIn('筛选外1款', dialog.metrics.text())
+        self.assertIn('筛选外 1 条', dialog.metrics.text())
         self.assertEqual(dialog.overview.labels['total'].text(), before)
         self.assertEqual(dialog.overview.labels['coverage'].text(), cover)
         dialog.table.setCurrentIndex(dialog.proxy.index(0, 4))

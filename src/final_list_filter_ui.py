@@ -5,14 +5,16 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QComboBox, QDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QScrollArea, QVBoxLayout, QWidget)
 import final_list_filters as rules
+from final_list_insights import COMBINATION_GROUPS, GROUPS
 from ui_controls import button
 
 
 class FilterDialog(QDialog):
-    def __init__(self, rows, spec, parent=None, *, fields=None, scope=None):
+    def __init__(self, rows, spec, parent=None, *, fields=None, scope=None, numeric_fields=None, category_values=None):
         super().__init__(parent)
         self.setWindowTitle(rules.FILTER_TITLE)
         self.spec = copy.deepcopy(spec)
+        self.numeric_fields = rules.FIELDS if numeric_fields is None else numeric_fields
         layout = QVBoxLayout(self)
         contents = QWidget()
         body = QVBoxLayout(contents)
@@ -37,37 +39,23 @@ class FilterDialog(QDialog):
                 grid.addWidget(combo, row, column * 2 + 1)
             body.addLayout(grid)
 
-        choices = QHBoxLayout()
         self.lists = {}
-        for key, title, model in (('categories', '商品原始类目', False), ('profiles', '模型分类', True)):
-            col = QVBoxLayout()
-            col.addWidget(QLabel(title))
-            search = QLineEdit()
-            search.setPlaceholderText('搜索分类')
-            col.addWidget(search)
-            listing = QListWidget()
-            listing.setMinimumHeight(82)
-            listing.setMaximumHeight(128)
-            col.addWidget(listing)
-            self.lists[key] = listing
-            values = {rules.category(row, model) for row in rows}
-            values.update(spec.get(key, []))
-            for value in sorted(values, key=lambda x: (x is not None, str(x))):
-                item = QListWidgetItem('资料缺失' if value is None else value)
-                item.setData(Qt.ItemDataRole.UserRole, value)
-                item.setCheckState(Qt.CheckState.Checked if value in spec.get(key, []) else Qt.CheckState.Unchecked)
-                listing.addItem(item)
-            search.textChanged.connect(lambda text, view=listing: self.find_category(view, text))
-            col.addWidget(button('清空本组', lambda _, view=listing: self.clear_category(view)))
-            choices.addLayout(col)
-        body.addLayout(choices)
+        if numeric_fields is None:
+            choices = QHBoxLayout()
+            for key, title, model in (('categories', '商品原始类目', False), ('profiles', '模型分类', True)):
+                values = set(category_values[key]) if category_values is not None else {rules.category(row, model) for row in rows}
+                values.update(spec.get(key, []))
+                self.choice_list(choices, key, title, [(v, v or '资料缺失') for v in sorted(values, key=str)])
+            self.choice_list(choices, 'groups', '叠加业务条件', [(k, GROUPS[k]) for k in COMBINATION_GROUPS])
+            body.addLayout(choices)
 
-        info = QLabel('同组类目任一命中，各种条件同时满足。')
+        info = QLabel('数值与勾选的业务条件须同时满足。同组类目任一命中。' if numeric_fields is None
+                      else '各项数值条件须同时满足。')
         info.setWordWrap(True)
         body.addWidget(info)
         grid = QGridLayout()
         self.numbers = {}
-        for i, (key, title) in enumerate(rules.FIELDS.items()):
+        for i, (key, title) in enumerate(self.numeric_fields.items()):
             op, low, high = QComboBox(), QLineEdit(), QLineEdit()
             for code, name in rules.OPS.items():
                 op.addItem(name, code)
@@ -88,18 +76,20 @@ class FilterDialog(QDialog):
         body.addLayout(grid)
         bottom = QGridLayout()
         self.states = {}
-        for i, (key, labels) in enumerate(rules.STATES.items()):
-            combo = QComboBox()
-            for value, text in labels.items():
-                combo.addItem(text, value)
-            combo.setCurrentIndex(max(0, combo.findData(spec.get(key, ''))))
-            bottom.addWidget(QLabel('必采状态' if key == 'must' else '风险状态'), i, 0)
-            bottom.addWidget(combo, i, 1)
-            self.states[key] = combo
-        self.threshold = QLineEdit(str(spec.get('high_value_threshold') or ''))
-        self.threshold.setPlaceholderText('未设置 · 用于「高货值补货商品」快捷分组')
-        bottom.addWidget(QLabel('高货值门槛（元）'), 2, 0)
-        bottom.addWidget(self.threshold, 2, 1)
+        self.threshold = None
+        if numeric_fields is None:
+            for i, (key, labels) in enumerate(rules.STATES.items()):
+                combo = QComboBox()
+                for value, text in labels.items():
+                    combo.addItem(text, value)
+                combo.setCurrentIndex(max(0, combo.findData(spec.get(key, ''))))
+                bottom.addWidget(QLabel('必采状态' if key == 'must' else '风险状态'), i, 0)
+                bottom.addWidget(combo, i, 1)
+                self.states[key] = combo
+            self.threshold = QLineEdit(str(spec.get('high_value_threshold') or ''))
+            self.threshold.setPlaceholderText('未设置 · 用于「高货值补货商品」快捷分组')
+            bottom.addWidget(QLabel('高货值门槛（元）'), 2, 0)
+            bottom.addWidget(self.threshold, 2, 1)
         body.addLayout(bottom)
         body.addStretch()
         self.error = QLabel()
@@ -114,6 +104,27 @@ class FilterDialog(QDialog):
         layout.addLayout(actions)
         from table_readability import fit_window
         fit_window(self, 830, 690)
+
+    def choice_list(self, choices, key, title, values):
+        col = QVBoxLayout()
+        col.addWidget(QLabel(title))
+        search = QLineEdit()
+        search.setPlaceholderText('搜索选项')
+        col.addWidget(search)
+        listing = QListWidget()
+        listing.setMinimumHeight(82)
+        listing.setMaximumHeight(128)
+        col.addWidget(listing)
+        self.lists[key] = listing
+        selected = set(self.spec.get(key, ()))
+        for value, caption in values:
+            item = QListWidgetItem(caption)
+            item.setData(Qt.ItemDataRole.UserRole, value)
+            item.setCheckState(Qt.CheckState.Checked if value in selected else Qt.CheckState.Unchecked)
+            listing.addItem(item)
+        search.textChanged.connect(lambda text: self.find_category(listing, text))
+        col.addWidget(button('清空本组', lambda: self.clear_category(listing)))
+        choices.addLayout(col)
 
     def find_category(self, view, text):
         for i in range(view.count()):
@@ -133,7 +144,8 @@ class FilterDialog(QDialog):
             high.clear()
         for combo in (*self.legacy.values(), *self.states.values()):
             combo.setCurrentIndex(0)
-        self.threshold.clear()
+        if self.threshold is not None:
+            self.threshold.clear()
 
     def accept(self):
         spec = {}
@@ -143,10 +155,13 @@ class FilterDialog(QDialog):
         spec['numbers'] = {key: {'op': op.currentData(), 'low': low.text().strip(), 'high': high.text().strip()}
                            for key, (op, low, high) in self.numbers.items() if op.currentData() != 'any'}
         spec.update({key: combo.currentData() for key, combo in self.states.items() if combo.currentData()})
-        if self.threshold.text().strip():
+        if self.threshold is not None and self.threshold.text().strip():
             spec['high_value_threshold'] = self.threshold.text().strip()
         try:
-            rules.validate(spec)
+            if self.threshold is None:
+                rules.validate_numbers(spec['numbers'], self.numeric_fields)
+            else:
+                rules.validate(spec)
         except ValueError as exc:
             self.error.setText(str(exc))
             return

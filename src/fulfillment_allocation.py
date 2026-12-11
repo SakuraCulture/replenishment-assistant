@@ -138,7 +138,7 @@ class AllocationLayout:
         page.prepare_btn.setText('计算库存分配')
         self.platform_btn = button('准备平台下单预览', lambda: page.open_platform_preview())
         self.platform_btn.setEnabled(False)
-        actions = row(self.summary, self.inspect_btn, page.reallocate_btn,
+        actions = row(self.summary, self.inspect_btn, page.adjust_btn, page.reallocate_btn,
                       self.platform_btn, page.prepare_btn, page.continue_btn)
         actions.setStretch(0, 1)
         actions.setContentsMargins(7, 3, 7, 3)

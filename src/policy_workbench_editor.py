@@ -10,8 +10,11 @@ import policy_revision as revision
 import special_plans as plans
 from business_ui import run
 from daily_desk import Brief, Indicators, menu_button, row
-from daily_plan_editor import HELP, KINDS, DailyPlanEditor, alert, choice, named, table
+from daily_plan_editor import (HEADERS, HELP, KINDS, DailyPlanEditor, PlanTable, WarehouseDelegate,
+                               alert, choice, editable, named, table)
+from interaction_ui import confirm
 from jst_allocation import number, text
+from product_decision_table import ProductTable, decimal_value
 from ui_controls import button
 
 
@@ -42,6 +45,9 @@ DIFF = (('store', '门店'), ('sku', '商品'), ('old_type', '原目标类型'),
 
 class PolicyWorkbenchEditor(DailyPlanEditor):
     allow_warehouse_revision = True
+    plan_in_background = True
+    parallel_workflow = True
+    protect_editor_while_waiting = True
 
     def __init__(self, parent, catalog, original=None):
         self.path, self.host = parent.path, parent.host
@@ -52,6 +58,9 @@ class PolicyWorkbenchEditor(DailyPlanEditor):
         self.draft_token = None
         self.diff_rows = []
         self.impact_ready = False
+        self.target_baseline = {(line['store'], line['sku']): line
+                                for line in (original or {}).get('lines', ()) if decimal_value(line['target'])}
+        self.target_coverage = {}
         super().__init__(parent, catalog, original)
         self.restore_button.setVisible(self.saved is not None)
         self.layout().itemAt(self.layout().count()-1).layout().insertWidget(1, button('保存草稿', self.save_draft))
@@ -101,13 +110,115 @@ class PolicyWorkbenchEditor(DailyPlanEditor):
         layout.addWidget(explanation)
         self.pages.addWidget(page)
         self.make_plan()
-        self.scopes = choice(('高亮组合', '全部组合', '高亮商品的组合', '高亮门店的组合'))
+        self.scopes = choice(('高亮组合', '全部组合（含筛选外）', '高亮商品的组合', '高亮门店的组合', '当前筛选内全部组合'))
         self.bulk_warehouse = choice(('保持供货仓', '随日常', *plans.WAREHOUSES))
         tools = self.pages.widget(1).layout().itemAt(1).layout()
         tools.insertWidget(0, self.scopes)
         tools.insertWidget(3, self.bulk_warehouse)
         self.make_approval()
         self.refresh_products()
+
+    def make_target_grid(self, page):
+        area = QWidget(page)
+        layout = QVBoxLayout(area)
+        layout.setContentsMargins(0, 0, 0, 0)
+        caption = '商品决策工作台 · 政策目标调整'
+        layout.addWidget(QLabel(caption+' · '+(f'按 V{self.base:03d} 修订' if self.base else '新政策草稿')))
+        headers = ('采用', *HEADERS, '原目标量', '原目标覆盖依据', '剩余需求', '目标参考货值')
+        self.target_model = PlanTable(headers, area, self.remember)
+        groups = {'edited': '已调整目标', 'pending': '资料待核', 'cancelled': '已取消采用',
+                  **{kind: kind for kind in KINDS}}
+        self.targets = ProductTable(self.target_model, area, scene='policy',
+                                    widths=(55, 152, 214, 99, 88, 82, 120, 85, 135, 101, 110),
+                                    scope_for=self.target_scope, quick_for=self.target_groups, groups=groups,
+                                    numeric={'target': ('目标数量', 4), 'original': ('原目标数量', 7),
+                                             'gap': ('剩余需求', 9), 'amount': ('目标参考货值', 10)},
+                                    detail_for=self.target_detail, search_for=self.target_search,
+                                    pinned=(0, 1, 2), read_only=False)
+        view = self.targets.view
+        named(view, '逐店商品计划')
+        editable(view, 3)
+        view.setItemDelegateForColumn(5, WarehouseDelegate(view))
+        view.verticalHeader().setDefaultSectionSize(max(40, view.fontMetrics().height()*2+9))
+        view.frozen.verticalHeader().setDefaultSectionSize(view.verticalHeader().defaultSectionSize())
+        layout.addWidget(self.targets, 1)
+        return view, area
+
+    def plan_model(self):
+        return self.target_model
+
+    def focus_target(self, row):
+        self.targets.focus_source(row, 4)
+
+    def target_scope(self, i):
+        (store, _), row, _ = self.review_rows[i]
+        return store, row['store_name'] or store, self.target_model.rows[i][5]
+
+    def target_search(self, i):
+        (_, sku), _, _ = self.review_rows[i]
+        return tuple(item.get('商品条码') or item.get('条码')
+                     for item in self.catalog.products.get(sku, {}).values())
+
+    def target_groups(self, i):
+        key, _, issue = self.review_rows[i]
+        values = self.target_model.rows[i]
+        yield values[3]
+        if issue or values[4] and decimal_value(values[4]) is None:
+            yield 'pending'
+        if not values[0] or decimal_value(values[4]) == 0:
+            yield 'cancelled'
+        if (key, plans.LINE_PLAN) in self.line_edits:
+            yield 'edited'
+
+    def target_detail(self, i):
+        key, _, _ = self.review_rows[i]
+        base = self.target_baseline.get(key, {})
+        fact = self.target_coverage.get(key, {})
+        row = self.target_model.rows[i]
+        return [('门店商品目标', list(zip(self.target_model.headers[1:], row[1:]))),
+                ('原版本与执行依据', [('原目标类型', base.get('goal_type')), ('原供货仓', revision.route(base)),
+                                 ('原执行阶段', fact.get('stages')), ('待核原因', fact.get('issue')),
+                                 ('参考货值口径', '指定仓基本售价 × 目标量')])]
+
+    def generate_rows(self, stores, progress=lambda _: None, cancel=None):
+        review, display = super().generate_rows(stores, progress, cancel)
+        if self.original:
+            details, _, _ = revision.describe(self.path, self.original, self.original, progress, cancel)
+            self.target_coverage = {(row['store'], row['sku']): row for row in details}
+        for (key, _, _), values in zip(review, display):
+            values.extend(self.target_indicators(key, values))
+        return review, display
+
+    def target_indicators(self, key, values):
+        use, _, _, kind, qty, route, *_ = values
+        original = self.target_baseline.get(key)
+        facts = self.target_coverage.get(key, {})
+        target = decimal_value(qty)
+        warehouse = self.catalog.products.get(key[1], {}).get(route, {})
+        price = decimal_value(warehouse.get('基本售价'))
+        amount = format(price*target, '.2f') if use and price is not None and price > 0 and target is not None else None
+        gap = '待核对' if original else '待计算'
+        if not use or target == 0:
+            gap = '0'
+        elif kind == '持有下限':
+            gap = '待按库存和在途计算'
+        elif original and kind == original['goal_type'] and route == revision.route(original):
+            prior_gap = decimal_value(facts.get('gap'))
+            if str(qty) == original['target']:
+                gap = facts.get('gap') or gap
+            elif prior_gap is not None and prior_gap > 0 and target is not None:
+                covered = decimal_value(original['target']) - prior_gap
+                gap = text(max(Decimal(0), target - covered))
+        return [original['target'] if original else None, facts.get('coverage'), gap, amount]
+
+    def remember(self, i, j, value):
+        super().remember(i, j, value)
+        key = self.review_rows[i][0]
+        values = self.target_model.rows[i]
+        values[7:] = self.target_indicators(key, values)
+        event = self.target_model
+        if not getattr(self, 'bulk_editing', False):
+            event.dataChanged.emit(event.index(i, 7), event.index(i, 10))
 
     def make_approval(self):
         page = QWidget()
@@ -186,7 +297,7 @@ class PolicyWorkbenchEditor(DailyPlanEditor):
                         number(default[1], key+' 的每店默认数量')
                 if self.original and (self.state.currentText() == '已终止' or not self.store_picker.checked):
                     self.review_rows.clear()
-                    self.grid.model().reset([])
+                    self.plan_model().reset([])
                 else:
                     self.generate()
             elif index == 1:
@@ -262,8 +373,7 @@ class PolicyWorkbenchEditor(DailyPlanEditor):
             alert(self.error, str(exc))
 
     def bulk(self, enabled=None):
-        indices = self.grid.selectionModel().selectedRows()
-        selected = [index.row() for index in indices]
+        selected = self.targets.selected_rows()
         scope = self.scopes.currentIndex()
         if scope == 1:
             selected = range(len(self.review_rows))
@@ -271,7 +381,9 @@ class PolicyWorkbenchEditor(DailyPlanEditor):
             offset = 1 if scope == 2 else 0
             keys = {self.review_rows[i][0][offset] for i in selected}
             selected = [i for i, (key, _, _) in enumerate(self.review_rows) if key[offset] in keys]
-        model = self.grid.model()
+        elif scope == 4:
+            selected = sorted(self.targets.proxy.allowed)
+        model = self.plan_model()
         try:
             if not selected:
                 raise ValueError('请先选择配置范围或高亮目标')
@@ -285,11 +397,19 @@ class PolicyWorkbenchEditor(DailyPlanEditor):
                     number(qty, '批量数量')
             fields = ((0,enabled),) if enabled is not None else tuple(
                 (column,value) for column,value in ((3,goal),(4,qty),(5,warehouse)) if value)
-            for index in selected:
-                for column,value in fields:
-                    model.rows[index][column]=value
-                    self.remember(index,column,value)
-            model.dataChanged.emit(model.index(min(selected),0),model.index(max(selected),5))
+            outside = sum(index not in self.targets.proxy.allowed for index in selected)
+            if outside and not confirm(self, '确认批量目标范围',
+                                       f'本次将调整 {len(selected):,} 条目标，其中 {outside:,} 条在当前筛选外。'):
+                return
+            self.bulk_editing = True
+            try:
+                for index in selected:
+                    for column,value in fields:
+                        model.rows[index][column]=value
+                        self.remember(index,column,value)
+            finally:
+                self.bulk_editing = False
+            model.dataChanged.emit(model.index(min(selected),0),model.index(max(selected),10))
             self.error.setText(f'已修改 {len(selected):,} 条目标')
         except ValueError as exc:
             alert(self.error, str(exc))

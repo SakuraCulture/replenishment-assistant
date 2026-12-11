@@ -110,9 +110,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         install_stockout(self)
         from jst_task_ui import Generator
         self.jst_generator=Generator(self,self.fulfillment.task_layout)
-        self.final_list_btn=button('最终清单 / 改量',
-                                   lambda: self.open_final_list(initial=self.daily_desk.review.checked_codes()))
-        self.final_list_btn.setToolTip('沿用审核表的门店勾选，打开后可核对范围。')
+        self.final_list_btn=button('审核商品及调整数量',lambda:self.daily_desk.review.open_detail(),True)
+        self.final_list_btn.setToolTip('审核当前高亮门店。多店审核请使用「审核范围」。')
         from stock_diagnosis_ui import open_diagnosis
         self.diagnosis_btn=button('缺货与资金诊断',lambda:open_diagnosis(self))
         actions.insertWidget(0,self.diagnosis_btn)
@@ -420,6 +419,11 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.archive_note.setText('等待查询…');self.archive_timer.start()
 
     def closeEvent(self,event):
+        from daily_product_decision import close_editors
+        from order_amendments_ui import close_editors as close_stage_editors
+        if not close_editors(self) or not close_stage_editors(self):
+            event.ignore()
+            return
         center=getattr(self,'production_tasks',None)
         if center and not center.prepare_close():
             event.ignore()
@@ -524,7 +528,6 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.new_products_btn.setEnabled(ready and any(x['state']=='已完成' for x in self.states.values()))
         self.merchant_btn.setEnabled(not self.worker and not self.input_dirty and any(x['state']=='已完成' for x in self.states.values()))
         if hasattr(self,'final_list_btn'):
-            self.final_list_btn.setEnabled(ready and self.job_day==wr.today() and any(x['state']=='已完成' for x in self.states.values()))
             self.final_detail_btn.setEnabled(ready and self.job_day==wr.today() and self.states.get(self.current_store,{}).get('state')=='已完成')
         if hasattr(self,'detail_policy_btn'):
             self.issue_policy_btn.setEnabled(ready and self.job_day==wr.today() and any(x['state']=='已完成' for x in self.states.values()))
@@ -633,16 +636,18 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         names=[self.states[s]['name']+' ('+s+')' for s in codes];choice,ok=QInputDialog.getItem(self,'选择门店','本次操作门店',names,0,False)
         return codes[names.index(choice)] if ok else None
 
-    def choose_new_products(self,use_current=False):
+    def choose_new_products(self,use_current=False,*,store=None,keep_review=False):
         if self.worker or self.readonly or self.input_dirty:return
-        s=self.pick_store(use_current)
-        if not s:return
+        s=store or self.pick_store(use_current)
+        if not s or self.states.get(s,{}).get('state')!='已完成':return
         from restock_policy import result_values
         if not result_values(self.results[s])['new_stocking']:
             self.failed('本店新品铺设已关闭，请先点击“调整补货策略”开启。');return
         if self.results[s].get('preissue') or s in self.preissue_drafts:
-            self.failed('本店已进入最终清单调整，请在“编辑本店最终清单”继续；如需重新自动分配新品预算，请明确重新计算并复核已有调整。');return
+            self.failed('本店已有最终数量调整，可在商品决策工作台按清单补足。若需重新自动分配新品预算，请重新计算并复核原调整。');return
         current=self.results[s];base=self.new_bases.get(s)
+        from final_list_preparation import result_token
+        expected = result_token(self.results, s)
         if base is None:base=new_products.original(current)
         if base.get('new_products'):
             self.failed('当前草稿缺少新品原计算快照，请重新计算该店后选择。');return
@@ -651,21 +656,30 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         selections=dialog.selections() if accepted else None
         dialog.deleteLater()
         if not accepted:return
-        self.job(new_products.apply,(base,selections),lambda result:self.preview_new(s,base,current,result))
+        self.job(new_products.apply,(base,selections),lambda result:self.preview_new(
+            s,base,current,result,keep_review=keep_review,expected=expected))
 
     def choose_restock_policy(self,use_current=False):
         from interaction_ui import choose_stores
         codes=[self.current_store] if use_current is True else choose_stores(self,'选择调整策略的门店',self.states,self.selected_codes())
         if codes:self.edit_restock_policy(codes,post=True)
 
-    def preview_new(self,s,base,current,result):
+    def preview_new(self,s,base,current,result,*,keep_review=False,expected=None):
         if self.closing or (self.worker and self.worker.cancel.is_set()):return
         diffs=new_products.changes(current,result);box=__import__('readable_ui').ReviewDialog(self);box.setObjectName('newBudgetPreview');box.setWindowTitle('预览预算变化 · '+result['store_name']);box.setText(f"调整 {len(diffs)} 款；本店安排 ¥{current['summary']['amount']:,.2f} → ¥{result['summary']['amount']:,.2f}\n最低持有缺口 {current['summary']['holding_gaps']} → {result['summary']['holding_gaps']}\n必卖新品可占用普通动销的预算。取消保持原方案；应用后需重新确认归档。");__import__('readable_ui').review_table(box,['商品编码','商品名称','候选原量','候选新量','自动原量','拟安排量','原金额','新金额'],[[d.get(k) for k in ('sku','name','before_candidate','after_candidate','before_qty','after_qty','before_amount','after_amount')] for d in diffs]);cancel=box.addButton('取消',QMessageBox.ButtonRole.RejectRole);apply=box.addButton('应用到本店草稿',QMessageBox.ButtonRole.AcceptRole);box.setDefaultButton(cancel);box.exec()
         if box.clickedButton() is not apply:return
+        from final_list_preparation import result_token
+        stale = self.results.get(s) is not current if expected is None else result_token(self.results, s) != expected
+        if stale or self.states.get(s,{}).get('state')!='已完成':
+            self.failed('本店计算结果已变化，请重新核对新品方案。')
+            return
         # Published result trees are replaced, never mutated; apply() copies its input.
         if result.get('new_products'):self.new_bases[s]=base
         else:self.new_bases.pop(s,None)
-        self.results[s]=result;self.current_store=s;self.result=result;self.dirty=False;self.set_rows(result['rows'],True);self.refresh_tables();self.touch();self.navigate(4)
+        self.results[s]=result
+        if not keep_review:
+            self.current_store=s;self.result=result;self.dirty=False;self.set_rows(result['rows'],True);self.navigate(4)
+        self.refresh_tables();self.touch()
         self.status.setText('新品选择与预算已应用到本店草稿；请返回门店汇总选择门店并导出。')
 
     def open_stocking_library(self):
@@ -674,6 +688,10 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         d=StockingDialog(self,apply=True)
         if d.exec()==QDialog.DialogCode.Accepted:self.open_final_list(listing=d.selected)
         d.deleteLater()
+
+    def open_product_decision(self,codes,*,group='review_scope',caption='所选门店',listing=None):
+        from daily_product_decision import open_scope
+        open_scope(self,codes,group=group,caption=caption,listing=listing)
 
     def open_final_list(self,use_current=False,listing=None,*,codes=None,initial=None):
         if self.worker or self.readonly or self.input_dirty or self.job_day!=wr.today():return
@@ -685,21 +703,16 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
                 codes=choose_stores(self,'选择最终清单门店',self.states,
                                     self.selected_codes() if initial is None else initial)
         if not codes:return
+        if not use_current:
+            self.open_product_decision(codes,listing=listing)
+            return
         from preissue_ui import FinalListDialog
         d=FinalListDialog(self,codes,listing)
         accepted=d.exec()==QDialog.DialogCode.Accepted;outcome=d.outcome
         d.deleteLater()
         if not accepted or not outcome:return
-        if outcome['action']=='draft':
-            self.preissue_drafts.update(outcome['drafts']);self.touch();saved=self.save_current();self.refresh_tables()
-            self.status.setText(('已保存待核对调整；' if saved else '待核对调整仅保留在当前窗口，尚未保存到磁盘；')+'这些门店须在最终清单核对通过后才能签发。')
-        else:
-            # Publish all selected stores together after every guard passes.
-            self.results={**self.results,**outcome['results']}
-            self.production.reviewed.update(outcome['results'])
-            for s in codes:self.preissue_drafts.pop(s,None)
-            self.current_store=codes[0];self.result=self.results[codes[0]];self.dirty=False;self.set_rows(self.result['rows'],True);self.refresh_tables();self.touch();self.update_controls()
-            self.status.setText('最终数量已应用到本次草稿；原模型和未选商品不变。请核对后确认签发。')
+        from daily_product_decision import finish
+        finish(self,codes,outcome,legacy=True)
 
     def refresh_tables(self):
         super().refresh_tables()

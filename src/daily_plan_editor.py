@@ -171,6 +171,7 @@ def cells(row,status):
 class DailyPlanEditor(PolicyEditor):
     STEPS=('选品填量','选门店','逐店计划','核对发布')
     PRODUCT_PICKER=ProductPicker
+    plan_in_background = False
 
     def import_mode(self):
         return plans.LINE_PLAN
@@ -214,9 +215,19 @@ class DailyPlanEditor(PolicyEditor):
                   button('取消高亮行',lambda:self.bulk(False)),button('采用高亮行',lambda:self.bulk(True))):
             actions.addWidget(w)
         layout.addLayout(actions)
-        self.grid=table('逐店商品计划',('采用',*HEADERS),(64,214,268,116,100,95,148),self.remember)
-        layout.addWidget(self.grid)
+        self.grid, area = self.make_target_grid(page)
+        layout.addWidget(area, 1)
         self.pages.addWidget(page)
+
+    def make_target_grid(self, page):
+        view = table('逐店商品计划', ('采用', *HEADERS), (64,214,268,116,100,95,148), self.remember)
+        return view, view
+
+    def plan_model(self):
+        return self.grid.model()
+
+    def focus_target(self, row):
+        self.grid.setCurrentIndex(self.plan_model().index(row, 4))
 
     def make_final(self):
         page=QWidget()
@@ -282,12 +293,12 @@ class DailyPlanEditor(PolicyEditor):
     def generate(self):
         stores=self.store_picker.checked
         if not stores:raise ValueError('请勾选门店')
-        if len(stores)*len(self.product_picker.checked)+len(self.details)>2000:
+        if self.plan_in_background or len(stores)*len(self.product_picker.checked)+len(self.details)>2000:
             from business_ui import run
             self.review_rows,display=run(self,self.generate_rows,(stores,),'生成逐店计划')
         else:
             self.review_rows,display=self.generate_rows(stores)
-        self.grid.model().reset(display)
+        self.plan_model().reset(display)
 
     def generate_rows(self, stores, progress=lambda _:None, cancel=None):
         from runtime_support import checkpoint
@@ -337,7 +348,7 @@ class DailyPlanEditor(PolicyEditor):
 
     def bulk(self,enabled=None):
         selected=self.grid.selectionModel().selectedRows()
-        model=self.grid.model()
+        model=self.plan_model()
         try:
             if not selected:raise ValueError('请先高亮要修改的行')
             qty=self.bulk_qty.text().strip()
@@ -357,7 +368,7 @@ class DailyPlanEditor(PolicyEditor):
     def prepared_lines(self, issues=None):
         lines=[]
         display=[]
-        model=self.grid.model()
+        model=self.plan_model()
         for i,(key,row,problem) in enumerate(self.review_rows):
             values=model.rows[i]
             if not values[0]:continue
@@ -374,7 +385,7 @@ class DailyPlanEditor(PolicyEditor):
                 if issues is not None:
                     issues.append((row, str(exc)))
                     continue
-                self.grid.setCurrentIndex(model.index(i,4))
+                self.focus_target(i)
                 raise ValueError(' / '.join(key)+' · '+str(exc)) from exc
             row=dict(row,goal_type=values[3],target=text(qty))
             lines.append(row)

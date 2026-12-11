@@ -2,9 +2,21 @@
 from lifecycle_routes import CURRENT, LEGACY, demand_stage, identity, required, route, schema, stages
 
 
+def returned_rows(db, head, basis):
+    import copy
+    import order_lifecycle as lc
+
+    doc = lc.current(db, head, 'return')
+    if doc:
+        return copy.deepcopy(doc['payload']['rows'])
+    return [dict(sku=sku, name=item.get('name'), quantity=str(item['quantity']),
+                 base_quantity=str(item['quantity']), unit='库存单位', factor=None, conversion_basis=None,
+                 amount=None, currency='', document_number='', document_date=None, note=None, sources=[])
+            for sku, item in basis['products'].items()]
+
+
 def adopt_plan(path, heads, progress=lambda _:None, cancel=None):
     """Use the exact same reconciliation/save contract as file-based returns."""
-    import copy
     from contextlib import closing
     import purchases,order_lifecycle as lc
     from runtime_support import checkpoint
@@ -17,10 +29,7 @@ def adopt_plan(path, heads, progress=lambda _:None, cancel=None):
             seen.add(k);purchases.validate_head(db,h)
             basis=lc.upstream(db,h,'operations')
             if not basis['ready']:raise ValueError(h['number']+'：回传尚未确认，请先完成回传；可留存运营文件待核')
-            doc=lc.current(db,h,'return')
-            if doc:rows=copy.deepcopy(doc['payload']['rows'])
-            else:
-                rows=[dict(sku=s,name=p.get('name'),quantity=str(p['quantity']),base_quantity=str(p['quantity']),unit='库存单位',factor=None,conversion_basis=None,amount=None,currency='',document_number='',document_date=None,note=None,sources=[]) for s,p in basis['products'].items()]
+            rows=returned_rows(db,h,basis)
             p=lc.make_plan(db,h,'operations',rows,[])
             p['payload']['source_kind']='采用已确认回传'
             p['digest']=lc.fingerprint(p['payload'])

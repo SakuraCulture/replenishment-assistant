@@ -6,7 +6,7 @@ from decimal import Decimal
 from PySide6.QtCore import Qt,QAbstractTableModel,QModelIndex,QPersistentModelIndex,QSortFilterProxyModel,QTimer,QSignalBlocker
 from PySide6.QtGui import QValidator,QColor,QFont
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QTableView,QLineEdit,QComboBox,QCheckBox,
-    QDialog,QMessageBox,QAbstractSpinBox,QStyledItemDelegate,QTableWidget,QTableWidgetItem)
+    QDialog,QInputDialog,QMessageBox,QAbstractSpinBox,QStyledItemDelegate,QTableWidget,QTableWidgetItem)
 from ui_controls import button,label
 from stocking_ui import AsyncDialog,StockingDialog
 from runtime_support import checkpoint
@@ -14,7 +14,7 @@ from export_progress import RowProgress,prefixed
 import preissue as rules
 import result_semantics as sem
 import work_repository as wr
-from draft_review import DraftReview
+from final_list_preparation import ROLLUP_KEYS, change_rollup, prepare_rows, result_token, review_groups
 import review_filters as filters
 import new_product_focus
 from ui_review_filters import ReviewFilters
@@ -36,9 +36,8 @@ CHECK, STORE, WAREHOUSE, SKU, NAME, QUANTITY, REASON, RISK = 0, 1, 2, 3, 4, 9, 1
 ROW_FIELDS = {2: 'AU', 3: 'E', 4: 'D', 5: 'K', 6: 'L', 18: 'I', 19: 'J', 23: 'V', 28: 'F', 30: '_category', 31: 'G'}
 STOCK_LIMIT_START = 32 + len(holding_policy.FINAL_COLUMNS)
 LIVE_COLUMNS = frozenset((9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27, len(HEADERS)-2, len(HEADERS)-1))
-LIVE_GROUPS = frozenset(('planned', 'out_unplanned', 'under', 'over', 'high_value', 'pack_over', 'must_gap', 'edited', 'risk', 'planned_clear', 'business_review', 'execution_blocked',
-                         'product_holding_covered', 'product_holding_gap', 'product_limit_manual'))
-ROLLUP_KEYS = ('items', 'units', 'coverage_value', 'coverage_daily', 'covered', 'coverage_rows', 'coverage_no_sales', 'risk')
+LIVE_GROUPS = frozenset(('review_scope', 'planned', 'out_unplanned', 'under', 'over', 'high_value', 'pack_over', 'must_gap', 'edited', 'risk', 'planned_clear', 'business_review', 'execution_blocked',
+                         'product_holding_covered', 'product_holding_gap', 'product_limit_manual', 'budget_gap', 'unpriced'))
 
 
 class PackInput(QAbstractSpinBox):
@@ -76,31 +75,22 @@ class PackDelegate(QStyledItemDelegate):
 
 
 class FinalModel(QAbstractTableModel):
-    def __init__(self, results, drafts, changed, parent=None, *, focused=(), focus_known=False):
+    def __init__(self, results, drafts, changed, parent=None, *, focused=(), focus_known=False, data=None):
         super().__init__(parent)
-        self.results = results
-        self.entries = [(store, row) for store, result in results.items() for row in result['rows']]
-        self.edits = {s: copy.deepcopy(drafts.get(s, {}).get('edits', rules.requests(r))) for s, r in results.items()}
-        self.lists = {s: copy.deepcopy(drafts.get(s, {}).get('lists', r.get('preissue', {}).get('lists', {}))) for s, r in results.items()}
+        data = data if data is not None else prepare_rows(results, drafts, focused=focused, focus_known=focus_known)
+        self.results, self.entries = data.results, data.entries
+        self.edits, self.lists = data.edits, data.lists
         self.changed = changed
         self.checked, self.confirmed = set(), set()
         self.invalid, self.risks = {}, {}
         self.reviewed, self.reason = False, ''
         self.sequence = 1 + max((e.get('sequence', 0) for edits in self.edits.values() for e in edits.values()), default=0)
-        self.searches = [filters.search_text(row, s + ' ' + results[s]['store_name']) for s, row in self.entries]
-        self.blocks = [rules.blocked(row) for _, row in self.entries]
-        self.automatic_values = [row.get('_preissue', {}).get('automatic_quantity', sem.order_quantity(row))
-                                 for _, row in self.entries]
-        self.positions = {self.key(i): i for i in range(len(self.entries))}
-        self.money = DraftReview(results, self.edits, self.lists)
-        self.basis = [insights.make_basis(results[s], row, self.money.rows[s, row['E']], focused, focus_known)
-                      for s, row in self.entries]
-        self.decisions = []
-        self.rollups = {s: dict.fromkeys(ROLLUP_KEYS, 0) for s in results}
-        for i, (s, row) in enumerate(self.entries):
-            choice = self.make_decision(i)
-            self.decisions.append(choice)
-            self.change_rollup(s, i, choice, 1)
+        self.searches, self.blocks = data.searches, data.blocks
+        self.automatic_values, self.positions, self.money = data.automatic_values, data.positions, data.money
+        self.basis, self.decisions, self.rollups = data.basis, data.decisions, data.rollups
+        self.base_groups, self.group_counts = data.groups, data.group_counts
+        self.warehouses = data.warehouses
+        self.categories = data.categories
         self.changed_keys, self.revised = set(), set()
 
     def key(self, i):
@@ -125,24 +115,6 @@ class FinalModel(QAbstractTableModel):
     def decision_at(self, i):
         return self.decisions[i]
 
-    def change_rollup(self, store, i, decision, sign):
-        basis = self.basis[i]
-        values = self.rollups[store]
-        if basis.center and decision.quantity is not None and decision.quantity > 0:
-            values['items'] += sign
-            values['units'] += sign * decision.quantity
-        if basis.center:
-            values['coverage_rows'] += sign
-            if not self.blocks[i] and basis.price is not None:
-                if decision.days is not None:
-                    values['covered'] += sign
-                    values['coverage_value'] += sign * decision.held * basis.price
-                    values['coverage_daily'] += sign * basis.daily * basis.price
-                elif basis.no_sales and decision.held is not None:
-                    values['coverage_no_sales'] += sign
-        if decision.risks:
-            values['risk'] += sign
-
     def update_row(self, key, *, money=True):
         i = self.positions.get(key)
         if i is None:
@@ -151,9 +123,16 @@ class FinalModel(QAbstractTableModel):
             self.money.update(key)
         original = self.decisions[i]
         final = self.make_decision(i)
-        self.change_rollup(key[0], i, original, -1)
-        self.change_rollup(key[0], i, final, 1)
+        totals = self.rollups[key[0]]
+        change_rollup(totals, self.basis[i], original, self.blocks[i], -1)
+        change_rollup(totals, self.basis[i], final, self.blocks[i], 1)
         self.decisions[i] = final
+        previous = self.base_groups[i]
+        groups = review_groups(final, self.entries[i][1], self.basis[i], self.blocks[i], invalid=key in self.invalid)
+        if previous != groups:
+            self.group_counts[key[0]].subtract(previous - groups)
+            self.group_counts[key[0]].update(groups - previous)
+            self.base_groups[i] = groups
         self.changed_keys.add(key)
         self.revised.add(key)
 
@@ -171,6 +150,8 @@ class FinalModel(QAbstractTableModel):
         if not index.isValid():
             return Qt.ItemFlag.NoItemFlags
         flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        if getattr(self, 'read_only', False):
+            return flags
         if index.column() == CHECK:
             flags |= Qt.ItemFlag.ItemIsUserCheckable
         if index.column() in (QUANTITY, REASON) and not self.blocks[index.row()]:
@@ -299,6 +280,8 @@ class FinalModel(QAbstractTableModel):
         return '—' if value is None or value == '' else insights.number_text(value)
 
     def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
+        if getattr(self, 'read_only', False):
+            return False
         if not index.isValid():
             return False
         i, column = index.row(), index.column()
@@ -397,23 +380,18 @@ class FinalFilter(QSortFilterProxyModel):
         model = self.sourceModel()
         key = model.key(i)
         view = model.decision_at(i)
-        flags = set(view.flags)
+        base = model.base_groups[i]
+        if key in model.risks or key in model.confirmed:
+            base = review_groups(view, model.entries[i][1], model.basis[i], model.blocks[i],
+                                 invalid=key in model.invalid, formal=key in model.risks, confirmed=key in model.confirmed)
+        if (self.mode not in ('不可安排', '全部记录（含排除）') and key not in model.checked
+                and self.business.get('high_value_threshold') is None):
+            return base
+        flags = set(base)
         if self.mode in ('不可安排', '全部记录（含排除）'):
             flags.add('all')
         if key in model.checked:
             flags.add('checked')
-        review = bool(view.risks or key in model.risks)
-        blocked = key in model.invalid or bool(model.blocks[i] and model.basis[i].work
-                                               and model.entries[i][1].get('_source') != '地采商品')
-        if review:
-            flags.add('risk')
-        if blocked:
-            flags.add('execution_blocked')
-        elif review:
-            if key not in model.confirmed:
-                flags.add('business_review')
-        elif 'planned' in flags:
-            flags.add('planned_clear')
         threshold = self.business.get('high_value_threshold')
         if threshold is not None and view.amount is not None and view.amount > 0 and view.amount >= threshold:
             flags.add('high_value')
@@ -450,7 +428,8 @@ class FinalFilter(QSortFilterProxyModel):
             if mode == '已勾选' and key not in model.checked:
                 return False
         if self.business and not business_filters.accepts(row, choice.quantity, self.business, view=choice,
-                                                          basis=model.basis[i], risk=bool(choice.risks or key in model.risks)):
+                                                          basis=model.basis[i], risk=bool(choice.risks or key in model.risks),
+                                                          groups=self.quick_groups(i) if self.business.get('groups') else ()):
             return False
         if not ignore_facets and self.facets and not filters.accepts(model.money.views[key], self.facets,
                                                                     self.focused, self.focus_known):
@@ -490,23 +469,33 @@ def fill_batch(results,edits,lists,listing,replace,sequence,progress=lambda _:No
 
 
 class FinalListDialog(AsyncDialog):
-    def __init__(self, host, codes, listing=None):
+    def __init__(self, host, codes, listing=None, *, data=None, group='all', scope_label='所选门店',
+                 expected=None, job=None, editable=True, expected_drafts=None):
         super().__init__(host)
         self.host = host
         self.codes = list(codes)
-        self.results = {s: host.results[s] for s in self.codes}
+        self.results = data.results if data is not None else {s: host.results[s] for s in self.codes}
+        self.editable = editable
+        self.scope_label = scope_label
+        self.start_group = group
+        self.job_day = host.job_day
+        self.expected = expected if expected is not None else {s: result_token(host.results, s) for s in self.codes}
+        self.expected_drafts = (expected_drafts if expected_drafts is not None else
+                                {s: host.preissue_drafts.get(s) for s in self.codes})
         self.prepared = self.outcome = None
         self.dirty = False
         from normal_delivery import job_head
-        self.job_head = job_head(host.work_repository, host.job_day)
+        self.job_head = job if expected is not None else job_head(host.work_repository, host.job_day)
         self.setObjectName('finalListDialog')
-        self.setWindowTitle('最终补货决策工作台')
+        self.setWindowTitle('商品决策工作台 · 日常补货审核')
         focused = new_product_focus.members(getattr(host, 'new_focus', None))
         known = getattr(host, 'new_focus', None) is not None
         self.model = FinalModel(self.results, getattr(host, 'preissue_drafts', {}), self.changed, self,
-                                focused=focused, focus_known=known)
+                                focused=focused, focus_known=known, data=data)
+        self.model.read_only = not editable
         self.proxy = FinalFilter(self)
         self.proxy.focused, self.proxy.focus_known = focused, known
+        self.proxy.quick = group
         self.proxy.setSourceModel(self.model)
         self.proxy.setSortRole(Qt.ItemDataRole.UserRole)
 
@@ -563,18 +552,19 @@ class FinalListDialog(AsyncDialog):
         self.update_state()
 
     def open_review_group(self, group):
-        self.quick_list.setCurrentItem(self.quick_items[group])
-        if group in ('business_review', 'execution_blocked'):
+        self.quick_list.select(group)
+        if group in ('business_review', 'execution_blocked', 'inbound_risk', 'unpriced', 'admission', 'strategy_risk'):
             self.column_view.setCurrentText('风险核对')
         if self.proxy.rowCount():
             self.table.setCurrentIndex(self.proxy.index(0, NAME))
 
     def quick_changed(self, current, previous):
-        if current is None:
+        if current is None or not current.data(0, Qt.ItemDataRole.UserRole):
             return
         self.proxy.quick = current.data(0, Qt.ItemDataRole.UserRole)
         self.proxy_dirty = True
         self.apply_proxy()
+        self.update_filter_summary()
         self.update_metrics()
         if self.proxy.quick == 'high_value' and not self.proxy.business.get('high_value_threshold'):
             self.status('在「高级筛选」填写高货值门槛后可查看命中商品。')
@@ -610,19 +600,14 @@ class FinalListDialog(AsyncDialog):
             self.warehouses.setCurrentIndex(0)
             self.scope.setCurrentIndex(0)
             self.facets.reset()
-            self.quick_list.setCurrentItem(self.quick_items['all'])
-            self.proxy.quick = 'all'
+            self.quick_list.select(self.start_group)
+            self.proxy.quick = self.start_group
         self.set_business_filters({})
 
     def edit_business_filters(self):
         from final_list_filter_ui import FilterDialog
-        counter = filters.FacetCounter(self.facets.values(), self.proxy.focused, self.proxy.focus_known)
-        for key, i in self.model.positions.items():
-            if self.proxy.filterAcceptsRow(i, QModelIndex(), ignore_facets=True):
-                counter.update(key, self.model.money.views[key], True)
-        self.facets.set_counts(counter.counts)
-        dialog = FilterDialog([row for _, row in self.model.entries], self.business_spec, self,
-                              fields=self.facets.fields, scope=self.scope)
+        dialog = FilterDialog((), self.business_spec, self, fields=self.facets.fields, scope=self.scope,
+                              category_values=self.model.categories)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             from PySide6.QtCore import QSignalBlocker
             with QSignalBlocker(self.scope), QSignalBlocker(self.facets):
@@ -645,13 +630,132 @@ class FinalListDialog(AsyncDialog):
             parts.append(self.proxy.warehouse)
         if self.proxy.mode != '全部':
             parts.append(self.proxy.mode)
+        parts.append(insights.GROUPS.get(self.proxy.quick, ''))
         parts.extend(self.proxy.facets.values())
         conditions = business_filters.description(self.business_spec)
         if conditions:
             parts.append(conditions)
-        text = ' / '.join(parts) if parts else '全部所选门店 · 全部仓'
+        text = ' 且 '.join(filter(None, parts))
         self.business_summary.setText(text)
         self.business_summary.setToolTip(text)
+        self.condition_button.setText(f'筛选条件（{len(business_filters.conditions(self.business_spec))}）')
+
+    def filter_menu(self):
+        menu = self.condition_menu
+        menu.clear()
+        for kind, key, caption in business_filters.conditions(self.business_spec):
+            menu.addAction('移除 ' + caption, lambda checked=False, k=kind, v=key: self.remove_condition(k, v))
+        for combo in self.facets.fields.values():
+            if combo.currentIndex():
+                menu.addAction('移除 ' + combo.currentText(), lambda checked=False, field=combo: field.setCurrentIndex(0))
+        if self.search.text():
+            menu.addAction('移除商品搜索', self.search.clear)
+        if self.proxy.mode != '全部':
+            menu.addAction('移除查看范围条件', lambda: self.scope.setCurrentIndex(0))
+        menu.addAction('清除全部筛选', self.reset_filters)
+        menu.addSeparator()
+        menu.addAction('保存为常用组合', self.save_filter)
+        for name, value in self.layout_preferences.get('filters', {}).items():
+            menu.addAction('采用 ' + name, lambda checked=False, saved=value: self.load_filter(saved))
+
+    def remove_condition(self, kind, key):
+        spec = copy.deepcopy(self.business_spec)
+        if kind == 'numbers':
+            spec[kind].pop(key, None)
+        elif kind == 'groups':
+            spec[kind].remove(key)
+        else:
+            spec.pop(kind, None)
+        self.set_business_filters(spec)
+
+    def save_filter(self):
+        name, accepted = QInputDialog.getText(self, '保存常用组合', '组合名称')
+        if not accepted or not name.strip():
+            return
+        self.layout_preferences.setdefault('filters', {})[name.strip()] = {
+            'business': copy.deepcopy(self.business_spec), 'quick': self.proxy.quick,
+            'query': self.search.text(), 'mode': self.scope.currentText(),
+            'facets': {k: c.currentText() for k,c in self.facets.fields.items() if c.currentIndex()},
+        }
+        from final_list_layout import save_layout
+        save_layout(self)
+
+    def load_filter(self, saved):
+        with ExitStack() as locks:
+            for widget in (self.quick_list, self.search, self.scope, self.facets):
+                locks.enter_context(QSignalBlocker(widget))
+            self.proxy.quick = saved.get('quick') if saved.get('quick') in self.quick_items else self.start_group
+            self.quick_list.select(self.proxy.quick)
+            self.search.setText(saved.get('query', ''))
+            self.scope.setCurrentIndex(max(0, self.scope.findText(saved.get('mode', '全部'))))
+            for key, combo in self.facets.fields.items():
+                combo.setCurrentIndex(max(0, combo.findText(saved.get('facets', {}).get(key, ''))))
+        self.set_business_filters(saved.get('business', {}))
+
+    def show_special_group(self, key):
+        # Keep the selected store and warehouse when opening an exact problem.
+        with ExitStack() as locks:
+            for widget in (self.quick_list, self.search, self.scope, self.facets):
+                locks.enter_context(QSignalBlocker(widget))
+            self.quick_list.select(key)
+            self.proxy.quick = key
+            self.search.clear()
+            self.scope.setCurrentIndex(0)
+            self.facets.reset()
+        self.set_business_filters({})
+        self.open_review_group(key)
+
+    def current_store(self):
+        store = self.stores.currentData()
+        if store or len(self.codes) == 1:
+            return store or self.codes[0]
+        index = self.proxy.mapToSource(self.table.currentIndex())
+        if index.isValid():
+            return self.model.key(index.row())[0]
+        self.status('请先选择一家门店或一条商品。')
+        return None
+
+    def special(self, action):
+        if self.task or not self.editable or not (store := self.current_store()):
+            return
+        if self.dirty:
+            self.status('当前有未提交改量。请应用最终数量或保存草稿后再执行专项操作。')
+            return
+        try:
+            self.current_guard()
+        except ValueError as exc:
+            self.status(str(exc))
+            return
+        self.outcome = {'action': 'special', 'kind': action, 'store': store}
+        self.accept()
+
+    def export_internal(self, filtered):
+        if self.task or not (store := self.current_store()):
+            return
+        if self.timer.isActive():
+            self.filter()
+        result = self.results[store]
+        if filtered:
+            keys = self.shown()
+            rows = [row for row in result['rows'] if (store, row['E']) in keys and sem.work_eligible(row)]
+        else:
+            rows = sem.working_rows(result['rows'])
+        if not rows:
+            self.status('当前门店没有可导出商品。')
+            return
+        from datetime import datetime
+        from functools import partial
+        import export_locations
+        from xlsx_exports import export_xlsx
+        filename = f'补货结果_{store}_{datetime.now():%Y%m%d_%H%M%S}.xlsx'
+        path, _ = export_locations.save_file(self, f'导出本店内部明细 · {len(rows):,} 行', filename, 'Excel 工作簿 (*.xlsx)')
+        if not path:
+            return
+        path = path if path.lower().endswith('.xlsx') else path + '.xlsx'
+        scope = '本次全部结果' if not filtered else ('当前筛选 ' + self.business_summary.text()
+                                                    + ' · 搜索 ' + self.search.text() + f' · {len(rows):,} 行')
+        write = partial(export_xlsx, model_version=getattr(self.host, 'saved_job_model_version', None))
+        self.run(write, (result, path, rows, scope), lambda saved: self.status(f'内部明细已导出 · {saved}'))
 
     def changed(self, edited=True):
         if edited:
@@ -695,7 +799,16 @@ class FinalListDialog(AsyncDialog):
             return
         self.apply_proxy()
         self.update_metrics()
-        if self.quick_hits is None:
+        simple = (self.proxy.mode == '全部' and not (self.proxy.needle or self.proxy.warehouse
+                  or self.proxy.facets or self.proxy.business or self.model.risks or self.model.checked))
+        if simple:
+            self.quick_hits = None
+            self.quick_counts.clear()
+            stores = (self.proxy.store,) if self.proxy.store else self.codes
+            for store in stores:
+                self.quick_counts.update(self.model.group_counts[store])
+            keys = ()
+        elif self.quick_hits is None:
             self.quick_hits = {}
             self.quick_counts.clear()
             keys = self.model.positions
@@ -709,16 +822,12 @@ class FinalListDialog(AsyncDialog):
                 groups = self.proxy.quick_groups(i)
                 self.quick_counts.update(groups)
                 self.quick_hits[key] = groups
-        for key, item in self.quick_items.items():
-            suffix = '未设置' if key == 'high_value' and not self.proxy.business.get('high_value_threshold') else f'{self.quick_counts[key]:,}'
-            if item.text(1) != suffix:
-                item.setText(1, suffix)
-                hint = f'{insights.GROUPS[key]} · {suffix}'
-                detail = insights.GROUP_HELP.get(key)
-                item.setToolTip(0, hint + ('\n' + detail if detail else ''))
-                item.setToolTip(1, hint)
+        group_counts = dict(self.quick_counts)
+        if not self.proxy.business.get('high_value_threshold'):
+            group_counts['high_value'] = '未设置'
+        self.quick_list.update_counts(group_counts)
         for key, control in self.review_buttons.items():
-            caption = '全部商品' if key == 'all' else insights.GROUPS[key]
+            caption = {'all': '全部商品', 'review_scope': '审核范围'}.get(key, insights.GROUPS[key])
             control.setText(f'{caption} {self.quick_counts[key]:,}')
             control.setToolTip(insights.GROUP_HELP.get(key, caption) + ' · 按当前门店、仓及筛选统计。')
         self.model.changed_keys.clear()
@@ -738,7 +847,8 @@ class FinalListDialog(AsyncDialog):
         outside = len(checked) - visible_count
         count = len(checked) if self.selection_scope.currentIndex() else visible_count
         self.selection_status.setText(f'命中 {self.proxy.rowCount():,} · 筛选内 {visible_count:,} · 筛选外 {outside:,}')
-        self.selection_status.setToolTip(f'命中 {self.proxy.rowCount():,} 款，筛选内已勾选 {visible_count:,} 款，全部已勾选 {len(checked):,} 款')
+        self.selection_status.setToolTip(f'按门店商品记录计数。命中 {self.proxy.rowCount():,} 条，'
+                                         f'筛选内已勾选 {visible_count:,} 条，全部已勾选 {len(checked):,} 条')
         self.bulk_btn.setText(f'批量调整 {count:,}' if count else '批量调整')
         self.restore_btn.setEnabled(bool(count))
         self.bulk_btn.setEnabled(bool(count))
@@ -751,10 +861,10 @@ class FinalListDialog(AsyncDialog):
         risk = self.risk_count(stores)
         totals = self.model.money.summary(self.proxy.store)
         delta = totals['delta_all']
-        text = (f'{scope} · 命中{self.proxy.rowCount():,}款 · 已勾选{len(checked):,}款（筛选外{outside:,}款）'
+        text = (f'{scope} · 命中 {self.proxy.rowCount():,} 条 · 已勾选 {len(checked):,} 条（筛选外 {outside:,} 条）'
                 f' · 调整{edits:,} · 非法{invalid:,} · 风险{risk:,} · ¥{totals["total"]:,.2f}（{delta:+,.2f}）')
         self.metrics.setText(text)
-        self.metrics.setToolTip(text)
+        self.metrics.setToolTip(text + ' · 货值与风险汇总按所选门店的全仓记录。')
         self.update_state()
 
     def update_state(self):
@@ -768,6 +878,8 @@ class FinalListDialog(AsyncDialog):
             text = '编辑中 · 待核对'
         elif any(s in getattr(self.host, 'preissue_drafts', {}) for s in self.codes):
             text = '草稿 · 待核对'
+        elif not self.editable:
+            text = '只读 · 原作业记录'
         else:
             text = '可编辑'
         self.state_label.setText(text)
@@ -830,8 +942,16 @@ class FinalListDialog(AsyncDialog):
         if excess:
             budget = (budget + ' / ' if remaining else '') + f'超 ¥{excess:,.2f}'
         o.text('budget', budget, f'{budget}。{limited} 店有限预算；{limited_unknown:,} 款金额待核。')
-        o.text('risk', f'{self.risk_count(stores):,}款', '含库存与深度提示、资料待核及已生成的例外。应用以正式核对结果为准。')
+        o.text('risk', f'{self.risk_count(stores):,}条', '按门店商品记录计数，涵盖待处理与建议核对。库存深度等查询指标单独分组。')
         name = self.results[current]['store_name'] if current else f'{len(stores)} 家门店'
+        when = self.results[current or self.codes[0]].get('created')
+        versions = f'计算 {when}' if when and (current or len(stores) == 1) else '各门店采用本批有效计算'
+        saved = self.job_head.get('saved') if self.job_head else None
+        context = f'{self.job_day} · {self.scope_label}（{len(self.codes)} 家） · {name} · {versions}'
+        if saved:
+            context += f' · 草稿保存 {saved}'
+        self.context.setText(context)
+        self.context.setToolTip(context)
         selected_count = sum(len(self.model.edits[s]) for s in stores)
         nav = f"{insights.amount_text(total['total'])} · 调整 {selected_count:,} · 风险 {self.risk_count(stores):,}"
         self.nav_store.setText(nav)
@@ -1076,8 +1196,13 @@ class FinalListDialog(AsyncDialog):
 
     def current_guard(self):
         from normal_delivery import job_head
-        if self.host.readonly or self.host.input_dirty or self.host.job_day!=wr.today():raise ValueError('作业已失效或不是今日可编辑作业')
-        if any(self.host.results.get(s) is not r or self.host.states[s]['state']!='已完成' for s,r in self.results.items()):raise ValueError('结果已变化，请重新打开最终清单')
+        if not self.editable or self.host.readonly or self.host.input_dirty or self.host.job_day != self.job_day or self.job_day != wr.today():
+            raise ValueError('作业已失效或不是今日可编辑作业')
+        if any(result_token(self.host.results, s) != token or self.host.states.get(s, {}).get('state') != '已完成'
+               for s, token in self.expected.items()):
+            raise ValueError('结果已变化，请重新打开商品决策工作台')
+        if any(self.host.preissue_drafts.get(s) is not self.expected_drafts.get(s) for s in self.codes):
+            raise ValueError('待核对草稿已更新，请重新打开商品决策工作台')
         if job_head(self.host.work_repository,self.host.job_day)!=self.job_head:raise ValueError('当天草稿已被其他窗口更新，请重新读取核对')
     def apply(self):
         if not self.prepared:return

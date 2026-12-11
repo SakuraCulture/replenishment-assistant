@@ -50,6 +50,8 @@ class ResultsPage(QWidget):
         self.continue_btn=button('继续原批未完成任务',self.continue_batch);row.addWidget(self.continue_btn)
         self.recovery_btn=button('恢复分配状态',self.recover_state);row.addWidget(self.recovery_btn)
         self.reallocate_btn=button('重新分配本批勾选单',self.reallocate);row.addWidget(self.reallocate_btn);v.addLayout(row)
+        self.adjust_btn = button('调整商品分配', self.adjust_allocation)
+        row.addWidget(self.adjust_btn)
         self.total=SummaryLabel('正在读取已保存结果…');v.addWidget(self.total)
         self.counts=label('','muted');v.addWidget(self.counts)
         row=QHBoxLayout();self.search=QLineEdit();self.search.setPlaceholderText('门店 / 仓 / 补货单号 / 聚水潭内部订单号 / 翱象采购单号');self.search.setClearButtonEnabled(True);row.addWidget(self.search,1)
@@ -60,6 +62,7 @@ class ResultsPage(QWidget):
         self.table.setAlternatingRowColors(True);self.table.setUniformRowHeights(True);self.table.setSortingEnabled(False)
         for i,width in enumerate((320,200,110,110,110,85,160)):self.table.setColumnWidth(i,width)
         self.table.itemChanged.connect(self.checked);self.table.itemDoubleClicked.connect(self.detail);v.addWidget(self.table,1)
+        self.table.currentItemChanged.connect(lambda *_: self.refresh_adjustment())
         self.selection=label('已勾选0单，可导出0份','muted');v.addWidget(self.selection)
         folder=QHBoxLayout();folder.addWidget(label('导出位置'));self.folder=QLineEdit(export_locations.initial_directory(self));self.folder.setReadOnly(True);self.folder.setAccessibleName('本次导出文件夹');folder.addWidget(self.folder,1)
         self.folder_btn=button('更改本次目录',self.choose_folder);folder.addWidget(self.folder_btn);v.addLayout(folder)
@@ -131,6 +134,7 @@ class ResultsPage(QWidget):
         count=len(correction_rows) if self.order_kind=='material' else chosen
         self.reallocate_btn.setText(f'重新分配勾选单（{count}单）')
         self.reallocate_btn.setEnabled(ready and not self.reading and not busy and count>0)
+        self.refresh_adjustment()
         if self.desk_layout is not None and hasattr(self.desk_layout, 'platform_btn'):
             self.desk_layout.platform_btn.setEnabled(ready and not busy and not self.reading and m > 0)
         self.reallocate_btn.setToolTip('所选仓单按最新聚水潭库存重新分配。保存后作废旧分配的下游资料。' if self.order_kind!='material'
@@ -345,6 +349,26 @@ class ResultsPage(QWidget):
             changed=d.exec()==QDialog.DialogCode.Accepted;d.deleteLater()
             if changed:self.refresh()
         except Exception as exc:self.status.setText(str(exc))
+
+    def adjustment_record(self):
+        if len(self.chosen) == 1:
+            key = next(iter(self.chosen))
+        elif not self.chosen and self.table.currentItem() is not None:
+            value = self.table.currentItem().data(0, ROLE)
+            key = tuple(value) if isinstance(value, list) else None
+        else:
+            key = None
+        return next((row for row in self.visible_records() if row.get('gid') and service.key(row['head']) == key), None) if key else None
+
+    def refresh_adjustment(self):
+        self.adjust_btn.setEnabled(bool(self.data and not (self.closing or self.reading or self.worker or self.reviewing)
+                                         and self.adjustment_record()))
+        self.adjust_btn.setToolTip('按一张已保存分配的仓单调整，确认前仍可核对差异和原库存依据。')
+
+    def adjust_allocation(self):
+        if found := self.adjustment_record():
+            from order_amendments_ui import open_editor
+            open_editor(self, self.host, found['head'], 'allocation', on_saved=lambda _: self.refresh())
 
     def stock_evidence_records(self):
         return [r for r in self.visible_records() if r.get('gid') and (not self.chosen or service.key(r['head']) in self.chosen)]

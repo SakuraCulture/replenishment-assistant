@@ -11,6 +11,7 @@ import result_semantics as sem
 
 
 GROUPS = {
+    'review_scope': '本次审核范围',
     'all': '全部工作商品',
     'auto': '有自动补货建议',
     'planned': '有拟签发数量',
@@ -23,9 +24,17 @@ GROUPS = {
     'high_value': '高货值补货商品',
     'pack_over': '箱规导致深度超标',
     'must_gap': '必采持有不足',
+    'inbound_risk': '在途衔接风险',
+    'budget_gap': '预算未满足',
     **holding_policy.GROUPS,
     **stock_limits.GROUPS,
     'new': '新品',
+    'local': '地采商品',
+    'excluded': '排除商品',
+    'admission': '商品准入问题',
+    'uncomputed': '未计算商品',
+    'unpriced': '补货未计价',
+    'strategy_risk': '库存策略冲突',
     'edited': '已人工调整',
     'checked': '已勾选商品',
     'risk': '风险及待核商品',
@@ -35,7 +44,8 @@ GROUPS = {
 }
 
 GROUP_HELP = {
-    'planned_clear': '拟签发大于 0，当前商品无待核标记。以正式核对为准。',
+    'review_scope': '含拟签发商品及当前需要处理或建议核对的门店商品，包括部分零补货商品。',
+    'planned_clear': '拟签发大于 0，且没有商品级待处理或经营核对提示。正式签发须通过所选仓单核对。',
     'business_review': '查看现有经营风险。选中商品可核对具体数量、金额及计算依据。',
     'execution_blocked': '资料或数量阻止安排出货。选中商品查看原因，再修正数量或原资料。',
     'out': '可用库存小于或等于 0。到货之前，在途不等于现货。',
@@ -47,6 +57,17 @@ GROUP_HELP = {
     'pack_over': '按当时净需求或本次调整的理论量未超保护期，按箱规补货后才超出。',
     'must_gap': '沿用计算时留存的必采最低持有核验依据。',
 }
+
+GROUP_SECTIONS = (
+    ('作业范围', ('review_scope', 'all', 'auto', 'planned', 'edited', 'checked')),
+    ('待处理与建议核对', ('execution_blocked', 'business_review', 'risk', 'planned_clear', 'unpriced')),
+    ('缺货与供应保障', ('out', 'out_unplanned', 'under', 'fast_thin', 'must_gap', 'inbound_risk')),
+    ('库存与资金', ('over', 'slow_heavy', 'high_value', 'pack_over', 'budget_gap')),
+    ('商品经营策略', (*holding_policy.GROUPS, *stock_limits.GROUPS, 'strategy_risk')),
+    ('特殊商品及资料', ('new', 'local', 'excluded', 'admission', 'uncomputed')),
+)
+COMBINATION_GROUPS = ('out', 'out_unplanned', 'fast_thin', 'slow_heavy', 'under', 'over', 'planned',
+                      'high_value', 'product_holding_gap', 'strategy_risk', 'inbound_risk', 'unpriced')
 
 COVERAGE_HELP = (
     '以签发价加权汇总本次可核商品的补后覆盖，'
@@ -95,6 +116,19 @@ def depth_display(held, daily, no_sales):
 def planned_amount(row, quantity):
     price = numeric(row.get('V'))
     return quantity * price if quantity is not None and price is not None and price > 0 else None
+
+
+def warehouse_available(row):
+    meta = row.get('_meta', {})
+    available = numeric(meta.get('warehouse_available'))
+    if available is not None:
+        return available
+    routing = meta.get('routing', {})
+    if row.get('AU') and row['AU'] == routing.get('primary'):
+        return numeric(routing.get('primary_stock'))
+    if row.get('AU') and row['AU'] == routing.get('secondary'):
+        return numeric(routing.get('secondary_stock'))
+    return None
 
 
 def protection_days(row):
@@ -164,33 +198,38 @@ def decision(basis, row, quantity, edit, blocked, invalid=''):
     flags, risks = set(), []
     if basis.work:
         flags.add('all')
+    else:
+        flags.add('excluded')
+    if row.get('_source') == '地采商品' and basis.work:
+        flags.add('local')
+    if row.get('_meta', {}).get('admission', {}).get('reasons'):
+        flags.add('admission')
     if basis.automatic is not None and basis.automatic > 0:
         flags.add('auto')
     if q is not None and q > 0:
         flags.add('planned')
     if basis.work and basis.available is not None and basis.available <= 0:
         flags.add('out')
-        if q == 0 and not basis.no_sales:
+        if basis.center and q == 0 and not basis.no_sales:
             flags.add('out_unplanned')
             risks.append('当前缺货，未安排补货')
     if days is not None and basis.target is not None and basis.center:
         if days < basis.target:
             flags.add('under')
-            risks.append('补后低于保护期')
         elif days > basis.target:
             flags.add('over')
-            risks.append('补后超过保护期')
             rounding = edit.get('batch_adjustment', {}) if edit else {}
             raw = (preissue.decimal(rounding['theoretical']) if rounding.get('theoretical') is not None
                    else numeric(row.get('AQ')) if not edit and q == numeric(row.get('BJ')) else None)
             if raw is not None and q > raw and basis.holding + raw <= basis.daily * basis.target:
                 flags.add('pack_over')
-                risks.append('箱规向上规整后超出保护期')
     if basis.fast_thin and basis.work:
         flags.add('fast_thin')
-        risks.append('高动销商品现货覆盖短于到货周期')
     if basis.slow_heavy and basis.work:
         flags.add('slow_heavy')
+    if inbound := sem.inbound_risk(row):
+        flags.add('inbound_risk')
+        risks.append(inbound['text'])
     if mandatory_gap(row, quantity):
         flags.add('must_gap')
         risks.append('必采最低持有不足')
@@ -204,6 +243,7 @@ def decision(basis, row, quantity, edit, blocked, invalid=''):
     if cap := row.get('_product_limit'):
         flags.update(stock_limits.flags(row, quantity))
         if cap['problem']:
+            flags.add('strategy_risk')
             risks.append(cap['problem'])
         elif 'product_limit_manual' in flags:
             risks.append(stock_limits.value(row,'reason',quantity))
@@ -215,11 +255,16 @@ def decision(basis, row, quantity, edit, blocked, invalid=''):
         flags.add('edited')
     if invalid or (blocked and basis.work and row.get('_source') != '地采商品'):
         risks.append(invalid or blocked)
+    if basis.center and (q is None or row.get('_preview')):
+        flags.add('uncomputed')
+    if basis.center and q is not None and q > 0 and amount is None and (edit or not sem.numeric(sem.order_amount(row))):
+        flags.add('unpriced')
     if basis.center and q is not None and q > 0 and (
             held is None or basis.target is None or (days is None and not basis.no_sales)):
         risks.append('补后深度或目标依据待核')
     budget_gap = numeric(row.get('_budget_gap')) or ZERO
     if row.get('_budget_overrun') or budget_gap > 0 and not edit:
+        flags.add('budget_gap')
         risks.append('原预算安排存在超支或缺口')
     return Decision(q, held, days, amount, frozenset(flags), tuple(risks))
 

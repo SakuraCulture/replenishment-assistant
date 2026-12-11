@@ -1,5 +1,6 @@
 """Read-only final-list filters. A missing value never matches a numeric interval."""
 from decimal import Decimal
+from operator import eq, ge, gt, le, lt
 
 import final_list_insights as insights
 import preissue
@@ -8,10 +9,11 @@ FILTER_TITLE = '高级组合筛选'
 FIELDS = {
     'week': '周销', 'month': '月销', 'available': '可用库存', 'inbound': '在途库存',
     'price': '基本售价（元）', 'before_depth': '补前深度（天）', 'after_depth': '补后深度（天）',
-    'held': '拟签发后持有量', 'amount': '拟签发货值（元）',
+    'held': '拟签发后持有量', 'amount': '拟签发货值（元）', 'warehouse_available': '计算时归属仓可供',
 }
 OPS = {'any': '不限', 'ge': '大于等于', 'gt': '大于', 'le': '小于等于', 'lt': '小于',
        'eq': '等于', 'between': '区间（含端点）', 'missing': '资料缺失'}
+COMPARISONS = {'ge': ge, 'gt': gt, 'le': le, 'lt': lt, 'eq': eq}
 STATES = {
     'must': {'': '全部', 'yes': '必采', 'no': '非必采', 'missing': '必采状态待核'},
     'risk': {'': '全部', 'yes': '风险及待核', 'no': '无风险标记'},
@@ -27,6 +29,8 @@ def category(row, model=False):
 def value(row, key, quantity, view=None, basis=None):
     if key in RAW:
         return insights.numeric(row.get(RAW[key]))
+    if key == 'warehouse_available':
+        return insights.warehouse_available(row)
     if view is not None:
         if key == 'before_depth':
             return insights.depth_display(basis.holding, basis.daily, basis.no_sales)
@@ -47,16 +51,22 @@ def value(row, key, quantity, view=None, basis=None):
     return held + q
 
 
-def validate(spec):
-    for key, rule in spec.get('numbers', {}).items():
-        if key not in FIELDS or rule.get('op') not in OPS:
+def validate_numbers(numbers, fields):
+    for key, rule in numbers.items():
+        if key not in fields or rule.get('op') not in OPS:
             raise ValueError('未知筛选条件')
         op = rule['op']
         if op in ('any', 'missing'):
             continue
-        low = preissue.decimal(rule.get('low'), FIELDS[key] + '筛选值')
-        if op == 'between' and low > preissue.decimal(rule.get('high'), FIELDS[key] + '上限'):
-            raise ValueError(FIELDS[key] + '区间下限不能大于上限')
+        low = preissue.decimal(rule.get('low'), fields[key] + '筛选值')
+        if op == 'between' and low > preissue.decimal(rule.get('high'), fields[key] + '上限'):
+            raise ValueError(fields[key] + '区间下限不能大于上限')
+
+
+def validate(spec):
+    validate_numbers(spec.get('numbers', {}), FIELDS)
+    if not set(spec.get('groups', ())) <= set(insights.COMBINATION_GROUPS):
+        raise ValueError('未知业务条件')
     for key, labels in STATES.items():
         if spec.get(key, '') not in labels:
             raise ValueError('未知状态筛选条件')
@@ -68,6 +78,7 @@ def validate(spec):
 
 def compile_spec(spec):
     ready = {**spec, 'numbers': {}}
+    ready['groups'] = frozenset(spec.get('groups', ()))
     for key, rule in spec.get('numbers', {}).items():
         op = rule['op']
         if op == 'any':
@@ -84,7 +95,24 @@ def compile_spec(spec):
     return ready
 
 
-def accepts(row, quantity, spec, *, view=None, basis=None, risk=None):
+def numeric_accepts(candidate, rule):
+    op = rule['op']
+    if op == 'any':
+        return True
+    if op == 'missing':
+        return candidate is None
+    if candidate is None or candidate == insights.NO_SALES:
+        return False
+    low = rule['low'] if isinstance(rule['low'], Decimal) else Decimal(str(rule['low']))
+    if op == 'between':
+        high = rule['high'] if isinstance(rule['high'], Decimal) else Decimal(str(rule['high']))
+        return low <= candidate <= high
+    return COMPARISONS[op](candidate, low)
+
+
+def accepts(row, quantity, spec, *, view=None, basis=None, risk=None, groups=()):
+    if any(key not in groups for key in spec.get('groups', ())):
+        return False
     for key, model in (('categories', False), ('profiles', True)):
         selected = spec.get(key)
         if selected and category(row, model) not in selected:
@@ -96,41 +124,33 @@ def accepts(row, quantity, spec, *, view=None, basis=None, risk=None):
     if status and status != ('yes' if risk else 'no'):
         return False
     for key, rule in spec.get('numbers', {}).items():
-        op = rule['op']
-        if op == 'any':
-            continue
-        candidate = value(row, key, quantity, view, basis)
-        if op == 'missing':
-            if candidate is not None:
-                return False
-            continue
-        if candidate is None or candidate == insights.NO_SALES:
-            return False
-        low = rule['low'] if isinstance(rule['low'], Decimal) else Decimal(str(rule['low']))
-        if op == 'between':
-            high = rule['high'] if isinstance(rule['high'], Decimal) else Decimal(str(rule['high']))
-            if not low <= candidate <= high:
-                return False
-        elif op == 'ge' and candidate < low or op == 'gt' and candidate <= low or op == 'le' and candidate > low or op == 'lt' and candidate >= low or op == 'eq' and candidate != low:
+        if rule['op'] != 'any' and not numeric_accepts(value(row, key, quantity, view, basis), rule):
             return False
     return True
 
 
-def description(spec):
+def conditions(spec, fields=FIELDS):
     parts = []
     for key, title in (('categories', '商品类目'), ('profiles', '模型分类')):
         if spec.get(key):
-            parts.append(title + '：' + '、'.join('资料缺失' if x is None else x for x in spec[key]))
+            parts.append((key, None, title + '（' + ' 或 '.join('资料缺失' if x is None else x for x in spec[key]) + '）'))
     for key, rule in spec.get('numbers', {}).items():
         op = rule['op']
         if op == 'any':
             continue
-        text = FIELDS[key] + OPS[op]
+        text = fields[key] + OPS[op]
         if op != 'missing':
             text += str(rule['low']) + ('～' + str(rule['high']) if op == 'between' else '')
-        parts.append(text)
-    parts.extend(STATES[key][spec[key]] for key in STATES if spec.get(key))
-    return '；'.join(parts)
+        parts.append(('numbers', key, text))
+    parts.extend((key, None, STATES[key][spec[key]]) for key in STATES if spec.get(key))
+    parts.extend(('groups', key, insights.GROUPS[key]) for key in spec.get('groups', ()))
+    if spec.get('high_value_threshold'):
+        parts.append(('high_value_threshold', None, f'高货值门槛 {spec["high_value_threshold"]} 元'))
+    return parts
+
+
+def description(spec, fields=FIELDS):
+    return ' 且 '.join(title for _, _, title in conditions(spec, fields))
 
 
 def adjusted_quantity(row, current, mode, amount):

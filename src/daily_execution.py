@@ -172,7 +172,7 @@ class RunPage:
     def open_result(self):
         key = self.table.key()
         if self.h.states.get(key, {}).get('state') == '已完成':
-            self.h.open_overview_store(key, 0)
+            self.h.open_product_decision([key], caption='当前计算完成门店')
 
     def activate(self, index):
         key = self.table.key(index)

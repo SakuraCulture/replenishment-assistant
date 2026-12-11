@@ -79,7 +79,7 @@ class FilterUiTests(unittest.TestCase):
         self.host.results['S1']=result([dict(row(),_category='饮料',I=10,J=30),dict(row('b',12,12,2),_category='食品',I=1,J=None)])
         d=self.create();d.check_visible(True)
         d.set_business_filters({'categories':['饮料'],'numbers':{'month':{'op':'ge','low':'30'}}})
-        self.assertEqual(d.proxy.rowCount(),1);self.assertEqual(d.chosen(),[0]);self.assertIn('筛选外1款',d.metrics.text())
+        self.assertEqual(d.proxy.rowCount(),1);self.assertEqual(d.chosen(),[0]);self.assertIn('筛选外 1 条',d.metrics.text())
         d.selection_scope.setCurrentIndex(1);self.assertEqual(d.chosen(),[0,1])
         d.selection_scope.setCurrentIndex(0)
         d.set_business_filters({'numbers':{'held':{'op':'le','low':'24'}}});self.assertEqual(d.proxy.rowCount(),2)
