@@ -1,108 +1,309 @@
-"""Opt-in native acceptance; refuses ordinary application settings."""
+"""Exercise the paid-return correction through the real Windows workbench."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import sqlite3
 import sys
-import time
+from time import monotonic
 import traceback
-from contextlib import closing
-from PySide6.QtCore import QTimer
+from unittest.mock import patch
+
+from PySide6.QtCore import QPoint, QTimer, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialogButtonBox,
+                               QFileDialog, QInputDialog, QMessageBox, QToolButton)
 
 
-def start_smoke(app,win,args):
-    out=Path(args[0]).resolve();settings=out/'settings'
-    if (Path(os.environ.get('REPLENISHMENT_DATA_DIR','')).resolve()!=settings
-            or not json.loads((out/'synthetic.json').read_text('utf-8')).get('synthetic')):raise ValueError('Requires marked isolated settings')
-    checks=[]
-    def require(ok,text):
-        if not ok:raise AssertionError(text)
-        checks.append(text)
-    def wait(predicate):
-        deadline=time.monotonic()+40
-        while not predicate():
-            if time.monotonic()>deadline:raise TimeoutError('Isolated native task did not finish; no forced termination')
-            app.processEvents();time.sleep(.01)
-    def run():
-        from unittest.mock import patch
-        from PySide6.QtWidgets import QApplication,QDialog,QVBoxLayout,QMessageBox
+def start_smoke(app, win, args):
+    out = Path(args[0]).resolve()
+    settings = out/'settings'
+    marker = json.loads((out/'synthetic.json').read_text('utf-8'))
+    if (Path(os.environ.get('REPLENISHMENT_DATA_DIR', '')).resolve()!=settings
+            or not marker.get('synthetic') or marker.get('live_platform')):
+        raise ValueError('Requires marked isolated settings')
+    checks = []
+
+    def require(condition, name):
+        if not condition:
+            raise AssertionError(name)
+        checks.append(name)
+
+    def wait_until(predicate, label):
+        deadline = monotonic()+15
+        while not predicate() and monotonic()<deadline:
+            QTest.qWait(20)
+        if not predicate():
+            raise TimeoutError(label)
+
+    def click(control):
+        if not control.isVisible() or not control.isEnabled():
+            raise AssertionError(f'无法操作 {control.text()}')
+        point = QPoint(7, control.height()//2) if isinstance(control, QCheckBox) else control.rect().center()
+        QTest.mouseClick(control, Qt.MouseButton.LeftButton, pos=point)
+
+    def screenshot(widget, filename):
+        QTest.qWait(120)
+        if not widget.grab().save(str(out/filename)):
+            raise OSError('未能保留本次界面截图：'+filename)
+
+    def allocation_page(heads):
+        win.fulfillment.open_handoff('jst', heads)
+        page = win.fulfillment.current
+        page.timer.stop()
+        wait_until(lambda: page.data is not None and not page.reading, '订单跟踪的库存分配读取超时')
+        return page
+
+    def expect_block(page, reason, filename):
+        observed = []
+
+        def acknowledge():
+            dialog = QApplication.activeModalWidget()
+            if isinstance(dialog, QMessageBox) and not observed:
+                observed.append(dialog.text())
+                screenshot(dialog, filename)
+                click(dialog.button(QMessageBox.StandardButton.Ok))
+
+        timer = QTimer(page)
+        timer.timeout.connect(acknowledge)
+        timer.start(40)
+        try:
+            click(page.reallocate_btn)
+        finally:
+            timer.stop()
+        require(len(observed)==1 and reason in observed[0], reason+'的仓单在页面被明确拦截')
+
+    def choose_original_batch(page, batch_id=None):
+        observed = []
+
+        def select():
+            dialog = QApplication.activeModalWidget()
+            if observed:
+                return
+            if isinstance(dialog, QMessageBox):
+                observed.append(dialog.text())
+                dialog.accept()
+                return
+            if not isinstance(dialog, QInputDialog):
+                return
+            observed.append(dialog.windowTitle())
+            buttons = dialog.findChild(QDialogButtonBox)
+            if batch_id is None:
+                screenshot(dialog, '03-跨原批选择与取消.png')
+                click(buttons.button(QDialogButtonBox.StandardButton.Cancel))
+                return
+            combo = dialog.findChild(QComboBox)
+            choices = [i for i in range(combo.count()) if batch_id[:8] in combo.itemText(i)]
+            if len(choices)!=1:
+                observed.append('原批选择未找到目标批次')
+                dialog.reject()
+                return
+            combo.setCurrentIndex(choices[0])
+            click(buttons.button(QDialogButtonBox.StandardButton.Ok))
+
+        timer = QTimer(page)
+        timer.timeout.connect(select)
+        timer.start(60)
+        try:
+            click(page.reallocate_btn)
+        finally:
+            timer.stop()
+        require(observed==['选择本次要更正的原批'], '跨多个原批时要求明确选择本次更正范围')
+
+    def confirm_payment(page):
+        from lifecycle_ui import Review
+
+        tool, = [button for button in page.findChildren(QToolButton)
+                 if button.isVisible() and button.text()=='环节工具']
+        menu = tool.menu()
+        handled = set()
+        errors = []
+
+        def operate():
+            if menu.isVisible() and 'menu' not in handled:
+                action, = [a for a in menu.actions() if a.text().startswith('按勾选核对付款')]
+                handled.add('menu')
+                point = menu.actionGeometry(action).center()
+                QTimer.singleShot(0, menu, lambda: QTest.mouseClick(menu, Qt.MouseButton.LeftButton, pos=point))
+                return
+            dialog = QApplication.activeModalWidget()
+            if isinstance(dialog, Review) and 'review' not in handled:
+                handled.add('review')
+                screenshot(dialog, '09-重新核对实际付款.png')
+                click(dialog.complete)
+                click(dialog.save)
+            elif isinstance(dialog, QMessageBox):
+                errors.append(dialog.text())
+                dialog.accept()
+
+        timer = QTimer(page)
+        timer.timeout.connect(operate)
+        timer.start(60)
+        try:
+            click(tool)
+            wait_until(lambda: handled=={'menu','review'} or bool(errors), '付款核对窗口没有完成')
+        finally:
+            timer.stop()
+        require(not errors and bool(page.payment_receipt), '经人工确认的新付款核对已保存')
+
+    def reject_online(*args, **kwargs):
+        raise AssertionError('原批更正错误地触发了在线刷新或平台预览')
+
+    def exercise():
+        from jst_ui import GenerationDialog
+        from lifecycle_batch_ui import BatchImport
         from version_info import diagnostic
         import jst_orders as orders
         import jst_batches as batches
-        import jst_results as results
         import order_lifecycle as lifecycle
-        from jst_results_ui import ResultsPage
-        from jst_ui import GenerationDialog
         import openpyxl
-        fixture=json.loads((out/'fixture.json').read_text('utf-8'));dialog=None;page=None;report={};errors=[]
+
+        fixture = json.loads((out/'fixture.json').read_text('utf-8'))
+        heads, peer = fixture['heads'], fixture['peer']
+        path = win.work_repository.path
+        require(path.resolve()==settings/fixture['db_name'], '仅访问标记的隔离订单库')
+        win.jst_generator.stopped = True
+        win.jst_generator.timer.stop()
+        center = win.production_tasks
+
+        def generation_window():
+            return next((view for view in center.views.values() if isinstance(view, GenerationDialog)), None)
+
+        revised = [*heads, fixture['zero']]
+        page = allocation_page(heads)
+        expect_block(page, '已有付款记录', '01-有效付款保护.png')
+        with closing(sqlite3.connect(path)) as db:
+            require(all(orders.active(db,h)==fixture['old_ids'][h['warehouse']] for h in heads),
+                    '尝试重分配有效付款单后，原分配保持有效')
+
+        win.fulfillment.open_handoff('return', revised)
+        returns = win.fulfillment.current
+        wait_until(lambda: returns.primary_actions[0].isEnabled(), '新版回传导入入口未就绪')
+        click(returns.primary_actions[0])
+        importer, = [v for v in center.views.values() if isinstance(v, BatchImport)]
+        choose, = [b for b in importer.findChildren(type(returns.primary_actions[0]))
+                   if b.isVisible() and b.text()=='选择文件']
+        with patch.object(QFileDialog, 'getOpenFileNames', return_value=([fixture['return_file']], 'Excel (*.xlsx)')):
+            click(choose)
+        wait_until(lambda: importer.review is not None and importer.review.isVisible(), '新版回传尚未进入核对')
+        screenshot(importer, '02-导入新版回传并核对.png')
+        click(importer.review.complete)
+        click(importer.review.save)
+        require(all(len(lifecycle.history(path,h,'return'))==2 for h in heads)
+                and len(lifecycle.history(path,fixture['zero'],'return'))==3,
+                '通过实际界面保存同店两仓及原零分配仓单的新版回传')
+
+        pending = fixture['pending']
+        page = allocation_page([heads[0], pending])
+        expect_block(page, pending['number'], '04-需拆分未分配仓单.png')
+        require(len(page.chosen)==2 and generation_window() is None, '混选未生成仓单时保留两张勾选')
+
+        other = fixture['other']
+        page = allocation_page([heads[0], other])
+        choose_original_batch(page)
+        require(len(page.chosen)==2 and generation_window() is None, '取消跨批选择后未开始分配且保留勾选')
+        wait_until(lambda: not page.reading and page.reallocate_btn.isEnabled(), '取消后仓单列表未刷新')
+        choose_original_batch(page, fixture['other_batch'])
+        wait_until(lambda: generation_window() and generation_window().plan, '选择原批后未生成预览')
+        selected = generation_window()
+        require(selected.batch_id==fixture['other_batch'] and len(selected.plan['payload']['plans'])==1
+                and selected.plan['payload']['plans'][0]['head']['number']==other['number']
+                and len(page.chosen)==2, '跨批仅预览明确选中的原批，并保留其他勾选')
+        selected.reject()
+
+        page = allocation_page([fixture['zero']])
+        click(page.prepare_btn)
+        wait_until(lambda: generation_window() and generation_window().plan, '原零分配的新版需求没有得到预览')
+        zero = generation_window()
+        require(zero.batch_id==fixture['zero_batch'] and zero.plan['payload']['plans'][0]['summary']['quantity']=='25',
+                '原零分配仓单再次有需求时，计算入口沿用原批并预览25件')
+        screenshot(zero, '05-零分配恢复原批预览.png')
+        zero.reject()
+
+        page = allocation_page(heads)
+        require(page.batch_id is None and page.data['counts']['stale']==2 and not page.all_btn.isEnabled(),
+                '日期总览准确标记两仓旧分配失效')
+        require(all(r['paid_correction'] for r in page.records) and '按原批更正' in page.reallocate_btn.text(),
+                '日期总览直接提供按原批更正入口')
+        screenshot(page, '06-两仓旧分配及原批更正入口.png')
+        with patch('catalog_sync_ui.collect_scoped', side_effect=reject_online) as online, \
+                patch.object(page, 'queue_platform', side_effect=reject_online) as platform:
+            click(page.reallocate_btn)
+            wait_until(lambda: generation_window() and generation_window().plan, '实际原批更正预览未生成')
+            generation = generation_window()
+            require(generation.batch_id==fixture['batch_id'] and generation.correction_mode,
+                    '旧付款更正使用原批身份及冻结库存')
+            payload = generation.plan['payload']
+            require({p['head']['warehouse']: p['summary']['quantity'] for p in payload['plans']}==fixture['expected'],
+                    '可分配量来自原批，河北30件、山东15件')
+            require(all(p.get('previous_payment') for p in payload['plans'])
+                    and '旧付款事实保留' in generation.status.text(),
+                    '预览核对旧付款版本，窗底提示重新核对实际付款')
+            screenshot(generation, '07-原批分配及付款提示.png')
+            click(generation.auto_export)
+            click(generation.generate_btn)
+            wait_until(lambda: generation.receipt and not generation.worker and not generation.export_worker,
+                       '原批更正尚未保存和导出')
+            receipt = generation.receipt
+            require(not receipt['errors'] and len(receipt['generated'])==2
+                    and receipt['recheck_payment'] and not receipt.get('prepare_platform'),
+                    '确认两仓更正后保留付款待核，后续停在本地')
+            require(not online.called and not platform.called, '原批更正无在线采集或下单预览')
+            screenshot(generation, '08-已保存分配及待重新核对付款.png')
+            generation.reject()
+
+        wait_until(lambda: page.data['counts']['ready']==2 and not page.reading, '更正完成后结果页尚未更新')
+        require(page.batch_id is None and len(page.chosen)==2, '日期范围与两仓勾选在保存后保留')
+        with closing(sqlite3.connect(path)) as db:
+            require(all(lifecycle.current(db,h,'payment')==fixture['old_payments'][h['warehouse']]
+                        for h in heads), '两仓原付款事实仍完整保留')
+            require(orders.active(db,peer)==fixture['peer_gid']
+                    and batches.reservations(db,fixture['batch_id'],'河北仓')['0001']==90,
+                    '未选门店保留60件，河北原批占用合计90件')
+            actual = {h['warehouse']: orders.active(db,h) for h in heads}
+        require(all(actual[w]!=old and orders.get(path,old)==fixture['old_generations'][w]
+                    for w,old in fixture['old_ids'].items()), '两仓新旧生成各自留存')
+
+        files = list((out/'exports').glob('*.xlsx'))
+        require(len(files)==2, '导出仅包括两张已更正的仓单')
+        seen = {}
+        for file in files:
+            book = openpyxl.load_workbook(file, read_only=True)
+            try:
+                row = list(book.active.values)[1]
+                seen[row[3]] = str(row[2])
+            finally:
+                book.close()
+        require(seen=={h['number']:fixture['expected'][h['warehouse']] for h in heads},
+                '真实导出的单号及件数与分配预览一致')
+        require(all(lifecycle.snapshot(path,h)['status']=='待付款' for h in heads),
+                '重新核对前，两仓显示待付款')
+        confirm_payment(page)
+        require(all(lifecycle.snapshot(path,h)['status']=='待收货'
+                    and lifecycle.history(path,h,'payment')[-1]==fixture['old_payments'][h['warehouse']]
+                    for h in heads), '重新确认后回到待收货，并保留原付款版本')
+
+        page = allocation_page([peer])
+        expect_block(page, '已有收货记录', '10-实收事实保护.png')
+        require(orders.get(path,fixture['peer_gid'])==fixture['peer_generation']
+                and lifecycle.snapshot(path,peer)['status']=='已收齐', '已收货仓单及其分配仍可追溯')
+
+    def run():
+        from version_info import diagnostic
+
+        report = {'passed':False, 'checks':checks, 'frozen_exe':bool(getattr(sys,'frozen',False)),
+                  'synthetic':True, 'live_platform':False, **diagnostic()}
         try:
-            path=win.work_repository.path;heads=fixture['heads']
-            require(Path(path).resolve()==(settings/fixture['db_name']).resolve(),'仅访问标记的隔离订单库')
-            dialog=QDialog(win);dialog.setWindowTitle('付款后更正回传 · 隔离演练');layout=QVBoxLayout(dialog)
-            page=ResultsPage(win,heads,dialog);layout.addWidget(page);dialog.resize(1320,820);dialog.show();wait(lambda:page.data is not None and not page.reading);page.timer.stop()
-            require(page.batch_id is None and page.data['counts']['stale']==2,'日期总览准确显示同店两仓旧分配失效')
-            require(page.data['counts']['ready']==0 and not page.all_btn.isEnabled(),'旧分配不可直接导出')
-            require(all('旧付款保留' in r['reason'] for r in page.records),'两仓均说明新回传需重分配且旧付款保留')
-            page.select_visible();require(len(page.chosen)==2 and page.reallocate_btn.isEnabled(),'勾选同店后可直接按原批重分配两张仓单')
-            app.processEvents();page.layout().activate();app.processEvents()
-            require(page.total.height()>=page.total.heightForWidth(page.total.width()),'结果页汇总各行完整可见')
-            dialog.grab().save(str(out/'01-stale-results.png'))
-            def drive_generator():
-                d=QApplication.activeModalWidget()
-                try:
-                    require(isinstance(d,GenerationDialog),'真实按钮打开原批更正窗口')
-                    require(d.batch_id==fixture['batch_id'] and d.correction_mode,'更正沿用原批身份与冻结库存')
-                    d.preview_btn.click();require(d.plan is not None,'实际预览按钮完成两仓分配试算')
-                    plans=d.plan['payload']['plans']
-                    require(len(plans)==2 and {p['head']['warehouse']:p['summary']['quantity'] for p in plans}==fixture['expected'],'新回传分配量为河北30、山东15')
-                    require(all(p.get('previous_payment') for p in plans),'预览冻结两张旧付款的版本与摘要')
-                    require('旧付款事实保留' in d.summary.text() and '需重新核对付款' in d.summary.text(),'界面明确说明旧付款保留与后续步骤')
-                    app.processEvents();d.layout().activate();app.processEvents()
-                    require(d.summary.height()>=d.summary.heightForWidth(d.summary.width()),'付款更正说明完整可见，无文字挤压')
-                    require(d.review.total.height()>=d.review.total.heightForWidth(d.review.total.width()),'分配汇总各行完整可见')
-                    d.grab().save(str(out/'02-correction-preview.png'));d.auto_export.setChecked(True)
-                    def confirm(parent,title,message):
-                        require('旧付款保留' in message and '此处不修改平台订单' in message,'生成确认说明更正不改平台订单')
-                        return True
-                    with patch('jst_ui.confirm',side_effect=confirm):d.generate_btn.click()
-                    wait(lambda:d.worker is None and d.export_worker is None and not d.export_queue)
-                    require(d.receipt is not None and not d.receipt['errors'] and len(d.receipt['generated'])==2,'实际工作线程成功更正两张仓单')
-                    require(all('已导出' in d.completed.item(i).text() for i in range(d.completed.count())),'实际工作线程自动导出两份新生成单')
-                    d.grab().save(str(out/'03-corrected-and-exported.png'));d.reject()
-                except Exception as exc:
-                    errors.append(traceback.format_exc())
-                    if d and getattr(d,'worker',None) is None and getattr(d,'export_worker',None) is None:d.reject()
-            QTimer.singleShot(200,drive_generator);page.reallocate_btn.click()
-            if errors:raise AssertionError(errors[0])
-            wait(lambda:not page.reading)
-            require(page.data['counts']['ready']==2 and page.data['counts']['stale']==0,'返回日期总览后两仓新分配均可导出')
-            require(page.batch_id is None and len(page.chosen)==2,'原日期范围和两仓勾选保留')
-            for head in heads:
-                wh=head['warehouse'];old_gid=fixture['old_ids'][wh]
-                with closing(sqlite3.connect(path)) as db:
-                    require(lifecycle.current(db,head,'payment')==fixture['old_payments'][wh],wh+'旧付款事实未被删除或覆盖')
-                    gid=orders.active(db,head)
-                require(gid!=old_gid and orders.get(path,old_gid)==fixture['old_generations'][wh],wh+'旧生成单完整保留，新生成单独立留存')
-                require(lifecycle.snapshot(path,head)['status']=='待付款',wh+'重新核对前保持待付款状态')
-                lifecycle.commit(path,orders.payment_plan(path,gid))
-                require(lifecycle.snapshot(path,head)['status']=='待收货',wh+'明确重新核对付款后恢复待收货')
-            with closing(sqlite3.connect(path)) as db:
-                require(orders.active(db,fixture['peer'])==fixture['peer_gid'],'未选门店活动生成单不变')
-                require(batches.reservations(db,fixture['batch_id'],'河北仓')['0001']==90,'河北原库存仅占用所选30加未选60，无重复扣减')
-            require(orders.get(path,fixture['peer_gid'])==fixture['peer_generation'],'未选门店完整冻结分配不变')
-            files=list((out/'exports').glob('*.xlsx'));require(len(files)==2,'只导出勾选两仓的新文件')
-            seen={}
-            for file in files:
-                book=openpyxl.load_workbook(file,read_only=True)
-                try:
-                    row=list(book.active.values)[1];seen[row[3]]=str(row[2]);require(row[1]==2,'导出单价保持原批价格')
-                finally:book.close()
-            require(seen=={h['number']:fixture['expected'][h['warehouse']] for h in heads},'Excel单号、仓单数量与更正预览一致')
-            report={'passed':True,'checks':checks,'frozen_exe':bool(getattr(sys,'frozen',False)),**diagnostic(),'synthetic':True,'live_platform':False}
-        except Exception:report={'passed':False,'checks':checks,'error':traceback.format_exc(),'frozen_exe':bool(getattr(sys,'frozen',False))}
+            with patch('catalog_sync_ui.collect_scoped', side_effect=reject_online):
+                exercise()
+            report['passed'] = True
+        except Exception:
+            report['error'] = traceback.format_exc()
         finally:
-            if page:page.timer.stop();page.reader.shutdown()
-            if dialog:dialog.close()
-            (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
-            win._discard_close=True;win.close()
-    QTimer.singleShot(200,run)
+            (out/'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2)+'\n',encoding='utf-8')
+            win._discard_close = True
+            win.close()
+            if not report['passed']:
+                QTimer.singleShot(0, lambda: app.exit(1))
+
+    QTimer.singleShot(200, run)

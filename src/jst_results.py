@@ -18,6 +18,7 @@ from lifecycle_rules import basis_token
 from lifecycle_stages import TITLES
 from lifecycle_store import exists, latest_version
 from warehouse_execution import validate_visibility
+from jst_order_guards import allocation_gate
 import jst_order_store as orders
 import jst_exports
 import jst_batch_store as batches
@@ -210,6 +211,23 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
                 item.update(state='pending',reason='旧分配已撤销，可准备新分配批次',withdrawn=True)
             if not hit and h['present']['return'] and h['next'] is None and not h['present']['payment']:
                 item.update(state='zero',reason='回传无要货，无需生成')
+            if h['present'].get('payment') or h['present'].get('receipt'):
+                try:
+                    blocker, previous = allocation_gate(db, h, item['gid'], correction=True)
+                except (ValueError, KeyError, TypeError):
+                    blocker, previous = '付款或实收依据待核，请查看原单', None
+                if previous and not previous.get('redo'):
+                    if item['state'] in ('ready', 'zero'):
+                        item['replacement_blocker'] = '本次分配已保存，请重新核对实际付款'
+                        item['reason'] = item['replacement_blocker']
+                    else:
+                        item['paid_correction'] = True
+                        item['reason'] = ('旧付款保留。请按原批重新分配，再核对实际付款。' if item.get('batch_id')
+                                          else '旧付款保留，原分配批次缺失。请先核对原付款与分配依据。')
+                elif blocker:
+                    item['replacement_blocker'] = blocker
+                    if item['state']=='stale':
+                        item['reason'] = blocker
             records.append(item);progress(RowProgress('汇总门店结果',n+1,len(heads)))
     # Actual generation insertion order preserves run/position order across grouped stores.
     if batch_id:

@@ -519,6 +519,8 @@ class GenerationDialog(QDialog):
                 self.generate_btn.setText(f'确认分配 {len(v["plans"])} 张仓单')
                 self.summary.setText(self.summary.text() + '\n确认后保存本次分配及库存占用。需要更正的旧分配及下游资料按原规则处理。')
                 self.accept_issues.setVisible(any(p['summary']['issues'] for p in v['plans']))
+            if payment_corrections:
+                self.status.setText(self.status.text()+'\n旧付款事实保留。保存分配后请重新核对实际付款。')
             self.generate_btn.setEnabled(bool(v['plans']));self.accept_issues.setChecked(False)
             self.generate_btn.setToolTip('确认后保存所列分配及库存占用。' if v['plans'] else '本次暂无可保存记录，请核对跳过或待刷新的仓单。')
         except Cancelled:
@@ -619,12 +621,16 @@ class GenerationDialog(QDialog):
         w=self.export_worker;self.export_worker=None;w.deleteLater();self.dispatch_export();self.completed_selection()
         self.apply_mode()
         if self.close_pending and not self.worker and not self.export_worker:self._completed=True;self.accept()
-        if self.guided and not self.worker and not self.export_worker and self.receipt and self.receipt['generated']:
+        if (self.guided and not self.worker and not self.export_worker and self.receipt
+                and self.receipt['generated'] and not self.receipt.get('recheck_payment')):
             self.next_platform.show()
 
     def generation_done(self,r):
         plans=self.plan['payload']['plans'] if self.plan else []
         committed=[p for p in plans if p['gid'] in r['generated'] or p['head']['number'] in r['zero']]
+        if any(p.get('previous_payment') and not p['previous_payment'].get('redo') for p in committed):
+            r['recheck_payment'] = True
+            self.next_platform.hide()
         if getattr(self,'parallel_workflow',False):
             r['generated_heads'] = [{'head':p['head'],'gid':p['gid']} for p in committed if p['gid'] in r['generated']]
         self.review.replace(committed,'本次已保存分配结果（含零分配）')
@@ -635,7 +641,8 @@ class GenerationDialog(QDialog):
         if r['cancelled']:
             message += ' · 已停止剩余任务'
         details = '；'.join(x['error'] for x in r['errors'])
-        self.status.setText('\n'.join(filter(None,(message,details,r.get('audit_warning')))))
+        payment_note = '旧付款事实保留。请进入付款核对，按实际付款资料重新确认。' if r.get('recheck_payment') else ''
+        self.status.setText('\n'.join(filter(None,(message,details,payment_note,r.get('audit_warning')))))
         self.describe()
         if self.stock_failures:
             r['completed_stock_scope']=[(p['head']['oid'],p['head']['warehouse']) for p in committed]
@@ -656,7 +663,8 @@ class GenerationDialog(QDialog):
             self.status.setText(r['message']);self.plan=None;self.generate_btn.setEnabled(False)
         except Exception as exc:warn(self,exc)
     def continue_platform(self):
-        if self.worker or self.export_worker or not self.receipt or not self.receipt['generated']:
+        if (self.worker or self.export_worker or not self.receipt or not self.receipt['generated']
+                or self.receipt.get('recheck_payment')):
             return
         self.receipt['prepare_platform'] = True
         if getattr(self,'parallel_workflow',False):
@@ -679,7 +687,7 @@ class GenerationDialog(QDialog):
         self.apply_mode();self.bar.hide();self.completed_selection()
         self.plan=None;self.generate_btn.setEnabled(False)
         if getattr(self,'parallel_workflow',False):
-            if self.guided and self.receipt and self.receipt['generated']:
+            if self.guided and self.receipt and self.receipt['generated'] and not self.receipt.get('recheck_payment'):
                 self.next_platform.show()
                 if not self.receipt['cancelled'] and (self.fresh or not self.replace_allocations):
                     self.receipt['prepare_platform'] = True
@@ -687,7 +695,8 @@ class GenerationDialog(QDialog):
             self.publish_receipt()
             return
         if self.close_pending and not self.export_worker:self._completed=True;self.accept()
-        elif self.guided and not self.export_worker and self.receipt and self.receipt['generated'] and not self.host.closing:
+        elif (self.guided and not self.export_worker and self.receipt and self.receipt['generated']
+              and not self.receipt.get('recheck_payment') and not self.host.closing):
             if self.receipt['errors'] or self.receipt['cancelled'] or self.stock_failures or (self.replace_allocations and not self.fresh):
                 self.next_platform.show()
             else:

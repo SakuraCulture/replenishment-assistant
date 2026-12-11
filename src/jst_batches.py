@@ -141,7 +141,9 @@ def preview_new(path, heads, catalogs=None, manual_order=False, progress=lambda 
     if stock_receipts is not None:spec['keep_other_batches']=True
     plan = orders.prepare_checked(path, heads, manual_order, progress=progress, cancel=cancel, batch=spec,current_catalogs=current_catalogs)
     spec['members'] = [dict(position=p['position'], head=p['head']) for p in plan['payload']['plans']]
-    if not spec['members']: raise ValueError('没有可加入新批次的订单；已生成单请导出或进入原批次')
+    if not spec['members']:
+        reasons = '\n'.join(f"{item['head']['number']}：{item['reason']}" for item in plan['payload']['skipped'])
+        raise ValueError('没有可加入新批次的订单。' + ('\n'+reasons if reasons else '已生成单请导出或进入原批次。'))
     spec['label'] = wr.now() + f" · {len(spec['members'])}张仓单"
     plan['payload']['new_batch'] = spec; plan['digest'] = orders.digest(plan['payload'])
     return plan
@@ -229,6 +231,7 @@ def register(path, plan, progress=lambda _:None, cancel=None):
                 h = p['head']; orders.purchases.validate_head(db,h)
                 if replace_allocations:
                     orders.validate_replacement(db,p)
+                    orders.validate_allocation_gate(db,p,correction=False)
                 else:
                     blocker, payment = orders.allocation_gate(db,h,orders.active(db,h))
                     if blocker or payment != p.get('previous_payment'):

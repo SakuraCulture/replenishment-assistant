@@ -100,6 +100,60 @@ class PaidReturnReallocation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'已有付款记录'):self.preview()
         self.assertEqual(self.active(),self.old_gid);self.assert_originals()
 
+    def test_new_stock_cannot_replace_current_payment_or_receipt(self):
+        self.paid()
+        latest = {'河北仓': fixture.catalog(stock=15)}
+        with self.assertRaisesRegex(ValueError, '已有付款记录'):
+            batches.preview_new(self.path, [self.head], latest, replace_allocations=True)
+        self.save(self.head, 'receipt', 20)
+        receipt = self.doc(self.head, 'receipt')
+        self.change_return()
+        with self.assertRaisesRegex(ValueError, '已有收货记录'):
+            batches.preview_new(self.path, [self.head], latest, replace_allocations=True)
+        self.assertEqual(self.active(), self.old_gid)
+        self.assertEqual(self.doc(self.head, 'receipt'), receipt)
+        self.assert_originals()
+
+    def test_new_stock_cannot_replace_original_batch_for_revised_paid_demand(self):
+        self.paid()
+        self.change_return()
+        latest = {'河北仓': fixture.catalog(stock=15)}
+        with self.assertRaisesRegex(ValueError, '按原批更正'):
+            batches.preview_new(self.path, [self.head], latest, replace_allocations=True)
+        self.assertEqual(self.preview()['payload']['plans'][0]['summary']['quantity'], '30')
+        self.assertEqual(self.active(), self.old_gid)
+        self.assert_originals()
+
+    def test_retired_facts_cannot_be_bypassed_by_a_new_stock_batch(self):
+        self.paid()
+        self.save(self.head, 'receipt', 20)
+        original_receipt = self.doc(self.head, 'receipt')
+        with closing(sqlite3.connect(self.path)) as db, db:
+            orders.record_allocation_round(db, self.head, 'historically-superseded')
+        self.assertIsNone(self.doc(self.head, 'receipt'))
+        latest = {'河北仓': fixture.catalog(stock=15)}
+        with self.assertRaisesRegex(ValueError, '已有收货记录'):
+            batches.preview_new(self.path, [self.head], latest, replace_allocations=True)
+        self.assertEqual(lifecycle.history(self.path, self.head, 'receipt'), [original_receipt])
+
+    def test_new_stock_rechecks_payment_at_registration_and_execution(self):
+        original = batches.execute(self.path, batches.preview_new(
+            self.path, [self.head], {'河北仓': fixture.catalog()}))
+        gid, = original['generated']
+        latest = {'河北仓': fixture.catalog(stock=15)}
+        deferred = batches.preview_new(self.path, [self.head], latest, replace_allocations=True)
+        registered = batches.register(self.path, batches.preview_new(
+            self.path, [self.head], latest, replace_allocations=True))
+        lifecycle.commit(self.path, orders.payment_plan(self.path, gid))
+        paid = self.doc(self.head, 'payment')
+        with self.assertRaisesRegex(wr.Conflict, '已有付款记录'):
+            batches.register(self.path, deferred)
+        result = batches.execute(self.path, registered)
+        self.assertIn('已有付款记录', result['errors'][0]['error'])
+        self.assertEqual(result['generated'], [])
+        self.assertEqual(self.active(), gid)
+        self.assertEqual(self.doc(self.head, 'payment'), paid)
+
     def test_zero_then_positive_return_can_continue_in_same_original_batch(self):
         self.paid();self.change_return(0);r=batches.execute(self.path,self.preview());self.assertFalse(r['errors'])
         self.change_return(25);data=self.read();record=data['records'][0]

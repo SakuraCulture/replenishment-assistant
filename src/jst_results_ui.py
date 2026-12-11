@@ -128,17 +128,22 @@ class ResultsPage(QWidget):
         for b in (self.day,self.end,self.refresh_btn,self.scope_btn,self.folder_btn,self.prepare_btn,self.tools_btn,self.batch_btn,self.all_batches_btn):b.setEnabled(not busy and not self.closing)
         if self.order_kind!='material':self.prepare_btn.setEnabled(ready and not self.reading and not busy and chosen>0)
         self.day.setEnabled(not busy and not self.batch_id);self.end.setEnabled(not busy and not self.batch_id)
-        correction_rows=[r for r in self.records if service.key(r['head']) in self.chosen and r.get('batch_id') and (r.get('gid') or r.get('original_zero'))]
+        selected=[r for r in self.records if service.key(r['head']) in self.chosen]
+        correction_rows=[r for r in selected if r.get('batch_id') and (r.get('gid') or r.get('original_zero'))]
+        paid_correction=self.order_kind!='material' and any(r.get('paid_correction') for r in selected)
         self.continue_btn.setEnabled(ready and not busy and bool(self.batch_id) and bool(self.data.get('batch_pending')))
         self.recovery_btn.setEnabled(ready and not busy and bool(self.batch_id))
         count=len(correction_rows) if self.order_kind=='material' else chosen
-        self.reallocate_btn.setText(f'重新分配勾选单（{count}单）')
+        caption = '按原批更正勾选单' if paid_correction else '重新分配勾选单'
+        self.reallocate_btn.setText(f'{caption}（{count}单）')
         self.reallocate_btn.setEnabled(ready and not self.reading and not busy and count>0)
         self.refresh_adjustment()
         if self.desk_layout is not None and hasattr(self.desk_layout, 'platform_btn'):
             self.desk_layout.platform_btn.setEnabled(ready and not busy and not self.reading and m > 0)
-        self.reallocate_btn.setToolTip('所选仓单按最新聚水潭库存重新分配。保存后作废旧分配的下游资料。' if self.order_kind!='material'
-                                       else '沿用原批库存更正所选物料仓单。')
+        tooltip = ('沿用原批库存更正所选物料仓单。' if self.order_kind=='material' else
+                   '使用原批冻结库存，保存分配后重新核对实际付款。' if paid_correction else
+                   '按最新聚水潭库存预览所选仓单，确认后保存分配。')
+        self.reallocate_btn.setToolTip(tooltip)
         self.continue_btn.setToolTip('先选择分配批次；继续使用其冻结库存和原顺序')
         if not n:self.all_btn.setToolTip('当前筛选没有有效生成单；请准备批次或核对待处理原因')
         self.stop_btn.setEnabled(self.worker is not None and not self.worker.cancel.is_set());self.retry_btn.setEnabled(bool(self.remaining) and not busy and not self.closing)
@@ -187,7 +192,15 @@ class ResultsPage(QWidget):
         c=data['counts']
         if changed:self.render()
         if self.last_plan and new-old:self.status.setText(f'新增 {len(new-old)} 份可导出结果；不会加入已开始的导出，可再次导出。')
-        elif self.last_plan is None:self.status.setText('查询完成；业务进度见各单状态。可重复导出有效结果，不重新分配。' if c['ready'] else '旧分配已失效。请勾选要更正的仓单，再点「重新分配勾选单」。' if any((r.get('gid') or r.get('original_zero')) and r['state']=='stale' for r in self.records) else '当前范围没有可导出结果：尚未回传请先确认回传；已回传请准备分配批次，或选择原批继续。')
+        elif self.last_plan is None:
+            if any(r.get('paid_correction') for r in self.records):
+                self.status.setText('旧分配已失效，不能直接导出。请勾选仓单，按原批更正后重新核对实际付款。')
+            elif c['ready']:
+                self.status.setText('查询完成；业务进度见各单状态。可重复导出有效结果，不重新分配。')
+            elif any((r.get('gid') or r.get('original_zero')) and r['state']=='stale' for r in self.records):
+                self.status.setText('旧分配已失效。请勾选要更正的仓单，再点「重新分配勾选单」。')
+            else:
+                self.status.setText('当前范围没有可导出结果：尚未回传请先确认回传；已回传请准备分配批次，或选择原批继续。')
         if self.payment_notice:self.status.setText(self.payment_notice)
         if any(r.get('withdrawn') and service.key(r['head']) in self.chosen for r in self.records):
             self.status.setText('已勾选撤销完成的仓单。点「准备新分配批次」，按仓刷新资料，再预览并确认生成。')
@@ -490,7 +503,7 @@ class ResultsPage(QWidget):
     def reallocate(self):
         if self.order_kind=='material':self.open_existing(True)
         else:self.prepare(redo=True)
-    def open_existing(self,correction):
+    def open_existing(self,correction,*,selection=None):
         if self.worker or self.reviewing:return
         if not correction and not self.batch_id:return
         import jst_ui
@@ -499,8 +512,10 @@ class ResultsPage(QWidget):
             import sqlite3
             from contextlib import closing
             bid=self.batch_id
+            selected_keys=self.chosen
             if correction:
-                selected=[r for r in self.records if service.key(r['head']) in self.chosen]
+                selected=selection if selection is not None else [r for r in self.records if service.key(r['head']) in self.chosen]
+                selected_keys={service.key(r['head']) for r in selected}
                 if not selected:QMessageBox.information(self,'请先勾选订单','勾选需要更正的门店或仓单，再按原批重新分配。');return
                 missing=[r for r in selected if not r.get('batch_id') or not (r.get('gid') or r.get('original_zero'))]
                 if missing:
@@ -517,9 +532,10 @@ class ResultsPage(QWidget):
                         bid=ids[titles.index(choice)]
                     else:bid=ids[0]
             with closing(sqlite3.connect(self.path)) as db:c=batches.context(db,bid,load_stock=False)
-            heads=[m['head'] for m in c['members'] if service.key(m['head']) in self.chosen and m['status']=='done'] if correction else [m['head'] for m in c['members'] if m['status'] in ('pending','failed')]
+            heads=[m['head'] for m in c['members'] if service.key(m['head']) in selected_keys and m['status']=='done'] if correction else [m['head'] for m in c['members'] if m['status'] in ('pending','failed')]
             if not heads:QMessageBox.information(self,'没有适用任务','本批没有未完成任务，或没有勾选可重新分配的已生成单；请展开仓单查看准备情况。');return
-            jst_ui.generate(self,self.host,heads,bid,correction,on_receipt=self.allocation_saved)
+            jst_ui.generate(self,self.host,heads,bid,correction,guided=selection is not None and self.desk_layout is not None,
+                            on_receipt=self.allocation_saved)
         except Exception as exc:self.status.setText(str(exc))
         finally:self.reviewing=False;self.controls();self.refresh()
     def prepare(self, *, redo=False):
@@ -530,8 +546,16 @@ class ResultsPage(QWidget):
             guided = self.desk_layout is not None
             rows = self.records if guided else self.visible_records()
             selected = [r for r in rows if service.key(r['head']) in self.chosen]
+            if any(r.get('paid_correction') for r in selected):
+                self.open_existing(True,selection=selected)
+                return
             if guided and not redo:
                 selected = [r for r in selected if r['state'] in ('pending', 'stale') and not r['locked']]
+            blocked = [r for r in selected if r.get('replacement_blocker')]
+            if blocked:
+                QMessageBox.information(self,'请先核对原执行',
+                    '\n'.join(f"{r['head']['number']}：{r['replacement_blocker']}" for r in blocked))
+                return
             heads = [r['head'] for r in selected]
             if not heads:
                 self.status.setText('请勾选待分配仓单；已完成可准备平台下单，待核对象可查看原依据。')
