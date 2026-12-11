@@ -628,8 +628,15 @@ class GenerationDialog(QDialog):
         if getattr(self,'parallel_workflow',False):
             r['generated_heads'] = [{'head':p['head'],'gid':p['gid']} for p in committed if p['gid'] in r['generated']]
         self.review.replace(committed,'本次已保存分配结果（含零分配）')
+        self.scope_hint.setText(f'已保存分配 {len(committed)} 张 · 未保存 {len(plans)-len(committed)} 张')
         self.summary.setText(f"已保存 {len(committed)} / {len(plans)} 张仓单；取消、失败或尚未处理的预览不计入上方结果。")
-        self.batch_id=r.get('batch_id',self.batch_id);self.receipt=r;self.status.setText(f"已保存{len(r['generated'])}单，零分配{len(r['zero'])}单，失败/未处理{len(r['errors'])}项，停止：{r['cancelled']}。"+'；'.join(x['error'] for x in r['errors'])+r.get('audit_warning',''))
+        self.batch_id=r.get('batch_id',self.batch_id);self.receipt=r
+        message=f"已保存 {len(r['generated'])} 张 · 零分配 {len(r['zero'])} 张 · 待处理 {len(r['errors'])} 项"
+        if r['cancelled']:
+            message += ' · 已停止剩余任务'
+        details = '；'.join(x['error'] for x in r['errors'])
+        self.status.setText('\n'.join(filter(None,(message,details,r.get('audit_warning')))))
+        self.describe()
         if self.stock_failures:
             r['completed_stock_scope']=[(p['head']['oid'],p['head']['warehouse']) for p in committed]
             self.status.setText(self.status.text()+'\n'+'、'.join(self.stock_failures)+'库存待刷新。返回列表后可继续所选仓单。')

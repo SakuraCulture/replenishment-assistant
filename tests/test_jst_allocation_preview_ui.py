@@ -111,6 +111,7 @@ class AllocationPreviewUI(unittest.TestCase):
         receipt, = self.saved
         gid, = receipt['generated']
         self.assertFalse(receipt.get('prepare_platform'))
+        self.assertIn('已保存分配 1 张', dialog.scope_hint.text())
         self.assertEqual(get(self.case.path, gid)['rows'][0]['quantity'], '14')
         self.assertEqual(current.current_digest(warehouse), before)
         self.assertEqual(self.requests, [warehouse])
