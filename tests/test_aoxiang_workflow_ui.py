@@ -135,17 +135,18 @@ class WorkflowUiTests(unittest.TestCase):
         self.m.store.update(j['id'], position=0, changes={'state':'PREPARED','package':{'id':'p'+str(n)},'summary':{'amount':'12.00','sku_count':1}})
         return self.m.store.update(j['id'], state='READY')
 
-    def test_batch_upload_default_cancel_exact_selection_and_no_checkbox_leak(self):
+    def test_batch_upload_requires_explicit_selection_and_no_checkbox_leak(self):
         a, b = self.prepared(1), self.prepared(2)
         d = QueueDialog(self.host, self.m, a['id']);d.timer.stop()
+        self.assertFalse(d.upload_btn.isEnabled())
+        d.upload()
+        self.assertEqual(len(self.m.store.list()), 2)
         d.table.item(0, 0).setCheckState(Qt.CheckState.Checked)
-        with patch.object(self.m, 'tick'), patch('aoxiang_workflow_ui.QMessageBox.question', return_value=QMessageBox.StandardButton.No) as ask:
-            d.upload();self.assertEqual(ask.call_args.args[-1], QMessageBox.StandardButton.No)
-            self.assertEqual(len(self.m.store.list()), 2)
         d.jobs.setCurrentIndex(d.jobs.findData(b['id']))
         self.assertEqual(d.table.item(0, 0).checkState(), Qt.CheckState.Unchecked)
+        self.assertEqual(len(self.m.store.list()), 2)
         d.table.item(0, 0).setCheckState(Qt.CheckState.Checked)
-        with patch.object(self.m, 'tick'), patch('aoxiang_workflow_ui.QMessageBox.question', return_value=QMessageBox.StandardButton.Yes):d.upload()
+        with patch.object(self.m, 'tick'):d.upload_btn.click()
         created = self.m.store.get(d.id)
         self.assertEqual(created['kind'], 'upload');self.assertEqual(created['items'][0]['head']['number'], 'BH-2')
         d.accept();d.deleteLater()
@@ -153,10 +154,12 @@ class WorkflowUiTests(unittest.TestCase):
     def test_batch_confirmation_rejects_concurrent_preview_change(self):
         j = self.prepared(1);d = QueueDialog(self.host, self.m, j['id']);d.timer.stop()
         d.table.item(0, 0).setCheckState(Qt.CheckState.Checked)
-        def question(*args):
-            self.m.store.update(j['id'], message='另一窗口更新');d.refresh();return QMessageBox.StandardButton.Yes
-        with patch('aoxiang_workflow_ui.QMessageBox.question', side_effect=question):d.upload()
-        self.assertIn('预览已变化', self.warnings[-1]);self.assertEqual(len(self.m.store.list()), 1)
+        upload = self.m.store.upload
+        def concurrent_update(*args):
+            self.m.store.update(j['id'], message='另一窗口更新')
+            return upload(*args)
+        with patch.object(self.m.store, 'upload', side_effect=concurrent_update):d.upload_btn.click()
+        self.assertIn('预览已变化', d.note.text());self.assertEqual(len(self.m.store.list()), 1)
         d.accept();d.deleteLater()
 
     def selection(self):
@@ -256,12 +259,12 @@ class WorkflowUiTests(unittest.TestCase):
         d=QueueDialog(self.host,self.m,j['id']);d.timer.stop()
         d.table.item(1,0).setCheckState(Qt.CheckState.Checked)
         with patch.object(self.m,'tick'),patch('aoxiang_workflow_ui.QMessageBox.question',return_value=QMessageBox.StandardButton.Yes):
-            d.selected_btn.click()
+            d.selected_btn.trigger()
         out=self.m.store.get(j['id']);self.assertEqual(out['dispatch_keys'],['BH-2'])
         self.assertEqual([i['state'] for i in out['items']],['PENDING','PENDING'])
-        with patch('aoxiang_workflow_ui.QMessageBox.question',return_value=QMessageBox.StandardButton.No):d.delete_local_btn.click()
+        with patch('aoxiang_workflow_ui.QMessageBox.question',return_value=QMessageBox.StandardButton.No):d.delete_local_btn.trigger()
         self.assertEqual(len(self.m.store.get(j['id'])['items']),2)
-        with patch('aoxiang_workflow_ui.QMessageBox.question',return_value=QMessageBox.StandardButton.Yes):d.delete_local_btn.click()
+        with patch('aoxiang_workflow_ui.QMessageBox.question',return_value=QMessageBox.StandardButton.Yes):d.delete_local_btn.trigger()
         self.assertEqual([i['key'] for i in self.m.store.get(j['id'])['items']],['BH-1'])
         self.assertEqual(Client.instances,[]);d.accept();d.deleteLater()
 

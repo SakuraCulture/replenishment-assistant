@@ -51,6 +51,7 @@ WINDOW_SMOKES = {
     '--payment-preview-smoke': 'payment_preview_smoke',
     '--receipt-continuation-smoke': 'receipt_continuation_smoke',
     '--purchase-pipeline-smoke': 'purchase_pipeline_smoke',
+    '--purchase-retry-smoke': 'purchase_retry_smoke',
     '--catalog-lifetime-smoke': 'catalog_lifetime_smoke',
     '--admission-overview-smoke': 'admission_overview_smoke',
     '--parameter-quick-smoke': 'parameter_quick_smoke',

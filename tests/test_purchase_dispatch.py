@@ -30,8 +30,9 @@ class PurchaseDispatchTests(unittest.TestCase):
         file = self.f.root / 'dispatch-input.json'
         value = {'synthetic': True, 'fixture_root': str(self.f.root), 'business_path': str(self.f.path),
                  'component': str(self.task.root / 'component'), 'package': self.package,
-                 'python': sys.executable, 'source': str(ROOT / 'src'), 'input_file': str(file),
-                 'new_payment_plan': self.f.plan(self.f.scan('payment', [{'付款单商品数量': 2, '实际金额': .99}]))}
+                 'python': sys.executable, 'source': str(ROOT / 'src'), 'input_file': str(file)}
+        if mode in ('prepare', 'connect', 'request', 'after_boundary'):
+            value['new_payment_plan'] = self.f.plan(self.f.scan('payment', [{'付款单商品数量': 2, '实际金额': .99}]))
         file.write_text(json.dumps(value, ensure_ascii=False), encoding='utf-8')
         r = subprocess.run([str(fixtures.NODE), str(ROOT / 'components/aoxiang/test/host-dispatch-fixture.mjs'), str(file), mode],
                            cwd=fixtures.COMPONENT, capture_output=True, text=True, encoding='utf-8', timeout=60)
@@ -115,6 +116,16 @@ class PurchaseDispatchTests(unittest.TestCase):
         self.assertEqual((r['released'], r['state'], r['guard']), (1, 'NEEDS_REVIEW', 'CONSUMED'))
         self.assertTrue(r['uploadAttempted'])
         self.assertEqual(r['restart'], 'SUBMISSION_UNKNOWN')
+
+    def test_host_writer_contention_is_proven_before_the_native_request_boundary(self):
+        from aoxiang_purchase_messages import database_busy_error
+        locked = self.node('host_busy')
+        self.assertEqual((locked['state'], locked['guard'], locked['released']), ('FAILED_PRECHECK', 'AUTHORIZED', 0))
+        self.assertFalse(locked['uploadAttempted'])
+        self.assertTrue(database_busy_error(locked['error']), locked)
+        validate_for_upload(self.f.path, self.package, self.task.config, self.task.suppliers)
+        resumed = self.node('resume_same_package')
+        self.assertEqual((resumed['state'], resumed['guard'], resumed['released']), ('ACCEPTED','CONSUMED',1))
 
     def test_cancel_browser_wait_does_not_enter_boundary(self):
         r = self.node('cancel')

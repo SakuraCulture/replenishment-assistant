@@ -60,6 +60,16 @@ def deletion_issue(job, item):
     return '平台结果待核', '已有采购身份或平台任务，结果尚未核实；不能按未上传清理'
 
 
+def automatic_purchase_wait(job, item):
+    if job['kind'] != 'upload' or job['state'] not in ('RUNNING', 'QUEUED', 'YIELDED'):
+        return False
+    if item.get('verification_retry') and item['item_id'] in job.get('verification_queue', []):
+        return True
+    scope = job.get('dispatch_keys')
+    return (item['state'] in ('PENDING', 'ACCEPTED') and bool(item.get('purchase_retry'))
+            and (scope is None or item['key'] in scope))
+
+
 def counts(job):
     items=job['items']
     return {'total':len(items),'success':sum(i['state'] in SUCCESS and not voided(i) for i in items),
@@ -77,7 +87,9 @@ def summary(job):
     success='预览就绪' if job['kind']=='prepare' else '已关联采购' if job['kind']=='upload' else '实收已同步'
     wait=f"，已受理待核对{c['waiting']}单" if job['kind']=='upload' else ''
     void=f"，已核实作废{c['voided']}单" if c['voided'] else ''
-    return f"{prefix}：{success}{c['success']}单{wait}{void}，待处理{c['review']}单，未处理{c['pending']}单，已观察{c['observed']}单，已结束/跳过{c['skipped']}单"
+    auto = sum(automatic_purchase_wait(job, item) for item in job['items'])
+    retry = f' · {auto} 单等待自动重试' if auto else ''
+    return f"{prefix}：{success}{c['success']}单{wait}{void}，待处理{c['review']}单，未处理{c['pending']}单，已观察{c['observed']}单，已结束/跳过{c['skipped']}单{retry}"
 
 
 def reconcile(job):

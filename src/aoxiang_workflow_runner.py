@@ -10,6 +10,7 @@ from aoxiang_purchase_tasks import prepare, validate_for_upload
 from aoxiang_purchase import preflight_payment
 from aoxiang_receipts import ReceiptPaymentReview, existing_receipt, synchronize, verify_acknowledgement
 from aoxiang_workflows import DONE_ITEM
+from sqlite_write import CommitBusy, is_busy
 
 RETRYABLE = {'TASK_PENDING', 'PURCHASE_DOWNLOAD_HTTP', 'DOWNLOAD_FAILED', 'DOWNLOAD_TIMEOUT', 'TASK_NOT_FOUND', 'SAVE_BLOCKED'}
 SESSION_ERRORS = {'COMPONENT_EXITED', 'COMPONENT_DISCONNECTED', 'PROTOCOL_FRAME', 'FRAME_TOO_LARGE', 'DISPATCH_UNKNOWN', 'RESPONSE_UNKNOWN', 'WORKER_RESPONSE_UNKNOWN', 'WRONG_IDENTITY', 'CONNECTION_NOT_ESTABLISHED', 'LOGIN_REQUIRED'}
@@ -20,7 +21,8 @@ def package_ref(p):
 
 
 def item_error(exc):
-    error = {'code': getattr(exc, 'code', 'BUSINESS_REVIEW'), 'message': str(exc)}
+    code = 'LOCAL_DB_BUSY' if isinstance(exc, CommitBusy) or is_busy(exc) else getattr(exc, 'code', 'BUSINESS_REVIEW')
+    error = {'code': code, 'message': str(exc)}
     if getattr(exc, 'details', None):error['details'] = exc.details
     return error
 

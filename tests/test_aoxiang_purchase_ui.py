@@ -94,7 +94,8 @@ class PurchaseUiTests(unittest.TestCase):
         self.assertTrue(d.stop_btn.isEnabled())
         d.stop()
         self.wait(lambda: d.worker is None)
-        self.assertEqual([x for x in d.client.calls if x[0] == 'purchase.start'], [('purchase.start', {'purchase_id': 'p1'})])
+        self.assertEqual([x for x in d.client.calls if x[0] == 'purchase.start'],
+                         [('purchase.start', {'purchase_id':'p1', 'expected_task_id':'GEI-known'})])
         self.assertFalse(any(x[0] == 'purchase.reserve' for x in d.client.calls))
 
     def test_unknown_no_receipt_has_no_resend_button_and_late_old_state_cannot_replace(self):

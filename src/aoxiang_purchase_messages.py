@@ -4,6 +4,29 @@ PAYMENT_PREPARATION_CODES = frozenset({'PAYMENT_MISSING', 'PAYMENT_PENDING', 'PA
                                        'PAYMENT_UPSTREAM_NOT_READY', 'PAYMENT_SELECTION_CHANGED', 'PAYMENT_ZERO_QUANTITY'})
 
 
+def database_busy_error(error):
+    code = error.get('code')
+    message = str(error.get('message', '')).strip().lower()
+    return code in ('LOCAL_DB_BUSY', 'SQLITE_BUSY', 'SQLITE_LOCKED') or (
+        code in ('ERR_SQLITE_ERROR', 'BUSINESS_REVIEW', 'FAILED') and
+        message in ('database is locked', 'database table is locked', 'database schema is locked'))
+
+
+def verification_retryable(error):
+    code = error.get('code')
+    details = error.get('details') or {}
+    if database_busy_error(error) or code in (
+        'TASK_PENDING', 'TASK_NOT_FOUND', 'PURCHASE_VERIFY_TIMEOUT', 'IDENTITY_RESPONSE_TIMEOUT',
+        'PURCHASE_STATUS_CHANGED', 'PURCHASE_DOWNLOAD_HTTP', 'DOWNLOAD_FAILED', 'DOWNLOAD_TIMEOUT', 'SAVE_BLOCKED',
+    ):
+        return True
+    if code == 'PURCHASE_NOT_UNIQUE':
+        return details.get('orderIds') == []  # Not visible yet. Multiple matches require review.
+    return (code in ('SUBMISSION_UNKNOWN', 'PURCHASE_VERIFY_EXPORT_UNKNOWN')
+            and details.get('sourceId') == 'D16' and details.get('runId')
+            and not details.get('taskId') and details.get('canRecoverMain', True))
+
+
 def observation(record):
     return {k: record.get(k) for k in ('state', 'taskId', 'uploadAttempted', 'additionalTaskIds')} | {
         'orderId': (record.get('binding') or {}).get('orderId'), 'candidateOrderId': record.get('candidateOrderId'),
@@ -70,6 +93,8 @@ def explain(error, known=None):
         if code and code != result.get('errorCode'):
             message+=' 最近一次核对：'+explain(error, {k: v for k,v in known.items() if k!='importResult'})
         return message
+    if database_busy_error(error):
+        return '本地资料暂被其他作业占用。采购原任务及已有回执保留，可继续核对原单。'
     if details.get('stage') and code in ('TASK_NOT_FOUND','PURCHASE_VERIFY_TIMEOUT'):
         return error.get('message') or details['stage']+'未完成，保留原任务。'
     source = details.get('sourceId')
@@ -90,12 +115,16 @@ def explain(error, known=None):
     return messages.get(code) or error.get('message') or '当前没有异常记录。'
 
 
-def item_message(item, kind):
+def item_message(item, kind, *, auto_retry=False):
     if kind=='upload' and (item.get('purchase_observation') or {}).get('state')=='MANUAL_HANDOFF':
         return '本单人工处理待核。请选择本行打开“人工处理”，导出原件或核对已有采购。'
     if item.get('rebuild_to'):return '旧任务已转入重建批次 '+item['rebuild_to']+'；旧平台单未撤销，原记录保留。'
     if kind=='upload' and item['state']!='BOUND' and import_failure(item.get('purchase_observation')):
         return explain(item.get('error'),item['purchase_observation'])
+    if auto_retry:
+        if database_busy_error(item.get('error') or {}):
+            return '本地资料暂被占用，后台将自动重试。原采购任务保留。'
+        return '后台将在稍后核对原导入任务及采购单，已受理的订单不会再次上传。'
     if item['state']=='ACCEPTED':return '平台已受理并正在处理；等待时可提交其他订单，不重复上传本单。'
     if item['state']=='VOIDED':return '平台已作废，常规同步与最终实收待办已停止；原签发、付款和平台关联保留，未记收货0。'
     if kind != 'upload':

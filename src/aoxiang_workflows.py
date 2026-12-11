@@ -501,7 +501,7 @@ class Workflows:
             job['message'] = f'已排入原单核对 {len(queue)} 单'
             return self._save(db, job, 'ORIGINAL_VERIFICATION_QUEUED')
 
-    def settle_verification(self, id, item_id, execution_token, changes):
+    def settle_verification(self, id, item_id, execution_token, changes, *, retry=None):
         with self.db(True) as db:
             job = self._get(db, id)
             if job.get('execution_token') != execution_token:
@@ -510,9 +510,32 @@ class Workflows:
             for item in job['items']:
                 if item['item_id'] == item_id:
                     item.update(changes)
+                    if retry:
+                        item['verification_retry'] = retry
+                    else:
+                        item.pop('verification_retry', None)
                     break
-            job['verification_queue'] = [k for k in job.get('verification_queue', []) if k != item_id]
+            else:
+                retry = None
+            if not retry:
+                job['verification_queue'] = [k for k in job.get('verification_queue', []) if k != item_id]
             return self._save(db, job, 'ORIGINAL_VERIFICATION_RESULT', item_id=item_id)
+
+    def record_purchase_wait(self, id, item_id, execution_token, error, retry):
+        """Save local retry metadata even while the source database is busy."""
+        from deletion_barrier import SourceDeleted
+        with self.db(True) as db:
+            job = self._get(db, id)
+            if job['kind'] != 'upload' or job.get('execution_token') != execution_token:
+                raise SourceDeleted('原采购执行已变化')
+            item = next((i for i in job['items'] if i['item_id'] == item_id), None)
+            if item is None or item['state'] not in ('PENDING', 'ACCEPTED'):
+                raise SourceDeleted('原采购任务已变化；不添加自动核对')
+            item.update(error=error, purchase_retry=retry)
+            if retry is None:
+                item['state'] = 'REVIEW'
+            event = 'PURCHASE_RETRY_SCHEDULED' if retry else 'PURCHASE_REVIEW_REQUIRED'
+            return self._save(db, job, event, item_id=item_id)
 
     def finish_upload(self, id, execution_token, state, *, next_poll_at=0, message=None, verification=False):
         from aoxiang_workflow_state import reconcile, summary
@@ -524,8 +547,11 @@ class Workflows:
             if job.get('verification_queue'):
                 if not verification and state == 'QUEUED':
                     job['verification_resume_at'] = next_poll_at
-                job.update(state='QUEUED', verification_only=True, next_poll_at=0,
-                           message=f'已排入原单核对 {len(job["verification_queue"])} 单')
+                queued = set(job['verification_queue'])
+                due = min(((i.get('verification_retry') or {}).get('at', 0)
+                           for i in job['items'] if i['item_id'] in queued), default=0)
+                job.update(state='QUEUED', verification_only=True, next_poll_at=due,
+                           message=f'原单核对 {len(queued)} 单' + (' · 等待自动重试' if due > self.clock() else ' · 已排队'))
             elif verification:
                 job.pop('verification_only', None)
                 resume_at = job.pop('verification_resume_at', None)

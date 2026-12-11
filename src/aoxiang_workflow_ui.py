@@ -20,7 +20,8 @@ from aoxiang_ui_common import ComponentDialog, Call, component_root, show_modal
 from runtime_support import Cancelled
 
 KINDS = {'prepare': '采购预览', 'upload': '采购上传与核对', 'receipt': '收货同步'}
-from aoxiang_workflow_state import can_end_local,local_preparation,summary as task_summary,counts,recoverable
+from aoxiang_workflow_state import (can_end_local, local_preparation, summary as task_summary, counts, recoverable,
+                                   automatic_purchase_wait)
 from aoxiang_purchase_messages import waiting, item_message, voided, PAYMENT_PREPARATION_CODES, import_failure
 STATES = {'QUEUED': '排队', 'RUNNING': '正在处理', 'YIELDED': '等待人工操作结束', 'PAUSED': '已停止，可继续原任务',
           'FAILED': '批次未完成', 'READY': '预览完成，尚未上传', 'COMPLETED': '完成', 'COMPLETED_WITH_ERRORS': '已处理，有待核项', 'CANCELLED': '剩余任务已取消',
@@ -36,6 +37,7 @@ class QueueWorker(QThread):
     def __init__(self, manager, job, token):
         super().__init__(manager)
         self.manager, self.job, self.token = manager, job, token
+        self.outcome = None
 
     def run(self):
         m = self.manager
@@ -46,7 +48,7 @@ class QueueWorker(QThread):
             client = m.session.lease()
             client.start()
             runner=Runner(m.store, client, component_root(), m.host.work_repository.path, cancel=self.token, progress=self.progress.emit)
-            runner.run(self.job['id'])
+            self.outcome = runner.run(self.job['id'])
         except Exception as exc:
             state = 'YIELDED' if isinstance(exc, Cancelled) and m.gate.yielding and not m.explicit_stop else 'PAUSED'
             try:
@@ -153,7 +155,7 @@ class Manager(QObject):
             if self.busy:
                 self.busy=False;self.status('数据库已恢复可用，后台队列继续检查原任务')
             if not job:
-                text='当前没有正在执行或排队的任务；历史待处理项可在批次作业中查看'
+                text='当前没有正在执行或可立即开始的任务；自动核对及待处理项可在批次作业中查看'
                 if self.message!=text:self.status(text)
                 return
             token = self.gate.claim_background()
@@ -212,9 +214,12 @@ class Manager(QObject):
         self.token = None
         if previous.job['kind'] in ('upload', 'receipt'):
             self.purchase_links_changed.emit()
+        outcome = previous.outcome or {}
         previous.deleteLater()
-        self.status('本轮翱象作业已安全结束；可在队列查看逐单结果')
-        if center := getattr(self.host, 'production_tasks', None):
+        continuing = outcome.get('state') == 'QUEUED'
+        self.status(outcome['message'] if continuing else '本轮翱象作业已安全结束；可在队列查看逐单结果')
+        center = getattr(self.host, 'production_tasks', None)
+        if center and not continuing:
             center.notice(KINDS[previous.job['kind']], '本批已结束，可从后台作业中心查看原批次、成功范围及待处理项')
         if console := getattr(self.host, 'home_console', None):
             console.read_metadata()
@@ -488,6 +493,8 @@ class QueueDialog(QDialog):
                 self.jobs.clear()
                 for j in jobs:
                     state_text='已受理，等待核对' if j['state']=='COMPLETED_WITH_ERRORS' and counts(j)['waiting'] and not counts(j)['review'] else STATES[j['state']]
+                    if j['state'] == 'QUEUED' and any(automatic_purchase_wait(j, i) for i in j['items']):
+                        state_text = '等待自动续跑'
                     self.jobs.addItem(datetime.fromtimestamp(j['created_at']).strftime('%m-%d %H:%M:%S') + ' · ' + KINDS[j['kind']] + ' · ' + state_text, j['id'])
                 self.jobs.setCurrentIndex(self.jobs.findData(selected))
             self.id = selected
@@ -500,7 +507,8 @@ class QueueDialog(QDialog):
             self.stop_btn.setVisible(active)
             self.retry_btn.setText('继续核对未完成采购' if job and job['kind']=='upload' else '重跑全部失败项')
             self.retry_btn.setEnabled(bool(job and job['state']!='CANCELLED' and (not active or job['kind']=='upload') and any(
-                i['state'] in (('FAILED','REVIEW','ACCEPTED') if job['kind']=='upload' else ('FAILED',)) for i in job['items'])))
+                i['state'] in (('FAILED','REVIEW','ACCEPTED') if job['kind']=='upload' else ('FAILED',))
+                and not automatic_purchase_wait(job, i) for i in job['items'])))
             self.new_batch_btn.setEnabled(bool(job and job['state']!='RUNNING' and not any(i['state'] in ('RUNNING','REVIEW') for i in job['items']) and any(i['state'] in ('PENDING','FAILED') for i in job['items'])))
             self.resume_btn.setEnabled(bool(job and job['state'] in ('PAUSED', 'FAILED')) and not active)
             self.resume_btn.setText('继续上次勾选范围' if job and 'dispatch_keys' in job else '继续整批未完任务')
@@ -557,6 +565,7 @@ class QueueDialog(QDialog):
                 check.setCheckState(Qt.CheckState.Checked if selectable and i['key'] in checked else Qt.CheckState.Unchecked)
                 self.table.setItem(n, 0, check)
                 summary = i.get('summary') or {}
+                auto_retry = automatic_purchase_wait(job, i)
                 state_text='本地准备未通过，未生成采购预览' if local_preparation(i,job['kind']) and i['state'] in ('FAILED','REVIEW') else '本地准备已结束' if i.get('ended_locally') else STATES.get(i['state'], i['state'])
                 if i.get('rebuild_to'):state_text='已结束并转入新预览'
                 elif job['kind']=='upload' and i['state']!='BOUND' and (failure:=import_failure(i.get('purchase_observation'))):
@@ -566,18 +575,21 @@ class QueueDialog(QDialog):
                 elif voided(i):state_text='平台已作废；常规同步已停止'
                 elif i.get('source_deleted'):state_text='原订单已删，平台记录保留'
                 elif not i.get('ended_locally') and local_preparation(i,job['kind']) and (i.get('error') or {}).get('code')=='PURCHASE_ALREADY_RESERVED':state_text='重复本地预览，可结束'
+                if auto_retry:
+                    retry = i.get('verification_retry') or i['purchase_retry']
+                    state_text = '等待自动核对' if retry['mode'] == 'verify' else '等待本地资料'
                 is_queued=i['item_id'] in job.get('verification_queue', [])
-                if is_queued:state_text='已排入原单核对'
+                if is_queued and not auto_retry:state_text='已排入原单核对'
                 if i['key'] in self.authorized_keys:state_text='已确认创建 · 查看原上传批次'
                 values = [i.get('display_name') or h.get('name') or h.get('store'), h.get('warehouse'), h.get('number'), state_text,
                           summary.get('quantity', '—'), (i.get('result') or {}).get('binding', {}).get('orderId') or i.get('order_id', '—'),
-                          item_message(i,job['kind']), '', summary.get('amount', '—'), summary.get('rounding_delta', '—'),
+                          item_message(i,job['kind'],auto_retry=auto_retry), '', summary.get('amount', '—'), summary.get('rounding_delta', '—'),
                           summary.get('sku_count', '—'), summary.get('payment_amount', '—')]
                 for c, x in enumerate(values, 1):
                     item = QTableWidgetItem(str(x));item.setToolTip(str(x));self.table.setItem(n, c, item)
                 if job['kind']=='upload' and i['state'] in ('FAILED','REVIEW','ACCEPTED','BOUND') and not i.get('rebuild_to') and not i.get('source_deleted'):
                     b=button('已排入原单核对' if is_queued else '继续核对采购结果',lambda checked=False,item_id=i['item_id']:self.verify([item_id]))
-                    b.setEnabled(job['state']!='CANCELLED' and not is_queued);self.table.setCellWidget(n,8,b)
+                    b.setEnabled(job['state']!='CANCELLED' and not is_queued and not auto_retry);self.table.setCellWidget(n,8,b)
                 elif i['state']=='ACCEPTED' and not active:
                     self.table.setCellWidget(n,8,button('继续核对原受理结果',lambda checked=False,key=i['key']:self.recover_original([key])))
                 elif i['state'] in ('FAILED','REVIEW'):
@@ -759,7 +771,9 @@ class QueueDialog(QDialog):
     def retry_all(self):
         if self.current and self.current['kind']=='upload':
             return self.verify([i['item_id'] for i in self.current['items']
-                                if i['state'] in ('FAILED','REVIEW','ACCEPTED') and not i.get('rebuild_to') and not i.get('source_deleted')])
+                                if i['state'] in ('FAILED','REVIEW','ACCEPTED')
+                                and not automatic_purchase_wait(self.current, i)
+                                and not i.get('rebuild_to') and not i.get('source_deleted')])
         if self.current:self.retry([i['position'] for i in self.current['items'] if i['state'] in (
             ('FAILED','REVIEW') if self.current['kind']=='upload' else ('FAILED',))])
 
