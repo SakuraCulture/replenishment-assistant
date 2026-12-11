@@ -680,12 +680,16 @@ class Desk(QDialog):
                 self.status.setText('待核 · '+str(exc))
             return None
 
-    def reload(self,wanted=None,*,keep_scope=False):
-        history=self.kind=='policy' and self.show_deleted.isChecked()
-        data=sp.all_plans(self.path,self.kind,deleted=history)
-        if self.store_scope:
-            with sp.connection(self.path) as db:
-                data=[item for item in data if self.store_scope in sp.read(db,item[0],item[2])['stores']]
+    def reload(self,wanted=None,*,keep_scope=False,policy_snapshot=None):
+        if policy_snapshot is None:
+            history=self.kind=='policy' and self.show_deleted.isChecked()
+            data=sp.all_plans(self.path,self.kind,deleted=history)
+            if self.store_scope:
+                with sp.connection(self.path) as db:
+                    data=[item for item in data if self.store_scope in sp.read(db,item[0],item[2])['stores']]
+            progress = None
+        else:
+            data, progress = policy_snapshot
         if not keep_scope or not any(key==wanted for key,_,_ in data):
             self.policy_scope=None
             self.preview_channel='手动'
@@ -695,7 +699,7 @@ class Desk(QDialog):
         for key,title,v in data:self.plans.addItem(f'{title} · V{v}',key)
         if wanted and self.plans.findData(wanted)>=0:self.plans.setCurrentIndex(self.plans.findData(wanted))
         self.plans.blockSignals(False)
-        selected=self.refresh_policy_list(data) if self.kind=='policy' else None
+        selected=self.refresh_policy_list(data, progress) if self.kind=='policy' else None
         self.refresh(selected_round=selected)
 
     def open_store_profile(self):
@@ -712,7 +716,7 @@ class Desk(QDialog):
         if code not in page.snapshot['profiles']:
             page.feedback.update_text(f'该开业门店尚未建档 · {code}')
 
-    def refresh_policy_list(self,data):
+    def refresh_policy_list(self,data,snapshot=None):
         import policy_overview as overview
         from business_ui import run
         entries=[]
@@ -722,7 +726,9 @@ class Desk(QDialog):
         names=Repository.open_existing(self.path).stores()
         self.policy_stats={}
         selected=None
-        if data:
+        if snapshot is not None:
+            self.policy_stats, selected = snapshot
+        elif data:
             try:
                 self.policy_stats,selected=run(self,overview.load,(self.path,data,self.plans.currentData()),'核对政策进度')
             except Exception as exc:
@@ -996,8 +1002,39 @@ class Desk(QDialog):
                     self.reload(loaded['saved'])
                     self.show_policy_targets()
 
+            selected = self.plans.currentData()
+            store = self.store_scope
+            refresh_key = body['plan'] if body else selected
+
+            def same_selection():
+                return (not center.closing and not host.closing and self.store_scope == store
+                        and not self.show_deleted.isChecked() and self.plans.currentData() == refresh_key)
+
+            def saved(plan):
+                loaded['saved'] = plan
+                if not same_selection():
+                    return
+
+                def snapshot(progress, cancel):
+                    import policy_overview
+
+                    data = sp.all_plans(self.path, 'policy')
+                    if store:
+                        with sp.connection(self.path) as db:
+                            data = [item for item in data if store in sp.read(db,item[0],item[2])['stores']]
+                    return data, policy_overview.load(self.path, data, plan, progress, cancel)
+
+                def refresh(result):
+                    if same_selection() and any(item[0] == plan for item in result[0]):
+                        self.reload(plan, keep_scope=True, policy_snapshot=result)
+                        if not body and self.isVisible() and QApplication.activeWindow() in (None, host, self):
+                            self.show_policy_targets()
+
+                center.submit(snapshot, (), '更新已批准的政策', scope=value['title'],
+                              success=refresh, route=show_saved)
+
             center.submit(commit, (), '批准修订' if body else '发布政策', scope=dialog.name.text(),
-                          route=show_saved, success=lambda plan:loaded.update(saved=plan),
+                          route=show_saved, success=saved,
                           outcome=lambda _:('COMPLETE','政策版本已保存，可查看正式目标'))
 
         def create():
