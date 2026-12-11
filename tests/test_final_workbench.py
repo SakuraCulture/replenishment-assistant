@@ -10,6 +10,10 @@ from test_preissue import row, result
 import test_preissue_ui as existing_ui
 
 
+def no_sales_row(sku, quantity=0):
+    return dict(row(sku, quantity, 1, 2), H=0, I=0, J=0, AN=0, AG=8, AH=4)
+
+
 class AdjustmentTests(unittest.TestCase):
     def test_percent_operations_use_current_overlay_and_exact_pack_rounding(self):
         r = result([row('a', 24, 24, 2)])
@@ -67,6 +71,16 @@ class AdjustmentTests(unittest.TestCase):
         self.assertIn('箱规', change['rows'][2][17])
         self.assertEqual(set(change['edits']['S1']), {'a'})
         self.assertEqual([model.qty(i) for i in range(3)], [24, 2, 1])
+
+    def test_depth_adjustment_skips_confirmed_no_sales(self):
+        r = result([no_sales_row('idle', 3)])
+        model = FinalModel({'S1': r}, {}, lambda *_: None)
+        preview = plan(model, [0], 'depth_target', 10, '保护期改量', allow_skips=True)
+        self.assertEqual(preview['skipped'], {0})
+        self.assertEqual(preview['rows'][0][4:6], [3, 3])
+        self.assertEqual(preview['rows'][0][15:17], ['无动销', '无动销'])
+        self.assertIn('无动销，按天数调整不适用', preview['rows'][0][17])
+        self.assertFalse(preview['changed'])
 
     def test_batch_edits_still_go_through_original_budget_gate(self):
         import preissue
@@ -130,3 +144,54 @@ class WorkbenchUiTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(d.quick_counts['out_unplanned'], 0)
         self.assertEqual(resets, [])
+
+    def test_no_sales_stays_out_of_review_and_missing_depth_filters(self):
+        from PySide6.QtCore import Qt
+
+        missing_sales = dict(no_sales_row('missing-sales'), H=None, AN=None,
+                             _meta={'blocking': ['日销/14天日均缺失或格式无效'], 'notes': []})
+        self.host.results['S1'] = result([
+            no_sales_row('idle'),
+            no_sales_row('planned', 2),
+            dict(row('stockout', 0, 1, 2), AG=8, AH=4),
+            missing_sales,
+            dict(no_sales_row('missing-stock'), L=None),
+            dict(no_sales_row('mandatory'), _must_sell=True),
+        ])
+        dialog = self.create()
+        self.app.processEvents()
+        model = dialog.model
+        for column in (21, 15):
+            self.assertEqual(model.index(0, column).data(), '无动销')
+            self.assertIsNone(model.index(0, column).data(Qt.ItemDataRole.UserRole))
+            self.assertEqual(model.index(2, column).data(), '0')
+            self.assertEqual(model.index(3, column).data(), '待核')
+            self.assertEqual(model.index(4, column).data(), '待核')
+        self.assertEqual(model.qty(0), 0)
+        self.assertEqual(model.qty(1), 2)
+        self.assertEqual(model.risk_text(0), '')
+        self.assertEqual(model.risk_text(1), '')
+        self.assertIn('当前缺货，未安排补货', model.risk_text(2))
+        self.assertIn('必采最低持有依据未留存', model.risk_text(5))
+        self.assertEqual(dialog.quick_counts['business_review'], 2)
+        self.assertEqual(dialog.quick_counts['execution_blocked'], 2)
+        self.assertEqual(dialog.quick_counts['risk'], 4)
+        self.assertEqual(dialog.quick_counts['planned_clear'], 1)
+        dialog.table.setCurrentIndex(dialog.proxy.mapFromSource(model.index(0, 4)))
+        self.assertEqual(dialog.detail_text.toPlainText().count('无动销'), 2)
+
+        for key in ('before_depth', 'after_depth'):
+            with self.subTest(key=key):
+                dialog.set_business_filters({'numbers': {key: {'op': 'missing'}}})
+                self.assertEqual({dialog.proxy.index(i, 3).data() for i in range(dialog.proxy.rowCount())},
+                                 {'missing-sales', 'missing-stock'})
+                dialog.set_business_filters({'numbers': {key: {'op': 'eq', 'low': '0'}}})
+                self.assertEqual(dialog.proxy.rowCount(), 1)
+                self.assertEqual(dialog.proxy.index(0, 3).data(), 'stockout')
+
+    def test_coverage_summary_for_confirmed_no_sales(self):
+        self.host.results['S1'] = result([no_sales_row('idle'), dict(no_sales_row('on-hand'), K=12)])
+        dialog = self.create()
+        self.app.processEvents()
+        self.assertEqual(dialog.overview.labels['coverage'].text(), '无动销')
+        self.assertEqual(dialog.quick_counts['risk'], 0)

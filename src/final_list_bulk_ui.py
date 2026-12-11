@@ -47,6 +47,8 @@ def adjusted(row, current, mode, amount, rounding):
         raise ValueError('箱规必须大于0')
     daily = insights.effective_daily(row) if mode.startswith(('days_', 'depth_')) else None
     if mode.startswith(('days_', 'depth_')) and (daily is None or daily <= 0):
+        if insights.confirmed_no_sales(row):
+            raise ValueError('无动销，按天数调整不适用')
         raise ValueError('无正值有效日均需求，深度调整待核')
     target = None
     holding = None
@@ -112,6 +114,7 @@ def plan(model, indices, mode, amount, reason, rounding='nearest', *, allow_skip
             if progress and position % 512 == 0:
                 progress(RowProgress('正在核对批量补货调整', position, len(indices)))
         store, row = model.entries[i]
+        basis = model.basis[i]
         sku, warehouse = row['E'], row.get('AU', '')
         before = model.qty(i)
         next_qty, raw, change, problem = before, None, ZERO, ''
@@ -154,13 +157,13 @@ def plan(model, indices, mode, amount, reason, rounding='nearest', *, allow_skip
                 changed_keys.append((store, sku))
                 changed_rows.setdefault(store, []).append(position)
                 store_deltas[store] = store_deltas.get(store, ZERO) + change
-            decision = insights.decision(model.basis[i], row, next_qty, updates.get(store, {}).get(sku, old), '')
+            decision = insights.decision(basis, row, next_qty, updates.get(store, {}).get(sku, old), '')
             messages = decision.risks
             if next_qty != before:
                 original = model.money.rows[store, sku]
                 messages += tuple(risk['text'] for risk in preissue.row_risks(model.money.base[store], original, next_qty, 'batch-preview'))
             problem = '；'.join(dict.fromkeys(filter(None, (problem, *messages))))
-        held, daily = insights.holding(row), insights.effective_daily(row)
+        held, daily = basis.holding, basis.daily
         next_number = insights.numeric(next_qty)
         qty_delta = next_number - before_number if next_number is not None and before_number is not None else None
         old_value, next_value = (insights.planned_amount(row, q) for q in (before_number, next_number))
@@ -180,8 +183,8 @@ def plan(model, indices, mode, amount, reason, rounding='nearest', *, allow_skip
             f'{model.results[store]["store_name"]} / {store}', warehouse, sku, row.get('D', ''),
             before, next_qty, qty_delta, change if next_value is not None else None, row.get('J'), daily,
             row.get('K'), row.get('L'), row.get('BD'), row.get('V'), raw,
-            insights.depth(held + before_number, daily) if held is not None and before_number is not None else None,
-            insights.depth(held + next_number, daily) if held is not None and next_number is not None else None,
+            insights.depth_display(held + before_number, daily, basis.no_sales) if held is not None and before_number is not None else None,
+            insights.depth_display(held + next_number, daily, basis.no_sales) if held is not None and next_number is not None else None,
             problem, row.get('G'),
         ])
     checkpoint(cancel)

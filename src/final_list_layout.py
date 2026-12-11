@@ -608,7 +608,7 @@ def detail_html(model, index):
         ('原因', model.edit_for(index).get('reason') or '—'),
     ))
     body += section('调整结果', (
-        ('补后持有量', choice.held), ('补后深度（天）', choice.days), ('拟签发货值（元）', choice.amount),
+        ('补后持有量', choice.held), ('补后深度（天）', model.column_value(index, 15)), ('拟签发货值（元）', choice.amount),
         ('资金变化（元）', model.column_value(index, 27)), ('风险', model.risk_text(index) or '—'),
         ('预算约束', business_presenter.value_text(model.results[store]['budget'].get('limit'), 'budget')),
     ))

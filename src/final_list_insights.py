@@ -56,6 +56,7 @@ COVERAGE_HELP = (
 
 ZERO = Decimal(0)
 CENT = Decimal('.01')
+NO_SALES = '无动销'
 
 
 def numeric(value):
@@ -68,6 +69,15 @@ def effective_daily(row):
     return forecast_daily(base, trend) if base is not None and trend is not None and base >= 0 and trend >= 0 else None
 
 
+def confirmed_no_sales(row):
+    """Identify recorded zero sales with a valid, zero base forecast."""
+    if row.get('_source') != '资料匹配':
+        return False
+    sales_and_forecast = (row.get(key) for key in ('H', 'I', 'J', 'AN'))
+    trend = row.get('AM')
+    return all(sem.numeric(value) and value == 0 for value in sales_and_forecast) and sem.numeric(trend) and trend >= 0
+
+
 def holding(row):
     if all(sem.numeric(row.get(k)) for k in ('K', 'L')):
         return preissue.holding(row)
@@ -76,6 +86,10 @@ def holding(row):
 
 def depth(held, daily):
     return held / daily if held is not None and daily is not None and daily > 0 else None
+
+
+def depth_display(held, daily, no_sales):
+    return NO_SALES if no_sales and held is not None else depth(held, daily)
 
 
 def planned_amount(row, quantity):
@@ -102,6 +116,7 @@ class Basis:
     inbound: Decimal | None
     holding: Decimal | None
     daily: Decimal | None
+    no_sales: bool
     lead: Decimal | None
     target: Decimal | None
     price: Decimal | None
@@ -122,7 +137,7 @@ def make_basis(result, row, original, focused, known):
     fast, slow = numeric(params.get('exit_monthly')), numeric(params.get('strict_monthly'))
     cash_days = depth(max(ZERO, available), daily) if available is not None else None
     current_days = depth(held, daily)
-    return Basis(eligible, center, available, inbound, held, daily, lead, target,
+    return Basis(eligible, center, available, inbound, held, daily, confirmed_no_sales(row), lead, target,
                  price if price is not None and price > 0 else None, numeric(sem.order_quantity(original)),
                  bool(fast is not None and sales is not None and sales >= fast
                       and cash_days is not None and lead is not None and lead >= 0 and cash_days < lead),
@@ -155,7 +170,7 @@ def decision(basis, row, quantity, edit, blocked, invalid=''):
         flags.add('planned')
     if basis.work and basis.available is not None and basis.available <= 0:
         flags.add('out')
-        if q == 0:
+        if q == 0 and not basis.no_sales:
             flags.add('out_unplanned')
             risks.append('当前缺货，未安排补货')
     if days is not None and basis.target is not None and basis.center:
@@ -200,7 +215,8 @@ def decision(basis, row, quantity, edit, blocked, invalid=''):
         flags.add('edited')
     if invalid or (blocked and basis.work and row.get('_source') != '地采商品'):
         risks.append(invalid or blocked)
-    if basis.center and q is not None and q > 0 and (days is None or basis.target is None):
+    if basis.center and q is not None and q > 0 and (
+            held is None or basis.target is None or (days is None and not basis.no_sales)):
         risks.append('补后深度或目标依据待核')
     budget_gap = numeric(row.get('_budget_gap')) or ZERO
     if row.get('_budget_overrun') or budget_gap > 0 and not edit:

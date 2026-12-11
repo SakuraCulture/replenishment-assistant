@@ -29,19 +29,21 @@ def value(row, key, quantity, view=None, basis=None):
         return insights.numeric(row.get(RAW[key]))
     if view is not None:
         if key == 'before_depth':
-            return insights.depth(basis.holding, basis.daily)
-        return getattr(view, {'after_depth': 'days', 'held': 'held', 'amount': 'amount'}[key])
+            return insights.depth_display(basis.holding, basis.daily, basis.no_sales)
+        if key == 'after_depth':
+            return insights.depth_display(view.held, basis.daily, basis.no_sales)
+        return getattr(view, key)
     q = quantity if isinstance(quantity, Decimal) else insights.numeric(quantity)
     held = insights.holding(row)
     if key == 'amount':
         return insights.planned_amount(row, q)
     daily = insights.effective_daily(row)
     if key == 'before_depth':
-        return insights.depth(held, daily)
+        return insights.depth_display(held, daily, insights.confirmed_no_sales(row))
     if held is None or q is None or preissue.blocked(row):
         return None
     if key == 'after_depth':
-        return insights.depth(held + q, daily)
+        return insights.depth_display(held + q, daily, insights.confirmed_no_sales(row))
     return held + q
 
 
@@ -102,7 +104,7 @@ def accepts(row, quantity, spec, *, view=None, basis=None, risk=None):
             if candidate is not None:
                 return False
             continue
-        if candidate is None:
+        if candidate is None or candidate == insights.NO_SALES:
             return False
         low = rule['low'] if isinstance(rule['low'], Decimal) else Decimal(str(rule['low']))
         if op == 'between':

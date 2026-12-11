@@ -38,7 +38,7 @@ STOCK_LIMIT_START = 32 + len(holding_policy.FINAL_COLUMNS)
 LIVE_COLUMNS = frozenset((9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27, len(HEADERS)-2, len(HEADERS)-1))
 LIVE_GROUPS = frozenset(('planned', 'out_unplanned', 'under', 'over', 'high_value', 'pack_over', 'must_gap', 'edited', 'risk', 'planned_clear', 'business_review', 'execution_blocked',
                          'product_holding_covered', 'product_holding_gap', 'product_limit_manual'))
-ROLLUP_KEYS = ('items', 'units', 'coverage_value', 'coverage_daily', 'covered', 'risk')
+ROLLUP_KEYS = ('items', 'units', 'coverage_value', 'coverage_daily', 'covered', 'coverage_rows', 'coverage_no_sales', 'risk')
 
 
 class PackInput(QAbstractSpinBox):
@@ -131,10 +131,15 @@ class FinalModel(QAbstractTableModel):
         if basis.center and decision.quantity is not None and decision.quantity > 0:
             values['items'] += sign
             values['units'] += sign * decision.quantity
-        if basis.center and not self.blocks[i] and basis.price is not None and decision.days is not None:
-            values['covered'] += sign
-            values['coverage_value'] += sign * decision.held * basis.price
-            values['coverage_daily'] += sign * basis.daily * basis.price
+        if basis.center:
+            values['coverage_rows'] += sign
+            if not self.blocks[i] and basis.price is not None:
+                if decision.days is not None:
+                    values['covered'] += sign
+                    values['coverage_value'] += sign * decision.held * basis.price
+                    values['coverage_daily'] += sign * basis.daily * basis.price
+                elif basis.no_sales and decision.held is not None:
+                    values['coverage_no_sales'] += sign
         if decision.risks:
             values['risk'] += sign
 
@@ -224,7 +229,7 @@ class FinalModel(QAbstractTableModel):
         if column == 12:
             return choice.held
         if column == 15:
-            return choice.days
+            return insights.depth_display(choice.held, basis.daily, basis.no_sales)
         if column in (16, 17):
             edit = self.edit_for(i)
             target = insights.numeric(edit.get('target')) if edit.get('strategy') == 'target' else None
@@ -234,7 +239,7 @@ class FinalModel(QAbstractTableModel):
         if column == 20:
             return basis.daily
         if column == 21:
-            return insights.depth(basis.holding, basis.daily)
+            return insights.depth_display(basis.holding, basis.daily, basis.no_sales)
         if column == 22:
             return basis.target
         if column == 24:
@@ -282,6 +287,8 @@ class FinalModel(QAbstractTableModel):
             return None
         value = self.column_value(i, column)
         if role == Qt.ItemDataRole.UserRole:
+            if column in (15, 21) and value == insights.NO_SALES:
+                return None
             return float(value) if isinstance(value, Decimal) else value
         if role == Qt.ItemDataRole.EditRole:
             return value
@@ -815,6 +822,8 @@ class FinalListDialog(AsyncDialog):
         o.text('new', insights.amount_text(total['new_amount'], total['new_unknown']))
         coverage = sums['coverage_value'] / sums['coverage_daily'] if sums['coverage_daily'] else None
         text = f'{coverage:,.1f}天' if coverage is not None else '待核'
+        if coverage is None and 0 < sums['coverage_no_sales'] == sums['coverage_rows']:
+            text = insights.NO_SALES
         o.text('coverage', text, f'{insights.COVERAGE_HELP} 本范围可核 {sums["covered"]:,} 款。')
         budget = '不限预算' if not limited else f'余 ¥{remaining:,.2f}'
         if excess:
