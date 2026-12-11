@@ -354,7 +354,8 @@ class PolicyEditor(QDialog):
         plan=self.import_mode()==plans.LINE_PLAN
         self.product_picker = self.PRODUCT_PICKER('商品', ('名称', '编码', '分类', '标签', *WAREHOUSES, '供货覆盖'))
         catalog = self.catalog
-        cats = sorted({str(a['分类']) for variants in catalog.products.values() for a in variants.values() if a.get('分类')})
+        cats = sorted({str(a['分类']) for sku, variants in catalog.products.items() if sku not in catalog.restricted
+                       for a in variants.values() if a.get('分类')})
         from admission import tags
         tag_names = sorted({tag for variants in catalog.products.values() for a in variants.values() for tag in tags(a.get('商品标签'))})
         filters = (
@@ -424,6 +425,8 @@ class PolicyEditor(QDialog):
         from jst_allocation import status_issue
         from admission import tags
         for sku, variants in self.catalog.products.items():
+            if sku in self.catalog.restricted:
+                continue
             count = sum(n for route, n in routes.items() if any(w in variants and not status_issue(variants[w]) for w in route))
             self.coverage[sku] = count
             group = list(variants.values())
@@ -568,7 +571,8 @@ class PolicyEditor(QDialog):
     def apply_import(self, rows, detail, source):
         mode=self.import_mode()
         daily=mode==plans.LINE_PLAN or self.combined.isChecked()
-        targets.import_review(rows, detail=detail, stores=self.catalog.stores, products=self.catalog.products)
+        targets.import_review(rows, detail=detail, stores=self.catalog.stores, products=self.catalog.products,
+                              restricted=self.catalog.restricted)
         comparisons = []
         compared = set()
         edited_rows={key:r for key,r,_ in self.review_rows} if detail and mode==plans.LINE_PLAN else {}

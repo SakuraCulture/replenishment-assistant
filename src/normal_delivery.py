@@ -10,6 +10,7 @@ from io_stages import stage
 import export_receipts as receipts
 from export_files import sha256,explain_error
 from scheduled_snapshots import subset
+from store_consumables import current_codes
 
 
 def job_head(work,day):
@@ -107,8 +108,9 @@ def prepare_owned_batch(repository,payload,codes,progress=lambda s:None,cancel=N
     progress('冻结本批次草稿并检查所选门店…');checkpoint(cancel)
     frozen=payload
     if not codes or len(codes)!=len(set(codes)):raise ValueError('请选择互不重复的有效门店')
-    from preissue import validate_payload
+    from preissue import validate_payload, verify_order_scope
     validate_payload(frozen,codes,cancel=cancel)
+    restricted = current_codes(repository.work.path)
     plans=[];head=job_head(repository.work,frozen['day']);execution={}
     for i,store in enumerate(codes,1):
         checkpoint(cancel);progress(f'核对门店 {i}/{len(codes)}：{store}')
@@ -118,6 +120,7 @@ def prepare_owned_batch(repository,payload,codes,progress=lambda s:None,cancel=N
         same=bool(head_order and head_order['digest']==normal_orders.fingerprint_owned(result,frozen.get('new_focus')))
         old=repository.get(frozen['day'],store,head_order['revision'],view='export' if same else None,progress=progress) if head_order else None
         if not same:
+            verify_order_scope(result, restricted)
             if frozen['day']!=wr.today():
                 from job_date_messages import export_previous
                 raise ValueError(export_previous(frozen['day'],wr.today(),bool(head_order)))
@@ -277,20 +280,22 @@ def _write_exports(repository,records,receipt,progress,cancel):
             raise ValueError('原签发修订身份变化，未导出替代版本：'+descriptor['store'])
         return loaded
     try:
+        restricted = current_codes(repository.work.path)
         for i,(descriptor,item) in enumerate(records,1):
             current=item;checkpoint(cancel);warehouse=item['warehouse'];path=Path(item['path'])
             with closing(repository.work.connect()) as db:require_active(db,descriptor['oid'],warehouse)
-            item['output_profile'] = normal_exports.output_profile(descriptor, protection)
+            item['output_profile'] = normal_exports.output_profile(descriptor, protection, restricted)
             item.update(stage='写出文件',state='正在写出');receipts.update(repository.work.path,receipt)
             with stage(f'写出确认单 {i}/{len(records)} · {warehouse}',progress):
                 if receipt.get('reuse_original'):
                     from signed_delivery_files import deliver
-                    done.append(deliver(repository,descriptor,lambda:read_original(descriptor),receipt,item,progress,cancel))
+                    done.append(deliver(repository,descriptor,lambda:read_original(descriptor),receipt,item,progress,cancel,
+                                        restricted_skus=restricted))
                     progress(receipts.progress_summary(receipt))
                     continue
                 order=read_original(descriptor)
                 normal_exports.export(order,path,cancel=cancel,progress=ep.prefixed(progress,f'文件 {i}/{len(records)} · {order["payload"]["result"]["store_name"]} · {warehouse}'),
-                                      warehouse=warehouse, issued_protection=protection)
+                                      warehouse=warehouse, issued_protection=protection, restricted_skus=restricted)
             item.update(state='已生成',stage='核验文件摘要');done.append(str(path));receipts.update(repository.work.path,receipt)
             with stage('核验导出文件摘要', progress):
                 item['sha256']=sha256(path)

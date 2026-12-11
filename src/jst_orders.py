@@ -26,6 +26,7 @@ from export_progress import RowProgress
 from jst_order_guards import allocation_gate, guard_payment, guard_resign, replacement_gate, saved_execution_reason
 from jst_order_store import active, allocation_round, baseline, decode, digest, event, exists, get, locked, record_allocation_round, schema, state
 from sqlite_write import CommitBusy, is_busy
+from store_consumables import REASON as CONSUMABLE_REASON, current_codes, require_document
 from workbench_writer import connect as writer, transaction
 
 
@@ -195,6 +196,7 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
             admission_sources={w:{'kind':'current_default' if w in maintained else 'explicit_stock_baseline',
                                   'revision':c['revision'],'bid':None if w in maintained else bases[w]['bid']}
                                for w,c in catalogs.items()}
+        consumables = current_codes(path) if orders and not material else frozenset()
         for i, o in enumerate(orders):
             checkpoint(cancel); wh=o['head']['warehouse']; b=bases[wh]
             evidence=None
@@ -209,6 +211,10 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
                         issue=allocation.status_issue(live) if live is not None else ''
                         if issue:entry['reasons'].append('当前仓资料：'+issue)
                 o['rows']=[{**r,'_admission_error':'；'.join(evidence['items'][r['sku']]['reasons'])} for r in o['rows']]
+            if not material:
+                restricted = consumables.union(o['head'].get('store_consumable_skus', ()))
+                o['rows'] = [{**r, '_admission_error': CONSUMABLE_REASON} if r['sku'] in restricted else r
+                             for r in o['rows']]
             wanted = {r['sku'] for r in o['rows'] if Decimal(r['base_quantity'])>0}
             overlap = {key:{s:v for s,v in values.items() if s in wanted} for key,values in cross[wh].items()}
             if overlap['uncertain']:
@@ -266,6 +272,7 @@ def validate_allocation_gate(db, plan, *, correction):
 
 def validate_plan(db, p, catalog_revisions=None):
     h = p['head']
+    require_document(db, h, (r['sku'] for r in p['rows'] if Decimal(r['quantity']) > 0))
     if allocation_basis(db,h) != p.get('warehouse_allocation_basis'):
         raise wr.Conflict('仓单版本或资料格式已更新，请重新预览库存分配：'+h['number'])
     if p.get('batch_id'):

@@ -318,7 +318,7 @@ class PolicyWorkbenchEditor(DailyPlanEditor):
         from product_catalog_picker import Picker
 
         dialog = Picker(self, self.host, preselected=self.product_picker.checked, allow_empty=True,
-                        price_basis='purchase')
+                        price_basis='purchase', excluded_skus=self.catalog.restricted)
         if dialog.exec():
             self.product_picker.select(dialog.result_values, replace=True)
             self.refresh_products()

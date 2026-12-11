@@ -208,12 +208,15 @@ class Repository:
         import warehouse_execution as execution
         selected_warehouses={}
         choice=warehouses if warehouses is not None else payload.get('execution_warehouses')
-        from preissue import validate_payload
+        from preissue import validate_payload, verify_order_scope
+        from store_consumables import current_codes
         validate_payload(payload,codes,cancel=cancel)
+        restricted = current_codes(self.work.path)
         for s in codes:
             checkpoint(cancel)
             if payload['states'].get(s,{}).get('state')!='已完成' or payload.get('input_dirty'):raise ValueError('门店结果失效或未完成：'+s)
             r=payload['results'][s]
+            verify_order_scope(r, restricted)
             from result_semantics import summarize
             if summarize(r['rows'])!=r['summary']:raise ValueError('门店汇总与明细不一致，请重新计算：'+s)
             if r.get('store')!=s or any(d.get('B')!=s for d in r['rows']):raise ValueError('门店结果混入其他门店')
@@ -362,6 +365,10 @@ class Repository:
             # Guard the complete day payload again under the commit lock: a
             # deletion during preparation must not revive an unselected store.
             deletion_barrier.validate(db,result_guard)
+            latest_restricted = current_codes(self.work.path)
+            if latest_restricted != restricted:
+                for s in codes:
+                    verify_order_scope(result_in_transaction(payload['results'],s,db), latest_restricted)
             for s in codes:
                 verify_result(db,result_in_transaction(payload['results'],s,db),required=bool(payload.get('admission_required')))
             old=db.execute('SELECT revision,digest FROM jobs WHERE day=?',(day,)).fetchone()

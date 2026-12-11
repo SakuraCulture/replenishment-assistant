@@ -75,6 +75,40 @@ class FilterUiTests(unittest.TestCase):
     tearDown=existing_ui.FinalUiTests.tearDown
     create=existing_ui.FinalUiTests.create
     wait_task=existing_ui.FinalUiTests.wait_task
+    def test_consumables_appear_in_one_read_only_group_and_never_in_bulk_scope(self):
+        from final_list_insights import GROUPS
+        from store_consumables import GROUP
+
+        ordinary = dict(row(), _category='日用', D='名称含门店耗材的销售商品')
+        material = dict(row('supply'), _category=' 门店耗材 ', D='封箱胶带')
+        self.host.results['S1'] = result([ordinary, material])
+        self.host.preissue_drafts['S1'] = {'edits': {'supply': {'quantity': 48, 'reason': '旧草稿'}}}
+        d = self.create()
+        d.check_visible(True)
+        d.selection_scope.setCurrentIndex(1)
+        self.assertEqual(d.model.checked, {('S1', 'a')})
+        self.assertEqual(d.model.edits, {'S1': {}})
+        self.assertEqual(d.model.group_counts['S1'][GROUP], 1)
+        self.assertEqual(d.model.base_groups[1], {GROUP})
+        for key in GROUPS.keys() - {GROUP}:
+            d.quick_list.select(key)
+            for i in range(d.proxy.rowCount()):
+                self.assertNotEqual(d.proxy.index(i, 3).data(), 'supply')
+        d.quick_list.select('all')
+        d.scope.setCurrentText('全部记录（含排除）')
+        self.assertEqual(d.proxy.rowCount(), 1)
+        d.set_business_filters({'categories':['门店耗材']})
+        self.assertEqual(d.proxy.rowCount(), 0)
+        d.quick_list.select(GROUP)
+        self.assertEqual(d.proxy.index(0, 3).data(), 'supply')
+        self.assertFalse(d.select_btn.isEnabled())
+        self.assertFalse(d.bulk_btn.isEnabled())
+        self.assertFalse(d.use_listing.isEnabled())
+        self.assertFalse(d.model.setData(d.model.index(1, 0), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole))
+        self.assertFalse(d.model.setData(d.model.index(1, 9), 24))
+        self.assertEqual(d.chosen(), [])
+        with self.assertRaisesRegex(ValueError, '门店耗材仅可通过物料单'):
+            plan(d.model, [1], 'add', 1, '经营判断')
     def test_combined_filter_keeps_hidden_checks_and_refreshes_held_after_edit(self):
         self.host.results['S1']=result([dict(row(),_category='饮料',I=10,J=30),dict(row('b',12,12,2),_category='食品',I=1,J=None)])
         d=self.create();d.check_visible(True)

@@ -170,7 +170,7 @@ class FinalModel(QAbstractTableModel):
         if not index.isValid():
             return Qt.ItemFlag.NoItemFlags
         flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-        if getattr(self, 'read_only', False):
+        if getattr(self, 'read_only', False) or insights.CONSUMABLES in self.base_groups[index.row()]:
             return flags
         if index.column() == CHECK:
             flags |= Qt.ItemFlag.ItemIsUserCheckable
@@ -258,7 +258,7 @@ class FinalModel(QAbstractTableModel):
             return None
         i, column = index.row(), index.column()
         if column == CHECK:
-            if role == Qt.ItemDataRole.CheckStateRole:
+            if role == Qt.ItemDataRole.CheckStateRole and insights.CONSUMABLES not in self.base_groups[i]:
                 return Qt.CheckState.Checked if self.key(i) in self.checked else Qt.CheckState.Unchecked
             return None
         numeric_columns = (5,6,8,9,10,11,12,15,16,17,18,19,20,21,22,23,24,25,26,27)
@@ -305,6 +305,8 @@ class FinalModel(QAbstractTableModel):
         if not index.isValid():
             return False
         i, column = index.row(), index.column()
+        if insights.CONSUMABLES in self.base_groups[i]:
+            return False
         store, row = self.entries[i]
         key = store, row['E']
         if column == CHECK and role == Qt.ItemDataRole.CheckStateRole:
@@ -401,6 +403,8 @@ class FinalFilter(QSortFilterProxyModel):
         key = model.key(i)
         view = model.decision_at(i)
         base = model.base_groups[i]
+        if insights.CONSUMABLES in base:
+            return base
         if key in model.risks or key in model.confirmed:
             base = review_groups(view, model.entries[i][1], model.basis[i], model.blocks[i],
                                  invalid=key in model.invalid, formal=key in model.risks, confirmed=key in model.confirmed)
@@ -425,7 +429,10 @@ class FinalFilter(QSortFilterProxyModel):
             return False
         key = store, row['E']
         choice = model.decision_at(i)
-        mode = self.mode
+        consumable = insights.CONSUMABLES in choice.flags
+        if not ignore_quick and (self.quick == insights.CONSUMABLES) != consumable:
+            return False
+        mode = '全部' if consumable else self.mode
         if mode != '全部':
             if mode == '可调整' and model.blocks[i]:
                 return False
@@ -587,8 +594,12 @@ class FinalListDialog(AsyncDialog):
         self.apply_proxy()
         self.update_filter_summary()
         self.update_metrics()
-        if self.proxy.quick == 'high_value' and not self.proxy.business.get('high_value_threshold'):
+        if key == insights.CONSUMABLES:
+            self.status(insights.CONSUMABLE_REASON)
+        elif key == 'high_value' and not self.proxy.business.get('high_value_threshold'):
             self.status('在「高级筛选」填写高货值门槛后可查看命中商品。')
+        elif self.message.text() == insights.CONSUMABLE_REASON:
+            self.status('')
 
     def filter(self, *_):
         self.timer.stop()
@@ -775,9 +786,10 @@ class FinalListDialog(AsyncDialog):
         result = self.results[store]
         if filtered:
             keys = self.shown()
-            rows = [row for row in result['rows'] if (store, row['E']) in keys and sem.work_eligible(row)]
+            rows = [row for row in result['rows'] if (store, row['E']) in keys
+                    and not insights.is_consumable(row) and sem.work_eligible(row)]
         else:
-            rows = sem.working_rows(result['rows'])
+            rows = [row for row in sem.working_rows(result['rows']) if not insights.is_consumable(row)]
         if not rows:
             self.status('当前门店没有可导出商品。')
             return
@@ -884,6 +896,9 @@ class FinalListDialog(AsyncDialog):
         visible_count = len(checked & self.shown()) if checked else 0
         outside = len(checked) - visible_count
         count = len(checked) if self.selection_scope.currentIndex() else visible_count
+        consumables = self.proxy.quick == insights.CONSUMABLES
+        if consumables:
+            count = 0
         self.selection_status.setText(f'命中 {self.proxy.rowCount():,} · 筛选内 {visible_count:,} · 筛选外 {outside:,}')
         self.selection_status.setToolTip(f'按门店商品记录计数。命中 {self.proxy.rowCount():,} 条，'
                                          f'筛选内已勾选 {visible_count:,} 条，全部已勾选 {len(checked):,} 条')
@@ -891,7 +906,8 @@ class FinalListDialog(AsyncDialog):
         self.restore_btn.setEnabled(bool(count))
         self.bulk_btn.setEnabled(bool(count))
         self.clear_btn.setEnabled(bool(checked))
-        self.select_btn.setEnabled(self.proxy.rowCount() > 0)
+        self.select_btn.setEnabled(not consumables and self.proxy.rowCount() > 0)
+        self.use_listing.setEnabled(not consumables)
         scope = self.results[self.proxy.store]['store_name'] if self.proxy.store else f'所选{len(self.codes)}店'
         stores = (self.proxy.store,) if self.proxy.store else self.codes
         edits = sum(len(self.model.edits[s]) for s in stores)
@@ -1051,6 +1067,8 @@ class FinalListDialog(AsyncDialog):
 
     def check_visible(self, on):
         shown = set(self.shown())
+        if on and self.proxy.quick == insights.CONSUMABLES:
+            return
         changed = shown - self.model.checked if on else shown & self.model.checked
         if on:
             self.model.checked.update(changed)
@@ -1069,7 +1087,7 @@ class FinalListDialog(AsyncDialog):
         self.changed(False)
 
     def chosen(self):
-        if not self.model.checked:
+        if self.proxy.quick == insights.CONSUMABLES or not self.model.checked:
             return []
         keys = self.model.checked if self.selection_scope.currentIndex() else self.model.checked & self.shown()
         return sorted(self.model.positions[key] for key in keys)
@@ -1272,6 +1290,8 @@ class FinalListDialog(AsyncDialog):
         self.outcome={'action':'draft','drafts':{s:{'edits':copy.deepcopy(self.model.edits[s]),'lists':copy.deepcopy(self.model.lists[s]),'day':self.host.job_day,'status':'待核对'} for s in self.codes}}
         self.dirty=False;self.accept()
     def choose_list(self):
+        if self.proxy.quick == insights.CONSUMABLES:
+            return
         if self.model.invalid:self.message.setText('请先修正当前非法数量');return
         d=StockingDialog(self.host,codes=self.codes)
         if d.exec()==QDialog.DialogCode.Accepted:self.use_list(d.selected)

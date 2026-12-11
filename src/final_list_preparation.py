@@ -12,6 +12,7 @@ from draft_review import DraftReview
 from export_progress import RowProgress
 from runtime_support import checkpoint
 from scheduled_snapshots import OrderedResults, Results, subset
+from store_consumables import GROUP as CONSUMABLES, is_row as is_consumable
 
 
 ROLLUP_KEYS = ('items', 'units', 'coverage_value', 'coverage_daily', 'covered', 'coverage_rows', 'coverage_no_sales', 'risk')
@@ -56,6 +57,8 @@ def change_rollup(values, basis, decision, blocked, sign):
 
 
 def review_groups(view, row, basis, block, *, invalid=False, formal=False, confirmed=False):
+    if CONSUMABLES in view.flags:
+        return view.flags
     groups = set(view.flags)
     review = bool(view.risks or formal)
     blocked = invalid or bool(block and basis.work and row.get('_source') != '地采商品')
@@ -108,6 +111,10 @@ def prepare_rows(results, drafts, focus=None, *, focused=None, focus_known=False
         checkpoint(cancel)
         draft = drafts.get(store)
         edits[store] = copy.deepcopy(draft['edits']) if draft is not None and 'edits' in draft else preissue.requests(result)
+        if edits[store]:
+            for row in result['rows']:
+                if row['E'] in edits[store] and is_consumable(row):
+                    del edits[store][row['E']]
         lists[store] = copy.deepcopy((draft or {}).get('lists', result.get('preissue', {}).get('lists', {})))
     entries = [(store, row) for store, result in results.items() for row in result['rows']]
     progress(RowProgress('准备内部金额与正式改量依据', 0, len(entries)))
@@ -134,7 +141,7 @@ def prepare_rows(results, drafts, focus=None, *, focused=None, focus_known=False
         searches.append(search_text(row, store + ' ' + results[store]['store_name']))
         block = preissue.blocked(row)
         blocks.append(block)
-        auto = row.get('_preissue', {}).get('automatic_quantity', sem.order_quantity(row))
+        auto = 0 if is_consumable(row) else row.get('_preissue', {}).get('automatic_quantity', sem.order_quantity(row))
         automatic.append(auto)
         fact = insights.make_basis(results[store], row, money.rows[key], focused, focus_known)
         basis.append(fact)

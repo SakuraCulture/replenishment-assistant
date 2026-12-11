@@ -175,7 +175,12 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
         from aoxiang_receipt_scope import check_manual_payment
         check_manual_payment(db,head,receipt_purchase,basis)
     if explicit_zero and not basis['ready']:raise ValueError('上游未就绪，不能确认整单为0')
-    effective=rules.reconcile(raw_rows,basis['products'],pending=not basis['ready'])
+    from store_consumables import document_codes, require_allowed
+    incoming = {row['sku'] for row in raw_rows}
+    restricted = document_codes(db, head, incoming | basis['products'].keys())
+    require_allowed(incoming, restricted, head['number'])
+    products = {sku: row for sku, row in basis['products'].items() if sku not in restricted}
+    effective=rules.reconcile(raw_rows,products,pending=not basis['ready'])
     payment_basis = None
     pending = not basis['ready']
     if stage == 'payment':
@@ -395,6 +400,7 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                 path, db, plan['payment_matching'], plan.get('payment_matching_digest'), plan['plans'],
             )
         staged={};replayed=set()
+        from store_consumables import require_document
         for p in plan['plans']:
             verified=p.get('_read_proofs')
             checkpoint(cancel); purchases.validate_head(db, p['head'])
@@ -410,6 +416,8 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                     replayed.add(identity);staged[identity]=target;continue
                 from order_amendments import validate
                 validate(db,p)
+            if p['changed'] or p.get('source_evidence'):
+                require_document(db, p['head'], (r['sku'] for r in p['payload']['rows']))
             if document_basis(db,p['head'],receipt_payment_only=paid_only)!=p.get('warehouse_writer_basis'):
                 raise wr.Conflict('本仓单依据已更新，请重新核对保存：'+p['head']['number'])
             old = current(db, p['head'], p['stage'],_verified=verified,include_superseded=True)

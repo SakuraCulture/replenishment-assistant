@@ -199,12 +199,14 @@ class Publications(QWidget):
         self.note.setToolTip('\n'.join(warnings) or basis)
 
 
-def catalog_search(catalog, spec, group, path, store, sort_column, descending, cancel):
+def catalog_search(catalog, spec, group, path, store, sort_column, descending, cancel, excluded_skus=()):
     from dataclasses import replace
     from product_strategies import Repository
     configured = (Repository(path).configured(catalog.day, store, field=CONFIG_FIELDS[spec.attribute])
                   if spec.attribute in CONFIG_FIELDS else ())
     keys = catalog.query(spec, configured=configured, cancel=cancel)
+    if excluded_skus:
+        keys = [sku for sku in keys if sku not in excluded_skus]
     if group:
         if group in ('双仓', '仅河北仓', '仅山东仓'):
             subquery = replace(spec, coverage=group)
@@ -234,10 +236,11 @@ class Browser(QWidget):
     focused = Signal(str)
 
     def __init__(self, host, parent=None, *, picker=False, single=False, store=None, actual_prices=False,
-                 price_basis='sale'):
+                 price_basis='sale', excluded_skus=()):
         super().__init__(parent)
         self.host, self.manager = host, manager(host)
         self.picker, self.single, self.store = picker, single, store
+        self.excluded_skus = frozenset(excluded_skus)
         self.data = None
         self.keys = []
         self.in_scope = set()
@@ -335,7 +338,8 @@ class Browser(QWidget):
         catalog, spec, group, store = self.data, self.filters.query(), self.board.group(), self.store
         self.spec = spec
         path = self.host.work_repository.path
-        self.loader.submit(lambda cancel: catalog_search(catalog, spec, group, path, store, column, descending, cancel))
+        self.loader.submit(lambda cancel: catalog_search(catalog, spec, group, path, store, column, descending,
+                                                        cancel, self.excluded_skus))
 
     def load_results(self, keys, error):
         self.query_pending = False

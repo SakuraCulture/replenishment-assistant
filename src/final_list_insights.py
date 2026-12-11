@@ -8,11 +8,13 @@ import preissue
 import product_holding as holding_policy
 import product_stock_limits as stock_limits
 import result_semantics as sem
+from store_consumables import CATEGORY, GROUP as CONSUMABLES, REASON as CONSUMABLE_REASON, is_row as is_consumable
 
 
 GROUPS = {
     'review_scope': '本次审核范围',
     'all': '全部工作商品',
+    CONSUMABLES: CATEGORY,
     'auto': '有自动补货建议',
     'planned': '有拟签发数量',
     'out': '当前缺货',
@@ -45,6 +47,7 @@ GROUPS = {
 
 GROUP_HELP = {
     'review_scope': '含拟签发商品及当前需要处理或建议核对的门店商品，包括部分零补货商品。',
+    CONSUMABLES: CONSUMABLE_REASON,
     'planned_clear': '拟签发大于 0，且没有商品级待处理或经营核对提示。正式签发须通过所选仓单核对。',
     'business_review': '查看现有经营风险。选中商品可核对具体数量、金额及计算依据。',
     'execution_blocked': '资料或数量阻止安排出货。选中商品查看原因，再修正数量或原资料。',
@@ -59,7 +62,7 @@ GROUP_HELP = {
 }
 
 GROUP_SECTIONS = (
-    ('作业范围', ('review_scope', 'all', 'auto', 'planned', 'edited', 'checked')),
+    ('作业范围', ('review_scope', 'all', CONSUMABLES, 'auto', 'planned', 'edited', 'checked')),
     ('待处理与建议核对', ('execution_blocked', 'business_review', 'risk', 'planned_clear', 'unpriced')),
     ('缺货与供应保障', ('out', 'out_unplanned', 'under', 'fast_thin', 'must_gap', 'inbound_risk')),
     ('库存与资金', ('over', 'slow_heavy', 'high_value', 'pack_over', 'budget_gap')),
@@ -161,7 +164,7 @@ class Basis:
 
 
 def make_basis(result, row, original, focused, known):
-    eligible = sem.work_eligible(row)
+    eligible = not is_consumable(row) and sem.work_eligible(row)
     center = eligible and row.get('_source') == '资料匹配'
     available, inbound = numeric(row.get('K')), numeric(row.get('L'))
     held = holding(row)
@@ -191,6 +194,8 @@ class Decision:
 
 
 def decision(basis, row, quantity, edit, blocked, invalid=''):
+    if is_consumable(row):
+        return Decision(ZERO, None, None, ZERO, frozenset({CONSUMABLES}), ())
     q = numeric(quantity)
     held = basis.holding + q if basis.holding is not None and q is not None else None
     days = depth(held, basis.daily)

@@ -246,7 +246,7 @@ class ArchiveCatalog(unittest.TestCase):
         swapped=calculate(both,'山东仓','河北仓',profile=profile)['rows'][0]
         self.assertEqual((swapped['AU'],swapped['_new_requested']),('山东仓',24))
 
-    def test_store_consumables_are_screened_by_the_supply_warehouse_category(self):
+    def test_store_consumables_are_excluded_from_daily_execution_by_exact_catalog_code(self):
         hb_rows=archive_rows([
             (CODE,DAY,'启用',30,'',None,18),
             ('@named-consumable',DAY,'启用',30,'门店耗材',None,18),
@@ -266,13 +266,17 @@ class ArchiveCatalog(unittest.TestCase):
         result=calculate(catalogs,'河北仓','山东仓',sales=sales,profile=profile)
         excluded,ordinary=result['rows']
         self.assertEqual((excluded['AU'],sem.order_quantity(excluded)),('河北仓',0))
+        self.assertFalse(sem.work_eligible(excluded))
         self.assertEqual(recent.for_row(excluded)['excluded_reason'],basis[CODE]['excluded_reason'])
         self.assertEqual((ordinary['E'],ordinary['_new_requested']),('@named-consumable',18))
         self.assertEqual([(group,row['E']) for group,row in sem.signed_rows(result['rows'],profile)],
                          [('本月新品','@named-consumable')])
 
         swapped=calculate(catalogs,'山东仓','河北仓',sales=sales,profile=profile)['rows'][0]
-        self.assertEqual((swapped['AU'],swapped['_new_requested']),('山东仓',24))
+        self.assertEqual((swapped['AU'],sem.order_quantity(swapped)),('山东仓',0))
+        self.assertFalse(sem.work_eligible(swapped))
+        self.assertIn('门店耗材仅可通过物料单',sem.exclusion_reason(swapped))
+        self.assertEqual(list(sem.signed_rows([swapped],profile)),[])
         for previous_rule in ('warehouse-first-inbound-45d-v1','warehouse-first-inbound-45d-v2'):
             saved={**recent.for_row(swapped),'rule':previous_rule}
             row={**swapped,'_meta':{**swapped['_meta'],'warehouse_newness':saved}}

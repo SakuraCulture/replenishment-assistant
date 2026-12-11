@@ -166,6 +166,8 @@ def prepare(db,path,body,*,at=None,limit=800,selection=None,advice=None):
     gen_times={g:instant(t) for g,t in db.execute('SELECT gid,saved FROM jst_generations')} if shared and advice is None else {}
     whs=list(dict.fromkeys(r['warehouse'] for r in lines))
     catalogs,versions=warehouse_catalog.Repository(Path(path).parent).snapshots(whs)
+    from store_consumables import REASON as CONSUMABLE_REASON, catalog_codes, current_codes
+    restricted = catalog_codes(catalogs) | current_codes(path)
     stocks,balances,unknown,units={},{},{},{}
     for wh,cat in catalogs.items():
         wanted={r['sku'] for r in lines if r['warehouse']==wh}
@@ -231,6 +233,8 @@ def prepare(db,path,body,*,at=None,limit=800,selection=None,advice=None):
             demand,reason,current,attained=_holding(line,chosen,obs,shared[key],body['maintain'])
         if (selection is not None or advice is not None) and plans.in_window(body,{},at) and not plans.in_window(body,line,at):
             reason=reason or '该目标不在有效时段'
+        if sku in restricted:
+            demand, reason = ZERO, CONSUMABLE_REASON
         item=catalogs.get(wh,{}).get('items',{}).get(sku)
         try:
             if not item:
@@ -269,7 +273,7 @@ def prepare(db,path,body,*,at=None,limit=800,selection=None,advice=None):
             candidates[wh,sku].append(row)
     if body['mode']=='任选款' and advice is None:
         for store in body['stores']:
-            selection=[r for r in rows if r['store']==store and Decimal(r['chosen'])]
+            selection=[r for r in rows if r['store']==store and r['sku'] not in restricted and Decimal(r['chosen'])]
             reached=list(dict.fromkeys(r['sku'] for r in selection if r['reason']=='观测已达标'))
             choices=(reached+[s for s in dict.fromkeys(r['sku'] for r in selection) if s not in reached])[:body['k']]
             for row in selection:

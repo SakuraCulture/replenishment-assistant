@@ -2,6 +2,7 @@
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 
 from quantity_contract import default_outbound_step
+from store_consumables import REASON as CONSUMABLE_REASON, is_category
 
 RULE = 'jst-stock-v3'
 MATERIAL_RULE = 'material-stock-v1'
@@ -55,7 +56,7 @@ def allocate(rows, items, balances, *, material=False, exact=False):
                 from material_requests import eligibility
                 issue = eligibility(item)
             else:
-                issue = status_issue(item)
+                issue = CONSUMABLE_REASON if is_category(item.get('分类')) else status_issue(item)
             if issue:
                 raise ValueError(issue)
             step = number(default_outbound_step(item.get('出库箱规')), '箱规')

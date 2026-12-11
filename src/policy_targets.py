@@ -11,6 +11,7 @@ from jst_allocation import number, status_issue, text
 from special_plans import LINE_PLAN, LINE_KINDS
 import warehouse_catalog
 import work_repository as work
+from store_consumables import REASON as CONSUMABLE_REASON, catalog_codes
 
 PRODUCT_COLUMNS = ('商品编码', '商品名称')
 BINDINGS = {'聚水潭企业编码':'account','聚水潭店铺编码':'shop','翱象商家编码':'merchant','供应商编码':'supplier'}
@@ -195,7 +196,7 @@ def template(path, *, detail, mode, daily=True):
         book.close()
 
 
-def import_review(rows, *, detail, stores, products):
+def import_review(rows, *, detail, stores, products, restricted=()):
     groups = defaultdict(list)
     for row in rows:
         if 'error' not in row:
@@ -205,6 +206,9 @@ def import_review(rows, *, detail, stores, products):
         if detail and key[0] not in stores:
             for row in group:
                 row['error'] = '门店编码未在本机门店资料中找到'
+        elif group[0]['sku'] in restricted:
+            for row in group:
+                row['error'] = CONSUMABLE_REASON
         elif group[0]['sku'] not in products:
             for row in group:
                 row['error'] = '两仓商品档案未找到该编码'
@@ -225,6 +229,7 @@ class Catalog:
         repository = warehouse_catalog.Repository(folder)
         self.routes = repository.routes()
         self.warehouses = repository.catalogs()
+        self.restricted = catalog_codes(self.warehouses)
         self.stores = {}
         self.shop_bindings={}
         if Path(path).is_file():
@@ -266,6 +271,8 @@ class Catalog:
         return (usable or entries)[0]
 
     def target(self, row, scopes, *, daily=False):
+        if row['sku'] in self.restricted and number(row['target'], '目标数量'):
+            raise ValueError(CONSUMABLE_REASON)
         route, item = self.supply(row['store'], row['sku'], row.get('warehouse'))
         if daily:
             return {**row,'warehouse':route,'unit':'','auto_warehouse':not row.get('warehouse')}

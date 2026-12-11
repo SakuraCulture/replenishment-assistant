@@ -96,6 +96,8 @@ def _require_inputs(db, p):
 
 def _require_plan(db, p):
     _require_inputs(db,p)
+    from store_consumables import require_document
+    require_document(db, p['head'], (line[0] for line in p['lines']))
     reason=saved_execution_reason(db,p['head'],allow_redo=True)
     if reason:
         raise Check(reason+'，请核对原订单')

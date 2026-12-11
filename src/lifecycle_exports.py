@@ -74,11 +74,14 @@ def returned_book(path,view,folder,progress,cancel,stage='return'):
             doc = view['documents'][stage]
         order = warehouse_execution.get_order(repo, h, view='export', progress=progress, db=db)
     if order['digest']!=h['digest']:raise ValueError('签发修订校验失败')
-    b = ne.returned_template(order, h['warehouse'], progress, cancel)
+    from store_consumables import current_codes, is_row as is_consumable
+    restricted = current_codes(path) | {row['E'] for row in order['payload']['result']['rows'] if is_consumable(row)}
+    b = ne.returned_template(order, h['warehouse'], progress, cancel, restricted_skus=restricted)
     if b is None:
         original=Path(folder)/('original-'+uuid.uuid4().hex+'.xlsx')
         try:
-            ne.export(order,original,warehouse=h['warehouse'],progress=progress,cancel=cancel,_lifecycle_template=True)
+            ne.export(order,original,warehouse=h['warehouse'],progress=progress,cancel=cancel,_lifecycle_template=True,
+                      restricted_skus=restricted)
             b=openpyxl.load_workbook(original)
         finally:
             original.unlink(missing_ok=True)
@@ -96,7 +99,7 @@ def returned_book(path,view,folder,progress,cancel,stage='return'):
                 ws.cell(n,17).value=float(Decimal(r['base_quantity'])) if r and r['base_quantity'] is not None else None
                 ws.cell(n,17).comment=None
         for r in doc['payload']['rows']:
-            if r['sku'] in seen:continue
+            if r['sku'] in seen or r['sku'] in restricted:continue
             checkpoint(cancel);source_sheet=next((s['sheet'] for s in r['sources'] if s['sheet'] in (*ne.SHEETS,'政策单') and s['sheet'] in b),ne.SHEETS[-1]);ws=b[source_sheet]
             source=raw_rows.get(r['sku'],r);raw={k:v for k,v in zip(source.get('raw_headers',[]),source.get('raw_values',[]))};values=[raw.get(k) for k in ne.HEADERS+ne.MERCHANT_AUDIT_HEADERS]
             values[0]=order['payload']['result']['store_name'];values[1]=h['store'];values[3]=r['name'];values[4]=r['sku'];values[16]=float(Decimal(r['base_quantity']));values[18]=h['warehouse'];values[20]='门店追加'

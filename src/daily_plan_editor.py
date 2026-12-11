@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QDateTimeEdit, QHBoxLayout, QL
 import special_plans as plans
 from jst_allocation import number, text
 from policy_editor_ui import Picker, PolicyEditor, alert, choice, named
+from store_consumables import REASON as CONSUMABLE_REASON
 from ui_controls import button
 
 R = Qt.ItemDataRole
@@ -334,6 +335,8 @@ class DailyPlanEditor(PolicyEditor):
                     problem=str(exc)
             variants=self.catalog.products.get(key[1],{})
             item=variants.get(row.get('warehouse')) or next(iter(variants.values()),{})
+            if key[1] in self.catalog.restricted:
+                problem = CONSUMABLE_REASON
             row['store_name']=self.catalog.stores.get(key[0],{}).get('name') or row.get('store_name','')
             row['name']=item.get('商品名称') or row.get('name','')
             review_rows.append((key,row,problem))
@@ -375,6 +378,8 @@ class DailyPlanEditor(PolicyEditor):
             try:
                 qty=number(values[4],'目标数量')
                 if not qty:continue
+                if key[1] in self.catalog.restricted:
+                    raise ValueError(CONSUMABLE_REASON)
                 if values[5] and (problem or values[5] != cells(row, '')[4]):
                     requested=None if values[5]=='随日常' else values[5]
                     row=self.catalog.target(dict(row,warehouse=requested),{},daily=True)

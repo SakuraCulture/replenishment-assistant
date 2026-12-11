@@ -4,6 +4,7 @@ from operator import eq, ge, gt, le, lt
 
 import final_list_insights as insights
 import preissue
+from store_consumables import CATEGORY, is_row as is_consumable
 
 FILTER_TITLE = '高级组合筛选'
 FIELDS = {
@@ -22,6 +23,8 @@ RAW = {'week': 'I', 'month': 'J', 'available': 'K', 'inbound': 'L', 'price': 'V'
 
 
 def category(row, model=False):
+    if not model and is_consumable(row):
+        return CATEGORY
     value = row.get('U' if model else '_category')
     return str(value).strip() if value is not None and str(value).strip() else None
 

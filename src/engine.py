@@ -11,6 +11,7 @@ from one_box_exception import apply_one_box_exception
 import allocation
 import mandatory_holding
 import new_products
+import store_consumables
 from admission import default_exclusions
 from quantity_contract import BLANK_OUTBOUND_NOTE, default_outbound_step
 
@@ -181,6 +182,8 @@ def run_calculation(loaded:InputBatch,store:str,warehouses:WarehouseCycles,enabl
         row_rules=profile_rules.get(name,p) if d['_source']=='资料匹配' else p
         d.update(AI=row_rules.moq_days, AJ=row_rules.moq_price)
         exclusions=default_exclusions(m)
+        if store_consumables.is_row(d, m):
+            exclusions.append(store_consumables.REASON)
         if exclusions:m['execution_exclusions']=exclusions
         else:m.pop('execution_exclusions',None)
         if d['_source']=='资料匹配' and 'probability' in profile_parameters.get(name,{}):d['_effective_probability']=row_rules.probability

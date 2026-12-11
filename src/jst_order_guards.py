@@ -1,4 +1,5 @@
 """Version and lock guards shared by allocation and lifecycle saves."""
+from decimal import Decimal
 from jst_order_store import active, has_generation, locked
 from lifecycle_facts import current, upstream
 from lifecycle_rules import DOCUMENT_SCHEMA, basis_token
@@ -29,6 +30,8 @@ def require_generation(db, generation, digest, *, historical=False):
 
 def require_generation_basis(db, generation):
     h=generation['head']
+    from store_consumables import require_document
+    require_document(db, h, (r['sku'] for r in generation['rows'] if Decimal(r['quantity']) > 0))
     products=generation.get('signed_products',generation['basis']['products'])
     if upstream(db,{**h,'products':products},'payment')!=generation['basis']:
         raise Conflict('门店回传或运营签发依据已更新，请重新分配后重试：'+h['number'])

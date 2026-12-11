@@ -86,6 +86,26 @@ class PolicyRevision(unittest.TestCase):
     def test_increase_after_partial_execution(self):
         self.verify_change(30,22,0)
 
+    def test_consumables_cannot_publish_or_create_new_special_packages(self):
+        from warehouse_catalog import Repository, revision as catalog_revision
+
+        before = self.publish([('A','FAIR',4,'新增数量')], daily=False)
+        warehouse = before['lines'][0]['warehouse']
+        repository = Repository(Path(self.path).parent)
+        catalog = repository.catalogs()[warehouse]
+        catalog['items']['FAIR']['分类'] = '门店耗材'
+        catalog['revision'] = catalog_revision(catalog['items'])
+        repository.save(catalog)
+
+        for kind in ('policy', 'opening'):
+            raw = dict(self.raw([('A','FAIR',4,'新增数量')], daily=False), kind=kind)
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, '门店耗材仅可通过物料单.*FAIR'):
+                plans.publish(self.path, raw, '验收')
+        preview = waves.preview(self.path, before['plan'])['view']
+        self.assertEqual(preview['packets'], [])
+        self.assertEqual(preview['rows'][0]['reason'], '门店耗材仅可通过物料单处理')
+        self.assertEqual(self.read(before['plan'], 1), before)
+
     def test_decrease_after_partial_execution(self):
         self.verify_change(12,4,0)
 

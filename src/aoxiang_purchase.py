@@ -83,6 +83,8 @@ def freeze_payment(path, head, configuration, suppliers, *, expected_payment=Non
                 'create_external_order': False, 'post_creation_state': '待提交'}
         from special_native import merge_purchase
         merge_purchase(db,plan)
+        from store_consumables import require_document
+        require_document(db, head, (row['sku'] for row in plan['rows']))
     if authorization is not None:
         plan['cancellation_review'] = authorization
     plan['fingerprint'] = fingerprint(plan)
@@ -104,6 +106,9 @@ def validate_basis(path, plan, configuration, suppliers, *, cancel=None, _db=Non
     with (closing(purchases.connect(path)) if _db is None else nullcontext(_db)) as db:
         if _db is None:db.execute('BEGIN')
         validate_original_context(db, plan, configuration, suppliers, cancel=cancel)
+        if not for_binding:
+            from store_consumables import require_document
+            require_document(db, plan['head'], (row['sku'] for row in plan['rows']))
         if plan.get('opening_group') and not for_binding:
             from special_native import validate_group
             g=plan['opening_group']

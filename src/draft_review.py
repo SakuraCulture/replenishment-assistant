@@ -4,6 +4,7 @@ import preissue as rules
 import result_semantics as sem
 import review_amounts as money
 from runtime_support import checkpoint
+from store_consumables import is_row as is_consumable
 
 
 def project(base, edit, lists):
@@ -21,6 +22,8 @@ def project(base, edit, lists):
 
 def contribution(base, view):
     out=money.empty();out.update(total=Decimal(0),total_unknown=0,new_delta=Decimal(0),new_delta_unknown=0)
+    if is_consumable(base):
+        return out
     amount=sem.order_amount(view);before=sem.order_amount(base)
     known=sem.numeric(amount);old_known=sem.numeric(before)
     enabled = base.get('_source') == '资料匹配' and sem.work_eligible(base)

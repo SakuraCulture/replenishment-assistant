@@ -308,6 +308,10 @@ def publish(path,raw,actor,*,plan=None,expected=0,reason='首次发布',draft=No
     reason = required(reason,'发布或修订依据')
     plan=plan or uuid.uuid4().hex
     with connection(path,True) as db:
+        from store_consumables import current_codes, require_allowed
+        if execution_state(body) == POLICY_STATES[0]:
+            require_allowed((line['sku'] for line in body['lines'] if Decimal(line['target']) > 0),
+                            current_codes(path), body['title'])
         old=db.execute('SELECT kind,version FROM special_plans WHERE plan=?',(plan,)).fetchone()
         if (old[1] if old else 0)!=expected or old and old[0]!=body['kind']:
             raise wr.Conflict('原主单已修订，请重读原版本')
@@ -375,6 +379,8 @@ def confirm(path,plan,version,store,quantities,actor):
         if values.keys()-eligible.keys() or any(Decimal(v)>Decimal(eligible[k]['target']) for k,v in values.items()):
             raise ValueError('门店回复超出冻结的原行或目标量')
         positive={eligible[k]['sku'] for k,v in values.items() if Decimal(v)>0}
+        from store_consumables import current_codes, require_allowed
+        require_allowed(positive, current_codes(path), body['title'])
         if positive and body['mode']=='任选款' and len(positive)!=body['k']:
             raise ValueError('请按发布的不同 SKU 款数确认，或明确回复零')
         sha=digest(values)

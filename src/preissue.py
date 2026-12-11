@@ -97,6 +97,8 @@ def identity(result):
 
 
 def blocked(row):
+    from store_consumables import REASON, is_row
+    if is_row(row):return REASON
     if sem.exclusion_reason(row):return sem.exclusion_reason(row)
     if row.get('_source') != '资料匹配':return '地采或商品资料未匹配，不能安排中心仓出货'
     if row.get('_preview'):return '尚未完成计算'
@@ -209,9 +211,9 @@ def preview(result, edits, day, *, lists=None, expected=None, cancel=None, progr
     for i,d in enumerate(base['rows']):
         if i % 200 == 0:checkpoint(cancel);progress(RowProgress(f'校验最终清单 {i} / {len(base["rows"])}',i,len(base['rows'])))
         if d['E'] not in edits:continue
-        e = copy.deepcopy(edits[d['E']]); q = quantity(e.get('quantity'),d.get('BD'))
         error=blocked(d)
         if error:raise ValueError(d['E']+'：'+error)
+        e = copy.deepcopy(edits[d['E']]); q = quantity(e.get('quantity'),d.get('BD'))
         kind=e.get('kind','manual')
         if kind not in KINDS:raise ValueError('未知调整类型')
         from restock_policy import guard_new
@@ -336,6 +338,13 @@ def validate_payload(payload, codes, *, cancel=None):
         checkpoint(cancel)
         if s in payload.get('preissue_drafts',{}):raise ValueError('门店尚有待核对的签发前调整：'+s)
         validate_result(payload['results'][s],payload['day'],cancel=cancel)
+
+
+def verify_order_scope(result, restricted=()):
+    from store_consumables import REASON, is_row
+    blocked = [row['E'] for row in result['rows'] if (row['E'] in restricted or is_row(row)) and sem.work_eligible(row)]
+    if blocked:
+        raise ValueError(f"{result['store']} · {REASON}，请核对仓商品资料并重新计算后签发（{'、'.join(blocked[:8])}）")
 
 
 def list_edits(result, listing, strategy, target=None, scopes=('zero',), *, replace_manual=False, sequence=0, edits=None):

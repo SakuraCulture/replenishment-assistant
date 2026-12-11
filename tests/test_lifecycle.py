@@ -45,6 +45,36 @@ class LifecycleTests(unittest.TestCase):
         self.save('return',[{'门店确认数量':0}]);self.save('payment',[{'付款单商品数量':8}]);self.save('receipt',[{'实际收货数量':3}]);v=self.view();self.assertEqual(v['status'],'已收齐');self.assertEqual(v['rows'][0][3:6],[0,8,3]);self.assertEqual(v['rows'][0][7:9],[8,-5])
     def test_missing_sku_not_zero_and_extra_kept(self):
         self.save('payment',[{'商品编码':'EXTRA','付款单商品数量':9}]);v=self.view();self.assertIsNone(v['rows'][0][4]);self.assertEqual(v['rows'][-1][0],'EXTRA');self.assertEqual(v['rows'][-1][4],9);self.assertTrue(v['present']['payment']);self.assertEqual(v['status'],'待回传')
+    def test_consumables_from_excel_and_reclassified_after_preview_cannot_be_saved(self):
+        from test_material_orders import catalog
+
+        staged = self.plan(self.scan(items=[{'商品编码':'MAT-001'}]))
+        catalog(self.root, '山东仓', 80, sku='MAT-001')
+        with self.assertRaisesRegex(ValueError, '门店耗材仅可通过物料单.*MAT-001'):
+            lc.commit(self.path, staged)
+        for stage in io.ALL_STAGES:
+            with self.subTest(stage=stage):
+                with self.assertRaisesRegex(ValueError, '门店耗材仅可通过物料单.*MAT-001'):
+                    self.plan(self.scan(stage, [{'商品编码':'MAT-001', io.QUANTITIES[stage]:0}]))
+                self.assertFalse(lc.history(self.path, self.h, stage))
+        saved, receipt = self.save()
+        self.assertTrue(receipt[0]['changed'])
+    def test_reexport_after_recategorization_keeps_original_document_but_omits_consumables(self):
+        from lifecycle_exports import returned_book
+        from test_material_orders import catalog
+
+        self.save(items=[{}, {'商品编码':'MAT-RECLASSIFIED'}])
+        original = lc.history(self.path, self.h, 'return')
+        catalog(self.root, '河北仓', 10, sku='MAT-RECLASSIFIED')
+        book = returned_book(self.path, self.view(), self.root, lambda _:None, None)
+        try:
+            codes = {row[4] for sheet in book if sheet.sheet_state == 'visible'
+                     for row in sheet.iter_rows(min_row=2, values_only=True)}
+            self.assertIn('0001',codes)
+            self.assertNotIn('MAT-RECLASSIFIED',codes)
+        finally:
+            book.close()
+        self.assertEqual(lc.history(self.path, self.h, 'return'), original)
     def test_blank_quantity_zero_effect_preserves_raw(self):
         for stage in io.STAGES:
             with self.subTest(stage=stage):

@@ -13,6 +13,7 @@ from final_list_insights import COVERAGE_HELP, GROUP_HELP, GROUPS, GROUP_SECTION
 from product_decision_widgets import Groups, group_visibility_control, product_search, scope_navigation, title_row
 from product_holding import FINAL_COLUMNS, evidence as product_evidence
 from product_stock_limits import AUDIT_FIELDS as LIMIT_COLUMNS, exception_text, manual_excess
+from store_consumables import CATEGORY, GROUP as CONSUMABLES, REASON as CONSUMABLE_REASON
 from table_readability import fit_window, full_row, install
 from ui_controls import button, label
 
@@ -359,7 +360,7 @@ def assemble(dialog, delegate):
         d.warehouses.addItem(warehouse, warehouse)
     nav.addWidget(d.warehouses)
     d.quick_list = Groups(GROUP_SECTIONS, GROUPS, prefs, d, help_for=GROUP_HELP,
-                          pinned=('review_scope', 'all', 'execution_blocked', 'business_review'))
+                          pinned=('review_scope', 'all', CONSUMABLES, 'execution_blocked', 'business_review'))
     groups_header = QHBoxLayout()
     groups_header.addWidget(label('快捷分组'))
     groups_header.addStretch()
@@ -405,9 +406,9 @@ def assemble(dialog, delegate):
     d.clear_btn = button('清空勾选', d.clear_checks)
     d.bulk_btn = button('批量调整', d.bulk, True)
     d.restore_btn = button('恢复自动量', d.restore)
-    use_listing = button('按清单补足', d.choose_list)
-    use_listing.setToolTip('为本工作台选定的门店匹配铺货清单。')
-    for widget in (d.select_btn, d.clear_btn, use_listing, d.bulk_btn, d.restore_btn):
+    d.use_listing = button('按清单补足', d.choose_list)
+    d.use_listing.setToolTip('为本工作台选定的门店匹配铺货清单。')
+    for widget in (d.select_btn, d.clear_btn, d.use_listing, d.bulk_btn, d.restore_btn):
         actions.addWidget(widget)
         widget.setVisible(d.editable)
     actions.addStretch()
@@ -604,6 +605,13 @@ def detail_html(model, index):
         lines = (f'<span style="color:#60777D">{name}</span>　{text(value)}<br>' for name, value in fields)
         return prefix + ''.join(lines)
     body = f'<b>{text(row.get("D"))}</b>'
+    if CONSUMABLES in choice.flags:
+        return body + section('门店耗材', (
+            ('操作入口', CONSUMABLE_REASON),
+            ('门店 / 供货仓', f'{model.results[store]["store_name"]} / {row.get("AU") or "待核"}'),
+            ('编码', row.get('E')), ('条码', row.get('F')), ('类目', CATEGORY),
+            ('仓可供', warehouse_available(row)), ('箱规 / 单位', model.column_value(index, 7)),
+        ))
     body += section('商品信息', (
         ('门店 / 供货仓', f'{model.results[store]["store_name"]} / {row.get("AU") or "待核"}'),
         ('编码', row.get('E')), ('条码', row.get('F')), ('类目', row.get('_category')),

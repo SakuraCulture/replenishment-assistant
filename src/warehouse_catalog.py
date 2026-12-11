@@ -464,7 +464,9 @@ def prepare_records(sales_table,catalogs,progress=lambda s:None,cancel=None,*,ta
 
 
 def _prepare_catalogs(catalogs,load,*,validate_catalogs=True):
+    from store_consumables import catalog_codes
     from product_strategy_identity import warehouse_refs
+    consumables = catalog_codes(catalogs)
     results={};base=None
     for wh,catalog in catalogs.items():
         if validate_catalogs:validate(catalog)
@@ -472,6 +474,8 @@ def _prepare_catalogs(catalogs,load,*,validate_catalogs=True):
         identities = {}
         for d,m in loaded['normalized']:
             row=catalog['items'].get(d['E'])
+            if d['E'] in consumables:
+                m['store_consumable'] = True
             m.update(product_file=catalog['source_path'],product_sheet=catalog['sheet'],product_revision=catalog['revision'])
             from first_fill import basis
             m['first_fill']=basis(catalog,wh,d['E'])

@@ -17,9 +17,9 @@ def resolve(db,number):
             if row:return row,wh
     raise ValueError('本机未找到补货单号：'+number+'；不得按名称或相近日期猜测')
 
-def partitions(result,profile):
+def partitions(result,profile,*,for_order=False,restricted_skus=()):
     from result_semantics import signed_groups
-    grouped=signed_groups(result,profile);out={}
+    grouped=signed_groups(result,profile,for_order=for_order,restricted_skus=restricted_skus);out={}
     for rows in grouped.values():
         for d in rows:
             if d.get('AU') not in WAREHOUSES:
@@ -37,7 +37,7 @@ def summaries(result,profile):
              'new':len(g['本月新品'])+len(g['往期新品']),
              'quantity':sum(sem.order_quantity(d) for rows in g.values() for d in rows if sem.orderable(d)),
              'amount':round(sum(sem.order_quantity(d)*d['V'] for rows in g.values() for d in rows if sem.orderable(d) and sem.numeric(d.get('V'))),2)}
-            for wh,g in partitions(result,profile).items()]
+            for wh,g in partitions(result,profile,for_order=True).items()]
 
 def feedback_status(eligible,values):
     import result_semantics as sem
