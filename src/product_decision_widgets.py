@@ -43,8 +43,7 @@ class Groups(QTreeWidget):
         header = self.header()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        self.setColumnWidth(1, self.fontMetrics().horizontalAdvance('999,999') + 14)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         collapsed = set(preferences.get('collapsed_groups', ()))
         for title, keys in sections:
             parent_item = QTreeWidgetItem([title])

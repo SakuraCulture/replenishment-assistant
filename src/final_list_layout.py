@@ -415,10 +415,29 @@ def assemble(dialog, delegate):
         widget.setVisible(d.editable)
     actions.addStretch()
     work.addLayout(actions)
-    d.table = FrozenTable(d.proxy, prefs, center, read_only=not d.editable)
+    d.table = FrozenTable(d.display, prefs, center, read_only=not d.editable)
     d.table.setObjectName('finalDecisionProducts')
     d.table.setItemDelegateForColumn(9, delegate(d.table))
     work.addWidget(d.table, 1)
+    if d.display is not d.proxy:
+        d.display.sort_enabled = True
+        pages = QHBoxLayout()
+        note = compact_label('', muted=True)
+        previous = button('上一页', lambda: d.change_page(-1))
+        following = button('下一页', lambda: d.change_page(1))
+        pages.addWidget(note, 1)
+        pages.addWidget(previous)
+        pages.addWidget(following)
+        work.addLayout(pages)
+
+        def refresh_page():
+            model = d.display
+            start = model.page*model.size
+            ending = start + model.rowCount()
+            note.setText(f'第 {model.page+1} / {model.pages} 页 · 当前页 {start+1 if ending else 0:,}–{ending:,} 条')
+            previous.setEnabled(model.page > 0)
+            following.setEnabled(model.page+1 < model.pages)
+        d.display.changed.connect(refresh_page)
     d.splitter.addWidget(center)
 
     d.right = QWidget()

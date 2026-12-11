@@ -103,6 +103,32 @@ class WorkbenchUiTests(unittest.TestCase):
     create = existing_ui.FinalUiTests.create
     wait_task = existing_ui.FinalUiTests.wait_task
 
+    def test_large_view_pages_keep_filter_and_bulk_scope_and_edit_identity(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QStyleOptionViewItem
+
+        self.host.results['S1'] = result([row(f'P{i:04}', 3, 3, 2) for i in range(6001)])
+        dialog = self.create()
+        self.assertEqual(dialog.proxy.rowCount(), 6001)
+        self.assertEqual(dialog.display.rowCount(), dialog.display.size)
+        dialog.check_visible(True)
+        self.assertEqual(len(dialog.chosen()), 6001)
+        dialog.change_page(1)
+        index = dialog.display.index(0, 9)
+        delegate = dialog.table.itemDelegateForColumn(9)
+        editor = delegate.createEditor(dialog.table, QStyleOptionViewItem(), index)
+        editor.lineEdit().setText('6')
+        delegate.setModelData(editor, dialog.display, index)
+        editor.deleteLater()
+        self.assertEqual(set(dialog.model.edits['S1']), {'P0240'})
+        self.assertEqual(dialog.model.edits['S1']['P0240']['quantity'], 6)
+        dialog.search.setText('p0240')
+        dialog.filter()
+        self.assertEqual(dialog.proxy.rowCount(), 1)
+        self.assertEqual(len(dialog.model.checked), 6001)
+        self.assertEqual(dialog.display.rowCount(), 1)
+        self.assertEqual(dialog.display.data(dialog.display.index(0, 9), Qt.ItemDataRole.EditRole), 6)
+
     def test_view_switch_and_filters_do_not_change_store_money_or_selection(self):
         self.host.results['S1'] = result([
             dict(row('a', 24, 24, 2), D='饮料', F='0001', J=30, AG=7, AH=3, AN=2, AM=1.5),

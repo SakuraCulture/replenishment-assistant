@@ -140,5 +140,6 @@ def prepare_rows(results, drafts, focus=None, *, focused=None, focus_known=False
         groups.append(row_groups)
         counts[store].update(row_groups)
     checkpoint(cancel)
+    progress(RowProgress('商品决策资料已就绪', len(entries), len(entries)))
     return PreparedRows(results, entries, edits, lists, searches, blocks, automatic, positions, money, basis,
                         decisions, rollups, groups, counts, tuple(warehouses), facets)

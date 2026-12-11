@@ -15,6 +15,7 @@ import preissue as rules
 import result_semantics as sem
 import work_repository as wr
 from final_list_preparation import ROLLUP_KEYS, change_rollup, prepare_rows, result_token, review_groups
+from product_decision_paging import ProductPage
 import review_filters as filters
 import new_product_focus
 from ui_review_filters import ReviewFilters
@@ -65,7 +66,9 @@ class PackInput(QAbstractSpinBox):
 
 class PackDelegate(QStyledItemDelegate):
     def createEditor(self,parent,option,index):
-        source=index.model().mapToSource(index);model=index.model().sourceModel();editor=PackInput(model.entries[source.row()][1]['BD'],parent)
+        if isinstance(index.model(), ProductPage):
+            index = index.model().mapToSource(index)
+        source=index.model().mapToSource(index);model=source.model();editor=PackInput(model.entries[source.row()][1]['BD'],parent)
         editor.source_index=QPersistentModelIndex(source);return editor
     def setEditorData(self,editor,index):editor.setValue(index.data(Qt.ItemDataRole.EditRole))
     def setModelData(self,editor,proxy,index):
@@ -498,6 +501,9 @@ class FinalListDialog(AsyncDialog):
         self.proxy.quick = group
         self.proxy.setSourceModel(self.model)
         self.proxy.setSortRole(Qt.ItemDataRole.UserRole)
+        self.display = self.proxy
+        if self.model.rowCount() > 6000:
+            self.display = ProductPage(self.proxy, self)
 
         self.facets = ReviewFilters(self)
         self.facets.hide()
@@ -532,8 +538,8 @@ class FinalListDialog(AsyncDialog):
         self.review.itemChanged.connect(self.risk_checked)
         self.table.selectionModel().currentChanged.connect(self.refresh_detail)
         self.filter()
-        if self.proxy.rowCount():
-            self.table.setCurrentIndex(self.proxy.index(0, NAME))
+        if self.display.rowCount():
+            self.table.setCurrentIndex(self.display.index(0, NAME))
         if listing:
             QTimer.singleShot(0, lambda: self.use_list(listing))
 
@@ -555,8 +561,8 @@ class FinalListDialog(AsyncDialog):
         self.quick_list.select(group)
         if group in ('business_review', 'execution_blocked', 'inbound_risk', 'unpriced', 'admission', 'strategy_risk'):
             self.column_view.setCurrentText('风险核对')
-        if self.proxy.rowCount():
-            self.table.setCurrentIndex(self.proxy.index(0, NAME))
+        if self.display.rowCount():
+            self.table.setCurrentIndex(self.display.index(0, NAME))
 
     def quick_changed(self, current, previous):
         if current is None or not current.data(0, Qt.ItemDataRole.UserRole):
@@ -585,10 +591,27 @@ class FinalListDialog(AsyncDialog):
 
     def apply_proxy(self):
         if self.proxy_dirty and self.table.state() != QTableView.State.EditingState:
+            current = self.current_product_index()
             self.proxy.invalidate()
+            if self.display is not self.proxy:
+                index = self.proxy.mapFromSource(current)
+                self.display.show_page(index.row()//self.display.size if index.isValid() else 0)
+                shown = self.display.mapFromSource(index) if index.isValid() else self.display.index(0, NAME)
+                self.table.setCurrentIndex(shown)
             self.visible_keys = None
             self.proxy_dirty = False
             self.refresh_detail()
+
+    def current_product_index(self):
+        index = self.table.currentIndex()
+        if self.display is not self.proxy:
+            index = self.display.mapToSource(index)
+        return self.proxy.mapToSource(index)
+
+    def change_page(self, delta):
+        self.display.show_page(self.display.page + delta)
+        self.table.setCurrentIndex(self.display.index(0, NAME))
+        self.table.scrollToTop()
 
     def reset_filters(self):
         from PySide6.QtCore import QSignalBlocker
@@ -709,7 +732,7 @@ class FinalListDialog(AsyncDialog):
         store = self.stores.currentData()
         if store or len(self.codes) == 1:
             return store or self.codes[0]
-        index = self.proxy.mapToSource(self.table.currentIndex())
+        index = self.current_product_index()
         if index.isValid():
             return self.model.key(index.row())[0]
         self.status('请先选择一家门店或一条商品。')
@@ -978,7 +1001,7 @@ class FinalListDialog(AsyncDialog):
         apply_columns(self)
 
     def refresh_detail(self, *_):
-        index = self.proxy.mapToSource(self.table.currentIndex())
+        index = self.current_product_index()
         if not index.isValid():
             self.detail_token = None
             self.detail_text.setPlainText('选择商品查看本次决策依据。')
@@ -1082,7 +1105,7 @@ class FinalListDialog(AsyncDialog):
         self.restore_rows(self.chosen(), self.selection_scope.currentText())
 
     def restore_current(self):
-        source = self.proxy.mapToSource(self.table.currentIndex())
+        source = self.current_product_index()
         if source.isValid():
             self.restore_rows([source.row()], '当前商品')
 
