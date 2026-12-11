@@ -76,6 +76,9 @@ def start_smoke(app,win,args):
             require(d.column_view.currentText()=='库存数量'
                     and [d.proxy.index(i,3).data() for i in range(d.proxy.rowCount())]==['drink','drink'],
                     '快捷分组按数量查出补后低于目标的两款明细，并显示库存数量字段')
+            QTest.qWait(25)
+            require(d.bulk_btn.geometry().right() < d.restore_btn.geometry().left(),
+                    '补后库存视图的批量调整与恢复按钮各自完整可见')
             d.grab().save(str(out/'03-补后库存缺口.png'))
             QTest.mouseClick(d.review_buttons['execution_blocked'], Qt.MouseButton.LeftButton)
             issue_rows=[i for i,(_,r) in enumerate(d.model.entries) if r['E']=='bad-price']
@@ -145,7 +148,7 @@ def start_smoke(app,win,args):
             except ValueError as error:require('待核对' in str(error),'Real projected export preflight blocks pending adjustment before signing')
             require(repository.headers()==[] and export_receipts.recent(win.work_repository.path)==old_receipts,'Blocked export creates neither signed order nor misleading export receipt')
             require('关闭占用文件' not in failure_message('门店尚有待核对的签发前调整：QA1'),'Pending-adjustment message does not advise closing Excel')
-            from PySide6.QtWidgets import QMessageBox
+            from PySide6.QtWidgets import QMessageBox, QTableView
             win.preissue_drafts={'QA1':{'status':'待核对','edits':{}}};messages=[]
             controller=QTimer(win);controller.setInterval(30)
             def close_message():
@@ -166,6 +169,11 @@ def start_smoke(app,win,args):
                     return
                 if dialog.objectName()=='deliveryConfirm':
                     confirmed.append(dialog.text())
+                    table=dialog.findChild(QTableView)
+                    if table is not None:
+                        model=table.model()
+                        if any(model.index(i,2).data()=='tape' for i in range(model.rowCount())):
+                            modal_errors.append('签发差异混入门店耗材')
                     dialog.grab().save(str(out/'06-签发确认.png'))
                     button=next(b for b in dialog.buttons() if b.text()=='确认签发并导出')
                     QTest.mouseClick(button,Qt.MouseButton.LeftButton)
@@ -180,7 +188,7 @@ def start_smoke(app,win,args):
                     win.export_current(['QA1','QA2'])
             finally:controller.stop()
             require(not modal_errors and bool(confirmed) and '商品资料阻断，签发量按 0' in confirmed[0],
-                    '从主工作台签发确认可见行级归零说明'+str(modal_errors))
+                    '从主工作台签发确认可见行级归零说明，签发差异排除门店耗材'+str(modal_errors))
             paths=list(exports.glob('*.xlsx'))
             require(len(paths)==2, '从主工作台确认签发后，两家隔离门店均成功导出')
             import openpyxl

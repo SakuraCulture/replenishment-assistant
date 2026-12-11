@@ -93,7 +93,7 @@ class SigningFeedbackTests(unittest.TestCase):
         host.show_delivery_receipt=Mock(side_effect=RuntimeError('isolated display failure'))
         with patch('readable_ui.failure') as explain:
             ApplicationWindow.delivery_done(host,receipt)
-        host.show_delivery_receipt.assert_called_once_with('task')
+        host.show_delivery_receipt.assert_called_once_with('task',inline=False)
         explain.assert_called_once()
         text=host.status.setText.call_args.args[0]
         self.assertIn('已导出 1 份',text);self.assertNotIn('private/signed.xlsx',text)

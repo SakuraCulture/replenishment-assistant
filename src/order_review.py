@@ -2,6 +2,7 @@
 import normal_orders as orders
 import work_repository as wr
 import result_semantics as sem
+from store_consumables import is_row as is_consumable
 
 def scalar(value):
     if value is None:return '未提供'
@@ -21,6 +22,10 @@ def flatten(value,prefix=''):
 
 def build(old,new,new_focus):
     before=old['payload']['result'] if old else None
+    restricted={row['E'] for row in new['rows'] if is_consumable(row)}
+    new={**new,'rows':[row for row in new['rows'] if row['E'] not in restricted]}
+    if before:
+        before={**before,'rows':[row for row in before['rows'] if row['E'] not in restricted and not is_consumable(row)]}
     diff=orders.revision_diff(before,new)
     before_rows={d['E']:d for d in before['rows']} if before else {}
     after={d['E']:d for d in new['rows']};goods=[]
