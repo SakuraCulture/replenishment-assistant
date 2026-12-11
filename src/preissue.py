@@ -129,6 +129,30 @@ def product_block(row, reason=None):
     return row.get('_signing_block') or (blocked(row) if reason is None else reason)
 
 
+def draft_needs_review(result, draft):
+    """A saved draft matters only when it changes an actionable adjustment."""
+    if draft is None:
+        return False
+    edits = draft.get('edits')
+    if not isinstance(edits, dict) or result is None or 'rows' not in result:
+        return True
+    applied = result.get('preissue', {}).get('edits', {})
+    changed = {sku for sku in edits.keys() | applied.keys() if edits.get(sku) != applied.get(sku)}
+    if not changed:
+        return False
+    from store_consumables import is_row
+    for row in result['rows']:
+        sku = row['E']
+        if sku not in changed:
+            continue
+        if not (is_row(row) or product_block(row)):
+            return True
+        changed.remove(sku)
+        if not changed:
+            return False
+    return bool(changed)
+
+
 def holding(row):
     return max(decimal(row['K']), Decimal(0))+max(decimal(row['L']), Decimal(0))
 
@@ -358,10 +382,12 @@ def validate_result(result, day, *, cancel=None):
 
 
 def validate_payload(payload, codes, *, cancel=None):
+    drafts = payload.get('preissue_drafts', {})
     for s in codes:
         checkpoint(cancel)
-        if s in payload.get('preissue_drafts',{}):raise ValueError('门店尚有待核对的签发前调整：'+s)
-        validate_result(payload['results'][s],payload['day'],cancel=cancel)
+        result = payload['results'][s]
+        if draft_needs_review(result, drafts.get(s)):raise ValueError('门店尚有待核对的签发前调整：'+s)
+        validate_result(result,payload['day'],cancel=cancel)
 
 
 def signing_result(result, day, *, signed_digest=None, new_focus=None, cancel=None):

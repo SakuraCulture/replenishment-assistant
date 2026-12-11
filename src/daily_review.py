@@ -13,6 +13,7 @@ from business_flow import review_state
 from daily_desk import Brief, Indicators, Sections, menu_button, panel, row
 from daily_tables import TONES
 from final_list_insights import (COVERAGE_HELP, ZERO, confirmed_no_sales, depth, effective_daily, holding, numeric, protection_days)
+from preissue import draft_needs_review
 import result_semantics as sem
 import review_amounts
 from scheduled_snapshots import fields_for, head_for
@@ -22,7 +23,7 @@ CHECK, STATE, SIGNED, DEPTH, COVERED, DELTA, MANUAL, CODE = range(14, 22)
 PINNED_COLUMNS = (CHECK, 0, 1)
 GROUPS = (
     ('all', '全部门店'), ('complete', '计算完成'), ('ready', '正常待签发'),
-    ('review', '经营待核'), ('blocking', '执行阻断'), ('failed', '计算失败'),
+    ('draft', '调整待核对'), ('review', '经营待核'), ('blocking', '执行阻断'), ('failed', '计算失败'),
     ('budget', '预算未满足'), ('over', '高库存深度'), ('out', '缺货保障不足'),
     ('manual', '人工调整'), ('new', '新品安排'), ('policy', '政策待核'), ('signed', '本日已签发'),
 )
@@ -368,8 +369,11 @@ class ReviewPage(QObject):
         state = h.states[code]['state']
         kind = review_state(state, result)
         is_current = self.signed_day == h.job_day
-        if code in h.preissue_drafts or h.input_dirty and kind in ('ready', 'review'):
-            kind = 'blocking'
+        if kind in ('ready', 'review'):
+            if h.input_dirty:
+                kind = 'blocking'
+            elif draft_needs_review(result, h.preissue_drafts.get(code)):
+                kind = 'draft'
         flags = {kind, 'all'}
         if result is not None:
             flags.add('complete')
@@ -409,7 +413,8 @@ class ReviewPage(QObject):
                 return (-(data['after']/data['demand'] if data.get('demand') else -1),s)
             if sorting == 3:
                 return (self.h.states[s]['name'],s)
-            return (0 if 'blocking' in flags else 1 if 'review' in flags else 2 if 'complete' in flags else 3,s)
+            priority = next((i for i,key in enumerate(('blocking','draft','review','complete')) if key in flags),4)
+            return (priority,s)
         return sorted(keys, key=order)
 
     def refresh(self):
@@ -453,9 +458,10 @@ class ReviewPage(QObject):
         complete_metrics = [d for code,r in results.items() if (d := self.projection(code,r)) is not None]
         demand = sum(d['demand'] for d in complete_metrics)
         coverage = sum(d['after'] for d in complete_metrics)/demand if demand else None
-        flagged, blocked = (sum(group in flags for flags in self.flags.values()) for group in ('review','blocking'))
-        self.problem_count = flagged+blocked
-        text = f'经营待核 {flagged} 家 · 执行阻断 {blocked} 家'
+        drafts, flagged, blocked = (sum(group in flags for flags in self.flags.values())
+                                    for group in ('draft','review','blocking'))
+        self.problem_count = drafts+flagged+blocked
+        text = f'调整待核对 {drafts} 家 · 经营待核 {flagged} 家 · 执行阻断 {blocked} 家'
         unpriced = sum(r['summary'].get('unpriced',0) for r in results.values() if r)
         if unpriced:
             text += f' · 补货未计价 {unpriced} 款'
@@ -487,8 +493,14 @@ class ReviewPage(QObject):
                 check.setCheckState(Qt.CheckState.Checked if code in self.checked and r else Qt.CheckState.Unchecked)
                 if self.table.item(i,CHECK) is None:
                     self.table.setItem(i,CHECK,check)
-                state, tone = ('执行阻断','blocked') if 'blocking' in flags else ('经营待核','review') if 'review' in flags else (
-                    ('可核对','ready') if r else ('待计算','muted'))
+                if 'blocking' in flags:
+                    state, tone = '执行阻断','blocked'
+                elif 'draft' in flags:
+                    state, tone = '调整待核对','review'
+                elif 'review' in flags:
+                    state, tone = '经营待核','review'
+                else:
+                    state, tone = ('可核对','ready') if r else ('待计算','muted')
                 content = (state, f'V{self.signed[code]:03d}' if 'signed' in flags else '—',
                            f"{d['after']/d['demand']:.1f}" if d and d['demand'] else '—',
                            f"{d['out_covered']} / {d['out']}" if d and d['out'] else '—',
@@ -529,7 +541,8 @@ class ReviewPage(QObject):
         self.summary = (f"{len(self.flags)} 家 · 完成 {sum('complete' in f for f in self.flags.values())} · "
                         f"常规待签发 {sum('ready' in f for f in self.flags.values())} · "
                         f"已勾选 {len(self.checked)}（筛选外 {len(self.checked-matches)}） · "
-                        f"待核/阻断 {self.problem_count} · 本日签发 {sum('signed' in f for f in self.flags.values())}")
+                        f"待核 {sum('draft' in f or 'review' in f for f in self.flags.values())} · "
+                        f"阻断 {sum('blocking' in f for f in self.flags.values())} · 本日签发 {sum('signed' in f for f in self.flags.values())}")
         self.detail()
 
     def check(self, item):
@@ -552,7 +565,9 @@ class ReviewPage(QObject):
     def open_detail(self):
         code = self.visible_store()
         if code in self.h.results:
-            self.h.open_product_decision([code], caption='当前选中门店')
+            draft = self.h.preissue_drafts.get(code) or {}
+            group = 'edited' if 'draft' in self.flags.get(code, ()) and draft.get('edits') else 'review_scope'
+            self.h.open_product_decision([code], caption='当前选中门店', group=group)
 
     def visible_store(self):
         index = self.table.currentRow()
@@ -569,6 +584,10 @@ class ReviewPage(QObject):
         groups = {7:'budget_gap', 9:'must_gap', 10:'local', 12:'edited', 13:'new',
                   DEPTH:'under', COVERED:'out_unplanned', MANUAL:'edited'}
         if column in (11, STATE):
+            if 'draft' in self.flags.get(code, ()):
+                self.table.setCurrentCell(index,column)
+                self.open_detail()
+                return
             issues = self.product_issues(code)
             group = issues[0][0] if issues else 'review_scope'
         else:
@@ -624,6 +643,7 @@ class ReviewPage(QObject):
         present = 0 <= i < len(h.overview_codes) and not self.table.isRowHidden(i)
         s = h.overview_codes[i] if present else None
         self.open_store.setEnabled(s in h.results)
+        self.open_store.setText('核对待应用调整' if 'draft' in self.flags.get(s, ()) else '审核商品及调整数量')
         self.product_risks.setEnabled(s in h.results)
         if s is None:
             self.focused.setText('选择一行核对门店')
@@ -634,6 +654,4 @@ class ReviewPage(QObject):
         metrics = self.projection(s,fields_for(h.results,s))
         if metrics and metrics['demand']:
             parts.append(f"预计持有 {metrics['before']/metrics['demand']:.1f} → {metrics['after']/metrics['demand']:.1f} 天")
-        if s in h.preissue_drafts:
-            parts.append('最终清单有待核调整')
         self.basis.setText('\n'.join(part for part in parts if part and part!='—'))

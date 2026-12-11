@@ -95,6 +95,7 @@ WINDOW_SMOKES = {
     '--jst-results-smoke': 'jst_results_smoke',
     '--preissue-smoke': 'preissue_smoke',
     '--final-filters-smoke': 'final_filters_smoke',
+    '--draft-signing-smoke': 'draft_signing_smoke',
     '--layout-smoke': 'layout_smoke',
     '--home-console-smoke': 'home_console_smoke',
     '--fulfillment-smoke': 'fulfillment_smoke',

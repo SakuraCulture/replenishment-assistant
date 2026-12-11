@@ -1,10 +1,13 @@
 """Explain existing pending-edit protection before opening sign/write workflows."""
 from PySide6.QtWidgets import QMessageBox
+from preissue import draft_needs_review
+from scheduled_snapshots import fields_for
 
 
 def pending_stores(host,codes):
     pending=getattr(host,'preissue_drafts',{})
-    return [s for s in codes if s in pending]
+    results=getattr(host,'results',{})
+    return [s for s in codes if s in pending and draft_needs_review(fields_for(results,s),pending[s])]
 
 
 def require_applied(host,codes):

@@ -567,7 +567,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
     def loaded_ok(self,loaded,*,stay_current=False):
         existing_drafts = dict(self.preissue_drafts)
         for s,r in self.results.items():
-            if r.get('preissue') and s not in self.preissue_drafts:
+            if r.get('preissue', {}).get('edits') and s not in self.preissue_drafts:
                 self.preissue_drafts[s]={'edits':copy.deepcopy(r['preissue']['edits']),'lists':copy.deepcopy(r['preissue'].get('lists',{})),'day':self.job_day,'status':'输入变化后待复核'}
         flow = self.production
         self.new_bases={};super().loaded_ok(loaded)
@@ -627,7 +627,9 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             if QMessageBox.question(self,'重新计算与最终调整', '重新计算会生成新的自动结果，原人工调整保留为待核对草稿，确认风险需重新核对。已签发历史不变。\n'+'、'.join(originals),QMessageBox.StandardButton.Ok|QMessageBox.StandardButton.Cancel,QMessageBox.StandardButton.Cancel)!=QMessageBox.StandardButton.Ok:return
         super().start_calculation(codes,retry=retry,background=background)
         if self.worker:
-            for s,r in originals.items():self.preissue_drafts[s]={'edits':copy.deepcopy(r['preissue']['edits']),'lists':copy.deepcopy(r['preissue'].get('lists',{})),'day':self.job_day,'status':'重算后待复核'}
+            for s,r in originals.items():
+                if s not in self.preissue_drafts:
+                    self.preissue_drafts[s]={'edits':copy.deepcopy(r['preissue']['edits']),'lists':copy.deepcopy(r['preissue'].get('lists',{})),'day':self.job_day,'status':'重算后待复核'}
 
     def pick_store(self,use_current=False):
         codes=[s for s,x in self.states.items() if x['state']=='已完成']
@@ -716,12 +718,16 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
 
     def refresh_tables(self):
         super().refresh_tables()
-        pending=getattr(self,'preissue_drafts',{})
-        for i,s in enumerate(getattr(self,'overview_codes',[])):
+        from signing_guidance import pending_stores
+        codes=getattr(self,'overview_codes',[])
+        pending=set(pending_stores(self,codes))
+        for i,s in enumerate(codes):
             if s in pending:
                 cell=self.overview.item(i,11)
-                if cell:cell.setText('有签发前调整待核对；请打开最终清单')
-        if pending and hasattr(self,'overview_note'):self.overview_note.setText(self.overview_note.text()+f' · {len(pending)}店有最终调整待核对，不能直接签发。')
+                if cell:
+                    cell.setText('调整待核对，应用最终数量后继续签发')
+                    cell.setToolTip(cell.text())
+        if pending and hasattr(self,'overview_note'):self.overview_note.setText(self.overview_note.text()+f' · {len(pending)} 家调整待核对')
 
         if hasattr(self, 'daily_desk'):
             self.daily_desk.schedule()

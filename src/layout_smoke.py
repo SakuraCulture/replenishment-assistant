@@ -168,7 +168,7 @@ def start_smoke(app,win,args):
                     item.setCheckState(Qt.CheckState.Checked if enabled and store=='QA1' else Qt.CheckState.Unchecked)
                 modal.go.click() if modal.go.isEnabled() else modal.reject()
                 return True
-            win.preissue_drafts={'QA1':{'edits':{},'status':'待核对'}}
+            win.preissue_drafts={'QA1':{'edits':{'QA1-000':{'quantity':24,'reason':'待核验收'}},'status':'待核对'}}
             for entry in ['sign','export']:
                 phase=[];timer=QTimer(win);timer.setInterval(30)
                 def control():

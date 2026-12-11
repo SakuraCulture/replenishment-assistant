@@ -149,7 +149,7 @@ def start_smoke(app,win,args):
             require(repository.headers()==[] and export_receipts.recent(win.work_repository.path)==old_receipts,'Blocked export creates neither signed order nor misleading export receipt')
             require('关闭占用文件' not in failure_message('门店尚有待核对的签发前调整：QA1'),'Pending-adjustment message does not advise closing Excel')
             from PySide6.QtWidgets import QMessageBox, QTableView
-            win.preissue_drafts={'QA1':{'status':'待核对','edits':{}}};messages=[]
+            win.preissue_drafts={'QA1':{'status':'待核对','edits':{'premium':{'quantity':48,'reason':'待核验收'}}}};messages=[]
             controller=QTimer(win);controller.setInterval(30)
             def close_message():
                 modal=app.activeModalWidget()

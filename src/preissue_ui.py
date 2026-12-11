@@ -522,6 +522,8 @@ class FinalListDialog(AsyncDialog):
                                 {s: host.preissue_drafts.get(s) for s in self.codes})
         self.prepared = self.outcome = None
         self.dirty = False
+        self.signing_continuation = False
+        self.pending_review = any(rules.draft_needs_review(self.results[s], self.expected_drafts.get(s)) for s in self.codes)
         from normal_delivery import job_head
         self.job_head = job if expected is not None else job_head(host.work_repository, host.job_day)
         self.setObjectName('finalListDialog')
@@ -944,17 +946,32 @@ class FinalListDialog(AsyncDialog):
             text = '已核对 · 有待处理项'
         elif self.dirty:
             text = '编辑中 · 待核对'
-        elif any(s in getattr(self.host, 'preissue_drafts', {}) for s in self.codes):
-            text = '草稿 · 待核对'
+        elif self.pending_review:
+            text = '草稿 · 待核对修改与预算'
         elif not self.editable:
             text = '只读 · 原作业记录'
         else:
             text = '可编辑'
         self.state_label.setText(text)
-        self.apply_btn.setToolTip('应用本批最终数量，保存后从审核页签发。' if self.apply_btn.isEnabled()
-                                  else '修正非法数量后重新核对。' if self.model.invalid
-                                  else '请先处理核对结果中的阻断和例外。' if self.prepared is not None
-                                  else '请先核对修改与预算。')
+        if self.apply_btn.isEnabled():
+            tip = ('应用最终数量并打开原范围的签发确认。' if self.signing_continuation
+                   else '应用本批最终数量，保存后从审核页签发。')
+        elif self.model.invalid:
+            tip = '修正非法数量后重新核对。'
+        elif self.prepared is not None:
+            tip = '请先处理核对结果中的阻断和例外。'
+        else:
+            tip = '请先核对修改与预算。'
+        self.apply_btn.setToolTip(tip)
+
+    def guide_signing(self):
+        if not self.editable:
+            return
+        self.signing_continuation = True
+        self.apply_btn.setText('应用并继续签发')
+        self.update_state()
+        if not self.task and self.prepared is None:
+            self.preview()
 
     def risk_count(self, stores):
         count = sum(self.model.rollups[s]['risk'] for s in stores)
