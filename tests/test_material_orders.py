@@ -20,13 +20,13 @@ HB = '河北仓'
 SD = '山东仓'
 
 
-def catalog(root, wh, stock, *, postfix='', sku=SKU, step=12):
+def catalog(root, wh, stock, *, postfix='', sku=SKU, step=12, category='门店耗材'):
     source = Path(root)/(wh+postfix+'.xlsx')
     book = openpyxl.Workbook()
     page = book.active
     page.append(['商品编码','商品名','产品分类','启用','基本售价','出库箱规','可用数',
                  '商品创建日期','商品标签','主仓实际库存','商品单位'])
-    page.append([sku,'封箱胶带','门店耗材','启用','2.50',step,stock,'2026-10-01','',stock,'卷'])
+    page.append([sku,'封箱胶带',category,'启用','2.50',step,stock,'2026-10-01','',stock,'卷'])
     page.append(['@ZERO','扎带','门店耗材','备用','0.80',1,0,'2026-10-01','',0,'根'])
     page.append(['@DISABLED','旧标签','门店耗材','禁用','5',1,8,'2026-10-01','',8,'张'])
     page.append(['@OTHER','果汁','休闲食品','启用','3',1,10,'2026-10-01','',10,'瓶'])
@@ -114,8 +114,10 @@ class MaterialOrders(unittest.TestCase):
         self.assertEqual(list(head['products']),[SKU])
         self.assertEqual(head['products'][SKU]['quantity'],2)
 
-    def test_stock_is_shared_with_original_replenishment_commit(self):
+    def test_recategorized_sku_keeps_original_reservation_but_cannot_repeat_replenishment(self):
         from test_jst import Service
+        from jst_order_store import active
+        from jst_exports import export_checked
 
         ordinary = Service()
         ordinary.setUp()
@@ -123,24 +125,22 @@ class MaterialOrders(unittest.TestCase):
         path = ordinary.path
         with closing(wr.Repository.open_existing(path).connect()) as db, db:
             db.execute('INSERT OR IGNORE INTO stores VALUES(?,?)',('T',wr.dumps({'name':'测试店'})))
-        stock = catalog(ordinary.f.root,HB,100,sku='0001',step=1)
+        stock = catalog(ordinary.f.root,HB,100,sku='0001',step=1,category='休闲食品')
         jst_orders.commit_refresh(path,jst_orders.prepare_refresh(path,HB,catalog=stock))
-        original = ordinary.plan()
+        _, gid = ordinary.generated()
+        catalog(ordinary.f.root,HB,100,postfix='-耗材',sku='0001',step=1)
+        with self.assertRaisesRegex(ValueError,'门店耗材仅可通过物料单'):
+            export_checked(path,[gid],ordinary.f.root/'exports')
+        with closing(wr.read_connection(path)) as db:
+            self.assertEqual(active(db,ordinary.h),gid)
         choice = request(path,'T',HB,70,'0001')
         material = material_orders.preview(path,[choice])
-        self.assertEqual(material['payload']['rows'][0]['quantity'],'70')
+        self.assertEqual(material['payload']['rows'][0]['quantity'],'60')
         confirmed = material_orders.commit(path,material_orders.register(path,material))
-        rejected = jst_orders.commit(path,original)
-        self.assertFalse(rejected['generated'])
-        self.assertIn('共享仓库存占用',rejected['errors'][0]['error'])
-        current = ordinary.plan()
-        self.assertEqual(current['payload']['plans'][0]['rows'][0]['quantity'],'30')
-        ordinary_result = jst_orders.commit(path,current)
-        self.assertEqual(len(ordinary_result['generated']),1)
         extra = request(path,'T',HB,8,'0001')
         self.assertEqual(material_orders.preview(path,[extra])['payload']['rows'][0]['before'],'0')
         jst_orders.cancel_generated(path,[confirmed['orders'][0]['gid']],'合成测试未下单撤销')
-        self.assertEqual(material_orders.preview(path,[extra])['payload']['rows'][0]['before'],'70')
+        self.assertEqual(material_orders.preview(path,[extra])['payload']['rows'][0]['before'],'60')
 
     def test_dual_warehouse_platform_identity_and_payment(self):
         import aoxiang_purchase

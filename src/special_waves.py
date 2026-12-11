@@ -18,6 +18,7 @@ import warehouse_execution
 import work_repository as wr
 from catalog_write_lock import acquire
 from jst_order_store import digest
+from quantity_contract import default_outbound_step
 from special_plans import now, instant, uid, text, number
 
 ZERO=Decimal(0)
@@ -165,6 +166,8 @@ def prepare(db,path,body,*,at=None,limit=800,selection=None,advice=None):
     gen_times={g:instant(t) for g,t in db.execute('SELECT gid,saved FROM jst_generations')} if shared and advice is None else {}
     whs=list(dict.fromkeys(r['warehouse'] for r in lines))
     catalogs,versions=warehouse_catalog.Repository(Path(path).parent).snapshots(whs)
+    from store_consumables import REASON as CONSUMABLE_REASON, catalog_codes, current_codes
+    restricted = catalog_codes(catalogs) | current_codes(path)
     stocks,balances,unknown,units={},{},{},{}
     for wh,cat in catalogs.items():
         wanted={r['sku'] for r in lines if r['warehouse']==wh}
@@ -230,6 +233,8 @@ def prepare(db,path,body,*,at=None,limit=800,selection=None,advice=None):
             demand,reason,current,attained=_holding(line,chosen,obs,shared[key],body['maintain'])
         if (selection is not None or advice is not None) and plans.in_window(body,{},at) and not plans.in_window(body,line,at):
             reason=reason or '该目标不在有效时段'
+        if sku in restricted:
+            demand, reason = ZERO, CONSUMABLE_REASON
         item=catalogs.get(wh,{}).get('items',{}).get(sku)
         try:
             if not item:
@@ -243,7 +248,7 @@ def prepare(db,path,body,*,at=None,limit=800,selection=None,advice=None):
             if units.get(wh,{}).get(sku)!=line['unit']:
                 raise ValueError('仓库存单位不明或不一致')
             price=number(item.get('基本售价'),'仓商品单价')
-            step=number(item.get('出库箱规') if line.get('strict') else line.get('minimum','1'),'出库单位')
+            step=number(default_outbound_step(item.get('出库箱规')) if line.get('strict') else line.get('minimum','1'),'出库单位')
             if step<=0 or (wh,sku) not in balances or balances[wh,sku]<0:
                 raise ValueError('出库单位或仓有效余额待核')
             if sku in unknown.get(wh,{}):
@@ -268,7 +273,7 @@ def prepare(db,path,body,*,at=None,limit=800,selection=None,advice=None):
             candidates[wh,sku].append(row)
     if body['mode']=='任选款' and advice is None:
         for store in body['stores']:
-            selection=[r for r in rows if r['store']==store and Decimal(r['chosen'])]
+            selection=[r for r in rows if r['store']==store and r['sku'] not in restricted and Decimal(r['chosen'])]
             reached=list(dict.fromkeys(r['sku'] for r in selection if r['reason']=='观测已达标'))
             choices=(reached+[s for s in dict.fromkeys(r['sku'] for r in selection) if s not in reached])[:body['k']]
             for row in selection:
@@ -331,6 +336,7 @@ def preview(path,plan,*,limit=800,selection=None,advice=None,expected=None,wave=
     with plans.connection(path) as db:
         plans.require_active(db,plan)
         body=plans.read(db,plan)
+        plans.require_executable(body)
         if expected is not None and body['version']!=expected:
             raise wr.Conflict('政策版本已变更，请重新选择')
         view,_=prepare(db,path,body,limit=limit,selection=selection,advice=advice)
@@ -386,6 +392,7 @@ def claim(path,previewed,*,before_commit=None):
                 return json.loads(old[1])['orders']
             plans.require_active(db,original['plan'])
             body=plans.read(db,original['plan'])
+            plans.require_executable(body)
             if body.get('execution')=='daily':raise ValueError('已并入日常，不能重复下单')
             if not plans.enabled(db,body['kind']):
                 raise ValueError('当前仅开放预览，须先启用该专项执行')
@@ -424,14 +431,20 @@ def claim(path,previewed,*,before_commit=None):
                                    'approved_effect':payload(view),
                                    **({'selection':view['selection']} if 'selection' in view else {}),
                                    **({'advice':view['advice']} if 'advice' in view else {})})))
-            if advice and advice.get('channel')=='定时':
+            if previewed.get('channel')=='定时' or advice and advice.get('channel')=='定时':
                 ticket=db.execute("SELECT body FROM special_tickets WHERE plan=? AND wave=? AND state='待复核'",
                                   (body['plan'],view['wave'])).fetchone()
                 if ticket:
                     scheduled=wr.loads(ticket[0])['view']
-                    if scheduled['version']==view['version'] and scheduled.get('selection')==view.get('selection'):
+                    from special_schedule import review_scope
+                    try:
+                        old_scope=review_scope(body,scheduled)
+                    except ValueError:
+                        old_scope=[]
+                    if old_scope==view.get('selection'):
                         db.execute("UPDATE special_tickets SET state='已处理',message=? WHERE plan=? AND wave=?",
-                                   ('已人工核对差额并确认 '+str(len(orders))+' 张仓单',body['plan'],view['wave']))
+                                   (f'原安排 V{scheduled["version"]:03d} · 复核后采用 V{view["version"]:03d} · '
+                                    f'{len(orders)} 张仓单',body['plan'],view['wave']))
             if before_commit:
                 before_commit()
             return orders

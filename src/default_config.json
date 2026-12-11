@@ -2,7 +2,7 @@
   "interface": {
     "sales_sheet": "商品补货建议",
     "product_sheet": "Sheet1",
-    "blank_outbound_unit": "pending"
+    "blank_outbound_unit": "one"
   },
   "sales_fields": {
     "store_name": "仓库/门店名称", "store_code": "仓库/门店编码",

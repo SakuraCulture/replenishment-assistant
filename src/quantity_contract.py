@@ -6,6 +6,12 @@ This does not accept a 1e-6 discrepancy or guess an invalid quantity.
 """
 from decimal import Decimal,ROUND_HALF_UP
 
+BLANK_OUTBOUND_NOTE = '出库箱规为空，本次按 1 个库存单位计算'
+
+
+def default_outbound_step(value):
+    return 1 if value is None or isinstance(value, str) and not value.strip() else value
+
 def packs(quantity,step):
     q,s=Decimal(str(quantity)),Decimal(str(step))
     if not q.is_finite() or not s.is_finite() or q<0 or s<=0:raise ValueError('补货量或最小出库单位无效')

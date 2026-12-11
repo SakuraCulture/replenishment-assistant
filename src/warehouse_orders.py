@@ -17,9 +17,12 @@ def resolve(db,number):
             if row:return row,wh
     raise ValueError('本机未找到补货单号：'+number+'；不得按名称或相近日期猜测')
 
-def partitions(result,profile):
+def partitions(result,profile,*,for_order=False,restricted_skus=(), exclude_blocked=False):
     from result_semantics import signed_groups
-    grouped=signed_groups(result,profile);out={}
+    grouped=signed_groups(result,profile,for_order=for_order,restricted_skus=restricted_skus);out={}
+    if exclude_blocked:
+        from preissue import product_block
+        grouped = {sheet:[row for row in rows if not product_block(row)] for sheet,rows in grouped.items()}
     for rows in grouped.values():
         for d in rows:
             if d.get('AU') not in WAREHOUSES:
@@ -31,12 +34,14 @@ def partitions(result,profile):
         if any(subset.values()):out[wh]=subset
     return out
 
-def summaries(result,profile):
+def summaries(result,profile,*,exclude_blocked=True):
     import result_semantics as sem
+    groups = partitions(result,profile,for_order=True,exclude_blocked=exclude_blocked)
     return [{'warehouse':wh,'moving':len(g['中心仓动销补货清单'])+len(g.get('政策单',())),
              'new':len(g['本月新品'])+len(g['往期新品']),
+             'quantity':sum(sem.order_quantity(d) for rows in g.values() for d in rows if sem.orderable(d)),
              'amount':round(sum(sem.order_quantity(d)*d['V'] for rows in g.values() for d in rows if sem.orderable(d) and sem.numeric(d.get('V'))),2)}
-            for wh,g in partitions(result,profile).items()]
+            for wh,g in groups.items()]
 
 def feedback_status(eligible,values):
     import result_semantics as sem

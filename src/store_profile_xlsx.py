@@ -10,7 +10,7 @@ import openpyxl
 from export_files import publish_new
 from purchase_io import code as store_code
 from runtime_support import checkpoint
-from store_profiles import FIELDS, missing, quota, text
+from store_profiles import FIELDS, WORKBOOK_FIELDS, missing, quota, text
 from work_repository import now
 from xlsx_exports import stream_book, write_table
 
@@ -18,7 +18,7 @@ from xlsx_exports import stream_book, write_table
 PROFILE_SHEET = '门店档案'
 CODE, TEMPLATE, TEMPLATE_ID, TEMPLATE_VERSION = '门店编码', '参考门店模板', '模板编号', '引用模板版本'
 CLEAR = '【清空】'
-COLUMNS = tuple((heading, key) for key, heading in FIELDS.items() if key != 'template')
+COLUMNS = tuple((heading, key) for key, heading in WORKBOOK_FIELDS.items() if key != 'template')
 HEADERS = (CODE, *(heading for heading, _ in COLUMNS), TEMPLATE, TEMPLATE_ID, TEMPLATE_VERSION)
 EVIDENCE = ('模板参考SKU数', '档案状态', '缺失字段', '档案版本', '生效时间', '维护人员', '更新时间')
 

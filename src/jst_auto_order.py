@@ -96,6 +96,8 @@ def _require_inputs(db, p):
 
 def _require_plan(db, p):
     _require_inputs(db,p)
+    from store_consumables import require_document
+    require_document(db, p['head'], (line[0] for line in p['lines']))
     reason=saved_execution_reason(db,p['head'],allow_redo=True)
     if reason:
         raise Check(reason+'，请核对原订单')
@@ -734,7 +736,9 @@ def _process(path, browser, order, action, cancel, *, expected_binding=None, inc
         raise Check('请先预览并确认本次原文件')
     from daily_order_rounds import require_jst_dispatch
     with closing(wr.read_connection(path)) as db:
+        db.execute('BEGIN')
         require_jst_dispatch(db,order)
+        _require_plan(db,order['payload'])
     fresh=browser.action('stage_import',order)
     if not _same_order(_preview_for_submit(order,fresh),order['proof']) or not fresh.get('permit'):
         raise Check('平台预览或目标店铺已变化，请重新预览')
@@ -817,10 +821,13 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
 
 
 @contextmanager
-def browser_session(owner, progress, cancel):
+def browser_session(owner, progress, cancel, *, queued=False):
     checkpoint(cancel)
     try:
-        lease=owner.acquire()
+        # The installed order protocol requires an exclusive lease. Catalog
+        # collection has its own verified per-warehouse capability.
+        lease = (owner.acquire_wait((), cancel, progress)
+                 if queued and hasattr(owner, 'acquire_wait') else owner.acquire())
     except ComponentError as exc:
         raise _client_error(exc) from None
     try:
@@ -835,8 +842,9 @@ def browser_session(owner, progress, cancel):
             time.sleep(.2)
 
 
-def run_browser(path, keys, owner, action, approved=None, progress=lambda _:None, cancel=None, *, prepare_payment=None):
-    with browser_session(owner, progress, cancel) as browser:
+def run_browser(path, keys, owner, action, approved=None, progress=lambda _:None, cancel=None, *,
+                prepare_payment=None, queued=False):
+    with browser_session(owner, progress, cancel, queued=queued) as browser:
         return process(path, keys, browser, action, progress, cancel, approved=approved, prepare_payment=prepare_payment)
 
 

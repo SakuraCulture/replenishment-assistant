@@ -12,6 +12,7 @@ import jst_allocation
 import work_repository as wr
 from app_defaults import WAREHOUSES
 from runtime_support import checkpoint
+from store_consumables import is_category
 
 
 KIND = 'material'
@@ -35,7 +36,7 @@ def exists(db):
 def eligibility(item):
     if item is None:
         return '该仓资料没有此商品编码'
-    if str(item.get('分类') or '').strip() != '门店耗材':
+    if not is_category(item.get('分类')):
         return '产品分类须为门店耗材'
     if str(item.get('商品状态') or '').strip() not in ('启用', '备用'):
         return '商品状态须为启用或备用'

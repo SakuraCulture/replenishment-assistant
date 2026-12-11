@@ -47,6 +47,65 @@ class SigningFailures(unittest.TestCase):
 
     def task(self): return export_receipts.recent(self.work.path)[0]
 
+    def interrupt_mixed_signing(self, after_commit):
+        payload = self.payload(2)
+        self.repo.confirm(payload, ['S1'], None, {'S1': None}, warehouses={'S1': ['河北仓']})
+        batch = delivery.prepare_batch(self.repo, payload, ['S1', 'S2'])
+        self.assertEqual(sum(len(plan['files']) for plan in batch['plans']), 4)
+        confirm = self.repo.confirm
+
+        class Interrupted(BaseException):
+            pass
+
+        def interrupt(*args, **options):
+            remember = options['prepared_heads']
+
+            def remember_then_stop(heads):
+                remember(heads)
+                if not after_commit:
+                    raise Interrupted()
+
+            options['prepared_heads'] = remember_then_stop
+            confirm(*args, **options)
+            raise Interrupted()
+
+        with patch.object(self.repo, 'confirm', side_effect=interrupt), self.assertRaises(Interrupted):
+            delivery.execute_batch(self.repo, batch, self.output)
+        self.assertEqual(list(self.output.iterdir()), [])
+        self.assertEqual(len(self.task()['files']), 4)
+        return {head['store']: head for head in self.repo.headers()}
+
+    def test_mixed_signing_before_commit_keeps_all_candidates_but_blocks_unissued(self):
+        self.assertEqual(set(self.interrupt_mixed_signing(False)), {'S1'})
+        review = export_recovery.inspect(self.work.path, self.task()['id'])
+        self.assertEqual([row['action'] for row in review['items']].count('blocked'), 3)
+        self.assertEqual([row['action'] for row in review['items']].count('export'), 1)
+        blocked = next(row['index'] for row in review['items'] if row['action'] == 'blocked')
+        with self.assertRaisesRegex(ValueError, '原修订待核'):
+            export_recovery.recover(self.work.path, review, [blocked], self.output)
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_mixed_signing_after_commit_recovers_initial_files_by_original_revision(self):
+        heads = self.interrupt_mixed_signing(True)
+        self.assertEqual({store: head['revision'] for store, head in heads.items()}, {'S1': 1, 'S2': 1})
+        review = export_recovery.inspect(self.work.path, self.task()['id'])
+        self.assertEqual([row['action'] for row in review['items']], ['export'] * 4)
+        recovered = export_recovery.recover(self.work.path, review, [0, 1, 2, 3], self.output)
+        self.assertEqual(len(recovered['paths']), 4)
+        self.assertEqual({head['store']: head for head in self.repo.headers()}, heads)
+
+    def test_mixed_signing_receipt_still_prunes_the_exact_deleted_warehouse(self):
+        import data_maintenance
+        self.interrupt_mixed_signing(True)
+        stale = self.task()
+        target = next(item['head'] for item in stale['files']
+                      if (item['store'], item['warehouse']) == ('S1', '河北仓'))
+        deletion = data_maintenance.prepare(self.work.path, [target])
+        data_maintenance.execute(self.work.path, deletion, True)
+        self.assertTrue(export_receipts.update(self.work.path, stale))
+        self.assertEqual({(item['store'], item['warehouse']) for item in self.task()['files']},
+                         {('S1', '山东仓'), ('S2', '河北仓'), ('S2', '山东仓')})
+
     def test_owned_input_is_released_only_after_commit_and_exact_recovery_heads(self):
         batch=self.prepare(2);before=copy.deepcopy(batch['payload']);original=delivery._write_exports;commits=[]
         def progress(value):

@@ -29,6 +29,7 @@ def stages(db,head,links=None):
     route,docs=lc.read_documents(db,head)
     view=lc.snapshot_state(head,route,docs,None)
     head['policy_received']=view['health'].get('receipt',False)
+    head['policy_paid']=view['health'].get('payment',False)
     if links is None:links=purchase.bindings(db,[head])
     final=purchase.resolve(db,head,links.get(head['number']),docs.get('payment'),view['health'].get('payment'))
     if final:return final
@@ -102,6 +103,7 @@ def history(db,store,skip_day=None,*,plan=None,version=None,latest=False):
 def freeze(db,stores,day):
     if not plans.enabled(db,'policy'):return {}
     from policy_calculation import current_bodies
+    from policy_revision import credit_issue
     at=plans.instant(plans.now())
     selected=set(stores)
     result=defaultdict(list)
@@ -138,15 +140,23 @@ def freeze(db,stores,day):
     groups=defaultdict(list)
     for store,targets in result.items():
         for a in targets:groups[store,a['sku']].append(a)
-    for h,sku,old,status,value,amount,_ in history(db,result,day):
+    for h,sku,old,status,value,amount,_ in history(db,result):
         for a in groups.get((h['store'],sku),()):
+            if h['day']==day and not (h['policy_paid'] or h['policy_received'] or status==purchase.DONE):
+                # A same-day unsigned correction replaces its own eligible warehouse head.
+                # A revised type or route must still resolve the older in-flight original.
+                if (old['plan']==a['plan'] and old['id']==a['id'] and old['version']!=a['version']
+                        and amount!=0 and (issue := credit_issue(a,old,None))):
+                    a['hold']=issue
+                continue
             # An outstanding order may already be counted in the new stock sample.
             # Guard double ordering independently of the previous round's PO credit.
             if a['kind']=='holding' and not h['policy_received'] and (value is None or dec(value)>0):
                 a['pending']=True
             if old['plan']!=a['plan'] or old['id']!=a['id']:continue
-            if old['kind']!=a['kind'] or old['unit']!=a['unit'] or (not a.get('auto_warehouse') and old['warehouse']!=a['warehouse']):
-                a['hold']='旧轮次目标类型、单位或归属变更，需核对原单'
+            if issue := credit_issue(a,old,None):
+                if amount != 0:
+                    a['hold']=issue
             elif amount is None:
                 a['hold']='原单 '+h['number']+' 依据待核'
             elif a['kind']=='holding':

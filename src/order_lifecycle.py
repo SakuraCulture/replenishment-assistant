@@ -11,6 +11,7 @@ import purchases, merchant_feedback, result_semantics as sem, archive_orders as 
 import payment_match_commit
 import lifecycle_rules as rules
 import lifecycle_duplicates as duplicate_rows
+import receipt_history
 from normal_orders import read_repository as repository
 from lifecycle_facts import current, upstream, legacy_return, legacy_return_record, full_head, match_payment_rows
 from runtime_support import checkpoint, Cancelled
@@ -43,12 +44,14 @@ def business_fingerprint(payload, *, by_sku=False):
             value[key] = sorted(value.get(key,[]))
     return hashlib.sha256(wr.dumps(value).encode()).hexdigest()
 
-def history(path, head, stage, progress=lambda _: None, cancel=None):
+def history(path, head, stage, progress=lambda _: None, cancel=None, *, mark_effective=False):
     with closing(purchases.connect(path)) as db:
         if not exists(db): return []
         result = []
         for row in store.version_rows(db, head, stage):
             checkpoint(cancel);doc=decode(row);files=attachment_files(db,head,stage,doc)
+            if mark_effective:
+                doc['effective'] = store.version_is_current(db,head,stage,doc['version'])
             if {f['sha'] for f in files}-{f['sha'] for f in doc['payload']['files']}:doc['attachments']=files
             result.append(doc)
         return result
@@ -172,7 +175,12 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
         from aoxiang_receipt_scope import check_manual_payment
         check_manual_payment(db,head,receipt_purchase,basis)
     if explicit_zero and not basis['ready']:raise ValueError('上游未就绪，不能确认整单为0')
-    effective=rules.reconcile(raw_rows,basis['products'],pending=not basis['ready'])
+    from store_consumables import document_codes, require_allowed
+    incoming = {row['sku'] for row in raw_rows}
+    restricted = document_codes(db, head, incoming | basis['products'].keys())
+    require_allowed(incoming, restricted, head['number'])
+    products = {sku: row for sku, row in basis['products'].items() if sku not in restricted}
+    effective=rules.reconcile(raw_rows,products,pending=not basis['ready'])
     payment_basis = None
     pending = not basis['ready']
     if stage == 'payment':
@@ -392,6 +400,7 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                 path, db, plan['payment_matching'], plan.get('payment_matching_digest'), plan['plans'],
             )
         staged={};replayed=set()
+        from store_consumables import require_document
         for p in plan['plans']:
             verified=p.get('_read_proofs')
             checkpoint(cancel); purchases.validate_head(db, p['head'])
@@ -407,6 +416,8 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                     replayed.add(identity);staged[identity]=target;continue
                 from order_amendments import validate
                 validate(db,p)
+            if p['changed'] or p.get('source_evidence'):
+                require_document(db, p['head'], (r['sku'] for r in p['payload']['rows']))
             if document_basis(db,p['head'],receipt_payment_only=paid_only)!=p.get('warehouse_writer_basis'):
                 raise wr.Conflict('本仓单依据已更新，请重新核对保存：'+p['head']['number'])
             old = current(db, p['head'], p['stage'],_verified=verified,include_superseded=True)
@@ -418,7 +429,11 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                 if has_material(db) and is_material(db, p['head']['oid']):
                     raise ValueError('物料单请沿原申请更正，不能覆盖物料分配依据')
             # Saving store demand leaves the original execution and reservation in place.
-            if p['stage']=='operations' and p['changed']:guard_operations(db,p['head'])
+            if p['stage']=='operations' and p['changed']:
+                guard_operations(db,p['head'])
+                if p.get('check_external_execution'):
+                    from operations_rework import guard_original_facts
+                    guard_original_facts(db,p['head'])
             if p['stage']=='payment':guard_payment(db,p)
             if p['stage']=='receipt' and p['payload'].get('aoxiang_payment_review'):
                 from aoxiang_receipt_scope import validate_review
@@ -521,6 +536,9 @@ def snapshot(path, head, progress=lambda _: None, cancel=None, db=None, *, order
     eligible = {d['E']: {'sku': d['E'], 'name': d.get('D'), 'quantity': sem.order_quantity(d)} for rs in sem.signed_groups(order['payload']['result'], order['payload'].get('new_focus')).values() for d in rs if ao.warehouse(d) == head['warehouse']}
     if not _comparison:del order  # The verified large signed tree is no longer needed.
     route,docs=read_documents(db,head,cancel,as_of=as_of,compact=not _comparison)
+    retained = receipt_history.retained(db,head,docs['payment']) if not as_of and not docs['receipt'] else None
+    if retained:
+        docs['receipt'], reference = retained
     legacy = legacy_return(db, head, eligible,as_of=as_of)
     rows = []
     if _comparison:
@@ -542,9 +560,13 @@ def snapshot(path, head, progress=lambda _: None, cancel=None, db=None, *, order
             rows.append([sku, name, *nums, *diffs, maps['payment'].get(sku, {}).get('amount'), maps['payment'].get(sku, {}).get('currency'), missing])
     shipment = read_shipments(db,[head['oid']],cancel).get(key(head)) if not as_of and docs['payment'] else None
     view = {'rows':rows,**snapshot_state(head,route,docs,legacy,shipment=shipment)}
+    if retained:
+        view.update(retained_receipt=reference,note=receipt_history.note(reference))
     if fulfillment and order is not None:
         from fulfillment_data import allocation_detail, detail_facts
         view['fulfillment_facts'] = detail_facts(view, order['payload']['result']['rows'], eligible, cancel)
+        if retained:
+            view['fulfillment_facts'].setdefault('purchase', {})['source'] = reference['number']
         items = {} if trace else None
         allocation, view['reduced_skus'] = allocation_detail(db, view, cancel, items=items)
         if items is not None:
@@ -566,7 +588,7 @@ def tracking_snapshot(path, head, progress=lambda _: None, cancel=None, *, fulfi
             view['purchase_waiting'] = any(not p['number'] for p in purchases)
             view['receipt_partial'] = any(p['number'] == view['linked_purchase'] and p['status']=='部分入库'
                                           for p in purchases if p['number'])
-        if fulfillment and view['linked_purchase']:
+        if fulfillment and view['linked_purchase'] and not view.get('retained_receipt'):
             view['fulfillment_facts'].setdefault('purchase', {}).update(source=view['linked_purchase'])
     return view
 

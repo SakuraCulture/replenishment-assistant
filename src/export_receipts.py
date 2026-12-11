@@ -51,10 +51,17 @@ def _save(database, receipt):
 def _pruned(db,receipt):
     import deletion_barrier
     if not deletion_barrier.has(db,'deleted_order_tokens') and not deletion_barrier.has(db,'warehouse_execution_heads'):return receipt,False
+    pending_signature = receipt.get('kind') == 'merchant' and receipt.get('pending_signature') is True
     files=[];changed=False
     for item in receipt['files']:
         heads=item.get('heads') or ([item['head']] if item.get('head') else [])
-        kept=[h for h in heads if deletion_barrier.active(db,h['oid'],h.get('warehouse'))]
+        if pending_signature:
+            # The planned warehouse revision may not be published yet. Only a
+            # deletion token can retire it here. Recovery still checks the
+            # committed revision before allowing any file to be written.
+            kept = [head for head in heads if not deletion_barrier.tombstoned(db, head['oid'], head.get('warehouse'))]
+        else:
+            kept = [head for head in heads if deletion_barrier.active(db, head['oid'], head.get('warehouse'))]
         if heads and not kept:changed=True;continue
         if heads!=kept:
             item=copy.deepcopy(item);item['heads']=kept;item.pop('head',None);changed=True

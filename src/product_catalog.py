@@ -1,4 +1,6 @@
 """Shared, read-only product index over successfully published warehouse data."""
+from __future__ import annotations
+
 from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass
@@ -9,11 +11,13 @@ from admission import tags
 from app_defaults import WAREHOUSES
 from input_adapter import digest, identifier, numeric
 from priority_list import CATALOG_TAG
-from product_strategy_identity import codes, warehouse_refs
+from product_strategy_identity import WAREHOUSE_UNIT_FIELDS, codes, unit_name, unit_names, warehouse_refs
+from quantity_contract import default_outbound_step
 from runtime_support import checkpoint
 from warehouse_catalog import CATALOG_DETAILS, CATALOG_IDENTITY_FIELDS
 from work_repository import read_connection
 import new_product_focus as focus
+import product_catalog_price as pricing
 import warehouse_newness as newness
 
 
@@ -48,12 +52,17 @@ class WarehouseProduct:
     unit: str
     barcodes: tuple
     model: str
-    price: float | None
     outbound: float | None
     box: float | None
     dynamic: bool | None
     static: bool | None
     dynamic_note: str
+    purchase: pricing.Price = pricing.Price()
+    sale_price: pricing.Price = pricing.Price(label=pricing.BASIC_SALE_FIELD)
+
+    @property
+    def price(self):
+        return self.purchase.amount
 
     @property
     def must_sell(self):
@@ -85,9 +94,8 @@ class Product:
     def issue_for(self, stored_unit):
         if self.identity_issue:
             return self.identity_issue
-        if not self.unit:
-            return '库存单位待核；请核对商品资料或已验收的翱象补货建议'
-        if stored_unit and self.unit != stored_unit:
+        stored_unit = unit_name(stored_unit)
+        if self.unit and stored_unit and self.unit != stored_unit:
             return f'库存单位已从「{stored_unit}」变为「{self.unit}」，请核对后重新设定'
         statuses = [text(site.raw.get('商品状态')) for site in self.sites.values() if not site.quarantined]
         if statuses and all(value == '禁用' for value in statuses):
@@ -107,6 +115,11 @@ class Query:
     coverage: str = ''
     warehouse: str = ''
     price: tuple = (None, None)
+    price_scope: str = pricing.ANY
+    price_state: str = ''
+    price_high_open: bool = False
+    price_order: str = ''
+    price_basis: str = 'sale'
     box: tuple = (None, None)
     unit: str = ''
     outbound: tuple = (None, None)
@@ -164,25 +177,22 @@ class Catalog:
                 label_set = frozenset(tags(record['商品标签'])) if '商品标签' in record else None
                 by_sku[sku][warehouse] = WarehouseProduct(
                     record, retired, taxonomy(record), label_set, identity.get('unit', ''),
-                    tuple(identity.get('barcodes', ())), model, optional_number(first(record, '采购单价', '采购价')),
-                    optional_number(record.get('出库箱规')), optional_number(record.get('标准装箱数量')),
+                    tuple(identity.get('barcodes', ())), model,
+                    optional_number(default_outbound_step(record.get('出库箱规'))), optional_number(record.get('标准装箱数量')),
                     dynamic, static, note)
         for pos, (sku, sites) in enumerate(by_sku.items()):
             if pos % 256 == 0:
                 checkpoint(cancel)
-            units = {text(site.raw.get(field)) for site in sites.values()
-                     for field in ('库存单位','基础单位','商品单位') if text(site.raw.get(field))}
+            units = unit_names(site.raw.get(field) for site in sites.values() for field in WAREHOUSE_UNIT_FIELDS)
             barcodes = [set(site.barcodes) for site in sites.values() if site.barcodes]
             observed = (observations or {}).get(sku)
             if observed:
-                units.update(observed['units'])
+                units.update(unit_names(observed['units']))
                 if observed['barcodes']:
                     barcodes.append(set(observed['barcodes']))
             identity = ''
             if len(units) > 1:
                 identity = '同一商品编码的库存单位不一致'
-            if len(barcodes) > 1 and not set.intersection(*barcodes):
-                identity = '同一商品编码的已核条码不一致'
             if all(site.quarantined for site in sites.values()):
                 identity = '各仓原始档案均待核'
             ordered_sites = sorted(sites, key=lambda wh: self.meta[wh].get('imported_at',''), reverse=True)
@@ -194,8 +204,8 @@ class Catalog:
                 barcode_products[value].add(sku)
             unit = next(iter(units)) if len(units) == 1 else ''
             pending = [str(site.raw['reason']) for site in sites.values() if site.quarantined]
-            if not unit:
-                pending.append('库存单位缺失' if not units else '库存单位冲突')
+            if len(barcodes) > 1 and not set.intersection(*barcodes):
+                pending.append('各仓条码不同，按商品编码识别')
             if not all_barcodes:
                 pending.append('商品条码未提供')
             if name == sku:
@@ -205,8 +215,6 @@ class Catalog:
                     pending.append(warehouse+'类目未知')
                 if site.tags is None:
                     pending.append(warehouse+'标签列未留存')
-                if site.price is None:
-                    pending.append(warehouse+'采购单价未提供')
             self.products[sku] = Product(
                 sku, name, sites, unit, all_barcodes, identity, tuple(dict.fromkeys(pending)),
                 ' '.join([name, sku, *all_barcodes, *(text(site.raw.get('商品名称')) for site in sites.values())]).casefold(),
@@ -215,10 +223,21 @@ class Catalog:
             if len(matches) > 1:
                 for sku in matches:
                     item = self.products[sku]
-                    reason = '同一条码对应多个商品编码，身份待核'
-                    item.identity_issue = '；'.join(filter(None, (item.identity_issue, reason)))
+                    reason = '同一条码对应多个商品编码，按编码区分'
+                    if reason not in item.issues:
+                        item.issues = (*item.issues, reason)
         self.choices = defaultdict(set)
-        for item in self.products.values():
+        for pos,item in enumerate(self.products.values()):
+            if pos % 256 == 0:
+                checkpoint(cancel)
+            price_issues = []
+            for warehouse,site in item.sites.items():
+                issue = item.identity_issue or ('本仓商品档案待核' if site.quarantined else '')
+                site.purchase = pricing.resolve_purchase(site.raw,item.unit,site.unit,identity_issue=issue)
+                site.sale_price = pricing.basic_sale_price(site.raw,site.unit or item.unit)
+                if site.sale_price.status!='verified':
+                    price_issues.append(warehouse+('缺基本售价' if site.sale_price.status=='missing' else '基本售价待核'))
+            item.issues = (*item.issues,*price_issues)
             if item.unit:
                 self.choices['unit'].add(item.unit)
             for site in item.sites.values():
@@ -236,13 +255,11 @@ class Catalog:
             if (item := self.products.get(sku)) is None:
                 continue
             issue = item.identity_issue
-            if not issue and not item.unit:
-                issue = '库存单位待核；请核对原表或翱象补货建议'
             if not issue and self.errors.keys() & item.sites.keys():
                 issue = '仓商品资料校验待核；请重读本地资料'
             evidence = {warehouse: self.meta[warehouse]['revision'] for warehouse, site in item.sites.items()
                         if site.unit}
-            if item.observation and item.observation['units']:
+            if item.observation and unit_names(item.observation['units']):
                 evidence['翱象补货建议'] = item.observation['evidence']
             values[sku] = {'name':item.name, 'unit':item.unit, 'issue':issue, 'unit_evidence':evidence}
         return values
@@ -266,7 +283,69 @@ class Catalog:
                     continue
             if matches(item, spec, configured):
                 result.append(sku)
+        if spec.price_order:
+            result = sort_prices(self,result,spec,cancel)
         return result
+
+
+CONFIG_FIELDS = {'已配置':None,'未配置':None,'已配置下限':'minimum','已配置上限':'maximum'}
+
+
+def has_price_filter(spec):
+    return spec.price != (None,None) or bool(spec.price_state)
+
+
+def price_sites(item, spec, *, actual=None, require_match=True):
+    """The matching warehouses retain their own price, label and SKU evidence."""
+    if spec.price_scope == pricing.ACTUAL and actual is not None:
+        warehouses = (actual,)
+    elif spec.price_scope in WAREHOUSES:
+        warehouses = (spec.price_scope,)
+    else:
+        warehouses = WAREHOUSES
+    sites = []
+    for warehouse in warehouses:
+        site = item.sites.get(warehouse)
+        if site is None or spec.warehouse in WAREHOUSES and warehouse!=spec.warehouse:
+            continue
+        price = site.purchase if spec.price_basis == 'purchase' else site.sale_price
+        if require_match and (not matches_warehouse(site,spec) or
+                not pricing.matches(price,spec.price,spec.price_state,spec.price_high_open)):
+            continue
+        sites.append((warehouse,price))
+    if require_match and spec.price_scope == pricing.BOTH and (
+            len(sites)!=len(WAREHOUSES) or any(price.amount is None for _,price in sites)):
+        return ()
+    return tuple(sites)
+
+
+def price_summary(prices, *, lack='暂无可核基本售价'):
+    prices = tuple(prices)
+    return ' / '.join(f'{pricing.short_warehouse(w)} {price.caption}' for w,price in prices) if prices else lack
+
+
+def sort_prices(catalog, keys, spec, cancel=None, *, warehouse=None, descending=None):
+    same = []
+    missing = []
+    effective = spec if warehouse is None else replace_price_scope(spec,warehouse)
+    for i,sku in enumerate(keys):
+        if i%256==0:
+            checkpoint(cancel)
+        item = catalog.products.get(sku)
+        candidates = price_sites(item,effective,require_match=has_price_filter(spec) and warehouse is None) if item else ()
+        prices = [price.amount for _,price in candidates if price.amount is not None]
+        if prices:
+            same.append((min(prices),sku))
+        else:
+            missing.append(sku)
+    same.sort(key=lambda p:p[1])
+    same.sort(key=lambda p:p[0],reverse=spec.price_order=='desc' if descending is None else descending)
+    return [sku for _,sku in same]+sorted(missing)
+
+
+def replace_price_scope(spec, warehouse):
+    from dataclasses import replace
+    return replace(spec,price_scope=warehouse,warehouse='')
 
 
 def matches(item, spec, configured):
@@ -279,7 +358,7 @@ def matches(item, spec, configured):
         return False
     if spec.attribute == '待核' and not (item.issues or item.identity_issue):
         return False
-    if spec.attribute in ('已配置', '未配置') and (item.sku in configured) != (spec.attribute == '已配置'):
+    if spec.attribute in CONFIG_FIELDS and (item.sku in configured) != (spec.attribute != '未配置'):
         return False
     if spec.unit and spec.unit != item.unit:
         return False
@@ -290,7 +369,9 @@ def matches(item, spec, configured):
     else:
         candidates = sites.values()
     check_all = spec.warehouse == '两仓均命中'
-    return (all if check_all else any)(matches_warehouse(site, spec) for site in candidates)
+    if not (all if check_all else any)(matches_warehouse(site,spec) for site in candidates):
+        return False
+    return not has_price_filter(spec) or bool(price_sites(item,spec))
 
 
 def matches_warehouse(site, spec):
@@ -302,8 +383,7 @@ def matches_warehouse(site, spec):
         return False
     if spec.packing and site.packing != spec.packing or spec.kind and site.kind != spec.kind:
         return False
-    if not all((in_range(site.price, spec.price), in_range(site.box, spec.box),
-                in_range(site.outbound, spec.outbound))):
+    if not (in_range(site.box,spec.box) and in_range(site.outbound,spec.outbound)):
         return False
     if spec.tags or spec.excluded or spec.tag_mode == 'none':
         existing = site.tags
@@ -349,7 +429,8 @@ def category_mapping(path):
 
 def old_details(catalog, cancel):
     """Use only the original file with the published checksum for older caches."""
-    if 'catalog_details' in catalog:
+    field_names = (*CATALOG_DETAILS,*CATALOG_IDENTITY_FIELDS) if 'catalog_details' not in catalog else pricing.CATALOG_FIELDS
+    if 'catalog_details' in catalog and catalog.get('purchase_price_fields'):
         return {}
     from portable_assets import resolve
     import openpyxl
@@ -365,7 +446,7 @@ def old_details(catalog, cancel):
         sheet.reset_dimensions()
         rows = sheet.values
         headers = next(rows, ())
-        keys = [(index, text(h)) for index, h in enumerate(headers) if text(h) in (*CATALOG_DETAILS, *CATALOG_IDENTITY_FIELDS)]
+        keys = [(index, text(h)) for index, h in enumerate(headers) if text(h) in field_names]
         duplicates = {field for field, count in Counter(field for _, field in keys).items() if count > 1}
         keys = [(index, field) for index, field in keys if field not in duplicates]
         if keys:
@@ -442,7 +523,7 @@ class Cache:
                             self.source_errors.pop(warehouse, None)
                             self.details[warehouse] = {}
                             self.pending_details.discard(warehouse)
-                            if 'catalog_details' not in head:
+                            if 'catalog_details' not in head or not head.get('purchase_price_fields'):
                                 self.pending_details.add(warehouse)
                 self.stamps[warehouse] = signature
             if include_originals:
@@ -492,7 +573,7 @@ class Cache:
             row = entry['values']
             if identifier(row.get('商品编码')) != (sku, None):
                 continue
-            unit = text(row.get('基础单位'))
+            unit = unit_name(row.get('基础单位'))
             barcodes = codes(row.get('商品条码')) | codes(row.get('条码'))
             name = text(row.get('商品名称'))
             if not unit and not barcodes and not name:

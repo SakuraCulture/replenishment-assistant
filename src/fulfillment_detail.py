@@ -65,6 +65,11 @@ def node_state(head, key):
         return '已签发'
     if key == 'model' and available:
         return '已留存'
+    if head.get('retained_receipt'):
+        if key == 'purchase':
+            return '原采购已留存'
+        if key == 'receipt':
+            return '原实收已归档'
     if key == 'purchase':
         return '已关联原采购' if tracking.get('linked_purchase') else '受理待核' if tracking.get('await_binding') else '待关联' if tracking.get('ax_numbers') else '未记录'
     if key == 'receipt' and tracking.get('receipt_needs_review'):

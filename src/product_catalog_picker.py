@@ -9,7 +9,9 @@ from configuration_ui import Board, SelectionModel, fit_dialog, heading
 from daily_desk import Brief, row
 from preissue import decimal
 from product_catalog_ui import Browser, Pager, summary_row
+from product_strategy_identity import SKU_UNIT
 from ui_controls import button, label
+import product_catalog_price as pricing
 
 
 class EditableRows(SelectionModel):
@@ -49,7 +51,7 @@ class EditableRows(SelectionModel):
 
 
 def amount_dialog(parent):
-    value, ok = QInputDialog.getText(parent, '批量设量', '最低持有量（按各商品经确认的库存单位）')
+    value, ok = QInputDialog.getText(parent, '批量设量', '最低持有量（按商品 SKU 数量填写）')
     if not ok:
         return None
     try:
@@ -80,7 +82,9 @@ def configure_edits(board, *columns):
 
 
 class Picker(QDialog):
-    def __init__(self, parent, host, *, single=False, current=None, quantities=None, store=None):
+    def __init__(self, parent, host, *, single=False, current=None, quantities=None, store=None,
+                 preselected=(), actual_prices=False, choice_specs=None, allow_empty=False, price_basis='sale',
+                 excluded_skus=()):
         super().__init__(parent)
         self.setWindowTitle('选择商品')
         self.setObjectName('sharedProductPicker')
@@ -88,9 +92,13 @@ class Picker(QDialog):
         self.quantities = dict(quantities or {})
         self.keys = ()
         self.single = single
+        self.allow_empty = allow_empty
         self.result_values = None
+        self.result_specs = {}
         layout = QVBoxLayout(self)
-        self.browser = Browser(host, self, picker=True, single=single, store=store)
+        self.browser = Browser(host, self, picker=True, single=single, store=store, actual_prices=actual_prices,
+                               price_basis=price_basis, excluded_skus=excluded_skus)
+        self.browser.choice_specs.update(choice_specs or {})
         heading(layout, '选择商品', (button('核对单位／条码', self.browser.observations),
                                    button('查看完整资料', self.browser.details)))
         layout.addWidget(self.browser, 1)
@@ -103,7 +111,7 @@ class Picker(QDialog):
             split.setSizes([*sizes, 375])
             self.browser.board.model.changed.connect(self.show_selection)
             self.browser.results_changed.connect(self.show_selection)
-            self.browser.checked.update(self.quantities)
+            self.browser.checked.update(set(preselected).union(self.quantities) - self.browser.excluded_skus)
             self.show_selection()
         self.choose = button('确认选择', self.apply, True)
         self.note = Brief()
@@ -183,10 +191,10 @@ class Picker(QDialog):
             name, unit = self.browser.known.get(sku, (sku, ''))
             if product:
                 name, unit = product.name, product.unit
-                issue = product.identity_issue or ('库存单位待核' if not unit else '')
+                issue = product.identity_issue
             else:
                 issue = '已选商品当前资料缺失'
-            row_data = (name, sku, unit or '待核')
+            row_data = (name, sku, unit or ('待核' if issue else SKU_UNIT))
             if self.selection_amounts:
                 amount = self.quantities.get(sku, '')
                 if product and not issue:
@@ -209,7 +217,9 @@ class Picker(QDialog):
             self.note.update_text('选定一款商品')
         else:
             checked = self.browser.checked
-            self.choose.setEnabled(bool(checked))
+            resolving_actual = (self.browser.query_pending and
+                                self.browser.filters.price_scope.currentData()==pricing.ACTUAL)
+            self.choose.setEnabled(bool(checked or self.allow_empty) and not self.browser.filters.price_error and not resolving_actual)
             self.note.update_text(f'已选 {len(checked):,} 款 · 筛选外 {len(checked - self.browser.in_scope):,} 款')
 
     def change_amount(self, key, value):
@@ -222,7 +232,7 @@ class Picker(QDialog):
         picked = self.selected_keys()
         keys = picked or (self.browser.checked-self.browser.in_scope if self.outside.isChecked() else self.browser.checked)
         data = self.browser.data
-        available = {sku for sku in keys if data and sku in data.products and data.products[sku].unit
+        available = {sku for sku in keys if data and sku in data.products
                      and not data.products[sku].identity_issue}
         self.quantities.update(dict.fromkeys(available, value))
         self.show_selection()
@@ -246,6 +256,9 @@ class Picker(QDialog):
         if self.single:
             self.choose_one(self.browser.board.current())
             return
+        if self.browser.filters.price_error or not self.choose.isEnabled():
+            return
+        self.result_specs = dict(self.browser.choice_specs)
         self.result_values = {sku: self.quantities.get(sku, '') for sku in sorted(self.browser.checked)}
         self.accept()
 

@@ -71,8 +71,11 @@ def original(result):
     state = result.get('preissue')
     if not state:return result
     if state.get('schema') != SCHEMA:raise ValueError('不支持的签发调整格式')
+    product_blocks = state.get('product_blocks', {})
     rows = []
     for d in result['rows']:
+        if d['E'] in product_blocks:
+            d = {k:v for k,v in d.items() if k != '_signing_block'}
         a = d.get('_preissue')
         if not a:rows.append(d);continue
         x = {k:v for k,v in d.items() if k != '_preissue'}
@@ -97,7 +100,10 @@ def identity(result):
 
 
 def blocked(row):
+    from store_consumables import REASON, is_row
+    if is_row(row):return REASON
     if sem.exclusion_reason(row):return sem.exclusion_reason(row)
+    if row.get('_signing_block'):return row['_signing_block']
     if row.get('_source') != '资料匹配':return '地采或商品资料未匹配，不能安排中心仓出货'
     if row.get('_preview'):return '尚未完成计算'
     if sem.issue_text(row):return sem.issue_text(row)
@@ -108,9 +114,19 @@ def blocked(row):
     for key, title in [('K','可用库存'),('L','在途库存')]:
         try:decimal(row.get(key), title)
         except ValueError as exc:return str(exc)
-    if not row.get('AU'):return '需求归属仓待核'
+    from app_defaults import WAREHOUSES
+    if row.get('AU') not in WAREHOUSES:return '需求归属仓待核'
     if not sem.numeric(sem.order_quantity(row)):return '原执行数量待核，请先解决计算或输入问题'
     return ''
+
+
+def product_block(row, reason=None):
+    """Only a matched product with an execution issue is set to zero at signing."""
+    from store_consumables import is_row
+    if (row.get('_source') != '资料匹配' or row.get('_preview') or '_special' in row or '_material' in row
+            or sem.exclusion_reason(row) or is_row(row)):
+        return ''
+    return row.get('_signing_block') or (blocked(row) if reason is None else reason)
 
 
 def holding(row):
@@ -187,13 +203,13 @@ def requests(result):
     return copy.deepcopy(result.get('preissue',{}).get('edits',{}))
 
 
-def preview(result, edits, day, *, lists=None, expected=None, cancel=None, progress=lambda _:None):
+def preview(result, edits, day, *, lists=None, expected=None, cancel=None, progress=lambda _:None, zero_blocked=True):
     """edits is the complete desired overlay, not incremental quantity deltas."""
     checkpoint(cancel)
     if expected is not None and digest(result) != expected:raise ValueError('结果已变化，请重新核对')
     base = original(result); source = digest(base); by_code = identity(base)
     from product_stock_limits import manual_excess, validate as verify_limits
-    verify_limits(base,cancel=cancel)
+    verify_limits(base,cancel=cancel,skip_unexecutable=zero_blocked)
     if result.get('preissue') and source != result['preissue']['source']:
         raise ValueError('原自动结果已变化，不能沿用旧调整')
     unknown = set(edits)-set(by_code)
@@ -205,13 +221,19 @@ def preview(result, edits, day, *, lists=None, expected=None, cancel=None, progr
             validate(listing)
             if key!=listing['revision']:raise ValueError('清单快照标识不一致')
     members={k:{item['sku'] for item in v['items']} for k,v in lists.items()}
-    out = {**base,'rows':list(base['rows'])}; normalized={}; risks=[]; changed=[]
+    out = {**base,'rows':list(base['rows'])}; normalized={}; risks=[]; changed=[]; product_blocks={}
     for i,d in enumerate(base['rows']):
         if i % 200 == 0:checkpoint(cancel);progress(RowProgress(f'校验最终清单 {i} / {len(base["rows"])}',i,len(base['rows'])))
+        if zero_blocked and (block := product_block(d)):
+            if d['E'] in edits and decimal(edits[d['E']].get('quantity')) != 0:
+                raise ValueError(d['E']+'：'+block)
+            product_blocks[d['E']] = block
+            out['rows'][i] = {**d, '_signing_block': block}
+            continue
         if d['E'] not in edits:continue
-        e = copy.deepcopy(edits[d['E']]); q = quantity(e.get('quantity'),d.get('BD'))
         error=blocked(d)
         if error:raise ValueError(d['E']+'：'+error)
+        e = copy.deepcopy(edits[d['E']]); q = quantity(e.get('quantity'),d.get('BD'))
         kind=e.get('kind','manual')
         if kind not in KINDS:raise ValueError('未知调整类型')
         from restock_policy import guard_new
@@ -256,22 +278,25 @@ def preview(result, edits, day, *, lists=None, expected=None, cancel=None, progr
         risks.extend(row_risks(base,d,q,source))
         changed.append({'store':base['store'],'sku':d['E'],'name':d.get('D',''),'warehouse':d['AU'],
                         'before':before,'after':q,'delta':audit['delta'],'amount':audit['amount'],'reason':reason})
-    if not normalized:
+    if not normalized and not product_blocks:
         return {'result':base,'source':source,'expected':digest(result),'risks':[],'errors':[],'changes':[], 'can_apply':True}
     out['summary']=sem.summarize(out['rows'])
-    budget, errors, budget_risk = _budget(base,out,normalized,source)
+    budget, errors, budget_risk = _budget(base,out,normalized,source,refresh=bool(product_blocks))
     if budget_risk:risks.append(budget_risk)
     out['budget']=budget
     out['preissue']={'schema':SCHEMA,'day':day,'source':source,'edits':normalized,'lists':lists,'original_budget':copy.deepcopy(base['budget']),
                      'original_summary':copy.deepcopy(base['summary']),'risks':risks,'confirmed':[],'errors':errors}
+    if product_blocks:
+        out['preissue']['product_blocks'] = product_blocks
     checkpoint(cancel)
     return {'result':out,'source':source,'expected':digest(result),'risks':risks,'errors':errors,'changes':changed,'can_apply':not errors}
 
 
-def _budget(base,out,edits,source):
+def _budget(base,out,edits,source,*,refresh=False):
     b=copy.deepcopy(base['budget']);errors=[];risk=None
     if not b.get('enabled'):return b,errors,risk
-    if not any(d.get('_preissue',{}).get('delta') for d in out['rows']):return b,errors,risk
+    manual_change = any(d.get('_preissue',{}).get('delta') for d in out['rows'])
+    if not refresh and not manual_change:return b,errors,risk
     limit=decimal(b['limit']);total=sum((exact_amount(d) for d in out['rows'] if sem.orderable(d)),Decimal(0))
     if limit==0 and any(sem.numeric(sem.order_quantity(d)) and sem.order_quantity(d)>0 for d in out['rows']):errors.append('预算为0，不能签发正数量；请改量或明确修改预算')
     extra=None;rows={d['E']:d for d in out['rows']};old={d['E']:d for d in base['rows']}
@@ -279,7 +304,7 @@ def _budget(base,out,edits,source):
         if limit<=0 or total>limit*Decimal('1.05'):errors.append('整店最终金额超过允许预算上限')
         candidates=[]
         prior=base.get('budget',{}).get('overrun',{}).get('sku')
-        if prior in rows and decimal(sem.order_quantity(rows[prior]))>=decimal(sem.order_quantity(old[prior])):candidates.append(prior)
+        if prior in rows and sem.orderable(rows[prior]) and decimal(sem.order_quantity(rows[prior]))>=decimal(sem.order_quantity(old[prior])):candidates.append(prior)
         # Ordered edit sequence is recorded explicitly, independent of JSON key order.
         positions={s:i for i,s in enumerate(rows)}
         changed=sorted((s for s in edits if decimal(sem.order_quantity(rows[s]))>decimal(sem.order_quantity(old[s]))),key=lambda s:(edits[s].get('sequence',0),positions[s]))
@@ -289,7 +314,7 @@ def _budget(base,out,edits,source):
             if decimal(sem.order_quantity(d))>=decimal(d['BD']) and total-cost<=limit:
                 extra={'sku':sku,'warehouse':d['AU'],'quantity':d['BD'],'unit_cost':money_value(cost),'unit_cost_exact':str(cost)};break
         if not extra:errors.append('超预算不符合唯一末尾出库单位条件，不能按每次编辑或每仓重复追加')
-        if not errors:
+        if not errors and manual_change:
             evidence={'source':source,'store':out['store'],'total':str(total),'limit':str(limit),'extra':extra}
             risk={'id':digest(evidence),'kind':'budget','store':out['store'],'sku':extra['sku'],'warehouse':extra['warehouse'],
                   'quantity':sem.order_quantity(rows[extra['sku']]),'text':f'整店有限超支{total-limit:g}元；仅一个末尾出库单位','evidence':evidence}
@@ -316,15 +341,16 @@ def finalize(prepared, confirmed=(), *, current=None):
 def validate_result(result, day, *, cancel=None):
     from restock_policy import guard_new
     for row in result['rows']:
-        if row.get('_new_requested',0)>0:guard_new(result)
+        if row.get('_new_requested',0)>0 and not product_block(row):guard_new(result)
     state=result.get('preissue')
     if not state:
-        if any('_preissue' in d for d in result['rows']):raise ValueError('调整行缺少整店校验依据')
+        if any('_preissue' in d or '_signing_block' in d for d in result['rows']):raise ValueError('调整行缺少整店校验依据')
         from product_stock_limits import validate as verify_limits
-        verify_limits(result,cancel=cancel)
+        verify_limits(result,cancel=cancel,skip_unexecutable=True)
         return
     if state.get('day')!=day:raise ValueError('人工调整属于其他业务日期，请重新复核')
-    prepared=preview(result,state['edits'],day,lists=state.get('lists',{}),cancel=cancel)
+    prepared=preview(result,state['edits'],day,lists=state.get('lists',{}),cancel=cancel,
+                     zero_blocked='product_blocks' in state)
     rebuilt=finalize(prepared,state['confirmed'])
     if digest(rebuilt)!=digest(result):raise ValueError('最终数量、金额或调整依据校验不一致，请重新核对')
     from product_stock_limits import validate as verify_limits
@@ -336,6 +362,26 @@ def validate_payload(payload, codes, *, cancel=None):
         checkpoint(cancel)
         if s in payload.get('preissue_drafts',{}):raise ValueError('门店尚有待核对的签发前调整：'+s)
         validate_result(payload['results'][s],payload['day'],cancel=cancel)
+
+
+def signing_result(result, day, *, signed_digest=None, new_focus=None, cancel=None):
+    """Freeze the row-level zeros even if the user signs without opening final review."""
+    state = result.get('preissue', {})
+    if state.get('product_blocks') or not any(product_block(row) for row in result['rows']):
+        return result
+    if signed_digest:
+        from normal_orders import fingerprint_owned
+        if fingerprint_owned(result, new_focus) == signed_digest:
+            return result
+    prepared = preview(result, state.get('edits', {}), day, cancel=cancel)
+    return finalize(prepared, state.get('confirmed', ()))
+
+
+def verify_order_scope(result, restricted=()):
+    from store_consumables import REASON, is_row
+    blocked = [row['E'] for row in result['rows'] if (row['E'] in restricted or is_row(row)) and sem.work_eligible(row)]
+    if blocked:
+        raise ValueError(f"{result['store']} · {REASON}，请核对仓商品资料并重新计算后签发（{'、'.join(blocked[:8])}）")
 
 
 def list_edits(result, listing, strategy, target=None, scopes=('zero',), *, replace_manual=False, sequence=0, edits=None):

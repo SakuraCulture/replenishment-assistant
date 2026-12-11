@@ -23,9 +23,10 @@ from catalog_write_lock import FileLockBusy
 from daily_order_rounds import allocation_basis, clear_allocation, publish_allocation
 from runtime_support import checkpoint, CommitProgress, Cancelled
 from export_progress import RowProgress
-from jst_order_guards import allocation_gate, guard_payment, guard_resign, saved_execution_reason
+from jst_order_guards import allocation_gate, guard_payment, guard_resign, replacement_gate, saved_execution_reason
 from jst_order_store import active, allocation_round, baseline, decode, digest, event, exists, get, locked, record_allocation_round, schema, state
 from sqlite_write import CommitBusy, is_busy
+from store_consumables import REASON as CONSUMABLE_REASON, current_codes, require_document
 from workbench_writer import connect as writer, transaction
 
 
@@ -128,7 +129,10 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
             if key in seen:
                 raise ValueError('重复选择同一店仓订单')
             seen.add(key); old = active(db, h)
-            blocker,previous_payment=(None,None) if replace_allocations else allocation_gate(db,h,old,correction)
+            if replace_allocations:
+                blocker,previous_payment=replacement_gate(db,h,old)
+            else:
+                blocker,previous_payment=allocation_gate(db,h,old,correction)
             if blocker:
                 skipped.append({'head': supplied, 'reason': blocker}); continue
             basis, rows, saved, signed_products = return_basis(db, h)
@@ -192,6 +196,7 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
             admission_sources={w:{'kind':'current_default' if w in maintained else 'explicit_stock_baseline',
                                   'revision':c['revision'],'bid':None if w in maintained else bases[w]['bid']}
                                for w,c in catalogs.items()}
+        consumables = current_codes(path) if orders and not material else frozenset()
         for i, o in enumerate(orders):
             checkpoint(cancel); wh=o['head']['warehouse']; b=bases[wh]
             evidence=None
@@ -206,6 +211,10 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
                         issue=allocation.status_issue(live) if live is not None else ''
                         if issue:entry['reasons'].append('当前仓资料：'+issue)
                 o['rows']=[{**r,'_admission_error':'；'.join(evidence['items'][r['sku']]['reasons'])} for r in o['rows']]
+            if not material:
+                restricted = consumables.union(o['head'].get('store_consumable_skus', ()))
+                o['rows'] = [{**r, '_admission_error': CONSUMABLE_REASON} if r['sku'] in restricted else r
+                             for r in o['rows']]
             wanted = {r['sku'] for r in o['rows'] if Decimal(r['base_quantity'])>0}
             overlap = {key:{s:v for s,v in values.items() if s in wanted} for key,values in cross[wh].items()}
             if overlap['uncertain']:
@@ -249,8 +258,21 @@ def validate_replacement(db,p):
         raise wr.Conflict('本仓单的分配已变化，请重新预览：'+head['number'])
 
 
+def validate_allocation_gate(db, plan, *, correction):
+    head = plan['head']
+    if plan.get('replace_allocations'):
+        blocker, previous_payment = replacement_gate(db, head, plan['old'])
+    else:
+        blocker, previous_payment = allocation_gate(db, head, plan['old'], correction)
+    if blocker:
+        raise wr.Conflict(blocker+'：'+head['number'])
+    if previous_payment != plan.get('previous_payment'):
+        raise wr.Conflict('付款依据已变化，请重新预览分配：'+head['number'])
+
+
 def validate_plan(db, p, catalog_revisions=None):
     h = p['head']
+    require_document(db, h, (r['sku'] for r in p['rows'] if Decimal(r['quantity']) > 0))
     if allocation_basis(db,h) != p.get('warehouse_allocation_basis'):
         raise wr.Conflict('仓单版本或资料格式已更新，请重新预览库存分配：'+h['number'])
     if p.get('batch_id'):
@@ -264,11 +286,7 @@ def validate_plan(db, p, catalog_revisions=None):
         if latest!=p['admission']['default_catalog_revisions']:raise wr.Conflict('仓资料标签依据已更新，请重新分配：'+h['number'])
     purchases.validate_head(db, h)
     validate_replacement(db,p)
-    if not p.get('replace_allocations'):
-        blocker,previous_payment=allocation_gate(db,h,p['old'],True)
-        if blocker:raise wr.Conflict(blocker+'：'+h['number'])
-        if previous_payment!=p.get('previous_payment'):
-            raise wr.Conflict('付款依据已变化，请重新预览分配：'+h['number'])
+    validate_allocation_gate(db,p,correction=True)
     if increases:=(p.get('manual_correction') or {}).get('material_increase'):
         from allocation_amendments import validate_material_claims
         validate_material_claims(db,h,p['old'],increases)

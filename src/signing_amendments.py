@@ -21,8 +21,11 @@ from admission import execution_evidence, snapshot
 from jst_allocation import number, status_issue
 from jst_order_guards import saved_execution_reason
 from platform_import_files import author
+from quantity_contract import default_outbound_step
 from runtime_support import CommitProgress, checkpoint
 from sqlite_write import begin
+from store_consumables import (REASON as CONSUMABLE_REASON, catalog_codes, current_codes,
+                               is_row as is_consumable, require_allowed)
 
 
 def _scope(db, head):
@@ -79,7 +82,7 @@ def _warehouse_rows(previous,warehouse,rows):
     return result
 
 
-def _apply(rows, changes, head, items, audit):
+def _apply(rows, changes, head, items, audit, restricted=()):
     current={row['E']:row for row in rows};differences=[];manual={};placeholders=[]
     for index,(sku,edit) in enumerate(changes.items()):
         before=current.get(sku)
@@ -90,6 +93,8 @@ def _apply(rows, changes, head, items, audit):
             differences.append({'sku':sku,'action':'delete','before':previous,'after':None})
             continue
         requested=Decimal(edit['quantity'])
+        if requested and (sku in restricted or before and is_consumable(before)):
+            raise ValueError(sku+' · '+CONSUMABLE_REASON)
         if before is None:
             item=items.get(sku)
             if not item:raise ValueError(sku+' 在本仓商品资料中不存在')
@@ -97,14 +102,14 @@ def _apply(rows, changes, head, items, audit):
             if not requested:raise ValueError('新增签发商品须有正数数量：'+sku)
             unit=str(item.get('商品单位') or '库存单位')
             price=number(item.get('基本售价'),'基本售价')
-            step=number(item.get('出库箱规') or 1,'箱规')
+            step=number(default_outbound_step(item.get('出库箱规')),'箱规')
             if not price or step<1 or step!=step.to_integral_value():
                 raise ValueError(sku+' 的基本售价或出库箱规待核')
             before={'B':head['store'],'C':item.get('分类'),'D':item.get('商品名称') or edit.get('name') or sku,
                     'E':sku,'G':unit,'S':item['商品状态'],'V':preissue.money_value(price),
                     'BD':int(step),'AU':head['warehouse'],
                     'AS':None,'BV':0,'_execution_qty':0,'_execution_amount':0,'_source':'资料匹配',
-                    '_meta':{'blocking':[]}}
+                    '_category':item.get('分类'),'_meta':{'blocking':[]}}
             placeholders.append(before)
         elif requested > Decimal(str(previous['base_quantity'] or 0)):
             if issue:=preissue.blocked(before):raise ValueError(sku+' '+issue)
@@ -128,13 +133,17 @@ def prepare(path,head,stage,expected,changes,operator,reason,evidence=None,progr
     warehouse=head['warehouse']
     repo=normal_orders.read_repository(path)
     catalogs=warehouse_catalog.Repository(Path(path).parent).catalogs()
+    restricted = catalog_codes(catalogs)
     with closing(wr.read_connection(path)) as db:
         db.execute('BEGIN')
         parent=_scope(db,head)
         if parent!=expected:raise wr.Conflict('原签发版本已变化，请重新读取')
         child=_source(db,repo,head)
         record=repo.get(head['day'],head['store'],parent)['payload'];result=record['result']
-        fixed,diff,edits,placeholders=_apply(child['result']['rows'],changes,head,catalogs.get(warehouse,{}).get('items',{}),audit)
+        fixed,diff,edits,placeholders=_apply(child['result']['rows'],changes,head,catalogs.get(warehouse,{}).get('items',{}),
+                                            audit,restricted)
+        require_allowed((r['E'] for r in fixed if sem.orderable(r)),
+                        restricted | {r['E'] for r in fixed if is_consumable(r)}, head['number'])
         if not diff:raise ValueError('本次没有签发数量变化')
         if warehouse not in execution.warehouses({'result':{'rows':fixed},'new_focus':record.get('new_focus')}):
             raise ValueError('整仓签发无可执行商品，请从订单维护结束该仓单')
@@ -182,6 +191,8 @@ def commit(path,plan,progress=lambda _:None,cancel=None):
         saved=db.execute('SELECT digest FROM normal_revisions WHERE oid=? AND revision=?',(oid,revision)).fetchone()
         if saved==(digest,):return {'revision':revision,'signed':True}
         if _scope(db,head)!=plan['parent']:raise wr.Conflict('原签发版本已变化，请重新核对')
+        require_allowed((row['E'] for row in record['result']['rows'] if archive_orders.warehouse(row)==warehouse
+                         and sem.orderable(row)),current_codes(path),head['number'])
         if approved and (snapshot(path,head['store'],db=db)!=approved['context'] or
                          approved['catalog_revisions']!=catalog_versions):
             raise wr.Conflict('商品准入或仓资料已更新，请重新核对')

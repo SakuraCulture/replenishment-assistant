@@ -3,6 +3,7 @@ from datetime import date, datetime, time
 import re
 
 from admission import tags
+from store_consumables import is_category
 
 FIRST_INBOUND = '首次入库时间'
 CREATED = '商品创建日期'
@@ -65,7 +66,7 @@ def exclusion(status, virtual_category, *, category=None):
         reasons.append(DISABLED)
     if any('淘汰' in tag for tag in tags(virtual_category)):
         reasons.append(RETIRED)
-    if str(category or '').strip() == '门店耗材':
+    if is_category(category):
         reasons.append(STORE_CONSUMABLES)
     return '，'.join(reasons)
 

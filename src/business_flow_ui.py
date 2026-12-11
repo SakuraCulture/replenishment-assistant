@@ -91,6 +91,12 @@ class HomeTasks(QFrame):
         self.unfinished_btn.setEnabled(False)
         self.batch_btn.setEnabled(False)
         v.addWidget(ResponsiveGrid([self.unfinished_btn, self.receipt_btn, self.batch_btn], 3, 190))
+        self.production_captions = {'allocation': '待库存分配', 'platform': '待平台处理', 'purchase': '待翱象采购'}
+        self.production_buttons = {key: button(caption, lambda checked=False, k=key: self.open_production(k))
+                                   for key, caption in self.production_captions.items()}
+        self.production_entries = ResponsiveGrid(list(self.production_buttons.values()), 3, 190)
+        self.production_entries.hide()
+        v.addWidget(self.production_entries)
         self.stop_btn.hide()
 
     def refresh_if_due(self):
@@ -99,6 +105,8 @@ class HomeTasks(QFrame):
 
     def invalidate(self):
         self.stale = True
+        if not self.busy:
+            QTimer.singleShot(0, self, self.refresh_if_due)
 
     def refresh(self):
         if self.host.closing or self.busy:
@@ -139,13 +147,19 @@ class HomeTasks(QFrame):
             b.setAccessibleName(f'{self.TITLES[key]} {count:,} 张仓单')
             b.setToolTip(f'{self.TITLES[key]} · {count:,} 张仓单 · {scope}。等待天数按原签发日计。')
             b.setEnabled(bool(count))
+        counts = data.get('production', {})
+        for key, control in self.production_buttons.items():
+            total = len(counts.get(key, ()))
+            control.setText(f'{self.production_captions[key]} {total} 张')
+            control.setEnabled(bool(total))
+        self.production_entries.setVisible(any(counts.values()))
         batch = data['latest_batch']
         self.unfinished_btn.setEnabled(bool(data['unfinished']))
         self.batch_btn.setEnabled(batch is not None)
         self.batch_btn.setToolTip(batch.get('label', '') if batch else '暂无未完成分配批次')
         self.note.setText(f"不限业务日期 · 共查 {data['total']:,} 张仓单 · 需重新核对与其他待办可能重叠")
         self.changed.emit()
-        if self.stale and self.isVisible():
+        if self.stale and not self.host.closing:
             QTimer.singleShot(0, self.refresh)
 
     def stop(self):
@@ -189,13 +203,18 @@ class HomeTasks(QFrame):
             self.open_orders('全部未完成 · 限定首页所列仓单', self.data['unfinished'])
             self.refresh()
 
+    def open_production(self, key):
+        heads = (self.data or {}).get('production', {}).get(key, ())
+        if heads:
+            self.host.fulfillment.open_handoff('payment' if key == 'purchase' else 'jst', heads)
+
     def open_group(self, key):
         if not self.data or not self.data['groups'][key]:
             return
         heads = self.data['groups'][key]
         desk = getattr(self.host, 'fulfillment', None)
         if desk is not None:
-            desk.open_home(None if key == 'attention' else key, heads)
+            desk.open_handoff(None if key == 'attention' else key, heads)
             return
         if key == 'attention':
             self.open_orders('需重新核对 · 限定首页所列仓单', heads)

@@ -1,11 +1,12 @@
 """A store/SKU inventory-position floor applied over the ordinary calculation."""
 from collections import Counter
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from decimal import Decimal, ROUND_CEILING
 
 import allocation
 import result_semantics as sem
 import product_stock_limits as stock_limits
 from preissue import exact_amount, money_value, quantity, scalar
+from product_strategy_identity import row_units, unit_label, unit_names
 from quantity_contract import packs
 from runtime_support import checkpoint
 
@@ -50,12 +51,11 @@ def bounded_float(value):
 def evaluate(row, entries, day, identity_problem=None):
     entries = [p for p in entries if p.get('minimum') is not None]
     minimum = max(p['minimum'] for p in entries)
-    selected = [p for p in entries if p['minimum'] == minimum]
-    unit = selected[0]['unit']
+    units = row_units(row) | unit_names(p.get('unit') for p in entries)
     model_target = sem.pre_round_target(row)
     cap = row.get('_product_limit')
     basis = {'day': day, 'warehouse': row.get('AU'), 'policies': entries,
-             'minimum': minimum, 'unit': unit, 'model_target': model_target,
+             'minimum': minimum, 'unit': unit_label(units), 'model_target': model_target,
              'effective_target': max(model_target, minimum) if model_target is not None else None,
              'model_demand': row.get('AQ') if sem.numeric(row.get('AQ')) else None,
              'qualification': row.get('_qualification_reason'), 'reason': '',
@@ -72,10 +72,9 @@ def evaluate(row, entries, day, identity_problem=None):
     position = dec(k) + dec(inbound)
     gap = max(Decimal(0), dec(minimum) - position)
     basis.update(position=bounded_float(position), floor_gap=bounded_float(gap))
-    supplied_unit = str(row.get('G') or row.get('_meta', {}).get('product_identity', {}).get('unit') or '').strip()
     reason = identity_problem or sem.exclusion_reason(row) or (cap or {}).get('problem')
-    if identity_problem or supplied_unit != unit or any(p['unit'] != unit for p in entries):
-        reason = reason or '库存单位与策略不一致或未留存，待核'
+    if identity_problem or len(units) > 1:
+        reason = reason or '库存单位与策略不一致，待核'
         basis.pop('position', None)
         basis.pop('floor_gap', None)
     if not reason and row.get('_source') != '资料匹配':
@@ -121,20 +120,9 @@ def evaluate(row, entries, day, identity_problem=None):
                  extra_theory=bounded_float(extra), extra_value=money_value(extra * price),
                  candidate_before=bounded_float(candidate), rounded_floor=bounded_float(rounded),
                  rounded_extra=bounded_float(max(Decimal(0),rounded-gap)) if wanted else 0,
-                 requested_extra=bounded_float(wanted), supply_limited=0, budget_limited=0,
+                 requested_extra=bounded_float(wanted), budget_limited=0,
                  budget_limited_value=0)
-    if not wanted:
-        return basis, Decimal(0)
-    available = row.get('_meta', {}).get('warehouse_available')
-    if not sem.numeric(available):
-        basis.update(reason='归属仓实际可用库存待核', supply_limited=bounded_float(wanted))
-        return basis, Decimal(0)
-    capacity = max(Decimal(0), ((dec(available) - candidate) / step).to_integral_value(rounding=ROUND_FLOOR)) * step
-    addition = min(wanted, capacity)
-    basis.update(warehouse_available=available, supply_limited=bounded_float(wanted-addition))
-    if addition < wanted:
-        basis['reason'] = '归属仓可用库存不足一箱' if not capacity else '归属仓实际可用库存不足'
-    return basis, addition
+    return basis, wanted
 
 
 def gap_info(row, final=None):
@@ -309,7 +297,7 @@ def evidence(row):
         return stock_limits.evidence(row)
     known = [(title, sem.fmt(info[key]), '元' if key in MONEY else info['unit'], '当时留存')
              for key, title in AUDIT_FIELDS if info.get(key) is not None]
-    reasons = [(f"{policy['name']} V{policy['revision']:03d}", sem.fmt(policy['minimum']), policy['unit'],
+    reasons = [(f"{policy['name']} V{policy['revision']:03d}", sem.fmt(policy['minimum']), policy.get('unit') or info['unit'],
                 f"{policy['id']} · {policy['start']} 至 {policy['end'] or '长期有效'} · {policy['reason']}")
                for policy in info['policies']]
     gap, why = gap_info(row)

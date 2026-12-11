@@ -223,6 +223,7 @@ class Picker(QWidget):
 class PolicyEditor(QDialog):
     STEPS = ('定目标', '选门店', '选商品', '配置执行', '核对发布')
     PRODUCT_PICKER = Picker
+    allow_warehouse_revision = False
 
     def __init__(self, parent, catalog, original=None):
         super().__init__(parent)
@@ -353,7 +354,8 @@ class PolicyEditor(QDialog):
         plan=self.import_mode()==plans.LINE_PLAN
         self.product_picker = self.PRODUCT_PICKER('商品', ('名称', '编码', '分类', '标签', *WAREHOUSES, '供货覆盖'))
         catalog = self.catalog
-        cats = sorted({str(a['分类']) for variants in catalog.products.values() for a in variants.values() if a.get('分类')})
+        cats = sorted({str(a['分类']) for sku, variants in catalog.products.items() if sku not in catalog.restricted
+                       for a in variants.values() if a.get('分类')})
         from admission import tags
         tag_names = sorted({tag for variants in catalog.products.values() for a in variants.values() for tag in tags(a.get('商品标签'))})
         filters = (
@@ -423,6 +425,8 @@ class PolicyEditor(QDialog):
         from jst_allocation import status_issue
         from admission import tags
         for sku, variants in self.catalog.products.items():
+            if sku in self.catalog.restricted:
+                continue
             count = sum(n for route, n in routes.items() if any(w in variants and not status_issue(variants[w]) for w in route))
             self.coverage[sku] = count
             group = list(variants.values())
@@ -567,7 +571,8 @@ class PolicyEditor(QDialog):
     def apply_import(self, rows, detail, source):
         mode=self.import_mode()
         daily=mode==plans.LINE_PLAN or self.combined.isChecked()
-        targets.import_review(rows, detail=detail, stores=self.catalog.stores, products=self.catalog.products)
+        targets.import_review(rows, detail=detail, stores=self.catalog.stores, products=self.catalog.products,
+                              restricted=self.catalog.restricted)
         comparisons = []
         compared = set()
         edited_rows={key:r for key,r,_ in self.review_rows} if detail and mode==plans.LINE_PLAN else {}
@@ -576,9 +581,11 @@ class PolicyEditor(QDialog):
                 try:
                     warehouse, item = self.catalog.supply(row['store'], row['sku'], row.get('warehouse'))
                     previous = self.details.get((row['store'], row['sku']), {})
-                    if 'id' in previous and warehouse != previous['warehouse']:
+                    if ('id' in previous and warehouse != previous['warehouse'] and
+                            not self.allow_warehouse_revision):
                         raise ValueError('本行已发布，须保留原供货仓')
-                    if mode==plans.LINE_PLAN and 'id' in previous and bool(previous['auto_warehouse'])!= (not row.get('warehouse')):
+                    if (mode==plans.LINE_PLAN and 'id' in previous and not self.allow_warehouse_revision
+                            and bool(previous['auto_warehouse']) != (not row.get('warehouse'))):
                         raise ValueError('已发布行须保留原供货方式。随日常的行请留空，指定仓的行请填原仓')
                     if not daily and item.get('商品单位') and item['商品单位'] != row['unit']:
                         raise ValueError('库存单位与供货仓档案不一致')
@@ -617,6 +624,8 @@ class PolicyEditor(QDialog):
                 clean = {k: v for k, v in row.items() if k not in ('conflict','duplicate','error')}
                 if 'id' in previous:
                     clean = {**previous, **clean}
+                    if self.allow_warehouse_revision:
+                        clean = self.catalog.target(dict(clean, warehouse=row.get('warehouse')), {}, daily=True)
                 self.line_edits.pop((key,mode), None)
                 clean['source_file'] = source
                 self.details[key] = clean

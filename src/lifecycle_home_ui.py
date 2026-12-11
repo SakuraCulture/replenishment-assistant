@@ -20,6 +20,7 @@ class LifecycleWidget(QWidget):
         self.reader = desk.reader if desk is not None else HistoryReader(host.work_repository.path,host.repository.folder/'lifecycle_index.sqlite3',self)
         self.needs_query = True
         self.initial_selection = False
+        self.strict_scope = False
         self.matched_keys = set()
         self.selection_refs = set()
         self.choice_epoch = 0
@@ -149,6 +150,7 @@ class LifecycleWidget(QWidget):
         self.set_dates(day or wr.today(), day or wr.today())
 
     def release_scope(self):
+        self.strict_scope = False
         self.fixed_scope = None
         self.checked.clear()
         self.initial_selection = False
@@ -207,11 +209,22 @@ class LifecycleWidget(QWidget):
             QMessageBox.information(self,'手动更正','请勾选一张仓单。')
             return
         from order_amendments_ui import open_editor
-        if open_editor(self,self.host,selected[0],self.stage):self.query(keep_page=True)
+        if receipt := open_editor(self,self.host,selected[0],self.stage):
+            self.imported(receipt)
 
-    def recover_operation(self):
+    def adjust_operations(self):
+        checked = list(self.checked.values())
+        focused = self.layout_bridge.head if self.desk is not None else None
+        if len(checked) > 1 or not (checked or focused):
+            QMessageBox.information(self, '调整运营需求', '请只选择当前环节的一张仓单。')
+            return
+        from order_amendments_ui import open_editor
+        open_editor(self, self.host, checked[0] if checked else focused, 'operations', on_saved=self.imported)
+
+    def recover_operation(self, *, heads=None):
         from lifecycle_recovery_ui import show
-        receipt = show(self,self.host,list(self.checked.values()) or self.fixed_scope,self.stage if self.stage!='jst' else None)
+        exact_scope = heads if heads is not None else list(self.checked.values()) or self.fixed_scope
+        receipt = show(self,self.host,exact_scope,self.stage if self.stage!='jst' else None)
         self.offer_payment_preview(receipt)
         self.query(keep_page=True)
 
@@ -225,9 +238,8 @@ class LifecycleWidget(QWidget):
         self.query()
     def import_stage(self,stage):
         from lifecycle_batch_ui import import_batch
-        receipt = import_batch(self,self.host,stage,scope=list(self.checked.values()) or self.fixed_scope)
-        if receipt:
-            self.imported(receipt)
+        import_batch(self,self.host,stage,scope=list(self.checked.values()) or self.fixed_scope,
+                     guided=self.desk is not None and stage in ('return', 'operations'),on_saved=self.imported)
     def review_payment(self):
         from jst_ui import payment
         heads=list(self.checked.values())
@@ -238,23 +250,41 @@ class LifecycleWidget(QWidget):
         self._review_platform_payment(list(self.checked.values()))
 
     def review_cancelled_payment(self):
+        from contextlib import closing
+        from jst_auto_order_store import read as original_record
+        from jst_auto_order_ui import open_background_orders
+        from jst_cancellation import read as cancelled_case
         from jst_cancellation_ui import review
+        from payment_evidence import same_head
         heads = list(self.checked.values())
         if len(heads) != 1:
-            QMessageBox.information(self,'选择原仓单','请勾选一张原单已取消的仓单核对付款。')
+            QMessageBox.information(self,'选择原仓单','请勾选一张原单或付款待重核的仓单。')
             return
-        if review(self,self.host,heads[0]):
+        head, = heads
+        try:
+            with closing(wr.read_connection(self.host.work_repository.path, timeout=.15)) as db:
+                db.execute('BEGIN')
+                case = cancelled_case(db, head)
+                if case and case.get('legacy'):
+                    original = original_record(db, case['online'])
+                    if not original or not same_head(head, original['payload']['head']):
+                        raise wr.Conflict('原任务身份需复核。请在单据历史按原线上单号查询。')
+        except Exception as error:
+            warn(self, error)
+            return
+        if case and case.get('legacy'):
+            open_background_orders(self, self.host, (case['online'],))
+            return
+        if review(self,self.host,head):
             self.query(keep_page=True)
 
     def _review_platform_payment(self,heads):
         from jst_fulfillment_jobs import originals_for_scope
-        from jst_fulfillment_ui import pull_and_review
+        from jst_fulfillment_ui import queue_payment_pull
         if not heads:QMessageBox.information(self,'选择付款核对范围','请勾选需要核对的原仓单。');return
         try:
             keys=originals_for_scope(self.host.work_repository.path,heads)
-            receipt = pull_and_review(self,self.host,keys)
-            if receipt:
-                self.imported(receipt)
+            queue_payment_pull(self,self.host,keys,on_saved=self.imported)
         except Exception as exc:warn(self,exc)
     def retry_generation(self):
         from business_ui import run
@@ -291,6 +321,15 @@ class LifecycleWidget(QWidget):
             self.host.home_tasks.invalidate()
         self.host.status.setText('所选生命周期单据已保存；原签发未改变。')
         if hasattr(self.host,'jst_generator'):self.host.jst_generator.start()
+        if receipt and self.desk is not None:
+            self.layout_bridge.set_handoff(receipt)
+            revisions = [item for item in receipt if item['stage'] == 'operations' and item['changed'] and item.get('head')]
+            if revisions and not self.host.closing:
+                from jst_ui import generate
+                heads = [item['head'] for item in revisions]
+                versions = tuple((item['head']['oid'], item['head']['warehouse'], item['version']) for item in revisions)
+                generate(self, self.host, heads, fresh=True, guided=True,
+                         on_receipt=self.desk.get_page('jst').allocation_saved, automatic_versions=versions)
         self.offer_payment_preview(receipt)
         self.query(keep_page=True)
 
@@ -301,7 +340,7 @@ class LifecycleWidget(QWidget):
         from aoxiang_workflow_ui import prepare_selected
         heads = payment_heads(receipt)
         if heads:
-            prepare_selected(self, self.host, heads, saved=True)
+            prepare_selected(self, self.host, heads, saved=True, guided=self.desk is not None)
     def jst_action(self,fn):
         heads=sorted(self.checked.values(),key=lambda h:h['list_position'])
         if not heads:QMessageBox.information(self,'请选择订单','请先勾选要操作的店仓订单。');return
@@ -325,9 +364,12 @@ class LifecycleWidget(QWidget):
     def dropEvent(self,event):
         from lifecycle_batch_ui import import_batch
         if self.stage=='jst':QMessageBox.information(self,'更新仓资料','先点“生成勾选聚水潭订单”，在分配窗口选择仓后拖入对应资料，避免混淆仓。');return
-        receipt = import_batch(self,self.host,self.stage,scope=list(self.checked.values()) or self.fixed_scope,
-                               paths=[u.toLocalFile() for u in event.mimeData().urls()])
-        if receipt:
+        paths = [u.toLocalFile() for u in event.mimeData().urls()]
+        scope = list(self.checked.values()) or self.fixed_scope
+        if self.desk is not None:
+            import_batch(self,self.host,self.stage,scope=scope,paths=paths,on_saved=self.imported,
+                         guided=self.stage in ('return','operations'))
+        elif receipt := import_batch(self,self.host,self.stage,scope=scope,paths=paths):
             self.imported(receipt)
         event.acceptProposedAction()
     def export_signed(self):
@@ -369,6 +411,13 @@ class LifecycleWidget(QWidget):
         self.order_compare_btn.setEnabled(False);self.store_compare_btn.setEnabled(False)
         request={'kind':'daily_batch','from':self.start.text().strip(),'to':self.end.text().strip(),'search':self.search.text().strip(),'status':'' if self.stage or self.status.currentIndex()==0 else self.status.currentText(),'stage_view':self.stage,'stage_filter':self.status.currentText() if self.stage else None,'scope':[[h['oid'],h['warehouse']] for h in self.fixed_scope] if self.fixed_scope is not None else None,'warehouse':'' if self.warehouse_filter.currentIndex()==0 else self.warehouse_filter.currentText(),'page':self.page,'explain_filters':True,'platform_tracking':True}
         request['order_kind']=self.order_kind.currentData()
+        from order_keys import execution_reference
+        if self.fixed_scope is not None:
+            refs = [execution_reference(h) for h in self.fixed_scope]
+            if self.strict_scope:
+                request['scope_refs'] = refs
+            if self.initial_selection:
+                request['initial_scope_refs'] = refs
         request['_reuse_tracking_query'] = reuse
         if self.generation_filter is not None:
             request['jst_generation']=self.generation_filter.currentData()
@@ -411,11 +460,7 @@ class LifecycleWidget(QWidget):
             self.matched_keys = {tuple(x) for x in data.get('matched_keys', ())}
             self.selection_refs = {tuple(x) for x in data.get('selection_refs', ())}
             if self.initial_selection:
-                from fulfillment_data import display_group
-                self.checked = {service.key(h): h for h in self.fixed_scope or ()
-                                if (h['oid'], h['warehouse'], h['revision'], h.get('digest'),
-                                    h.get('execution_epoch')) in self.selection_refs
-                                and display_group(h, self.stage, 'pending')}
+                self.checked = {service.key(h): h for h in data.get('initial_heads', ())}
                 self.initial_selection = False
         self.excluded_records=data.get('filter_explanation',{}).get('excluded',[])
         generation_excluded={(h['oid'],h['warehouse']) for h in self.excluded_records if 'jst_generation' in h['reason_codes']}
@@ -621,11 +666,14 @@ class LifecycleWidget(QWidget):
         if not self.stage:self.open_stage({'jst_generate':'jst','jst_payment':'payment'}.get(s,s),[head]);return
         if s in ('jst_generate','jst_payment'):
             from jst_ui import generate,payment
-            if s=='jst_generate':generate(self,self.host,[head])
+            if s=='jst_generate':generate(self,self.host,[head],on_receipt=lambda _:self.query(keep_page=True))
             else:self.offer_payment_preview(payment(self,self.host,head))
             self.query(keep_page=True);return
         shipment=head.get('shipment') or {}
         if s=='payment' and shipment.get('online') and head['health'].get('payment'):
+            if getattr(self.host,'production_tasks',None):
+                self._review_platform_payment([head])
+                return
             from business_ui import run
             from catalog_session_ui import manager
             from jst_fulfillment import run_order_payment
@@ -650,7 +698,9 @@ class LifecycleWidget(QWidget):
     def aoxiang_prepare(self,heads=None):
         from aoxiang_workflow_ui import prepare_selected
         selected=sorted(self.checked.values(),key=lambda h:h['list_position']) if heads is None else heads
-        prepare_selected(self,self.host,selected)
+        if heads is None and self.desk is not None:
+            selected = [h for h in selected if h['status'] in daily_batch.PURCHASE_STATUSES]
+        prepare_selected(self,self.host,selected, guided=self.desk is not None)
         self.query(keep_page=True)
 
     def aoxiang_receipts(self):

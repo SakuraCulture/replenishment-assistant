@@ -25,6 +25,18 @@ FIELDS = {
     'status': '经营状态',
     'opened': '开业日期',
 }
+WORKBOOK_FIELDS = FIELDS.copy()
+TARGETS = {'target': ('目标SKU', 'reference', '款'),
+           'funds_target': ('库存资金目标', 'funds_reference', '元'),
+           'stockout_target': ('目标缺货率', 'stockout_reference', '%'),
+           'turnover_target': ('目标周转天数', 'turnover_reference', '天')}
+TARGET_LABELS = {k: (FIELDS[k] if k in FIELDS else title) for k, (title, _, _) in TARGETS.items()}
+FIELDS.update(TARGET_LABELS)
+FIELDS['target_basis'] = '经营目标来源'
+TEMPLATE_FIELDS = {'name': '模板名称', 'store_type': '适用门店类型',
+                   'reference': '参考SKU数', 'funds_reference': '参考库存资金（元）',
+                   'stockout_reference': '参考缺货率（%）', 'turnover_reference': '参考周转天数',
+                   'notes': '模板说明', 'enabled': '启用状态'}
 REQUIRED = ('name', 'province', 'city', 'store_type', 'template', 'target', 'status')
 STATUSES = ('筹备中', '营业中', '暂停营业', '已闭店')
 SCHEMA = (
@@ -63,6 +75,38 @@ def quota(value):
     return int(result)
 
 
+def target_value(key, value):
+    if key == 'target':
+        return quota(value)
+    if value is None or value == '':
+        return None
+    title = TARGETS[key][0]
+    try:
+        result = Decimal(str(value).strip())
+    except InvalidOperation as exc:
+        raise ValueError(f'{title}须为非负数') from exc
+    limit = 100 if key == 'stockout_target' else Decimal('9999999999999.99')
+    if not result.is_finite() or result < 0 or result > limit:
+        raise ValueError(f'{title}须在 0 到 {limit} 之间')
+    if result != round(result, 2):
+        raise ValueError(f'{title}最多保留两位小数')
+    return format(result.normalize(), 'f') if result else '0'
+
+
+def target_origins(record):
+    return record.get('target_basis') or {}
+
+
+def template_adoption(snapshot, link, fields=TARGETS):
+    if not link:
+        raise ValueError('请先选择经营参考模板')
+    version = snapshot['template_versions'].get((link['id'], link['revision']))
+    if version is None or not snapshot['templates'].get(link['id'], {}).get('enabled'):
+        raise ValueError('请选择已启用的模板及有效版本')
+    values = {key: version.get(TARGETS[key][1]) for key in fields}
+    return {key: value for key, value in values.items() if value is not None}
+
+
 def open_date(value):
     value = text(value)
     if not value:
@@ -90,28 +134,31 @@ def _records(db, tables, table, key):
 
 def _plan_names(db, tables):
     result = {}
-    if 'replenishment_plans' in tables:
-        for raw, in db.execute('SELECT payload FROM replenishment_plans'):
-            plan = loads(raw)
-            for member in plan['stores']:
-                result.setdefault(member['code'], []).append((plan['name'], member['name']))
-    return result
+    plans = _records(db, tables, 'replenishment_plans', 'id')
+    for plan in plans.values():
+        for member in plan['stores']:
+            result.setdefault(member['code'], []).append((plan['name'], member['name']))
+    return result, plans
 
 
 def _pending(directory, profiles, configs, plans):
     result = []
-    for code in sorted((configs.keys() | plans.keys()) - directory.keys() - profiles.keys()):
+    for code in sorted((configs.keys() | plans.keys() | profiles.keys()) - directory.keys()):
         names = [name for _, name in plans.get(code, ()) if name]
+        if code in profiles:
+            names.append(profiles[code]['name'])
         if code in configs:
             names.append((configs[code] or {}).get('name', ''))
         result.append({'code': code, 'names': sorted({name for name in names if name}),
+                       'archived': code in profiles,
                        'configured': code in configs,
                        'plans': sorted({plan for plan, _ in plans.get(code, ())})})
     return result
 
 
 def template_reference(template):
-    return {key: template[key] for key in ('id', 'revision', 'name', 'reference', 'store_type')}
+    return {key: template.get(key) for key in ('id', 'revision', 'name', 'store_type',
+                                                   *(ref for _, ref, _ in TARGETS.values()))}
 
 
 def _value(key, value, snapshot, before):
@@ -129,8 +176,8 @@ def _value(key, value, snapshot, before):
         if version is None or not current or not current['enabled']:
             raise ValueError('模板或指定版本不可用')
         return template_reference(version)
-    if key == 'target':
-        return quota(value)
+    if key in TARGETS:
+        return target_value(key, value)
     if key == 'opened':
         return open_date(value)
     value = text(value)
@@ -158,15 +205,19 @@ def prepare(snapshot, edits, *, mode='edit'):
                 raise ValueError('请从目录外待核门店确认补档')
             if mode == 'initialize' and code not in snapshot['directory']:
                 raise ValueError('原目录编码已变化')
-            if mode == 'confirm' and code not in pending:
+            if mode == 'confirm' and (code not in pending or before):
                 raise ValueError('该门店已补档或待核来源已变化，请刷新')
             if not before and mode not in ('create', 'confirm') and code not in snapshot['directory']:
                 raise ValueError('请先在待核清单确认补档，或新增已有编码的门店')
-            initial = {'name': snapshot['directory'].get(code, ''),
-                       'template': None, 'target': None}
-            values = {key: (before[key] if before else initial.get(key, '')) for key in FIELDS}
+            initial = {'name': snapshot['directory'].get(code, ''), 'template': None,
+                       'target_basis': None, **dict.fromkeys(TARGETS)}
+            if not before:
+                for key in ('province', 'city', 'district'):
+                    initial[key] = snapshot.get('directory_items', {}).get(code, {}).get(key, '')
+            values = {key: (before.get(key, initial.get(key, '')) if before else initial.get(key, ''))
+                      for key in FIELDS}
             for key, val in edit['values'].items():
-                if key not in FIELDS:
+                if key not in FIELDS or key == 'target_basis':
                     raise ValueError(f'未知档案字段 {key}')
                 try:
                     values[key] = _value(key, val, snapshot, before)
@@ -174,8 +225,24 @@ def prepare(snapshot, edits, *, mode='edit'):
                     raise ValueError(f'{FIELDS[key]} · {exc}') from exc
             if not values['name']:
                 raise ValueError('门店名称不能为空')
-            different = {key: (before and before[key], val) for key, val in values.items()
-                         if not before or before[key] != val}
+            adoption = edit.get('adopt') or {}
+            origins = dict(target_origins(before or {}))
+            for key in TARGETS:
+                if key in adoption:
+                    link = adoption[key]
+                    adopted = template_adoption(snapshot, link, (key,))
+                    if key not in adopted or values[key] != adopted[key]:
+                        raise ValueError(f'{FIELDS[key]}与此次采用的模板版本不一致')
+                    template = snapshot['template_versions'][(link['id'], link['revision'])]
+                    origins[key] = {**link, 'name': template['name']}
+                elif not before or before.get(key) != values[key]:
+                    if values[key] is None:
+                        origins.pop(key, None)
+                    else:
+                        origins[key] = {'kind': 'Excel 导入' if edit.get('row') else '档案设置'}
+            values['target_basis'] = origins or None
+            different = {key: (before and before.get(key), val) for key, val in values.items()
+                         if not before or before.get(key) != val}
             if different:
                 changes.append({'code': code, 'row': edit.get('row'), 'before': before,
                                 'values': values, 'difference': different})
@@ -204,13 +271,14 @@ class Repository:
 
     def _snapshot(self, db):
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-        directory, error = {}, ''
+        directory, directory_items, directory_file, error = {}, {}, None, ''
         try:
             directory_file = aoxiang_directory.load_for_settings(self.path.parent)
             if directory_file:
-                directory = {item['code']: item['name'] for item in directory_file['items']}
+                directory_items = {item['code']: item for item in directory_file['items']}
+                directory = {code: item['name'] for code, item in directory_items.items()}
             else:
-                error = '请先在翱象连接与门店配置导入门店目录'
+                error = '尚无有效门店目录，可从「同步门店目录」导入。'
         except (ValueError, TypeError, OSError, KeyError) as exc:
             error = '门店目录待核 · ' + str(exc)
         profiles = _records(db, tables, 'store_profiles', 'code')
@@ -223,11 +291,12 @@ class Repository:
         if 'stores' in tables:
             configs = {code: decode_store_defaults(loads(data))
                        for code, data in db.execute('SELECT code,data FROM stores')}
-        plans = _plan_names(db, tables)
+        plans, plan_records = _plan_names(db, tables)
         pending = _pending(directory, profiles, configs, plans) if not error else []
-        return {'directory': directory, 'directory_error': error,
+        return {'directory': directory, 'directory_items': directory_items,
+                'directory_file': directory_file, 'directory_error': error,
                 'profiles': profiles, 'templates': templates, 'template_versions': versions,
-                'configs': configs, 'plans': plans, 'pending': pending}
+                'configs': configs, 'plans': plans, 'plan_records': plan_records, 'pending': pending}
 
 
     def initialize_plan(self):
@@ -269,6 +338,9 @@ class Repository:
         values = {'name': text(fields['name']), 'store_type': text(fields['store_type']),
                   'reference': quota(fields['reference']), 'notes': text(fields['notes']),
                   'enabled': fields['enabled']}
+        values.update({ref: target_value(key, fields.get(ref, (expected or {}).get(ref)))
+                       for key, (_, ref, _) in TARGETS.items()
+                       if key != 'target'})
         actor = text(operator)
         if not values['name'] or not values['store_type'] or values['reference'] is None or not actor:
             raise ValueError('请填写模板名称、适用门店类型、参考 SKU 数及维护人员')
@@ -284,7 +356,7 @@ class Repository:
             if any(t['name'].casefold() == values['name'].casefold() and tid != ident
                    for tid, t in current.items()):
                 raise ValueError('该模板名称已存在')
-            if expected and all(values[k] == expected[k] for k in values):
+            if expected and all(value == expected.get(key) for key, value in values.items()):
                 return expected
             revision = (expected or {}).get('revision', 0) + 1
             record = {**values, 'id': ident, 'revision': revision,
@@ -330,7 +402,7 @@ def select(profiles, filters):
             continue
         if query and query not in (row['code']+' '+row['name']).casefold():
             continue
-        amounts = {'target': row['target'], 'reference': template.get('reference')}
+        amounts = {'target': row['target'], 'reference': row.get('current_template', template).get('reference')}
         if any((lo is not None and (amounts[k] is None or amounts[k] < lo)) or
                (hi is not None and (amounts[k] is None or amounts[k] > hi))
                for k, (lo, hi) in bounds.items()):

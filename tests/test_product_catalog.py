@@ -50,7 +50,7 @@ class CatalogAcceptance(TestCase):
         missing = row('0004',name='待核用品',unit='',barcode='',price=None)
         missing.pop('商品标签')
         self.catalogs.save(archive(HB,row(),row('0002',name='纯净水',tags='',barcode='69880002'),missing))
-        self.catalogs.save(archive(SD,row(tags='主推,常备',price=4),row('0003',name='矿泉水',barcode='69880003',tags='非必卖',
+        self.catalogs.save(archive(SD,row(tags='主推,常备',price=4,基本售价=5.5),row('0003',name='矿泉水',barcode='69880003',tags='非必卖',
                                                                   分类='学习/办公用品', 一级类目='食品',二级类目='茶水')))
         self.cache = Cache(self.catalogs,self.path)
 
@@ -95,6 +95,7 @@ class CatalogAcceptance(TestCase):
         self.assertIn(SD,retained.errors)
         self.assertEqual(retained.meta[SD]['revision'],before['revision'])
         self.assertEqual(retained.products['0001'].sites[SD].price,4)
+        self.assertEqual(retained.products['0001'].sites[SD].sale_price.amount,5.5)
 
     def test_T11_T12_T13_T14_search_uses_exact_identity_and_warehouse_tag_semantics(self):
         catalog = self.cache.load(DAY)
@@ -111,8 +112,8 @@ class CatalogAcceptance(TestCase):
         hb, sd = (catalog.products['0001'].sites[wh] for wh in WAREHOUSES)
         self.assertTrue(hb.must_sell)
         self.assertFalse(sd.must_sell)
-        self.assertEqual(catalog.query(Query(price=(3.5,None),warehouse=HB)),[])
-        self.assertEqual(catalog.query(Query(price=(3.5,None),warehouse=SD)),['0001'])
+        self.assertEqual(catalog.query(Query(price=(5,None),warehouse=HB)),[])
+        self.assertEqual(catalog.query(Query(price=(5,None),warehouse=SD)),['0001'])
 
     def test_T16_T19_T20_T21_catalog_change_does_not_edit_saved_records(self):
         saved, = self.save([self.req()])
@@ -132,26 +133,36 @@ class CatalogAcceptance(TestCase):
         stopped, = self.save([{'id':saved['id'],'expected':1,'enabled':False}])
         self.assertFalse(stopped['enabled'])
 
-    def test_T17_T18_unknown_units_and_unit_changes_do_not_create_new_effective_quantities(self):
+    def test_T17_T18_missing_unit_allows_save_and_confirmed_change_still_requires_review(self):
         current, = self.save([self.req()])
-        first = self.cache.load(DAY)
-        invalid = self.repo.preview([{**self.req(sku='0004'),'unit':'件'}],STORES,first.validation(('0004',)),DAY)
-        self.assertIn('库存单位待核',invalid['notices'][0]['reason'])
+        unnamed, = self.save([{**self.req(sku='0004'),'maximum':48}])
+        self.assertEqual((unnamed['unit'], unnamed['minimum'], unnamed['maximum']), ('',24,48))
+        self.assertFalse(self.cache.load(DAY).products['0004'].issue_for(''))
+
+        self.catalogs.save(archive(HB,row(unit='—'),row('0004',unit='',barcode='')))
+        self.catalogs.save(archive(SD,row(unit='')))
+        confirmed, = self.save([{'id':current['id'],'expected':1,'minimum':18}])
+        self.assertEqual(confirmed['unit'], '瓶')
+        self.assertEqual(confirmed['unit_evidence'], current['unit_evidence'])
+
         self.catalogs.save(archive(HB,row(unit='箱'),row('0004',unit='',barcode='')))
         self.catalogs.save(archive(SD,row(unit='箱')))
         latest = self.cache.load(DAY)
         self.assertIn('从「瓶」变为「箱」',latest.products['0001'].issue_for('瓶'))
-        invalid = self.repo.preview([{'id':current['id'],'expected':1,'minimum':12}],STORES,
+        invalid = self.repo.preview([{'id':current['id'],'expected':2,'minimum':12}],STORES,
                                     latest.validation(('0001',)),DAY)
         self.assertIn('库存单位已变化',invalid['notices'][0]['reason'])
-        self.assertEqual(self.repo.list()[0]['unit'],'瓶')
+        self.assertEqual(self.repo.list(sku='0001'), [confirmed])
 
     def test_T23_exact_code_and_distinct_barcodes_do_not_merge_other_skus(self):
         self.catalogs.save(archive(SD,row(barcode='6923299'),row('X',barcode='69880002')))
         catalog = self.cache.load(DAY)
-        self.assertIn('条码不一致',catalog.products['0001'].identity_issue)
-        self.assertIn('多个商品编码',catalog.products['0002'].identity_issue)
-        self.assertIn('多个商品编码',catalog.products['X'].identity_issue)
+        self.assertIn('各仓条码不同', ' '.join(catalog.products['0001'].issues))
+        self.assertIn('多个商品编码', ' '.join(catalog.products['0002'].issues))
+        self.assertIn('多个商品编码', ' '.join(catalog.products['X'].issues))
+        self.assertFalse(any(v['issue'] for v in catalog.validation(('0001','0002','X')).values()))
+        saved = self.save([self.req(sku='0002'), self.req(sku='X')])
+        self.assertEqual({p['sku'] for p in saved}, {'0002','X'})
         self.assertEqual(set(catalog.query(Query(search='69880002',exact=True))),{'0002','X'})
         self.assertEqual(set(catalog.products['0001'].sites),set(WAREHOUSES))
 

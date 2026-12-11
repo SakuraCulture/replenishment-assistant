@@ -27,9 +27,10 @@ def open_export(widget,level):
     title='订单级生命周期对比' if level=='order' else '门店级生命周期对比'
     target,_=export_locations.save_file(widget,'保存'+title,title+'_'+datetime.now().strftime('%Y%m%d_%H%M%S')+'.xlsx','Excel (*.xlsx)')
     if not target:return
-    try:
+    def calculate(progress, cancel):
         if scope=='filtered':
-            heads=run(widget,service.all_heads,(host.work_repository.path,host.repository.folder/'lifecycle_index.sqlite3',request),'读取全部筛选订单')
+            heads=service.all_heads(host.work_repository.path,host.repository.folder/'lifecycle_index.sqlite3',
+                                    request,progress=progress,cancel=cancel)
             # Scope changed after the list query: do not silently export another count.
             if len(heads)!=count:raise ValueError('当前筛选订单数量已变化，请刷新后重新导出')
             fields={'from':'开始日期','to':'结束日期','search':'搜索内容','warehouse':'仓库','status':'订单进度','stage_view':'工作环节','stage_filter':'环节筛选','lock':'锁单状态'}
@@ -39,9 +40,31 @@ def open_export(widget,level):
                 from daily_batch import GENERATION_FILTERS
                 scope_text+='；聚水潭生成状态：'+GENERATION_FILTERS[request['jst_generation']]
         else:heads=selected;scope_text=f'勾选的{len(heads)}张订单（含跨页勾选）'
-        receipt=run(widget,service.export,(host.work_repository.path,heads,target,level,scope_text),'导出'+title)
+        return service.export(host.work_repository.path,heads,target,level,scope_text,progress=progress,cancel=cancel)
+
+    def summary(receipt):
+        return f"{receipt['stores']} 家门店、{receipt['orders']} 张店仓单。货值按签发价。"
+
+    if center := getattr(host,'production_tasks',None):
+        exported = {}
+
+        def view():
+            if not exported:
+                host.show_section(3)
+                return
+            from readable_ui import file_result_dialog
+            path=exported['path']
+            center.show_view(('comparison-export',path),
+                             lambda:file_result_dialog(host,[path],'对比报表已导出',summary(exported)))
+
+        return center.submit(calculate,(),title,scope=f'{count if scope=="filtered" else len(selected)} 张仓单',
+                             success=exported.update,route=view,resources=('files',),
+                             outcome=lambda receipt:('COMPLETE',summary(receipt)))
+
+    try:
+        receipt=run(widget,calculate,(),'导出'+title)
         from readable_ui import file_results
-        file_results(widget,[receipt['path']],'对比报表已导出',f"{receipt['stores']}家门店、{receipt['orders']}张店仓单；货值按签发价。")
+        file_results(widget,[receipt['path']],'对比报表已导出',summary(receipt))
         return receipt
     except Exception as exc:
         from runtime_support import Cancelled

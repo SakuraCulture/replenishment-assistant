@@ -4,13 +4,14 @@ from PySide6.QtWidgets import QDialog, QHBoxLayout, QMessageBox, QVBoxLayout, QW
 
 from business_ui import grid
 from configuration_actions import configuration_history, full_strategy, parameter_files
-from configuration_data import budget, effective, preset_caption, shown, store_context, strategy_summary
+from configuration_data import budget, cycle, effective, preset_caption, shown, source, strategy_summary
 from configuration_history_ui import EventPage
 from configuration_ui import Tabs, fit_dialog, heading
 from daily_desk import menu_button
 from parameter_maintenance import mapping_snapshot
-from store_profile_dialogs import as_text, history
-from store_profiles import FIELDS, missing
+from store_profile_dialogs import as_text, history, origin_caption
+from store_profiles import FIELDS, TARGETS, missing, target_origins
+from store_profile_query import schedule_label
 from ui_controls import button, label
 
 
@@ -24,14 +25,18 @@ class StoreDetail(QDialog):
         layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(8)
         self.profile = page.snapshot['profiles'][code]
-        heading(layout, self.profile['name'], (button('关闭', self.reject),))
+        actions = []
+        if self.profile['status'] == '筹备中':
+            actions.append(button('进入新店开业', lambda: self.leave(lambda: self.page.open_opening(self.code))))
+        actions.append(button('关闭', self.reject))
+        heading(layout, self.profile['name'], actions)
         self.identity = label('', 'muted')
         layout.addWidget(self.identity)
         self.tabs = Tabs(self, (
             ('经营档案', lambda: self.section('business')),
             ('供应关系', lambda: self.section('supply')),
-            ('补货策略', lambda: self.section('strategy')),
-            ('商品准入', lambda: self.section('admission')),
+            ('补货配置', lambda: self.section('strategy')),
+            ('商品经营与准入', lambda: self.section('admission')),
             ('履约资料', lambda: self.section('delivery')),
             ('变更历史', self.history_view),
         ))
@@ -48,6 +53,10 @@ class StoreDetail(QDialog):
             if isinstance(view, DetailSection):
                 view.refresh()
         self.tabs.entered()
+
+    def leave(self, action):
+        self.accept()
+        QTimer.singleShot(0, self.host, action)
 
     def edit(self, action, *, reload=True):
         try:
@@ -98,17 +107,23 @@ class DetailSection(QWidget):
             'supply': [('编辑主从仓与预算', lambda: edit_routes(self, self.host, [self.code],
                                                                detail.page.snapshot['configs']))],
             'strategy': [('编辑完整策略', lambda: full_strategy(self, self.host, self.code)),
-                         ('维护商品经营策略', self.product_strategies),
+                         ('定位补货策略中心', self.strategy_center),
+                         ('查看补货计划库', self.plans),
                          ('查看本次已采用', lambda: full_strategy(self, self.host, self.code,
                                                                    readonly=True, current_only=True))],
-            'admission': [('维护二类医疗资质', lambda: open_editor(self, self.host, self.code, section='qualification')),
+            'admission': [('维护商品经营策略', self.product_strategies),
+                          ('维护二类医疗资质', lambda: open_editor(self, self.host, self.code, section='qualification')),
                           ('查看及维护拒收', lambda: open_editor(self, self.host, self.code, section='refusals'))],
-            'delivery': [('配送资料维护', lambda: profiles(self, self.host, focus=(self.code, '山东仓'))),
+            'delivery': [('河北仓配送资料', lambda: profiles(self, self.host, focus=(self.code, '河北仓'))),
+                         ('山东仓配送资料', lambda: profiles(self, self.host, focus=(self.code, '山东仓'))),
                          ('店铺名称维护', lambda: open_names(self, self.host, focus=self.code))],
         }
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.table, self.model = grid(self, ('资料项', '当前记录', '来源'))
+        headers, widths = (('资料项', '当前模板参考', '门店实际目标或档案记录', '来源与状态'),
+                           (190, 145, 255, 260)) if kind == 'business' else (
+                               ('资料项', '当前记录', '来源'), (240, 360, 235))
+        self.table, self.model = grid(self, headers, preferred_widths=widths)
         self.table.setObjectName('storeDetail'+kind)
         table_header = self.table.horizontalHeader()
         table_header.setStretchLastSection(True)
@@ -122,7 +137,9 @@ class DetailSection(QWidget):
                 self, self.host, lambda: [self.code], detail.edit,
                 kinds={'store_routes', 'store_budget'}, exports=False)))
         for title, action in actions[kind]:
-            control = button(title, lambda checked=False, fn=action: self.detail.edit(fn), title == actions[kind][0][0])
+            leaves = title in ('查看补货计划库', '维护商品经营策略', '定位补货策略中心')
+            control = button(title, lambda checked=False, fn=action, close=leaves: self.detail.edit(fn, reload=not close),
+                             title == actions[kind][0][0])
             if title == '查看本次已采用':
                 control.setVisible(self.code in self.host.store_widgets)
             controls.addWidget(control)
@@ -146,10 +163,30 @@ class DetailSection(QWidget):
 
     def business(self):
         profile = self.detail.profile
-        rows = [(title, as_text(profile[key]), '门店档案') for key, title in FIELDS.items()]
-        rows += [('模板参考SKU数', shown((profile['template'] or {}).get('reference')), '引用的经营模板版本'),
-                 ('档案版本', f"V{profile['revision']:03d}", '门店档案'),
-                 ('最后维护', shown(profile['operator'])+' · '+shown(profile['saved']), '门店档案')]
+        snapshot = self.detail.page.snapshot
+        link = profile['template'] or {}
+        template = snapshot['templates'].get(link.get('id'), link)
+        origins = target_origins(profile)
+        rows = []
+        for key, (title, field, unit) in TARGETS.items():
+            value, reference = profile.get(key), template.get(field)
+            origin = origins.get(key)
+            state = (origin_caption(origin) if origin else
+                     '已维护 · 来源未记录' if value is not None else '目标待设置')
+            if value is not None and reference is not None and value != reference:
+                state += ' · 与当前参考不同'
+            rows.append((f'{title}（{unit}）', shown(reference), shown(value), state))
+        rows.append(('经营参考模板', as_text(template) if template else '未设置', as_text(link) if link else '未设置',
+                     '当前参考版本 / 档案引用版本'))
+        item = snapshot['directory_items'].get(self.code, {})
+        for key in ('name', 'province', 'city', 'district', 'store_type', 'status', 'opened'):
+            rows.append((FIELDS[key], '—', shown(profile[key]),
+                         f'翱象目录 · {item[key]}' if item.get(key) else '门店档案'))
+        rows += [('目录身份', '—', '目录内' if item else '目录外待核' if snapshot['directory'] else '待有效目录核对',
+                  '翱象门店目录'),
+                 ('待完善字段', '—', '、'.join(FIELDS[key] for key in missing(profile)) or '已完善', '门店档案'),
+                 ('档案版本', '—', f"V{profile['revision']:03d}", '门店档案'),
+                 ('最后维护', '—', shown(profile['operator']), shown(profile['saved']))]
         return rows
 
     def supply(self):
@@ -158,6 +195,17 @@ class DetailSection(QWidget):
         rows = [('默认主仓', shown(ui.get('primary')), '门店默认'),
                 ('默认从仓', ui.get('secondary') or '无从仓', '门店默认'),
                 ('默认补货预算', budget(ui), '门店默认')]
+        projection = self.detail.page.directory_rows[self.code]
+        rows.append(('供货方式', projection['supply_state'], '门店默认主从仓'))
+        schedule_error = self.detail.page.schedule_error
+        rows.append(('补货定时频次', '待核' if schedule_error else projection['frequency'],
+                     schedule_error or '已启用定时补货范围'))
+        if ui.get('primary'):
+            from store_defaults import fallback_preset
+            preset = self.record.get('preset') or fallback_preset()
+            active = effective(preset, mapping_snapshot(self.detail.page.repo.path))
+            rows.extend((wh+' · 备货 + 到货周期', cycle(active['config'], wh), source(preset))
+                        for wh in (ui.get('primary'), ui.get('secondary')) if wh)
         if current:
             rows.extend((('本次主仓', shown(current.get('primary')), '本次作业'),
                          ('本次从仓', current.get('secondary') or '无从仓', '本次作业'),
@@ -166,23 +214,48 @@ class DetailSection(QWidget):
 
     def product_strategies(self):
         from product_strategy_ui import open_for_store
-        self.detail.accept()
-        QTimer.singleShot(0, self.host, lambda: open_for_store(self.host, self.code))
+        self.detail.leave(lambda: open_for_store(self.host, self.code))
+
+    def plans(self):
+        from configuration_home import open_view
+
+        def locate():
+            open_view(self.host, 'plans', '补货计划')
+            page = self.host.configuration_scenes['plans'].tabs.views['补货计划']
+            page.focus_store(self.code)
+
+        self.detail.leave(locate)
+
+    def strategy_center(self):
+        from configuration_home import open_view
+
+        def locate():
+            open_view(self.host, 'parameters', '门店策略')
+            page = self.host.configuration_scenes['parameters'].tabs.views['门店策略']
+            page.clear_filters()
+            page.search.setText(self.code)
+            page.board.focus(self.code)
+
+        self.detail.leave(locate)
 
     def strategy(self):
-        from product_strategies import Repository, effective_rows
-        from work_repository import today
         from store_defaults import fallback_preset
         preset = self.record.get('preset') or fallback_preset()
-        result = [('参数方案', preset_caption(preset), '门店长期策略')]
-        active_day = today()
-        product_rules = Repository(self.detail.page.repo.path).list((self.code,), active_day)
-        pairs = effective_rows(product_rules, active_day)
-        result.append(('商品经营策略', f'{len(product_rules)} 条 · {len(pairs)} 款', active_day))
-        for _, sku, minimum, rules in pairs:
-            version = '、'.join(f"{p['name']} V{p['revision']:03d}" for p in rules)
-            unit = '／'.join(dict.fromkeys(p['unit'] for p in rules))
-            result.append((f"{rules[0]['product']}（{sku}）", f'最低持有 {minimum:g} {unit}', version))
+        page = self.detail.page
+        result = [('有效参数方案', preset_caption(preset), source(preset)),
+                  ('默认补货预算', budget(self.record.get('ui', {})), '门店默认')]
+        plans = [plan for plan in page.snapshot['plan_records'].values()
+                 if any(member['code'] == self.code for member in plan['stores'])]
+        result.extend(('关联补货计划', plan['name'], f"补货计划库 · V{plan['revision']:03d}") for plan in plans)
+        if not plans:
+            result.append(('关联补货计划', '未关联', '补货计划库'))
+        for name, ident, when, at in dict.fromkeys(page.schedules.get(self.code, ())):
+            plan = page.snapshot['plan_records'].get(ident, {})
+            result.append(('定时执行 · ' + schedule_label(when, at), name,
+                           plan.get('name', '依据定时任务留存范围')))
+        if not page.schedules.get(self.code):
+            result.append(('定时执行频次', '待核' if page.schedule_error else '未设置',
+                           page.schedule_error or '已启用定时补货范围'))
         try:
             active = effective(preset, mapping_snapshot(self.detail.page.repo.path))
             result.extend((field, value, '门店长期策略') for field, value in strategy_summary(active['config']))
@@ -191,9 +264,18 @@ class DetailSection(QWidget):
         return result
 
     def admission(self):
+        from product_strategies import Repository, effective_rows, synopsis
+        from work_repository import today
+
         context = self.detail.page.context(self.code)
         record = context['qualification']
-        return [('二类医疗资质', context['qualification_state'], '门店准入'),
+        day = today()
+        rules = Repository(self.detail.page.repo.path).list((self.code,), day)
+        counts = synopsis({'items': {sku: policies for _, sku, _, policies in effective_rows(rules, day)}})
+        rows = [(title, f'{counts[key]} 款', '当日生效商品经营策略') for key, title in (
+            ('floor', '指定最低持有量'), ('ceiling', '指定最高持有量'), ('interval', '同时设置上下限'),
+            ('stop', '停止新增补货'), ('waiting', '策略待核'))]
+        return rows + [('二类医疗资质', context['qualification_state'], '门店准入'),
                 ('核验状态', record.get('state', '未登记'), '门店准入'),
                 ('核验人', shown(record.get('reviewer')), '门店准入'),
                 ('核验日期', shown(record.get('verified_on')), '门店准入'),

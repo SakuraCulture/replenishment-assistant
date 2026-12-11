@@ -21,6 +21,7 @@ def start_smoke(app, win, args):
         raise ValueError('首页验收目录与应用资料目录不一致')
     name = args[1]
     initial = time.monotonic()
+    app.setQuitOnLastWindowClosed(False)
     report = {'passed': False, 'synthetic': True, 'live_platform': False, **diagnostic(),
               'dpi': win.devicePixelRatioF(), 'checks': [], 'geometry': []}
 
@@ -88,8 +89,9 @@ def start_smoke(app, win, args):
         QTest.qWait(140)
         console.verticalScrollBar().setValue(0)
         QTest.qWait(20)
-        require(all(card.rect().contains(text.geometry()) for card in win.home_tasks.buttons.values()
-                    for text in card.findChildren(QLabel)), f'{label} 待办标题、数值和范围均在卡片内')
+        board = console.decisions
+        require(all(control.width() >= control.fontMetrics().horizontalAdvance(control.text())
+                    for control in board.filters.values()), f'{label} 业务待办四种状态完整显示')
         require(all(win.rect().contains(QRect(cell.mapTo(win, QPoint()), cell.size()))
                     for cell in win.browser_status.findChildren(QToolButton)),
                 f'{label} 底栏状态及修复入口均在窗口内')
@@ -107,7 +109,7 @@ def start_smoke(app, win, args):
                 f'{label} 侧栏名称宽度充足')
         report['geometry'].append({'mode': label, 'requested': [width,height] if width else 'maximized',
                                    'logical': [win.width(),win.height()], 'viewport': [view.width(),view.height()],
-                                   'navigation': win.navigation.width(), 'todo_columns': win.home_tasks.cards.columns,
+                                   'navigation': win.navigation.width(), 'todo_columns': len(board.filters),
                                    'vertical_scroll_limit': console.verticalScrollBar().maximum()})
         require(win.grab().save(str(out / (name + '-' + label + '.png'))), f'已截取 {label} 原生主窗口')
 
@@ -155,6 +157,28 @@ def start_smoke(app, win, args):
             require(any(r['title'] == '平台受理待核' for r in console.exceptions.rows[0]), '异常中心读取已有采购待核记录')
             require(win.history_reader.generation == 0, '打开首页无决策复查全量归档查询')
             capture('常规', 1366, 880)
+            console.readiness_btn.click()
+            from production_readiness import PARTIAL, READY
+            from production_readiness_ui import Readiness
+            readiness = win.findChild(Readiness)
+            wait(lambda: bool(readiness and readiness.rows) or bool(readiness and not readiness.busy))
+            states = {row.name: row.state for row in readiness.rows}
+            require(states and len(states) >= 14, f'生产就绪检查返回所需范围 · {readiness.summary.text()}')
+            require(states['本地业务库'] == READY and states['翱象'] == PARTIAL,
+                    '无在线会话时隔离的本地数据库仍可作业')
+            require(readiness.action.isVisible() and readiness.action.isEnabled(), '未就绪项可以定位现有修复入口')
+            if list(win.work_repository.path.parent.glob('workbench.before-*.sqlite3')):
+                require(states['已有备份'] == READY, '已找到账套升级备份且可以独立读取')
+            require(readiness.grab().save(str(out / (name + '-生产就绪检查.png'))), '已截取生产就绪检查原生窗口')
+            readiness.reject()
+            require(not readiness.isVisible(), '收起就绪检查后仍可继续作业')
+            names = [decision.title for decision in console.decisions.decisions.values()]
+            if names:
+                board = console.decisions
+                board.search.setText('验收无匹配待办')
+                require(not board.more.isVisible() and all(button.text().endswith(' 0') for button in board.filters.values()),
+                        '搜索只影响展示，各分类命中数随关键词变化')
+                board.search.clear()
             job_panel = console.jobs.parentWidget()
             more = console.jobs.more_button
             refresh_jobs = next(b for b in job_panel.findChildren(QPushButton) if b.text() == '重新检查后台')
@@ -169,7 +193,7 @@ def start_smoke(app, win, args):
                 require(more.isVisible() and more.y() < refresh_jobs.y() < console.jobs.y()
                         and more.x() == refresh_jobs.x() and more.width() == refresh_jobs.width(),
                         '全部记录与后台检查入口在任务列表上方等宽对齐')
-                require(bool(modal(more, '后台作业记录')), '查看全部打开原后台作业记录')
+                require(bool(modal(more, '后台作业中心')), '查看全部打开统一后台作业中心')
             console.ensureWidgetVisible(grid)
             QTest.qWait(20)
             require(job_panel.grab().save(str(out / (name + '-后台作业中心.png'))), '已截取后台作业中心')
@@ -311,10 +335,25 @@ def start_smoke(app, win, args):
             report['error'] = traceback.format_exc()
             win.grab().save(str(out / (name + '-failure.png')))
         finally:
-            (out / (name + '-report.json')).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+            def save_report():
+                (out / (name + '-report.json')).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+            save_report()
             win.job_dirty = False
             win._discard_close = True
+            from application_runtime import current
+            from application_exit import running_threads, retained_sessions
+            runtime = current()
+            deadline = time.monotonic() + 25
+            def drained():
+                busy = win.isVisible() or running_threads(runtime) or retained_sessions(runtime)
+                if busy and time.monotonic() < deadline:
+                    QTimer.singleShot(50, drained)
+                    return
+                if busy:
+                    report.update(passed=False, error='退出仍在等待后台作业安全结束')
+                    save_report()
+                app.exit(0 if report['passed'] else 1)
             win.close()
-            QTimer.singleShot(250, lambda: app.exit(0 if report['passed'] else 1))
+            QTimer.singleShot(0, drained)
 
     QTimer.singleShot(350, run)

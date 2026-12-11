@@ -55,7 +55,7 @@ def scope_text(task, when):
 def prerequisites(task):
     kind = task['kind']
     if kind == 'restock':
-        options = task['template']
+        options = task.get('template', {})
         from new_product_sources import STATIC
         checks = ['已核验的门店和仓账号']
         if options.get('catalog_source') == 'default':
@@ -208,7 +208,7 @@ class TaskSettings(QDialog):
             choose(selector, task['presets'].get(str(i), {}).get('id'))
             form.addRow('周'+char,selector)
             self.days.append(selector)
-        options = task['template']
+        options = task.get('template', {})
         self.workers = QSpinBox()
         self.workers.setRange(1,4)
         self.workers.setValue(options.get('workers',2))
@@ -256,8 +256,9 @@ class TaskSettings(QDialog):
             if not task['presets']:
                 self.message.setText('请至少为一天选择补货预案')
                 return
-            task['template'].update(workers=self.workers.value(),catalog_source=self.catalog_source.currentData(),
-                                    new_product_modes={wh:field.currentData() for wh,field in self.new_product.items() if field.currentData()})
+            task.setdefault('template', {}).update(
+                workers=self.workers.value(), catalog_source=self.catalog_source.currentData(),
+                new_product_modes={wh:field.currentData() for wh,field in self.new_product.items() if field.currentData()})
         else:
             mode = self.mode.currentData()
             selected = [field.text() for field in self.warehouses if field.isChecked()]

@@ -77,10 +77,10 @@ def configuration_for_new(client, progress, cancel=None):
     return client.request('configuration')
 
 
-def manifest(job, state_root, *, allow_empty=False):
+def manifest(job, state_root, *, allow_empty=False, allow_active=False, only=None):
     """Accept only complete validated files in the command's original order, even after interruption."""
     record, command = job.get('record'), job['command']
-    if not record or record['state'] in ACTIVE:
+    if not record or record['state'] in ACTIVE and not allow_active:
         raise ValueError('请等待完成或安全暂停，再采用已验收文件')
     if record.get('id') != job['id'] or record.get('request') != command:
         raise ValueError('作业回执关联不符')
@@ -97,6 +97,8 @@ def manifest(job, state_root, *, allow_empty=False):
             if allow_empty:
                 entry.update(error=entry['error'] or record.get('error'),task_id=item.get('task_id'))
             omitted.append(entry)
+            continue
+        if only is not None and code not in only:
             continue
         result = item['result']
         if (result['warehouse_code'] != code or result['run_id'] != item['run_id'] or
@@ -130,11 +132,11 @@ def freeze_manifest(value, folder):
     return str(target)
 
 
-def verify_loaded(value, loaded):
+def verify_loaded(value, loaded, *, extra_paths=()):
     hashes = loaded['intake']['hashes']
     reports = loaded['intake']['files']
     expected = [item['file'] for item in value['files']]
-    if [r['path'] for r in reports] != expected:
+    if [r['path'] for r in reports] != expected + list(extra_paths):
         raise ValueError('检查后的文件顺序变化，原工作区保留')
     for item, report in zip(value['files'], reports):
         if report['error'] or hashes.get(item['file']) != item['sha256']:

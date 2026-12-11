@@ -5,6 +5,7 @@ from decimal import Decimal, ROUND_FLOOR
 import result_semantics as sem
 from preissue import decimal, money_value, quantity, scalar
 from product_strategies import conflicted, has_bounds, range_for
+from product_strategy_identity import row_units, unit_label, unit_names
 from quantity_contract import packs
 from runtime_support import checkpoint
 
@@ -51,21 +52,18 @@ def stock_position(row):
     return decimal(row['K'],'当前可用库存') + decimal(row['L'],'有效在途库存')
 
 
-def warehouse_unit(row):
-    return str(row.get('G') or row.get('_meta',{}).get('product_identity',{}).get('unit') or '').strip()
-
-
 def facts(rows, rules, identity_issue=''):
     low, high = range_for(rules)
-    units = {p['unit'] for p in rules if has_bounds(p)}
-    unit = next(iter(units)) if len(units)==1 else ''
-    fact = {'lower':low,'upper':high,'unit':unit,'room':0,'position':None,
+    units = unit_names(p.get('unit') for p in rules if has_bounds(p))
+    for row in rows:
+        units.update(row_units(row))
+    fact = {'lower':low,'upper':high,'unit':unit_label(units),'room':0,'position':None,
             'problem':'','policies':rules}
     problem = identity_issue
     if conflicted(low,high):
         problem = '库存上下限冲突'
-    elif not unit or any(warehouse_unit(row)!=unit for row in rows):
-        problem = problem or '库存单位与策略不一致或未留存，待核'
+    elif len(units) > 1:
+        problem = problem or '库存单位与策略不一致，待核'
     elif any(row.get('_source')!='资料匹配' for row in rows):
         problem = problem or '库存上限对应的仓商品身份待核'
     try:
@@ -213,14 +211,17 @@ def exception_text(proof):
     return ' · '.join(parts)
 
 
-def validate(result, *, confirmed=False, cancel=None):
+def validate(result, *, confirmed=False, cancel=None, skip_unexecutable=False):
     """Verify actual store/SKU totals against the frozen rules before signing."""
+    from preissue import product_block
     for sku,rows,rules in scoped(result,cancel=cancel):
         checkpoint(cancel)
         cap = facts(rows,rules,result.get('product_holding_identity',{}).get(sku,''))
         total = ZERO
         positives = []
         for row in rows:
+            if skip_unexecutable and product_block(row):
+                continue
             amount = sem.order_quantity(row)
             if not sem.numeric(amount) or amount<=0:
                 continue
@@ -306,7 +307,7 @@ def evidence(row):
     cap = row.get('_product_limit')
     if not cap:
         return []
-    policies = [(p['name']+f" V{p.get('revision',0):03d}", sem.fmt(p['maximum']), p['unit'],
+    policies = [(p['name']+f" V{p.get('revision',0):03d}", sem.fmt(p['maximum']), p.get('unit') or cap['unit'],
                  f"{p['id']} · {p['start']} 至 {p.get('end') or '长期有效'} · {p['reason']}")
                 for p in cap['policies'] if p.get('maximum') is not None]
     values = [(title,sem.fmt(v),cap['unit'] if sem.numeric(v) else '', '当时留存')

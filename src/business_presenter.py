@@ -172,11 +172,14 @@ def quantity_stages(d,final_label='最终签发量'):
     floor = d.get('_product_holding')
     if floor and floor.get('requested_extra'):
         from product_holding import explain
+        legacy_supply = 'warehouse_available' in floor or floor.get('supply_limited', 0) > 0
+        carton_label = '指定策略经箱规与供货' if legacy_supply else '指定策略按箱规调整'
+        carton_note = ('原自动安排加上当时仓库存允许的策略增量。' if legacy_supply else
+                       '按箱规及门店库存上限确定增量，仓可用数在库存分配时核对。')
         stages[2:4] = [
             ('策略介入前候选', floor['candidate_before'], '已包含当时日常结果及原有业务规则'),
             ('策略介入前自动安排', floor.get('before_automatic'), '按原预算分配的数量'),
-            ('指定策略经箱规与供货', floor.get('supply_arrangement', floor.get('before_automatic')),
-             '原自动安排加上可由归属仓供应的增量。'+explain(d)),
+            (carton_label, floor.get('supply_arrangement', floor.get('before_automatic')), carton_note+explain(d)),
             ('商品策略预算后安排', floor.get('automatic'), '仅使用原安排后的可用预算'),
         ]
     if cap := d.get('_product_limit'):

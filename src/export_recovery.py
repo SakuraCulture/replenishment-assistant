@@ -22,7 +22,9 @@ def original(repo, head):
     from warehouse_orders import child_number
     from warehouse_execution import get_order
     order = get_order(repo,head,view='export')
-    if not order or any(order[k] != head[k] for k in ('oid', 'digest', 'revision')) or child_number(order['number'], head['warehouse']) != head['number']:
+    if (not order or any(order[k] != head[k] for k in ('oid', 'digest', 'revision'))
+            or child_number(order['number'], head['warehouse']) != head['number']
+            or head.get('snapshot_digest', order.get('snapshot_digest')) != order.get('snapshot_digest')):
         raise ValueError('原签发修订不存在或身份不一致；不能改用当前版本')
     with closing(repo.work.connect()) as db:
         archive_orders.require_active(db, head['oid'], head['warehouse'])

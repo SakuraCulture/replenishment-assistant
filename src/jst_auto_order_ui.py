@@ -1,9 +1,10 @@
 """Qt selection, confirmation and task results for 聚水潭 automatic orders."""
+from decimal import Decimal
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (QAbstractScrollArea, QComboBox, QDialog, QFileDialog, QFormLayout,
-    QHBoxLayout, QLineEdit, QMenu, QMessageBox, QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout)
+    QHBoxLayout, QLineEdit, QMenu, QMessageBox, QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout)
 
 from business_ui import grid, run
 from interaction_ui import confirm, review_rows
@@ -13,7 +14,7 @@ from jst_auto_order_store import RELEASED, STAGES, list_orders, save_profiles
 from jst_auto_order_template import CONTACT
 import jst_delivery_profiles as delivery
 import jst_delivery_profiles_xlsx as delivery_xlsx
-from jst_order_dialogs import confirm_import, failure_rows, show_job_details
+from jst_order_dialogs import failure_rows, show_job_details
 from runtime_support import Cancelled
 from table_readability import fit_window
 from ui_controls import button, label
@@ -213,11 +214,12 @@ def profiles(parent,host,heads=(), *, focus=None):
 
 
 class Orders(QDialog):
-    def __init__(self,parent,host,focus=(),failures=()):
+    def __init__(self,parent,host,focus=(),failures=(),*,guided=False):
         super().__init__(parent)
         self.path=host.work_repository.path
         self.host=host
         self.focus=list(focus)
+        self.guided = guided
         self.records=[]
         self.visible_count=0
         self.busy=False
@@ -273,7 +275,11 @@ class Orders(QDialog):
         toolbar.addWidget(self.more_btn)
         pane.addLayout(toolbar)
 
-        headers=('选择','门店','仓','补货单号','聚水潭店铺','款数','数量','分配金额','平台预览金额','线上单号','内部单号','下单状态','付款资料','处理提示')
+        self.authorization = label('', 'muted')
+        self.authorization.setWordWrap(True)
+        pane.addWidget(self.authorization)
+
+        headers=('选择','门店','仓','补货单号','聚水潭店铺','款数','数量','分配金额','平台预览金额','金额差额','线上单号','内部单号','下单状态','付款资料','处理提示')
         self.table=QTableWidget(0,len(headers))
         self.table.setHorizontalHeaderLabels(headers)
         self.table.setSortingEnabled(False)
@@ -282,8 +288,14 @@ class Orders(QDialog):
         self.table.setMinimumSize(0,0)
         self.table.setSizeAdjustPolicy(QAbstractScrollArea.SizeAdjustPolicy.AdjustIgnored)
         self.table.verticalHeader().setDefaultSectionSize(max(27,self.table.fontMetrics().height()+9))
-        for column,width in enumerate((49,153,67,188,148,61,63,94,108,218,113,143,139,330)):
+        for column,width in enumerate((50,147,64,177,110,54,68,99,106,91,188,105,135,125,290)):
             self.table.setColumnWidth(column,width)
+        header = self.table.horizontalHeader()
+        for visual, logical in enumerate((0,1,2,5,6,8,9,12,7,3,4,10,11,13,14)):
+            header.moveSection(header.visualIndex(logical), visual)
+        evidence_columns = (3,4,10,11,13,14)
+        for column in evidence_columns:
+            self.table.setColumnHidden(column, True)
         self.table.itemChanged.connect(self.controls)
         pane.addWidget(self.table,1)
 
@@ -294,11 +306,23 @@ class Orders(QDialog):
         summary.addWidget(self.note,1)
         self.details_btn=button('查看作业明细',self.show_details)
         summary.addWidget(self.details_btn)
+        evidence = button('平台标识及依据', lambda: None)
+        evidence.setCheckable(True)
+        def toggle_evidence(enabled):
+            for column in evidence_columns:
+                self.table.setColumnHidden(column, not enabled)
+        evidence.toggled.connect(toggle_evidence)
+        summary.addWidget(evidence)
         pane.addLayout(summary)
 
         self.buttons={'probe':self.more_action('核对平台账号和店铺',lambda:self.perform('probe'))}
         self.export=self.more_action('保存核对用 XLS',self.save_file)
         self.redo_btn=self.more_action('核对取消并重做',self.redo)
+        redo = QToolButton(self)
+        redo.setDefaultAction(self.redo_btn)
+        redo.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        redo.setToolTip('勾选一张原仓单，核实平台已取消后才能登记重做。')
+        summary.addWidget(redo)
         self.batch_redo_btn=self.more_action('批量登记重做',self.batch_redo)
         self.manual_btn=self.more_action('人工处理',self.open_manual)
         self.more_menu.addSeparator()
@@ -311,7 +335,7 @@ class Orders(QDialog):
         self.auto_allocation.toggled.connect(self.configure_allocation)
 
         footer=QHBoxLayout()
-        for action,title in (('preview','平台预览'),('submit','确认导入'),('recover','核对原单')):
+        for action,title in (('preview','更新平台预览'),('submit','确认提交平台订单'),('recover','核对原平台订单')):
             control=button(title,lambda checked=False,a=action:self.perform(a),action=='submit')
             self.buttons[action]=control
             footer.addWidget(control)
@@ -326,6 +350,22 @@ class Orders(QDialog):
         self.status_filter.currentIndexChanged.connect(self.filter_rows)
         self.set_job(f'{len(failures)} 张制表待处理' if failures else '暂无作业结果',failure_rows(failures))
         self.reload()
+        if guided:
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(0,self.preview_inherited)
+
+    def preview_inherited(self):
+        if not self.isVisible() or self.busy or not self.focus or self.host.closing:
+            return
+        rows = [r for r in self.selected() if r['online'] in self.focus]
+        uncertain = [r for r in rows if r['stage'] in ('IMPORT_UNKNOWN', 'AUDIT_UNKNOWN')]
+        fresh = [r for r in rows if r['stage'] == 'PREPARED']
+        if uncertain:
+            if getattr(self, 'parallel', False):
+                self.pending_inherited = tuple(r['online'] for r in fresh)
+            self.perform('recover', scoped=uncertain)
+        if fresh and self.isVisible() and not self.host.closing:
+            self.perform('preview', scoped=fresh)
 
     def more_action(self,title,callback):
         option=self.more_menu.addAction(title)
@@ -399,7 +439,7 @@ class Orders(QDialog):
             elif r['stage'] not in ('IMPORT_UNKNOWN','IMPORT_FAILED'):
                 reason = (state or {}).get('message') or reason
             values=(r['name'] or r['store'],r['warehouse'],r['number'],r['shop'],r['sku_count'],r['quantity'],
-                    r['amount'],r['preview_amount'],r['online'],r['internal'],r['stage_label'],
+                    r['amount'],r['preview_amount'],self.amount_delta(r),r['online'],r['internal'],r['stage_label'],
                     payment_label,reason)
             for j,value in enumerate(values,1):
                 cell=QTableWidgetItem(str(value if value is not None else '—'))
@@ -466,8 +506,32 @@ class Orders(QDialog):
         free=not self.busy and bool(rows)
         self.buttons['probe'].setEnabled(free and 'MANUAL_HANDOFF' not in stages and not any(r.get('historical') for r in rows))
         counts={action:len(self.eligible(rows,action)) for action in ('preview','submit','recover')}
+        primary = ('submit' if counts['submit'] else 'recover' if stages & {'IMPORT_UNKNOWN', 'AUDIT_UNKNOWN'}
+                   else 'preview' if counts['preview'] else 'recover')
+        for key in counts:
+            control = self.buttons[key]
+            name = 'primary' if key == primary else ''
+            if control.objectName() != name:
+                control.setObjectName(name)
+                control.style().unpolish(control)
+                control.style().polish(control)
         for action,count in counts.items():
             self.buttons[action].setEnabled(free and bool(count))
+        submit = self.eligible(rows, 'submit')
+        originals = sum(bool(r['internal']) for r in rows)
+        pending = len(rows) - len(submit) - originals
+        qty = sum((Decimal(str(r.get('quantity') or 0)) for r in submit), Decimal(0))
+        known = [(Decimal(str(r['preview_amount'])), delta) for r in submit
+                 if (delta := self.amount_delta(r)) is not None]
+        amount = sum((a for a, _ in known), Decimal(0))
+        delta = sum((d for _, d in known), Decimal(0))
+        partial = '（部分待核）' if len(known) < len(submit) else ''
+        execution = (f' · 数量 {qty:,f} · 平台金额 ¥{amount:,.2f} · 较分配差额 ¥{delta:+,.2f}{partial}'
+                     if submit else '')
+        self.authorization.setText(f'可提交 {len(submit)} 张 · 有原单 {originals} 张 · 其余待处理 {pending} 张' + execution)
+        self.buttons['submit'].setToolTip('确认后提交勾选范围中的就绪仓单。' if submit else
+                                           '请勾选有效预览。已有原单可直接核对，依据更新时需重做分配。')
+        self.buttons['recover'].setToolTip('沿原平台单号核对。请勾选已有原单或结果待核的仓单。')
         self.more_btn.setEnabled(not self.busy)
         hidden_checked=len(self.selected(visible_only=False))-len(rows)
         hint=f'显示 {self.visible_count}/{len(self.records)} 张 · 已勾选 {len(rows)} 张'
@@ -484,6 +548,15 @@ class Orders(QDialog):
         self.batch_redo_btn.setEnabled(free and len(rows)>1 and any(
             not r.get('historical') and r['stage']!='MANUAL_HANDOFF' for r in rows))
         self.manual_btn.setEnabled(free and len(rows)==1 and 'WITHDRAWN' not in stages)
+
+    @staticmethod
+    def amount_delta(row):
+        from decimal import InvalidOperation
+
+        try:
+            return Decimal(str(row['preview_amount'])) - Decimal(str(row['amount']))
+        except (InvalidOperation, TypeError):
+            return None
 
     def open_manual(self):
         rows=self.selected()
@@ -597,6 +670,10 @@ class Orders(QDialog):
     def pull_allocation(self):
         rows=self.selected()
         if self.busy or not rows:return
+        if getattr(self, 'parallel', False):
+            from jst_fulfillment_ui import queue_payment_pull
+            queue_payment_pull(self, self.host, tuple(row['online'] for row in rows))
+            return
         self.busy=True;self.controls()
         try:
             from jst_fulfillment_ui import pull_and_review
@@ -626,17 +703,27 @@ class Orders(QDialog):
             if target.suffix.lower()!='.xls':target=target.with_suffix('.xls')
             notify(self,lambda:run(self,service.export_file,(self.path,r['online'],target),'保存核对文件'))
 
-    def perform(self,action):
-        rows=self.eligible(self.selected(),action)
+    def recover_unknown(self, keys):
+        if self.busy or self.host.closing or not (self.isVisible() or getattr(self, 'parallel', False)):
+            return
+        rows = [row for row in self.records if row['online'] in keys
+                and row['stage'] in ('IMPORT_UNKNOWN', 'AUDIT_UNKNOWN')]
+        if rows:
+            self.perform('recover', scoped=rows)
+
+    def perform(self,action,*,scoped=None):
+        rows=self.eligible(self.selected() if scoped is None else scoped,action)
         if self.busy or not rows or not self.buttons[action].isEnabled():
             return
         approved={r['online']:r['sequence'] for r in rows}
-        if action=='submit' and not confirm_import(self,rows):
-            return
         from catalog_session_ui import manager
         owner=manager(self.host).session
         self.busy=True
         self.controls()
+        if getattr(self, 'parallel', False):
+            self.queue_action(action, rows, owner, approved)
+            return
+        result = None
         try:
             from jst_fulfillment import run_order_actions
             result=notify(self,lambda:run(self,run_order_actions,
@@ -648,10 +735,102 @@ class Orders(QDialog):
         finally:
             self.busy=False
             self.reload()
+        if self.guided and action=='submit' and result:
+            keys = {item['online'] for item in result if item['stage'] in ('IMPORT_UNKNOWN', 'AUDIT_UNKNOWN')}
+            if keys:
+                from PySide6.QtCore import QTimer
+                QTimer.singleShot(0, self, lambda: self.recover_unknown(keys))
+
+    def queue_action(self, action, rows, owner, approved):
+        from functools import partial
+        from PySide6.QtCore import QTimer
+        from jst_fulfillment import run_order_actions
+        center = self.host.production_tasks
+        keys = tuple(r['online'] for r in rows)
+        title = self.buttons[action].text()
+        unknown = set()
+
+        def ready(result):
+            changes = {r['replaces']: r['online'] for r in result if r.get('replaces')}
+            self.focus = [changes.get(key, key) for key in self.focus]
+            self.remember_job(action, result, rows)
+            if self.guided and action == 'submit':
+                unknown.update(r['online'] for r in result if r['stage'] in ('IMPORT_UNKNOWN','AUDIT_UNKNOWN'))
+
+        def failed(message):
+            self.set_job('作业遇到异常 · 可从原任务继续核对',
+                         [(r['warehouse'], r['number'], r['online'], '待核', str(message)) for r in rows])
+
+        def finished(_):
+            self.busy = False
+            if console := getattr(self.host, 'home_console', None):
+                console.read_metadata()
+            if self.host.closing or center.closing:
+                return
+            self.reload()
+            if unknown:
+                QTimer.singleShot(0, self, lambda: self.recover_unknown(unknown))
+                return
+            pending = getattr(self, 'pending_inherited', ())
+            self.pending_inherited = ()
+            if pending:
+                fresh = [r for r in self.records if r['online'] in pending and r['stage'] == 'PREPARED']
+                self.perform('preview', scoped=fresh)
+            if not self.busy and not self.isVisible():
+                self.reject()
+
+        def state(result):
+            good = sum(bool(r.get('ok')) for r in result)
+            remaining = len(keys) - good
+            followup = sum(bool(r.get('payment')) and r['payment'].get('state') == 'READY' for r in result)
+            status = 'PARTIAL' if good and remaining else 'REVIEW' if remaining or followup else 'COMPLETE'
+            return status, f'{good}/{len(keys)} 张仓单已核对 · {remaining} 张待核 · {followup} 张付款待确认'
+
+        item = center.submit(partial(run_order_actions, queued=True), (self.path, keys, owner, action, approved),
+                             title, scope=f'{len(keys)} 张仓单 · '+ '、'.join(dict.fromkeys(r['warehouse'] for r in rows)),
+                             route=lambda:open_background_orders(self.host, self.host, keys), success=ready,
+                             failed=failed, finished=finished, outcome=state)
+        if item is None:
+            self.busy = False
+            self.controls()
+
+    def reject(self):
+        if getattr(self, 'parallel', False) and self.busy:
+            self.hide()
+        else:
+            super().reject()
+
+    def closeEvent(self, event):
+        if getattr(self, 'parallel', False) and self.busy:
+            self.hide()
+            event.ignore()
+        else:
+            super().closeEvent(event)
 
 
-def open_orders(parent,host,focus=(),failures=()):
-    dialog=Orders(parent,host,focus,failures)
+def open_background_orders(parent, host, focus=(), failures=(), *, guided=False, on_redo=None, confirmation=False):
+    center = getattr(host, 'production_tasks', None)
+    if center is None:
+        targets = open_orders(parent, host, focus, failures, guided=guided)
+        if on_redo:
+            on_redo(targets)
+        return
+
+    def build():
+        dialog = Orders(host, host, focus, failures, guided=guided)
+        dialog.parallel = True
+        if confirmation:
+            dialog.setWindowTitle('聚水潭订单提交核对')
+        if on_redo:
+            dialog.finished.connect(lambda _:
+                on_redo(dialog.batch_redo_targets or ([dialog.redo_target] if dialog.redo_target else [])))
+        return dialog
+
+    return center.show_view(('jst-orders', tuple(focus)), build)
+
+
+def open_orders(parent,host,focus=(),failures=(),*,guided=False):
+    dialog=Orders(parent,host,focus,failures,guided=guided)
     try:
         dialog.exec()
         return dialog.batch_redo_targets or ([dialog.redo_target] if dialog.redo_target else [])

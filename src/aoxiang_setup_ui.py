@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, Q
                              QAbstractItemView, QCheckBox, QMessageBox, QProgressBar)
 from ui_controls import button, label
 from aoxiang_client import ProcessClient
-from aoxiang_directory import Directory, read_directory
+from aoxiang_directory import Directory, import_for_settings
 
 
 from aoxiang_ui_common import ComponentDialog, Call, component_root, show_modal
@@ -174,8 +174,7 @@ class SetupDialog(ComponentDialog):
         if not paths:
             return
         def operation(progress):
-            data = read_directory(paths[0], progress=progress)
-            return self.directory.save(data, progress=progress)
+            return import_for_settings(self.folder.parent, paths[0], progress=progress)
         self.run(operation, self.directory_loaded)
 
     def directory_loaded(self, data):

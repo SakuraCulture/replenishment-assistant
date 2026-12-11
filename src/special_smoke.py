@@ -65,11 +65,9 @@ class Drive:
         if not d.grab().save(str(f)):raise IOError(str(f))
         self.screen[title]=str(f)
     def desk(self,kind,enable=True):
-        before={id(w) for w in self.app.topLevelWidgets() if isinstance(w,Desk)}
-        self.press(self.win,sp.KINDS[kind])
-        matches=[w for w in self.app.topLevelWidgets() if isinstance(w,Desk) and w.isVisible() and w.kind==kind and id(w) not in before]
-        if not matches:raise ValueError('未打开业务工作台')
-        d=matches[-1]
+        d=Desk(self.win,kind,legacy_policy=kind=='policy' and self.legacy_policy)
+        d.show()
+        QTest.qWait(20)
         if enable and not d.on.isChecked():QTest.mouseClick(d.on,Qt.MouseButton.LeftButton)
         return d
     def modal(self,action,work,*,expect=None):
@@ -203,6 +201,7 @@ class Drive:
         assert Path(self.export).is_file(),d.status.text()
 
     def exercise(self,case):
+        self.legacy_policy=not case.startswith('workbench-policy')
         from aoxiang_ui_common import ComponentDialog
         from special_qa_platform import Platform
         controlled=Platform(self.root)
@@ -235,7 +234,6 @@ class Drive:
             if case.startswith('workbench-policy'):
                 from policy_workbench_smoke import exercise
                 return exercise(self,case)
-            stack.enter_context(patch('special_ui.Desk', side_effect=lambda host, kind:Desk(host,kind,legacy_policy=kind=='policy')))
             if case in ('opening','short','reopen'):return self.opening(case)
             if case.startswith('performance-'):return self.performance(int(case.split('-')[1]))
             if case.startswith('boundary-'):return self.boundary(int(case.split('-')[1]))

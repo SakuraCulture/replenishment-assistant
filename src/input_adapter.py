@@ -20,6 +20,7 @@ from openpyxl.utils import get_column_letter
 
 from model import VERSION, Rules, calculate, number, blank, turnover, sales_floor_eligible, FLOOR_RULE
 from table_records import table_records,require_headers
+from quantity_contract import BLANK_OUTBOUND_NOTE, default_outbound_step
 
 HERE = Path(__file__).resolve().parent
 
@@ -149,7 +150,7 @@ def prepare_records(sr,sinfo,pr,pinfo,config):
             unit=numeric(record.get(pf['outbound_unit']))
             if blank(unit):
                 if config['interface']['blank_outbound_unit']=='one':
-                    unit='/';notes.append('资料出库箱规空白，按已确认口径视为无约束')
+                    unit=default_outbound_step(unit);notes.append(BLANK_OUTBOUND_NOTE)
                 else:notes.append('出库箱规空白，待核；未使用标准装箱数量')
             d['O']=unit
             d['V']=numeric(record.get(pf['price']))
@@ -302,7 +303,7 @@ def write_workbook(path,results,report,config,all_headers):
              ['输入商品资料文件',report['products_path'],report['hashes_before']['products']],
              ['运行时间',report['run_time'],'使用所提供文件快照，不表示已刷新到实时库存或实时价格'],
              ['价格口径',config['product_fields']['price'],'对应原模型V；不使用商品资料采购价或导出门店采购价替代'],
-             ['空白出库箱规',config['interface']['blank_outbound_unit'],'one=按1件；pending=待核；标准装箱数量不参与出库倍数'],
+             ['空白出库箱规',config['interface']['blank_outbound_unit'],'空白默认按 1 个库存单位。标准装箱数量单独留存。'],
              ['销量口径','日销=14天日均；周销=近7天累计；月销=近30天累计','沿用原模型：14天累计=ROUND(日销×14,0)，三个窗口同截止时点'],
              ['资料未匹配','明确待补资料，不视为非中心仓或无箱规','需要补齐商品资料，或另外提供明确的非中心仓资料记录'],
              ['统计期限制','连续缺货天数只描述最后一次缺货','不等于完整上架历史；未引入新品上架日期或虚构试销期']]

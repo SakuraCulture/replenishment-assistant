@@ -49,8 +49,9 @@ def read(path, head, stage, progress=lambda _:None, cancel=None):
     checkpoint(cancel); head=lifecycle.full_head(path,head)
     with closing(wr.read_connection(path)) as db:
         db.execute('BEGIN')
-        old,*_,token=_scope(db,head)
+        old, _, stock, _, _, _, token = _scope(db, head)
         return {'token':token,'version':old['gid'],'saved':old['saved'],
+                'stock_basis': stock['bid'],
                 'rows':[{**r,'base_quantity':r['quantity']} for r in old['rows']]}
 
 
@@ -113,6 +114,12 @@ def prepare(path, head, stage, expected, changes, operator, reason, evidence=Non
                 rows[sku]=before or {'sku':sku,'name':edit.get('name')}
         if material and increase:validate_material_claims(db,head,gid,increase)
         b=stock['catalog'];exclude=(gid,)
+        if not material:
+            from store_consumables import catalog_codes, require_document
+            quantities = {sku: changes.get(sku, {}).get('quantity', row.get('quantity', '0'))
+                          for sku, row in rows.items()}
+            require_document(db, head, (sku for sku, qty in quantities.items() if Decimal(qty) > 0),
+                             catalog_codes(catalogs) | catalog_codes({warehouse: b}))
         cross=material_stock.cross_reservations(db,warehouse,stock,set(rows),material=material,batch_id=batch_id,exclude=exclude)
         held=batches.reservations(db,batch_id,warehouse,exclude) if batch_id else ({} if material else orders.reservations(db,warehouse,set(stock['included']),exclude))
         for sku, qty in cross['reserved'].items():

@@ -5,7 +5,7 @@ import sqlite3
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
-from aoxiang_payment_preflight import preflight_payment
+from aoxiang_payment_preflight import PaymentPreparationError, preflight_payment
 from runtime_support import checkpoint
 
 MAX_ORDERS = 256
@@ -46,14 +46,14 @@ def _batches(db, numbers, cancel):
         return {}
     matches = {}
     sql = """
-        SELECT w.id, i.value
+        SELECT w.id, json_extract(w.payload,'$.kind'), i.value
           FROM ax_workflows w, json_each(w.payload,'$.items') i
          WHERE json_extract(w.payload,'$.kind') IN ('prepare','upload')
            AND json_extract(w.payload,'$.successor') IS NULL
            AND json_extract(i.value,'$.key') IN (SELECT value FROM json_each(?))
          ORDER BY CASE json_extract(w.payload,'$.kind') WHEN 'upload' THEN 0 ELSE 1 END, w.rowid DESC
     """
-    for batch, raw in db.execute(sql, (numbers,)):
+    for batch, kind, raw in db.execute(sql, (numbers,)):
         checkpoint(cancel)
         item = json.loads(raw)
         if item.get('source_deleted') or item.get('ended_locally') or item.get('rebuild_to'):
@@ -63,7 +63,7 @@ def _batches(db, numbers, cancel):
         head = item.get('head') or item.get('basis') or {}
         purchase_id = (item.get('package') or {}).get('id') or (item.get('result') or {}).get('purchase_id')
         matches.setdefault(_scope(head), []).append({
-            'head': head, 'batch': batch, 'purchase_id': purchase_id,
+            'head': head, 'batch': batch, 'task_kind': kind, 'purchase_id': purchase_id,
             'order_id': ((item.get('result') or {}).get('binding') or {}).get('orderId')})
     return matches
 
@@ -135,6 +135,8 @@ def existing_tasks(path, folder, heads, *, db=None, cancel=None):
             'order_id': order_id,
             'batch': task['batch'] if task else None,
             'purchase_id': (record or task)['purchase_id'],
+            'task_kind': task['task_kind'] if task else None,
+            'purchase_state': record['state'] if record else None,
         }
     return result
 
@@ -155,6 +157,8 @@ def inspect_scope(path, folder, heads, progress=lambda _: None, cancel=None):
                     facts = preflight_payment(path, head, expected=head.get('preview_payment'),
                                               require_quantity=True, cancel=cancel, db=db)
                     state = {'state': 'ready', 'message': '可生成采购预览', 'payment': facts['payment']}
+                except PaymentPreparationError as exc:
+                    state = {'state': 'blocked', 'message': str(exc), 'code':exc.code}
                 except ValueError as exc:
                     state = {'state': 'blocked', 'message': str(exc)}
             result.append({'head': head, **state})

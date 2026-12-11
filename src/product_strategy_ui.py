@@ -1,21 +1,27 @@
 """Product strategy workspace, shared previews, and version history."""
+from collections import Counter
 from contextlib import ExitStack, closing
+from decimal import Decimal
+from functools import partial
 from sqlite3 import Error as SqliteError
 
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QDialog, QFileDialog, QLineEdit, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
+from app_defaults import WAREHOUSES
 from business_ui import grid, run
 from configuration_ui import Tabs, fit_dialog, heading
 from daily_desk import Brief, menu_button, row
 from fulfillment_widgets import Metrics
 from product_catalog_tasks import LatestRead, manager
 from product_catalog_ui import Pager, summary_row
+from product_catalog_price import BASIC_SALE_FIELD, Price, money, short_warehouse, valuation
 from product_strategy_all import AllStrategies
-from product_strategy_editor import SpecialEditor, special_requests, time_text
+from product_strategy_editor import SpecialEditor, time_text
+from product_strategy_identity import SKU_UNIT, unit_label, unit_name, unit_names
 from product_strategy_scope import ALL, PRODUCT, STORE, ScopeView
 from runtime_support import Cancelled, checkpoint
-from store_profiles import FIELDS, Repository as StoreRepository
+from store_profiles import Repository as StoreRepository
 from ui_controls import button, label
 from work_repository import Conflict, read_connection, today
 import product_strategies as policies
@@ -56,16 +62,9 @@ def readonly_rows(parent, title, headers, rows, note, widths):
 
 
 def roster(path):
+    from store_profile_query import roster as store_roster, schedule_scopes
     snapshot = StoreRepository(path).snapshot()
-    blank = dict.fromkeys(FIELDS, '')
-    blank.update(template=None,target=None)
-    stores = {code: {**blank,'name':name,'code':code} for code,name in snapshot['directory'].items()}
-    for code, p in snapshot['profiles'].items():
-        stores[code] = {**stores.get(code, blank), **p, 'code': code}
-    # Keep existing configured stores eligible for maintenance when the directory is incomplete.
-    for code, config in snapshot.get('configs', {}).items():
-        stores.setdefault(code, {**blank, 'name': config.get('name') or code, 'code':code})
-    return stores
+    return store_roster(snapshot, schedules=schedule_scopes(path, snapshot['plan_records']))
 
 
 def entry_label(entry):
@@ -79,7 +78,7 @@ def newest_names(entries):
 
 def effective_table(rows, stores):
     return [(stores.get(store, {}).get('name', store), store, sku, rules[0]['product'], *bounds,
-             rules[0]['unit'] if len({p['unit'] for p in rules}) == 1 else '单位待核', newest_names(rules))
+             unit_label(unit_names(p.get('unit') for p in rules)), newest_names(rules))
             for store, sku, bounds, rules in rows]
 
 
@@ -103,7 +102,9 @@ def open_for_store(host, code=None, *, new_scope=None):
 
 
 PREVIEW_HEADERS = ('门店','商品','操作','单位','原指定下限／上限','新指定下限／上限',
-                   '原有效区间','新有效区间','限制类型','实际生效期','重叠策略','经营原因','资料校验')
+                   '原有效区间','新有效区间','限制类型','实际生效期','重叠策略','经营原因','资料校验',
+                   '商品编码','基本售价','计价依据及版本','原目标货值','新目标货值','目标货值变化')
+PREVIEW_WIDTHS = (115,152,96,52,128,128,106,106,110,148,146,145,93,110,160,240,185,185,190)
 
 
 def nature_change(pair):
@@ -112,25 +113,95 @@ def nature_change(pair):
     return new if old==new else f'{old} → {new}'
 
 
-def preview_change_rows(changes, pairs, stores):
+def price_evidence(catalog,sku,warehouse=''):
+    item = catalog.products.get(sku) if catalog else None
+    if not item:
+        return ()
+    return tuple((wh,item.sites[wh].sale_price,catalog.meta[wh].get('revision','')) for wh in
+                 ((warehouse,) if warehouse else WAREHOUSES) if wh in item.sites)
+
+
+def target_difference(pair, evidence):
+    before = pair['before'],pair['upper_before']
+    after = pair['after'],pair['upper_after']
+    prices = evidence or (('',Price(label=BASIC_SALE_FIELD),''),)
+    captions = ([],[],[],[],[])
+    for w,price,revision in prices:
+        prefix = short_warehouse(w)+' ' if w else ''
+        captions[0].append(prefix+price.caption)
+        captions[1].append(prefix+price.source+(f' · {revision}' if revision else ''))
+        old,new = valuation(before,price),valuation(after,price)
+        captions[2].append(prefix+' ／ '.join(old))
+        captions[3].append(prefix+' ／ '.join(new))
+        delta = []
+        for left,right,old_text,new_text in zip(before,after,old,new):
+            if left==right:
+                delta.append('无变动')
+            elif left is None or right is None:
+                delta.append(f'{old_text} → {new_text}')
+            elif price.amount is None:
+                delta.append('暂不可计算')
+            else:
+                difference = (Decimal(str(right))-Decimal(str(left)))*price.amount
+                delta.append(('+' if difference>0 else '')+money(difference))
+        captions[4].append(prefix+' ／ '.join(delta))
+    return tuple(' · '.join(values) for values in captions)
+
+
+def preview_counts(proposal,catalog,context,cancel):
+    counts = Counter(unchanged=context.get('clear_absent',0))
+    bad_pairs = set()
+    for row in proposal['notices']:
+        pair = row['store'],row['sku']
+        bad_pairs.add(pair)
+        reason = row['reason']
+        key = 'conflict' if '上下限冲突' in reason else 'unit' if (
+            '库存单位' in reason or '商品身份' in reason) else 'error'
+        counts[key] += 1
+    changed_pairs = set()
+    for row in proposal['changes']:
+        values = row['values']
+        changed_pairs.add((values['store'],values['sku']))
+        counts['added' if row['before'] is None else 'updated'] += 1
+    counts['changed'] = len(changed_pairs-bad_pairs)
+    warehouses = context.get('warehouses',{})
+    for index,row in enumerate(proposal['pairs']):
+        if index%256==0:
+            checkpoint(cancel)
+        pair = row['store'],row['sku']
+        if pair not in changed_pairs and pair not in bad_pairs:
+            counts['unchanged'] += 1
+    for i,(store,sku) in enumerate({(r.get('store'),r.get('sku')) for r in proposal['requests'] if r.get('sku')}):
+        if i%256==0:
+            checkpoint(cancel)
+        prices = price_evidence(catalog,sku,warehouses.get((store,sku),''))
+        counts['price'] += int(not prices or any(price.amount is None for _,price,_ in prices))
+    return counts
+
+
+def preview_change_rows(changes, pairs, stores, catalog=None, warehouses=None):
     for change in changes:
         old,new = change['before'],change['values']
         pair = pairs[new['store'],new['sku']]
         operation = ('新增临时策略' if new['end'] and pair['existing'] else '新增') if old is None else (
             '调整版本' if old['enabled'] == new['enabled'] else '恢复' if new['enabled'] else '停用')
-        yield (stores.get(new['store'],{}).get('name',new['store']), new['product'], operation,new['unit'],
+        yield (stores.get(new['store'],{}).get('name',new['store']), new['product'], operation,unit_name(new.get('unit')) or SKU_UNIT,
                policies.range_text((old or {}).get('minimum'),(old or {}).get('maximum')),
                policies.range_text(new.get('minimum'),new.get('maximum')),
                policies.range_text(pair['before'],pair['upper_before']),
                policies.range_text(pair['after'],pair['upper_after']),
                nature_change(pair),time_text(new['start'],new['end']),
-               newest_names(pair['overlap']) or '—',new['reason'],'已通过' if new['enabled'] else '保留历史资料')
+               newest_names(pair['overlap']) or '—',new['reason'],'已通过' if new['enabled'] else '保留历史资料',
+               new['sku'],*target_difference(pair,price_evidence(catalog,new['sku'],
+                   (warehouses or {}).get((new['store'],new['sku']),''))))
 
 
 class Preview(QDialog):
-    def __init__(self, workspace, proposal, errors, actor, *, imported=False):
-        super().__init__(workspace)
+    def __init__(self, workspace, proposal, errors, actor, *, imported=False, parent=None,
+                 context=None, catalog=None, counts=None):
+        super().__init__(parent or workspace)
         self.workspace, self.proposal = workspace, proposal
+        self.context,self.catalog = context or {},catalog
         self.setWindowTitle('商品经营策略 · 配置差异预览')
         self.setObjectName('productStrategyPreview')
         self.errors = [*errors, *proposal['notices']]
@@ -144,10 +215,31 @@ class Preview(QDialog):
         layout.addWidget(metrics)
         note = f"{proposal['day']} · 同日下限取最大值 · 上限取最小值 · {sum(bool(p['overlap']) for p in pairs):,} 个有重叠的组合"
         layout.addWidget(Brief(note))
+        if context:
+            layout.addWidget(Brief(
+                f"已选 {context['stores']:,} 家 / {context['products']:,} 款 · 理论 {context['theoretical']:,} 组 · "
+                f"实际 {context['actual']:,} 组 · 不符合 {context['excluded']:,} · 实际仓或售价待核 {context['unresolved']:,}"
+                f" · 本次含选择外待改 {context['outside']:,} 组"))
+            layout.addWidget(Brief(
+                f"可变更 {counts['changed']:,} 组 · 新增 {counts['added']:,} · 修改 {counts['updated']:,} · "
+                f"无变化 {counts['unchanged']:,} · 冲突 {counts['conflict']:,} · 单位或商品待核 {counts['unit']:,}"
+                f" · 基本售价待核 {counts['price']:,} · 其他无法执行 {counts['error']:,}"))
+        layout.addWidget(Brief('调整前后均按当前分仓基本售价估算。最低和最高目标货值分别按该仓门店售价乘以目标数量。'))
         self.table, self.model = grid(self, PREVIEW_HEADERS)
         self.table.setObjectName('productStrategyDiffTable')
-        set_widths(self.table, (115,152,96,52,138,138,106,106,110,148,146,145,93))
+        set_widths(self.table, PREVIEW_WIDTHS)
+        self.table_views = menu_button('字段视图', (
+            ('配置差异', lambda:self.columns(range(14))),
+            ('基本售价与目标货值', lambda:self.columns((0,1,3,13,14,16,17,18))),
+            ('基本售价依据', lambda:self.columns((0,1,3,13,14,15))),
+            ('全部字段', lambda:self.columns(range(len(PREVIEW_HEADERS))))))
+        layout.addLayout(row(None,self.table_views))
+        self.columns(range(14))
         layout.addWidget(self.table, 1)
+        self.quote_detail = label('', 'consoleNote')
+        self.quote_detail.setWordWrap(True)
+        self.quote_detail.hide()
+        layout.addWidget(self.quote_detail)
         self.pages = Pager()
         self.pages.moved.connect(self.render)
         self.pages.total(len(changes))
@@ -185,14 +277,27 @@ class Preview(QDialog):
             layout.addWidget(Brief('保存后保留本次导入原件和原表行号。'))
         fit_dialog(self, 1450, 720)
 
+    def columns(self, visible):
+        visible = set(visible)
+        self.quote_view = bool(visible.intersection((14,15,16,17,18)))
+        for column, width in enumerate(PREVIEW_WIDTHS):
+            self.table.setColumnHidden(column,column not in visible)
+            if column in visible and self.table.columnWidth(column)<width:
+                self.table.setColumnWidth(column,width)
+        if hasattr(self,'quote_detail'):
+            self.focus(self.table.currentIndex())
+
     def render(self):
         changes = self.proposal['changes']
         self.pages.total(len(changes))
         self.current_page = self.pages.subset(changes)
-        self.model.replace(preview_change_rows(self.current_page,self.pair_map,self.workspace.stores))
+        self.model.replace(preview_change_rows(self.current_page,self.pair_map,self.workspace.stores,
+                                              self.catalog,self.context.get('warehouses')))
 
     def focus(self, index, *_):
-        if 0<=index.row()<len(self.current_page):
+        valid = 0<=index.row()<len(self.current_page)
+        self.quote_detail.setVisible(valid and self.quote_view)
+        if valid:
             p = self.current_page[index.row()]['values']
             pair = self.pair_map[p['store'],p['sku']]
             timelines = ' · '.join(f'{day} {policies.range_text(*old)} → {policies.range_text(*new)}'
@@ -200,6 +305,11 @@ class Preview(QDialog):
             fields = (timelines or '有效区间无变化', '经营原因 '+p['reason'], '重叠 '+(newest_names(pair['overlap']) or '无'))
             self.detail.update_text(' · '.join(fields))
             self.detail.setToolTip('\n'.join(fields))
+            if self.quote_view:
+                warehouse = self.context.get('warehouses',{}).get((p['store'],p['sku']),'')
+                price,source,old,new,delta = target_difference(pair,price_evidence(self.catalog,p['sku'],warehouse))
+                self.quote_detail.setText(f'基本售价  {price}\n原目标货值  {old}\n新目标货值  {new}\n货值变化  {delta}')
+                self.quote_detail.setToolTip(source)
 
     def impact(self):
         from product_strategy_impact import preview
@@ -215,7 +325,7 @@ class Preview(QDialog):
         self.workspace.perform(show)
 
 
-def prepare_data(repo, cache, day, requests, stores, progress, cancel):
+def prepare_data(repo, cache, day, requests, stores, progress, cancel, *, context=None):
     checkpoint(cancel)
     old_by_id = {row['id']:row for row in repo.list(requests=requests)}
     product_ids = {r.get('sku') or old_by_id.get(r.get('id'), {}).get('sku') for r in requests}
@@ -223,10 +333,17 @@ def prepare_data(repo, cache, day, requests, stores, progress, cancel):
                            any(field in r and r[field] != old_by_id.get(r.get('id'), {}).get(field)
                                for field in ('minimum','maximum','name','reason','start','end'))
                            for r in requests)
-    catalog = cache.load(day,progress,cancel,include_originals=False) if requires_catalog else None
+    catalog = cache.load(day,progress,cancel,include_originals=context is not None) if requires_catalog else None
+    if context is not None:
+        # Read valuation evidence for stop-only previews without making it a prerequisite for stopping.
+        catalog = catalog or cache.load(day,progress,cancel,include_originals=True)
     products = catalog.validation(product_ids) if catalog else {}
     proposal = repo.preview(requests, stores, products, day)
-    return proposal, products, catalog.signatures if catalog else None
+    signatures = catalog.signatures if requires_catalog and catalog else None
+    baseline = proposal,products,signatures
+    if context is None:
+        return baseline
+    return (*baseline,catalog,preview_counts(proposal,catalog,context,cancel))
 
 
 def save_checked(repo,cache,proposal,stores,products,signatures,operator,source,progress,cancel):
@@ -298,26 +415,22 @@ class ProductStrategies(QWidget):
         for view in self.views.views.values():
             view.catalog(catalog)
 
-    def special(self, preselected=()):
-        dialog = SpecialEditor(self,preselected)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        mode = dialog.mode.currentData()
-        requests = run(self,special_requests,(dialog.stores,dialog.products,mode,dialog.values.get(mode,{}),
-                       dialog.defaults(),dialog.rules,dialog.reason.text().strip(),dialog.overlay),
-                       '读取本次明确选择的专项组合')
-        self.review(requests)
+    def special(self, preselected=(), products=(), initial='uniform'):
+        SpecialEditor(self,preselected,products,initial).exec()
 
-    def review(self, requests, *, source=None, errors=()):
+    def review(self, requests, *, source=None, errors=(), parent=None, context=None):
         stores = self.stores
-        proposal,products,signatures = run(self,prepare_data,(self.repo,self.manager.cache,self.day,requests,stores),
-                                           '核对指定商品库存上下限')
+        parent = parent or self
+        args = (self.repo,self.manager.cache,self.day,requests,stores)
+        proposal,products,signatures,catalog,counts = run(
+            parent,partial(prepare_data,context=context or {}),args,'核对指定商品库存上下限')
         actor = QSettings().value('productHoldingOperator','',str)
-        dialog = Preview(self,proposal,errors,actor,imported=bool(source))
+        dialog = Preview(self,proposal,errors,actor,imported=bool(source),parent=parent,
+                         context=context,catalog=catalog,counts=counts)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return False
         operator = dialog.actor.text().strip()
-        saved = run(self,save_checked,(self.repo,self.manager.cache,proposal,stores,products,signatures,operator,source),
+        saved = run(parent,save_checked,(self.repo,self.manager.cache,proposal,stores,products,signatures,operator,source),
                     '保存商品经营策略')
         if not saved:
             return False
@@ -368,7 +481,7 @@ class ProductStrategies(QWidget):
         dlg.setWindowTitle('商品经营策略 · 历史版本')
         layout = QVBoxLayout(dlg)
         headers = ('版本','操作','策略名称','下限','上限','库存单位','有效期','经营原因','维护人','时间','导入原件','单位依据')
-        table, _ = grid(dlg, headers, [(f"V{p['revision']:03d}",p['action'],p['name'],p.get('minimum'),p.get('maximum'),p['unit'],
+        table, _ = grid(dlg, headers, [(f"V{p['revision']:03d}",p['action'],p['name'],p.get('minimum'),p.get('maximum'),unit_name(p.get('unit')) or SKU_UNIT,
                         time_text(p['start'],p['end']),p['reason'],p['operator'],p['saved'],
                         p.get('source',{}).get('name','—'),str(p.get('unit_evidence') or '—')) for p in records])
         set_widths(table,(73,68,150,76,76,76,172,160,88,141,138,256))

@@ -1,5 +1,6 @@
 """Confirm the exact paid warehouse-order scope for an AX preview."""
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QTableWidget, QTableWidgetItem, QVBoxLayout
 
 from aoxiang_preview_scope import MAX_ORDERS, enqueue, inspect_scope
@@ -9,12 +10,13 @@ from ui_controls import button, label
 
 
 class PreviewScope(QDialog):
-    def __init__(self, parent, host, heads, *, saved=False):
+    def __init__(self, parent, host, heads, *, saved=False, guided=False):
         super().__init__(parent)
         self.host = host
         self.manager = host.aoxiang_workflows
         self.heads = list(heads)
         self.saved = saved
+        self.auto_prepare = saved and guided
         self.ready_heads = []
         self.busy = False
         self.created_job = None
@@ -50,6 +52,14 @@ class PreviewScope(QDialog):
         self.prepare_btn.setEnabled(False)
         self.reload_btn.setEnabled(False)
         self.busy = True
+        if center := getattr(self.host, 'production_tasks', None):
+            def done(_):
+                self.busy = False
+                self.reload_btn.setEnabled(True)
+            center.submit(inspect_scope, (self.host.work_repository.path, self.manager.store.folder, self.heads),
+                          '核对付款和原采购记录', scope=f'{len(self.heads)} 张仓单',
+                          success=self.show_rows, failed=self.note.setText, finished=done)
+            return
         try:
             store = self.manager.store
             rows = run(self, inspect_scope, (self.host.work_repository.path, store.folder, self.heads), '核对付款和原采购记录')
@@ -88,6 +98,14 @@ class PreviewScope(QDialog):
         self.note.setText(
             f'每批最多 {MAX_ORDERS} 张仓单，请从付款核对页缩小范围后分批处理。' if n > MAX_ORDERS
             else '生成采购预览后，核对数量和金额再确认上传。')
+        if self.auto_prepare:
+            self.auto_prepare = False
+            if 0 < n == len(rows) <= MAX_ORDERS:
+                QTimer.singleShot(0, self.prepare_ready)
+
+    def prepare_ready(self):
+        if self.isVisible() and self.prepare_btn.isEnabled():
+            self.prepare()
 
     def original(self, row):
         if self.busy or self.host.closing:
@@ -104,6 +122,20 @@ class PreviewScope(QDialog):
         self.busy = True
         self.prepare_btn.setEnabled(False)
         self.reload_btn.setEnabled(False)
+        if center := getattr(self.host, 'production_tasks', None):
+            from aoxiang_workflow_ui import submit_preview
+            heads = tuple(self.ready_heads)
+            try:
+                def complete(_):
+                    self.busy = False
+                    self.reload_btn.setEnabled(True)
+                submit_preview(self.host, heads, success=self.preview_registered, failed=self.note.setText, finished=complete)
+            except (OSError, ValueError) as exc:
+                self.busy = False
+                self.note.setText(str(exc))
+                self.reload_btn.setEnabled(True)
+                self.prepare_btn.setEnabled(True)
+            return
         try:
             self.manager.ensure_owner()
             self.created_job = run(self, enqueue, (self.manager.store, self.ready_heads), '按所选仓单准备采购预览')
@@ -119,3 +151,9 @@ class PreviewScope(QDialog):
     def reject(self):
         if not self.busy:
             super().reject()
+        elif getattr(self.host, 'production_tasks', None):
+            self.hide()
+
+    def preview_registered(self, value):
+        self.created_job = value
+        self.note.setText('已登记采购预览，可在后台作业中心查看。')

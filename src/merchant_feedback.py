@@ -127,12 +127,17 @@ def prepare(path,scanned,bindings,progress=lambda _:None,cancel=None):
                 order={**orders[0],'payload':{**orders[0]['payload'],'result':result},'warehouse_heads':warehouse_heads}
             else:order=repo.get(*row,revision,view='export')
         r=order['payload']['result'];eligible={d['E']:d for rows in signed_groups(r,order['payload'].get('new_focus')).values() for d in rows}
+        from store_consumables import current_codes, is_row as is_consumable, require_allowed
+        restricted = current_codes(path) | {sku for sku, row in eligible.items() if is_consumable(row)}
+        require_allowed((item['sku'] for item in items), restricted, number)
+        eligible = {sku: row for sku, row in eligible.items() if sku not in restricted}
         if any(i.get('identity_digest',order['digest'])!=order['digest'] for i in items):raise ValueError('隐藏页原签发摘要与存档不一致')
         with closing(connect(path)) as db:
             old=current(db,order['oid'],revision)
             from archive_orders import require_active
             for wh in dict.fromkeys(eligible[i['sku']].get('AU') for i in items if i['sku'] in eligible):require_active(db,order['oid'],wh)
-        values=dict(old['payload']['values']) if old else {};incoming={};warnings=[];duplicates=0
+        values={sku: qty for sku, qty in old['payload']['values'].items() if sku in eligible} if old else {}
+        incoming={};warnings=[];duplicates=0
         for item in items:
             sku=item['sku'];qty=item['quantity'];checkpoint(cancel)
             if sku not in eligible:raise ValueError(number+'：商品不在该修订的中心仓确认单中：'+sku)
@@ -172,6 +177,8 @@ def commit(path,plan,progress=lambda _:None,cancel=None):
         db.execute('CREATE TABLE IF NOT EXISTS source_files(sha TEXT PRIMARY KEY,name TEXT NOT NULL,saved TEXT NOT NULL,content BLOB NOT NULL)')
         for p in plan['plans']:
             h=p['head']
+            from store_consumables import require_document
+            require_document(db, h, p['payload']['values'])
             from archive_orders import require_active
             for wh in dict.fromkeys(item.get('warehouse') for item in p['payload']['incoming'].values()):require_active(db,h['oid'],wh)
             old=current(db,h['oid'],h['revision'])

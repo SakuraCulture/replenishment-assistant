@@ -170,7 +170,7 @@ def publish(repository, receipt, item, path, digest, method, cancel, *, temporar
     return str(path)
 
 
-def deliver(repository, descriptor, load_order, receipt, item, progress, cancel):
+def deliver(repository, descriptor, load_order, receipt, item, progress, cancel, *, restricted_skus=()):
     requested = Path(item['path'])
     item['requested_name'] = requested.name
     profile = item['output_profile']
@@ -226,7 +226,7 @@ def deliver(repository, descriptor, load_order, receipt, item, progress, cancel)
         progress('按原签发修订重建工作簿')
         order = load_order()
         normal_exports.export(order, temporary, cancel=cancel, progress=progress, warehouse=item['warehouse'],
-                              issued_protection=profile['issued_protection'])
+                              issued_protection=profile['issued_protection'], restricted_skus=restricted_skus)
         item['reason'] = '原件缺失、格式不同或摘要未匹配' if possible else '无符合条件的成功回执'
         return publish(repository, receipt, item, target, sha256(temporary), '按原修订重建',
                        cancel, temporary=temporary)

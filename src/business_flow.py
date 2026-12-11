@@ -15,6 +15,7 @@ def home_projection(records, batches):
     groups = {s: [] for s in ('return', 'operations', 'payment', 'receipt', 'attention')}
     signed = {}
     unfinished = []
+    production = {'allocation': [], 'platform': [], 'purchase': []}
     for row in records:
         if row.get('next'):
             unfinished.append(row)
@@ -26,10 +27,18 @@ def home_projection(records, batches):
             groups[stage].append(row)
         if needs_attention(row):
             groups['attention'].append(row)
+        tracking = row.get('platform_tracking') or {}
+        health = row.get('health') or {}
+        if row.get('status') in ('待建采购', '采购待核对'):
+            production['purchase'].append(row)
+        elif stage == 'payment' and not row.get('locked') and not tracking.get('jst_numbers') and not health.get('payment'):
+            demand = 'operations' if row.get('flow_version') == 2 else 'return'
+            if health.get(demand):
+                production['platform' if row.get('generation_current', bool(row.get('gid'))) else 'allocation'].append(row)
     active = next((b for b in batches if b['status'] in ('active', 'paused')
                    and sum(b['counts'].get(s, 0) for s in ('pending', 'failed'))), None)
     return {'groups': groups, 'latest_batch': active, 'total': len(records),
-            'signed': signed, 'unfinished': unfinished}
+            'signed': signed, 'unfinished': unfinished, 'production': production, 'heads': records}
 
 
 def read_home(path, cache, cancel=None, progress=lambda _: None):

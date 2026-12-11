@@ -120,6 +120,7 @@ class Console(QScrollArea):
         self.meta_updated = None
         self.last_value_change = None
         self._retire = False
+        self.metadata_reread = False
         self.setObjectName('supplyPlanConsole')
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setWidgetResizable(True)
@@ -141,9 +142,17 @@ class Console(QScrollArea):
         self.refresh_btn = button('刷新首页数据', self.refresh)
         self.refresh_btn.setAccessibleName('刷新首页数据和待办')
         self.resume_btn = button('继续已保存草稿', host.resume_today)
-        self.start_btn = button('开始日常补货', lambda: host.show_section(1), True)
-        actions = ResponsiveGrid([self.refresh_btn, self.resume_btn, self.start_btn], 3, 124)
+        self.start_btn = button('开始日常补货', self.open_daily, True)
+        from production_readiness_ui import open_readiness
+        self.readiness_btn = button('生产就绪检查', lambda: open_readiness(host))
+        actions = ResponsiveGrid([self.readiness_btn, self.refresh_btn, self.resume_btn, self.start_btn], 4, 114)
         layout.addWidget(ResponsiveGrid([title, actions], 2, 354, spacing=15))
+
+        from business_decision_ui import Board
+        self.decisions = Board(host, self.refresh)
+        layout.addWidget(self.decisions)
+        tasks.setParent(self)
+        tasks.hide()
 
         self.kpis = {}
         for key, title in (('signed', '今日已签发订单'), ('stores', '今日已签发门店'), ('amount', '今日签发货值'),
@@ -155,7 +164,6 @@ class Console(QScrollArea):
             box.addWidget(scope)
             self.kpis[key] = card, number, scope
         layout.addWidget(ResponsiveGrid([x[0] for x in self.kpis.values()], 6, 145))
-        layout.addWidget(tasks)
 
         timelines, timelines_layout = panel('计划执行日程')
         self.plans = Listing('计划执行日程', self.open_row, empty='正在读取已保存日程…')
@@ -194,6 +202,9 @@ class Console(QScrollArea):
         jobs, jobs_layout = panel('后台作业中心')
         self.active = label('正在读取作业状态…', 'consoleRowTitle')
         self.jobs = Listing('后台作业记录', self.open_row, limit=2, empty='暂无近期作业记录', more_in_header=True)
+        if getattr(host,'production_tasks',None):
+            self.jobs.more_button.clicked.disconnect()
+            self.jobs.more_button.clicked.connect(self.show_jobs)
         refresh_jobs = QPushButton('重新检查后台')
         refresh_jobs.setObjectName('consoleRowButton')
         refresh_jobs.setAutoDefault(False)
@@ -232,7 +243,18 @@ class Console(QScrollArea):
         self.ui_timer.start()
         runner.changed.connect(self.refresh_live)
         host.aoxiang_workflows.changed.connect(self.refresh_live)
+        host.production_tasks.decisions_changed.connect(self.refresh_decisions)
         self.render_kpis()
+
+    def open_daily(self):
+        host = self.host
+        host.show_section(1)
+        if host.worker:
+            return
+        if not host.input_dirty and any(s['state'] == '已完成' for s in host.states.values()):
+            host.navigate(3)
+        else:
+            host.navigate(0)
 
     def entered(self):
         self.tasks.refresh_if_due()
@@ -245,10 +267,12 @@ class Console(QScrollArea):
         if self.host.closing:
             return
         self.update_footer()
-        if self.isVisible():
+        self.refresh_decisions()
+        if self.isVisible() or getattr(getattr(self.host,'production_tasks',None),'window',None) and self.host.production_tasks.window.isVisible():
             if self.meta_updated is None or monotonic() - self.meta_updated >= 30:
                 self.read_metadata()
-            self.read_value()
+            if self.isVisible():
+                self.read_value()
             self.refresh_live()
 
     def refresh(self):
@@ -257,7 +281,10 @@ class Console(QScrollArea):
         self.refresh_live()
 
     def read_metadata(self):
-        if self._retire or self.host.closing or self.summary_reader:
+        if self._retire or self.host.closing:
+            return
+        if self.summary_reader:
+            self.metadata_reread = True
             return
         host = self.host
         folder, path, ax_path = host.repository.folder, host.work_repository.path, host.aoxiang_workflows.store.path
@@ -282,10 +309,19 @@ class Console(QScrollArea):
         self.summary_reader.deleteLater()
         self.summary_reader = None
         self.refresh_live()
+        if self.metadata_reread:
+            self.metadata_reread = False
+            self.read_metadata()
 
     def task_data_changed(self):
         self.read_value()
         self.refresh_live()
+
+    def refresh_decisions(self):
+        if self._retire or self.host.closing or not hasattr(self.host, 'fulfillment'):
+            return
+        from business_decision_ui import project
+        self.decisions.set_decisions(project(self), ready=self.tasks.data is not None and 'platform' in self.metadata)
 
     def read_value(self):
         day = self.host.job_day
@@ -443,12 +479,21 @@ class Console(QScrollArea):
         host = self.host
         if target == 'ax':
             host.aoxiang_workflows.open_queue(key)
+        elif target == 'ax_fetch':
+            from aoxiang_fetch_ui import open_fetch
+            open_fetch(host,original=key)
         elif target == 'timed':
             host.timed_workbench.open_schedules()
         elif target in ('timed_runs', 'report_runs'):
             if target == 'report_runs':
                 host.timed_workbench.selected_run = key
-            host.timed_workbench.open().tabs.setCurrentIndex(0 if target == 'report_runs' else 2)
+                host.timed_workbench.open().tabs.setCurrentIndex(0)
+            elif key:
+                host.scheduled.open_history()
+                if host.scheduled.dialog:
+                    host.scheduled.dialog.select_run(key)
+            else:
+                host.timed_workbench.open().tabs.setCurrentIndex(2)
         elif target == 'stockout':
             if key:
                 host.stockout_hub.selected_run = key
@@ -504,10 +549,19 @@ class Console(QScrollArea):
         ax_jobs = self.metadata.get('ax', ([], [], []))[1]
         queued = any(row['status'] in ('QUEUED', 'YIELDED') for row in ax_jobs)
         queued = queued or self.host.scheduled.queued_for_execution or self.host.stockout_hub.queued
+        center = getattr(self.host, 'production_tasks', None)
+        if center:
+            rows = [row for row in rows if row[0] != '手动补货']
+            rows.extend(item for item in center.items if item.state == 'RUNNING')
+            queued = queued or any(item.state in ('QUEUED','WAITING') for item in center.items)
         indicator.set_background(len(rows), bool(queued), self.metadata.get('ax') is not None and 'ax' not in self.errors,
                                  self.host.aoxiang_workflows.queue_error)
 
     def show_jobs(self):
+        center = getattr(self.host, 'production_tasks', None)
+        if center:
+            center.open()
+            return
         if self.host.sections.currentIndex() != 0:
             self.host.show_section(0)
         self.ensureWidgetVisible(self.active, 10, 35)
@@ -520,6 +574,14 @@ class Console(QScrollArea):
         self.show_monitors()
         self.update_footer()
         h = self.host
+        if h.worker:
+            daily_title = '返回本轮补货作业'
+        elif not h.input_dirty and any(row['state'] == '已完成' for row in h.states.values()):
+            daily_title = '继续审核本轮结果'
+        else:
+            daily_title = '开始日常补货'
+        self.start_btn.setText(daily_title)
+        self.start_btn.setAccessibleName(daily_title)
         current = self.running()
         ax_plans, ax_jobs, ax_exceptions = self.metadata.get('ax', ([], [], []))
         runner = h.jst_fulfillment_runner
@@ -539,11 +601,14 @@ class Console(QScrollArea):
             status = run['state']
             complete = sum(item.get('state') == 'READY' for item in run.get('stores', []))
             row = plan_row(run.get('updated', run.get('at', run.get('created'))), '定时补货', f"{complete}/{len(run.get('stores', []))} 家门店",
-                           'timed_runs', STATES.get(status, status), note=run.get('message', ''))
+                           'timed_runs', STATES.get(status, status), key=run['id'], note=run.get('message', ''))
             scheduled.append({**row, 'status': status})
-        history = [*ax_jobs, *scheduled, *self.metadata.get('reports', []), *self.metadata.get('stockout_runs', [])]
+        history = [*ax_jobs, *scheduled, *self.metadata.get('reports', []), *self.metadata.get('stockout_runs', []),
+                   *self.metadata.get('fetch',[])]
         history.sort(key=lambda row: (row['status'] not in ('RUNNING', 'QUEUED', 'WAITING', 'YIELDED'),
                                      -row['at'].timestamp() if row['at'] else 0))
+        if hasattr(h, 'production_tasks'):
+            h.production_tasks.set_history(history)
         queued = sum(row['status'] in ('QUEUED', 'WAITING', 'YIELDED') for row in history)
         if h.aoxiang_workflows.queue_error:
             text = '翱象队列需处理 · ' + h.aoxiang_workflows.queue_error
@@ -582,6 +647,7 @@ class Console(QScrollArea):
         self.payment_btn.setEnabled(bool(pending) and not runner.worker and not runner.stopping)
         self.exceptions.render(exceptions, '暂无已识别的待核事项' if ready and orders is not None and not self.errors
                                else '待核记录待读取')
+        self.refresh_decisions()
 
     def prepare_close(self):
         self._retire = True

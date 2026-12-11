@@ -89,9 +89,14 @@ class FulfillmentDesk(QWidget):
     def update_nav_counts(self, counts):
         for key in ('return', 'operations', 'payment', 'receipt'):
             self.nav[key].setText(f"{TITLES[key]}  {counts.get(key, 0)}")
-        self.nav['history'].setText(f"{TITLES['history']}  {counts.get('finished', 0)}")
-        for key in ('return', 'operations', 'payment', 'receipt', 'history'):
-            self.nav[key].setToolTip('按总览查询范围汇总')
+        self.update_history_count(counts.get('finished',0))
+        for key in ('return','operations','payment','receipt'):
+            self.nav[key].setToolTip('按业务日期、仓库、订单类型和搜索条件汇总')
+
+    def update_history_count(self, count):
+        control = self.nav['history']
+        control.setText(f"{TITLES['history']}  {count}" if count else TITLES['history'])
+        control.setToolTip('最近查询范围内已结束的仓单数' if count else '查看已结束的历史仓单')
 
     def scope_of(self, page):
         if page is self.pages.get('jst'):
@@ -117,7 +122,8 @@ class FulfillmentDesk(QWidget):
             page.order_kind.setCurrentIndex(page.order_kind.findData(kind))
             page.search.setText(search)
 
-    def switch(self, stage, *, source=None, heads=None, independent=False, batch_id=None, prepare_payment=False):
+    def switch(self, stage, *, source=None, heads=None, independent=False, batch_id=None,
+               prepare_payment=False, strict=False, allocate=False):
         if self.host.closing or stage not in STAGES:
             return
         old = self.current
@@ -144,7 +150,8 @@ class FulfillmentDesk(QWidget):
                 kinds = {h.get('kind', 'normal_model') for h in heads}
                 kind = kinds.pop() if len(kinds) == 1 else 'all'
             scope = ('', '', '全部仓', kind, '')
-        elif stage in (None, 'history') or stage == 'jst' and target.batch_id and source is None:
+        elif (stage in (None, 'history') or stage == 'jst' and target.batch_id and source is None
+              or getattr(target, 'strict_scope', False) and source is None and heads is None):
             scope = self.scope_of(target)
         else:
             scope = self.scope_of(source or old)
@@ -157,8 +164,13 @@ class FulfillmentDesk(QWidget):
             if heads is not None or independent or batch_id or changed:
                 target.batch_id = batch_id
                 target.scope = list(heads) if heads is not None else None
+                target.strict_scope = strict
                 target.scope_btn.setVisible(target.scope is not None)
                 target.auto_payment_scope = None
+                target.auto_allocate = allocate
+                if strict:
+                    with QSignalBlocker(target.desk_layout.orders):
+                        target.desk_layout.orders.setCurrentIndex(0)
                 target.day_changed()
                 if heads:
                     from jst_results import key
@@ -172,6 +184,7 @@ class FulfillmentDesk(QWidget):
 
         if heads is not None or independent:
             target.fixed_scope = list(heads) if heads is not None else None
+            target.strict_scope = strict
             with QSignalBlocker(target.status):
                 target.status.setCurrentIndex(target.layout_bridge.query_bar.default_status())
             target.layout_bridge.choose_group('all' if heads or stage is None else 'pending')
@@ -182,6 +195,13 @@ class FulfillmentDesk(QWidget):
             changed = True
         # Only use measurements from a request that is still on screen.
         target.query(keep_page=not changed, reuse=True)
+
+    def open_handoff(self, stage, heads, *, allocate=False):
+        if not heads:
+            return
+        self.host.tracking_tabs.setCurrentIndex(0)
+        self.switch(stage, heads=heads, independent=True, strict=True, allocate=allocate)
+        self.host.show_section(3)
 
     def open_home(self, stage, heads=None, *, batch_id=None, unfinished=False):
         self.host.tracking_tabs.setCurrentIndex(0)

@@ -75,17 +75,88 @@ class FilterUiTests(unittest.TestCase):
     tearDown=existing_ui.FinalUiTests.tearDown
     create=existing_ui.FinalUiTests.create
     wait_task=existing_ui.FinalUiTests.wait_task
+    def test_consumables_appear_in_one_read_only_group_and_never_in_bulk_scope(self):
+        from final_list_insights import GROUPS
+        from store_consumables import GROUP
+
+        ordinary = dict(row(), _category='日用', D='名称含门店耗材的销售商品')
+        material = dict(row('supply'), _category=' 门店耗材 ', D='封箱胶带')
+        self.host.results['S1'] = result([ordinary, material])
+        self.host.preissue_drafts['S1'] = {'edits': {'supply': {'quantity': 48, 'reason': '旧草稿'}}}
+        d = self.create()
+        d.check_visible(True)
+        d.selection_scope.setCurrentIndex(1)
+        self.assertEqual(d.model.checked, {('S1', 'a')})
+        self.assertEqual(d.model.edits, {'S1': {}})
+        self.assertEqual(d.model.group_counts['S1'][GROUP], 1)
+        self.assertEqual(d.model.base_groups[1], {GROUP})
+        for key in GROUPS.keys() - {GROUP}:
+            d.quick_list.select(key)
+            for i in range(d.proxy.rowCount()):
+                self.assertNotEqual(d.proxy.index(i, 3).data(), 'supply')
+        d.quick_list.select('all')
+        d.scope.setCurrentText('全部记录（含排除）')
+        self.assertEqual(d.proxy.rowCount(), 1)
+        d.set_business_filters({'categories':['门店耗材']})
+        self.assertEqual(d.proxy.rowCount(), 0)
+        d.quick_list.select(GROUP)
+        self.assertEqual(d.proxy.index(0, 3).data(), 'supply')
+        self.assertFalse(d.select_btn.isEnabled())
+        self.assertFalse(d.bulk_btn.isEnabled())
+        self.assertFalse(d.use_listing.isEnabled())
+        self.assertFalse(d.model.setData(d.model.index(1, 0), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole))
+        self.assertFalse(d.model.setData(d.model.index(1, 9), 24))
+        self.assertEqual(d.chosen(), [])
+        with self.assertRaisesRegex(ValueError, '门店耗材仅可通过物料单'):
+            plan(d.model, [1], 'add', 1, '经营判断')
     def test_combined_filter_keeps_hidden_checks_and_refreshes_held_after_edit(self):
         self.host.results['S1']=result([dict(row(),_category='饮料',I=10,J=30),dict(row('b',12,12,2),_category='食品',I=1,J=None)])
         d=self.create();d.check_visible(True)
         d.set_business_filters({'categories':['饮料'],'numbers':{'month':{'op':'ge','low':'30'}}})
-        self.assertEqual(d.proxy.rowCount(),1);self.assertEqual(d.chosen(),[0]);self.assertIn('筛选外1款',d.metrics.text())
+        self.assertEqual(d.proxy.rowCount(),1);self.assertEqual(d.chosen(),[0]);self.assertIn('筛选外 1 条',d.metrics.text())
         d.selection_scope.setCurrentIndex(1);self.assertEqual(d.chosen(),[0,1])
         d.selection_scope.setCurrentIndex(0)
         d.set_business_filters({'numbers':{'held':{'op':'le','low':'24'}}});self.assertEqual(d.proxy.rowCount(),2)
         d.model.reason='经营判断';d.model.setData(d.model.index(0,9),48);self.app.processEvents();self.app.processEvents()
         self.assertEqual(d.proxy.rowCount(),1)
         d.reset_filters();self.assertEqual(d.proxy.rowCount(),2);self.assertEqual(len(d.model.checked),2)
+    def test_inventory_quantity_shortage_filters_and_updates_after_adjustment(self):
+        from preissue_ui import INVENTORY_COLUMN
+
+        shortage = dict(row(), K=4, L=2, AP=35, AL=7)
+        met = dict(row('met'), K=4, L=2, AP=28, AL=2)
+        unknown = dict(row('unknown'), AP=None)
+        self.host.results['S1'] = result([shortage, met, unknown])
+        d = self.create()
+        d.quick_list.select('stock_shortage')
+        self.assertEqual(d.column_view.currentText(),'库存数量')
+        self.assertEqual([d.proxy.index(i,3).data() for i in range(d.proxy.rowCount())],['a'])
+        self.assertEqual(d.model.column_value(0, INVENTORY_COLUMN),42)
+        self.assertEqual(d.model.column_value(0, INVENTORY_COLUMN + 1),12)
+        d.quick_list.select('all')
+        d.set_business_filters({'numbers':{'stock_shortage':{'op':'ge','low':'10'}}})
+        self.assertEqual(d.proxy.rowCount(),1)
+        d.model.reason='补到目标库存'
+        self.assertTrue(d.model.setData(d.model.index(0,9),48))
+        self.app.processEvents()
+        self.assertEqual(d.proxy.rowCount(),0)
+        d.set_business_filters({'numbers':{'stock_shortage':{'op':'missing'}}})
+        self.assertEqual([d.proxy.index(i,3).data() for i in range(d.proxy.rowCount())],['unknown'])
+
+    def test_blocked_price_rows_hold_zero_while_healthy_batch_rows_still_change(self):
+        self.host.results['S1'] = result([row(), dict(row('unpriced',12,1,0), BD=None)])
+        d = self.create()
+        self.assertEqual(d.model.qty(1),0)
+        self.assertIsNone(d.model.column_value(1,27))
+        self.assertIn('本次签发量 0',d.model.risk_text(1))
+        self.assertFalse(d.model.setData(d.model.index(1,9),24))
+        clear = plan(d.model, [0,1], 'zero', 0, '本轮清零', allow_skips=True)
+        self.assertEqual(clear['rows'][1][4:8],[0,0,0,0])
+        self.assertEqual(clear['changed'],1)
+        self.assertEqual(clear['unknown_amount'],0)
+        raised = plan(d.model, [0,1], 'add', 1, '补足健康商品', allow_skips=True)
+        self.assertEqual(raised['edits']['S1']['a']['quantity'],48)
+        self.assertNotIn('unpriced',raised['edits']['S1'])
     def test_filter_dialog_validation_cancel_and_all_category_values(self):
         from final_list_filter_ui import FilterDialog
         d=FilterDialog([dict(row(),_category='饮料'),row()],{})

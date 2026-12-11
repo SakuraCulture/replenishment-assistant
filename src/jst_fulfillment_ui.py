@@ -98,3 +98,83 @@ def pull_and_review(parent, host, keys):
     ready.update(r['online'] for r in result if r['state'] == 'READY')
     pending = [key for key in dict.fromkeys(keys) if key in ready]
     return review(parent, host, pending) if pending else None
+
+
+def fetch_payment_scope(path, keys, owner, progress, cancel):
+    from jst_fulfillment_jobs import waiting_review
+    ready = set(waiting_review(path, include_paid=True))
+    missing = [key for key in keys if key not in ready]
+    rows = service.run_order_payment(path, missing, owner, progress, cancel, queued=True) if missing else []
+    ready.update(row['online'] for row in rows if row['state']=='READY')
+    selected = [key for key in keys if key in ready]
+    match = sum(row['state']=='MATCHES_PAYMENT' for row in rows)
+    blocked = [row for row in rows if row['state'] not in ('READY','MATCHES_PAYMENT')]
+    return {'ready': selected, 'matched': match, 'blocked': blocked,
+            'review': service.prepare_review(path, selected, progress=progress, cancel=cancel) if selected else None}
+
+
+def queue_payment_pull(parent, host, keys, *, on_saved=None):
+    center = getattr(host, 'production_tasks', None)
+    if center is None:
+        receipt = pull_and_review(parent, host, keys)
+        if receipt and on_saved:
+            on_saved(receipt)
+        return
+    from catalog_session_ui import manager
+    from interaction_ui import show_rows
+
+    selected = tuple(dict.fromkeys(keys))
+    if not selected:
+        raise ValueError('所选范围暂没有可核对的聚水潭原单，请查看订单依据')
+    path, original = host.work_repository.path, {}
+    owner = manager(host).session
+
+    def retry():
+        failed = tuple(row['online'] for row in original.get('blocked', ())) or selected
+        queue_payment_pull(host, host, failed, on_saved=on_saved)
+
+    def open_result():
+        rows = original.get('blocked', ())
+        if original.get('review'):
+            present_payment(host, original['review'], on_saved)
+        elif rows:
+            show_rows(host, '原单付款资料待核', ['原任务','处理提示'],
+                      [[row['online'],row.get('message','')] for row in rows])
+
+    def state(result):
+        ready, matched, blocked = len(result['ready']), result['matched'], len(result['blocked'])
+        summary = f'{ready} 单待确认付款 · {matched} 单沿用已确认事实 · {blocked} 单待核'
+        return ('PARTIAL' if (ready or matched) and blocked else 'REVIEW' if ready or blocked else 'COMPLETE', summary)
+
+    return center.submit(fetch_payment_scope, (path, selected, owner), '核对聚水潭原单付款资料',
+                         scope=f'{len(selected)} 张原仓单', route=open_result, recover=retry,
+                         outcome=state, success=original.update, key=('jst-payment-read', selected))
+
+
+def verify_and_commit(path, plan, guards, owner, progress, cancel):
+    from order_lifecycle import commit as save
+    if guards:
+        service.verify_order_before_commit(path, guards, owner, progress, cancel, queued=True)
+    return save(path, plan, progress=progress, cancel=cancel)
+
+
+def present_payment(host, prepared, on_saved):
+    from catalog_session_ui import manager
+    plan, overview = prepared
+    dialog = make_review(host, plan, overview)
+    try:
+        if not dialog.exec():
+            return
+    finally:
+        dialog.deleteLater()
+    guards = [guard for guard,row in zip(plan['jst_fulfillment'],overview) if row.get('native_order')]
+
+    def recover():
+        from lifecycle_recovery_ui import show
+        receipt = show(host, host, [row['head'] for row in overview], 'payment')
+        if receipt and on_saved:
+            on_saved(receipt)
+
+    host.production_tasks.submit(verify_and_commit, (host.work_repository.path, plan, guards, manager(host).session),
+                                 '核验并保存已确认付款', scope=f'{len(overview)} 张原仓单',
+                                 route=lambda:host.show_section(3), recover=recover, success=on_saved)

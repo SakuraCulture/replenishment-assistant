@@ -216,6 +216,30 @@ class Save(unittest.TestCase):
             self.assertEqual(db.execute('SELECT COUNT(*) FROM lifecycle_events').fetchone()[0],1)
             self.assertEqual(db.execute('SELECT COUNT(*) FROM jst_tasks').fetchone()[0],1)
 
+    def twin_returns(self, note='原备注'):
+        other = next(head for head in self.f.heads if head['warehouse'] == '山东仓')
+        return self.plan(items=[{'备注': note}, {'补货单号': other['number'], '供货仓': other['warehouse'],
+                                               '商品编码': '0002', '备注': '山东原备注'}])
+
+    def test_identical_whole_document_replay_keeps_each_warehouse_version(self):
+        plan = self.twin_returns()
+        lc.commit(self.f.path, plan)
+        replay = lc.commit(self.f.path, self.twin_returns())
+        self.assertEqual([(row['head']['warehouse'], row['version'], row['changed']) for row in replay],
+                         [('河北仓', 1, False), ('山东仓', 1, False)])
+
+    def test_single_warehouse_effective_revision_does_not_bump_other_version(self):
+        lc.commit(self.f.path, self.twin_returns())
+        lc.commit(self.f.path, self.plan('operations'))
+        result = lc.commit(self.f.path, self.twin_returns('河北实际修订'))
+        self.assertEqual([(row['head']['warehouse'], row['version'], row['changed']) for row in result],
+                         [('河北仓', 2, True), ('山东仓', 1, False)])
+        for head in self.f.heads:
+            versions = [v['version'] for v in lc.history(self.f.path, head, 'return')]
+            self.assertEqual(versions, [2, 1] if head['warehouse'] == '河北仓' else [1])
+        self.assertTrue(self.f.view()['present']['operations'])
+        self.assertFalse(self.f.view()['health']['operations'])
+
     def test_persistent_reader_remains_bounded_and_rolls_back_all(self):
         plan=self.plan();release,thread=self.hold_reader()
         try:
@@ -246,11 +270,12 @@ class Save(unittest.TestCase):
 
     def test_unknown_commit_outcome_never_replays(self):
         plan=self.plan();storage_chunks.backup_before_write(self.f.path);connect=sqlite3.connect;calls=[]
-        class AfterCommit(sqlite3.Connection):
+        from workbench_writer import Writer
+        class AfterCommit(Writer):
             def commit(db):
                 super(AfterCommit,db).commit();calls.append(1);raise sqlite3.OperationalError('database is locked')
         def connection(*a,**kw):
-            if kw.get('timeout')==.15:kw['factory']=AfterCommit
+            if kw.get('factory') is Writer and kw.get('timeout')==.15:kw['factory']=AfterCommit
             return connect(*a,**kw)
         with patch('sqlite3.connect',connection):
             with self.assertRaises(sqlite3.OperationalError):lc.commit(self.f.path,plan)
@@ -259,10 +284,11 @@ class Save(unittest.TestCase):
 
     def test_non_busy_commit_failure_never_replays(self):
         plan=self.plan();storage_chunks.backup_before_write(self.f.path);connect=sqlite3.connect;calls=[]
-        class IOErrorCommit(sqlite3.Connection):
+        from workbench_writer import Writer
+        class IOErrorCommit(Writer):
             def commit(db):calls.append(1);raise sqlite3.OperationalError('disk I/O error')
         def connection(*a,**kw):
-            if kw.get('timeout')==.15:kw['factory']=IOErrorCommit
+            if kw.get('factory') is Writer and kw.get('timeout')==.15:kw['factory']=IOErrorCommit
             return connect(*a,**kw)
         with patch('sqlite3.connect',connection):
             with self.assertRaisesRegex(sqlite3.OperationalError,'disk I/O'):lc.commit(self.f.path,plan)
@@ -270,11 +296,12 @@ class Save(unittest.TestCase):
 
     def test_failed_rollback_never_replays_unknown_attempt(self):
         plan=self.plan();storage_chunks.backup_before_write(self.f.path);connect=sqlite3.connect;calls=[]
-        class FailedRollback(sqlite3.Connection):
+        from workbench_writer import Writer
+        class FailedRollback(Writer):
             def commit(db):calls.append(1);raise sqlite3.OperationalError('database is locked')
             def rollback(db):raise sqlite3.OperationalError('rollback I/O error')
         def connection(*a,**kw):
-            if kw.get('timeout')==.15 and not kw.get('uri'):kw['factory']=FailedRollback
+            if kw.get('factory') is Writer and kw.get('timeout')==.15:kw['factory']=FailedRollback
             return connect(*a,**kw)
         with patch('sqlite3.connect',connection):
             with self.assertRaisesRegex(sqlite3.OperationalError,'rollback I/O'):lc.commit(self.f.path,plan)

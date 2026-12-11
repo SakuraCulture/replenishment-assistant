@@ -10,7 +10,7 @@ from purchase_io import number
 
 PAYMENT_REVIEW = '待人工核对：正式付款金额已更正，请对照原采购与现款后沿原采购保存实收。'
 PAYMENT_CHANGED = '原付款版本已变化，暂停沿用原采购关联'
-PAYMENT_SCOPE_REVIEW = '付款商品或数量已手动更正。原采购单和实收待办保留，请按实际收货单核对登记。'
+PAYMENT_SCOPE_REVIEW = '付款商品或数量已变化。原采购和已登记实收可继续查询，请在原采购核对差额及收货凭据。'
 
 
 def _payment_rows(document):

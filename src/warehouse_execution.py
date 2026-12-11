@@ -98,6 +98,8 @@ def project(payload, warehouse, *, rows=None):
         risks=[r for r in state.get('risks',[]) if (not r.get('sku') or r['sku'] in selected) and (not r.get('warehouse') or r['warehouse']==warehouse)]
         ids={r['id'] for r in risks}
         scoped['preissue']={**state,'edits':edits,'lists':{k:v for k,v in state.get('lists',{}).items() if k in refs},'risks':risks,'confirmed':[x for x in state.get('confirmed',[]) if x in ids]}
+        if 'product_blocks' in state:
+            scoped['preissue']['product_blocks']={sku:reason for sku,reason in state['product_blocks'].items() if sku in selected}
         # Budget/original_summary/source are shared calculation evidence. Do
         # not recalculate their values or imply each child owns the whole pot.
     projected={**payload,'result':scoped}

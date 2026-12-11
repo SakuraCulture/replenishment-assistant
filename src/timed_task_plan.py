@@ -211,7 +211,7 @@ class Plans:
             if task['kind']=='restock':
                 preset = task['presets'][str(when.weekday())]
                 scope = {'preset':preset} if 'stores' in preset else {}
-                spec = {**task['template'], **row['timing'], 'name':task['name'], 'plan_id':preset['id'],
+                spec = {**task.get('template', {}), **row['timing'], 'name':task['name'], 'plan_id':preset['id'],
                         '_dispatch':{**dispatch, **scope}}
                 if 'stores' in preset:
                     spec.update(stores=preset['stores'], reuse_verified_bindings=True)

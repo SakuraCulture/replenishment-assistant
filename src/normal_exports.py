@@ -1,5 +1,5 @@
 """Merchant template: central-warehouse rows; audit detail stays in the archive."""
-import json,os,re,tempfile
+import hashlib,json,os,re,tempfile
 from pathlib import Path
 from secrets import token_hex
 from unicodedata import east_asian_width
@@ -80,8 +80,9 @@ def protection_property(protection):
     return json.dumps(protection, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
 
-def output_profile(order, protection):
+def output_profile(order, protection, restricted_skus=()):
     return {'format_version': FORMAT_VERSION, 'template_sha256': TEMPLATE_SHA256,
+            'excluded_consumables_digest': hashlib.sha256(json.dumps(sorted(restricted_skus)).encode()).hexdigest(),
             'issued_protection': protection.copy(),
             'monthly_new_sheet_editable': protection['本月新品'] != export_settings.READ_ONLY,
             'revision_state': '历史修订' if order['revision'] != order['current_revision'] else '当前修订'}
@@ -282,12 +283,12 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
     return identities
 
 
-def returned_template(order, warehouse, progress, cancel):
+def returned_template(order, warehouse, progress, cancel, *, restricted_skus=()):
     """Reuse the signed layout in memory when one warehouse workbook fits."""
     from warehouse_orders import child_number, partitions
     result, profile = order['payload']['result'], order['payload'].get('new_focus')
     focus.require_for(profile, order['day'], [result])
-    grouped = partitions(result, profile).get(warehouse)
+    grouped = partitions(result, profile, for_order=True, restricted_skus=restricted_skus).get(warehouse)
     if grouped is None:
         raise ValueError('该修订没有可导出的' + warehouse + '商品')
     resources = Budget()
@@ -303,7 +304,7 @@ def returned_template(order, warehouse, progress, cancel):
 
 
 def export(order,path,cancel=None,progress=lambda s:None,*,warehouse=None,resources=None,
-           monthly_new_sheet_editable=False, issued_protection=None, _lifecycle_template=False):
+           monthly_new_sheet_editable=False, issued_protection=None, _lifecycle_template=False, restricted_skus=()):
     # The old single-sheet flag is retained for legacy callers. New exports use the full setting.
     from engine import checkpoint
     protection = None
@@ -313,10 +314,10 @@ def export(order,path,cancel=None,progress=lambda s:None,*,warehouse=None,resour
     path=Path(path);checkpoint(cancel);result=order['payload']['result'];profile=order['payload'].get('new_focus');focus.require_for(profile,order['day'],[result])
     if warehouse:
         from warehouse_orders import partitions,child_number
-        grouped=partitions(result,profile).get(warehouse)
+        grouped=partitions(result,profile,for_order=True,restricted_skus=restricted_skus).get(warehouse)
         if grouped is None:raise ValueError('该修订没有可导出的'+warehouse+'商品')
         order={**order,'parent_number':order['number'],'number':child_number(order['number'],warehouse)}
-    else:grouped=groups(result,profile)
+    else:grouped=groups(result,profile,for_order=True,restricted_skus=restricted_skus)
     resources=resources or Budget()
     columns=len(BUSINESS_HEADERS)+(not _lifecycle_template)
     streamed=not resources.export_fits(sum(len(rows)+1 for rows in grouped.values())*columns)

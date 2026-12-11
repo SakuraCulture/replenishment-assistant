@@ -226,7 +226,7 @@ def start_smoke(app, win, args):
                 check(d.width() <= win.width() and d.height() <= win.height(), '单店档案适合当前窗口')
                 layout_checks(d, '单店完整档案')
                 shot('02-单店完整档案', d)
-                for name in ('供应关系','补货策略','商品准入','履约资料','变更历史'):
+                for name in ('供应关系','补货配置','商品经营与准入','履约资料','变更历史'):
                     d.tabs.show_page(name)
                     if name=='履约资料':
                         view=d.tabs.views[name]

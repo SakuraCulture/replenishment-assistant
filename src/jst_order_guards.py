@@ -1,8 +1,9 @@
 """Version and lock guards shared by allocation and lifecycle saves."""
+from decimal import Decimal
 from jst_order_store import active, has_generation, locked
 from lifecycle_facts import current, upstream
 from lifecycle_rules import DOCUMENT_SCHEMA, basis_token
-from lifecycle_store import decode, exists, latest_version, version_rows
+from lifecycle_store import decode, exists, has_formal_document, latest_version, version_rows
 from work_repository import Conflict
 import jst_auto_order_store as automatic
 
@@ -29,6 +30,8 @@ def require_generation(db, generation, digest, *, historical=False):
 
 def require_generation_basis(db, generation):
     h=generation['head']
+    from store_consumables import require_document
+    require_document(db, h, (r['sku'] for r in generation['rows'] if Decimal(r['quantity']) > 0))
     products=generation.get('signed_products',generation['basis']['products'])
     if upstream(db,{**h,'products':products},'payment')!=generation['basis']:
         raise Conflict('门店回传或运营签发依据已更新，请重新分配后重试：'+h['number'])
@@ -110,8 +113,7 @@ def previous_payment_for_return(db, head, payment):
             or basis.get('signed_digest')!=head['digest']
             or not dependencies.get('return')):return None
     expected=upstream(db,{**head,'products':{}},'payment')
-    if dependencies==expected['dependencies']:return None
-    if not upstream(db,{**head,'products':{}},'payment')['ready']:return None
+    if not expected['ready'] or dependencies==expected['dependencies']:return None
     return basis_token(payment)
 
 
@@ -123,7 +125,8 @@ def allocation_gate(db, head, old, correction=False):
     if order and order[0] in automatic.RELEASED:
         return '已有聚水潭下单结果或提交待核，请核对原任务',None
     if locked(db,head):return '已锁单',None
-    if current(db,head,'receipt'):return '已有收货记录，请先核对收货事实，不能直接重新分配',None
+    if current(db,head,'receipt') or (correction and has_formal_document(db,head['oid'],head['warehouse'],'receipt')):
+        return '已有收货记录，请先核对收货事实，不能直接重新分配',None
     payment=current(db,head,'payment')
     from jst_cancellation import redo_case
     redo = redo_case(db,head)
@@ -136,3 +139,20 @@ def allocation_gate(db, head, old, correction=False):
     if payment and not previous:return '已有付款记录，当前回传未形成可更正的旧付款依据，请先核对付款',None
     if old and not correction:return '已生成，原样导出或选择重新分配',None
     return None,previous
+
+
+def replacement_gate(db, head, old):
+    """A new stock snapshot cannot replace a warehouse order under settlement."""
+    oid, warehouse = head['oid'], head['warehouse']
+    if current(db, head, 'receipt') or has_formal_document(db, oid, warehouse, 'receipt'):
+        return '已有收货记录，请先核对收货事实，不能直接重新分配', None
+    if current(db, head, 'payment'):
+        reason, previous = allocation_gate(db, head, old, correction=True)
+        if previous and not previous.get('redo'):
+            return '新版需求已使旧付款依据失效，请按原批更正并重新核对实际付款', None
+        return reason, previous
+    if has_formal_document(db, oid, warehouse, 'payment'):
+        from jst_cancellation import redo_case
+        if not redo_case(db, head):
+            return '已有历史付款事实，请先核对原付款及执行差额', None
+    return None, None

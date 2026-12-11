@@ -96,13 +96,30 @@ def legacy_return_record(old, products):
     return {'version': old['version'], 'saved': old['saved'], 'complete': complete, 'values': supplied, 'legacy': True,'digest':hashlib.sha256(wr.dumps(supplied).encode()).hexdigest()}
 
 
-def full_head(path,head):
-    if 'products' in head:return head
+def full_head(path,head,*,product_details=False):
+    if 'products' in head and not product_details:
+        return head
     order=execution.get_order(repository(path),head,view='export')
     if order['digest']!=head['digest']:raise wr.Conflict('签发快照已变化')
     result=order['payload']['result']
-    products={d['E']:{'sku':d['E'],'name':d.get('D'),'quantity':sem.order_quantity(d),'unit':d.get('G'),'price':d.get('V')} for rs in sem.signed_groups(result,order['payload'].get('new_focus')).values() for d in rs if ao.warehouse(d)==head['warehouse']}
-    return {**head,'products':products}
+    products, details = {}, {}
+    from store_consumables import is_row as is_consumable
+    consumables = []
+    for rows in sem.signed_groups(result, order['payload'].get('new_focus')).values():
+        for row in rows:
+            if ao.warehouse(row) != head['warehouse']:
+                continue
+            sku = row['E']
+            if is_consumable(row):
+                consumables.append(sku)
+            products[sku] = dict(sku=sku, name=row.get('D'), quantity=sem.order_quantity(row),
+                                 unit=row.get('G'), price=row.get('V'))
+            if product_details:
+                details[sku] = {'条码': row.get('F'), '必采状态': {True:'必采',False:'非必采'}.get(row.get('_must_sell')),
+                                '单位': row.get('G'), '周销': row.get('I'), '月销': row.get('J'),
+                                '可用库存': row.get('K'), '在途': row.get('L'), '签发时基本售价': row.get('V')}
+    return {**head,'products':products, **({'product_details': details} if product_details else {}),
+            **({'store_consumable_skus': consumables} if consumables else {})}
 
 
 def match_payment_rows(path, head, rows):

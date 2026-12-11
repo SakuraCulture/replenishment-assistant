@@ -28,13 +28,16 @@ def _target(db, head, stage):
         if blocker:
             raise wr.Conflict(blocker+'。请在对应的下单、付款或收货环节更正')
     doc = lifecycle.current(db, head, stage)
-    if not doc:
+    if not doc and (stage != 'operations' or lifecycle.current(db, head, stage, include_superseded=True)):
         raise ValueError('本环节尚无单据，请先登记实际单据')
     return doc
 
 
 def _token(db, head, stage, doc):
-    values = [doc['version'], doc['digest'], jst_order_store.active(db, head), jst_tasks.state(db, head)]
+    values = [doc['version'] if doc else None, doc['digest'] if doc else None,
+              jst_order_store.active(db, head), jst_tasks.state(db, head)]
+    if stage == 'operations':
+        values.append(lifecycle.upstream(db, head, stage)['dependencies'])
     if stage == 'payment':
         values.append(store.latest_version(db, head, 'receipt'))
     return hashlib.sha256(wr.dumps(values).encode()).hexdigest()
@@ -44,14 +47,32 @@ def _raw_rows(doc):
     return doc['payload'].get('raw_rows', doc['payload']['rows'])
 
 
+def _draft_operations(db, head, basis):
+    if not basis['ready']:
+        raise ValueError('请先确认本仓单的门店回传，再调整运营需求')
+    from operations_flow import returned_rows
+    return returned_rows(db, head, basis)
+
+
 def read(path, head, stage, progress=lambda _:None, cancel=None):
     checkpoint(cancel)
-    head = lifecycle.full_head(path, head)
+    head = lifecycle.full_head(path, head, product_details=True) if stage == 'operations' else lifecycle.full_head(path, head)
     with closing(purchases.connect(path)) as db:
         db.execute('BEGIN')
         doc = _target(db, head, stage)
-        return {'token': _token(db, head, stage, doc), 'version': doc['version'],
-                'rows': _raw_rows(doc), 'saved': doc['saved']}
+        saved = doc['payload'] if doc else {}
+        basis = lifecycle.upstream(db, head, stage, receipt_payment_only=saved.get('basis', {}).get('payment_only', False))
+        quantities = basis['products']
+        if stage == 'operations' and basis['ready']:
+            returned = lifecycle.current(db, head, 'return')
+            if returned:
+                quantities = {row['sku']: dict(name=row.get('name'), quantity=row.get('base_quantity'))
+                              for row in returned['payload']['rows']}
+        return {'token': _token(db, head, stage, doc), 'version': doc['version'] if doc else '待运营签发',
+                'rows': _raw_rows(doc) if doc else _draft_operations(db, head, basis),
+                'saved': doc['saved'] if doc else '采用本仓已确认回传', 'signed': head['products'],
+                'basis': quantities, 'basis_stage': basis['stage'], 'basis_ready': basis['ready'],
+                'product_details': head.get('product_details', {}), 'draft_operations': doc is None}
 
 
 def edits(changes, *, allow_blank=True):
@@ -153,18 +174,20 @@ def prepare(path, head, stage, expected, changes, operator, reason, evidence=Non
         doc = _target(db, head, stage)
         if _token(db, head, stage, doc) != expected:
             raise wr.Conflict('本环节版本或原执行已变化，请重新读取')
-        original = _raw_rows(doc)
-        reference = original[0] if original else doc['payload'].get('manual_correction', {}).get('document_reference', {})
+        saved = doc['payload'] if doc else {}
+        original = _raw_rows(doc) if doc else _draft_operations(db, head, lifecycle.upstream(db, head, stage))
+        reference = original[0] if original else saved.get('manual_correction', {}).get('document_reference', {})
         raw, differences = _apply(original, head['products'], changed, head, stage, reference)
         if not differences:
             raise ValueError('本次没有商品或数量变化')
         plan = lifecycle.make_plan(db, head, stage, raw, files, explicit_zero=not raw,
-                                   receipt_payment_only=doc['payload'].get('basis',{}).get('payment_only',False),
-                                   receipt_purchase=doc['payload'].get('aoxiang_manual_receipt'))
+                                   receipt_payment_only=saved.get('basis',{}).get('payment_only',False),
+                                   receipt_purchase=saved.get('aoxiang_manual_receipt'))
         if plan['payload']['pending']:
             raise wr.Conflict('上游单据尚未就绪，请先核对本次适用的上游依据')
         metadata = {**audit, 'id': uuid.uuid4().hex, 'at': wr.now(), 'expected': expected,
-                    'prior': {'version': doc['version'], 'digest': doc['digest']}, 'changes': differences,
+                    'prior': {'version': doc['version'], 'digest': doc['digest']} if doc else {'basis': '采用已确认回传'},
+                    'changes': differences,
                     'document_reference': {k: reference.get(k) for k in ('document_number', 'document_date', 'currency')},
                     'generation': jst_order_store.active(db, head), 'kind':head.get('kind','normal_model')}
         plan['payload']['manual_correction'] = metadata
@@ -172,7 +195,9 @@ def prepare(path, head, stage, expected, changes, operator, reason, evidence=Non
         plan['digest'] = store.fingerprint(plan['payload'])
         plan['changed'] = True
         plan.pop('source_evidence', None)
-    return {'changes': differences, 'write': {'plans': [plan], 'files': files}}
+    from payment_correction import collect
+    return {'changes': differences, 'write': {'plans': [plan], 'files': files},
+            'payment_effects': collect(path, [plan], cancel)}
 
 
 def validate(db, plan):

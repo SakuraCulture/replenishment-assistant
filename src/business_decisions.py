@@ -1,0 +1,135 @@
+"""Project outstanding human decisions from the existing business evidence."""
+from contextlib import closing
+from dataclasses import dataclass
+from decimal import Decimal
+import json
+from pathlib import Path
+
+from work_repository import read_connection
+
+
+@dataclass(frozen=True)
+class Decision:
+    key: tuple
+    title: str
+    scope: str
+    action: str
+    route: object
+    category: str = '需要我处理'
+    notice: bool = False
+    search_values: tuple = ()
+
+
+CATEGORIES = ('需要我处理', '系统处理中', '等待外部', '已完成')
+
+
+def order_refs(heads):
+    return tuple(sorted((row['oid'], row['warehouse'], row['revision'],
+                         row.get('snapshot_digest') or row.get('digest') or '') for row in heads))
+
+
+def read_platform(path, ax_path):
+    from jst_auto_order_store import exists
+
+    jst = []
+    if Path(path).is_file():
+        with closing(read_connection(path, timeout=.25)) as db:
+            if exists(db):
+                jst = [dict(online=online, ref=(oid, warehouse), gid=gid, stage=stage,
+                            sequence=version, internal=internal, reason=reason)
+                       for online, oid, warehouse, gid, stage, version, internal, reason in db.execute(
+                           """SELECT online,oid,warehouse,gid,stage,sequence,internal,reason
+                           FROM jst_auto_orders WHERE stage NOT IN ('WITHDRAWN','CANCELLED')
+                           ORDER BY updated DESC""")]
+    ax = []
+    if Path(ax_path).is_file():
+        with closing(read_connection(ax_path, timeout=.25)) as db:
+            if exists(db, 'ax_workflows'):
+                ax = [json.loads(raw) for (raw,) in db.execute("""SELECT payload FROM ax_workflows
+                    WHERE (state NOT IN ('CANCELLED','COMPLETED') OR json_extract(payload,'$.prepared_id') IN (
+                        SELECT id FROM ax_workflows WHERE state IN ('READY','COMPLETED_WITH_ERRORS','PAUSED')))
+                    AND json_extract(payload,'$.kind') IN ('prepare','upload','receipt')
+                    ORDER BY rowid DESC""")]
+    return jst, ax
+
+
+def jst_decisions(records, heads):
+    replies = []
+    active = {(h['oid'], h['warehouse']): h for h in heads}
+    for record in records:
+        head = active.get(record['ref'])
+        if not head:
+            continue
+        stage = record['stage']
+        if stage in ('IMPORT_UNKNOWN', 'AUDIT_UNKNOWN'):
+            slot = 'original'
+        elif record['gid'] != head.get('gid'):
+            # Superseded local previews are replaced through the new allocation.
+            continue
+        elif stage == 'PREVIEWED' and not record['internal']:
+            if not head.get('generation_current', True):
+                continue
+            slot = 'submit'
+        elif stage in ('REVIEW', 'IMPORT_FAILED', 'MANUAL_HANDOFF'):
+            slot = 'review'
+        else:
+            continue
+        replies.append((slot, record))
+    return replies
+
+
+def ax_decisions(jobs, heads):
+    from aoxiang_workflow_state import ACTIVE, original_pending
+    from aoxiang_purchase_messages import waiting
+
+    current = {(row['oid'], row['warehouse']): row for row in heads}
+    authorized = {(job['prepared_id'], item['key']) for job in jobs if job.get('prepared_id')
+                  for item in job['items']}
+    for job in jobs:
+        if job.get('successor') or job['state'] in ('CANCELLED','COMPLETED'):
+            continue
+        groups = {'ready': [], 'review': [], 'waiting': [], 'active': []}
+        for item in job['items']:
+            head = item.get('head') or item.get('basis') or {}
+            if item.get('source_deleted') or item.get('rebuild_to') or item.get('ended_locally'):
+                continue
+            original = job['kind'] == 'upload' and original_pending(item)
+            ref = (head.get('oid'), head.get('warehouse'))
+            active = current.get(ref, {})
+            if not original and ref[0] and active.get('revision') != head.get('revision'):
+                continue
+            state = item['state']
+            if job['kind'] == 'prepare' and (job['id'], item['key']) in authorized:
+                continue
+            if job['kind'] == 'prepare' and state == 'PREPARED' and item.get('package') and job['state'] not in ACTIVE:
+                payment = (active.get('platform_tracking') or {}).get('payment_basis')
+                expected = item.get('expected_payment')
+                if expected and (not active.get('health', {}).get('payment')
+                                 or tuple(payment or ()) != (expected.get('version'), expected.get('digest'))):
+                    groups['review'].append(item)
+                else:
+                    groups['ready'].append(item)
+            elif state in ('PENDING', 'RUNNING') and job['state'] in ('QUEUED', 'RUNNING', 'YIELDED'):
+                groups['active'].append(item)
+            elif state == 'ACCEPTED' or waiting(item, job['kind']):
+                groups['waiting'].append(item)
+            elif state in ('FAILED', 'REVIEW') or state == 'PENDING' and job['state'] == 'PAUSED':
+                groups['review'].append(item)
+        if groups['ready']:
+            groups['ready_amount'] = sum((Decimal(str(item.get('summary', {}).get('amount') or 0))
+                                          for item in groups['ready']), Decimal(0))
+        yield job, groups
+
+
+def policy_revision_drafts(path):
+    import special_plans as plans
+
+    with plans.connection(path) as db:
+        if not plans.exists(db) or not plans.exists(db, 'special_records'):
+            return []
+        rows = db.execute("""SELECT p.plan,p.title,p.version,r.sha,r.at FROM special_plans p
+              JOIN special_records r ON r.object=p.plan AND r.stage=?
+               AND r.version=(SELECT max(d.version) FROM special_records d WHERE d.object=r.object AND d.stage=r.stage)
+              WHERE p.kind='policy' AND json_extract(r.body,'$.base_version')=p.version
+              ORDER BY r.at DESC""", (plans.POLICY_DRAFT,)).fetchall()
+        return [row for row in rows if not plans.is_deleted(db, row[0])]

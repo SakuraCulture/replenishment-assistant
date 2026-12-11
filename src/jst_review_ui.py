@@ -25,11 +25,14 @@ class AllocationReview(QWidget):
     def __init__(self,parent=None):
         super().__init__(parent);self.groups=[];self.current=None;self.entries=[]
         v=QVBoxLayout(self);v.setContentsMargins(0,0,0,0)
+        self.supply=SummaryLabel();self.supply.hide();v.addWidget(self.supply)
         self.total=SummaryLabel('尚未读取分配结果');v.addWidget(self.total)
-        self.definition=label('金额仅含可计价行；待核不算0。同一门店同SKU去重，跨门店按款次计；有减量可与已安排交叉。箱规增配单列，金额满足率按原回传计算，可超过100%。','muted');v.addWidget(self.definition)
+        self.definition=label('', 'muted');self.definition.setWordWrap(True)
+        self.definition.setToolTip('按仓与商品取首单分配前可供余额，跨仓不混用。数量为库存单位合计。金额仅含可计价行，箱规增配单列。')
+        v.addWidget(self.definition)
         self.pages=QStackedWidget();v.addWidget(self.pages,1)
         overview=QWidget();ov=QVBoxLayout(overview);ov.setContentsMargins(0,0,0,0)
-        ov.addWidget(label('点击门店查看商品；仅查看，不改变分配顺序或数量。','muted'))
+        ov.addWidget(label('选择门店，可查看缺口商品、仓单及具体原因。','muted'))
         self.store_table,self.store_model=grid(self,['门店','仓单数','回传需求（元）','已分配（元）','减少（元）','金额满足率','涉及商品款数','减量款数','金额待核款数','箱规增配（元）'])
         for i,w in enumerate((210,65,115,115,115,95,80,80,100,115)):self.store_table.setColumnWidth(i,w)
         ov.addWidget(self.store_table,1);self.pages.addWidget(overview);self.store_table.clicked.connect(self.open_store)
@@ -42,11 +45,26 @@ class AllocationReview(QWidget):
         self.table,self.model=grid(self,['仓','补货单号','商品编码','商品名称','回传量','分配量','减少量','单价','需求金额','分配金额','减少金额','原因','箱规','资料可用','分配前余额','分配后余额','箱规增配量','箱规增配金额'])
         for i,w in enumerate((75,215,135,200,75,75,75,80,100,100,100,160,65,80,95,95,95,115)):self.table.setColumnWidth(i,w)
         dv.addWidget(self.table,1);self.pages.addWidget(detail)
-        self.pages.currentChanged.connect(lambda i:self.total.setVisible(i==0))
+        self.pages.currentChanged.connect(self.overview_visible)
         self.warehouse.currentIndexChanged.connect(self.filter);self.kind.currentIndexChanged.connect(self.filter);self.search.textChanged.connect(self.filter)
+    def overview_visible(self, index):
+        self.total.setVisible(index == 0)
+        self.supply.setVisible(index == 0 and bool(self.groups))
+        self.definition.setVisible(index == 0 and bool(self.definition.text()))
+
     def replace(self,plans,scope='本次分配预览'):
         self.groups=review.stores(plans);all_entries=[entry for g in self.groups for entry in g['entries']]
         self.total.setText(f'{scope} · {len(self.groups)} 家门店 / {len(plans)} 张仓单\n'+review.caption(review.metrics(all_entries)))
+        qty = review.quantities(all_entries)
+        q = review.qty_text
+        available = q(qty['available']) + ('（部分待核）' if qty['available'] is not None and qty['stock_partial'] else '')
+        self.supply.setText(f"确认需求 {q(qty['demand'])} · 可供 {available} · 预计分配 {q(qty['quantity'])} · 未满足 {q(qty['missing'])}")
+        reasons = qty['reasons']
+        explanation = ' · '.join(f'{reason}（{count} 行）' for reason, count in reasons)
+        short = ' · '.join(f'{reason}（{count} 行）' for reason, count in reasons[:2])
+        self.definition.setText('供应差额 · ' + short if reasons else '')
+        self.definition.setToolTip(explanation or '可供按每仓每款首次分配前的余额汇总。')
+        self.overview_visible(0)
         rows=[]
         for g in self.groups:
             m=g['metrics'];rows.append([g['name']+'（'+g['store']+'）',len(g['plans']),review.amount_text(m,'demand'),review.amount_text(m,'allocated'),review.amount_text(m,'reduced'),f"{m['rate']:.1%}" if m['rate'] is not None else '—',m['sku'],m['reduced_sku'],m['unknown'],review.amount_text(m,'increased')])

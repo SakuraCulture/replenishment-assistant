@@ -36,6 +36,26 @@ class Operations(unittest.TestCase):
         self.assertTrue(v['health']['operations']);self.assertEqual(Decimal(v['documents']['operations']['payload']['rows'][0]['base_quantity']),40)
         with closing(purchases.connect(self.path)) as db:self.assertEqual(lc.current(db,self.h,'return'),before)
 
+    def test_demand_revision_recovers_without_display_totals(self):
+        import lifecycle_recovery
+        from operations_rework import impact
+
+        self.route()
+        self.f.save('return',[{'门店确认数量':10}])
+        flow.adopt(self.path,[self.h])
+        revision = self.f.plan(self.f.scan('operations',[{'门店确认数量':6}]))
+        revision = impact(self.path, revision)
+        self.assertIsInstance(revision['operations_effects'][0]['values'][3], Decimal)
+        with patch.object(lc, '_commit', side_effect=OSError('interrupted before commit')):
+            with self.assertRaisesRegex(OSError, 'interrupted before commit'):
+                lc.commit(self.path, revision)
+        task = lifecycle_recovery.recent(self.path,stage='operations')[0]
+        self.assertEqual(lifecycle_recovery.recover(self.path, task['id'])['action'], 'completed')
+        with closing(purchases.connect(self.path)) as db:
+            saved = lc.current(db,self.h,'operations')
+        self.assertEqual(saved['version'],2)
+        self.assertEqual(saved['payload']['rows'][0]['base_quantity'],'6')
+
     def test_same_quantity_rules_for_return_and_operations(self):
         self.f.save('return',[{'门店确认数量':5}])
         for q in [None,0,2,10]:

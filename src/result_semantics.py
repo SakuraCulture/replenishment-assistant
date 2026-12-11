@@ -113,13 +113,13 @@ def export_projection(result,excluded_keys=()):
 
 
 def order_quantity(d):
-    if exclusion_reason(d):return 0
+    if d.get('_signing_block') or exclusion_reason(d):return 0
     candidate=d.get('_candidate_qty') if d.get('_mandatory_holding',{}).get('state')=='已核验' else quantity(d)
     return d.get('_allocated_qty') if d.get('_budget_active') else d.get('_execution_qty',candidate)
 
 
 def order_amount(d):
-    if exclusion_reason(d):return 0
+    if d.get('_signing_block') or exclusion_reason(d):return 0
     candidate=d.get('_candidate_amount') if d.get('_mandatory_holding',{}).get('state')=='已核验' else amount_value(d)
     return d.get('_allocated_amount') if d.get('_budget_active') else d.get('_execution_amount',candidate)
 
@@ -152,12 +152,14 @@ def new_product_group(row, focused=(), known=True):
     return '本月新品' if row['E'] in focused else '往期新品'
 
 
-def signed_rows(rows, profile):
+def signed_rows(rows, profile, *, for_order=False, restricted_skus=()):
     """Classify signed rows in source order, including an iterable of row blocks."""
     from new_product_focus import members
+    from store_consumables import is_row as is_consumable
     focused=members(profile)
     for row in rows:
-        if row.get('_source')!='资料匹配' or not work_eligible(row):continue
+        if row.get('_source')!='资料匹配' or row.get('_signing_block') or not work_eligible(row):continue
+        if for_order and (row['E'] in restricted_skus or is_consumable(row)):continue
         if row.get('_daily_policy'):
             from daily_policy import SHEET, contribution
             if contribution(row)>0 and orderable(row):
@@ -168,15 +170,17 @@ def signed_rows(rows, profile):
         elif orderable(row):yield '中心仓动销补货清单',row
 
 
-def signed_groups(result, profile):
+def signed_groups(result, profile, *, for_order=False, restricted_skus=()):
     """Keep the signed product scope and the original order within each group."""
     groups={name:[] for name in SIGNED_GROUPS}
-    for group,row in signed_rows(result['rows'],profile):groups.setdefault(group,[]).append(row)
+    for group,row in signed_rows(result['rows'],profile,for_order=for_order,restricted_skus=restricted_skus):
+        groups.setdefault(group,[]).append(row)
     return groups
 
 
 def order_status(d):
     if exclusion_reason(d):return '已排除'
+    if d.get('_signing_block'):return '商品阻断 · 签发 0'
     if d.get('_preview'):return '待计算'
     if d.get('_mandatory_holding',{}).get('state')=='待核':return '待核'
     if d.get('_preissue',{}).get('delta') or d.get('_preissue',{}).get('kind')=='manual' and d['_preissue'].get('quantity')==0:
@@ -226,6 +230,7 @@ def coverage(d):
 
 def _execution_explanation(d):
     if exclusion_reason(d):return '默认不补：'+exclusion_reason(d)+'；计算结果仅供参考'
+    if block:=d.get('_signing_block'):return '商品阻断 · 签发量 0 · '+block
     if correction:=d.get('_signed_correction'):
         return f"手动更正签发 · 数量 {fmt(correction['quantity'])} · {correction['reason']}"
     if issue_text(d):return issue_text(d)

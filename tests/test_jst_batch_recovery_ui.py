@@ -58,14 +58,22 @@ class RecoveryUI(unittest.TestCase):
         self.assertTrue(all(p['rows'][0]['stock']=='100' for p in self.dialog.plan['payload']['plans']))
     def test_changed_claim_reports_failure_without_releasing_other_item(self):
         from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QMessageBox
         from jst_batch_recovery_ui import RecoveryDialog
         original=RecoveryDialog.exec
         def execute(d):
             def late():batches.pause(self.path,self.bid);d.restart.click()
             QTimer.singleShot(0,late);return original(d)
-        with patch.object(RecoveryDialog,'exec',execute):self.dialog.preview_btn.click()
+        messages=[]
+        def acknowledge(message):
+            messages.append(message.text())
+            return QMessageBox.StandardButton.Ok
+        with patch.object(RecoveryDialog,'exec',execute), patch.object(QMessageBox,'exec',acknowledge):
+            self.dialog.preview_btn.click()
         self.assertEqual([m['status'] for m in self.context()['members']],['pending','pending'])
-        self.assertIsNone(self.dialog.plan);self.assertFalse(self.dialog.generate_btn.isEnabled());self.warn.assert_called_once()
-        self.assertIn('原批任务已变化',str(self.warn.call_args.args[1]))
+        self.assertIsNone(self.dialog.plan);self.assertFalse(self.dialog.generate_btn.isEnabled())
+        message,=messages
+        self.assertIn('原批任务已变化',message)
+        self.assertIn('原批任务已变化',self.dialog.status.text())
 
 if __name__=='__main__':unittest.main()

@@ -119,6 +119,10 @@ class FollowUp(TestCase):
                     case = self.dual()
                     gids, keys = self.paid(case)
                     head, online = case.heads[wh], keys[wh]
+                    other = next(w for w in WAREHOUSES if w != wh)
+                    sibling = case.heads[other]
+                    sibling_original = self.read(case, keys[other])
+                    sibling_calls = [call for call in case.jst.calls if call[1] == keys[other]]
                     original, = lifecycle.history(case.path, head, 'payment')
                     package = case.make_package(wh)
                     validate_for_upload(case.path, package, case.config, SUPPLIERS)
@@ -143,9 +147,8 @@ class FollowUp(TestCase):
                     with closing(wr.read_connection(case.path)) as db:
                         self.assertEqual(db.execute('SELECT state FROM purchase_dispatch_guards WHERE purchase_id=?',
                                                     (package['id'],)).fetchone(), ('AUTHORIZED',))
-                    other = next(w for w in WAREHOUSES if w != wh)
                     selection = inspect_scope(case.path, case.root/'no-original-purchase',
-                                              [head, case.heads[other]])
+                                              [head, sibling])
                     self.assertEqual([r['state'] for r in selection], ['blocked','ready'], selection)
                     self.assertIn('付款待重新核对', selection[0]['message'])
                     selection = inspect_scope(case.path, case.workflow.folder, [head,case.heads[other]])
@@ -156,10 +159,28 @@ class FollowUp(TestCase):
                     with self.assertRaisesRegex(ValueError, '已取消'):
                         cancellation.begin_redo(case.path, online)
                     self.assertEqual(case.remaining(gids[wh]), STOCK[wh]-QUANTITY[wh])
-                    waiting = daily_batch.read(case.path, case.root/'stage.sqlite', {
-                        'stage_view':'payment', 'stage_filter':'待处理', 'all_matched':True})['records']
+                    from jst_fulfillment_jobs import originals_for_scope
+
+                    cache = case.root/'stage.sqlite'
+                    request = {'stage_view':'payment', 'stage_filter':'待处理', 'all_matched':True,
+                               'platform_tracking':True, '_fulfillment':True}
+                    general = daily_batch.read(case.path, cache, request)['records']
+                    normal, = [row for row in general if row['number'] == sibling['number']]
+                    # This warehouse has independent shipment work. Its saved payment
+                    # remains healthy and the cancellation hold belongs to the target only.
+                    self.assertTrue(normal['health']['payment'])
+                    self.assertFalse(normal.get('cancelled_payment_hold'))
+                    self.assertIn('等待核实聚水潭原单发货中', normal['note'])
+                    waiting = daily_batch.read(case.path, cache, {
+                        **request, 'fulfillment_group':'original_hold'})['records']
                     self.assertEqual([r['number'] for r in waiting], [head['number']])
                     self.assertIn('付款待重新核对', waiting[0]['note'])
+                    self.assertEqual(originals_for_scope(case.path, waiting), [online])
+                    for field in ('store', 'number', 'revision', 'digest', 'gid'):
+                        with self.subTest(stale_identity=field), self.assertRaises(wr.Conflict):
+                            originals_for_scope(case.path, [{**waiting[0], field:'outdated'}])
+                    self.assertEqual(self.read(case, keys[other]), sibling_original)
+                    self.assertEqual([call for call in case.jst.calls if call[1] == keys[other]], sibling_calls)
                     self.assertEqual(case.cancel(online)['stage'], 'CANCELLED')
                     with self.assertRaisesRegex(ValueError, '付款待重新核对'):
                         preflight_payment(case.path, head)
@@ -282,6 +303,16 @@ class FollowUp(TestCase):
                     job = case.workflow.receipt([record])
                     case.workflow.observe_schedule(pid, case.ax.observations[pid])
                     old = lifecycle.history(case.path, h, 'payment')[0]
+                    from lifecycle_facts import current
+                    from payment_correction import collect, LINKED
+                    with closing(wr.read_connection(case.path)) as db:
+                        proposed = current(db, h, 'payment')
+                    proposed['payload']['rows'][0]['amount'] = str(Decimal(package['intent']['totalAmount']) + Decimal('1.23'))
+                    change, = collect(case.path, [{**proposed, 'head': h, 'stage': 'payment', 'changed': True, 'expected': 1}])
+                    self.assertTrue(change['linked'])
+                    self.assertIn(record['binding']['orderId'], change['values'][3])
+                    self.assertIn('¥1.23', change['values'][6])
+                    self.assertEqual(change['values'][-1], LINKED)
                     new, = case.manual(wh, 'payment', QUANTITY[wh],
                                        Decimal(package['intent']['totalAmount'])+Decimal('1.23'), include_zero=False)
                     self.assertEqual(new['version'], 2)

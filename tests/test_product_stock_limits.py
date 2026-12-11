@@ -272,6 +272,24 @@ class StockLimitAcceptance(TestCase):
         d,=batch_service.calculate_store(loaded,STORE,settings,None)['rows']
         self.assertEqual((d['AU'],sem.order_quantity(d)),('山东仓',12))
 
+    def test_carton_and_upper_limit_before_real_stock_allocation(self):
+        from jst_allocation import allocate
+
+        self.saved(request(11, 10))
+        for available in (None, 0, 2):
+            with self.subTest(available=available):
+                result = self.calc({'O':3, 'meta_warehouse_available':available})
+                row = result['rows'][0]
+                self.assertEqual((self.execution(result), row['_product_limit']['legal']), (9, 9))
+                self.assertIn('箱规', row['_product_holding']['reason'])
+        demand = [{'sku':SKU, 'base_quantity':self.execution(result)}]
+        item = {'商品状态':'启用', '出库箱规':3, '基本售价':2, '可用数':0}
+        empty, = allocate(demand, {SKU:item}, {})
+        self.assertEqual((empty['quantity'], empty['missing'], empty['reason']), ('0', '9', '无可用库存'))
+        item.update(可用数=2)
+        partial, = allocate(demand, {SKU:item}, {})
+        self.assertEqual((partial['quantity'], partial['missing']), ('2', '7'))
+
     def test_T20_explicit_manual_excess_and_server_side_confirmation(self):
         self.saved(request(24))
         result=self.calc(SELLING)
@@ -307,8 +325,10 @@ class StockLimitAcceptance(TestCase):
 
     def test_T22_batch_only_upper_keeps_lower_and_validity(self):
         p,=self.saved(request(48,12))
-        from product_strategy_editor import special_requests
-        requests=special_requests([STORE],[SKU],'uniform',{}, {'maximum':'24'}, {},'库存控制',False,lambda _:None,None)
+        from product_strategy_batch import Edit, make_requests
+        draft = {(STORE,SKU):Edit({'maximum':'24'},((p['id'],p['revision']),),p['unit'],
+                                  active=((p['id'],p['revision']),))}
+        requests = make_requests(draft,{},'库存控制',False,lambda _:None,None)
         updated,=self.saved(*requests)
         self.assertEqual((updated['id'],updated['start'],updated['minimum'],updated['maximum']),(p['id'],p['start'],12,24))
 
@@ -341,6 +361,31 @@ class StockLimitAcceptance(TestCase):
         sample.catalogs.save(after)
         sample.cache.load(catalog_fixture.DAY)
         self.assertEqual(sample.repo.list()[0],saved)
+
+    def test_unnamed_inventory_unit_can_fill_floor_and_limit_cartons(self):
+        products = {SKU: {'name':'验收饮品', 'unit':''}}
+        proposal = self.repo.preview([request(22,14,unit='')], self.stores, products, DAY)
+        self.assertFalse(proposal['notices'])
+        entry, = self.repo.save(proposal, self.stores, products, '验收')
+        self.assertEqual(entry['unit'], '')
+
+        needs_floor = self.calc({'K':2,'L':1,'O':6,'G':None})
+        ceiling = self.calc({**SELLING,'G':'—'})
+        self.assertEqual((self.execution(needs_floor), self.execution(ceiling)), (12, 6))
+        self.assertEqual(needs_floor['rows'][0]['_product_holding']['unit'], 'SKU单位')
+        self.assertEqual(ceiling['rows'][0]['_product_limit']['room'], 10)
+        self.assertEqual(ceiling['rows'][0]['_product_limit']['problem'], '')
+
+        blocked = self.calc({'K':2,'L':1,'O':6,'G':None,'meta_export_status':'停采'})
+        self.assertEqual(self.execution(blocked), 0)
+        self.assertIn('停采', blocked['rows'][0]['_product_holding']['reason'])
+
+        update = {'id':entry['id'], 'expected':1, 'minimum':None, 'maximum':0}
+        proposal = self.repo.preview([update], self.stores, products, DAY)
+        self.repo.save(proposal, self.stores, products, '验收')
+        stopped = self.calc({**SELLING,'G':None})
+        self.assertEqual(self.execution(stopped), 0)
+        self.assertIn('最高持有量为0', stopped['rows'][0]['_product_limit']['reason'])
 
     def test_T26_changed_inventory_unit_blocks_quantity_without_applying_other_unsafe_rules(self):
         self.saved(request(24))

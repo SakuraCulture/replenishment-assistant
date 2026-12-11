@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QDateTimeEdit, QHBoxLayout, QL
 import special_plans as plans
 from jst_allocation import number, text
 from policy_editor_ui import Picker, PolicyEditor, alert, choice, named
+from store_consumables import REASON as CONSUMABLE_REASON
 from ui_controls import button
 
 R = Qt.ItemDataRole
@@ -21,8 +22,10 @@ HELP = ('新增数量允许日常抵扣。持有下限按可用库存和全部�
 
 
 class TypeDelegate(QStyledItemDelegate):
+    values = KINDS
+
     def createEditor(self, parent, option, index):
-        combo = choice(KINDS)
+        combo = choice(self.values)
         combo.setParent(parent)
         combo.activated.connect(lambda _: self.commitData.emit(combo))
         return combo
@@ -32,6 +35,10 @@ class TypeDelegate(QStyledItemDelegate):
 
     def setModelData(self, editor, model, index):
         model.setData(index, editor.currentText(), R.EditRole)
+
+
+class WarehouseDelegate(TypeDelegate):
+    values = ('随日常', *plans.WAREHOUSES)
 
 
 def editable(table, column):
@@ -107,7 +114,7 @@ class PlanTable(QAbstractTableModel):
         flags=super().flags(index)
         if self.edit and index.isValid():
             if index.column()==0:return flags | F.ItemIsUserCheckable
-            if index.column() in (3,4):return flags | F.ItemIsEditable
+            if index.column() in (3,4,5):return flags | F.ItemIsEditable
         return flags
 
     def data(self,index,role=R.DisplayRole):
@@ -123,9 +130,10 @@ class PlanTable(QAbstractTableModel):
         i,j=index.row(),index.column()
         if j==0 and role==R.CheckStateRole:
             value=value in (CHECKED,CHECKED.value)
-        elif j in (3,4) and role==R.EditRole:
+        elif j in (3,4,5) and role==R.EditRole:
             value=str(value)
             if j==3 and value not in KINDS:return False
+            if j==5 and value not in WarehouseDelegate.values:return False
         else:return False
         self.rows[i][j]=value
         self.edit(i,j,value)
@@ -145,7 +153,9 @@ def table(title, headers, widths, edit=None):
     view.verticalHeader().setDefaultSectionSize(max(50,view.fontMetrics().height()*2+14))
     for i,width in enumerate(widths):view.setColumnWidth(i,width)
     view.horizontalHeader().setStretchLastSection(True)
-    if edit:editable(view,3)
+    if edit:
+        editable(view,3)
+        view.setItemDelegateForColumn(5,WarehouseDelegate(view))
     return view
 
 
@@ -162,6 +172,7 @@ def cells(row,status):
 class DailyPlanEditor(PolicyEditor):
     STEPS=('选品填量','选门店','逐店计划','核对发布')
     PRODUCT_PICKER=ProductPicker
+    plan_in_background = False
 
     def import_mode(self):
         return plans.LINE_PLAN
@@ -205,9 +216,19 @@ class DailyPlanEditor(PolicyEditor):
                   button('取消高亮行',lambda:self.bulk(False)),button('采用高亮行',lambda:self.bulk(True))):
             actions.addWidget(w)
         layout.addLayout(actions)
-        self.grid=table('逐店商品计划',('采用',*HEADERS),(64,214,268,116,100,95,148),self.remember)
-        layout.addWidget(self.grid)
+        self.grid, area = self.make_target_grid(page)
+        layout.addWidget(area, 1)
         self.pages.addWidget(page)
+
+    def make_target_grid(self, page):
+        view = table('逐店商品计划', ('采用', *HEADERS), (64,214,268,116,100,95,148), self.remember)
+        return view, view
+
+    def plan_model(self):
+        return self.grid.model()
+
+    def focus_target(self, row):
+        self.grid.setCurrentIndex(self.plan_model().index(row, 4))
 
     def make_final(self):
         page=QWidget()
@@ -273,8 +294,19 @@ class DailyPlanEditor(PolicyEditor):
     def generate(self):
         stores=self.store_picker.checked
         if not stores:raise ValueError('请勾选门店')
+        if self.plan_in_background or len(stores)*len(self.product_picker.checked)+len(self.details)>2000:
+            from business_ui import run
+            self.review_rows,display=run(self,self.generate_rows,(stores,),'生成逐店计划')
+        else:
+            self.review_rows,display=self.generate_rows(stores)
+        self.plan_model().reset(display)
+
+    def generate_rows(self, stores, progress=lambda _:None, cancel=None):
+        from runtime_support import checkpoint
+
         sources={}
         for store in stores:
+            checkpoint(cancel)
             for sku in self.product_picker.checked:
                 kind,qty=self.product_picker.defaults[sku]
                 sources[store,sku]=dict(store=store,sku=sku,target=qty,goal_type=kind)
@@ -282,15 +314,20 @@ class DailyPlanEditor(PolicyEditor):
         if not sources:raise ValueError('所选门店没有逐店目标，请核对门店或选品')
         missing=set(stores)-{key[0] for key in sources}
         if missing:raise ValueError('以下门店没有目标，请补选商品或取消该店勾选。'+'、'.join(sorted(missing)))
-        self.review_rows=[]
+        review_rows=[]
         display=[]
         for i,(key,source) in enumerate(sources.items(),1):
+            if i%256==0:
+                checkpoint(cancel)
+                progress(f'核对门店商品 {i:,} / {len(sources):,}')
             edits=self.line_edits.get((key,plans.LINE_PLAN),{})
             row=dict(source)
             row.update(goal_type=edits.get(3,row['goal_type']),target=edits.get(4,row['target']))
             problem=''
             if 'id' not in row:
                 try:
+                    if 5 in edits:
+                        row['warehouse'] = None if edits[5]=='随日常' else edits[5]
                     row=self.catalog.target(row,{},daily=True)
                     row['id']=plans.uid('policy-target',*key)
                     row.setdefault('source_row',i)
@@ -298,11 +335,15 @@ class DailyPlanEditor(PolicyEditor):
                     problem=str(exc)
             variants=self.catalog.products.get(key[1],{})
             item=variants.get(row.get('warehouse')) or next(iter(variants.values()),{})
+            if key[1] in self.catalog.restricted:
+                problem = CONSUMABLE_REASON
             row['store_name']=self.catalog.stores.get(key[0],{}).get('name') or row.get('store_name','')
             row['name']=item.get('商品名称') or row.get('name','')
-            self.review_rows.append((key,row,problem))
-            display.append([edits.get(0,True),*cells(row,problem or ('逐店明细' if key in self.details else '每店默认'))])
-        self.grid.model().reset(display)
+            review_rows.append((key,row,problem))
+            values = cells(row,problem or ('逐店明细' if key in self.details else '每店默认'))
+            values[4] = edits.get(5, values[4])
+            display.append([edits.get(0,True),*values])
+        return review_rows,display
 
     def remember(self,i,j,value):
         key=self.review_rows[i][0]
@@ -310,7 +351,7 @@ class DailyPlanEditor(PolicyEditor):
 
     def bulk(self,enabled=None):
         selected=self.grid.selectionModel().selectedRows()
-        model=self.grid.model()
+        model=self.plan_model()
         try:
             if not selected:raise ValueError('请先高亮要修改的行')
             qty=self.bulk_qty.text().strip()
@@ -327,27 +368,42 @@ class DailyPlanEditor(PolicyEditor):
             self.error.setText(f'已修改 {len(selected)} 行')
         except ValueError as exc:alert(self.error,str(exc))
 
-    def prepare_review(self):
+    def prepared_lines(self, issues=None):
         lines=[]
-        totals=defaultdict(lambda:[0,Decimal(0)])
         display=[]
-        model=self.grid.model()
+        model=self.plan_model()
         for i,(key,row,problem) in enumerate(self.review_rows):
             values=model.rows[i]
             if not values[0]:continue
             try:
                 qty=number(values[4],'目标数量')
                 if not qty:continue
-                if problem:raise ValueError(problem)
+                if key[1] in self.catalog.restricted:
+                    raise ValueError(CONSUMABLE_REASON)
+                if values[5] and (problem or values[5] != cells(row, '')[4]):
+                    requested=None if values[5]=='随日常' else values[5]
+                    row=self.catalog.target(dict(row,warehouse=requested),{},daily=True)
+                    row.setdefault('id',plans.uid('policy-target',*key))
+                    row.setdefault('source_row',i+1)
+                elif problem:raise ValueError(problem)
             except ValueError as exc:
-                self.grid.setCurrentIndex(model.index(i,4))
+                if issues is not None:
+                    issues.append((row, str(exc)))
+                    continue
+                self.focus_target(i)
                 raise ValueError(' / '.join(key)+' · '+str(exc)) from exc
             row=dict(row,goal_type=values[3],target=text(qty))
             lines.append(row)
             display.append(cells(row,'可采用' if row['store_name'] and row['name'] else '名称待核'))
+        return lines, display
+
+    def prepare_review(self):
+        lines, display=self.prepared_lines()
+        totals=defaultdict(lambda:[0,Decimal(0)])
+        for row in lines:
             total=totals[(row['sku'],row['goal_type'])]
             total[0]+=1
-            total[1]+=qty
+            total[1]+=Decimal(row['target'])
         if not lines and not self.original:raise ValueError('请至少采用一条数量大于 0 的目标')
         stores=len({r['store'] for r in lines})
         products={r['sku']:caption(r,'name','sku') for r in lines}
@@ -367,6 +423,8 @@ class DailyPlanEditor(PolicyEditor):
                         execution='daily',policy_editor=True,
                         start=self.start.dateTime().toString('yyyy-MM-ddTHH:mm:ss'),
                         end=self.end.dateTime().toString('yyyy-MM-ddTHH:mm:ss'))
+        if self.original:
+            self.draft['execution_state'] = plans.execution_state(self.original)
         plans.normalize(self.draft)
         self.review_grid.model().reset(display)
         self.totals.model().reset([[products[sku],kind,str(n),text(q)] for (sku,kind),(n,q) in totals.items()])

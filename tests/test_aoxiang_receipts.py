@@ -132,6 +132,44 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(saved['aoxiang_payment_review']['new_amount'], '1.09')
         self.assertEqual(saved['rows'][0]['amount'], '0.7')
 
+    def test_new_payment_keeps_posted_receipt_visible_but_inactive(self):
+        from daily_batch import project
+        from daily_order_rounds import schema
+        from lifecycle_facts import current
+
+        self.without_upstream()
+        f = self.f.f
+        posted = self.sync(self.manifest(self.observation()))
+        original = f.view()['documents']['receipt']
+        with closing(purchases.connect(f.path)) as db, db:
+            schema(db)
+        f.save('payment',[{'付款单商品数量':7,'实际金额':1.09}])
+
+        view = lc.tracking_snapshot(f.path, f.h, fulfillment=True, trace=True)
+        self.assertEqual(view['status'], '已收齐')
+        self.assertEqual(view['documents']['receipt']['version'], posted['version'])
+        self.assertEqual(view['documents']['receipt']['digest'], original['digest'])
+        self.assertEqual(view['fulfillment_facts']['receipt']['quantity'], '5')
+        self.assertEqual(view['fulfillment_facts']['purchase']['source'], 'PO1')
+        self.assertFalse(view['health']['payment'])
+        self.assertEqual(view['retained_receipt']['current_payment_version'],
+                         view['retained_receipt']['payment_version']+1)
+
+        records = project(f.path, f.root/'order-index.sqlite3',
+                          {'platform_tracking':True, '_fulfillment':True})
+        record = next(record for record in records if record['number'] == f.h['number'])
+        self.assertEqual(record['status'], '已结束')
+        self.assertEqual(record['platform_tracking']['ax_numbers'], ['PO1'])
+        self.assertTrue(record['platform_tracking']['receipt_needs_review'])
+        self.assertFalse(record['platform_tracking']['linked_purchase'])
+        self.assertEqual(record['fulfilment_facts']['receipt']['quantity'], '5')
+
+        with closing(purchases.connect(f.path)) as db, db:
+            self.assertIsNone(current(db,f.h,'receipt'))
+            from jst_order_store import record_allocation_round
+            record_allocation_round(db,f.h,'new-allocation')
+        self.assertNotIn('retained_receipt', lc.tracking_snapshot(f.path, f.h))
+
     def test_short_received_and_repeat_after_lost_ack_no_new_version_or_original_changes(self):
         before = self.f.f.old_tables()
         old = self.f.f.view()['documents']

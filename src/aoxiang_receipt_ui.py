@@ -37,12 +37,16 @@ def display_time(value):
 
 
 class ReceiptDialog(ComponentDialog):
-    def __init__(self, parent, host, head, *, client_factory=ProcessClient, focus=None):
+    def __init__(self, parent, host, head, *, client_factory=ProcessClient, focus=None, queued=False):
         super().__init__(parent)
         self.host, self.head = host, head
         self.focus = focus
+        self.queued = queued
         self.folder = Path(host.repository.folder) / 'aoxiang'
-        self.init_client(host, client_factory)
+        if queued:
+            self.init_client(host, client_factory, control_only=True)
+        else:
+            self.init_client(host, client_factory)
         self.started = False
         self.worker = None
         self._closing = self._can_close = self._close_done = False
@@ -272,12 +276,21 @@ class ReceiptDialog(ComponentDialog):
         id = self.current['id']
         def received(data):
             self.render(data)
-            if self.current and self.current['state'] == 'READY' and not self._closing and not self.payment_review and (self.posted_receipt or not self.correction_block):
+            if not self.queued and self.current and self.current['state'] == 'READY' and not self._closing and not self.payment_review and (self.posted_receipt or not self.correction_block):
                 self.pending_save = True
         self.run(lambda _: self.status_data(id), received)
 
     def start_sync(self):
         id = self.current['id']
+        if self.queued:
+            from aoxiang_workflow_ui import enqueue_receipts
+            try:
+                record = next(row for row in self.records if row['id']==id)
+                enqueue_receipts(self.host, [record])
+                self.status.setText('已申请后台同步。可关闭本窗口，从后台作业中心查看原任务。')
+            except (ValueError, StopIteration) as exc:
+                self.status.setText('排队待处理 · '+str(exc))
+            return
         def started(r):
             self.render((r, None))
             if r['state'] == 'READY' and not self.payment_review:
@@ -383,4 +396,7 @@ class ReceiptDialog(ComponentDialog):
 
 
 def open_receipts(parent, host, head, *, focus=None):
+    if center := getattr(host, 'production_tasks', None):
+        key = ('ax-receipt', head['oid'], head['warehouse'], head['revision'], focus)
+        return center.show_view(key, lambda: ReceiptDialog(host, host, head, focus=focus, queued=True))
     return show_modal(host, ReceiptDialog(parent, host, head, focus=focus))

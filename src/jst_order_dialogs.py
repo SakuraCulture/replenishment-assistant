@@ -20,30 +20,6 @@ def _grid(parent, headers, values, widths):
     return table, model
 
 
-class ImportConfirmation(QDialog):
-    def __init__(self,parent,rows):
-        super().__init__(parent)
-        self.setWindowTitle('确认导入')
-        self.setObjectName('jstImportConfirmation')
-        fit_window(self,1020,590)
-        layout = QVBoxLayout(self)
-        layout.addWidget(label(f'确认导入本次勾选且通过预览的 {len(rows)} 张仓单。'))
-        values = [(r['warehouse'],r['number'],r['online'],r['name'] or r['store'],
-                   r['sku_count'],r['quantity'],r['preview_amount'] if r['preview_amount'] is not None else '待核')
-                  for r in rows]
-        self.table, self.model = _grid(self,('仓','补货单号','线上单号','门店','款数','数量','平台预览金额'),
-                                      values,(76,188,222,135,62,70,114))
-        layout.addWidget(self.table,1)
-        footer = QHBoxLayout()
-        self.cancel_btn = button('取消',self.reject)
-        self.cancel_btn.setDefault(True)
-        self.confirm_btn = button('确认导入',self.accept,True)
-        footer.addStretch(1)
-        footer.addWidget(self.cancel_btn)
-        footer.addWidget(self.confirm_btn)
-        layout.addLayout(footer)
-
-
 class JobDetails(QDialog):
     HEADERS = ('仓','补货单号','线上单号','结果','处理原因')
 
@@ -98,14 +74,6 @@ class JobDetails(QDialog):
         values = [self.model.data(self.model.index(current.row(),i)) for i in range(len(self.HEADERS))]
         text = '\n'.join(f'{header}\t{value}' for header,value in zip(self.HEADERS,values))
         QApplication.clipboard().setText(text)
-
-
-def confirm_import(parent,rows):
-    dialog = ImportConfirmation(parent,rows)
-    try:
-        return dialog.exec()==QDialog.DialogCode.Accepted
-    finally:
-        dialog.deleteLater()
 
 
 def show_job_details(parent,rows):

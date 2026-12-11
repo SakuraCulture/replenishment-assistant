@@ -54,6 +54,8 @@ def _publish(db, p, proof, tmp, target, expected_target, historical, cancel):
     digest, stamp = proof
     require_generation(db, p, digest, historical=historical)
     if not historical:
+        from store_consumables import require_document
+        require_document(db, p['head'], (row['sku'] for row in p['rows'] if Decimal(row['quantity']) > 0))
         products = p.get('signed_products', p['basis']['products'])
         if upstream_stamp(db, p['head'], products) != stamp:
             raise Conflict('门店回传或运营签发依据已更新，请重新分配后再导出：'+p['head']['number'])

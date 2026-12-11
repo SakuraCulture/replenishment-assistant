@@ -5,7 +5,7 @@ import warehouse_orders
 from scheduled_snapshots import head_for
 
 class MerchantSelection(QDialog):
-    def __init__(self,parent,order=None):
+    def __init__(self,parent,order=None,*,initial_stores=None):
         super().__init__(parent);self.setObjectName('merchantSelection');self.setWindowTitle('选择门店与仓 · 加盟商确认单');self.resize(1060,520)
         layout=QVBoxLayout(self);layout.addWidget(QLabel('每个门店每仓一份文件，同名文件直接覆盖。只签发和导出本轮所选仓；未选仓保持，门店单双仓、主从顺序及原计算规则不变。' if order is None else '只导出所选仓的原签发版本，不新增签发；门店原供货配置保持。'))
         self.table=QTableWidget(0,8);self.table.setHorizontalHeaderLabels(['本轮执行' if order is None else '导出','门店名称','门店编码','供货仓','状态','动销款数','新品款数','安排金额']);self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers);layout.addWidget(self.table);self.items=[]
@@ -24,6 +24,8 @@ class MerchantSelection(QDialog):
             from warehouse_execution_ui import retired_warehouses,initial_warehouses
             retired=retired_warehouses(parent,s) if valid and order is None else set()
             initial=initial_warehouses(parent,s,[v['warehouse'] for v in summaries if v['warehouse'] not in retired]) if order is None else [v['warehouse'] for v in summaries]
+            if initial_stores is not None and s not in initial_stores:
+                initial = []
             for info in summaries:
                 enabled=valid and info['warehouse'] not in retired
                 i=self.table.rowCount();self.table.insertRow(i);check=QTableWidgetItem();check.setFlags(Qt.ItemFlag.ItemIsEnabled|Qt.ItemFlag.ItemIsUserCheckable if enabled else Qt.ItemFlag.NoItemFlags);check.setCheckState(Qt.CheckState.Checked if enabled and info['warehouse'] in initial else Qt.CheckState.Unchecked);self.table.setItem(i,0,check);self.items.append((s,info['warehouse'],check,enabled))

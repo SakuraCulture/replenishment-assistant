@@ -1,6 +1,9 @@
 """Ordered, inventory-unit execution allocation. No model, Qt, storage or I/O."""
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 
+from quantity_contract import default_outbound_step
+from store_consumables import REASON as CONSUMABLE_REASON, is_category
+
 RULE = 'jst-stock-v3'
 MATERIAL_RULE = 'material-stock-v1'
 ORDERABLE_STATES = ('启用', '正常', '在用', '已启用', '备用')
@@ -53,11 +56,10 @@ def allocate(rows, items, balances, *, material=False, exact=False):
                 from material_requests import eligibility
                 issue = eligibility(item)
             else:
-                issue = status_issue(item)
+                issue = CONSUMABLE_REASON if is_category(item.get('分类')) else status_issue(item)
             if issue:
                 raise ValueError(issue)
-            raw_step = item.get('出库箱规')
-            step = number(1 if raw_step is None or str(raw_step).strip() == '' else raw_step, '箱规')
+            step = number(default_outbound_step(item.get('出库箱规')), '箱规')
             if step < 1 or step != step.to_integral_value():
                 raise ValueError('箱规无效')
             price = number(item.get('基本售价'), '基本售价')

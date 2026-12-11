@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from admission import date_value
 from preissue import decimal, scalar
+from product_strategy_identity import unit_name, unit_names
 from purchase_io import code
 from runtime_support import checkpoint
 from work_repository import Conflict, dumps, loads, now, read_connection, today
@@ -120,7 +121,7 @@ def active_range(rows, day):
 
 def active_max(rows, day):
     applicable = [row for row in rows if has_bounds(row) and status(row, day) == '生效中']
-    if len({row['unit'] for row in applicable}) > 1:
+    if len(unit_names(row.get('unit') for row in applicable)) > 1:
         return '单位待核'
     return range_for(applicable)[0]
 
@@ -163,7 +164,7 @@ def synopsis(frozen, result=None):
         counts.update({'floor':low is not None, 'ceiling':high is not None,
                        'interval':low is not None and high is not None, 'stop':high==0,
                        'conflict':conflicted(low,high)})
-        if len({p['unit'] for p in rules if has_bounds(p)}) > 1 or conflicted(low,high):
+        if len(unit_names(p.get('unit') for p in rules if has_bounds(p))) > 1 or conflicted(low,high):
             pending.add(sku)
     for row in result.get('rows', ()):
         audit = row.get('_product_holding') or {}
@@ -228,14 +229,16 @@ def prepare_one(request, current, stores, products, day):
     if disabling:
         normalized.update(product=before['product'], unit=before['unit'])
     else:
-        known_unit = product.get('unit', '')
-        unit = text(values.get('unit')) or known_unit
-        if not known_unit or not unit or len(unit) > 24:
-            raise ValueError('库存单位待核 · '+sku+'，请核对已有仓资料或翱象补货建议')
-        if before and before['unit'] != known_unit:
+        known_unit = unit_name(product.get('unit'))
+        saved_unit = unit_name((before or {}).get('unit'))
+        requested_unit = unit_name(values.get('unit'))
+        if known_unit and saved_unit and known_unit != saved_unit:
             raise ValueError('库存单位已变化 · '+sku+'，请停用原策略并按核对后的单位新建')
-        if known_unit != unit:
-            raise ValueError('库存单位与商品资料不一致 · '+sku+' · 当前 '+known_unit)
+        unit = known_unit or saved_unit or requested_unit
+        if requested_unit and requested_unit != unit:
+            raise ValueError('库存单位与已留存资料不一致 · '+sku+' · 当前 '+unit)
+        if len(unit) > 24:
+            raise ValueError('库存单位名称最多 24 字 · '+sku)
         normalized.update(product=product.get('name') or sku, unit=unit)
     return before, normalized
 
@@ -291,6 +294,8 @@ def maintenance_request(request, by_pair, day):
     previous = by_pair.get(pair, ())
     if 'pair_version' in request and request['pair_version'] != pair_version(previous):
         raise ValueError('本组合已有变更，请刷新后重新核对')
+    if request.get('import_match') == '批量停用':
+        raise ValueError('批量停用需匹配一条当前有效策略；请到单店或单商品视图核对具体策略版本')
     if not request.get('import_match') or request.get('id'):
         return request
     if not request.get('end') and (not request.get('start') or request['start'] <= day):
@@ -387,12 +392,17 @@ class Repository:
         with closing(read_connection(self.path)) as db:
             return read(db, stores, day, sku=sku, requests=requests)
 
-    def configured(self, day, store=None):
+    def configured(self, day, store=None, field=None):
+        if field not in (None,'minimum','maximum'):
+            raise ValueError('无效的商品限制字段')
         with closing(read_connection(self.path)) as db:
             if not exists(db):
                 return set()
             sql = f'SELECT DISTINCT sku FROM {TABLE} WHERE enabled=1 AND starts<=? AND (ends IS NULL OR ends>=?) AND (json_extract(payload, \'$.minimum\') IS NOT NULL OR json_extract(payload, \'$.maximum\') IS NOT NULL)'
             args = (day, day)
+            if field is not None:
+                sql += ' AND json_extract(payload, ?) IS NOT NULL'
+                args += ('$.'+field,)
             if store is not None:
                 sql += ' AND store=?'
                 args += (store,)
@@ -405,6 +415,15 @@ class Repository:
             if not exists(db):
                 return set()
             return {key for key, in db.execute(f'SELECT DISTINCT {axis} FROM {TABLE}')}
+
+    def active_stores(self, day):
+        with closing(read_connection(self.path)) as db:
+            if not exists(db):
+                return set()
+            return {key for key, in db.execute(f'''SELECT DISTINCT store FROM {TABLE}
+                WHERE enabled=1 AND starts<=? AND (ends IS NULL OR ends>=?)
+                AND (json_extract(payload, '$.minimum') IS NOT NULL
+                     OR json_extract(payload, '$.maximum') IS NOT NULL)''', (day, day))}
 
     def history(self, ident):
         with closing(read_connection(self.path)) as db:
@@ -450,8 +469,8 @@ class Repository:
                           if not before['enabled'] and values['enabled'] else '编辑') if before else '新建'
                 entry = {**values, 'id': ident, 'revision': revision, 'created': before['created'] if before else stamp,
                          'saved': stamp, 'operator': operator, 'action': action}
-                proof = (products.get(entry['sku'], {}).get('unit_evidence') if entry['enabled']
-                         else (before or {}).get('unit_evidence'))
+                proof = (products.get(entry['sku'], {}).get('unit_evidence') if entry['enabled'] else None)
+                proof = proof or (before or {}).get('unit_evidence')
                 if proof:
                     entry['unit_evidence'] = proof
                 if source_info:

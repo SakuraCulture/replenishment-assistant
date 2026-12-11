@@ -163,26 +163,38 @@ class AnalyticsWidget(QWidget):
         self.selected_btn.setEnabled(not busy and bool(self.selected) and not self.stale);self.cancel_btn.setEnabled(busy)
         if self.key()=='workflow':self.cancel_btn.setVisible(busy)
 
-    def start_task(self,fn,args,done):
+    def start_task(self,fn,args,done,*,route=None,scope=''):
         if self.worker or self.host.closing:return
+        center=getattr(self.host,'production_tasks',None)
+        export=fn is exports.export
         w=Worker(fn,args,self);self.worker=w;self.ticks=0;self.task_succeeded=False;self.bar.setRange(0,0);self.bar.show();self.controls();self.timer.start()
         w.status.connect(self.note.setText);w.row_progress.connect(self.progress)
         def received(value):
             if self.worker is w and not self.close_pending and (not w.cancel.is_set() or isinstance(value,dict) and 'path' in value):self.task_succeeded=True;done(value)
         w.success.connect(received);w.cancelled.connect(lambda:self.note.setText('已停止，保留上次成功结果。'))
-        from readable_ui import failure
+        from readable_ui import failure, failure_message
         def failed(message):
             if self.close_pending:return
             if fn in (service.collect_view,exports.export) and '重新查询' in message:
                 self.stale=True;self.note.setText(message);self.controls()
-            failure(self,'分析未完成',message)
+            if center:
+                self.note.setText('分析未完成 · '+failure_message(message))
+                self.note.setToolTip(message)
+            else:
+                failure(self,'分析未完成',message)
         w.failed.connect(failed)
         def finish():
             self.timer.stop();self.worker=None;w.deleteLater();self.controls();self.bar.setRange(0,100);self.bar.setValue(100 if self.task_succeeded else 0);self.bar.hide();self.cancel_btn.setText('■ 停止当前任务')
             if self.close_pending:QTimer.singleShot(0,self.host.close)
             elif self.task_succeeded:
                 self.render_funnel();self.render()
-        w.finished.connect(finish);w.start()
+        w.finished.connect(finish)
+        if center:
+            center.track(w,'导出经营分析报表' if export else '查询经营分析',
+                         scope=scope,route=route or (lambda:open_analytics(self.host)),
+                         resources=('files',) if export else ())
+        else:
+            w.start()
 
     def heartbeat(self):
         self.ticks+=1;self.cancel_btn.setText(f'■ 停止当前任务（{self.ticks}秒）')
@@ -488,13 +500,30 @@ class AnalyticsWidget(QWidget):
             if configured:target=str(Path(export_settings.validate(configured,True))/name)
             else:target,_=export_locations.save_file(self,'保存经营分析报表',name,'Excel (*.xlsx)')
             if not target:return
+            center = getattr(self.host,'production_tasks',None)
+            exported = {}
+
+            def view():
+                from readable_ui import file_result_dialog
+                if not exported:
+                    open_analytics(self.host)
+                    return
+                path,note=exported['path'],exported['note']
+                center.show_view(('analytics-export',path),
+                                 lambda:file_result_dialog(self.host,[path],'分析报表已导出',note))
+
             def complete(receipt):
-                from readable_ui import file_results
                 note = f"纳入{receipt['rows']}条，资料待核{receipt['pending']}条。"
                 if receipt.get('retired'):
                     note += f"另有{receipt['retired']}条列入淘汰品剔除明细。"
-                file_results(self,[receipt['path']],'分析报表已导出',note)
-            self.start_task(exports.export,(self.host.work_repository.path,report,target,level,orders),complete)
+                if center:
+                    exported.update(path=receipt['path'],note=note)
+                    self.note.setText('分析报表已导出 · '+note)
+                else:
+                    from readable_ui import file_results
+                    file_results(self,[receipt['path']],'分析报表已导出',note)
+            self.start_task(exports.export,(self.host.work_repository.path,report,target,level,orders),complete,
+                            route=view if center else None,scope=self.export_kind.currentText())
         except Exception as exc:QMessageBox.warning(self,'未能导出',str(exc))
 
     def load_views(self):

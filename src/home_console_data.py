@@ -245,10 +245,34 @@ def stockout_runs(folder):
                             note=message), 'status': state} for rid, updated, state, message, day in db.execute(sql)]
 
 
+def acquisitions(folder):
+    path = Path(folder)/'aoxiang'/'jobs.sqlite3'
+    if not path.is_file():
+        return []
+    with closing(read_connection(path, timeout=.25)) as db:
+        rows = db.execute("""SELECT id,state,record,last_error,updated FROM ax_jobs
+                             WHERE state IN ('QUEUED','RUNNING','PAUSED','NEEDS_REVIEW','INTERRUPTED')
+                                OR rowid IN (SELECT rowid FROM ax_jobs ORDER BY updated DESC LIMIT 16)
+                             ORDER BY updated DESC""")
+        out = []
+        for key, state, raw, error, updated in rows:
+            record = json.loads(raw) if raw else {}
+            items = record.get('items', [])
+            if record.get('purpose') == 'analysis':
+                continue
+            scope = f"{sum(item['state']=='SUCCEEDED' for item in items)}/{len(items)} 家验收" if items else '原采集范围'
+            out.append({**plan_row(updated,'翱象门店资料采集',scope,'ax_fetch',state,key=key,
+                                   note=error or '按原采集记录查看逐店文件'), 'status':state})
+        return out
+
+
 def read_sections(path, folder, ax_path):
+    from business_decisions import policy_revision_drafts, read_platform
+
     readers = {'stockout': lambda: stockout_snapshot(folder), 'special': lambda: special_plans(path),
                'ax': lambda: read_ax(ax_path), 'reports': lambda: report_runs(folder),
-               'stockout_runs': lambda: stockout_runs(folder)}
+               'stockout_runs': lambda: stockout_runs(folder), 'fetch': lambda:acquisitions(folder),
+               'platform': lambda: read_platform(path, ax_path), 'policy_drafts': lambda: policy_revision_drafts(path)}
     values, errors = {}, {}
     for key, read in readers.items():
         try:

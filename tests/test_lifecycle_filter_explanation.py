@@ -94,6 +94,13 @@ class FilterExplanationTests(unittest.TestCase):
         self.assertEqual(next(r for r in excluded if r['oid']=='synthetic-001')['reason_codes'],['scope'])
         self.assertEqual(next(r for r in excluded if r['oid']=='synthetic-012')['reason_codes'],['scope','stage'])
 
+    def test_fulfillment_navigation_counts_share_base_scope_after_filtering(self):
+        data = self.read(_fulfillment=True, fulfillment_view='operations', fulfillment_group='pending')
+        self.assertEqual(data['count'], 0)
+        self.assertEqual(data['navigation_counts'],
+                         {'return': 0, 'operations': 0, 'payment': 13, 'receipt': 0, 'finished': 0})
+        self.assertEqual(self.read(_fulfillment=True, warehouse='山东仓')['navigation_counts']['payment'], 0)
+
     def test_payment_generation_filter_uses_current_warehouse_order_and_explains_exclusions(self):
         mark_generation(self.work,'synthetic-000')
         request={'stage_view':'payment','warehouse':'河北仓','scope':[['synthetic-000','河北仓'],['synthetic-001','河北仓']]}

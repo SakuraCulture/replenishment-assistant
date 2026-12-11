@@ -14,9 +14,11 @@ from business_ui import run
 from configuration_ui import Board, fit_dialog, heading
 from console_layout import ResponsiveGrid
 from daily_desk import Brief, menu_button, row
-from product_catalog import parse_codes, text
+from product_catalog import CONFIG_FIELDS, has_price_filter, parse_codes, price_sites, price_summary, sort_prices, text
+import product_catalog_price as pricing
 from product_catalog_filters import Filters
 from product_catalog_tasks import LatestRead, manager
+from product_strategy_identity import SKU_UNIT
 from runtime_support import Cancelled, checkpoint
 from ui_controls import button, label
 
@@ -24,7 +26,10 @@ GROUPS = (('', '全部商品'), ('必卖', '必卖商品'), ('动态新品', '�
           ('双仓', '双仓商品'), ('仅河北仓','仅河北仓'), ('仅山东仓','仅山东仓'), ('待核','资料待核'))
 COLUMNS = (('name', '商品名称', 270), ('sku','商品编码',119), ('coverage','目录来源',90),
            ('unit','库存单位',82), ('category','原始类目',102), ('tags','各仓标签',138),
-           ('barcode','商品条码',140), ('model','模型分类',90), ('issue','资料检查',105))
+           ('barcode','商品条码',140), ('model','模型分类',90), ('issue','资料检查',105),
+           ('hb_price','河北基本售价',123), ('sd_price','山东基本售价',123), ('price_hits','售价命中',150))
+PRICE_FIELDS = ('name','sku','unit','hb_price','sd_price','price_hits','category')
+PICK_PRICE_FIELDS = ('name','sku','hb_price','sd_price')
 CHECK = ('check','选',33)
 PAGE_SIZE = 100
 
@@ -45,15 +50,23 @@ def short_date(date):
     return date.replace('T',' ')[5:16] if date else '未留存时间'
 
 
-def display(product):
+def warehouse_prices(product, *, purchase=False):
+    return tuple((product.sites[w].purchase if purchase else product.sites[w].sale_price).caption
+                 if product and w in product.sites else '无仓资料'
+                 for w in WAREHOUSES)
+
+
+def display(product, spec=None):
     sites = product.sites
     states = ('身份待核' if product.identity_issue else '资料待核' if product.issues else '已核对')
     name = '身份待核 · '+product.sku if '同一商品编码' in product.identity_issue else product.name
     return (name, product.sku, '双仓' if len(sites)==2 else next(iter(sites)),
-            product.unit or '待核',
+            product.unit or ('待核' if product.identity_issue else SKU_UNIT),
             joined((' › '.join(filter(None, site.category)) for site in sites.values())),
             joined((f'{wh[:2]} · {labels(site)}' for wh, site in sites.items())),
-            joined(product.barcodes), joined(site.model for site in sites.values()), states)
+            joined(product.barcodes), joined(site.model for site in sites.values()), states,
+            *warehouse_prices(product, purchase=spec is not None and spec.price_basis == 'purchase'),
+            price_summary(price_sites(product,spec),lack='—') if spec and has_price_filter(spec) else '—')
 
 
 def summary_row(summary, *controls):
@@ -65,7 +78,7 @@ def summary_row(summary, *controls):
 def detail(product, catalog):
     output = [
         ('商品编码', product.sku), ('已核条码', joined(product.barcodes)),
-        ('策略库存单位', value(product.unit)),
+        ('策略库存单位', product.unit or ('待核' if product.identity_issue else SKU_UNIT)),
     ]
     if product.observation:
         proof = product.observation['evidence']
@@ -83,7 +96,8 @@ def detail(product, catalog):
             (warehouse, f"{value(original.get('商品状态'))} · {revision[:8]}"),
             ('原始类目 / 模型分类', joined(site.category) + ' / ' + str(value(site.model))),
             ('仓条码 / 仓单位', joined(site.barcodes) + ' / ' + str(value(site.unit))),
-            ('采购单价 / 基本售价', f"{value(site.price)} / {value(original.get('基本售价'))}"),
+            ('基本售价', site.sale_price.caption), ('基本售价依据', site.sale_price.source),
+            ('基本售价版本', revision or '未留存版本'),
             ('最小出库量 / 装箱', f"{value(site.outbound)} / {value(site.box)}"),
             ('商品规格', value(original.get('颜色及规格') or original.get('商品规格'))),
             ('整箱／拆零属性', value(site.packing)), ('原始标签', labels(site)),
@@ -185,11 +199,14 @@ class Publications(QWidget):
         self.note.setToolTip('\n'.join(warnings) or basis)
 
 
-def catalog_search(catalog, spec, group, path, store, sort_column, descending, cancel):
+def catalog_search(catalog, spec, group, path, store, sort_column, descending, cancel, excluded_skus=()):
     from dataclasses import replace
     from product_strategies import Repository
-    configured = Repository(path).configured(catalog.day, store) if spec.attribute in ('已配置','未配置') else ()
+    configured = (Repository(path).configured(catalog.day, store, field=CONFIG_FIELDS[spec.attribute])
+                  if spec.attribute in CONFIG_FIELDS else ())
     keys = catalog.query(spec, configured=configured, cancel=cancel)
+    if excluded_skus:
+        keys = [sku for sku in keys if sku not in excluded_skus]
     if group:
         if group in ('双仓', '仅河北仓', '仅山东仓'):
             subquery = replace(spec, coverage=group)
@@ -197,6 +214,11 @@ def catalog_search(catalog, spec, group, path, store, sort_column, descending, c
             subquery = replace(spec, attribute=group)
         group_configured = () if group not in ('已配置','未配置') else configured
         keys = catalog.query(subquery, scope=keys, configured=group_configured, cancel=cancel)
+    if spec.price_order:
+        return keys
+    if COLUMNS[sort_column][0] in ('hb_price','sd_price','price_hits'):
+        warehouse = dict(zip(('hb_price','sd_price'),WAREHOUSES)).get(COLUMNS[sort_column][0])
+        return sort_prices(catalog,keys,spec,cancel,warehouse=warehouse,descending=descending)
     if sort_column == 0:
         keys.sort(key=lambda sku: (catalog.products[sku].name.casefold(), sku), reverse=descending)
     elif sort_column == 1:
@@ -213,15 +235,20 @@ class Browser(QWidget):
     added = Signal(object)
     focused = Signal(str)
 
-    def __init__(self, host, parent=None, *, picker=False, single=False, store=None):
+    def __init__(self, host, parent=None, *, picker=False, single=False, store=None, actual_prices=False,
+                 price_basis='sale', excluded_skus=()):
         super().__init__(parent)
         self.host, self.manager = host, manager(host)
         self.picker, self.single, self.store = picker, single, store
+        self.excluded_skus = frozenset(excluded_skus)
         self.data = None
         self.keys = []
         self.in_scope = set()
         self.known = {}
+        self.last_checked = set()
         self.query_pending = True
+        self.spec = None
+        self.choice_specs = {}
         self.loader = LatestRead(self)
         self.loader.ready.connect(self.load_results)
         self.trigger = QTimer(self)
@@ -233,22 +260,33 @@ class Browser(QWidget):
         main.setContentsMargins(0, 0, 0, 0)
         self.publications = Publications(self.manager, self)
         main.addWidget(self.publications)
-        self.filters = Filters(self)
+        self.filters = Filters(self, actual_prices=actual_prices, price_basis=price_basis)
         if store:
             self.filters.attribute.setToolTip('策略状态按当前门店、当前业务日期的有效策略判断')
         else:
             self.filters.attribute.setToolTip('策略状态按当前业务日期任一门店有有效策略判断')
         main.addWidget(self.filters)
         self.filters.changed.connect(self.queue)
+        primary_fields = PICK_PRICE_FIELDS if picker else PRICE_FIELDS
+        price_title = self.filters.price_title
+        columns = COLUMNS
+        if price_basis == 'purchase':
+            columns = tuple((key, title.replace('基本售价', '采购价').replace('售价命中', '采购价命中'), width)
+                            for key, title, width in COLUMNS)
+            primary_fields = (*primary_fields, 'price_hits')
         self.board = Board(self, 'productSelector' if picker else 'productCatalog', '商品清单',
-                           (CHECK, *COLUMNS) if picker and not single else COLUMNS, GROUPS,
+                           (CHECK, *columns) if picker and not single else columns, GROUPS,
                            selectable=picker and not single, details=not picker or single,
+                           panel_thresholds=(1220,1070) if picker else (1030,1260),
                            selection_actions=[('勾选本页', self.check_page), ('勾选筛选结果', self.check_all),
                                               ('清空选择', self.clear_checked)],
-                           field_views={'常用': ('name','sku','coverage','unit','category','tags'),
+                           field_views={'常用':primary_fields,price_title+'与匹配仓':('name','sku','hb_price','sd_price','price_hits'),
+                                        '原始类目与标签': ('name','sku','coverage','unit','category','tags'),
                                         '资料核对':tuple(col[0] for col in COLUMNS)})
         if 'fields' not in self.board.pref:
-            self.board.set_fields(('name','sku','coverage','unit','category','tags'), save=False)
+            self.board.set_fields(primary_fields,save=False)
+        elif not {'hb_price','sd_price'}.intersection(self.board.visible_fields):
+            self.board.toolbar.insertWidget(1,button('查看'+price_title+'列',lambda:self.board.set_fields(primary_fields)))
         self.board.grouped.connect(self.queue)
         self.board.focused.connect(self.focus)
         self.board.table.doubleClicked.connect(self.activate)
@@ -290,14 +328,18 @@ class Browser(QWidget):
         self.results_changed.emit()
 
     def search(self):
-        if self.data is None:
+        if self.data is None or self.filters.price_error:
+            if self.filters.price_error:
+                self.result_note.update_text(self.filters.price_error)
             return
         header = self.board.table.horizontalHeader()
         column = max(0, header.sortIndicatorSection() - self.board.first_data_column)
         descending = header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
         catalog, spec, group, store = self.data, self.filters.query(), self.board.group(), self.store
+        self.spec = spec
         path = self.host.work_repository.path
-        self.loader.submit(lambda cancel: catalog_search(catalog, spec, group, path, store, column, descending, cancel))
+        self.loader.submit(lambda cancel: catalog_search(catalog, spec, group, path, store, column, descending,
+                                                        cancel, self.excluded_skus))
 
     def load_results(self, keys, error):
         self.query_pending = False
@@ -315,9 +357,12 @@ class Browser(QWidget):
     def render(self):
         self.pager.total(len(self.keys))
         visible = self.pager.subset(self.keys)
-        rows = [(sku, (('',) if self.picker and not self.single else ()) + display(self.data.products[sku]))
+        rows = [(sku, (('',) if self.picker and not self.single else ()) + display(self.data.products[sku],self.spec))
                 for sku in visible]
         self.board.replace(rows)
+        column = self.board.table.horizontalHeader().sortIndicatorSection()-self.board.first_data_column
+        if self.spec and (self.spec.price_order or column>=0 and COLUMNS[column][0] in ('hb_price','sd_price','price_hits')):
+            self.board.proxy.sort(-1)
         self.results_changed.emit()
 
     def focus(self):
@@ -341,11 +386,19 @@ class Browser(QWidget):
             show_details(self, item, self.data)
 
     def remember_selection(self):
+        new_keys = self.checked - self.last_checked
+        self.last_checked = set(self.checked)
         for sku in self.checked:
             if item := (self.data.products.get(sku) if self.data else None):
                 self.known[sku] = item.name, item.unit
         for sku in self.known.keys() - self.checked:
             del self.known[sku]
+        for sku in self.choice_specs.keys() - self.checked:
+            del self.choice_specs[sku]
+        spec = self.spec
+        if not self.query_pending and spec and spec.price_scope == pricing.ACTUAL and has_price_filter(spec):
+            for sku in new_keys & self.in_scope:
+                self.choice_specs[sku] = spec
 
     def selection_caption(self, *_):
         self.remember_selection()
@@ -501,10 +554,12 @@ def write_catalog(path, catalog, keys, progress, cancel):
                 rows = ((sku, site.raw.get('商品名称'), joined(site.barcodes), site.unit,
                          site.raw.get('分类'), site.model, site.price, site.raw.get('基本售价'),
                          site.outbound, site.box, site.raw.get('商品标签'), site.raw.get('商品状态'),
-                         flag(site.must_sell), flag(site.dynamic), flag(site.static), catalog.meta[wh]['revision'])
+                         flag(site.must_sell), flag(site.dynamic), flag(site.static), catalog.meta[wh]['revision'],
+                         site.purchase.source, site.purchase.status)
                         for sku in keys if (site := catalog.products[sku].sites.get(wh)))
                 write_table(book, wh, ('商品编码','商品名称','本仓条码','本仓单位','原始类目','模型分类','采购单价',
-                    '基本售价','出库箱规','标准装箱数','原始标签','商品状态','必卖','动态新品','静态新品','资料版本'),
+                    '基本售价','出库箱规','标准装箱数','原始标签','商品状态','必卖','动态新品','静态新品','资料版本',
+                    '采购价依据','采购价确认状态'),
                     rows, cancel=cancel)
             progress('保存商品目录')
             book.save(temporary)

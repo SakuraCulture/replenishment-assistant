@@ -6,6 +6,7 @@ import batch_service as bs
 import engine
 import preissue
 import warehouse_catalog as wc
+from warehouse_routing import DEMAND_ROUTING_VERSION
 
 
 class SingleWarehouseScopeTests(unittest.TestCase):
@@ -26,7 +27,7 @@ class SingleWarehouseScopeTests(unittest.TestCase):
                 self.assertEqual(m['blocking'],['待补商品资料'])
                 self.assertIn(primary,m['routing']['reason'])
                 self.assertIn('本次地采',m['routing']['reason'])
-                self.assertEqual(m['routing']['version'],'0.5.2')
+                self.assertEqual(m['routing']['version'],DEMAND_ROUTING_VERSION)
                 self.assertEqual(loaded,before)
 
     def test_unused_catalog_presence_has_no_effect_on_routed_rows(self):
@@ -53,7 +54,9 @@ class SingleWarehouseScopeTests(unittest.TestCase):
             self.assertGreater(engine.order_quantity(rows['main_only_empty']),0)
             for sku in ('main_only_disabled','main_only_stopped'):
                 self.assertEqual(engine.order_quantity(rows[sku]),0)
-            self.assertIn('可用数待核',rows['main_unknown']['_meta']['routing']['reason'])
+            self.assertIn('主仓有商品档案',rows['main_unknown']['_meta']['routing']['reason'])
+            self.assertIsNone(rows['main_unknown']['_meta']['routing']['primary_stock'])
+            self.assertGreater(engine.order_quantity(rows['main_unknown']), 0)
             for sku in ('child_only','local'):
                 self.assertFalse(engine.issue_text(rows[sku]))
                 self.assertFalse(engine.orderable(rows[sku]))
@@ -88,7 +91,7 @@ class SingleWarehouseScopeTests(unittest.TestCase):
             rows={d['E']:(d,m) for d,m in wc.route_store(loaded,'QA',route)['normalized']}
             d,m=rows['child_only']
             self.assertEqual((d['_source'],d['AU'],d['V'],d['O']),('资料匹配',other,3,3))
-            self.assertEqual(m['routing']['version'],'0.5.0')
+            self.assertEqual(m['routing']['version'],DEMAND_ROUTING_VERSION)
 
 
 if __name__=='__main__':unittest.main()

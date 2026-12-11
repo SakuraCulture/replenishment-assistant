@@ -95,7 +95,7 @@ def release_unfinished(path, groups, progress=lambda _:None, cancel=None):
 
 
 def preview_new(path, heads, catalogs=None, manual_order=False, progress=lambda _: None, cancel=None, *,
-                stock_receipts=None, replace_allocations=False):
+                stock_receipts=None, stock_overrides=None, replace_allocations=False):
     """No writes/reservations; selecting the same file explicitly is allowed."""
     checkpoint(cancel); stocks = {}; states = {}; batch_id = uuid.uuid4().hex
     if not replace_allocations:
@@ -109,6 +109,10 @@ def preview_new(path, heads, catalogs=None, manual_order=False, progress=lambda 
         current_catalogs,versions=wc.Repository(Path(path).parent).snapshots()
         versions={wh:versions[wh] for wh in warehouses}
         catalogs=current_catalogs
+    if stock_overrides:
+        if stock_receipts is not None or current_catalogs is None:
+            raise ValueError('本次库存文件只能与本机仓资料一起预览。')
+        catalogs = catalogs | stock_overrides
     if stock_receipts is not None:
         if current_catalogs is None or set(stock_receipts) != set(warehouses):
             raise ValueError('本批缺少对应仓的本次库存刷新回执')
@@ -137,7 +141,9 @@ def preview_new(path, heads, catalogs=None, manual_order=False, progress=lambda 
     if stock_receipts is not None:spec['keep_other_batches']=True
     plan = orders.prepare_checked(path, heads, manual_order, progress=progress, cancel=cancel, batch=spec,current_catalogs=current_catalogs)
     spec['members'] = [dict(position=p['position'], head=p['head']) for p in plan['payload']['plans']]
-    if not spec['members']: raise ValueError('没有可加入新批次的订单；已生成单请导出或进入原批次')
+    if not spec['members']:
+        reasons = '\n'.join(f"{item['head']['number']}：{item['reason']}" for item in plan['payload']['skipped'])
+        raise ValueError('没有可加入新批次的订单。' + ('\n'+reasons if reasons else '已生成单请导出或进入原批次。'))
     spec['label'] = wr.now() + f" · {len(spec['members'])}张仓单"
     plan['payload']['new_batch'] = spec; plan['digest'] = orders.digest(plan['payload'])
     return plan
@@ -225,6 +231,7 @@ def register(path, plan, progress=lambda _:None, cancel=None):
                 h = p['head']; orders.purchases.validate_head(db,h)
                 if replace_allocations:
                     orders.validate_replacement(db,p)
+                    orders.validate_allocation_gate(db,p,correction=False)
                 else:
                     blocker, payment = orders.allocation_gate(db,h,orders.active(db,h))
                     if blocker or payment != p.get('previous_payment'):

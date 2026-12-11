@@ -78,39 +78,32 @@ def serve(connection,path,cancel):
                     progress('正在保存完整作业；本次提交结束后才可关闭…')
                     result=work._save_prepared(save_day,encoded_job,old['revision'] if old else None,progress);encoded_job=None
                 elif op=='prepare_normal':
-                    import normal_orders,normal_delivery,new_product_focus as focus
+                    import normal_orders,normal_delivery,order_review
                     expected_orders=None;payload,codes=arguments[:2]
                     if len(arguments)>2:payload['execution_warehouses']={**payload.get('execution_warehouses',{}),**arguments[2]}
                     repository=normal_orders.Repository.from_existing_work(ro)
                     progress('正在核对正常单与完整差异…')
-                    focus.require_for(payload.get('new_focus'),payload['day'],(payload['results'][code] for code in codes))
-                    head=normal_delivery.job_head(ro,payload['day']);expected_job=head['revision'] if head else None;expected_orders={};details={};lines=[];review_records=[]
-                    for code in codes:
-                        progress(f'核对正常单 {codes.index(code)+1}/{len(codes)} · {code}')
-                        checkpoint(cancel);r=payload['results'][code];previous_head=repository.head(payload['day'],code)
-                        same=bool(previous_head and previous_head['digest']==normal_orders.fingerprint_owned(r,payload.get('new_focus')))
-                        from warehouse_orders import summaries
-                        available=summaries(r,payload.get('new_focus'))
-                        chosen=payload.get('execution_warehouses',{}).get(code,[v['warehouse'] for v in available])
-                        if not chosen or len(chosen)!=len(set(chosen)) or any(w not in [v['warehouse'] for v in available] for w in chosen):raise ValueError('请选择有效且不重复的本轮执行仓：'+code)
-                        scope_only=False
-                        if same:
-                            import warehouse_execution
-                            with closing(ro.connect()) as db:scope_only=warehouse_execution.needs_publish(db,previous_head['oid'],previous_head['digest'],chosen)
-                        previous=repository.get(payload['day'],code,previous_head['revision'],view='review' if same else None,progress=progress) if previous_head else None
+                    planned=normal_delivery.prepare_owned_batch(repository,payload,codes,progress=progress,cancel=cancel)
+                    payload=planned['payload']
+                    head=planned['head'];expected_job=head['revision'] if head else None;expected_orders={};details={};lines=[];review_records=[]
+                    for plan in planned['plans']:
+                        checkpoint(cancel)
+                        code=plan['store'];r=payload['results'][code];previous=plan['old']
+                        same=plan['parent_same'];scope_only=same and not plan['same']
+                        chosen=planned['warehouses'][code]
                         expected_orders[code]=previous['revision'] if previous else None
                         if not same:
-                            import order_review
                             review=order_review.build(previous,r,payload.get('new_focus'));review_records.append(review)
                         action='按原计算方案补签所选仓' if scope_only else '所选仓已签发，无需新修订' if same else f"更新所选仓（原来源 V{previous['revision']:03d}，旧版保留）" if previous else '首次签发所选仓'
-                        scope_amount=sum(v['amount'] for v in available if v['warehouse'] in chosen)
+                        scope_amount=sum(v['amount'] for v in plan['files'])
                         lines.append(r['store_name']+' ('+code+')：'+action+'；执行仓：'+'、'.join(chosen)+f"；本仓合计¥{scope_amount:,.2f}。未选仓及原双仓计算保持。")
+                        if blocked := plan['blocked_products']:
+                            lines.append(f'  {blocked:,} 款商品资料阻断，签发量按 0。')
                         details[code]={'关注清单原版本':(previous['payload'].get('new_focus') or {}).get('revision') if previous else None,'关注清单新版本':(payload.get('new_focus') or {}).get('revision'),'new_selection':r.get('new_products',{}),'changes':({'added':[],'removed':[],'changed':[],'old_settings':previous['payload']['result'].get('effective_settings'),'new_settings':r.get('effective_settings'),'old_sources':previous['payload']['result'].get('sources'),'new_sources':r.get('sources')} if same else review['changes']),'before_amount':previous['payload']['result']['summary']['amount'] if previous else None,'after_amount':r['summary']['amount']}
                     if head:details['草稿覆盖']={'原保存时间':head['saved'],'原门店状态':head['summary']['stores'],'新门店状态':wr.summary(payload)['stores']}
                     review_draft=details.get('草稿覆盖',{})
                     from review_json import Prepared
                     review_json=Prepared(details,cancel=cancel)
-                    import order_review
                     result={'lines':lines,**order_review.preview(review_records)}
                 elif op=='confirm_normal':
                     import normal_orders,normal_delivery

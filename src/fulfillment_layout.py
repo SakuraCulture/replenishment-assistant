@@ -283,13 +283,19 @@ class OrderLayout:
         root.addWidget(self.sections, 1)
 
         self.operation_scope = Brief()
+        self.saved_handoff = None
+        self.handoff_operations = ()
+        self.recovery = button('核对并继续原作业', self.resume_original)
+        self.recovery.hide()
+        self.next_scope = button('继续处理本批', self.follow_handoff, True)
+        self.next_scope.hide()
         self.primary = self.footer_actions()
         footer = QWidget()
         footer.setObjectName('fulfillmentFooter')
         scope = menus('操作范围', [('查看已勾选仓单', self.show_checked),
                                   ('查看筛选外勾选', lambda: page.show_selection(True)),
                                   ('查看当前筛选范围', self.show_filtered), page.excluded_btn])
-        actions = row(self.operation_scope, scope, *self.primary)
+        actions = row(self.operation_scope, scope, self.recovery, *self.primary, self.next_scope)
         actions.setStretch(0, 1)
         actions.setContentsMargins(7, 3, 7, 3)
         footer.setLayout(actions)
@@ -339,7 +345,7 @@ class OrderLayout:
         if page.stage is None:
             return [menus('导入', [self.buttons['批量导入混合环节单据']])]
         controls = []
-        if page.stage in ('return', 'operations'):
+        if page.stage == 'return':
             controls.append(self.buttons['采用回传并运营签发'])
         if page.stage == 'operations':
             controls.append(self.buttons['分配并准备付款'])
@@ -359,11 +365,59 @@ class OrderLayout:
             return [button('查看完整生命周期', self.open_detail, True)]
         if page.stage is None:
             return [button('进入处理', self.apply_to_selection, True)]
+        if page.stage == 'operations':
+            self.adjust_operations = button('调整运营需求', page.adjust_operations)
+            return [self.adjust_operations, self.buttons['采用回传并运营签发'], page.primary_actions[0]]
         if page.stage == 'payment':
             return [self.buttons['勾选单批量生成翱象采购预览'], self.buttons['核对聚水潭付款资料']]
         if page.stage == 'receipt':
             return [self.buttons['勾选单批量同步翱象收货']]
         return [page.primary_actions[0]]
+
+    def set_handoff(self, receipt):
+        groups = {}
+        for item in receipt:
+            stage, head = item['stage'], item.get('head')
+            if head and stage in ('return', 'operations'):
+                groups.setdefault(stage, []).append(head)
+        if not groups:
+            return
+        stage = 'operations' if 'operations' in groups else 'return'
+        target, caption = ('jst', '计算本批库存分配') if stage == 'operations' else ('operations', '核对本批运营签发')
+        self.saved_handoff = (target, groups[stage])
+        self.handoff_operations = tuple((item['head']['oid'], item['head']['warehouse'], item['version'])
+                                        for item in receipt if item['stage']=='operations' and item.get('head'))
+        self.next_scope.setText(caption)
+        self.next_scope.setToolTip(f'继续本次已保存的 {len(groups[stage])} 张仓单。')
+        self.next_scope.show()
+        self.selection_changed()
+
+    def prepared_allocation(self):
+        if not self.saved_handoff or self.saved_handoff[0] != 'jst':
+            return None
+        center = self.page.host.production_tasks
+        from order_keys import execution_reference
+        heads = self.saved_handoff[1]
+        key = ('allocation', None, False, tuple(execution_reference(h) for h in heads), self.handoff_operations)
+        if all(center.allocation_pending.get((h['oid'], h['warehouse'])) == key for h in heads):
+            return center.allocation_routes.get(key)
+        return None
+
+    def follow_handoff(self):
+        if self.saved_handoff:
+            stage, heads = self.saved_handoff
+            reopen = self.prepared_allocation()
+            if reopen:
+                reopen()
+            else:
+                self.desk.open_handoff(stage, heads, allocate=stage == 'jst')
+
+    def resume_original(self):
+        heads = list(self.page.checked.values())
+        if not heads and self.head:
+            heads = [self.head]
+        if heads:
+            self.page.recover_operation(heads=heads)
 
     def group_key(self):
         return GROUPS[self.page.view][max(0, self.groups.currentRow())][0]
@@ -374,12 +428,15 @@ class OrderLayout:
         stage = self.page.view
         alerts = ()
         count = lambda key: f"{counts[key]} 单"
+        navigation = self.report.get('navigation_counts')
+        if navigation is not None and stage != 'history':
+            self.desk.update_nav_counts(navigation)
         if stage is None:
             nums = (f"{stats['orders']} 单", f"{stats['unfinished']} 单", f"{stats['stores']} 家", count('attention'))
             alerts = ('异常待核',) if stats['attention'] else ()
-            self.desk.update_nav_counts(counts)
         elif stage == 'history':
             nums = (f"{stats['orders']} 单", count('finished'), count('revised'), count('recheck'))
+            self.desk.update_history_count(counts['finished'])
         elif stage == 'payment':
             buying = self.group_key() in ('purchase', 'purchase_review', 'preview', 'unbound') or self.page.status.currentText() in (
                 '待建采购', '采购待核对', '可生成采购预览')
@@ -550,14 +607,52 @@ class OrderLayout:
             summary = '已勾选 0 张'
         self.operation_scope.update_text(summary)
         ready = page.table.isEnabled()
+        from fulfillment_data import needs_recheck
+        affected = [h for h in (checked or ([self.head] if self.head else []))
+                    if needs_recheck(h, page.stage)]
+        self.recovery.setVisible(ready and page.view != 'history' and bool(affected))
+        self.recovery.setToolTip('；'.join(h['note'] for h in affected if h.get('note')))
+        self.next_scope.setEnabled(bool(self.saved_handoff and (ready or self.prepared_allocation())))
         if page.view == 'history':
             self.primary[-1].setEnabled(ready and self.head is not None)
         elif page.stage is None:
             self.primary[-1].setEnabled(ready and bool(any(self.next_applies(h) for h in checked)
                                         or not checked and self.head and self.next_applies(self.head)))
-        elif page.stage in ('payment', 'receipt'):
-            for command in self.primary:
-                command.setEnabled(ready and bool(checked))
+        elif page.stage == 'operations':
+            adopt = self.buttons['采用回传并运营签发']
+            available = ready and bool(checked) and all(h.get('health', {}).get('return') for h in checked)
+            adopt.setEnabled(available)
+            adopt.setToolTip('按已勾选仓单采用有效回传。回传待核时可先查看原回传或导入运营文件。')
+            exact = checked[0] if len(checked) == 1 else self.head if not checked else None
+            self.adjust_operations.setEnabled(ready and bool(exact and
+                (exact.get('health', {}).get('return') or exact.get('present', {}).get('operations'))))
+            self.adjust_operations.setToolTip('按一张仓单的原运营记录或已确认回传调整，保存前核对差异。')
+            importing = page.primary_actions[0]
+            importing.setEnabled(ready)
+            importing.setText('导入新版运营需求' if any(h.get('present', {}).get('operations') for h in checked) else '导入运营签发单')
+            next_visible = self.saved_handoff is not None and self.next_scope.isVisibleTo(page)
+            for control, primary in ((adopt, available and not next_visible),
+                                     (importing, not available and not next_visible)):
+                name = 'primary' if primary else ''
+                if control.objectName() != name:
+                    control.setObjectName(name)
+                    control.style().unpolish(control)
+                    control.style().polish(control)
+        elif page.stage == 'payment':
+            purchase, paid = self.primary
+            relevant = [h for h in checked if h.get('status') in ('待建采购', '采购待核对')]
+            if checked:
+                purchase.setVisible(bool(relevant))
+                paid.setVisible(len(relevant) < len(checked))
+            purchase.setEnabled(ready and bool(relevant))
+            paid.setEnabled(ready and bool(checked) and len(relevant) < len(checked))
+        elif page.stage == 'receipt':
+            self.primary[0].setEnabled(ready and bool(checked))
+            self.primary[0].setToolTip('按所选仓单关联的原采购同步实收；无法关联的仓单可点详情核对。')
+        elif page.stage == 'return':
+            self.primary[0].setEnabled(ready)
+            title = '导入新版门店回传' if any(h.get('present', {}).get('return') for h in checked) else '导入门店回传单'
+            self.primary[0].setText(title)
         self.buttons['勾选本页'].setEnabled(ready and bool(page.records))
         self.buttons['清空勾选'].setEnabled(bool(checked))
 
@@ -604,12 +699,24 @@ class OrderLayout:
             self.next_order()
             return
         mapping = {'jst_generate': 'jst', 'jst_payment': 'payment'}
-        orders = list(page.checked.values())
-        stages = {mapping.get(h['next'], h['next']) for h in orders}
-        if len(stages) != 1 or None in stages:
-            QMessageBox.information(page, '选择处理环节', '勾选中有多个履约环节或已结束仓单，请按本次处理范围重新勾选。')
+        groups = {}
+        for head in page.checked.values():
+            stage = head.get('next')
+            if stage:
+                groups.setdefault(mapping.get(stage, stage), []).append(head)
+        if not groups:
             return
-        page.open_stage(stages.pop(), orders)
+        if len(groups) == 1:
+            stage = next(iter(groups))
+        else:
+            from PySide6.QtWidgets import QInputDialog
+            choices = {f'{TITLES[stage]} · {len(heads)} 张': stage for stage, heads in groups.items()}
+            choice, accepted = QInputDialog.getItem(page, '选择本次处理环节', '已勾选仓单的当前进度',
+                                                     list(choices), 0, False)
+            if not accepted:
+                return
+            stage = choices[choice]
+        self.desk.open_handoff(stage, groups[stage])
 
     def open_maintenance(self):
         from fulfillment_maintenance import show

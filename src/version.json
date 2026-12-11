@@ -3,7 +3,7 @@
   "version": "0.54.16",
   "parameter_schema_version": 3,
   "job_schema_version": 1,
-  "routing_version": "0.5.2",
+  "routing_version": "0.6.1",
   "model_version": "0.3.9-rules",
   "model_baseline": "v0.3.0-baseline",
   "entry": "补货助手.exe",

@@ -119,6 +119,11 @@ def stage_state(view, stage):
     fact = view.get('fulfillment_facts', {}).get(stage, {})
     if stage == 'signed':
         return '已完成'
+    if view.get('retained_receipt'):
+        if stage == 'purchase':
+            return '原采购已留存'
+        if stage == 'receipt':
+            return '原实收已归档'
     if stage == 'purchase':
         if view.get('linked_purchase'):
             return '已关联原采购'
@@ -208,6 +213,7 @@ def lifecycle_payload(view, signed):
     compact.update(rows=products, legacy_return=bool(view.get('legacy_return')),
                    linked_purchase=view.get('linked_purchase'), purchase_waiting=view.get('purchase_waiting'),
                    receipt_partial=view.get('receipt_partial'),
+                   retained_receipt=view.get('retained_receipt'),
                    documents={s: {k:d.get(k) for k in ('version','saved','at')} | {'schema': d['payload'].get('schema')} if d else None
                               for s,d in view['documents'].items()})
     return compact

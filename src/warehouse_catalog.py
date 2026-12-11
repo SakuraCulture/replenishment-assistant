@@ -14,6 +14,7 @@ import warehouse_newness as newness
 
 from app_defaults import WAREHOUSES
 from data_contracts import InputBatch
+from warehouse_routing import DEMAND_ROUTING_VERSION, MATCHED, UNMATCHED, select_demand_warehouse
 _UNSET=object()
 _CURRENT_FIELD='_current_warehouse_catalog'
 _CURRENT_PREFIX=b'{\n  "_current_warehouse_catalog": 1,'
@@ -26,8 +27,10 @@ ARCHIVE_REQUIRED=[ARCHIVE_ALIASES.get(key,key) for key in REQUIRED]+[
 ARCHIVE_EXTRA=('主仓实际库存','标准装箱数量',newness.CREATED,newness.FIRST_INBOUND)
 # Optional fields from the published reports. The calculation table still uses FIELDS.
 CATALOG_IDENTITY_FIELDS = ('商品条码', '条码', '库存单位', '基础单位', '商品单位')
+from product_catalog_price import CATALOG_FIELDS as PURCHASE_PRICE_FIELDS
+
 CATALOG_DETAILS = (
-    '采购单价', '采购价', '成本价', '颜色及规格', '商品规格', '商品属性', '属性1-整箱/拆零',
+    '采购单价', '采购价', '成本价', *PURCHASE_PRICE_FIELDS, '颜色及规格', '商品规格', '商品属性', '属性1-整箱/拆零',
     '是否实体', '小包装数量', '整箱中包sku', '整箱中包69码',
     '一级类目', '二级类目', '三级类目', '一级分类', '二级分类', '三级分类',
 )
@@ -140,6 +143,7 @@ def import_catalog(path,warehouse,progress=lambda s:None,cancel=None,*,evidence=
     if before!=engine.adapter.digest(path):raise ValueError('读取期间文件发生变化，请重新导入')
     data={'schema':1,'warehouse':warehouse,'source_path':str(path),'source_sha256':before,'sheet':sheet,'imported_at':datetime.now().isoformat(timespec='seconds'),'items':items,'revision':revision(items)}
     data['catalog_details'] = detail_fields
+    data['purchase_price_fields'] = True
     if archive:
         data.update(kind='jst_full_archive',first_inbound_column=newness.FIRST_INBOUND in heads,
                     source_rows=len(rows),quarantined=pending,quarantine_count=len(pending),
@@ -460,7 +464,9 @@ def prepare_records(sales_table,catalogs,progress=lambda s:None,cancel=None,*,ta
 
 
 def _prepare_catalogs(catalogs,load,*,validate_catalogs=True):
+    from store_consumables import catalog_codes
     from product_strategy_identity import warehouse_refs
+    consumables = catalog_codes(catalogs)
     results={};base=None
     for wh,catalog in catalogs.items():
         if validate_catalogs:validate(catalog)
@@ -468,6 +474,8 @@ def _prepare_catalogs(catalogs,load,*,validate_catalogs=True):
         identities = {}
         for d,m in loaded['normalized']:
             row=catalog['items'].get(d['E'])
+            if d['E'] in consumables:
+                m['store_consumable'] = True
             m.update(product_file=catalog['source_path'],product_sheet=catalog['sheet'],product_revision=catalog['revision'])
             from first_fill import basis
             m['first_fill']=basis(catalog,wh,d['E'])
@@ -497,39 +505,46 @@ def _prepare_catalogs(catalogs,load,*,validate_catalogs=True):
     base.update(normalized=preview,warehouse_rows=results,catalogs={wh:metadata(c) for wh,c in catalogs.items()},warehouses=list(catalogs))
     return base
 
-def assessment(pair):
-    d,m=pair
-    if m['match']!='商品编码精确匹配':return '无该商品'
-    if str(d.get('S') or '').strip()=='禁用':return '禁用'
-    available=m.get('warehouse_available')
-    if not engine.numeric(available):return '可用数待核'
-    return '有货' if available>0 else '无货'
+def catalog_state(pair):
+    row, meta = pair
+    if meta['match'] == UNMATCHED:
+        return '无该商品档案'
+    if meta['match'] != MATCHED:
+        return '商品编码待核'
+    return '档案禁用' if str(row.get('S') or '').strip() == '禁用' else '已匹配商品档案'
 
-def route_store(loaded:InputBatch,store:str,route) -> InputBatch:
-    validate_route(route,loaded['catalogs']);primary=route['primary'];secondary=route.get('secondary')
-    variants={w:[x for x in rows if x[0]['B']==store] for w,rows in loaded['warehouse_rows'].items()};base=[p for p in loaded['normalized'] if p[0]['B']==store];rows=[]
-    for i,original in enumerate(base):
-        p=variants[primary][i];state=assessment(p)
-        # Availability chooses between existing catalog entries. A missing child
-        # entry must not discard the primary's price/carton/status/provenance.
-        from warehouse_routing import select_warehouse
-        target,retain_primary=select_warehouse(primary,secondary,state,p[1]['match'],
-            variants[secondary][i][1]['match'] if secondary else None)
-        # Product ownership is scoped to this store's selected supply route.
-        # An imported but unselected warehouse cannot turn local goods into a
-        # matching error or supply its price/carton to a single-warehouse job.
-        d,m=copy.deepcopy(variants[target][i]);known=any(variants[w][i][1]['match']=='商品编码精确匹配' for w in (primary,secondary) if w)
-        child=assessment(variants[secondary][i]) if secondary else '未配置'
-        reason=f'主仓{state}，需求归属'+('从仓' if target!=primary else '主仓')
-        if target!=primary:reason+=f'；从仓{child}'
-        if retain_primary:reason=f'主仓{state}，从仓无该商品，保留主仓归属及资料'
-        if state=='可用数待核':reason='主仓可用数待核，保留主仓归属；未将缺失库存当成0'
-        if known and m['match']!='商品编码精确匹配':
-            d['_source']='匹配待核';m['blocking']=[s for s in m['blocking'] if s!='待补商品资料'];m['blocking'].append('归属仓未匹配商品资料，价格与箱规待核')
-        d['AU']='地采' if d['_source']=='地采商品' else target
-        if not known:reason='已导入的仓资料均未匹配，标记地采' if d['_source']=='地采商品' else '商品编码或资料匹配待核'
-        single_local=secondary is None and d['_source']=='地采商品'
-        if single_local:reason=f'本次仅由{primary}供货，该仓无此商品，按本次地采处理'
-        m['routing']={'primary':primary,'secondary':secondary,'assigned':d['AU'],'primary_state':state,'secondary_state':child,'primary_stock':p[1].get('warehouse_available'),'secondary_stock':variants[secondary][i][1].get('warehouse_available') if secondary else None,'reason':reason,'version':'0.5.2' if single_local else '0.5.1' if retain_primary else '0.5.0'}
-        rows.append((d,m))
-    return {**loaded,'normalized':rows,'supply_route':copy.deepcopy(route)}
+
+def route_store(loaded: InputBatch, store: str, route) -> InputBatch:
+    validate_route(route, loaded['catalogs'])
+    primary, secondary = route['primary'], route.get('secondary')
+    main_rows = [pair for pair in loaded['warehouse_rows'][primary] if pair[0]['B'] == store]
+    other_rows = [pair for pair in loaded['warehouse_rows'][secondary] if pair[0]['B'] == store] if secondary else ()
+    rows = []
+    for i, main in enumerate(main_rows):
+        other = other_rows[i] if secondary else None
+        main_meta = main[1]
+        other_meta = other[1] if other else {}
+        target = select_demand_warehouse(primary, secondary, main, other)
+        row, meta = copy.deepcopy(main if target == primary else other)
+        if meta['match'] == MATCHED:
+            row['AU'] = target
+            if target == primary:
+                reason = '主仓有商品档案，需求归属主仓'
+            elif main_meta['match'] == UNMATCHED:
+                reason = '主仓无商品档案，需求归属从仓'
+            else:
+                reason = '主仓无可用库存，从仓同编码商品有货，需求归属从仓'
+        elif row['_source'] == '地采商品':
+            row['AU'] = '地采'
+            reason = '所选供货仓无此商品档案，按本次地采处理' if secondary else f'本次仅由{primary}供货，该仓无此商品档案，按本次地采处理'
+        else:
+            row['AU'] = target
+            reason = '商品编码或资料匹配待核'
+        meta['routing'] = {
+            'primary': primary, 'secondary': secondary, 'assigned': row['AU'],
+            'primary_state': catalog_state(main), 'secondary_state': catalog_state(other) if other else '未配置',
+            'primary_stock': main_meta.get('warehouse_available'), 'secondary_stock': other_meta.get('warehouse_available'),
+            'reason': reason, 'version': DEMAND_ROUTING_VERSION,
+        }
+        rows.append((row, meta))
+    return {**loaded, 'normalized': rows, 'supply_route': copy.deepcopy(route)}

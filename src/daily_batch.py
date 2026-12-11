@@ -9,6 +9,7 @@ from jst_task_store import latest_statuses
 from lifecycle_rules import JST_ORDER
 from runtime_support import checkpoint
 from query_scope import oid_batches
+from order_keys import execution_reference
 
 STATUSES=('待回传','待运营签发','待付款','待收货','已结束')
 PURCHASE_BUILD='待建采购'
@@ -24,6 +25,11 @@ def project_purchase_progress(path,records,cancel):
     for head in records:
         checkpoint(cancel)
         tracking=head.get('platform_tracking') or {}
+        if (tracking.get('purchase_issue_code') == 'PAYMENT_PENDING' and not tracking.get('linked_purchase')
+                and not head['present'].get('receipt') and head['next'] not in ('return', 'operations')
+                and head.get('kind', 'normal_model') == 'normal_model'):
+            head.update(status=PURCHASE_REVIEW, next='payment', note=tracking['purchase_issue'])
+            continue
         if (head['next']!='receipt' or head['present'].get('receipt')
                 or head.get('kind','normal_model')!='normal_model' or head['warehouse'] not in ('山东仓','河北仓')
                 or tracking.get('linked_purchase')):
@@ -75,15 +81,16 @@ def project(path, cache, request, cancel=None, progress=lambda _:None, *, metric
         for r in records:
             checkpoint(cancel);key=(r['oid'],r['warehouse']);g=current.get(key)
             r.update(gid=g[0] if g else None,locked=key in locks,generation_summary=g[1]['summary'] if g else None)
-            if g and request.get('_fulfillment'):
-                earlier = 'operations' if r['flow_version'] == 2 else 'return'
-                token = base['_basis_tokens'][r['oid'], r['warehouse']][earlier]
-                if token and token == g[1]['return'] and r['revision'] == g[1]['revision'] and r['health'].get(earlier):
-                    summary = g[1]['summary']
-                    r['fulfilment_facts']['allocation'] = {
-                        'skus': summary.get('positive'), 'quantity': summary.get('quantity'),
-                        'value': summary.get('amount'), 'unpriced': summary.get('issues'), 'saved': g[1].get('saved'),
-                    }
+            earlier = 'operations' if r['flow_version'] == 2 else 'return'
+            token = base['_basis_tokens'][key][earlier]
+            r['generation_current'] = bool(g and token and token == g[1]['return']
+                                           and r['revision'] == g[1]['revision'] and r['health'].get(earlier))
+            if r['generation_current'] and request.get('_fulfillment'):
+                summary = g[1]['summary']
+                r['fulfilment_facts']['allocation'] = {
+                    'skus': summary.get('positive'), 'quantity': summary.get('quantity'),
+                    'value': summary.get('amount'), 'unpriced': summary.get('issues'), 'saved': g[1].get('saved'),
+                }
             if r['status']=='已收齐':r.update(status='已结束',next=None)
             elif r['next']=='payment':
                 r.update(status='待付款',next='payment')
@@ -122,7 +129,10 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
     view=request.get('stage_view');kind=request.get('stage_filter');scope=request.get('scope')
     generation=request.get('jst_generation') if view=='payment' else None
     chosen={tuple(k) for k in scope} if scope is not None else None
-    def in_scope(r):return chosen is None or (r['oid'],r['warehouse']) in chosen
+    refs = {tuple(ref) for ref in request['scope_refs']} if request.get('scope_refs') is not None else None
+    def in_scope(r):
+        return (chosen is None or (r['oid'],r['warehouse']) in chosen) and (
+            refs is None or execution_reference(r) in refs)
     def in_stage(r, kind=kind):
         if not view:return True
         if view=='jst':
@@ -176,17 +186,22 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
     presentation = {}
     extra_group = request.get('fulfillment_group')
     if request.get('_fulfillment'):
-        from fulfillment_data import display_group, fulfillment_summary, scoped_value, sort_orders
+        from fulfillment_data import display_group, fulfillment_summary, navigation_counts, scoped_value, sort_orders
         display_view = request.get('fulfillment_view') or view
         business_today = request.get('fulfillment_today') or wr.today()
         same_scope = [r for r in records if in_scope(r) and in_stage(r, '本环节全部') and (not wh or r['warehouse'] == wh)]
         matched = [r for r in matched if display_group(r, display_view, extra_group, business_today)]
         matched = sort_orders(matched, request.get('fulfillment_sort'))
         presentation = {'fulfillment': fulfillment_summary(same_scope, display_view, business_today),
+                        'navigation_counts': navigation_counts(r for r in records if not wh or r['warehouse'] == wh),
                         'filtered_stores': len({r['store'] for r in matched}),
                         'filtered_value': scoped_value(matched, 'signed'),
                         'matched_keys': [(r['oid'], r['warehouse']) for r in matched],
-                        'selection_refs': [(r['oid'], r['warehouse'], r['revision'], r.get('digest'), r.get('execution_epoch')) for r in matched]}
+                        'selection_refs': [execution_reference(r) for r in matched]}
+        if request.get('initial_scope_refs') is not None:
+            initial = {tuple(ref) for ref in request['initial_scope_refs']}
+            presentation['initial_heads'] = [r for r in matched if execution_reference(r) in initial
+                                             and display_group(r, display_view, 'pending', business_today)]
     explanation={}
     if request.get('explain_filters'):
         # Reuse the same active-head projection. No source details, extra SQL,
@@ -196,7 +211,9 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
         for r in records:
             checkpoint(cancel);reasons=[];codes=[]
             def add(code,text):codes.append(code);reasons.append(text)
-            if not in_scope(r):add('scope','限定范围：未在所选订单中')
+            if not in_scope(r):
+                add('scope', '签发修订或执行依据已变化，请从当前仓单重新发起' if refs is not None and
+                    (r['oid'],r['warehouse']) in chosen else '不在本次限定仓单范围')
             if not in_stage(r):
                 text='环节筛选：不符合“'+titles.get(view,view)+' / '+str(kind or '本环节全部')+'”'
                 if view=='operations' and kind!='待处理' and r.get('flow_version',1)==1:

@@ -11,10 +11,13 @@ from pathlib import Path
 
 import openpyxl
 from input_adapter import identifier
-from runtime_support import checkpoint
+from catalog_write_lock import lock_file
+from runtime_support import Cancelled, checkpoint
 from aoxiang_jobs import encoded, now
 
 SUPPLIERS = {'山东仓': 'ZXC2025', '河北仓': '2078246'}
+REGION_HEADERS = {'province': ('省份', '经营省份'), 'city': ('城市', '经营城市'),
+                  'district': ('区县', '经营区县')}
 
 
 def file_hash(path):
@@ -24,7 +27,19 @@ def file_hash(path):
 
 def directory_version(items):
     # Preserve order; a changed directory order is a different reusable source version.
-    return hashlib.sha256(encoded([{'code': i['code'], 'name': i['name']} for i in items]).encode('utf-8')).hexdigest()
+    return hashlib.sha256(encoded([identity(i) for i in items]).encode('utf-8')).hexdigest()
+
+
+def identity(item):
+    return {'code': item['code'], 'name': item['name'],
+            **{key: item[key] for key in REGION_HEADERS if item.get(key)}}
+
+
+def changes(before, after):
+    old = {item['code']: identity(item) for item in (before or {}).get('items', ())}
+    new = {item['code']: identity(item) for item in after['items']}
+    return {'added': sorted(new.keys() - old.keys()), 'removed': sorted(old.keys() - new.keys()),
+            'changed': sorted(code for code in old.keys() & new.keys() if old[code] != new[code])}
 
 
 def read_directory(path, *, progress=lambda _: None, cancel=None):
@@ -43,11 +58,19 @@ def read_directory(path, *, progress=lambda _: None, cancel=None):
                 if '门店编码' in header and '门店名称' in header:
                     if header.count('门店编码') != 1 or header.count('门店名称') != 1:
                         raise ValueError(f'{sheet.title} 第{row_number}行存在重复门店表头')
-                    candidates.append((sheet.title, row_number, header.index('门店编码'), header.index('门店名称')))
+                    regions = {}
+                    for key, aliases in REGION_HEADERS.items():
+                        found = [i for i, value in enumerate(header) if value in aliases]
+                        if len(found) > 1:
+                            raise ValueError(f'{sheet.title} 第{row_number}行存在多个{aliases[0]}列')
+                        if found:
+                            regions[key] = found[0]
+                    candidates.append((sheet.title, row_number, header.index('门店编码'),
+                                       header.index('门店名称'), regions))
                     break
         if len(candidates) != 1:
             raise ValueError('需要且只能有一个含“门店编码、门店名称”的数据表，列位置可变')
-        sheet_name, header_row, code_col, name_col = candidates[0]
+        sheet_name, header_row, code_col, name_col, region_cols = candidates[0]
         sheet = book[sheet_name]
         items, by_code, duplicates = [], {}, 0
         for number, row in enumerate(sheet.iter_rows(min_row=header_row + 1, values_only=True), header_row + 1):
@@ -60,14 +83,17 @@ def read_directory(path, *, progress=lambda _: None, cancel=None):
                 raise ValueError(f'{sheet_name} 第{number}行：{error or "门店编码含前后空格，请修正原表"}')
             if not isinstance(raw_name, str) or not raw_name.strip():
                 raise ValueError(f'{sheet_name} 第{number}行：门店名称缺失或不是文本')
-            name = raw_name.strip()
+            item = {'code': code, 'name': raw_name.strip(), 'source_rows': [number]}
+            for key, col in region_cols.items():
+                value = row[col] if len(row) > col else None
+                if isinstance(value, str) and value.strip():
+                    item[key] = value.strip()
             if code in by_code:
-                if by_code[code]['name'] != name:
-                    raise ValueError(f'{sheet_name} 第{number}行：同一编码 {code} 对应不同名称，不能选择第一条')
+                if identity(by_code[code]) != identity(item):
+                    raise ValueError(f'{sheet_name} 第{number}行：同一编码 {code} 对应不同名称或地区，须先核对')
                 by_code[code]['source_rows'].append(number)
                 duplicates += 1
                 continue
-            item = {'code': code, 'name': name, 'source_rows': [number]}
             items.append(item)
             by_code[code] = item
             if len(items) % 100 == 0:
@@ -89,7 +115,9 @@ def validate(data):
         raise ValueError('门店目录格式不完整')
     seen = set()
     for item in data['items']:
-        if not isinstance(item.get('code'), str) or not item['code'].strip() or item['code'] in seen or not isinstance(item.get('name'), str) or not item['name'].strip():
+        if (not isinstance(item, dict) or not isinstance(item.get('code'), str) or not item['code'].strip()
+                or item['code'] in seen or not isinstance(item.get('name'), str) or not item['name'].strip()
+                or any(key in item and not isinstance(item[key], str) for key in REGION_HEADERS)):
             raise ValueError('门店目录编码或名称无效、重复')
         seen.add(item['code'])
     if directory_version(data['items']) != data.get('version'):
@@ -118,6 +146,29 @@ def load_for_settings(folder):
     return current.load() if current.path.exists() else Directory(folder).load()
 
 
+def sync_status(folder):
+    path = Path(folder) / 'aoxiang' / 'store-directory-last-failure.json'
+    try:
+        value = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+        return value if isinstance(value, dict) and all(isinstance(value.get(key), str)
+                                                         for key in ('at', 'reason', 'file')) else {}
+    except (ValueError, OSError):
+        return {}
+
+
+def import_for_settings(folder, path, *, progress=lambda _: None, cancel=None):
+    directory = Directory(Path(folder) / 'aoxiang')
+    try:
+        return directory.save(read_directory(path, progress=progress, cancel=cancel),
+                              progress=progress, cancel=cancel)
+    except Cancelled:
+        raise
+    except Exception as exc:
+        atomic_json(directory.folder / 'store-directory-last-failure.json',
+                    {'at': now(), 'file': Path(path).name, 'reason': str(exc)})
+        raise
+
+
 class Directory:
     def __init__(self, folder):
         self.folder = Path(folder)
@@ -143,14 +194,25 @@ class Directory:
                 if file_hash(tmp) != expected:
                     raise ValueError('门店目录留存校验失败')
                 checkpoint(cancel)
-                os.link(tmp, retained)
+                try:
+                    os.link(tmp, retained)
+                except FileExistsError:
+                    pass
             finally:
                 Path(tmp).unlink(missing_ok=True)
         if file_hash(retained) != expected:
             raise ValueError('已留存门店原件被改动，未采用')
-        checkpoint(cancel)
-        saved = {**data, 'source': {**data['source'], 'retained_path': str(retained.resolve())}, 'saved_at': now()}
-        atomic_json(self.path, saved)
+        with lock_file(self.folder / '.store-directory.write-lock', cancel):
+            checkpoint(cancel)
+            try:
+                before = self.load()
+                if before is None and self.folder.name == 'aoxiang':
+                    before = Directory(self.folder.parent).load()
+            except (ValueError, OSError, TypeError, KeyError):
+                before = None
+            saved = {**data, 'source': {**data['source'], 'retained_path': str(retained.resolve())},
+                     'saved_at': now(), 'changes': changes(before, data)}
+            atomic_json(self.path, saved)
         progress(f'已保存 {len(saved["items"])} 家门店；平台编码核验在选店连接时执行')
         return saved
 

@@ -16,6 +16,7 @@ from new_product_focus_ui import FocusMapping,confirm_focus
 from new_product_ui import NewProductDialog
 from result_semantics import fmt,order_quantity,order_amount,explanation
 from archive_batch_ui import ArchiveBatchActions
+from production_preparation import PreparationFlow
 
 
 def signing_feedback(host,message):
@@ -109,7 +110,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         install_stockout(self)
         from jst_task_ui import Generator
         self.jst_generator=Generator(self,self.fulfillment.task_layout)
-        self.final_list_btn=button('最终清单 / 改量',self.open_final_list)
+        self.final_list_btn=button('审核商品及调整数量',lambda:self.daily_desk.review.open_detail(),True)
+        self.final_list_btn.setToolTip('审核当前高亮门店。多店审核请使用「审核范围」。')
         from stock_diagnosis_ui import open_diagnosis
         self.diagnosis_btn=button('缺货与资金诊断',lambda:open_diagnosis(self))
         actions.insertWidget(0,self.diagnosis_btn)
@@ -121,6 +123,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         detail_layout=self.pages.widget(4).layout();back=detail_layout.itemAt(0).widget();detail_layout.removeWidget(back);detail_layout.removeWidget(self.detail_new_btn)
         detail_actions=QHBoxLayout();detail_actions.addWidget(back);detail_actions.addWidget(self.final_detail_btn);detail_actions.addWidget(self.detail_new_btn);detail_layout.insertLayout(0,detail_actions)
         self.detail_policy_btn=button('调整本店补货策略',lambda:self.choose_restock_policy(True));detail_actions.addWidget(self.detail_policy_btn)
+        self.production = PreparationFlow(self)
         self.auto_check=QTimer(self);self.auto_check.setSingleShot(True);self.auto_check.setInterval(400);self.auto_check.timeout.connect(self.check_added_files);self.sales.changed.connect(self.auto_check.start)
         from business_flow_ui import disclosure
         toggle,maintenance,mv=disclosure('连接配置与维护（首次使用或配置变化时）',self.import_page)
@@ -150,6 +153,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.scheduled=ScheduledManager(self)
         from timed_workbench_ui import Manager as TimedWorkbench
         self.timed_workbench=TimedWorkbench(self,nav)
+        from production_tasks import Center
+        self.production_tasks = Center(self)
         from business_flow_ui import HomeTasks
         from global_navigation import Sidebar
         from home_console import Console
@@ -198,7 +203,26 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         open_setup(self)
 
     def check_added_files(self):
-        if not self.worker and not self.closing and not self.readonly and self.sales.paths and (self.products.path if self.master_legacy.isChecked() else self.catalogs):self.start_load()
+        if not self.worker and not self.closing and not self.readonly and self.sales.paths and self.production.has_catalog():
+            self.production.auto_check = self.pages.currentIndex() == 0
+            self.start_load()
+
+    def file_changed(self, *args):
+        if not self.initializing and hasattr(self, 'production'):
+            self.production.capture()
+        super().file_changed(*args)
+
+    def start_load(self):
+        if hasattr(self, 'production'):
+            self.production.capture()
+        super().start_load()
+
+    def job_finished(self):
+        worker = self.worker
+        super().job_finished()
+        if worker is not None and hasattr(self, 'production'):
+            self.production.auto_check = False
+            self.production.finished(worker)
 
 
     def storage_copy(self):
@@ -395,6 +419,15 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.archive_note.setText('等待查询…');self.archive_timer.start()
 
     def closeEvent(self,event):
+        from daily_product_decision import close_editors
+        from order_amendments_ui import close_editors as close_stage_editors
+        if not close_editors(self) or not close_stage_editors(self):
+            event.ignore()
+            return
+        center=getattr(self,'production_tasks',None)
+        if center and not center.prepare_close():
+            event.ignore()
+            return
         daily=getattr(self,'daily_desk',None)
         if daily and not daily.prepare.controls.prepare_close():
             event.ignore()
@@ -457,6 +490,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             self.summary_pending=None
             if self.summary_task:self.summary_task.wait()
         elif axmanager:
+            if center:center.resume()
             if startup:startup.resume()
             if stockout:stockout.resume_after_cancelled_close()
             if warehouse_stockout:warehouse_stockout.resume_after_cancelled_close()
@@ -483,6 +517,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         for name in ['aoxiang_setup_btn','aoxiang_fetch_btn','catalog_sync_btn']:
             if hasattr(self,name):getattr(self,name).setEnabled(not self.worker and not self.readonly and not self.closing)
         if hasattr(self, 'daily_desk'):
+            self.daily_desk.prepare.calculate.setEnabled(not self.worker and not self.readonly and not self.closing)
             self.daily_desk.schedule()
         if not hasattr(self,'issue_btn'):return
         ready=not self.worker and not self.readonly and not self.input_dirty
@@ -493,7 +528,6 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.new_products_btn.setEnabled(ready and any(x['state']=='已完成' for x in self.states.values()))
         self.merchant_btn.setEnabled(not self.worker and not self.input_dirty and any(x['state']=='已完成' for x in self.states.values()))
         if hasattr(self,'final_list_btn'):
-            self.final_list_btn.setEnabled(ready and self.job_day==wr.today() and any(x['state']=='已完成' for x in self.states.values()))
             self.final_detail_btn.setEnabled(ready and self.job_day==wr.today() and self.states.get(self.current_store,{}).get('state')=='已完成')
         if hasattr(self,'detail_policy_btn'):
             self.issue_policy_btn.setEnabled(ready and self.job_day==wr.today() and any(x['state']=='已完成' for x in self.states.values()))
@@ -511,6 +545,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         return p
 
     def restore_job(self,record,owned=False):
+        self.production = PreparationFlow(self)
         clone=(lambda value:value) if owned else copy.deepcopy
         self.execution_warehouses=clone(record['payload'].get('execution_warehouses',{}))
         self.warehouse_deletion_generations=clone(record['payload'].get('warehouse_deletion_generations',{}))
@@ -519,6 +554,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.new_bases=clone(record['payload'].get('new_product_bases',{}));self.new_focus=clone(record['payload'].get('new_focus'));super().restore_job(record,owned=owned);self.refresh_focus();self.selection_changed()
 
     def reset_job(self):
+        if hasattr(self, 'production'):
+            self.production = PreparationFlow(self)
         self._review_amounts_cache={};self._risk_counts={}
         self.new_focus=None;self.new_bases={};self.preissue_drafts={};self.execution_warehouses={};self.warehouse_deletion_generations={}
         self.load_source_defaults()
@@ -527,11 +564,18 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         try:self.offered_focus=self.focus_repository.load()
         except Exception as exc:self.offered_focus=None;self.status.setText("新品关注清单未加载："+str(exc))
         self.refresh_focus()
-    def loaded_ok(self,loaded):
+    def loaded_ok(self,loaded,*,stay_current=False):
+        existing_drafts = dict(self.preissue_drafts)
         for s,r in self.results.items():
-            if r.get('preissue'):self.preissue_drafts[s]={'edits':copy.deepcopy(r['preissue']['edits']),'lists':copy.deepcopy(r['preissue'].get('lists',{})),'day':self.job_day,'status':'输入变化后待复核'}
-        self.new_bases={};super().loaded_ok(loaded);self.refresh_focus();self.selection_changed()
-        if not self.closing:self.navigate(1)
+            if r.get('preissue') and s not in self.preissue_drafts:
+                self.preissue_drafts[s]={'edits':copy.deepcopy(r['preissue']['edits']),'lists':copy.deepcopy(r['preissue'].get('lists',{})),'day':self.job_day,'status':'输入变化后待复核'}
+        flow = self.production
+        self.new_bases={};super().loaded_ok(loaded)
+        flow.restore_unchanged()
+        self.preissue_drafts.update(existing_drafts)
+        self.refresh_focus();self.selection_changed()
+        if not self.closing and not stay_current:
+            flow.checked(flow.calculate_after_check, flow.auto_check)
     def task_changed(self,store,state,result,error):
         if store not in self.states:return
         worker=self.sender()
@@ -543,11 +587,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         if result:self.new_bases.pop(store,None)
         super().task_changed(store,state,result,error)
 
-    def start_calculation(self,codes=None,*,retry=False):
-        scheduled=getattr(self,'scheduled',None)
-        if scheduled and scheduled.worker:
-            QMessageBox.information(self,'定时补货正在执行','请先在“定时补货”中暂停本次任务，再开始人工计算。已完成结果会保留。')
-            return
+    def start_calculation(self,codes=None,*,retry=False,background=False):
         if not retry and not self.worker and any(w.currentData()==product_sources.STATIC for w in self.source_selectors.values()):
             try:self.offered_focus=self.focus_repository.load()
             except (OSError,ValueError) as exc:self.failed('无法核对运营静态清单：'+str(exc));return
@@ -569,17 +609,23 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
                     if (previous.get('mode'),previous.get('revision'),old['day'])!=(following['mode'],following['revision'],current['day']):
                         changes.append(f"{store} · {wh} · {product_sources.LABELS.get(previous.get('mode'),'原版本')} {str(previous.get('revision') or '')[:10]} → {product_sources.LABELS[following['mode']]} {str(following['revision'] or '')[:10]}")
             if changes:
+                if background:
+                    self.status.setText('新品来源已有变化，请核对版本后继续计算。')
+                    return
                 from interaction_ui import confirm
                 if not confirm(self,'采用本次新品来源并重算','所选门店将按以下版本重新计算。已签发单保留原版本。\n'+'\n'.join(changes)):return
         from workbench_actions import recalculation_impact
         impact=recalculation_impact(self.results,targets);chosen=impact['new_products']
+        if background and (chosen or impact['manual']):
+            self.status.setText('已有人工选品或数量调整，请核对后再重算。')
+            return
         if chosen and not self.worker:
             box=QMessageBox(self);box.setObjectName('newSelectionReset');box.setWindowTitle('重新计算前确认新品选择');box.setText('以下门店重新计算后将清空本次新品选择，请按新数据和参数重新选品；已归档单据保持原修订。\n'+'、'.join(chosen));cancel=box.addButton('取消',QMessageBox.ButtonRole.RejectRole);accept=box.addButton('重新计算并重选新品',QMessageBox.ButtonRole.AcceptRole);box.setDefaultButton(cancel);box.exec()
             if box.clickedButton() is not accept:return
         originals=impact['manual']
         if originals and not self.worker:
             if QMessageBox.question(self,'重新计算与最终调整', '重新计算会生成新的自动结果，原人工调整保留为待核对草稿，确认风险需重新核对。已签发历史不变。\n'+'、'.join(originals),QMessageBox.StandardButton.Ok|QMessageBox.StandardButton.Cancel,QMessageBox.StandardButton.Cancel)!=QMessageBox.StandardButton.Ok:return
-        super().start_calculation(codes,retry=retry)
+        super().start_calculation(codes,retry=retry,background=background)
         if self.worker:
             for s,r in originals.items():self.preissue_drafts[s]={'edits':copy.deepcopy(r['preissue']['edits']),'lists':copy.deepcopy(r['preissue'].get('lists',{})),'day':self.job_day,'status':'重算后待复核'}
 
@@ -590,16 +636,18 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         names=[self.states[s]['name']+' ('+s+')' for s in codes];choice,ok=QInputDialog.getItem(self,'选择门店','本次操作门店',names,0,False)
         return codes[names.index(choice)] if ok else None
 
-    def choose_new_products(self,use_current=False):
+    def choose_new_products(self,use_current=False,*,store=None,keep_review=False):
         if self.worker or self.readonly or self.input_dirty:return
-        s=self.pick_store(use_current)
-        if not s:return
+        s=store or self.pick_store(use_current)
+        if not s or self.states.get(s,{}).get('state')!='已完成':return
         from restock_policy import result_values
         if not result_values(self.results[s])['new_stocking']:
             self.failed('本店新品铺设已关闭，请先点击“调整补货策略”开启。');return
         if self.results[s].get('preissue') or s in self.preissue_drafts:
-            self.failed('本店已进入最终清单调整，请在“编辑本店最终清单”继续；如需重新自动分配新品预算，请明确重新计算并复核已有调整。');return
+            self.failed('本店已有最终数量调整，可在商品决策工作台按清单补足。若需重新自动分配新品预算，请重新计算并复核原调整。');return
         current=self.results[s];base=self.new_bases.get(s)
+        from final_list_preparation import result_token
+        expected = result_token(self.results, s)
         if base is None:base=new_products.original(current)
         if base.get('new_products'):
             self.failed('当前草稿缺少新品原计算快照，请重新计算该店后选择。');return
@@ -608,21 +656,30 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         selections=dialog.selections() if accepted else None
         dialog.deleteLater()
         if not accepted:return
-        self.job(new_products.apply,(base,selections),lambda result:self.preview_new(s,base,current,result))
+        self.job(new_products.apply,(base,selections),lambda result:self.preview_new(
+            s,base,current,result,keep_review=keep_review,expected=expected))
 
     def choose_restock_policy(self,use_current=False):
         from interaction_ui import choose_stores
         codes=[self.current_store] if use_current is True else choose_stores(self,'选择调整策略的门店',self.states,self.selected_codes())
         if codes:self.edit_restock_policy(codes,post=True)
 
-    def preview_new(self,s,base,current,result):
+    def preview_new(self,s,base,current,result,*,keep_review=False,expected=None):
         if self.closing or (self.worker and self.worker.cancel.is_set()):return
         diffs=new_products.changes(current,result);box=__import__('readable_ui').ReviewDialog(self);box.setObjectName('newBudgetPreview');box.setWindowTitle('预览预算变化 · '+result['store_name']);box.setText(f"调整 {len(diffs)} 款；本店安排 ¥{current['summary']['amount']:,.2f} → ¥{result['summary']['amount']:,.2f}\n最低持有缺口 {current['summary']['holding_gaps']} → {result['summary']['holding_gaps']}\n必卖新品可占用普通动销的预算。取消保持原方案；应用后需重新确认归档。");__import__('readable_ui').review_table(box,['商品编码','商品名称','候选原量','候选新量','自动原量','拟安排量','原金额','新金额'],[[d.get(k) for k in ('sku','name','before_candidate','after_candidate','before_qty','after_qty','before_amount','after_amount')] for d in diffs]);cancel=box.addButton('取消',QMessageBox.ButtonRole.RejectRole);apply=box.addButton('应用到本店草稿',QMessageBox.ButtonRole.AcceptRole);box.setDefaultButton(cancel);box.exec()
         if box.clickedButton() is not apply:return
+        from final_list_preparation import result_token
+        stale = self.results.get(s) is not current if expected is None else result_token(self.results, s) != expected
+        if stale or self.states.get(s,{}).get('state')!='已完成':
+            self.failed('本店计算结果已变化，请重新核对新品方案。')
+            return
         # Published result trees are replaced, never mutated; apply() copies its input.
         if result.get('new_products'):self.new_bases[s]=base
         else:self.new_bases.pop(s,None)
-        self.results[s]=result;self.current_store=s;self.result=result;self.dirty=False;self.set_rows(result['rows'],True);self.refresh_tables();self.touch();self.navigate(4)
+        self.results[s]=result
+        if not keep_review:
+            self.current_store=s;self.result=result;self.dirty=False;self.set_rows(result['rows'],True);self.navigate(4)
+        self.refresh_tables();self.touch()
         self.status.setText('新品选择与预算已应用到本店草稿；请返回门店汇总选择门店并导出。')
 
     def open_stocking_library(self):
@@ -632,25 +689,30 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         if d.exec()==QDialog.DialogCode.Accepted:self.open_final_list(listing=d.selected)
         d.deleteLater()
 
-    def open_final_list(self,use_current=False,listing=None,*,codes=None):
+    def open_product_decision(self,codes,*,group='review_scope',caption='所选门店',listing=None):
+        from daily_product_decision import open_scope
+        open_scope(self,codes,group=group,caption=caption,listing=listing)
+
+    def open_final_list(self,use_current=False,listing=None,*,codes=None,initial=None):
         if self.worker or self.readonly or self.input_dirty or self.job_day!=wr.today():return
         from interaction_ui import choose_stores
-        if codes is None:codes=[self.current_store] if use_current is True and self.states.get(self.current_store,{}).get('state')=='已完成' else choose_stores(self,'选择最终清单门店',self.states,self.selected_codes())
+        if codes is None:
+            if use_current is True and self.states.get(self.current_store,{}).get('state')=='已完成':
+                codes=[self.current_store]
+            else:
+                codes=choose_stores(self,'选择最终清单门店',self.states,
+                                    self.selected_codes() if initial is None else initial)
         if not codes:return
+        if not use_current:
+            self.open_product_decision(codes,listing=listing)
+            return
         from preissue_ui import FinalListDialog
         d=FinalListDialog(self,codes,listing)
         accepted=d.exec()==QDialog.DialogCode.Accepted;outcome=d.outcome
         d.deleteLater()
         if not accepted or not outcome:return
-        if outcome['action']=='draft':
-            self.preissue_drafts.update(outcome['drafts']);self.touch();saved=self.save_current();self.refresh_tables()
-            self.status.setText(('已保存待核对调整；' if saved else '待核对调整仅保留在当前窗口，尚未保存到磁盘；')+'这些门店须在最终清单核对通过后才能签发。')
-        else:
-            # Publish all selected stores together after every guard passes.
-            self.results={**self.results,**outcome['results']}
-            for s in codes:self.preissue_drafts.pop(s,None)
-            self.current_store=codes[0];self.result=self.results[codes[0]];self.dirty=False;self.set_rows(self.result['rows'],True);self.refresh_tables();self.touch();self.update_controls()
-            self.status.setText('最终数量已应用到本次草稿；原模型和未选商品不变。请核对后确认签发。')
+        from daily_product_decision import finish
+        finish(self,codes,outcome,legacy=True)
 
     def refresh_tables(self):
         super().refresh_tables()
@@ -692,6 +754,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         except Cancelled:self.status.setText('已取消核对，原正常单与草稿保留。');return
         except Exception as exc:self.failed('归档操作未完成，请在历史记录核对状态：'+str(exc));return
         self.saved_time=receipt['saved'];self.job_dirty=False;self.tracking_stale=True
+        self.production.record_signatures(receipt['orders'])
         count = sum(len(h.get('warehouse_heads', ())) for h in receipt['orders'])
         message = f'已自动归档 {count} 张仓单，可以导出签发单。'
         signing_feedback(self,message)
@@ -765,13 +828,15 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             from readable_ui import failure
             failure(self, '操作未完成', exc)
 
-    def show_delivery_receipt(self, task):
+    def show_delivery_receipt(self, task, *, inline=False):
         from export_recovery import load
         self.signing_footer.update_receipt(load(self.work_repository.path, task))
-        self.signing_footer.show_result()
+        if not inline:
+            self.signing_footer.show_result()
 
-    def delivery_done(self,receipt):
+    def delivery_done(self,receipt,*,inline=False):
         self.tracking_stale=True
+        self.production.record_signatures(receipt.get('orders', ()))
         if receipt['signed']:
             self.saved_time=receipt['saved'];self.job_dirty=False
         message = f"已导出 {len(receipt['paths'])} 份，请查看导出结果。"
@@ -781,7 +846,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             if receipt['signed']:self.refresh_job_label()
             # The historical product index is loaded on its own page.
             self.archive_stale = True
-            self.show_delivery_receipt(receipt['export_task'])
+            self.show_delivery_receipt(receipt['export_task'], inline=inline)
         except Exception as exc:
             signing_feedback(self, message + ' 结果展示未完成。')
             from readable_ui import failure

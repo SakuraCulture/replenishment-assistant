@@ -10,6 +10,33 @@ def number(value):
     except (InvalidOperation,ValueError):return None
 
 
+def quantities(entries):
+    totals = dict.fromkeys(('demand', 'quantity', 'missing'), Decimal(0))
+    stock, reasons = {}, {}
+    for head, row in entries:
+        for field in totals:
+            value = number(row.get(field))
+            if value is not None:
+                totals[field] += value
+        key = head['warehouse'], row['sku']
+        before = number(row.get('before'))
+        if before is not None:
+            stock.setdefault(key, before)
+        if row.get('issue') or (number(row.get('missing')) or 0) > 0:
+            reason = (row.get('reason') or '待核').split('；', 1)[0]
+            reasons[reason] = reasons.get(reason, 0) + 1
+    totals['available'] = sum(stock.values(), Decimal(0)) if stock else None
+    totals['stock_partial'] = len(stock) < len({(h['warehouse'], r['sku']) for h, r in entries})
+    totals['reasons'] = sorted(reasons.items(), key=lambda item: -item[1])
+    return totals
+
+
+def qty_text(value):
+    if value is None:
+        return '待核'
+    return f'{value:,.0f}' if value == value.to_integral_value() else f'{value.normalize():,f}'
+
+
 def metrics(entries):
     demand=Decimal(0);allocated=Decimal(0);reduced=Decimal(0);increased=Decimal(0);skus={};unknown=set();priced=0
     for head,row in entries:

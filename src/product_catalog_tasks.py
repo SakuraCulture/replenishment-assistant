@@ -97,7 +97,8 @@ class CatalogManager(QObject):
         day = today()
         originals, self.include_originals = self.include_originals, False
         self.progress.emit('读取本地商品目录…')
-        self.work.submit(lambda cancel: self.cache.load(day, self.progress.emit, cancel, retry=retry, include_originals=originals))
+        self.work.submit(lambda cancel: self.cache.load(day,self.progress.emit,cancel,retry=retry,
+                                                       include_originals=originals))
 
     @Slot(object, str)
     def accept(self, data, error):

@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from product_holding import evaluate
 from product_stock_limits import facts, packed_limit
+from product_strategy_identity import unit_names
 from result_semantics import numeric
 from runtime_support import checkpoint
 
@@ -18,13 +19,14 @@ def source_day(result, store):
 def impact_row(row, related, pair, day, identity):
     if not all(numeric(row.get(key)) for key in ('K','L','AQ','BD','V')) or row['V'] <= 0 or row['BD'] <= 0:
         return None
-    if not related or len({p['unit'] for p in related}) != 1:
+    units = unit_names(p.get('unit') for p in related)
+    if not related or len(units) > 1:
         return None
     source = row.get('_product_holding') or {}
     before, after = pair['before'], pair['after']
     if any(v is not None and not numeric(v) for v in (before,after)):
         return None
-    reference = related[0]
+    reference = {**related[0], 'unit': next(iter(units), '')}
     model_row = dict(row)
     if 'candidate_before' in source:
         model_row['_candidate_qty'] = source['candidate_before']
@@ -46,7 +48,8 @@ def upper_impact(row, related, pair, identity):
     upper = pair.get('upper_after')
     if upper is None:
         return ('—','—','—','—','—','有效上限未设置')
-    basis = facts((row,), [{**related[0], 'minimum':pair['after'],'maximum':upper}],identity or '')
+    effective = [{**entry, 'minimum':pair['after'], 'maximum':upper} for entry in related]
+    basis = facts((row,), effective, identity or '')
     if reason := basis['problem']:
         return ('—','—','—','—','—',reason)
     position = Decimal(str(basis['position']))

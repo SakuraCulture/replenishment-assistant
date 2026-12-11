@@ -43,7 +43,7 @@ def catalog(root,wh,n,second=False):
     for sku,qty,step,status,unit in [('SHARED',10 if wh=='山东仓' else 8,1,'启用','件'),('FAIR',7 if not second else 12,1,'启用','件'),
           ('BOX',100,12,'启用','件'),('HOLD',100,1,'启用','件'),('DISABLED',40,1,'禁用','件'),
           ('UNIT',40,1,'启用',None),('PART',40,1,'启用','件'),('K1',15,1,'启用','件'),('K2',15,1,'启用','件')]:
-        sheet.append([sku,'样品'+sku,'门店耗材',2,step,status,qty,unit])
+        sheet.append([sku,'样品'+sku,'仓库商品',2,step,status,qty,unit])
     book.save(xlsx)
     return warehouse_catalog.import_catalog(xlsx,wh)
 
@@ -102,14 +102,22 @@ def contention(root):
     sample.root,sample.count,sample.path=root,0,work.path
     sample.h=next(h for h in order_lifecycle.current_targets(work.path) if h['warehouse']=='山东仓')
     sample.save('return',[{'供货仓':'山东仓','商品编码':'SHARED','门店确认数量':4}])
-    cat=warehouse_catalog.Repository(work.path.parent).snapshots(('山东仓',))[0]
+    repository=warehouse_catalog.Repository(work.path.parent)
+    cat=repository.snapshots(('山东仓',))[0]
     generated=jst_batches.execute(work.path,jst_batches.preview_new(work.path,[sample.h],cat))
     assert not generated['errors'],generated
+    from copy import deepcopy
+    material=deepcopy(cat['山东仓'])
+    material['items']['SHARED']['分类']='门店耗材'
+    material['revision']=warehouse_catalog.revision(material['items'])
+    repository.save(material)
     with closing(work.connect()) as db,db:
         req,ver=material_requests.save(db,'T','山东仓',[dict(sku='SHARED',quantity=2)])
     v=material_orders.preview(work.path,[dict(request=req,version=ver,sku='SHARED')])
     assert v['payload']['rows'][0]['quantity']=='2',v['payload']['rows']
     material_orders.commit(work.path,material_orders.register(work.path,v))
+    # Existing reservations remain part of the ledger after a classification change.
+    repository.save(cat['山东仓'])
 
 
 def ordinary_2000(root):

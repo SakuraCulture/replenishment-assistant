@@ -18,6 +18,7 @@ from lifecycle_rules import basis_token
 from lifecycle_stages import TITLES
 from lifecycle_store import exists, latest_version
 from warehouse_execution import validate_visibility
+from jst_order_guards import allocation_gate
 import jst_order_store as orders
 import jst_exports
 import jst_batch_store as batches
@@ -106,7 +107,7 @@ def generation_basis(db, head, gid, projection, healthy):
     return lock, current, token, valid, stock_same
 
 
-def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=None,date_end=None,*,platform_tracking=False,order_kind='normal_model',batch_details=False):
+def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=None,date_end=None,*,platform_tracking=False,order_kind='normal_model',batch_details=False,scope_refs=None):
     date.fromisoformat(day);checkpoint(cancel)
     cache=Path(cache);cache.parent.mkdir(parents=True,exist_ok=True)
     def home_progress(p):progress(RowProgress('读取本批订单',p['done'],p['total']))
@@ -118,7 +119,10 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
     date_end=date_end or day;date.fromisoformat(date_end)
     base=lifecycle_home.read(path,cache,{'from':day,'to':date_end,'all_records':True,'platform_tracking':platform_tracking,'order_kind':order_kind},cancel,home_progress)
     selected={tuple(k) for k in scope} if scope is not None else None
-    heads=[h for h in base['records'] if (selected is None or key(h) in selected) and (batch_members is None or key(h) in batch_members)]
+    from order_keys import execution_reference
+    refs = {tuple(ref) for ref in scope_refs} if scope_refs is not None else None
+    heads=[h for h in base['records'] if (selected is None or key(h) in selected)
+           and (batch_members is None or key(h) in batch_members) and (refs is None or execution_reference(h) in refs)]
     source_id=identity(path);records=[]
     with closing(connect(path)) as db,closing(sqlite3.connect(cache)) as idx:
         db.execute('BEGIN')
@@ -207,6 +211,23 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
                 item.update(state='pending',reason='旧分配已撤销，可准备新分配批次',withdrawn=True)
             if not hit and h['present']['return'] and h['next'] is None and not h['present']['payment']:
                 item.update(state='zero',reason='回传无要货，无需生成')
+            if h['present'].get('payment') or h['present'].get('receipt'):
+                try:
+                    blocker, previous = allocation_gate(db, h, item['gid'], correction=True)
+                except (ValueError, KeyError, TypeError):
+                    blocker, previous = '付款或实收依据待核，请查看原单', None
+                if previous and not previous.get('redo'):
+                    if item['state'] in ('ready', 'zero'):
+                        item['replacement_blocker'] = '本次分配已保存，请重新核对实际付款'
+                        item['reason'] = item['replacement_blocker']
+                    else:
+                        item['paid_correction'] = True
+                        item['reason'] = ('旧付款保留。请按原批重新分配，再核对实际付款。' if item.get('batch_id')
+                                          else '旧付款保留，原分配批次缺失。请先核对原付款与分配依据。')
+                elif blocker:
+                    item['replacement_blocker'] = blocker
+                    if item['state']=='stale':
+                        item['reason'] = blocker
             records.append(item);progress(RowProgress('汇总门店结果',n+1,len(heads)))
     # Actual generation insertion order preserves run/position order across grouped stores.
     if batch_id:

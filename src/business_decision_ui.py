@@ -1,0 +1,358 @@
+"""Show business decisions with routes back to their original scope."""
+from functools import partial
+
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtWidgets import QApplication, QButtonGroup, QFrame, QHBoxLayout, QLineEdit, QVBoxLayout
+
+from business_decisions import CATEGORIES, Decision, ax_decisions, jst_decisions, order_refs
+from console_layout import ResponsiveGrid
+from ui_controls import button, label
+
+
+class Notice(QFrame):
+    def __init__(self, host, open_item):
+        super().__init__(host, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
+                         Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.setObjectName('consolePanel')
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAccessibleName('业务待办通知')
+        self.host, self.open_item = host, open_item
+        self.key = None
+        self.setFixedWidth(345)
+        box = QVBoxLayout(self)
+        box.setContentsMargins(14, 11, 14, 11)
+        self.title = label('', 'consoleHeading')
+        self.scope = label('', 'consoleNote')
+        self.scope.setWordWrap(True)
+        box.addWidget(self.title)
+        box.addWidget(self.scope)
+        actions = QHBoxLayout()
+        later = button('稍后处理', self.dismiss)
+        self.action = button('', lambda: self.open_item(self.key), True)
+        for control in (later, self.action):
+            control.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            actions.addWidget(control)
+        box.addLayout(actions)
+        host.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if watched is self.host and self.isVisible() and event.type() in (QEvent.Type.Move, QEvent.Type.Resize):
+            self.place()
+        return super().eventFilter(watched, event)
+
+    def place(self):
+        corner = self.host.geometry().topRight()
+        self.move(corner.x() - self.width() - 24, corner.y() + 84)
+
+    def show_decision(self, decision):
+        self.key = decision.key
+        self.title.setText(decision.title)
+        self.scope.setText(decision.scope)
+        self.action.setText(decision.action)
+        self.adjustSize()
+        self.place()
+        self.show()
+
+    def dismiss(self):
+        self.key = None
+        self.hide()
+
+
+class Board(QFrame):
+    def __init__(self, host, refresh):
+        super().__init__(host)
+        self.host = host
+        self.refresh_decisions = refresh
+        self.category = CATEGORIES[0]
+        self.decisions = {}
+        self.visible_rows = None
+        self.seen = set()
+        self.initialized = False
+        self.limit = 5
+        self.notice = Notice(host, self.open)
+        self.setObjectName('consolePanel')
+        self.setAccessibleName('人工业务待办')
+        box = QVBoxLayout(self)
+        box.setContentsMargins(12, 10, 12, 10)
+        box.setSpacing(6)
+        title = QHBoxLayout()
+        title.addWidget(label('业务待办', 'consoleHeading'), 1)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('搜索门店、仓单或待办')
+        self.search.setAccessibleName('搜索业务待办')
+        self.search.setClearButtonEnabled(True)
+        self.search.setMaximumWidth(340)
+        self.search.textChanged.connect(self.filter)
+        title.addWidget(self.search, 2)
+        title.addWidget(button('刷新待办', refresh))
+        box.addLayout(title)
+        group = QButtonGroup(self)
+        self.filters = {}
+        for name in CATEGORIES:
+            control = button(name, partial(self.choose, name))
+            control.setObjectName('businessDecisionFilter')
+            control.setCheckable(True)
+            control.setChecked(name == self.category)
+            group.addButton(control)
+            self.filters[name] = control
+        box.addWidget(ResponsiveGrid(list(self.filters.values()), 4, 125))
+        self.rows = QVBoxLayout()
+        self.rows.setSpacing(4)
+        box.addLayout(self.rows)
+        self.more = button('展开', self.expand)
+        box.addWidget(self.more, alignment=Qt.AlignmentFlag.AlignRight)
+        self.render()
+
+    def set_decisions(self, rows, *, ready):
+        self.decisions = {row.key: row for row in rows}
+        popup = self.notice
+        if popup.key and popup.key not in self.decisions:
+            popup.dismiss()
+        candidates = [row for row in rows if row.notice and row.key not in self.seen]
+        if self.initialized and not popup.isVisible() and QApplication.activeWindow() is not None and candidates:
+            decision = candidates[0]
+            popup.show_decision(decision)
+            self.seen.add(decision.key)
+        elif not self.initialized and ready:
+            # Historical results remain in the inbox when starting the application.
+            self.initialized = True
+            self.seen.update(row.key for row in candidates)
+        self.render(ready=ready)
+
+    def choose(self, category, _checked=False):
+        if self.category != category:
+            self.limit = 5
+        self.category = category
+        self.render(ready=self.initialized)
+
+    def filter(self):
+        self.limit = 5
+        self.render(ready=self.initialized)
+
+    def expand(self):
+        self.limit += 20
+        self.render(ready=self.initialized)
+
+    def render(self, *, ready=True):
+        counts = dict.fromkeys(CATEGORIES, 0)
+        visible = []
+        query = self.search.text().casefold().split()
+        for row in self.decisions.values():
+            if query:
+                text = ' '.join(str(x) for x in (row.title, row.scope, row.action, *row.search_values)).casefold()
+                if not all(term in text for term in query):
+                    continue
+            counts[row.category] += 1
+            if row.category == self.category:
+                visible.append(row)
+        for name, control in self.filters.items():
+            control.setText(f'{name} {counts[name]}' if ready or counts[name] else name)
+        self.more.setText(f'展开其余 {len(visible) - self.limit} 项')
+        self.more.setVisible(len(visible) > self.limit)
+        state = (self.category, ready, bool(query), [(d.key, d.title, d.scope, d.action) for d in visible[:self.limit]])
+        if self.visible_rows == state:
+            return
+        self.visible_rows = state
+        while self.rows.count():
+            old = self.rows.takeAt(0).widget()
+            old.hide()
+            old.deleteLater()
+        if not visible:
+            text = {'需要我处理': '当前没有需要决定的业务事项。',
+                    '系统处理中': '当前没有处理中的作业。', '等待外部': '当前没有等待外部的事项。',
+                    '已完成': '今日暂无已完成仓单。'}[self.category]
+            if query and ready:
+                text = '当前分类没有匹配的待办。可以更换关键字或分类。'
+            self.rows.addWidget(label(text if ready else '正在读取业务记录…', 'consoleNote'))
+        for decision in visible[:self.limit]:
+            content = QFrame(self)
+            content.setObjectName('consoleTaskCard')
+            line = QHBoxLayout(content)
+            line.setContentsMargins(10, 4, 8, 4)
+            words = QVBoxLayout()
+            words.setSpacing(1)
+            words.addWidget(label(decision.title, 'consoleRowTitle'))
+            scope = label(decision.scope, 'consoleNote')
+            scope.setWordWrap(True)
+            scope.setTextFormat(Qt.TextFormat.PlainText)
+            words.addWidget(scope)
+            line.addLayout(words, 1)
+            if decision.route:
+                line.addWidget(button(decision.action, partial(self.open, decision.key),
+                                      decision.category == CATEGORIES[0]))
+            self.rows.addWidget(content)
+
+    def open(self, key):
+        decision = self.decisions.get(key)
+        self.notice.dismiss()
+        if decision and decision.route:
+            decision.route()
+        else:
+            self.host.statusBar().showMessage('这项待办已更新，请从当前有效范围继续。', 8000)
+            self.refresh_decisions()
+
+
+def search_orders(heads):
+    return tuple({value for row in heads for key in ('store', 'name', 'warehouse', 'number')
+                  if (value := row.get(key))})
+
+
+def project(console):
+    from business_flow import review_state
+    from production_tasks import ACTIVE
+    from work_repository import today
+
+    host = console.host
+    evidence = console.tasks.data or {}
+    working, outside, finished = CATEGORIES[1:]
+    rows = []
+    groups = evidence.get('groups', {})
+    owners = evidence.get('heads', ())
+    jst, ax = console.metadata.get('platform', ((), ()))
+
+    def add_orders(kind, heads, title, action, stage, *, description='', category=CATEGORIES[0], route=None):
+        if not heads:
+            return
+        count = len({row['store'] for row in heads})
+        route = route or partial(host.fulfillment.open_handoff, stage, heads)
+        reference = order_refs(heads)
+        rows.append(Decision((kind, reference), title, f'{len(heads)} 张仓单 · {count} 家门店' + description,
+                             action, route, category, search_values=search_orders(heads)))
+
+    ready, signing = [], []
+    when = host.job_day
+    if not host.input_dirty and not host.readonly:
+        for store, result in host.results.items():
+            if host.states.get(store, {}).get('state') != '已完成':
+                continue
+            prior, _, complete = host.production.signed.get(store, (None, set(), False))
+            if prior is result and complete:
+                continue
+            if host.production.reviewed.get(store) is result:
+                signing.append(store)
+            else:
+                ready.append(store)
+        if ready and not host.worker and when == today():
+            token = (when, tuple(sorted((s, id(host.results[s])) for s in ready)))
+            review = sum(review_state('已完成', host.results[s]) == 'review' or s in host.preissue_drafts for s in ready)
+            rows.append(Decision(('restock-review', token), '补货结果待审核',
+                                 f'{len(ready)} 家已计算 · {review} 家有经营事项待核', '审核补货结果',
+                                 partial(open_daily_review, host, ready, token), notice=True))
+        if signing and not host.worker and when == today():
+            token = (when, tuple(sorted((s, id(host.results[s])) for s in signing)))
+            rows.append(Decision(('restock-sign', token), '补货结果待签发', f'{len(signing)} 家门店已核对',
+                                 '核对并签发', partial(open_daily_review, host, signing, token, sign=True)))
+    if host.production.replacement_pending and not host.worker:
+        rows.append(Decision(('restock-replace', when), '补货资料已替换', '重新核算资料已变更的门店',
+                             '更新并重算', host.production.calculate))
+    rows.extend(host.production_tasks.business_decisions())
+
+    platform = jst_decisions(jst, owners)
+    active_gids = {(head['oid'], head['warehouse']): head.get('gid') for head in owners}
+    sessions = {record['ref'] for record in jst if record['gid'] == active_gids.get(record['ref']) or record['internal']}
+    for slot, title, action in (('original', '聚水潭原单结果待核', '核对原平台订单'),
+                                ('submit', '聚水潭预览待提交', '核对并下单'),
+                                ('review', '聚水潭订单需核对', '处理原仓单')):
+        scoped = [r for outcome, r in platform if outcome == slot]
+        if scoped:
+            keys = tuple(r['online'] for r in scoped)
+            refs = {r['ref'] for r in scoped}
+            reference = tuple(sorted((r['online'], r['gid']) for r in scoped))
+            rows.append(Decision((f'jst-{slot}', reference), title, f'{len(keys)} 张仓单 · 聚水潭原作业范围',
+                                 action, partial(open_jst, host, keys, slot), notice=slot in ('original', 'submit'),
+                                 search_values=(*keys, *search_orders(h for h in owners if (h['oid'], h['warehouse']) in refs))))
+
+    occupied = set()
+    for job, scopes in ax_decisions(ax, owners):
+        for state, items in scopes.items():
+            if state == 'ready_amount' or not items:
+                continue
+            occupied.update((i.get('head', {}).get('oid'), i.get('head', {}).get('warehouse')) for i in items)
+            kind = {'prepare': '翱象采购预览', 'upload': '翱象原采购单', 'receipt': '翱象实收'}[job['kind']]
+            identity = tuple(i.get('item_id') or i['key'] for i in items)
+            title, action, category = {'ready': (kind + '已完成', '确认采购', CATEGORIES[0]),
+                                       'review': (kind + '需核对', '处理原单', CATEGORIES[0]),
+                                       'waiting': (kind + '等待平台', '查看原作业', outside),
+                                       'active': (kind + '正在处理', '查看原作业', working)}[state]
+            scope = f'{len(items)} 张仓单'
+            if state == 'ready':
+                scope += f" · 采购金额 ¥{scopes['ready_amount']:,.2f}"
+            rows.append(Decision(('ax', job['id'], state, identity), title, scope, action,
+                                 partial(host.aoxiang_workflows.open_queue, job['id'], guided=state == 'ready'),
+                                 category, notice=state == 'ready',
+                                 search_values=search_orders((i.get('head') or i.get('basis') or {} for i in items))))
+
+    by_key = lambda h: (h['oid'], h['warehouse'])
+    add_orders('return', groups.get('return', ()), '门店回传待核对', '核对门店回传', 'return')
+    add_orders('operations', groups.get('operations', ()), '运营需求待确认', '核对运营需求', 'operations')
+    allocation = [h for h in evidence.get('production', {}).get('allocation', ())
+                  if by_key(h) not in host.production_tasks.allocation_pending]
+    add_orders('allocation', allocation, '库存待分配', '准备分配预览', 'jst',
+               route=partial(start_allocation, host, allocation))
+    platform_ready = [h for h in evidence.get('production', {}).get('platform', ()) if by_key(h) not in sessions]
+    add_orders('platform', platform_ready, '仓单分配已确认', '准备平台预览', 'jst')
+    purchase = [h for h in evidence.get('production', {}).get('purchase', ()) if by_key(h) not in occupied]
+    payment_issues = [h for h in purchase if (h.get('platform_tracking') or {}).get('purchase_issue_code') == 'PAYMENT_PENDING']
+    if payment_issues and not any(row.key[0] == 'payment-issue' for row in rows):
+        add_orders('payment-correction', payment_issues, '付款资料需核对', '处理原付款仓单', 'payment',
+                   description=' · 实付数量、金额或币种需核对')
+    purchase = [h for h in purchase if h not in payment_issues]
+    add_orders('purchase', purchase, '采购资料待核对', '核对已付款范围', 'payment')
+    payment = [h for h in groups.get('payment', ()) if h.get('next') == 'jst_payment' and
+               (h.get('platform_tracking') or {}).get('jst_numbers') and not (h.get('health') or {}).get('payment')]
+    add_orders('payment', payment, '实际付款待确认', '核对付款', 'payment')
+    add_orders('receipts', [h for h in groups.get('receipt', ()) if (h.get('platform_tracking') or {}).get('receipt_needs_review')],
+               '实收差异待核', '核对实收', 'receipt')
+    add_orders('receipt-wait', [h for h in groups.get('receipt', ()) if not (h.get('platform_tracking') or {}).get('receipt_needs_review')],
+               '已关联采购 · 等待收货', '查看采购与实收', 'receipt', category=outside)
+    add_orders('finished', [h for h in owners if h.get('day') == today() and not h.get('next')],
+               '今日完成仓单', '查看已完成订单', 'history', category=finished,
+               route=partial(host.fulfillment.open_home, 'history', [h for h in owners if h.get('day') == today() and not h.get('next')]))
+    for plan, title, version, digest, _ in console.metadata.get('policy_drafts', ()):
+        rows.append(Decision(('policy-edit', plan, version, digest), '政策修订待核对', f'{title} · V{version:03d}',
+                             '继续修订', partial(open_policy, host, plan)))
+    for item in console.metadata.get('fetch', ()):
+        if item['status'] in ('NEEDS_REVIEW', 'INTERRUPTED', 'COMPLETED_WITH_ERRORS', 'FAILED'):
+            rows.append(Decision(('fetch', item['key']), '原门店采集需核对', item['scope']+' · '+item['note'],
+                                 '处理原门店采集', partial(console.open_row, item)))
+    for item in host.production_tasks.items:
+        if item.state in ACTIVE:
+            rows.append(Decision(('work', item.id), item.title, ' · '.join(filter(None, (item.scope, item.message))),
+                                 '查看原作业', item.route, outside if item.state == 'WAITING' else working))
+        elif item.state in ('FAILED','PARTIAL') and item.recover:
+            rows.append(Decision(('retry', item.key or item.id), item.title + '需处理', item.message,
+                                 '处理原作业', item.recover))
+    return rows
+
+
+def open_daily_review(host, codes, token, *, sign=False):
+    valid = [s for s, version in token[1] if id(host.results.get(s)) == version]
+    if host.job_day != token[0] or len(valid) != len(codes) or host.worker or host.input_dirty:
+        host.home_console.refresh_decisions()
+        return
+    host.show_section(1)
+    host.navigate(3)
+    if sign:
+        from signing_review_ui import open_review
+        open_review(host, codes)
+    else:
+        host.open_final_list(codes=codes)
+
+
+def open_policy(host, plan):
+    from special_ui import open_desk
+
+    view = open_desk(host, 'policy')
+    view.select_policy(plan)
+    if view.key() == plan:
+        view.edit(True)
+
+
+def start_allocation(host, heads):
+    scope = [h for h in heads if (h['oid'], h['warehouse']) not in host.production_tasks.allocation_pending]
+    host.fulfillment.open_handoff('jst', scope, allocate=True)
+
+
+def open_jst(host, keys, slot):
+    from jst_auto_order_ui import open_background_orders
+    return open_background_orders(host, host, keys, confirmation=slot == 'submit')

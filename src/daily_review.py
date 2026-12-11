@@ -12,7 +12,7 @@ from aoxiang_ui_common import Call
 from business_flow import review_state
 from daily_desk import Brief, Indicators, Sections, menu_button, panel, row
 from daily_tables import TONES
-from final_list_insights import (COVERAGE_HELP, ZERO, depth, effective_daily, holding, numeric, protection_days)
+from final_list_insights import (COVERAGE_HELP, ZERO, confirmed_no_sales, depth, effective_daily, holding, numeric, protection_days)
 import result_semantics as sem
 import review_amounts
 from scheduled_snapshots import fields_for, head_for
@@ -37,10 +37,11 @@ VIEWS = (
 
 def collect_rows(result):
     rows = result['rows']
-    metrics = {'risk': 0, 'under': 0, 'over': 0, 'out': 0, 'out_covered': 0}
+    metrics = dict.fromkeys(('risk', 'under', 'over', 'out', 'out_covered', 'out_unplanned', 'admission', 'strategy_risk'), 0)
     before = after = demand = ZERO
     for record in rows:
         metrics['risk'] += bool(sem.inbound_risk(record))
+        metrics['admission'] += bool(record.get('_meta', {}).get('admission', {}).get('reasons'))
         if not sem.work_eligible(record):
             continue
         available, count = numeric(record.get('K')), numeric(sem.order_quantity(record))
@@ -48,6 +49,9 @@ def collect_rows(result):
             metrics['out'] += 1
             if count is not None and count > 0:
                 metrics['out_covered'] += 1
+            elif count == 0 and record.get('_source') == '资料匹配' and not confirmed_no_sales(record):
+                metrics['out_unplanned'] += 1
+        metrics['strategy_risk'] += bool((record.get('_product_limit') or {}).get('problem'))
         if record.get('_source') != '资料匹配':
             continue
         held, daily, price = holding(record), effective_daily(record), numeric(record.get('V'))
@@ -188,8 +192,8 @@ class ReviewPage(QObject):
         for position, column in enumerate(VIEWS[0][1]):
             header.moveSection(header.visualIndex(column), position)
         self.table.cellClicked.disconnect(h.open_overview)
-        self.table.cellDoubleClicked.connect(h.open_overview)
-        h.fixed_overview.view.doubleClicked.connect(lambda i: h.open_overview(i.row(),i.column()))
+        self.table.cellDoubleClicked.connect(self.open_cell)
+        h.fixed_overview.view.doubleClicked.connect(lambda i: self.open_cell(i.row(),i.column()))
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(31)
         self.table.setWordWrap(False)
@@ -204,9 +208,14 @@ class ReviewPage(QObject):
         self.basis.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         side.addWidget(self.focused)
         side.addWidget(self.basis)
-        self.open_store = button('查看该店商品', self.open_detail)
+        self.open_store = h.final_list_btn
         side.addWidget(self.open_store)
-        side.addWidget(h.final_list_btn)
+        self.product_scope = menu_button('审核范围', ())
+        self.product_scope.menu().aboutToShow.connect(self.build_product_scope)
+        side.addWidget(self.product_scope)
+        self.product_risks = menu_button('定位商品问题', ())
+        self.product_risks.menu().aboutToShow.connect(self.build_product_risks)
+        side.addWidget(self.product_risks)
         from product_holding_workbench import show_impact
         self.strategy_impact = button('查看策略影响摘要', lambda: show_impact(h, tuple(h.results)))
         self.strategy_note = Brief()
@@ -221,6 +230,7 @@ class ReviewPage(QObject):
         side.addWidget(label('签发与导出', 'consoleRowTitle'))
         side.addWidget(h.signing_footer.results)
         side.addWidget(h.signing_footer.folder)
+        side.addWidget(h.signing_footer.followup)
         self.receipt_note = Brief()
         side.addWidget(self.receipt_note)
         side.addWidget(label('工具打开后核对作用范围', 'consoleNote'))
@@ -254,11 +264,22 @@ class ReviewPage(QObject):
         tips = self.table.horizontalHeaderItem(DEPTH)
         tips.setToolTip(COVERAGE_HELP)
         page.addWidget(regions, 1)
-        self.selected_sign = button('签发所选', lambda: h.confirm_normal(initial=[s for s in h.overview_codes if s in self.checked]))
+        self.selected_sign = button('签发所选', lambda: h.confirm_normal(initial=self.checked_codes()))
+        self.sign = button('审核并签发', self.review_signing, True)
         self.actions = QWidget()
-        self.actions.setLayout(row(menu_button('更多', [(h.batch_export.text(),h.batch_export), ('返回门店配置', lambda: h.navigate(1))]),
-                                   self.selected_sign, h.issue_btn, h.merchant_btn))
+        self.actions.setLayout(row(menu_button('更多', [
+            (h.batch_export.text(), h.batch_export), ('仅签发所选', self.selected_sign),
+            ('仅确认归档', h.issue_btn), ('分步签发并导出', h.merchant_btn),
+            ('返回门店配置', lambda: h.navigate(1)),
+        ]), self.sign))
         self.identity = None
+
+    def checked_codes(self):
+        return [code for code in self.h.overview_codes if code in self.checked]
+
+    def review_signing(self):
+        from signing_review_ui import open_review
+        open_review(self.h, {code for code in self.checked if self.h.states[code]['state'] == '已完成'})
 
     def change_view(self, index):
         if index < 0:
@@ -364,7 +385,7 @@ class ReviewPage(QObject):
                 flags.add('new')
             if metrics and metrics['over']:
                 flags.add('over')
-            if s.get('holding_gaps') or metrics and metrics['out'] > metrics['out_covered']:
+            if s.get('holding_gaps') or metrics and metrics.get('out_unplanned'):
                 flags.add('out')
             if (result.get('daily_policy') or {}).get('issues'):
                 flags.add('policy')
@@ -395,6 +416,7 @@ class ReviewPage(QObject):
         h = self.h
         self.observe()
         footer = h.signing_footer
+        self.sign.setEnabled(h.merchant_btn.isEnabled())
         self.receipt_note.update_text(footer.summary.text() if footer.receipt else '')
         self.receipt_note.setVisible(bool(footer.receipt))
         from product_holding_workbench import caption, read_impact
@@ -528,9 +550,73 @@ class ReviewPage(QObject):
         self.h.refresh_tables()
 
     def open_detail(self):
-        i = self.table.currentRow()
-        if 0 <= i < len(self.h.overview_codes):
-            self.h.open_overview(i,0)
+        code = self.visible_store()
+        if code in self.h.results:
+            self.h.open_product_decision([code], caption='当前选中门店')
+
+    def visible_store(self):
+        index = self.table.currentRow()
+        return self.selected_key() if index >= 0 and not self.table.isRowHidden(index) else None
+
+    def open_cell(self, index, column):
+        h = self.h
+        if column == CHECK or not (0 <= index < len(h.overview_codes)) or self.table.isRowHidden(index):
+            return
+        code = h.overview_codes[index]
+        if code not in h.results:
+            h.status.setText('本店尚无计算结果。')
+            return
+        groups = {7:'budget_gap', 9:'must_gap', 10:'local', 12:'edited', 13:'new',
+                  DEPTH:'under', COVERED:'out_unplanned', MANUAL:'edited'}
+        if column in (11, STATE):
+            issues = self.product_issues(code)
+            group = issues[0][0] if issues else 'review_scope'
+        else:
+            group = groups.get(column, 'review_scope')
+        h.open_product_decision([code], group=group, caption='当前选中门店')
+
+    def build_product_scope(self):
+        h, menu = self.h, self.product_scope.menu()
+        menu.clear()
+        complete = tuple(code for code in h.overview_codes
+                         if h.states[code]['state'] == '已完成' and code in h.results)
+        def add(title, codes):
+            action = menu.addAction(f'{title}（{len(codes)} 家）',
+                                    lambda: h.open_product_decision(codes, caption=title))
+            action.setEnabled(bool(codes))
+        store = self.visible_store()
+        add('当前选中门店', (store,) if store in h.results else ())
+        add('已勾选门店', tuple(code for code in complete if code in self.checked))
+        matching = self.matching()
+        add('当前筛选门店', tuple(code for code in complete if code in matching))
+        add('本批全部有效门店', complete)
+
+    def product_issues(self, code):
+        h = self.h
+        record = fields_for(h.results, code)
+        if record is None:
+            return []
+        metrics = self.projection(code, record) or {}
+        summary = record['summary']
+        inbound = metrics.get('risk', record.get('risk_count', 0))
+        values = (('unpriced', '补货未计价', summary.get('unpriced', 0)),
+                  ('inbound_risk', '在途衔接风险', inbound),
+                  ('admission', '商品准入问题', metrics.get('admission', 0)),
+                  ('out_unplanned', '缺货且未安排补货', metrics.get('out_unplanned', 0)),
+                  ('must_gap', '必采持有不足', summary.get('holding_gaps', 0)),
+                  ('strategy_risk', '库存策略冲突', metrics.get('strategy_risk', 0)))
+        return [(key, title, count) for key, title, count in values if count]
+
+    def build_product_risks(self):
+        h, menu = self.h, self.product_risks.menu()
+        menu.clear()
+        if (code := self.visible_store()) not in h.results:
+            return
+        issues = self.product_issues(code)
+        for key, title, count in (*issues, ('execution_blocked', '商品阻断', 0), ('business_review', '经营待核', 0)):
+            text = f'{title}（{count:,} 条）' if count else title
+            menu.addAction(text, lambda checked=False, group=key:
+                           h.open_product_decision([code], group=group, caption='当前选中门店'))
 
     def detail(self, *_):
         i = self.table.currentRow()
@@ -538,6 +624,7 @@ class ReviewPage(QObject):
         present = 0 <= i < len(h.overview_codes) and not self.table.isRowHidden(i)
         s = h.overview_codes[i] if present else None
         self.open_store.setEnabled(s in h.results)
+        self.product_risks.setEnabled(s in h.results)
         if s is None:
             self.focused.setText('选择一行核对门店')
             self.basis.setText('')

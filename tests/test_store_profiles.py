@@ -95,9 +95,49 @@ class StoreProfilesTests(unittest.TestCase):
         self.assertNotIn('X-BOTH', self.profile.snapshot()['profiles'])
         confirmed, = self.apply('X-BOTH', {'name': '业务核定名称'}, 'confirm')
         self.assertEqual(confirmed['code'], 'X-BOTH')
-        self.assertEqual({row['code'] for row in self.profile.snapshot()['pending']},
-                         {'X-CONFIG', 'X-PLAN'})
+        pending = {row['code']: row for row in self.profile.snapshot()['pending']}
+        self.assertEqual(set(pending), {'X-BOTH', 'X-CONFIG', 'X-PLAN'})
+        self.assertTrue(pending['X-BOTH']['archived'])
+        self.assertTrue(profiles.prepare(self.profile.snapshot(), [
+            {'code': 'X-BOTH', 'values': {}}], mode='confirm')['errors'])
         self.assertEqual(self.raw_legacy(), old)
+
+    def test_directory_changes_and_new_targets_keep_local_authority(self):
+        from store_profile_query import query, roster, schedule_scopes
+
+        self.initialize()
+        old_config = self.raw_legacy()
+        v1 = self.profile.save_template({'name': '资金模板', 'store_type': 'MINI', 'reference': 400,
+            'funds_reference': '50000.10', 'stockout_reference': '0', 'turnover_reference': '15.5',
+            'notes': '', 'enabled': True}, '模板员')
+        link = {'id': v1['id'], 'revision': 1}
+        self.apply('0001', {'template': link, 'status': '营业中', 'funds_target': '0'})
+        snapshot = self.profile.snapshot()
+        adopted = profiles.template_adoption(snapshot, link, ('stockout_target', 'turnover_target'))
+        self.profile.commit(profiles.prepare(snapshot, [{'code': '0001', 'values': adopted,
+            'adopt': dict.fromkeys(adopted, link)}]), '档案员')
+        before = self.profile.snapshot()['profiles']['0001']
+        self.assertEqual((before['funds_target'], before['target'], before['stockout_target']), ('0', None, '0'))
+        self.assertEqual(profiles.target_origins(before)['turnover_target']['revision'], 1)
+        self.profile.save_template({**v1, 'reference': 700, 'funds_reference': '80000'}, '模板员', v1)
+        directory(self.root, [('0001', '上游更名'), ('S2', '目录乙店'), ('NEW', '待建档新门店')])
+        snapshot = self.profile.snapshot()
+        self.assertEqual(snapshot['directory_file']['changes'], {
+                         'added': ['NEW'], 'changed': ['0001'], 'removed': ['S3']})
+        self.assertEqual(snapshot['profiles']['0001'], before)
+        self.assertEqual(snapshot['profiles']['S3']['name'], '目录丙店')
+        self.assertNotIn('NEW', snapshot['profiles'])
+        self.assertEqual(self.raw_legacy(), old_config)
+        from timed_task_plan import Plans
+        member_plan = next(iter(snapshot['plan_records']))
+        Plans(self.work.path).save({'name': '生效排期', 'kind': 'weekly', 'weekdays': [0, 1], 'time': '08:30',
+            'enabled': True, 'start': 'restock', 'tasks': [{'id': 'restock', 'kind': 'restock',
+                'enabled': True, 'retry': False, 'weekdays': [0], 'presets': {'0': {'id': member_plan}}}]})
+        rows = roster(snapshot, schedules=schedule_scopes(self.work.path, snapshot['plan_records']))
+        found = query(rows.values(), {'query': '上游更名', 'funds_min': '0', 'funds_max': '0',
+                      'primary': '河北仓', 'supply_state': '双仓供货', 'frequency': '每周 1 天'})
+        self.assertEqual([row['code'] for row in found], ['0001'])
+        self.assertEqual(found[0]['current_template']['reference'], 700)
 
     def test_independent_reference_target_history_and_combinations(self):
         self.initialize()

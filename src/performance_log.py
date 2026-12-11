@@ -95,6 +95,12 @@ def tracking_query(metrics):
         _current.emit('tracking.query', **metrics)
 
 
+def background_task(queue_seconds, execution_seconds, state):
+    if _current is not None:
+        _current.emit('production.task', queue_seconds=round(queue_seconds, 3),
+                      execution_seconds=round(execution_seconds, 3), state=safe_name(state))
+
+
 def owned(process,role):
     try:
         if _current is not None:_current.owned(process,role)

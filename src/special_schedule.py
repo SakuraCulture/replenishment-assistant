@@ -8,12 +8,15 @@ import special_plans as sp
 import special_waves as waves
 import work_repository as wr
 
+BEFORE_RESCHEDULE = '定时分配原安排'
+
 
 def register(path,preview,*,due=None):
     view=preview['view']
     with sp.connection(path,True) as db:
         sp.require_active(db,view['plan'])
         plan=sp.read(db,view['plan'])
+        sp.require_executable(plan)
         if plan.get('execution')=='daily':raise ValueError('此政策随日常执行，不能登记独立任务')
         if not sp.enabled(db,plan['kind']) or plan['version']!=view['version']:
             raise ValueError('请核对专项开关和已发布版本')
@@ -25,9 +28,12 @@ def register(path,preview,*,due=None):
                     for r in view['rows'] if sp.number(r['quantity'],'数量')):
                 raise ValueError('触发时间须在本轮可执行行的共同有效时段内')
             preview={**preview,'due':due.isoformat()}
-        row=db.execute('SELECT sha,state,body FROM special_tickets WHERE plan=? AND wave=?',(view['plan'],view['wave'])).fetchone()
+        row=db.execute('SELECT sha,state,body,message FROM special_tickets WHERE plan=? AND wave=?',(view['plan'],view['wave'])).fetchone()
         if row and row[1] not in ('待复核','错过有效时段') and (row[0]!=preview['sha'] or wr.loads(row[2]).get('due')!=preview.get('due')):
             raise wr.Conflict('同轮已有不同的原定时任务')
+        if row and row[1] in ('待复核','错过有效时段') and plan['kind']=='policy':
+            sp.record(db,view['plan'],BEFORE_RESCHEDULE,
+                      {'wave':view['wave'],'ticket':wr.loads(row[2]),'state':row[1],'message':row[3]},'定时分配复核')
         db.execute("""INSERT INTO special_tickets VALUES(?,?,?,?,'等待','') ON CONFLICT(plan,wave)
                    DO UPDATE SET sha=excluded.sha,body=excluded.body,state='等待',message=''
                    WHERE special_tickets.state IN ('待复核','错过有效时段')""",
@@ -69,6 +75,8 @@ def dispatch(path, *, manager=None, application=False, cancel=None):
             included=[r for r in view['rows'] if sp.number(r['quantity'],'数量')]
             if obj['version']!=view['version']:
                 state,message='待复核','政策修订已变化，请重新预览原范围'
+            elif sp.execution_state(obj) != '执行中':
+                state,message='待复核','政策'+sp.execution_state(obj)+'，保留原任务范围'
             elif at>=sp.instant(obj['end']) or any(at>=sp.instant(r.get('end',obj['end'])) for r in included):
                 state='错过有效时段' if application else '待复核'
                 message='已过有效时段，原任务可查'
@@ -107,8 +115,22 @@ def records(path,plan):
     with sp.connection(path) as db:
         if not sp.exists(db,'special_tickets'):
             return []
-        return [(wave,wr.loads(raw),state,message) for wave,raw,state,message in db.execute(
+        current = [(wave,wr.loads(raw),state,message) for wave,raw,state,message in db.execute(
             'SELECT wave,body,state,message FROM special_tickets WHERE plan=? ORDER BY wave DESC',(plan,))]
+        prior = [sp.latest(db,plan,BEFORE_RESCHEDULE,v)['body'] for v, in db.execute(
+            'SELECT version FROM special_records WHERE object=? AND stage=? ORDER BY version DESC',
+            (plan,BEFORE_RESCHEDULE))]
+        return current+[(r['wave'],r['ticket'],'原安排已留档',r['state']+' · '+r['message']) for r in prior]
+
+
+def review_scope(body, original):
+    if original['version'] == body['version']:
+        return original.get('selection')
+    planned = {r['id'] for r in original['rows']}
+    current = [r['id'] for r in body['lines'] if r['id'] in planned and sp.number(r['target'],'目标量')]
+    if not current:
+        raise ValueError('原定时范围在本版没有可继续的目标')
+    return current
 
 
 def quantity_changes(previous, current):
@@ -150,10 +172,14 @@ def daily(path,manager,cancel):
         try:
             with sp.connection(path) as db:
                 sp.require_active(db,body['plan'])
+                if sp.read(db,body['plan'])['version'] != body['version']:
+                    continue
             facts=collect(path,manager,body,wave,body['lines'],channel='每日核对',cancel=cancel)
             save_observations(path,body,facts)
             with sp.connection(path,True) as db:
                 sp.require_active(db,body['plan'])
+                if sp.read(db,body['plan'])['version'] != body['version']:
+                    continue
                 sp.record(db,key,'每日核对',{'plan':body['plan'],'version':body['version'],'day':day,
                                            'stores':{c:f.get('error') or '资料已采集' for c,f in facts['stores'].items()}},
                           '政策每日核对')

@@ -1,4 +1,5 @@
 """Read-only presentation of warehouse fulfilment facts and their coverage."""
+from collections import Counter
 from decimal import Decimal
 
 from analytics_stage_totals import finite_number, number
@@ -14,7 +15,8 @@ GROUPS = {
     'operations': (('pending', '待运营签发'), ('done', '已运营签发'),
                    ('changes', '存在运营调整'), ('recheck', '资料待核'), ('all', '本环节全部')),
     'payment': (('pending', '全部待办'), ('payment_check', '待付款资料核对'), ('confirmation', '待付款确认'),
-                ('purchase', '待采购生成'), ('purchase_review', '采购待复核'), ('unbound', '平台结果待确认'),
+                ('original_hold', '原单与付款重核'), ('purchase', '待采购生成'),
+                ('purchase_review', '采购待复核'), ('unbound', '平台结果待确认'),
                 ('preview', '可生成采购预览'), ('generation', '待生成导入单'), ('all', '本环节全部')),
     'receipt': (('pending', '全部待办'), ('missing', '尚未收货'), ('partial', '部分收货'),
                 ('changes', '收货差异待核'), ('done', '已收齐'), ('recheck', '待重新核对'), ('all', '本环节全部')),
@@ -237,6 +239,8 @@ def display_group(row, stage, group, today=None):
         return following in ('payment', 'jst_generate') and not row.get('gid') and not tracking.get('jst_numbers') and not row.get('present', {}).get('payment')
     if group == 'payment_check':
         return following in ('payment', 'jst_payment') and not row.get('health', {}).get('payment') and bool(row.get('gid') or tracking.get('jst_numbers') or row.get('present', {}).get('payment'))
+    if group == 'original_hold':
+        return bool(row.get('cancelled_payment_hold'))
     if group == 'confirmation':
         from lifecycle_rules import JST_ORDER
         return following == 'payment' and row.get('health', {}).get(JST_ORDER) and not row.get('health', {}).get('payment')
@@ -256,16 +260,22 @@ def scoped_value(records, stage, metric='value'):
     return (str(sum(known)) if known else None, len(known), len(values), partial)
 
 
+def navigation_counts(scope):
+    by_stage = Counter(row.get('next') for row in scope)
+    return {
+        'return': by_stage['return'], 'operations': by_stage['operations'],
+        'payment': sum(by_stage[stage] for stage in ('payment', 'jst_payment', 'jst_generate')),
+        'receipt': by_stage['receipt'], 'finished': by_stage[None],
+    }
+
+
 def fulfillment_summary(scope, stage, today=None):
     groups = (g for g, _ in GROUPS[stage])
     counts = {group: sum(bool(display_group(row, stage, group, today)) for row in scope) for group in groups}
     if stage == 'receipt' and not any(facts(row, 'receipt').get('purchase_diff') is not None for row in scope):
         counts['changes'] = None
     if stage is None:
-        counts.update((key, sum(row.get('next') in steps for row in scope)) for key, steps in (
-            ('return', ('return',)), ('operations', ('operations',)),
-            ('payment', ('payment', 'jst_payment', 'jst_generate')), ('receipt', ('receipt',)),
-            ('finished', (None,))))
+        counts.update(navigation_counts(scope))
     pending = [row for row in scope if row.get('next') is not None]
     modes = ('value', 'quantity', 'skus')
     sources = {'return': ('signed', 'return'), 'operations': ('return', 'operations'),

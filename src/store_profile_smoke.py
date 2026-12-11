@@ -254,7 +254,9 @@ def exercise_profiles(app, win, out, checks):
         press(editor, '保存档案')
 
     modal(app, lambda: press(page, '待核门店'), 'pendingStoreProfiles', confirm_pending)
-    assert page.snapshot['pending'] == [] and STORES[1] in page.snapshot['profiles']
+    pending = page.snapshot['pending']
+    assert len(pending) == 1 and pending[0]['code'] == STORES[1] and pending[0]['archived']
+    assert STORES[1] in page.snapshot['profiles']
     checks.append('待核门店由作业员按原编码确认补档')
 
 

@@ -391,8 +391,10 @@ class BatchWindow(WarehouseUi,SessionWindow):
     def reset_calculation_snapshot(self):
         """Input, settings and priority list form one task snapshot, never a partial cache."""
         self._calculation_settings={};self._calculation_input=None;self._queued_retries=[]
+        self._calculation_scope = object()
+        self._calculation_prepared = set()
         self.__dict__.pop('_calculation_profile',None)
-    def start_calculation(self,codes=None,*,retry=False):
+    def start_calculation(self,codes=None,*,retry=False,background=False):
         if self.worker or self.input_dirty or not self.loaded:return
         codes=self.selected_codes() if codes is None or isinstance(codes,bool) else codes
         reuse=retry and getattr(self,'_calculation_input',None) is not None and '_calculation_profile' in self.__dict__
@@ -405,12 +407,7 @@ class BatchWindow(WarehouseUi,SessionWindow):
         try:jobs={s:copy.deepcopy(self._calculation_settings[s]) if reuse and s in getattr(self,'_calculation_settings',{}) else self.selected_settings(s) for s in codes}
         except ValueError as exc:self.failed(str(exc));return
         if not jobs:return
-        if hasattr(self,'work_repository'):
-            fresh={s:v for s,v in jobs.items() if not reuse or s not in self._calculation_settings}
-            if fresh:
-                from policy_progress import attach
-                try:attach(self.work_repository.path,fresh,self.job_day)
-                except Exception as exc:self.failed('本批作业规则核对失败：'+str(exc));return
+        fresh = tuple(s for s in jobs if not reuse or s not in self._calculation_prepared)
         if not retry:self.run_codes=list(jobs)
         else:self.run_codes=list(dict.fromkeys([*self.run_codes,*jobs]))
         if not reuse:
@@ -439,10 +436,52 @@ class BatchWindow(WarehouseUi,SessionWindow):
                     if settings.get('supply_route'):self.catalog_repository.save_route(s,settings['supply_route'])
             except Exception as exc:self.states[s]['error']='本次设置未能保存：'+str(exc)
         worker=BatchWorker(self._calculation_input,jobs,self._calculation_profile,self.concurrency.value(),self);self.worker=worker
+        if fresh and hasattr(self,'work_repository'):
+            from policy_progress import attach
+            path, day = self.work_repository.path, self.job_day
+            worker.prepare_jobs = lambda batch: attach(path, {s:batch[s] for s in fresh}, day)
+            worker.prepared.connect(self.calculation_prepared)
         worker.deletion_generations={s:getattr(self,'deletion_generations',{}).get(s,0) for s in jobs}
         worker.warehouse_deletion_generations={s:getattr(self,'warehouse_deletion_generations',{}).get(s,{}) for s in jobs}
         worker.changed.connect(self.task_changed);worker.failed.connect(self.batch_failed);worker.finished.connect(self.job_finished)
-        self.pages.setCurrentIndex(2);self.refresh_tables();self.update_controls();worker.start()
+        if not background:
+            self.pages.setCurrentIndex(2)
+        self.refresh_tables();self.update_controls()
+        center = getattr(self,'production_tasks',None)
+        if center:
+            scope, store_codes = self._calculation_scope, tuple(jobs)
+
+            def show_original(retry=False):
+                if self._calculation_scope is not scope:
+                    center.notice('日常补货计算', '此任务所属草稿已切换，请从原草稿继续。')
+                elif retry:
+                    self.retry_stores(store_codes)
+                else:
+                    self.open_calculation_result()
+
+            center.track(worker, '日常补货计算', scope=f'{self.job_day} · {len(store_codes)} 家门店',
+                         route=show_original, recover=lambda:show_original(retry=True),
+                         resources=('calculation',), outcome=lambda _:self.calculation_outcome(store_codes))
+        else:
+            worker.start()
+
+    def calculation_prepared(self, jobs):
+        if self.sender() is self.worker:
+            self._calculation_settings.update(copy.deepcopy(jobs))
+            self._calculation_prepared.update(jobs)
+
+    def open_calculation_result(self):
+        self.show_section(1)
+        self.navigate(3 if any(s['state']=='已完成' for s in self.states.values()) else 2)
+
+    def calculation_outcome(self, jobs):
+        done = sum(self.states.get(code,{}).get('state')=='已完成' for code in jobs)
+        stopped = sum(self.states.get(code,{}).get('state')=='已停止' for code in jobs)
+        remaining = len(jobs)-done
+        if not remaining:
+            return 'COMPLETE', f'{done} 家结果可审核'
+        return ('PARTIAL' if done else 'CANCELLED' if stopped else 'FAILED',
+                f'{done}/{len(jobs)} 家已完成 · {remaining} 家待处理，可返回原批')
     def task_changed(self,store,state,result,error):
         task = self.states[store]
         previous = task['state']
@@ -464,7 +503,7 @@ class BatchWindow(WarehouseUi,SessionWindow):
     def retry_failed(self):self.retry_stores([s for s,state in self.states.items() if state['state']=='计算失败'])
     def retry_stores(self,codes):
         if self.input_dirty or getattr(self,'readonly',False):return
-        codes=[s for s in codes if self.states[s]['state'] in ('计算失败','已停止')]
+        codes=[s for s in codes if self.states.get(s,{}).get('state') in ('计算失败','已停止')]
         if isinstance(self.worker,BatchWorker):
             if self.worker.cancel.is_set():return
             pending=self.__dict__.setdefault('_queued_retries',[])

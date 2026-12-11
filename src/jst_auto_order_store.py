@@ -342,6 +342,8 @@ def _archive(db, order):
 
 
 def list_orders(path):
+    from jst_order_guards import upstream_stamp
+
     with closing(wr.read_connection(path)) as db:
         db.execute('BEGIN')
         if not exists(db):return []
@@ -353,14 +355,14 @@ def list_orders(path):
             if not exists(db, table):
                 continue
             fields = ('online','stage','sequence','store','name','warehouse','number','shop',
-                      'sku_count','quantity','amount','preview_amount','internal','status','reason','import_receipt','import_not_sent','manual_handoff','manual_proposal','oid','gid','revision')
+                      'sku_count','quantity','amount','preview_amount','internal','status','reason','import_receipt','import_not_sent','manual_handoff','manual_proposal','oid','gid','revision','upstream_stamp')
             for row in db.execute('''SELECT online,stage,sequence,json_extract(payload,'$.head.store'),
                    json_extract(payload,'$.head.name'),warehouse,json_extract(payload,'$.head.number'),
                    json_extract(payload,'$.shop.name'),json_extract(payload,'$.stats.sku_count'),
                    json_extract(payload,'$.stats.quantity'),json_extract(payload,'$.stats.amount'),
                    json_extract(proof,'$.amount'),internal,platform_status,reason,
                    json_extract(proof,'$.import_receipt'),json_extract(proof,'$.import_not_sent'),json_extract(proof,'$.manual_handoff.id'),
-                   json_extract(proof,'$.manual_proposal.id'),oid,gid,json_extract(payload,'$.head.revision')
+                   json_extract(proof,'$.manual_proposal.id'),oid,gid,json_extract(payload,'$.head.revision'),json_extract(payload,'$.generation.stamp')
                    FROM '''+table+' ORDER BY created DESC,rowid'):
                 record=dict(zip(fields,row))
                 raw=record.pop('import_receipt')
@@ -382,6 +384,15 @@ def list_orders(path):
                 scope=(record.pop('oid'),record['warehouse'],record.pop('revision'))
                 gid=record.pop('gid')
                 active, token = rounds.get(scope, (gid, None))
+                stamp = record.pop('upstream_stamp')
+                if table != HISTORY and active == gid and record['stage'] in ('PREPARED','PREVIEWED') and stamp:
+                    expected = wr.loads(stamp)
+                    if len(expected) == 3 and expected[2] is None:
+                        oid, warehouse, revision = scope
+                        head = dict(oid=oid, warehouse=warehouse, revision=revision, store=record['store'])
+                        if upstream_stamp(db, head, {}) != expected:
+                            record.update(allocation_superseded=True, stage_label='分配待重做',
+                                          reason='回传或运营依据已更新，按当前需求重做分配并预览。')
                 if table!=HISTORY and active!=gid:
                     record['allocation_superseded']=True
                     if active and active==token and record['internal'] and record['stage'] in RELEASED:

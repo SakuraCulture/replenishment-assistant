@@ -184,6 +184,8 @@ class Manager(QObject):
         task.progress.connect(self.status.setText);task.failed.connect(lambda e:self.status.setText('定时任务未完成：'+e))
         def finished():
             self.worker=None;self.cancel=None;self.running_id=None;task.deleteLater()
+            if center := getattr(self.host, 'production_tasks', None):
+                center.schedule()
             if self.closing:QTimer.singleShot(0,self.host.close)
             else:self.poll()
         task.finished.connect(finished);task.start()
@@ -212,7 +214,7 @@ class Manager(QObject):
 
     def open_history(self):
         if self.dialog:self.dialog.raise_();self.dialog.activateWindow();return
-        self.dialog=Window(self);self.dialog.setModal(True)
+        self.dialog=Window(self);self.dialog.setModal(not getattr(self.host, 'production_tasks', None))
         if getattr(self.host,'timed_workbench',None):self.dialog.tabs.setTabVisible(0,False)
         self.dialog.finished.connect(lambda _:setattr(self,'dialog',None));self.dialog.show()
         if any(r['state'] in ('COMPLETE','REVIEW','PAUSED','RUNNING') for r in self.recent):self.dialog.tabs.setCurrentIndex(1)
