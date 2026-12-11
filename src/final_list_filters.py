@@ -11,6 +11,7 @@ FIELDS = {
     'week': '周销', 'month': '月销', 'available': '可用库存', 'inbound': '在途库存',
     'price': '基本售价（元）', 'before_depth': '补前深度（天）', 'after_depth': '补后深度（天）',
     'held': '拟签发后持有量', 'amount': '拟签发货值（元）', 'warehouse_available': '计算时归属仓可供',
+    'inventory_target': '有效库存目标（数量）', 'stock_shortage': '补后库存缺口（数量）',
 }
 OPS = {'any': '不限', 'ge': '大于等于', 'gt': '大于', 'le': '小于等于', 'lt': '小于',
        'eq': '等于', 'between': '区间（含端点）', 'missing': '资料缺失'}
@@ -34,23 +35,29 @@ def value(row, key, quantity, view=None, basis=None):
         return insights.numeric(row.get(RAW[key]))
     if key == 'warehouse_available':
         return insights.warehouse_available(row)
+    if key == 'inventory_target':
+        return basis.inventory_target if basis is not None else insights.inventory_target(row)
     if view is not None:
         if key == 'before_depth':
             return insights.depth_display(basis.holding, basis.daily, basis.no_sales)
         if key == 'after_depth':
             return insights.depth_display(view.held, basis.daily, basis.no_sales)
         return getattr(view, key)
-    q = quantity if isinstance(quantity, Decimal) else insights.numeric(quantity)
+    signing_block = preissue.product_block(row)
+    q = Decimal(0) if signing_block else quantity if isinstance(quantity, Decimal) else insights.numeric(quantity)
     held = insights.holding(row)
     if key == 'amount':
         return insights.planned_amount(row, q)
     daily = insights.effective_daily(row)
     if key == 'before_depth':
         return insights.depth_display(held, daily, insights.confirmed_no_sales(row))
-    if held is None or q is None or preissue.blocked(row):
+    if held is None or q is None or (not signing_block and preissue.blocked(row)):
         return None
     if key == 'after_depth':
         return insights.depth_display(held + q, daily, insights.confirmed_no_sales(row))
+    if key == 'stock_shortage':
+        target = insights.inventory_target(row)
+        return max(Decimal(0), target - held - q) if target is not None else None
     return held + q
 
 

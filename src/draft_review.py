@@ -22,7 +22,7 @@ def project(base, edit, lists):
 
 def contribution(base, view):
     out=money.empty();out.update(total=Decimal(0),total_unknown=0,new_delta=Decimal(0),new_delta_unknown=0)
-    if is_consumable(base):
+    if is_consumable(base) or rules.product_block(base):
         return out
     amount=sem.order_amount(view);before=sem.order_amount(base)
     known=sem.numeric(amount);old_known=sem.numeric(before)

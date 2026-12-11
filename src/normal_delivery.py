@@ -9,7 +9,7 @@ from runtime_support import checkpoint
 from io_stages import stage
 import export_receipts as receipts
 from export_files import sha256,explain_error
-from scheduled_snapshots import subset
+from scheduled_snapshots import ordered, subset
 from store_consumables import current_codes
 
 
@@ -79,6 +79,8 @@ def export_review_details(prepared):
         else:
             action = '首次签发所选仓单'
         lines.append(f"{plan['name']} ({plan['store']})：{action}；¥{plan['amount']:,.2f}")
+        if blocked := plan.get('blocked_products'):
+            lines.append(f'  {blocked:,} 款商品资料阻断，签发量按 0。')
     detail = {'所选门店': [plan['store'] for plan in plans]}
     if prepared['head']:
         detail['同日草稿覆盖'] = {
@@ -108,15 +110,19 @@ def prepare_owned_batch(repository,payload,codes,progress=lambda s:None,cancel=N
     progress('冻结本批次草稿并检查所选门店…');checkpoint(cancel)
     frozen=payload
     if not codes or len(codes)!=len(set(codes)):raise ValueError('请选择互不重复的有效门店')
-    from preissue import validate_payload, verify_order_scope
+    from preissue import signing_result, validate_payload, verify_order_scope
     validate_payload(frozen,codes,cancel=cancel)
     restricted = current_codes(repository.work.path)
-    plans=[];head=job_head(repository.work,frozen['day']);execution={}
+    plans=[];head=job_head(repository.work,frozen['day']);execution={};adjusted={}
     for i,store in enumerate(codes,1):
         checkpoint(cancel);progress(f'核对门店 {i}/{len(codes)}：{store}')
         result=frozen['results'][store]
         if frozen.get('input_dirty') or frozen['states'][store]['state']!='已完成':raise ValueError('结果已失效：'+store)
         head_order=repository.head(frozen['day'],store)
+        final = signing_result(result, frozen['day'], signed_digest=head_order['digest'] if head_order else None,
+                               new_focus=frozen.get('new_focus'), cancel=cancel)
+        if final is not result:
+            adjusted[store] = result = final
         same=bool(head_order and head_order['digest']==normal_orders.fingerprint_owned(result,frozen.get('new_focus')))
         old=repository.get(frozen['day'],store,head_order['revision'],view='export' if same else None,progress=progress) if head_order else None
         if not same:
@@ -129,7 +135,10 @@ def prepare_owned_batch(repository,payload,codes,progress=lambda s:None,cancel=N
                 with closing(repository.work.connect()) as db:verify_result(db,result,required=True)
             focus.require_for(frozen.get('new_focus'),frozen['day'],[result])
         from warehouse_orders import summaries
-        available=summaries(result,frozen.get('new_focus'))
+        available=summaries(result,frozen.get('new_focus'),exclude_blocked=not same)
+        product_blocks=result.get('preissue',{}).get('product_blocks',{})
+        if not available and product_blocks:
+            raise ValueError(f'{store} · {len(product_blocks):,} 款商品已按 0 处理，本轮没有可签发的商品。')
         chosen=warehouses if warehouses is not None else frozen.get('execution_warehouses')
         selected=[v['warehouse'] for v in available] if chosen is None or store not in chosen else chosen.get(store,[])
         if not selected or len(selected)!=len(set(selected)) or any(w not in [v['warehouse'] for v in available] for w in selected):raise ValueError('请选择有效且不重复的供货仓：'+store)
@@ -143,9 +152,14 @@ def prepare_owned_batch(repository,payload,codes,progress=lambda s:None,cancel=N
             with closing(repository.work.connect()) as db:same=not warehouse_execution.needs_publish(db,head_order['oid'],head_order['digest'],selected)
         descriptor={'store':store,'day':frozen['day'],'payload':{'result':result}}
         files=[{**v,'filename':normal_exports.filename(descriptor,v['warehouse'])} for v in available if v['warehouse'] in selected]
-        plan={'store':store,'old':old,'same':same,'parent_same':parent_same,'filename':files[0]['filename'],'files':files}
+        plan={'store':store,'old':old,'same':same,'parent_same':parent_same,'filename':files[0]['filename'],'files':files,
+              'blocked_products':len(product_blocks)}
         if on_plan is not None:on_plan(plan,result)
         plans.append(plan)
+    if adjusted:
+        from draft_spool import result_source
+        current = frozen['results']
+        frozen['results'] = ordered(tuple(current), adjusted, result_source(current))
     frozen['execution_warehouses']={**frozen.get('execution_warehouses',{}),**execution}
     if any(not p['same'] for p in plans):wr.summary(frozen)
     return {'payload':frozen,'plans':plans,'head':head,'warehouses':execution}

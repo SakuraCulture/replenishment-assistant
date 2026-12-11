@@ -211,14 +211,17 @@ def exception_text(proof):
     return ' · '.join(parts)
 
 
-def validate(result, *, confirmed=False, cancel=None):
+def validate(result, *, confirmed=False, cancel=None, skip_unexecutable=False):
     """Verify actual store/SKU totals against the frozen rules before signing."""
+    from preissue import product_block
     for sku,rows,rules in scoped(result,cancel=cancel):
         checkpoint(cancel)
         cap = facts(rows,rules,result.get('product_holding_identity',{}).get(sku,''))
         total = ZERO
         positives = []
         for row in rows:
+            if skip_unexecutable and product_block(row):
+                continue
             amount = sem.order_quantity(row)
             if not sem.numeric(amount) or amount<=0:
                 continue

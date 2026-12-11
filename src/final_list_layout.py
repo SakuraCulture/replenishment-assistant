@@ -9,7 +9,8 @@ from PySide6.QtWidgets import (
     QTableWidget, QTextBrowser, QToolButton, QVBoxLayout, QWidget,
 )
 
-from final_list_insights import COVERAGE_HELP, GROUP_HELP, GROUPS, GROUP_SECTIONS, number_text, warehouse_available
+from final_list_insights import (COVERAGE_HELP, GROUP_HELP, GROUPS, GROUP_SECTIONS, INVENTORY_COLUMNS,
+                                 number_text, warehouse_available)
 from product_decision_widgets import Groups, group_visibility_control, product_search, scope_navigation, title_row
 from product_holding import FINAL_COLUMNS, evidence as product_evidence
 from product_stock_limits import AUDIT_FIELDS as LIMIT_COLUMNS, exception_text, manual_excess
@@ -20,15 +21,18 @@ from ui_controls import button, label
 
 LIMIT_START = 32 + len(FINAL_COLUMNS)
 LIMIT_FIELDS = tuple(range(LIMIT_START, LIMIT_START+len(LIMIT_COLUMNS)))
+INVENTORY_FIELDS = tuple(range(LIMIT_START+len(LIMIT_COLUMNS), LIMIT_START+len(LIMIT_COLUMNS)+len(INVENTORY_COLUMNS)))
 COLUMN_ORDER = (0, 4, 1, 2, 3, 28, 30, 29, 18, 19, 20, 5, 6, 21, 22, 7, 31, 23, 8, 9, 10, 11, 12,
-                15, 24, 25, 26, 27, 14, 13, 16, 17, 33, *LIMIT_FIELDS, *(column for column in range(32,LIMIT_START) if column != 33))
+                *INVENTORY_FIELDS, 15, 24, 25, 26, 27, 14, 13, 16, 17, 33, *LIMIT_FIELDS,
+                *(column for column in range(32,LIMIT_START) if column != 33))
 COLUMN_WIDTHS = (47, 99, 66, 130, 168, 68, 50, 82, 73, 86, 76, 100, 100, 175, 265, 92, 90,
                  110, 64, 64, 85, 103, 103, 85, 96, 96, 96, 95, 130, 87, 115, 88,
-                 *(width for _, _, width in (*FINAL_COLUMNS,*LIMIT_COLUMNS)))
+                 *(width for _, _, width in (*FINAL_COLUMNS,*LIMIT_COLUMNS)), *(width for _,width in INVENTORY_COLUMNS))
 BASE_COLUMNS = frozenset((0, 4, 9))
 VIEWS = {
     '常规补货': (1, 2, 19, 5, 6, 7, 8, 11, 15),
     '库存深度': (1, 2, 20, 5, 6, 21, 22, 8, 12, 15),
+    '库存数量': (1, 2, 5, 6, 12, *INVENTORY_FIELDS),
     '资金治理': (1, 2, 23, 24, 25, 11, 26, 27),
     '风险核对': (1, 2, 11, 14, 13, 5, 21, 22, 15, 7, 29),
     '商品经营策略': (1, 2, 31, *range(32,LIMIT_START), *LIMIT_FIELDS),
@@ -327,7 +331,7 @@ def assemble(dialog, delegate):
     body.addWidget(d.overview)
     from console_layout import ResponsiveGrid
     d.review_buttons = {}
-    for key, caption in (('review_scope', '审核范围'), ('execution_blocked', '执行阻断'),
+    for key, caption in (('review_scope', '审核范围'), ('execution_blocked', '商品阻断'),
                          ('business_review', '经营待核'), ('planned_clear', '拟签发正常'), ('all', '全部商品')):
         control = button(caption, lambda checked=False, group=key: d.open_review_group(group))
         control.setObjectName('businessDecisionFilter')
@@ -643,7 +647,8 @@ def detail_html(model, index):
         ('原因', model.edit_for(index).get('reason') or '—'),
     ))
     body += section('调整结果', (
-        ('补后持有量', choice.held), ('补后深度（天）', model.column_value(index, 15)), ('拟签发货值（元）', choice.amount),
+        ('补后持有量', choice.held), ('有效库存目标', basis.inventory_target), ('补后库存缺口', choice.stock_shortage),
+        ('补后深度（天）', model.column_value(index, 15)), ('拟签发货值（元）', choice.amount),
         ('资金变化（元）', model.column_value(index, 27)), ('风险', model.risk_text(index) or '—'),
         ('预算约束', business_presenter.value_text(model.results[store]['budget'].get('limit'), 'budget')),
     ))

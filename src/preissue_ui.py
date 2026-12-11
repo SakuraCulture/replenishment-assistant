@@ -34,12 +34,15 @@ HEADERS = (
     '必采状态', '商品类目', '库存单位',
     *(heading for _, heading, _ in holding_policy.FINAL_COLUMNS),
     *(heading for _, heading, _ in stock_limits.AUDIT_FIELDS),
+    *(heading for heading, _ in insights.INVENTORY_COLUMNS),
 )
 CHECK, STORE, WAREHOUSE, SKU, NAME, QUANTITY, REASON, RISK = 0, 1, 2, 3, 4, 9, 13, 14
 ROW_FIELDS = {2: 'AU', 3: 'E', 4: 'D', 5: 'K', 6: 'L', 18: 'I', 19: 'J', 23: 'V', 28: 'F', 30: '_category', 31: 'G'}
 STOCK_LIMIT_START = 32 + len(holding_policy.FINAL_COLUMNS)
-LIVE_COLUMNS = frozenset((9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27, len(HEADERS)-2, len(HEADERS)-1))
-LIVE_GROUPS = frozenset(('review_scope', 'planned', 'out_unplanned', 'under', 'over', 'high_value', 'pack_over', 'must_gap', 'edited', 'risk', 'planned_clear', 'business_review', 'execution_blocked',
+INVENTORY_COLUMN = STOCK_LIMIT_START + len(stock_limits.AUDIT_FIELDS)
+LIVE_COLUMNS = frozenset((9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27, INVENTORY_COLUMN-2,
+                         INVENTORY_COLUMN-1, INVENTORY_COLUMN+1))
+LIVE_GROUPS = frozenset(('review_scope', 'planned', 'out_unplanned', 'stock_shortage', 'under', 'over', 'high_value', 'pack_over', 'must_gap', 'edited', 'risk', 'planned_clear', 'business_review', 'execution_blocked',
                          'product_holding_covered', 'product_holding_gap', 'product_limit_manual', 'budget_gap', 'unpriced'))
 
 
@@ -108,7 +111,7 @@ class FinalModel(QAbstractTableModel):
         return self.edits[store].get(sku, {})
 
     def qty(self, i):
-        return self.edit_for(i).get('quantity', self.automatic(i))
+        return 0 if self.basis[i].signing_block else self.edit_for(i).get('quantity', self.automatic(i))
 
     def automatic(self, i):
         return self.automatic_values[i]
@@ -184,13 +187,19 @@ class FinalModel(QAbstractTableModel):
         note = ('已确认：' if key in self.confirmed else '待确认：') + formal if formal else ''
         edit = self.edit_for(i)
         reason = '请填写调整原因' if edit and not edit.get('reason') else ''
+        block = self.basis[i].signing_block
+        issue = ('本次签发量 0 · '+block) if block else self.blocks[i]
         return '；'.join(dict.fromkeys(filter(None, (
-            self.invalid.get(key) or self.blocks[i], *self.decisions[i].risks, note, reason))))
+            self.invalid.get(key) or issue, *(v for v in self.decisions[i].risks if v != block), note, reason))))
 
     def column_value(self, i, column):
         store, row = self.entries[i]
         if column in ROW_FIELDS:
             return row.get(ROW_FIELDS[column])
+        if column == INVENTORY_COLUMN:
+            return self.basis[i].inventory_target
+        if column == INVENTORY_COLUMN + 1:
+            return self.decisions[i].stock_shortage
         if column >= STOCK_LIMIT_START:
             key = stock_limits.AUDIT_FIELDS[column-STOCK_LIMIT_START][0]
             if key == 'lower' and not row.get('_product_limit'):
@@ -249,8 +258,9 @@ class FinalModel(QAbstractTableModel):
             return max(0, basis.inbound) * basis.price if basis.inbound is not None and basis.price is not None else None
         if column == 26:
             return choice.held * basis.price if choice.held is not None and basis.price is not None else None
-        if column == 27 and choice.amount is not None and basis.automatic is not None:
-            return choice.amount - basis.automatic * basis.price
+        if column == 27 and choice.amount is not None:
+            automatic_amount = insights.planned_amount(row, basis.automatic)
+            return choice.amount - automatic_amount if automatic_amount is not None else None
         return None
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
@@ -262,7 +272,8 @@ class FinalModel(QAbstractTableModel):
                 return Qt.CheckState.Checked if self.key(i) in self.checked else Qt.CheckState.Unchecked
             return None
         numeric_columns = (5,6,8,9,10,11,12,15,16,17,18,19,20,21,22,23,24,25,26,27)
-        if role == Qt.ItemDataRole.TextAlignmentRole and (column in numeric_columns or 32 <= column < len(HEADERS) - 1):
+        if role == Qt.ItemDataRole.TextAlignmentRole and (column in numeric_columns or 32 <= column < INVENTORY_COLUMN - 1
+                                                         or column >= INVENTORY_COLUMN):
             return int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
         if role == Qt.ItemDataRole.ForegroundRole:
             choice = self.decisions[i]
@@ -594,7 +605,9 @@ class FinalListDialog(AsyncDialog):
         self.apply_proxy()
         self.update_filter_summary()
         self.update_metrics()
-        if key == insights.CONSUMABLES:
+        if key == 'stock_shortage':
+            self.column_view.setCurrentText('库存数量')
+        elif key == insights.CONSUMABLES:
             self.status(insights.CONSUMABLE_REASON)
         elif key == 'high_value' and not self.proxy.business.get('high_value_threshold'):
             self.status('在「高级筛选」填写高货值门槛后可查看命中商品。')
@@ -831,7 +844,7 @@ class FinalListDialog(AsyncDialog):
                 self.proxy.quick in LIVE_GROUPS or self.proxy.mode not in ('全部', '可调整', '资料待核', '不可安排', '已勾选')
                 or self.proxy.sortColumn() in LIVE_COLUMNS or bool(self.proxy.facets)
                 or bool(self.proxy.business.get('risk'))
-                or any(key in numeric_conditions for key in ('amount', 'held', 'after_depth'))
+                or any(key in numeric_conditions for key in ('amount', 'held', 'after_depth', 'stock_shortage'))
             )
             if had_review:
                 self.status('数量或原因已变动，请重新核对。')
@@ -903,6 +916,7 @@ class FinalListDialog(AsyncDialog):
         self.selection_status.setToolTip(f'按门店商品记录计数。命中 {self.proxy.rowCount():,} 条，'
                                          f'筛选内已勾选 {visible_count:,} 条，全部已勾选 {len(checked):,} 条')
         self.bulk_btn.setText(f'批量调整 {count:,}' if count else '批量调整')
+        self.bulk_btn.setMinimumWidth(self.bulk_btn.fontMetrics().horizontalAdvance(self.bulk_btn.text()) + 24)
         self.restore_btn.setEnabled(bool(count))
         self.bulk_btn.setEnabled(bool(count))
         self.clear_btn.setEnabled(bool(checked))
@@ -1224,10 +1238,13 @@ class FinalListDialog(AsyncDialog):
         self.review_toggle.setText(f'风险明细 {len(rows):,}' if rows else '风险明细')
         self.review_toggle.setChecked(bool(rows) and self.height() >= 620)
         count = sum(r['kind']=='product_upper' for _,r in rows)
-        hint = f' · {count:,} 项人工上限例外请逐项勾选' if count else ''
+        blocked = sum(len(p['result'].get('preissue', {}).get('product_blocks', {})) for p in value.values())
+        hint = f' · {blocked:,} 款商品阻断已按 0 处理' if blocked else ''
+        if count:
+            hint += f' · {count:,} 项人工上限例外请逐项勾选'
         self.confirm_all.setText('确认其余例外' if count else '确认本次全部例外')
         self.status(f'已核对 {len(value)} 家门店 · {len(rows):,} 项需处理{hint}。' if rows
-                    else f'已核对 {len(value)} 家门店，可以应用最终数量。')
+                    else f'已核对 {len(value)} 家门店{hint}，可以应用最终数量。')
         self.risk_checked()
 
     def check_risks(self, on):

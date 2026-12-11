@@ -203,15 +203,15 @@ class Repository:
         day=payload['day'];date.fromisoformat(day)
         if day!=wr.today():raise ValueError('只能确认当前业务日期；历史只读，跨天请新建今日作业')
         if payload.get('schema')!=1 or payload.get('model_version')!=MODEL_VERSION:raise ValueError('作业或模型版本不兼容，请重新计算')
-        info=wr.summary(payload)
         if not codes or len(codes)!=len(set(codes)):raise ValueError('请选择互不重复的门店')
         import warehouse_execution as execution
         selected_warehouses={}
         choice=warehouses if warehouses is not None else payload.get('execution_warehouses')
-        from preissue import validate_payload, verify_order_scope
+        from preissue import signing_result, validate_payload, verify_order_scope
         from store_consumables import current_codes
         validate_payload(payload,codes,cancel=cancel)
         restricted = current_codes(self.work.path)
+        adjusted = {}
         for s in codes:
             checkpoint(cancel)
             if payload['states'].get(s,{}).get('state')!='已完成' or payload.get('input_dirty'):raise ValueError('门店结果失效或未完成：'+s)
@@ -221,11 +221,21 @@ class Repository:
             if summarize(r['rows'])!=r['summary']:raise ValueError('门店汇总与明细不一致，请重新计算：'+s)
             if r.get('store')!=s or any(d.get('B')!=s for d in r['rows']):raise ValueError('门店结果混入其他门店')
             if len({d['E'] for d in r['rows']})!=len(r['rows']):raise ValueError('门店商品编码不唯一')
+            old = self.head(day, s) if expected_orders.get(s) else None
+            final = signing_result(r, day, signed_digest=old['digest'] if old else None,
+                                   new_focus=payload.get('new_focus'), cancel=cancel)
+            if final is not r:
+                adjusted[s] = r = final
             available=execution.warehouses({'result':r,'new_focus':payload.get('new_focus')})
             selected=available if choice is None else choice.get(s,[])
             if not selected or len(selected)!=len(set(selected)) or any(w not in available for w in selected):raise ValueError('请选择本轮有效的执行仓：'+s)
             selected_warehouses[s]=list(selected)
         del r
+        if adjusted:
+            from scheduled_snapshots import ordered
+            current = payload['results']
+            payload = {**payload, 'results': ordered(tuple(current), adjusted, current)}
+        info=wr.summary(payload)
         focus.require_for(payload.get('new_focus'),day,(payload['results'][s] for s in codes))
         import deletion_barrier
         from scheduled_snapshots import result_in_transaction

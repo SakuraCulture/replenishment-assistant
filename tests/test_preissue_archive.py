@@ -39,6 +39,38 @@ class ArchiveAdjustmentTests(unittest.TestCase):
         for fn in [lambda:delivery.prepare_batch(self.repo,payload,['S1']),lambda:self.repo.confirm(payload,['S1'],None,{'S1':None})]:
             with self.assertRaisesRegex(ValueError,'待核对'):fn()
         self.assertEqual(self.repo.headers(),[])
+    def test_product_blocks_freeze_zero_without_holding_up_the_order(self):
+        from openpyxl import load_workbook
+
+        r = result([row(), dict(row('missing-price',1,1,0), BV='待核'),
+                    dict(row('missing-pack',1,1,2), BD=None)])
+        before = copy.deepcopy(r)
+        payload = self.payload(r)
+        batch = delivery.prepare_batch(self.repo,payload,['S1'])
+        self.assertEqual(batch['plans'][0]['blocked_products'],2)
+        saved = delivery.execute_batch(self.repo,batch,self.root/'signed.xlsx')
+        with (self.root/'signed.xlsx').open('rb') as file:
+            book = load_workbook(file,read_only=True)
+            try:
+                self.assertEqual([cells[4] for cells in book[ne.SHEETS[-1]].iter_rows(min_row=2, values_only=True)],['a'])
+            finally:
+                book.close()
+        revision = saved['orders'][0]['revision']
+        frozen = self.repo.get(wr.today(),'S1',revision)['payload']['result']
+        self.assertEqual([sem.order_quantity(d) for d in frozen['rows']],[24,0,0])
+        self.assertEqual(frozen['rows'][1]['AS'],1)
+        self.assertEqual(p.original(frozen),before)
+        p.validate_result(frozen,wr.today())
+        self.assertEqual(r,before)
+    def test_reexport_reuses_a_signed_revision_with_legacy_product_data(self):
+        r = result([row(), dict(row('legacy-stock',12,1,2), K=None)])
+        payload = self.payload(r)
+        with patch.object(p,'signing_result',side_effect=lambda result,*args,**kwargs:result):
+            previous, = self.repo.confirm(payload,['S1'],None,{'S1':None})
+        batch = delivery.prepare_batch(self.repo,payload,['S1'])
+        self.assertTrue(batch['plans'][0]['same'])
+        self.assertEqual(batch['plans'][0]['old']['revision'],previous['revision'])
+        self.assertEqual(self.repo.get(wr.today(),'S1')['payload']['result'],r)
     def test_all_store_atomic_validation(self):
         a=self.adjusted(result(),{'a':edit(0)});b=copy.deepcopy(a);b['store']='S2'
         for d in b['rows']:d['B']='S2'

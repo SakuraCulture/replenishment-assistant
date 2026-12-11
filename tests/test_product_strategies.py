@@ -318,11 +318,13 @@ class StoreProductTests(TestCase):
         import special_plans
         import special_waves
 
+        material_sku = 'qa-material'
         source = self.root/'warehouse.xlsx'
         with closing(Workbook()) as book:
             page = book.active
             page.append([*warehouse_catalog.REQUIRED,'商品标签','商品名称','商品单位'])
-            page.append([SKU,'门店耗材',2,1,'启用',100,'','验收商品','件'])
+            page.append([SKU,'饮品',2,1,'启用',100,'','验收商品','件'])
+            page.append([material_sku,'门店耗材',2,1,'启用',100,'','验收耗材','件'])
             book.save(source)
         warehouse_catalog.Repository(self.root).save(warehouse_catalog.import_catalog(source,'河北仓'))
         from store_parameter_import import base
@@ -335,8 +337,8 @@ class StoreProductTests(TestCase):
                 'stores':[STORE],'scope':part,'lines':[{'sku':SKU,'unit':'件','target':3}]},'测试人员')
         ids = [create(kind) for kind in ('policy','opening')]
         with closing(self.work.connect()) as db, db:
-            ident, version = material_requests.save(db,STORE,'河北仓',[{'sku':SKU,'quantity':5}])
-        choices = [{'request':ident,'version':version,'sku':SKU}]
+            ident, version = material_requests.save(db,STORE,'河北仓',[{'sku':material_sku,'quantity':5}])
+        choices = [{'request':ident,'version':version,'sku':material_sku}]
         def results():
             special = [special_waves.preview(self.work.path,plan)['view']['rows'] for plan in ids]
             return special, material_orders.preview(self.work.path,choices)['payload']['rows']

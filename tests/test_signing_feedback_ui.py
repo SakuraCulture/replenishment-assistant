@@ -16,7 +16,8 @@ class SigningFeedbackTests(unittest.TestCase):
         return NS(worker=None,readonly=False,input_dirty=False,job_day=wr.today(),status=status,
                   states={'A':{'name':'甲店','state':'已完成'}},selected_codes=lambda:['A'],
                   work_repository=NS(path='unused-private.sqlite3'),snapshot=Mock(return_value={}),
-                  failed=Mock(),refresh_job_label=Mock(),refresh_archive=Mock(),delivery_done=Mock())
+                  failed=Mock(),refresh_job_label=Mock(),refresh_archive=Mock(),delivery_done=Mock(),
+                  production=NS(record_signatures=Mock()))
 
     def test_busy_or_dirty_entries_explain_without_starting_a_second_operation(self):
         for method in ('confirm_normal','export_current'):

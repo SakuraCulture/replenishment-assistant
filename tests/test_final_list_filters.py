@@ -120,6 +120,43 @@ class FilterUiTests(unittest.TestCase):
         d.model.reason='经营判断';d.model.setData(d.model.index(0,9),48);self.app.processEvents();self.app.processEvents()
         self.assertEqual(d.proxy.rowCount(),1)
         d.reset_filters();self.assertEqual(d.proxy.rowCount(),2);self.assertEqual(len(d.model.checked),2)
+    def test_inventory_quantity_shortage_filters_and_updates_after_adjustment(self):
+        from preissue_ui import INVENTORY_COLUMN
+
+        shortage = dict(row(), K=4, L=2, AP=35, AL=7)
+        met = dict(row('met'), K=4, L=2, AP=28, AL=2)
+        unknown = dict(row('unknown'), AP=None)
+        self.host.results['S1'] = result([shortage, met, unknown])
+        d = self.create()
+        d.quick_list.select('stock_shortage')
+        self.assertEqual(d.column_view.currentText(),'库存数量')
+        self.assertEqual([d.proxy.index(i,3).data() for i in range(d.proxy.rowCount())],['a'])
+        self.assertEqual(d.model.column_value(0, INVENTORY_COLUMN),42)
+        self.assertEqual(d.model.column_value(0, INVENTORY_COLUMN + 1),12)
+        d.quick_list.select('all')
+        d.set_business_filters({'numbers':{'stock_shortage':{'op':'ge','low':'10'}}})
+        self.assertEqual(d.proxy.rowCount(),1)
+        d.model.reason='补到目标库存'
+        self.assertTrue(d.model.setData(d.model.index(0,9),48))
+        self.app.processEvents()
+        self.assertEqual(d.proxy.rowCount(),0)
+        d.set_business_filters({'numbers':{'stock_shortage':{'op':'missing'}}})
+        self.assertEqual([d.proxy.index(i,3).data() for i in range(d.proxy.rowCount())],['unknown'])
+
+    def test_blocked_price_rows_hold_zero_while_healthy_batch_rows_still_change(self):
+        self.host.results['S1'] = result([row(), dict(row('unpriced',12,1,0), BD=None)])
+        d = self.create()
+        self.assertEqual(d.model.qty(1),0)
+        self.assertIsNone(d.model.column_value(1,27))
+        self.assertIn('本次签发量 0',d.model.risk_text(1))
+        self.assertFalse(d.model.setData(d.model.index(1,9),24))
+        clear = plan(d.model, [0,1], 'zero', 0, '本轮清零', allow_skips=True)
+        self.assertEqual(clear['rows'][1][4:8],[0,0,0,0])
+        self.assertEqual(clear['changed'],1)
+        self.assertEqual(clear['unknown_amount'],0)
+        raised = plan(d.model, [0,1], 'add', 1, '补足健康商品', allow_skips=True)
+        self.assertEqual(raised['edits']['S1']['a']['quantity'],48)
+        self.assertNotIn('unpriced',raised['edits']['S1'])
     def test_filter_dialog_validation_cancel_and_all_category_values(self):
         from final_list_filter_ui import FilterDialog
         d=FilterDialog([dict(row(),_category='饮料'),row()],{})

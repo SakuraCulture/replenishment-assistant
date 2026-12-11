@@ -613,7 +613,7 @@ class ReviewPage(QObject):
         if (code := self.visible_store()) not in h.results:
             return
         issues = self.product_issues(code)
-        for key, title, count in (*issues, ('execution_blocked', '执行阻断', 0), ('business_review', '经营待核', 0)):
+        for key, title, count in (*issues, ('execution_blocked', '商品阻断', 0), ('business_review', '经营待核', 0)):
             text = f'{title}（{count:,} 条）' if count else title
             menu.addAction(text, lambda checked=False, group=key:
                            h.open_product_decision([code], group=group, caption='当前选中门店'))

@@ -119,25 +119,29 @@ def plan(model, indices, mode, amount, reason, rounding='nearest', *, allow_skip
         before = model.qty(i)
         next_qty, raw, change, problem = before, None, ZERO, ''
         before_number = insights.numeric(before)
+        old = model.edits[store].get(sku, {})
         try:
-            if model.blocks[i]:
+            if model.blocks[i] and not (basis.signing_block and mode == 'zero'):
                 raise ValueError(model.blocks[i])
-            raw, next_qty, problem = adjusted(row, before_number, mode, amount, rounding)
-            if row.get('_product_limit'):
-                from product_stock_limits import cap_quantity
-                legal = cap_quantity(row,next_qty)
-                if legal < preissue.decimal(next_qty):
-                    next_qty = preissue.quantity(legal,row['BD'])
-                    problem = '按指定最高持有量及箱规调整'
-            guard_new(model.results[store], row, 'manual', next_qty)
-            old = model.edits[store].get(sku, {})
-            if model.lists[store].get(old.get('list_revision'), {}).get('kind') == 'new':
-                guard_new(model.results[store], row, 'new', next_qty)
-            change = (preissue.decimal(next_qty) - before_number) * preissue.decimal(row['V'])
+            if basis.signing_block:
+                raw, next_qty, problem = ZERO, 0, '商品阻断，签发量已为 0 · '+basis.signing_block
+            else:
+                raw, next_qty, problem = adjusted(row, before_number, mode, amount, rounding)
+                if row.get('_product_limit'):
+                    from product_stock_limits import cap_quantity
+                    legal = cap_quantity(row,next_qty)
+                    if legal < preissue.decimal(next_qty):
+                        next_qty = preissue.quantity(legal,row['BD'])
+                        problem = '按指定最高持有量及箱规调整'
+                guard_new(model.results[store], row, 'manual', next_qty)
+                if model.lists[store].get(old.get('list_revision'), {}).get('kind') == 'new':
+                    guard_new(model.results[store], row, 'new', next_qty)
+                change = (preissue.decimal(next_qty) - before_number) * preissue.decimal(row['V'])
         except (ValueError, DecimalException) as exc:
             if not allow_skips:
                 raise ValueError(f'{sku}：{exc}') from exc
-            problem, next_qty = f'未调整 · {exc}', before
+            prefix = '商品阻断，签发量保持 0' if basis.signing_block else '未调整'
+            problem, next_qty = f'{prefix} · {exc}', before
             skipped.add(position)
         else:
             if next_qty != before:

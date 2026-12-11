@@ -113,7 +113,7 @@ def prepare_rows(results, drafts, focus=None, *, focused=None, focus_known=False
         edits[store] = copy.deepcopy(draft['edits']) if draft is not None and 'edits' in draft else preissue.requests(result)
         if edits[store]:
             for row in result['rows']:
-                if row['E'] in edits[store] and is_consumable(row):
+                if row['E'] in edits[store] and (is_consumable(row) or preissue.product_block(row)):
                     del edits[store][row['E']]
         lists[store] = copy.deepcopy((draft or {}).get('lists', result.get('preissue', {}).get('lists', {})))
     entries = [(store, row) for store, result in results.items() for row in result['rows']]
@@ -143,7 +143,7 @@ def prepare_rows(results, drafts, focus=None, *, focused=None, focus_known=False
         blocks.append(block)
         auto = 0 if is_consumable(row) else row.get('_preissue', {}).get('automatic_quantity', sem.order_quantity(row))
         automatic.append(auto)
-        fact = insights.make_basis(results[store], row, money.rows[key], focused, focus_known)
+        fact = insights.make_basis(results[store], row, money.rows[key], focused, focus_known, block)
         basis.append(fact)
         edit = edits[store].get(sku, {})
         choice = insights.decision(fact, row, edit.get('quantity', auto), edit, block)
