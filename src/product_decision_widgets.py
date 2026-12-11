@@ -1,7 +1,8 @@
 """Small product-workbench controls shared across business stages."""
-from PySide6.QtCore import QSignalBlocker, Qt
-from PySide6.QtWidgets import (QHeaderView, QHBoxLayout, QLineEdit, QSizePolicy,
-                               QToolButton, QTreeWidget, QTreeWidgetItem)
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QSizePolicy, QToolButton, QVBoxLayout, QWidget,
+)
 
 from ui_controls import label
 
@@ -22,79 +23,118 @@ def product_search(prompt='搜索商品名称 / 编码 / 条码'):
     return search
 
 
-class Groups(QTreeWidget):
+class Groups(QScrollArea):
     """Retain the active condition and the entry points for mandatory review."""
+
+    selected = Signal(str)
 
     def __init__(self, sections, captions, preferences, parent=None, *, help_for=None, pinned=()):
         super().__init__(parent)
+        self.setObjectName('quickGroups')
         self.setAccessibleName('商品快捷分组')
-        self.setColumnCount(2)
-        self.setHeaderHidden(True)
-        self.setUniformRowHeights(True)
-        self.setIndentation(14)
+        self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setStyleSheet("""
+            QScrollArea#quickGroups {background:white;border:1px solid #DFE7E9;border-radius:4px;}
+            QWidget#groupContents {background:white;}
+            QToolButton#groupHeading {text-align:left;border:0;padding:4px;color:#355A60;}
+            QPushButton#groupChoice {text-align:left;border:1px solid transparent;padding:0;border-radius:4px;}
+            QPushButton#groupChoice:checked {background:#DDEFEA;border-color:#BDD8D3;}
+            QPushButton#groupChoice:hover {background:#EAF3F3;}
+            QPushButton#groupChoice:focus, QToolButton#groupHeading:focus {border:1px solid #78AAA4;}
+        """)
         self.captions = captions
         self.tips = help_for or {}
         self.preferences = preferences
         self.pinned = set(pinned)
-        self.items = {}
+        self.items, self.count_labels, self.sections, self.headings = {}, {}, {}, {}
         self.values = {}
+        self.current_key = ''
         self.show_all = preferences.get('show_all_groups', False)
-        header = self.header()
-        header.setStretchLastSection(False)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        content = QWidget()
+        content.setObjectName('groupContents')
+        outer = QVBoxLayout(content)
+        outer.setContentsMargins(2, 2, 2, 2)
+        outer.setSpacing(0)
+        self.setWidget(content)
         collapsed = set(preferences.get('collapsed_groups', ()))
         for title, keys in sections:
-            parent_item = QTreeWidgetItem([title])
-            parent_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.addTopLevelItem(parent_item)
-            parent_item.setExpanded(title not in collapsed)
+            heading = QToolButton()
+            heading.setObjectName('groupHeading')
+            heading.setText(title)
+            heading.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            heading.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            heading.setCheckable(True)
+            heading.setChecked(title not in collapsed)
+            outer.addWidget(heading)
+            section = QWidget()
+            rows = QVBoxLayout(section)
+            rows.setContentsMargins(9, 0, 2, 2)
+            rows.setSpacing(0)
+            outer.addWidget(section)
+            self.sections[title] = (heading, section, tuple(keys))
             for key in keys:
-                child = QTreeWidgetItem([captions[key], '0'])
-                child.setData(0, Qt.ItemDataRole.UserRole, key)
-                child.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                child.setToolTip(0, self.tips.get(key, captions[key]))
-                parent_item.addChild(child)
-                self.items[key] = child
-        self.itemExpanded.connect(self.remember_expansion)
-        self.itemCollapsed.connect(self.remember_expansion)
-        self.currentItemChanged.connect(lambda *_: self.update_visibility())
+                choice = QPushButton()
+                choice.setObjectName('groupChoice')
+                choice.setCheckable(True)
+                choice.setAccessibleName(captions[key])
+                choice.setToolTip(self.tips.get(key, captions[key]))
+                line = QHBoxLayout(choice)
+                line.setContentsMargins(6, 2, 5, 2)
+                line.setSpacing(4)
+                caption = QLabel(captions[key])
+                caption.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+                count = QLabel('0')
+                for display in (caption, count):
+                    display.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                line.addWidget(caption, 1)
+                line.addWidget(count)
+                rows.addWidget(choice)
+                self.items[key], self.count_labels[key], self.headings[key] = choice, count, heading
+                choice.clicked.connect(lambda _, value=key: self.select(value))
+            heading.toggled.connect(self.remember_expansion)
+        outer.addStretch()
+        self.update_visibility()
 
     def remember_expansion(self, _):
         self.preferences['collapsed_groups'] = [
-            self.topLevelItem(i).text(0) for i in range(self.topLevelItemCount())
-            if not self.topLevelItem(i).isExpanded()
+            title for title, (heading, _, _) in self.sections.items() if not heading.isChecked()
         ]
+        self.update_visibility()
 
     def select(self, key):
-        item = self.items[key]
-        item.parent().setExpanded(True)
-        item.parent().setHidden(False)
-        item.setHidden(False)
-        self.setCurrentItem(item)
-        self.scrollToItem(item)
+        previous, self.current_key = self.current_key, key
+        if previous and previous != key:
+            self.items[previous].setChecked(False)
+        choice = self.items[key]
+        choice.setChecked(True)
+        self.headings[key].setChecked(True)
+        self.update_visibility()
+        self.ensureWidgetVisible(choice, 0, 4)
+        if previous != key:
+            self.selected.emit(key)
 
     def update_counts(self, values):
         self.values = values
         for key, item in self.items.items():
             value = values.get(key, 0)
             text = f'{value:,}' if isinstance(value, int) else str(value)
-            if item.text(1) != text:
-                item.setText(1, text)
+            count = self.count_labels[key]
+            if count.text() != text:
+                count.setText(text)
                 tip = self.tips.get(key, self.captions[key]) + ' · ' + text
-                item.setToolTip(0, tip)
-                item.setToolTip(1, tip)
+                item.setToolTip(tip)
+                item.setAccessibleDescription(text)
         self.update_visibility()
 
     def update_visibility(self):
-        current = self.currentItem()
-        with QSignalBlocker(self):
-            for key, item in self.items.items():
-                item.setHidden(not (self.show_all or self.values.get(key) or key in self.pinned or item == current))
-            for i in range(self.topLevelItemCount()):
-                group = self.topLevelItem(i)
-                group.setHidden(all(group.child(j).isHidden() for j in range(group.childCount())))
+        for key, item in self.items.items():
+            item.setVisible(bool(self.show_all or self.values.get(key) or key in self.pinned or key == self.current_key))
+        for heading, content, keys in self.sections.values():
+            available = any(not self.items[key].isHidden() for key in keys)
+            heading.setVisible(available)
+            content.setVisible(available and heading.isChecked())
+            heading.setArrowType(Qt.ArrowType.DownArrow if heading.isChecked() else Qt.ArrowType.RightArrow)
 
     def toggle_all(self, shown):
         self.show_all = shown

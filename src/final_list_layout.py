@@ -42,9 +42,6 @@ QToolButton:checked {background:#E0F0EC;color:#176C63;}
 QToolButton:hover {border-color:#78AAA4;background:#EAF3F3;}
 QComboBox,QLineEdit {padding:4px;min-height:18px;}
 QHeaderView::section {padding:4px;}
-QTreeWidget {background:white;alternate-background-color:#F7FAFA;border:1px solid #DFE7E9;}
-QTreeWidget::item {padding:3px 4px;}
-QTreeWidget::item:selected {background:#DDEFEA;color:#153C43;}
 QSplitter::handle {background:#E6EDEE;}
 QFrame[workbenchCard="true"] {background:white;border:1px solid #DDE6E8;border-radius:5px;}
 """

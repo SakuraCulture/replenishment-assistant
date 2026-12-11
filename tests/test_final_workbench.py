@@ -142,6 +142,22 @@ class WorkbenchUiTests(unittest.TestCase):
         self.assertEqual(dialog.display.rowCount(), 1)
         self.assertEqual(dialog.display.data(dialog.display.index(0, 9), Qt.ItemDataRole.EditRole), 6)
 
+    def test_group_preferences_and_close_leave_the_active_filter_intact(self):
+        dialog = self.create()
+        groups = dialog.quick_list
+        groups.select('business_review')
+        groups.toggle_all(True)
+        heading = groups.headings['business_review']
+        heading.setChecked(False)
+        self.assertEqual(dialog.proxy.quick, 'business_review')
+        self.assertIn(heading.text(), groups.preferences['collapsed_groups'])
+        groups.select('execution_blocked')
+        self.assertTrue(heading.isChecked())
+        self.assertEqual(dialog.proxy.quick, 'execution_blocked')
+        dialog.reject()
+        self.assertIsNone(dialog.table.model())
+        self.assertIsNone(dialog.table.frozen.model())
+
     def test_view_switch_and_filters_do_not_change_store_money_or_selection(self):
         self.host.results['S1'] = result([
             dict(row('a', 24, 24, 2), D='饮料', F='0001', J=30, AG=7, AH=3, AN=2, AM=1.5),

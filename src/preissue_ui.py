@@ -548,7 +548,7 @@ class FinalListDialog(AsyncDialog):
         self.search.textChanged.connect(lambda: self.timer.start())
         for widget in (self.stores, self.warehouses, self.scope):
             widget.currentIndexChanged.connect(self.filter)
-        self.quick_list.currentItemChanged.connect(self.quick_changed)
+        self.quick_list.selected.connect(self.quick_changed)
         self.facets.changed.connect(self.filter)
         self.selection_scope.currentIndexChanged.connect(lambda *_: self.update_metrics())
         self.confirm_all.toggled.connect(self.check_risks)
@@ -581,10 +581,8 @@ class FinalListDialog(AsyncDialog):
         if self.display.rowCount():
             self.table.setCurrentIndex(self.display.index(0, NAME))
 
-    def quick_changed(self, current, previous):
-        if current is None or not current.data(0, Qt.ItemDataRole.UserRole):
-            return
-        self.proxy.quick = current.data(0, Qt.ItemDataRole.UserRole)
+    def quick_changed(self, key):
+        self.proxy.quick = key
         self.proxy_dirty = True
         self.apply_proxy()
         self.update_filter_summary()
@@ -1017,7 +1015,7 @@ class FinalListDialog(AsyncDialog):
             f'主表筛选命中 {self.proxy.rowCount():,} 条 · 当前已勾选 {len(self.model.checked):,} 条'
             ' · 仓款按供货仓和商品编码去重。'
         )
-        self.money_dialog.exec()
+        self.money_dialog.open()
 
     def toggle_column(self, column, visible):
         key = self.column_view.currentText()
@@ -1303,3 +1301,11 @@ class FinalListDialog(AsyncDialog):
         if self.task:return super().reject()
         if self.dirty and QMessageBox.question(self,'放弃本次编辑？','已保存的作业和原结果不变。放弃本次未应用修改？',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.Cancel,QMessageBox.StandardButton.Cancel)!=QMessageBox.StandardButton.Yes:return
         super().reject()
+
+    def done(self, result):
+        # Detach both views while the proxies and their shared selection are still alive.
+        self.timer.stop()
+        self.refresh_timer.stop()
+        self.table.frozen.setModel(None)
+        self.table.setModel(None)
+        super().done(result)

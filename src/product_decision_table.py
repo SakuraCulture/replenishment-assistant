@@ -143,7 +143,7 @@ class ProductTable(QWidget):
         self.search.returnPressed.connect(self.refresh)
         self.stores.currentIndexChanged.connect(self.refresh)
         self.warehouses.currentIndexChanged.connect(self.refresh)
-        self.groups.currentItemChanged.connect(self.refresh)
+        self.groups.selected.connect(self.refresh)
         model.modelReset.connect(self.reindex)
         model.rowsInserted.connect(self.reindex)
         model.rowsRemoved.connect(self.reindex)
@@ -200,8 +200,7 @@ class ProductTable(QWidget):
         self.set_spec(saved['spec'])
 
     def group_key(self):
-        current = self.groups.currentItem()
-        return (current.data(0, Qt.ItemDataRole.UserRole) if current is not None else None) or 'all'
+        return self.groups.current_key or 'all'
 
     def reset(self):
         with QSignalBlocker(self.search), QSignalBlocker(self.groups), QSignalBlocker(self.stores), QSignalBlocker(self.warehouses):
