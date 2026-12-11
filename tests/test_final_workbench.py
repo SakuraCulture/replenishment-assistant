@@ -182,9 +182,12 @@ class WorkbenchUiTests(unittest.TestCase):
 
         for key in ('before_depth', 'after_depth'):
             with self.subTest(key=key):
+                dialog.set_business_filters({})
+                dialog.table.setCurrentIndex(dialog.proxy.mapFromSource(model.index(0, 4)))
                 dialog.set_business_filters({'numbers': {key: {'op': 'missing'}}})
                 self.assertEqual({dialog.proxy.index(i, 3).data() for i in range(dialog.proxy.rowCount())},
                                  {'missing-sales', 'missing-stock'})
+                self.assertEqual(dialog.detail_text.toPlainText(), '选择商品查看本次决策依据。')
                 dialog.set_business_filters({'numbers': {key: {'op': 'eq', 'low': '0'}}})
                 self.assertEqual(dialog.proxy.rowCount(), 1)
                 self.assertEqual(dialog.proxy.index(0, 3).data(), 'stockout')

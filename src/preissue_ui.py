@@ -598,6 +598,7 @@ class FinalListDialog(AsyncDialog):
             self.proxy.invalidate()
             self.visible_keys = None
             self.proxy_dirty = False
+            self.refresh_detail()
 
     def reset_filters(self):
         from PySide6.QtCore import QSignalBlocker
