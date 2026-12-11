@@ -34,9 +34,13 @@ def captured_results(results, codes):
     return subset(results, codes)
 
 
+def positive_center_quantity(basis, decision):
+    return basis.center and decision.quantity is not None and decision.quantity > 0
+
+
 def change_rollup(values, basis, decision, blocked, sign):
     if basis.center:
-        if decision.quantity is not None and decision.quantity > 0:
+        if positive_center_quantity(basis, decision):
             values['items'] += sign
             values['units'] += sign * decision.quantity
         values['coverage_rows'] += sign
@@ -84,6 +88,7 @@ class PreparedRows:
     basis: list
     decisions: list
     rollups: dict
+    planned_by_store: dict
     groups: list
     group_counts: dict
     warehouses: tuple
@@ -109,6 +114,7 @@ def prepare_rows(results, drafts, focus=None, *, focused=None, focus_known=False
     money = DraftReview(results, edits, lists, cancel)
     searches, blocks, automatic, basis, decisions, groups = [], [], [], [], [], []
     rollups = {store: dict.fromkeys(ROLLUP_KEYS, 0) for store in results}
+    planned_by_store = {store: {} for store in results}
     counts = {store: Counter() for store in results}
     positions = {}
     warehouses = {}
@@ -136,10 +142,12 @@ def prepare_rows(results, drafts, focus=None, *, focused=None, focus_known=False
         choice = insights.decision(fact, row, edit.get('quantity', auto), edit, block)
         decisions.append(choice)
         change_rollup(rollups[store], fact, choice, block, 1)
+        if positive_center_quantity(fact, choice):
+            planned_by_store[store][sku] = row.get('AU')
         row_groups = review_groups(choice, row, fact, block)
         groups.append(row_groups)
         counts[store].update(row_groups)
     checkpoint(cancel)
     progress(RowProgress('商品决策资料已就绪', len(entries), len(entries)))
     return PreparedRows(results, entries, edits, lists, searches, blocks, automatic, positions, money, basis,
-                        decisions, rollups, groups, counts, tuple(warehouses), facets)
+                        decisions, rollups, planned_by_store, groups, counts, tuple(warehouses), facets)

@@ -15,6 +15,19 @@ def no_sales_row(sku, quantity=0):
 
 
 class AdjustmentTests(unittest.TestCase):
+    def test_planned_counts_distinguish_stores_and_warehouses_after_edit(self):
+        first = result([no_sales_row('a', 2), no_sales_row('b', 0)])
+        second = result([dict(no_sales_row('a', 3), AU='山东仓')])
+        first['rows'][0]['AU'] = '河北仓'
+        model = FinalModel({'S1': first, 'S2': second}, {}, lambda *_: None)
+        self.assertEqual(model.planned_counts(('S1', 'S2')), (1, 2))
+        self.assertEqual(sum(t['items'] for t in model.rollups.values()), 2)
+        self.assertEqual(sum(t['units'] for t in model.rollups.values()), 5)
+        model.edits['S1']['a'] = {'kind': 'manual', 'quantity': 0}
+        model.update_row(('S1', 'a'))
+        self.assertEqual(model.planned_counts(('S1', 'S2')), (1, 1))
+        self.assertEqual(model.planned_counts(('S1',)), (0, 0))
+
     def test_percent_operations_use_current_overlay_and_exact_pack_rounding(self):
         r = result([row('a', 24, 24, 2)])
         model = FinalModel({'S1': r}, {'S1': {'edits': {'a': {'quantity': 48, 'reason': '前次调整'}}}}, lambda *_: None)

@@ -67,7 +67,7 @@ class Overview(QWidget):
         self.grid.setContentsMargins(0, 0, 0, 0)
         self.grid.setSpacing(6)
         for key, name in (
-            ('total', '拟签发货值'), ('delta', '较自动安排'), ('units', '商品数 / 数量'), ('edited', '人工调整'),
+            ('total', '拟签发货值'), ('delta', '较自动安排'), ('units', '拟签发记录 / 数量'), ('edited', '人工调整'),
             ('new', '新品货值'), ('coverage', '补后覆盖'), ('budget', '预算余 / 超'), ('risk', '风险商品'),
         ):
             frame = QFrame()
@@ -514,8 +514,11 @@ def assemble(dialog, delegate):
     d.money_dialog = QDialog(d)
     d.money_dialog.setWindowTitle('门店经营汇总')
     money_layout = QVBoxLayout(d.money_dialog)
-    d.budget_note = label('整店汇总覆盖所有仓，不随商品筛选改变。人工改量和新品可能交叉。', 'muted')
+    d.budget_note = label('')
+    d.budget_note.setToolTip('整店汇总覆盖所有仓；同一商品可以同时计入人工改量和新品。')
     money_layout.addWidget(d.budget_note)
+    d.money_grain = label('', 'muted')
+    money_layout.addWidget(d.money_grain)
     d.money_table = QTableWidget(0, 7)
     d.money_table.setHorizontalHeaderLabels(['门店', '拟签发金额', '人工改量金额', '较自动增减', '新品金额', '新品较自动增减', '预算余 / 超'])
     d.money_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)

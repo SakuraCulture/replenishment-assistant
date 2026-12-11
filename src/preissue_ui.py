@@ -14,7 +14,9 @@ from export_progress import RowProgress,prefixed
 import preissue as rules
 import result_semantics as sem
 import work_repository as wr
-from final_list_preparation import ROLLUP_KEYS, change_rollup, prepare_rows, result_token, review_groups
+from final_list_preparation import (
+    ROLLUP_KEYS, change_rollup, positive_center_quantity, prepare_rows, result_token, review_groups,
+)
 from product_decision_paging import ProductPage
 import review_filters as filters
 import new_product_focus
@@ -91,6 +93,7 @@ class FinalModel(QAbstractTableModel):
         self.searches, self.blocks = data.searches, data.blocks
         self.automatic_values, self.positions, self.money = data.automatic_values, data.positions, data.money
         self.basis, self.decisions, self.rollups = data.basis, data.decisions, data.rollups
+        self.planned_by_store = data.planned_by_store
         self.base_groups, self.group_counts = data.groups, data.group_counts
         self.warehouses = data.warehouses
         self.categories = data.categories
@@ -129,6 +132,12 @@ class FinalModel(QAbstractTableModel):
         totals = self.rollups[key[0]]
         change_rollup(totals, self.basis[i], original, self.blocks[i], -1)
         change_rollup(totals, self.basis[i], final, self.blocks[i], 1)
+        was_planned = positive_center_quantity(self.basis[i], original)
+        is_planned = positive_center_quantity(self.basis[i], final)
+        if is_planned and not was_planned:
+            self.planned_by_store[key[0]][key[1]] = self.entries[i][1].get('AU')
+        elif was_planned and not is_planned:
+            self.planned_by_store[key[0]].pop(key[1], None)
         self.decisions[i] = final
         previous = self.base_groups[i]
         groups = review_groups(final, self.entries[i][1], self.basis[i], self.blocks[i], invalid=key in self.invalid)
@@ -138,6 +147,14 @@ class FinalModel(QAbstractTableModel):
             self.base_groups[i] = groups
         self.changed_keys.add(key)
         self.revised.add(key)
+
+    def planned_counts(self, stores):
+        codes, warehouse_codes = set(), set()
+        for store in stores:
+            planned = self.planned_by_store[store]
+            codes.update(planned)
+            warehouse_codes.update((warehouse, sku) for sku, warehouse in planned.items() if warehouse)
+        return len(codes), len(warehouse_codes)
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.entries)
@@ -952,7 +969,7 @@ class FinalListDialog(AsyncDialog):
         o = self.overview
         o.text('total', insights.amount_text(total['total'], total['total_unknown']))
         o.text('delta', f'¥{delta:+,.2f}', f'已计价项目较原自动安排；{total["delta_all_unknown"]:,} 款差额待核。')
-        o.text('units', f"{sums['items']:,}款 / {insights.number_text(sums['units'])}",
+        o.text('units', f"{sums['items']:,} 条 / {insights.number_text(sums['units'])}",
                '正拟签发数量的门店商品记录数及库存单位数量合计。')
         o.text('edited', f"{total['manual_count']:,}款")
         o.text('new', insights.amount_text(total['new_amount'], total['new_unknown']))
@@ -987,6 +1004,19 @@ class FinalListDialog(AsyncDialog):
 
     def show_money_details(self):
         self.update_money()
+        current = self.stores.currentData()
+        stores = (current,) if current else self.codes
+        scope = self.results[current]['store_name'] if current else f'{len(stores)} 家门店'
+        skus, warehouse_skus = self.model.planned_counts(stores)
+        rows = sum(self.model.rollups[s]['items'] for s in stores)
+        units = sum(self.model.rollups[s]['units'] for s in stores)
+        self.budget_note.setText(f'{scope} · 全部供货仓 · 整店预算与金额汇总')
+        self.money_grain.setText(
+            f'拟签发 {rows:,} 条门店商品记录 · 去重 SKU {skus:,} 款 · {warehouse_skus:,} 仓款'
+            f' · 库存单位数量合计 {insights.number_text(units)}\n'
+            f'主表筛选命中 {self.proxy.rowCount():,} 条 · 当前已勾选 {len(self.model.checked):,} 条'
+            ' · 仓款按供货仓和商品编码去重。'
+        )
         self.money_dialog.exec()
 
     def toggle_column(self, column, visible):
