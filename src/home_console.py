@@ -385,7 +385,7 @@ class Console(QScrollArea):
                      self.last_value_change or '当前有效签发仓单冻结金额。旧归档缺少分仓货值时保留待核。')
         self.set_kpi('unfinished', f"{len(data['unfinished']):,} 单" if data else '待更新', '全部有效业务日期')
         self.set_kpi('attention', f"{len(data['groups']['attention']):,} 单" if data else '待更新',
-                     '订单跟踪 · 需重新核对', '沿用订单跟踪待重新核对口径。异常中心也显示其他来源的记录。')
+                     '订单跟踪 · 异常待核', '与订单跟踪的异常待核范围一致。异常中心也显示其他来源的记录。')
         snapshot = self.metadata.get('stockout')
         if snapshot:
             rate = snapshot['total']['rate']
@@ -630,7 +630,8 @@ class Console(QScrollArea):
         orders = self.tasks.data
         if orders and orders['groups']['attention']:
             rows = orders['groups']['attention']
-            exceptions.append(plan_row(None, '订单需重新核对', f'{len(rows)} 张仓单', 'attention', '待处理'))
+            title = '原采购关联依据待核' if all(h.get('purchase_history') for h in rows) else '仓单异常待核'
+            exceptions.append(plan_row(None, title, f'{len(rows)} 张仓单', 'attention', '待处理'))
         if orders and orders['latest_batch']:
             batch = orders['latest_batch']
             pending = sum(batch['counts'].get(s, 0) for s in ('pending', 'failed'))

@@ -23,6 +23,27 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual([r['oid'] for r in p['groups']['return']], ['a'])
         self.assertEqual(rows, before)
 
+    def test_home_and_tracking_share_purchase_history_and_other_exception_scope(self):
+        from fulfillment_data import display_group
+        warnings = [
+            dict(status='采购待核对', purchase_history={'batch':'original', 'order_id':'PO-1'}),
+            dict(status='采购待核对'), dict(status='原执行待核'), dict(status='分配待核'),
+            dict(status='占用待处理'), dict(status='待分配', stock_hold='t', next='jst_generate'),
+            dict(status='待付款', execution_conflict=True),
+            dict(status='待收货', platform_tracking={'receipt_needs_review':True}),
+        ]
+        regular = [dict(status=x) for x in ('待回传','待运营签发','待分配','待下单','待付款','待建采购','待收货','已结束')]
+        regular.append(dict(status='待收货', platform_tracking={'linked_purchase':True}))
+        regular.append(dict(status='已结束', supply_end='本轮无可供'))
+        rows = warnings + regular
+        for i, row in enumerate(rows):
+            row.update(oid=str(i), warehouse='河北仓')
+        before = copy.deepcopy(rows)
+        home = flow.home_projection(rows, [])
+        self.assertEqual(home['groups']['attention'], warnings)
+        self.assertEqual([r for r in rows if display_group(r, None, 'attention')], warnings)
+        self.assertEqual(rows, before)
+
     def test_newest_unfinished_batch_only(self):
         batches = [dict(batch_id='closed', status='complete', counts={'done': 3}),
                    dict(batch_id='paused', status='paused', counts={'failed': 1}),

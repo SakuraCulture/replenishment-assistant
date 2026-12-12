@@ -596,7 +596,10 @@ class QueueDialog(QDialog):
                 claimed=sum(i['key'] in self.authorized_keys for i in job['items'])
                 self.summary.setText(f'预览共 {len(job["items"])} 张 · 已转上传批次 {claimed} 张 · 尚可确认 {ready} 张 · 其余 {len(job["items"])-claimed-ready} 张请查看本项状态')
             else:
-                self.summary.setText(task_summary(job))
+                summary_text = task_summary(job)
+                if job['kind'] == 'upload' and any(i['state'] == 'BOUND' for i in job['items']):
+                    summary_text += '。这里显示本批上传回执，当前关联和收货资格以仓单核对结果为准。'
+                self.summary.setText(summary_text)
             if (self.current and self.current['id'] == job['id'] and self.current['sequence'] == job['sequence']
                     and old_authorized == self.authorized_keys):
                 self.update_authorization()

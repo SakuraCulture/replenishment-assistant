@@ -221,7 +221,7 @@ def display_group(row, stage, group, today=None):
     tracking = row.get('platform_tracking') or {}
     evidence = facts(row, stage)
     if group == 'attention':
-        return needs_attention(row) or needs_recheck(row) or row['status'] == '采购待核对'
+        return needs_attention(row)
     if group == 'recheck':
         return needs_recheck(row, stage)
     if group == 'unfinished':

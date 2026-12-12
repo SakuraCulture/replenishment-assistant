@@ -214,7 +214,11 @@ class HomeTasks(QFrame):
         heads = self.data['groups'][key]
         desk = getattr(self.host, 'fulfillment', None)
         if desk is not None:
-            desk.open_handoff(None if key == 'attention' else key, heads)
+            stage = key
+            if key == 'attention':
+                stage = 'payment' if all(h.get('purchase_history') and h.get('next') == 'payment'
+                                         for h in heads) else None
+            desk.open_handoff(stage, heads)
             return
         if key == 'attention':
             self.open_orders('需重新核对 · 限定首页所列仓单', heads)

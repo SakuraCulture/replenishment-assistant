@@ -1273,6 +1273,21 @@ class Session:
         for d in list(center.views.values()):
             if isinstance(d,(QueueDialog,PreviewScope)):
                 d.reject()
+        assert '本批上传回执' in reopened.summary.text()
+        self.click(self.win.top_nav[0])
+        home = self.win.home_console
+        self.until(lambda: not home.tasks.busy, '等待首页空闲')
+        home.tasks.refresh()
+        self.until(lambda: not home.tasks.busy and home.tasks.data, '刷新待核仓单')
+        home.refresh_live()
+        alerts = home.tasks.data['groups']['attention']
+        hits = [h for h in alerts if h['number']==hb['number']]
+        assert len(hits)==1 and hits[0].get('purchase_history')==info
+        rows = [r for r in home.exceptions.rows[0] if r['target']=='attention']
+        assert len(rows)==1 and rows[0]['scope']==f'{len(alerts)} 张仓单'
+        self.log('首页异常中心与订单跟踪同一张原采购，未重复计数', purchase=info,
+                 number=hb['number'], occurrences=len(hits), scope=rows[0]['scope'])
+        self.shot('07-异常中心保留原采购')
         manager.stopping=True
 
     def save_window(self):

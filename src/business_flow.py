@@ -3,12 +3,18 @@ from runtime_support import checkpoint
 
 
 def needs_attention(row):
+    """One projection for overview, home count and the exception drilldown."""
     task = row.get('generation_task') or {}
+    tracking = row.get('platform_tracking') or {}
     changed = any(row.get('present', {}).get(s) and not row.get('health', {}).get(s, True)
                   and not (s=='payment' and row.get('reviewed_payment'))
                   for s in ('return', 'operations', 'payment', 'receipt'))
     return bool(changed or row.get('cancelled_payment_hold') or row.get('legacy_incomplete') or row.get('old_revision')
                 or row.get('warehouse') == '旧版未标仓'
+                or row.get('execution_conflict') or row.get('purchase_history')
+                or tracking.get('receipt_needs_review')
+                or (row.get('stock_hold') and row.get('next') == 'jst_generate')
+                or row.get('status') in ('分配待核', '原执行待核', '占用待处理', '采购待核对')
                 or task.get('status') in ('failed', 'blocked', 'needs_review'))
 
 
