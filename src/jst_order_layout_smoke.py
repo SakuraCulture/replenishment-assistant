@@ -263,7 +263,7 @@ class LayoutExercise(Exercise):
             for index,row in enumerate(w.records):
                 w.table.item(index,0).setCheckState(Qt.CheckState.Checked if row['online'] in selected else Qt.CheckState.Unchecked)
             assert w.batch_redo_btn in w.more_menu.actions() and w.batch_redo_btn.isEnabled()
-            assert not w.redo_btn.isEnabled()
+            assert w.redo_control.isEnabled()
 
             def confirm(accept):
                 def review(d):
@@ -279,7 +279,7 @@ class LayoutExercise(Exercise):
                     self.footer(d,(cancel,go))
                     self.shot(d,'批量登记核对清单' if accept else '批量登记_取消前')
                     self.click(go if accept else cancel)
-                self.dialog(w.batch_redo_btn.trigger,'批量登记重做 · 核对结果',review)
+                self.dialog(lambda:self.click(w.redo_control),'批量登记重做 · 核对结果',review)
 
             confirm(False)
             tasks, stock = snapshot()

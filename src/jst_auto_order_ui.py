@@ -318,11 +318,11 @@ class Orders(QDialog):
         self.buttons={'probe':self.more_action('核对平台账号和店铺',lambda:self.perform('probe'))}
         self.export=self.more_action('保存核对用 XLS',self.save_file)
         self.redo_btn=self.more_action('核对取消并重做',self.redo)
-        redo = QToolButton(self)
-        redo.setDefaultAction(self.redo_btn)
-        redo.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        redo.setToolTip('勾选一张原仓单，核实平台已取消后才能登记重做。')
-        summary.addWidget(redo)
+        self.redo_btn.setToolTip('勾选一张或多张当前仓单，核实原单已取消后可确认登记重做。')
+        self.redo_control = QToolButton(self)
+        self.redo_control.setDefaultAction(self.redo_btn)
+        self.redo_control.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        summary.addWidget(self.redo_control)
         self.batch_redo_btn=self.more_action('批量登记重做',self.batch_redo)
         self.manual_btn=self.more_action('人工处理',self.open_manual)
         self.more_menu.addSeparator()
@@ -498,6 +498,8 @@ class Orders(QDialog):
                     and not (r['historical'] or r['internal'] or r.get('allocation_superseded'))]
         if action=='recover':
             return [r for r in rows if r['stage'] in RELEASED and r['stage']!='MANUAL_HANDOFF']
+        if action=='redo':
+            return [r for r in rows if not r.get('historical') and r['stage']!='MANUAL_HANDOFF']
         return rows
 
     def controls(self,*_):
@@ -543,10 +545,9 @@ class Orders(QDialog):
         self.allocation.setEnabled(free and all(r['internal'] and r['stage']!='CANCELLED'
                                                and not r.get('allocation_superseded') for r in rows))
         self.payment_history.setEnabled(free and len(rows)==1 and bool(rows[0]['internal']))
-        self.redo_btn.setEnabled(free and len(rows)==1 and 'MANUAL_HANDOFF' not in stages
-                                  and not rows[0].get('historical'))
-        self.batch_redo_btn.setEnabled(free and len(rows)>1 and any(
-            not r.get('historical') and r['stage']!='MANUAL_HANDOFF' for r in rows))
+        redo_available = free and bool(self.eligible(rows, 'redo'))
+        self.redo_btn.setEnabled(redo_available)
+        self.batch_redo_btn.setEnabled(redo_available and len(rows)>1)
         self.manual_btn.setEnabled(free and len(rows)==1 and 'WITHDRAWN' not in stages)
 
     @staticmethod
@@ -567,8 +568,10 @@ class Orders(QDialog):
 
     def redo(self):
         rows = self.selected()
-        if self.busy or len(rows) != 1 or rows[0].get('historical'):
+        if self.busy or not self.eligible(rows, 'redo'):
             return
+        if len(rows) > 1:
+            return self.batch_redo()
         row = rows[0]
         order_label = f"{row['number']} · {row['warehouse']}"
         from catalog_session_ui import manager
@@ -608,7 +611,7 @@ class Orders(QDialog):
 
     def batch_redo(self):
         rows = self.selected()
-        if self.busy or len(rows)<2:
+        if self.busy or len(rows)<2 or not self.eligible(rows, 'redo'):
             return
         from catalog_session_ui import manager
         from jst_cancellation import preview_redo_batch, register_redo_batch

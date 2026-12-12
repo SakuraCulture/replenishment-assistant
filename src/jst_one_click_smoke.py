@@ -9,7 +9,7 @@ import sys
 import traceback
 from types import SimpleNamespace
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QMessageBox, QPushButton, QTableView
 
@@ -381,9 +381,9 @@ def start_smoke(app, win, args):
             rows = dialog.selected()
             assert {r['online'] for r in rows} == old_keys
             assert all(r['stage_label']=='新分配已保存，旧单待核' for r in rows)
-            assert dialog.batch_redo_btn.isEnabled() and not dialog.buttons['submit'].isEnabled()
+            assert dialog.redo_control.isEnabled() and not dialog.buttons['submit'].isEnabled()
             snapshot(dialog,'旧单待核')
-            dialog.batch_redo_btn.trigger()
+            QTest.mouseClick(dialog.redo_control, Qt.MouseButton.LeftButton)
             assert len(dialog.batch_redo_targets) == 2
 
         def confirm_registration(dialog):
