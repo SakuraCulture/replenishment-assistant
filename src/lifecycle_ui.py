@@ -382,13 +382,16 @@ class LifecycleDialog(QDialog):
         if self.workspace:
             from history_trace_lifecycle import LifecycleProducts
             self.trace = LifecycleProducts(self.workspace,self)
+            # Expose the same guarded action on the toolbar; keep legacy menu access.
+            self.manual_edit.setEnabled(False)
+            self.trace.actions.addWidget(self.manual_edit)
             self.trace.set_actions([
                 ('导入', self.imports.findChildren(QPushButton)),
                 ('单据与依据', [b for b in sources.findChildren(QPushButton)
                              if b not in (self.payment_reference_btn,self.jst_manual_btn)]),
                 ('平台处理', [self.payment_reference_btn,self.jst_manual_btn,None,self.ax_purchase,self.ax_receipt]),
                 ('导出', exports.findChildren(QPushButton)),
-                ('更多处理', corrections.findChildren(QPushButton) + [None] +
+                ('更多处理', [self.manual_edit, *self.rechecks.values(), None] +
                  zeros.findChildren(QPushButton) + [None] +
                  [b for b in legacy.findChildren(QPushButton) if b.toolTip()!='关闭' and b.text()!='关闭']),
             ])
@@ -408,6 +411,7 @@ class LifecycleDialog(QDialog):
             group.hide()
     def refresh(self):
         if self.workspace:
+            self.manual_edit.setEnabled(False)
             self.trace.reading()
             self.workspace.read_lifecycle(self)
             return
@@ -527,7 +531,11 @@ class LifecycleDialog(QDialog):
         from order_amendments_ui import choose_stage
         saved=choose_stage(self,self.host,self.head,self.view)
         if isinstance(saved,dict) and saved.get('signed'):
-            QMessageBox.information(self,'签发更正已保存',f"本仓单已保存 V{saved['revision']:03d}，可从订单跟踪打开新版本。")
+            from application_window import invalidate_home
+            self.host.tracking_stale = True
+            invalidate_home(self.host, signed=True)
+            version = saved.get('child_revision') or saved['revision']
+            QMessageBox.information(self,'签发更正已保存',f"本仓单已保存 V{version:03d}，可从订单跟踪打开新版本。")
             if self.workspace:
                 self.workspace.accept()
             else:

@@ -374,6 +374,29 @@ def worker_main(conn,cancel,path,cache):
         conn.close()
 
 
+def signed_export_notice(path, head):
+    """Check the live warehouse pointer without reading the signed product snapshot."""
+    warehouse = head.get('warehouse')
+    if not warehouse:
+        return ''
+    with closing(wr.read_connection(path)) as db:
+        state = execution.state(db, head['oid'], warehouse)
+        if state is None:
+            parent = db.execute('SELECT current FROM normal_orders WHERE oid=?', (head['oid'],)).fetchone()
+            if parent is None:
+                raise ValueError('找不到原签发单，请返回订单跟踪重新查询。')
+            source = current = parent[0]
+        else:
+            if state['state'] != 'active' or head.get('execution_epoch', state['epoch']) != state['epoch']:
+                raise ValueError('本仓单已移除或重新启用，请返回订单跟踪重新查询。')
+            source, current = state['source_revision'], state['child_revision']
+    if head['revision'] == source:
+        return ''
+    selected = head.get('child_revision') or head['revision']
+    return (f"{head['number']} · {warehouse} 当前为 V{current:03d}，正在查看历史签发 V{selected:03d}。"
+            f"\n需要最新签发单请取消后重新查询。仍要导出历史版 V{selected:03d} 吗？")
+
+
 def read_for_export(repo,head,progress=None,cancel=None):
     import engine
     engine.checkpoint(cancel)

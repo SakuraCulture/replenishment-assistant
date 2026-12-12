@@ -115,7 +115,14 @@ class Corrections(TestCase):
             '经办人甲','换成可供应商品')
         saved=service.commit(self.path,plan['write'])
         self.assertEqual(service.commit(self.path,plan['write']),saved)
+        self.assertEqual(saved['child_revision'],2)
+        from history_read import signed_export_notice
+        # The window may still hold a formerly current version, or have opened on another warehouse.
+        self.assertIn('历史签发 V001',signed_export_notice(self.path,self.head))
+        self.assertIn('当前为 V002',signed_export_notice(self.path,self.head))
+        self.assertEqual(signed_export_notice(self.path,self.sibling),'')
         live={h['warehouse']:h for h in purchases.targets(self.path,current_only=True)}
+        self.assertEqual(signed_export_notice(self.path,live['河北仓']),'')
         self.assertEqual(live['河北仓']['revision'],2)
         self.assertEqual(live['山东仓']['revision'],self.sibling['revision'])
         self.assertEqual(lifecycle.full_head(self.path,live['山东仓'])['products'],sibling_before['products'])
@@ -123,6 +130,36 @@ class Corrections(TestCase):
         archived=[h for h in purchases.targets(self.path) if h['warehouse']=='河北仓' and h['revision']==1][0]
         old_order=execution.get_order(self.fixture.repo,archived)
         self.assertEqual([r['E'] for r in old_order['payload']['result']['rows']],['0001'])
+
+    def test_order_tracking_rereads_after_all_archive_entry_points(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from fulfillment_detail import OrderDetails
+        from lifecycle_home_ui import LifecycleWidget
+
+        for stage, tab in [('signed', 'signed'), ('revision', 'signed'), ('model', 'audit')]:
+            with self.subTest(stage=stage):
+                page = SimpleNamespace(table=Mock(), host=Mock(), query=Mock())
+                page.open_comparison = lambda head, tab: LifecycleWidget.open_comparison(page, head, tab)
+                details = SimpleNamespace(head=self.head, owner=SimpleNamespace(page=page))
+                page.table.isEnabled.return_value = True
+                OrderDetails.open_node(details,stage)
+                page.table.isEnabled.return_value = False
+                OrderDetails.open_node(details,stage)
+                page.host.open_archive.assert_called_once_with(self.head,tab)
+                page.query.assert_called_once_with(keep_page=True,reuse=False)
+
+    def test_cancelling_historical_signing_export_does_not_start_a_job(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from application_window import ApplicationWindow
+
+        host = SimpleNamespace(worker=None,work_repository=SimpleNamespace(path=self.path),job=Mock(),orders=Mock())
+        with patch('history_read.signed_export_notice',return_value='历史签发 V001'), \
+                patch('interaction_ui.confirm',return_value=False) as confirm:
+            ApplicationWindow.export_order(host,self.head)
+        confirm.assert_called_once()
+        host.job.assert_not_called()
 
     def test_remainder_keeps_unit_conflicts_and_unconfirmed_partial_out_of_dispatch(self):
         import platform_remainders as remainder

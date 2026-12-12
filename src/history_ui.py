@@ -183,7 +183,9 @@ class ArchiveDialog(QDialog):
                 self.pending_search = self.sku
             self.sku = ''
         self.set_identity(self.record.get('status') if self.selected['revision']==self.record['revision'] else None)
-        self.badge.setText('签发 '+self.version_text(self.selected)+' · 只读')
+        historical = self.selected['revision'] != self.selected.get('current_revision', self.selected['revision'])
+        self.badge.setText(('历史签发 ' if historical else '签发 ')+self.version_text(self.selected)+' · 只读')
+        self.export_btn.setText('导出历史签发单' if historical else '导出签发单')
         active = not self.selected.get('deleted')
         self.export_btn.setEnabled(active)
         self.audit_btn.setEnabled(True)

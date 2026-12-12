@@ -268,10 +268,15 @@ def close_editors(host):
 
 
 def choose_stage(parent, host, head, view):
-    titles={title: stage for stage,title in TITLES.items() if view['documents'].get(stage)
-            and not (head.get('kind')=='material' and stage in ('return','operations'))}
-    if head.get('kind')!='material':titles={'本地签发':'signed',**titles}
-    titles['库存分配']='allocation'
+    titles = {}
+    material = head.get('kind') == 'material'
+    if not material:
+        titles['本地签发'] = 'signed'
+    for stage in ('return', 'operations', 'allocation', 'payment', 'receipt'):
+        if stage == 'allocation':
+            titles['库存分配'] = stage
+        elif view['documents'].get(stage) and not (material and stage in ('return', 'operations')):
+            titles[TITLES[stage]] = stage
     title, ok = QInputDialog.getItem(parent,'手动更正','选择本仓单的更正环节',list(titles),0,False)
     if ok:
         return open_editor(parent,host,head,titles[title])

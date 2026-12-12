@@ -860,7 +860,15 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
 
     def export_order(self,order):
         if self.worker:return
-        from history_read import read_for_export
+        from history_read import read_for_export, signed_export_notice
+        from interaction_ui import confirm
+        try:
+            notice = signed_export_notice(self.work_repository.path, order)
+        except Exception as exc:
+            QMessageBox.warning(self, '签发版本待核', str(exc))
+            return
+        if notice and not confirm(self, '确认导出历史签发单', notice):
+            return
         self.job(read_for_export,(self.orders,order),lambda loaded:self.export_loaded_order({**loaded,'selected_warehouse':order.get('warehouse')}))
 
     def export_loaded_order(self,order):

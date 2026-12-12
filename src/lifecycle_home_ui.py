@@ -660,9 +660,16 @@ class LifecycleWidget(QWidget):
             self.layout_bridge.choose_group('pending' if self.stage else 'unfinished')
         del b;self.query()
     def export(self):export_selected(self,self.host,sorted(self.action_heads(),key=lambda h:h['list_position']))
-    def open_comparison(self,head):
-        try:self.host.open_archive(head,'lifecycle');self.query(keep_page=True)
-        except Exception as exc:warn(self,exc)
+    def open_comparison(self, head, initial_tab='lifecycle'):
+        if not self.table.isEnabled():
+            return
+        try:
+            self.host.open_archive(head, initial_tab)
+        except Exception as exc:
+            warn(self, exc)
+        finally:
+            # Refresh the warehouse head and revalidate old checks before any further action.
+            self.query(keep_page=True, reuse=False)
     def open_purchase_record(self, head):
         if head.get('purchase_history'):
             return self.aoxiang_prepare([head])

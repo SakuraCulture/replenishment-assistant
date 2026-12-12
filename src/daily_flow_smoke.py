@@ -518,9 +518,15 @@ def start_smoke(app,win,args):
             shot(win,'09-仓库分配与履约')
             stats=supply_statistics.summary(w.workflow.rows())
             record('经营分析',values=stats,display=w.workflow.supply.text())
-            assert stats['quantity']['demand']==(200 if case=='zero' else 160)
-            assert stats['quantity']['gap']==(100 if case=='zero' else 5)
-            assert stats['quantity']['pending']==(100 if case=='zero' else 80)
+            # Frozen inputs: HB-only changes retain SD 100 / 60. If both
+            # demands changed, SD 80 has no comparable allocation yet.
+            scope = spec.get('hold_scope', 'both') if case == 'hold' else 'zero'
+            expected = {'zero': (200, 100, 0, 100, 100),
+                        'both': (160, 80, 75, 5, 80),
+                        'hb_only': (180, 180, 135, 45, 0)}
+            keys = ('demand', 'known', 'allocated', 'gap', 'pending')
+            actual = tuple(stats['quantity'][k] for k in keys)
+            assert actual == expected[scope], (scope, keys, actual, expected[scope])
             target=out/'仓库分配核验.xlsx'
             result=export(path,w.report,target,'analysis')
             with closing(load_workbook(target,read_only=True,data_only=True)) as book:

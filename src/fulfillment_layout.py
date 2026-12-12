@@ -635,6 +635,7 @@ class OrderLayout:
         if page.checked:
             summary += f' · 本次 {len(checked)} 张'
         self.operation_scope.update_text(summary)
+        self.detail.setEnabled(page.table.isEnabled())
         ready = page.table.isEnabled() and (not page.checked or bool(checked))
         from fulfillment_data import needs_recheck
         affected = [h for h in (checked or ([self.head] if self.head else []))

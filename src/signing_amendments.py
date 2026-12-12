@@ -176,6 +176,14 @@ def prepare(path,head,stage,expected,changes,operator,reason,evidence=None,progr
     return {'changes':diff,'note':risk['text'] if risk else '', 'write':value}
 
 
+def _saved_revision(db, oid, warehouse, source):
+    row = db.execute('SELECT child_revision FROM warehouse_execution_revisions '
+                     'WHERE oid=? AND warehouse=? AND source_revision=?', (oid, warehouse, source)).fetchone()
+    if not row:
+        raise wr.Conflict('查不到对应的仓单签发版本，请重新核对原签发。')
+    return {'revision': source, 'child_revision': row[0], 'signed': True}
+
+
 def commit(path,plan,progress=lambda _:None,cancel=None):
     checkpoint(cancel)
     head=plan['head'];record=plan['record'];digest=plan['digest'];revision=plan['parent']+1
@@ -189,7 +197,7 @@ def commit(path,plan,progress=lambda _:None,cancel=None):
         begin(db,cancel)
         archive_orders.require_active(db,oid,warehouse)
         saved=db.execute('SELECT digest FROM normal_revisions WHERE oid=? AND revision=?',(oid,revision)).fetchone()
-        if saved==(digest,):return {'revision':revision,'signed':True}
+        if saved==(digest,):return _saved_revision(db,oid,warehouse,revision)
         if _scope(db,head)!=plan['parent']:raise wr.Conflict('原签发版本已变化，请重新核对')
         require_allowed((row['E'] for row in record['result']['rows'] if archive_orders.warehouse(row)==warehouse
                          and sem.orderable(row)),current_codes(path),head['number'])
@@ -205,7 +213,8 @@ def commit(path,plan,progress=lambda _:None,cancel=None):
         db.execute('UPDATE normal_orders SET current=? WHERE oid=?',(revision,oid))
         db.execute('INSERT INTO normal_events(at,oid,revision,action,detail) VALUES(?,?,?,?,?)',
                    (plan['at'],oid,revision,'手动更正签发',wr.dumps(record['result']['signed_correction'])))
+        receipt = _saved_revision(db, oid, warehouse, revision)
         if approved:check.verify()
         checkpoint(cancel);progress(CommitProgress(True));db.commit()
     progress(CommitProgress(False))
-    return {'revision':revision,'signed':True}
+    return receipt

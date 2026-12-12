@@ -308,12 +308,11 @@ class OrderDetails(QWidget):
 
     def open_node(self, key):
         head, page = self.head, self.owner.page
-        if head is None:
+        if head is None or not page.table.isEnabled():
             return
-        if key == 'model':
-            page.host.open_archive(head, 'audit')
-        elif key in ('signed', 'revision'):
-            page.host.open_archive(head, 'signed')
+        if key in ('model', 'signed', 'revision'):
+            # All three views can reach the editable lifecycle in the same dialog.
+            page.open_comparison(head, 'audit' if key == 'model' else 'signed')
         elif key == 'allocation':
             page.open_stage('jst', [head], use_selection=False)
         elif key == 'logs':
