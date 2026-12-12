@@ -20,6 +20,40 @@ const unresolved=i=>!retired(i)&&(i.native?.submissions>0||i.native?.nativeTaskR
 const scopedActions=new Set(['sync.start','sync.resume','sync.retry_unsubmitted','sync.status','sync.stop',
   'sync.provide_observation','sync.record_adoption_error','sync.acknowledge_adoption','session.release']);
 
+// Only a new allocation preview selects work automatically. Explicit recovery
+// still addresses the original batch/item, including its account and manifest.
+function pendingStockExports(data,{warehouse,expected_catalog_digest:current}){
+  const pending=[];
+  let latestApplied=-Infinity;
+  for(const batch of Object.values(data.batches)){
+    if(batch.purpose!=='default_catalog')continue;
+    for(const item of batch.items){
+      if(item.account.warehouse!==warehouse||retired(item))continue;
+      const n=item.native;
+      // Retrying yesterday's download changes updatedAt but not the stock observation.
+      const queried=Date.parse(n?.scope?.queriedAt??n?.createdAt??batch.createdAt);
+      if(item.adoption){
+        if(item.stage==='APPLIED'&&item.adoption.warehouse===warehouse&&queried>latestApplied)
+          latestApplied=queried;
+        continue;
+      }
+      if(n?.stage==='FAILED_CONFIRMED')continue;
+      if(['SUBMITTING','SUBMISSION_UNKNOWN'].includes(n?.stage)||n?.submissions>0&&!n.nativeTaskRef)
+        throw new CatalogError('SUBMISSION_UNKNOWN',warehouse+'原库存导出受理不明，待核原导出。请在仓商品资料采集记录核对原批 '+batch.id);
+      if(!batch.allocationPreview&&!n?.nativeTaskRef)continue;
+      pending.push({batch,item,queried});
+    }
+  }
+  return pending.filter(({item,queried})=>{
+    if(item.migration?.needs_binding)return true;
+    if(queried<latestApplied)return false;
+    // A scheduled or manual publication can also replace the host's basis.
+    // A validated file may be awaiting only its host acknowledgement after a crash.
+    const changed=current&&Object.hasOwn(item,'expected_catalog_digest')&&item.expected_catalog_digest!==current;
+    return !changed||!!item.receipt&&!item.adoption_error;
+  });
+}
+
 export class CatalogService {
   static async open({stateRoot,parentPid,bridgeRoot,lockRoot,forbiddenRoots,storageAliases,validator,driver}){
     return new CatalogService({stateRoot,bridgeRoot,lockRoot,forbiddenRoots,storageAliases,validator,
@@ -343,20 +377,12 @@ export class CatalogService {
     if(existing){if(existing.fingerprint!==fingerprint)throw Error('同一同步编号对应不同范围');if(existing.items.some(retired))throw new CatalogError('ITEM_RETIRED','原采集已在本地结束，请明确新建采集；未重放旧导出');return {batch_id:existing.id,reused:true};}
     if(c.recover_only)throw new CatalogError('NEEDS_ORIGINAL_TASK','未找到原仓导出任务；本次仅核对原记录');
     if(allocationPreview){
-      // Older previews used an untagged default-catalog job. Resume only a unique
-      // same-warehouse observation, retaining its original account and manifest.
       const warehouse=warehouses[0];
-      const pending=Object.values(data.batches).filter(b=>b.purpose==='default_catalog').flatMap(batch=>
-        batch.items.filter(item=>item.account.warehouse===warehouse&&!item.adoption&&!retired(item)
-          &&item.native?.stage!=='FAILED_CONFIRMED'
-          &&(batch.allocationPreview||item.native?.nativeTaskRef||item.native?.submissions>0
-             ||['SUBMITTING','SUBMISSION_UNKNOWN'].includes(item.native?.stage))).map(item=>({batch,item})));
+      const pending=pendingStockExports(data,c.items[0]);
       if(pending.length>1)
         throw new CatalogError('PENDING_TASK',warehouse+'有多笔未完成的库存采集，请在仓商品资料采集记录核对原任务');
       if(pending.length===1){
         const {batch,item}=pending[0],native=item.native;
-        if(['SUBMITTING','SUBMISSION_UNKNOWN'].includes(native?.stage)||native?.submissions>0&&!native.nativeTaskRef)
-          throw new CatalogError('SUBMISSION_UNKNOWN',warehouse+'原库存导出受理不明，待核原导出。请在仓商品资料采集记录核对原批 '+batch.id);
         const result=await this.resume({...c,action:'sync.resume',batch_id:batch.id,item_ids:[item.id]});
         return {...result,resumed:true,native_task_ref:native?.nativeTaskRef||null};
       }

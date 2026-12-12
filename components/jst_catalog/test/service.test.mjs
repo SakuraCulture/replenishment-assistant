@@ -33,6 +33,105 @@ async function fixture(t){
 const request=(operation='operation_1',order=warehouses)=>({action:'sync.start',operation_id:operation,purpose:'default_catalog',items:order.map(warehouse=>({warehouse,expected_catalog_digest:null}))});
 const allocation=(operation,warehouse)=>({...request(operation,[warehouse]),allocation_preview:true,independent_observation:true});
 
+// Use the independent full-archive path used by the desktop allocation preview.
+async function archiveFixture(t){
+  const f=await fixture(t),s=f.service,validate=s.driver.validate;
+  s.driver.exportArchive=s.driver.export;
+  s.driver.recoverArchive=s.driver.recover;
+  s.driver.validate=async(...args)=>({...await validate(...args),source_format:'jst_full_archive',raw_rows:1});
+  return f;
+}
+async function adopt(s,batch,warehouse){
+  const item=batch.items.find(i=>i.account.warehouse===warehouse);
+  await s.command({action:'sync.acknowledge_adoption',batch_id:batch.id,item_id:item.id,
+    receipt:{warehouse,source_sha256:item.receipt.source_sha256,purpose:batch.purpose}});
+}
+
+test('allocation skips an old failed warehouse export after a newer adoption, even after retrying the old record',async t=>{
+  const {service:s,counts,failure}=await archiveFixture(t),[sd,hb]=warehouses;
+  failure[hb]='download';
+  const old=await finish(s,(await s.command(request('old_mixed_pair'))).batch_id);
+  delete failure[hb];
+  const refresh={...request('manual_refresh',[hb]),independent_observation:true};
+  const newer=await finish(s,(await s.command(refresh)).batch_id);
+  await adopt(s,newer,hb);
+  // A retry updates the old item's timestamp without making its observation newer.
+  await s.patch(old.id,old.items[1].id,{error:{code:'TASK_PENDING'}});
+  const previous=s.store.batch(old.id);
+  const command=allocation('today_preview',hb);
+  const fresh=await s.command(command);
+  assert.notEqual(fresh.batch_id,old.id);
+  assert.ok((await finish(s,fresh.batch_id)).items[0].receipt);
+  assert.equal((await s.command(command)).batch_id,fresh.batch_id);
+  assert.deepEqual(s.store.batch(old.id),previous);
+  assert.deepEqual(counts.exports,[sd,hb,hb,hb]);
+  assert.deepEqual(counts.recovers,[]);
+  // The other warehouse still owns its original, unacknowledged receipt.
+  const other=await s.command(allocation('preview_other',sd));
+  assert.equal(other.batch_id,old.id);
+  await finish(s,other.batch_id);
+  assert.deepEqual(s.store.batch(old.id).items[1],previous.items[1]);
+  await s.command({action:'sync.resume',batch_id:old.id,item_ids:[old.items[1].id]});
+  await finish(s,old.id);
+  assert.deepEqual(counts.recovers,[[hb,old.items[1].native.nativeTaskRef]]);
+});
+
+test('a changed warehouse catalog starts a new preview and a second interruption resumes only that preview',async t=>{
+  const {service:s,counts,failure}=await archiveFixture(t),[,hb]=warehouses;
+  failure[hb]='download';
+  const original=allocation('before_catalog_change',hb);
+  original.items[0].expected_catalog_digest=sha('before');
+  const old=await finish(s,(await s.command(original)).batch_id);
+  const next=allocation('after_catalog_change',hb);
+  next.items[0].expected_catalog_digest=sha('published since by another workflow');
+  const fresh=await finish(s,(await s.command(next)).batch_id);
+  assert.notEqual(fresh.id,old.id);
+  delete failure[hb];
+  const resumed=await s.command({...next,operation_id:'retry_fresh_preview'});
+  assert.equal(resumed.batch_id,fresh.id);
+  assert.ok((await finish(s,resumed.batch_id)).items[0].receipt);
+  assert.deepEqual(counts.exports,[hb,hb]);
+  assert.deepEqual(counts.recovers,[[hb,fresh.items[0].native.nativeTaskRef]]);
+  assert.deepEqual(s.store.batch(old.id),old);
+});
+
+test('an unknown submission remains protected even across a new catalog publication',async t=>{
+  const {service:s,counts,failure}=await archiveFixture(t),[sd]=warehouses;
+  failure[sd]='unknown';
+  const old=await finish(s,(await s.command(allocation('unknown_export',sd))).batch_id);
+  delete failure[sd];
+  const newer=await finish(s,(await s.command({...request('independent_sync',[sd]),independent_observation:true})).batch_id);
+  await adopt(s,newer,sd);
+  const next=allocation('next_preview',sd);
+  next.items[0].expected_catalog_digest=sha('new');
+  await assert.rejects(s.command(next),e=>e.code==='SUBMISSION_UNKNOWN'&&e.message.includes(old.id));
+  assert.deepEqual(counts.exports,[sd,sd]);
+});
+
+test('a validated file can finish a missing host acknowledgement without re-exporting',async t=>{
+  const {service:s,counts}=await archiveFixture(t),[sd]=warehouses;
+  const first=await finish(s,(await s.command(allocation('host_published',sd))).batch_id);
+  const next=allocation('missing_host_ack',sd);
+  next.items[0].expected_catalog_digest=sha('published');
+  const resumed=await s.command(next);
+  assert.equal(resumed.batch_id,first.id);
+  const recovered=await finish(s,resumed.batch_id);
+  assert.deepEqual(recovered.items[0].receipt,first.items[0].receipt);
+  assert.deepEqual(counts.exports,[sd]);
+});
+
+test('two unfinished observations on the same basis still require an explicit choice',async t=>{
+  const {service:s,counts,failure}=await archiveFixture(t),[,hb]=warehouses;
+  failure[hb]='download';
+  for(const id of ['first_pending','second_pending']){
+    const started=await s.command({...request(id,[hb]),independent_observation:true});
+    await finish(s,started.batch_id);
+  }
+  await assert.rejects(s.command(allocation('preview_ambiguous',hb)),{code:'PENDING_TASK'});
+  assert.deepEqual(counts.exports,[hb,hb]);
+  assert.deepEqual(counts.recovers,[]);
+});
+
 test('allocation preview resumes exactly one warehouse of an older accepted export',async t=>{
   const {service:s,counts,failure}=await fixture(t);
   const [sd,hb]=warehouses;
