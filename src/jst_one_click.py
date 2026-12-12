@@ -110,7 +110,7 @@ def _prepare_entry(path, db, head, pending, cancel):
                    WHERE oid=? AND warehouse=? AND status='done' AND message=?
                      AND json_extract(head,'$.revision')=? LIMIT 1""",
                 (*_key(head), batches.ZERO_OUTCOME, head['revision'])).fetchone():
-            raise automatic.Check('原批已保存零分配；需要再次分配时请先核对原批')
+            raise automatic.Check('原批未生成订单，请到「库存分配」核对原仓单的缺口或待核原因')
     config = _configuration(db, head, cancel)
     return {'head': head, 'mode': 'order' if gid else 'allocate', 'gid': gid, 'basis': generations.digest(basis),
             'online': (original or {}).get('online'), 'sequence': (original or {}).get('sequence'), **config}

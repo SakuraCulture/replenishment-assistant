@@ -208,7 +208,11 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
                 if p and batch_id and p.get('batch_id')!=batch_id:p=None
                 if p and key(h) in other_batch:
                     pr=cached_projection(idx,source_id,'zero:'+str(eid),orders.digest(p),lambda:p)
-                    item.update(state='zero',reason='原批分配为0，本单已有其他批次生成结果',projection=pr,batch_id=batch_id)
+                    pending=any(r.get('issue') for r in p['rows'])
+                    reason=('原批有待核资料' if pending else '原批分配为0')+'，本单已有其他批次生成结果'
+                    item.update(state='zero',reason=reason,projection=pr,batch_id=batch_id)
+                    if pending and item.get('assignment_task'):
+                        item['assignment_task']['message']=reason
                 elif p and p.get('batch_id') and (not batch_id or p['batch_id']==batch_id) and h['revision']==p['head']['revision']:
                     item.update(batch_id=p['batch_id'],original_zero=True)
                     if h['health'].get(demand) and p['basis']['dependencies'].get(p['basis']['stage'])!=return_token(db,h,p):
@@ -217,12 +221,13 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
                     pr=cached_projection(idx,source_id,'zero:'+str(eid),orders.digest(p),lambda:p)
                     current=batches.state(db,p['batch_id'],h['warehouse']) if p.get('batch_id') else orders.state(db,h['warehouse']);valid=current and current[0]==p['bid']
                     if order_kind == 'normal_model':
-                        from daily_supply import shortage, external
-                        follow_up = external(db,h)
-                        known = events[key(h)][1]=='库存不足未生成' and shortage(p['rows']) and not follow_up
-                        item.update(state='zero' if known or follow_up else 'stale',
-                                    reason='本轮无可供，缺口已留存' if known else '原款货记录待核，本次零分配不结束履约' if follow_up else '零分配原因待核，请核对原任务',
+                        from daily_supply import review_zero,external
+                        reason=review_zero(db,h,p['rows'],manual=events[key(h)][1]=='手动确认为零分配')
+                        item.update(state='stale' if reason and not external(db,h) else 'zero',
+                                    reason=reason or '本轮无可供，缺口已留存',
                                     projection=pr,batch_id=p.get('batch_id'))
+                        if reason and item.get('assignment_task'):
+                            item['assignment_task']['message']=reason
                     else:
                         item.update(state='zero' if valid else 'stale',reason='分配为0，无下单商品' if valid else '上次分配为0，仓资料已更新，请重新核对',projection=pr,batch_id=p.get('batch_id'))
             if not hit and key(h) in events and events[key(h)][1]=='撤销未下单生成单' and item['state'] in ('pending','waiting'):

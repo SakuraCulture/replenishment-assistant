@@ -510,6 +510,17 @@ class Session:
                 self.log('分配待核回执',message=dlg.status.text(),generated=dlg.receipt['generated'])
                 self.shot('03-待核回执',dlg)
                 assert not dlg.receipt['generated']
+                assert len(dlg.receipt['zero_review'])==2
+                for text in (dlg.status.text(),dlg.allocation_outcome(dlg.receipt)[1]):
+                    assert '分配待核 2 张' in text and '零分配' not in text and '待处理 0' not in text,text
+                assert '重新分配' in dlg.status.text() and dlg.allocation_outcome(dlg.receipt)[0]=='REVIEW'
+                if not dlg.recovery_btn.isVisible():
+                    self.click(dlg.basis_btn)
+                self.click(dlg.recovery_btn)
+                self.until(lambda:'已核实' in dlg.status.text(),'恢复原批回执')
+                self.log('恢复后仍待核',message=dlg.status.text())
+                self.shot('03b-恢复原批回执',dlg)
+                assert '分配待核 2 张' in dlg.status.text() and '重新分配' in dlg.status.text()
                 dlg.close()
                 self.tick(350)
                 page.refresh()

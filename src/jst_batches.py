@@ -483,21 +483,63 @@ def _execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=Non
     return receipt
 
 
+def _review_original_zero(db, batch_id, head):
+    # Older versions persisted the same technical member marker for missing SKU
+    # and known zero stock. Only use evidence owned by this exact original batch.
+    from daily_supply import review_zero
+    event = db.execute("""SELECT e.action, e.detail FROM jst_events e
+        WHERE e.day=? AND e.oid=? AND e.warehouse=?
+          AND e.action IN ('库存不足未生成','手动确认为零分配')
+          AND COALESCE(json_extract(e.detail,'$.batch_id'),
+             (SELECT json_extract(payload,'$.batch_id') FROM jst_runs
+              WHERE runid=json_extract(e.detail,'$.runid')))=?
+        ORDER BY id DESC LIMIT 1""", (head['day'],head['oid'],head['warehouse'],batch_id)).fetchone()
+    if not event:
+        return '缺原分配依据，请核对原批次'
+    return review_zero(db,head,wr.loads(event[1]).get('rows') or (),manual=event[0]=='手动确认为零分配')
+
+
+def receipt_summary(receipt):
+    reviews=receipt.get('zero_review') or {}
+    no_file=len(receipt['zero'])-len(reviews)
+    parts=[f"可导出 {len(receipt['generated'])} 张"]
+    if no_file:
+        parts.append(f"分配为零 {no_file} 张")
+    if reviews:
+        parts.append(f"分配待核 {len(reviews)} 张")
+    if receipt.get('excluded_rows'):
+        parts.append(f"可导出单内有 {receipt['excluded_rows']} 行待核未安排")
+    if receipt['errors']:
+        parts.append(f"保存异常 {len(receipt['errors'])} 项")
+    if receipt.get('pending'):
+        parts.append(f"未完成 {len(receipt['pending'])} 张")
+    return ' · '.join(parts)
+
+
+def review_instructions(receipt):
+    return '。'.join(dict.fromkeys((receipt.get('zero_review') or {}).values()))
+
+
 def recover_batch(path,batch_id,progress=lambda _:None,cancel=None):
     """Read committed member facts and repair control metadata, never allocate."""
     with transaction(path,cancel,operation='jst.batch_recover',progress=progress) as db:
         c=context(db,batch_id,load_stock=False)
-        generated=[];zero=[];pending=[];errors=[]
+        generated=[];zero=[];pending=[];errors=[];reviews={};excluded=0
         for m in c['members']:
             checkpoint(cancel)
             head=m['head']
             if m['status']=='done':
                 if m['message']==ZERO_OUTCOME:
                     zero.append(head['number'])
+                    if reason:=_review_original_zero(db,batch_id,head):
+                        reviews[head['number']]=reason
                     continue
                 gid=orders.active(db,head)
                 if gid and generation_batch(db,gid)==batch_id:
                     generated.append(gid)
+                    header=db.execute("SELECT payload FROM jst_headers WHERE gid=?",(gid,)).fetchone()
+                    if header:
+                        excluded+=wr.loads(header[0])['summary'].get('issues',0)
                 else:
                     errors.append({'orders':[head['number']],'error':'本批已完成项缺少对应的有效生成记录，请核对原批'})
             elif m['status'] in ('pending','failed'):pending.append(head['number'])
@@ -511,11 +553,13 @@ def recover_batch(path,batch_id,progress=lambda _:None,cancel=None):
             if last:_restore_switch(db,batch_id,last[0])
         orders.event(db,{},'核对并恢复分配状态',{'batch_id':batch_id,'generated':generated,'zero':zero,'pending':pending,'errors':errors})
         checkpoint(cancel)
-    followup=f'剩余{len(pending)}单请继续原批，已保存部分不重做' if pending else '已保存结果可在本批核对和导出'
-    if errors:followup+='；原批回执待核：'+'、'.join(e['orders'][0] for e in errors)
-    return {'batch_id':batch_id,'generated':generated,'zero':zero,'pending':pending,'errors':errors,
-            'skipped':[],'cancelled':False,'commit_state':'partial' if pending or errors else 'committed',
-            'message':f'已核实保存{len(generated)}单、零分配{len(zero)}单；'+followup}
+    receipt={'batch_id':batch_id,'generated':generated,'zero':zero,'pending':pending,'errors':errors,
+             'zero_review':reviews,'excluded_rows':excluded,
+             'skipped':[],'cancelled':False,'commit_state':'partial' if pending or errors else 'committed'}
+    followup=f'剩余{len(pending)}单请继续原批，已保存部分不重做' if pending else ''
+    if errors:followup+=' 原批回执待核：'+'、'.join(e['orders'][0] for e in errors)
+    receipt['message']='\n'.join(filter(None,('已核实 · '+receipt_summary(receipt),review_instructions(receipt),followup)))
+    return receipt
 
 
 def continue_batch(path,batch_id,progress=lambda _:None,cancel=None):

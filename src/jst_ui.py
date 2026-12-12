@@ -628,8 +628,11 @@ class GenerationDialog(QDialog):
     def allocation_outcome(result):
         good = len(result['generated']) + len(result['zero'])
         failed = len(result['errors'])
-        state = 'PARTIAL' if good and (failed or result['cancelled']) else 'CANCELLED' if result['cancelled'] else 'FAILED' if failed else 'COMPLETE'
-        return state, f'{good} 张仓单已保存 · {failed} 张待处理'
+        pending = result.get('zero_review') or result.get('excluded_rows') or result.get('finalization_pending')
+        state = 'PARTIAL' if good and (failed or result['cancelled'] or pending) else 'CANCELLED' if result['cancelled'] else 'FAILED' if failed else 'COMPLETE'
+        if pending and not failed and not result['cancelled'] and not result['generated']:
+            state = 'REVIEW'
+        return state, batches.receipt_summary(result)
     def progress(self,n,total):self.bar.show();self.bar.setRange(0,max(1,total) if total else 0);self.bar.setValue(n)
     def boundary(self,on):
         self.committing=on;self.stop_btn.setEnabled(not on);self.stop_btn.setText('正在提交，暂不能停止' if on else '停止剩余任务')
@@ -677,16 +680,16 @@ class GenerationDialog(QDialog):
             self.next_platform.hide()
         if getattr(self,'parallel_workflow',False):
             r['generated_heads'] = [{'head':p['head'],'gid':p['gid']} for p in committed if p['gid'] in r['generated']]
-        self.review.replace(committed,'本次已保存分配结果（含零分配）')
+        self.review.replace(committed,'本次已保存分配结果')
         self.scope_hint.setText(f'已保存分配 {len(committed)} 张 · 未保存 {len(plans)-len(committed)} 张')
         self.summary.setText(f"已保存 {len(committed)} / {len(plans)} 张仓单；取消、失败或尚未处理的预览不计入上方结果。")
         self.batch_id=r.get('batch_id',self.batch_id);self.receipt=r
-        message=f"已保存 {len(r['generated'])} 张 · 零分配 {len(r['zero'])} 张 · 待处理 {len(r['errors'])} 项"
+        message=batches.receipt_summary(r)
         if r['cancelled']:
             message += ' · 已停止剩余任务'
         details = '；'.join(x['error'] for x in r['errors'])
         payment_note = '旧付款事实保留。请进入付款核对，按实际付款资料重新确认。' if r.get('recheck_payment') else ''
-        self.status.setText('\n'.join(filter(None,(message,details,payment_note,r.get('audit_warning')))))
+        self.status.setText('\n'.join(filter(None,(message,batches.review_instructions(r),details,payment_note,r.get('audit_warning')))))
         self.describe()
         if self.stock_failures:
             r['completed_stock_scope']=[(p['head']['oid'],p['head']['warehouse']) for p in committed]
@@ -733,7 +736,7 @@ class GenerationDialog(QDialog):
         if getattr(self,'parallel_workflow',False):
             if self.guided and self.receipt and self.receipt['generated'] and not self.receipt.get('recheck_payment'):
                 self.next_platform.show()
-                if not self.receipt['cancelled'] and (self.fresh or not self.replace_allocations):
+                if not self.receipt['cancelled'] and not self.receipt.get('finalization_pending') and (self.fresh or not self.replace_allocations):
                     self.receipt['prepare_platform'] = True
                     self.next_platform.hide()
             self.publish_receipt()

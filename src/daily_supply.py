@@ -54,6 +54,19 @@ def external(db, head):
     return False
 
 
+def review_zero(db, head, rows, *, manual=False):
+    """The historical zero bucket means no export file, not necessarily no stock."""
+    if head.get('kind','normal_model') != 'normal_model':
+        return ''
+    if external(db, head):
+        return '原执行待核，请先核对原单及款货记录'
+    if manual:
+        return '人工调整为零，请核对调整依据'
+    if not shortage(rows):
+        return '分配待核，补齐商品和库存资料后，勾选原仓单重新分配'
+    return ''
+
+
 def project(db, row, tokens, *, cache=None):
     """The same routing is used in the queue and order detail. Leave old fulfilment facts intact."""
     head = row.get('head') or row

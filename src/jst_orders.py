@@ -379,7 +379,7 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
     if digest(v) != plan['digest']:raise ValueError('分配预览被修改，请重新预览')
     if any(p['summary']['issues'] for p in v['plans']) and not accept_issues:raise ValueError('请明确核对并排除待核商品后生成')
     storage_chunks.backup_before_write(Path(path),progress); checkpoint(cancel)
-    result={'generated':[], 'skipped':v['skipped'], 'zero':[], 'cancelled':False, 'errors':[]}; expected={w:tuple(s) for w,s in v['states'].items()}
+    result={'generated':[], 'skipped':v['skipped'], 'zero':[], 'zero_review':{}, 'excluded_rows':0, 'cancelled':False, 'errors':[]}; expected={w:tuple(s) for w,s in v['states'].items()}
     groups=[v['plans']] if v['correction'] else [[p] for p in v['plans']]
     waiting=deque((group,True) for group in groups)
     # Canonical run facts are independent of each order's transaction. Reuse
@@ -401,6 +401,7 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
         before=dict(expected)
         generated_before, zero_before=len(result['generated']), len(result['zero'])
         committed=False
+        reviews={}
         try:
             checkpoint(cancel)
             # Catalog locks precede the DB lock, matching warehouse maintenance.
@@ -427,11 +428,18 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
                 if not group:continue
                 whs={p['head']['warehouse'] for p in group}
                 existing=[db.execute('SELECT result FROM jst_steps WHERE operation=?',(p['operation'],)).fetchone() for p in group]
+                from daily_supply import review_zero
+                for p in group:
+                    if not p['summary']['positive']:
+                        reason=review_zero(db,p['head'],p['rows'],manual=bool(p.get('manual_correction')))
+                        if reason:
+                            reviews[p['head']['number']]=reason
                 if all(existing):
                     if v.get('batch_id'):
                         for p in group:jst_batches.validate_member(db,p,replay=True)
                     for r in existing:
                         saved=wr.loads(r[0]);result['generated' if saved['gid'] else 'zero'].append(saved['gid'] or saved['number'])
+                    result['zero_review'].update(reviews)
                     for w in whs:expected[w]=(expected[w][0],expected[w][1]+1)
                     continue
                 if any(existing):raise wr.Conflict('更正操作记录不完整，请核对')
@@ -468,12 +476,14 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
                 if catalog_revisions is not None:catalog_check.verify()
                 checkpoint(cancel);progress(CommitProgress(True))
             committed=True
+            result['zero_review'].update(reviews)
             # Advance only our own transaction; never adopt a concurrent refresh after COMMIT.
             for w in whs:expected[w]=(expected[w][0],expected[w][1]+1)
             progress(CommitProgress(False))
             for p in group:
                 (result['generated'] if p['summary']['positive'] else result['zero']).append(p['gid'] if p['summary']['positive'] else p['head']['number'])
-                notice=RowProgress('已保存可导出：'+p['head']['number'],len(result['generated'])+len(result['zero']),len(v['plans']))
+                label = '已保存可导出' if p['summary']['positive'] else '分配待核' if p['head']['number'] in reviews else '分配为零'
+                notice=RowProgress(label+'：'+p['head']['number'],len(result['generated'])+len(result['zero']),len(v['plans']))
                 notice.business_event={'gid':p['gid'],'number':p['head']['number'],'positive':bool(p['summary']['positive'])}
                 progress(notice)
         except Cancelled:
@@ -492,6 +502,9 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
             result['errors'].append({'orders':[p['head']['number'] for p in group],'error':reason})
         finally:
             progress(CommitProgress(False))
+    # Count deliberately excluded rows of otherwise exportable orders separately.
+    generated = set(result['generated'])
+    result['excluded_rows']=sum(p['summary']['issues'] for p in v['plans'] if p['gid'] in generated)
     if result['cancelled'] or result['errors']:
         # Audit only: cancellation never fabricates an order. Do not wait on someone else's write lock.
         try:

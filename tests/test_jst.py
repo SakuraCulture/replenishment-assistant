@@ -225,9 +225,16 @@ class Service(unittest.TestCase):
     def test_daily_projection_and_logs_do_not_promote_draft(self):
         import daily_batch
         cache=self.f.root/'daily.db';request={'from':wr.today(),'to':wr.today()}
-        rows=daily_batch.read(self.path,cache,request)['records'];self.assertEqual(rows[0]['status'],'待付款')
-        _,gid=self.generated();rows=daily_batch.read(self.path,cache,request)['records'];self.assertEqual(rows[0]['status'],'待付款')
-        j.lock(self.path,[gid]);rows=daily_batch.read(self.path,cache,request)['records'];self.assertTrue(rows[0]['locked'])
+        def current():
+            records=daily_batch.read(self.path,cache,request)['records']
+            return next(r for r in records if (r['oid'],r['warehouse'])==(self.h['oid'],self.h['warehouse']))
+        self.assertEqual(current()['status'],'待分配')
+        _,gid=self.generated()
+        self.assertEqual(current()['status'],'待下单')
+        self.assertFalse(current()['present']['payment'])
+        j.lock(self.path,[gid])
+        self.assertTrue(current()['locked'])
+        self.assertEqual(current()['status'],'待付款')
         logs=daily_batch.logs(self.path,wr.today(),wr.today());self.assertTrue(any(r['action']=='确认下单并锁定' for r in logs))
         self.assertFalse(self.f.view()['present']['payment'])
 
@@ -281,8 +288,10 @@ class Service(unittest.TestCase):
         self.assertEqual([r['warehouse'] for r in read('jst','待生成')],['河北仓'])
         self.assertEqual(read('jst','待生成',[['other','河北仓']]),[])
         _,gid=self.generated();self.assertEqual(read('jst','待生成'),[])
-        self.assertEqual(len(read('jst','已生成未锁')),1);self.assertEqual(len(read('payment')),1)
+        self.assertEqual(len(read('jst','已生成未锁')),1)
+        self.assertEqual(read('payment'),[])
         j.lock(self.path,[gid]);self.assertEqual(read('jst','已生成未锁'),[]);self.assertEqual(len(read('jst','已锁')),1)
+        self.assertEqual([r['warehouse'] for r in read('payment')],['河北仓'])
         lc.commit(self.path,j.payment_plan(self.path,gid));self.assertEqual(read('payment'),[]);self.assertEqual(len(read('receipt')),1)
 
 
