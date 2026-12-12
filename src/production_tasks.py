@@ -47,6 +47,8 @@ class Item:
     progress: str = ''
     outcome: object = None
     key: object = None
+    order_refs: frozenset = frozenset()
+    jst_online: frozenset = frozenset()
 
     @property
     def can_stop(self):
@@ -97,9 +99,10 @@ class Center(QObject):
                 self.decisions.pop(key, None)
 
     def track(self, worker, title, *, scope='', route=None, recover=None, resources=(),
-              outcome=None, cancellable=True, key=None):
+              outcome=None, cancellable=True, key=None, order_refs=(), jst_online=()):
         item = Item(f'local-{next(self.serial)}', title, scope, route, recover, worker,
-                    frozenset(resources), monotonic(), outcome=outcome, cancellable=cancellable, key=key)
+                    frozenset(resources), monotonic(), outcome=outcome, cancellable=cancellable, key=key,
+                    order_refs=frozenset(order_refs), jst_online=frozenset(jst_online))
         self.items.insert(0, item)
         for signal, slot in (('status', lambda message: self.progress(item, message)),
                              ('row_progress', lambda n, total: self.count(item, n, total)),

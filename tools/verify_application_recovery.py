@@ -18,6 +18,41 @@ def read(path):
     return json.loads(path.read_text('utf-8'))
 
 
+def assert_no_restart_children(out, state_path, owner, state, launched):
+    # Checking active_children() in a restarted Windows app misses a worker
+    # still constructing its pipe when a previous app process disappeared.
+    if sys.platform != 'win32':
+        return None
+    sys.path.insert(0, str(ROOT / 'src'))
+    from benchmark_export_exe import windows_children
+    parents = {launched, owner['pid'], state['watchdog_pid']}
+    for event in state['events']:
+        parents.update(event[k] for k in ('main_pid', 'previous_pid') if event.get(k))
+    registered = read(state_path.with_name('owner.json'))
+    parents.add(registered['pid'])
+    start = time.monotonic()
+    seen = set(parents)
+    while True:
+        tree = windows_children()
+        live = {pid for children in tree.values() for pid in children}
+        for_parent = list(seen)
+        for parent in for_parent:
+            for child in tree.get(parent, ()):
+                if child not in seen:
+                    seen.add(child)
+                    for_parent.append(child)
+        left = sorted(live.intersection(seen))
+        if not left or time.monotonic()-start >= 8:
+            break
+        time.sleep(.1)
+    receipt = dict(owners=sorted(parents), detected=sorted(seen-parents), remaining=left,
+                   wait_seconds=round(time.monotonic()-start,3))
+    (out/'exited-tree.json').write_text(json.dumps(receipt, indent=2), encoding='utf8')
+    if left:
+        raise AssertionError(f'{out.name} 恢复后仍存在本次验收进程 {left}')
+    return receipt
+
+
 def verify(mode, out, command):
     out.mkdir()
     (out / 'synthetic.json').write_text(json.dumps({'synthetic': True, 'live_platform': False, 'mode': mode}), 'utf-8')
@@ -48,6 +83,7 @@ def verify(mode, out, command):
     result = {'mode': mode, 'original_exit_code': code, 'watchdog_pid': state['watchdog_pid'],
               'original_pid': owner['pid'], 'restart_attempts': len(attempts), 'watchdog_final_state': state['state'],
               'elapsed_seconds': round(time.monotonic() - started, 2), 'watchdog_log': str(state_path)}
+    result['exited_tree'] = assert_no_restart_children(out, state_path, owner, state, process.pid)
     if state['state'] == 'CLOSED':
         report = read(out / 'report.json')
         assert report['passed'], report

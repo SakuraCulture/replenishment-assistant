@@ -42,7 +42,7 @@ def order_refs(heads):
 
 
 def read_platform(path, ax_path):
-    from jst_auto_order_store import exists
+    from jst_auto_order_store import exists, manual_successors
 
     jst = []
     if Path(path).is_file():
@@ -54,6 +54,10 @@ def read_platform(path, ax_path):
                            """SELECT online,oid,warehouse,gid,stage,sequence,internal,reason
                            FROM jst_auto_orders WHERE stage NOT IN ('WITHDRAWN','CANCELLED')
                            ORDER BY updated DESC""")]
+                handoffs = manual_successors(db)
+                for record in jst:
+                    if record['online'] in handoffs:
+                        record['stage']='MANUAL_HANDOFF'
                 if exists(db,'jst_fulfillment_checks'):
                     states=dict(db.execute('SELECT online,state FROM jst_fulfillment_checks'))
                     for record in jst:
@@ -97,14 +101,35 @@ def jst_decisions(records, heads):
     return replies
 
 
-def ax_decisions(jobs, heads):
+def primary_jst(candidates, occupied):
+    """Keep a single next step. An uncertain import outranks a new local preview."""
+    priority = {'checking': 0, 'original': 1, 'review': 2, 'submit': 3, 'preview': 4}
+    best = {}
+    for slot, record in candidates:
+        ref = record['ref']
+        if ref in occupied:
+            continue
+        if ref not in best or priority[slot] < priority[best[ref][0]]:
+            best[ref] = (slot, record)
+    return list(best.values())
+
+
+def ax_ref(item):
+    source = item.get('head') or item.get('basis') or {}
+    if source.get('oid') and source.get('warehouse'):
+        return source['oid'], source['warehouse']
+    return ('ax', item['key'])
+
+
+def ax_decisions(jobs, heads, occupied=()):
     from aoxiang_workflow_state import ACTIVE, original_pending
     from aoxiang_purchase_messages import waiting
 
     current = {(row['oid'], row['warehouse']): row for row in heads}
     authorized = {(job['prepared_id'], item['key']) for job in jobs if job.get('prepared_id')
                   for item in job['items']}
-    for job in jobs:
+    claimed = set(occupied)
+    for job in jobs:  # newest first, from read_platform
         if job.get('successor') or job['state'] in ('CANCELLED','COMPLETED'):
             continue
         groups = {'ready': [], 'review': [], 'waiting': [], 'active': []}
@@ -134,6 +159,16 @@ def ax_decisions(jobs, heads):
                 groups['waiting'].append(item)
             elif state in ('FAILED', 'REVIEW') or state == 'PENDING' and job['state'] == 'PAUSED':
                 groups['review'].append(item)
+        # The same PO can appear in several background jobs. Preserve the
+        # original job in the queue, but count only its current work up front.
+        for slot in ('active','review','waiting','ready'):
+            exposed = []
+            for item in groups[slot]:
+                ref = ax_ref(item)
+                if ref not in claimed:
+                    claimed.add(ref)
+                    exposed.append(item)
+            groups[slot] = exposed
         if groups['ready']:
             groups['ready_amount'] = sum((Decimal(str(item.get('summary', {}).get('amount') or 0))
                                           for item in groups['ready']), Decimal(0))

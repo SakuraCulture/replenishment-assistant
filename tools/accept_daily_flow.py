@@ -87,9 +87,9 @@ def prepare(root,case,freeze,fixtures,n):
 def main():
     entry,root=map(lambda p:Path(p).resolve(),sys.argv[1:3])
     case=sys.argv[3]
-    if case=='reopen':
+    if case in ('reopen','manual_reopen'):
         meta=json.loads((root/'synthetic.json').read_text('utf8'))
-        assert meta['case']=='zero' and meta['live_platform'] is False
+        assert meta['case']=={'reopen':'zero','manual_reopen':'manual'}[case] and meta['live_platform'] is False
     else:
         root.mkdir(parents=True,exist_ok=False)
         for d in ('temp','settings','local','roaming'):
@@ -103,7 +103,7 @@ def main():
         target.parent.mkdir(parents=True,exist_ok=True)
         target.write_text(json.dumps({outcome.CANCEL:{'河北仓':[outcome.principal()]},
                                       outcome.ABSENT:{'山东仓':[outcome.principal()]}},ensure_ascii=False),'utf8')
-    if case!='reopen':
+    if case not in ('reopen','manual_reopen'):
         meta=prepare(root,case,*( [Path(sys.argv[4]).resolve(),Path(sys.argv[5]).resolve(),int(sys.argv[6])]
                                        if case=='load' else [None,None,0]))
         (root/'synthetic.json').write_text(json.dumps(meta,ensure_ascii=False,default=str,indent=2),'utf8')

@@ -593,6 +593,23 @@ class Session:
             orders.close()
             self.tick(250)
             self.log('核对原单已转后台',calls=calls.copy(),hidden=not orders.isVisible(),busy=orders.busy)
+            self.click(self.win.top_nav[0])
+            home=self.win.home_console
+            board=home.decisions
+            online=self.spec['online']
+            self.until(lambda:home.tasks.data and any(r['online']==online for r in home.metadata.get('platform',([],))[0]),
+                       '核实首页已读到真正的原单记录')
+            def decisions():
+                return [r for r in board.decisions.values() if online in r.search_values]
+            self.until(lambda:any(r.key[0]=='work' for r in decisions()),'首页归入机器执行')
+            board.search.setText(online)
+            self.click(board.filters['机器执行中'])
+            assert [(r.key[0],r.category,r.risk) for r in decisions()]==[('work','机器执行中',True)]
+            self.log('正在回查只列一项',online=online,rows=len(decisions()),risk=decisions()[0].risk,
+                     machine=board.filters['机器执行中'].text(),human=board.filters['需要我办'].text())
+            self.shot('01b-原单回查只计一次')
+            board.search.clear()
+            self.click(self.win.top_nav[3])
 
             open_analytics(self.win)
             self.tick(200)
@@ -665,6 +682,10 @@ class Session:
             foreground(stage.search)
             selection=stage.search.text()
             done('河北查原单')
+            self.until(lambda:any(r.key[0]=='jst-original' for r in decisions()),'回查超时待人工处理')
+            assert [(r.key[0],r.category,r.risk) for r in decisions()]==[('jst-original','需要我办',True)]
+            self.log('回查超时转人工',online=online,rows=len(decisions()),category=decisions()[0].category,
+                     risk=decisions()[0].risk)
             self.log('查单结束',focus=stage.search.hasFocus(),filter=stage.search.text(),active=str(self.app.focusWidget()))
             self.shot('07-归位核对')
             assert stage.search.hasFocus() and stage.search.text()==selection

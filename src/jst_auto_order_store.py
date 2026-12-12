@@ -115,6 +115,39 @@ def state(db, head):
                       (head['oid'],head['warehouse'])).fetchone()
 
 
+def manual_successors(db, online=None):
+    """Only a *manual cancellation + export* locks the new file to manual import.
+
+    Also recognize r85 files already prepared before this guard was added. The
+    cancellation release, archived operator fact and same retained allocation
+    must all describe the same order. No writes during a read or a preview.
+    """
+    if not exists(db, 'jst_cancellations') or not exists(db,HISTORY):
+        return {}
+    from jst_manual_outcome import CANCEL
+    query = f"""SELECT c.successor, c.online, c.gid, json_extract(h.proof,'$.operator_fact.operator'),
+                        json_extract(h.proof,'$.operator_fact.time'), n.file_sha
+                 FROM jst_cancellations c JOIN {HISTORY} h ON h.online=c.online
+                   AND h.oid=c.oid AND h.warehouse=c.warehouse AND h.gid=c.gid
+                 JOIN jst_auto_orders n ON n.online=c.successor AND n.gid=c.gid
+                   AND n.oid=c.oid AND n.warehouse=c.warehouse
+                 WHERE n.internal IS NULL AND n.stage IN ('PREPARED','PREVIEWED','IMPORT_UNKNOWN')
+                   AND h.stage='CANCELLED' AND json_extract(c.release,'$.source')=?
+                   AND json_extract(h.proof,'$.operator_fact.decision')=?"""
+    params=(CANCEL,CANCEL)
+    if online is not None:
+        query+=' AND c.successor=?'
+        params+=(online,)
+    return {key:dict(id='cancel-'+key, prior=old, online=key, gid=gid, file_sha=digest,
+                     operator=operator, at=at, reason='旧单已由经办人核实取消，后继单限手工导入',
+                     evidence='operator_cancelled_predecessor')
+            for key,old,gid,operator,at,digest in db.execute(query,params)}
+
+
+def cancelled_file(order):
+    return ((order.get('proof') or {}).get('manual_handoff') or {}).get('evidence')=='operator_cancelled_predecessor'
+
+
 def read(db, online, *, workbook=False):
     if not exists(db):
         return None
@@ -135,6 +168,10 @@ def read(db, online, *, workbook=False):
     value['payload']=wr.loads(value['payload'])
     need(value['payload'],value['digest'],value['online'],value['gid'])
     value['proof']=wr.loads(value['proof']) if value['proof'] else None
+    if not historical and value['stage'] in ('PREPARED','PREVIEWED') and not value['internal']:
+        handoff=manual_successors(db,online).get(online)
+        if handoff:
+            value['proof']={**(value['proof'] or {}),'manual_handoff':handoff}
     if workbook and sha256(value['workbook']).hexdigest()!=value['file_sha']:
         raise ValueError('原提交 Excel 已变化，需核对原任务')
     return value
@@ -258,7 +295,7 @@ def put_prepared(db, payload, workbook, expected):
         raise wr.Conflict('原下单任务号已变化，请刷新并核对原任务')
     if not old and read(db, online):
         raise wr.Conflict('线上单号已关联其他仓单，请核对原自动下单任务')
-    if old and old['stage'] in RELEASED:
+    if old and (old['stage'] in RELEASED or manual_pending(old)):
         return old
     if (old or {}).get('sequence')!=expected:
         raise wr.Conflict('原下单任务已变化，请重新读取')
@@ -273,6 +310,9 @@ def put_prepared(db, payload, workbook, expected):
         (online,head['oid'],head['warehouse'],payload['gid'],'PREPARED',0 if old is None else old['sequence']+1,
          stamp,stamp,wr.dumps(payload),digest,sha256(workbook).hexdigest(),workbook,None,None,None,'等待核对'))
     prepared=read(db,online)
+    if cancelled_file(prepared):
+        return update(db,prepared,'IMPORT_UNKNOWN',proof=prepared['proof'],
+                      reason='人工确认取消已留档。仅手工导入，按新线上号核对并回绑。')
     from daily_order_rounds import remember_jst
     remember_jst(db,prepared)
     return prepared
@@ -349,6 +389,7 @@ def list_orders(path):
         db.execute('BEGIN')
         if not exists(db):return []
         rows = []
+        manual_files = manual_successors(db)
         rounds = {(o,w,r):(gid,token) for o,w,r,gid,token in db.execute('''SELECT r.oid,r.warehouse,r.revision,a.gid,r.token
             FROM jst_allocation_rounds r LEFT JOIN jst_active a ON a.oid=r.oid AND a.warehouse=r.warehouse''')
         } if exists(db,'jst_allocation_rounds') else {}
@@ -379,6 +420,12 @@ def list_orders(path):
                     record['stage']='MANUAL_HANDOFF'
                 record['reason']=display_reason(record['stage'],record['reason'],receipt,not_sent)
                 record['stage_label']=STAGES[record['stage']]
+                if table != HISTORY and record['online'] in manual_files:
+                    record['stage']='MANUAL_HANDOFF'
+                    record['stage_label']='手工导入待回绑'
+                    record['cancel_export']=not record['manual_proposal']
+                    record['reason']=('按新线上单号核对已有订单，确认关联' if record['manual_proposal'] else
+                                      '更多操作可重导原文件。手工上传一次后，核对并回绑新号。')
                 if record['stage']=='IMPORT_UNKNOWN':
                     record['stage_label']=('导入已受理，待核原单' if record['import_outcome']=='accepted' else
                                            '未发送，待重新预览' if not_sent else '导入结果待核')

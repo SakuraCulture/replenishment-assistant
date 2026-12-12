@@ -10,6 +10,93 @@ import order_keys
 from work_repository import Conflict
 
 
+class HomeWorkProjection(TestCase):
+    def setUp(self):
+        from types import SimpleNamespace as NS
+        self.head = dict(oid='test01', warehouse='河北仓', gid='g', number='BH-1', store='s',
+                         next='payment', revision=2)
+        self.record = dict(online='O', ref=('test01', '河北仓'), gid='g', stage='PREPARED', internal=None)
+        self.work = NS(id='op', title='核对原平台订单', state='RUNNING', scope='HB', message='核对中',
+                       route=lambda: None, jst_online=('O',), order_refs=())
+        center = NS(items=[], allocation_pending=set(), business_decisions=lambda: ())
+        host = NS(production_tasks=center, job_day='', input_dirty=True, worker=False,
+                  production=NS(replacement_pending=False), fulfillment=NS(open_handoff=lambda *a: None, open_home=lambda *a:None),
+                  aoxiang_workflows=NS(open_queue=lambda *a:None))
+        self.center = center
+        self.evidence = dict(heads=[self.head], groups={'payment':[self.head]})
+        self.console = NS(host=host, tasks=NS(data=self.evidence), metadata={'platform': ([self.record], [])})
+
+    def keys(self):
+        from business_decision_ui import project
+        return [row.key[0] for row in project(self.console)]
+
+    def test_jst_waiting_appears_once_until_original_query_finishes(self):
+        self.center.items.append(self.work)
+        for state in ('QUEUED', 'RUNNING', 'WAITING'):
+            self.work.state=state
+            self.assertEqual(self.keys(), ['work'])
+        self.record['stage']='IMPORT_UNKNOWN'
+        self.assertEqual(self.keys(), ['work'])
+        self.work.state='REVIEW'
+        self.assertEqual(self.keys(), ['jst-original'])
+
+    def test_queued_file_work_suppresses_only_its_own_store_warehouse(self):
+        self.head['next']='jst'
+        sd = dict(self.head,warehouse='山东仓')
+        self.evidence.update(heads=[self.head,sd], groups={}, production={'platform':[self.head,sd]})
+        self.console.metadata['platform']=([],[])
+        self.work.order_refs=(self.record['ref'],)
+        self.center.items.append(self.work)
+        from business_decision_ui import project
+        rows = project(self.console)
+        self.assertEqual([x.key[0] for x in rows],['platform','work'])
+        self.assertEqual([ref[1] for ref in rows[0].key[1]],['山东仓'])
+
+    def test_receipt_job_with_basis_and_duplicate_snapshot_has_one_home_action(self):
+        self.head['next']='receipt'
+        self.evidence['groups']={'receipt':[self.head]}
+        item = dict(key='PO', basis=self.head, state='PENDING')
+        job = dict(id='ax-02', kind='receipt', state='RUNNING', items=[item])
+        self.console.metadata['platform']=([],[job, dict(job,id='ax-01')])
+        self.assertEqual(self.keys(),['ax'])
+        self.console.metadata['platform']=([],[])
+        self.assertEqual(self.keys(),['receipt-wait'])
+
+    def test_older_unresolved_import_preempts_another_preview(self):
+        older = dict(self.record,online='O-OLD',gid='previous',stage='IMPORT_UNKNOWN')
+        self.console.metadata['platform']=([self.record,older],[])
+        self.assertEqual(self.keys(),['jst-original'])
+
+
+class ChildBootstrap(TestCase):
+    def test_startup_failure_requires_lost_owner_and_recognized_ipc_frame(self):
+        from unittest.mock import patch
+        import worker_diagnostics as diag
+        if diag.sys.platform != 'win32':
+            self.skipTest('Windows')
+        import os
+        self.assertFalse(diag._owner_exited(os.getpid(),None))
+        def business(exc):
+            raise exc
+        frame = dict(__name__='multiprocessing.spawn',business=business)
+        exec('def spawn_main(parent_pid,exc,nested):\n if nested: business(exc)\n raise exc',frame)
+        def check(pid, code=5, nested=False):
+            error = OSError('sample')
+            error.winerror = code
+            try:
+                frame['spawn_main'](pid,error,nested)
+            except OSError as exc:
+                return diag.interrupted_spawn(exc)
+        with patch.object(diag,'_owner_exited',return_value=True) as exited:
+            self.assertFalse(check(os.getppid(), 32))
+            self.assertFalse(check(os.getppid(), nested=True))
+            self.assertFalse(check(os.getppid()+1))
+            exited.assert_not_called()
+            self.assertTrue(check(os.getppid()))
+            exited.return_value=False
+            self.assertFalse(check(os.getppid()))
+
+
 class DailySafeguards(TestCase):
     def test_readonly_startup_check_retries_only_a_finished_same_binding(self):
         from unittest.mock import Mock

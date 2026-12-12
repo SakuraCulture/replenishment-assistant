@@ -57,7 +57,11 @@ class LifecycleWidget(QWidget):
         self.cards={};row=QHBoxLayout()
         for title in daily_batch.STATUSES:
             key={'待回传':'return','待运营签发':'operations','待付款':'payment','待收货':'receipt'}.get(title)
-            b=button(title+'\n—',lambda checked=False,s=title,k=key:self.open_stage(k) if k else self.status.setCurrentText(s));self.cards[title]=b;row.addWidget(b);b.setVisible(stage is None)
+            b=button(title+'\n—',lambda checked=False,s=title,k=key:self.open_stage(k) if k else self.status.setCurrentText(s));self.cards[title]=b;row.addWidget(b)
+            # Before addLayout the buttons have no parent. Showing one here
+            # would create a native top-level window for every status.
+            if stage is not None:
+                b.hide()
         v.addLayout(row);self.bar=QProgressBar();self.bar.setMaximumHeight(14);v.addWidget(self.bar);self.note=label('待查询','muted')
         self.excluded_records=[];self.excluded_btn=button('查看未显示订单（0）',self.show_excluded_orders);self.excluded_btn.setEnabled(False)
         self.excluded_btn.setToolTip('查看被当前筛选排除的有效仓单及全部原因；其他页的符合筛选订单请翻页查看。')

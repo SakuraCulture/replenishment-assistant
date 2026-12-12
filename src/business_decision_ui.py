@@ -4,7 +4,7 @@ from functools import partial
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import QApplication, QButtonGroup, QFrame, QHBoxLayout, QLineEdit, QVBoxLayout
 
-from business_decisions import CATEGORIES, Decision, ax_decisions, jst_decisions, order_refs, needs_person
+from business_decisions import CATEGORIES, Decision, ax_decisions, ax_ref, jst_decisions, primary_jst, order_refs, needs_person
 from console_layout import ResponsiveGrid
 from ui_controls import button, label
 
@@ -258,6 +258,13 @@ def project(console):
         rows.append(Decision(('restock-replace', when), '补货资料已替换', '重新核算资料已变更的门店',
                              '更新并重算', host.production.calculate))
     rows.extend(host.production_tasks.business_decisions())
+    by_key = lambda h: (h['oid'], h['warehouse'])
+    issues = {row.key[1:3] for row in rows if row.key[0] == 'payment-issue'}
+    active_items = [item for item in host.production_tasks.items if item.state in ACTIVE]
+    online_refs = {r['online']: r['ref'] for r in jst}
+    active_refs = {ref for item in active_items for ref in item.order_refs}
+    active_refs.update(online_refs[key] for item in active_items for key in item.jst_online if key in online_refs)
+    unknown = {r['ref'] for r in jst if r['stage'] in ('IMPORT_UNKNOWN','AUDIT_UNKNOWN')}
 
     checking = set(getattr(getattr(host,'jst_fulfillment_runner',None),'active_online',()))
     platform = [('checking' if r['online'] in checking else slot,r) for slot,r in jst_decisions(jst, owners)]
@@ -272,6 +279,7 @@ def project(console):
             platform.append(('checking',rec))
         elif rec.get('payment_state') in ('READY','NEEDS_REVIEW','SOURCE_UNVERIFIED'):
             ready_payment.add(rec['ref'])
+    platform = primary_jst(platform, active_refs | issues)
     active_gids = {(head['oid'], head['warehouse']): head.get('gid') for head in owners}
     sessions = {record['ref'] for record in jst if record['gid'] == active_gids.get(record['ref']) or record['internal']}
     for slot, title, action in (('checking','正在核对平台原单','查看任务'),
@@ -286,15 +294,15 @@ def project(console):
             reference = tuple(sorted((r['online'], r['gid']) for r in scoped))
             rows.append(Decision((f'jst-{slot}', reference), title, f'{len(keys)} 张仓单 · 聚水潭原作业范围',
                                  action, partial(open_jst, host, keys, slot), category=working if slot=='checking' else CATEGORIES[0],
-                                 notice=slot in ('original', 'submit'),risk=slot=='original',
+                                 notice=slot in ('original', 'submit'),risk=bool(refs & unknown),
                                  search_values=(*keys, *search_orders(h for h in owners if (h['oid'], h['warehouse']) in refs))))
 
-    occupied = set()
-    for job, scopes in ax_decisions(ax, owners):
+    occupied = active_refs | issues | {r['ref'] for _,r in platform}
+    for job, scopes in ax_decisions(ax, owners, occupied):
         for state, items in scopes.items():
             if state == 'ready_amount' or not items:
                 continue
-            occupied.update((i.get('head', {}).get('oid'), i.get('head', {}).get('warehouse')) for i in items)
+            occupied.update(ax_ref(i) for i in items)
             kind = {'prepare': '翱象采购预览', 'upload': '翱象原采购单', 'receipt': '翱象实收'}[job['kind']]
             identity = tuple(i.get('item_id') or i['key'] for i in items)
             title, action, category = {'ready': (kind + '已完成', '确认采购', CATEGORIES[0]),
@@ -305,25 +313,25 @@ def project(console):
             if state == 'ready':
                 scope += f" · 采购金额 ¥{scopes['ready_amount']:,.2f}"
             rows.append(Decision(('ax', job['id'], state, identity), title, scope, action,
-                                 partial(host.aoxiang_workflows.open_queue, job['id'], guided=state == 'ready'),
+                                 partial(host.aoxiang_workflows.open_queue, job['id'],
+                                         guided=state == 'ready' and len(items) == len(job['items'])),
                                  category, notice=state == 'ready',risk=state=='review',
                                  search_values=search_orders((i.get('head') or i.get('basis') or {} for i in items))))
 
-    by_key = lambda h: (h['oid'], h['warehouse'])
-    returning = groups.get('return', ())
+    returning = [h for h in groups.get('return', ()) if by_key(h) not in occupied]
     add_orders('return', [h for h in returning if needs_person(h,'return')], '门店回传待核对', '核对门店回传', 'return')
     add_orders('return-wait', [h for h in returning if not needs_person(h,'return')],
                '等待门店回传', '查看或导入回传', 'return',category=outside)
-    original = {rec['ref'] for _,rec in platform}
     busy = host.production_tasks.allocation_pending
     held = [h for h in owners if h.get('stock_hold') and h.get('next')=='jst_generate'
-            and by_key(h) not in busy and by_key(h) not in original]
+            and by_key(h) not in busy and by_key(h) not in occupied]
     add_orders('held',held,'原库存待交接','核实占用与重新分配','jst',
                description=' · '+held[0]['note'] if len(held)==1 else ' · 终止操作须逐仓核实')
-    conflict = [h for h in owners if h.get('execution_conflict') and by_key(h) not in original and h not in held]
+    conflict = [h for h in owners if h.get('execution_conflict') and by_key(h) not in occupied and h not in held]
     add_orders('conflict',conflict,'原任务回执冲突','核实原订单','jst')
-    exclude = original | {by_key(h) for h in held+conflict}
-    add_orders('operations', groups.get('operations', ()), '运营需求待确认', '核对运营需求', 'operations')
+    exclude = occupied | {by_key(h) for h in held+conflict}
+    operations = [h for h in groups.get('operations', ()) if by_key(h) not in exclude]
+    add_orders('operations', operations, '运营需求待确认', '核对运营需求', 'operations')
     allocation = [h for h in evidence.get('production', {}).get('allocation', ())
                   if by_key(h) not in busy and by_key(h) not in exclude]
     add_orders('allocation', allocation, '库存待分配', '准备分配预览', 'jst',
@@ -332,7 +340,7 @@ def project(console):
     add_orders('platform', platform_ready, '仓单分配已确认', '准备平台预览', 'jst')
     purchase = [h for h in evidence.get('production', {}).get('purchase', ()) if by_key(h) not in occupied]
     payment_issues = [h for h in purchase if (h.get('platform_tracking') or {}).get('purchase_issue_code') == 'PAYMENT_PENDING']
-    if payment_issues and not any(row.key[0] == 'payment-issue' for row in rows):
+    if payment_issues:
         add_orders('payment-correction', payment_issues, '付款资料需核对', '处理原付款仓单', 'payment',
                    description=' · 实付数量、金额或币种需核对')
     purchase = [h for h in purchase if h not in payment_issues]
@@ -359,8 +367,12 @@ def project(console):
                                  '处理原门店采集', partial(console.open_row, item)))
     for item in host.production_tasks.items:
         if item.state in ACTIVE:
+            refs = set(item.order_refs)
+            refs.update(online_refs[key] for key in item.jst_online if key in online_refs)
             rows.append(Decision(('work', item.id), item.title, ' · '.join(filter(None, (item.scope, item.message))),
-                                 '查看原作业', item.route, working))
+                                 '查看原作业', item.route, working,
+                                 search_values=(*item.jst_online, *search_orders(h for h in owners if by_key(h) in refs)),
+                                 risk=bool(unknown & refs)))
         elif item.state in ('FAILED','PARTIAL') and item.recover:
             rows.append(Decision(('retry', item.key or item.id), item.title + '需处理', item.message,
                                  '处理原作业', item.recover))

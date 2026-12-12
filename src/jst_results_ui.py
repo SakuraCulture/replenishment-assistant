@@ -836,6 +836,7 @@ class ResultsPage(QWidget):
         host, center, path = self.host, self.host.production_tasks, self.path
         records = {}
         source = tuple(row['head']['number'] for row in selected)
+        refs = {(h['number'],h['warehouse']):(h['oid'],h['warehouse']) for h in (r['head'] for r in selected)}
         title = '准备聚水潭平台预览' if preflight else '按仓单制表'
 
         def open_result():
@@ -870,7 +871,9 @@ class ResultsPage(QWidget):
                     problem=next((str(r.get('reason') or '')[:110] for r in rows if not r.get('ok')), '')
                     return ('PARTIAL' if ready and ready<len(keys) else 'REVIEW',
                             f'{ready}/{len(keys)} 张预览就绪，可打开原作业核对'+(' · '+problem if problem else ''))
+                failed = {(r['number'],r['warehouse']) for r in value['failed']}
                 center.submit(service, (path, keys, manager(host).session, 'preview'), title,
+                              order_refs={ref for name,ref in refs.items() if name not in failed}, jst_online=keys,
                               scope=f'{len(keys)} 张生成仓单', route=open_result, outcome=outcome,
                               success=lambda rows: records.update(preview=rows),
                               finished=lambda _: host.home_console.read_metadata())
@@ -883,7 +886,7 @@ class ResultsPage(QWidget):
 
         center.submit(prepare, (path, list(selected)), '按所选仓单制表',
                       scope=f'{len(source)} 张仓单', route=open_result, outcome=outcome,
-                      success=prepared, resources=('files',))
+                      success=prepared, resources=('files',), order_refs=refs.values())
 
     def focus_redo(self,heads):
         if not heads:return

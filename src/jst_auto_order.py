@@ -142,7 +142,7 @@ def prepare(path, selected, progress=lambda _:None, cancel=None, *, order_phone=
                 old = store.read_warehouse_order(db,h)
                 if expected_setup is not None and any((old or {}).get(k)!=expected_setup[k] for k in ('online','sequence')):
                     raise Check('确认后的原下单任务已变化，请核对原任务')
-                if old and old['stage'] in store.RELEASED:
+                if old and (old['stage'] in store.RELEASED or store.manual_pending(old)):
                     ready.append(old['online'])
                     continue
                 online = old['online'] if old else store.after_withdrawals(db,_successor_online(db,h) or _online(h))

@@ -19,8 +19,8 @@ def start_smoke(app,win,args):
     spec=json.loads((out/'synthetic.json').read_text(encoding='utf-8'))
     path=Path(win.work_repository.path).resolve()
     if (not spec.get('synthetic') or spec.get('live_platform') is not False
-            or case not in ('zero','reopen','manual','hold','load')
-            or spec['case']!=('zero' if case=='reopen' else case)
+            or case not in ('zero','reopen','manual','manual_reopen','hold','load')
+            or spec['case']!={'reopen':'zero','manual_reopen':'manual'}.get(case,case)
             or path.parent!=out/'settings'
             or Path(os.environ['REPLENISHMENT_DATA_DIR']).resolve()!=out/'settings'):
         raise ValueError('Requires an isolated daily flow fixture')
@@ -30,7 +30,7 @@ def start_smoke(app,win,args):
     win.aoxiang_workflows.stopping=True
     win.browser_status.paused=True
     win.browser_status.initial.stop()
-    if case=='manual':
+    if case in ('manual','manual_reopen'):
         import jst_manual_outcome
         jst_manual_outcome.permission_file=lambda:out/'program-data'/'日常单经办权限.json'
     import catalog_sync_ui
@@ -189,6 +189,134 @@ def start_smoke(app,win,args):
                 for r in win.results[store]['rows']:
                     writer.writerow([store,r['E'],r['AU'],sem.order_quantity(r),sem.order_amount(r),sem.issue_text(r)])
 
+    def replay_export(dlg, head, early):
+        import hashlib
+        import xlrd
+        import work_repository as wr
+        import jst_auto_order_store as tasks
+        with closing(wr.read_connection(path)) as db:
+            current=tasks.read_warehouse_order(db,head)
+        key=current['online']
+        assert tasks.cancelled_file(current) and current['proof']['manual_handoff']['prior']==spec['online']['河北仓']
+        dlg.select(False)
+        index=next(i for i,r in enumerate(dlg.records) if r['online']==key)
+        dlg.table.item(index,0).setCheckState(Qt.CheckState.Checked)
+        visible=dlg.records[index]
+        assert visible['stage']=='MANUAL_HANDOFF' and visible['cancel_export']
+        assert not dlg.buttons['preview'].isEnabled() and not dlg.buttons['submit'].isEnabled()
+        assert dlg.export.isEnabled() and dlg.manual_btn.isEnabled()
+        record('人工制表保留原任务',online=key,prior=current['proof']['manual_handoff']['prior'],sha256=current['file_sha'],
+               stage=visible['stage_label'],automatic_submission=False,display=dlg.authorization.text())
+        shot(dlg,'手工待回绑')
+        def message():
+            box=app.activeModalWidget()
+            if isinstance(box,QMessageBox):
+                record('本地导出提示',message=box.text(),details=box.detailedText())
+                box.accept()
+        notify=QTimer(dlg)
+        notify.setInterval(70)
+        notify.timeout.connect(message)
+        notify.start()
+        select=QFileDialog.getSaveFileName
+        try:
+            for name in (['故障对照','合成单-禁止上传','合成单-禁止上传','同号重导'] if early else ['重启后重导']):
+                target=out/(name+'.xls')
+                if name=='故障对照':
+                    target.write_bytes(b'keep existing bytes')
+                QFileDialog.getSaveFileName=lambda *a,**kw:(str(target),'*.xls')
+                dlg.export.trigger()
+                if name=='故障对照':
+                    assert target.read_bytes()==b'keep existing bytes'
+                    target.unlink()
+                    record('目标冲突未覆盖',online=key)
+                    continue
+                digest=hashlib.sha256(target.read_bytes()).hexdigest()
+                assert digest==current['file_sha']
+                book=xlrd.open_workbook(str(target))
+                sh=book.sheet_by_index(0)
+                assert sh.cell_value(1,0)==key and '00000*60' in sh.cell_value(1,20)
+                record('原件读回',online=key,path=target.name,sha256=digest,items=sh.cell_value(1,20),
+                       stage=visible['stage_label'],lines=current['payload']['lines'])
+        finally:
+            QFileDialog.getSaveFileName=select
+            notify.stop()
+        if early:
+            return
+
+        # Only the transport replies are simulated. Drive the actual read,
+        # confirmation and re-read dialogs opened from the selected task.
+        import catalog_session_ui
+        from types import SimpleNamespace
+        from platform_import_manual_fixture import JstManual
+        from unittest.mock import patch
+        portal=JstManual(out)
+        attempts=[]
+        original=portal.order
+        def observe(action, request, args):
+            attempts.append((action,request.get('online')))
+            if action not in ('order.probe','order.lookup','order.payment_detail') or request.get('online')!=key:
+                raise AssertionError('隔离回查不可换单或提交')
+            return original(action,request,args)
+        portal.order=observe
+        errors=[]
+        def interact():
+            modal=app.activeModalWidget()
+            title=modal.windowTitle() if modal else ''
+            if title=='核对已有聚水潭订单':
+                fields=modal.findChildren(QLineEdit)
+                for w,text in zip(fields,['60001','隔离核实','人工上传后按原线上号核对']):
+                    w.setText(text)
+                click(button(modal,'继续'))
+            elif title=='核对聚水潭实际商品':
+                shot(modal,'核对新号商品')
+                modal.close()
+            elif isinstance(modal,QMessageBox):
+                record('回查确认或提示',title=title,text=modal.text(),detail=modal.detailedText())
+                if title=='确认关联聚水潭原单':
+                    click(modal.button(QMessageBox.StandardButton.Yes))
+                else:
+                    modal.accept()
+        def operate():
+            panel=app.activeModalWidget()
+            guard=QTimer(dlg)
+            guard.setInterval(100)
+            guard.timeout.connect(interact)
+            guard.start()
+            try:
+                for problem in ('未查到新号','仓库不符','店铺不符','商品不符','真实明细一致的模拟回执'):
+                    if problem!='未查到新号':
+                        portal.accepted(current,'60001',changes=problem=='商品不符')
+                        if problem=='仓库不符':
+                            portal.orders[key]['binding']['warehouse']='山东仓'
+                        if problem=='店铺不符':
+                            portal.orders[key]['binding']['shop']='其他门店'
+                    n=len(attempts)
+                    click(panel.lookup)
+                    with closing(wr.read_connection(path)) as db:
+                        kept=tasks.read_warehouse_order(db,head)
+                    assert kept['online']==key and not kept['internal'] and len(attempts)>n
+                    allowed=problem=='真实明细一致的模拟回执'
+                    assert bool(kept['proof'].get('manual_proposal'))==panel.bind.isEnabled()==allowed
+                    record(problem,online=key,can_bind=panel.bind.isEnabled(),reads=attempts[n:],submit=0)
+                click(panel.bind)
+                with closing(wr.read_connection(path)) as db:
+                    linked=tasks.read_warehouse_order(db,head)
+                assert linked['online']==key and linked['internal']=='60001' and linked['proof']['manual_binding']
+                assert not panel.bind.isEnabled()
+                record('按新号二次核对后回绑',online=key,internal=linked['internal'],attempts=attempts,submit=0)
+                shot(panel,'回绑本仓')
+            except Exception:
+                errors.append(traceback.format_exc())
+            finally:
+                guard.stop()
+                if panel:
+                    panel.close()
+        with patch.object(catalog_session_ui,'manager',return_value=SimpleNamespace(session=portal)):
+            QTimer.singleShot(150,win,operate)
+            dlg.manual_btn.trigger()
+        assert not errors,errors
+        assert attempts
+
     def orders():
         import daily_batch
         import order_lifecycle
@@ -216,12 +344,16 @@ def start_smoke(app,win,args):
         center=win.production_tasks
         h=spec['heads']['河北仓']
         other=spec['heads']['山东仓']
-        if case=='manual':
+        if case in ('manual','manual_reopen'):
             assert page.auto_tasks_btn.isEnabled()
             page.auto_tasks_btn.click()
             wait(lambda:any(isinstance(w,Orders) for w in center.views.values()),'聚水潭自动下单')
             dlg=next(w for w in center.views.values() if isinstance(w,Orders))
             shot(dlg,'02-原任务')
+            if case=='manual_reopen':
+                replay_export(dlg,h,False)
+                dlg.reject()
+                return
             for wh,mode in [('河北仓',CANCEL),('山东仓',ABSENT)]:
                 old=spec['online'][wh]
                 dlg.select(False)
@@ -234,13 +366,15 @@ def start_smoke(app,win,args):
                     try:
                         assert modal and '核实聚水潭原单' in modal.windowTitle()
                         combo=modal.findChildren(QComboBox)[0]
+                        assert not combo.model().item(3 if mode==CANCEL else 2).isEnabled()
                         combo.setCurrentText(mode)
                         fields=modal.findChildren(QLineEdit)
                         if mode==CANCEL:
                             fields[0].setText('481574')
                         fields[-2].setText('隔离演示核实')
-                        fields[-1].setText('合成平台记录-1212')
                         modal.findChild(QCheckBox).setChecked(True)
+                        assert not button(modal,'确认取消并导出' if mode==CANCEL else '确认未成单并恢复资格').isEnabled()
+                        fields[-1].setText('合成平台记录-1212')
                         shot(modal,'填写-'+mode)
                         click(button(modal,'确认取消并导出' if mode==CANCEL else '确认未成单并恢复资格'))
                     except Exception:
@@ -259,7 +393,10 @@ def start_smoke(app,win,args):
                 dest=out/'合成单-禁止上传.xls'
                 save_dialog=QFileDialog.getSaveFileName
                 try:
-                    QFileDialog.getSaveFileName=lambda *a,**kw:(str(dest),'*.xls')
+                    def dismiss_save(*a,**kw):
+                        record('取消首次保存',suggestion=a[2])
+                        return '',''
+                    QFileDialog.getSaveFileName=dismiss_save
                     QTimer.singleShot(160,win,fill)
                     dlg.fact_btn.trigger()
                 finally:
@@ -276,17 +413,13 @@ def start_smoke(app,win,args):
                            state=current['stage'] if current else None)
                     assert oldrow['historical'] and oldrow['proof']['operator_fact']['decision']==mode
                     if mode==CANCEL:
-                        import xlrd
-                        assert current and current['stage']=='PREPARED' and current['online']!=old
-                        book=xlrd.open_workbook(str(dest))
-                        sheet=book.sheet_by_index(0)
-                        number=sheet.cell_value(1,0)
-                        lines=sheet.cell_value(1,20)
-                        record('XLS 读回',online=number,items=lines)
-                        assert number==current['online'] and '00000*60' in lines
+                        assert current and tasks.manual_pending(current) and current['online']!=old
+                        assert not dest.exists() and any(r['step']=='取消首次保存' for r in report['log'])
                     else:
                         assert not current
                 shot(dlg,'完成-'+mode)
+                if mode==CANCEL:
+                    replay_export(dlg,h,True)
             dlg.reject()
             return
 

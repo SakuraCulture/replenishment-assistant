@@ -46,19 +46,16 @@ class Drive:
             action.trigger()
         self.app.processEvents()
     def confirm_jst(self,window):
-        from jst_order_dialogs import ImportConfirmation
-
-        def accept(dialog):
-            assert isinstance(dialog,ImportConfirmation)
-            self.press(dialog,'确认导入')
-        self.modal(lambda:self.press(window,'确认导入'),accept)
+        self.press(window,'确认提交平台订单')
+        self.wait(lambda:not window.busy,45)
 
     def wait(self,pred,sec=20):
         until=time.monotonic()+sec
         while not pred():
             if self.errors:raise ValueError(self.errors[-1])
             if time.monotonic()>until:raise TimeoutError('等待窗口或原任务超时')
-            QTest.qWait(20)
+            self.app.processEvents()
+            time.sleep(.01)  # allow the queued Python workers to run between UI observations
     def snap(self,d,title):
         self.counter+=1
         f=self.root/(f'{self.counter:03}-'+title+'.png')
@@ -168,17 +165,18 @@ class Drive:
             def stage(name,label):
                 t=time.perf_counter()
                 self.press(w,label)
+                self.wait(lambda:not w.busy,45)
                 self.measure.setdefault(name,[]).append(time.perf_counter()-t)
             if not recover_only:
                 self.export=str(self.root/(p['online']+'.xls'))
                 stage('write_xls','保存核对用 XLS')
                 assert Path(self.export).is_file(),w.note.text()
-                stage('platform_preview','平台预览')
+                stage('platform_preview','更新平台预览')
                 assert w.buttons['submit'].isEnabled(),str(w.note.text())
                 t=time.perf_counter()
                 self.confirm_jst(w)
                 self.measure.setdefault('confirmed_import',[]).append(time.perf_counter()-t)
-            stage('original_readback','核对原单')
+            stage('original_readback','核对原平台订单')
             rec=w.selected()[0]
             assert rec['internal']==self.jst.orders[p['online']]['internal'],str(w.note.text())
             if i==0:self.snap(w,'聚水潭原任务'+str(len(self.log)))
@@ -231,6 +229,11 @@ class Drive:
             stack.enter_context(patch.object(ComponentDialog,'init_client',initialize))
             stack.enter_context(patch('catalog_session_ui.manager',return_value=SimpleNamespace(session=self.jst)))
             self.controlled=controlled
+            # A queued receipt goes through the workbench's session, independently of the dialog.
+            manager=self.win.aoxiang_workflows
+            assert manager.session.client is None and not manager.worker
+            manager.client_factory=lambda *a:controlled
+            manager.stopping=False
             if case.startswith('workbench-policy'):
                 from policy_workbench_smoke import exercise
                 return exercise(self,case)
@@ -352,7 +355,18 @@ class Drive:
                 if dialog and dialog.isVisible():
                     self.wait(lambda:not getattr(dialog,'worker',None) and not getattr(dialog,'busy',False))
                     dialog.close()
-        self.modal(lambda:self.press(d,entry),operate)
+        if entry in ('聚水潭原任务','回读原采购实收'):
+            from jst_auto_order_ui import Orders
+            from aoxiang_receipt_ui import ReceiptDialog
+            kind=Orders if entry=='聚水潭原任务' else ReceiptDialog
+            self.press(d,entry)
+            def opened():
+                return next((w for w in self.app.topLevelWidgets()
+                             if isinstance(w,kind) and w.isVisible()),None)
+            self.wait(opened)
+            operate(opened())
+        else:
+            self.modal(lambda:self.press(d,entry),operate)
 
     def ax_flow(self,d,size,amount):
         def purchase(w):
@@ -374,12 +388,20 @@ class Drive:
         def receipt(w):
             self.wait(lambda:not w.worker and w.sync_btn.isEnabled(),30)
             self.press(w,'立即同步 / 继续原下载任务')
+            if w.queued:
+                self.log_action(w.status.text())
+                assert '已申请后台同步' in w.status.text(),w.status.text()
             if (self.root/'lose-receipt-response').exists():
-                self.wait(lambda:self.controlled.state.get('dropped') and not w.worker,35)
+                self.wait(lambda:self.controlled.state.get('dropped') and not w.worker
+                          and not self.win.aoxiang_workflows.worker,50)
                 self.press(w,'刷新本地记录')
                 self.wait(lambda:not w.worker and w.save_btn.isEnabled() and w.posted_receipt,35)
                 self.snap(w,'正式入账后补回执')
                 return
+            if w.queued:
+                self.wait(lambda:self.controlled.state.get('receipt',{}).get('state')=='SYNCED'
+                          and not self.win.aoxiang_workflows.worker,50)
+                self.press(w,'刷新本地记录')
             self.wait(lambda:not w.worker and (w.current or {}).get('state')=='SYNCED',35)
             self.snap(w,'原采购实收')
         self.platform_dialog(d,'回读原采购实收',receipt)

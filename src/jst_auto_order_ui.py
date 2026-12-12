@@ -541,8 +541,14 @@ class Orders(QDialog):
         self.selection_hint.setText(hint+(f' · 筛选外 {hidden_checked} 张' if hidden_checked else ''))
         self.selection_hint.setToolTip(f"{hint} · 筛选外已勾选 {hidden_checked} 张\n"
                                        f"可平台预览 {counts['preview']} 张 · 可确认导入 {counts['submit']} 张 · 可核对原单 {counts['recover']} 张")
-        self.export.setEnabled(free and len(rows)==1 and not stages&RELEASED and not rows[0].get('allocation_superseded'))
-        self.export.setText('保存历史原文件' if stages=={'WITHDRAWN'} else '保存核对用 XLS')
+        manual_file = len(rows)==1 and bool(rows[0].get('cancel_export'))
+        self.export.setEnabled(free and len(rows)==1 and (manual_file or not stages&RELEASED)
+                               and not rows[0].get('allocation_superseded'))
+        self.export.setText('重导手工 XLS（沿用新号）' if manual_file else
+                            '保存历史原文件' if stages=={'WITHDRAWN'} else '保存核对用 XLS')
+        self.manual_btn.setText('核对并回绑新号' if len(rows)==1 and 'cancel_export' in rows[0] else '人工处理')
+        if len(rows)==1 and 'cancel_export' in rows[0]:
+            self.authorization.setText('手工导入待回绑 · 仅上传一次。更多操作可重导原件、核对并回绑新号。')
         self.allocation.setEnabled(free and all(r['internal'] and r['stage']!='CANCELLED'
                                                and not r.get('allocation_superseded') for r in rows))
         self.payment_history.setEnabled(free and len(rows)==1 and bool(rows[0]['internal']))
@@ -590,7 +596,12 @@ class Orders(QDialog):
                     self.focus.append(successor)
                 dest,_=QFileDialog.getSaveFileName(self,'保存后继单（未向平台提交）',successor+'.xls','Excel 97-2003 (*.xls)')
                 if dest:
-                    run(self,service.export_file,(self.path,successor,dest),'保存本地 XLS')
+                    from jst_manual_order import export_original
+                    target=Path(dest)
+                    if target.suffix.lower()!='.xls':
+                        target=target.with_suffix('.xls')
+                    run(self,export_original,(self.path,successor,target,'manual'),'保存手工 XLS')
+                self.set_job(f"手工导入待回绑 · {successor}。更多操作可重导原件，手工上传一次后核对并回绑新号。")
             else:
                 QMessageBox.information(self,'已恢复本仓办理资格','原记录已存档，未提交。请从库存分配继续准备本仓下单。')
         except (ValueError,RuntimeError,OSError) as exc:
@@ -744,7 +755,11 @@ class Orders(QDialog):
         if dest:
             target=Path(dest)
             if target.suffix.lower()!='.xls':target=target.with_suffix('.xls')
-            notify(self,lambda:run(self,service.export_file,(self.path,r['online'],target),'保存核对文件'))
+            if r.get('cancel_export'):
+                from jst_manual_order import export_original
+                notify(self,lambda:run(self,export_original,(self.path,r['online'],target,'manual'),'重导手工 XLS'))
+            else:
+                notify(self,lambda:run(self,service.export_file,(self.path,r['online'],target),'保存核对文件'))
 
     def recover_unknown(self, keys):
         if self.busy or self.host.closing or not (self.isVisible() or getattr(self, 'parallel', False)):
@@ -831,6 +846,7 @@ class Orders(QDialog):
 
         item = center.submit(partial(run_order_actions, queued=True), (self.path, keys, owner, action, approved),
                              title, scope=f'{len(keys)} 张仓单 · '+ '、'.join(dict.fromkeys(r['warehouse'] for r in rows)),
+                             jst_online=keys,
                              route=lambda:open_background_orders(self.host, self.host, keys), success=ready,
                              failed=failed, finished=finished, outcome=state)
         if item is None:

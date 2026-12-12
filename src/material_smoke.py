@@ -176,32 +176,43 @@ def start_smoke(app, host, args):
         checks.append('重开并通过继续原分配沿用原快照，重复确认返回同批结果')
         button(desk,'查看物料订单').click()
 
-    def yes(dialog):
-        from jst_order_dialogs import ImportConfirmation
-
-        assert isinstance(dialog,ImportConfirmation)
-        dialog.confirm_btn.click()
-
     def auto_orders(dialog):
         assert len(dialog.records)==3
         grab(dialog,'聚水潭原仓单')
-        button(dialog,'平台预览').click()
+        button(dialog,'更新平台预览').click()
+        wait(lambda:not dialog.busy)
+        assert dialog.buttons['submit'].isEnabled(),dialog.note.text()
         platform.drop_import_response = True
-        drive(button(dialog,'确认导入').click,{'确认导入':yes})
-        platform.drop_import_response = False
-        button(dialog,'核对原单').click()
+        try:
+            button(dialog,'确认提交平台订单').click()
+            wait(lambda:not dialog.busy)
+        finally:
+            platform.drop_import_response = False
+        button(dialog,'核对原平台订单').click()
+        wait(lambda:not dialog.busy)
         assert len(platform.orders)==3
         assert sum(call[0]=='order.import' for call in platform.calls)==3
         grab(dialog,'聚水潭回读')
         dialog.reject()
 
-    def jst_page(dialog):
-        page = dialog.panel
+    def jst_page(page):
+        from jst_auto_order_ui import Orders
         wait(lambda: page.data is not None and not page.reading)
         assert len(page.visible_records())==3 and all(r['state']=='ready' for r in page.visible_records())
-        button(page,'勾选筛选结果').click()
-        assert '聚水潭自动下单' in drive(page.auto_prepare_btn.click,{'聚水潭自动下单':auto_orders})
-        dialog.reject()
+        page.select_visible()
+        assert len(page.effective_keys())==3
+        page.auto_prepare_btn.click()
+        center=host.production_tasks
+        wait(lambda:any(task.title=='按所选仓单制表' and task.ended for task in center.items))
+        center.open()
+        monitor=center.window
+        index=next(i for i,t in enumerate(monitor.rows) if t.title=='按所选仓单制表')
+        monitor.table.selectRow(index)
+        monitor.open_btn.click()
+        def opened():
+            return next((w for w in app.topLevelWidgets() if isinstance(w,Orders) and w.isVisible()),None)
+        wait(opened)
+        auto_orders(opened())
 
     def finish():
         destination = out/(phase+'-report.json')
@@ -213,8 +224,9 @@ def start_smoke(app, host, args):
                     wait(lambda:len(panel.records)==3 and panel.order_kind.currentData()=='material')
                     assert all(h.get('kind')=='material' for h in panel.records)
                     grab(panel,'物料订单跟踪')
-                    assert '聚水潭导入单 · 环节工作页' in drive(lambda:panel.open_stage('jst'),
-                                                               {'聚水潭导入单 · 环节工作页':jst_page})
+                    panel.open_stage('jst')
+                    wait(lambda:host.fulfillment.stage=='jst')
+                    jst_page(host.fulfillment.current)
                     heads = {h['number']:h for h in purchases.targets(path,current_only=True) if h.get('kind')=='material'}
                     with closing(wr.read_connection(path)) as db:
                         originals = [(online,jst_auto_order_store.read(db,online)) for online in platform.orders]
