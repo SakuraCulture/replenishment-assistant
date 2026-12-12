@@ -131,6 +131,12 @@ def prepare(folder, case, base=None):
             package=c.make_package(wh)
             info['packages'][wh]={k:package[k] for k in ('id','package_file','package_sha256','plan_file','plan_sha256')}
         return info,callbacks
+    if case=='scheduled_yield':
+        from test_order_redo_p1 import Dual
+        c=Dual(folder,operations=True)
+        gids=c.begin()
+        info['online']={wh:c.order(wh,gids[wh]) for wh in ('山东仓','河北仓')}
+        return info,callbacks
     if case=='actions':
         from test_order_redo_p1 import Dual
         c=Dual(folder,operations=True)
@@ -189,7 +195,7 @@ def prepare(folder, case, base=None):
             src.backup(target)
         f.path = path
         f.root = folder
-        if case in ('save_before','save_after','return_evidence','two_windows','mixed_zero'):
+        if case in ('save_before','save_after','save_subset','read_subset','return_evidence','two_windows','mixed_zero'):
             import openpyxl
             import lifecycle_io as io
             with closing(sqlite3.connect(path)) as db,db:
@@ -315,7 +321,7 @@ def main():
         write(folder/'entry.json',record)
         interrupted=False
         while process.poll() is None:
-            is_commit=case in ('save_before','save_after')
+            is_commit=case in ('save_before','save_after','save_subset','read_subset')
             marker=folder/('提交中断.json' if is_commit else '已发布未登记.json')
             if (is_commit or case in ('publish','edited_file')) and not interrupted and marker.is_file():
                 checkpoint=json.loads(marker.read_text('utf8'))

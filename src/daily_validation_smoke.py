@@ -1008,6 +1008,123 @@ class Session:
         self.log('签发导出恢复核完',steps=steps,after=after,changed=edited,original_retained=True,
                  total_xlsx=len(list(folder.glob('*.xlsx'))),receipt=export_recovery.load(self.path,task)['id'])
 
+    def scheduled_yield(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from catalog_sync_session import SessionOwner
+        from scheduled_platforms import Platforms
+        import jst_fulfillment as payments
+        import jst_fulfillment_round as rounds
+
+        self.goto('payment')
+        sd, hb = '山东仓', '河北仓'
+        keys = [self.spec['online'][wh] for wh in (sd, hb)]
+        started, release, waiting, cancel = (Event() for _ in range(4))
+        calls, messages, adopted = [], [], []
+        base = monotonic()
+
+        class Client:
+            running = True
+            error = None
+
+            def __init__(self, *args):
+                pass
+
+            def start(self):
+                return dict(warehouse_slots=True, background_payment_slot=True)
+
+            def request(self, action, **kw):
+                if action == 'session.release':
+                    return {'idle': True}
+                wh, = kw['scope']
+                calls.append([round(monotonic()-base, 4), action, wh, kw['lease_id'],
+                              kw.get('operation_id') or kw.get('spec', {}).get('online')])
+                if action == 'order.payment_detail':
+                    assert kw['spec']['warehouse'] == wh
+                    started.set()
+                    assert release.wait(20)
+                    return {'state': 'READY', 'online': kw['spec']['online']}
+                if action == 'sync.start':
+                    assert kw['items'][0]['warehouse'] == wh
+                    return {'batch_id': wh}
+                if action == 'sync.status':
+                    assert kw['batch_id'] == wh
+                    item = {'account': {'warehouse': wh}, 'stage': 'SUCCESS'}
+                    return dict(active=None, running=False, batches=[{'items': [item]}])
+                raise AssertionError(action)
+
+        def read(path, originals, browser, progress, stop):
+            key, = originals
+            spec = dict(warehouse=(sd, hb)[keys.index(key)], online=key)
+            return [browser.request('payment_detail', spec=spec, retained_only=True)]
+
+        def progress(*args):
+            messages.append(list(map(str, args)))
+            if any('等待' in str(v) for v in args):
+                waiting.set()
+
+        def adopt(runner, item, *args):
+            wh = item['account']['warehouse']
+            adopted.append(wh)
+            return wh
+
+        owner = SessionOwner(self.root/'isolated-session', Client,
+                             SimpleNamespace(warehouse_slots=lambda: 2, check=lambda: 'normal'))
+        owner.start()
+        run = {'external': {}}
+        repo = SimpleNamespace(get=lambda *_: run, value=lambda *_: None, change=lambda *a, **kw: run.update(kw))
+        runner = SimpleNamespace(repo=repo, rid='schedule-test', epoch=1, progress=progress, update=progress)
+        platforms = Platforms(self.root, self.path, None, owner, cancel)
+        platforms._adopt_catalog = adopt
+        basis = {'warehouses': [sd, hb], 'catalog_digests': {sd: None, hb: None}}
+        now = int(time()*1000) + 2*rounds.INTERVAL_MS
+        with (patch.object(rounds, 'now_ms', return_value=now) as clock,
+              patch.object(rounds.jobs, 'due_payment_locks', return_value=[]),
+              patch.object(rounds.jobs, 'due_order_payment', return_value=keys),
+              patch.object(payments, 'pull_order_payment', read)):
+            deadline, pending = rounds.current(self.path)
+            assert deadline-now == 43200000 and list(dict(pending)) == keys
+            with ThreadPoolExecutor(2) as pool:
+                try:
+                    bg = pool.submit(payments.read_background_round, self.path, keys, owner, deadline,
+                                     False, progress, cancel)
+                    self.until(lambda: started.is_set() or bg.done(), '等待原单查询', 6)
+                    if bg.done():
+                        raise AssertionError(bg.result())
+                    main = pool.submit(platforms.catalogs, runner, basis)
+                    self.until(lambda: waiting.is_set() or main.done(), '等待同仓让位', 6)
+                    assert adopted == [hb] and owner.scheduled_waiting and not main.done(), (calls, messages)
+                    self.goto('operations')
+                    self.goto('payment')
+                    self.shot('01-山东回查中河北已取数')
+                    self.log('定时补货等待山东原单结束，河北先完成；窗口可切换',
+                             calls=calls[:], adopted=adopted[:], messages=messages[:], deadline=deadline)
+                finally:
+                    release.set()
+                first = bg.result(timeout=6)
+                assert main.result(timeout=6) == {sd: sd, hb: hb}, (run, messages)
+            assert [v['online'] for v in first] == keys[:1] and adopted == [hb, sd]
+            for _ in range(3):
+                same, pending = rounds.current(self.path)
+                assert same == deadline and list(dict(pending)) == keys[1:]
+            second = payments.read_background_round(self.path, keys, owner, deadline, False, progress, cancel)
+            assert [v['online'] for v in second] == keys[1:]
+            assert not payments.read_background_round(self.path, keys, owner, deadline, False, progress, cancel)
+            clock.return_value = deadline-1
+            assert rounds.current(self.path) == (deadline, [])
+            clock.return_value = deadline
+            next_deadline, next_pending = rounds.current(self.path)
+            assert next_deadline-deadline == 43200000 and list(dict(next_pending)) == keys
+            assert not owner.scheduled_waiting and not owner.lease
+            assert [(a, w) for _, a, w, *_ in calls if a != 'sync.status'] == [
+                ('order.payment_detail', sd), ('sync.start', hb), ('sync.start', sd), ('order.payment_detail', hb)]
+            assert all(run['external']['catalog_operations'][w] == op for _, a, w, _, op in calls if a == 'sync.start')
+            self.log('定时两仓取得原任务回执；后台只补余单；模拟时钟12小时整才开启下一轮',
+                     calls=calls, messages=messages, deadline=deadline, next_deadline=next_deadline,
+                     first=first, second=second, adopted=adopted, operations=run['external'], live_calls=0)
+
     def purchase_scope(self):
         from aoxiang_workflow_ui import prepare_selected, QueueDialog
         from aoxiang_preview_ui import PreviewScope
@@ -1166,11 +1283,18 @@ class Session:
         import lifecycle_store
         from unittest.mock import patch
         marker=self.root/'提交中断.json'
+        subset=marker.exists() and self.case in ('save_subset','read_subset')
+        interrupted_before=self.case in ('save_before','save_subset')
         page=self.goto('return')
         self.group(page,'all')
         page.select_page(False)
+        if subset:
+            page.warehouse_filter.setCurrentText('河北仓')
+            self.settle()
         page.select_page(True)
-        assert len(page.action_heads())==2
+        assert len(page.action_heads())==(1 if subset else 2)
+        if subset:
+            assert [h['warehouse'] for h in page.action_heads()]==['河北仓']
         dialog=self.import_window(page)
         if not marker.exists():
             self.preview_returns(dialog,'双仓回传.xlsx')
@@ -1197,13 +1321,13 @@ class Session:
                 if value['state']=='completed':
                     freeze('整批提交后，保存回执前')
                 return publish(path,value)
-            point=patch.object(lifecycle_store,'insert_version',before) if self.case=='save_before' else patch.object(recovery,'_publish',after)
+            point=patch.object(lifecycle_store,'insert_version',before) if interrupted_before else patch.object(recovery,'_publish',after)
             with point:
                 self.click(dialog.review.save)
             raise AssertionError('隔离未能停在目标边界')
         info=json.loads(marker.read_text('utf-8'))
         assert info['pid']!=os.getpid()
-        expected='retry' if self.case=='save_before' else 'completed'
+        expected='retry' if interrupted_before else 'completed'
         def inspect():
             with closing(sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True)) as db:
                 assert db.execute('PRAGMA quick_check').fetchall()==[('ok',)]
@@ -1229,20 +1353,43 @@ class Session:
                 assert view.choices.currentData()==info['op']
                 self.shot('02-恢复原任务',view)
                 result['button']=view.go.text()
-                assert view.go.text()==('恢复原内容并继续保存' if expected=='retry' else '使用已保存结果')
+                assert view.table.rowCount()==2
+                if subset and interrupted_before:
+                    result['scope']=[(view.table.item(i,0).text(),view.table.item(i,2).text()) for i in range(2)]
+                    assert any(k=='范围外' and '山东仓' in number for k,number in result['scope'])
+                    assert view.scope_ack.isVisible() and not view.go.isEnabled() and not view.scope_ack.isChecked()
+                    assert inspect()==initial
+                    self.click(view.scope_ack)
+                    assert view.go.isEnabled()
+                    self.click(view.check)
+                    assert not view.scope_ack.isChecked() and not view.go.isEnabled() and inspect()==initial
+                    self.click(view.scope_ack)
+                    assert view.go.text()=='恢复原任务全部 2 份'
+                    result['full_batch_reconfirmed']=True
+                    self.shot('02b-明示同意原任务两仓',view)
+                else:
+                    assert not view.scope_ack.isVisible() and view.go.isEnabled()
+                    assert view.go.text()==('恢复原内容并继续保存' if expected=='retry' else '使用已保存结果')
                 self.click(view.go)
-                assert view.receipt and len(view.receipt)==2, view.note.text()
+                assert view.receipt and len(view.receipt)==(1 if subset and not interrupted_before else 2), view.note.text()
+                if subset and not interrupted_before:
+                    assert view.receipt[0]['head']['warehouse']=='河北仓'
+                assert view.choices.currentText().endswith('已核实保存')
+                assert not view.choices.isEnabled() and not view.scope_ack.isVisible()
+                assert view.go.text()=='完成并返回'
                 result['message']=view.note.text()
                 result['receipt']=view.receipt
                 self.shot('03-原范围完成',view)
-                self.click(self.button(view,'关闭'))
+                self.click(view.go)
+                result['returned']=not view.isVisible()
             except BaseException:
                 result['error']=traceback.format_exc()
                 view.reject()
         QTimer.singleShot(50,drive)
         self.click(self.button(dialog,'恢复上次保存并继续'))
         self.until(lambda:bool(result),'恢复窗口')
-        assert result.get('receipt'),result
+        assert result.get('receipt') and result.get('returned') and not result.get('error'),result
+        assert dialog.receipt==result['receipt']
         final=inspect()
         self.log('按原编号恢复',op=info['op'],business=final,recovery=expected,result=result)
         assert len(final[0])==len(final[1])==2 and final[2]==1
@@ -1559,7 +1706,8 @@ class Session:
                      'two_windows':self.two_windows,
                      'return_evidence':self.return_evidence,
                      'save_before':self.save_window,'save_after':self.save_window,
-                     'purchase_scope':self.purchase_scope,
+                     'save_subset':self.save_window,'read_subset':self.save_window,
+                     'purchase_scope':self.purchase_scope, 'scheduled_yield':self.scheduled_yield,
                      'publish':self.file_recovery,'edited_file':self.file_recovery,'census':self.census, 'actions':self.actions, 'parallel':self.parallel, 'stock':self.stock, 'restored':self.stock, 'auto_fetch':self.stock,
                      'missing':self.missing, 'stale':self.stale, 'redo':self.redo, 'scope':self.scope}
             if self.case in ["fresh_self","after_self","fresh_sales","after_sales","fresh_transit","after_transit","after_policy_zero","after_policy_partial"]:

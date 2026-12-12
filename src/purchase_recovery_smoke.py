@@ -20,7 +20,7 @@ def start_smoke(app,win,args):
         checks=[];beats=[];dialogs=[];manager=None
         timer=QTimer();timer.setInterval(25);timer.timeout.connect(lambda:beats.append(time.monotonic()));timer.start()
         report={'passed':False,'frozen_exe':bool(getattr(sys,'frozen',False)),'live_platform':False,'checks':checks}
-        records={};starts=[];polls={}
+        records={};starts=[];polls={};queries=[]
         def wait(predicate,seconds=20):
             until=time.monotonic()+seconds
             while not predicate() and time.monotonic()<until:app.processEvents();QTest.qWait(15)
@@ -42,12 +42,16 @@ def start_smoke(app,win,args):
             def close(self,timeout=.5):self.running=False;return True
             def request(self,action,**kw):
                 if action=='configuration':return {'purchase_pipeline':True}
-                id=kw.get('purchase_id');r=records[id]
+                if action=='session.release':return {'released':True}
+                id=kw.get('purchase_id');queries.append((action,id));r=records[id]
                 if action=='purchase.status':return copy.deepcopy(r)
                 if action!='purchase.verify':raise AssertionError(action)
                 # This test permits only continuation of already accepted tasks.
                 if not r['uploadAttempted'] or not r.get('taskId'):raise AssertionError('Unexpected upload dispatch')
                 starts.append(id);polls[id]=polls.get(id,0)+1
+                if (r.get('importResult') or {}).get('kind')=='partial':
+                    r.update(state='NEEDS_REVIEW',error={'code':'IMPORT_TASK_PARTIAL','message':'原任务部分成功'})
+                    return copy.deepcopy(r)
                 binding={'orderId':'PO-'+id,'status':'待入库'}
                 if id=='synthetic-1':
                     binding['unitDifferenceCount']=1
@@ -152,6 +156,52 @@ def start_smoke(app,win,args):
             assert repeated=={'orderId':'PO-synthetic-1','status':'待入库','unitDifferenceCount':1}
             checks.append('关闭重开保留六笔关联；重复核对留存原采购单号、待入库状态和基础单位记录')
             reopened.accept();dialogs.remove(reopened);reopened.deleteLater()
+            # One ambiguous order at the bottom of a 24-order batch. Retain
+            # both the successful neighbours and the original import identity.
+            report['batches_24']=[]
+            for offset, mode in enumerate(('known','unknown','partial')):
+                ids=list(range(100+offset*24,124+offset*24))
+                original=batch(ids,['BOUND']*23+['REVIEW'])
+                target='synthetic-'+str(ids[-1])
+                raw=records[target]
+                if mode=='unknown':
+                    raw.update(taskId=None,state='NEEDS_REVIEW')
+                elif mode=='partial':
+                    raw['importResult']={'kind':'partial','taskId':raw['taskId'],'successCount':1,'failCount':1}
+                observed={'uploadAttempted':True,'taskId':raw['taskId']}
+                original=manager.store.update(original['id'],position=23,changes={'purchase_observation':observed})
+                before=copy.deepcopy(original['items'])
+                start=len(queries)
+                view=QueueDialog(host,manager,original['id']);dialogs.append(view)
+                view.resize(1380,780);view.show();app.processEvents()
+                assert view.table.rowCount()==24 and view.retry_btn.isEnabled()
+                view.table.scrollToItem(view.table.item(23,4))
+                view.retry_btn.trigger()
+                wait(lambda:manager.worker is None and manager.store.get(original['id'])['sequence']>original['sequence'])
+                view.refresh()
+                after=manager.store.get(original['id'])['items']
+                attempt=queries[start:]
+                expected=['purchase.status'] if mode=='unknown' else ['purchase.status','purchase.verify','purchase.status']
+                assert attempt==[(op,target) for op in expected],attempt
+                assert before[:23]==after[:23]
+                assert before[23]['package']==after[23]['package']
+                assert after[23]['purchase_observation']['taskId']==raw['taskId']
+                assert after[23]['state']==('BOUND' if mode=='known' else 'REVIEW')
+                if mode=='known':
+                    assert after[23]['result']['binding']['orderId']=='PO-'+target
+                elif mode=='partial':
+                    assert view.table.item(23,4).text()=='部分成功'
+                    assert after[23]['purchase_observation']['importResult']==raw['importResult']
+                else:
+                    assert after[23]['error']['code']=='SUBMISSION_UNKNOWN'
+                view.table.selectRow(23)
+                view.table.scrollToItem(view.table.item(23,4));app.processEvents()
+                view.grab().save(str(out/('10-24单-'+mode+'.png')))
+                report['batches_24'].append(dict(mode=mode,job=original['id'],unchanged=23,
+                    original_task=observed['taskId'],before=before,after=after,reads=attempt,
+                    last_row=view.table.item(23,4).text(),uploads=0))
+                view.accept();dialogs.remove(view);view.deleteLater()
+            checks.append('24 张中 23 张已成功，按原任务有号续查、无号保留、部分成功留证，原 23 张逐字段不变')
             from retry_profile_smoke import install
             from stock_diagnosis_ui import DiagnosisDialog
             install(win,'B');win.job_day='2026-11-06'

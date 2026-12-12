@@ -138,11 +138,34 @@ export class CatalogService {
   }
   command(c){
     if(['capabilities','sync.status','session.health','sync.stop','shutdown'].includes(c.action))return this.dispatch(c);
+    if(c.scoped&&c.action==='order.payment_detail'){
+      // Register the read under the same guard as sync.start, but do not
+      // serialize an independent warehouse behind its page response.
+      const admitted=this.controlTail.catch(()=>{}).then(()=>this.beginPaymentRead(c));
+      this.controlTail=admitted.then(()=>{},()=>{});
+      return admitted.then(job=>job.response);
+    }
     const op=this.controlTail.catch(()=>{}).then(()=>this.dispatch(c));this.controlTail=op;return op;
+  }
+  async verifyReadSlot(c,warehouse){
+    if(!c.lease_id||!WAREHOUSES.includes(warehouse)||!Array.isArray(c.scope)
+        ||c.scope.length!==1||c.scope[0]!==warehouse||c.item_id)
+      throw new CatalogError('SESSION_CONFLICT','本次原单查询仅限授权仓库');
+    if(this.shuttingDown)throw new CatalogError('CLOSING','采集服务正在安全关闭');
+    if(this.ordersActive||this.allActive().some(item=>item.owner===c.lease_id))
+      throw new CatalogError('BUSY','当前原单仍在核对，请等待原操作结束');
+    await this.requireSlot([warehouse],true);
+    if(this.shuttingDown)throw new CatalogError('CLOSING','采集服务正在安全关闭');
+  }
+  async beginPaymentRead(c){
+    await this.verifyReadSlot(c,c.spec?.warehouse);
+    return {response:this.orderOperation(c)};
   }
   async dispatch(c){
     const action=c.action;
-    if(c.scoped){
+    if(c.scoped&&action==='session.reset'){
+      await this.verifyReadSlot(c,c.warehouse);
+    }else if(c.scoped){
       if(!scopedActions.has(action)||!c.lease_id||!Array.isArray(c.scope)||!c.scope.length||c.scope.some(w=>!WAREHOUSES.includes(w)))
         throw new CatalogError('SESSION_CONFLICT','本次操作权只适用于指定仓的资料采集');
       if(c.item_id){
@@ -151,7 +174,7 @@ export class CatalogService {
         if(active&&active.owner!==c.lease_id)throw new CatalogError('SESSION_CONFLICT','本次回执不属于该活动原任务');
       }
     }
-    if(action==='capabilities')return {protocol:'jst.catalog.v1',component_version:'0.31.0',dedicated_browser:true,password_login:false,warehouse_slots:true};
+    if(action==='capabilities')return {protocol:'jst.catalog.v1',component_version:'0.31.0',dedicated_browser:true,password_login:false,warehouse_slots:true,background_payment_slot:true};
     // Callers follow one acknowledged account operation without copying its history into the reply.
     if(action==='sync.status')return this.status(c.batch_id,{
       includeBatches:c.include_batches!==false,includeOperationHistory:false,operationId:c.operation_id,
@@ -205,7 +228,7 @@ export class CatalogService {
       return this.configure(c);
     }
     if(action==='sync.start')return this.start(c);
-    if(this.active&&!['sync.resume','sync.retry_unsubmitted'].includes(action))
+    if(this.active&&!(c.scoped&&action==='session.reset')&&!['sync.resume','sync.retry_unsubmitted'].includes(action))
       throw new CatalogError('BUSY','已有采集或账号核验在运行，可查看状态或停止');
     if(action==='order.capabilities')return {probe:true,preview:true,ordinary_audit:true,allocation:true,payment_detail:true,
       allocation_quantity_contract:'final_saleout_and_native_transaction',allocation_live_validated:false};
@@ -242,7 +265,8 @@ export class CatalogService {
     const account=data.accounts?.[wh];
     if(!account||data.rebindRequired?.[wh])throw new CatalogError('ACCOUNT_UNVERIFIED','请先核验对应仓专用账号');
     validateIdentity(account);
-    const active={id:crypto.randomUUID(),kind:'order',owner:c.lease_id,controller:new AbortController(),
+    const active={id:crypto.randomUUID(),kind:'order',owner:c.lease_id,scoped:!!c.scoped,
+      warehouses:[wh],controller:new AbortController(),
       phase:{phase:'ORDER',message:'聚水潭订单操作',warehouse:wh,at:now()}};
     this.ordersActive=active;
     let page;

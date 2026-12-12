@@ -74,8 +74,49 @@ def start_smoke(app,win,args):
                     answers.stop();confirmed.append(box.text());box.grab().save(str(out/'01-明确重建范围.png'))
                     box.button(QMessageBox.StandardButton.Yes).click()
             answers.timeout.connect(answer);answers.start()
-            try:dialog.rebuild_btn.click()
-            finally:answers.stop()
+            # Keep the normal scheduler on for the rebuild. A second handle
+            # legitimately owning the queue DB must not require a manual retry.
+            import sqlite3
+            from contextlib import closing
+            original_recover = manager.store.recover
+            busy_checks = []
+            def contend_once(*args, **kwargs):
+                if busy_checks:
+                    return original_recover(*args, **kwargs)
+                with closing(sqlite3.connect(manager.store.path, timeout=2)) as other:
+                    other.execute('BEGIN IMMEDIATE')
+                    try:
+                        return original_recover(*args, **kwargs)
+                    except sqlite3.OperationalError as exc:
+                        busy_checks.append({'at': time.monotonic(), 'code': exc.sqlite_errorname})
+                        raise
+                    finally:
+                        other.rollback()
+            conflict = patch.object(manager.store, 'recover', contend_once)
+            if not unknown:
+                conflict.start()
+            try:
+                dialog.rebuild_btn.click()
+                if not unknown:
+                    new_id = dialog.id
+                    assert new_id != job['id']
+                    manager.timer.start()
+                    wait(lambda: manager.busy and not manager.queue_reader)
+                    assert busy_checks and busy_checks[0]['code'] in ('SQLITE_BUSY', 'SQLITE_LOCKED')
+                    assert manager.store.get(new_id)['state'] == 'QUEUED'
+                    assert not any(k in calls for k in ('purchase.rebuild','purchase.start','purchase.submit'))
+                    report['busy_recovery'] = {'task': new_id, 'attempts': busy_checks,
+                        'message': manager.message, 'automatic_poll_ms': manager.timer.interval()}
+                    dialog.grab().save(str(out/'01b-库占用等待自动复查.png'))
+                    wait(lambda: manager.worker is None and manager.store.get(new_id)['state']=='READY')
+                    report['busy_recovery']['seconds_to_ready'] = round(time.monotonic()-busy_checks[0]['at'],3)
+                    assert calls.count('purchase.rebuild') == 1 and 'purchase.submit' not in calls
+                    checks.append('实际写锁阻塞已入队预览，保持原任务编号，正常后台自动恢复一次，无手动重试或上传')
+            finally:
+                answers.stop()
+                if not unknown:
+                    manager.timer.stop()
+                    conflict.stop()
             assert confirmed and all(t in confirmed[0] for t in ('仅已证明未上传','继续核对原采购','新预览需另行确认上传',head['number']))
             if unknown:
                 assert dialog.id==job['id'] and manager.store.get(job['id'])==before
@@ -85,8 +126,7 @@ def start_smoke(app,win,args):
                 checks.append('提交结果未明时原任务逐字段不变，零重建、零提交，提示继续核对原采购')
                 report.update(passed=True,component_calls=calls)
                 return
-            new_id=dialog.id;assert new_id!=job['id']
-            wait(lambda:manager.worker is None and manager.store.get(new_id)['state']=='READY')
+            assert dialog.id==new_id and not manager.busy
             dialog.refresh();new=manager.store.get(new_id);assert len(new['items'])==1 and new['items'][0]['state']=='PREPARED'
             assert manager.store.get(job['id'])['items'][1]==untouched
             dialog.grab().save(str(out/'02-新预览就绪未上传.png'))

@@ -117,8 +117,12 @@ class Manager(QObject):
 
         def done(value):
             self.schedules,self.recent,job=value
-            self.queued_for_execution=False
-            self.catalog_owner.set_scheduled_queue(False)
+            # A serial workstation may defer start until the retained read
+            # finishes. Reserve the next turn even before the worker exists.
+            self.queued_for_execution=bool(self.owner and not self.closing and job
+                and job[0]=='restock' and not self.timed_active(timed,hub)
+                and getattr(self.catalog_owner.lease,'background_read',False))
+            self.catalog_owner.set_scheduled_queue(self.queued_for_execution)
             if self.closing or not self.owner:return
             if self.timed_active(timed,hub):
                 if retrying and job and not job[-1]:
@@ -222,6 +226,8 @@ class Manager(QObject):
     def prepare_close(self):
         was_closing=self.closing
         self.closing=True;self.timer.stop()
+        self.queued_for_execution=False
+        self.catalog_owner.set_scheduled_queue(False)
         if self.dialog and self.dialog.editor and self.dialog.editor.worker:
             self.dialog.editor.cancel.set();self.status.setText('等待定时安排保存结束后退出');QTimer.singleShot(500,self.host.close);return False
         if self.worker:

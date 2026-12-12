@@ -1,4 +1,5 @@
 """Existing application-owned browser leases, durable platform IDs, no UI controls."""
+from contextlib import nullcontext
 import time
 import uuid
 from pathlib import Path
@@ -37,8 +38,12 @@ class Platforms:
     def jst_client(self,warehouses=None,progress=None):
         checkpoint(self.cancel)
         if self.jst is None:
-            self.jst=(self.catalog_owner.acquire(warehouses)
-                      if warehouses else self.catalog_owner.acquire())
+            from catalog_sync_session import SessionOwner
+            if isinstance(self.catalog_owner, SessionOwner):
+                self.jst=self.catalog_owner.acquire_scheduled(warehouses, self.cancel, progress or (lambda _:None))
+            else:
+                self.jst=(self.catalog_owner.acquire(warehouses)
+                          if warehouses else self.catalog_owner.acquire())
             self.jst.start()
         return self.jst
 
@@ -202,19 +207,27 @@ class Platforms:
                     ids[wh]=uuid.uuid4().hex
                 operations.append((ids[wh],[{'warehouse':wh,'expected_catalog_digest':basis['catalog_digests'][wh]}]))
             repo.change(rid,epoch=runner.epoch,external=external)
-        for operation_id,items in operations:
-            try:
-                catalogs.update(self._catalog_batch(runner,operation_id,items,states,recover_only))
-            except Cancelled:
-                raise
-            except Exception as error:
-                for item in items:
-                    wh=item['warehouse']
-                    states[wh]=str(error)
-                    if temporary(error):self.catalog_waits[wh]=str(error)
-                runner.update('更新仓商品资料','、'.join(i['warehouse'] for i in items)+' · '+str(error))
-            finally:
-                self.release_jst(runner.progress if hasattr(runner,'progress') else lambda _:None)
+        from catalog_sync_session import SessionOwner
+        priority=(self.catalog_owner.scheduled_catalog_priority()
+                  if operations and isinstance(self.catalog_owner,SessionOwner) else nullcontext(frozenset()))
+        with priority as occupied:
+            # Each operation has its original persistent ID. Only the order
+            # of independent warehouse refreshes may move, never allocation.
+            if occupied:
+                operations.sort(key=lambda op:any(i['warehouse'] in occupied for i in op[1]))
+            for operation_id,items in operations:
+                try:
+                    catalogs.update(self._catalog_batch(runner,operation_id,items,states,recover_only))
+                except Cancelled:
+                    raise
+                except Exception as error:
+                    for item in items:
+                        wh=item['warehouse']
+                        states[wh]=str(error)
+                        if temporary(error):self.catalog_waits[wh]=str(error)
+                    runner.update('更新仓商品资料','、'.join(i['warehouse'] for i in items)+' · '+str(error))
+                finally:
+                    self.release_jst(runner.progress if hasattr(runner,'progress') else lambda _:None)
         repo.change(rid,epoch=runner.epoch,warehouses=states)
         return catalogs
 

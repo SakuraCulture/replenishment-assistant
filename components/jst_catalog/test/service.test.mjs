@@ -288,6 +288,53 @@ test('separate verified warehouse scopes can overlap and only release their own 
   const b=await finish(s,two.batch_id);await finish(s,one.batch_id);
   assert.equal(b.items[0].stage,'READY_TO_ADOPT');assert.deepEqual(counts.exports,[hb]);
 });
+test('a retained original does not hold the other independent catalog slot',async t=>{
+  const {service:s,counts}=await fixture(t),[sd,hb]=warehouses;
+  const scoped=(w,lease_id)=>({scoped:true,scope:[w],lease_id});
+  const read={...scoped(sd,'sd-reader'),action:'order.payment_detail',retained_only:true,spec:{warehouse:sd}};
+  const waiting=Promise.withResolvers(),entered=Promise.withResolvers();
+  s.orders.run=async (action,input,a,signal)=>{
+    assert.equal(action,'payment_detail');assert.equal(a.warehouse,sd);
+    entered.resolve(signal);await waiting.promise;return {online:'original-1'};
+  };
+  assert.equal((await s.command({action:'capabilities'})).background_payment_slot,true);
+  await assert.rejects(s.command({...read,scope:[hb]}),{code:'SESSION_CONFLICT'});
+  await assert.rejects(s.command({...read,action:'order.import'}),{code:'SESSION_CONFLICT'});
+  await assert.rejects(s.command({...read,action:'session.reset',warehouse:hb}),{code:'SESSION_CONFLICT'});
+  const original=s.command(read);
+  const timer=setTimeout(()=>waiting.resolve(),4000);
+  try{
+    const signal=await entered.promise;
+    await assert.rejects(s.command({...request('same_sd_1',[sd]),...scoped(sd,'scheduled-sd')}),{code:'BUSY'});
+    await assert.rejects(s.command({...scoped(sd,'reset-sd'),action:'session.reset',warehouse:sd}),{code:'BUSY'});
+    await assert.rejects(s.command({...read,...scoped(hb,'hb-reader'),spec:{warehouse:hb}}),{code:'BUSY'});
+    await s.store.write(d=>{d.accounts[hb].binding.userDataRoot=d.accounts[sd].binding.userDataRoot;});
+    await assert.rejects(s.command({...request('shared_hb_1',[hb]),...scoped(hb,'hb')}),{code:'ACCOUNT_ISOLATION'});
+    await s.store.write(d=>{d.accounts[hb].binding.userDataRoot+='-independent';});
+    const selected=await s.command({...request('independent_hb_1',[hb]),...scoped(hb,'hb')});
+    await finish(s,selected.batch_id);
+    assert.deepEqual(counts.exports,[hb]);
+    assert.deepEqual(await s.command({action:'session.release',...scoped(hb,'hb')}),{idle:true});
+    assert.equal(signal.aborted,false);assert.equal(s.ordersActive.owner,'sd-reader');
+  }finally{
+    clearTimeout(timer);waiting.resolve();
+  }
+  assert.deepEqual(await original,{online:'original-1'});
+  const second=await s.command({...request('same_sd_1',[sd]),...scoped(sd,'scheduled-sd')});
+  await finish(s,second.batch_id);assert.deepEqual(counts.exports,[hb,sd]);
+});
+
+test('a retained read must not share an active catalog warehouse',async t=>{
+  const {service:s}=await fixture(t),[sd,hb]=warehouses;
+  const batch=await s.command({...request('sd_first_1',[sd]),scoped:true,scope:[sd],lease_id:'scheduled-sd'});
+  const read={scoped:true,scope:[sd],lease_id:'late-reader',action:'order.payment_detail',spec:{warehouse:sd}};
+  s.orders.run=async (action,input,a)=>({wh:a.warehouse});
+  await assert.rejects(s.command(read),{code:'BUSY'});
+  assert.deepEqual(await s.command({...read,scope:[hb],spec:{warehouse:hb}}),{wh:hb});
+  assert.ok(s.status(batch.batch_id).running);
+  await finish(s,batch.batch_id);
+});
+
 test('login required only pauses one account; resume does not export successful account again',async t=>{
   const {service:s,counts,failure}=await fixture(t);failure['山东仓']='login';const {batch_id}=await s.command(request());let b=await finish(s,batch_id);
   assert.equal(b.items[0].connection_state,'LOGIN_REQUIRED');assert.equal(b.items[1].stage,'READY_TO_ADOPT');

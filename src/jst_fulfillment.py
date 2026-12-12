@@ -479,6 +479,18 @@ def run_order_actions(path, keys, owner, action, approved=None, progress=lambda 
                                  prepare_payment=pull_order_payment, queued=queued)
 
 
+def _background_lease(path, online, owner, order_details):
+    # Only the retained payment read is scoped. Historical exports and older
+    # components keep their exclusive lease. Re-read the exact source at use.
+    caps = getattr(owner, 'capabilities', None)
+    if order_details and path and isinstance(caps, dict) and caps.get('background_payment_slot'):
+        with closing(wr.read_connection(path, timeout=.15)) as db:
+            row = db.execute('SELECT warehouse FROM jst_auto_orders WHERE online=?', (online,)).fetchone()
+        if row and row[0] in ('山东仓', '河北仓'):
+            return owner.acquire_background(row[0])
+    return owner.acquire_background()
+
+
 def run_browser(path, keys, owner, progress=lambda _: None, cancel=None, *, retained_only=False, order_details=False,
                 round_deadline=None, queued=False):
     from catalog_sync_client import ComponentError
@@ -490,7 +502,7 @@ def run_browser(path, keys, owner, progress=lambda _: None, cancel=None, *, reta
         results = []
         for online in dict.fromkeys(keys):
             checkpoint(cancel)
-            lease = owner.acquire_background()
+            lease = _background_lease(path, online, owner, order_details)
             if lease is None:
                 with performance_log.begin('jst_fulfillment.background_yield'):
                     progress('后台原单回查已让位，剩余原单留待下次空闲时查询')

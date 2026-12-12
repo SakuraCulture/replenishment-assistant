@@ -1,4 +1,5 @@
 """Shared JST transport with exclusive maintenance and scoped collection leases."""
+from contextlib import contextmanager
 import threading
 import time
 import uuid
@@ -46,12 +47,42 @@ class SessionOwner:
             self.leases[lease.id] = lease
             return lease
 
-    def acquire_background(self):
-        """Reserve one original-order read atomically with the scheduled wait queue."""
+    def acquire_background(self, warehouse=None):
+        """A background reader can begin only in an otherwise idle session."""
         with self.lock:
             if self.scheduled_waiters or self.scheduled_queued or self.leases or self.waiters:
                 return None
-            return self.acquire()
+            scoped = (warehouse in ('山东仓', '河北仓') and self.capabilities.get('warehouse_slots')
+                      and self.capabilities.get('background_payment_slot'))
+            lease = self.acquire([warehouse] if scoped else None)
+            lease.background_read = True
+            return lease
+
+    @contextmanager
+    def scheduled_catalog_priority(self):
+        # One continuous reservation across both refreshes. Never leave a gap
+        # for the next low-priority order while switching warehouses.
+        with self.lock:
+            self.scheduled_waiters += 1
+            occupied = frozenset(w for lease in self.leases.values()
+                                 if lease.background_read for w in lease.scope)
+        try:
+            yield occupied
+        finally:
+            with self.lock:
+                self.scheduled_waiters -= 1
+                self._notify_idle()
+
+    def acquire_scheduled(self, warehouses, cancel, progress):
+        # Foreground work and resource pressure keep their normal defer policy.
+        # Only the low-priority reader must hand over its slot after this order.
+        with self.lock:
+            try:
+                return self.acquire(warehouses)
+            except ComponentError as error:
+                if error.code != 'BUSY' or not any(x.background_read for x in self.leases.values()):
+                    raise
+        return self.acquire_wait(warehouses or (), cancel, progress, scheduled=True)
 
     @property
     def scheduled_waiting(self):
@@ -148,6 +179,7 @@ class SessionOwner:
 
 class SessionLease:
     def __init__(self, owner, scope):
+        self.background_read = False
         self.owner, self.scope, self.id = owner, scope, uuid.uuid4().hex
         self.started = self.released = self.closing = False
 
