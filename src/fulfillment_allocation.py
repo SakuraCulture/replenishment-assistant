@@ -344,10 +344,11 @@ class AllocationLayout:
                   f'{rate:.1%}' if rate is not None else '—')
         self.cards.set(dict(zip(CAPTIONS, values)))
         quantities = metric['quantities']
-        if quantities:
-            need, actual = quantities
-            self.cards.setToolTip(f"按日期或实际批次汇总。运营需求 {quantity(need)}，实配 {quantity(actual)}，"
-                                  f"待核 {metric['unknown']} 款。金额满足率按已计价范围计算。")
+        need, actual = quantities or (None, None)
+        pending = (f"待核需求 {quantity(metric['pending_demand'])} 件（{metric['quantity_missing']} 行）。"
+                   if metric.get('quantity_missing') else '')
+        self.cards.setToolTip(f"按日期或实际批次汇总。已核运营需求 {quantity(need)}，实配 {quantity(actual)}。"
+                              f"{pending}金额待核 {metric['unknown']} 款。金额满足率按已计价范围计算。")
         self.remember()
 
     def show_empty(self, title, description=''):

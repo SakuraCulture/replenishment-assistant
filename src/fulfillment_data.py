@@ -238,7 +238,7 @@ def display_group(row, stage, group, today=None):
                 else row['status'] == '已结束' and bool(row.get('health', {}).get(stage)))
     if group == 'pending':
         if stage == 'payment':
-            return following in ('payment', 'jst_payment', 'jst_generate') or needs_recheck(row, stage)
+            return following in ('payment', 'jst_payment') or needs_recheck(row, stage)
         if stage == 'receipt':
             return following == 'receipt' or tracking.get('receipt_partial') or needs_recheck(row, stage)
         return following == stage or needs_recheck(row, stage)

@@ -27,6 +27,9 @@ def yield_startup(host, kind, *, progress=lambda _: None, cancel=None):
 def error_result(error):
     code = error.get('code', '') if isinstance(error, dict) else getattr(error, 'code', '')
     message = error.get('message', '') if isinstance(error, dict) else str(error)
+    if code == 'WAIT_BROWSER_SETUP':
+        return result('CONFIG_REQUIRED', '请在原来登录翱象的 Edge 打开 edge://inspect/#remote-debugging，'
+                      '允许当前实例连接后点“重新检查”。无需重绑门店。', code)
     if code in {'LOGIN_REQUIRED', 'LOGIN_TIMEOUT', 'NOT_LOGGED_IN', 'WAIT_LOGIN'}:
         return result('LOGIN_REQUIRED', '请在对应浏览器完成登录；程序会自动复核。' + message, code)
     if code == 'WRONG_ACCOUNT':
@@ -36,6 +39,20 @@ def error_result(error):
     if code in {'NOT_CONFIGURED', 'SETUP_REQUIRED', 'MACHINE_REBIND_REQUIRED', 'COMPANY_REQUIRED', REBIND_REQUIRED}:
         return result('CONFIG_REQUIRED', message, code)
     return result('FAILED', message or '连接检查未完成，请查看详情后重试。', code)
+
+
+def ax_health(previous, data, client):
+    """An indeterminate heartbeat cannot mask an actionable login failure."""
+    if data.get('login_error'):
+        value = error_result(data['login_error'])
+    elif data.get('login_state') == 'VERIFIED' and data.get('state') == 'CONNECTED':
+        value = result('READY','当前共享连接的商家身份已核验。')
+    elif (previous and previous.get('client') is client
+          and previous.get('state') in ('FAILED','CONFIG_REQUIRED','LOGIN_REQUIRED','WRONG_ACCOUNT','CHECKING')):
+        return previous
+    else:
+        value = result('WAITING','当前连接尚未完成身份核验，请点“重新检查”核实登录。')
+    return {**value,'client':client}
 
 
 def check_ax(client, cancel, report):

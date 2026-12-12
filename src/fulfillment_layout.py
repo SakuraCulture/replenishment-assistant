@@ -624,9 +624,11 @@ class OrderLayout:
                                         or not checked and self.head and self.next_applies(self.head)))
         elif page.stage == 'operations':
             adopt = self.buttons['采用回传并运营签发']
-            available = ready and bool(checked) and all(h.get('health', {}).get('return') for h in checked)
+            valid_returns = sum(bool(h.get('health', {}).get('return')) for h in checked)
+            available = ready and valid_returns > 0
             adopt.setEnabled(available)
-            adopt.setToolTip('按已勾选仓单采用有效回传。回传待核时可先查看原回传或导入运营文件。')
+            adopt.setText(f'采用回传并运营签发 {valid_returns} 张' if checked else '采用回传并运营签发')
+            adopt.setToolTip(f'已勾选 {len(checked)} 张，有效回传 {valid_returns} 张。未回传或版本变化的单独列出，确认后只保存可办理的仓单。')
             exact = checked[0] if len(checked) == 1 else self.head if not checked else None
             self.adjust_operations.setEnabled(ready and bool(exact and
                 (exact.get('health', {}).get('return') or exact.get('present', {}).get('operations'))))

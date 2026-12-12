@@ -86,6 +86,11 @@ class Board(QFrame):
         title.addWidget(self.search, 2)
         title.addWidget(button('刷新待办', refresh))
         box.addLayout(title)
+        guide = label('日常补货   准备数据 → 计算与签发 → 门店回传 → 运营签发 → 库存分配 → 聚水潭下单 → 付款核对 → 翱象采购 → 收货核对', 'consoleNote')
+        guide.setObjectName('dailyFlowGuide')
+        guide.setWordWrap(True)
+        guide.setAccessibleName(guide.text())
+        box.addWidget(guide)
         group = QButtonGroup(self)
         self.filters = {}
         for name in CATEGORIES:

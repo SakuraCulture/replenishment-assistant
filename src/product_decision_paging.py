@@ -1,5 +1,5 @@
 """Expose one page of the filtered rows through Qt's native table mapping."""
-from PySide6.QtCore import QSortFilterProxyModel, Qt, Signal
+from PySide6.QtCore import QSortFilterProxyModel, Qt, Signal, QTimer
 
 
 class ProductPage(QSortFilterProxyModel):
@@ -13,6 +13,10 @@ class ProductPage(QSortFilterProxyModel):
         self.sort_enabled = False
         self.setDynamicSortFilter(False)
         self.setSourceModel(source)
+        self._sorted = None
+        for signal in (source.dataChanged, source.modelReset, source.rowsInserted, source.rowsRemoved,
+                       source.layoutChanged):
+            signal.connect(self._forget_sort)
 
     @property
     def pages(self):
@@ -30,7 +34,16 @@ class ProductPage(QSortFilterProxyModel):
     def filterAcceptsRow(self, row, parent):
         return not parent.isValid() and self.first <= row < self.limit
 
+    def _forget_sort(self, *_):
+        self._sorted = None
+
     def sort(self, column, order=Qt.SortOrder.AscendingOrder):
-        if self.sort_enabled:
-            self.sourceModel().sort(column, order)
-            self.show_page()
+        # QTableView may invoke sort via both the header signal and sortByColumn.
+        # Only coalesce identical callbacks in this event-loop turn. A quantity
+        # edit, filter, reset or a later user click must sort the current values.
+        if not self.sort_enabled or (self._sorted == (column, order) and not self.page):
+            return
+        self.sourceModel().sort(column, order)
+        self.show_page()
+        self._sorted = (column, order)
+        QTimer.singleShot(0, self, self._forget_sort)

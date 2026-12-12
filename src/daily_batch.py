@@ -9,7 +9,7 @@ from jst_task_store import latest_statuses
 from lifecycle_rules import JST_ORDER
 from runtime_support import checkpoint
 from query_scope import oid_batches
-from order_keys import execution_reference
+from order_keys import execution_reference, selected_reference
 
 STATUSES=('待回传','待运营签发','待分配','分配待核','待下单','原执行待核','待付款','待收货','已结束')
 PURCHASE_BUILD='待建采购'
@@ -148,7 +148,7 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
     refs = {tuple(ref) for ref in request['scope_refs']} if request.get('scope_refs') is not None else None
     def in_scope(r):
         return (chosen is None or (r['oid'],r['warehouse']) in chosen) and (
-            refs is None or execution_reference(r) in refs)
+            selected_reference(r, refs))
     def in_stage(r, kind=kind):
         if not view:return True
         if view=='jst':
@@ -157,7 +157,17 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
             if kind=='已生成未锁':return bool(r['gid']) and not r['locked']
             if kind=='已锁':return r['locked']
             return bool(r['gid']) or r['next'] in ('jst_generate','payment')
+        # The full operations list allows mixed reviews. The pending tab and
+        # the actual signing guard still require a complete effective return.
+        if (view=='operations' and kind=='本环节全部' and request.get('_fulfillment')
+                and r.get('flow_version')==2 and r.get('kind','normal_model')=='normal_model'
+                and r['next']=='return'):
+            return True
         if view=='payment' and kind in PURCHASE_STATUSES:return r['status']==kind
+        if view=='payment' and kind=='本环节全部' and r['next']=='jst_generate':
+            # Keep manual facts and generation filters accessible without
+            # advertising these as waiting for a payment confirmation.
+            return True
         if view=='payment':
             awaiting_receipt=r['next']=='receipt' and r.get('platform_tracking',{}).get('linked_purchase')
             pending=r['next'] in ('payment','jst_payment') or purchase_filter and r['next']=='jst_generate' or bool(r.get('cancelled_payment_hold') and not awaiting_receipt)
@@ -199,7 +209,8 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
                     payment['cancellation_review'] = r['cancellation_review']
                 eligible.append({**r, 'preview_payment': payment})
         matched = eligible
-    presentation = {}
+    presentation = {'matched_keys': [(r['oid'], r['warehouse']) for r in matched],
+                    'selection_refs': [execution_reference(r) for r in matched]}
     extra_group = request.get('fulfillment_group')
     if request.get('_fulfillment'):
         from fulfillment_data import display_group, fulfillment_summary, navigation_counts, scoped_value, sort_orders
@@ -216,7 +227,7 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
                         'selection_refs': [execution_reference(r) for r in matched]}
         if request.get('initial_scope_refs') is not None:
             initial = {tuple(ref) for ref in request['initial_scope_refs']}
-            presentation['initial_heads'] = [r for r in matched if execution_reference(r) in initial
+            presentation['initial_heads'] = [r for r in matched if selected_reference(r, initial)
                                              and display_group(r, display_view, 'pending', business_today)]
     explanation={}
     if request.get('explain_filters'):

@@ -259,6 +259,9 @@ def prepare(path, scanned, bindings, progress=lambda _: None, cancel=None, *, st
             # Always recheck each source when freezing its plan. The immutable
             # binding cache above never replaces this or commit's fresh CAS.
             purchases.validate_head(db,h)
+            if stage in ('return', 'operations'):
+                from order_keys import validate_demand_basis
+                validate_demand_basis(db, h)
             match_payment_rows(path,h,group['rows'])
             if len({(r['document_number'], r['document_date']) for r in group['rows']}) != 1: raise ValueError('一张仓单同一环节须提供一份完整单据；不同单号/日期不能自动拼成整单')
             conflicts = duplicate_rows.find(group['rows'])

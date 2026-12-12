@@ -88,9 +88,9 @@ class Query:
                     self.projection = (scope, version, projection)
         checkpoint(cancel)
         chosen = request.get('_fulfillment_chosen')
-        if chosen and not metrics['reused'] and result.get('purchase_scope') is None:
+        if chosen and not metrics['reused']:
             from contextlib import closing
-            from order_keys import warehouse_revision
+            from order_keys import warehouse_revision, validate_demand_basis
             from warehouse_execution import validate
             invalid = []
             with closing(wr.read_connection(self.path)) as db:
@@ -98,6 +98,7 @@ class Query:
                     checkpoint(cancel)
                     try:
                         validate(db, head)
+                        validate_demand_basis(db, head)
                     except ValueError:
                         invalid.append(warehouse_revision(head))
             result = {**result, 'invalid_selection': invalid}

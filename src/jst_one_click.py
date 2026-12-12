@@ -72,6 +72,8 @@ def _configuration(db, head, cancel):
 
 def _prepare_entry(path, db, head, pending, cancel):
     purchases.validate_head(db, head)
+    from order_keys import validate_demand_basis
+    validate_demand_basis(db, head)
     original = tasks.read_warehouse_order(db, head)
     if original and original['stage'] == 'CANCELLED':
         raise automatic.Check('原单已取消，请先使用「核对取消并重做」')

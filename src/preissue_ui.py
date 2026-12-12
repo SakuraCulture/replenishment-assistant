@@ -263,6 +263,12 @@ class FinalModel(QAbstractTableModel):
             return choice.amount - automatic_amount if automatic_amount is not None else None
         return None
 
+    def sort_value(self, i, column):
+        value = self.column_value(i, column)
+        if column in (15, 21) and value == insights.NO_SALES:
+            return None
+        return float(value) if isinstance(value, Decimal) else value
+
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
             return None
@@ -297,11 +303,9 @@ class FinalModel(QAbstractTableModel):
             return QColor('#E8F4EF')
         if role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.EditRole, Qt.ItemDataRole.UserRole):
             return None
-        value = self.column_value(i, column)
         if role == Qt.ItemDataRole.UserRole:
-            if column in (15, 21) and value == insights.NO_SALES:
-                return None
-            return float(value) if isinstance(value, Decimal) else value
+            return self.sort_value(i, column)
+        value = self.column_value(i, column)
         if role == Qt.ItemDataRole.EditRole:
             return value
         if column in (10, 27) and value:
@@ -415,8 +419,7 @@ class FinalFilter(QSortFilterProxyModel):
         model=self.sourceModel()
         self._keys=None
         if model and self.rowCount()>1000 and column>0:
-            values=[model.data(model.index(i,column),Qt.ItemDataRole.UserRole)
-                    for i in range(model.rowCount())]
+            values=[model.sort_value(i,column) for i in range(model.rowCount())]
             if (all(type(x) in (float,int) for x in values)
                     or all(isinstance(x,str) for x in values)):
                 self._keys=values

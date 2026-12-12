@@ -206,6 +206,8 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
                 parent_number=h.get('parent_number',h['number'])
                 record = {**h, 'warehouse': wh, 'name': part['name'], 'number': ao.number(parent_number, wh), 'parent_number': parent_number, 'current_revision': h.get('current_revision',h['revision']), 'visibility_token': vis.get('token', 0), 'present': present, 'status': status, 'next': next_stage, 'old_revision': old, 'legacy_return': bool(legacy), 'legacy_incomplete': bool(legacy and not legacy['complete']), 'wait_days': max(0, (date.fromisoformat(wr.today()) - date.fromisoformat(h['saved'][:10])).days)}
                 record.update(note=note,health=health,flow_version=2 if required else 1,shipment=shipment)
+                from order_keys import demand_basis
+                record['demand_basis'] = demand_basis(summaries.get('return'), summaries.get('operations'))
                 if retained:
                     record.update(retained_receipt=reference,note=receipt_history.note(reference))
                 if fulfilment:

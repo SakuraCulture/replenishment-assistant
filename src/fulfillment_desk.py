@@ -11,6 +11,15 @@ from ui_controls import button
 
 
 STAGES = tuple(TITLES)
+GUIDANCE = {
+    None: '按门店或单号找仓单，查看当前环节。勾选后按下一步办理，筛选外的单不会一起执行。',
+    'return': '收到门店完整回传后导入并核对。空白和缺行按不要货处理，未收到整单继续等待。',
+    'operations': '勾选有回传的仓单，采用回传或调整运营需求。确认签发后准备库存分配。',
+    'jst': '勾选仓单 → 预览并确认分配 → 核对聚水潭下单。已有线上号先核对原单，避免重复导入。',
+    'payment': '先核对实际付款凭据，再确认翱象采购预览。已有采购任务请查原任务，勿重复上传。',
+    'receipt': '按最终关联的翱象采购单核对实收。未到货继续等待，分次到货沿用同一采购单。',
+    'history': '核对结束原因和历史单据。无可供的日常仓单保留缺口，下轮按新资料重新计算。',
+}
 
 
 class FulfillmentDesk(QWidget):
@@ -39,6 +48,11 @@ class FulfillmentDesk(QWidget):
             control.setObjectName('fulfillmentStep')
             self.nav[key] = control
         layout.addWidget(ResponsiveGrid(list(self.nav.values()), 7, 87, spacing=3))
+        from ui_controls import label
+        self.guidance = label('', 'consoleNote')
+        self.guidance.setObjectName('dailyStageGuide')
+        self.guidance.setWordWrap(True)
+        layout.addWidget(self.guidance)
         self.stack = WorkspaceStack()
         layout.addWidget(self.stack, 1)
         self.get_page(None)
@@ -81,13 +95,16 @@ class FulfillmentDesk(QWidget):
 
     def mark_stage(self, stage):
         self.stage = stage
+        text = TITLES[stage] + '  ·  ' + GUIDANCE[stage]
+        self.guidance.setText(text)
+        self.guidance.setAccessibleName(text)
         for key, control in self.nav.items():
             control.setProperty('current', key == stage)
             control.style().unpolish(control)
             control.style().polish(control)
 
     def update_nav_counts(self, counts):
-        for key in ('return', 'operations', 'payment', 'receipt'):
+        for key in ('return', 'operations', 'jst', 'payment', 'receipt'):
             self.nav[key].setText(f"{TITLES[key]}  {counts.get(key, 0)}")
         self.update_history_count(counts.get('finished',0))
         for key in ('return','operations','payment','receipt'):

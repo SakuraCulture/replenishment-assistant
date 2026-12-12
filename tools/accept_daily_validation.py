@@ -1,0 +1,196 @@
+"""Create only private test directories. Never run the application on the supplied database."""
+import sys
+import os
+from pathlib import Path
+from contextlib import closing
+import platform
+import json
+import time
+import sqlite3
+import hashlib
+import copy
+import subprocess
+import shutil
+
+repo = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(repo/f) for f in ('src','tests','tools','.')]
+
+
+def digest(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f,'sha256').hexdigest()
+
+
+def write(path, value):
+    path.write_text(json.dumps(value,ensure_ascii=False,indent=2,default=str),'utf8')
+
+
+def prepare(folder, case, base=None):
+    import test_lifecycle
+    import normal_orders as no
+    import work_repository as wr
+    import order_lifecycle as lc
+    import operations_flow as ops
+    path = folder/'settings/workbench.sqlite3'
+    info = dict(case=case, isolated=True, synthetic=base is None, live_platform=False, day=wr.today())
+    callbacks = {}
+    if base is not None:
+        assert case=='census' and not path.exists() and not Path(str(base)+'-wal').exists()
+        info.update(day='2026-12-12', snapshot_sha256=digest(base))
+        shutil.copyfile(base,path)
+        assert digest(path)==info['snapshot_sha256']
+        return info, callbacks
+    if case=='actions':
+        from test_order_redo_p1 import Dual
+        c=Dual(folder,operations=True)
+        info['gids']=c.begin()
+        info['heads']=c.heads
+        return info, callbacks
+    if case=='parallel':
+        from test_order_redo_p1 import Dual,signing_fixture
+        import normal_delivery
+        c=Dual(folder,operations=True)
+        gids=c.begin()
+        info['online']=c.order('河北仓',gids['河北仓'],disconnect=True)
+        info['heads']=c.heads
+        payload=signing_fixture([('U',('山东仓',),12)],count=125)
+        payload['lifecycle_flow']=2
+        for r in payload['results']['U']['rows']:
+            r['_meta']['export_status']='正常'
+        job=normal_delivery.job_head(c.work,payload['day'])
+        c.repo.confirm(payload,['U'],job['revision'] if job else None,{'U':None},
+                       headers_only=True,warehouses={'U':['山东仓']})
+        f=test_lifecycle.LifecycleTests()
+        f.setUp()
+        f.path=path
+        f.root=folder
+        f.h=next(h for h in lc.current_targets(path) if h['store']=='U')
+        def correct(qty):
+            f.save('return',[{'门店编码':'U','供货仓':'山东仓','商品编码':'00000','门店确认数量':qty}])
+            ops.adopt(path,[f.h])
+        correct(12)
+        callbacks['并行同单更正']=lambda:correct(9)
+        f.tearDown()
+        return info,callbacks
+    if case=='redo':
+        import test_jst as t
+        import jst_batches as batch
+        import warehouse_catalog
+        c=t.Service()
+        c.setUp()
+        try:
+            heads=[c.h]+[c.second_store(f'U{n:02}',f'隔离门店{n}') for n in range(1,52)]
+            for part in (heads[:26],heads[26:]):
+                p=batch.preview_new(c.path,part,{'河北仓':t.catalog(stock=4000)},manual_order=True)
+                receipt=batch.execute(c.path,p)
+                assert len(receipt['generated'])==26 and not receipt['errors']
+            with closing(sqlite3.connect(c.path)) as src, closing(sqlite3.connect(path)) as db:
+                src.backup(db)
+            warehouse_catalog.Repository(path.parent).save(t.catalog(stock=7000))
+            info['heads']=[h['number'] for h in heads]
+            return info,callbacks
+        finally:
+            c.tearDown()
+    f = test_lifecycle.LifecycleTests()
+    f.setUp()
+    try:
+        with closing(sqlite3.connect(f.path)) as src,closing(sqlite3.connect(path)) as target:
+            src.backup(target)
+        f.path = path
+        f.root = folder
+        stores = ['T','U'] if case in ('stock','stale','missing') else ['T','U','V'] if case=='census' else ['T']+['T%02d'%n for n in range(1,27)]
+        with closing(sqlite3.connect(path)) as db,db:
+            ops.schema(db)
+            for store in stores:
+                oid = 'oid-'+store.lower() if store!='T' else f.h['oid']
+                if store!='T':
+                    p = copy.deepcopy(f.payload)
+                    p['result'].update(store=store, store_name='隔离门店'+store)
+                    d = no.fingerprint(p['result'])
+                    db.execute('INSERT INTO normal_orders VALUES(?,?,?,?,?,?)',
+                               (wr.today(),store,'normal_model',oid,f'BH-{store}-ZC',1))
+                    db.execute('INSERT INTO normal_revisions VALUES(?,?,?,?,?)',(oid,1,d,wr.now(),no.encode(p, db)))
+                db.execute('INSERT INTO lifecycle_routes VALUES(?,?,2)',(oid,1))
+
+        def receive(h, qty=100):
+            f.h=h
+            f.save('return',[{'门店编码':h['store'],'供货仓':h['warehouse'],'商品编码':next(iter(h['products'])),
+                              '门店确认数量':qty}])
+
+        heads=lc.current_targets(path)
+        if case=='census':
+            chosen = [h for h in heads if h['store']=='T']
+            for h in chosen:
+                receive(h)
+            ops.adopt(path,chosen)
+        elif case in ('stock','stale','missing'):
+            import warehouse_catalog
+            import test_jst as tj
+            ordered=sorted(heads,key=lambda h:(h['warehouse'],h['store']))
+            for h in ordered:
+                receive(h,8 if h['store']=='T' else 6)
+            ops.adopt(path,ordered)
+            for wh in ('河北仓','山东仓'):
+                data=tj.catalog(wh,stock=10)
+                if wh=='山东仓' and case!='missing':
+                    data['items']={'0002':{**data['items']['0001'],'商品编码':'0002'}}
+                    data['revision']=warehouse_catalog.revision(data['items'])
+                warehouse_catalog.Repository(path.parent).save(data)
+            if case=='stale':
+                first=next(h for h in heads if h['warehouse']=='河北仓' and h['store']=='T')
+                def correct():
+                    receive(first,6)
+                    ops.adopt(path,[first])
+                callbacks['前序改为6']=correct
+        elif case=='scope':
+            hb = [h for h in heads if h['warehouse']=='河北仓']
+            for h in hb[:26]:
+                receive(h)
+            info.update(stale=hb[25]['number'],missing=hb[26]['number'])
+            callbacks['上游更正'] = lambda:receive(hb[25],83)
+            callbacks['补回传'] = lambda:receive(hb[26],66)
+        else:
+            raise KeyError(case)
+        info['heads'] = [h['number'] for h in heads]
+        return info, callbacks
+    finally:
+        f.tearDown()
+
+
+def main():
+    entry, folder = (Path(p).resolve() for p in sys.argv[1:3])
+    case = sys.argv[3]
+    folder.mkdir(parents=True, exist_ok=False)
+    for k,d in dict(REPLENISHMENT_DATA_DIR='settings',LOCALAPPDATA='local',APPDATA='roaming',
+                    TEMP='temp',TMP='temp').items():
+        (folder/d).mkdir(exist_ok=True)
+        os.environ[k]=str(folder/d)
+    os.environ.update(PYTHONUTF8='1',PYTHONDONTWRITEBYTECODE='1')
+    info, callbacks = prepare(folder,case,Path(sys.argv[4]).resolve() if len(sys.argv)>4 else None)
+    write(folder/'validation.json',info)
+    args = ([sys.executable,'-B'] if entry.suffix=='.py' else [])+[str(entry),'--daily-validation-smoke',str(folder)]
+    record = dict(argv=args, windows=platform.platform(), started=time.time(), sha256=digest(entry))
+    with (folder/'windows.log').open('wb') as log:
+        process = subprocess.Popen(args,cwd=folder,stdout=log,stderr=log)
+        record['pid']=process.pid
+        write(folder/'entry.json',record)
+        while process.poll() is None:
+            for name in list(callbacks):
+                if (folder/(name+'.requested')).is_file():
+                    callbacks.pop(name)()
+                    (folder/(name+'.ready')).touch()
+            if time.time()-record['started']>200:
+                record['timeout']=True
+                process.terminate()
+                process.wait(timeout=15)
+            time.sleep(.08)
+    record.update(ended=time.time(), returncode=process.returncode)
+    write(folder/'entry.json',record)
+    result=folder/(case+'-result.json')
+    checks=json.loads(result.read_text('utf8')) if result.is_file() else {}
+    print(folder, process.returncode, checks.get('passed'), str(checks.get('error',''))[-990:])
+    sys.exit(process.returncode or (0 if checks.get('passed') else 1))
+
+
+if __name__=='__main__':
+    main()

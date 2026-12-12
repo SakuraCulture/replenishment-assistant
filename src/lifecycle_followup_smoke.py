@@ -104,7 +104,7 @@ def start_smoke(app,win,args):
                 (out/'expected-facts.json').write_text(json.dumps(facts()),'utf-8')
             else:
                 require(facts()==json.loads((out/'expected-facts.json').read_text('utf-8')),'退出重开后四环节事实及库存不变')
-                entries=jr.prepare_export_ids(path,fixture['gids'])['entries'];before=facts();plan=jp.prepare(path,entries)
+                entries=jr.export_plan(jr.read(path,out/'verify-filter.sqlite3',heads[0]['day']),[jr.key(h) for h in heads])['entries'];require({r['gid'] for r in entries}==set(fixture['gids']),'四张仓单的原生成号完全一致');before=facts();plan=jp.prepare(path,entries)
                 require(not any(r['changed'] for r in lc.commit(path,plan)) and facts()==before,'重开后自然转付款仍去重，不依赖旧进程证据')
                 purchase(heads[0],2)
             require(set(calls)<= {'configuration','purchase.list'},'离线传输未发起登录、模板导出、采购上传或平台查询')

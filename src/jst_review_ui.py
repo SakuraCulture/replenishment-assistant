@@ -58,7 +58,11 @@ class AllocationReview(QWidget):
         qty = review.quantities(all_entries)
         q = review.qty_text
         available = q(qty['available']) + ('（部分待核）' if qty['available'] is not None and qty['stock_partial'] else '')
-        self.supply.setText(f"确认需求 {q(qty['demand'])} · 可供 {available} · 预计分配 {q(qty['quantity'])} · 未满足 {q(qty['missing'])}")
+        pending = qty['pending']
+        suffix = f" · 待核需求 {q(qty['pending_demand'])} 件（{pending} 行）" if pending else ''
+        scope_note = '已核' if pending and qty['quantity'] is not None else ''
+        self.supply.setText(f"确认需求 {q(qty['demand'])} · 可供 {available} · {scope_note}预计分配 {q(qty['quantity'])}"
+                            f" · {scope_note}未满足 {q(qty['missing'])}{suffix}")
         reasons = qty['reasons']
         explanation = ' · '.join(f'{reason}（{count} 行）' for reason, count in reasons)
         short = ' · '.join(f'{reason}（{count} 行）' for reason, count in reasons[:2])
@@ -81,7 +85,7 @@ class AllocationReview(QWidget):
         wh=self.warehouse.currentText() if self.warehouse.currentIndex()>0 else '';kind=self.kind.currentText();terms=self.search.text().lower().split();rows=[]
         for h,r in self.entries:
             if wh and h['warehouse']!=wh:continue
-            q=review.number(r.get('quantity'));want=review.number(r.get('demand'));price=review.number(r.get('price'));amount=review.number(r.get('amount'))
+            q=review.verified_quantity(r);want=review.number(r.get('demand'));price=review.number(r.get('price'));amount=review.number(r.get('amount'))
             reduced=max(want-q,0) if want is not None and q is not None else None
             increased=max(q-want,0) if want is not None and q is not None else None
             unknown=any(x is None for x in (want,q,price,amount))
@@ -95,5 +99,5 @@ class AllocationReview(QWidget):
             cut=max(needed-amount,0) if needed is not None and amount is not None else None
             extra=max(amount-needed,0) if needed is not None and amount is not None else None
             fmt=lambda n:'待核' if n is None else review.money(n)
-            rows.append([h['warehouse'],h['number'],r['sku'],r.get('name'),r.get('demand'),r.get('quantity'),str(reduced) if reduced is not None else '待核',r.get('price') if price is not None else '待核',fmt(needed),fmt(amount),fmt(cut),r.get('reason'),r.get('step'),r.get('stock'),r.get('before'),r.get('after'),str(increased) if increased is not None else '待核',fmt(extra)])
+            rows.append([h['warehouse'],h['number'],r['sku'],r.get('name'),r.get('demand'),r.get('quantity') if q is not None else '待核',str(reduced) if reduced is not None else '待核',r.get('price') if price is not None else '待核',fmt(needed),fmt(amount),fmt(cut),r.get('reason'),r.get('step'),r.get('stock'),r.get('before'),r.get('after'),str(increased) if increased is not None else '待核',fmt(extra)])
         self.model.replace(rows);self.detail_note.setText(f'当前筛选 {len(rows)} 行；上方金额为本店全部仓单合计，筛选不改变分配和导出。')

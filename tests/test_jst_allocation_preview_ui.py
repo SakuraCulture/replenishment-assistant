@@ -64,9 +64,14 @@ class AllocationPreviewUI(unittest.TestCase):
         return {'batch': {'purpose': purpose, 'items': [item]}, 'stopped': False}
 
     def wait(self, condition):
+        # Match the application event loop. Repeated QTest.qWait calls can keep
+        # the GIL for every sqlite round-trip on the Windows worker.
+        from PySide6.QtCore import QEventLoop, QTimer
         deadline = monotonic() + 8
+        loop = QEventLoop()
         while not condition() and monotonic() < deadline:
-            QTest.qWait(10)
+            QTimer.singleShot(10, loop.quit)
+            loop.exec()
         self.assertTrue(condition())
 
     def preview_task(self):

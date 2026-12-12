@@ -103,4 +103,4 @@ def project(db, row, tokens, *, cache=None):
             else:
                 row.update(status='分配待核',next='jst_generate',note='请核对商品、库存资料或人工调整依据，未按无货结束')
             return
-    row.update(status='待分配',next='jst_generate',note='核对更正后的需求，重新分配' if gid else '需求已确认，请预览库存分配')
+    row.update(status='待分配',next='jst_generate',note='回传或签发依据已变化，核对原单后重新分配' if gid else '需求已确认，请预览库存分配')

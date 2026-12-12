@@ -27,6 +27,8 @@ def adopt_plan(path, heads, progress=lambda _:None, cancel=None):
             checkpoint(cancel);h=lc.full_head(path,head);k=identity(h)
             if k in seen:raise ValueError('同一仓单重复选择')
             seen.add(k);purchases.validate_head(db,h)
+            from order_keys import validate_demand_basis
+            validate_demand_basis(db, h)
             basis=lc.upstream(db,h,'operations')
             if not basis['ready']:raise ValueError(h['number']+'：回传尚未确认，请先完成回传；可留存运营文件待核')
             rows=returned_rows(db,h,basis)
@@ -38,6 +40,36 @@ def adopt_plan(path, heads, progress=lambda _:None, cancel=None):
             progress({'done':len(plans),'total':len(heads)})
     if not plans:raise ValueError('请勾选要采用的仓单')
     return {'plans':plans,'files':[]}
+
+
+def adoption_review(path, heads, progress=lambda _:None, cancel=None):
+    """Give an operator a per-warehouse preview. A commit still checks each plan."""
+    import work_repository as wr
+    from runtime_support import checkpoint
+    from order_keys import validate_demand_basis
+    import purchases
+    from contextlib import closing
+    seen, eligible, excluded = set(), [], []
+    with closing(purchases.connect(path)) as db:
+        db.execute('BEGIN')
+        for head in heads:
+            checkpoint(cancel)
+            key = (head['oid'],head['warehouse'])
+            if key in seen:
+                raise ValueError('同一仓单重复选择，请核对本次范围')
+            seen.add(key)
+            try:
+                purchases.validate_head(db, head)
+                validate_demand_basis(db, head)
+                if 'health' in head and not head['health'].get('return'):
+                    raise wr.Conflict('回传待核，请核对门店回传' if head.get('present',{}).get('return')
+                                      else '尚未收到门店回传，请等待完整回传')
+            except ValueError as exc:
+                excluded.append((head['number'], head.get('name') or head.get('store'), head['warehouse'], str(exc)))
+            else:
+                eligible.append(head)
+    value = adopt_plan(path,eligible,progress,cancel) if eligible else {'plans':[], 'files':[]}
+    return {**value, 'excluded_selection':excluded}
 
 
 def adopt(path,heads,progress=lambda _:None,cancel=None):

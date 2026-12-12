@@ -7,7 +7,7 @@ import sys
 from time import monotonic, time
 import traceback
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QEventLoop
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (QApplication, QPushButton, QDialog, QComboBox, QTableWidget,
                                QLineEdit, QCheckBox, QFileDialog, QMessageBox)
@@ -63,7 +63,9 @@ def start_smoke(app,win,args):
         while not test():
             if monotonic()>end:
                 raise TimeoutError(title+' '+win.status.text())
-            QTest.qWait(35)
+            loop = QEventLoop()
+            QTimer.singleShot(35, loop.quit)
+            loop.exec()
 
     def click(widget):
         assert widget.isEnabled() and widget.isVisible(),widget.text()

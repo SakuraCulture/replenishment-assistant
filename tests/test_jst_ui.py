@@ -26,7 +26,7 @@ class JstUI(unittest.TestCase):
         self.assertTrue({'进入回传处理','进入运营签发','进入付款核对','进入收货核对'}.isdisjoint(texts))
         self.assertNotIn('生成勾选聚水潭订单',texts);self.assertNotIn('确认勾选已下单并锁定',texts)
         self.assertNotIn('全部锁状态',[c.itemText(0) for c in w.findChildren(QComboBox)])
-        self.assertEqual(list(w.cards),['待回传','待运营签发','待付款','待收货','已结束'])
+        self.assertEqual(list(w.cards),['待回传','待运营签发','待分配','分配待核','待下单','原执行待核','待付款','待收货','已结束'])
         self.assertEqual(w.start.text(),w.end.text())
         w.query();request=self.reader_mock.call_args.args[0];self.assertEqual(request['kind'],'daily_batch');self.assertNotIn('lock',request)
     def test_progress_cards_route_selected_orders_or_overview_filters(self):
@@ -44,12 +44,17 @@ class JstUI(unittest.TestCase):
                     desk = self.win.fulfillment
                     desk.overview()
                     if selected:
+                        from order_keys import execution_reference
+                        w.matched_keys={(heads[0]['oid'],'山东仓')}
+                        w.selection_refs={execution_reference(heads[0])}
+                        w.table.setEnabled(True)
                         w.open_stage(stage)
                     else:
                         desk.nav[stage].click()
                     panel = desk.current
                     self.assertEqual(desk.stage, stage)
-                    self.assertEqual(panel.fixed_scope, selected or None)
+                    self.assertEqual(panel.fixed_scope, selected[:1] or None)
+                    self.assertEqual(len(w.checked),len(selected))
                     self.assertEqual((panel.start.text(), panel.end.text(), panel.search.text(), panel.warehouse_filter.currentText()),
                                      ('2026-11-11', '2026-11-17', '门店T', '山东仓'))
                     self.assertEqual(panel.checked, {})

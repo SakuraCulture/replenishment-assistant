@@ -204,9 +204,11 @@ class LifecycleWidget(QWidget):
         self.reader.request({**request, '_fulfillment_selection': True, '_reuse_tracking_query': True}, finished, failed)
 
     def action_heads(self):
-        if self.desk is None:
-            return list(self.checked.values())
-        return [h for h in self.checked.values() if (h['oid'],h['warehouse']) in self.matched_keys]
+        if not self.table.isEnabled():
+            return []
+        from order_keys import execution_reference
+        return [h for h in self.checked.values() if (h['oid'],h['warehouse']) in self.matched_keys
+                and execution_reference(h) in self.selection_refs]
 
     def input_scope(self):
         if self.checked:
@@ -415,8 +417,6 @@ class LifecycleWidget(QWidget):
         self.needs_query = False
         if not keep_page:
             self.page = 0
-            if self.desk is None:
-                self.checked.clear()
         self.purchase_scope = None
         self.purchase_count = 0
         self.excluded_records=[];self.excluded_btn.setText('查看未显示订单（0）');self.excluded_btn.setEnabled(False)
@@ -434,10 +434,10 @@ class LifecycleWidget(QWidget):
         request['_reuse_tracking_query'] = reuse
         if self.generation_filter is not None:
             request['jst_generation']=self.generation_filter.currentData()
+        if self.checked:
+            request['_fulfillment_chosen'] = list(self.checked.values())
         if self.desk is not None:
             request.update(self.current_filter())
-            if self.checked:
-                request['_fulfillment_chosen'] = list(self.checked.values())
             self.layout_bridge.select_all.setEnabled(False)
             self.layout_bridge.reading()
         self.reader.request(request,lambda data,r=request:self.query_ready(data,r),self.failed,self.progress)
@@ -451,40 +451,39 @@ class LifecycleWidget(QWidget):
     def ready(self,data):
         self.purchase_scope = data.get('purchase_scope')
         self.purchase_count = data['count'] if 'purchase_scope' in data else 0
-        invalid = []
+        invalid = [tuple(key) for key in data.get('invalid_selection', ())]
         if self.purchase_scope is not None:
             active = {service.key(h): h['preview_payment'] for h in self.purchase_scope}
-            invalid = [key for key, h in self.checked.items()
-                       if key not in active or active[key] != h.get('preview_payment')]
-        elif self.desk is not None:
-            invalid = [tuple(key) for key in data.get('invalid_selection', ())]
-        elif self.checked and not data.get('tracking_metrics', {}).get('reused'):
-            from contextlib import closing
-            import warehouse_execution
-            with closing(wr.read_connection(self.host.work_repository.path)) as db:
-                for key, h in self.checked.items():
-                    try:
-                        warehouse_execution.validate(db, h)
-                    except ValueError:
-                        invalid.append(key)
+            invalid.extend(key for key, h in self.checked.items()
+                           if key in active and active[key] != h.get('preview_payment'))
+        # A legacy stage handoff may only know the signing revision. Bind it to
+        # the matching snapshot on first read. Do not overwrite a stamped
+        # selection with a later return, operations decision or signing.
+        from order_keys import execution_reference
+        for row in data['records']:
+            key = service.key(row)
+            prior = self.checked.get(key)
+            if not prior:
+                continue
+            old = execution_reference(prior)
+            new = execution_reference(row)
+            if len(old) == 5 and old == new[:5]:
+                self.checked[key] = row
+            elif old != new or (self.stage=='payment' and prior.get('gid')!=row.get('gid')):
+                invalid.append(key)
+        invalid = list(dict.fromkeys(invalid))
         for key in invalid:self.checked.pop(key,None)
         self.records=data['records'];self.page=data['page'];self.count=data['count'];self.bar.hide();self.table.setEnabled(True)
+        self.matched_keys = {tuple(x) for x in data.get('matched_keys', ())}
+        self.selection_refs = {tuple(x) for x in data.get('selection_refs', ())}
         if self.desk is not None:
-            self.matched_keys = {tuple(x) for x in data.get('matched_keys', ())}
-            self.selection_refs = {tuple(x) for x in data.get('selection_refs', ())}
             if self.initial_selection:
                 self.checked = {service.key(h): h for h in data.get('initial_heads', ())}
                 self.initial_selection = False
         self.excluded_records=data.get('filter_explanation',{}).get('excluded',[])
-        generation_excluded={(h['oid'],h['warehouse']) for h in self.excluded_records if 'jst_generation' in h['reason_codes']}
-        removed=0
-        for key,head in list(self.checked.items()):
-            if (head['oid'],head['warehouse']) in generation_excluded:
-                del self.checked[key];removed+=1
         self.excluded_btn.setText(f'查看未显示订单（{len(self.excluded_records)}）');self.excluded_btn.setEnabled(bool(self.excluded_records))
         self.note.setText(f"日期/关键词范围 {data['scope']} 单 · 符合当前筛选 {data['count']} 单 · 本页显示 {len(self.records)} 单 · 第 {self.page+1}/{max(1,(data['count']+49)//50)} 页；每页50单。")
         if invalid:self.note.setText(self.note.text()+f'；已移除{len(invalid)}条失效勾选，请重新核对选择。')
-        if removed:self.note.setText(self.note.text()+f'；已取消 {removed} 张生成状态变化的仓单勾选。')
         self.empty_actions.setVisible(not data['count'])
         if not data['count']:
             from business_flow import empty_message
@@ -496,8 +495,8 @@ class LifecycleWidget(QWidget):
             b.setText(('付款 / 采购' if k=='待付款' else k)+'\n'+str(count))
         if self.desk is not None:
             self.layout_bridge.render(data)
-            if invalid or removed:
-                self.layout_bridge.show_message(f'已移除 {len(invalid) + removed} 张状态或版本变化的勾选仓单。')
+            if invalid:
+                self.layout_bridge.show_message(f'已移除 {len(invalid)} 张状态或版本变化的勾选仓单。')
             self.selection_label()
             return
         blocker=QSignalBlocker(self.table);self.table.setRowCount(len(self.records))
@@ -584,11 +583,11 @@ class LifecycleWidget(QWidget):
         else:self.checked.pop(service.key(h),None)
         self.selection_label()
     def selection_label(self):
+        count = len(self.action_heads())
         text = f'已勾选 {len(self.checked)} 单'
+        if count < len(self.checked):
+            text += f'（筛选外或依据已变 {len(self.checked)-count} 单，本次仅办 {count} 单）'
         if self.desk is not None and hasattr(self, 'layout_bridge'):
-            outside = sum((h['oid'], h['warehouse']) not in self.matched_keys for h in self.checked.values())
-            if outside:
-                text += f'（筛选外 {outside} 单）'
             self.layout_bridge.select_all.setEnabled(bool(self.matched_keys) and self.table.isEnabled())
             self.layout_bridge.selection_changed()
         self.selected_label.setText(text)
@@ -607,7 +606,7 @@ class LifecycleWidget(QWidget):
             QMessageBox.information(self, '请选择本批仓单',
                                     f'当前筛选有 {self.purchase_count} 单，每批最多 {MAX_ORDERS} 单。请缩小范围或逐页选择。')
             return
-        self.checked = {service.key(head): head for head in self.purchase_scope}
+        self.checked.update((service.key(head),head) for head in self.purchase_scope)
         blocker = QSignalBlocker(self.table)
         for i, head in enumerate(self.records):
             state = Qt.CheckState.Checked if service.key(head) in self.checked else Qt.CheckState.Unchecked
@@ -622,7 +621,13 @@ class LifecycleWidget(QWidget):
             self.checked.clear()
             self.initial_selection = False
             self.choice_epoch += 1
-        for i in range(self.table.rowCount()):self.table.item(i,0).setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+        with QSignalBlocker(self.table):
+            for i, head in enumerate(self.records):
+                if on:
+                    self.checked[service.key(head)] = head
+                self.table.item(i,0).setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+        if on:
+            self.choice_epoch += 1
         self.selection_label()
     def turn(self,n):self.page=max(0,self.page+n);self.query(keep_page=True,reuse=True)
     def all_pending(self):

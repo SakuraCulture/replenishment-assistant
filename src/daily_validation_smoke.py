@@ -1,0 +1,791 @@
+"""Windows acceptance. Drive normal widgets on a sealed test work directory."""
+from contextlib import closing
+from pathlib import Path
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+from time import monotonic, time
+import traceback
+
+from PySide6.QtCore import Qt, QEventLoop, QTimer
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import (QApplication, QDialog, QLabel, QMessageBox, QPushButton)
+
+
+class Session:
+    def __init__(self, app, win, folder):
+        self.app, self.win = app, win
+        self.root = folder.resolve()
+        self.path = Path(win.work_repository.path).resolve()
+        self.spec = json.loads((self.root/'validation.json').read_text('utf8'))
+        self.case = self.spec['case']
+        if (self.path.parent != self.root/'settings'
+                or any(Path(os.environ[k]).resolve() != self.root/sub for k, sub in
+                       [('REPLENISHMENT_DATA_DIR', 'settings'), ('LOCALAPPDATA', 'local'),
+                        ('APPDATA', 'roaming'), ('TEMP', 'temp')])
+                or self.spec.get('live_platform') is not False
+                or self.spec.get('isolated') is not True
+                or (self.case != 'census' and self.spec.get('synthetic') is not True)):
+            raise ValueError('仅支持隔离回归样本')
+        self.desk = win.fulfillment
+        self.report = dict(case=self.case, passed=False, frozen=bool(getattr(sys,'frozen',False)),
+                           title=win.windowTitle(), steps=[], screens=[], simulated_reads=[], live_platform=False)
+        if self.report['frozen']:
+            with open(sys.executable, 'rb') as f:
+                self.report['sha256'] = hashlib.file_digest(f,'sha256').hexdigest()
+
+    def save(self):
+        path = self.root/(self.case+'-result.json')
+        path.write_text(json.dumps(self.report, ensure_ascii=False, indent=2, default=str),'utf8')
+
+    def log(self, action, **values):
+        self.report['steps'].append(dict(t=time(), action=action, **values))
+        self.save()
+
+    def shot(self, name, target=None):
+        self.app.processEvents()
+        name = self.case+'-'+name+'.png'
+        if not (target or self.win).grab().save(str(self.root/name)):
+            raise IOError(name)
+        self.report['screens'].append(name)
+        self.save()
+
+    def tick(self, ms=35):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+
+    def until(self, fn, name='等待业务界面就绪', seconds=40):
+        deadline = monotonic()+seconds
+        while not fn():
+            if monotonic() > deadline:
+                active = self.app.activeModalWidget() or self.app.activeWindow() or self.win
+                raise TimeoutError((name, self.win.status.text(), active.windowTitle()))
+            self.tick()
+
+    def click(self, control):
+        assert control.isEnabled() and control.isVisible(), (control.text(),control.isVisible(),control.isEnabled())
+        start = monotonic()
+        QTest.mouseClick(control, Qt.MouseButton.LeftButton)
+        self.app.processEvents()
+        return round((monotonic()-start)*1000,1)
+
+    def button(self, target, text):
+        return next(b for b in target.findChildren(QPushButton) if b.text()==text and b.isVisible())
+
+    def settle(self):
+        page = self.desk.current
+        if self.desk.stage == 'jst':
+            self.until(lambda: page.data is not None and not page.reading, '库存分配')
+        else:
+            self.until(lambda: page.reader.active is None and page.reader.pending is None
+                       and page.table.isEnabled() and hasattr(page,'count'), '环节 '+str(page.stage))
+        return page
+
+    def goto(self, name):
+        from fulfillment_layout import TITLES
+        start = monotonic()
+        if not self.desk.isVisible():
+            self.win.show_section(3)
+        duration = self.click(self.desk.nav[name])
+        self.until(lambda: self.desk.stage==name, TITLES[name])
+        page = self.settle()
+        guide = self.desk.guidance
+        assert guide.isVisible() and TITLES[name] in guide.text()
+        self.log(TITLES[name], guidance=guide.text(), click_ms=duration, ready_ms=round((monotonic()-start)*1000,1),
+                 count=len(page.records) if name=='jst' else page.count)
+        return page
+
+    def group(self, page, key):
+        from fulfillment_data import GROUPS
+        view = page.layout_bridge
+        row = next(i for i,(k,_) in enumerate(GROUPS[page.view]) if k==key)
+        item = view.groups.item(row)
+        view.groups.scrollToItem(item)
+        QTest.mouseClick(view.groups.viewport(), Qt.MouseButton.LeftButton,
+                         pos=view.groups.visualItemRect(item).center())
+        self.settle()
+        assert view.group_key()==key
+
+    def offline(self, owner, folder, path, warehouses, purpose, resume, scope, progress, cancel, **kwargs):
+        self.report['simulated_reads'].extend(warehouses)
+        return {'batch':{'purpose':purpose,'items':[
+            {'account':{'warehouse':wh},'error':{'code':'CONTROL_NOT_READY','message':'隔离样本未连接库存'}}
+            for wh in warehouses]},'stopped':False}
+
+    def checkpoint(self, key):
+        (self.root/(key+'.requested')).write_text(str(time()),'utf8')
+        self.until(lambda:(self.root/(key+'.ready')).exists(),key)
+        self.log(key)
+
+    def census(self):
+        import order_lifecycle as lc
+        import business_decisions as decision
+        self.win.show_section(0)
+        self.tick(260)
+        guide = self.win.findChild(QLabel, 'dailyFlowGuide')
+        assert guide and guide.isVisible()
+        self.log('首页', guidance=guide.text())
+        self.shot('00-首页')
+        page = self.goto(None)
+        if page.start.text()!=self.spec['day'] or page.end.text()!=self.spec['day']:
+            page.start.setText(self.spec['day'])
+            page.end.setText(self.spec['day'])
+            page.query()
+            self.settle()
+        records = list(page.records)
+        self.shot('01-总览')
+        states = {h['number']:h['status'] for h in records}
+        waiting = [h['number'] for h in records if h['next']=='return' and not decision.needs_person(h,'return')]
+        self.log('日常单总览', states=states, waiting=waiting)
+        assert len(states)==6 and len(waiting)==4, states
+        details = {h['number']:lc.snapshot(self.path,h,fulfillment=True)['status'] for h in records}
+        assert details==states, (details,states)
+        self.log('仓单详情', detail=details)
+        for i,name in enumerate(('return','operations','jst','payment','receipt','history'),2):
+            child = self.goto(name)
+            self.shot('%02d-'%i+name)
+            if name=='jst':
+                values = {v['head']['number']:[v['state'],v['reason']] for v in child.records}
+                self.log('库存分配状态', rows=values)
+                assert set(values)==set(states), values
+                for n,state in states.items():
+                    assert state==('待回传' if n in waiting else '待分配'), state
+                    assert values[n][0]==('waiting' if n in waiting else 'pending'), (n,values[n])
+        self.goto(None)
+        assert not self.report['simulated_reads']
+
+    def scope(self):
+        from lifecycle_ui import Review
+        from PySide6.QtWidgets import QTableView
+        page = self.goto('operations')
+        bridge = page.layout_bridge
+        self.group(page,'all')
+        self.log('签发范围', total=page.count, page=len(page.records))
+        assert page.count==54
+        self.click(bridge.select_all)
+        self.until(lambda:len(page.checked)==54, '双仓跨页勾选')
+        page.warehouse_filter.setCurrentText('河北仓')
+        self.settle()
+        chosen = page.action_heads()
+        assert len(page.checked)==54 and len(chosen)==27 and all(h['warehouse']=='河北仓' for h in chosen)
+        self.log('筛选只保留河北',displayed=page.count,checked=len(page.checked),
+                 eligible_by_filter=[h['number'] for h in chosen])
+        self.shot('01-双仓筛河北')
+        self.checkpoint('上游更正')
+
+        original = list(page.checked.values())
+        def saved():
+            with closing(sqlite3.connect(self.path)) as db:
+                return {h['number']:db.execute("SELECT version,digest FROM lifecycle_versions "
+                        "WHERE oid=? AND warehouse=? AND stage='operations' ORDER BY version",
+                        (h['oid'],h['warehouse'])).fetchall() for h in original}
+
+        def authorize(n):
+            timer = QTimer(self.win)
+            seen = set()
+            errors = []
+            def handle():
+                modal = self.app.activeModalWidget()
+                if modal is None or modal in seen:
+                    return
+                try:
+                    if isinstance(modal,QMessageBox):
+                        seen.add(modal)
+                        errors.append((modal.text(),modal.detailedText()))
+                        self.shot('消息-'+str(n),modal)
+                        modal.reject()
+                    elif isinstance(modal,Review):
+                        seen.add(modal)
+                        self.log('核对本次签发', expected=n, count=modal.review_count)
+                        assert modal.review_count==n
+                        self.shot('02-保存'+str(n),modal)
+                        if n==25:
+                            detail = next(b for b in modal.findChildren(QPushButton) if '未采用的原因' in b.text())
+                            QTimer.singleShot(200,handle)
+                            self.click(detail)
+                            assert '明细' in seen and not errors
+                        if not modal.complete.isChecked():
+                            modal.complete.click()
+                        self.click(modal.save)
+                    elif modal.windowTitle()=='未采用的仓单':
+                        seen.add(modal)
+                        self.shot('03-未采用',modal)
+                        model=modal.findChild(QTableView).model()
+                        rows=[[model.index(i,k).data() for k in range(model.columnCount())] for i in range(model.rowCount())]
+                        self.log('未采用的原单和原因', rows=rows)
+                        assert {row[0] for row in rows}=={self.spec['stale'],self.spec['missing']}
+                        assert any('尚未收到' in row[-1] for row in rows)
+                        assert any('已更新' in row[-1] for row in rows)
+                        seen.add('明细')
+                        QTest.keyClick(modal,Qt.Key.Key_Escape)
+                except Exception:
+                    errors.append(traceback.format_exc())
+                    modal.reject()
+            timer.timeout.connect(handle)
+            timer.start(120)
+            try:
+                self.click(bridge.buttons['采用回传并运营签发'])
+            finally:
+                timer.stop()
+                timer.deleteLater()
+            assert not errors and seen,errors
+            self.settle()
+            self.tick(300)
+
+        assert not any(saved().values())
+        authorize(25)
+        first = saved()
+        self.log('首次保存',versions=first)
+        assert len(first)==54 and sum(bool(v) for v in first.values())==25
+        self.checkpoint('补回传')
+        self.click(bridge.buttons['清空勾选'])
+        self.group(page,'pending')
+        assert page.count==2, (page.count, page.note.text())
+        self.click(bridge.buttons['勾选本页'])
+        assert {h['number'] for h in page.action_heads()}=={self.spec['stale'],self.spec['missing']}
+        self.shot('04-只补未办')
+        self.log('只补两张', numbers=[h['number'] for h in page.action_heads()])
+        authorize(2)
+        with closing(sqlite3.connect(self.path)) as db:
+            final = db.execute("SELECT warehouse,version,digest FROM lifecycle_versions WHERE stage='operations'").fetchall()
+        assert len(final)==27 and all(row[:2]==('河北仓',1) for row in final)
+        assert all(('河北仓',v[0][0],v[0][1]) in final for v in first.values() if v)
+        assert page.count==0 and '山东仓' not in self.report['simulated_reads']
+        self.log('已完成25张原版本不变，补办2张', total=len(final), versions=final)
+        self.shot('05-全部签发')
+
+    def redo(self):
+        import jst_orders
+        from jst_ui import GenerationDialog
+        import work_repository as wr
+        page = self.goto('jst')
+        page.warehouse.setCurrentText('河北仓')
+        self.tick(150)
+        def snapshot():
+            result = {}
+            with closing(wr.read_connection(self.path)) as db:
+                for r in page.records:
+                    h=r['head']
+                    if h['warehouse']!='河北仓':
+                        continue
+                    gid=jst_orders.active(db,h)
+                    record=jst_orders.get(self.path,gid) if gid else {}
+                    result[h['number']]=dict(gid=gid, batch=record.get('batch_id'),
+                        qty=record.get('summary',{}).get('quantity'), locked=jst_orders.locked(db,h),
+                        revision=h['revision'], basis=record.get('basis'), association=r.get('auto_internal'))
+            return result
+        old=snapshot()
+        self.log('两个旧批次',before=old, pages=page.desk_layout.pages)
+        assert len(old)==52 and page.desk_layout.pages==2 and all(v['gid'] for v in old.values())
+        def select_child(batch=None):
+            for i in range(page.table.topLevelItemCount()):
+                node=page.table.topLevelItem(i)
+                leaf=node.child(0)
+                number=leaf.text(0).split(' · ')[-1]
+                if old[number]['batch']==batch:
+                    continue
+                node.setExpanded(True)
+                page.table.scrollToItem(leaf)
+                page.table.setCurrentItem(leaf)
+                QTest.keyClick(page.table,Qt.Key.Key_Space)
+                assert leaf.checkState(0)==Qt.CheckState.Checked
+                return number
+            raise AssertionError('本页找不到另一历史批次')
+        # Start with page 2 so an order from the other batch can always be selected.
+        self.click(page.desk_layout.following)
+        a=select_child()
+        self.shot('01-第二页选单')
+        self.click(page.desk_layout.previous)
+        b=select_child(old[a]['batch'])
+        assert len(page.effective_keys())==2
+        primary=[a,b]+[n for n in old if n not in (a,b)][:25]
+        self.log('27张目标仓单及25张翻页对照单',scope=primary,others=[n for n in old if n not in primary],
+                 checked=[a,b],button=page.reallocate_btn.text())
+        self.shot('02-两页两单')
+        self.click(page.reallocate_btn)
+        self.until(lambda:any(isinstance(v,GenerationDialog) and not v.previewing
+                  for v in self.win.production_tasks.views.values()) and self.report['simulated_reads'],'模拟断线')
+        dlg=next(v for v in self.win.production_tasks.views.values() if isinstance(v,GenerationDialog))
+        self.log('刷新失败',message=dlg.status.text())
+        assert not dlg.plan and snapshot()==old
+        self.shot('03-原占用保护',dlg)
+        self.click(dlg.cached_btn)
+        self.until(lambda:dlg.plan and dlg.generate_btn.isEnabled(),'重新分配')
+        plans=dlg.plan['payload']['plans']
+        checked=[r['head']['number'] for r in plans]
+        self.log('核对重算',numbers=checked,summary=[r['summary'] for r in plans])
+        assert set(checked)=={a,b} and snapshot()==old
+        self.shot('04-原两批次重做',dlg)
+        self.click(dlg.generate_btn)
+        self.until(lambda:dlg.receipt and dlg.worker is None,'提交重做')
+        self.log('确认回执',generated=dlg.receipt['generated'],errors=dlg.receipt['errors'])
+        assert not dlg.receipt['errors'] and len(dlg.receipt['generated'])==2
+        self.shot('05-重做回执',dlg)
+        dlg.close()
+        self.tick(500)
+        self.settle()
+        page.refresh()
+        self.settle()
+        new=snapshot()
+        changed=[n for n in old if old[n]!=new[n]]
+        self.log('逐单重算对照',after=new,changed=changed)
+        assert set(changed)=={a,b} and len(new)==52
+        assert new[a]['batch']==new[b]['batch'] and new[a]['batch'] not in [old[a]['batch'],old[b]['batch']]
+        assert {new[a]['gid'],new[b]['gid']}==set(dlg.receipt['generated'])
+
+    def stock(self):
+        from jst_ui import GenerationDialog
+        import catalog_sync_ui
+        import jst_orders
+        import work_repository as wr
+        import warehouse_catalog
+        import jst_results_ui
+        unavailable={'山东仓'}
+        samples=warehouse_catalog.Repository(self.path.parent).catalogs()
+
+        def collect(owner, folder, path, whs, purpose, resume, scope, progress, cancel, **kwargs):
+            wh,=whs
+            if wh in unavailable:
+                return self.offline(owner,folder,path,whs,purpose,resume,scope,progress,cancel,**kwargs)
+            self.report['simulated_reads'].append(wh)
+            data=samples[wh]
+            return {'batch':{'purpose':purpose,'items':[{'account':{'warehouse':wh},
+                    'adoption':dict(warehouse=wh,purpose=purpose,apply_id='isolated-'+wh,
+                                    revision=data['revision'],source_sha256=data['source_sha256'])}]},'stopped':False}
+        catalog_sync_ui.collect_scoped=collect
+        page = self.goto('jst')
+        heads=[r['head'] for r in page.records]
+        assert len(heads)==4
+        def read():
+            with closing(wr.read_connection(self.path)) as db:
+                return {h['number']:jst_orders.active(db,h) for h in heads}
+        def prepare(wh):
+            page.clear_selection()
+            page.warehouse.setCurrentText(wh)
+            self.tick(100)
+            for i in range(page.table.topLevelItemCount()):
+                node=page.table.topLevelItem(i)
+                node.setExpanded(True)
+                page.table.setCurrentItem(node)
+                QTest.keyClick(page.table,Qt.Key.Key_Space)
+            selected=[h['number'] for h in heads if jst_results_ui.service.key(h) in page.effective_keys()]
+            self.log('本次分配',selected=selected,warehouse=wh,button=page.prepare_btn.text())
+            assert len(selected)==(4 if wh=='全部仓' else 2)
+            self.click(page.prepare_btn)
+            def visible():
+                return next((v for v in self.win.production_tasks.views.values() if isinstance(v,GenerationDialog)
+                             and v.isVisible() and not v.previewing),None)
+            self.until(visible,'分配界面')
+            dialog=visible()
+            self.until(lambda:dialog.plan or not dialog.previewing,'分配预览')
+            assert dialog.plan,(dialog.status.text(),dialog.stock_failures)
+            return dialog
+        def validate(dialog, expected, caption):
+            plans=dialog.plan['payload']['plans']
+            summary=[dict(number=r['head']['number'],wh=r['head']['warehouse'],demand=r['rows'][0]['demand'],
+                          allocation=r['rows'][0]['quantity'],stock=r['rows'][0].get('stock'),
+                          remaining=r['rows'][0].get('before')) for r in plans]
+            self.log(caption,rows=summary,failures=dialog.stock_failures,reads=list(self.report['simulated_reads']))
+            self.shot(caption,dialog)
+            assert [(int(float(a['demand'])),int(float(a['allocation']))) for a in summary]==expected,summary
+            assert sum(int(float(a['allocation'])) for a in summary)==10
+        def commit(dialog):
+            if dialog.accept_issues.isVisible() and not dialog.accept_issues.isChecked():
+                dialog.accept_issues.click()
+            self.click(dialog.generate_btn)
+            self.until(lambda:dialog.receipt and dialog.worker is None,'确认分配')
+            self.log('接受分配',generated=dialog.receipt['generated'],errors=dialog.receipt['errors'],active=read())
+            assert not dialog.receipt['errors'] and len(dialog.receipt['generated'])==2
+            dialog.close()
+            self.tick(350)
+            self.settle()
+        dlg=prepare('河北仓' if self.case=='stale' else '全部仓')
+        validate(dlg,[(8,8),(6,2)],'01-库存10预览8和2')
+        assert not any(read().values())
+        if self.case=='stale':
+            self.checkpoint('前序改为6')
+            messages=[]
+            timer=QTimer(self.win)
+            def reject():
+                m=QApplication.activeModalWidget()
+                if isinstance(m,QMessageBox):
+                    messages.append([m.text(),m.detailedText()])
+                    self.shot('02-旧预览阻断',m)
+                    m.reject()
+            timer.timeout.connect(reject)
+            timer.start(160)
+            try:
+                self.click(dlg.generate_btn)
+                self.until(lambda:dlg.worker is None,'旧预览终止')
+            finally:
+                timer.stop()
+            self.log('旧预览',messages=messages,status=dlg.status.text(),receipt=dlg.receipt,active=read())
+            self.shot('02-旧预览未落库',dlg)
+            assert not any(read().values()) and ('依据已变化' in dlg.status.text()
+                    or messages or (dlg.receipt or {}).get('errors'))
+            dlg.close()
+            self.tick(350)
+            page.refresh()
+            self.settle()
+            dlg=prepare('河北仓')
+            validate(dlg,[(6,6),(6,4)],'03-重新预览6和4')
+            commit(dlg)
+        else:
+            assert list(dlg.stock_failures)==['山东仓']
+            commit(dlg)
+            before=read()
+            assert len([v for v in before.values() if v])==2
+            assert all(bool(before[h['number']])==(h['warehouse']=='河北仓') for h in heads)
+            unavailable.clear()
+            dlg=prepare('山东仓')
+            if self.case=='missing':
+                message=dlg.review.supply.text()
+                self.log('整仓无对应SKU',supply=message,details=dlg.review.definition.text())
+                self.shot('02-商品缺失',dlg)
+                assert '预计分配 待核' in message and '未满足 待核' in message and '待核需求 14' in message
+                assert all(p['summary']['issues']==1 for p in dlg.plan['payload']['plans'])
+                dlg.accept_issues.setChecked(True)
+                self.click(dlg.generate_btn)
+                self.until(lambda:dlg.receipt and dlg.worker is None,'保留未安排原任务')
+                self.log('分配待核回执',message=dlg.status.text(),generated=dlg.receipt['generated'])
+                self.shot('03-待核回执',dlg)
+                assert not dlg.receipt['generated']
+                dlg.close()
+                self.tick(350)
+                page.refresh()
+                self.settle()
+                import order_lifecycle
+                status={h['number']:order_lifecycle.snapshot(self.path,h,fulfillment=True)['status']
+                        for h in heads if h['warehouse']=='山东仓'}
+                self.log('山东待核，河北保持',states=status,active=read())
+                self.shot('04-待核未结束')
+                assert read()==before
+                assert set(status.values())=={'分配待核'},status
+                return
+            validate(dlg,[(8,8),(6,2)],'02-只恢复山东')
+            commit(dlg)
+            after=read()
+            assert all(after.values()) and all(not v or after[k]==v for k,v in before.items())
+            assert sorted(self.report['simulated_reads'])==sorted(['河北仓','山东仓','山东仓'])
+        self.shot('04-分配后')
+
+    stale = missing = stock
+
+    def parallel(self):
+        from threading import Event
+        import jst_fulfillment
+        import order_lifecycle
+        from jst_auto_order_ui import open_background_orders
+        from order_analytics_ui import open_analytics,AnalyticsWidget
+        from order_amendments_ui import Editor
+        from special_ui import Desk
+        from policy_workbench_editor import PolicyWorkbenchEditor
+        from policy_targets import Catalog
+        from PySide6.QtWidgets import QLineEdit
+        center=self.win.production_tasks
+        incoming = {}
+        released = {}
+        calls=[]
+        def block(key, progress, cancel):
+            calls.append(key)
+            incoming[key].set()
+            progress('平台测试适配器等待回执')
+            if not released[key].wait(90) or cancel.is_set():
+                raise ValueError('隔离测试等待超时')
+            return key
+        def gate(key):
+            incoming[key],released[key]=Event(),Event()
+        def take(key):
+            gate(key)
+            item=center.submit(block,(key,),key,scope='隔离平台响应')
+            self.until(incoming[key].is_set)
+            return item
+        def done(key):
+            released[key].set()
+            self.until(lambda:not any(i.worker and (key=='河北查原单' or i.title==key)
+                                       for i in center.items),'后台结果通知')
+            self.tick(180)
+        def recover(path, keys, owner, action, approved, *, progress,cancel,queued):
+            assert list(keys)==[self.spec['online']] and action=='recover' and queued
+            block('河北查原单',progress,cancel)
+            return [dict(online=keys[0],stage='IMPORT_UNKNOWN',ok=False,reason='原导入待核，模拟回查超时')]
+        def foreground(control):
+            target=control.window()
+            target.raise_()
+            target.activateWindow()
+            control.setFocus()
+            self.tick(220)
+            assert control.hasFocus(),str(self.app.focusWidget())
+
+        try:
+            jst_fulfillment.run_order_actions=recover
+            page=self.goto('jst')
+            gate('河北查原单')
+            orders=open_background_orders(page,self.win,[self.spec['online']])
+            self.until(lambda:orders.records and not orders.busy,'原订单列表')
+            orders.select(True)
+            assert [r['online'] for r in orders.selected()]==[self.spec['online']]
+            self.shot('01-原单',orders)
+            self.click(orders.buttons['recover'])
+            self.until(incoming['河北查原单'].is_set,'启动原单查询')
+            assert orders.busy
+            orders.close()
+            self.tick(250)
+            self.log('核对原单已转后台',calls=calls.copy(),hidden=not orders.isVisible(),busy=orders.busy)
+
+            open_analytics(self.win)
+            self.tick(200)
+            a=self.win.findChild(AnalyticsWidget)
+            self.until(lambda:a and a.isVisible() and a.worker is None,'经营分析')
+            ms=self.click(a.query_btn)
+            self.until(lambda:a.worker is None,'经营分析完成')
+            assert a.report,a.note.text()
+            self.log('经营分析查询',message=a.note.text(),elapsed=ms,rows=len(a.report['rows']))
+            self.shot('02-经营分析')
+            for k in [3,4]:
+                a.tabs.setCurrentIndex(k)
+                self.tick(200)
+                if '第1/2' in a.page_note.text():
+                    break
+            self.log('经营分析明细',page=a.page_note.text())
+            self.shot('03-经营分析明细')
+            paged=self.click(self.button(a,'下一页 ▶'))
+            self.log('翻到次页',ms=paged,page=a.page_note.text(),calls=calls.copy())
+            assert a.page==1 and calls==['河北查原单']
+            self.shot('04-第二页')
+            self.win.tracking_tabs.setCurrentIndex(0)
+
+            def edit():
+                stage=self.goto('operations')
+                self.group(stage,'all')
+                stage.warehouse_filter.setCurrentText('山东仓')
+                self.settle()
+                stage.search.setText('BH-')
+                QTest.keyClick(stage.search,Qt.Key.Key_Return)
+                self.settle()
+                idx=next(i for i,h in enumerate(stage.records) if h['store']=='U')
+                stage.table.setCurrentCell(idx,1)
+                self.tick()
+                control=stage.layout_bridge.adjust_operations
+                ms=self.click(control)
+                self.until(lambda: any(isinstance(v,Editor) and v.isVisible() for v in self.app.topLevelWidgets()),'商品决策')
+                e=next(v for v in self.app.topLevelWidgets() if isinstance(v,Editor) and v.isVisible())
+                assert e.head['store']=='U' and e.head['warehouse']=='山东仓'
+                sku=e.model.codes[0]
+                e.operator.setText('隔离验收员')
+                e.reason.setText('核对山东仓单_'+sku)
+                assert e.model.setData(e.model.index(0,e.model.quantity),'11')
+                self.log('调整无关门店',number=e.head['number'],ms=ms,changes=e.model.edits.copy())
+                return e,stage,sku
+            editor,stage,sku=edit()
+            self.shot('05-后台查河北时调整山东需求',editor)
+            def confirm():
+                modal=self.app.activeModalWidget()
+                if not modal:
+                    QTimer.singleShot(100,self.win,confirm)
+                elif modal.windowTitle()=='核对手动更正':
+                    self.shot('06-保存核对',modal)
+                    self.button(modal,'确认保存更正').click()
+                elif isinstance(modal,QMessageBox):
+                    self.log('保存提示',message=modal.text(),detail=modal.detailedText())
+                    modal.reject()
+                else:
+                    QTimer.singleShot(100,self.win,confirm)
+            QTimer.singleShot(200,self.win,confirm)
+            before=editor.snapshot['version']
+            h=editor.head
+            self.click(editor.review)
+            self.until(lambda: not any(isinstance(v,Editor) and v.isVisible() for v in self.app.topLevelWidgets()),'保存山东调整')
+            self.settle()
+            import order_amendments
+            persisted=order_amendments.read(self.path,h,'operations')
+            self.log('后台等待期间保存成功',old=before,updated=persisted['version'],pending=calls.copy())
+            assert persisted['version']==before+1 and not released['河北查原单'].is_set()
+            foreground(stage.search)
+            selection=stage.search.text()
+            done('河北查原单')
+            self.log('查单结束',focus=stage.search.hasFocus(),filter=stage.search.text(),active=str(self.app.focusWidget()))
+            self.shot('07-归位核对')
+            assert stage.search.hasFocus() and stage.search.text()==selection
+            assert calls==['河北查原单']
+
+            upload=take('翱象上传')
+            policy=Desk(self.win,'policy')
+            policy.actor.setText('隔离验收员')
+            draft=PolicyWorkbenchEditor(policy,Catalog(self.path))
+            draft.show()
+            self.tick(300)
+            draft.name.setText('测试活动_草稿')
+            saved=self.click(self.button(draft,'保存草稿'))
+            assert draft.saved and upload.worker, draft.error.text()
+            draft.name.setText('测试活动_待补充')
+            foreground(draft.name)
+            self.shot('08-上传期间保存政策草稿',draft)
+            done('翱象上传')
+            self.log('政策保存及未提交编辑',ms=saved,focus=draft.name.hasFocus(),name=draft.name.text(),
+                     saved=draft.saved['sha'],worker=upload.state)
+            assert draft.name.hasFocus() and draft.name.text()=='测试活动_待补充'
+            draft.hide()
+            draft.deleteLater()
+            policy.deleteLater()
+            self.tick(350)
+            sync=take('翱象实收同步')
+            e,stage,sku=edit()
+            e.model.setData(e.model.index(0,e.model.quantity),'7')
+            changes=dict(e.model.edits)
+            search=e.products.search
+            search.setText(sku)
+            foreground(search)
+            self.shot('09-同步时编辑',e)
+            done('翱象实收同步')
+            self.log('异步通知保留编辑',focus=search.hasFocus(),filter=search.text(),
+                     unsaved=e.model.edits,worker=sync.state)
+            assert changes==e.model.edits and search.text()==sku and search.hasFocus()
+            self.checkpoint('并行同单更正')
+            msgs=[]
+            timer=QTimer(self.win)
+            def capture():
+                modal=self.app.activeModalWidget()
+                if isinstance(modal,QMessageBox):
+                    msgs.append([modal.text(),modal.detailedText()])
+                    self.shot('10-同单冲突',modal)
+                    modal.reject()
+                elif modal and modal.windowTitle()=='核对手动更正':
+                    modal.reject()
+            timer.timeout.connect(capture)
+            timer.start(200)
+            self.click(e.review)
+            timer.stop()
+            actual=order_amendments.read(self.path,e.head,'operations')
+            self.log('阻断旧窗口保存',messages=msgs,after=actual['version'],unsaved=e.model.edits,calls=calls)
+            assert msgs and e.isVisible() and e.model.edits==changes and actual['version']==persisted['version']+1
+            e.hide()
+            e.deleteLater()
+        finally:
+            for signal in released.values():
+                signal.set()
+            self.until(lambda: not any(i.worker for i in center.items),'结束隔离作业',15)
+
+    def actions(self):
+        import jst_fulfillment
+        import jst_auto_order as jst
+        import jst_auto_order_store as tasks
+        import xlrd
+        from lifecycle_ui import Review
+
+        page=self.goto('jst')
+        center=self.win.production_tasks
+        online={w:jst._online(h) for w,h in self.spec['heads'].items()}
+        calls=[]
+        def preflight(path, keys, owner, action, approved=None, *, progress,cancel,queued):
+            calls.append((action,list(keys)))
+            assert action=='preview' and queued
+            return [dict(online=k,stage='PREVIEWED',ok=True,reason='隔离平台预览') for k in keys]
+        jst_fulfillment.run_order_actions=preflight
+        def receipt(warehouse):
+            with closing(sqlite3.connect(self.path)) as db:
+                return tasks.read(db, online[warehouse], workbook=True)
+        def xls(warehouse):
+            row=receipt(warehouse)
+            assert row and row['stage']=='PREPARED'
+            sheet=xlrd.open_workbook(file_contents=row['workbook']).sheet_by_index(0)
+            assert sheet.nrows==2 and sheet.cell_value(1,0)==online[warehouse]
+            contents=sheet.cell_value(1,20)
+            self.log('读回'+warehouse,online=sheet.cell_value(1,0),items=contents,sha256=row['file_sha'])
+            assert contents=={'河北仓':'00000*20','山东仓':'00000*16'}[warehouse]
+            return row['file_sha']
+        def completed(previous):
+            self.until(lambda:len(center.items)>previous and not any(i.worker for i in center.items)
+                       and not page.reading,'等待平台制表回执')
+            self.tick(200)
+            self.settle()
+        page.select_visible()
+        page.warehouse.setCurrentText('河北仓')
+        self.settle()
+        self.log('双仓勾选只看河北',all_selected=list(page.chosen),effective=list(page.effective_keys()))
+        self.shot('01-河北范围')
+        assert len(page.chosen)==2 and len(page.effective_keys())==1
+        (self.root/'exports').mkdir()
+        page.folder.setText(str(self.root/'exports'))
+        assert page.selected_btn.isEnabled()
+        page.selected_btn.click()
+        self.until(lambda:not page.worker and not page.reading, '完成导出')
+        self.log('按勾选导出',export=page.receipt)
+        assert len(page.receipt['files'])==1 and not page.receipt['remaining']
+        assert [e['gid'] for e in page.last_plan['entries']]==[self.spec['gids']['河北仓']]
+        self.shot('02-导出完成')
+        checks=[]
+        def capture():
+            d=self.app.activeModalWidget()
+            if isinstance(d, Review):
+                checks.append([row[0] for row in d.overview_model.rows])
+                self.shot('03-只核对河北不确认付款',d)
+                d.reject()
+            elif isinstance(d,QMessageBox):
+                checks.append(d.text())
+                d.reject()
+        poll=QTimer(self.win)
+        poll.timeout.connect(capture)
+        poll.start(100)
+        try:
+            assert page.payment_selected_btn.isEnabled()
+            page.payment_selected_btn.click()
+        finally:
+            poll.stop()
+        self.log('按勾选核对付款后取消',checks=checks)
+        assert checks==[[self.spec['heads']['河北仓']['number']]] and page.payment_receipt is None
+        self.settle()
+        previous=len(center.items)
+        assert page.auto_prepare_btn.isEnabled()
+        page.auto_prepare_btn.click()
+        completed(previous)
+        first=xls('河北仓')
+        assert not receipt('山东仓') and not calls
+        self.shot('04-河北已制表')
+        previous=len(center.items)
+        self.click(page.desk_layout.platform_btn)
+        completed(previous)
+        self.log('预览范围',platform=calls)
+        assert calls==[('preview',[online['河北仓']])] and not receipt('山东仓')
+        page.warehouse.setCurrentIndex(0)
+        self.settle()
+        assert len(page.chosen)==len(page.effective_keys())==2
+        self.shot('05-恢复双仓范围')
+        previous=len(center.items)
+        page.auto_prepare_btn.click()
+        completed(previous)
+        assert xls('河北仓')==first and xls('山东仓')
+        assert len(calls)==1
+        self.log('恢复后仍勾选两仓，河北不重复建号',preview_calls=len(calls),submitted=0,payments=0)
+
+    def run(self):
+        try:
+            self.win.resize(1410,910)
+            self.log('打开工作台')
+            cases = {'census':self.census, 'actions':self.actions, 'parallel':self.parallel, 'stock':self.stock, 'missing':self.missing, 'stale':self.stale, 'redo':self.redo, 'scope':self.scope}
+            cases[self.case]()
+            self.report['passed']=True
+        except Exception:
+            self.report['error']=traceback.format_exc()
+            self.shot('失败现场', self.app.activeModalWidget() or self.app.activeWindow() or self.win)
+        finally:
+            self.save()
+            self.win.job_dirty=False
+            self.win._discard_close=True
+            self.app.exit(0 if self.report['passed'] else 1)
+
+
+def start_smoke(app, win, args):
+    session = Session(app,win,Path(args[0]))
+    for task in (win.jst_generator,win.aoxiang_workflows,win.browser_status,win.scheduled,win.jst_fulfillment_runner):
+        task.timer.stop()
+    win.jst_generator.stopped=True
+    win.aoxiang_workflows.stopping=True
+    win.browser_status.paused=True
+    win.browser_status.initial.stop()
+    import catalog_sync_ui
+    catalog_sync_ui.collect_scoped=session.offline
+    QTimer.singleShot(550,win,session.run)

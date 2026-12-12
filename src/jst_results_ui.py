@@ -107,7 +107,7 @@ class ResultsPage(QWidget):
         return self.chosen.intersection(service.key(r['head']) for r in self.visible_records())
 
     def controls(self):
-        busy=self.worker is not None or self.reviewing;ready=self.data is not None and not self.closing
+        busy=self.worker is not None or self.reviewing;ready=self.data is not None and not self.closing and not self.reading
         visible={service.key(r['head']) for r in self.visible_records()} if self.data else set()
         transferable = {service.key(r['head']) for r in self.records if r.get('gid') and r['state'] == 'ready'}
         n=len(transferable & visible)
@@ -118,17 +118,18 @@ class ResultsPage(QWidget):
         evidence_rows=self.stock_evidence_records()
         self.evidence_btn.setText('导出本批采用仓资料' if self.batch_id else ('导出勾选采用仓资料' if self.chosen else '导出当前筛选采用仓资料')+f'（{len(evidence_rows)}单）')
         self.evidence_btn.setEnabled(ready and not busy and (bool(self.batch_id) or bool(evidence_rows)))
-        self.payment_all_btn.setText(f'按当前筛选核对付款（{len(self.visible_records())}单）');self.payment_selected_btn.setText(f'按勾选核对付款（{len(effective)}单）')
-        self.payment_all_btn.setEnabled(ready and not busy and bool(self.visible_records()));self.payment_selected_btn.setEnabled(ready and not busy and bool(effective))
-        self.auto_prepare_btn.setText(f'准备勾选单自动下单（{len(effective)}单）')
+        self.payment_all_btn.setText(f'按当前筛选核对付款（{n}单）');self.payment_selected_btn.setText(f'按勾选核对付款（{m}单）')
+        self.payment_all_btn.setEnabled(ready and not busy and n>0);self.payment_selected_btn.setEnabled(ready and not busy and m>0)
+        self.auto_prepare_btn.setText(f'准备勾选单自动下单（{m}单）')
         self.auto_prepare_btn.setEnabled(ready and not busy and bool(effective))
+        if effective and not m:self.auto_prepare_btn.setText('查看暂不能制表的原因')
         chosen=len(self.chosen & visible)
         self.one_click_btn.setText(f'一键分配下单（{chosen}单）')
         self.one_click_btn.setEnabled(ready and not self.reading and not busy and chosen>0 and not getattr(self.host,'closing',False))
         self.auto_profiles_btn.setEnabled(not busy and not self.closing)
         self.auto_tasks_btn.setEnabled(not busy and not self.closing)
         for b in (self.payment_all_btn,self.payment_selected_btn):b.setToolTip('直接使用已保存生成单，无需导出再导入；核对实际已付款后才保存。')
-        outside = len(self.chosen - visible) if self.desk_layout is not None else 0
+        outside = len(self.chosen - visible)
         self.selection.setText(f'已勾选 {len(self.chosen)} 单' + (f'（筛选外 {outside} 单）' if outside else '')
                                + f'，可导出 {m} 份')
         self.selection.setToolTip('本次只办理筛选内勾选。要跨筛选办理，请在操作范围核对全部勾选并切换范围。')
@@ -146,6 +147,7 @@ class ResultsPage(QWidget):
         self.reallocate_btn.setEnabled(ready and not self.reading and not busy and count>0)
         self.refresh_adjustment()
         if self.desk_layout is not None and hasattr(self.desk_layout, 'platform_btn'):
+            self.desk_layout.platform_btn.setText(f'准备平台预览（{m}单）')
             self.desk_layout.platform_btn.setEnabled(ready and not busy and not self.reading and m > 0)
         tooltip = ('沿用原批库存更正所选物料仓单。' if self.order_kind=='material' else
                    '使用原批冻结库存，保存分配后重新核对实际付款。' if paid_correction else
@@ -184,13 +186,14 @@ class ResultsPage(QWidget):
         if self.closing:return
         changed=data!=self.data;old={r['gid'] for r in self.records if r['state']=='ready'};new={r['gid'] for r in data['records'] if r['state']=='ready'}
         changed_selection = set()
-        if self.desk_layout is not None and self.chosen and self.records:
-            identity = ('revision', 'digest', 'execution_epoch')
-            previous = {service.key(r['head']): tuple(r['head'].get(k) for k in identity) for r in self.records}
+        if self.chosen and self.records:
+            identity = ('revision', 'digest', 'execution_epoch', 'demand_basis')
+            previous = {service.key(r['head']): (tuple(r['head'].get(k) for k in identity),r.get('gid')) for r in self.records}
             for r in data['records']:
                 head = r['head']
                 key = service.key(head)
-                if key in self.chosen and key in previous and tuple(head.get(k) for k in identity) != previous[key]:
+                if (key in self.chosen and key in previous and
+                        (tuple(head.get(k) for k in identity),r.get('gid')) != previous[key]):
                     changed_selection.add(key)
             self.chosen.difference_update(changed_selection)
         self.reading=False;self.data=data;self.records=data['records'];self.count=len(self.records)
@@ -221,7 +224,7 @@ class ResultsPage(QWidget):
                 note += '其余仓单请查看各单状态，按提示完成分配。'
             self.status.setText(note)
         if changed_selection:
-            self.status.setText(f'{len(changed_selection)} 张已勾选仓单的签发依据已变化，请刷新后重新勾选。')
+            self.status.setText(f'{len(changed_selection)} 张已勾选仓单的签发、需求或分配依据已变化，请刷新后重新勾选。')
         self.progress.hide();self.controls()
         if self.desk_layout is not None:
             self.desk_layout.refresh_scope()
@@ -265,16 +268,12 @@ class ResultsPage(QWidget):
         self.scope=None;self.scope_btn.hide();self.day_changed()
     def clear_selection(self):self.chosen.clear();self.render();self.controls()
     def filter_changed(self,*_):
-        if self.desk_layout is None:
-            self.chosen.clear()
-        else:
+        if self.desk_layout is not None:
             self.desk_layout.page_no = 0
         self.render()
         self.controls()
-        if self.desk_layout is None:
-            self.status.setText('筛选已更新并清空勾选；导出和新建批次只处理当前筛选范围。')
-        else:
-            self.status.setText('筛选外勾选已保留，本次不办理。')
+        self.status.setText('筛选外勾选已保留，本次不办理。' if self.chosen-self.effective_keys()
+                            else '只办理当前筛选内的勾选仓单。')
 
     def visible_records(self):
         from order_tracking_refs import matches
@@ -330,8 +329,6 @@ class ResultsPage(QWidget):
             self.desk_layout.display_results(visible_rows)
     def checked(self,*_):
         if self.building:return
-        if self.desk_layout is None:
-            self.chosen.clear()
         for i in range(self.table.topLevelItemCount()):
             top=self.table.topLevelItem(i)
             for j in range(top.childCount()):
@@ -420,6 +417,25 @@ class ResultsPage(QWidget):
         if self.data:self.begin(service.export_plan(self.data,{service.key(r['head']) for r in self.visible_records()}))
     def export_selected(self):
         if self.data:self.begin(service.export_plan(self.data,self.effective_keys()))
+    def ready_scope(self, title, *, selected=True):
+        """Resolve one frozen subset. Never substitute hidden or non-current rows."""
+        if self.reading or self.worker or self.closing or self.reviewing:
+            return []
+        records=[r for r in self.visible_records() if not selected or service.key(r['head']) in self.chosen]
+        ready=[r for r in records if r.get('gid') and r['state']=='ready']
+        if not ready:
+            self.status.setText('本次没有可用的已确认分配。请核对仓单状态，先分配或核对原单。')
+            return []
+        if len(ready)<len(records):
+            from interaction_ui import review_rows
+            rows=[(r['head']['number'],r['head']['warehouse'],'本次办理' if r.get('gid')
+                   and r['state']=='ready' else '跳过',r.get('reason') or '') for r in records]
+            if not review_rows(self,title,('仓单','仓','是否办理','依据'),rows,
+                    f'本次按已确认分配办理 {len(ready)} 张，另 {len(records)-len(ready)} 张保持原状。',
+                    f'继续办理 {len(ready)} 张'):
+                return []
+        return ready
+
     def payment_all(self):self.review_payment(False)
     def payment_selected(self):self.review_payment(True)
     def review_payment(self,selected):
@@ -427,7 +443,9 @@ class ResultsPage(QWidget):
         import jst_payment,jst_payment_ui
         from lifecycle_ui import warn
         try:
-            entries=jst_payment.selection(self.visible_records(),self.effective_keys() if selected else None)
+            rows=self.ready_scope('核对付款范围',selected=selected)
+            if not rows:return
+            entries=jst_payment.selection(rows)
             self.reviewing=True;self.reader.cancel();self.reading=False;self.controls()
             receipt=jst_payment_ui.review(self,self.host,entries)
             self.payment_receipt=receipt
@@ -556,7 +574,7 @@ class ResultsPage(QWidget):
             if any(r.get('paid_correction') for r in selected):
                 self.open_existing(True,selection=selected)
                 return
-            if guided and not redo:
+            if not redo:
                 selected = [r for r in selected if r['state'] in ('pending', 'stale') and not r['locked']]
             blocked = [r for r in selected if r.get('replacement_blocker')]
             if blocked:
@@ -722,8 +740,8 @@ class ResultsPage(QWidget):
         if self.closing or self.worker or self.reviewing or not self.isVisible():
             return
         wanted = set(gids)
-        rows = [r for r in (self.records if wanted else self.visible_records()) if r['state'] == 'ready' and (
-            r['gid'] in wanted if wanted else service.key(r['head']) in self.chosen)]
+        rows = ([r for r in self.records if r['state']=='ready' and r.get('gid') in wanted]
+                if wanted else self.ready_scope('核对平台预览范围'))
         if not rows:
             self.status.setText('所选单暂无有效分配结果，可在分配依据查看原因。')
             return
@@ -763,12 +781,18 @@ class ResultsPage(QWidget):
         import jst_auto_order
         from jst_auto_order_ui import notify,open_orders
         if self.worker or self.reviewing:return
+        current=self.effective_keys()
+        if not any(r['state']=='ready' and r['gid'] and service.key(r['head']) in current for r in self.records):
+            return notify(self,lambda:jst_auto_order.selection(self.visible_records(),current))
+        rows=self.ready_scope('核对自动下单制表范围')
+        if not rows:return
+        keys={service.key(r['head']) for r in rows}
         if getattr(self.host, 'production_tasks', None):
-            notify(self,lambda:self.prepare_platform(jst_auto_order.selection(self.visible_records(),self.effective_keys())))
+            notify(self,lambda:self.prepare_platform(jst_auto_order.selection(rows,keys)))
             return
         self.reviewing=True;self.controls()
         def prepare():
-            selected=jst_auto_order.selection(self.visible_records(),self.effective_keys())
+            selected=jst_auto_order.selection(rows,keys)
             from platform_order_scope import choose
             selected=choose(self,self.path,selected,lambda row:row['head'])
             if not selected:return

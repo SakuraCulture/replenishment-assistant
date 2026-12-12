@@ -12,14 +12,28 @@ def adopt(parent,host,heads):
         from operations_rework import impact, show_review
 
         def prepare(path, selected, progress, cancel):
-            return impact(path, operations_flow.adopt_plan(path, selected, progress, cancel), progress, cancel)
+            value = operations_flow.adoption_review(path, selected, progress, cancel)
+            return impact(path,value,progress,cancel) if value['plans'] else value
 
         plan=run(parent,prepare,(host.work_repository.path,heads),'采用已确认回传')
+        excluded = plan.get('excluded_selection', ())
+        if excluded and not plan['plans'] and not plan.get('operations_effects'):
+            from readable_ui import details
+            details(parent,'本次没有可运营签发的仓单',['补货单号','门店','仓','原因与下一步'],excluded,
+                    '尚未保存本次签发，处理后可按原仓单继续。')
+            return
         # A deliberate replacement gets the same difference review as returns.
-        if plan.get('operations_effects') or any(
+        if excluded or plan.get('operations_effects') or any(
                 p['changed'] and (p['expected'] or getattr(parent, 'desk', None) is not None) for p in plan['plans']):
             d=Review(parent,plan)
             show_review(parent,d,plan)
+            if excluded:
+                from ui_controls import button
+                from readable_ui import details
+                title = f"勾选 {len(heads)} 张，本次签发 {len(plan['plans'])} 张 · 查看 {len(excluded)} 张未采用的原因"
+                d.layout().insertWidget(0,button(title,lambda:details(
+                    d,'未采用的仓单',['补货单号','门店','仓','原因与下一步'],excluded,
+                    '不改原单。回传后或重新核对版本后，只补办未签发仓单。')))
             try:
                 if not d.exec():return
             finally:d.deleteLater()
