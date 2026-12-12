@@ -47,7 +47,7 @@ def start_smoke(app,win,args):
             messages.append({'title':box.windowTitle(),'detail':detail,'expected':expected[0]})
             box.grab().save(str(out/(mode+'-message-'+str(len(messages))+'.png')))
             QTest.mouseClick(box.button(QMessageBox.StandardButton.Ok),Qt.MouseButton.LeftButton) if box.button(QMessageBox.StandardButton.Ok) else box.accept()
-    timer=QTimer(win);timer.setInterval(30);timer.timeout.connect(tick)
+    timer=QTimer(win);timer.setInterval(12);timer.timeout.connect(tick)
     def opened(stage,file=None):
         d=BatchImport(win,win,stage,heads);dialogs.append(d);d.show();d.add_paths([str(file or out/'inputs'/(stage+'.xlsx'))])
         require(d.read_ready and len(d.documents)==2,'真实文件读取与整单识别：'+stage)
@@ -111,7 +111,7 @@ def start_smoke(app,win,args):
                 require(d.receipt is not None and not any(r['changed'] for r in d.receipt) and facts()==before,'重开后的相同运营文件仍幂等，不依赖旧进程证据')
             require(not any(m['expected'] is None for m in messages),'没有隐藏或忽略非预期错误窗口')
             require(len(beats)>3,'读取、核对与保存期间Qt事件循环持续运行')
-            result={'passed':True,'checks':checks,'frozen_exe':bool(getattr(sys,'frozen',False)),'dialogs_not_stubbed':True,'synthetic':True,'live_platform':False,'timings':timings,'messages':messages,'heartbeat_ticks':len(beats),'statuses':statuses,'commit_states':commit_states}
+            result={'passed':True,'checks':checks,'frozen_exe':bool(getattr(sys,'frozen',False)),'dialogs_not_stubbed':True,'synthetic':True,'live_platform':False,'timings':timings,'messages':messages,'heartbeat_ticks':len(beats),'max_heartbeat_gap_seconds':max(b-a for a,b in zip(beats,beats[1:])),'statuses':statuses,'commit_states':commit_states}
         except Exception as exc:result={'passed':False,'checks':checks,'error':str(exc),'traceback':traceback.format_exc(),'messages':messages,'timings':timings}
         finally:
             timer.stop()

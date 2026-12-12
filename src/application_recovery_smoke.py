@@ -138,6 +138,12 @@ def start_smoke(app, win, args):
                 except Exception:finish(traceback.format_exc())
                 return
             replacement=patch.object(Bridge,'request',controlled);replacement.start()
+            # Only the isolated local store for this fixture is attested. Keep
+            # the normal dispatch preflight and stop at the first JST request.
+            saved=patch.object(manager.catalog_owner,'read_status',return_value={'accounts':[{
+                'warehouse':'山东仓','expectedCompany':'离线验收','expectedCoid':'qa','expectedUid':'qa',
+                'mappingVerified':True,'enabled':True}]})
+            saved.start()
             def verify_queue():
                 terminal='PARTIAL' if mode=='stockout-queued' else 'COMPLETE'
                 try:
@@ -152,10 +158,17 @@ def start_smoke(app, win, args):
                     app_page.grab().save(str(out/'采集队列恢复.png'));app_page.close()
                     report.update(original_main_pid=prior['pid'],original_run_id=row['id'],epoch=row['epoch'],state=terminal,
                                   controlled_preflight_count=len(progress),production_platform_submissions=0)
-                    replacement.stop();finish()
+                    saved.stop();replacement.stop();finish()
                 except Exception:
-                    timer.stop();replacement.stop();finish(traceback.format_exc())
+                    timer.stop();saved.stop();replacement.stop();finish(traceback.format_exc())
             timer=QTimer(win);timer.setInterval(200);timer.timeout.connect(verify_queue);timer.start();entry.ensure_watch()
+            def expired():
+                if timer.isActive():
+                    timer.stop()
+                    saved.stop()
+                    replacement.stop()
+                    finish('隔离缺货任务未在时限内恢复：'+str(queue.entries()))
+            QTimer.singleShot(60000,win,expired)
         QTimer.singleShot(0,queue_case)
         return
 
@@ -190,6 +203,10 @@ def start_smoke(app, win, args):
             else:
                 assert actions.count('status') == prior['status_count'], '已验收的完整原任务文件可直接续算'
             assert win.work_repository.list_jobs() == [] and win.orders.list() == []
+            from application_processes import kernel_state
+            children=[{**worker,**kernel_state(worker['pid'])} for worker in prior['workers']]
+            assert children and all(w['state']=='EXITED' for w in children),children
+            report.update(original_children=children)
             report.update(original_main_pid=prior['pid'], run_id=run['id'], platform_command=run['external']['ax'],
                           completed=[1, 1 if pending else 2], reserve_calls=actions.count('reserve'),
                            original_result_preserved=not precommit, pending_receipt_retained=pending,
@@ -200,6 +217,10 @@ def start_smoke(app, win, args):
         except Exception:
             timer.stop()
             finish(traceback.format_exc())
+
+    def active_workers():
+        from multiprocessing import active_children
+        return [{'pid':p.pid,'name':p.name} for p in active_children() if p.is_alive()]
 
     def first_run():
         try:
@@ -217,7 +238,7 @@ def start_smoke(app, win, args):
                     original = manager.repo.get(rid)
                     assert original['state'] == 'RUNNING' and manager.repo.value(rid, 'result:B') is None
                     atomic_json(out / 'checkpoint.json', {'run_id': rid, 'command_id': original['external']['ax'],
-                                'result_a': signature(manager.repo.value(rid, 'result:A')), 'pid': os.getpid(),
+                                'result_a': signature(manager.repo.value(rid, 'result:A')), 'pid': os.getpid(),'workers':active_workers(),
                                 'status_count': read_json(out / 'platform-actions.json').count('status')})
                     _interrupt_current_fixture()
             if precommit:
@@ -237,7 +258,7 @@ def start_smoke(app, win, args):
                             assert db.in_transaction and db.execute(
                                 "SELECT count(*) FROM scheduled_values WHERE run_id=? AND name='result:A'",(rid,)).fetchone()[0]==1
                             atomic_json(out/'checkpoint.json',{'run_id':rid,'command_id':original['external']['ax'],
-                                        'result_a':signature([value['rows'],value['summary']['amount']]),'pid':os.getpid(),
+                                        'result_a':signature([value['rows'],value['summary']['amount']]),'pid':os.getpid(),'workers':active_workers(),
                                         'status_count':read_json(out/'platform-actions.json').count('status'),'phase':'BEFORE_COMMIT'})
                             _interrupt_current_fixture()
                 manager.repo.db=crash_before_commit

@@ -96,7 +96,7 @@ const pages = {
     'parent.auditCount++;parent.statusValue="waitfconfirm";}}</script>',
 };
 
-async function openFixture(t,{large=[],split=false,shortShop=false,listBuyer=contact.buyer,
+async function openFixture(t,{large=[],split=false,shortShop=false,pinned=false,listBuyer=contact.buyer,
   detailBuyer=contact.buyer,displayBuyer=contact.buyer,detailOverrides={},rejectImport=false,nativeReceipt=null}={}){
   const submittedFormats=[];
   const detailReads=[];
@@ -137,6 +137,21 @@ async function openFixture(t,{large=[],split=false,shortShop=false,listBuyer=con
       html=html.replace('parent.epaasDialogFrame.src="/receipt";parent.epaasDialogFrame.style.zIndex=10;',
         'const dialog=parent.epaasDialogFrame,doc=dialog.contentDocument;'+
         'doc.querySelector("#msg_top").hidden=false;dialog.style.zIndex=10;'+update);
+    }
+    if (pinned&&url.pathname===listPath) {
+      // Exact page count, eight reused fixed-column slots and no so_id column.
+      html=html.replace('_jt_pagebar.textContent=count?',`
+        if (count) {
+          const fixed=results.querySelector('._jt_row');
+          for(const element of [...fixed.children]) if(!element.matches('._jt_cell_o_id,._jt_cell_checked')) element.remove();
+          for(let i=1;i<8;i++) {
+            const other=fixed.cloneNode(true);
+            other.querySelector('.o_id').textContent=String(9001+i);
+            results.appendChild(other);
+          }
+          if(parent.ambiguous)results.lastChild.querySelector('.o_id').textContent='9001';
+        }
+        _jt_pagebar.textContent=count?`);
     }
     if (shortShop&&url.pathname===listPath) html=html.replace(shop,'合成简称');
     if (url.pathname===listPath) html=html.replace('<span>'+contact.buyer+'</span>','<span>'+displayBuyer+'</span>');
@@ -332,6 +347,25 @@ test('order account checks use native login identity when the browser cache is i
   status=503;
   assert.deepEqual((await read(true)).scope,verified);
   assert.equal(inventoryReads,1);
+});
+
+test('pinned view matches only one bound internal ID on reads and cannot grant a write permit',
+  {skip:!fs.existsSync(edge),timeout:90000},async t=>{
+  const {page,account,flow}=await openFixture(t,{pinned:true,listBuyer:'00***10',detailBuyer:'00***10'});
+  const preview=await flow.run('preview',{spec},account);
+  await page.evaluate(()=>{statusValue='waitconfirm';});
+  const bound={...spec,binding:preview.binding};
+  const lookup=async value=>flow.run('lookup',{spec:value,identity_only:true,include_payment:true},account);
+  const found=await lookup(bound);
+  assert.equal(found.online,online);
+  assert.equal(found.internal,'9001');
+  assert.equal(found.native_status,'已付款待审核');
+  assert.deepEqual(found.payment_receipt.lines,[['00001','10','2']]);
+  await assert.rejects(lookup({...bound,internal:'9999'}),{code:'ORDER_PAGE_CHANGED'});
+  await assert.rejects(flow.run('stage_audit',{spec:{...bound,internal:'9001'}},account),{code:'ORDER_PAGE_CHANGED'});
+  await page.evaluate(()=>{window.ambiguous=true;});
+  await assert.rejects(lookup(bound),{code:'ORDER_PAGE_CHANGED'});
+  assert.deepEqual(await page.evaluate(()=>[importCount,auditCount,otherAction]),[0,0,0]);
 });
 
 test('a single exact lookup supplies the original and payment facts with a masked buyer',

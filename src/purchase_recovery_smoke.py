@@ -121,7 +121,7 @@ def start_smoke(app,win,args):
             wait(lambda:manager.worker is None and manager.store.get(job['id'])['items'][3]['state']=='BOUND')
             checks.append('连续点击两行分别持久入队，沿各自受理任务完成查询')
             dialog.refresh()
-            dialog.retry_btn.click();wait(lambda:manager.worker is None and manager.store.get(job['id'])['state']=='COMPLETED')
+            dialog.retry_btn.trigger();wait(lambda:manager.worker is None and manager.store.get(job['id'])['state']=='COMPLETED')
             dialog.refresh();after=manager.store.get(job['id'])
             assert all(i['state']=='BOUND' for i in after['items']) and after['items'][5]==successful
             assert set(starts)=={'synthetic-'+str(n) for n in range(5)} and polls['synthetic-0']==1
@@ -137,7 +137,7 @@ def start_smoke(app,win,args):
             dialog.grab().save(str(out/'03-已受理等待核对.png'));checks.append('平台处理中单独计为已受理待核对，批次标题不显示失败')
             unknown=batch([8],['REVIEW']);records['synthetic-8'].update(taskId=None,state='NEEDS_REVIEW')
             dialog.id=unknown['id'];dialog.current=None;dialog.refresh();before=len(starts)
-            dialog.retry_btn.click();wait(lambda:manager.worker is None and manager.store.get(unknown['id'])['state']=='COMPLETED_WITH_ERRORS')
+            dialog.retry_btn.trigger();wait(lambda:manager.worker is None and manager.store.get(unknown['id'])['state']=='COMPLETED_WITH_ERRORS')
             dialog.refresh();assert len(starts)==before
             dialog.table.selectRow(0)
             box_action(dialog.reason_btn.click,['可能已建单','单据详情'],'04-无回执处理方法.png')

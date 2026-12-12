@@ -819,11 +819,156 @@ class Session:
         assert len(calls)==1
         self.log('恢复后仍勾选两仓，河北不重复建号',preview_calls=len(calls),submitted=0,payments=0)
 
+    def file_recovery(self):
+        """Exercise the ordinary signed export menu and recover in a new process."""
+        import export_locations
+        import export_recovery
+        import signed_delivery_files
+        import work_repository as wr
+        from threading import Event
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QComboBox, QTableWidget, QToolButton
+        folder = self.root/'签发'
+        folder.mkdir(exist_ok=True)
+        page=self.goto('return')
+        self.group(page,'all')
+        page.warehouse_filter.setCurrentText('河北仓')
+        self.settle()
+        page.select_page(False)
+        page.select_page(True)
+        selected = page.action_heads()
+        assert len(selected)==1
+        head=selected[0]
+        def facts():
+            with closing(wr.read_connection(self.path)) as db:
+                events = [wr.loads(detail) for detail, in db.execute("SELECT detail FROM normal_events WHERE action='带号导出'")]
+                return dict(events=events, revisions=db.execute("SELECT count(*) FROM normal_revisions").fetchone()[0])
+        def menu(label, action):
+            tool=next(x for x in page.findChildren(QToolButton) if x.text()==label and x.isVisible())
+            popup=tool.menu()
+            popup.popup(tool.mapToGlobal(tool.rect().bottomLeft()))
+            self.until(popup.isVisible)
+            self.shot('菜单-'+label,popup)
+            choice=next(a for a in popup.actions() if a.text()==action)
+            assert choice.isEnabled()
+            QTest.mouseClick(popup, Qt.MouseButton.LeftButton, pos=popup.actionGeometry(choice).center())
+        def run_action(fn, controller):
+            active=[True]
+            errors=[]
+            deadline=monotonic()+18
+            def tick():
+                if not active[0]:return
+                QTimer.singleShot(80,page,tick)
+                widget=self.app.activeModalWidget()
+                if not widget:return
+                try:
+                    if monotonic()>deadline:raise TimeoutError((widget.windowTitle(),widget.objectName()))
+                    if errors:widget.reject()
+                    else:controller(widget)
+                except Exception:
+                    errors.append(traceback.format_exc())
+                    widget.reject()
+            QTimer.singleShot(50,page,tick)
+            try:fn()
+            finally:active[0]=False
+            if errors:raise AssertionError(errors[0])
+        progress=self.root/'已发布未登记.json'
+        if not progress.exists():
+            before=facts()
+            self.log('选择原签发仓单',head=head['number'],before=before)
+            self.shot('01-仅勾选河北')
+            def stop(db,item,task):
+                filename=Path(item['path'])
+                assert filename.parent.resolve()==folder and item['head']['number']==head['number']
+                message=dict(task=task,sha256=item['sha256'],path=str(filename),head=head['number'],before=before,
+                             pid=os.getpid(),published=time())
+                assert db.in_transaction and hashlib.sha256(filename.read_bytes()).hexdigest()==item['sha256']
+                tmp=progress.with_suffix('.tmp')
+                tmp.write_text(json.dumps(message,ensure_ascii=False),'utf8')
+                tmp.replace(progress)
+                # Only the separate, isolated QA launcher can stop its own process.
+                Event().wait(20)
+                raise TimeoutError('故障注入控制端未在规定时间停止独立验收进程')
+            def answer(d):
+                if isinstance(d,QMessageBox):
+                    assert d.windowTitle()=='导出签发单' and head['number'] in d.text(),d.text()
+                    self.shot('02-确认导出',d)
+                    d.button(QMessageBox.StandardButton.Yes).click()
+            with patch.object(signed_delivery_files,'log_once',stop), patch.object(
+                    export_locations,'initial_directory',return_value=str(folder)):
+                run_action(lambda:menu('导出','导出原签发单'),answer)
+            raise AssertionError('没有到达导出中断位置')
+        prior=json.loads(progress.read_text('utf8'))
+        target=Path(prior['path'])
+        assert prior['pid']!=os.getpid() and target.parent.resolve()==folder and facts()==prior['before']
+        task=prior['task']
+        original_hash=hashlib.sha256(target.read_bytes()).hexdigest()
+        edited=self.case=='edited_file'
+        assert (original_hash!=prior['sha256'])==edited
+        self.log('重开核实原任务',new_pid=os.getpid(),original=prior,original_hash=original_hash)
+        action='export' if edited else 'record'
+        assert export_recovery.inspect(self.path,task)['items'][0]['action']==action
+        steps=[]
+        def handle(d):
+            if d.objectName()=='lifecycleRecovery':
+                if steps:
+                    d.accept()
+                else:
+                    steps.append('恢复原操作')
+                    self.click(self.button(d,'签发与导出原任务恢复'))
+            elif d.windowTitle()=='导出任务与恢复':
+                table=d.findChild(QTableWidget)
+                if steps[-1]=='恢复原操作':
+                    box=d.findChild(QComboBox)
+                    idx=box.findData(task)
+                    assert idx>=0
+                    box.setCurrentIndex(idx)
+                    steps.append('核对所选任务')
+                    self.click(self.button(d,'核对所选任务'))
+                elif steps[-1] in ('核对所选任务','取消保存'):
+                    assert table.rowCount()==1 and table.item(0,0).checkState()==Qt.CheckState.Checked
+                    assert table.item(0,3).text()==('补导出至新目录' if edited else '只补导出记录')
+                    self.shot('03-核实发布证据',d)
+                    if steps[-1]=='核对所选任务':
+                        with patch.object(export_locations,'directory',return_value=''):
+                            self.click(self.button(d,'按勾选项恢复'))
+                        assert facts()==prior['before']
+                        steps.append('取消保存')
+                    else:
+                        steps.append('按勾选项恢复')
+                        with patch.object(export_locations,'directory',return_value=str(self.root)):
+                            self.click(self.button(d,'按勾选项恢复'))
+                else:
+                    self.shot('05-查看恢复结果',d)
+                    d.accept()
+            elif d.windowTitle().startswith('恢复结果'):
+                self.shot('04-恢复清单',d)
+                steps.append('查看恢复文件')
+                d.accept()
+            elif isinstance(d,QMessageBox):
+                raise AssertionError(d.text())
+        run_action(lambda:menu('作业','恢复并继续原操作'),handle)
+        after=facts()
+        assert steps and steps[-1]=='查看恢复文件',steps
+        assert after['revisions']==prior['before']['revisions']
+        assert hashlib.sha256(target.read_bytes()).hexdigest()==original_hash
+        assert len(after['events'])==len(prior['before']['events'])+1
+        event=after['events'][-1]
+        assert event['child_number']==prior['head']
+        if edited:
+            assert Path(event['path']).resolve()!=target and Path(event['path']).exists()
+        else:
+            assert event['export_task']==task and event['sha256']==original_hash
+            assert export_recovery.inspect(self.path,task)['items'][0]['action']=='keep'
+        assert hashlib.sha256(Path(event['path']).read_bytes()).hexdigest()==event['sha256']
+        self.log('签发导出恢复核完',steps=steps,after=after,changed=edited,original_retained=True,
+                 total_xlsx=len(list(folder.glob('*.xlsx'))),receipt=export_recovery.load(self.path,task)['id'])
+
     def run(self):
         try:
             self.win.resize(1410,910)
             self.log('打开工作台')
-            cases = {'census':self.census, 'actions':self.actions, 'parallel':self.parallel, 'stock':self.stock, 'restored':self.stock, 'auto_fetch':self.stock,
+            cases = {'publish':self.file_recovery,'edited_file':self.file_recovery,'census':self.census, 'actions':self.actions, 'parallel':self.parallel, 'stock':self.stock, 'restored':self.stock, 'auto_fetch':self.stock,
                      'missing':self.missing, 'stale':self.stale, 'redo':self.redo, 'scope':self.scope}
             cases[self.case]()
             self.report['passed']=True

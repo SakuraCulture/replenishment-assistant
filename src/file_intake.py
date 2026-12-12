@@ -80,7 +80,9 @@ def checked_files(paths,progress=lambda s:None,cancel=None,*,task=check_file):
         checkpoint(cancel);progress('读取补货建议：'+Path(paths[0]).name)
         result=task(0,paths[0]);checkpoint(cancel);yield result;return
     checkpoint(cancel)
-    pool=ProcessPoolExecutor(max_workers=2,mp_context=multiprocessing.get_context('spawn'))
+    from worker_diagnostics import prepare_pool_worker
+    pool=ProcessPoolExecutor(max_workers=2,mp_context=multiprocessing.get_context('spawn'),
+                             initializer=prepare_pool_worker)
     pending={};ready={};submit=0;merge=0
     try:
         while merge<len(paths):

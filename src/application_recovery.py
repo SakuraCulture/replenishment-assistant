@@ -8,7 +8,10 @@ import uuid
 from pathlib import Path
 
 import data_location
-from stockout_common import atomic_json, now, read_json
+from stockout_common import now, read_json
+# A Windows reader can briefly deny replacement. Retry the status write
+# only, never the supervised process or its business action.
+from data_location_status import save as atomic_json
 
 WATCH_FLAG = '--app-recovery-watch'
 SMOKE_FLAG = '--app-recovery-smoke'

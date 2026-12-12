@@ -42,7 +42,7 @@ def start_smoke(app,win,args):
                 return super().request(action,**values)
         try:
             manager.timer.stop();manager.client_factory=LocalClient
-            old_package=fixture['package'];head=fixture['head']
+            old_package=fixture['package'];head=fixture['head'];unknown=fixture['unknown_upload']
             import purchases
             sibling=next(h for h in purchases.targets(win.work_repository.path) if h['warehouse']!=head['warehouse'])
             prep=manager.store.prepare([head,sibling])
@@ -50,7 +50,7 @@ def start_smoke(app,win,args):
                 manager.store.update(prep['id'],position=n,changes={'state':'PREPARED','package':{k:old_package[k] for k in ('id','package_file','package_sha256','plan_file','plan_sha256')},'summary':{'amount':'.98','sku_count':1}})
             prep=manager.store.update(prep['id'],state='READY')
             job=manager.store.upload(prep['id'],[0,1],prep['sequence'])
-            manager.store.update(job['id'],position=0,changes={'state':'REVIEW','error':{'code':'SUBMISSION_UNKNOWN','message':'合成无回执'},'purchase_observation':{'uploadAttempted':True,'taskId':None}})
+            manager.store.update(job['id'],position=0,changes={'state':'REVIEW','error':{'code':'SUBMISSION_UNKNOWN' if unknown else 'FAILED_PRECHECK','message':'合成无回执' if unknown else '上传前未通过检查'},'purchase_observation':{'uploadAttempted':unknown,'taskId':None}})
             manager.store.update(job['id'],position=1,changes={'state':'BOUND','result':{'binding':{'orderId':'PO-UNSELECTED'}}})
             job=manager.store.update(job['id'],state='COMPLETED_WITH_ERRORS');untouched=copy.deepcopy(job['items'][1])
             dialog=QueueDialog(win,manager,job['id']);dialog.resize(1400,820);dialog.show();app.processEvents()
@@ -76,19 +76,27 @@ def start_smoke(app,win,args):
             answers.timeout.connect(answer);answers.start()
             try:dialog.rebuild_btn.click()
             finally:answers.stop()
-            assert confirmed and all(t in confirmed[0] for t in ('旧上传结果可能未核清','重复单','本次只生成预览'))
+            assert confirmed and all(t in confirmed[0] for t in ('仅已证明未上传','继续核对原采购','新预览需另行确认上传',head['number']))
+            if unknown:
+                assert dialog.id==job['id'] and manager.store.get(job['id'])==before
+                assert '继续核对原采购' in dialog.note.text(), dialog.note.text()
+                assert not {'purchase.rebuild','purchase.submit','purchase.start'} & set(calls)
+                dialog.grab().save(str(out/'02-结果未明保留原任务.png'))
+                checks.append('提交结果未明时原任务逐字段不变，零重建、零提交，提示继续核对原采购')
+                report.update(passed=True,component_calls=calls)
+                return
             new_id=dialog.id;assert new_id!=job['id']
             wait(lambda:manager.worker is None and manager.store.get(new_id)['state']=='READY')
             dialog.refresh();new=manager.store.get(new_id);assert len(new['items'])==1 and new['items'][0]['state']=='PREPARED'
             assert manager.store.get(job['id'])['items'][1]==untouched
             dialog.grab().save(str(out/'02-新预览就绪未上传.png'))
-            checks.append('真实Qt按钮重建无回执任务：只处理勾选仓单，未选已成功仓单逐字段保持')
+            checks.append('真实Qt按钮仅重建已证明未上传任务：只处理勾选仓单，未选已成功仓单逐字段保持')
             assert 'purchase.rebuild' in calls and 'purchase.submit' not in calls
             from aoxiang_ui_common import component_root
             client=manager.session.lease()
             try:
                 client.start();old=client.request('purchase.status',purchase_id=old_package['id']);fresh=client.request('purchase.status',purchase_id=new['items'][0]['package']['id'])
-                assert old['state']=='SUPERSEDED' and old['uploadAttempted'] and fresh['rebuildOf']==old['id'] and not fresh['uploadAttempted']
+                assert old['state']=='SUPERSEDED' and old['uploadAttempted'] is False and fresh['rebuildOf']==old['id'] and not fresh['uploadAttempted']
                 try:client.request('purchase.start',purchase_id=old['id'])
                 except ComponentError as exc:assert exc.code=='PURCHASE_SUPERSEDED'
                 else:raise AssertionError('Old command dispatched again')
@@ -111,6 +119,7 @@ def start_smoke(app,win,args):
                             self.events.append(('submit',id));self.inflight.add(id);self.maximum=max(self.maximum,len(self.inflight));r.update(uploadAttempted=True,taskId='SYNTHETIC-'+id,state='ACCEPTED')
                         return r
                     if action=='purchase.start':
+                        assert values['expected_task_id']==r['taskId']
                         time.sleep(.08);self.events.append(('observe',id));r.update(state='BOUND',binding={'orderId':'SYNTHETIC-PO-'+id});self.inflight.remove(id);return r
                     raise AssertionError(action)
             store=Workflows(out/'pipeline-simulation');heads=[]
@@ -118,7 +127,7 @@ def start_smoke(app,win,args):
             p=store.prepare(heads);platform=Platform()
             for n in range(9):
                 pid='SYNTHETIC-'+str(n);store.update(p['id'],position=n,changes={'state':'PREPARED','package':{'id':pid}})
-                platform.rows[pid]={'state':'RESERVED','uploadAttempted':False,'active':False,'taskId':None}
+                platform.rows[pid]={'id':pid,'state':'RESERVED','uploadAttempted':False,'active':False,'taskId':None}
             p=store.update(p['id'],state='READY');upload=store.upload(p['id'],list(range(9)),p['sequence'])
             def simulate(progress,cancel):
                 return Runner(store,platform,component_root(),out/'unused-synthetic.sqlite3',cancel=cancel,progress=progress,delay=.01).run(upload['id'])

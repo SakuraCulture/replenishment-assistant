@@ -13,6 +13,7 @@ def main():
     parser.add_argument('--writer-format',choices=('host','daily'))
     a=parser.parse_args()
     out=a.output.resolve();out.mkdir(parents=True,exist_ok=False);work,repo,payload=seed(out);heads=purchases.targets(work.path)
+    (out/'synthetic.json').write_text(json.dumps({'synthetic':True,'live_platform':False}),'utf-8')
     guarded=None
     if a.writer_format:
         from jst_order_layout_smoke import guard_stock_database

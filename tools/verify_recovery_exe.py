@@ -8,6 +8,7 @@ from aoxiang_jobs import Jobs
 def main():
     p=argparse.ArgumentParser();p.add_argument('--exe',type=Path);p.add_argument('--out',type=Path,required=True);a=p.parse_args()
     out=a.out.resolve();out.relative_to(ROOT/'qa');info=seed(out);jobs=Jobs(out/'settings/aoxiang/jobs.sqlite3')
+    (out/'synthetic.json').write_text(json.dumps({'synthetic':True,'live_platform':False}),'utf-8')
     with closing(sqlite3.connect(Path(info['state_root'])/'state.sqlite')) as db,db:
         old=json.loads(db.execute('SELECT payload FROM machine_commands WHERE id=?',('old-failed',)).fetchone()[0])
         for raw, in db.execute('SELECT payload FROM attempts').fetchall():

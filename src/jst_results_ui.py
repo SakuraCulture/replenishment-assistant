@@ -32,7 +32,7 @@ class ResultsPage(QWidget):
         self.desk = desk
         self.desk_layout = None
         self.data=None;self.records=[];self.count=0;self.worker=None;self.reading=False;self.closing=False;self.reviewing=False
-        self.batch_id=None;self.close_pending=None;self.last_plan=None;self.remaining=[];self.chosen=set();self.building=False;self.payment_notice=''
+        self.batch_id=None;self.close_pending=None;self.last_plan=None;self.remaining=[];self.chosen=set();self.own_generations={};self.building=False;self.payment_notice=''
         self.redo_targets=set()
         self.strict_scope = False
         self.auto_allocate = False
@@ -186,15 +186,19 @@ class ResultsPage(QWidget):
         if self.closing:return
         changed=data!=self.data;old={r['gid'] for r in self.records if r['state']=='ready'};new={r['gid'] for r in data['records'] if r['state']=='ready'}
         changed_selection = set()
+        own_generations, self.own_generations = self.own_generations, {}
         if self.chosen and self.records:
             identity = ('revision', 'digest', 'execution_epoch', 'demand_basis')
             previous = {service.key(r['head']): (tuple(r['head'].get(k) for k in identity),r.get('gid')) for r in self.records}
             for r in data['records']:
                 head = r['head']
                 key = service.key(head)
-                if (key in self.chosen and key in previous and
-                        (tuple(head.get(k) for k in identity),r.get('gid')) != previous[key]):
-                    changed_selection.add(key)
+                if key in self.chosen and key in previous:
+                    old_basis, old_gid = previous[key]
+                    same_save = key in own_generations and own_generations[key] == r.get('gid')
+                    if (tuple(head.get(k) for k in identity) != old_basis or
+                            (r.get('gid') != old_gid and not same_save)):
+                        changed_selection.add(key)
             self.chosen.difference_update(changed_selection)
         self.reading=False;self.data=data;self.records=data['records'];self.count=len(self.records)
         if data.get('batch_label'):self.scope_note.setText('分配批次 '+data['batch_label']+' · 冻结库存、原分配顺序')
@@ -611,6 +615,12 @@ class ResultsPage(QWidget):
     def allocation_saved(self, receipt):
         if self.closing or self.host.closing or not getattr(self.host,'production_tasks',None):
             return
+        # Only a generation acknowledged in this window can carry a check
+        # forward once. A basis change always requires fresh selection.
+        for item in receipt.get('generated_heads', ()):
+            key = service.key(item['head'])
+            if key in self.chosen and item.get('gid'):
+                self.own_generations[key] = item['gid']
         if receipt.get('prepare_platform') and receipt.get('generated_heads'):
             self.queue_platform(receipt['generated_heads'], True)
         self.host.home_tasks.invalidate()

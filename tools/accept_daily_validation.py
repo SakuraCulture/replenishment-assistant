@@ -98,6 +98,8 @@ def prepare(folder, case, base=None):
             src.backup(target)
         f.path = path
         f.root = folder
+        if case in ('publish','edited_file'):
+            return info,callbacks
         stores = ['T','U'] if case in ('stock','stale','missing','restored','auto_fetch') else ['T','U','V'] if case=='census' else ['T']+['T%02d'%n for n in range(1,27)]
         with closing(sqlite3.connect(path)) as db,db:
             ops.schema(db)
@@ -168,13 +170,43 @@ def main():
     os.environ.update(PYTHONUTF8='1',PYTHONDONTWRITEBYTECODE='1')
     info, callbacks = prepare(folder,case,Path(sys.argv[4]).resolve() if len(sys.argv)>4 else None)
     write(folder/'validation.json',info)
+    if info['synthetic']:
+        write(folder/'synthetic.json',dict(synthetic=True,live_platform=False))
     args = ([sys.executable,'-B'] if entry.suffix=='.py' else [])+[str(entry),'--daily-validation-smoke',str(folder)]
     record = dict(argv=args, windows=platform.platform(), started=time.time(), sha256=digest(entry))
     with (folder/'windows.log').open('wb') as log:
         process = subprocess.Popen(args,cwd=folder,stdout=log,stderr=log)
         record['pid']=process.pid
         write(folder/'entry.json',record)
+        interrupted=False
         while process.poll() is None:
+            if case in ('publish','edited_file') and not interrupted and (folder/'已发布未登记.json').is_file():
+                checkpoint=json.loads((folder/'已发布未登记.json').read_text('utf8'))
+                target=Path(checkpoint['path'])
+                assert target.resolve().parent==folder/'签发' and digest(target)==checkpoint['sha256']
+                if checkpoint['pid']==process.pid:
+                    process.terminate()
+                else:
+                    # A Windows virtual environment may use a parent launcher.
+                    import psutil
+                    child, = [p for p in psutil.Process(process.pid).children(recursive=True)
+                              if p.pid==checkpoint['pid'] and str(folder) in p.cmdline()
+                              and '--daily-validation-smoke' in p.cmdline()]
+                    child.terminate()
+                interrupted=True
+                record['forced_exit']=process.wait(timeout=15)
+                assert record['forced_exit']!=0 and digest(target)==checkpoint['sha256']
+                if case=='edited_file':
+                    import openpyxl
+                    book=openpyxl.load_workbook(target)
+                    book.properties.title='独立样本已有人工修改'
+                    book.save(target)
+                    book.close()
+                    assert digest(target)!=checkpoint['sha256']
+                process=subprocess.Popen(args,cwd=folder,stdout=log,stderr=log)
+                record['reopened_pid']=process.pid
+                write(folder/'entry.json',record)
+                continue
             for name in list(callbacks):
                 if (folder/(name+'.requested')).is_file():
                     callbacks.pop(name)()

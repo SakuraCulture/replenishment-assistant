@@ -57,6 +57,56 @@ class DailySafeguards(TestCase):
         self.assertEqual('READY', good['state'])
         self.assertNotEqual('READY', browser_startup.ax_health(good, {}, client)['state'])
 
+    def test_first_snapshot_commit_waits_for_reader_without_replaying_backup(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        import schema_backup
+        import sqlite_write
+        import storage_chunks
+
+        with TemporaryDirectory() as folder:
+            path=Path(folder)/'orders.sqlite3'
+            with closing(sqlite3.connect(path)) as reader:
+                reader.execute('CREATE TABLE sample(value)')
+                reader.execute('BEGIN')
+                reader.execute('SELECT * FROM sample').fetchall()
+                # Keep the shared read lock until the first COMMIT actually times out.
+                with patch.object(sqlite_write.time,'sleep',side_effect=lambda _:reader.rollback()) as pause, \
+                        patch.object(schema_backup,'backup',wraps=schema_backup.backup) as backup:
+                    storage_chunks.backup_before_write(path)
+                    storage_chunks.backup_before_write(path)
+                self.assertTrue(pause.called)
+                backup.assert_called_once()
+                rows=reader.execute("SELECT value FROM snapshot_storage_meta WHERE key='initial_backup'").fetchall()
+                self.assertEqual(len(rows),1)
+                self.assertTrue(Path(rows[0][0]).is_file())
+
+    def test_recovery_status_survives_a_transient_windows_reader(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        import application_recovery
+        import data_location_status
+        import os
+
+        if os.name!='nt':
+            self.skipTest('Windows file sharing')
+        error=PermissionError('file is temporarily held by a reader')
+        error.winerror=5
+        with TemporaryDirectory() as folder:
+            status=Path(folder)/'owner.json'
+            write=data_location_status.atomic_json
+            def retry(path,value):
+                if not status.exists():
+                    write(path,{'state':'prior'})
+                    raise error
+                write(path,value)
+            with patch.object(data_location_status,'atomic_json',side_effect=retry) as writes:
+                application_recovery.atomic_json(status,{'state':'CLOSED'})
+            self.assertEqual(writes.call_count,2)
+            self.assertEqual(data_location_status.read(status),{'state':'CLOSED'})
+
     def test_archive_and_change_after_select(self):
         head = dict(oid='a', revision=3, digest='d', warehouse='河北仓', execution_epoch=1)
         legacy = order_keys.execution_reference(head)

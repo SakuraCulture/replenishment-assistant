@@ -200,7 +200,8 @@ def start_smoke(app,win,args):
             checks.append('Actual searchable excluded-order dialog names the order and its stage reason')
             page.close()
             if mode=='exercise':
-                job=manager.store.prepare(fixture['heads'][:8])
+                selected=fixture['heads'][:8]
+                job=manager.store.prepare(selected,payments={h['number']:h.get('selected_payment') for h in selected})
                 class NoPlatformClient:
                     def __init__(self): self.calls=[]
                     def request(self,action,**kw):
@@ -210,7 +211,7 @@ def start_smoke(app,win,args):
                 job=manager.store.get(job['id'])
                 assert job['state']=='COMPLETED_WITH_ERRORS' and all(i['state']=='REVIEW' for i in job['items'])
                 assert not client.calls
-                assert len({i['error']['code'] for i in job['items']})>=3
+                assert {i['error']['code'] for i in job['items']} == {'PAYMENT_MISSING','PAYMENT_PENDING','PAYMENT_SELECTION_CHANGED'}
                 (out/'job-id.json').write_text(json.dumps({'id':job['id']}),'utf-8',newline='\n')
                 checks.append('Actual Runner rejects 8 local-invalid payments with 0 identity/template/purchase requests')
             else:
@@ -219,11 +220,11 @@ def start_smoke(app,win,args):
                 checks.append('Actual EXE reopen retains review states and original detailed causes')
             queue=QueueDialog(win,manager,job['id']); dialogs.append(queue); queue.show(); queue.refresh()
             assert queue.current and len(queue.current['items'])==8
-            for n,expected in ((0,'付款'),(1,'核对'),(2,'V0 → V1')):
+            for n,expected in ((0,'付款'),(1,'核对'),(2,'已选付款版本已变化')):
                 queue.table.setCurrentCell(n,0); queue.detail_controls(); assert queue.reason_btn.isEnabled()
                 state['expected']='reason'; QTest.mouseClick(queue.reason_btn,Qt.MouseButton.LeftButton)
                 assert state['expected'] is None and expected in seen[-1],seen[-1]
-            checks.append('Actual reason dialogs distinguish missing, pending and changed-basis payments')
+            checks.append('Actual reason dialogs distinguish missing, pending and superseded payment versions')
             capture(queue,'queue'); assert facts(path)==before
             checks.append('Queries, preflight and review dialogs leave signed and lifecycle business tables unchanged')
             finish()
