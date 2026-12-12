@@ -69,6 +69,10 @@ class Dashboard(QWidget):
         row.addWidget(self.dimension);v.addLayout(row);row=QHBoxLayout();row.addWidget(button('多维筛选',self.filter_dialog));row.addWidget(button('清空趋势筛选',self.clear))
         row.addWidget(button('节点概览',lambda:self.visual_tabs.setCurrentWidget(self.nodes)));row.addWidget(button('导出本视角',self.export,True));v.addLayout(row)
         self.note=label('先查询订单；缺失周期断线，未导入不算0。','muted');self.note.setWordWrap(True);self.note.setMaximumHeight(46);v.addWidget(self.note)
+        self.supply=label('','muted')
+        self.supply.setWordWrap(True)
+        self.supply.setToolTip('同一仓单逐商品取较小值，超量不抵缺口。仅在已核定范围计算满足率。款次以该款有无分配计，部分满足看数量。缺价或分母为零的比率显示横线。')
+        v.addWidget(self.supply)
         self.nodes=QTableWidget(1,7);self.nodes.setHorizontalHeaderLabels([wf.NAMES[s] for s in wf.STAGES])
         self.nodes.horizontalHeader().setStretchLastSection(True);self.nodes.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.visual_tabs=QTabWidget();upper=QWidget();uv=QVBoxLayout(upper);uv.setContentsMargins(0,0,0,0)
@@ -86,7 +90,7 @@ class Dashboard(QWidget):
         if report is None:
             self.periods=[];self.trend_values=[];self.trend_headers=[]
             self.nodes.clearContents();self.table.setRowCount(0);self.details.setRowCount(0);self.chart.set_points([])
-            self.trend_note.clear();self.detail_note.clear();self.note.setText('打开趋势页时读取本次查询范围的明细。')
+            self.supply.clear();self.trend_note.clear();self.detail_note.clear();self.note.setText('打开趋势页时读取本次查询范围的明细。')
     def rows(self):return wf.selected(self.report['rows'],self.filters) if self.report else []
     def clear(self):self.filters={};self.clear_period()
     def clear_period(self):self.period_filter=None;self.page=0;self.render()
@@ -125,6 +129,8 @@ class Dashboard(QWidget):
         rows=self.rows();mode=self.mode.currentData();grain=('day','week','month')[self.grain.currentIndex()];index=self.ratio.currentIndex()
         self.periods=wf.trends(rows,self.report['query']['from'],self.report['query']['to'],grain,mode)
         m=wf.summary(rows,mode)
+        import supply_statistics
+        self.supply.setText(supply_statistics.caption(supply_statistics.summary(rows),mode))
         for col,s in enumerate(wf.STAGES):self.nodes.setItem(0,col,QTableWidgetItem(display(m['stages'][s])));self.nodes.setColumnWidth(col,145)
         points=[]
         for r in self.periods:

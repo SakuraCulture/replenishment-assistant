@@ -242,11 +242,11 @@ def start_smoke(app,win,args):
                 summary=export(0);detail=export(1)
                 book=openpyxl.load_workbook(summary,read_only=True,data_only=True)
                 try:
-                    assert book.sheetnames==['SKU种类','商品货值','商品数量']
-                    for sheet in book:
+                    assert book.sheetnames==['SKU种类','商品货值','商品数量','仓库分配与履约']
+                    for sheet in book.worksheets[:3]:
                         sheet.reset_dimensions();headers=list(next(sheet.iter_rows(min_row=16,max_row=16,values_only=True)))
                         assert len(headers)==30 and headers[-2:]==['聚水潭内部订单号','翱象采购单号']
-                        assert headers[22]=='仓库分配满足率' and headers[26:28]==['可比运营回传','可比分配']
+                        assert headers[22]=='仓库分配数量比率' and headers[26:28]==['可比运营回传','可比分配']
                         body=list(sheet.iter_rows(min_row=17,values_only=True));assert len(body)==6
                         assert all(v not in (None,'','n.a.') for r in body for v in r[6:26])
                         assert '基数为0时无法计算比率' in sheet['A14'].value
@@ -262,7 +262,7 @@ def start_smoke(app,win,args):
                 finally:book.close()
                 book=openpyxl.load_workbook(detail,read_only=True,data_only=True)
                 try:
-                    assert book.sheetnames==['SKU完整明细','淘汰品剔除明细'];sheet=book.active;sheet.reset_dimensions()
+                    assert book.sheetnames==['SKU完整明细','淘汰品剔除明细','仓库分配与履约'];sheet=book.active;sheet.reset_dimensions()
                     rows=list(sheet.iter_rows(min_row=8,values_only=True));assert len(rows)==fixture['expected_rows']
                     row=next(r for r in rows if r[0]==fixture['head']['number'])
                     assert len(row)==48 and row[2]=='0001' and row[33]=='0000000123456'

@@ -466,6 +466,9 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                 del data
                 if db.protected_format and (p['stage']=='payment' or p.get('warehouse_writer_basis') is not None):
                     publish_document(db,h,p['stage'],v,p['digest'])
+                elif p['stage'] in ('return','operations'):
+                    from daily_order_rounds import protect_stock
+                    protect_stock(db,h,'门店回传已更正' if p['stage']=='return' else '运营需求已更正')
                 if p['stage']==flow.demand_stage(db,h):
                     enqueue(db,h,{'version':v,'digest':p['digest']})
                 store.insert_event(db, wr.now(), h, p['stage'], v, '确认完整单据', wr.dumps({'number': h['number'], 'rows': len(p['payload']['rows']), 'missing': p['payload']['missing'], 'extra': p['payload']['extra']}))
@@ -562,6 +565,14 @@ def snapshot(path, head, progress=lambda _: None, cancel=None, db=None, *, order
     view = {'rows':rows,**snapshot_state(head,route,docs,legacy,shipment=shipment)}
     if retained:
         view.update(retained_receipt=reference,note=receipt_history.note(reference))
+    if not as_of and view['next']=='payment' and (fulfillment or not view['present'].get('payment')):
+        import daily_supply
+        # Document consumers still expect the next document ('payment'). Only
+        # the interactive projection adds intermediate non-document actions.
+        routing = view if fulfillment else view.copy()
+        daily_supply.project(db,routing,{k:rules.basis_token(v) for k,v in docs.items()})
+        if routing.get('supply_end') or routing['status']=='分配待核':
+            view.update(routing)
     if fulfillment and order is not None:
         from fulfillment_data import allocation_detail, detail_facts
         view['fulfillment_facts'] = detail_facts(view, order['payload']['result']['rows'], eligible, cancel)

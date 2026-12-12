@@ -189,7 +189,7 @@ class FulfillmentDesk(QWidget):
                 target.status.setCurrentIndex(target.layout_bridge.query_bar.default_status())
             target.layout_bridge.choose_group('all' if heads or stage is None else 'pending')
             target.checked.clear()
-            target.initial_selection = bool(heads and stage)
+            target.initial_selection = bool(heads and (stage or strict))
             if independent and stage is None:
                 target.checked.clear()
             changed = True

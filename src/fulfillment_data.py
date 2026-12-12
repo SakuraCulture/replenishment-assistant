@@ -159,7 +159,19 @@ def allocation_detail(db, view, cancel, *, items=None):
         return {}, []
     gid = active(db, head)
     if not gid:
+        if view.get('supply_end'):
+            from daily_supply import saved_zero
+            from lifecycle_rules import basis_token
+            stages=('return','operations') if view['flow_version']==2 else ('return',)
+            zero=saved_zero(db,head,{s:basis_token(view['documents'][s]) for s in stages})
+            if zero and zero['shortage']:
+                if items is not None:
+                    items.update((r['sku'],{'name':r.get('name'),'quantity':'0'}) for r in zero['rows'])
+                return dict(quantity='0',skus=0,value='0',unpriced=0,source='本轮无可供',saved=zero['at']),[r['sku'] for r in zero['rows']]
         return {}, []
+    from daily_order_rounds import hold, hold_note
+    if protected:=hold(db,gid):
+        return {'state':'待核','source':hold_note(protected)},[]
     checkpoint(cancel)
     payload, _ = read_generation(db, gid)
     if payload['head']['revision'] != head['revision']:
@@ -264,7 +276,8 @@ def navigation_counts(scope):
     by_stage = Counter(row.get('next') for row in scope)
     return {
         'return': by_stage['return'], 'operations': by_stage['operations'],
-        'payment': sum(by_stage[stage] for stage in ('payment', 'jst_payment', 'jst_generate')),
+        'payment': sum(by_stage[stage] for stage in ('payment', 'jst_payment')),
+        'jst': by_stage['jst_generate'],
         'receipt': by_stage['receipt'], 'finished': by_stage[None],
     }
 

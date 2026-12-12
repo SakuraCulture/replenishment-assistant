@@ -19,6 +19,7 @@ class Runner(QObject):
         super().__init__(host)
         self.host = host
         self.worker = None
+        self.active_online = ()
         self.legacy_worker = False
         self.stopping = False
         self.blocked = False
@@ -113,6 +114,7 @@ class Runner(QObject):
         keys = [key for key, _ in entries]
         worker = Worker(service.read_background_round, (path, keys, owner, deadline, self.legacy_worker), self)
         self.continue_round = False
+        self.active_online = tuple(keys)
         self.worker = worker
         worker.status.connect(self.status)
         worker.success.connect(self.ready)
@@ -189,6 +191,7 @@ class Runner(QObject):
                 self.host.followup.query()
 
     def finished(self):
+        self.active_online = ()
         worker, self.worker = self.worker, None
         worker.deleteLater()
         self.changed.emit()

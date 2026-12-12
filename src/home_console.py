@@ -244,6 +244,8 @@ class Console(QScrollArea):
         runner.changed.connect(self.refresh_live)
         host.aoxiang_workflows.changed.connect(self.refresh_live)
         host.production_tasks.decisions_changed.connect(self.refresh_decisions)
+        if runner:=getattr(host,'jst_fulfillment_runner',None):
+            runner.changed.connect(self.refresh_decisions)
         self.render_kpis()
 
     def open_daily(self):

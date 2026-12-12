@@ -308,7 +308,8 @@ def archive_cancelled(db, order):
 def archive_withdrawn(db, order, proof):
     if order.get('historical') or order['internal']:
         raise wr.Conflict('原下单任务已结束或已关联内部单号')
-    saved = update(db, order, 'WITHDRAWN', proof=proof, reason='原分配已撤销，历史原件可核对')
+    reason = '人工确认未成单，原分配保留，原任务已存档' if proof.get('operator_fact') else '原分配已撤销，历史原件可核对'
+    saved = update(db, order, 'WITHDRAWN', proof=proof, reason=reason)
     _archive(db, saved)
     if exists(db, 'jst_cancellations'):
         # The unsubmitted attempt can itself be the successor of a cancelled original.

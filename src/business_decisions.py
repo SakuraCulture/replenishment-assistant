@@ -15,12 +15,25 @@ class Decision:
     scope: str
     action: str
     route: object
-    category: str = '需要我处理'
+    category: str = '需要我办'
     notice: bool = False
     search_values: tuple = ()
+    risk: bool = False
 
 
-CATEGORIES = ('需要我处理', '系统处理中', '等待外部', '已完成')
+CATEGORIES = ('需要我办', '机器执行中', '等外部', '已完成', '风险阻断')
+
+
+def needs_person(head, stage):
+    """A number on its own is no evidence of payment or physical receipt."""
+    track = head.get('platform_tracking') or {}
+    if (head.get('present') or {}).get(stage):
+        return True
+    if stage == 'payment':
+        return bool(track.get('payment_positive') or head.get('cancelled_payment_hold'))
+    if stage == 'receipt':
+        return bool(track.get('receipt_needs_review') or head.get('retained_receipt'))
+    return bool(head.get('received_return') or head.get('legacy_incomplete'))
 
 
 def order_refs(heads):
@@ -41,6 +54,10 @@ def read_platform(path, ax_path):
                            """SELECT online,oid,warehouse,gid,stage,sequence,internal,reason
                            FROM jst_auto_orders WHERE stage NOT IN ('WITHDRAWN','CANCELLED')
                            ORDER BY updated DESC""")]
+                if exists(db,'jst_fulfillment_checks'):
+                    states=dict(db.execute('SELECT online,state FROM jst_fulfillment_checks'))
+                    for record in jst:
+                        record['payment_state']=states.get(record['online'])
     ax = []
     if Path(ax_path).is_file():
         with closing(read_connection(ax_path, timeout=.25)) as db:
@@ -66,6 +83,8 @@ def jst_decisions(records, heads):
         elif record['gid'] != head.get('gid'):
             # Superseded local previews are replaced through the new allocation.
             continue
+        elif stage == 'PREPARED' and not record['internal'] and head.get('generation_current',True):
+            slot = 'preview'
         elif stage == 'PREVIEWED' and not record['internal']:
             if not head.get('generation_current', True):
                 continue

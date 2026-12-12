@@ -409,6 +409,28 @@ class FinalFilter(QSortFilterProxyModel):
         # Re-evaluate edits after the delegate releases its source identity.
         self.setDynamicSortFilter(False)
 
+    def sort(self,column,order=Qt.SortOrder.AscendingOrder):
+        # Reuse each value only during this synchronous sort. Never keep an
+        # editable quantity cached between filters, draft changes or saves.
+        model=self.sourceModel()
+        self._keys=None
+        if model and self.rowCount()>1000 and column>0:
+            values=[model.data(model.index(i,column),Qt.ItemDataRole.UserRole)
+                    for i in range(model.rowCount())]
+            if (all(type(x) in (float,int) for x in values)
+                    or all(isinstance(x,str) for x in values)):
+                self._keys=values
+        try:
+            super().sort(column,order)
+        finally:
+            self._keys=None
+
+    def lessThan(self,left,right):
+        values=getattr(self,'_keys',None)
+        if values is None:
+            return super().lessThan(left,right)
+        return values[left.row()]<values[right.row()]
+
     def quick_groups(self, i):
         model = self.sourceModel()
         key = model.key(i)

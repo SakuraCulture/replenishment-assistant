@@ -20,7 +20,7 @@ class ExportIntegration(unittest.TestCase):
 
     def test_actual_export_entry_layout_formulas_cached_values_and_scoped_order(self):
         report=self.f.report(); head=report['heads'][0]
-        for kind,names,header_row,width in [('analysis',['SKU种类','商品货值','商品数量'],16,30),('analysis_detail',['SKU完整明细'],7,48)]:
+        for kind,names,header_row,width in [('analysis',['SKU种类','商品货值','商品数量','仓库分配与履约'],16,30),('analysis_detail',['SKU完整明细','仓库分配与履约'],7,48)]:
             with self.subTest(kind=kind):
                 target=self.f.root/(kind+'.xlsx');before=self.f.f.old_tables()
                 receipt=exports.export(self.f.path,report,target,kind,[head['number']])
@@ -30,7 +30,8 @@ class ExportIntegration(unittest.TestCase):
                     book=self.read(target,cached)
                     try:
                         self.assertEqual(book.sheetnames,names)
-                        for s in book:
+                        self.assertIn('大仓订单满足率', [r[0] for r in book['仓库分配与履约'].values])
+                        for s in book.worksheets[:-1]:
                             s.reset_dimensions()
                             headers=[c.value for c in next(s.iter_rows(min_row=header_row,max_row=header_row))]
                             self.assertEqual(len(headers),width)
@@ -71,7 +72,7 @@ class ExportIntegration(unittest.TestCase):
         book = openpyxl.load_workbook(target, data_only=True)
         try:
             sheet = book['SKU完整明细']
-            self.assertEqual(book.sheetnames, ['SKU完整明细', '淘汰品剔除明细'])
+            self.assertEqual(book.sheetnames, ['SKU完整明细', '淘汰品剔除明细','仓库分配与履约'])
             self.assertEqual(sheet.auto_filter.ref, 'A7:AV10')
             self.assertEqual([sheet[f'C{row}'].value for row in range(8, 11)], ['0001', '0002', 'EXTRA'])
             self.assertEqual(sheet['AT7'].value, '是否淘汰品')

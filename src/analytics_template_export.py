@@ -35,7 +35,7 @@ STAGE_COLUMNS = 'GIKMOQ'
 PENDING_COLUMNS = 'HJLNPR'
 COMPARABLE_COLUMNS = ('AA', 'AB')
 PENDING_FORMAT = '#,##0" 款待核";[Red]-#,##0;"0 款待核"'
-ALLOCATION_RATE = '仓库分配满足率'
+ALLOCATION_RATE = '仓库分配数量比率'
 RATE_LABELS = ('签发率', '门店回传率', '运营修正率', '实际确认率',
                ALLOCATION_RATE, '实际收货率', '模型建议履行率', '补货建议履行率')
 RATE_PAIRS = (('signed', 'model'), ('return', 'signed'), ('operations', 'return'), ('operations', 'signed'),
@@ -347,7 +347,7 @@ def _dashboard(sheet, title, total, pending, comparable, last_row, note):
                 overrides[i + 1] = 'total'
                 formats[i + 1] = sheet.stage_format
         elif row == 13:
-            values[0] = '仓库分配满足率使用同一分配依据下的可比运营回传与分配，汇总取合计分子÷合计分母。'
+            values[0] = '仓库分配数量比率使用同一分配依据下的可比运营回传与分配，汇总取合计分子÷合计分母。'
         elif row == 14:
             values[0] = note + '\n' + DISPLAY_NOTE
         if row == 5:
@@ -462,7 +462,7 @@ def append_detail(book, report, rows, progress=lambda _: None, cancel=None):
                '生命周期范围为'+lifecycle_scope.label(report.get('query',{}))+'。'], 'note')
     sheet.row(['种类按阶段数量>0计1；货值=数量×签发冻结V单价。新口径目标持有量为趋势后需求加安全库存。旧签发按当时口径展示；数量非同单位物量。'
                '库存分配读取当时的仓单记录。'], 'note')
-    sheet.row(['仓库分配满足率＝当前有效分配记录的实际分配量÷其采用的运营回传量。'
+    sheet.row(['仓库分配数量比率＝当前有效分配记录的实际分配量÷其采用的运营回传量。'
                '商品标记取签发时归属仓资料。' + DISPLAY_NOTE], 'note')
     groups = [None] * len(DETAIL_HEADERS)
     for col, label in ((1, '订单与商品'), (6, '建议与回传数量'), (10, '库存分配'), (14, '下单与收货数量'),

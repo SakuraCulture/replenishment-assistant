@@ -452,7 +452,7 @@ class QueueDialog(QDialog):
         if not self.current or self.current['kind'] != 'prepare':
             return []
         return [row for row, item in enumerate(self.current['items']) if self.is_upload_ready(item)
-                and self.table.item(row, 0) and self.table.item(row, 0).checkState() == Qt.CheckState.Checked]
+                and not self.table.isRowHidden(row) and self.table.item(row, 0) and self.table.item(row, 0).checkState() == Qt.CheckState.Checked]
 
     def update_authorization(self):
         positions = self.checked_uploads()
@@ -914,7 +914,7 @@ class ReceiptSelection(ComponentDialog):
         for n in range(len(self.records)):self.table.item(n,0).setCheckState(Qt.CheckState.Unchecked)
 
     def selected(self):
-        return [r for n,r in enumerate(self.records) if r.get('eligible') and self.table.item(n,0).checkState()==Qt.CheckState.Checked]
+        return [r for n,r in enumerate(self.records) if not self.table.isRowHidden(n) and r.get('eligible') and self.table.item(n,0).checkState()==Qt.CheckState.Checked]
 
     def enqueue(self):
         try:

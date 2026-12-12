@@ -325,6 +325,7 @@ class Orders(QDialog):
         summary.addWidget(self.redo_control)
         self.batch_redo_btn=self.more_action('批量登记重做',self.batch_redo)
         self.manual_btn=self.more_action('人工处理',self.open_manual)
+        self.fact_btn=self.more_action('人工确认取消或未成单',self.resolve_original)
         self.more_menu.addSeparator()
         self.allocation=self.more_action('补取付款资料并核对',self.pull_allocation)
         self.payment_history=self.more_action('历次付款资料',self.show_payment_history)
@@ -549,6 +550,8 @@ class Orders(QDialog):
         self.redo_btn.setEnabled(redo_available)
         self.batch_redo_btn.setEnabled(redo_available and len(rows)>1)
         self.manual_btn.setEnabled(free and len(rows)==1 and 'WITHDRAWN' not in stages)
+        self.fact_btn.setEnabled(free and len(rows)==1 and not rows[0].get('historical')
+                                 and not rows[0].get('allocation_superseded'))
 
     @staticmethod
     def amount_delta(row):
@@ -558,6 +561,43 @@ class Orders(QDialog):
             return Decimal(str(row['preview_amount'])) - Decimal(str(row['amount']))
         except (InvalidOperation, TypeError):
             return None
+
+    def resolve_original(self):
+        rows = self.selected()
+        if self.busy or len(rows)!=1 or rows[0].get('historical'):
+            return
+        from jst_outcome_ui import choose
+        from jst_manual_outcome import resolve, CANCEL
+        row=rows[0]
+        choice=choose(self,row)
+        if choice=='link':
+            return self.open_manual()
+        if not choice:
+            return
+        self.busy=True
+        self.controls()
+        try:
+            saved=run(self,resolve,(self.path,row['online'],row['sequence'],*choice),'保存原单核实记录')
+            if not saved:
+                return
+            successor=saved['online']
+            self.set_job(f"已保留原分配。下次制表沿用 {successor}，未向平台提交。")
+            if saved['decision']==CANCEL:
+                receipt=run(self,service.prepare,(self.path,[saved]),'按原分配准备后继单')
+                if not receipt or receipt['failed'] or receipt['ready']!=[successor]:
+                    raise service.Check('原处置已保存，后继号已保留。请回库存分配核对制表资料。')
+                if self.focus and successor not in self.focus:
+                    self.focus.append(successor)
+                dest,_=QFileDialog.getSaveFileName(self,'保存后继单（未向平台提交）',successor+'.xls','Excel 97-2003 (*.xls)')
+                if dest:
+                    run(self,service.export_file,(self.path,successor,dest),'保存本地 XLS')
+            else:
+                QMessageBox.information(self,'已恢复本仓办理资格','原记录已存档，未提交。请从库存分配继续准备本仓下单。')
+        except (ValueError,RuntimeError,OSError) as exc:
+            QMessageBox.warning(self,'请核对原任务',str(exc))
+        finally:
+            self.busy=False
+            self.reload()
 
     def open_manual(self):
         rows=self.selected()
@@ -822,6 +862,8 @@ def open_background_orders(parent, host, focus=(), failures=(), *, guided=False,
     def build():
         dialog = Orders(host, host, focus, failures, guided=guided)
         dialog.parallel = True
+        dialog.parallel_workflow = True
+        dialog.protect_editor_while_waiting = True
         if confirmation:
             dialog.setWindowTitle('聚水潭订单提交核对')
         if on_redo:

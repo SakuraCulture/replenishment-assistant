@@ -113,6 +113,29 @@ def reservations(db, wh, included, exclude=()):
     return values
 
 
+def held_elsewhere(db, wh, batch_id, exclude):
+    """Only untransferred old reservations can cross independent daily batches."""
+    totals={}
+    if not exists(db):
+        return totals
+    ignored=set(exclude)
+    has_batch = db.execute("SELECT 1 FROM sqlite_master WHERE name='jst_generation_batches'").fetchone()
+    sql="""
+        SELECT a.gid,r.sku,r.quantity FROM jst_active a
+        JOIN jst_headers h ON a.gid=h.gid
+        JOIN jst_reservations r ON a.gid=r.gid
+        LEFT JOIN jst_generation_batches b ON b.gid=a.gid
+        WHERE a.warehouse=? AND COALESCE(b.batch_id,'')<>?
+        AND json_extract(h.payload,'$.hold_since') IS NOT NULL
+        ORDER BY a.gid,r.sku"""
+    if not has_batch:
+        sql=sql.replace('LEFT JOIN jst_generation_batches b ON b.gid=a.gid','').replace("COALESCE(b.batch_id,'')","''")
+    for gid,sku,qty in db.execute(sql,(wh,batch_id)):
+        if gid not in ignored:
+            totals[sku]=totals.get(sku,Decimal(0))+Decimal(qty)
+    return {sku:allocation.text(q) for sku,q in totals.items()}
+
+
 def prepare_checked(path,heads,manual_order=False,correction=False,progress=lambda _:None,cancel=None,*,batch=None,current_catalogs=None):
     return prepare(path,heads,manual_order,correction,progress,cancel,enforce_admission=True,batch=batch,current_catalogs=current_catalogs)
 
@@ -167,12 +190,18 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
                     raise ValueError('重新分配须选齐该仓全部未锁已生成订单，避免改变其它订单占用')
         if not manual_order:
             orders.sort(key=lambda o: (o['saved'], o['head']['day'], o['head']['number']))
-        balances = {}; reserved = {}; cross = {}
+        balances = {}; reserved = {}; cross = {}; held = {}
         for wh, b in bases.items():
-            exclude={o['old'] for o in orders if correction and o['old']}
+            exclude={o['old'] for o in orders if (correction or replace_allocations) and o['old']}
             used = jst_batches.reservations(db,batch['batch_id'],wh,exclude) if batch else ({} if material else reservations(db, wh, set(b['included']), exclude))
             wanted = {r['sku'] for o in orders if o['head']['warehouse']==wh for r in o['rows'] if Decimal(r['base_quantity'])>0}
             own_batch = batch['batch_id'] if batch else None
+            if own_batch and not material:
+                ignored = sorted(exclude | set(b.get('included',())))
+                held[wh] = held_elsewhere(db,wh,own_batch,ignored), ignored
+                for sku,qty in held[wh][0].items():
+                    if sku in wanted:
+                        used[sku]=used.get(sku,Decimal(0))+Decimal(qty)
             cross[wh] = material_stock.cross_reservations(db, wh, b, wanted, material=material, batch_id=own_batch, exclude=exclude)
             for sku, qty in cross[wh]['reserved'].items():
                 used[sku] = used.get(sku, Decimal(0))+Decimal(qty)
@@ -228,6 +257,11 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
                      'catalog': warehouse_catalog.metadata(b['catalog']), 'draft_status': '待核对付款单'}
             if batch:
                 value.update(batch_id=batch['batch_id'],batch_epoch=batch['epoch'])
+                if wh in held:
+                    amounts,ignored=held[wh]
+                    value['held_others']={k:q for k,q in amounts.items() if k in wanted}
+                    if ignored:
+                        value['held_exclude']=ignored
                 if not batch.get('new'):
                     member=next((m for m in batch['members'] if (m['head']['oid'],m['head']['warehouse'])==(o['head']['oid'],wh)),None)
                     if not member or member['status']=='cancelled':raise wr.Conflict('订单不在本批有效范围')
@@ -286,6 +320,11 @@ def validate_plan(db, p, catalog_revisions=None):
         if latest!=p['admission']['default_catalog_revisions']:raise wr.Conflict('仓资料标签依据已更新，请重新分配：'+h['number'])
     purchases.validate_head(db, h)
     validate_replacement(db,p)
+    if p.get('batch_id') and h.get('kind')!='material':
+        actual=held_elsewhere(db,h['warehouse'],p['batch_id'],p.get('held_exclude',()))
+        needed={r['sku'] for r in p['rows'] if Decimal(r['demand'])>0}
+        if {sku:q for sku,q in actual.items() if sku in needed} != p.get('held_others',{}):
+            raise wr.Conflict('同仓商品的待交接占用已变化，请按当前库存重新预览：'+h['number'])
     validate_allocation_gate(db,p,correction=True)
     if increases:=(p.get('manual_correction') or {}).get('material_increase'):
         from allocation_amendments import validate_material_claims
@@ -401,6 +440,11 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
                 for p in group:
                     supersedes=p.get('replace_allocations') or p.get('warehouse_allocation_basis') is not None
                     if supersedes:supersede_allocation(db,p)
+                    from daily_order_rounds import hold
+                    if p.get('old') and hold(db,p['old']):
+                        if any(r['issue'] for r in p['rows']):
+                            raise wr.Conflict('新版分配仍有待核项，原库存占用继续保护，请核对资料')
+                        event(db,p['head'],'原库存已交接',{'old':p['old'],'new':p['gid'] if p['summary']['positive'] else None})
                     if p['summary']['positive']:
                         put_generation(db,p)
                     else:
@@ -545,7 +589,41 @@ def payment_plan(path, gid, progress=lambda _:None, cancel=None):
     return {'plans':[plan],'files':[], 'jst_generation':gid}
 
 
-def cancel_generated(path,gids,reason,progress=lambda _:None,cancel=None):
+def _terminate_held(db, path, plan, stamp, reason, cancel):
+    from daily_order_rounds import hold
+    from jst_withdrawal import _release_blocker, _ending, _local
+    from order_tracking_refs import read_purchases
+    from jst_manual_outcome import check_risk
+    import jst_auto_order_store as tasks
+    head, gid = plan['head'], plan['gid']
+    protected = hold(db, gid)
+    if not protected and stamp is None:
+        return
+    if not protected or not stamp or stamp != protected.get('hold_token',protected['hold_since']):
+        raise wr.Conflict('库存交接状态已变化，请在库存分配中逐单核实原占用')
+    check_risk(db, head)
+    blocker = _release_blocker(db,head)
+    links,unknown = read_purchases(path,[head],cancel)
+    if blocker or unknown or links.get(head['number']):
+        raise wr.Conflict(blocker or '关联采购资料待核，请先沿原任务核对')
+    if db.execute("""SELECT 1 FROM jst_events WHERE oid=? AND warehouse=? AND action IN ('导出聚水潭订单','原生下单文件准备导出')
+                     AND json_extract(detail,'$.gid')=? LIMIT 1""",(head['oid'],head['warehouse'],gid)).fetchone():
+        raise wr.Conflict('原文件已经导出，请先核实人工上传结果，沿原任务撤销')
+    if tasks.exists(db,tasks.HISTORY) and db.execute(
+            'SELECT 1 FROM '+tasks.HISTORY+" WHERE gid=? AND stage NOT IN ('PREPARED','PREVIEWED','WITHDRAWN')",
+            (gid,)).fetchone():
+        raise wr.Conflict('原提交记录仍需核对，请先核实原平台回执')
+    if tasks.read_warehouse_order(db,head):
+        order,original = _local(db,head)
+        terminal,why = _ending(order)
+        if not terminal or order['stage'] not in ('PREPARED','PREVIEWED'):
+            raise wr.Conflict(why or '请先核对原执行任务')
+        tasks.archive_withdrawn(db,order,{**(order['proof'] or {}),'withdrawal':{
+            **original,'ending':terminal,'reason':reason,'confirmed_at':wr.now()}})
+    event(db,head,'终止未发送的旧分配',{'gid':gid,'reason':reason,'hold':stamp})
+
+
+def cancel_generated(path,gids,reason,progress=lambda _:None,cancel=None,*,hold_token=None):
     if not reason.strip():raise ValueError('撤销生成单须填写原因')
     orders=[get(path,g,cancel=cancel) for g in gids]
     storage_chunks.backup_before_write(Path(path),progress);checkpoint(cancel)
@@ -557,6 +635,7 @@ def cancel_generated(path,gids,reason,progress=lambda _:None,cancel=None):
             guard=saved_execution_reason(db,h)
             if guard or lc.current(db,h,'payment') or lc.current(db,h,'receipt'):
                 raise ValueError((guard or '已有付款或收货资料')+'，不可作为未下单生成单撤销')
+            _terminate_held(db,path,p,hold_token,reason,cancel)
             from special_plans import exists as has_special
             if has_special(db,'special_packages') and db.execute('SELECT 1 FROM special_packages WHERE oid=?',(h['oid'],)).fetchone():
                 from special_settlement import release_unsubmitted

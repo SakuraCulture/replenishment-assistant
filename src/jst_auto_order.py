@@ -95,6 +95,8 @@ def _require_inputs(db, p):
 
 
 def _require_plan(db, p):
+    from jst_manual_outcome import check_risk
+    check_risk(db,p['head'])
     _require_inputs(db,p)
     from store_consumables import require_document
     require_document(db, p['head'], (line[0] for line in p['lines']))
@@ -186,6 +188,11 @@ def export_file(path, online, target, progress=lambda _:None, cancel=None):
         special=row and has_special(db,'special_packages') and db.execute('SELECT 1 FROM special_packages WHERE online=?',(online,)).fetchone()
         if row and not row.get('historical'):
             head=row['payload']['head']
+            from daily_order_rounds import hold
+            from jst_manual_outcome import check_risk
+            check_risk(db,head)
+            if hold(db,row['gid']):
+                raise Check('原分配已暂停，待核对新版分配')
             if allocations.allocation_round(db,head) and allocations.active(db,head)!=row['gid']:
                 raise Check('库存分配已重做，请用本次分配重新制表')
     if not row or row['stage'] in store.RELEASED:
@@ -195,6 +202,18 @@ def export_file(path, online, target, progress=lambda _:None, cancel=None):
         from special_native import jst_file
         return jst_file(path,row,target)
     dest=Path(target)
+    if not row.get('historical'):
+        # Reserve the export before publication. A crash in the filesystem
+        # window must not let a local release assume that no XLS escaped.
+        with closing(store.connection(path)) as db,db:
+            begin(db,cancel)
+            current=store.read(db,online)
+            if (not current or current.get('historical') or current['sequence']!=row['sequence']
+                    or current['file_sha']!=row['file_sha'] or hold(db,row['gid'])):
+                raise Check('原任务或分配已变化，停止导出')
+            check_risk(db,head)
+            allocations.event(db,head,'原生下单文件准备导出',{'gid':row['gid'],'online':online,'sha':row['file_sha']})
+            db.commit()
     with dest.open('xb') as stream:
         stream.write(row['workbook'])
     return str(dest)

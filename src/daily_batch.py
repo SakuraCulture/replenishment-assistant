@@ -11,7 +11,7 @@ from runtime_support import checkpoint
 from query_scope import oid_batches
 from order_keys import execution_reference
 
-STATUSES=('待回传','待运营签发','待付款','待收货','已结束')
+STATUSES=('待回传','待运营签发','待分配','分配待核','待下单','原执行待核','待付款','待收货','已结束')
 PURCHASE_BUILD='待建采购'
 PURCHASE_REVIEW='采购待核对'
 PURCHASE_STATUSES=(PURCHASE_BUILD,PURCHASE_REVIEW)
@@ -25,7 +25,7 @@ def project_purchase_progress(path,records,cancel):
     for head in records:
         checkpoint(cancel)
         tracking=head.get('platform_tracking') or {}
-        if (tracking.get('purchase_issue_code') == 'PAYMENT_PENDING' and not tracking.get('linked_purchase')
+        if not head.get('supply_end') and (tracking.get('purchase_issue_code') == 'PAYMENT_PENDING' and not tracking.get('linked_purchase')
                 and not head['present'].get('receipt') and head['next'] not in ('return', 'operations')
                 and head.get('kind', 'normal_model') == 'normal_model'):
             head.update(status=PURCHASE_REVIEW, next='payment', note=tracking['purchase_issue'])
@@ -78,12 +78,14 @@ def project(path, cache, request, cancel=None, progress=lambda _:None, *, metric
         tasks = latest_statuses(db, batches, cancel)
         current, locks = list_generation_state(db, batches, cancel)
         affected = affected_scopes(db,batches)
+        import daily_supply
+        zero_cache = {}
         for r in records:
             checkpoint(cancel);key=(r['oid'],r['warehouse']);g=current.get(key)
             r.update(gid=g[0] if g else None,locked=key in locks,generation_summary=g[1]['summary'] if g else None)
             earlier = 'operations' if r['flow_version'] == 2 else 'return'
             token = base['_basis_tokens'][key][earlier]
-            r['generation_current'] = bool(g and token and token == g[1]['return']
+            r['generation_current'] = bool(g and not g[1].get('hold_since') and token and token == g[1]['return']
                                            and r['revision'] == g[1]['revision'] and r['health'].get(earlier))
             if r['generation_current'] and request.get('_fulfillment'):
                 summary = g[1]['summary']
@@ -111,6 +113,20 @@ def project(path, cache, request, cancel=None, progress=lambda _:None, *, metric
                         r['note'] = hold
                 if authorization:
                     r['cancellation_review'] = authorization
+            daily_supply.project(db,r,base['_basis_tokens'][key],cache=zero_cache)
+            if g and g[1].get('hold_since'):
+                from daily_order_rounds import hold_note
+                r['stock_hold']=g[1]['hold_since']
+                r['note']=hold_note(g[1])+' '+r.get('note','')
+                if r['next'] is None and not any(r['present'].get(k) for k in ('payment','receipt')):
+                    r.update(status='占用待处理',next='jst_generate')
+        if records and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jst_events'").fetchone():
+            from jst_manual_outcome import CONFLICT
+            risks = set(db.execute('SELECT DISTINCT oid,warehouse FROM jst_events WHERE action=?',(CONFLICT,)))
+            for r in records:
+                if (r['oid'],r['warehouse']) in risks:
+                    r['execution_conflict']=True
+                    r['note']='原任务回执冲突，暂停本仓新提交，按原线上号核对。'+r.get('note','')
     if track_platform:
         project_purchase_progress(path,records,cancel)
     return records
@@ -136,15 +152,15 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
     def in_stage(r, kind=kind):
         if not view:return True
         if view=='jst':
-            if kind=='待生成':return r['next']=='payment' and not r['gid']
+            if kind=='待生成':return r['next'] in ('jst_generate','payment') and not r['gid']
             if kind=='已生成':return bool(r['gid'])
             if kind=='已生成未锁':return bool(r['gid']) and not r['locked']
             if kind=='已锁':return r['locked']
-            return bool(r['gid']) or r['next']=='payment'
+            return bool(r['gid']) or r['next'] in ('jst_generate','payment')
         if view=='payment' and kind in PURCHASE_STATUSES:return r['status']==kind
         if view=='payment':
             awaiting_receipt=r['next']=='receipt' and r.get('platform_tracking',{}).get('linked_purchase')
-            pending=r['next'] in ('payment','jst_payment') or bool(r.get('cancelled_payment_hold') and not awaiting_receipt)
+            pending=r['next'] in ('payment','jst_payment') or purchase_filter and r['next']=='jst_generate' or bool(r.get('cancelled_payment_hold') and not awaiting_receipt)
         else:
             pending=r['next']==view
         return pending if kind=='待处理' else pending or r['present'].get(view,False) or (

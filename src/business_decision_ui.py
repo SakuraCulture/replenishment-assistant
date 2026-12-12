@@ -4,7 +4,7 @@ from functools import partial
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import QApplication, QButtonGroup, QFrame, QHBoxLayout, QLineEdit, QVBoxLayout
 
-from business_decisions import CATEGORIES, Decision, ax_decisions, jst_decisions, order_refs
+from business_decisions import CATEGORIES, Decision, ax_decisions, jst_decisions, order_refs, needs_person
 from console_layout import ResponsiveGrid
 from ui_controls import button, label
 
@@ -95,7 +95,7 @@ class Board(QFrame):
             control.setChecked(name == self.category)
             group.addButton(control)
             self.filters[name] = control
-        box.addWidget(ResponsiveGrid(list(self.filters.values()), 4, 125))
+        box.addWidget(ResponsiveGrid(list(self.filters.values()), 5, 116))
         self.rows = QVBoxLayout()
         self.rows.setSpacing(4)
         box.addLayout(self.rows)
@@ -110,6 +110,11 @@ class Board(QFrame):
             popup.dismiss()
         candidates = [row for row in rows if row.notice and row.key not in self.seen]
         if self.initialized and not popup.isVisible() and QApplication.activeWindow() is not None and candidates:
+            focus = QApplication.focusWidget()
+            if QApplication.activeModalWidget() or (focus and (isinstance(focus,QLineEdit)
+                    or focus.inherits('QAbstractSpinBox') or focus.inherits('QTextEdit'))):
+                self.render(ready=ready)
+                return
             decision = candidates[0]
             popup.show_decision(decision)
             self.seen.add(decision.key)
@@ -143,7 +148,9 @@ class Board(QFrame):
                 if not all(term in text for term in query):
                     continue
             counts[row.category] += 1
-            if row.category == self.category:
+            if row.risk:
+                counts['风险阻断'] += 1
+            if row.category == self.category or (self.category=='风险阻断' and row.risk):
                 visible.append(row)
         for name, control in self.filters.items():
             control.setText(f'{name} {counts[name]}' if ready or counts[name] else name)
@@ -158,9 +165,9 @@ class Board(QFrame):
             old.hide()
             old.deleteLater()
         if not visible:
-            text = {'需要我处理': '当前没有需要决定的业务事项。',
-                    '系统处理中': '当前没有处理中的作业。', '等待外部': '当前没有等待外部的事项。',
-                    '已完成': '今日暂无已完成仓单。'}[self.category]
+            text = {'需要我办': '当前没有需要决定的业务事项。',
+                    '机器执行中': '当前没有处理中的作业。', '等外部': '当前没有等待外部的事项。',
+                    '已完成': '今日暂无已完成仓单。','风险阻断':'当前没有重复执行或关联冲突风险。'}[self.category]
             if query and ready:
                 text = '当前分类没有匹配的待办。可以更换关键字或分类。'
             self.rows.addWidget(label(text if ready else '正在读取业务记录…', 'consoleNote'))
@@ -204,7 +211,7 @@ def project(console):
 
     host = console.host
     evidence = console.tasks.data or {}
-    working, outside, finished = CATEGORIES[1:]
+    working, outside, finished = CATEGORIES[1:4]
     rows = []
     groups = evidence.get('groups', {})
     owners = evidence.get('heads', ())
@@ -217,7 +224,7 @@ def project(console):
         route = route or partial(host.fulfillment.open_handoff, stage, heads)
         reference = order_refs(heads)
         rows.append(Decision((kind, reference), title, f'{len(heads)} 张仓单 · {count} 家门店' + description,
-                             action, route, category, search_values=search_orders(heads)))
+                             action, route, category, search_values=search_orders(heads),risk=kind in ('held','conflict','payment-correction')))
 
     ready, signing = [], []
     when = host.job_day
@@ -247,10 +254,24 @@ def project(console):
                              '更新并重算', host.production.calculate))
     rows.extend(host.production_tasks.business_decisions())
 
-    platform = jst_decisions(jst, owners)
+    checking = set(getattr(getattr(host,'jst_fulfillment_runner',None),'active_online',()))
+    platform = [('checking' if r['online'] in checking else slot,r) for slot,r in jst_decisions(jst, owners)]
+    seen = {r['online'] for _,r in platform}
+    active_heads={(h['oid'],h['warehouse']):h for h in owners}
+    ready_payment = set()
+    for rec in jst:
+        owner=active_heads.get(rec['ref'])
+        if not owner or rec['online'] in seen or rec.get('gid')!=owner.get('gid'):
+            continue
+        if rec['online'] in checking:
+            platform.append(('checking',rec))
+        elif rec.get('payment_state') in ('READY','NEEDS_REVIEW','SOURCE_UNVERIFIED'):
+            ready_payment.add(rec['ref'])
     active_gids = {(head['oid'], head['warehouse']): head.get('gid') for head in owners}
     sessions = {record['ref'] for record in jst if record['gid'] == active_gids.get(record['ref']) or record['internal']}
-    for slot, title, action in (('original', '聚水潭原单结果待核', '核对原平台订单'),
+    for slot, title, action in (('checking','正在核对平台原单','查看任务'),
+                                ('preview','已制表待平台预览','核对原任务'),
+                                ('original', '聚水潭原单结果待核', '核对原平台订单'),
                                 ('submit', '聚水潭预览待提交', '核对并下单'),
                                 ('review', '聚水潭订单需核对', '处理原仓单')):
         scoped = [r for outcome, r in platform if outcome == slot]
@@ -259,7 +280,8 @@ def project(console):
             refs = {r['ref'] for r in scoped}
             reference = tuple(sorted((r['online'], r['gid']) for r in scoped))
             rows.append(Decision((f'jst-{slot}', reference), title, f'{len(keys)} 张仓单 · 聚水潭原作业范围',
-                                 action, partial(open_jst, host, keys, slot), notice=slot in ('original', 'submit'),
+                                 action, partial(open_jst, host, keys, slot), category=working if slot=='checking' else CATEGORIES[0],
+                                 notice=slot in ('original', 'submit'),risk=slot=='original',
                                  search_values=(*keys, *search_orders(h for h in owners if (h['oid'], h['warehouse']) in refs))))
 
     occupied = set()
@@ -279,17 +301,29 @@ def project(console):
                 scope += f" · 采购金额 ¥{scopes['ready_amount']:,.2f}"
             rows.append(Decision(('ax', job['id'], state, identity), title, scope, action,
                                  partial(host.aoxiang_workflows.open_queue, job['id'], guided=state == 'ready'),
-                                 category, notice=state == 'ready',
+                                 category, notice=state == 'ready',risk=state=='review',
                                  search_values=search_orders((i.get('head') or i.get('basis') or {} for i in items))))
 
     by_key = lambda h: (h['oid'], h['warehouse'])
-    add_orders('return', groups.get('return', ()), '门店回传待核对', '核对门店回传', 'return')
+    returning = groups.get('return', ())
+    add_orders('return', [h for h in returning if needs_person(h,'return')], '门店回传待核对', '核对门店回传', 'return')
+    add_orders('return-wait', [h for h in returning if not needs_person(h,'return')],
+               '等待门店回传', '查看或导入回传', 'return',category=outside)
+    original = {rec['ref'] for _,rec in platform}
+    busy = host.production_tasks.allocation_pending
+    held = [h for h in owners if h.get('stock_hold') and h.get('next')=='jst_generate'
+            and by_key(h) not in busy and by_key(h) not in original]
+    add_orders('held',held,'原库存待交接','核实占用与重新分配','jst',
+               description=' · '+held[0]['note'] if len(held)==1 else ' · 终止操作须逐仓核实')
+    conflict = [h for h in owners if h.get('execution_conflict') and by_key(h) not in original and h not in held]
+    add_orders('conflict',conflict,'原任务回执冲突','核实原订单','jst')
+    exclude = original | {by_key(h) for h in held+conflict}
     add_orders('operations', groups.get('operations', ()), '运营需求待确认', '核对运营需求', 'operations')
     allocation = [h for h in evidence.get('production', {}).get('allocation', ())
-                  if by_key(h) not in host.production_tasks.allocation_pending]
+                  if by_key(h) not in busy and by_key(h) not in exclude]
     add_orders('allocation', allocation, '库存待分配', '准备分配预览', 'jst',
                route=partial(start_allocation, host, allocation))
-    platform_ready = [h for h in evidence.get('production', {}).get('platform', ()) if by_key(h) not in sessions]
+    platform_ready = [h for h in evidence.get('production', {}).get('platform', ()) if by_key(h) not in sessions and by_key(h) not in exclude]
     add_orders('platform', platform_ready, '仓单分配已确认', '准备平台预览', 'jst')
     purchase = [h for h in evidence.get('production', {}).get('purchase', ()) if by_key(h) not in occupied]
     payment_issues = [h for h in purchase if (h.get('platform_tracking') or {}).get('purchase_issue_code') == 'PAYMENT_PENDING']
@@ -298,12 +332,15 @@ def project(console):
                    description=' · 实付数量、金额或币种需核对')
     purchase = [h for h in purchase if h not in payment_issues]
     add_orders('purchase', purchase, '采购资料待核对', '核对已付款范围', 'payment')
-    payment = [h for h in groups.get('payment', ()) if h.get('next') == 'jst_payment' and
-               (h.get('platform_tracking') or {}).get('jst_numbers') and not (h.get('health') or {}).get('payment')]
-    add_orders('payment', payment, '实际付款待确认', '核对付款', 'payment')
-    add_orders('receipts', [h for h in groups.get('receipt', ()) if (h.get('platform_tracking') or {}).get('receipt_needs_review')],
+    claimed = exclude | occupied | {by_key(h) for h in allocation + platform_ready + purchase + payment_issues}
+    payment = [h for h in groups.get('payment', ()) if h.get('next') in ('payment','jst_payment')
+               and by_key(h) not in claimed and not (h.get('health') or {}).get('payment')]
+    add_orders('payment', [h for h in payment if by_key(h) in ready_payment or needs_person(h,'payment')], '实际付款待确认', '核对付款', 'payment')
+    add_orders('payment-wait',[h for h in payment if by_key(h) not in ready_payment and not needs_person(h,'payment')],
+               '等待实际付款依据','查看付款资料','payment',category=outside)
+    add_orders('receipts', [h for h in groups.get('receipt', ()) if by_key(h) not in occupied and needs_person(h,'receipt')],
                '实收差异待核', '核对实收', 'receipt')
-    add_orders('receipt-wait', [h for h in groups.get('receipt', ()) if not (h.get('platform_tracking') or {}).get('receipt_needs_review')],
+    add_orders('receipt-wait', [h for h in groups.get('receipt', ()) if by_key(h) not in occupied and not needs_person(h,'receipt')],
                '已关联采购 · 等待收货', '查看采购与实收', 'receipt', category=outside)
     add_orders('finished', [h for h in owners if h.get('day') == today() and not h.get('next')],
                '今日完成仓单', '查看已完成订单', 'history', category=finished,
@@ -318,7 +355,7 @@ def project(console):
     for item in host.production_tasks.items:
         if item.state in ACTIVE:
             rows.append(Decision(('work', item.id), item.title, ' · '.join(filter(None, (item.scope, item.message))),
-                                 '查看原作业', item.route, outside if item.state == 'WAITING' else working))
+                                 '查看原作业', item.route, working))
         elif item.state in ('FAILED','PARTIAL') and item.recover:
             rows.append(Decision(('retry', item.key or item.id), item.title + '需处理', item.message,
                                  '处理原作业', item.recover))

@@ -91,8 +91,8 @@ def start_smoke(app,win,args):
                 probe.limit(own,6000,'analytics-root-resources-restored')
                 book=openpyxl.load_workbook(summary,read_only=True,data_only=True)
                 try:
-                    require(book.sheetnames==['SKU种类','商品货值','商品数量'],'三口径汇总模板保持')
-                    for sheet in book:
+                    require(book.sheetnames==['SKU种类','商品货值','商品数量','仓库分配与履约'],'三口径汇总模板保持')
+                    for sheet in book.worksheets[:3]:
                         values=list(sheet.iter_rows(min_row=17,values_only=True))
                         require(len([r for r in values if r[4]=='ALL'])==spec['orders'],sheet.title+'保留全部仓单ALL行')
                 finally:book.close()

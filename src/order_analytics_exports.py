@@ -121,6 +121,9 @@ def export_template(path,report,target,level,rows,progress,cancel,*,_check=None)
             with stream_book() as book:
                 book._analytics_formula_cache=cache.add
                 sheets=writer(book,report,rows,progress,cancel)
+                if level in ('analysis','analysis_detail'):
+                    from workflow_exports import append_supply
+                    sheets.append(append_supply(book,rows,cancel))
                 progress('写出 Excel 与公式缓存…')
                 cache.save(book,tmp)
         if _check is None:service.validate_snapshot(path,report,progress,cancel,temp_folder=target.parent)

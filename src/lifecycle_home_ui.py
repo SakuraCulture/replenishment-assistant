@@ -90,7 +90,7 @@ class LifecycleWidget(QWidget):
             row.addWidget(button('聚水潭导入单',lambda:self.open_stage('jst')))
             row.addWidget(button('批次作业日志',self.logs));row.addWidget(button('导出勾选签发单',self.export_signed));row.addWidget(button('批量导入混合环节单据',lambda:self.import_stage(None)));v.addLayout(row)
             from data_maintenance_ui import remove
-            maintenance=QWidget();layout=QHBoxLayout(maintenance);layout.addWidget(label('永久删除包含关联数据，请先勾选并核对范围。','muted'));layout.addWidget(button('彻底删除勾选订单',lambda:remove(self,self.host,list(self.checked.values()))));maintenance.hide()
+            maintenance=QWidget();layout=QHBoxLayout(maintenance);layout.addWidget(label('永久删除包含关联数据，请先勾选并核对范围。','muted'));layout.addWidget(button('彻底删除勾选订单',lambda:remove(self,self.host,self.action_heads())));maintenance.hide()
             row.addWidget(button('订单维护',lambda:maintenance.setVisible(not maintenance.isVisible())));v.addWidget(maintenance)
             self.actions.hide()
             v.addWidget(label('点击上方待办数量进入对应环节。勾选后带入所选订单，未勾选时沿用日期、仓和搜索条件。','muted'))
@@ -108,7 +108,7 @@ class LifecycleWidget(QWidget):
                 b=button('展开更正与撤销',lambda:maintenance.setVisible(not maintenance.isVisible()));v.addWidget(b);v.addWidget(maintenance)
             else:
                 primary('导入'+TITLES[stage],lambda:self.import_stage(stage))
-                row.addWidget(button('导出'+TITLES[stage],lambda:export_selected(self,self.host,list(self.checked.values()),stage)))
+                row.addWidget(button('导出'+TITLES[stage],lambda:export_selected(self,self.host,self.action_heads(),stage)))
                 if stage=='payment':row.addWidget(button('使用聚水潭导入单作为付款来源',self.review_payment))
                 if stage=='payment':row.addWidget(button('核对聚水潭付款资料',self.review_platform_payment))
                 if stage=='payment':row.addWidget(button('原单取消付款重核',self.review_cancelled_payment))
@@ -117,8 +117,8 @@ class LifecycleWidget(QWidget):
                 if stage=='return':row.addWidget(button('导出原签发单',self.export_signed))
                 if stage in ('return','operations'):
                     from operations_ui import adopt,forward
-                    row.addWidget(button('采用回传并运营签发',lambda:adopt(self,self.host,list(self.checked.values()))))
-                    if stage=='operations':row.addWidget(button('分配并准备付款',lambda:forward(self,self.host,list(self.checked.values()))))
+                    row.addWidget(button('采用回传并运营签发',lambda:adopt(self,self.host,self.action_heads())))
+                    if stage=='operations':row.addWidget(button('分配并准备付款',lambda:forward(self,self.host,self.action_heads())))
                 if stage in ('return','operations','payment'):row.addWidget(button('聚水潭导入单',lambda:self.open_stage('jst')))
                 v.addLayout(row)
             self.actions.hide();v.addWidget(label('本页只处理'+self.STAGES[stage]+'。已完成后可切换“本环节全部”查看或更正；进入下一环节继续沿用当前范围。','muted'))
@@ -203,8 +203,18 @@ class LifecycleWidget(QWidget):
 
         self.reader.request({**request, '_fulfillment_selection': True, '_reuse_tracking_query': True}, finished, failed)
 
+    def action_heads(self):
+        if self.desk is None:
+            return list(self.checked.values())
+        return [h for h in self.checked.values() if (h['oid'],h['warehouse']) in self.matched_keys]
+
+    def input_scope(self):
+        if self.checked:
+            return self.action_heads()
+        return self.fixed_scope
+
     def correct_stage(self):
-        selected=list(self.checked.values())
+        selected=self.action_heads()
         if len(selected)!=1:
             QMessageBox.information(self,'手动更正','请勾选一张仓单。')
             return
@@ -213,9 +223,9 @@ class LifecycleWidget(QWidget):
             self.imported(receipt)
 
     def adjust_operations(self):
-        checked = list(self.checked.values())
+        checked = self.action_heads()
         focused = self.layout_bridge.head if self.desk is not None else None
-        if len(checked) > 1 or not (checked or focused):
+        if self.checked and not checked or len(checked) > 1 or not (checked or focused):
             QMessageBox.information(self, '调整运营需求', '请只选择当前环节的一张仓单。')
             return
         from order_amendments_ui import open_editor
@@ -223,7 +233,7 @@ class LifecycleWidget(QWidget):
 
     def recover_operation(self, *, heads=None):
         from lifecycle_recovery_ui import show
-        exact_scope = heads if heads is not None else list(self.checked.values()) or self.fixed_scope
+        exact_scope = heads if heads is not None else self.input_scope()
         receipt = show(self,self.host,exact_scope,self.stage if self.stage!='jst' else None)
         self.offer_payment_preview(receipt)
         self.query(keep_page=True)
@@ -237,17 +247,19 @@ class LifecycleWidget(QWidget):
         del blockers
         self.query()
     def import_stage(self,stage):
+        if self.checked and not self.action_heads():
+            self.note.setText('勾选都在筛选外，请先核对操作范围。');return
         from lifecycle_batch_ui import import_batch
-        import_batch(self,self.host,stage,scope=list(self.checked.values()) or self.fixed_scope,
+        import_batch(self,self.host,stage,scope=self.input_scope(),
                      guided=self.desk is not None and stage in ('return', 'operations'),on_saved=self.imported)
     def review_payment(self):
         from jst_ui import payment
-        heads=list(self.checked.values())
+        heads=self.action_heads()
         if len(heads)!=1:QMessageBox.information(self,'选择一张付款草稿','请勾选一张订单核对实际付款；多张实际付款单可使用批量导入。');return
         self.offer_payment_preview(payment(self,self.host,heads[0]))
         self.query(keep_page=True)
     def review_platform_payment(self):
-        self._review_platform_payment(list(self.checked.values()))
+        self._review_platform_payment(self.action_heads())
 
     def review_cancelled_payment(self):
         from contextlib import closing
@@ -256,7 +268,7 @@ class LifecycleWidget(QWidget):
         from jst_cancellation import read as cancelled_case
         from jst_cancellation_ui import review
         from payment_evidence import same_head
-        heads = list(self.checked.values())
+        heads = self.action_heads()
         if len(heads) != 1:
             QMessageBox.information(self,'选择原仓单','请勾选一张原单或付款待重核的仓单。')
             return
@@ -289,7 +301,7 @@ class LifecycleWidget(QWidget):
     def retry_generation(self):
         from business_ui import run
         import jst_tasks
-        heads=list(self.checked.values())
+        heads=self.action_heads()
         if not heads:QMessageBox.information(self,'请选择订单','先勾选需要重试的订单；已有生成单不会重新分配。');return
         try:
             run(self,jst_tasks.retry,(self.host.work_repository.path,heads),'记录生成重试')
@@ -297,7 +309,7 @@ class LifecycleWidget(QWidget):
         except Exception as exc:warn(self,exc)
     def open_stage(self,stage,heads=None,use_selection=True):
         if stage is None:return
-        scope = heads if heads is not None else (list(self.checked.values()) or self.fixed_scope) if use_selection else None
+        scope = heads if heads is not None else (self.input_scope()) if use_selection else None
         if self.desk is not None:
             self.desk.switch(stage, source=self, heads=scope)
             self.host.tracking_tabs.setCurrentIndex(0)
@@ -342,7 +354,7 @@ class LifecycleWidget(QWidget):
         if heads:
             prepare_selected(self, self.host, heads, saved=True, guided=self.desk is not None)
     def jst_action(self,fn):
-        heads=sorted(self.checked.values(),key=lambda h:h['list_position'])
+        heads=sorted(self.action_heads(),key=lambda h:h['list_position'])
         if not heads:QMessageBox.information(self,'请选择订单','请先勾选要操作的店仓订单。');return
         visible={service.key(h) for h in self.records};hidden=sum(service.key(h) not in visible for h in heads)
         if hidden:
@@ -365,7 +377,8 @@ class LifecycleWidget(QWidget):
         from lifecycle_batch_ui import import_batch
         if self.stage=='jst':QMessageBox.information(self,'更新仓资料','先点“生成勾选聚水潭订单”，在分配窗口选择仓后拖入对应资料，避免混淆仓。');return
         paths = [u.toLocalFile() for u in event.mimeData().urls()]
-        scope = list(self.checked.values()) or self.fixed_scope
+        scope = self.input_scope()
+        if self.checked and not scope:return
         if self.desk is not None:
             import_batch(self,self.host,self.stage,scope=scope,paths=paths,on_saved=self.imported,
                          guided=self.stage in ('return','operations'))
@@ -376,7 +389,7 @@ class LifecycleWidget(QWidget):
         from business_ui import run
         from interaction_ui import confirm
         import lifecycle_batch,export_locations
-        heads=list(self.checked.values())
+        heads=self.action_heads()
         if not heads:QMessageBox.information(self,'请选择订单','先勾选要导出的订单。');return
         folder=export_locations.initial_directory(self)
         if not confirm(self,'导出签发单','按所选仓单及原修订导出。符合条件的原件直接复用，遇同名业务文件另存。\n'+'\n'.join(h['number'] for h in heads)+'\n导出位置：'+folder):return
@@ -579,7 +592,7 @@ class LifecycleWidget(QWidget):
             self.layout_bridge.select_all.setEnabled(bool(self.matched_keys) and self.table.isEnabled())
             self.layout_bridge.selection_changed()
         self.selected_label.setText(text)
-        self.export_btn.setEnabled(bool(self.checked))
+        self.export_btn.setEnabled(bool(self.action_heads()))
         enabled=bool(self.checked) or bool(getattr(self,'count',0) and getattr(self,'applied_request',None))
         self.order_compare_btn.setEnabled(enabled);self.store_compare_btn.setEnabled(enabled)
         if self.purchase_selection_btn is not None:
@@ -621,7 +634,7 @@ class LifecycleWidget(QWidget):
         if self.desk is not None:
             self.layout_bridge.choose_group('pending' if self.stage else 'unfinished')
         del b;self.query()
-    def export(self):export_selected(self,self.host,sorted(self.checked.values(),key=lambda h:h['list_position']))
+    def export(self):export_selected(self,self.host,sorted(self.action_heads(),key=lambda h:h['list_position']))
     def open_comparison(self,head):
         try:self.host.open_archive(head,'lifecycle');self.query(keep_page=True)
         except Exception as exc:warn(self,exc)
@@ -697,16 +710,16 @@ class LifecycleWidget(QWidget):
 
     def aoxiang_prepare(self,heads=None):
         from aoxiang_workflow_ui import prepare_selected
-        selected=sorted(self.checked.values(),key=lambda h:h['list_position']) if heads is None else heads
+        selected=sorted(self.action_heads(),key=lambda h:h['list_position']) if heads is None else heads
         if heads is None and self.desk is not None:
             selected = [h for h in selected if h['status'] in daily_batch.PURCHASE_STATUSES]
         prepare_selected(self,self.host,selected, guided=self.desk is not None)
         self.query(keep_page=True)
 
     def aoxiang_receipts(self):
-        if not self.checked:QMessageBox.information(self,'先选择范围','请先勾选要同步的仓单。');return
+        if not self.action_heads():QMessageBox.information(self,'先选择范围','请先勾选要同步的仓单。');return
         from aoxiang_workflow_ui import open_receipt_selection
-        open_receipt_selection(self,self.host,sorted(self.checked.values(),key=lambda h:h['list_position']))
+        open_receipt_selection(self,self.host,sorted(self.action_heads(),key=lambda h:h['list_position']))
 
 
 class StageDialog(QDialog):

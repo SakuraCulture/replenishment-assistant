@@ -148,11 +148,11 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
             for eid,at,oid,wh,action,raw in db.execute('SELECT id,at,oid,warehouse,action,detail FROM jst_events WHERE day BETWEEN ? AND ? ORDER BY id',(day,date_end)):
                 if action=='导出聚水潭订单':
                     detail=wr.loads(raw);last_export[detail['gid']]=at
-                elif action in ('生成聚水潭订单','库存不足未生成','撤销未下单生成单'):
+                elif action in ('生成聚水潭订单','库存不足未生成','手动确认为零分配','撤销未下单生成单'):
                     if batch_id:
                         member=batch_members.get((oid,wh))
                         if (not member or member['status']!='done' or member['message']!=batches.ZERO_OUTCOME
-                                or action!='库存不足未生成'):
+                                or action not in ('库存不足未生成','手动确认为零分配')):
                             continue
                         detail=wr.loads(raw);owner=detail.get('batch_id')
                         if 'batch_id' not in detail:
@@ -191,7 +191,7 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
                             last_export=last_export.get(gid,'未导出'),return_token=token,current_bid=current[0] if current else None,batch_id=p.get('batch_id'))
                 if item['state']=='stale' and h['health'].get(demand) and h['revision']==p['head']['revision']:
                     item['reason']='旧分配依据已变化，请勾选后重新分配'
-            elif key(h) in events and events[key(h)][1]=='库存不足未生成':
+            elif key(h) in events and events[key(h)][1] in ('库存不足未生成','手动确认为零分配'):
                 eid,_,raw=events[key(h)];event=wr.loads(raw)
                 run=orders.decode(db.execute('SELECT payload,digest FROM jst_runs WHERE runid=?',(event['runid'],)).fetchone())
                 p=next((p for p in run['plans'] if key(p['head'])==key(h)),None) if run else None
@@ -206,7 +206,15 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
                 if p and key(h) not in other_batch and h['health'].get(demand) and p['head']['revision']==h['revision'] and p['basis']['dependencies'].get(p['basis']['stage'])==return_token(db,h,p):
                     pr=cached_projection(idx,source_id,'zero:'+str(eid),orders.digest(p),lambda:p)
                     current=batches.state(db,p['batch_id'],h['warehouse']) if p.get('batch_id') else orders.state(db,h['warehouse']);valid=current and current[0]==p['bid']
-                    item.update(state='zero' if valid else 'stale',reason='分配为0，无下单商品' if valid else '上次分配为0，仓资料已更新，请重新核对',projection=pr,batch_id=p.get('batch_id'))
+                    if order_kind == 'normal_model':
+                        from daily_supply import shortage, external
+                        follow_up = external(db,h)
+                        known = events[key(h)][1]=='库存不足未生成' and shortage(p['rows']) and not follow_up
+                        item.update(state='zero' if known or follow_up else 'stale',
+                                    reason='本轮无可供，缺口已留存' if known else '原款货记录待核，本次零分配不结束履约' if follow_up else '零分配原因待核，请核对原任务',
+                                    projection=pr,batch_id=p.get('batch_id'))
+                    else:
+                        item.update(state='zero' if valid else 'stale',reason='分配为0，无下单商品' if valid else '上次分配为0，仓资料已更新，请重新核对',projection=pr,batch_id=p.get('batch_id'))
             if not hit and key(h) in events and events[key(h)][1]=='撤销未下单生成单' and item['state'] in ('pending','waiting'):
                 item.update(state='pending',reason='旧分配已撤销，可准备新分配批次',withdrawn=True)
             if not hit and h['present']['return'] and h['next'] is None and not h['present']['payment']:
@@ -228,6 +236,12 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
                     item['replacement_blocker'] = blocker
                     if item['state']=='stale':
                         item['reason'] = blocker
+            if item['gid']:
+                from daily_order_rounds import hold, hold_note
+                if protected:=hold(db,item['gid']):
+                    item.update(state='stale', hold_since=protected['hold_since'],
+                                hold_token=protected.get('hold_token',protected['hold_since']),
+                                reason=hold_note(protected)+' '+(item.get('replacement_blocker') or ''))
             records.append(item);progress(RowProgress('汇总门店结果',n+1,len(heads)))
     # Actual generation insertion order preserves run/position order across grouped stores.
     if batch_id:

@@ -78,7 +78,7 @@ class TemplateExportTests(unittest.TestCase):
         self.assertEqual(sheet['AR7'].value, '签发参考仓库存')
         self.assertEqual(sheet['AQ8'].value, '2026-11-14 08:00')
         self.assertEqual(sheet['AR8'].value, 0)
-        self.assertEqual(sheet['T7'].value, '仓库分配满足率')
+        self.assertEqual(sheet['T7'].value, '仓库分配数量比率')
         self.assertEqual(sheet['T8'].value, 0)
         self.assertEqual(sheet['T9'].value, '待核')
         self.assertEqual(formulas['SKU完整明细']['T8'].value,
@@ -109,7 +109,7 @@ class TemplateExportTests(unittest.TestCase):
         legacy = fact(order='BH-003')
         _, formulas, cached = self.write([comparable, missing, zero, legacy])
         sheet = cached['商品数量']
-        self.assertEqual(sheet['W16'].value, '仓库分配满足率')
+        self.assertEqual(sheet['W16'].value, '仓库分配数量比率')
         self.assertEqual((sheet['AA17'].value, sheet['AB17'].value, sheet['W17'].value), (25, 10, .4))
         self.assertEqual(sheet['M17'].value, 125)
         self.assertEqual((sheet['AA20'].value, sheet['AB20'].value, sheet['W20'].value), (50, 0, 0))

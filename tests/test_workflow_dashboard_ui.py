@@ -22,7 +22,7 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(d.details.rowCount(),1);self.assertEqual(self.w.report['_workflow_options']['grain'],'month')
         previous=self.w.export_kind.currentData()
         with patch.object(self.w,'export') as export:d.export();export.assert_called_once_with(False,kind='workflow')
-        self.assertEqual(self.w.export_kind.currentData(),previous);self.assertEqual(self.w.export_kind.count(),2)
+        self.assertEqual(self.w.export_kind.currentData(),previous);self.assertEqual([self.w.export_kind.itemData(i) for i in range(self.w.export_kind.count())],['analysis','analysis_detail','sku_completion'])
     def test_legacy_summary_selection_remains_unchanged(self):
         self.w.show_report(self.f.f.report());self.assertEqual(len(self.w.report['metrics']['pairs']),4)
         self.w.tabs.setCurrentWidget(self.w.workflow);self.w.tabs.setCurrentIndex(2)

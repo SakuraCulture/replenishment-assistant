@@ -65,7 +65,7 @@ NUMERIC = frozenset(('stage_value', 'waiting', 'signed_value', 'return_value', '
                      'return_skus', 'return_qty', 'ops_value', 'ops_delta', 'ops_qty', 'ops_rate',
                      'trade', 'paid', 'purchase_qty', 'receipt_value', 'receipt_rate', 'receipt_qty', 'receipt_skus', 'receipt_gap'))
 NEXT = {'return': '处理回传', 'operations': '运营签发', 'payment': '处理付款／采购',
-        'jst_payment': '核对付款', 'jst_generate': '准备分配', 'receipt': '核对收货'}
+        'jst_payment': '核对付款', 'jst_generate': '分配／下单', 'receipt': '核对收货'}
 
 
 def text(value):
@@ -413,7 +413,8 @@ class OrderLayout:
                 self.desk.open_handoff(stage, heads, allocate=stage == 'jst')
 
     def resume_original(self):
-        heads = list(self.page.checked.values())
+        heads = self.page.action_heads()
+        if self.page.checked and not heads:return
         if not heads and self.head:
             heads = [self.head]
         if heads:
@@ -605,8 +606,11 @@ class OrderLayout:
             summary = f'限定 {len(page.fixed_scope)} 张仓单 · 已勾选 0 张'
         else:
             summary = '已勾选 0 张'
+        checked = page.action_heads()
+        if page.checked:
+            summary += f' · 本次 {len(checked)} 张'
         self.operation_scope.update_text(summary)
-        ready = page.table.isEnabled()
+        ready = page.table.isEnabled() and (not page.checked or bool(checked))
         from fulfillment_data import needs_recheck
         affected = [h for h in (checked or ([self.head] if self.head else []))
                     if needs_recheck(h, page.stage)]
@@ -654,14 +658,18 @@ class OrderLayout:
             title = '导入新版门店回传' if any(h.get('present', {}).get('return') for h in checked) else '导入门店回传单'
             self.primary[0].setText(title)
         self.buttons['勾选本页'].setEnabled(ready and bool(page.records))
-        self.buttons['清空勾选'].setEnabled(bool(checked))
+        self.buttons['清空勾选'].setEnabled(bool(page.checked))
 
     def show_checked(self):
         from readable_ui import details
         records = list(self.page.checked.values())
         details(self.page, '勾选的仓单范围', ['补货单号', '门店', '仓', '业务日期', '当前进度'],
                 [[h[k] for k in ('number', 'name', 'warehouse', 'day', 'status')] for h in records],
-                self.operation_scope.original + '。可执行范围以具体操作的核对结果为准。')
+                self.operation_scope.original + '。筛选外仓单仅保留标记。')
+        if records and len(records) != len(self.page.action_heads()):
+            from interaction_ui import confirm
+            if confirm(self.page, '跨筛选办理', f'切换至上表完整的 {len(records)} 张勾选仓单？只切换范围，正式办理仍需核对。'):
+                self.desk.switch(self.page.view, source=self.page, heads=records, independent=True, strict=True)
 
     def show_filtered(self):
         report = self.report
@@ -700,7 +708,7 @@ class OrderLayout:
             return
         mapping = {'jst_generate': 'jst', 'jst_payment': 'payment'}
         groups = {}
-        for head in page.checked.values():
+        for head in page.action_heads():
             stage = head.get('next')
             if stage:
                 groups.setdefault(mapping.get(stage, stage), []).append(head)

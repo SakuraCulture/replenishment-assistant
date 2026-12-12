@@ -443,10 +443,20 @@ class AllocationLayout:
         from business_ui import grid
         table, model = grid(dialog, ['补货单号', '门店', '仓', '导出资格', '处理依据'])
         layout.addWidget(table, 1)
-        layout.addLayout(row(None, button('关闭', dialog.reject)))
+        def use_checked():
+            if not page.chosen or choice.currentIndex() or page.reading or page.worker or page.reviewing:
+                return
+            heads = [dict(r['head']) for r in page.records if service.key(r['head']) in page.chosen]
+            if len(heads) != len(page.chosen):
+                return
+            dialog.accept()
+            self.desk.switch('jst', source=page, heads=heads, independent=True, strict=True)
+        use_all = button('确认使用完整勾选范围', use_checked)
+        layout.addLayout(row(None, use_all, button('关闭', dialog.reject)))
 
         def update():
             index = choice.currentIndex()
+            use_all.setVisible(index == 0 and bool(page.chosen))
             visible = page.visible_records() if index == 1 else [
                 r for r in page.records if index == 2 or service.key(r['head']) in page.chosen]
             entries = [r for r in visible if r.get('gid') and r['state'] == 'ready']

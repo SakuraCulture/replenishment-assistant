@@ -328,6 +328,11 @@ def cancel_unfinished(path,batch_id,reason,progress=lambda _:None,cancel=None):
 
 def deleting_order(db,oid,warehouse=None,executed=()):
     """Called in the existing permanent-delete transaction, before rows vanish."""
+    if orders.exists(db) and db.execute("""
+            SELECT 1 FROM jst_active a JOIN jst_headers h ON a.gid=h.gid
+            WHERE a.oid=? AND (? IS NULL OR a.warehouse=?)
+            AND json_extract(h.payload,'$.hold_since') IS NOT NULL""",(oid,warehouse,warehouse)).fetchone():
+        raise wr.Conflict('原库存仍在保护中，请先完成交接或在库存分配核实终止。')
     if not exists(db):return
     db.execute('CREATE TABLE IF NOT EXISTS jst_batch_retired(batch_id TEXT,warehouse TEXT,sku TEXT,quantity TEXT,PRIMARY KEY(batch_id,warehouse,sku))')
     condition=' AND warehouse=?' if warehouse is not None else ''
