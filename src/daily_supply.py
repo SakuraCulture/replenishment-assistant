@@ -61,6 +61,15 @@ def project(db, row, tokens, *, cache=None):
         return
     health, present = row['health'], row['present']
     tracked = row.get('platform_tracking') or {}
+    if not (present.get('payment') or present.get('receipt') or health.get(JST_ORDER)):
+        from jst_auto_order_store import exists
+        if exists(db):
+            original = db.execute('SELECT stage,online FROM jst_auto_orders WHERE oid=? AND warehouse=?',
+                                  (head['oid'],head['warehouse'])).fetchone()
+            if original and original[0] in ('IMPORT_UNKNOWN','AUDIT_UNKNOWN','MANUAL_HANDOFF'):
+                row.update(status='原执行待核',next='jst_generate',
+                           note='请在自动下单任务核对原线上号 '+original[1]+'，不可重复提交')
+                return
     if (any(present.get(k) or health.get(k) for k in ('payment','receipt',JST_ORDER))
             or row.get('shipment') or row.get('cancelled_payment_hold') or row.get('locked')
             or tracked.get('jst_numbers') or tracked.get('linked_purchase')):

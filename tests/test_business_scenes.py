@@ -64,7 +64,10 @@ class BusinessScenes(unittest.TestCase):
         import test_lifecycle as fixture
         from lifecycle_batch_ui import BatchImport
         import order_lifecycle as service
-        f=fixture.LifecycleTests();f.setUp();old=self.win.work_repository;self.win.work_repository=f.work
+        f=fixture.LifecycleTests();f.setUp()
+        # Background readers can still own this file until the window has shut down.
+        self.addCleanup(f.tearDown)
+        old=self.win.work_repository;self.win.work_repository=f.work
         try:
             ds=[f.scan(s) for s in ('receipt','payment','return')]
             d=BatchImport(self.win,self.win,scope=[f.h])
@@ -81,7 +84,7 @@ class BusinessScenes(unittest.TestCase):
                 with patch('lifecycle_ui.commit',side_effect=lambda parent,host,plan:service.commit(host.work_repository.path,plan)):d.save()
                 self.assertEqual(len(d.receipt),3);self.assertEqual(f.view()['status'],'已收齐')
             d.deleteLater();self.app.processEvents()
-        finally:self.win.work_repository=old;f.tearDown()
+        finally:self.win.work_repository=old
     def test_default_compare_and_save_rejects_other_window_change(self):
         import work_repository as wr,store_defaults
         repo=self.win.work_repository;p=self.win.preset_for('T')

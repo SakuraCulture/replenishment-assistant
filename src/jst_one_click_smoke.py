@@ -74,7 +74,7 @@ def start_smoke(app, win, args):
         assert not page.one_click_btn.isEnabled()
         assert {r['head']['number'] for r in page.records} == {r['number'] for r in expected.values()}
         assert all(r['gid'] is None for r in page.records)
-        button(page, '勾选筛选结果').click()
+        page.select_visible()
         assert page.one_click_btn.isEnabled() and '2单' in page.one_click_btn.text()
         page.auto_prepare_btn.click()
         assert len(allocation_warnings) == 1 and not port.calls
@@ -116,12 +116,15 @@ def start_smoke(app, win, args):
 
     def payment_page(page):
         wait(lambda: getattr(page, 'applied_request', None) is not None and bool(page.records))
-        assert page.status.currentText() == '待处理'
+        assert page.status.currentText() in ('待处理','本环节全部'),page.status.currentText()
         found = {r['warehouse']: (i, r) for i, r in enumerate(page.records)}
         assert set(found) == expected.keys()
         for wh, (i, row) in found.items():
             assert row['number'] == expected[wh]['number'] and row['status'] == '待付款'
-            assert page.table.cellWidget(i, 2).text() == '核对聚水潭付款资料'
+            if getattr(page,'layout_bridge',None):
+                assert '核对聚水潭付款资料' in page.layout_bridge.buttons
+            else:
+                assert page.table.cellWidget(i, 2).text() == '核对聚水潭付款资料'
         snapshot(page, '付款待办')
         checks.append('默认付款核对待办可见两仓原单')
 
@@ -133,7 +136,8 @@ def start_smoke(app, win, args):
         timer = QTimer(page)
 
         def check_filters():
-            dialog = app.activeModalWidget()
+            dialog = next((v for v in win.production_tasks.views.values()
+                           if isinstance(v,Orders) and v.isVisible()),app.activeModalWidget())
             if not isinstance(dialog, Orders):
                 return
             timer.stop()
@@ -162,6 +166,7 @@ def start_smoke(app, win, args):
         timer.start(25)
         try:
             page.auto_tasks_btn.click()
+            if not tested:wait(lambda:bool(tested))
         finally:
             timer.stop()
         assert tested == [True], tested
@@ -255,9 +260,14 @@ def start_smoke(app, win, args):
         timer.timeout.connect(tick)
         timer.start(25)
         try:
-            target = win.followup.cards[label] if label in win.followup.cards else button(win.followup, label, direct=True)
-            assert target.isEnabled(), label
-            target.click()
+            if hasattr(win,'fulfillment') and stage in win.fulfillment.nav:
+                win.fulfillment.nav[stage].click()
+                entered = True
+                handle(win.fulfillment.current)
+            else:
+                target = win.followup.cards[label] if label in win.followup.cards else button(win.followup, label, direct=True)
+                assert target.isEnabled(), label
+                target.click()
         finally:
             timer.stop()
         assert entered and not errors, errors
@@ -306,7 +316,6 @@ def start_smoke(app, win, args):
         from jst_auto_order_ui import Orders
         from jst_cancellation import read as cancellation
         from jst_one_click import catalog_sync
-        from jst_order_dialogs import ImportConfirmation
 
         wait(lambda: page.data is not None and not page.reading)
         heads = [r['head'] for r in page.records]
@@ -338,6 +347,7 @@ def start_smoke(app, win, args):
         def operate(trigger, run_orders, confirm_dialog):
             errors = []
             started = False
+            finished = []
             timer = QTimer(page)
 
             def run_orders_dialog(dialog):
@@ -346,12 +356,16 @@ def start_smoke(app, win, args):
                 except BaseException:
                     errors.append(traceback.format_exc())
                 finally:
+                    finished.append(True)
                     if dialog.isVisible():
                         dialog.reject()
 
             def on_dialog():
                 nonlocal started
                 dialog = app.activeModalWidget()
+                if not started and not dialog:
+                    dialog = next((v for v in win.production_tasks.views.values()
+                                   if isinstance(v,Orders) and v.isVisible()),None)
                 try:
                     if isinstance(dialog, Orders) and not started:
                         started = True
@@ -369,6 +383,13 @@ def start_smoke(app, win, args):
             timer.start(25)
             try:
                 trigger.click()
+                if trigger is page.auto_prepare_btn:
+                    def prepared():
+                        return next((i for i in win.production_tasks.items
+                                     if i.title=='按所选仓单制表' and i.state=='COMPLETE'),None)
+                    wait(prepared)
+                    prepared().route()
+                wait(lambda: finished or errors)
             finally:
                 timer.stop()
             assert started and not errors, errors
@@ -384,7 +405,7 @@ def start_smoke(app, win, args):
             assert dialog.redo_control.isEnabled() and not dialog.buttons['submit'].isEnabled()
             snapshot(dialog,'旧单待核')
             QTest.mouseClick(dialog.redo_control, Qt.MouseButton.LeftButton)
-            assert len(dialog.batch_redo_targets) == 2
+            wait(lambda: len(dialog.batch_redo_targets)==2)
 
         def confirm_registration(dialog):
             if dialog.windowTitle() != '批量登记重做 · 核对结果':
@@ -417,20 +438,21 @@ def start_smoke(app, win, args):
         def order_again(dialog):
             assert {r['online'] for r in dialog.selected()} == successors
             dialog.buttons['preview'].click()
+            wait(lambda:len(dialog.selected())==2 and all(r['stage']=='PREVIEWED' for r in dialog.selected()))
             rows = dialog.selected()
             assert all(r['stage']=='PREVIEWED' and Decimal(r['amount'])==Decimal(r['preview_amount'])
                        and int(r['quantity'])==port.stock[r['warehouse']] for r in rows), rows
             snapshot(dialog,'新号已预览')
+            assert {r['online'] for r in dialog.eligible(dialog.selected(),'submit')}==successors
+            assert '可提交 2 张' in dialog.authorization.text()
             dialog.buttons['submit'].click()
-            assert all(r['stage']=='IMPORTED' for r in dialog.selected()), dialog.selected()
+            wait(lambda:len(dialog.selected())==2 and all(r['stage']=='IMPORTED' for r in dialog.selected()))
             assert not dialog.buttons['submit'].isEnabled()
             dialog.buttons['submit'].click()
             snapshot(dialog,'新号已导入')
 
         def confirm_import(dialog):
-            if isinstance(dialog, ImportConfirmation):
-                assert {r[2] for r in dialog.model.rows} == successors
-                dialog.confirm_btn.click()
+            raise AssertionError('unexpected modal during explicit submit: '+dialog.windowTitle())
 
         operate(page.auto_prepare_btn,order_again,confirm_import)
         assert {r['online']:r for r in tasks.list_orders(path) if r['online'] in unrelated} == unrelated

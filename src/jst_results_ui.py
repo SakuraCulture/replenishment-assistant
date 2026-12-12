@@ -764,7 +764,7 @@ class ResultsPage(QWidget):
         from jst_auto_order_ui import notify,open_orders
         if self.worker or self.reviewing:return
         if getattr(self.host, 'production_tasks', None):
-            self.prepare_platform(jst_auto_order.selection(self.visible_records(),self.effective_keys()))
+            notify(self,lambda:self.prepare_platform(jst_auto_order.selection(self.visible_records(),self.effective_keys())))
             return
         self.reviewing=True;self.controls()
         def prepare():

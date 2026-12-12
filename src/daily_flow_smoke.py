@@ -393,6 +393,31 @@ def start_smoke(app,win,args):
                 index={r[0]:r[1] for r in values if len(r)>1}
                 record('同快照导出服务读回',sheets=result['sheets'],qty=index)
                 assert index['供应缺口']==stats['quantity']['gap'] and '大仓订单满足率' in index
+            if case=='zero':
+                # Arithmetic counterexamples kept separate from the real GUI query above.
+                from decimal import Decimal
+                from workflow_exports import append_supply
+                from openpyxl import Workbook
+                for name, amounts in [('箱规反例',[(10,12,2),(10,8,2)]),
+                                      ('待核覆盖',[(100,0,2),(200,160,2),(100,None,None)])]:
+                    rows=[dict(order='synthetic',sku=str(i),scope='纳入',
+                               valid=dict(operations=True, allocation=a is not None),
+                               quantities=dict(operations=Decimal(q),allocation=None if a is None else Decimal(a)),
+                               price=price,unit='件') for i,(q,a,price) in enumerate(amounts)]
+                    target=out/(name+'.xlsx')
+                    book=Workbook(write_only=True)
+                    append_supply(book,rows,None)
+                    book.save(target)
+                    stats=supply_statistics.summary(rows)
+                    with closing(load_workbook(target,read_only=True,data_only=True)) as readback:
+                        data={r[0]:r[1:4] for r in readback.active.values if len(r)>3}
+                        record('EXE内统计反例 '+name,caption=supply_statistics.caption(stats,'quantity'),
+                               inputs=amounts,exported=data)
+                        if name=='箱规反例':
+                            assert [data[k][0] for k in ('仓库分配数量比率','仓库需求满足率（可比）','供应缺口','超需求分配')]==[1,.9,2,2]
+                        else:
+                            assert data['已核需求覆盖率'][0]==.75 and data['待核需求'][0]==100
+                            assert data['待核需求'][2]=='待核' and abs(data['仓库需求满足率（可比）'][0]-160/300)<1e-10
 
 
 

@@ -2,7 +2,7 @@
 from datetime import date
 from math import isfinite
 from stockout_common import VIEWS, today, encoded
-from stockout_facts import exclusion
+from stockout_common import exclusion
 
 DIMENSIONS={'store':('s.store','门店编码'),'warehouse':("CASE WHEN f.source='local' THEN '地采' ELSE f.warehouse END",'供货仓'),
             'source':('f.source','供货来源'),'mandatory':('f.mandatory','必采属性'),

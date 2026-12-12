@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import re
 import sqlite3
+from stockout_common import exclusion
 from stockout_common import (identifier, digest, file_hash, number, date_of, encoded, now, resource_check,
                             WAREHOUSES, VIEWS, VERSION, TAG_VERSION)
 from runtime_support import checkpoint
@@ -159,18 +160,6 @@ def classify(db,sku,route,catalogs):
             return 'local','地采',None,'本次所选供货仓无该商品，按本次地采处理'
         return pending
     return 'center',target,row,f'按已采用供货设置归属{target}；主仓{state}'
-
-
-def exclusion(view, prefix='', *, exclude_stopped=False, exclude_disabled=False):
-    if view not in VIEWS:
-        raise ValueError('未知剔除视角')
-    r=f'coalesce({prefix}retired,0)=1'
-    a=f'coalesce({prefix}assessment,0)=1'
-    terms=[a]
-    if view in ('retired','both'):terms.append(r)
-    if exclude_stopped:terms.append(f"{prefix}replen_status IN ('停采','禁采')")
-    if exclude_disabled:terms.append(f"{prefix}product_status='禁用'")
-    return '('+' OR '.join(terms)+')'
 
 
 def load_store(repo,rid,store,source,*,observed,expected=None,expected_rows=None,cancel=None,progress=lambda _:None):

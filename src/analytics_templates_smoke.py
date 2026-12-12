@@ -90,7 +90,12 @@ def start_smoke(app,win,args):
                 observation['export_kind']=w.export_kind.currentText();started=time.monotonic()
                 previous=set((out/'exports').glob('*.xlsx'));completed=state['completed']
                 QTest.mouseClick(w.selected_btn if selected else w.export_btn,Qt.MouseButton.LeftButton)
-                wait(lambda:w.worker is None and state['completed']>completed,timeout=240)
+                wait(lambda:w.worker is None and (state['completed']>completed or
+                     (w.task_succeeded and '分析报表已导出' in w.note.text() and set((out/'exports').glob('*.xlsx'))-previous)),timeout=90)
+                if state['completed']==completed:
+                    observation.update(completion_title='后台导出完成',completion_text=w.note.text())
+                    capture(w,'saved-'+str(completed))
+                    state['completed']+=1
                 observation['export_seconds']=time.monotonic()-started
                 created=set((out/'exports').glob('*.xlsx'))-previous;assert len(created)==1
                 path=created.pop();assert path.name.startswith(w.export_kind.currentText()+'_');files.append(str(path));return path
