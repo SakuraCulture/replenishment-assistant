@@ -76,6 +76,32 @@ class PaymentPreflight(unittest.TestCase):
         return jst_cancellation.save_review(
             self.f.path, head, stamp, 'correct', '测试核对人', '原单取消记录和本轮实付凭据')
 
+    def test_cancelled_correction_tracks_current_payment_and_does_not_send_staff_upstream(self):
+        import daily_batch
+        from business_flow import home_projection
+        from fulfillment_data import display_group
+        self.f.save('payment', [{'付款单商品数量': 5, '实际金额': 10}])
+        head = self.cancelled_order('QA-SUCCESSOR')
+        self.f.save('payment', [{'付款单商品数量': 7, '实际金额': 12.25}])
+        def project():
+            rows = daily_batch.project(self.f.path, self.f.path.parent/'test-cache.db',
+                                       {'platform_tracking':True, 'search': head['number']})
+            return next(r for r in rows if r['number']==head['number'])
+        hold = project()
+        self.assertEqual((hold['status'],hold['next']),('待付款','payment'))
+        self.assertTrue(hold.get('cancelled_payment_hold'))
+        self.assertFalse(home_projection([hold],[])['production']['allocation'])
+        self.review_correction(head)
+        approved = project()
+        self.assertEqual((approved['status'],approved['next']),('待建采购','payment'))
+        self.assertTrue(approved['reviewed_payment'])
+        self.assertFalse(approved['present']['return'] or approved['present']['operations'])
+        self.assertFalse(display_group(approved,'payment','payment_check'))
+        self.assertFalse(display_group(approved,'payment','attention'))
+        self.assertEqual(home_projection([approved],[])['production']['purchase'],[approved])
+        self.f.save('payment', [{'付款单商品数量': 6, '实际金额': 12.25}])
+        self.assertTrue(project()['cancelled_payment_hold'])
+
     def test_review_and_preview_use_saved_correction_with_unconfirmed_successor(self):
         self.f.save('payment', [{'付款单商品数量': 5, '实际金额': 10}])
         head = self.cancelled_order('QA-SUCCESSOR')

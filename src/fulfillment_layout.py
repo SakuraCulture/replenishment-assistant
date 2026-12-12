@@ -105,6 +105,11 @@ def paired(rollup, left, right, mode):
 
 
 def stage_state(head, stage):
+    if stage == 'payment':
+        if head.get('cancelled_payment_hold'):
+            return '取消待重核'
+        if head.get('reviewed_payment'):
+            return '人工已重核'
     return '已核对' if head.get('health', {}).get(stage) else '待核对' if head.get('present', {}).get(stage) else '未留存'
 
 
@@ -374,11 +379,18 @@ class OrderLayout:
             return [self.buttons['勾选单批量同步翱象收货']]
         return [page.primary_actions[0]]
 
+    def clear_changed_handoff(self, changed):
+        if self.saved_handoff and any((h['oid'],h['warehouse']) in changed for h in self.saved_handoff[1]):
+            self.saved_handoff = None
+            self.handoff_operations = ()
+            self.next_scope.hide()
+            self.selection_changed()
+
     def set_handoff(self, receipt):
         groups = {}
         for item in receipt:
             stage, head = item['stage'], item.get('head')
-            if head and stage in ('return', 'operations'):
+            if head and stage in ('return', 'operations') and not item.get('no_demand'):
                 groups.setdefault(stage, []).append(head)
         if not groups:
             return
@@ -386,7 +398,7 @@ class OrderLayout:
         target, caption = ('jst', '计算本批库存分配') if stage == 'operations' else ('operations', '核对本批运营签发')
         self.saved_handoff = (target, groups[stage])
         self.handoff_operations = tuple((item['head']['oid'], item['head']['warehouse'], item['version'])
-                                        for item in receipt if item['stage']=='operations' and item.get('head'))
+                                        for item in receipt if item['stage']=='operations' and item.get('head') and not item.get('no_demand'))
         self.next_scope.setText(caption)
         self.next_scope.setToolTip(f'继续本次已保存的 {len(groups[stage])} 张仓单。')
         self.next_scope.show()
@@ -646,7 +658,10 @@ class OrderLayout:
                     control.style().polish(control)
         elif page.stage == 'payment':
             purchase, paid = self.primary
-            relevant = [h for h in checked if h.get('status') in ('待建采购', '采购待核对')]
+            from daily_batch import purchase_action
+            relevant = [h for h in checked if purchase_action(h)]
+            cancelled = len(checked)==1 and checked[0].get('cancelled_payment_hold') and checked[0].get('next')=='payment'
+            paid.setText('原单取消付款重核' if cancelled else '核对聚水潭付款资料')
             if checked:
                 purchase.setVisible(bool(relevant))
                 paid.setVisible(len(relevant) < len(checked))
@@ -692,7 +707,7 @@ class OrderLayout:
         if stage is None:
             return next_step is not None
         if stage == 'payment':
-            return next_step in ('payment', 'jst_payment', 'jst_generate')
+            return next_step in ('payment', 'jst_payment', 'jst_generate') or bool(head.get('preview_payment'))
         return next_step == stage or stage == 'receipt' and bool((head.get('platform_purchase') or {}).get('payment_review'))
 
     def open_detail(self):

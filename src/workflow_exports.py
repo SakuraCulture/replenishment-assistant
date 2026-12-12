@@ -27,10 +27,12 @@ def _supply_section(overview, rows, ms):
     overview.note('款次按仓单逐款计有无分配。数量与签发价货值逐款封顶后汇总，增配另列。覆盖率分母为全部有效运营需求，分配比率和满足率分母为已核需求。缺价显示待核，分母为零或不可比时比率留横线。')
 
 
-def append_supply(book, rows, cancel):
+def append_supply(book, rows, cancel, *, query=None):
     name = '仓库分配与履约'
     sheet = Sheet(book, name, [32, 24, 24, 24, 24, 24], cancel)
-    sheet.row(['分配与履约　同本次导出范围'], 'title', merge=True, height=36)
+    from analytics_lifecycle_scope import label
+    subtitle = label(query) if query is not None else '同本次导出范围'
+    sheet.row([f'分配与履约　{subtitle}'], 'title', merge=True, height=36)
     metrics = {}
     for kind in wf.METRICS:
         checkpoint(cancel)

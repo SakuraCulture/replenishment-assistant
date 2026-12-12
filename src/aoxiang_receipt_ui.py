@@ -42,6 +42,13 @@ class ReceiptDialog(ComponentDialog):
         self.host, self.head = host, head
         self.focus = focus
         self.queued = queued
+        self.registration = None
+        if queued:
+            manager = getattr(host,'aoxiang_workflows',None)
+            if hasattr(manager,'receipt_progress'):
+                manager.receipt_progress.connect(self.queue_changed)
+            if hasattr(getattr(host,'production_tasks',None),'changed'):
+                host.production_tasks.changed.connect(self.registration_changed)
         self.folder = Path(host.repository.folder) / 'aoxiang'
         if queued:
             self.init_client(host, client_factory, control_only=True)
@@ -106,8 +113,26 @@ class ReceiptDialog(ComponentDialog):
         self.update_buttons()
         QTimer.singleShot(0, self.load)
 
+    def registration_changed(self):
+        row = self.registration
+        if row is None or row.worker or self._closing:
+            return
+        self.registration = None
+        if row.state != 'COMPLETE':
+            self.status.setText('同步登记未完成 · '+row.message)
+        self.update_buttons()
+
+    def queue_changed(self, keys):
+        # Read the original receipt locally after background processing. Never
+        # start a second download or apply the response to a different PO.
+        key = self.orders.currentData()
+        if not key or key not in keys or self._closing or not self.isVisible():
+            return
+        self.pending_read = key
+        self.on_idle()
+
     def update_buttons(self):
-        idle = not self.worker and not self._closing
+        idle = not self.worker and not self._closing and self.registration is None
         active = bool((self.current or {}).get('active'))
         state = (self.current or {}).get('state')
         self.save_btn.setText('补发原实收确认' if self.posted_receipt else
@@ -142,7 +167,7 @@ class ReceiptDialog(ComponentDialog):
         self.orders.clear()
         for r in self.records:
             self.orders.addItem('采购单 ' + r['binding']['orderId'], r['id'])
-        index = max(0,self.orders.findData(self.focus))
+        index = self.orders.findData(self.focus) if self.focus else (0 if len(self.records)==1 else -1)
         self.orders.setCurrentIndex(index)
         self.orders.blockSignals(False)
         self.current = None
@@ -151,15 +176,21 @@ class ReceiptDialog(ComponentDialog):
         self.correction_block = None
         self.basis_note.setText('正在核对原采购依据与当前付款…' if self.records else '尚无已关联采购记录。')
         self.model.replace([])
-        if self.records:
+        self.pending_read = None
+        if index >= 0:
             # load's worker has not finished yet; defer the selected status call to on_idle.
             self.pending_read = self.records[index]['id']
+        elif self.records:
+            self.summary.setText('未找到指定的原采购记录，已停止自动选择。' if self.focus else '本仓单有多张采购记录。')
+            self.basis_note.setText('请在上方按采购单号选择要核对的原采购。')
+            self.status.setText('未选择采购单，未查询平台。')
         else:
             self.summary.setText('本单尚无已核验关联的翱象采购单。请先在翱象采购中核对原任务。')
             self.status.setText('未连接平台。')
 
     def select_record(self, index):
         if 0 <= index < len(self.records):
+            self.focus = self.records[index]['id']
             self.current = None
             self.payment_review = None
             self.posted_receipt = None
@@ -281,13 +312,19 @@ class ReceiptDialog(ComponentDialog):
         self.run(lambda _: self.status_data(id), received)
 
     def start_sync(self):
+        if not self.sync_btn.isEnabled() or not self.current:
+            return
         id = self.current['id']
         if self.queued:
             from aoxiang_workflow_ui import enqueue_receipts
             try:
                 record = next(row for row in self.records if row['id']==id)
-                enqueue_receipts(self.host, [record])
+                self.registration = enqueue_receipts(self.host, [record])
+                if self.registration is None:
+                    self.status.setText('本次尚未登记同步，请等待工作台恢复。')
+                    return
                 self.status.setText('已申请后台同步。可关闭本窗口，从后台作业中心查看原任务。')
+                self.update_buttons()
             except (ValueError, StopIteration) as exc:
                 self.status.setText('排队待处理 · '+str(exc))
             return

@@ -996,13 +996,517 @@ class Session:
         self.log('签发导出恢复核完',steps=steps,after=after,changed=edited,original_retained=True,
                  total_xlsx=len(list(folder.glob('*.xlsx'))),receipt=export_recovery.load(self.path,task)['id'])
 
+    def purchase_scope(self):
+        from aoxiang_workflow_ui import prepare_selected, QueueDialog
+        from aoxiang_preview_ui import PreviewScope
+        from aoxiang_preview_scope import inspect_scope
+        center = self.win.production_tasks
+        manager = self.win.aoxiang_workflows
+        store = manager.store
+        hb, sd = (self.spec['heads'][k] for k in ('河北仓','山东仓'))
+        # Keep AX in this work directory, record durable registrations, never launch a platform client.
+        assert Path(store.folder).resolve()==self.root/'settings/aoxiang'
+        manager.tick = lambda: None
+        manager.stopping = False
+        manager.ensure_owner()
+        page = self.goto('payment')
+        scopes = []
+        def stage(head):
+            view = prepare_selected(page, self.win, [head])
+            assert isinstance(view, PreviewScope)
+            self.until(lambda: not view.busy and view.table.rowCount()==1,'读取单仓付款')
+            assert view.prepare_btn.isEnabled(), view.table.item(0,4).text()
+            self.click(view.prepare_btn)
+            self.until(lambda: not view.busy and view.created_job,'登记原预览')
+            job = view.created_job
+            before = len(store.list())
+            view.prepare()
+            self.tick(100)
+            assert not view.busy and len(store.list())==before and len(job['items'])==1
+            package = self.spec['packages'][head['warehouse']]
+            summary = dict(quantity='1',amount='1.30',rounding_delta='0.00',sku_count='1')
+            plan = json.loads(Path(package['plan_file']).read_text('utf8'))
+            summary.update(quantity=plan['total_quantity'], amount=plan['total_amount'],
+                           sku_count=str(len(plan['rows'])), payment_amount=plan['total_amount'])
+            store.update(job['id'],state='READY',position=0,changes={
+                'state':'PREPARED','package':package,'summary':summary})
+            self.log('登记后原范围', warehouse=head['warehouse'], number=head['number'],
+                     batch=job['id'], action_text=view.table.item(0,4).text(),
+                     next_step=view.note.text(), count=len(store.list()))
+            scopes.append(view)
+            return job['id']
+
+        first = stage(hb)
+        self.shot('01-范围与原预览', scopes[0])
+        second = stage(sd)
+        first_view = manager.open_queue(first, guided=True)
+        assert first_view.current['id']==first
+        self.click(first_view.clear_checks_btn)
+        first_view.jobs.setCurrentIndex(first_view.jobs.findData(second))
+        self.until(lambda: first_view.current['id']==second, '手动查看另一批')
+        self.click(first_view.select_all_btn)
+        reopened = manager.open_queue(first, guided=True)
+        vanished = manager.open_queue('qa-absent-previous-batch')
+        self.log('复核同窗切批后点原待办及已移除批次',
+                 expected=first, other=second, returned=reopened.id,
+                 displayed=(reopened.current or {}).get('id'), missing=(vanished.current or {}).get('id'),
+                 missing_message=vanished.summary.text(), former_checks=first_view.checked_uploads())
+        self.shot('02-不存在的原任务',vanished)
+        assert vanished.current is None and not vanished.upload_btn.isEnabled() and not vanished.table.rowCount()
+        assert reopened is not first_view and reopened.id==first and reopened.current['id']==first
+        assert first_view.checked_uploads()==[0] and first_view.id==second
+        assert '已登记' in scopes[0].table.item(0,4).text()
+        assert scopes[0].continue_btn.isVisible() and not scopes[0].prepare_btn.isVisible()
+        vanished.reject()
+        self.click(scopes[0].continue_btn)
+        self.tick(120)
+        assert reopened.checked_uploads()==[0] and reopened.current['items'][0]['key']==hb['number']
+        self.shot('03-返回河北原单',reopened)
+        self.click(reopened.clear_checks_btn)
+        manager.open_queue(first, guided=True)
+        assert not reopened.checked_uploads() and not reopened.upload_btn.isEnabled()
+        self.click(reopened.select_all_btn)
+        self.click(reopened.upload_btn)
+        self.until(lambda: not reopened.authorizing and reopened.current and reopened.current['kind']=='upload',
+                   '只登记一张勾选预览上传')
+        upload = reopened.current
+        assert len(upload['items'])==1 and upload['items'][0]['key']==hb['number']
+        assert not reopened.upload_btn.isEnabled()
+        reopened.upload()
+        self.tick(100)
+        assert len(store.list())==3
+        order='PO209901010000000001'
+        store.update(upload['id'],state='COMPLETED',position=0,changes={'state':'BOUND',
+                     'result':{'binding':{'orderId':order,'status':'待提交'}}})
+        reopened.refresh()
+        assert not reopened.table.isColumnHidden(6) and reopened.table.item(0,6).text()==order
+        assert reopened.table.cellWidget(0,8).text()=='刷新原单状态'
+        assert not reopened.upload_btn.isEnabled()
+        self.shot('04-已关联直接见原号',reopened)
+        self.click(scopes[0].reload_btn)
+        self.until(lambda: not scopes[0].busy, '回看原采购')
+        result = inspect_scope(self.path,store.folder,[hb,sd])
+        assert result[0]['order_id']==order and result[1]['state']=='original'
+        assert not scopes[0].prepare_btn.isEnabled()
+        self.click(scopes[0].table.cellWidget(0,5))
+        assert reopened.current['id']==upload['id']
+        self.log('同一授权只登记一次，回查显示待提交采购', linked=order, hb=hb['number'], sd=sd['number'],
+                 authorized_batches=sum(j['kind']=='upload' for j in store.list()),
+                 external_submissions=0,query_platform=0,other_batch=store.get(second)['state'])
+        assert store.get(second)['state']=='READY' and not store.authorized_keys(second)
+        for d in list(center.views.values()):
+            if isinstance(d,(QueueDialog,PreviewScope)):
+                d.reject()
+        manager.stopping=True
+
+    def save_window(self):
+        """Terminate the actual GUI process at either side of the business commit."""
+        from threading import Event
+        import lifecycle_recovery as recovery
+        from lifecycle_recovery_ui import RecoveryDialog
+        import lifecycle_store
+        from unittest.mock import patch
+        marker=self.root/'提交中断.json'
+        page=self.goto('return')
+        self.group(page,'all')
+        page.select_page(False)
+        page.select_page(True)
+        assert len(page.action_heads())==2
+        dialog=self.import_window(page)
+        if not marker.exists():
+            self.preview_returns(dialog,'双仓回传.xlsx')
+            assert len(dialog.plan['plans'])==2
+            self.shot('01-确认双仓回传',dialog)
+            def freeze(name):
+                checkpoint,=recovery.directory(self.path).glob('*.json')
+                data=json.loads(checkpoint.read_text('utf-8'))
+                assert data['state']=='prepared'
+                message=dict(phase=name,pid=os.getpid(),op=data['id'],entries=data['entries'])
+                partial=marker.with_suffix('.tmp')
+                partial.write_text(json.dumps(message,ensure_ascii=False,indent=2),'utf-8')
+                partial.replace(marker)
+                Event().wait(40)
+                raise AssertionError('隔离中断未执行')
+            add=lifecycle_store.insert_version
+            publish=recovery._publish
+            def before(db,*args):
+                result=add(db,*args)
+                assert db.in_transaction and db.execute("SELECT count(*) FROM lifecycle_versions").fetchone()==(1,)
+                freeze('已写首仓，整批提交前')
+                return result
+            def after(path,value):
+                if value['state']=='completed':
+                    freeze('整批提交后，保存回执前')
+                return publish(path,value)
+            point=patch.object(lifecycle_store,'insert_version',before) if self.case=='save_before' else patch.object(recovery,'_publish',after)
+            with point:
+                self.click(dialog.review.save)
+            raise AssertionError('隔离未能停在目标边界')
+        info=json.loads(marker.read_text('utf-8'))
+        assert info['pid']!=os.getpid()
+        expected='retry' if self.case=='save_before' else 'completed'
+        def inspect():
+            with closing(sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True)) as db:
+                assert db.execute('PRAGMA quick_check').fetchall()==[('ok',)]
+                if not lifecycle_store.exists(db):
+                    return [],[],0
+                versions=db.execute("SELECT warehouse,stage,version,digest FROM lifecycle_versions ORDER BY warehouse").fetchall()
+                events=db.execute("SELECT warehouse,version,action FROM lifecycle_events WHERE action='确认完整单据' ORDER BY warehouse").fetchall()
+                return versions,events,db.execute("SELECT count(*) FROM lifecycle_files").fetchone()[0]
+        initial=inspect()
+        self.log('中断后重开',op=info['op'],interruption=info['phase'],first_pid=info['pid'],reopened_pid=os.getpid(),business=initial)
+        assert len(initial[0])==len(initial[1])==(0 if expected=='retry' else 2)
+        result={}
+        def drive():
+            view=self.app.activeModalWidget()
+            if not isinstance(view,RecoveryDialog):
+                if isinstance(view,QMessageBox):
+                    result['message']=view.text()
+                    view.reject()
+                else:
+                    QTimer.singleShot(40,drive)
+                return
+            try:
+                assert view.choices.currentData()==info['op']
+                self.shot('02-恢复原任务',view)
+                result['button']=view.go.text()
+                assert view.go.text()==('恢复原内容并继续保存' if expected=='retry' else '使用已保存结果')
+                self.click(view.go)
+                assert view.receipt and len(view.receipt)==2, view.note.text()
+                result['message']=view.note.text()
+                result['receipt']=view.receipt
+                self.shot('03-原范围完成',view)
+                self.click(self.button(view,'关闭'))
+            except BaseException:
+                result['error']=traceback.format_exc()
+                view.reject()
+        QTimer.singleShot(50,drive)
+        self.click(self.button(dialog,'恢复上次保存并继续'))
+        self.until(lambda:bool(result),'恢复窗口')
+        assert result.get('receipt'),result
+        final=inspect()
+        self.log('按原编号恢复',op=info['op'],business=final,recovery=expected,result=result)
+        assert len(final[0])==len(final[1])==2 and final[2]==1
+        assert sorted(final[0])==sorted((e['head']['warehouse'],'return',1,e['digest']) for e in info['entries'])
+        if expected=='completed':
+            assert initial==final
+        assert recovery.inspect(self.path,info['op'])['action']=='completed'
+        assert [p.stem for p in recovery.directory(self.path).glob('*.json')]==[info['op']]
+
+    def import_window(self,page):
+        from lifecycle_batch_ui import BatchImport
+        self.click(page.primary_actions[0])
+        def windows():
+            return [v for v in self.win.production_tasks.views.values() if isinstance(v,BatchImport) and v.isVisible()]
+        self.until(windows,'导入窗口')
+        dlg,=windows()
+        return dlg
+
+    def preview_returns(self,dlg,name):
+        dlg.add_paths([str(self.root/name)])
+        self.until(lambda:not dlg.busy,'读取文件')
+        assert dlg.read_ready and not dlg.issues,dlg.issues
+        self.click(dlg.preview_btn)
+        self.until(lambda:not dlg.busy,'核对数量')
+        assert dlg.pages.currentIndex()==1,dlg.note.text()
+        if dlg.review.complete.isVisible() and not dlg.review.complete.isChecked():
+            self.click(dlg.review.complete)
+        if dlg.review.extra_ack.isVisible() and not dlg.review.extra_ack.isChecked():
+            assert not dlg.review.save.isEnabled(), '必须先核准清单外的明细'
+            self.click(dlg.review.extra_ack)
+        assert dlg.review.save.isEnabled(),dlg.note.text()
+
+    def return_evidence(self):
+        import order_lifecycle as lc
+        def preview(page,name):
+            page.select_page(False)
+            page.warehouse_filter.setCurrentText('河北仓')
+            self.settle()
+            page.select_page(True)
+            assert [h['warehouse'] for h in page.action_heads()]==['河北仓']
+            dlg=self.import_window(page)
+            self.preview_returns(dlg,name)
+            return dlg
+        page=self.goto('return')
+        self.group(page,'all')
+        extra=preview(page,'清单外.xlsx')
+        assert extra.plan['plans'][0]['payload']['extra']==['9999'] and extra.review.extra_ack.isVisible()
+        extra.review.extra_ack.click()
+        assert not extra.review.save.isEnabled()
+        self.shot('01-清单外须核实',extra)
+        extra.reject()
+        self.tick(100)
+        self.settle()
+        heads={h['warehouse']:h for h in lc.current_targets(self.path)}
+        with closing(sqlite3.connect(self.path)) as db:
+            assert not any(lc.current(db,h,'return') for h in heads.values())
+        saved=None
+        for n in range(2):
+            dlg=preview(page,'三种零.xlsx')
+            self.shot('02-完整回传核对' if not n else '03-重复文件',dlg)
+            self.click(dlg.review.save)
+            self.until(lambda:not dlg.busy and not dlg.isVisible(),'保存回传')
+            assert len(dlg.receipt)==1 and bool(dlg.receipt[0]['changed'])==(not n)
+            self.tick()
+            self.settle()
+            with closing(sqlite3.connect(self.path)) as db:
+                doc=lc.current(db,heads['河北仓'],'return')
+                assert doc and doc['version']==1 and not lc.current(db,heads['山东仓'],'return')
+                if saved is not None:
+                    assert doc==saved
+                saved=doc
+                quantities={row['sku']:[row['quantity_origin'],row['base_quantity']] for row in doc['payload']['rows']}
+                assert quantities=={'0001':['blank','0'],'0003':['zero','0'],'0004':['missing','0']},quantities
+                assert db.execute("SELECT count(*) FROM lifecycle_events WHERE stage='return' AND action='确认完整单据'").fetchone()==(1,)
+                self.log('回传结果',count=n+1,version=doc['version'],changed=dlg.receipt[0]['changed'],digest=doc['digest'],
+                         quantity=quantities,extra_requires_ack=True,unreturned='山东仓')
+        handoff=page.layout_bridge.next_scope
+        flags={'after_return':handoff.isVisible() and handoff.isEnabled()}
+        self.log('零回传保存后',next_enabled=flags['after_return'],next_text=handoff.text())
+        self.shot('04-无需继续运营',self.win)
+        stage=self.goto(None)
+        self.group(stage,'all')
+        before={h['warehouse']:h['status'] for h in stage.records}
+        assert before=={'河北仓':'已结束','山东仓':'待回传'},before
+        self.shot('05-未回与无需求分开',self.win)
+        page=self.goto('return')
+        self.group(page,'all')
+        positive=preview(page,'回传改正.xlsx')
+        self.click(positive.review.save)
+        self.until(lambda:not positive.busy and not positive.isVisible(),'更正回传')
+        self.tick(180)
+        self.settle()
+        self.log('零回传更正为正数',version=positive.receipt[0]['version'],
+                 next_enabled=handoff.isVisible() and handoff.isEnabled())
+        assert positive.receipt[0]['version']==2
+        page=self.goto('operations')
+        self.group(page,'all')
+        zero=preview(page,'运营零.xlsx')
+        assert zero.plan['plans'][0]['stage']=='operations'
+        self.shot('06-运营签发数量清零',zero)
+        self.click(zero.review.save)
+        self.until(lambda:not zero.busy and not zero.isVisible(),'零需求运营签发')
+        self.tick(460)
+        self.settle()
+        handoff=page.layout_bridge.next_scope
+        flags.update(after_operations=handoff.isVisible() and handoff.isEnabled(),
+                     inventory=bool(self.report['simulated_reads']),
+                     pending=bool(self.win.production_tasks.allocation_pending))
+        self.shot('07-运营签发后',self.win)
+        self.log('运营签发为零后',next_text=handoff.text(),**flags)
+        page=self.goto(None)
+        self.group(page,'all')
+        self.shot('08-运营零结束',self.win)
+        rows={h['warehouse']:h for h in page.records}
+        state={wh:{k:h.get(k) for k in ('number','next','status','supply_end','note','present','gid')} for wh,h in rows.items()}
+        self.log('运营签发后差异',orders=state)
+        assert rows['山东仓']['next']=='return' and not rows['山东仓']['present']['return']
+        assert rows['河北仓']['next'] is None and rows['河北仓']['status']=='已结束',state
+        assert '无可供' not in (rows['河北仓'].get('note') or '')
+        assert not any(flags.values()) and not rows['河北仓'].get('gid'),flags
+
+    def two_windows(self):
+        """Two visible editors of the same warehouse, conflicting quantities."""
+        from lifecycle_batch_ui import BatchImport
+        from threading import Event
+        from unittest.mock import patch
+        import order_lifecycle as lc
+        import lifecycle_recovery as recovery
+        page=self.goto('return')
+        self.group(page,'all')
+        page.select_page(False)
+        first=self.import_window(page)
+        self.preview_returns(first,'单仓更正.xlsx')
+        assert len(first.plan['plans'])==1
+        self.win.raise_()
+        page.select_page(False)
+        page.warehouse_filter.setCurrentText('河北仓')
+        self.settle()
+        page.select_page(True)
+        self.click(page.primary_actions[0])
+        second,=[w for w in self.win.production_tasks.views.values() if w is not first and isinstance(w,BatchImport) and w.isVisible()]
+        self.preview_returns(second,'单仓旧版.xlsx')
+        left,right=(d.plan['plans'][0] for d in (first,second))
+        assert left['head']['number']==right['head']['number']=='BH-T-ZC-HB'
+        assert left['expected']==right['expected'] and left['digest']!=right['digest']
+        self.shot('01-新需求9',first)
+        self.shot('02-另一窗口旧需求11',second)
+        events=[]
+        worker=lc._commit
+        gate=Event()
+        def overlap(path,plan,*args,**kw):
+            if plan['plans'][0]['digest']==left['digest']:
+                gate.wait(3)
+            return worker(path,plan,*args,**kw)
+        guard=QTimer(self.win)
+        def watch():
+            active=self.app.activeModalWidget()
+            if isinstance(active,QMessageBox):
+                events.append(dict(message=active.text(),detail=active.informativeText() or active.detailedText()))
+                self.shot('03-拦截原因',active)
+                active.reject()
+        guard.timeout.connect(watch)
+        guard.start(85)
+        def other():
+            events.append(dict(overlap=bool(first.busy),second_time=time()))
+            gate.set()
+            self.click(second.review.save)
+        QTimer.singleShot(80,self.win,other)
+        try:
+            with patch.object(lc,'_commit',overlap):
+                self.click(first.review.save)
+                self.until(lambda:events and not first.busy and not second.busy,'双窗确认退出')
+        finally:
+            guard.stop()
+        assert events[0].get('overlap') and first.receipt and not second.receipt,events
+        assert second.isVisible()
+        self.shot('04-旧窗口保留更正',second)
+        reason=second.selection_note.toPlainText()
+        with closing(sqlite3.connect(self.path)) as db:
+            saved=lc.current(db,left['head'],'return')
+            versions=db.execute('SELECT warehouse,version FROM lifecycle_versions').fetchall()
+            posts=db.execute("SELECT warehouse,version FROM lifecycle_events WHERE action='确认完整单据'").fetchall()
+        statuses={p.stem:recovery.inspect(self.path,p.stem)['action'] for p in recovery.directory(self.path).glob('*.json')}
+        self.log('双窗同仓确认',observed=events,reason=reason,versions=versions,events=posts,
+                 operations=statuses,quantity=saved['payload']['rows'][0]['base_quantity'])
+        assert saved['digest']==left['digest'] and saved['payload']['rows'][0]['base_quantity']=='9'
+        assert versions==posts==[('河北仓',1)] and sorted(statuses.values())==['completed','review']
+        assert '刷新原仓单并核对' in reason and 'BH-T-ZC-HB' in reason,reason
+        assert second.preview_btn.text()=='刷新原仓单并核对'
+        assert second.preview_btn.isEnabled()
+        self.click(second.preview_btn)
+        self.until(lambda:not second.busy,'重新比较最新版本')
+        assert second.plan['plans'][0]['expected']==1 and not second.review.save.isEnabled(), (
+            second.pages.currentIndex(),second.note.text(),second.plan['plans'][0]['expected'],second.review.save.isEnabled())
+        self.shot('05-重新比较不自动保存',second)
+        self.log('重新核对未自动保存',expected=1)
+        second.reject()
+
+    def mixed_zero(self):
+        import daily_batch, business_flow
+        center=self.win.production_tasks
+        def save(stage,fname,wh=None):
+            page=self.goto(stage)
+            self.group(page,'all')
+            page.select_page(False)
+            if wh:
+                page.warehouse_filter.setCurrentText(wh)
+            else:
+                page.warehouse_filter.setCurrentIndex(0)
+            self.settle()
+            page.select_page(True)
+            assert len(page.action_heads())==(1 if wh else 2)
+            dlg=self.import_window(page)
+            self.preview_returns(dlg,fname)
+            assert all(p['stage']==stage for p in dlg.plan['plans'])
+            self.click(dlg.review.save)
+            self.until(lambda:not dlg.busy and not dlg.isVisible(),'回执')
+            self.tick(360)
+            self.settle()
+            self.log('回执',stage=stage,file=fname,
+                     items=[[r['number'],r['version'],r['changed'],bool(r.get('no_demand'))] for r in dlg.receipt],
+                     pending=[list(ref) for ref in center.allocation_pending])
+            return page
+        def pending():
+            rows=daily_batch.project(self.path,self.root/'temp/qa-brief.sqlite3',{'platform_tracking':True})
+            states={r['warehouse']:[r['number'],r['status'],r.get('gid')] for r in rows}
+            offered=[h['warehouse'] for h in business_flow.home_projection(rows,[])['production']['allocation']
+                     if (h['oid'],h['warehouse']) not in center.allocation_pending]
+            self.log('可继续仓单',orders=states,available=offered)
+            return states,offered
+        save('return','双仓回传.xlsx')
+        both=save('operations','双仓回传.xlsx')
+        initial=dict(center.allocation_pending)
+        assert len(initial)==2 and len(set(initial.values()))==1
+        key=next(iter(initial.values()))
+        assert key in center.views and key in center.allocation_routes
+        self.shot('01-原双仓运营签发',self.win)
+        reads=len(self.report['simulated_reads'])
+        only=save('operations','仅河北清零.xlsx','河北仓')
+        self.shot('02-取消河北需求',self.win)
+        assert not only.layout_bridge.next_scope.isVisible()
+        assert not center.allocation_pending and key not in center.decisions and key not in center.allocation_routes
+        assert len(self.report['simulated_reads'])==reads
+        if key in center.views:
+            assert not center.views[key].generate_btn.isEnabled()
+        states,available=pending()
+        assert available==['山东仓'] and states['河北仓'][1]=='已结束' and states['山东仓'][1]=='待分配'
+        self.goto(None)
+        self.shot('03-山东可继续河北已结束',self.win)
+        mixed=save('operations','一零一正.xlsx')
+        self.shot('04-同时保存只预览山东',self.win)
+        assert list(center.allocation_pending)==[('oid','山东仓')]
+        stage,heads=mixed.layout_bridge.saved_handoff
+        assert stage=='jst' and [h['warehouse'] for h in heads]==['山东仓']
+        assert '河北仓' not in self.report['simulated_reads'][reads:]
+        self.log('新一轮预览',requested=self.report['simulated_reads'][reads:],heads=[h['number'] for h in heads])
+        assert self.report['simulated_reads'][reads:]==['山东仓']
+        with closing(sqlite3.connect(self.path)) as db:
+            versions=db.execute("SELECT warehouse,version FROM lifecycle_versions WHERE stage='operations' ORDER BY warehouse,version").fetchall()
+            assert versions==[('山东仓',1),('山东仓',2),('河北仓',1),('河北仓',2)]
+        self.log('每仓两版',versions=versions)
+
+    def following_day(self):
+        import result_semantics as sem
+        win=self.win
+        win.show_section(1)
+        win.navigate(0)
+        win.sales.add_paths([str(self.root/'本日.xlsx')])
+        win.auto_check.stop()
+        if not win.worker:
+            win.start_load()
+        self.until(lambda:win.worker is None and win.loaded,'检查当日补货建议')
+        self.log('准备数据',today=self.spec['day'],previous=self.spec.get('previous_allocation'),inputs=self.spec['inputs'])
+        self.shot('01-本日数据')
+        win.navigate(1)
+        win.store_widgets['T']['mode'].setCurrentIndex(1)
+        self.tick()
+        self.click(win.calculate_btn)
+        self.until(lambda:win.worker is None and win.results.get('T'),'计算本轮建议')
+        win.navigate(3)
+        win.refresh_tables()
+        rows=win.results['T']['rows']
+        assert len(rows)==1
+        r=rows[0]
+        facts={k:r.get(k) for k in ('E','I','J','K','L','AU','AS','BI','AI','BV','_daily_policy')}
+        qty=sem.order_quantity(r)
+        self.log('本轮建议',qty=qty,facts=facts,state=win.states['T']['state'])
+        self.shot('02-本轮计算')
+        assert str(r['E'])=='0001' and r['AU']=='河北仓' and win.states['T']['state']=='已完成'
+        assert [int(r[k]) for k in ('K','L')]==self.spec['inputs'][8:10]
+        if '_policy_' in self.case:
+            targets=r['_daily_policy']['targets']
+            effective=win.results['T']['effective_settings']['daily_policies']
+            issues=win.results['T']['daily_policy']['issues']
+            by_kind={row['kind']:row for row in effective}
+            self.log('上轮实配和待核',active=effective,issues=issues)
+            assert len(effective)==2 and int(by_kind['increment']['used'])==self.spec['previous_allocation']
+            if self.case.endswith('zero'):
+                assert qty==100 and not by_kind['holding']['pending'] and not issues
+                assert sorted(int(t['goal']) for t in targets)==[94,100]
+            else:
+                assert qty==40 and by_kind['holding']['pending']
+                assert [(t['kind'],t['goal']) for t in targets]==[('increment',40)]
+                assert len(issues)==1 and '与现货或在途是否重合待核' in issues[0]['reason']
+        else:
+            # Fixed sales, current on-hand and in-transit input define these controls.
+            assert qty=={'self':17,'sales':68,'transit':45}[self.case.split('_')[-1]]
+
     def run(self):
         try:
             self.win.resize(1410,910)
             self.log('打开工作台')
-            cases = {'publish':self.file_recovery,'edited_file':self.file_recovery,'census':self.census, 'actions':self.actions, 'parallel':self.parallel, 'stock':self.stock, 'restored':self.stock, 'auto_fetch':self.stock,
+            cases = {'mixed_zero':self.mixed_zero,
+                     'two_windows':self.two_windows,
+                     'return_evidence':self.return_evidence,
+                     'save_before':self.save_window,'save_after':self.save_window,
+                     'purchase_scope':self.purchase_scope,
+                     'publish':self.file_recovery,'edited_file':self.file_recovery,'census':self.census, 'actions':self.actions, 'parallel':self.parallel, 'stock':self.stock, 'restored':self.stock, 'auto_fetch':self.stock,
                      'missing':self.missing, 'stale':self.stale, 'redo':self.redo, 'scope':self.scope}
-            cases[self.case]()
+            if self.case in ["fresh_self","after_self","fresh_sales","after_sales","fresh_transit","after_transit","after_policy_zero","after_policy_partial"]:
+                self.following_day()
+            else:
+                cases[self.case]()
             self.report['passed']=True
         except Exception:
             self.report['error']=traceback.format_exc()

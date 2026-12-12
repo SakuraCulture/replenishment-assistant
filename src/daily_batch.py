@@ -19,12 +19,31 @@ GENERATION_FILTERS={'generated':'已生成导入单','missing':'未生成导入�
 PURCHASE_FILTER = '可生成采购预览'
 
 
+def purchase_action(row):
+    """A row positively selected by the preflight filter has an exact payment token."""
+    return row.get('status') in PURCHASE_STATUSES or bool(row.get('preview_payment'))
+
+
 def project_purchase_progress(path,records,cancel):
     """Route a paid ordinary warehouse order through its original AX task before receipt."""
     candidates=[]
     for head in records:
         checkpoint(cancel)
         tracking=head.get('platform_tracking') or {}
+        # Manual review is scoped by cancellation, active execution, signing revision
+        # and the saved payment version/digest. A missing historical return must not
+        # send this paid order back through the upstream workflow. Never invent it.
+        if (head.get('kind','normal_model') == 'normal_model' and head['warehouse'] in ('山东仓','河北仓')
+                and not head.get('supply_end') and not head.get('execution_conflict')
+                and head.get('revision') == head.get('current_revision')
+                and head['present'].get('payment') and not head['present'].get('receipt')
+                and not tracking.get('linked_purchase')):
+            if head.get('cancelled_payment_hold'):
+                head.update(status='待付款', next='payment', note=head['cancelled_payment_hold'])
+                continue
+            if head.get('reviewed_payment'):
+                candidates.append(head)
+                continue
         if not head.get('supply_end') and (tracking.get('purchase_issue_code') == 'PAYMENT_PENDING' and not tracking.get('linked_purchase')
                 and not head['present'].get('receipt') and head['next'] not in ('return', 'operations')
                 and head.get('kind', 'normal_model') == 'normal_model'):
@@ -34,10 +53,8 @@ def project_purchase_progress(path,records,cancel):
                 or head.get('kind','normal_model')!='normal_model' or head['warehouse'] not in ('山东仓','河北仓')
                 or tracking.get('linked_purchase')):
             continue
-        if head.get('cancelled_payment_hold'):
-            head.update(status='待付款',next='payment')
-            continue
-        candidates.append(head)
+        if not (head.get('execution_conflict') or head.get('supply_end') or head.get('cancelled_payment_hold')):
+            candidates.append(head)
     if not candidates:
         return
     from aoxiang_preview_scope import existing_tasks
@@ -113,6 +130,8 @@ def project(path, cache, request, cancel=None, progress=lambda _:None, *, metric
                         r['note'] = hold
                 if authorization:
                     r['cancellation_review'] = authorization
+                    if authorization['review'] is not None:
+                        r['reviewed_payment'] = True
             daily_supply.project(db,r,base['_basis_tokens'][key],cache=zero_cache)
             if g and g[1].get('hold_since'):
                 from daily_order_rounds import hold_note
@@ -193,6 +212,8 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
                 purchase_excluded[key] = '本仓单已关联翱象采购单，请沿原采购进行收货核对'
             elif task:
                 purchase_excluded[key] = task['message']
+            elif r.get('execution_conflict'):
+                purchase_excluded[key] = '原任务回执冲突，请先按原线上号核对'
             elif r.get('cancelled_payment_hold'):
                 purchase_excluded[key] = r['cancelled_payment_hold']
             elif r['warehouse'] not in ('山东仓', '河北仓') or r['revision'] != r['current_revision']:

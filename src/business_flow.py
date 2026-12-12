@@ -5,8 +5,9 @@ from runtime_support import checkpoint
 def needs_attention(row):
     task = row.get('generation_task') or {}
     changed = any(row.get('present', {}).get(s) and not row.get('health', {}).get(s, True)
+                  and not (s=='payment' and row.get('reviewed_payment'))
                   for s in ('return', 'operations', 'payment', 'receipt'))
-    return bool(changed or row.get('legacy_incomplete') or row.get('old_revision')
+    return bool(changed or row.get('cancelled_payment_hold') or row.get('legacy_incomplete') or row.get('old_revision')
                 or row.get('warehouse') == '旧版未标仓'
                 or task.get('status') in ('failed', 'blocked', 'needs_review'))
 
@@ -31,7 +32,7 @@ def home_projection(records, batches):
         health = row.get('health') or {}
         if row.get('status') in ('待建采购', '采购待核对'):
             production['purchase'].append(row)
-        elif stage == 'payment' and not row.get('locked') and not tracking.get('jst_numbers') and not health.get('payment'):
+        elif stage == 'payment' and not row.get('cancelled_payment_hold') and not row.get('locked') and not tracking.get('jst_numbers') and not health.get('payment'):
             demand = 'operations' if row.get('flow_version') == 2 else 'return'
             if health.get(demand):
                 production['platform' if row.get('generation_current', bool(row.get('gid'))) else 'allocation'].append(row)

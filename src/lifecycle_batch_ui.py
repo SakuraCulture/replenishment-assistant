@@ -18,6 +18,7 @@ class BatchImport(QDialog):
         self.paths=[];self.documents=[];self.issues=[];self.excluded=[];self.heads=[];self.receipt=None;self.review=None;self.busy=False
         self.payment_index=None;self.read_ready=False;self.files=[];self.targets=[]
         self.guided = guided
+        self.refresh_demand = False
         self.setObjectName('lifecycleBatchImport');self.setWindowTitle('批量导入单据');self.resize(1240,820);self.setAcceptDrops(True)
         title = io.TITLES.get(stage, '生命周期单据')
         target = f'所选 {len(scope)} 张仓单' if scope is not None else '按文件关联原仓单'
@@ -129,7 +130,7 @@ class BatchImport(QDialog):
                 QTimer.singleShot(0, self.preview_identified)
 
     def preview_identified(self):
-        if self.isVisible() and self.pages.currentIndex() == 0 and not self.busy:
+        if self.isVisible() and self.pages.currentIndex() == 0 and not self.busy and not self.refresh_demand:
             self.preview()
 
     def numbered_targets(self,documents):
@@ -151,6 +152,7 @@ class BatchImport(QDialog):
             prompt='尚未自动对应订单'
             if explanation.get('name_context'):
                 prompt=f'店仓已识别，请选原单（{len(choices)} 张）' if choices else '店仓已识别，当前范围无可选仓单'
+            combo.setProperty('identifiedStore',bool(explanation.get('name_context')))
             combo.addItem(prompt,None)
             for h in choices:
                 status='已确认付款' if h.get('payment_version') is not None else '尚未确认付款'
@@ -193,6 +195,19 @@ class BatchImport(QDialog):
         matched = sum(states.values())
         problems = {issue.get('path') or issue['info']['path'] for issue in self.issues}
         self.file_note.setText(f'已读 {len(self.files)} 份 · 已关联 {matched} 份 · 待关联 {len(states)-matched} 份 · 文件问题 {len(problems)} 份')
+
+        if self.payment_index and self.targets and not problems:
+            missing = [c for c in self.targets if not self.chosen_target(c)]
+            named = sum(bool(c.property('identifiedStore')) for c in missing)
+            note = f'已对应订单 {len(self.targets)-len(missing)} 份'
+            if missing:
+                note += f' · 待选原单 {len(missing)} 份'
+                if named:
+                    note += f'，其中 {named} 份已识别店仓'
+                note += '。请按业务日期和仓单号选择原单。'
+            else:
+                note += '。请核对金额和商品后再保存。'
+            self.note.setText(note)
 
     def file_details(self):
         if not self.files:
@@ -387,6 +402,9 @@ class BatchImport(QDialog):
                         return
                     documents.append(resolved)
                 else:documents.append(document)
+            if self.refresh_demand:
+                documents=run(self,batch.refresh_selected_demand,(self.host.work_repository.path,documents),
+                              '刷新原仓单的回传与运营依据')
             from lifecycle_import_workflow import prepare, review_scope
             title = ('按完整付款单核对并冻结识别对应' if self.payment_index
                      else '按整单和上下游顺序核对')
@@ -415,6 +433,12 @@ class BatchImport(QDialog):
         except Exception as exc:self.problem('尚未进入核对页',str(exc))
         finally:self.busy=False
     def problem(self,title,reason):
+        if self.stage in ('return','operations') and any(s in reason for s in (
+                '单据在预览后被更新','上游单据在预览后变化','回传或运营签发已更新')):
+            self.refresh_demand=True
+            self.preview_btn.setText('刷新原仓单并核对')
+            reason=reason.removesuffix('，请重新核对').removesuffix('，请刷新并重新核对本仓单。')
+            reason+='。已保留原文件。点击「刷新原仓单并核对」比较最新数量，本次不会自动保存。'
         self.pages.setCurrentIndex(0);self.note.setText(title+'：'+(reason if len(reason)<=220 else reason[:220]+'…完整原因见上方说明或弹窗详情。'))
         # The worker reports the actual failing document. The current selection
         # can be another order and is never evidence about the failure source.
@@ -435,7 +459,7 @@ class BatchImport(QDialog):
             self.note.setText(f'核对完成，共处理 {len(self.receipt)} 份单据。')
             self.accept()
         except Cancelled:self.pages.setCurrentIndex(0);self.note.setText('已安全取消，未保存；可重新核对。')
-        except Exception as exc:self.problem('保存未完成',str(exc)+'；请重新核对。')
+        except Exception as exc:self.problem('保存未完成',str(exc))
         finally:self.busy=False
     def recover_save(self):
         if self.busy:return

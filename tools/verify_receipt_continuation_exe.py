@@ -32,6 +32,9 @@ def bindable_native(path, head, online):
         db.execute('INSERT INTO jst_generations VALUES(?,?,?,?,?,?,?,?,?)',
                    (gid,'isolated-proof',head['oid'],head['revision'],head['warehouse'],head['day'],wr.now(),
                     wr.dumps(generation),digest))
+        db.execute('INSERT INTO jst_headers VALUES(?,?)',(gid,wr.dumps({
+            'summary':generation['summary'],'return':None,'demand_stage':'operations',
+            'revision':head['revision'],'saved':wr.now()})))
         db.execute('INSERT INTO jst_active VALUES(?,?,?)',(head['oid'],head['warehouse'],gid))
         payload={**order['payload'],'head':head,'shop':{'name':'测试店'},
                  'lines':[['0001','7','1.75']],'stats':{'quantity':'7','amount':'12.25'},

@@ -305,7 +305,7 @@ def project(console):
             occupied.update(ax_ref(i) for i in items)
             kind = {'prepare': '翱象采购预览', 'upload': '翱象原采购单', 'receipt': '翱象实收'}[job['kind']]
             identity = tuple(i.get('item_id') or i['key'] for i in items)
-            title, action, category = {'ready': (kind + '已完成', '确认采购', CATEGORIES[0]),
+            title, action, category = {'ready': (kind + '已完成', '查看采购预览', CATEGORIES[0]),
                                        'review': (kind + '需核对', '处理原单', CATEGORIES[0]),
                                        'waiting': (kind + '等待平台', '查看原作业', outside),
                                        'active': (kind + '正在处理', '查看原作业', working)}[state]
@@ -346,6 +346,10 @@ def project(console):
     purchase = [h for h in purchase if h not in payment_issues]
     add_orders('purchase', purchase, '采购资料待核对', '核对已付款范围', 'payment')
     claimed = exclude | occupied | {by_key(h) for h in allocation + platform_ready + purchase + payment_issues}
+    rechecks = [h for h in groups.get('payment', ()) if h.get('next') == 'payment'
+                and h.get('cancelled_payment_hold') and by_key(h) not in claimed]
+    add_orders('cancelled-payment', rechecks, '原单取消 · 付款重核', '核对原单与本轮付款', 'payment')
+    claimed.update(by_key(h) for h in rechecks)
     payment = [h for h in groups.get('payment', ()) if h.get('next') in ('payment','jst_payment')
                and by_key(h) not in claimed and not (h.get('health') or {}).get('payment')]
     add_orders('payment', [h for h in payment if by_key(h) in ready_payment or needs_person(h,'payment')], '实际付款待确认', '核对付款', 'payment')

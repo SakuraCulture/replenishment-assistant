@@ -206,7 +206,8 @@ def compare(head, earlier, later, metric):
 def needs_recheck(row, stage=None):
     present, healthy = row.get('present', {}), row.get('health', {})
     documents = (stage,) if stage in ('return', 'operations', 'payment', 'receipt') else ('return', 'operations', 'payment', 'receipt')
-    changed = any(present.get(k) and healthy.get(k) is False for k in documents)
+    changed = any(present.get(k) and healthy.get(k) is False
+                  and not (k=='payment' and row.get('reviewed_payment')) for k in documents)
     tracking = row.get('platform_tracking') or {}
     return bool(changed or ('return' in documents and row.get('legacy_incomplete'))
                 or ('payment' in documents and row.get('cancelled_payment_hold'))
@@ -250,7 +251,7 @@ def display_group(row, stage, group, today=None):
     if group == 'generation':
         return following in ('payment', 'jst_generate') and not row.get('gid') and not tracking.get('jst_numbers') and not row.get('present', {}).get('payment')
     if group == 'payment_check':
-        return following in ('payment', 'jst_payment') and not row.get('health', {}).get('payment') and bool(row.get('gid') or tracking.get('jst_numbers') or row.get('present', {}).get('payment'))
+        return following in ('payment', 'jst_payment') and (row.get('cancelled_payment_hold') or not (row.get('health', {}).get('payment') or row.get('reviewed_payment'))) and bool(row.get('gid') or tracking.get('jst_numbers') or row.get('present', {}).get('payment'))
     if group == 'original_hold':
         return bool(row.get('cancelled_payment_hold'))
     if group == 'confirmation':

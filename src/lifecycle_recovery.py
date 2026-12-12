@@ -180,7 +180,8 @@ def prune_after_delete(path):
 def inspect(path,identity,progress=lambda _:None,cancel=None):
     import order_lifecycle as lc
     import purchases
-    value=_read(path,identity);rows=[];saved=[];untouched=[]
+    from lifecycle_store import no_demand, save_receipt
+    value=_read(path,identity);rows=[];receipts=[];untouched=[]
     with closing(purchases.connect(path)) as db:
         db.execute('BEGIN')
         for p in value['entries']:
@@ -193,7 +194,10 @@ def inspect(path,identity,progress=lambda _:None,cancel=None):
                     evidence=p.get('source_evidence')
                     retained=not evidence or bool(db.execute('SELECT 1 FROM lifecycle_events WHERE oid=? AND revision=? AND warehouse=? AND stage=? AND version=? AND action=? AND detail=?',(*lc.key(h),p['stage'],version,'业务未变化，留存新原件',wr.dumps(evidence))).fetchone())
                     if evidence:retained=retained and all(db.execute('SELECT 1 FROM lifecycle_files WHERE sha=?',(f['sha'],)).fetchone() for f in evidence['files'])
-                    if retained:state='saved';saved.append(p)
+                    if retained:
+                        state='saved'
+                        receipts.append(save_receipt(h,p['stage'],p['version'],p['changed'],p['digest'],
+                                                     zero=no_demand(h,p['stage'],doc['payload'])))
                     else:state='unchanged';untouched.append(p);reason='业务版本未变化，但本次新原件尚未留存；可继续原保存'
                 elif version==p['expected']:
                     state='unchanged';untouched.append(p)
@@ -208,9 +212,7 @@ def inspect(path,identity,progress=lambda _:None,cancel=None):
         action='retry';message='本批修改尚未提交；可恢复原核对内容，完整复核后原子保存'
     else:
         action='review';message='原单、上游或本环节已有变化；保留现有事实，请重新核对，未自动保存任何部分'
-    from lifecycle_store import save_receipt
-    receipt = [save_receipt(p['head'], p['stage'], p['version'], p['changed'], p['digest'])
-               for p in value['entries']] if action == 'completed' else None
+    receipt = receipts if action=='completed' else None
     return {'checkpoint':value,'rows':rows,'action':action,'message':message,'receipt':receipt}
 
 

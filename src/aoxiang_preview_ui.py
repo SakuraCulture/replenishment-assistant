@@ -20,6 +20,7 @@ class PreviewScope(QDialog):
         self.ready_heads = []
         self.busy = False
         self.created_job = None
+        self.rows = []
         self.setObjectName('aoxiangPreviewScope')
         self.setWindowTitle('付款保存结果' if saved else '核对翱象采购预览范围')
         self.resize(1120, 560)
@@ -44,14 +45,19 @@ class PreviewScope(QDialog):
         self.prepare_btn = button('生成翱象采购预览', self.prepare, True)
         self.prepare_btn.setEnabled(False)
         actions.addWidget(self.prepare_btn)
+        self.continue_btn = button('查看本次采购预览', self.continue_preview, True)
+        self.continue_btn.hide()
+        actions.addWidget(self.continue_btn)
         layout.addLayout(actions)
 
     def refresh(self):
         if self.busy or self.host.closing:
             return
         self.prepare_btn.setEnabled(False)
+        self.continue_btn.setEnabled(False)
         self.reload_btn.setEnabled(False)
         self.busy = True
+        self.ready_heads = []
         if center := getattr(self.host, 'production_tasks', None):
             def done(_):
                 self.busy = False
@@ -74,6 +80,9 @@ class PreviewScope(QDialog):
             self.reload_btn.setEnabled(True)
 
     def show_rows(self, rows):
+        self.rows = list(rows)
+        self.continue_btn.hide()
+        self.prepare_btn.show()
         self.ready_heads = [{**r['head'], 'preview_payment': r['payment']} for r in rows if r['state'] == 'ready']
         n = len(self.ready_heads)
         prefix = f'本次付款核对并保存 {len(rows)} 张仓单' if self.saved else f'本次选择 {len(rows)} 张仓单'
@@ -97,7 +106,8 @@ class PreviewScope(QDialog):
         self.prepare_btn.setEnabled(0 < n <= MAX_ORDERS)
         self.note.setText(
             f'每批最多 {MAX_ORDERS} 张仓单，请从付款核对页缩小范围后分批处理。' if n > MAX_ORDERS
-            else '生成采购预览后，核对数量和金额再确认上传。')
+            else '生成采购预览后，核对数量和金额再确认上传。' if n
+            else '请按每行提示处理。已有采购请打开原任务，勿重复上传。')
         if self.auto_prepare:
             self.auto_prepare = False
             if 0 < n == len(rows) <= MAX_ORDERS:
@@ -156,4 +166,17 @@ class PreviewScope(QDialog):
 
     def preview_registered(self, value):
         self.created_job = value
-        self.note.setText('已登记采购预览，可在后台作业中心查看。')
+        refs = {(h['oid'], h['warehouse']) for h in self.ready_heads}
+        rows = [dict(row, state='original', batch=value['id'], message='已登记预览，查看原批次进度')
+                if (row['head']['oid'], row['head']['warehouse']) in refs else row
+                for row in self.rows]
+        self.show_rows(rows)
+        self.summary.setText(f'已登记采购预览 {len(refs)} 单 · 其余 {len(rows)-len(refs)} 单保留原处理提示')
+        self.prepare_btn.hide()
+        self.continue_btn.setEnabled(True)
+        self.continue_btn.show()
+        self.note.setText('查看本次预览，核对门店、数量和金额后再确认创建。收起窗口不会中断任务。')
+
+    def continue_preview(self):
+        if not self.busy and not self.host.closing and self.created_job:
+            self.manager.open_queue(self.created_job['id'], guided=True)

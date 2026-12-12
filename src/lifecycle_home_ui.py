@@ -265,20 +265,25 @@ class LifecycleWidget(QWidget):
         self.offer_payment_preview(payment(self,self.host,heads[0]))
         self.query(keep_page=True)
     def review_platform_payment(self):
-        self._review_platform_payment(self.action_heads())
+        heads = self.action_heads()
+        if len(heads)==1 and heads[0].get('cancelled_payment_hold') and heads[0].get('next')=='payment':
+            self._review_cancelled_payment(heads[0]);return
+        self._review_platform_payment(heads)
 
     def review_cancelled_payment(self):
+        heads = self.action_heads()
+        if len(heads) != 1:
+            QMessageBox.information(self,'选择原仓单','请勾选一张原单或付款待重核的仓单。')
+            return
+        self._review_cancelled_payment(heads[0])
+
+    def _review_cancelled_payment(self, head):
         from contextlib import closing
         from jst_auto_order_store import read as original_record
         from jst_auto_order_ui import open_background_orders
         from jst_cancellation import read as cancelled_case
         from jst_cancellation_ui import review
         from payment_evidence import same_head
-        heads = self.action_heads()
-        if len(heads) != 1:
-            QMessageBox.information(self,'选择原仓单','请勾选一张原单或付款待重核的仓单。')
-            return
-        head, = heads
         try:
             with closing(wr.read_connection(self.host.work_repository.path, timeout=.15)) as db:
                 db.execute('BEGIN')
@@ -340,8 +345,19 @@ class LifecycleWidget(QWidget):
         self.host.status.setText('所选生命周期单据已保存；原签发未改变。')
         if hasattr(self.host,'jst_generator'):self.host.jst_generator.start()
         if receipt and self.desk is not None:
+            from jst_ui import retire_automatic_previews
+            changed = {(r['head']['oid'],r['head']['warehouse']) for r in receipt
+                       if r.get('head') and r['stage'] in ('return','operations') and r.get('changed')}
+            if changed:
+                retire_automatic_previews(self.host.production_tasks,changed)
+                for panel in self.desk.pages.values():
+                    if isinstance(panel,LifecycleWidget) and getattr(panel,'layout_bridge',None):
+                        panel.layout_bridge.clear_changed_handoff(changed)
+            if count := sum(bool(r.get('no_demand')) for r in receipt):
+                self.host.status.setText(f'已保存 · {count} 张仓单本轮无需求，无需新分配。原占用和已有款货仍按原单处理。')
             self.layout_bridge.set_handoff(receipt)
-            revisions = [item for item in receipt if item['stage'] == 'operations' and item['changed'] and item.get('head')]
+            revisions = [item for item in receipt if item['stage'] == 'operations' and item['changed']
+                         and item.get('head') and not item.get('no_demand')]
             if revisions and not self.host.closing:
                 from jst_ui import generate
                 heads = [item['head'] for item in revisions]
@@ -679,11 +695,14 @@ class LifecycleWidget(QWidget):
                 if open_receipts(self,self.host,head):self.query(keep_page=True)
         except Exception as exc:warn(self,exc)
     def next(self,head):
-        if self.stage=='receipt' and (head.get('platform_purchase') or {}).get('payment_review'):
-            self.open_receipt_record(head);return
+        if self.stage=='receipt' and ((head.get('platform_purchase') or {}).get('payment_review')
+                or head.get('next')=='receipt' and (head.get('platform_tracking') or {}).get('linked_purchase')):
+            self.open_purchase_record(head);return
         s=head['next']
         if not s:return
-        if head['status'] in daily_batch.PURCHASE_STATUSES:
+        if s=='payment' and head.get('cancelled_payment_hold'):
+            self._review_cancelled_payment(head);return
+        if daily_batch.purchase_action(head):
             self.aoxiang_prepare([head]);return
         if not self.stage:self.open_stage({'jst_generate':'jst','jst_payment':'payment'}.get(s,s),[head]);return
         if s in ('jst_generate','jst_payment'):
@@ -721,7 +740,7 @@ class LifecycleWidget(QWidget):
         from aoxiang_workflow_ui import prepare_selected
         selected=sorted(self.action_heads(),key=lambda h:h['list_position']) if heads is None else heads
         if heads is None and self.desk is not None:
-            selected = [h for h in selected if h['status'] in daily_batch.PURCHASE_STATUSES]
+            selected = [h for h in selected if daily_batch.purchase_action(h)]
         prepare_selected(self,self.host,selected, guided=self.desk is not None)
         self.query(keep_page=True)
 

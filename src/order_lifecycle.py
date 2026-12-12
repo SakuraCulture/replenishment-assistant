@@ -441,9 +441,9 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
             if p['stage']=='receipt' and p['payload'].get('aoxiang_payment_review'):
                 from aoxiang_receipt_scope import validate_review
                 validate_review(db,p['head'],p['payload']['aoxiang_payment_review'])
-            if (old['version'] if old else None) != p['expected']: raise wr.Conflict('单据在预览后被更新，请重新核对')
+            if (old['version'] if old else None) != p['expected']: raise wr.Conflict(p['head']['number']+' 的单据在预览后被更新，请重新核对')
             basis = upstream(db,p['head'],p['stage'],staged,receipt_payment_only=paid_only,_verified=verified)
-            if p['payload']['basis'] != basis:raise wr.Conflict('上游单据在预览后变化，请重新核对')
+            if p['payload']['basis'] != basis:raise wr.Conflict(p['head']['number']+' 的上游单据在预览后变化，请重新核对')
             if purchase := p['payload'].get('aoxiang_manual_receipt'):
                 from aoxiang_receipt_scope import check_manual_payment, manual_purchase
                 if manual_purchase(path,p['head'],p['payload']['raw_rows'],cancel) != purchase:
@@ -457,8 +457,9 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
         for p, (offset,length) in zip(plan['plans'], positions):
             v = p['expected'] or 0; h = p['head']
             identity=(*key(h),p['stage'])
+            zero = store.no_demand(h,p['stage'],p['payload'])
             if identity in replayed:
-                receipts.append(store.save_receipt(h,p['stage'],staged[identity]['version'],p['changed'],p['digest']))
+                receipts.append(store.save_receipt(h,p['stage'],staged[identity]['version'],p['changed'],p['digest'],zero=zero))
                 continue
             if p['changed']:
                 encoded.seek(offset)
@@ -472,7 +473,7 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                 elif p['stage'] in ('return','operations'):
                     from daily_order_rounds import protect_stock
                     protect_stock(db,h,'门店回传已更正' if p['stage']=='return' else '运营需求已更正')
-                if p['stage']==flow.demand_stage(db,h):
+                if not zero and p['stage']==flow.demand_stage(db,h):
                     enqueue(db,h,{'version':v,'digest':p['digest']})
                 store.insert_event(db, wr.now(), h, p['stage'], v, '确认完整单据', wr.dumps({'number': h['number'], 'rows': len(p['payload']['rows']), 'missing': p['payload']['missing'], 'extra': p['payload']['extra']}))
                 if audit:=p['payload'].get('manual_correction'):
@@ -484,7 +485,7 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                 detail=wr.dumps(evidence);action='业务未变化，留存新原件'
                 if not store.event_exists(db, h, p['stage'], v, action, detail):
                     store.insert_event(db, wr.now(), h, p['stage'], v, action, detail)
-            receipts.append(store.save_receipt(h, p['stage'], v, p['changed'], p['digest']))
+            receipts.append(store.save_receipt(h, p['stage'], v, p['changed'], p['digest'],zero=zero))
         if plan.get('payment_matching'):
             payment_match_commit.apply(db, plan['payment_matching'])
         try:db.commit()

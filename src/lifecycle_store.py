@@ -80,10 +80,22 @@ def has_formal_document(db, oid, warehouse, stage):
     return False
 
 
-def save_receipt(head, stage, version, changed, digest):
+def no_demand(head, stage, payload):
+    """Only a complete, confirmed daily quantity can skip the next allocation."""
+    from decimal import Decimal
+    return (stage in ('return','operations') and head.get('kind','normal_model')=='normal_model'
+            and payload.get('schema')==SCHEMA and not payload.get('pending')
+            and bool(payload.get('rows')) and all(
+                r.get('base_quantity') not in (None,'') and Decimal(str(r['base_quantity']))==0
+                for r in payload['rows']))
+
+
+def save_receipt(head, stage, version, changed, digest, *, zero=False):
     receipt = {'number': head['number'], 'revision': head['revision'],
                'stage': stage, 'version': version, 'changed': changed}
     if stage in ('return', 'operations'):
+        if zero:
+            receipt['no_demand'] = True
         receipt['head'] = {k: head[k] for k in ('oid', 'warehouse', 'revision', 'current_revision', 'digest',
                            'execution_epoch', 'day', 'number', 'store', 'name', 'kind') if k in head}
     if stage == 'payment':

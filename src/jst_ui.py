@@ -813,6 +813,26 @@ def generate(parent,host,heads,batch_id=None,correction=False,*,fresh=False,guid
         if host.closing:QTimer.singleShot(0,host.close)
 
 
+def retire_automatic_previews(center, changed):
+    """A shared preview is invalid as a whole. Release only UI waiting flags,
+    never the underlying warehouse reservations or accepted requests.
+    """
+    stale={center.allocation_pending[ref] for ref in changed if ref in center.allocation_pending}
+    if not stale:
+        return
+    for ref,key in list(center.allocation_pending.items()):
+        if key in stale:
+            center.allocation_pending.pop(ref)
+    for key in stale:
+        center.allocation_routes.pop(key,None)
+        center.decisions.pop(key,None)
+        dialog=center.views.get(key)
+        if dialog is not None and not dialog.receipt:
+            dialog.generate_btn.setEnabled(False)
+            dialog.status.setText('本批需求已更新，原预览失效。请在库存分配重新核对仍有需求的仓单。')
+    center.decisions_changed.emit()
+
+
 def configure_automatic_preview(dialog, center, key, heads, reopen, saved):
     from business_decisions import Decision
 

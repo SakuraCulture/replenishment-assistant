@@ -61,6 +61,11 @@ def current_value(head):
 def node_state(head, key):
     tracking = head.get('platform_tracking') or {}
     available = facts(head, key)
+    if key == 'payment':
+        if head.get('cancelled_payment_hold'):
+            return '取消待重核'
+        if head.get('reviewed_payment'):
+            return '人工已重核'
     if key == 'signed':
         return '已签发'
     if key == 'model' and available:
@@ -243,6 +248,9 @@ class OrderDetails(QWidget):
         self.todo.setVisible(bool(reason))
         self.reason.setText(reason)
         self.reason.setVisible(bool(reason))
+        cancelled = head.get('next')=='payment' and head.get('cancelled_payment_hold')
+        receipt = self.owner.page.stage == 'receipt' and tracking.get('linked_purchase')
+        self.next_btn.setText('查看原采购与收货' if receipt else '原单取消付款重核' if cancelled else '处理本单')
         self.next_btn.setVisible(self.owner.next_applies(head))
 
     def delta(self, earlier, later):
