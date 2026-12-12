@@ -84,6 +84,25 @@ def preview_fresh(path, heads, owner, manual_order, retained=None, progress=lamb
             batch = result['batch']
             items = [item for item in batch['items'] if item['account']['warehouse']==wh]
             item = items[0] if len(items)==1 else {}
+            native = item.get('native') or {}
+            task = native.get('nativeTaskRef')
+            if (task and not result['stopped'] and not item.get('adoption') and not item.get('receipt')
+                    and not item.get('retirement') and batch['purpose']=='default_catalog'
+                    and item.get('stage') == 'ACCEPTED'
+                    and (item.get('error') or {}).get('code') in ('DOWNLOAD_FAILED','DOWNLOAD_TIMEOUT')):
+                # The staged component requires this original native task. Never
+                # fall back to sync.start or retry unknown dispatch/adoption.
+                checkpoint(cancel)
+                original = dict(batch_id=batch['id'], item_ids=[item['id']], recover_only=True)
+                progress(f'{wh} 已受理 {task}，正在自动续取原文件，不新增导出')
+                result = collect_scoped(owner,Path(path).parent,path,[wh],'default_catalog',original,
+                                        [wh],progress,cancel,allocation_preview=True)
+                batch = result['batch']
+                items = [i for i in batch['items'] if i['id']==item['id'] and i['account']['warehouse']==wh]
+                if (batch['id'] != original['batch_id'] or len(items)!=1
+                        or (items[0].get('native') or {}).get('nativeTaskRef')!=task):
+                    raise ValueError(f'{wh} 原报表 {task} 的任务标识已变化，须核对原任务。')
+                item = items[0]
             receipt = item.get('adoption') or {}
             if (result['stopped'] or batch['purpose']!='default_catalog' or item.get('retirement')
                     or not stock_receipt(receipt,wh)):
@@ -424,6 +443,10 @@ class GenerationDialog(QDialog):
             self.setWindowTitle('继续原分配批次');self.apply_mode();self.describe()
             self.status.setText('已转入原批；沿用其冻结库存及全部剩余任务，预览后确认才执行。')
         return True
+    def show_task_progress(self, message):
+        if self.previewing:
+            self.status.setText(message)
+
     def open_stock_records(self):
         if self.stock_busy() or not self.fresh or not self.stock_failures:return
         from catalog_sync_ui import open_sync
@@ -432,8 +455,29 @@ class GenerationDialog(QDialog):
             warehouse=receipt.get('warehouse')
             if warehouse in failures and stock_receipt(receipt,warehouse):
                 self.stock_receipts[warehouse]=receipt
-        if any(warehouse in self.stock_receipts for warehouse in failures):
-            QTimer.singleShot(0,self,self.preview)
+        restored = {wh:self.stock_receipts[wh] for wh in failures if wh in self.stock_receipts}
+        if not restored or self.host.closing:
+            return
+        if not self.batch_id:
+            QTimer.singleShot(0, self, self.preview)
+            return
+        # An already committed batch has a frozen warehouse scope. Do not
+        # reopen it or give the pending warehouse its sibling's reservation.
+        committed = set((self.receipt or {}).get('completed_stock_scope', ()))
+        remaining = [self.order_list.item(i).data(Qt.ItemDataRole.UserRole)
+                     for i in range(self.order_list.count())]
+        remaining = [h for h in remaining if h['warehouse'] in restored
+                     and (h['oid'],h['warehouse']) not in committed]
+        if not remaining or not committed:
+            self.status.setText('本批已保存分配保持不变，请在库存分配列表勾选仍需办理的仓单。')
+            return
+        self.status.setText('本批已保存分配保持不变。仅为恢复库存的仓单打开新的分配预览。')
+        for wh in restored:
+            self.stock_failures.pop(wh, None)
+        self.stock_records_btn.setVisible(bool(self.stock_failures))
+        generate(self, self.host, remaining, fresh=True, guided=True,
+                 on_receipt=getattr(self,'on_receipt',None), recovered_stock=restored,
+                 recovered_manual=self.order_mode.currentIndex()==1)
 
     def preview_failed(self,message,*,stock=False):
         self.plan=None
@@ -574,7 +618,7 @@ class GenerationDialog(QDialog):
         self.completed_selection();self.stop_btn.setEnabled(True)
         if getattr(self,'parallel_workflow',False):
             w.failed.connect(self.status.setText)
-            self.host.production_tasks.track(w,'保存库存分配',scope=self.task_scope,route=self.return_task,
+            self.host.production_tasks.track(w,'保存库存分配',scope=f"{len(v['plans'])} 张仓单",route=self.return_task,
                                              resources=('allocation-commit',),outcome=self.allocation_outcome)
         else:
             w.failed.connect(lambda s:warn(self,RuntimeError(s)))
@@ -728,16 +772,26 @@ class GenerationDialog(QDialog):
 
 
 def generate(parent,host,heads,batch_id=None,correction=False,*,fresh=False,guided=False,on_receipt=None,
-             automatic_versions=()):
+             automatic_versions=(), recovered_stock=None, recovered_manual=False):
     if not heads:QMessageBox.information(parent,'请选择订单','先勾选要生成的店仓订单。');return
+    def new_dialog(owner):
+        dialog = GenerationDialog(owner,host,heads,batch_id,correction,fresh=fresh,guided=guided)
+        if recovered_stock:
+            if recovered_manual:
+                dialog.order_mode.setCurrentIndex(1)
+            dialog.stock_receipts = dict(recovered_stock)
+            dialog.setWindowTitle('仅继续库存已恢复的仓单')
+        return dialog
     center = getattr(host,'production_tasks',None)
     if center and on_receipt is not None:
         from order_keys import execution_reference
         key = ('allocation',batch_id,correction,tuple(execution_reference(h) for h in heads), automatic_versions)
+        if recovered_stock:
+            key += (tuple(sorted((wh,r['apply_id']) for wh,r in recovered_stock.items())),)
         def reopen():
             return center.show_view(key,create)
         def create():
-            dialog = GenerationDialog(host,host,heads,batch_id,correction,fresh=fresh,guided=guided)
+            dialog = new_dialog(host)
             dialog.parallel_workflow = True
             dialog.task_scope = f'{len(heads)} 张仓单'
             dialog.return_task = reopen
@@ -746,7 +800,7 @@ def generate(parent,host,heads,batch_id=None,correction=False,*,fresh=False,guid
                 configure_automatic_preview(dialog, center, key, heads, reopen, on_receipt)
             return dialog
         return center.show_view(key, create, visible=not automatic_versions)
-    d=GenerationDialog(parent,host,heads,batch_id,correction,fresh=fresh,guided=guided);previous=getattr(host,'_large_io_dialog',None);host._large_io_dialog=d
+    d=new_dialog(parent);previous=getattr(host,'_large_io_dialog',None);host._large_io_dialog=d
     try:
         d.exec()
         return d.receipt

@@ -698,7 +698,50 @@ def _preview_pending(path,browser,order,cancel):
     return fresh
 
 
-def _process(path, browser, order, action, cancel, *, expected_binding=None, include_payment=False):
+def _preview_current(path, browser, order, cancel, progress):
+    """Only retry the non-submitting preview of this unchanged local file."""
+    warehouse = order['payload']['head']['warehouse']
+    reentered = reconnected = False
+    while True:
+        checkpoint(cancel)
+        try:
+            return browser.action('preview',order)
+        except PlatformCheck as exc:
+            location = (exc.code in ('CONTROL_NOT_READY','JST_PAGE_LOCATION') or
+                        (exc.code=='ORDER_PAGE_CHANGED' and str(exc)=='聚水潭页或连接响应待核'))
+            disconnected = exc.code in ('JST_CONNECTION_LOST','CONNECTION_NOT_ESTABLISHED')
+            # A stock, quantity, identity or document error must be handled
+            # by the operator. This function never receives a submit permit.
+            if (not (location or disconnected) or reconnected or order['stage']!='PREPARED'
+                    or order.get('internal') or order.get('historical')):
+                raise
+            reset = disconnected or reentered
+            if reset and not callable(getattr(getattr(browser,'lease',None),'reconnect',None)):
+                raise
+        checkpoint(cancel)
+        if reset:
+            progress(warehouse+'预览连接待恢复，仅重新连接本仓并核对原文件')
+            try:
+                browser.lease.reconnect(warehouse)
+            except ComponentError as exc:
+                raise _client_error(exc) from None
+            reconnected = True
+        else:
+            progress(warehouse+'预览页面未就绪，重新进入本仓页面核对原文件')
+            reentered = True
+        checkpoint(cancel)
+        with closing(wr.read_connection(path)) as db:
+            db.execute('BEGIN')
+            current = store.read(db,order['online'])
+            if (not current or current.get('historical') or current.get('internal')
+                    or store.manual_pending(current) or current['stage']!='PREPARED'
+                    or any(current[k]!=order[k] for k in ('sequence','file_sha','digest','gid'))):
+                raise Check('预览任务或原文件已更新，请刷新原任务。')
+            _require_plan(db,order['payload'])
+
+
+def _process(path, browser, order, action, cancel, *, expected_binding=None, include_payment=False,
+             progress=lambda _:None):
     if order.get('historical'):
         if action=='recover' and (order.get('proof') or {}).get('binding') and order['stage'] in store.UNRESOLVED:
             from daily_order_rounds import managed
@@ -744,7 +787,7 @@ def _process(path, browser, order, action, cancel, *, expected_binding=None, inc
         _require_plan(db,order['payload'])
         order['preview_names']=_preview_names(db,order)
     if action=='preview':
-        evidence=_preview_for_submit(order,browser.action('preview',order))
+        evidence=_preview_for_submit(order,_preview_current(path,browser,order,cancel,progress))
         prior=(order['proof'] or {}).get('binding')
         if prior and evidence['binding']!=prior:
             raise Check('本次预览的仓账号或店铺与原任务不同')
@@ -798,7 +841,7 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
                 order=_save(path,order,'PREPARED',cancel,proof=scope,reason='重新预览通过后可确认导入')
                 order['workbook']=original_file
             result=_process(path,browser,order,action,cancel,expected_binding=expected_binding,
-                            include_payment=bool(prepare_payment))
+                            include_payment=bool(prepare_payment),progress=progress)
         except Cancelled:
             raise
         except ValueError as exc:

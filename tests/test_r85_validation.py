@@ -11,6 +11,28 @@ from work_repository import Conflict
 
 
 class DailySafeguards(TestCase):
+    def test_readonly_startup_check_retries_only_a_finished_same_binding(self):
+        from unittest.mock import Mock
+        for version, error, expected in [(3,'CONTROL_NOT_READY',2),(4,'CONTROL_NOT_READY',1),(3,'LOGIN_REQUIRED',1)]:
+            client=Mock()
+            cancel=Mock()
+            cancel.is_set.return_value=cancel.wait.return_value=False
+            requests=[]
+            def request(action,**kw):
+                if action=='accounts.ensure':
+                    requests.append(kw)
+                    return dict(operation_id=str(len(requests)))
+                self.assertEqual('sync.status',action)
+                return dict(accounts=[dict(warehouse='山东仓',enabled=True,bindingVersion=version if requests else 3)],
+                            operations={'1':dict(state='FAILED',error=dict(code=error,message='待核')),
+                                        '2':dict(state='SUCCEEDED')})
+            client.request=request
+            events=[]
+            browser_startup.check_jst(client,['山东仓'],cancel,lambda name,result:events.append(result))
+            self.assertEqual([dict(warehouse='山东仓',expected_version=3)]*expected,requests)
+            if expected==2:
+                self.assertIn('READY',events[-1].values())
+
     def test_blank_allocation_evidence_does_not_manufacture_stockout(self):
         store = dict(warehouse='山东仓')
         pending = store, dict(sku='1', issue='待核', demand=14, quantity=0, missing=14)

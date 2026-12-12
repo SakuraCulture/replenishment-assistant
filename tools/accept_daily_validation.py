@@ -98,7 +98,7 @@ def prepare(folder, case, base=None):
             src.backup(target)
         f.path = path
         f.root = folder
-        stores = ['T','U'] if case in ('stock','stale','missing') else ['T','U','V'] if case=='census' else ['T']+['T%02d'%n for n in range(1,27)]
+        stores = ['T','U'] if case in ('stock','stale','missing','restored','auto_fetch') else ['T','U','V'] if case=='census' else ['T']+['T%02d'%n for n in range(1,27)]
         with closing(sqlite3.connect(path)) as db,db:
             ops.schema(db)
             for store in stores:
@@ -123,7 +123,7 @@ def prepare(folder, case, base=None):
             for h in chosen:
                 receive(h)
             ops.adopt(path,chosen)
-        elif case in ('stock','stale','missing'):
+        elif case in ('stock','stale','missing','restored','auto_fetch'):
             import warehouse_catalog
             import test_jst as tj
             ordered=sorted(heads,key=lambda h:(h['warehouse'],h['store']))

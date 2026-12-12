@@ -142,7 +142,11 @@ def run_sync(client,folder,dbpath,warehouses,purpose='default_catalog',resume=No
     adoptions=Adoptions(folder,dbpath,client.folder,state_reader=lambda bid:client.request('sync.status',batch_id=bid));adoptions.recover(progress,cancel,warehouses=scope)
     if not client.running:client.start()
     if resume:
-        result=client.request('sync.resume',batch_id=resume['batch_id'],item_ids=resume['item_ids']);bid=result['batch_id']
+        recovery = {'recover_only':True} if resume.get('recover_only') else {}
+        result=client.request('sync.resume',batch_id=resume['batch_id'],item_ids=resume['item_ids'],**recovery)
+        bid=result['batch_id']
+        if recovery and bid != resume['batch_id']:
+            raise ValueError('原报表批次已变化，请核对原任务。')
     else:
         items=[{'warehouse':wh,'expected_catalog_digest':adoptions.catalogs.current_digest(wh)} for wh in warehouses]
         observation={'independent_observation':True} if purpose=='default_catalog' else {}

@@ -140,6 +140,44 @@ class AutoOrders(unittest.TestCase):
     def read(self,key,workbook=False):
         with closing(wr.read_connection(self.path)) as db:return store.read(db,key,workbook=workbook)
 
+    def test_preview_recovers_only_a_transient_failure_in_the_selected_warehouse(self):
+        key,=self.prepared()
+        for messages in (['CONTROL_NOT_READY','ORDER_PAGE_CHANGED'], ['JST_CONNECTION_LOST']):
+            with self.subTest(messages=messages):
+                calls=[]
+                portal=Portal()
+                portal.lease=type('Connection',(),{'reconnect':lambda _self,wh:calls.append(('reconnect',wh))})()
+                def simulate(action,order,**kwargs):
+                    calls.append((action,order['online']))
+                    if messages:
+                        raise service.PlatformCheck('聚水潭页或连接响应待核',code=messages.pop(0))
+                    return Portal.action(portal,action,order,**kwargs)
+                portal.action=simulate
+                if self.read(key)['stage']!='PREPARED':
+                    self.portal.quantity_diff=True
+                    self.assertFalse(service.process(self.path,[key],self.portal,'preview')[0]['ok'])
+                attempts=len(messages)
+                notes=[]
+                ack,=service.process(self.path,[key],portal,'preview',progress=notes.append)
+                self.assertTrue(ack['ok'],ack)
+                self.assertEqual([('preview',key)]*attempts+[('reconnect','河北仓'),('preview',key)],calls)
+                self.assertEqual('PREVIEWED',self.read(key)['stage'])
+                self.assertEqual({},portal.orders)
+
+    def test_preview_never_retries_a_business_mismatch_or_a_changed_order(self):
+        key,=self.prepared()
+        for text,code,count in [('数量与导入清单不一致','ORDER_PAGE_CHANGED',1),
+                               ('聚水潭页或连接响应待核','ORDER_PAGE_CHANGED',3)]:
+            portal=Portal()
+            portal.lease=type('Connection',(),{'reconnect':lambda _self,wh:None})()
+            def fail(action,order,**kwargs):
+                portal.calls.append((action,order['online']))
+                raise service.PlatformCheck(text,code=code)
+            portal.action=fail
+            self.assertFalse(service.process(self.path,[key],portal,'preview')[0]['ok'])
+            self.assertEqual([('preview',key)]*count,portal.calls)
+            self.assertEqual('PREPARED',self.read(key)['stage'])
+
     def test_missing_profile_mentions_exact_warehouse_and_fields(self):
         self.configure(self.head,{**CONTACT,'phone':'','buyer':''})
         receipt=service.prepare(self.path,self.selected)

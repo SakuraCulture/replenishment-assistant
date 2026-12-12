@@ -91,6 +91,9 @@ def wait_for_work(center, parent, fn, args, title, cancellable, on_business_even
                          business_event=on_business_event, cancellable=cancellable, outcome=outcome)
     if item is None:
         raise Cancelled('应用正在安全关闭')
+    progress_view = getattr(parent, 'show_task_progress', None)
+    if progress_view and getattr(item, 'worker', None) is not None:
+        item.worker.status.connect(progress_view)
     protect_editor = getattr(parent, "protect_editor_while_waiting", False) and parent.isEnabled()
     if protect_editor:
         parent.setEnabled(False)

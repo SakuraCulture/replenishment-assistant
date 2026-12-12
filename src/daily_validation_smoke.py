@@ -345,9 +345,24 @@ class Session:
         import jst_results_ui
         unavailable={'山东仓'}
         samples=warehouse_catalog.Repository(self.path.parent).catalogs()
+        calls=[]
+        locked=dict(batch_id='sd-batch', item_ids=['sd-frozen'], recover_only=True)
 
         def collect(owner, folder, path, whs, purpose, resume, scope, progress, cancel, **kwargs):
             wh,=whs
+            calls.append((wh,resume))
+            if self.case in ('restored','auto_fetch') and wh=='山东仓':
+                assert scope==[wh] and purpose=='default_catalog'
+                assert resume==(None if sum(w==wh for w,_ in calls)==1 else locked)
+                self.report['simulated_reads'].append(wh)
+                item=dict(account={'warehouse':wh},id='sd-frozen',native={'nativeTaskRef':'sd-native'})
+                if resume and (wh not in unavailable or self.case=='auto_fetch'):
+                    data=samples[wh]
+                    item.update(stage='APPLIED',adoption=dict(warehouse=wh,purpose=purpose,apply_id='isolated-'+wh,
+                                revision=data['revision'],source_sha256=data['source_sha256']))
+                else:
+                    item.update(stage='ACCEPTED',error=dict(code='DOWNLOAD_FAILED',message='隔离样本下载超时'))
+                return {'batch':dict(id=locked['batch_id'],purpose=purpose,items=[item]),'stopped':False}
             if wh in unavailable:
                 return self.offline(owner,folder,path,whs,purpose,resume,scope,progress,cancel,**kwargs)
             self.report['simulated_reads'].append(wh)
@@ -356,6 +371,12 @@ class Session:
                     'adoption':dict(warehouse=wh,purpose=purpose,apply_id='isolated-'+wh,
                                     revision=data['revision'],source_sha256=data['source_sha256'])}]},'stopped':False}
         catalog_sync_ui.collect_scoped=collect
+        if self.case=='restored':
+            def reopen(host, whs, purpose, owner):
+                assert whs==['山东仓']
+                r=collect(host,None,self.path,whs,purpose,locked,whs,None,None)
+                return [r['batch']['items'][0]['adoption']]
+            catalog_sync_ui.open_sync=reopen
         page = self.goto('jst')
         heads=[r['head'] for r in page.records]
         assert len(heads)==4
@@ -398,11 +419,29 @@ class Session:
             self.click(dialog.generate_btn)
             self.until(lambda:dialog.receipt and dialog.worker is None,'确认分配')
             self.log('接受分配',generated=dialog.receipt['generated'],errors=dialog.receipt['errors'],active=read())
-            assert not dialog.receipt['errors'] and len(dialog.receipt['generated'])==2
-            dialog.close()
+            assert not dialog.receipt['errors']
+            if dialog.stock_failures:
+                assert len(dialog.receipt['generated'])==len(dialog.receipt['completed_stock_scope'])
+            assert len(dialog.receipt['generated'])==(4 if self.case=='auto_fetch' else 2)
+            if self.case!='restored' or not dialog.stock_failures:
+                dialog.close()
             self.tick(350)
             self.settle()
         dlg=prepare('河北仓' if self.case=='stale' else '全部仓')
+        if self.case=='auto_fetch':
+            plans=dlg.plan['payload']['plans']
+            found={wh:[(p['rows'][0]['demand'],p['rows'][0]['quantity']) for p in plans
+                       if p['head']['warehouse']==wh] for wh in ('河北仓','山东仓')}
+            self.log('原任务续取后两仓预览',calls=calls,found=found,failures=dlg.stock_failures)
+            self.shot('01-同任务续取成功',dlg)
+            assert not dlg.stock_failures and not any(read().values())
+            assert [r for w,r in calls if w=='山东仓']==[None,locked]
+            assert [r for w,r in calls if w=='河北仓']==[None]
+            assert all([(int(float(a)),int(float(b))) for a,b in v]==[(8,8),(6,2)] for v in found.values())
+            commit(dlg)
+            assert all(read().values()) and len(calls)==3
+            self.shot('02-两仓已保存')
+            return
         validate(dlg,[(8,8),(6,2)],'01-库存10预览8和2')
         assert not any(read().values())
         if self.case=='stale':
@@ -440,7 +479,25 @@ class Session:
             assert len([v for v in before.values() if v])==2
             assert all(bool(before[h['number']])==(h['warehouse']=='河北仓') for h in heads)
             unavailable.clear()
-            dlg=prepare('山东仓')
+            if self.case=='restored':
+                prior=dlg
+                assert prior.stock_records_btn.isVisible() and prior.stock_records_btn.isEnabled()
+                self.shot('02-仅河北已保存',prior)
+                self.click(prior.stock_records_btn)
+                def recovered():
+                    return next((v for v in self.win.production_tasks.views.values() if isinstance(v,GenerationDialog)
+                        and v is not prior and v.isVisible() and not v.previewing and v.plan),None)
+                self.until(recovered,'已保存另仓后续办原库存任务')
+                dlg=recovered()
+                self.log('只接续原山东任务',calls=calls,title=dlg.windowTitle(),remaining=dlg.task_scope,
+                         old_receipt=prior.receipt['generated'])
+                assert dlg.task_scope=='2 张仓单' and read()==before and not dlg.stock_failures
+                assert all(p['head']['warehouse']=='山东仓' for p in dlg.plan['payload']['plans'])
+                assert [r for w,r in calls if w=='山东仓']==[None,locked,locked]
+                assert [r for w,r in calls if w=='河北仓']==[None]
+                prior.close()
+            else:
+                dlg=prepare('山东仓')
             if self.case=='missing':
                 message=dlg.review.supply.text()
                 self.log('整仓无对应SKU',supply=message,details=dlg.review.definition.text())
@@ -469,7 +526,8 @@ class Session:
             commit(dlg)
             after=read()
             assert all(after.values()) and all(not v or after[k]==v for k,v in before.items())
-            assert sorted(self.report['simulated_reads'])==sorted(['河北仓','山东仓','山东仓'])
+            expected=['河北仓']+['山东仓']*(3 if self.case=='restored' else 2)
+            assert sorted(self.report['simulated_reads'])==sorted(expected)
         self.shot('04-分配后')
 
     stale = missing = stock
@@ -765,7 +823,8 @@ class Session:
         try:
             self.win.resize(1410,910)
             self.log('打开工作台')
-            cases = {'census':self.census, 'actions':self.actions, 'parallel':self.parallel, 'stock':self.stock, 'missing':self.missing, 'stale':self.stale, 'redo':self.redo, 'scope':self.scope}
+            cases = {'census':self.census, 'actions':self.actions, 'parallel':self.parallel, 'stock':self.stock, 'restored':self.stock, 'auto_fetch':self.stock,
+                     'missing':self.missing, 'stale':self.stale, 'redo':self.redo, 'scope':self.scope}
             cases[self.case]()
             self.report['passed']=True
         except Exception:

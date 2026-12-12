@@ -830,8 +830,21 @@ class ResultsPage(QWidget):
 
         def open_result():
             if records.get('ready'):
-                open_background_orders(self, host, records['ready'], records['failed'],
-                                       guided=preflight, on_redo=self.focus_redo)
+                # Viewing the job must not enqueue a second preview. The dialog
+                # should explain the first result, even when nothing was ready.
+                dialog=open_background_orders(self, host, records['ready'], records['failed'],
+                                              guided=False, on_redo=self.focus_redo)
+                if preflight and dialog is not None and not dialog.busy:
+                    dialog.guided=True
+                    dialog.reload()
+                    outcome_rows = records.get('preview', ())
+                    current = {r['online']:r for r in dialog.records}
+                    recent = [r for r in outcome_rows if r['online'] in current
+                              and current[r['online']].get('sequence')==r.get('sequence')]
+                    if recent:
+                        dialog.remember_job('preview',recent,dialog.records)
+                    elif not outcome_rows:
+                        dialog.note.setText('平台预览已排入后台。请查看原作业进度，未完成前不必重新预览。')
             elif records.get('failed'):
                 show_job_details(host, failure_rows(records['failed']))
 
@@ -844,10 +857,12 @@ class ResultsPage(QWidget):
                 service = partial(run_order_actions, queued=True)
                 def outcome(rows):
                     ready = sum(bool(row.get('ok')) and row['stage']=='PREVIEWED' for row in rows)
+                    problem=next((str(r.get('reason') or '')[:110] for r in rows if not r.get('ok')), '')
                     return ('PARTIAL' if ready and ready<len(keys) else 'REVIEW',
-                            f'{ready}/{len(keys)} 张预览就绪，可打开原作业核对')
+                            f'{ready}/{len(keys)} 张预览就绪，可打开原作业核对'+(' · '+problem if problem else ''))
                 center.submit(service, (path, keys, manager(host).session, 'preview'), title,
                               scope=f'{len(keys)} 张生成仓单', route=open_result, outcome=outcome,
+                              success=lambda rows: records.update(preview=rows),
                               finished=lambda _: host.home_console.read_metadata())
             self.refresh()
 
