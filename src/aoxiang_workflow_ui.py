@@ -24,7 +24,7 @@ from aoxiang_workflow_state import (can_end_local, local_preparation, summary as
                                    automatic_purchase_wait)
 from aoxiang_purchase_messages import waiting, item_message, voided, PAYMENT_PREPARATION_CODES, import_failure
 STATES = {'QUEUED': '排队', 'RUNNING': '正在处理', 'YIELDED': '等待人工操作结束', 'PAUSED': '已停止，可继续原任务',
-          'FAILED': '批次未完成', 'READY': '预览完成，尚未上传', 'COMPLETED': '完成', 'COMPLETED_WITH_ERRORS': '已处理，有待核项', 'CANCELLED': '剩余任务已取消',
+          'FAILED': '批次未完成', 'READY': '预览已完成', 'COMPLETED': '完成', 'COMPLETED_WITH_ERRORS': '已处理，有待核项', 'CANCELLED': '剩余任务已取消',
           'PENDING': '未处理', 'ACCEPTED':'平台处理中，未重传', 'PREPARED': '预览就绪，未上传', 'BOUND': '已关联采购单', 'OBSERVED': '已观察，尚未完成', 'SYNCED': '正式实收已保存', 'VOIDED':'平台已作废，常规同步已停止', 'REVIEW': '待核，可继续核对或重建', 'SKIPPED': '本项已结束／跳过'}
 
 
@@ -496,8 +496,21 @@ class QueueDialog(QDialog):
         quantity = sum((Decimal(i.get('quantity') or 0) for i in items), Decimal(0))
         originals = sum(bool(i.get('order_id') or i.get('key') in self.authorized_keys) for i in self.current['items'])
         pending = sum(i['state'] in ('FAILED','REVIEW') for i in self.current['items'])
-        self.authorization.setText(f'可确认 {len(items)} 张 · 已授权或有原单 {originals} 张 · 待核 {pending} 张\n'
+        if originals==len(self.current['items']) and originals:
+            self.authorization.setText(f'共 {originals} 张，均已有上传记录或原采购。请查看原单进度，无需再次确认创建。')
+            return
+        self.authorization.setText(f'本次勾选可确认 {len(items)} 张 · 已授权或有原单 {originals} 张 · 待核 {pending} 张\n'
                                    f'数量 {quantity:,f} · 采购 ¥{amount:,.2f} · 原付款 ¥{payment:,.2f} · 舍入差额 ¥{amount-payment:+,.2f}')
+
+    def view_upload(self, source, key):
+        if self.id != source or not self.current or self.current['id'] != source:
+            self.note.setText('已切换预览，请从当前仓单进入原上传批次。')
+            return
+        try:
+            upload=self.manager.store.original_upload(source,key)
+            self.manager.open_queue(upload)
+        except Exception as exc:
+            self.note.setText('未切换批次。'+str(exc))
 
     def open_receipts(self):
         if not self.current:
@@ -552,8 +565,10 @@ class QueueDialog(QDialog):
             self.selected_btn.setEnabled(bool(job and job['state'] not in ('RUNNING','CANCELLED') and not active and any(i['state'] in ('PENDING','FAILED','REVIEW') for i in job['items'])))
             self.delete_local_btn.setEnabled(bool(job and not active and any(local_preparation(i,job['kind']) for i in job['items'])))
             self.cancel_btn.setEnabled(bool(job and job['state'] in ('QUEUED', 'PAUSED', 'YIELDED', 'FAILED')) and not active)
-            self.upload_btn.setVisible(bool(job and job['kind']=='prepare'))
-            self.upload_policy.setVisible(bool(job and job['kind']=='prepare'))
+            preview = bool(job and job['kind']=='prepare')
+            fully_authorized = preview and bool(job['items']) and all(i['key'] in self.authorized_keys for i in job['items'])
+            self.upload_btn.setVisible(preview and not fully_authorized)
+            self.upload_policy.setVisible(preview and not fully_authorized)
             self.jobs.setEnabled(not self.authorizing)
             self.upload_available = bool(job and job['kind'] == 'prepare' and not active and
                 (job['state'] in ('READY', 'COMPLETED_WITH_ERRORS', 'CANCELLED') or
@@ -576,7 +591,12 @@ class QueueDialog(QDialog):
             done = sum(i['state'] in DONE_ITEM for i in job['items'])
             self.bar.setRange(0, len(job['items']));self.bar.setValue(done)
             self.bar.setFormat(f'已检查 {done} / {len(job["items"])} 单 · 就绪/成功 {counts(job)["success"]} 单')
-            self.summary.setText(task_summary(job))
+            if preview and self.authorized_keys:
+                ready=sum(bool(self.is_upload_ready(i)) for i in job['items'])
+                claimed=sum(i['key'] in self.authorized_keys for i in job['items'])
+                self.summary.setText(f'预览共 {len(job["items"])} 张 · 已转上传批次 {claimed} 张 · 尚可确认 {ready} 张 · 其余 {len(job["items"])-claimed-ready} 张请查看本项状态')
+            else:
+                self.summary.setText(task_summary(job))
             if (self.current and self.current['id'] == job['id'] and self.current['sequence'] == job['sequence']
                     and old_authorized == self.authorized_keys):
                 self.update_authorization()
@@ -624,14 +644,17 @@ class QueueDialog(QDialog):
                     state_text = '等待自动核对' if retry['mode'] == 'verify' else '等待本地资料'
                 is_queued=i['item_id'] in job.get('verification_queue', [])
                 if is_queued and not auto_retry:state_text='已排入原单核对'
-                if i['key'] in self.authorized_keys:state_text='已确认创建 · 查看原上传批次'
+                if i['key'] in self.authorized_keys:state_text='已转原上传批次'
                 values = [i.get('display_name') or h.get('name') or h.get('store'), h.get('warehouse'), h.get('number'), state_text,
                           summary.get('quantity', '—'), self.purchase_number(i) or '—',
                           item_message(i,job['kind'],auto_retry=auto_retry), '', summary.get('amount', '—'), summary.get('rounding_delta', '—'),
                           summary.get('sku_count', '—'), summary.get('payment_amount', '—')]
                 for c, x in enumerate(values, 1):
                     item = QTableWidgetItem(str(x));item.setToolTip(str(x));self.table.setItem(n, c, item)
-                if job['kind']=='upload' and i['state'] in ('FAILED','REVIEW','ACCEPTED','BOUND') and not i.get('rebuild_to') and not i.get('source_deleted'):
+                if i['key'] in self.authorized_keys:
+                    b=button('查看原上传批次',lambda checked=False,source=job['id'],key=i['key']:self.view_upload(source,key))
+                    self.table.setCellWidget(n,8,b)
+                elif job['kind']=='upload' and i['state'] in ('FAILED','REVIEW','ACCEPTED','BOUND') and not i.get('rebuild_to') and not i.get('source_deleted'):
                     action = '刷新原单状态' if i['state']=='BOUND' else '继续核对采购结果'
                     b=button('已排入原单核对' if is_queued else action,lambda checked=False,item_id=i['item_id']:self.verify([item_id]))
                     if i['state']=='BOUND':

@@ -68,7 +68,23 @@ class OrderQuery(QWidget):
         form = QFormLayout()
         start, end = date_edit(page.start.text(), '起始 YYYY-MM-DD'), date_edit(page.end.text(), '截止 YYYY-MM-DD')
         form.addRow('业务日期范围', row(start, label('～'), end))
-        live = [('进度', page.status, self.default_status()), ('排序', self.sort, 0)]
+        # Stage progress has one visible source of truth. "本环节全部" must
+        # not be intersected with a hidden, still-active "全部待办" group.
+        scope = None
+        live = [('排序', self.sort, 0)]
+        if page.stage and page.view in GROUPS:
+            scope = QComboBox()
+            scope.setObjectName('stageScope')
+            for key, caption in GROUPS[page.view]:
+                scope.addItem(caption, key)
+            scope.setCurrentIndex(scope.findData(self.owner.group_key()))
+            form.addRow('当前环节筛选', scope)
+            if page.status.currentIndex()!=self.default_status():
+                # Older preferences can contain a second active filter. Keep
+                # it visible and removable without silently widening a query.
+                live.insert(0, ('额外进度条件', page.status, self.default_status()))
+        else:
+            live.insert(0, ('进度', page.status, self.default_status()))
         if page.generation_filter is not None:
             live.append(('聚水潭生成状态', page.generation_filter, 0))
         choices = []
@@ -85,8 +101,14 @@ class OrderQuery(QWidget):
         actions = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         actions.button(QDialogButtonBox.StandardButton.Ok).setText('应用')
         actions.button(QDialogButtonBox.StandardButton.Cancel).setText('取消')
-        actions.addButton('清空高级条件', QDialogButtonBox.ButtonRole.ResetRole).clicked.connect(
-            lambda: (start.clear(), end.clear(), [copy.setCurrentIndex(default) for _, copy, default in choices]))
+        def reset():
+            start.clear()
+            end.clear()
+            if scope is not None:
+                scope.setCurrentIndex(scope.findData('all'))
+            for _, field, default in choices:
+                field.setCurrentIndex(default)
+        actions.addButton('清空高级条件', QDialogButtonBox.ButtonRole.ResetRole).clicked.connect(reset)
         box.addWidget(actions)
         actions.rejected.connect(dialog.reject)
 
@@ -99,6 +121,8 @@ class OrderQuery(QWidget):
             for original, copy, _ in choices:
                 with QSignalBlocker(original):
                     original.setCurrentIndex(copy.currentIndex())
+            if scope is not None:
+                self.owner.choose_group(scope.currentData())
             dialog.accept()
             self.set_dates(first, last)
 

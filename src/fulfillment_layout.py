@@ -277,6 +277,10 @@ class OrderLayout:
         self.body = QStackedWidget()
         self.body.addWidget(table)
         empty, self.empty_title, self.empty_text = empty_panel()
+        self.see_stage = button('查看本环节全部', self.show_stage)
+        self.see_stage.setToolTip('保留日期、关键词、仓库及原仓单范围，切到本环节全部记录。')
+        self.see_stage.hide()
+        empty.layout().insertWidget(empty.layout().count()-1,self.see_stage,0,Qt.AlignmentFlag.AlignHCenter)
         self.body.addWidget(empty)
         main.addWidget(self.body, 1)
         self.page_summary = Brief()
@@ -473,7 +477,14 @@ class OrderLayout:
         self.message.update_text(message)
         self.message.setVisible(bool(message))
 
+    def show_stage(self):
+        if not self.page.stage or not self.page.table.isEnabled():
+            return
+        self.choose_group('all')
+        self.change_group(None)
+
     def show_empty(self, title, note=''):
+        self.see_stage.hide()
         self.empty_title.setText(title)
         self.empty_text.setText(note)
         self.body.setCurrentIndex(1)
@@ -539,9 +550,11 @@ class OrderLayout:
         elif not data['scope']:
             self.show_empty('当前查询范围没有仓单', '可扩大日期范围或搜索指定补货单号。')
         elif self.group_key() == 'pending':
-            self.show_empty('本环节当前没有待办', '切换分组可查看留存记录。')
+            self.show_empty('本环节当前没有待办', '要查已处理的仓单，可保留当前日期和关键字查看本环节全部。')
         else:
             self.show_empty('当前筛选没有命中', '可调整分组、仓库或高级条件。')
+        self.see_stage.setVisible(bool(page.stage and not page.records and data['scope']
+                                     and (self.group_key()!='all' or page.status.currentIndex()!=self.query_bar.default_status())))
         self.query_bar.refresh()
         self.query_bar.remember()
         self.focus()
@@ -564,7 +577,7 @@ class OrderLayout:
 
         return {'store': head['name'], 'warehouse': head['warehouse'], 'day': head['day'],
                 'number': head['number'], 'online': '、'.join(tracking.get('jst_numbers', [])),
-                'purchase': '、'.join(tracking.get('ax_numbers', [])), 'type': KIND_NAMES.get(head.get('kind'), '补货单'),
+                'purchase': '、'.join(tracking.get('ax_numbers', [])) or (head.get('purchase_history') or {}).get('order_id',''), 'type': KIND_NAMES.get(head.get('kind'), '补货单'),
                 'status': head['status'], 'next': NEXT.get(head.get('next'), '查看归档' if finished else '—'),
                 'note': head.get('note'), 'stage_value': partial(current),
                 'signed_at': stamp(head.get('saved')), 'revision': f"V{head.get('child_revision') or head['revision']:03d}",
@@ -579,7 +592,7 @@ class OrderLayout:
                 'ops_rate': f'{adjusted[1]/adjusted[0]:.1%}' if compare_ops and adjusted[0] else '—',
                 'generated': '已生成' if head.get('gid') else '未生成', 'payment_state': stage_state(head, 'payment'),
                 'trade': amount(facts(head, 'jst_order').get('value')), 'paid': amount(pay.get('value')),
-                'purchase_state': purchase.get('status') or ('已关联' if tracking.get('linked_purchase') else
+                'purchase_state': '原采购待核' if head.get('purchase_history') else purchase.get('status') or ('已关联' if tracking.get('linked_purchase') else
                     '受理待核' if tracking.get('await_binding') else head['status'] if head['status'] in ('待建采购', '采购待核对') else '—'),
                 'receipt_state': tracking.get('receipt_status'), 'receipt_skus': quantity(receipt.get('skus')),
                 'purchase_qty': quantity(facts(head, 'purchase').get('quantity')), 'receipt_qty': quantity(receipt.get('quantity')),
@@ -660,6 +673,8 @@ class OrderLayout:
             purchase, paid = self.primary
             from daily_batch import purchase_action
             relevant = [h for h in checked if purchase_action(h)]
+            lookup = sum(bool(h.get('purchase_history')) for h in relevant)
+            purchase.setText('查看原上传批次' if lookup==len(relevant)==1 else '核对勾选仓单的采购范围' if lookup else '勾选单批量生成翱象采购预览')
             cancelled = len(checked)==1 and checked[0].get('cancelled_payment_hold') and checked[0].get('next')=='payment'
             paid.setText('原单取消付款重核' if cancelled else '核对聚水潭付款资料')
             if checked:

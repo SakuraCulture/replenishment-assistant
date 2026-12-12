@@ -76,6 +76,8 @@ def node_state(head, key):
         if key == 'receipt':
             return '原实收已归档'
     if key == 'purchase':
+        if head.get('purchase_history'):
+            return '原采购待核'
         return '已关联原采购' if tracking.get('linked_purchase') else '受理待核' if tracking.get('await_binding') else '待关联' if tracking.get('ax_numbers') else '未记录'
     if key == 'receipt' and tracking.get('receipt_needs_review'):
         return '待重新核对'
@@ -250,7 +252,8 @@ class OrderDetails(QWidget):
         self.reason.setVisible(bool(reason))
         cancelled = head.get('next')=='payment' and head.get('cancelled_payment_hold')
         receipt = self.owner.page.stage == 'receipt' and tracking.get('linked_purchase')
-        self.next_btn.setText('查看原采购与收货' if receipt else '原单取消付款重核' if cancelled else '处理本单')
+        self.next_btn.setText('查看原采购与收货' if receipt else '原单取消付款重核' if cancelled else
+                              '查看原上传批次' if head.get('purchase_history') else '处理本单')
         self.next_btn.setVisible(self.owner.next_applies(head))
 
     def delta(self, earlier, later):
@@ -280,7 +283,7 @@ class OrderDetails(QWidget):
             content.setText(' · '.join(parts))
             content.setVisible(bool(parts))
             action.setVisible(key in ('model', 'signed') or bool(fact or head.get('present', {}).get(key)) or
-                              (key == 'purchase' and bool((head.get('platform_tracking') or {}).get('ax_numbers'))))
+                              (key == 'purchase' and bool((head.get('platform_tracking') or {}).get('ax_numbers') or head.get('purchase_history'))))
 
     def refresh_references(self):
         head = self.head
@@ -289,7 +292,8 @@ class OrderDetails(QWidget):
         data = {
             'signed': head['number'] + f' · V{revision:03d}',
             'jst_order': ' · '.join(tracking.get('jst_numbers', ())) or node_state(head, 'jst_order'),
-            'purchase': ' · '.join(tracking.get('ax_numbers', ())) or node_state(head, 'purchase'),
+            'purchase': ' · '.join(tracking.get('ax_numbers', ())) or
+                        (head.get('purchase_history') or {}).get('order_id') or node_state(head, 'purchase'),
             'allocation': node_state(head, 'allocation'),
             'revision': f'当前 V{revision:03d} · 可查看留存修订',
             'logs': '按本仓单识别有关作业',
@@ -300,7 +304,7 @@ class OrderDetails(QWidget):
             action.setEnabled(key in ('signed', 'allocation', 'revision', 'logs') or bool(fact)
                               or bool(head.get('present', {}).get(key))
                               or (key == 'jst_order' and bool(tracking.get('jst_numbers')))
-                              or (key == 'purchase' and bool(tracking.get('ax_numbers'))))
+                              or (key == 'purchase' and bool(tracking.get('ax_numbers') or head.get('purchase_history'))))
 
     def open_node(self, key):
         head, page = self.head, self.owner.page

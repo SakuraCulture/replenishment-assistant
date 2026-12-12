@@ -120,7 +120,14 @@ def prepare(folder, case, base=None):
         gids=c.begin()
         info.update(heads=c.heads,packages={})
         for wh,gid in gids.items():
-            c.pay(c.order(wh,gid))
+            online=c.order(wh,gid)
+            c.pay(online)
+            if wh=='河北仓':
+                import jst_fulfillment as fulfillment
+                c.jst.orders[online]['native_status']='发货中(打单拣货)'
+                verified,=fulfillment.pull_order_payment(path,[online],c.jst)
+                assert verified['payment_locked'],verified
+                info['original_verified']=True
             package=c.make_package(wh)
             info['packages'][wh]={k:package[k] for k in ('id','package_file','package_sha256','plan_file','plan_sha256')}
         return info,callbacks

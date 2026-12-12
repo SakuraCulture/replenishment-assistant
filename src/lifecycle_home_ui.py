@@ -664,6 +664,8 @@ class LifecycleWidget(QWidget):
         try:self.host.open_archive(head,'lifecycle');self.query(keep_page=True)
         except Exception as exc:warn(self,exc)
     def open_purchase_record(self, head):
+        if head.get('purchase_history'):
+            return self.aoxiang_prepare([head])
         from aoxiang_receipt_ui import open_receipts
         platform = head.get('platform_purchase') or {}
         if open_receipts(self, self.host, head, focus=platform.get('purchase_id')):
@@ -741,6 +743,24 @@ class LifecycleWidget(QWidget):
         selected=sorted(self.action_heads(),key=lambda h:h['list_position']) if heads is None else heads
         if heads is None and self.desk is not None:
             selected = [h for h in selected if daily_batch.purchase_action(h)]
+        if len(selected)==1 and selected[0].get('purchase_history'):
+            head=selected[0]
+            previous=head['purchase_history']
+            manager=self.host.aoxiang_workflows
+            try:
+                job=manager.store.get(previous['batch'])
+                def same(item):
+                    owner=item.get('head') or item.get('basis') or {}
+                    binding=(item.get('result') or {}).get('binding') or {}
+                    return (not item.get('source_deleted') and not item.get('rebuild_to')
+                            and all(owner.get(k)==head.get(k) for k in ('oid','warehouse','store','number'))
+                            and binding.get('orderId')==previous['order_id'])
+                if job.get('kind')!='upload' or sum(same(i) for i in job['items'])!=1:
+                    raise ValueError('原关联已变化，请刷新仓单再核对原采购。')
+                manager.open_queue(job['id'])
+            except Exception as exc:
+                warn(self,exc)
+            return
         prepare_selected(self,self.host,selected, guided=self.desk is not None)
         self.query(keep_page=True)
 

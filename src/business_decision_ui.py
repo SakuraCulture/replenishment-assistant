@@ -344,7 +344,9 @@ def project(console):
         add_orders('payment-correction', payment_issues, '付款资料需核对', '处理原付款仓单', 'payment',
                    description=' · 实付数量、金额或币种需核对')
     purchase = [h for h in purchase if h not in payment_issues]
-    add_orders('purchase', purchase, '采购资料待核对', '核对已付款范围', 'payment')
+    prior = [h for h in purchase if h.get('purchase_history')]
+    add_orders('purchase-history', prior, '原采购关联依据待核', '核对原采购记录', 'payment')
+    add_orders('purchase', [h for h in purchase if not h.get('purchase_history')], '采购资料待核对', '核对已付款范围', 'payment')
     claimed = exclude | occupied | {by_key(h) for h in allocation + platform_ready + purchase + payment_issues}
     rechecks = [h for h in groups.get('payment', ()) if h.get('next') == 'payment'
                 and h.get('cancelled_payment_hold') and by_key(h) not in claimed]

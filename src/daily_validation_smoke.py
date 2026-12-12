@@ -68,7 +68,19 @@ class Session:
     def click(self, control):
         assert control.isEnabled() and control.isVisible(), (control.text(),control.isVisible(),control.isEnabled())
         start = monotonic()
-        QTest.mouseClick(control, Qt.MouseButton.LeftButton)
+        from PySide6.QtWidgets import QCheckBox, QStyle, QStyleOptionButton
+        if isinstance(control, QCheckBox):
+            # A stretched checkbox may have hundreds of non-interactive pixels to
+            # the right of the label. Click the native indicator, even at high DPI.
+            option = QStyleOptionButton()
+            control.initStyleOption(option)
+            hit = control.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, control)
+            assert hit.isValid() and control.rect().contains(hit.center())
+            before = control.isChecked()
+            QTest.mouseClick(control, Qt.MouseButton.LeftButton, pos=hit.center())
+            assert control.isChecked()!=before, control.text()
+        else:
+            QTest.mouseClick(control, Qt.MouseButton.LeftButton)
         self.app.processEvents()
         return round((monotonic()-start)*1000,1)
 
@@ -1094,6 +1106,53 @@ class Session:
                  authorized_batches=sum(j['kind']=='upload' for j in store.list()),
                  external_submissions=0,query_platform=0,other_batch=store.get(second)['state'])
         assert store.get(second)['state']=='READY' and not store.authorized_keys(second)
+        historic=manager.open_queue(first)
+        assert historic.id==first and not historic.checked_uploads()
+        assert '尚未上传' not in historic.jobs.currentText()
+        assert '已转上传批次 1 张' in historic.summary.text() and not historic.upload_btn.isVisible()
+        self.shot('05-原预览只查上传进度',historic)
+        jump=historic.table.cellWidget(0,8)
+        assert jump.text()=='查看原上传批次'
+        reopened.hide()
+        self.click(jump)
+        self.until(lambda:reopened.isVisible() and reopened.id==upload['id'],'从原预览定位历史上传批次')
+        assert reopened.table.item(0,6).text()==order and not reopened.checked_uploads()
+        for d in list(center.views.values()):
+            if isinstance(d,(QueueDialog,PreviewScope)):
+                d.hide()
+        page.search.setText(hb['number'])
+        self.group(page,'payment_check')
+        from PySide6.QtWidgets import QComboBox
+        values=[]
+        def choose_all():
+            form=self.app.activeModalWidget()
+            if not form:
+                QTimer.singleShot(60,choose_all)
+                return
+            combo=form.findChild(QComboBox,'stageScope')
+            if combo is None:
+                form.reject()
+                return
+            values.append(combo.currentData())
+            combo.setCurrentIndex(combo.findData('all'))
+            self.shot('06a-高级筛选和左侧一致',form)
+            self.button(form,'应用').click()
+        QTimer.singleShot(100,choose_all)
+        self.click(self.button(page,'高级筛选'))
+        self.settle()
+        assert values==['payment_check'] and page.layout_bridge.group_key()=='all'
+        assert page.search.text()==hb['number']
+        head,=page.records
+        info=head.get('purchase_history')
+        self.log('当前付款视图核对旧上传依据',status=head['status'],history=info,next=head.get('next'),
+                 next_button=page.layout_bridge.next_btn.text(),note=head['note'])
+        assert info=={'order_id':order,'batch':upload['id']} and head['next']=='payment'
+        assert page.layout_bridge.next_btn.text()=='查看原上传批次'
+        self.shot('06-留有原号待核的仓单')
+        self.click(page.layout_bridge.next_btn)
+        self.until(lambda:reopened.isVisible() and reopened.id==upload['id'],'从原单直接查看保留的采购号')
+        assert len(store.list())==3 and reopened.table.item(0,6).text()==order
+        self.log('已回到同一采购，未新增上传',order=order, external_submissions=0)
         for d in list(center.views.values()):
             if isinstance(d,(QueueDialog,PreviewScope)):
                 d.reject()
@@ -1214,7 +1273,7 @@ class Session:
         if dlg.review.extra_ack.isVisible() and not dlg.review.extra_ack.isChecked():
             assert not dlg.review.save.isEnabled(), '必须先核准清单外的明细'
             self.click(dlg.review.extra_ack)
-        assert dlg.review.save.isEnabled(),dlg.note.text()
+        assert dlg.review.save.isEnabled(), (dlg.review.complete.isChecked(), dlg.review.extra_ack.isChecked())
 
     def return_evidence(self):
         import order_lifecycle as lc

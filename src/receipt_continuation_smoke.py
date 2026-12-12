@@ -100,10 +100,19 @@ class Cases(Exercise):
         page.start.setText(self.head['day'])
         page.end.setText(self.head['day'])
         page.search.setText(self.head['number'])
-        page.status.setCurrentText('本环节全部' if self.phase=='native' else '待处理')
         page.query()
         self.wait(ready,stage+'查询')
-        assert [h['number'] for h in page.records]==[self.head['number']],(stage,page.count,page.status.currentText())
+        if self.phase=='native' and page.layout_bridge.group_key()=='pending':
+            # The PO is already bound, so this paid order must not be a payment todo.
+            assert not page.records and page.layout_bridge.see_stage.isVisible(), page.note.text()
+            self.shot(desk,'待办为空可查看已处理订单')
+            page.layout_bridge.see_stage.click()
+            self.wait(lambda:ready() and page.layout_bridge.group_key()=='all','查看已处理的原仓单')
+            assert page.search.text()==self.head['number'] and page.start.text()==page.end.text()==self.head['day']
+        if [h['number'] for h in page.records]!=[self.head['number']]:
+            self.shot(desk,'查询条件与结果')
+            raise AssertionError((stage,page.count,page.status.currentText(),page.current_filter(),
+                                  page.start.text(),page.end.text(),page.search.text(),page.note.text(),self.head['number']))
         page.table.setCurrentCell(0,1)
         sections=page.layout_bridge.sections
         if sections.panes['right'].isHidden():

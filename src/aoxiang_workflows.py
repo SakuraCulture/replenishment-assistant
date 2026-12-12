@@ -96,6 +96,19 @@ class Workflows:
             FROM ax_workflows, json_each(payload,'$.items') AS item
             WHERE json_extract(payload,'$.prepared_id')=?""", (prepared_id,))}
 
+    def original_upload(self, prepared_id, key):
+        """Resolve a single historical authorization, including batches outside the UI page."""
+        if not prepared_id or not key:
+            raise ValueError('缺少原预览或仓单号，请按原单核对。')
+        with self.db() as db:
+            rows = db.execute("""SELECT DISTINCT w.id FROM ax_workflows w, json_each(w.payload,'$.items') AS i
+                WHERE json_extract(w.payload,'$.kind')='upload'
+                  AND json_extract(w.payload,'$.prepared_id')=?
+                  AND json_extract(i.value,'$.key')=? LIMIT 2""", (prepared_id,key)).fetchall()
+        if len(rows)!=1:
+            raise ValueError('没有唯一对应的上传批次，请按仓单号核实原记录。未另建采购。')
+        return rows[0][0]
+
     def next_queued(self, *, timeout=10):
         with self.db(timeout=timeout) as db:
             for row in db.execute("SELECT payload FROM ax_workflows WHERE state IN ('QUEUED','YIELDED') ORDER BY rowid"):

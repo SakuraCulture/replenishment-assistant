@@ -66,7 +66,14 @@ def project_purchase_progress(path,records,cancel):
         checkpoint(cancel)
         tracking=head['platform_tracking']
         task=(tasks or {}).get((head['oid'],head['warehouse']))
-        if tasks is None or tracking.get('purchase_unavailable'):
+        # A historical upload binding can survive without its component data.
+        # Give the operator a read-only way back, without inferring receipt eligibility.
+        if (task and task.get('task_kind')=='upload' and task.get('batch')
+                and task.get('order_id') and not tracking.get('await_binding')
+                and not tracking.get('ax_numbers')):
+            head['purchase_history'] = {'batch':task['batch'],'order_id':task['order_id']}
+            reason=f"原上传批次留有采购单 {task['order_id']}。当前关联依据待核，请查看原批次，不要重复建单。"
+        elif tasks is None or tracking.get('purchase_unavailable'):
             reason='翱象采购记录读取待核，请先核对原任务。'
         elif tracking.get('await_binding'):
             reason='原采购已受理，请沿原任务核对并关联采购单。'
