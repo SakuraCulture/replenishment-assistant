@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from contextlib import closing
+from unittest.mock import Mock, patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
@@ -30,6 +31,16 @@ class DemandRegistration(unittest.TestCase):
     def data(self):
         with closing(wr.read_connection(self.parent.path)) as db:
             return material_requests.read(db)
+
+    def test_list_read_failure_does_not_tell_operator_to_resubmit_a_saved_import(self):
+        from material_ui import MaterialDesk
+        desk = Mock()
+        desk.read_demands.side_effect = OSError('测试读取失败')
+        with patch('material_ui.QMessageBox.warning') as warning:
+            MaterialDesk.show_saved(desk,'已保存或识别原申请 3 笔')
+        self.assertIn('已保存',warning.call_args.args[1])
+        self.assertIn('勿重复办理',warning.call_args.args[2])
+        self.assertIn('3 笔',desk.note.setText.call_args.args[0])
 
     @staticmethod
     def enter(field, text):
@@ -92,3 +103,17 @@ class DemandRegistration(unittest.TestCase):
             request_edit(self.parent.path,('A','REMOVED'),SD,[dict(sku=SKU,quantity='5')],{},
                          progress=lambda _: None,cancel=None)
         self.assertEqual(self.data(),[])
+
+    def test_manual_entry_keeps_both_stores_while_waiting_to_commit(self):
+        with closing(wr.read_connection(self.parent.path)) as reader:
+            reader.execute('BEGIN')
+            reader.execute('SELECT 1 FROM stores').fetchall()
+            messages = []
+            def on_wait(message):
+                messages.append(message)
+                if '等待提交' in message:
+                    reader.rollback()
+            request_edit(self.parent.path,('A','B'),SD,[dict(sku=SKU,quantity='5')],{},
+                         progress=on_wait,cancel=None)
+        self.assertEqual(sum('等待提交' in m for m in messages),1)
+        self.assertEqual([r['store'] for r in self.data()],['A','B'])

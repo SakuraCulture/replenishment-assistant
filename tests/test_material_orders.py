@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import openpyxl
 
@@ -63,6 +64,98 @@ class MaterialOrders(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = seed(self.tmp.name)
+
+    def _two_store_import(self):
+        source = Path(self.tmp.name)/'two-stores.xlsx'
+        book = openpyxl.Workbook()
+        book.active.append(material_requests.HEADERS)
+        for store,qty in [('A',5),('B',7)]:
+            book.active.append((store,SD,SKU,qty))
+        book.save(source)
+        book.close()
+        return material_requests.scan(source)
+
+    def _while_reading(self, action):
+        # A shared lock admits BEGIN IMMEDIATE, then blocks the first COMMIT.
+        with closing(wr.read_connection(self.path)) as reader:
+            reader.execute('BEGIN')
+            reader.execute('SELECT 1 FROM stores').fetchall()
+            notices = []
+            def on_wait(message):
+                notices.append(message)
+                reader.rollback()
+            value = action(on_wait)
+            self.assertEqual(len(notices),1)
+            self.assertIn('等待提交',notices[0])
+            return value
+
+    def test_busy_material_commits_resume_without_replaying_requests_or_stock(self):
+        scanned = self._two_store_import()
+        with patch.object(material_requests,'save',wraps=material_requests.save) as writes:
+            saved = self._while_reading(lambda cb: material_requests.import_scanned(
+                self.path,scanned,progress=cb))
+            self.assertEqual(writes.call_count,2)
+        self.assertEqual(saved,material_requests.import_scanned(self.path,scanned))
+        chosen = [dict(request=rid,version=v,sku=SKU) for rid,v in saved]
+        plan = material_orders.preview(self.path,chosen)
+        batch = self._while_reading(lambda cb: material_orders.register(
+            self.path,plan,progress=cb))
+        result = self._while_reading(lambda cb: material_orders.commit(
+            self.path,batch,progress=cb))
+        self.assertEqual(result,material_orders.commit(self.path,batch))
+        self.assertEqual(len(result['orders']),2)
+        with closing(wr.read_connection(self.path)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM material_request_versions').fetchone(),(2,))
+            self.assertEqual(db.execute('SELECT count(*) FROM source_files WHERE sha=?',
+                                        (scanned['source']['sha'],)).fetchone(),(1,))
+            self.assertEqual(db.execute('SELECT count(*) FROM material_batches').fetchone(),(1,))
+            self.assertEqual(db.execute('SELECT count(*),sum(quantity) FROM material_claims').fetchone(),(2,12))
+
+    def test_material_import_busy_timeout_does_not_leave_any_source_or_partial_request(self):
+        from sqlite_write import CommitBusy
+        scanned = self._two_store_import()
+        with closing(wr.read_connection(self.path)) as reader:
+            reader.execute('BEGIN')
+            reader.execute('SELECT 1 FROM stores').fetchall()
+            with patch('sqlite_write.BUSY_WAIT',.02), self.assertRaises(CommitBusy):
+                material_requests.import_scanned(self.path,scanned)
+            reader.rollback()
+            self.assertEqual(material_requests.read(reader),[])
+            if reader.execute("SELECT 1 FROM sqlite_master WHERE name='source_files'").fetchone():
+                self.assertIsNone(reader.execute('SELECT 1 FROM source_files WHERE sha=?',
+                                                 (scanned['source']['sha'],)).fetchone())
+        saved = material_requests.import_scanned(self.path,scanned)
+        self.assertEqual(len(saved),2)
+        self.assertEqual(saved,material_requests.import_scanned(self.path,scanned))
+
+    def test_end_unallocated_material_batch_after_reader_releases_leaves_full_demand(self):
+        selected = [request(self.path,'A',SD,10)]
+        batch = material_orders.register(self.path,material_orders.preview(self.path,selected))
+        self._while_reading(lambda cb: material_orders.end_pending(self.path,batch,progress=cb))
+        self.assertEqual(material_orders.pending(self.path),[])
+        with self.assertRaises(wr.Conflict):
+            material_orders.commit(self.path,batch)
+        self.assertEqual(material_orders.available_requests(self.path)[0]['lines'][0]['remaining'],'10')
+
+    def test_busy_before_begin_waits_once_and_can_be_cancelled_without_any_write(self):
+        from threading import Event
+        from runtime_support import Cancelled
+        scanned = self._two_store_import()
+        with closing(sqlite3.connect(self.path)) as other:
+            other.execute('BEGIN EXCLUSIVE')
+            cancelled = Event()
+            with self.assertRaises(Cancelled):
+                material_requests.import_scanned(self.path,scanned,cancelled,
+                    progress=lambda _:cancelled.set())
+            self.assertEqual(material_requests.read(other),[])
+            waiting = []
+            def release(message):
+                waiting.append(message)
+                other.rollback()
+            saved = material_requests.import_scanned(self.path,scanned,progress=release)
+        self.assertEqual(len(waiting),1)
+        self.assertEqual(len(saved),2)
+        self.assertEqual(saved,material_requests.import_scanned(self.path,scanned))
 
     def test_migration_multibatch_stock_and_resume(self):
         selected = [request(self.path,'A',SD,70),request(self.path,'B',SD,50),request(self.path,'A',HB,16)]

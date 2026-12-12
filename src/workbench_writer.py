@@ -6,6 +6,7 @@ import threading
 import time
 
 from catalog_write_lock import FileLockBusy, lock_file
+from runtime_support import checkpoint
 from sqlite_identity import canonical, host_folder, identity
 from sqlite_timing import Connection, attach
 from sqlite_write import BUSY_WAIT, CommitBusy, begin, commit, is_busy
@@ -99,6 +100,21 @@ def transaction(path, cancel=None, *, timeout=.1, create=False, workflow=False, 
         if progress is not None:
             progress('资料库暂忙，正在等待'+('提交本单' if phase=='COMMIT' else '写入'))
 
+    def open_writer(until):
+        # An exclusive reader/writer can block the initial PRAGMA before BEGIN.
+        # Only reopen here, before the caller's business SQL has had a chance to run.
+        while True:
+            checkpoint(cancel)
+            try:
+                return connect(path, timeout=timeout, create=create, workflow=workflow,
+                               legacy_workflow=legacy_workflow)
+            except sqlite3.OperationalError as exc:
+                if not operation or not is_busy(exc) or time.monotonic() >= until:
+                    raise
+                if 'connect' not in timing.get('sqlite_busy', {}):
+                    sqlite_wait('connect', exc)
+                time.sleep(.025)
+
     turn = nullcontext()
     timing = {}
     phase = 'queue'
@@ -114,13 +130,16 @@ def transaction(path, cancel=None, *, timeout=.1, create=False, workflow=False, 
             phase = 'connect'
             if operation:
                 timing['writer_turn_ns'] = time.time_ns()
-            with closing(connect(path, timeout=timeout, create=create, workflow=workflow,
-                                 legacy_workflow=legacy_workflow)) as db, db:
+            begin_until = time.monotonic() + BUSY_WAIT
+            if deadline is not None:
+                begin_until = min(begin_until, deadline)
+            with closing(open_writer(begin_until)) as db, db:
                 if operation:
                     db._workbench_timing = timing
                 try:
                     phase = 'BEGIN'
-                    begin(db, cancel, deadline=deadline, on_wait=(lambda exc: sqlite_wait('BEGIN', exc)) if operation else None)
+                    begin(db, cancel, deadline=begin_until if operation else deadline,
+                          on_wait=(lambda exc: sqlite_wait('BEGIN', exc)) if operation else None)
                     phase = 'SQL'
                     yield db
                     if (operation or deadline is not None) and db.in_transaction:
