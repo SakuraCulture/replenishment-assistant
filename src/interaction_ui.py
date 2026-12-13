@@ -4,8 +4,19 @@ from ui_controls import button,label
 from business_ui import grid
 
 
-def confirm(parent,title,text):
-    return QMessageBox.question(parent,title,text,QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.Cancel,QMessageBox.StandardButton.Cancel)==QMessageBox.StandardButton.Yes
+def confirm(parent,title,text,*,actions=None):
+    yes, cancel = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.Cancel
+    if actions is None:
+        return QMessageBox.question(parent,title,text,yes|cancel,cancel)==yes
+    dialog = QMessageBox(QMessageBox.Icon.Question,title,text,yes|cancel,parent)
+    dialog.button(yes).setText(actions[0])
+    dialog.button(cancel).setText(actions[1])
+    dialog.setDefaultButton(cancel)
+    dialog.setEscapeButton(cancel)
+    try:
+        return dialog.exec() == yes
+    finally:
+        dialog.deleteLater()
 
 
 def show_rows(parent,title,headers,rows,note=''):

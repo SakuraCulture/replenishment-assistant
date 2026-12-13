@@ -647,7 +647,8 @@ class Orders(QDialog):
             if not confirm(self,'确认沿原仓单重做',
                            f"{order_label} · 聚水潭 {checked['internal']} 已核实取消。\n"
                            '只登记本仓的后继号，返回库存分配。未提交新单，旧付款需另行核对。'
-                           + ('\n'+purchase_note if purchase_note else '')):
+                           + ('\n'+purchase_note if purchase_note else ''),
+                           actions=('登记本仓后继号','暂不重做')):
                 return
             from functools import partial
             redo = run(self,partial(begin_redo,approved=approved),

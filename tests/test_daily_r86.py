@@ -205,6 +205,43 @@ class Receipts(unittest.TestCase):
         self.assertIsNone(row['next'])
 
 
+class CancellationNotice(unittest.TestCase):
+    def test_receipt_review_keeps_payment_on_its_own_warehouse(self):
+        row=dict(warehouse='山东仓',health={'payment':True},present={'payment':True},next='receipt',
+                 platform_tracking={'receipt_needs_review':True,'void_numbers':['PO-1','PO-1']},
+                 cancelled_payment_hold='付款重核')
+        other=dict(row,warehouse='河北仓',platform_tracking={'linked_purchase':True})
+        project_purchase_progress(None,[row,other],None)
+        self.assertEqual(row['next'],'payment')
+        self.assertEqual(row['note'].count('PO-1'),1)
+        for term in ('暂不能重建','退货','付款重核'):
+            self.assertIn(term,row['note'])
+        self.assertNotIn('PO-1',other['note'])
+        self.assertIn('保留已关联',other['note'])
+        row['platform_tracking']['receipt_needs_review']=False
+        project_purchase_progress(None,[row],None)
+        self.assertEqual(row['note'],'付款重核')
+
+    def test_cancelled_original_is_never_shown_as_the_current_execution(self):
+        from jst_cancellation_ui import _successor_label
+        original={'online':'OLD','internal':'6002','stage':'CANCELLED'}
+        text=_successor_label({'successor':None},original)
+        self.assertIn('尚未登记后继单',text)
+        self.assertNotIn('6002',text)
+        for execution in (None,original):
+            text=_successor_label({'successor':'NEW'},execution)
+            self.assertIn('下单结果待核',text)
+            self.assertNotIn('6002',text)
+
+    def test_registered_successor_displays_actual_import_status(self):
+        from jst_cancellation_ui import _successor_label
+        case={'successor':'NEW'}
+        order={'online':'NEW','stage':'IMPORT_UNKNOWN'}
+        self.assertEqual(_successor_label(case,order),'后继聚水潭线上单号 NEW · 导入结果待核')
+        order.update(stage='IMPORTED',internal='17003')
+        self.assertEqual(_successor_label(case,order),'后继聚水潭内部单号 17003 · 已导入')
+
+
 class OlderReceipts(unittest.TestCase):
     def setUp(self):
         temporary=tempfile.TemporaryDirectory()

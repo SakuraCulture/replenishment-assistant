@@ -38,9 +38,13 @@ def project_purchase_progress(path,records,cancel):
                 and head.get('revision') == head.get('current_revision')
                 and head['present'].get('payment') and not head['present'].get('receipt')):
             if head.get('cancelled_payment_hold'):
+                from jst_cancellation import purchase_warning
                 note = head['cancelled_payment_hold']
                 if tracking.get('linked_purchase'):
                     note += ' 保留已关联的原采购，勿重复建单。'
+                warning = purchase_warning(tracking)
+                if warning:
+                    note = warning + ' ' + note
                 head.update(status='待付款', next='payment', note=note)
                 continue
             if (not tracking.get('linked_purchase') and

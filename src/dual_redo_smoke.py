@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QTimer,Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QMessageBox,QTableView
+from PySide6.QtWidgets import QLabel,QMessageBox,QTableView
 
 from aoxiang_directory import atomic_json
 from aoxiang_ui_common import ComponentDialog
@@ -132,6 +132,9 @@ class Dual(Exercise):
             else:
                 assert self.original['internal'] in msg.text()
                 assert msg.defaultButton()==msg.button(QMessageBox.StandardButton.Cancel)
+                assert msg.escapeButton()==msg.defaultButton()
+                assert msg.defaultButton().text()=='暂不重做'
+                assert msg.button(QMessageBox.StandardButton.Yes).text()=='登记本仓后继号'
                 msg.button(QMessageBox.StandardButton.Yes).click()
         self.dialog(dlg.redo_btn.trigger,'取消重做未完成' if reject else '确认沿原仓单重做',handle)
         if reject:
@@ -139,12 +142,30 @@ class Dual(Exercise):
                 assert not (jst_cancellation.read(db,self.heads[self.wh]) or {}).get('successor')
             dlg.reject()
             self.steps.append('既有入库证据阻止登记后继')
+            self.check_blocked_payment()
         else:
             self.wait(lambda:not page.reading and page.one_click_btn.isEnabled(),'原仓单待重做')
             assert self.redo_case()['successor']
             assert len(page.chosen)==1
             self.shot(self.win,'仅原仓重做')
             self.steps.append('核实旧单取消，只释放本仓并登记唯一后继')
+
+    def check_blocked_payment(self):
+        page=self.step('payment')
+        self.choose(page,[self.wh])
+        row,=page.action_heads()
+        warning=jst_cancellation.purchase_warning(row['platform_tracking'])
+        assert self.data['old_po'] in warning and '暂不能重建' in warning, row.get('note')
+        assert row['note'].startswith(warning) and row.get('cancelled_payment_hold'),row['note']
+        def inspect(dialog):
+            text='\n'.join(w.text() for w in dialog.findChildren(QLabel) if w.isVisible())
+            assert warning in text and '尚未登记后继单' in text,text
+            assert '当前执行' not in text and self.original['internal'] in text,text
+            self.details['payment_warning']=text
+            self.shot(dialog,'取消后核款与收货风险')
+            button(dialog,'关闭').click()
+        self.dialog(page.layout_bridge.primary[1].click,'原单取消付款重核',inspect)
+        self.steps.append('付款页和核款窗口均提示作废采购待核，未登记后继，不保存核款')
 
     def jst_order(self):
         page=self.step('jst')

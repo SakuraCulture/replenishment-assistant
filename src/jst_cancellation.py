@@ -145,6 +145,16 @@ def review_context(db, head):
                      review['id'] if review else None]}
 
 
+def purchase_warning(tracking):
+    """Describe the receipt risk independently of a pending JST payment review."""
+    voided = tracking.get('void_numbers')
+    if not voided or not tracking.get('receipt_needs_review'):
+        return ''
+    numbers = '、'.join(dict.fromkeys(voided))
+    return (f'原采购 {numbers} 已作废，有入库记录或收货依据待核，暂不能重建。'
+            '请先核实原采购、退货和付款。')
+
+
 def save_review(path, head, expected, decision, reviewer, basis, progress=lambda _:None, cancel=None):
     import purchases
     from runtime_support import CommitProgress
