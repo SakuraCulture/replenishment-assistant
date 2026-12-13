@@ -26,6 +26,13 @@ class PendingAcquisition(ValueError):
 
 
 def prepare(jobs, configuration, codes, freshness, *, day, purpose=None, owner=None, independent=False):
+    command, context = export_intent(jobs, configuration, codes, freshness, day=day,
+                                     purpose=purpose, owner=owner, independent=independent)
+    return jobs.register(command, context)
+
+
+def export_intent(jobs, configuration, codes, freshness, *, day, purpose=None, owner=None, independent=False):
+    """Validate and freeze the request without creating a dispatchable job."""
     if not configuration.get('configured') or not configuration.get('enabled'):
         raise ValueError('请先核验并保存翱象连接与门店')
     if freshness not in {'reuse', 'refresh'}:
@@ -59,7 +66,7 @@ def prepare(jobs, configuration, codes, freshness, *, day, purpose=None, owner=N
         if purpose != 'stockout_analysis' or not isinstance(owner,str) or not owner:
             raise ValueError('分析采集需要明确用途与任务拥有者')
         context.update(purpose=purpose,owner=owner)
-    return jobs.register(command, context)
+    return command, context
 
 
 def configuration_for_new(client, progress, cancel=None):

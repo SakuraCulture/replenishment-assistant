@@ -62,6 +62,13 @@ class RecordedCollection:
             atomic_json(self.path, record)
             return {'record': record}
         if action == 'status':
+            if not self.path.exists():
+                from aoxiang_client import ComponentError
+                # This isolated component has no command until reserve. The
+                # scheduler must query first when it resumes an incomplete link.
+                prior = read_json(self.path.parent / 'checkpoint.json')
+                assert prior['phase'] == 'AFTER_LINK' and prior['command_id'] == values['command_id']
+                raise ComponentError('COMMAND_NOT_FOUND','隔离采集尚未派发')
             record = read_json(self.path)
             assert record['id'] == values['command_id']
             return record
@@ -86,7 +93,8 @@ def start_smoke(app, win, args):
         raise ValueError('进程恢复验收必须使用独立资料目录')
     mode = marker['mode']
     pending = mode == 'receipt-pending'
-    locked = mode == 'wait-before-commit'
+    linked_crash = mode == 'after-link'
+    locked = mode in ('wait-before-commit','wait-before-link')
     precommit = locked or mode == 'before-commit'
     session = current().process_recovery
     manager = win.scheduled
@@ -177,6 +185,15 @@ def start_smoke(app, win, args):
         collection = RecordedCollection(out, manifest, pending)
         manager.platform = lambda cancel: RetryPlatforms(manager.repo, catalogs, manifest, cancel, {'calls': []}, collection)
 
+    def local_jobs():
+        from contextlib import closing
+        import sqlite3
+        path=out/'settings/aoxiang/jobs.sqlite3'
+        if not path.is_file():
+            return []
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+            return [list(r) for r in db.execute('SELECT id,state,sequence FROM ax_jobs ORDER BY rowid')]
+
     def complete():
         try:
             prior = read_json(out / 'checkpoint.json')
@@ -190,29 +207,45 @@ def start_smoke(app, win, args):
             assert stores == ['READY', 'FAILED' if pending else 'READY'] and run['external']['ax'] == prior['command_id']
             a=manager.repo.value(run['id'],'result:A')
             compared=signature([a['rows'],a['summary']['amount']]) if precommit else signature(a)
-            assert compared==prior['result_a']
+            if not linked_crash:
+                assert compared==prior['result_a']
             with manager.repo.db() as db:
                 assert db.execute("SELECT count(*) FROM scheduled_values WHERE run_id=? AND name='result:A'",
                                   (run['id'],)).fetchone()[0]==1
             assert (manager.repo.value(run['id'], 'result:B') is None) == pending
             actions = read_json(out / 'platform-actions.json')
             assert actions.count('reserve') == 1
-            # A requeued run with no external ID must pass both the scheduler's
-            # saved-binding check and the new collection's configuration check.
-            # Neither is a reservation. After acceptance neither may repeat.
-            if (out/'write-wait.json').is_file() and not read_json(out/'write-wait.json')['external']:
-                assert actions[:3]==['configuration','configuration','reserve']
-                assert actions.count('configuration')==2
-            else:
-                assert actions.count('configuration')==1
+            jobs=local_jobs()
+            assert len(jobs)==1 and jobs[0][0]==prior['command_id'] and jobs[0][2]>0,jobs
+            assert jobs[0][1]==('NEEDS_REVIEW' if pending else 'SUCCEEDED') and not run.get('ax_registration')
+            report['local_jobs']=jobs
+            # Distinguish a lock before configuration from a rollback of the
+            # command link after configuration. A requeue without a saved ID
+            # needs one saved-binding check and one new-collection check.
+            expected=['configuration']
+            if (out/'write-wait.json').is_file():
+                wait=read_json(out/'write-wait.json')
+                if not wait['external'].get('ax'):
+                    assert not wait['local_jobs'] and wait['actions'] in ([],['configuration']),wait
+                    expected=wait['actions']+['configuration','configuration']
+                report['write_wait']=wait
+            if linked_crash:
+                assert prior['phase']=='AFTER_LINK' and not prior['local_jobs']
+                expected.append('status')
+            expected.append('reserve')
+            assert actions[:len(expected)]==expected and actions.count('configuration')==expected.count('configuration'),actions
+            report['actions']=actions
             report['configuration_reads']=actions.count('configuration')
             if locked:
                 delay=read_json(out/'write-wait.json')
                 assert delay['id']==run['id'] and delay['state']=='WAITING' and delay['wait_code']=='WAIT_WRITE_LOCK'
                 assert delay['epoch']<prior['epoch']<run['epoch'] and not delay['external']
+                assert delay['actions']==(['configuration'] if mode=='wait-before-link' else [])
                 assert delay['next_check'][11:19] in delay['message'] and '自动复查' in delay['message']
                 report.update(write_wait=delay,precommit_epoch=prior['epoch'],recovered_epoch=run['epoch'])
-            if pending:
+            if linked_crash:
+                assert actions[-3:]==['status','reserve','status'],actions
+            elif pending:
                 assert actions.count('status') > prior['status_count']
                 assert actions.count('collection.continue') == 1
                 assert '受理待核' in run['stores'][1]['message']
@@ -221,12 +254,12 @@ def start_smoke(app, win, args):
             assert win.work_repository.list_jobs() == [] and win.orders.list() == []
             from application_processes import kernel_state
             children=[{**worker,**kernel_state(worker['pid'])} for worker in prior['workers']]
-            assert children and all(w['state']=='EXITED' for w in children),children
+            assert (children or linked_crash) and all(w['state']=='EXITED' for w in children),children
             report.update(original_children=children)
             report.update(original_main_pid=prior['pid'], run_id=run['id'], platform_command=run['external']['ax'],
                           completed=[1, 1 if pending else 2], reserve_calls=actions.count('reserve'),
-                           original_result_preserved=not precommit, pending_receipt_retained=pending,
-                          uncommitted_result_absent_on_restart=precommit,
+                           original_result_preserved=not (precommit or linked_crash), pending_receipt_retained=pending,
+                           uncommitted_result_absent_on_restart=precommit or linked_crash,
                            status_lookups_after_restart=actions.count('status')-prior['status_count'])
             win.grab().save(str(out / '恢复后的工作台.png'))
             finish()
@@ -257,12 +290,44 @@ def start_smoke(app, win, args):
                                 'result_a': signature(manager.repo.value(rid, 'result:A')), 'pid': os.getpid(),'workers':active_workers(),
                                 'status_count': read_json(out / 'platform-actions.json').count('status')})
                     _interrupt_current_fixture()
+            if mode in ('wait-before-link','after-link'):
+                link=manager.repo.link_export
+                attempted=threading.Event()
+                def interrupt_link(rid, epoch, registration):
+                    if attempted.is_set():
+                        return link(rid,epoch,registration)
+                    attempted.set()
+                    assert rid==run['id'] and not local_jobs()
+                    if linked_crash:
+                        link(rid,epoch,registration)
+                        current_run=manager.repo.get(rid)
+                        cid=current_run['external']['ax']
+                        assert current_run['ax_registration']==registration
+                        assert cid==registration['command']['command_id'] and not (out/'platform-command.json').exists()
+                        atomic_json(out/'checkpoint.json',{'run_id':rid,'epoch':epoch,'command_id':cid,
+                            'pid':os.getpid(),'workers':active_workers(),'local_jobs':local_jobs(),
+                            'status_count':0,'phase':'AFTER_LINK'})
+                        _interrupt_current_fixture()
+                    import sqlite3
+                    from contextlib import closing
+                    from sqlite_write import CommitBusy
+                    with closing(sqlite3.connect(manager.repo.path)) as reader:
+                        reader.execute('BEGIN')
+                        assert reader.execute('SELECT state FROM scheduled_runs WHERE id=?',(rid,)).fetchone()==('RUNNING',)
+                        try:link(rid,epoch,registration)
+                        except CommitBusy:
+                            assert not local_jobs() and not manager.repo.get(rid)['external']
+                            atomic_json(out/'busy-rollback.json',{'run_id':rid,'epoch':epoch,'committed':False,
+                                'command_id':registration['command']['command_id'],'local_jobs':local_jobs()})
+                            raise
+                        raise AssertionError('合成读锁未阻断采集登记')
+                manager.repo.link_export=interrupt_link
             if precommit:
                 original_db=manager.repo.db
                 writing=threading.local()
                 contention=threading.Event()
                 def mark_first_result(rid,name,value,epoch,**options):
-                    if locked and rid==run['id'] and name=='basis' and not contention.is_set():
+                    if mode=='wait-before-commit' and rid==run['id'] and name=='basis' and not contention.is_set():
                         import sqlite3
                         from contextlib import closing
                         from sqlite_write import CommitBusy
@@ -305,8 +370,11 @@ def start_smoke(app, win, args):
                         # A persisted retry is not a worker failure. It may
                         # continue only via the regular timer on this run ID.
                         if not (out/'write-wait.json').exists():
-                            atomic_json(out/'write-wait.json',{k:current_run[k] for k in
-                                ('id','epoch','state','wait_code','automatic_retry','updated','next_check','message','external')})
+                            trace=out/'platform-actions.json'
+                            wait={k:current_run[k] for k in
+                                ('id','epoch','state','wait_code','automatic_retry','updated','next_check','message','external')}
+                            atomic_json(out/'write-wait.json',dict(wait,local_jobs=local_jobs(),
+                                        actions=read_json(trace) if trace.exists() else []))
                     else:
                         finish(f"原运行未达到模拟崩溃断点：{current_run['message']}")
                         return
@@ -329,7 +397,7 @@ def start_smoke(app, win, args):
             action.trigger()
             assert not session.enabled()
             _interrupt_current_fixture()
-        elif mode in ('scheduled', 'receipt-pending', 'before-commit','wait-before-commit'):
+        elif mode in ('scheduled', 'receipt-pending', 'before-commit','wait-before-commit','wait-before-link','after-link'):
             first_run()
 
     timer = QTimer(win)
@@ -339,7 +407,7 @@ def start_smoke(app, win, args):
         if mode == 'crash-loop':
             QTimer.singleShot(200, _interrupt_current_fixture)
         else:
-            if precommit:
+            if precommit or linked_crash:
                 prior=read_json(out/'checkpoint.json')
                 if manager.repo.value(prior['run_id'],'result:A') is not None:
                     finish('重启后发现未提交结果')

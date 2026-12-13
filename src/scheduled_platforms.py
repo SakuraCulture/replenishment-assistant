@@ -5,7 +5,7 @@ import uuid
 from pathlib import Path
 from runtime_support import Cancelled, checkpoint
 from aoxiang_jobs import Jobs
-from aoxiang_acquisition import configuration_for_new, prepare, manifest, ACTIVE
+from aoxiang_acquisition import configuration_for_new, export_intent, manifest, ACTIVE
 from aoxiang_client import ComponentError
 import catalog_sync_validation as validation
 from source_archive import capture
@@ -94,6 +94,34 @@ class Platforms:
             raise ValueError('请在「翱象配置」核验这些门店：' + '、'.join(missing))
         self.check_warehouse_bindings(basis['warehouses'])
 
+    @staticmethod
+    def register_export(runner, jobs, run, scope, config=None):
+        """Link first. A rollback must not leave a second resumable export in jobs.sqlite3."""
+        rid, epoch = runner.rid, runner.epoch
+        cid = run['external'].get('ax')
+        pending = run.get('ax_registration')
+        if cid is None:
+            if pending is not None or config is None:
+                raise ValueError('定时采集原编号待核，请检查原任务，未新建采集')
+            command, context = export_intent(jobs,config,scope,'refresh',day=run['day'])
+            cid = command['command_id']
+            pending = {'run_id':rid,'command':command,'context':context}
+            # One workbench COMMIT pins both the ID and the exact data needed to
+            # recreate this *local* intent after a crash between the two files.
+            runner.repo.link_export(rid,epoch,pending)
+        if pending is not None:
+            command, context = pending['command'], pending['context']
+            if (pending['run_id'] != rid or command['command_id'] != cid
+                    or command['operation'] != 'replenishment.export'
+                    or command['scope']['warehouse_codes'] != scope or context['day'] != run['day']
+                    or [r['buyerWarehouseCode'] for r in context['stores']] != scope):
+                raise ValueError('定时采集编号、日期或门店范围与原记录不符，未派发')
+            # register checks the full request and context if the ID exists.
+            # A resumed intent still has to query the component before any send.
+            jobs.register(command,context)
+            runner.repo.change(rid,epoch=epoch,ax_registration=None)
+        return jobs.get(cid)
+
     def sales(self,runner,basis):
         self.progress=lambda message:runner.update('获取补货建议',message)
         repo=runner.repo;rid=runner.rid;run=repo.get(rid);external=dict(run['external'])
@@ -110,7 +138,9 @@ class Platforms:
         self.ax=self.ax_manager.session.lease(cancelled=self.stopped,control_only=True)
         self.ax.start();client=self.ax
         may_continue=True
-        if cid is None:
+        fresh = cid is None
+        config = None
+        if fresh:
             for attempt in range(2):
                 try:
                     config=configuration_for_new(client,lambda message:runner.update('获取补货建议',message),self.cancel)
@@ -119,11 +149,12 @@ class Platforms:
                     if attempt or not temporary(error):raise
                     runner.update('核验浏览器连接',str(error)+' · 重新检查一次')
                     self.cancel.wait(.5);checkpoint(self.cancel)
-            job=prepare(jobs,config,scope,'refresh',day=run['day'])
-            cid=job['id'];external['ax']=cid;repo.change(rid,epoch=runner.epoch,external=external)
-            # Intent is linked before dispatch; same command has a durable idempotency contract.
+        job=self.register_export(runner,jobs,run,scope,config)
+        cid=job['id']
+        checkpoint(self.cancel)
+        if fresh and job['state']=='PREPARED':
             jobs.dispatch(client,cid);may_continue=False
-        elif jobs.get(cid)['state']=='PREPARED':
+        elif job['state']=='PREPARED':
             try:jobs.refresh(client,cid)
             except ComponentError as error:
                 if error.code!='COMMAND_NOT_FOUND':raise

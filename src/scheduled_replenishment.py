@@ -262,6 +262,18 @@ class Repository:
             if expected is not None and r['revision']!=expected:raise wr.Conflict('任务状态已变化，请刷新')
             r.update(copy.deepcopy(fields));return self._save(db,r,message)
 
+    def link_export(self, rid, epoch, registration):
+        """Save an immutable command ID and its local handoff in the same transaction."""
+        with self.db(True) as db:
+            r = self._get(db,rid)
+            if r['epoch'] != epoch or r['state'] != 'RUNNING' or registration['run_id'] != rid:
+                raise wr.Conflict('本次定时执行已变化，未登记采集')
+            if r['external'].get('ax') or r.get('ax_registration') is not None:
+                raise wr.Conflict('已登记原采集，请按原编号继续')
+            r['external']['ax'] = registration['command']['command_id']
+            r['ax_registration'] = registration
+            self._save(db,r)
+
     def claim(self,rid):
         with self.db(True) as db:
             r=self._get(db,rid)
