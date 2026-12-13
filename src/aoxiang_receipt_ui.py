@@ -167,7 +167,13 @@ class ReceiptDialog(ComponentDialog):
         self.orders.clear()
         for r in self.records:
             self.orders.addItem('采购单 ' + r['binding']['orderId'], r['id'])
-        index = self.orders.findData(self.focus) if self.focus else (0 if len(self.records)==1 else -1)
+        tracking = self.head.get('platform_tracking') or {}
+        ambiguous = 'receipt_binding' in tracking and not tracking['receipt_binding']
+        index = self.orders.findData(self.focus) if self.focus else (0 if len(self.records)==1 and not ambiguous else -1)
+        binding = tracking.get('receipt_binding')
+        if (index >= 0 and binding and binding['purchase_id']==self.focus and
+                self.records[index]['binding']['orderId'] != binding['orderId']):
+            index = -1
         self.orders.setCurrentIndex(index)
         self.orders.blockSignals(False)
         self.current = None
@@ -181,7 +187,7 @@ class ReceiptDialog(ComponentDialog):
             # load's worker has not finished yet; defer the selected status call to on_idle.
             self.pending_read = self.records[index]['id']
         elif self.records:
-            self.summary.setText('未找到指定的原采购记录，已停止自动选择。' if self.focus else '本仓单有多张采购记录。')
+            self.summary.setText('未找到指定的原采购记录，已停止自动选择。' if self.focus else '本仓单未能确定唯一采购记录。')
             self.basis_note.setText('请在上方按采购单号选择要核对的原采购。')
             self.status.setText('未选择采购单，未查询平台。')
         else:
@@ -433,6 +439,10 @@ class ReceiptDialog(ComponentDialog):
 
 
 def open_receipts(parent, host, head, *, focus=None):
+    if focus is None:
+        binding = (head.get('platform_tracking') or {}).get('receipt_binding')
+        if binding:
+            focus = binding['purchase_id']
     if center := getattr(host, 'production_tasks', None):
         key = ('ax-receipt', head['oid'], head['warehouse'], head['revision'], focus)
         return center.show_view(key, lambda: ReceiptDialog(host, host, head, focus=focus, queued=True))

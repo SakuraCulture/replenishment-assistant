@@ -413,7 +413,27 @@ class Dual(Exercise):
         tracking=head['platform_tracking']
         assert tracking['linked_purchase'] and tracking['ax_numbers']==[new['binding']['orderId']]
         assert tracking['ax_history']==[self.data['old_po']] and '作废' not in tracking['receipt_status']
-        self.steps.append('重开后旧记录仍在，收货指向后继采购')
+        # Verify the actual navigation, not just the purchase number painted in the list.
+        from aoxiang_receipt_ui import ReceiptDialog
+        page.table.setCurrentCell(page.records.index(head),1)
+        sections=page.layout_bridge.sections
+        if sections.panes['right'].isHidden():
+            sections.buttons['right'].click()
+        action=page.layout_bridge.next_btn
+        self.wait(lambda:action.isEnabled() and action.isVisible(),'展开业务摘要')
+        assert action.text()=='查看原采购与收货',action.text()
+        action.click()
+        receipt=self.view(ReceiptDialog)
+        self.wait(lambda:not receipt.worker and (receipt.current or receipt.records),'收货窗口读取后继采购')
+        self.shot(receipt,'打开后继采购明细')
+        self.details['receipt_detail']=dict(focus=receipt.focus,selected=receipt.orders.currentData(),
+            number=receipt.orders.currentText(),text=receipt.summary.text())
+        assert receipt.current and receipt.focus==receipt.orders.currentData()==receipt.current['id']==new['id'],self.details['receipt_detail']
+        assert receipt.current['scope']['orderId']==new['binding']['orderId']
+        assert new['binding']['orderId'] in receipt.summary.text()
+        receipt.close()
+        self.wait(lambda:not any(v is receipt for v in self.win.production_tasks.views.values()),'关闭收货明细')
+        self.steps.append('重开后旧记录仍在，打开收货明细已选中后继采购')
 
     def run(self):
         fault={'late':'ax-late','unknown':'ax-unknown','disconnect':'ax-drop'}.get(self.data['scenario'])

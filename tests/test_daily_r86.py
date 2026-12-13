@@ -140,9 +140,9 @@ class Receipts(unittest.TestCase):
         self.assertEqual(receipt_note(row,'需复核','原单有退款记录'),'需复核\n原单有退款记录')
 
     def test_superseded_po_is_searchable_but_not_current(self):
-        old=dict(number='PO-OLD',status='已作废',state='SUPERSEDED',receipt_state='VOIDED',
+        old=dict(number='PO-OLD',purchase_id='old',status='已作废',state='SUPERSEDED',receipt_state='VOIDED',
                  payment_version=1,payment_digest='P')
-        new=dict(old,number='PO-NEW',status='待提交',state='BOUND',receipt_state='IDLE')
+        new=dict(old,number='PO-NEW',purchase_id='new',status='待提交',state='BOUND',receipt_state='IDLE')
         row=dict(number='BH',name='测试',day='2026-12-13',store='T',warehouse='河北仓',health={},
                  platform_tracking=dict(payment_basis=(1,'P'),jst_numbers=[],receipt_saved=False))
         with patch.object(tracking,'registrations',return_value={}), patch.object(
@@ -150,9 +150,48 @@ class Receipts(unittest.TestCase):
             tracking.attach(None,None,[row])
         t=row['platform_tracking']
         self.assertEqual(t['ax_numbers'],['PO-NEW'])
+        self.assertEqual(t['receipt_binding'],dict(purchase_id='new',orderId='PO-NEW'))
         self.assertTrue(tracking.matches(row,['po-old']))
         self.assertNotIn('作废',t['receipt_status'])
         self.assertIn('PO-OLD',t['detail'])
+
+    def test_replaced_schedule_never_takes_focus_from_a_new_po(self):
+        from aoxiang_receipt_scope import tracking_observations
+        head=dict(oid='O',revision=2,warehouse='河北仓')
+        key=('O',2,'河北仓')
+        new=dict(purchase_id='new',orderId='PO-NEW')
+        row=dict(head,platform_tracking=dict(receipt_binding=new))
+        with tempfile.TemporaryDirectory() as temp:
+            folder=Path(temp)/'aoxiang'
+            folder.mkdir()
+            path=folder.parent/'host.sqlite'
+            with closing(sqlite3.connect(folder/'workflows.sqlite3')) as db:
+                db.execute('CREATE TABLE ax_schedules(payload TEXT)')
+                def add(task,po,review=True):
+                    db.execute('INSERT INTO ax_schedules VALUES(?)',(json.dumps(
+                        dict(local_head=head,id=task,order_id=po,payment_review=review,
+                             summary={'status':'已作废' if review else '部分入库'})),))
+                    db.commit()
+                add('old','PO-OLD')
+                add('new','PO-OLD')
+                add('old','PO-NEW')
+                self.assertEqual(tracking_observations(path,[row]),{})
+                add('new','PO-NEW',False)
+                actual=tracking_observations(path,[row])[key]
+                self.assertEqual((actual['purchase_id'],actual['orderId'],actual['status']),('new','PO-NEW','部分入库'))
+                self.assertFalse(actual['payment_review'])
+                row['platform_tracking']['receipt_binding']=None
+                self.assertEqual(tracking_observations(path,[row]),{})
+
+    def test_no_automatic_selection_for_two_current_pos(self):
+        p=dict(number='PO-A',purchase_id='a',status='待提交',state='BOUND',receipt_state='IDLE',
+               payment_version=1,payment_digest='P')
+        row=dict(number='BH',health={},platform_tracking=dict(payment_basis=(1,'P'),jst_numbers=[],receipt_saved=False))
+        with patch.object(tracking,'registrations',return_value={}), patch.object(
+                tracking,'read_purchases',return_value=({'BH':[p,dict(p,number='PO-B',purchase_id='b')]},False)):
+            tracking.attach(None,None,[row])
+        self.assertIsNone(row['platform_tracking']['receipt_binding'])
+        self.assertFalse(row['platform_tracking']['linked_purchase'])
 
     def test_old_payment_requires_review_before_receipt_even_with_current_po(self):
         row=dict(warehouse='山东仓',health={'payment':True},present={'payment':True},next='receipt',

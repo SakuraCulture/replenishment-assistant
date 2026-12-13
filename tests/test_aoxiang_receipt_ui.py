@@ -94,6 +94,19 @@ class ReceiptUiTests(unittest.TestCase):
         self.d.queue_changed(['p2'])
         self.assertIsNone(self.d.worker)
 
+    def test_reload_requires_the_same_task_and_po_before_autoselect(self):
+        d=self.d
+        for binding in (dict(purchase_id='p1',orderId='PO-CHANGED'),None):
+            d.head=dict(d.head,platform_tracking={'receipt_binding':binding})
+            d.focus='p1' if binding else None
+            d.client.calls.clear()
+            d.reload_btn.click()
+            self.wait(lambda: d.worker is None)
+            self.assertEqual(d.orders.currentIndex(),-1)
+            self.assertIsNone(d.current)
+            self.assertFalse(d.sync_btn.isEnabled() or d.save_btn.isEnabled())
+            self.assertNotIn('receipt.status',[k for k,_ in d.client.calls])
+
     def test_open_reads_locally_only_and_stop_preserves_original_task(self):
         d = self.d
         self.assertFalse(any(a in ('receipt.start', 'purchase.start', 'template.start') for a, _ in d.client.calls))

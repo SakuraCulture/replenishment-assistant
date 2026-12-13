@@ -68,6 +68,14 @@ def attach(path,db,records,cancel=None):
         tracking['await_binding']=any(not p['number'] for p in purchases)
         linked=apply_receipt_progress(head,purchases)
         tracking['linked_purchase']=bool(linked)
+        # A schedule can outlive the PO it monitors. Only a verified binding
+        # for this exact signed revision may select a receipt on its behalf.
+        if any(p.get('purchase_id') for p in all_purchases):
+            candidates=[p for p in purchases if p['state']=='BOUND' and p.get('purchase_id')
+                        and p['number'] and (not linked or p['number']==linked)]
+            tracking['receipt_binding']=({'purchase_id':candidates[0]['purchase_id'],
+                                          'orderId':candidates[0]['number']}
+                                         if len(candidates)==1 else None)
         tracking['purchase_unavailable']=purchase_unavailable
         statuses=[];notes=list(local_errors)
         notes.extend('历史采购 '+p['number']+' · '+p['status']+' · 已由新任务接续' for p in retired)

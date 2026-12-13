@@ -307,6 +307,10 @@ def tracking_observations(path,heads):
         for row in db.execute('SELECT payload FROM ax_schedules'):
             value=json.loads(row[0]);h=value.get('local_head') or {};key=(h.get('oid'),h.get('revision'),h.get('warehouse'))
             if key not in by_key or value.get('retired') or not (value.get('summary') or value.get('payment_review')):continue
+            tracking=by_key[key].get('platform_tracking') or {}
+            if 'receipt_binding' in tracking and tracking['receipt_binding'] != {
+                    'purchase_id':value['id'], 'orderId':value['order_id']}:
+                continue
             summary=value.get('summary') or {};old=out.get(key)
             rank = lambda r: (bool(r.get('payment_review')),r.get('observedAt') or '')
             if not old or rank({**summary,'payment_review':value.get('payment_review')}) > rank(old):
