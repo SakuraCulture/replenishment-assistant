@@ -152,6 +152,11 @@ def require_jst_dispatch(db,order,*,reuse=False):
     head=order['payload']['head'];oid,wh=head['oid'],head['warehouse']
     from jst_manual_outcome import check_risk
     check_risk(db,head)
+    if exists(db,'jst_cancellations') and db.execute(
+            'SELECT 1 FROM jst_cancellations WHERE oid=? AND warehouse=? AND successor=?',
+            (oid,wh,order['online'])).fetchone():
+        from aoxiang_rebuild_guard import jst_redo_note
+        jst_redo_note(db.execute('PRAGMA database_list').fetchone()[2],head)
     if not managed(db,head):
         return
     if exists(db,'daily_send_hold') and db.execute('SELECT 1 FROM daily_send_hold LIMIT 1').fetchone():

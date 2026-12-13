@@ -34,6 +34,7 @@ class ResultsPage(QWidget):
         self.data=None;self.records=[];self.count=0;self.worker=None;self.reading=False;self.closing=False;self.reviewing=False
         self.batch_id=None;self.close_pending=None;self.last_plan=None;self.remaining=[];self.chosen=set();self.own_generations={};self.building=False;self.payment_notice=''
         self.redo_targets=set()
+        self.redo_handoff={}
         self.strict_scope = False
         self.auto_allocate = False
         self.platform_after_allocation = ()
@@ -186,6 +187,12 @@ class ResultsPage(QWidget):
         if self.closing:return
         changed=data!=self.data;old={r['gid'] for r in self.records if r['state']=='ready'};new={r['gid'] for r in data['records'] if r['state']=='ready'}
         changed_selection = set()
+        if self.redo_handoff:
+            from order_keys import execution_reference
+            actual = {service.key(r['head']):(execution_reference(r['head']),r.get('gid')) for r in data['records']}
+            changed_selection.update(k for k,expected in self.redo_handoff.items() if actual.get(k)!=expected)
+            self.chosen.difference_update(changed_selection)
+            self.redo_handoff.clear()
         own_generations, self.own_generations = self.own_generations, {}
         if self.chosen and self.records:
             identity = ('revision', 'digest', 'execution_epoch', 'demand_basis')
@@ -223,9 +230,9 @@ class ResultsPage(QWidget):
             ready = sum(r['state']=='ready' and service.key(r['head']) in redo_scope for r in self.records)
             note = f'已返回 {len(redo_scope)} 张重做仓单。'
             if ready:
-                note += f'{ready} 张已有可用分配，可点「准备勾选单自动下单」。'
+                note += f'{ready} 张已有可用分配，可点「准备平台预览」。' if self.desk_layout else f'{ready} 张已有可用分配，可点「准备勾选单自动下单」。'
             if ready < len(redo_scope):
-                note += '其余仓单请查看各单状态，按提示完成分配。'
+                note += '其余仓单请点「计算库存分配」后核对本仓结果。' if self.desk_layout else '其余仓单请查看各单状态，按提示完成分配。'
             self.status.setText(note)
         if changed_selection:
             self.status.setText(f'{len(changed_selection)} 张已勾选仓单的签发、需求或分配依据已变化，请刷新后重新勾选。')
@@ -625,6 +632,43 @@ class ResultsPage(QWidget):
             self.queue_platform(receipt['generated_heads'], True)
         self.host.home_tasks.invalidate()
         self.refresh()
+    def terminate_held(self,parent=None):
+        if self.worker or self.reviewing or self.reading or self.closing or self.host.closing:return
+        import getpass
+        from functools import partial
+        from jst_orders import cancel_generated
+        from lifecycle_ui import warn
+        owner=parent or self
+        chosen=[r for r in self.visible_records() if service.key(r['head']) in self.chosen]
+        if len(chosen)!=1 or not chosen[0].get('hold_token'):
+            QMessageBox.information(owner,'先核对原占用','请在当前筛选内只勾选一张待交接的仓单。')
+            return
+        row=chosen[0]
+        head=row['head']
+        self.reviewing=True
+        self.controls()
+        try:
+            reason,ok=QInputDialog.getText(owner,'终止旧分配并释放占用',
+                f"{head['name']} · {head['warehouse']} · {head['number']}\n{row['reason']}\n"
+                '仅终止未发送的旧分配，保留更正后的需求。请确认从未上传并填写核实依据。')
+            if not ok:return
+            if not reason.strip():
+                QMessageBox.information(owner,'未释放占用','核实依据不能为空，原分配保持不变。')
+                return
+            done=run(owner,partial(cancel_generated,hold_token=row['hold_token']),
+                     (self.path,[row['gid']],getpass.getuser()+' · '+reason.strip()),'复核旧分配并释放占用')
+            if done:
+                self.last_plan=None
+                self.batch_id=None
+                self.host.home_tasks.invalidate()
+                if parent:parent.accept()
+        except Exception as exc:
+            warn(owner,exc)
+        finally:
+            self.reviewing=False
+            if not parent:self.refresh()
+            self.controls()
+
     def tools(self):
         if not self.data or self.worker:return
         import jst_ui
@@ -651,28 +695,7 @@ class ResultsPage(QWidget):
             finally:
                 self.reviewing=False;self.controls()
         if len(selected)==1 and selected[0].get('hold_token'):
-            def terminate():
-                import getpass
-                from functools import partial
-                from jst_orders import cancel_generated
-                from lifecycle_ui import warn
-                row=selected[0]
-                reason, ok=QInputDialog.getText(d,'终止旧分配并释放占用',
-                    heads[0]['number']+'\n'+row['reason']+
-                    '\n仅终止未发送的旧分配，保留更正后的需求。请确认从未上传并填写核实依据。')
-                if not ok or not reason.strip():
-                    return
-                try:
-                    done=run(d,partial(cancel_generated,hold_token=row['hold_token']),
-                             (self.path,[row['gid']],getpass.getuser()+' · '+reason.strip()),'复核旧分配并释放占用')
-                    if done:
-                        self.last_plan=None
-                        self.batch_id=None
-                        self.host.home_tasks.invalidate()
-                        d.accept()
-                except Exception as exc:
-                    warn(d,exc)
-            v.addWidget(button('终止未发送的旧分配并释放占用',terminate))
+            v.addWidget(button('终止未发送的旧分配并释放占用',lambda:self.terminate_held(d)))
         v.addWidget(button('撤销未下单生成单',withdraw_selected))
         v.addWidget(button('查看当时资料依据',lambda:action(jst_ui.detail)))
         if legacy_gids:
@@ -890,20 +913,32 @@ class ResultsPage(QWidget):
 
     def focus_redo(self,heads):
         if not heads:return
+        from order_keys import execution_reference
+        self.auto_allocate=False
+        self.platform_after_allocation=()
+        self.auto_payment_scope=None
         self.batch_id=None
         self.last_plan=None
         self.remaining=[]
-        self.scope=list(heads)
+        self.scope=[{k:v for k,v in h.items() if k!='_redo_gid'} for h in heads]
         self.strict_scope = True
         self.scope_btn.show()
         self.redo_targets={service.key(head) for head in heads}
-        self.chosen=set(self.redo_targets)
+        self.redo_handoff={service.key(h):(execution_reference(h),h['_redo_gid']) for h in heads if '_redo_gid' in h}
         days=[head['day'] for head in heads]
         with QSignalBlocker(self.day),QSignalBlocker(self.end),QSignalBlocker(self.search),QSignalBlocker(self.warehouse):
             self.day.setDate(QDate.fromString(min(days),'yyyy-MM-dd'))
             self.end.setDate(QDate.fromString(max(days),'yyyy-MM-dd'))
             self.search.clear()
             self.warehouse.setCurrentText('全部仓')
+        if self.desk_layout is not None:
+            with QSignalBlocker(self.desk_layout.orders):
+                self.desk_layout.orders.setCurrentIndex(0)
+        # An intentional release changed the old gid. Discard that OLD projection;
+        # the new one still must match the exact scope, demand and expected gid.
+        self.day_changed()
+        self.chosen=set(self.redo_targets)
+        self.controls()
 
     def auto_profiles(self):
         from jst_auto_order_ui import notify,profiles

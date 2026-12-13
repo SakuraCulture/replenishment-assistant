@@ -19,7 +19,7 @@ GROUPS = {
                 ('purchase_review', '采购待复核'), ('unbound', '平台结果待确认'),
                 ('preview', '可生成采购预览'), ('generation', '待生成导入单'), ('all', '本环节全部')),
     'receipt': (('pending', '全部待办'), ('missing', '尚未收货'), ('partial', '部分收货'),
-                ('changes', '收货差异待核'), ('done', '已收齐'), ('recheck', '待重新核对'), ('all', '本环节全部')),
+                ('changes', '收货差异待核'), ('done', '实收已归档'), ('recheck', '待重新核对'), ('all', '本环节全部')),
     'history': (('finished', '已结束'), ('all', '全部历史订单'),
                 ('revised', '存在历史修订'), ('recheck', '待重新核对')),
 }
@@ -28,6 +28,37 @@ STAGE_NAMES = {
     'allocation': '库存分配', 'jst_order': '实际下单', 'payment': '实际付款',
     'purchase': '翱象采购', 'receipt': '实际收货',
 }
+
+
+def receipt_breakdown(products, raw, cancel=None):
+    """Compare original observed base quantities, never inferred blanks or netted SKU totals."""
+    observed, unknown = {}, set()
+    for row in raw:
+        checkpoint(cancel)
+        sku = row.get('sku')
+        q = number(row.get('base_quantity'))
+        if not sku or q is None or row.get('quantity_origin') in ('blank','missing'):
+            unknown.add(sku)
+        else:
+            observed[sku] = observed.get(sku, Decimal(0)) + q
+    short = extra = Decimal(0)
+    short_lines = extra_lines = 0
+    for sku in products.keys() | observed.keys():
+        expected = number(products[sku].get('quantity')) if sku in products else Decimal(0)
+        if expected is None or sku not in observed:
+            unknown.add(sku)
+        if sku in unknown:
+            continue
+        difference = observed[sku] - expected
+        if difference < 0:
+            short -= difference
+            short_lines += 1
+        elif difference > 0:
+            extra += difference
+            extra_lines += 1
+    return dict(short=str(short) if short_lines or not unknown else None,
+                extra=str(extra) if extra_lines or not unknown else None,
+                short_lines=short_lines,extra_lines=extra_lines,pending=len(unknown))
 
 
 def document_facts(document, stage, cancel, signed_products=None):
@@ -81,17 +112,25 @@ def document_facts(document, stage, cancel, signed_products=None):
             ordered = [number(row.get('quantity')) for row in basis.get('products', {}).values()]
             if ordered and all(n is not None for n in ordered):
                 purchase = {'quantity': str(sum(ordered)), 'skus': len(ordered)}
+    differences = None
+    if (stage=='receipt' and basis.get('ready') and basis.get('products')
+            and not payload.get('pending') and not payload.get('aoxiang_payment_review')
+            and (purchase or basis.get('stage')=='payment')):
+        differences = receipt_breakdown(basis['products'],raw,cancel)
+        if differences['pending']:
+            quantity = None
     signed_quantity = None
     if stage == 'return' and signed_products:
         counts = [number(row.get('quantity')) for row in signed_products.values()]
         if all(n is not None for n in counts):
             signed_quantity = str(sum(counts))
     return {'version': document['version'], 'saved': document.get('saved') or document.get('at'),
-            'skus': len(positive), 'quantity': str(quantity) if not missing else None,
+            'skus': len(positive), 'quantity': str(quantity) if quantity is not None and not missing else None,
             'value': value, 'unpriced': unpriced, 'source': '、'.join(file_names[:2]),
             'signed_quantity': signed_quantity,
             'increase': increases and not missing, 'decrease': decreases and not missing,
-            'purchase': purchase, 'purchase_diff': bool(increases or decreases) if purchase else None,
+            'purchase': purchase, 'receipt_breakdown': differences,
+            'purchase_diff': bool(differences['short_lines'] or differences['extra_lines'] or differences['pending']) if differences else None,
             'completed': completed}
 
 
@@ -294,7 +333,15 @@ def fulfillment_summary(scope, stage, today=None):
     modes = ('value', 'quantity', 'skus')
     sources = {'return': ('signed', 'return'), 'operations': ('return', 'operations'),
                'receipt': ('purchase', 'receipt')}.get(stage, ())
+    short = None
+    if stage=='receipt' and scope:
+        # Compare only verified purchases. A missing receipt is not a zero.
+        parts=[facts(row,'receipt') for row in scope]
+        if all(r.get('purchase') and r.get('receipt_breakdown') and not r['receipt_breakdown']['pending']
+               and number(r['receipt_breakdown']['short']) is not None for r in parts):
+            short=str(sum(number(r['receipt_breakdown']['short']) for r in parts))
     return {'counts': counts, 'orders': len(scope), 'stores': len({row['store'] for row in scope}),
+            'receipt_short':short,
             'unfinished': len(pending), 'queue_value': scoped_value(pending, 'signed'),
             'attention': sum(bool(display_group(row, stage, 'attention')) for row in scope),
             'values': {s: {metric: scoped_value(scope, s, metric) for metric in modes} for s in sources}}

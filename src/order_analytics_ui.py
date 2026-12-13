@@ -96,7 +96,7 @@ class AnalyticsWidget(QWidget):
         v.addWidget(self.funnel)
         self.crumb=label('全部查询结果','section');v.addWidget(self.crumb)
         self.tabs=QTabWidget();self.tables={};self.models={}
-        for key,title in [('store','门店汇总'),('warehouse','门店分仓'),('order','订单漏斗'),('detail','商品明细'),('pending','资料待核'),('history','多轮复盘'),('rounds','门店逐轮天数')]:
+        for key,title in [('store','门店汇总'),('warehouse','门店分仓'),('order','订单漏斗'),('detail','商品明细'),('pending','准入待核'),('history','多轮复盘'),('rounds','门店逐轮天数')]:
             table,model=grid(self,[]);self.tables[key]=table;self.models[key]=model;self.tabs.addTab(table,title)
             table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
             if key in ('store','warehouse','order'):table.doubleClicked.connect(lambda idx,k=key:self.open_detail(k,idx.row()))
@@ -513,7 +513,7 @@ class AnalyticsWidget(QWidget):
                                  lambda:file_result_dialog(self.host,[path],'分析报表已导出',note))
 
             def complete(receipt):
-                note = f"纳入{receipt['rows']}条，资料待核{receipt['pending']}条。"
+                note = f"纳入{receipt['rows']}条，准入待核{receipt['pending']}条。"
                 if receipt.get('retired'):
                     note += f"另有{receipt['retired']}条列入淘汰品剔除明细。"
                 if center:

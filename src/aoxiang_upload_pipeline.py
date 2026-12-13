@@ -82,6 +82,9 @@ def run_verification(runner, job):
                 record = client.request('purchase.status', purchase_id=pid)
                 changes['purchase_observation'] = original_observation(item,record)
                 if not record.get('taskId') and record['state'] != 'BOUND':
+                    if (record.get('uploadAttempted') is False and
+                            (item.get('error') or {}).get('code')=='PURCHASE_ORIGINAL_UNRESOLVED'):
+                        raise ComponentError('PURCHASE_ORIGINAL_UNRESOLVED','原采购仍有待核事项，本轮未上传')
                     raise ComponentError('SUBMISSION_UNKNOWN', '原上传缺少可核实的唯一任务号；保留待核')
                 units = original_units(runner.business_path, item, record)
                 runner.progress(item['head']['number']+' · 核对原采购结果')

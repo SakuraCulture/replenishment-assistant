@@ -107,7 +107,13 @@ console.log(JSON.stringify(new MachinePurchaseCreate({ledger:{get:()=>r}}).statu
         after=self.runner(c).run(job['id']);item=after['items'][0]
         self.assertEqual(item['state'],'BOUND');self.assertEqual(counts(after)['voided'],1)
         self.assertEqual(counts(after)['success'],0);self.assertIn('已核实作废1单',summary(after))
-        self.assertIn('返回删除页',item_message(item,'upload'))
+        self.assertIn('本批收货同步',item_message(item,'upload'))
+        self.assertNotIn('删除页',item_message(item,'upload'))
+        item['platform_observation']={'status':'已作废','receipt_state':'VOIDED'}
+        self.assertIn('更新所选采购预览',item_message(item,'upload'))
+        item['platform_observation']['receipt_state']='VOIDED_REVIEW'
+        self.assertIn('暂不能重建',item_message(item,'upload'))
+        self.assertNotIn('更新所选采购预览',item_message(item,'upload'))
         self.assertEqual([a for a,_ in c.calls if a.startswith('purchase.')],['purchase.status'])
 
     def test_bound_message_does_not_claim_live_platform_state(self):

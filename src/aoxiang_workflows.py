@@ -257,7 +257,7 @@ class Workflows:
                         job['execution_token']=uuid.uuid4().hex
                         if not any(i['state'] in ('PENDING','ACCEPTED') for i in job['items']):job=reconcile({**job,'state':'COMPLETED'})
                         self._save(db,job,'REBUILD_ENDED_RELATED_ITEMS');related.append(job['id'])
-            require_rebuildable(self.folder,self.business_path,prior_ids,scopes)
+            require_rebuildable(self.folder,self.business_path,prior_ids,scopes,current_heads=fresh)
             for item in selected:item.update(state='SKIPPED',rebuild_pending=True)
             old['execution_token']=uuid.uuid4().hex
             if not any(i['state'] in ('PENDING','RUNNING','ACCEPTED') for i in old['items']):old=reconcile({**old,'state':'COMPLETED'})

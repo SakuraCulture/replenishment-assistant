@@ -5,6 +5,7 @@ from importlib import import_module
 WINDOW_SMOKES = {
     '--daily-validation-smoke': 'daily_validation_smoke',
     '--daily-flow-smoke': 'daily_flow_smoke',
+    '--dual-redo-smoke': 'dual_redo_smoke',
     '--policy-deletion-smoke': 'policy_deletion_smoke',
     '--store-profile-smoke': 'store_profile_smoke',
     '--configuration-workbench-smoke': 'configuration_workbench_smoke',

@@ -244,12 +244,16 @@ def saved_observations(folder,ids):
     path=Path(folder)/'component-state/state.sqlite';out={}
     if not path.is_file() or not ids:return out
     with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.2)) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='purchase_receipts'").fetchone():return out
-        for id in set(ids):
-            row=db.execute('SELECT payload FROM purchase_receipts WHERE id=?',(id,)).fetchone()
-            if row:
-                record=json.loads(row[0])
-                if record.get('summary'):out[id]={**record['summary'],'receipt_state':record['state'],'hostConflict':record.get('hostConflict')}
+        tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'purchase_receipts' not in tables:return out
+        for id,raw in db.execute('SELECT id,payload FROM purchase_receipts WHERE id IN (SELECT value FROM json_each(?))',
+                                 (json.dumps(list(set(ids))),)):
+            record=json.loads(raw)
+            if record.get('summary'):
+                from aoxiang_rebuild_guard import receiving_hold
+                conflict=record['state']=='VOIDED' and receiving_hold(db,path,tables,id,record)
+                out[id]={**record['summary'],'receipt_state':record['state'],'hostConflict':record.get('hostConflict'),
+                         'hasReceivingEvidence':bool(conflict or record.get('receivingEvidence') or record.get('hostReceipt'))}
     return out
 
 

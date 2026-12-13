@@ -36,12 +36,16 @@ def project_purchase_progress(path,records,cancel):
         if (head.get('kind','normal_model') == 'normal_model' and head['warehouse'] in ('山东仓','河北仓')
                 and not head.get('supply_end') and not head.get('execution_conflict')
                 and head.get('revision') == head.get('current_revision')
-                and head['present'].get('payment') and not head['present'].get('receipt')
-                and not tracking.get('linked_purchase')):
+                and head['present'].get('payment') and not head['present'].get('receipt')):
             if head.get('cancelled_payment_hold'):
-                head.update(status='待付款', next='payment', note=head['cancelled_payment_hold'])
+                note = head['cancelled_payment_hold']
+                if tracking.get('linked_purchase'):
+                    note += ' 保留已关联的原采购，勿重复建单。'
+                head.update(status='待付款', next='payment', note=note)
                 continue
-            if head.get('reviewed_payment'):
+            if (not tracking.get('linked_purchase') and
+                    (head.get('reviewed_payment') or (tracking.get('void_numbers') and
+                     head['next'] in ('payment','receipt') and head['health'].get('payment')))):
                 candidates.append(head)
                 continue
         if not head.get('supply_end') and (tracking.get('purchase_issue_code') == 'PAYMENT_PENDING' and not tracking.get('linked_purchase')
@@ -68,7 +72,15 @@ def project_purchase_progress(path,records,cancel):
         task=(tasks or {}).get((head['oid'],head['warehouse']))
         # A historical upload binding can survive without its component data.
         # Give the operator a read-only way back, without inferring receipt eligibility.
-        if (task and task.get('task_kind')=='upload' and task.get('batch')
+        if (task and task.get('task_kind')=='upload' and task.get('batch') and task.get('order_id')
+                and not tracking.get('await_binding') and tracking.get('void_numbers')==[task['order_id']]
+                and tracking.get('ax_numbers')==[task['order_id']]):
+            head['purchase_history'] = {'batch':task['batch'],'order_id':task['order_id'],'voided':True}
+            reason=f"采购单 {task['order_id']} 已作废。"+(
+                '有入库记录或收货依据待核，请先核实原采购、退货和付款，暂不能重建。'
+                if tracking.get('receipt_needs_review') else
+                '如需重做，查看原上传批次，勾选本单后点「更新所选采购预览」。')
+        elif (task and task.get('task_kind')=='upload' and task.get('batch')
                 and task.get('order_id') and not tracking.get('await_binding')
                 and not tracking.get('ax_numbers')):
             head['purchase_history'] = {'batch':task['batch'],'order_id':task['order_id']}

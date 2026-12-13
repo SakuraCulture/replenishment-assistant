@@ -99,6 +99,11 @@ def external(path, heads, cancel=None, *, tracking=False, quantity=False):
             if not number or binding.get('orderId')!=number:raise ValueError('已保存翱象采购单号与关联凭证不符：'+id)
             status=binding.get('status') or '平台状态未提供'
             status=receipt_status or ('已作废' if receipt_state=='VOIDED' else status)
+            if tracking and state=='BOUND' and receipt_state=='VOIDED':
+                from aoxiang_rebuild_guard import receiving_hold, _arrival
+                original=db.execute('SELECT payload FROM purchase_receipts WHERE id=?',(id,)).fetchone()
+                if _arrival(binding) or receiving_hold(db,file,tables,id,json.loads(original[0])):
+                    receipt_state='VOIDED_REVIEW'
             result[head['number']].append({'number':str(number),'purchase_id':id,'state':state,'status':status,
                 'payment_version':basis.get('paymentVersion'),'payment_digest':basis.get('paymentDigest'),
                 'proof':digest(binding)})

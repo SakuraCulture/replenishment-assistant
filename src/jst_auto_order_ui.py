@@ -1,5 +1,6 @@
 """Qt selection, confirmation and task results for 聚水潭 automatic orders."""
 from decimal import Decimal
+import sqlite3
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Qt
@@ -640,18 +641,24 @@ class Orders(QDialog):
             if not checked['ok'] or checked['stage'] != 'CANCELLED':
                 raise service.Check('尚未核实原单已取消。\n'+checked['reason'])
             self.set_job('已核实平台原单取消',[(row['warehouse'],row['number'],row['online'],'原单已取消',checked['reason'])])
+            from jst_cancellation import redo_note
+            approved=(checked['sequence'],checked['internal'])
+            purchase_note=run(self,redo_note,(self.path,row['online'],approved),'核对本仓原付款与收货记录')
             if not confirm(self,'确认沿原仓单重做',
                            f"{order_label} · 聚水潭 {checked['internal']} 已核实取消。\n"
-                           '确认后保留原执行记录并返回本仓单。已有有效的新分配可直接用于下单。'):
+                           '只登记本仓的后继号，返回库存分配。未提交新单，旧付款需另行核对。'
+                           + ('\n'+purchase_note if purchase_note else '')):
                 return
-            redo = run(self,begin_redo,(self.path,row['online']),'登记后继执行并核销原占用')
+            from functools import partial
+            redo = run(self,partial(begin_redo,approved=approved),
+                       (self.path,row['online']),'登记后继执行并核销原占用')
             if not redo:
                 raise service.Check('未收到重做结果，请刷新任务并核对原记录。')
-            self.redo_target = redo['head']
+            self.redo_target = redo.get('handoff',redo['head'])
             self.accept()
         except Cancelled:
             self.set_job('本次操作已取消。')
-        except (ValueError, RuntimeError, OSError) as exc:
+        except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
             detail = f"{order_label}\n聚水潭线上单号 {row['online']}\n{exc}"
             self.set_job('取消重做未完成 · 1 张待处理',[(row['warehouse'],row['number'],row['online'],'待处理',str(exc))])
             QMessageBox.warning(self,'取消重做未完成',detail)
@@ -686,7 +693,7 @@ class Orders(QDialog):
             if not confirmed or not ready:
                 return
             results = run(self,register_redo_batch,(self.path,reviewed),'批量登记重做')
-            heads = [r['release']['head'] for r in results if r['release']]
+            heads = [r['release'].get('handoff',r['release']['head']) for r in results if r['release']]
             pending = len(results)-len(heads)
             self.set_job(f'已登记 {len(heads)} 张 · 待处理 {pending} 张',[
                 (r['warehouse'],r['number'],r['online'],'已登记' if r['release'] else '待处理',r['reason'])
@@ -698,7 +705,7 @@ class Orders(QDialog):
                 self.accept()
         except Cancelled:
             self.set_job('本次原单核对已停止。')
-        except (ValueError, RuntimeError, OSError) as exc:
+        except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
             self.set_job(f'批量登记重做未完成 · {len(rows)} 张待处理',[
                 (r['warehouse'],r['number'],r['online'],'待处理',str(exc)) for r in rows])
         finally:
@@ -869,10 +876,25 @@ class Orders(QDialog):
 
 def open_background_orders(parent, host, focus=(), failures=(), *, guided=False, on_redo=None, confirmation=False):
     center = getattr(host, 'production_tasks', None)
+    def handoff(targets):
+        if not targets or getattr(host,'closing',False):
+            return
+        desk = getattr(host,'fulfillment',None)
+        if desk and all(h.get('kind','normal_model')=='normal_model' for h in targets):
+            page=desk.get_page('jst')
+            if page.worker or page.reviewing:
+                QMessageBox.information(host,'重做已登记','当前库存分配仍在作业。原仓单已登记重做，待当前作业结束后，在库存分配按原仓单号继续。')
+                return
+            host.tracking_tabs.setCurrentIndex(0)
+            if desk.current is not page:
+                desk.switch('jst',independent=True)
+            host.show_section(3)
+            page.focus_redo(targets)
+        elif on_redo:
+            on_redo(targets)
     if center is None:
         targets = open_orders(parent, host, focus, failures, guided=guided)
-        if on_redo:
-            on_redo(targets)
+        handoff(targets)
         return
 
     def build():
@@ -882,9 +904,8 @@ def open_background_orders(parent, host, focus=(), failures=(), *, guided=False,
         dialog.protect_editor_while_waiting = True
         if confirmation:
             dialog.setWindowTitle('聚水潭订单提交核对')
-        if on_redo:
-            dialog.finished.connect(lambda _:
-                on_redo(dialog.batch_redo_targets or ([dialog.redo_target] if dialog.redo_target else [])))
+        dialog.finished.connect(lambda _:
+            handoff(dialog.batch_redo_targets or ([dialog.redo_target] if dialog.redo_target else [])))
         return dialog
 
     return center.show_view(('jst-orders', tuple(focus)), build)

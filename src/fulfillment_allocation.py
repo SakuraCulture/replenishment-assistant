@@ -119,7 +119,9 @@ class AllocationLayout:
         self.page_number = label('1 / 1', 'consoleNote')
         self.previous = button('上一页', lambda: self.turn(-1))
         self.following = button('下一页', lambda: self.turn(1))
-        pagination = row(self.result_note, self.previous, self.page_number, self.following)
+        self.release_btn = button('终止旧分配并释放占用', lambda:page.terminate_held())
+        self.release_btn.hide()
+        pagination = row(self.result_note, self.release_btn, self.previous, self.page_number, self.following)
         pagination.setStretch(0, 1)
         main.addLayout(pagination)
         root.addWidget(self.sections, 1)
@@ -359,8 +361,10 @@ class AllocationLayout:
 
     def display_results(self, visible_rows):
         page = self.page
+        self.held = {service.key(r['head']):r for r in visible_rows if r.get('hold_token')}
+        cue = f' · {len(self.held)} 张旧分配待交接，单独勾选后可核对占用' if self.held else ' · 点行查看，勾选办理'
         self.result_note.update_text(f"查询 {len(page.records)} 单 · 命中 {len(visible_rows)} 单 / "
-                                     f"{len({r['head']['store'] for r in visible_rows})} 家")
+                                     f"{len({r['head']['store'] for r in visible_rows})} 家"+cue)
         if visible_rows:
             self.body.setCurrentIndex(0)
             self.show_detail(page.table.currentItem())
@@ -420,11 +424,19 @@ class AllocationLayout:
         self.dates.setEnabled(not batch and not busy)
         self.select_page.setEnabled(bool(visible) and not busy)
         outside = len(page.chosen - visible)
-        scope = (f'实际批次 {page.batch_id[:8]}' if batch else '日期范围') + f' · 已勾选 {len(page.chosen)} 张'
+        chosen = page.chosen & visible
+        held = getattr(self,'held',{})
+        single = held.get(next(iter(chosen))) if len(chosen)==1 else None
+        self.release_btn.setVisible(bool(single))
+        self.release_btn.setEnabled(bool(single) and not busy and not page.closing)
+        if single:
+            self.release_btn.setText(f"终止旧分配并释放 {single['held_quantity']} 件占用")
+            self.release_btn.setToolTip(single['head']['number']+' · '+single['reason']+' 仅限确认未发送的旧分配。')
+        scope = f'本次勾选 {len(chosen)} 张' + (f' · 实际批次 {page.batch_id[:8]}' if batch else '')
         if outside:
-            scope += f' · 筛选外 {outside} 张'
+            scope += f' · 筛选外 {outside} 张不办理'
         eligible = chosen_exports if page.chosen else all_exports
-        self.summary.update_text(scope + f' · 可导出 {eligible} 份')
+        self.summary.update_text(scope + (f' · 可导出 {eligible} 份' if page.chosen else f' · 筛选内可导出 {eligible} 份'))
         self.inspect_btn.setEnabled(page.data is not None and not busy)
 
     def inspect_scope(self):

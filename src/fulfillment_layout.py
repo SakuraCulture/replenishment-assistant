@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
 from analytics_stage_totals import finite_number
 from daily_desk import Brief, Sections, menu_button, panel, row, stash
 from fulfillment_data import GROUPS, STAGE_NAMES, compare, display_group, facts, scoped_value
-from fulfillment_detail import OrderDetails, current_value, receipt_comparison, stamp
+from fulfillment_detail import OrderDetails, current_value, node_state, receipt_comparison, receipt_explanation, stamp
 from fulfillment_query import OrderQuery
 from fulfillment_widgets import Metrics, compact_table, empty_panel
 from order_lifecycle import key as order_key
@@ -32,8 +32,8 @@ STAGE_COLUMNS = {
                    ('status', '运营状态', 103)],
     'payment': [('trade', '原单金额', 95), ('payment_state', '付款状态', 90), ('purchase_state', '采购状态', 107),
                 ('next', '下一步', 104), ('attention', '待核', 59)],
-    'receipt': [('purchase_qty', '采购数量', 87), ('receipt_value', '平台实收入库额', 113), ('receipt_rate', '实收率', 72),
-                ('receipt_gap', '未收齐数量', 92), ('receipt_state', '收货状态', 101)],
+    'receipt': [('purchase_qty', '采购数量', 87), ('receipt_value', '平台实收入库额', 113), ('receipt_rate', '实收总量比', 92),
+                ('receipt_gap', '逐款少收', 92), ('receipt_state', '收货状态与差异', 186)],
     'history': STATUS + [('stage_value', '留存货值', 100), ('signed_at', '签发时间', 146), ('attention', '待核', 58)],
 }
 OPTIONAL_COLUMNS = {
@@ -58,7 +58,7 @@ CARDS = {
     'return': ('待回传', '已回传', '正式签发货值', '回传差额'),
     'operations': ('待运营签发', '门店回传货值', '运营签发货值', '运营修正差额'),
     'payment': ('付款采购待办', '待付款资料核对', '待采购生成', '异常待核'),
-    'receipt': ('待收货', '部分收货', '尚未收齐数量', '实收数量率'),
+    'receipt': ('待收货', '部分收货', '逐款少收数量', '实收总量比'),
     'history': ('查询仓单', '已结束', '存在历史修订', '待重新核对'),
 }
 NUMERIC = frozenset(('stage_value', 'waiting', 'signed_value', 'return_value', 'return_rate', 'return_delta',
@@ -462,9 +462,10 @@ class OrderLayout:
             nums = (count('pending'), count('payment_check'), count('purchase'), f"{stats['attention']} 单")
             alerts = ('异常待核',) if stats['attention'] else ()
         elif stage == 'receipt':
-            delta, rate = paired(values, 'purchase', 'receipt', 'quantity')
+            _, rate = paired(values, 'purchase', 'receipt', 'quantity')
             nums = (count('pending'), count('partial'),
-                    quantity(max(0, -delta)) if delta is not None else '—', f'{rate:.1%}' if rate is not None else '—')
+                    quantity(stats.get('receipt_short')), f'{rate:.1%}' if rate is not None else '—')
+            self.cards.setToolTip('实收总量比按实收合计除以采购合计。逐款少收分别累计，不与其他商品多收抵扣。缺少可核对的采购或实收时显示横线。')
         else:
             left, right = ('return', 'operations') if stage == 'operations' else ('signed', 'return')
             delta, _ = paired(values, left, right, 'value')
@@ -592,9 +593,10 @@ class OrderLayout:
                 'ops_rate': f'{adjusted[1]/adjusted[0]:.1%}' if compare_ops and adjusted[0] else '—',
                 'generated': '已生成' if head.get('gid') else '未生成', 'payment_state': stage_state(head, 'payment'),
                 'trade': amount(facts(head, 'jst_order').get('value')), 'paid': amount(pay.get('value')),
-                'purchase_state': '原采购待核' if head.get('purchase_history') else purchase.get('status') or ('已关联' if tracking.get('linked_purchase') else
+                'purchase_state': node_state(head,'purchase') if head.get('purchase_history') else purchase.get('status') or ('已关联' if tracking.get('linked_purchase') else
                     '受理待核' if tracking.get('await_binding') else head['status'] if head['status'] in ('待建采购', '采购待核对') else '—'),
-                'receipt_state': tracking.get('receipt_status'), 'receipt_skus': quantity(receipt.get('skus')),
+                'receipt_state': ' · '.join(filter(None,(tracking.get('receipt_status'),receipt_explanation(head)))),
+                'receipt_skus': quantity(receipt.get('skus')),
                 'purchase_qty': quantity(facts(head, 'purchase').get('quantity')), 'receipt_qty': quantity(receipt.get('quantity')),
                 'receipt_at': stamp(receipt.get('completed')), 'receipt_rate': f'{rate:.1%}' if rate is not None else '—',
                 'receipt_gap': quantity(gap), 'receipt_value': amount(receipt.get('value'))}
@@ -621,19 +623,19 @@ class OrderLayout:
         checked = list(page.checked.values())
         if checked:
             outside = sum((h['oid'], h['warehouse']) not in page.matched_keys for h in checked)
-            limit = ' · 筛选外 '+str(outside)+' 张' if outside else ''
+            limit = ' · 筛选外 '+str(outside)+' 张不办理' if outside else ''
             stores = {h.get('store') for h in checked} - {None, ''}
             summary = (f"已勾选 {len(checked)} 张" + (f" · {len(stores)} 家" if stores else '') + limit
                        + f" · 签发货值 {total_value(scoped_value(checked, 'signed'))}")
         elif self.head and self.next_applies(self.head) and page.view is None:
-            summary = '当前仓单 · ' + self.head['name'] + ' · ' + self.head['warehouse']
+            summary = '未勾选 · 继续当前仓单 ' + self.head['name'] + ' · ' + self.head['warehouse']
         elif page.fixed_scope is not None:
             summary = f'限定 {len(page.fixed_scope)} 张仓单 · 已勾选 0 张'
         else:
-            summary = '已勾选 0 张'
+            summary = '已勾选 0 张 · 点行查看，勾选办理'
         checked = page.action_heads()
         if page.checked:
-            summary += f' · 本次 {len(checked)} 张'
+            summary = f'本次 {len(checked)} 张 · '+summary
         self.operation_scope.update_text(summary)
         self.detail.setEnabled(page.table.isEnabled())
         ready = page.table.isEnabled() and (not page.checked or bool(checked))

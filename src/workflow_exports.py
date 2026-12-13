@@ -17,13 +17,15 @@ def _supply_section(overview, rows, ms):
         overview.row([name,*[ms[k]['pairs'][i]['rate'] for k in supply.MODES],wf.NAMES[num],wf.NAMES[den]],
                      formats={1:PERCENT,2:PERCENT,3:PERCENT})
     overview.band('仓库分配　按仓单逐商品核对')
-    overview.row(['指标','数量','商品款次','签发价货值','待核记录数','待核中缺价'],'header')
+    overview.row(['指标','数量','商品款次','签发价货值','分配待核款次','分配待核中缺价'],'header')
     for field, title in supply.FIELDS:
         values = [stats[k][field] for k in supply.MODES]
         overview.row([title,*[v if v is not None else '待核' if field not in supply.RATES else '—' for v in values],
                       stats['pending_lines'] if field=='pending' else None,
                       stats['missing_prices'] if field=='pending' else None],
                      formats={i:PERCENT for i in (1,2,3)} if field in supply.RATES else {})
+    overview.note(supply.scope_caption(stats))
+    overview.note('准入待核指门店准入或仓商品依据未齐。分配待核仅统计有正运营需求、尚无可信实配的款次，不按零分配处理。')
     overview.note('款次按仓单逐款计有无分配。数量与签发价货值逐款封顶后汇总，增配另列。覆盖率分母为全部有效运营需求，分配比率和满足率分母为已核需求。缺价显示待核，分母为零或不可比时比率留横线。')
 
 

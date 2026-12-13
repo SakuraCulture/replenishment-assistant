@@ -68,7 +68,7 @@ def _export_verified(path,report,target,level,orders,progress,cancel,check):
     tabs=[]
     if level=='detail':
         tabs=[('全量商品五段',EXPORT_DETAIL_HEADERS,list(export_detail_rows(included))),
-              ('资料待核',EXPORT_DETAIL_HEADERS,list(export_detail_rows(pending)))]
+              ('准入待核',EXPORT_DETAIL_HEADERS,list(export_detail_rows(pending)))]
     fd,tmp=tempfile.mkstemp(dir=target.parent,prefix='.analytics-',suffix='.xlsx');os.close(fd)
     try:
         with stream_book() as book:

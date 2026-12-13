@@ -15,7 +15,8 @@ def payment_numbers(document):
 
 def matches(record,terms,fields=('day','store','name','warehouse','number')):
     tracking=record.get('platform_tracking',{})
-    haystack=' '.join([*(str(record[k]) for k in fields),*tracking.get('jst_numbers',[]),*tracking.get('ax_numbers',[])]).lower()
+    haystack=' '.join([*(str(record[k]) for k in fields),*tracking.get('jst_numbers',[]),
+                       *tracking.get('ax_numbers',[]),*tracking.get('ax_history',[])]).lower()
     return all(term in haystack for term in terms)
 
 
@@ -52,7 +53,14 @@ def attach(path,db,records,cancel=None):
         if number in registered:tracking.update(jst_numbers=[str(registered[number])],jst_source='本机登记')
         elif tracking['jst_numbers']:tracking['jst_source']='聚水潭原生付款表'
         else:tracking['jst_source']='未提供'
-        purchases=links.get(number,[])
+        # A superseded PO remains searchable. It must not describe the next
+        # receipt or give a valid successor the old PO's void status.
+        all_purchases=links.get(number,[])
+        retired=[p for p in all_purchases if p['state']=='SUPERSEDED' and p['number']]
+        purchases=[p for p in all_purchases if p['state']!='SUPERSEDED']
+        tracking['ax_history']=list(dict.fromkeys(p['number'] for p in retired))
+        tracking['void_numbers']=[p['number'] for p in purchases if p['number'] and
+            (p['status']=='已作废' or p['receipt_state'] in ('VOIDED','VOIDED_REVIEW'))]
         tracking['ax_numbers']=list(dict.fromkeys(p['number'] for p in purchases if p['number']))
         retained=head.get('retained_receipt')
         if retained and retained['number'] not in tracking['ax_numbers']:
@@ -62,6 +70,7 @@ def attach(path,db,records,cancel=None):
         tracking['linked_purchase']=bool(linked)
         tracking['purchase_unavailable']=purchase_unavailable
         statuses=[];notes=list(local_errors)
+        notes.extend('历史采购 '+p['number']+' · '+p['status']+' · 已由新任务接续' for p in retired)
         receipt_observed_at = None
         for p in purchases:
             if not p['number']:continue
@@ -69,8 +78,9 @@ def attach(path,db,records,cancel=None):
             observed_at = p.get('observed_at')
             if p['number'] == linked and receipt_observed_at is None and observed_at:
                 receipt_observed_at = observed_at
-            if status=='已作废' or p['receipt_state']=='VOIDED':statuses.append('已作废')
-            elif p['receipt_state'] in ('NEEDS_REVIEW','VOIDED_REVIEW'):statuses.append('实收待核')
+            if p['receipt_state']=='VOIDED_REVIEW':statuses.append('作废后实收待核')
+            elif status=='已作废' or p['receipt_state']=='VOIDED':statuses.append('已作废')
+            elif p['receipt_state']=='NEEDS_REVIEW':statuses.append('实收待核')
             elif p['state']!='BOUND' or p['number']!=linked:statuses.append('关联待核')
             elif status=='已完成':statuses.append('已完成待同步')
             elif status == '部分入库':statuses.append('部分入库')
@@ -91,7 +101,7 @@ def attach(path,db,records,cancel=None):
         else:state='收货记录待核' if local_errors else '未记录收货'
         tracking['receipt_status']=state
         tracking['receipt_partial'] = '部分入库' in statuses
-        tracking['receipt_needs_review'] = (bool(retained) or '实收待核' in statuses or
+        tracking['receipt_needs_review'] = (bool(retained) or '实收待核' in statuses or '作废后实收待核' in statuses or
                                            tracking['receipt_saved'] and not head['health'].get('receipt'))
         tracking['receipt_observed_at'] = receipt_observed_at
         tracking['detail']='\n'.join(dict.fromkeys(notes))

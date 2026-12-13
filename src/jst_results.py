@@ -254,7 +254,7 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
             if item['gid']:
                 from daily_order_rounds import hold, hold_note
                 if protected:=hold(db,item['gid']):
-                    item.update(state='stale', hold_since=protected['hold_since'],
+                    item.update(state='stale', hold_since=protected['hold_since'],held_quantity=protected['summary']['quantity'],
                                 hold_token=protected.get('hold_token',protected['hold_since']),
                                 reason=hold_note(protected)+' '+(item.get('replacement_blocker') or ''))
             records.append(item);progress(RowProgress('汇总门店结果',n+1,len(heads)))

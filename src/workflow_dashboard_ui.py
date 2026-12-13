@@ -71,7 +71,8 @@ class Dashboard(QWidget):
         self.note=label('先查询订单；缺失周期断线，未导入不算0。','muted');self.note.setWordWrap(True);self.note.setMaximumHeight(46);v.addWidget(self.note)
         self.supply=label('','muted')
         self.supply.setWordWrap(True)
-        self.supply.setToolTip('同一仓单逐商品取较小值，超量不抵缺口。仅在已核定范围计算满足率。款次以该款有无分配计，部分满足看数量。缺价或分母为零的比率显示横线。')
+        self.supply.setToolTip('准入待核指门店准入或仓商品依据未齐。分配待核只计有正需求但实配未核的款次，不视为零分配。'
+                               '同一仓单逐商品取较小值，超量不抵缺口。仅在已核定范围计算满足率。缺价或分母为零的比率显示横线。')
         v.addWidget(self.supply)
         self.nodes=QTableWidget(1,7);self.nodes.setHorizontalHeaderLabels([wf.NAMES[s] for s in wf.STAGES])
         self.nodes.horizontalHeader().setStretchLastSection(True);self.nodes.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)

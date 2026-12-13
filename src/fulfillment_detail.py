@@ -38,7 +38,25 @@ def receipt_comparison(head):
     if numbers is None or not facts(head, 'receipt').get('purchase'):
         return None, None
     purchased, arrived = numbers
-    return max(purchased - arrived, 0), arrived / purchased if purchased else None
+    breakdown=facts(head,'receipt').get('receipt_breakdown') or {}
+    short=finite_number(breakdown.get('short')) if not breakdown.get('pending') else None
+    return short, arrived / purchased if purchased else None
+
+
+def receipt_explanation(head):
+    record=facts(head,'receipt')
+    data=record.get('receipt_breakdown')
+    if not data:
+        return ''
+    parts=['对照采购' if record.get('purchase') else '对照付款']
+    for key,title in (('short','少收'),('extra','多收')):
+        if data[key+'_lines']:
+            parts.append(f"{title} {data[key+'_lines']} 款 {value(data[key])} 件")
+    if data['pending']:
+        parts.append(f"{data['pending']} 款数量待核")
+    if len(parts)==1:
+        parts.append('逐款数量相符')
+    return ' · '.join(parts)
 
 
 def current_value(head):
@@ -77,6 +95,8 @@ def node_state(head, key):
             return '原实收已归档'
     if key == 'purchase':
         if head.get('purchase_history'):
+            if head['purchase_history'].get('voided'):
+                return '已作废，收货待核' if tracking.get('receipt_needs_review') else '原采购已作废'
             return '原采购待核'
         return '已关联原采购' if tracking.get('linked_purchase') else '受理待核' if tracking.get('await_binding') else '待关联' if tracking.get('ax_numbers') else '未记录'
     if key == 'receipt' and tracking.get('receipt_needs_review'):
@@ -148,7 +168,7 @@ class OrderDetails(QWidget):
         form, self.values = form_fields((
             '正式签发货值', '回传货值', '运营货值', '回传差额', '运营修正差额',
             '留存分配货值', '聚水潭原单金额', '实付金额', '付款状态', '采购状态',
-            '采购数量', '实收数量', '平台实收入库额', '尚未收齐数量', '实收数量率', '最近同步记录',
+            '采购数量', '实收数量', '平台实收入库额', '逐款少收数量', '实收总量比', '最近同步记录',
         ))
         overview.addLayout(form)
         self.todo = plain('当前待处理', 'consoleRowTitle')
@@ -239,14 +259,18 @@ class OrderDetails(QWidget):
             gap, rate = receipt_comparison(head)
             values = {'采购数量': value(facts(head, 'purchase').get('quantity')),
                       '实收数量': value(facts(head, 'receipt').get('quantity')),
-                      '平台实收入库额': money('receipt'), '尚未收齐数量': value(gap),
-                      '实收数量率': f'{rate:.1%}' if rate is not None else '—',
+                      '平台实收入库额': money('receipt'), '逐款少收数量': value(gap),
+                      '实收总量比': f'{rate:.1%}' if rate is not None else '—',
                       '最近同步记录': stamp(tracking.get('receipt_observed_at'))}
         for name, (caption, result) in self.values.items():
             caption.setVisible(name in values)
             result.setVisible(name in values)
             result.setText(values.get(name, ''))
         reason = head.get('note') or tracking.get('detail') or ''
+        comparison = receipt_explanation(head)
+        if comparison:
+            reason = comparison+('\n'+reason if reason else '')
+        self.todo.setText('实收核对' if comparison and not head.get('next') else '当前待处理')
         self.todo.setVisible(bool(reason))
         self.reason.setText(reason)
         self.reason.setVisible(bool(reason))

@@ -6,6 +6,7 @@ import path from 'node:path';
 import {StateStore} from '../src/state.mjs';
 import {PurchaseCreates} from '../src/purchase-create-ledger.mjs';
 import {PurchaseReceipts} from '../src/purchase-receipt-ledger.mjs';
+import {receiptObservation} from '../src/purchase-receipts.mjs';
 import {MachinePurchaseCreate} from '../src/machine-purchase-create.mjs';
 import {validateRequest} from '../src/machine-protocol.mjs';
 import {IMPORT_CODE,orderKey} from '../src/purchase-create-contract.mjs';
@@ -76,6 +77,120 @@ test('explicit never-uploaded rebuild releases original reservation, unrelated o
   assert.throws(()=>f.ledger.accepted(receipt(p)),{code:'UNEXPECTED_IMPORT_RECEIPT'});
 });
 
+async function linkedFixture(t){
+  const f=await fixture(t),p=reserve(f);sent(f,p);let r=f.ledger.accepted(receipt(p));
+  r=f.ledger.update(p.id,r.sequence,'VERIFYING');
+  r=f.ledger.update(p.id,r.sequence,'BOUND',{binding:{orderId:'PO-OLD',status:'待提交'}});
+  const receipts=await PurchaseReceipts.open(f.state);
+  receipts.register(r,'2026-11-10');
+  return {f,p,receipts};
+}
+function observe(ledger,p,runId,status,qty='',amount='',detail=qty){
+  const main={status,skuCount:'1',quantity:'2',amount:'4',receivedSkuCount:qty==='1'?'1':'',receivedQuantity:qty,receivedAmount:amount};
+  const row={...p.rows[0],unit:'件',status,receivedQuantity:detail,receivedAmount:amount};
+  const o=receiptObservation(p,{orderId:'PO-OLD'},runId,[{source:'D16',rows:[main]},{source:'D17',rows:[row]}]);
+  ledger.begin(p.id);ledger.run(p.id,runId);
+  return ledger.finish(p.id,o,{file:runId+'.json',sha256:h});
+}
+test('partial receipt survives restart, a blank intermediate query and a blank void',async t=>{
+  const {f,p,receipts}=await linkedFixture(t);
+  const partial=observe(receipts,p,'r1','部分入库','1','2');
+  assert.equal(partial.summary.receivedQuantity,'1');
+  await f.reopen();
+  const ledger=await PurchaseReceipts.open(f.state);
+  observe(ledger,p,'r2','待提交','0','0');
+  const end=observe(ledger,p,'r3','已作废');
+  assert.throws(()=>rebuild(f,p),{code:'PURCHASE_ORIGINAL_UNRESOLVED'});
+  assert.equal(end.state,'VOIDED_REVIEW');
+  assert.equal(end.receivingEvidence.runId,'r1');
+  assert.equal(end.receivingEvidence.manifest.file,'r1.json');
+  assert.equal(end.receivingEvidence.receivedQuantity,'1');
+  assert.equal(end.summary.receivedQuantity,'');
+  assert.equal(f.ledger.get(p.id).state,'BOUND');
+  assert.equal(f.ledger.list().length,1);
+});
+test('detail-only receiving evidence or an earlier conflicted void cannot be cleared by a blank void',async t=>{
+  const {f,p,receipts}=await linkedFixture(t);
+  observe(receipts,p,'r1','待提交','','','1');
+  const end=observe(receipts,p,'r2','已作废');
+  assert.equal(end.state,'VOIDED_REVIEW');
+  assert.throws(()=>rebuild(f,p),{code:'PURCHASE_ORIGINAL_UNRESOLVED'});
+  assert.equal(observe(receipts,p,'r3','已作废').state,'VOIDED_REVIEW');
+});
+test('no receipt in prior pending query and independently verified clean void allow just one successor',async t=>{
+  const {f,p,receipts}=await linkedFixture(t);
+  observe(receipts,p,'r1','待提交','0','0');
+  const end=observe(receipts,p,'r2','已作废');
+  assert.equal(end.state,'VOIDED');
+  assert.equal(rebuild(f,p).record.previousOrderId,'PO-OLD');
+  assert.equal(rebuild(f,p).record.id,'new');
+  assert.equal(f.ledger.list().length,2);
+});
+
+async function oldSnapshots(t,mode){
+  const {f,p,receipts}=await linkedFixture(t);
+  const root=path.join(f.state.root,'receipt-observations');
+  await fs.mkdir(root,{recursive:true});
+  for(const [runId,status] of [['old-1','待提交'],['old-2','已作废']]){
+    const prior=runId==='old-1';
+    const main={status,skuCount:'1',quantity:'2',amount:'4',receivedQuantity:'',receivedAmount:''};
+    const row={...p.rows[0],status,unit:'件',receivedQuantity:mode==='detail'&&prior?'1':'',receivedAmount:''};
+    const o=receiptObservation(p,{orderId:'PO-OLD'},runId,[{source:'D16',rows:[main]},{source:'D17',rows:[row]}]);
+    const file=path.join(root,runId+(prior?'-status-v2':'')+'.json');
+    const bytes=Buffer.from(JSON.stringify(o));
+    if(!(mode==='missing'&&prior))await fs.writeFile(file,bytes);
+    receipts.begin(p.id);receipts.run(p.id,runId);
+    receipts.finish(p.id,o,{file,sha256:sha256(bytes)});
+  }
+  f.state.write(()=>{
+    const db=f.state.db;
+    const record=receipts.get(p.id);
+    delete record.receiptTrailVersion;
+    delete record.receivingEvidence;
+    record.state='VOIDED';Object.assign(record.summary,{disposition:'VOIDED',issues:[],issueCount:0});
+    db.prepare('UPDATE purchase_receipts SET payload=? WHERE id=?').run(JSON.stringify(record),p.id);
+    db.prepare("UPDATE purchase_receipt_events SET payload=json_set(payload,'$.state','VOIDED') WHERE id=? AND sequence=?").run(p.id,record.sequence);
+    if(mode==='gap')db.prepare('DELETE FROM purchase_receipt_events WHERE id=? AND sequence=2').run(p.id);
+  });
+  if(mode==='corrupt')await fs.appendFile(path.join(root,'old-2.json'),' ');
+  await f.reopen();
+  return {f,p};
+}
+for(const mode of ['detail','missing','gap','corrupt','clean']){
+  test('pre-trail receipt snapshots on upgrade: '+mode,async t=>{
+    const {f,p}=await oldSnapshots(t,mode);
+    if(mode==='clean')assert.equal(rebuild(f,p).record.previousOrderId,'PO-OLD');
+    else{
+      assert.throws(()=>rebuild(f,p),{code:'PURCHASE_ORIGINAL_UNRESOLVED'});
+      assert.equal(f.ledger.get(p.id).state,'BOUND');
+      assert.equal(f.ledger.list().length,1);
+    }
+  });
+}
+test('old binding already reported a partial arrival before the first receipt job',async t=>{
+  const f=await fixture(t),p=reserve(f);sent(f,p);
+  let r=f.ledger.accepted(receipt(p));
+  r=f.ledger.update(p.id,r.sequence,'VERIFYING');
+  r=f.ledger.update(p.id,r.sequence,'BOUND',{binding:{orderId:'PO-OLD',status:'部分入库'}});
+  const receipts=await PurchaseReceipts.open(f.state);
+  receipts.register(r,'2026-11-10');
+  assert.equal(observe(receipts,p,'r-void','已作废').state,'VOIDED_REVIEW');
+  assert.throws(()=>rebuild(f,p),{code:'PURCHASE_ORIGINAL_UNRESOLVED'});
+});
+test('only the old task receives a late contradictory receipt, successor cannot send',async t=>{
+  const {f,p,receipts}=await linkedFixture(t);
+  observe(receipts,p,'r-void','已作废');
+  const next=rebuild(f,p).record;
+  const late={...receipt(p),taskId:receipt(p).taskId.replace('7114','7115')};
+  const old=f.ledger.accepted(late);
+  assert.deepEqual(old.additionalTaskIds,[late.taskId]);
+  assert.equal(f.ledger.accepted(late).sequence,old.sequence);
+  let r=f.ledger.update(next.id,next.sequence,'PREPARING');
+  r=f.ledger.update(next.id,r.sequence,'READY');
+  assert.throws(()=>f.ledger.update(r.id,r.sequence,'SUBMITTING',{uploadAttempted:true}),{code:'PURCHASE_ORIGINAL_UNRESOLVED'});
+  assert.equal(f.ledger.get(next.id).uploadAttempted,false);
+  assert.equal(f.ledger.get(next.id).receipt,null);
+});
 test('only the exact voided purchase with no receiving conflict can be rebuilt',async t=>{
   const f=await fixture(t),p=reserve(f);sent(f,p);let r=f.ledger.accepted(receipt(p));
   r=f.ledger.update(p.id,r.sequence,'VERIFYING');r=f.ledger.update(p.id,r.sequence,'BOUND',{binding:{orderId:'PO-OLD',status:'待提交'}});

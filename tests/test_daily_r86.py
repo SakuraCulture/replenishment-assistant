@@ -1,0 +1,158 @@
+"""Regressions for re-opening the same warehouse order after a platform cancellation."""
+from contextlib import closing
+from decimal import Decimal
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import aoxiang_rebuild_guard as guard
+from aoxiang_receipt_scope import saved_observations
+from daily_batch import project_purchase_progress
+from fulfillment_data import document_facts, fulfillment_summary
+from fulfillment_detail import receipt_comparison, receipt_explanation
+import order_tracking_refs as tracking
+import supply_statistics as supply
+
+
+class Receipts(unittest.TestCase):
+    def order(self, quantities, *, native=True):
+        raw=[{'sku':key, 'base_quantity':q, 'amount':q,
+              'adapter':'aoxiang_actual_receipt' if native else 'manual',
+              'aoxiang_receipt':{'order_id':'PO-1'}} for key,q in quantities.items()]
+        basis=dict(ready=True,stage='payment',products={'A':{'quantity':'10'},'B':{'quantity':'10'}})
+        receipt=document_facts(dict(version=1,payload=dict(rows=raw,raw_rows=raw,basis=basis,schema=2)),'receipt',None)
+        return dict(status='已结束',store='T',health={'receipt':True},present={'receipt':True},next=None,
+                    fulfilment_facts={'receipt':receipt,'purchase':receipt.get('purchase')})
+
+    def test_equal_totals_do_not_hide_opposite_differences(self):
+        row=self.order(dict(A=8,B=12))
+        self.assertEqual(receipt_comparison(row),(2,1))
+        self.assertEqual(receipt_explanation(row),'对照采购 · 少收 1 款 2 件 · 多收 1 款 2 件')
+        stats=fulfillment_summary([row,self.order(dict(A=11,B=11))],'receipt')
+        self.assertEqual(stats['receipt_short'],'2')
+        self.assertEqual(stats['counts']['changes'],2)
+        self.assertEqual(stats['counts']['done'],2)
+
+    def test_partial_unknowns_are_not_zero(self):
+        for raw in (dict(A=10),dict(A=10,B=''),dict(A=10,B=None),dict(A=10,B='NaN')):
+            order=self.order(raw)
+            self.assertEqual(receipt_comparison(order),(None,None))
+            self.assertEqual(receipt_explanation(order),'对照采购 · 1 款数量待核')
+            self.assertIsNone(fulfillment_summary([order],'receipt')['receipt_short'])
+        confirmed=self.order(dict(A=0,B=10))
+        self.assertEqual(receipt_comparison(confirmed),(10,Decimal('.5')))
+        self.assertEqual(receipt_explanation(self.order(dict(A=10,B=10))),'对照采购 · 逐款数量相符')
+
+    def test_manual_payment_does_not_imply_a_po(self):
+        order=self.order(dict(A=8,B=12),native=False)
+        self.assertEqual(receipt_comparison(order),(None,None))
+        self.assertIn('对照付款',receipt_explanation(order))
+
+    def test_superseded_po_is_searchable_but_not_current(self):
+        old=dict(number='PO-OLD',status='已作废',state='SUPERSEDED',receipt_state='VOIDED',
+                 payment_version=1,payment_digest='P')
+        new=dict(old,number='PO-NEW',status='待提交',state='BOUND',receipt_state='IDLE')
+        row=dict(number='BH',name='测试',day='2026-12-13',store='T',warehouse='河北仓',health={},
+                 platform_tracking=dict(payment_basis=(1,'P'),jst_numbers=[],receipt_saved=False))
+        with patch.object(tracking,'registrations',return_value={}), patch.object(
+                tracking,'read_purchases',return_value=({'BH':[old,new]},False)):
+            tracking.attach(None,None,[row])
+        t=row['platform_tracking']
+        self.assertEqual(t['ax_numbers'],['PO-NEW'])
+        self.assertTrue(tracking.matches(row,['po-old']))
+        self.assertNotIn('作废',t['receipt_status'])
+        self.assertIn('PO-OLD',t['detail'])
+
+    def test_old_payment_requires_review_before_receipt_even_with_current_po(self):
+        row=dict(warehouse='山东仓',health={'payment':True},present={'payment':True},next='receipt',
+                 platform_tracking={'linked_purchase':True},cancelled_payment_hold='付款重核')
+        project_purchase_progress(None,[row],None)
+        self.assertEqual(row['next'],'payment')
+        self.assertIn('保留已关联',row['note'])
+        row['present']['receipt']=True
+        row['next']=None
+        project_purchase_progress(None,[row],None)
+        self.assertIsNone(row['next'])
+
+
+class OlderReceipts(unittest.TestCase):
+    def setUp(self):
+        temporary=tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root=Path(temporary.name)
+        self.folder=self.root/'aoxiang'
+        self.component=self.folder/'component-state/state.sqlite'
+        self.files=self.component.parent/'receipt-observations'
+        self.files.mkdir(parents=True)
+        self.path=self.root/'workbench.sqlite3'
+        self.head=dict(oid='oid',number='BH',store='T',warehouse='河北仓')
+        bound={'orderId':'PO-1','status':'待提交'}
+        ident={'accountId':'A','merchantCode':'M'}
+        original={'id':'p','intent':{'basis':self.head,'supplierCode':'S','identity':ident},
+                  'state':'BOUND','binding':bound,'receipt':{'taskId':'task-01'},'uploadAttempted':True}
+        for i,status in enumerate(('待提交','已作废'),1):
+            self.save_snapshot(i,status,'0')
+        scope=dict(orderId='PO-1',store='T',supplier='S',identity=ident)
+        obs=dict(id='p',basis=self.head,scope=scope,state='VOIDED',terminal=True,terminalKind='VOIDED',
+                 sequence=4,finalSync='NOT_DUE',summary={'status':'已作废','issueCount':0})
+        with closing(sqlite3.connect(self.component)) as db,db:
+            db.executescript('CREATE TABLE purchase_creates(id TEXT PRIMARY KEY,payload TEXT);'
+                             'CREATE TABLE purchase_receipts(id TEXT PRIMARY KEY,payload TEXT);'
+                             'CREATE TABLE purchase_receipt_events(id TEXT,sequence INTEGER,payload TEXT)')
+            db.execute('INSERT INTO purchase_creates VALUES(?,?)',('p',json.dumps(original)))
+            db.execute('INSERT INTO purchase_receipts VALUES(?,?)',('p',json.dumps(obs)))
+            for i in (1,2):
+                for n,kind in enumerate(('RUN_ATTACHED','SNAPSHOT_SAVED'),2*i-1):
+                    db.execute('INSERT INTO purchase_receipt_events VALUES(?,?,?)',
+                               ('p',n,json.dumps(dict(kind=kind,runId=str(i),state='VOIDED' if n==4 else 'IDLE'))))
+
+    def save_snapshot(self,i,status,qty,order='PO-1'):
+        o=dict(orderId=order,purchaseId='p',runId=str(i),main=dict(status=status),
+               rows=[dict(sku='A',status=status,receivedQuantity=qty)])
+        (self.files/(str(i)+'.json')).write_text(json.dumps(o),encoding='utf-8')
+
+    def blocked(self):
+        with self.assertRaisesRegex(ValueError,'入库'):
+            guard.jst_redo_note(self.path,self.head)
+        with self.assertRaisesRegex(ValueError,'PO-1'):
+            guard.require_rebuildable(self.folder,None,{'p'},{('oid','河北仓')})
+        self.assertEqual(guard.jst_redo_note(self.path,dict(self.head,warehouse='山东仓')),'')
+        self.assertTrue(saved_observations(self.folder,['p'])['p']['hasReceivingEvidence'])
+
+    def test_exact_clean_legacy_void_is_still_reusable(self):
+        guard.require_rebuildable(self.folder,None,{'p'},{('oid','河北仓')})
+        self.assertIn('已核实作废',guard.jst_redo_note(self.path,self.head))
+
+    def test_child_only_proof_or_prior_partial_wins_over_blank_void(self):
+        self.save_snapshot(1,'待提交','1')
+        self.blocked()
+        self.save_snapshot(1,'部分入库','')
+        self.blocked()
+
+    def test_foreign_incomplete_missing_or_damaged_proof_stays_held(self):
+        self.save_snapshot(1,'待提交','0','PO-2')
+        self.blocked()
+        (self.files/'1.json').unlink()
+        self.blocked()
+        self.save_snapshot(1,'待提交','0')
+        with closing(sqlite3.connect(self.component)) as db,db:
+            db.execute('DELETE FROM purchase_receipt_events WHERE sequence=2')
+        self.blocked()
+
+
+class Coverage(unittest.TestCase):
+    def test_admission_pending_excluded_and_allocation_unknown_are_distinct(self):
+        def row(scope='纳入',d=100,a=None):
+            return dict(scope=scope,valid=dict(operations=d is not None,allocation=a is not None),
+                        quantities=dict(operations=d,allocation=a),price=1)
+        stats=supply.summary([row(a=0),row('排除'),row('待核'),row(d=None),row(d=200,a=160),row()])
+        self.assertEqual((stats['admission_pending'],stats['excluded'],stats['no_demand_basis'],stats['pending_lines']),(1,1,1,1))
+        self.assertEqual(stats['quantity']['demand'],400)
+        self.assertEqual(stats['quantity']['known'],300)
+        self.assertEqual(stats['quantity']['met'],160)
+        self.assertEqual(stats['quantity']['gap'],140)
+        self.assertIn('准入待核 1 款次',supply.caption(stats,'quantity'))
+        self.assertIn('分配待核 1 款次',supply.caption(stats,'quantity'))
