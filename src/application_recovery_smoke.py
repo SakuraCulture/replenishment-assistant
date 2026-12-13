@@ -86,7 +86,8 @@ def start_smoke(app, win, args):
         raise ValueError('进程恢复验收必须使用独立资料目录')
     mode = marker['mode']
     pending = mode == 'receipt-pending'
-    precommit = mode == 'before-commit'
+    locked = mode == 'wait-before-commit'
+    precommit = locked or mode == 'before-commit'
     session = current().process_recovery
     manager = win.scheduled
     win.jst_generator.timer.stop()
@@ -195,7 +196,22 @@ def start_smoke(app, win, args):
                                   (run['id'],)).fetchone()[0]==1
             assert (manager.repo.value(run['id'], 'result:B') is None) == pending
             actions = read_json(out / 'platform-actions.json')
-            assert actions.count('reserve') == 1 and actions.count('configuration') == 1
+            assert actions.count('reserve') == 1
+            # A requeued run with no external ID must pass both the scheduler's
+            # saved-binding check and the new collection's configuration check.
+            # Neither is a reservation. After acceptance neither may repeat.
+            if (out/'write-wait.json').is_file() and not read_json(out/'write-wait.json')['external']:
+                assert actions[:3]==['configuration','configuration','reserve']
+                assert actions.count('configuration')==2
+            else:
+                assert actions.count('configuration')==1
+            report['configuration_reads']=actions.count('configuration')
+            if locked:
+                delay=read_json(out/'write-wait.json')
+                assert delay['id']==run['id'] and delay['state']=='WAITING' and delay['wait_code']=='WAIT_WRITE_LOCK'
+                assert delay['epoch']<prior['epoch']<run['epoch'] and not delay['external']
+                assert delay['next_check'][11:19] in delay['message'] and '自动复查' in delay['message']
+                report.update(write_wait=delay,precommit_epoch=prior['epoch'],recovered_epoch=run['epoch'])
             if pending:
                 assert actions.count('status') > prior['status_count']
                 assert actions.count('collection.continue') == 1
@@ -244,7 +260,24 @@ def start_smoke(app, win, args):
             if precommit:
                 original_db=manager.repo.db
                 writing=threading.local()
+                contention=threading.Event()
                 def mark_first_result(rid,name,value,epoch,**options):
+                    if locked and rid==run['id'] and name=='basis' and not contention.is_set():
+                        import sqlite3
+                        from contextlib import closing
+                        from sqlite_write import CommitBusy
+                        # Force an actual rollback-journal reader across this
+                        # transaction. Let the normal scheduler do all retries.
+                        contention.set()
+                        with closing(sqlite3.connect(manager.repo.path)) as reader:
+                            reader.execute('BEGIN')
+                            assert reader.execute('SELECT state FROM scheduled_runs WHERE id=?',(rid,)).fetchone()==('RUNNING',)
+                            try:save(rid,name,value,epoch,**options)
+                            except CommitBusy:
+                                assert not reader.execute("SELECT 1 FROM scheduled_values WHERE run_id=? AND name='basis'",(rid,)).fetchone()
+                                atomic_json(out/'busy-rollback.json',{'run_id':rid,'epoch':epoch,'committed':False})
+                                raise
+                            raise AssertionError('合成读锁未阻断本次提交')
                     writing.business_result=value if rid==run['id'] and name=='result:A' else None
                     try:return save(rid,name,value,epoch,**options)
                     finally:writing.business_result=None
@@ -257,7 +290,7 @@ def start_smoke(app, win, args):
                             rid=run['id'];original=manager.repo._get(db,rid)
                             assert db.in_transaction and db.execute(
                                 "SELECT count(*) FROM scheduled_values WHERE run_id=? AND name='result:A'",(rid,)).fetchone()[0]==1
-                            atomic_json(out/'checkpoint.json',{'run_id':rid,'command_id':original['external']['ax'],
+                            atomic_json(out/'checkpoint.json',{'run_id':rid,'epoch':original['epoch'],'command_id':original['external']['ax'],
                                         'result_a':signature([value['rows'],value['summary']['amount']]),'pid':os.getpid(),'workers':active_workers(),
                                         'status_count':read_json(out/'platform-actions.json').count('status'),'phase':'BEFORE_COMMIT'})
                             _interrupt_current_fixture()
@@ -267,9 +300,17 @@ def start_smoke(app, win, args):
             manager.start(run)
             def unexpected_finish():
                 if manager.worker is None and not (out / 'checkpoint.json').exists():
-                    finish(f"原运行未达到模拟崩溃断点：{manager.repo.get(run['id'])['message']}")
-                else:
-                    QTimer.singleShot(250,unexpected_finish)
+                    current_run=manager.repo.get(run['id'])
+                    if current_run['state']=='WAITING' and current_run.get('wait_code')=='WAIT_WRITE_LOCK':
+                        # A persisted retry is not a worker failure. It may
+                        # continue only via the regular timer on this run ID.
+                        if not (out/'write-wait.json').exists():
+                            atomic_json(out/'write-wait.json',{k:current_run[k] for k in
+                                ('id','epoch','state','wait_code','automatic_retry','updated','next_check','message','external')})
+                    else:
+                        finish(f"原运行未达到模拟崩溃断点：{current_run['message']}")
+                        return
+                QTimer.singleShot(250,unexpected_finish)
             QTimer.singleShot(250,unexpected_finish)
         except Exception:
             finish(traceback.format_exc())
@@ -288,7 +329,7 @@ def start_smoke(app, win, args):
             action.trigger()
             assert not session.enabled()
             _interrupt_current_fixture()
-        elif mode in ('scheduled', 'receipt-pending', 'before-commit'):
+        elif mode in ('scheduled', 'receipt-pending', 'before-commit','wait-before-commit'):
             first_run()
 
     timer = QTimer(win)

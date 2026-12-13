@@ -17,6 +17,27 @@ import order_tracking_refs as tracking
 import supply_statistics as supply
 
 
+class RetryMessage(unittest.TestCase):
+    def test_persisted_write_retry_has_the_same_deadline_as_the_operator_sees(self):
+        from datetime import datetime
+        from unittest.mock import Mock
+        from scheduled_execution import Runner
+        repo=Mock()
+        repo.get.return_value={'automatic_retry':1}
+        repo.clock.return_value=datetime.fromisoformat('2026-12-13T23:59:57+08:00')
+        worker=Runner(repo,None,'.')
+        worker.rid,worker.epoch='original',4
+        worker.defer('请稍后重试',code='WAIT_WRITE_LOCK')
+        repo.change.assert_called_once()
+        args,fields=repo.change.call_args
+        self.assertEqual((args,fields['epoch'],fields['state'],fields['automatic_retry']),(('original',),4,'WAITING',2))
+        self.assertEqual(fields['next_check'],'2026-12-14T00:00:07+08:00')
+        self.assertIn('12-14 00:00:07 起自动复查',fields['message'])
+        self.assertNotIn('请稍后重试',fields['message'])
+        worker.defer('继续核对原受理任务',code='TASK_PENDING')
+        self.assertEqual(repo.change.call_args.kwargs['message'],'继续核对原受理任务')
+
+
 class Receipts(unittest.TestCase):
     def test_differences_keep_distinct_skus_and_unknown_quantities(self):
         from fulfillment_data import receipt_breakdown

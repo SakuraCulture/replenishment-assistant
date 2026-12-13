@@ -10,7 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = {'normal-close': 'CLOSED', 'scheduled': 'CLOSED', 'before-commit': 'CLOSED', 'receipt-pending': 'CLOSED',
-         'disabled': 'DISABLED', 'crash-loop': 'LIMIT_REACHED',
+         'wait-before-commit': 'CLOSED', 'disabled': 'DISABLED', 'crash-loop': 'LIMIT_REACHED',
          'stockout-queued': 'CLOSED','stockout-claimed': 'CLOSED'}
 
 
@@ -93,6 +93,12 @@ def verify(mode, out, command):
                 assert report['production_platform_submissions']==0 and report['original_run_id']
             else:
                 assert report['completed'] == [1, 1 if mode == 'receipt-pending' else 2] and report['reserve_calls'] == 1
+                if mode=='wait-before-commit':
+                    rollback=read(out/'busy-rollback.json')
+                    wait=report['write_wait']
+                    assert rollback['run_id']==wait['id']==report['run_id'] and not rollback['committed']
+                    assert report['uncommitted_result_absent_on_restart'] and wait['automatic_retry']>=1
+                    assert rollback['epoch']<report['precommit_epoch']<report['recovered_epoch']
         result['desktop'] = report
     return result
 

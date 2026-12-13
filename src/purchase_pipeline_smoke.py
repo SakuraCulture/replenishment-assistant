@@ -84,7 +84,15 @@ def start_smoke(app,win,args):
                 if busy_checks:
                     return original_recover(*args, **kwargs)
                 with closing(sqlite3.connect(manager.store.path, timeout=2)) as other:
+                    # A reserved writer permits reads. There is nothing running
+                    # to recover, so this lookup must not request a write lock.
                     other.execute('BEGIN IMMEDIATE')
+                    assert not other.execute("SELECT 1 FROM ax_workflows WHERE state='RUNNING'").fetchone()
+                    original_recover(*args, **kwargs)
+                    other.rollback()
+                    report['reserved_read_passed'] = True
+                    # Also exercise a real read conflict on the same preview.
+                    other.execute('BEGIN EXCLUSIVE')
                     try:
                         return original_recover(*args, **kwargs)
                     except sqlite3.OperationalError as exc:
@@ -102,7 +110,7 @@ def start_smoke(app,win,args):
                     assert new_id != job['id']
                     manager.timer.start()
                     wait(lambda: manager.busy and not manager.queue_reader)
-                    assert busy_checks and busy_checks[0]['code'] in ('SQLITE_BUSY', 'SQLITE_LOCKED')
+                    assert report['reserved_read_passed'] and busy_checks and busy_checks[0]['code'] in ('SQLITE_BUSY', 'SQLITE_LOCKED')
                     assert manager.store.get(new_id)['state'] == 'QUEUED'
                     assert not any(k in calls for k in ('purchase.rebuild','purchase.start','purchase.submit'))
                     report['busy_recovery'] = {'task': new_id, 'attempts': busy_checks,

@@ -219,8 +219,13 @@ class Runner:
         if run.get('control'):
             raise Cancelled('已请求安全暂停')
         attempts=run.get('automatic_retry',0)
+        now=self.repo.clock()
+        next_check=retry_at(now,attempts)
+        if code=='WAIT_WRITE_LOCK':
+            at=next_check[11:19] if next_check[:10]==now.date().isoformat() else next_check[5:19].replace('T',' ')
+            reason=f'本地资料正被占用。已保留原任务，{at} 起自动复查，无需手动重试。'
         self.update('等待条件恢复',str(reason),state='WAITING',wait_code=code,
-                    next_check=retry_at(self.repo.clock(),attempts),automatic_retry=attempts+1)
+                    next_check=next_check,automatic_retry=attempts+1)
 
     def defaults(self,warehouses,day):
         from warehouse_catalog import Repository
