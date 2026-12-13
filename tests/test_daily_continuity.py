@@ -35,6 +35,41 @@ class PaymentHandoff(unittest.TestCase):
     def confirm(self):
         return lifecycle.commit(self.path, dict(self.plan, continue_purchase=True))
 
+    def payment_view(self, plan, overview):
+        import os
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        from jst_fulfillment_ui import make_review
+        self.app = QApplication.instance() or QApplication([])
+        dialog = make_review(None,plan,overview)
+        self.addCleanup(dialog.close)
+        return dialog
+
+    def test_payment_difference_first_with_freight_and_explicit_decision(self):
+        plan, overview = service.prepare_review(self.path,self.source.keys)
+        d = self.payment_view(plan,overview)
+        self.assertIn('平台应付 ¥35.00',d.payment_total.text())
+        self.assertIn('运费 ¥2.00',d.payment_total.text())
+        self.assertFalse(d.complete.isChecked())
+        self.assertFalse(d.save.isEnabled())
+        self.assertEqual(d.model.rows[0][3:10],['40','12','-28','33.00','-47.00','0001','80.00'])
+        d.category.setCurrentText('实配与付款差异')
+        self.assertEqual(d.model.rowCount(),1)
+        d.search.setText('abc-none')
+        self.assertEqual(d.model.rowCount(),0)
+        self.assertIn('本批全部 1 份',d.view_scope.text())
+        self.assertEqual(plan,self.plan)
+
+    def test_manual_binding_never_hides_unmatched_allocation(self):
+        plan, overview = service.prepare_review(self.path,self.source.keys)
+        overview[0]['allocated_lines'] = [['OLD','12','2.75']]
+        d = self.payment_view(plan,overview)
+        d.category.setCurrentText('实配与付款差异')
+        self.assertEqual({r[8] for r in d.model.rows},{'0001','OLD'})
+        self.assertTrue(all(r[5]=='待核' and r[7]=='待核' for r in d.model.rows))
+        self.assertEqual(len(plan['plans'][0]['differences']),1)
+        self.assertFalse(d.save.isEnabled())
+
     def test_durable_same_version_and_exact_online(self):
         saved = self.confirm()
         heads = scope.payment_heads(saved)

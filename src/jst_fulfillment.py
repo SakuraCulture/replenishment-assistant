@@ -276,6 +276,8 @@ def prepare_review(path, keys, progress=lambda _: None, cancel=None):
         files.extend(result['files'])
         guards.append({'online': online, 'digest': state['digest']})
         overview.append({'head': head, 'internal': order['internal'], 'ordered': order['payload']['stats']['quantity'],
+                         'shop': (order['payload'].get('shop') or {}).get('name'),
+                         'allocated_lines': order['payload']['lines'] if is_native else (),
                          'allocated_amount': order['payload']['stats']['amount'],
                          'quantity': payload['quantity'], 'amount': payload['amount'], 'rows': payload['rows'],
                          'source': title, 'native_order': is_native, 'totals': payload.get('totals'),

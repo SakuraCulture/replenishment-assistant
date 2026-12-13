@@ -364,6 +364,13 @@ class Walk:
             self.shot(self.win,'跨页勾选')
         self.next_action('实付核对','核对本批实付',240)
         d = self.wait(lambda:self.view(Review),'显示实付明细',180)
+        lines = d.model.rows
+        self.mark('实配与平台逐款核对，仓缺未算作付款差额',
+                  len(lines)==count and not d.payment_differences and not d.complete.isChecked()
+                  and not d.save.isEnabled() and all(row[3]==row[4] and row[5]=='0'
+                  and row[6]==row[9] and row[7]=='0.00' for row in lines),
+                  orders=count, shown=len(lines), totals=d.payment_total.text(),
+                  example=lines[0][:10] if lines else [], columns=d.model.headers)
         if self.scenario=='parallel' and self.ax.delayed.is_set():
             self.mark('前批仍在核对，后批已进入实付审核',not self.ax.proceed.is_set() and bool(self.manager.worker))
             d.search.setFocus()
