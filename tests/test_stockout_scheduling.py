@@ -29,8 +29,11 @@ class PriorityTests(unittest.TestCase):
             entry=SimpleNamespace(host=SimpleNamespace(jst_generator=generator));seen=[]
             def preview(*a,**k):
                 seen.append(Entry.busy(entry));return {'original':'batch'}
-            with patch.object(jst_batches,'preview_existing',preview),patch.object(jst_batches,'execute',return_value={'batch_id':'batch'}):
+            with patch.object(jst_batches,'preview_existing',preview),patch.object(
+                    jst_batches,'_execute_claimed',return_value={'batch_id':'batch'}) as dispatch:
                 result=Generator.drain(generator,path,Path(temp),lambda _:None,None)
+            dispatch.assert_called_once()
+            self.assertTrue(dispatch.call_args.kwargs['background'])
             self.assertEqual(seen,[True]);self.assertEqual(result,[{'batch_id':'batch'}])
 
     def test_other_business_workers_still_take_priority(self):

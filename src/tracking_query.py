@@ -88,16 +88,24 @@ class Query:
                     self.projection = (scope, version, projection)
         checkpoint(cancel)
         chosen = request.get('_fulfillment_chosen')
+        if chosen:
+            from order_keys import warehouse_revision
+            keys = {warehouse_revision(h) for h in chosen}
+            # Match against the full projection, including selections beyond
+            # the currently rendered page. Never select an additional order.
+            source = self.result[2] if metrics['reused'] else matched
+            result = {**result, 'selected_rows': [
+                h for h in source['records'] if warehouse_revision(h) in keys]}
         if chosen and not metrics['reused']:
             from contextlib import closing
-            from order_keys import warehouse_revision, validate_demand_basis
-            from warehouse_execution import validate
+            from order_keys import validate_demand_basis
+            from warehouse_execution import validate_visibility
             invalid = []
             with closing(wr.read_connection(self.path)) as db:
                 for head in chosen:
                     checkpoint(cancel)
                     try:
-                        validate(db, head)
+                        validate_visibility(db, head)
                         validate_demand_basis(db, head)
                     except ValueError:
                         invalid.append(warehouse_revision(head))

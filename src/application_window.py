@@ -843,6 +843,12 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
     def delivery_done(self,receipt,*,inline=False):
         self.tracking_stale=True
         self.production.record_signatures(receipt.get('orders', ()))
+        if self.scheduled_source_run and receipt.get('orders') and hasattr(self, 'scheduled'):
+            try:
+                self.scheduled.mark_signed()
+            except Exception:
+                import logging
+                logging.exception('签发结果已保存，定时首页状态待刷新')
         if receipt['signed']:
             self.saved_time=receipt['saved'];self.job_dirty=False
         message = f"已导出 {len(receipt['paths'])} 份，请查看导出结果。"

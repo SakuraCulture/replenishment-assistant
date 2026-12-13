@@ -5,7 +5,7 @@ from lifecycle_ui import Review,commit,warn
 import operations_flow
 
 
-def adopt(parent,host,heads):
+def adopt(parent,host,heads,*,initial_returns=False):
     if not heads:
         QMessageBox.information(parent,'请先勾选','勾选要采用回传的仓单；每单独立保留原回传。');return
     try:
@@ -27,6 +27,16 @@ def adopt(parent,host,heads):
                 p['changed'] and (p['expected'] or getattr(parent, 'desk', None) is not None) for p in plan['plans']):
             d=Review(parent,plan)
             show_review(parent,d,plan)
+            if (initial_returns and not excluded and not plan.get('operations_effects')
+                    and len(plan['plans']) == len(heads) and d.extra_ack.isChecked()
+                    and all(p['changed'] and not p['expected'] and not p['payload']['extra']
+                            and not p['payload']['missing'] for p in plan['plans'])):
+                # One explicit decision on a clean, first issue. Unchanged
+                # safeguards still apply to exceptions and every revision.
+                d.setWindowTitle('按已确认回传量运营签发')
+                d.complete.hide()
+                d.save.setText(f"已核对回传量，确认运营签发 {len(heads)} 张")
+                d.save.setEnabled(True)
             if excluded:
                 from ui_controls import button
                 from readable_ui import details

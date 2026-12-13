@@ -240,8 +240,13 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
         if track_platform:
             order_tracking_refs.attach(path,db,records,cancel)
             if terms:records=[r for r in records if order_tracking_refs.matches(r,terms)]
+        # All rows have now been materialized. Do not retain a SHARED lock
+        # while opening a second reader to verify the latest signed heads:
+        # a pending writer needs this snapshot released before either can run.
+        db.rollback()
         if heads != repo.headers(order_kind=order_kind): raise wr.Conflict('签发修订在查询期间变化，请刷新')
         with closing(wr.read_connection(path, timeout=10)) as fresh:
+            fresh.execute('BEGIN')
             now_managed=execution.managed(fresh,(h['oid'] for h in selected_parents))
             if now_managed != managed:
                 raise wr.Conflict('仓单签发范围在查询期间变化，请刷新')

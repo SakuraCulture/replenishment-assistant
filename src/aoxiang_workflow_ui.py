@@ -67,6 +67,7 @@ class Manager(QObject):
     changed = Signal()
     purchase_links_changed = Signal()
     receipt_progress = Signal(object)
+    resume_previews = Signal(object)
     def __init__(self, host, *, client_factory=ProcessClient):
         super().__init__(host)
         self.host, self.client_factory = host, client_factory
@@ -77,7 +78,9 @@ class Manager(QObject):
         self.session_closer = self.queue_reader = None
         self.worker = self.token = None
         self.stopping = self.explicit_stop = self.close_requested = False
-        self.message = '翱象队列空闲；周期同步默认未启用'
+        self.message = '翱象队列空闲'
+        self.check_handoffs = True
+        self.resume_previews.connect(self.resume_payments)
         self.owner = None
         self.maintenance_depth=0
         self.queue_error=''
@@ -123,12 +126,32 @@ class Manager(QObject):
                     or self.gate.yielding or getattr(self.host, 'closing', False)
                     or getattr(self.host, '_data_location_preparing', False))
 
+    def resume_payments(self, batches):
+        if self.host.closing or self.stopping:
+            self.check_handoffs = True
+            return
+        for heads in batches:
+            from jst_fulfillment_ui import follow_saved_payment
+            follow_saved_payment(self.host, heads)
+            queue_preview_after_payment(self.host, heads)
+
     def scan_queue(self, _=None):
         try:
             if self.recovering:
                 self.store.recover(timeout=0)
                 self.recovering = False
             self.reconcile_orders()
+            if self.check_handoffs and getattr(self.host, 'production_tasks', None):
+                from daily_purchase_continuity import pending
+                try:
+                    batches = pending(self.store.business_path)
+                    self.check_handoffs = False
+                    if batches:
+                        self.resume_previews.emit(batches)
+                except Exception as exc:
+                    if not database_busy(exc):
+                        self.check_handoffs = False
+                        logging.exception('已付款接续待核，采购和实收原队列继续运行')
             self.store.enqueue_due(timeout=0)
             return self.store.next_queued(timeout=0), None
         except Exception as exc:
@@ -227,6 +250,11 @@ class Manager(QObject):
         outcome = previous.outcome or {}
         previous.deleteLater()
         continuing = outcome.get('state') == 'QUEUED'
+        if previous.job.get('daily_preview') and not continuing and not self.host.closing:
+            # A read started before the payment version check may have finished
+            # during preview. Refresh both sides of the home decision.
+            if tasks := getattr(self.host,'home_tasks',None):
+                tasks.invalidate()
         self.status(outcome['message'] if continuing else '本轮翱象作业已安全结束；可在队列查看逐单结果')
         center = getattr(self.host, 'production_tasks', None)
         if center and not continuing:
@@ -327,6 +355,7 @@ class QueueDialog(QDialog):
         self.manager, self.id, self.current = manager, id, None
         self.pending_rebuild = None
         self.inherited_preview = id if guided else None
+        self.guided_id = self.inherited_preview
         self.authorizing = False
         self.authorized_keys = set()
         self.upload_available = False
@@ -342,6 +371,11 @@ class QueueDialog(QDialog):
         self.authorization = label('', 'muted')
         self.authorization.setWordWrap(True)
         v.addWidget(self.authorization)
+        self.follow_receipts = QCheckBox('关联采购单后自动查询实收（工作台运行期间每小时一次，仅同步平台已核实的结果）')
+        self.follow_receipts.setToolTip('不代门店收货。可在本批收货同步中暂停，差异仍需人工核对。')
+        self.follow_receipts.setChecked(True)
+        self.follow_receipts.hide()
+        v.addWidget(self.follow_receipts)
         selection = QHBoxLayout()
         self.select_all_btn = button('勾选本批可选项', lambda: self.set_batch_checks(True))
         self.clear_checks_btn = button('清空勾选', lambda: self.set_batch_checks(False))
@@ -508,6 +542,9 @@ class QueueDialog(QDialog):
         self.upload_btn.setToolTip('确认后登记当前勾选范围并创建待提交采购单。' if available and positions else
                                      '等待原作业就绪，或勾选通过核对且未授权的采购预览。')
         self.authorization.setVisible(bool(self.current and self.current['kind'] == 'prepare'))
+        self.follow_receipts.setVisible(bool(self.current and self.current['kind']=='prepare'
+                                              and self.current.get('daily_preview') and positions))
+        self.follow_receipts.setEnabled(not self.authorizing)
         if not self.current or self.current['kind'] != 'prepare':
             return
         items = [self.current['items'][n].get('summary') or {} for n in positions]
@@ -849,8 +886,12 @@ class QueueDialog(QDialog):
         positions = self.checked_uploads()
         if not positions:
             return
+        options = {'follow_receipts':True} if self.current.get('daily_preview') and self.follow_receipts.isChecked() else {}
+        return_on_success = self.guided_id == prepared_id and len(positions) == len(self.current['items'])
+        registered = []
 
         def queued(job):
+            registered.append(job['id'])
             self.manager.tick()
             if self.id == prepared_id:
                 self.id = job['id']
@@ -861,7 +902,7 @@ class QueueDialog(QDialog):
             self.authorizing = False
             self.jobs.setEnabled(True)
             self.check_controls()
-            if not self.isVisible():
+            if not self.isVisible() or (registered and return_on_success and self.id == registered[0]):
                 self.accept()
 
         try:
@@ -871,7 +912,7 @@ class QueueDialog(QDialog):
                 def authorize(batch_id, selected, sequence, progress, cancel):
                     from runtime_support import checkpoint
                     checkpoint(cancel)
-                    return self.manager.store.upload(batch_id, selected, sequence)
+                    return self.manager.store.upload(batch_id, selected, sequence, **options)
 
                 self.authorizing = True
                 self.jobs.setEnabled(False)
@@ -882,7 +923,7 @@ class QueueDialog(QDialog):
                 if item is None:
                     finished(None)
             else:
-                queued(self.manager.store.upload(*args))
+                queued(self.manager.store.upload(*args, **options))
         except Exception as exc:
             self.note.setText('未开始上传 · '+str(exc))
 
@@ -1235,13 +1276,16 @@ def submit_preview(host, heads, *, success=None, failed=None, finished=None):
 
 def queue_preview_after_payment(host, heads):
     from aoxiang_preview_scope import MAX_ORDERS, enqueue, inspect_scope
+    from daily_purchase_continuity import acknowledge, request_key
     from platform_order_scope import groups
     from special_settlement import resolve_head
     manager, center = host.aoxiang_workflows, host.production_tasks
     path = host.work_repository.path
     original = {}
+    request = request_key(heads)
+    identity = ('paid-preview', request)
 
-    def prepare(progress, cancel):
+    def reconcile(progress, cancel):
         values = list({(h['oid'],h['warehouse']):h for h in (resolve_head(path,x) for x in heads)}.values())
         rows = inspect_scope(path, manager.store.folder, values, progress=progress, cancel=cancel)
         ready = [{**r['head'], 'preview_payment':r['payment']} for r in rows if r['state']=='ready']
@@ -1257,13 +1301,37 @@ def queue_preview_after_payment(host, heads):
                     if updated:
                         jobs.append(updated)
                         count += 1
-        return {'rows': rows, 'jobs':jobs, 'ready':count}
+        originals = list(dict.fromkeys(row['batch'] for row in rows
+                                       if row.get('batch') and row['state'] == 'original'
+                                       and not row.get('requires_review')))
+        acknowledge(path, request)
+        return {'rows': rows, 'jobs':jobs, 'ready':count, 'originals': originals}
+
+    def prepare(progress, cancel):
+        from sqlite_write import CommitBusy
+        try:
+            return reconcile(progress, cancel)
+        except (OSError, sqlite3.OperationalError, CommitBusy) as exc:
+            if isinstance(exc, sqlite3.OperationalError) and not database_busy(exc):
+                raise
+            # Re-read original tasks before any retry, even if the queue's
+            # COMMIT succeeded but its acknowledgement never arrived.
+            if cancel is not None and cancel.wait(.3):
+                raise Cancelled()
+            progress('实付已保存，正在查找原采购预览并继续')
+            return reconcile(progress, cancel)
 
     def route():
         if jobs := original.get('jobs'):
             manager.open_queue(jobs[0]['id'], guided=True)
+        elif batches := original.get('originals'):
+            manager.open_queue(batches[0], guided=True)
         else:
             prepare_selected(host,host,heads,saved=True)
+
+    def retry():
+        if not host.closing:
+            queue_preview_after_payment(host, heads)
 
     def ready(value):
         original.update(value)
@@ -1277,6 +1345,8 @@ def queue_preview_after_payment(host, heads):
                    and r.get('code') != 'PAYMENT_ZERO_QUANTITY']
         if blocked:
             publish_payment_issues(host, blocked)
+        if console := getattr(host, 'home_console', None):
+            console.read_metadata()
 
     def outcome(value):
         if value['jobs']:
@@ -1284,15 +1354,24 @@ def queue_preview_after_payment(host, heads):
             missing = len(value['rows']) - count
             return ('PARTIAL' if missing else 'COMPLETE',
                     f'{count} 张进入采购预览 · {missing} 张继续在原付款仓单核对')
-        return 'REVIEW', '采购范围需人工核对，可返回原付款仓单处理'
+        if value['originals']:
+            return 'REVIEW', '实付已保存，已有原采购任务，请继续原批次'
+        if all(r['state']=='linked' for r in value['rows']):
+            return 'COMPLETE', '实付已保存，原采购已关联，无需重建'
+        return 'REVIEW', '实付已保存，采购范围需核对，点击查看本批'
 
     try:
         manager.ensure_owner()
     except ValueError as exc:
-        center.notice('采购预览待核', str(exc))
+        center.notice('实付已保存，采购预览待核', str(exc))
         return
-    return center.submit(prepare, (), '按已保存付款准备采购预览', scope=f'{len(heads)} 张仓单',
-                         route=route, recover=route, success=ready, outcome=outcome)
+    for old in center.items:
+        if old.key == identity and not old.worker:
+            old.recover = None
+    return center.submit(prepare, (), '实付已保存 · 准备采购预览', scope=f'{len(heads)} 张仓单',
+                         route=route, recover=retry, success=ready, outcome=outcome, key=identity,
+                         resources=(('paid-continuation',request),),
+                         order_refs=[(h['oid'], h['warehouse']) for h in heads])
 
 
 def replace_unsubmitted_preview(path, store, row, cancel):

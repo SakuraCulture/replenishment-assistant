@@ -136,6 +136,28 @@ class Adoptions:
         return ack
 
 
+def adopt_allocation_stock(adoptions,batch,item,progress,cancel):
+    """Retry only local adoption, on the original validated download and apply ID."""
+    from sqlite_write import CommitBusy, is_busy
+    delay = .15
+    deadline = time.monotonic() + 10
+    while True:
+        checkpoint(cancel)
+        try:
+            return adoptions.apply(batch,item,progress,cancel)
+        except (sqlite3.OperationalError, CommitBusy) as exc:
+            if not isinstance(exc,CommitBusy) and not is_busy(exc):
+                raise
+            if time.monotonic()+delay>deadline:
+                raise
+            progress(item['account']['warehouse']+'库存已下载，等待资料库空闲后核对原文件，不重复导出')
+            if cancel is None:
+                time.sleep(delay)
+            else:
+                cancel.wait(delay)
+            delay = min(.8,delay*2)
+
+
 def run_sync(client,folder,dbpath,warehouses,purpose='default_catalog',resume=None,progress=lambda _:None,cancel=None,*,allocation_preview=False):
     """One worker coordinates Node, pre-query observation and local adoption."""
     scope=warehouses if allocation_preview else getattr(client,'scope',None)
@@ -168,7 +190,8 @@ def run_sync(client,folder,dbpath,warehouses,purpose='default_catalog',resume=No
                     obs=stock_observation(dbpath,item['account']['warehouse']);client.request('sync.provide_observation',batch_id=bid,item_id=item['id'],token=token,observation=obs);observations.add(token)
             if item.get('receipt') and not item.get('adoption') and item['id'] not in adoption_errors and not sent_stop:
                 try:
-                    ack=adoptions.apply(batch,item,progress,cancel)
+                    ack=(adopt_allocation_stock(adoptions,batch,item,progress,cancel)
+                         if allocation_preview else adoptions.apply(batch,item,progress,cancel))
                     client.request('sync.acknowledge_adoption',batch_id=bid,item_id=item['id'],receipt=ack)
                     catalog=adoptions.catalogs.snapshots((ack['warehouse'],))[0].get(ack['warehouse'])
                     progress(SyncProgress(ack['warehouse']+'资料已采用',{'kind':'adopted','ack':ack,'catalog':catalog}))

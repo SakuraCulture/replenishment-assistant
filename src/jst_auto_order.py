@@ -170,8 +170,10 @@ def prepare(path, selected, progress=lambda _:None, cancel=None, *, order_phone=
                 snapshot['import_format']=import_format
             if order_phone is not None:
                 snapshot['order_phone']=order_phone
-            with closing(store.connection(path)) as db,db:
-                begin(db,cancel)
+            # A simultaneous list refresh may briefly retain a read snapshot.
+            # Keep the same guarded transaction through a busy COMMIT.
+            from workbench_writer import transaction
+            with transaction(path,cancel,operation='jst.prepare',progress=progress) as db:
                 _require_plan(db,snapshot)
                 store.schema(db)
                 store.put_prepared(db,snapshot,workbook,(old or {}).get('sequence'))

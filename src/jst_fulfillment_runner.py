@@ -175,9 +175,10 @@ class Runner(QObject):
             return
         if getattr(self.host,'production_tasks',None):
             from jst_fulfillment_ui import queue_payment_pull
-            def saved(_):
+            def saved(receipt):
                 self.refresh_pending()
                 self.host.tracking_stale = True
+                self.host.fulfillment.get_page('payment').imported(receipt)
             return queue_payment_pull(self.host,self.host,list(self.pending),on_saved=saved)
         from jst_fulfillment_ui import review
         from lifecycle_ui import warn

@@ -45,6 +45,7 @@ class HomeTasks(QFrame):
         self.data = self.updated = None
         self.busy = False
         self.stale = True
+        self.busy_retries = 0
         self.reader = HistoryReader(host.work_repository.path, host.repository.folder / 'lifecycle_index.sqlite3', self)
         self.setObjectName('consolePanel')
         v = QVBoxLayout(self)
@@ -105,6 +106,7 @@ class HomeTasks(QFrame):
 
     def invalidate(self):
         self.stale = True
+        self.busy_retries = 0
         if not self.busy:
             QTimer.singleShot(0, self, self.refresh_if_due)
 
@@ -134,6 +136,7 @@ class HomeTasks(QFrame):
 
     def ready(self, data):
         self.finish()
+        self.busy_retries = 0
         self.data, self.updated = data, clock()
         for key, b in self.buttons.items():
             rows = data['groups'][key]
@@ -172,6 +175,12 @@ class HomeTasks(QFrame):
     def failed(self, text):
         self.finish()
         self.note.setToolTip(text)
+        if not self.host.closing and (self.stale or
+                self.busy_retries < 2 and ('locked' in text.lower() or '在查询期间变化' in text)):
+            self.busy_retries += 1
+            self.note.setText('仓单正在更新，稍后自动刷新原范围。')
+            QTimer.singleShot(400*self.busy_retries, self, self.refresh)
+            return
         self.note.setText('待办读取失败 · ' + ('仍显示上次有效结果，可刷新重试。' if self.data else '可刷新重试。'))
         self.changed.emit()
 

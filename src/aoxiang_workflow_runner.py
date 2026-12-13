@@ -191,6 +191,18 @@ class Runner:
     def run(self, id):
         job = self.store.claim(id)
         self.execution_token=job['execution_token']
+        try:
+            return self._run_claimed(id,job)
+        except Exception as exc:
+            if (job['kind']=='prepare' and job.get('daily_preview')
+                    and (is_busy(exc) or isinstance(exc,CommitBusy))):
+                checkpoint(self.cancel)
+                deferred=self.store.defer_local_preview(id,self.execution_token)
+                if deferred:
+                    return deferred
+            raise
+
+    def _run_claimed(self, id, job):
         if job['kind']=='upload' and job.get('verification_only'):
             from aoxiang_upload_pipeline import run_verification
             return run_verification(self,job)
@@ -250,6 +262,8 @@ class Runner:
                         raise
                     except Exception as exc:
                         error=item_error(exc)
+                        if job.get('daily_preview') and error['code']=='LOCAL_DB_BUSY':
+                            raise
                         if error['code'] in SESSION_ERRORS:
                             update(changes={'state':'PENDING','error':error})
                             raise
@@ -283,6 +297,8 @@ class Runner:
                 except Exception as exc:
                     error = item_error(exc)
                     code = error['code']
+                    if job['kind']=='prepare' and job.get('daily_preview') and code=='LOCAL_DB_BUSY':
+                        raise
                     if job['kind'] == 'receipt':
                         self.store.observe_schedule(item['purchase_id'], None, error=error, review=code not in RETRYABLE)
                     if code in SESSION_ERRORS:

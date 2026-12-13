@@ -7,7 +7,8 @@ import copy
 import hashlib
 import sqlite3
 import uuid
-from contextlib import ExitStack,closing
+import threading
+from contextlib import ExitStack, closing, contextmanager
 from decimal import Decimal
 from pathlib import Path
 
@@ -19,6 +20,7 @@ import warehouse_catalog as wc
 import storage_chunks
 from runtime_support import checkpoint, Cancelled, CommitProgress
 from workbench_writer import transaction
+from catalog_write_lock import lock_file, FileLockBusy
 
 
 def schema(db):
@@ -438,7 +440,50 @@ def activate(path, plan, progress=lambda _:None, cancel=None):
     out['digest'] = orders.digest(v); return out
 
 
+_owners = {}
+_owners_lock = threading.Lock()
+
+
+@contextmanager
+def _batch_owner(path, bid, confirmation=None):
+    """Exclude the recovery poll while the original confirmation owns the batch.
+
+    The receipt writer commits between members. An active row alone doesn't
+    mean the original operator disappeared. A process exit releases this lock.
+    """
+    from sqlite_identity import host_folder, identity
+    key = hashlib.sha256(f'{identity(Path(path))[0]}:{bid}'.encode()).hexdigest()
+    with _owners_lock:
+        if key in _owners:
+            # Overlapping identical confirmations already share idempotent
+            # commits. Both callers must still receive the same actual receipt.
+            if not confirmation or _owners[key][0] != confirmation:
+                raise FileLockBusy('原批仍在办理')
+            _owners[key][2] += 1
+        else:
+            lease = ExitStack()
+            lease.enter_context(lock_file(host_folder()/'daily-allocation'/(key+'.lock'), timeout=0))
+            _owners[key] = [confirmation, lease, 1]
+    try:
+        yield
+    finally:
+        with _owners_lock:
+            _owners[key][2] -= 1
+            if not _owners[key][2]:
+                _owners.pop(key)[1].close()
+
+
 def execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=None, *, background=False):
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(_batch_owner(path,plan['payload'].get('batch_id'),
+                                              None if background else plan.get('digest')))
+        except FileLockBusy as exc:
+            raise wr.Conflict('本批正在分配，请查看原任务进度，无需重复提交') from exc
+        return _execute_claimed(path,plan,accept_issues,progress,cancel,background=background)
+
+
+def _execute_claimed(path, plan, accept_issues=False, progress=lambda _:None, cancel=None, *, background=False):
     bid=plan['payload'].get('batch_id')
     try:return _execute(path,plan,accept_issues,progress,cancel,background=background)
     except BaseException:
@@ -571,23 +616,39 @@ def continue_batch(path,batch_id,progress=lambda _:None,cancel=None):
 
 
 def drain(path,progress=lambda _:None,cancel=None,*,before_work=lambda:None):
-    with closing(sqlite3.connect(path)) as db:
-        if not exists(db):checkpoint(cancel);return []
-        ids = [r[0] for r in db.execute("SELECT batch_id FROM jst_batches WHERE status='active' ORDER BY rowid")]
+    from sqlite_write import is_busy
+    try:
+        with closing(sqlite3.connect(path,timeout=.15)) as db:
+            if not exists(db):checkpoint(cancel);return []
+            ids = [r[0] for r in db.execute("SELECT batch_id FROM jst_batches WHERE status='active' ORDER BY rowid")]
+    except sqlite3.OperationalError as exc:
+        if not is_busy(exc):
+            raise
+        # No batch has been claimed. The next idle poll re-reads the same queue.
+        checkpoint(cancel)
+        return []
     out = []
     checkpoint(cancel) if not ids else None
     for bid in ids:
-        try:
-            checkpoint(cancel)
-            before_work()
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(_batch_owner(path,bid))
+            except FileLockBusy:
+                continue
             with closing(sqlite3.connect(path)) as db:
+                # The owner seen by the initial poll may have finished or paused.
+                if not db.execute("SELECT 1 FROM jst_batches WHERE batch_id=? AND status='active'",(bid,)).fetchone():
+                    continue
                 remaining=db.execute("SELECT 1 FROM jst_batch_members WHERE batch_id=? AND status IN ('pending','failed')",(bid,)).fetchone()
-            if not remaining:
-                out.append(recover_batch(path,bid,progress,cancel));continue
-            plan = preview_existing(path,bid,progress=progress,cancel=cancel)
-            out.append(execute(path,plan,progress=progress,cancel=cancel,background=True))
-        except Cancelled:
-            pause(path,bid);raise
-        except Exception as exc:
-            pause(path,bid); out.append({'batch_id':bid,'error':str(exc)})
+            try:
+                checkpoint(cancel)
+                before_work()
+                if not remaining:
+                    out.append(recover_batch(path,bid,progress,cancel));continue
+                plan = preview_existing(path,bid,progress=progress,cancel=cancel)
+                out.append(_execute_claimed(path,plan,progress=progress,cancel=cancel,background=True))
+            except Cancelled:
+                pause(path,bid);raise
+            except Exception as exc:
+                pause(path,bid); out.append({'batch_id':bid,'error':str(exc)})
     return out

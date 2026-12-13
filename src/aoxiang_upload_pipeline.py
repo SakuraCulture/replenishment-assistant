@@ -207,6 +207,8 @@ def run_upload(runner, job):
                 raise ComponentError('PURCHASE_RECEIPT_CONFLICT', '原采购已有受理记录，上传标记不一致')
             if record['uploadAttempted']:
                 raise ComponentError('SUBMISSION_UNKNOWN', '原上传结果未知，请继续核对原任务')
+            if item.get('submission_unresolved'):
+                raise ComponentError('SUBMISSION_UNKNOWN', '上次提交应答中断，未查到原受理号，请核对原采购单')
             if record.get('active'):
                 # A previous command is still settling. Do not start another upload.
                 fail(item, {'code': 'TASK_PENDING', 'message': '等待原采购动作安全结束'}, 'verify')
@@ -218,7 +220,27 @@ def run_upload(runner, job):
             update(item, submission_started=True)
             checkpoint(runner.cancel)
             invoked = True
-            client.request('purchase.submit', purchase_id=package['id'])
+            try:
+                client.request('purchase.submit', purchase_id=package['id'])
+            except ComponentError as exc:
+                if exc.code not in ('RESPONSE_UNKNOWN','DISPATCH_UNKNOWN','WORKER_RESPONSE_UNKNOWN',
+                                    'COMPONENT_DISCONNECTED','COMPONENT_EXITED'):
+                    raise
+                # A lost reply is not permission to submit again. A durable
+                # task ID allows the read-only verification pass to continue.
+                update(item, submission_unresolved=True)
+                checkpoint(runner.cancel)
+                record, observed = status(item)
+                if settle(item, record, observed):
+                    return
+                if not known_receipt(record):
+                    if record.get('uploadAttempted') or record.get('taskId'):
+                        fail(item, {'code':'SUBMISSION_UNKNOWN',
+                                    'message':'原采购已尝试上传，尚未查到唯一受理号。请核对原任务，其他仓单继续。'})
+                        return
+                    raise
+                update(item, state='ACCEPTED', error=None, purchase_retry=None)
+                return
             record, observed = wait_for_action(item)
             if settle(item, record, observed):
                 return

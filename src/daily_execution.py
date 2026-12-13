@@ -98,9 +98,11 @@ class RunPage:
         tasks.itemAt(0).layout().addWidget(body.controls()[0])
         tasks.itemAt(0).layout().addWidget(desk.column_menu(self.table, 'run', (0,1,2,4,6,7,8), required=(0, 1)))
         page.addWidget(body, 1)
-        self.show_results = button('查看已完成结果', lambda: h.navigate(3), True)
+        self.show_results = button('查看已完成结果', lambda: h.navigate(3))
+        self.audit_run = button('审核本轮并签发', self.review_run, True)
+        self.audit_run.hide()
         self.actions = QWidget()
-        self.actions.setLayout(row(h.stop_btn, h.retry_btn, self.show_results))
+        self.actions.setLayout(row(h.stop_btn, h.retry_btn, self.show_results, self.audit_run))
         self.last_tick = 0
 
     def refresh_clock(self):
@@ -112,6 +114,17 @@ class RunPage:
     def scope(self):
         h = self.h
         return h.run_codes or [code for code, state in h.states.items() if state['state'] in STATES]
+
+    def review_run(self):
+        from signing_review_ui import open_review
+        h = self.h
+        codes = list(self.scope())
+        if not codes or h.worker or h.input_dirty or h.readonly or any(
+                h.states.get(code, {}).get('state') != '已完成' or code not in h.results for code in codes):
+            h.status.setText('本轮范围或资料已变化，请查看已完成结果。')
+            return
+        h.navigate(3)
+        open_review(h, codes)
 
     def refresh(self):
         h = self.h
@@ -126,6 +139,8 @@ class RunPage:
         self.progress.update_text(summary)
         self.segments.setToolTip(summary+'\n'+' · '.join(f'{s} {counts[s]}' for s in STATES))
         self.show_results.setEnabled(any(item['state']=='已完成' for item in h.states.values()))
+        self.audit_run.setVisible(bool(total and done == len(self.scope()) and not h.worker
+                                       and not h.input_dirty and not h.readonly))
         self.refresh_rows()
 
     def refresh_rows(self):

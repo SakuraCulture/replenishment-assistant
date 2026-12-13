@@ -155,11 +155,112 @@ def verify_and_commit(path, plan, guards, owner, progress, cancel):
     from order_lifecycle import commit as save
     if guards:
         service.verify_order_before_commit(path, guards, owner, progress, cancel, queued=True)
-    return save(path, plan, progress=progress, cancel=cancel)
+    return save(path, dict(plan, continue_purchase=True), progress=progress, cancel=cancel)
+
+
+def recheck_shipped_payments(path, heads, owner, progress, cancel):
+    """Use the ordinary readback guard, now against the committed version."""
+    from contextlib import closing
+    from jst_shipping import read
+    from lifecycle_store import latest_version
+    from order_keys import warehouse_revision
+    from work_repository import read_connection
+
+    selected = []
+    with closing(read_connection(path)) as db:
+        db.execute('BEGIN')
+        shipment = read(db, {h['oid'] for h in heads}, cancel)
+        for h in heads:
+            latest = shipment.get(warehouse_revision(h)) or {}
+            basis = h['preview_payment']
+            if not latest.get('observed') or not latest.get('online') or latest.get('payment_lock') == basis:
+                continue
+            if latest['online'] != h.get('payment_online'):
+                continue
+            if tuple(latest_version(db,h,'payment',effective=True) or ()) == (basis['version'],basis['digest']):
+                selected.append(latest['online'])
+    if not selected:
+        return []
+    return service.run_order_payment(path, selected, owner, progress, cancel, queued=True)
+
+
+def follow_saved_payment(host, heads):
+    if not any(h.get('payment_online') for h in heads) or host.closing:
+        return
+    try:
+        return queue_shipping_check(host, heads)
+    except Exception:
+        # A helper read must never hide a committed payment. The purchase
+        # preflight independently enforces its original-order lock.
+        import logging
+        logging.exception('实付已保存，原发货单核对待继续')
+        host.production_tasks.notice('实付已保存','原发货单尚未核对，请在付款采购中核对原单，无需重新付款。')
+
+
+def queue_shipping_check(host, heads):
+    from catalog_session_ui import manager
+    from daily_purchase_continuity import request_key
+
+    def refresh(rows):
+        if not rows or host.closing:
+            return
+        host.home_tasks.invalidate()
+        host.home_console.read_metadata()
+        if page := host.fulfillment.pages.get('payment'):
+            page.query(keep_page=True)
+
+    def outcome(rows):
+        pending = sum(r['state'] != 'MATCHES_PAYMENT' for r in rows)
+        if pending:
+            return 'REVIEW', f'实付已保存 · {pending} 张原单需核对，勿重复付款'
+        return 'COMPLETE', f'实付已保存 · 已核对 {len(rows)} 张发货中的原单' if rows else '实付已保存'
+
+    return host.production_tasks.submit(recheck_shipped_payments,
+        (host.work_repository.path, heads, manager(host).session), '核对本次实付版本',
+        key=('recheck-paid',request_key(heads)), scope=f'{len(heads)} 张仓单',
+        resources=(('paid-continuation',request_key(heads)),),
+        route=lambda:host.fulfillment.open_handoff('payment', heads), success=refresh, outcome=outcome,
+        order_refs=[(h['oid'],h['warehouse']) for h in heads])
+
+
+def open_ready_payment(host, keys):
+    """Use the retained platform reads, with an explicit human review before any save."""
+    from PySide6.QtWidgets import QApplication
+    center = host.production_tasks
+    keys = tuple(dict.fromkeys(keys))
+    key = ('review-paid-orders', tuple(sorted(keys)))
+    if not keys or host.closing:
+        return
+    if key in center.views:
+        return center.show_view(key, lambda: None)
+    before = (host.sections.currentIndex(), host.fulfillment.current)
+
+    def show(prepared):
+        if host.closing or center.closing:
+            return
+        focus = QApplication.focusWidget()
+        if (before != (host.sections.currentIndex(), host.fulfillment.current) or QApplication.activeModalWidget()
+                or (focus and (focus.window() != host or focus.inherits('QLineEdit')
+                               or focus.inherits('QAbstractSpinBox') or focus.inherits('QTextEdit')))):
+            center.notice('付款资料已就绪', '当前操作未切换，可从首页核对本批实付。')
+            return
+
+        def review_dialog():
+            dialog = make_review(host, *prepared)
+            dialog.accepted.connect(lambda:submit_payment(host, prepared, None))
+            return dialog
+        center.show_view(key, review_dialog)
+
+    return center.submit(service.prepare_review, (host.work_repository.path, keys), '整理本批已核实的商品和金额',
+                         scope=f'{len(keys)} 张仓单', key=key, jst_online=keys, success=show,
+                         route=lambda:open_ready_payment(host,keys),
+                         recover=lambda:host.fulfillment.open_handoff('payment', [
+                             h for h in (host.home_tasks.data or {}).get('heads', ())
+                             if (h['oid'],h['warehouse']) in {r['ref'] for r in host.home_console.metadata.get(
+                                 'platform', ((),()))[0] if r['online'] in keys}]))
 
 
 def present_payment(host, prepared, on_saved):
-    from catalog_session_ui import manager
     plan, overview = prepared
     dialog = make_review(host, plan, overview)
     try:
@@ -167,14 +268,36 @@ def present_payment(host, prepared, on_saved):
             return
     finally:
         dialog.deleteLater()
+    return submit_payment(host, prepared, on_saved)
+
+
+def submit_payment(host, prepared, on_saved):
+    from catalog_session_ui import manager
+    plan, overview = prepared
     guards = [guard for guard,row in zip(plan['jst_fulfillment'],overview) if row.get('native_order')]
+    keys = tuple(r['online'] for r in plan['jst_fulfillment'])
+
+    def saved(receipt):
+        if host.closing:
+            return
+        if guards and getattr(host,'home_console',None):
+            from aoxiang_preview_scope import payment_heads
+            follow_saved_payment(host, payment_heads(receipt))
+        if on_saved:
+            on_saved(receipt)
+        else:
+            host.fulfillment.get_page('payment').imported(receipt)
+        if getattr(host,'home_console',None):
+            host.home_console.read_metadata()
 
     def recover():
         from lifecycle_recovery_ui import show
         receipt = show(host, host, [row['head'] for row in overview], 'payment')
-        if receipt and on_saved:
-            on_saved(receipt)
+        if receipt:
+            saved(receipt)
 
-    host.production_tasks.submit(verify_and_commit, (host.work_repository.path, plan, guards, manager(host).session),
-                                 '核验并保存已确认付款', scope=f'{len(overview)} 张原仓单',
-                                 route=lambda:host.show_section(3), recover=recover, success=on_saved)
+    return host.production_tasks.submit(verify_and_commit, (host.work_repository.path, plan, guards, manager(host).session),
+                                        '核验并保存已确认付款', scope=f'{len(overview)} 张原仓单',
+                                        route=lambda:host.show_section(3), recover=recover, success=saved,
+                                        key=('save-paid-orders',tuple(sorted(keys))), jst_online=keys,
+                                        outcome=lambda rows:('COMPLETE',f'已保存 {len(rows)} 张实付，采购预览另行准备'))

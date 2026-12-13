@@ -1,0 +1,621 @@
+"""Windows click ledger for the daily workbench, in an explicitly empty QA site.
+
+The operator is a Qt mouse driver. It only presses visible controls. File pickers
+and network services are fixtures. Business commands and queue timers are real.
+"""
+from contextlib import ExitStack, closing
+from datetime import datetime
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import threading
+import time
+import traceback
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import openpyxl
+from PySide6.QtCore import QTimer, QEventLoop, QPoint, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QAbstractButton, QCheckBox, QFileDialog, QMessageBox
+
+from aoxiang_directory import atomic_json, file_hash
+from daily_continuity_fixture import Aoxiang, Jst, validate
+from version_info import diagnostic
+
+
+def require(ok, detail):
+    if not ok:
+        raise AssertionError(str(detail))
+
+
+def visible(parent, text):
+    return next((b for b in parent.findChildren(QAbstractButton)
+                 if b.text().strip() == text and b.isEnabled() and b.isVisible()), None)
+
+
+def stamp():
+    return datetime.now().astimezone().isoformat(timespec='milliseconds')
+
+
+class Walk:
+    def __init__(self, app, win, root, phase):
+        self.app, self.win, self.root, self.phase = app, win, root, phase
+        self.spec, self.sample = validate(win,root,phase)
+        self.scenario = self.spec['scenario']
+        self.orders = self.sample['orders']
+        self.path = win.work_repository.path
+        self.n = len(self.orders)
+        self.export = root/'signatures'
+        self.returns = root/'returns'
+        self.images = root/(phase+'-screens')
+        self.images.mkdir()
+        self.jst = Jst(root,self.scenario,self.sample['stores'],phase)
+        self.ax = Aoxiang(root,self.spec,self.orders,phase)
+        self.manager = win.aoxiang_workflows
+        self.center, self.desk, self.board = win.production_tasks, win.fulfillment, win.home_console.decisions
+        self.ledger = []
+        self.started = self.last_beat = time.perf_counter()
+        self.waits = []
+        self.beats = []
+        self.shots = []
+        self.stage = '启动'
+        self.prefix = ''
+        self.result = dict(mode=self.spec['mode'],scenario=self.scenario,phase=phase,
+            build=diagnostic(),started=stamp(),platform=app.platformName(),frozen=bool(getattr(sys,'frozen',False)),
+            exe=str(sys.executable),exe_sha256=file_hash(Path(sys.executable)),os_build=str(sys.getwindowsversion()),
+            synthetic=True,live_platform=False,stores=self.sample['stores'],orders=self.n,
+            sample_sha256=self.spec['frozen_sha256'],shots=self.shots,steps=self.ledger,waits=self.waits,
+            heartbeat_ms=self.beats,slow_heartbeats=[],platform_calls=dict(jst=self.jst.calls,ax=self.ax.calls),
+            checks=[],passed=False)
+        self.modal_error = None
+        self.last_modal = None
+        self.selection = []
+        self.store_files = {}
+        self.timer = QTimer(win)
+        self.timer.setInterval(60)
+        self.timer.timeout.connect(self.watch)
+        self.advanced = 0
+
+    def mark(self, name, ok=True, **facts):
+        self.result['checks'].append(dict(name=name,ok=bool(ok),at=stamp(),**facts))
+        self.log(name)
+        require(ok, (name,facts))
+
+    def log(self, text):
+        with (self.root/(self.phase+'.log')).open('a',encoding='utf8') as f:
+            f.write(f'{stamp()} {self.stage} {text}\n')
+
+    def pump(self, ms=20):
+        loop = QEventLoop()
+        QTimer.singleShot(ms,loop.quit)
+        loop.exec()
+        if self.modal_error:
+            raise AssertionError(self.modal_error)
+
+    def shot(self, widget, name):
+        path = self.images/f'{len(self.shots)+1:02d}-{name}.png'
+        require(widget.grab().save(str(path)),path)
+        self.shots.append(dict(file=str(path.relative_to(self.root)),at=stamp(),click=len(self.ledger)))
+        return self.shots[-1]['file']
+
+    def wait(self, fn, label, timeout=180):
+        begin = time.perf_counter()
+        self.log('等待 '+label)
+        try:
+            while True:
+                if self.modal_error:
+                    raise AssertionError(self.modal_error)
+                value = fn()
+                if value:
+                    return value
+                if time.perf_counter()-begin > timeout:
+                    raise TimeoutError(label)
+                self.pump()
+        finally:
+            self.waits.append(dict(stage=self.stage,what=label,seconds=round(time.perf_counter()-begin,3)))
+
+    def press(self, control, *, decision=False, name=None):
+        text = name or control.text().strip() or control.toolTip()
+        point = QPoint(9,control.height()//2) if isinstance(control,QCheckBox) else control.rect().center()
+        require(control.isVisible() and control.isEnabled() and control.rect().contains(point),text+' 不可操作')
+        top = control.window()
+        pt = control.mapTo(top,point)
+        hit = top.childAt(pt)
+        require(hit is control or (hit is not None and control.isAncestorOf(hit)),
+                (text,'按钮不可见或被遮挡',str(pt),str(hit)))
+        index = len(self.ledger)+1
+        row = dict(index=index,stage=self.stage,action=text,window=top.windowTitle(),x=pt.x(),y=pt.y(),
+                   trigger=False,at=stamp(),business=decision,exception=bool(self.prefix))
+        self.ledger.append(row)
+        self.log(f'{index} {text}')
+        def acted(*_):
+            row['trigger'] = True
+        control.clicked.connect(acted)
+        begin = time.perf_counter()
+        try:
+            QTest.mouseClick(control,Qt.MouseButton.LeftButton,pos=point)
+        finally:
+            row['elapsed_ms'] = round((time.perf_counter()-begin)*1000,2)
+            try:
+                control.clicked.disconnect(acted)
+            except RuntimeError:
+                pass
+        if self.modal_error:
+            raise AssertionError(self.modal_error)
+        require(row['trigger'],text+' 未触发')
+        self.pump(35)
+
+    def watch(self):
+        from signing_review_ui import SigningReview
+        from lifecycle_ui import Review
+        now = time.perf_counter()
+        self.beats.append(round((now-self.last_beat)*1000,1))
+        if self.beats[-1]>=250:
+            self.result['slow_heartbeats'].append(dict(stage=self.stage,ms=self.beats[-1],at=stamp()))
+        self.last_beat = now
+        dialog = self.app.activeModalWidget()
+        if not dialog or dialog is self.last_modal:
+            return
+        try:
+            if isinstance(dialog,QMessageBox):
+                self.last_modal = dialog
+                self.shot(dialog,'待处理')
+                raise AssertionError(dialog.windowTitle()+' '+dialog.text()+' '+dialog.informativeText()+' '+dialog.detailedText())
+            if isinstance(dialog,SigningReview) and not dialog.refreshing:
+                self.last_modal = dialog
+                require(self.stage=='准备与签发', self.stage)
+                self.shot(dialog,'签发核对')
+                require(Path(dialog.destination.text()).resolve()==self.export,dialog.destination.text())
+                require(sum(map(len,dialog.warehouses().values())) == self.n, dialog.warehouses())
+                self.press(dialog.ok,decision=True)
+            elif isinstance(dialog,Review):
+                self.last_modal = dialog
+                require(self.stage=='运营签发', self.stage)
+                self.shot(dialog,'运营确认')
+                if dialog.complete.isVisible() and not dialog.complete.isChecked():
+                    self.press(dialog.complete)
+                self.press(dialog.save,decision=True)
+        except BaseException:
+            self.modal_error = traceback.format_exc()
+            dialog.reject()
+
+    def view(self, cls):
+        return next((v for v in self.center.views.values() if isinstance(v,cls) and v.isVisible()),None)
+
+    def idle(self):
+        return not (self.manager.worker or self.manager.queue_reader or any(x.worker for x in self.center.items))
+
+    def status(self):
+        return dict(home=self.win.home_tasks.note.text(),home_detail=self.win.home_tasks.note.toolTip(),
+                    errors=self.win.home_console.errors, tasks=[(x.title,x.state,x.message[:200]) for x in self.center.items[:10]],
+                    decisions=[(d.title,d.action,d.scope) for d in self.board.decisions.values()][:12],
+                    messages=self.manager.message,views=[(type(v).__name__,v.windowTitle())
+                        for v in self.app.topLevelWidgets() if v.isVisible()],
+                    jobs=[(j['kind'],j['state'],len(j['items']),str(next(
+                        (i.get('error') for i in j['items'] if i.get('error')),''))[:270])
+                        for j in self.manager.store.list()])
+
+    def begin(self):
+        self.export.mkdir(exist_ok=True)
+        self.returns.mkdir(exist_ok=True)
+        w = self.win
+        w.browser_status.paused = True
+        w.browser_status.initial.stop()
+        for job in (w.browser_status, w.jst_fulfillment_runner, w.scheduled):
+            job.timer.stop()
+        self.manager.client_factory = lambda *_:self.ax
+        if self.scenario == 'receipt-wait':
+            self.manager.store.clock = lambda: time.time()+self.advanced
+        w.resize(1470,880)
+        self.timer.start()
+        self.log('就绪 '+str(self.result['build'].get('build_id')))
+
+    def schedule(self, files):
+        from scheduled_smoke import SyntheticPlatforms
+        mm = self.win.scheduled
+        self.wait(lambda:not mm.reader,'定时准备')
+        import warehouse_catalog as wc
+        catalogs = wc.Repository(self.path.parent).catalogs()
+        manifest = {'files':[{'file':str(p),'warehouse_code':p.stem,'sha256':file_hash(p)} for p in files]}
+        calls = self.result['schedule_reads'] = {'calls':[]}
+        mm.platform = lambda cancel:SyntheticPlatforms(mm.repo,catalogs,manifest,cancel,calls)
+        task = mm.repo.manual(self.spec['schedule'])
+        self.result['schedule_id'] = task['id']
+        mm.poll()
+        def finished():
+            if mm.reader or mm.worker:
+                return
+            r = mm.repo.get(task['id'])
+            return r if r['state'] not in ('REGISTERED','QUEUED','RUNNING') else None
+        run = self.wait(finished,'定时计算完成',500)
+        self.mark('定时任务计算完成',run['state']=='COMPLETE',state=run['state'],message=run.get('message'))
+        mm.timer.start()
+        mm.poll()
+        self.wait(lambda:visible(self.board,'审核本批'),'首页审核本批',25)
+        self.shot(self.win,'定时首页')
+        self.result['route_started'] = stamp()
+        self.press(visible(self.board,'审核本批'))
+        self.wait(lambda:getattr(self.win,'scheduled_source_run',None)==task['id'] and self.win.daily_desk.review.sign.isVisible()
+                  and self.win.daily_desk.review.sign.isEnabled(), '接手原批次',90)
+        self.shot(self.win, '定时接手')
+        self.press(self.win.daily_desk.review.sign)
+
+    def sign(self):
+        w = self.win
+        self.stage = '准备与签发'
+        files = sorted((self.root/'sample/sales').glob('*.xlsx'))
+        self.selection = list(map(str,files))
+        if self.spec['mode']=='scheduled':
+            self.schedule(files)
+        else:
+            self.result['route_started'] = stamp()
+            self.press(self.wait(lambda:visible(w,'开始日常补货'),'开始补货'))
+            self.press(self.wait(lambda:visible(w,'添加补货文件'),'选择建议'))
+            self.wait(lambda:not w.worker and w.loaded and visible(w,'获取资料并计算'),'导入建议')
+            self.shot(w,'准备数据')
+            self.press(visible(w,'获取资料并计算'))
+            run = self.wait(lambda:not w.worker and visible(w,'审核本轮并签发'),'整批计算',500)
+            self.shot(w,'计算完成')
+            self.press(run)
+        self.wait(lambda:w.signing_footer.import_returns.isVisible(),'签发落盘')
+        self.result['sign_done'] = stamp()
+        self.shot(w,'已签发')
+        files = sorted(self.export.glob('*.xlsx'))
+        self.mark('签发单数',len(files)==self.n,actual=len(files))
+        if self.spec['mode']=='scheduled':
+            run = w.scheduled.repo.get(self.result['schedule_id'])
+            from scheduled_snapshots import identity_for
+            self.mark('经正式签发才移出定时审核待办',run.get('signed_epoch')==run['epoch'],epoch=run['epoch'],
+                      source=getattr(w,'scheduled_source_run',None),review=w.scheduled.review_epoch,
+                      signed=[(k,x is identity_for(w.results,k),list(y),z) for k,(x,y,z) in w.production.signed.items()])
+        self.stage='模拟门店填单'
+        self.result['store_started'] = stamp()
+        seen = set()
+        for file in files:
+            book = openpyxl.load_workbook(file)
+            sheet = book['中心仓动销补货清单']
+            code, sku = str(sheet.cell(2,2).value), str(sheet.cell(2,5).value)
+            key = code+'|'+('河北仓' if sku=='0001' else '山东仓')
+            expected = self.orders[key]
+            require(key not in seen and expected['sku']==sku and sheet.max_row==2
+                    and sheet.cell(1,17).value=='补货数量',file.name)
+            seen.add(key)
+            sheet.cell(2,17).value=expected['requested']
+            book.save(self.returns/file.name)
+            self.store_files.setdefault(code, []).append(str(self.returns/file.name))
+            book.close()
+            if len(seen)%5==0:
+                self.pump(1)
+        self.selection = [str(p) for p in sorted(self.returns.glob('*.xlsx'))]
+        self.mark('逐张回传样本',seen==self.orders.keys(),count=len(seen))
+
+    def next_action(self, stage, phrase, timeout=180):
+        self.stage = stage
+        if self.phase=='recover':
+            control = self.wait(lambda:visible(self.board,phrase),phrase,timeout)
+        else:
+            btn = self.bridge.next_scope
+            def ready():
+                if btn.isEnabled() and btn.isVisible() and phrase in btn.text() and self.page.table.isEnabled():
+                    return btn
+                return None
+            control = self.wait(ready,phrase,timeout)
+        self.shot(self.win,self.prefix+phrase)
+        self.press(control)
+
+    def feedback(self, count, second=False):
+        from lifecycle_batch_ui import BatchImport
+        from jst_ui import GenerationDialog
+        self.stage = '门店回传'
+        self.result.setdefault('feedback_started',stamp())
+        if second:
+            self.wait(lambda:self.page.table.isEnabled() and self.bridge.primary[0].isEnabled(),'继续办理另一批')
+            self.press(self.bridge.primary[0])
+        else:
+            self.press(self.win.signing_footer.import_returns)
+        self.page = self.desk.current
+        self.bridge = self.page.layout_bridge
+        d = self.wait(lambda:self.view(BatchImport),'打开批量回传',15)
+        if second:
+            self.press(visible(d,'选择文件'))
+        self.wait(lambda:not d.busy and d.pages.currentIndex()==1,'读取回传文件',300)
+        self.mark('回传核对覆盖整批',len(d.plan['plans'])==count,files=len(d.plan['plans']))
+        self.shot(d,'门店回传')
+        if d.review.complete.isVisible() and not d.review.complete.isChecked():
+            self.press(d.review.complete)
+        self.press(d.review.save,decision=True)
+        self.wait(lambda:self.bridge.quick_issue.isVisible() and self.bridge.quick_issue.isEnabled(),
+                  '运营签发就绪',180)
+        self.shot(self.win,'待运营签发')
+        self.stage='运营签发'
+        self.press(self.bridge.quick_issue)
+        self.next_action('库存分配','库存分配')
+        d = self.wait(lambda:self.view(GenerationDialog),'显示库存分配',20)
+        self.wait(lambda:d.generate_btn.isEnabled(),'库存预览就绪',240)
+        self.shot(d,'库存分配')
+        v = d.plan['payload']
+        self.mark('核实分配预览全范围',len(v['plans'])==count,
+                  count=len(v['plans']),failures=d.stock_failures,skipped=str(v['skipped'])[:260])
+        self.press(d.generate_btn,decision=True)
+        self.wait(lambda:not self.view(GenerationDialog),'分配完成自动返回',200)
+
+    def submit(self, count):
+        from jst_auto_order_ui import Orders
+        d = self.wait(lambda:self.view(Orders),'查看聚水潭预览',30)
+        self.wait(lambda:not d.busy and d.buttons['submit'].isEnabled(),'聚水潭可提交',80)
+        self.mark('聚水潭授权范围',len(d.selected())==count,count=len(d.selected()))
+        self.shot(d,self.prefix+'聚水潭授权')
+        self.press(d.buttons['submit'],decision=True)
+        self.wait(lambda:not self.view(Orders),'下单完成自动返回',300)
+        self.jst.ship()
+
+    def payment(self, count):
+        from lifecycle_ui import Review
+        if self.scenario=='selection':
+            self.wait(lambda:self.page.table.isEnabled() and self.page.count==self.n
+                      and self.bridge.select_all.isEnabled(),'选择完整仓单范围')
+            self.press(self.bridge.select_all)
+            self.wait(lambda:len(self.page.checked)==self.n,'跨页勾选',35)
+            self.before_selection = set(self.page.checked)
+            self.mark('实付前保留原勾选',self.n>len(self.page.records),
+                      count=self.n,visible=len(self.page.records))
+            self.shot(self.win,'跨页勾选')
+        self.next_action('实付核对','核对本批实付',240)
+        d = self.wait(lambda:self.view(Review),'显示实付明细',180)
+        if self.scenario=='parallel' and self.ax.delayed.is_set():
+            self.mark('前批仍在核对，后批已进入实付审核',not self.ax.proceed.is_set() and bool(self.manager.worker))
+            d.search.setFocus()
+            QTest.keyClicks(d.search,'QA87')
+            self.pump(80)
+            self.shot(d,'前批等待平台后批编辑')
+            self.ax.proceed.set()
+            self.wait(lambda:len(self.ax.state['acknowledged'])==self.n-count,'前批独立完成',60)
+            self.pump(600)
+            self.mark('前批完成未打断后批或更改实付决定',
+                      d.isVisible() and d.search.hasFocus() and d.search.text()=='QA87' and not d.complete.isChecked(),
+                      active=d.windowTitle(),query=d.search.text(),first_done=len(self.ax.state['acknowledged']))
+            self.shot(d,'前批已完成后批仍编辑')
+            QTest.keyClick(d.search,Qt.Key.Key_A,Qt.KeyboardModifier.ControlModifier)
+            QTest.keyClick(d.search,Qt.Key.Key_Backspace)
+        self.shot(d,self.prefix+'实付核对')
+        self.press(d.complete)
+        self.press(d.save,decision=True)
+        self.wait(lambda:not self.view(Review),'实付保存自动返回',180)
+        self.result['paid_at'] = stamp()
+
+    def authorize(self, count):
+        from aoxiang_workflow_ui import QueueDialog
+        from daily_purchase_continuity import pending
+        if self.scenario=='selection':
+            self.wait(lambda:self.bridge.next_scope.isVisible() and '查看采购预览' in self.bridge.next_scope.text()
+                      and self.page.table.isEnabled() and len(self.page.checked)==self.n and
+                      all(h.get('present',{}).get('payment') for h in self.page.checked.values()),
+                      '实付后原勾选跨页更新',70)
+            self.mark('勾选仍为同一批，全部已付款',set(self.page.checked)==self.before_selection,
+                      checked=[(h['number'],h['status']) for h in self.page.checked.values()])
+            self.shot(self.win,'实付保存后原勾选')
+        self.next_action('翱象采购','查看采购预览',min(350,50+self.n*4))
+        d = self.wait(lambda:self.view(QueueDialog),'查看翱象授权范围',20)
+        self.wait(lambda:d.upload_btn.isEnabled(),'预览就绪',20)
+        self.mark('原实付范围自动生成采购预览',len(d.checked_uploads())==count and not pending(self.path),
+                  selected=len(d.checked_uploads()),batch=d.current['id'])
+        self.mark('按关联采购单自动查实收提示',d.follow_receipts.isVisible() and d.follow_receipts.isChecked())
+        self.shot(d,self.prefix+'翱象授权')
+        self.press(d.upload_btn,decision=True)
+        self.wait(lambda:not self.view(QueueDialog),'授权后返回',40)
+        self.result['authorization_done'] = stamp()
+
+    def receipts(self, total):
+        self.stage = '收货同步'
+        if self.scenario == 'receipt-wait':
+            def held():
+                if not self.idle():
+                    return
+                rows = self.manager.store.schedules()
+                if len(rows)==total and all(x.get('last_state')=='IDLE' and x['enabled']
+                                           and not x['terminal'] and x['next_at']>time.time() for x in rows):
+                    return rows
+            rows = self.wait(held,'原采购未收货，等待下一次查询',80)
+            self.mark('未到货不写入实收',not self.ax.state['acknowledged'] and not self.stage_count('receipt'),
+                      waiting=[dict(id=x['id'],po=x['order_id'],next_at=x['next_at']) for x in rows])
+            self.shot(self.win,'待平台实际收货')
+            self.ax.hold = False
+            self.advanced = 3605
+            self.log('隔离时钟前移 3605 秒，模拟平台出现终态凭据')
+        self.wait(lambda:len(self.ax.state['acknowledged'])>=total,'按关联采购号回查实收',680)
+        self.wait(self.idle,'完成同步',120)
+        self.wait(lambda:sum(h['status']=='已结束' for h in (self.win.home_tasks.data or {}).get('heads',()))==total,
+                  '首页已结束仓单数自动同步',35)
+        self.pump(600)
+        heads = (self.win.home_tasks.data or {}).get('heads',())
+        self.mark('首页履约结果无需人工刷新',sum(h['status']=='已结束' for h in heads)==total,
+                  statuses={h['number']:h['status'] for h in heads})
+        self.shot(self.win,self.prefix+'同步结果')
+        self.mark('同步已核对原采购号',len(self.ax.state['acknowledged'])==total,
+                  count=len(self.ax.state['acknowledged']))
+
+    def stage_count(self, stage):
+        with closing(sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
+            return db.execute('SELECT COUNT(*) FROM lifecycle_versions WHERE stage=?',(stage,)).fetchone()[0]
+
+    def late_reply(self):
+        from aoxiang_workflow_ui import QueueDialog
+        self.receipts(self.n-1)
+        self.prefix = '异常恢复'
+        self.next_action('翱象采购','处理原单',30)
+        d = self.wait(lambda:self.view(QueueDialog),'查看未决采购',10)
+        self.wait(lambda:d.current and d.recover_btn.isEnabled(),'保留未决原任务',15)
+        original = d.current['id']
+        seq = d.current['sequence']
+        key, task = self.ax.lost
+        self.shot(d,'缺少唯一任务号')
+        self.press(d.recover_btn)
+        self.wait(lambda:d.current and d.current['sequence']>seq and d.recover_btn.isEnabled()
+                  and self.idle() and d.current['state']=='COMPLETED_WITH_ERRORS','原号仍未查到',25)
+        self.mark('未取得唯一受理号仅核对原单，另一仓已完成',original==d.current['id']
+                  and len(self.ax.state['acknowledged'])==self.n-1 and key not in self.ax.state['acknowledged']
+                  and self.ax.calls.count(['purchase.submit',key])==1
+                  and self.ax.calls.count(['purchase.start',key])==0,original=original,purchase_id=key)
+        self.shot(d,'仅核对不重发')
+        self.ax.publish_late_reply()
+        self.press(d.recover_btn)
+        self.wait(lambda:key in self.ax.state['acknowledged'],'原受理号迟到后完成',60)
+        self.mark('沿原任务号处理迟到回执',self.ax.calls.count(['purchase.start',key])==1,
+                  original=original,task=task)
+
+    def fault(self, stack):
+        if self.scenario=='restart':
+            import lifecycle_recovery
+            original = lifecycle_recovery._publish
+            def before_ack(path,value):
+                if value['state']=='completed' and any(x['stage']=='payment' for x in value['entries']):
+                    atomic_json(self.root/'exercise-result.json',{**self.result, 'interrupted':True,
+                                'interrupted_at':stamp(), 'committed':value['id']})
+                    atomic_json(self.root/'ready-kill.json',{'pid':os.getpid(),'identity':value['id']})
+                    threading.Event().wait(55)
+                return original(path,value)
+            stack.enter_context(patch.object(lifecycle_recovery,'_publish',before_ack))
+        elif self.scenario in ('preview-fault','preview-ack'):
+            import aoxiang_preview_scope
+            original = aoxiang_preview_scope.enqueue
+            attempts = self.result['preview_attempts'] = []
+            def interrupt(*args,**kwargs):
+                attempts.append(stamp())
+                if self.scenario=='preview-fault' and len(attempts)<=2:
+                    raise OSError('隔离注入，采购预览登记前暂不可用')
+                reply = original(*args,**kwargs)
+                if self.scenario=='preview-ack' and len(attempts)==1:
+                    raise OSError('隔离注入，采购预览已登记，应答中断')
+                return reply
+            stack.enter_context(patch.object(aoxiang_preview_scope,'enqueue',interrupt))
+        elif self.scenario=='busy':
+            from aoxiang_workflow_runner import Runner
+            original = Runner.prepare_item
+            attempts = self.result['preview_attempts'] = []
+            def busy(*args,**kwargs):
+                attempts.append(stamp())
+                if len(attempts)==1:
+                    raise sqlite3.OperationalError('database is locked')
+                return original(*args,**kwargs)
+            stack.enter_context(patch.object(Runner,'prepare_item',busy))
+
+    def verify(self):
+        self.result['route_finished'] = stamp()
+        actual = [c for c in self.jst.calls if c[0]=='order.import']
+        self.mark('两平台各提交一次',len(self.jst.orders)==self.n and
+                  len(set(self.ax.state['uploads']))==len(self.ax.state['uploads'])==self.n and
+                  (self.phase=='recover' or len(actual)==self.n),jst=len(actual),ax=len(self.ax.state['uploads']))
+        self.mark('全部点击触发',all(x['trigger'] for x in self.ledger))
+        self.mark('实付与实收按原仓单各一次',
+                  self.stage_count('payment')==self.stage_count('receipt')==self.n,
+                  payment=self.stage_count('payment'),receipt=self.stage_count('receipt'))
+        if self.scenario in ('preview-fault','preview-ack','busy'):
+            attempts = len(self.result['preview_attempts'])
+            expected = {'preview-fault':3,'preview-ack':1,'busy':self.n+1}[self.scenario]
+            self.mark('预览中断后无重复登记',attempts==expected and
+                      sum(j['kind']=='prepare' for j in self.manager.store.list())==1,attempts=attempts)
+        if self.scenario=='unknown':
+            self.mark('平台受理后应答中断沿原任务核对',self.ax.interrupted and
+                      any(c[0]=='order.lookup' for c in self.jst.calls))
+        errors = [i.title for i in self.center.items if i.state=='FAILED']
+        if self.scenario in ('clean','receipt-wait','restart'):
+            self.mark('后台无失败任务',not errors,failed=errors)
+        if self.scenario in ('clean','receipt-wait'):
+            self.mark('保留七项人工决定',sum(c['business'] for c in self.ledger)==7)
+            self.mark('正常路径点击',len(self.ledger)<=(20 if self.spec['mode']=='manual' else 18),
+                      actual=len(self.ledger))
+
+    def walk(self, stack):
+        if self.phase=='exercise':
+            self.sign()
+        stack.enter_context(patch('catalog_session_ui.manager',lambda *_: SimpleNamespace(session=self.jst)))
+        if self.scenario=='parallel':
+            first, second = list(self.store_files.values())
+            self.selection = first
+            self.feedback(len(first))
+            self.next_action('聚水潭下单','核对并下单',100)
+            self.submit(len(first))
+            self.payment(len(first))
+            self.authorize(len(first))
+            self.wait(self.ax.delayed.is_set,'前批平台受理未核对')
+            self.selection = second
+            self.feedback(len(second),second=True)
+            self.next_action('聚水潭下单','核对并下单',100)
+            self.submit(len(second))
+            self.payment(len(second))
+            self.authorize(len(second))
+            self.receipts(self.n)
+            self.verify()
+            return
+        incomplete = 5 if self.scenario=='partial' else 0
+        first = self.n-incomplete
+        if self.phase=='exercise':
+            self.feedback(self.n)
+            self.next_action('聚水潭下单','核对并下单',270)
+            self.submit(first)
+            self.fault(stack)
+            self.payment(first)
+            if self.scenario=='preview-fault':
+                self.prefix = '异常'
+                self.next_action('翱象采购','原批重试预览',40)
+                self.mark('仅重试采购预览，原实付完整',self.stage_count('payment')==self.n)
+                self.prefix = ''
+        else:
+            self.mark('重启后已提交的实付仍存在',self.stage_count('payment')==self.n)
+        self.authorize(first)
+        if self.scenario=='no-id':
+            self.late_reply()
+        self.receipts(first)
+        if incomplete:
+            self.mark('正常单独立完成，失败单没有下单',
+                      len(self.jst.blocked)==incomplete and not self.jst.blocked.intersection(self.jst.orders)
+                      and len(self.jst.orders)==self.stage_count('receipt')==first,done=first,
+                      original_failed=sorted(self.jst.blocked),completed=sorted(self.jst.orders))
+            self.jst.unblock = True
+            self.prefix = '异常恢复'
+            self.next_action('聚水潭下单','核对原任务',30)
+            self.submit(incomplete)
+            self.payment(incomplete)
+            self.authorize(incomplete)
+            self.receipts(self.n)
+        self.verify()
+
+    def run(self):
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(QFileDialog,'getOpenFileNames',lambda *a,**k:(self.selection,'Excel (*.xlsx)')))
+                stack.enter_context(patch.object(QFileDialog,'getExistingDirectory',lambda *a,**k:str(self.export)))
+                stack.enter_context(patch('export_locations.initial_directory',lambda *a,**k:str(self.export)))
+                self.walk(stack)
+                self.result['passed'] = True
+        except BaseException:
+            self.result['error'] = traceback.format_exc()
+            self.log(self.result['error'])
+            for w in self.app.topLevelWidgets():
+                if w.isVisible():
+                    try:
+                        self.shot(w,'异常')
+                    except Exception:
+                        pass
+        finally:
+            self.ax.proceed.set()
+            self.timer.stop()
+            self.result['finished'] = stamp()
+            try:
+                self.result['status'] = self.status()
+            except Exception:
+                self.result['status_error'] = traceback.format_exc()
+            atomic_json(self.root/(self.phase+'-result.json'),self.result)
+            self.win.job_dirty = False
+            self.win._discard_close = True
+            self.win.close()
+            QTimer.singleShot(15000, self.app, lambda:self.app.exit(1))
+
+
+def start_smoke(app, win, args):
+    root, phase = Path(args[0]).resolve(), args[1]
+    walk = win._daily_qa = Walk(app,win,root,phase)
+    walk.begin()
+    QTimer.singleShot(10,walk.run)

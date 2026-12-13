@@ -208,6 +208,8 @@ class Review(QDialog):
 
 def commit(parent,host,plan):
     if getattr(parent,'parallel_workflow',False):
+        if plan.get('plans') and all(p['stage'] == 'payment' for p in plan['plans']):
+            plan = dict(plan, continue_purchase=True)
         return run(parent,service.commit,(host.work_repository.path,plan),'保存完整单据')
     task=Task(parent,service.commit,(host.work_repository.path,plan),'保存完整单据')
     def boundary(message):

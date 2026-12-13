@@ -35,15 +35,20 @@ class PreparationFlow:
 
     def record_signatures(self, orders):
         from warehouse_execution import warehouses
+        from scheduled_snapshots import head_for, identity_for
 
         for order in orders:
             store = order['store']
-            result = self.host.results.get(store)
+            result = identity_for(self.host.results, store)
             if result is None:
                 continue
             prior, saved, _ = self.signed.get(store, (None, set(), False))
             saved = (saved if prior is result else set()) | {h['warehouse'] for h in order.get('warehouse_heads', ())}
-            eligible = set(warehouses({'result':result, 'new_focus':self.host.new_focus}))
+            header = head_for(self.host.results, store) or {}
+            if header.get('warehouses') is not None:
+                eligible = {item['warehouse'] for item in header['warehouses']}
+            else:
+                eligible = set(warehouses({'result':self.host.results[store], 'new_focus':self.host.new_focus}))
             self.signed[store] = (result, saved, bool(eligible and eligible <= saved))
             if eligible and not eligible <= saved:
                 self.reviewed[store] = result

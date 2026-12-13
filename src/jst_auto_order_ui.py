@@ -422,6 +422,8 @@ class Orders(QDialog):
         import work_repository as wr
         with closing(wr.read_connection(self.path)) as db:
             allocation={r['online']:fulfillment.current(db,r['online']) for r in self.records}
+        self.payment_ready = {r['online'] for r in self.records if r['stage'] in ('IMPORTED', 'AUDITED')
+                              and (allocation[r['online']] or {}).get('state') == 'READY'}
         self.table.blockSignals(True)
         self.table.setRowCount(len(self.records))
         for i,r in enumerate(self.records):
@@ -815,6 +817,7 @@ class Orders(QDialog):
         keys = tuple(r['online'] for r in rows)
         title = self.buttons[action].text()
         unknown = set()
+        saved = set()
 
         def ready(result):
             changes = {r['replaces']: r['online'] for r in result if r.get('replaces')}
@@ -822,6 +825,9 @@ class Orders(QDialog):
             self.remember_job(action, result, rows)
             if self.guided and action == 'submit':
                 unknown.update(r['online'] for r in result if r['stage'] in ('IMPORT_UNKNOWN','AUDIT_UNKNOWN'))
+            if self.guided and action in ('submit', 'recover'):
+                saved.update(r['online'] for r in result if r.get('ok') and r['stage'] in ('IMPORTED','AUDITED')
+                             and (r.get('payment') or {}).get('state')=='READY')
 
         def failed(message):
             self.set_job('作业遇到异常 · 可从原任务继续核对',
@@ -833,7 +839,18 @@ class Orders(QDialog):
                 console.read_metadata()
             if self.host.closing or center.closing:
                 return
+            if saved == set(keys) == set(self.focus) and not self.batch_redo_targets and not self.redo_target:
+                self.host.home_tasks.invalidate()
+                self.accept()
+                return
             self.reload()
+            if (action == 'recover' and saved and self.focus and self.payment_ready == set(self.focus)
+                    and not self.batch_redo_targets and not self.redo_target):
+                # A recovery reads only the unresolved keys. Recheck the
+                # entire original selection, including the earlier successes.
+                self.host.home_tasks.invalidate()
+                self.accept()
+                return
             if unknown:
                 QTimer.singleShot(0, self, lambda: self.recover_unknown(unknown))
                 return
@@ -905,6 +922,7 @@ def open_background_orders(parent, host, focus=(), failures=(), *, guided=False,
         dialog.protect_editor_while_waiting = True
         if confirmation:
             dialog.setWindowTitle('聚水潭订单提交核对')
+            dialog.guided = True
         dialog.finished.connect(lambda _:
             handoff(dialog.batch_redo_targets or ([dialog.redo_target] if dialog.redo_target else [])))
         return dialog

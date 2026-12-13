@@ -112,7 +112,10 @@ class SigningFooter(QWidget):
         row.addWidget(self.summary, 1)
         self.results = button('查看导出结果', self.show_result)
         self.folder = button('打开导出目录', self.open_folder)
-        self.followup = button('处理本轮回传', self.open_followup, True)
+        self.followup = button('查看本轮回传进度', self.open_followup)
+        self.import_returns = button('直接导入本轮回传', self.import_signed_returns, True)
+        self.import_returns.setToolTip('只核对本次签发成功的仓单，可一次选择多家门店的回传文件。')
+        self.import_returns.hide()
         self.followup.setVisible(False)
         row.addWidget(self.results)
         row.addWidget(self.folder)
@@ -127,6 +130,7 @@ class SigningFooter(QWidget):
         self.results.setEnabled(True)
         self.folder.setEnabled(bool(receipt.get('files')))
         self.followup.setVisible(bool(self.successful_heads()))
+        self.import_returns.setVisible(bool(self.successful_heads()))
 
     def successful_heads(self):
         from export_receipts import finished_file
@@ -138,6 +142,21 @@ class SigningFooter(QWidget):
         heads = self.successful_heads()
         if heads:
             self.host.fulfillment.open_handoff('return', heads)
+
+    def import_signed_returns(self):
+        from PySide6.QtWidgets import QFileDialog
+        from lifecycle_batch_ui import import_batch
+        self.refresh_receipt()
+        heads = self.successful_heads()
+        if not heads:
+            return
+        paths, _ = QFileDialog.getOpenFileNames(self.host, '选择本轮门店回传文件', '', 'Excel (*.xlsx)')
+        if not paths:
+            return
+        desk = self.host.fulfillment
+        desk.open_handoff('return', heads)
+        page = desk.get_page('return')
+        import_batch(page, self.host, 'return', scope=heads, paths=paths, guided=True, on_saved=page.imported)
 
     def refresh_receipt(self):
         from export_recovery import load

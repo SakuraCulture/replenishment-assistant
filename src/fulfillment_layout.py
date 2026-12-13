@@ -1,5 +1,5 @@
 """Fulfillment order lists and their scoped business actions."""
-from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QHeaderView, QListWidget, QMessageBox, QPushButton, QStackedWidget, QTableWidgetItem, QWidget,
@@ -294,18 +294,25 @@ class OrderLayout:
 
         self.operation_scope = Brief()
         self.saved_handoff = None
+        self.paid_refresh = set()
+        self.preview_notice = ''
+        self.continuation_refs = set()
+        self.next_decision = None
         self.handoff_operations = ()
         self.recovery = button('核对并继续原作业', self.resume_original)
         self.recovery.hide()
         self.next_scope = button('继续处理本批', self.follow_handoff, True)
         self.next_scope.hide()
+        self.quick_issue = button('按本批回传签发', self.review_returns, True)
+        self.quick_issue.hide()
+        self.returns_to_issue = ()
         self.primary = self.footer_actions()
         footer = QWidget()
         footer.setObjectName('fulfillmentFooter')
         scope = menus('操作范围', [('查看已勾选仓单', self.show_checked),
                                   ('查看筛选外勾选', lambda: page.show_selection(True)),
                                   ('查看当前筛选范围', self.show_filtered), page.excluded_btn])
-        actions = row(self.operation_scope, scope, self.recovery, *self.primary, self.next_scope)
+        actions = row(self.operation_scope, scope, self.recovery, *self.primary, self.next_scope, self.quick_issue)
         actions.setStretch(0, 1)
         actions.setContentsMargins(7, 3, 7, 3)
         footer.setLayout(actions)
@@ -387,7 +394,13 @@ class OrderLayout:
     def clear_changed_handoff(self, changed):
         if self.saved_handoff and any((h['oid'],h['warehouse']) in changed for h in self.saved_handoff[1]):
             self.saved_handoff = None
+            self.paid_refresh.clear()
+            self.preview_notice = ''
+            self.continuation_refs.clear()
+            self.next_decision = None
             self.handoff_operations = ()
+            self.returns_to_issue = ()
+            self.quick_issue.hide()
             self.next_scope.hide()
             self.selection_changed()
 
@@ -402,6 +415,25 @@ class OrderLayout:
         stage = 'operations' if 'operations' in groups else 'return'
         target, caption = ('jst', '计算本批库存分配') if stage == 'operations' else ('operations', '核对本批运营签发')
         self.saved_handoff = (target, groups[stage])
+        self.paid_refresh.clear()
+        self.preview_notice = ''
+        self.continuation_refs.clear()
+        self.next_decision = None
+        self.returns_to_issue = ()
+        if stage == 'return':
+            from order_keys import demand_basis
+            candidates = [item for item in receipt if item['stage']=='return' and not item.get('no_demand')]
+            if candidates and all(item.get('return_digest') and item.get('head') and item['version']==1
+                                  and item['changed'] and item['head'].get('kind','normal_model')=='normal_model'
+                                  for item in candidates):
+                self.returns_to_issue = tuple(dict(item['head'], demand_basis=demand_basis(
+                    {'version': item['version'], 'digest': item['return_digest']}, None)) for item in candidates)
+        self.quick_issue.setVisible(bool(self.returns_to_issue))
+        self.next_scope.setObjectName('' if self.returns_to_issue else 'primary')
+        self.next_scope.style().unpolish(self.next_scope)
+        self.next_scope.style().polish(self.next_scope)
+        self.quick_issue.setText(f'按回传量签发 {len(self.returns_to_issue)} 张')
+        self.quick_issue.setToolTip('只核对刚保存的回传版本。需调量、修订或改选仓单请用运营签发。')
         self.handoff_operations = tuple((item['head']['oid'], item['head']['warehouse'], item['version'])
                                         for item in receipt if item['stage']=='operations' and item.get('head') and not item.get('no_demand'))
         self.next_scope.setText(caption)
@@ -420,7 +452,69 @@ class OrderLayout:
             return center.allocation_routes.get(key)
         return None
 
+    def advance_after_allocation(self, versions, receipt):
+        if not versions or self.handoff_operations != versions or not receipt.get('prepare_platform'):
+            return
+        self.continuation_refs = {(item['head']['oid'], item['head']['warehouse'])
+                                  for item in receipt.get('generated_heads', ()) if item.get('gid')}
+        if self.continuation_refs:
+            self.next_scope.hide()
+
+    def payment_saved(self, heads):
+        def same(h):
+            return h['oid'], h['warehouse'], h['revision'], h['digest']
+        originals = {same(h) for h in self.saved_handoff[1]} if self.saved_handoff else set()
+        refs = {(h['oid'], h['warehouse']) for h in heads if same(h) in originals}
+        refs &= self.continuation_refs
+        if not refs:
+            return
+        self.paid_refresh.update(refs)
+        self.next_scope.hide()
+        self.next_decision = None
+        self.preview_notice = f'实付已保存 {len(refs)} 张，正在准备采购预览'
+        # Never leave the old "待付款" detail on screen after a real COMMIT.
+        self.page.query(keep_page=True)
+
+    def update_continuation(self, decisions):
+        if not self.continuation_refs:
+            return
+        candidates = [d for d in decisions.values()
+                      if d.warehouse_refs and self.continuation_refs.issuperset(d.warehouse_refs)
+                      and not (d.key[0]=='pay-batch' and self.paid_refresh.intersection(d.warehouse_refs))]
+        decision = next((d for d in candidates if d.key[0] in ('jst-submit', 'pay-batch')
+                         or d.key[0]=='ax' and d.key[2]=='ready'
+                         or d.key[0]=='retry' and d.key[1][0]=='paid-preview'), None)
+        if not decision:
+            decision = next((d for d in candidates if d.key[0] in ('jst-original','jst-preview','jst-review')
+                             or d.key[0]=='ax' and d.key[2]=='review'), None)
+        previous = self.next_decision
+        self.next_decision = decision.key if decision else None
+        if decision:
+            if decision.key[0]=='retry':
+                self.preview_notice = '实付已保存，采购预览未完成。仅重试预览，无需重新付款'
+            elif decision.key[0]=='ax' and decision.key[2]=='ready':
+                self.preview_notice = f'实付已保存，{len(decision.warehouse_refs)} 张采购预览待授权'
+            else:
+                self.preview_notice = ''
+            self.next_scope.setText(f'{decision.action} {len(decision.warehouse_refs)} 张')
+            self.next_scope.setToolTip(decision.title+' · '+decision.scope)
+            self.next_scope.setEnabled(True)
+        elif previous and previous[0] in ('ax','retry'):
+            self.preview_notice = ''
+        self.next_scope.setVisible(bool(decision))
+        self.selection_changed()
+        if decision and previous != decision.key and self.page.isVisible():
+            QTimer.singleShot(0, self.page, self.refresh_continuation)
+
+    def refresh_continuation(self):
+        if self.page.isVisible() and self.next_decision and not self.page.search.hasFocus():
+            self.page.query(keep_page=True)
+
     def follow_handoff(self):
+        if self.continuation_refs:
+            if self.next_decision:
+                self.page.host.home_console.decisions.open(self.next_decision)
+            return
         if self.saved_handoff:
             stage, heads = self.saved_handoff
             reopen = self.prepared_allocation()
@@ -428,6 +522,11 @@ class OrderLayout:
                 reopen()
             else:
                 self.desk.open_handoff(stage, heads, allocate=stage == 'jst')
+
+    def review_returns(self):
+        from operations_ui import adopt
+        if self.returns_to_issue:
+            adopt(self.page, self.page.host, self.returns_to_issue, initial_returns=True)
 
     def resume_original(self):
         heads = self.page.action_heads()
@@ -498,7 +597,9 @@ class OrderLayout:
         self.page_summary.update_text('正在查询仓单')
         self.prev.setEnabled(False)
         self.next_page.setEnabled(False)
-        if self.report is None or not self.page.records:
+        if self.paid_refresh:
+            self.show_empty('实付已保存', '正在刷新原仓单状态，无需再次确认付款。')
+        elif self.report is None or not self.page.records:
             self.show_empty('正在查询仓单', '查询完成后会更新清单。')
         self.selection_changed()
 
@@ -515,6 +616,7 @@ class OrderLayout:
 
     def render(self, data):
         page, table = self.page, self.page.table
+        self.paid_refresh.clear()
         self.report = data
         self.update_cards()
         counts = data['fulfillment']['counts']
@@ -630,6 +732,14 @@ class OrderLayout:
                        + f" · 签发货值 {total_value(scoped_value(checked, 'signed'))}")
         elif self.head and self.next_applies(self.head) and page.view is None:
             summary = '未勾选 · 继续当前仓单 ' + self.head['name'] + ' · ' + self.head['warehouse']
+        elif self.continuation_refs:
+            heads = (page.host.home_tasks.data or {}).get('heads', ())
+            finished = sum(h.get('status') == '已结束' for h in heads
+                           if (h['oid'], h['warehouse']) in self.continuation_refs)
+            summary = f'本批 {len(self.continuation_refs)} 张 · 已结束 {finished} 张'
+        elif self.saved_handoff:
+            target, heads = self.saved_handoff
+            summary = f"本批已{'保存回传' if target == 'operations' else '运营签发'} {len(heads)} 张"
         elif page.fixed_scope is not None:
             summary = f'限定 {len(page.fixed_scope)} 张仓单 · 已勾选 0 张'
         else:
@@ -637,7 +747,7 @@ class OrderLayout:
         checked = page.action_heads()
         if page.checked:
             summary = f'本次 {len(checked)} 张 · '+summary
-        self.operation_scope.update_text(summary)
+        self.operation_scope.update_text((self.preview_notice+' · ' if self.preview_notice else '')+summary)
         self.detail.setEnabled(page.table.isEnabled())
         ready = page.table.isEnabled() and (not page.checked or bool(checked))
         from fulfillment_data import needs_recheck
@@ -645,7 +755,8 @@ class OrderLayout:
                     if needs_recheck(h, page.stage)]
         self.recovery.setVisible(ready and page.view != 'history' and bool(affected))
         self.recovery.setToolTip('；'.join(h['note'] for h in affected if h.get('note')))
-        self.next_scope.setEnabled(bool(self.saved_handoff and (ready or self.prepared_allocation())))
+        self.next_scope.setEnabled(bool(self.next_decision or self.saved_handoff and (ready or self.prepared_allocation())))
+        self.quick_issue.setEnabled(bool(self.returns_to_issue and page.table.isEnabled()))
         if page.view == 'history':
             self.primary[-1].setEnabled(ready and self.head is not None)
         elif page.stage is None:
@@ -691,6 +802,11 @@ class OrderLayout:
             self.primary[0].setToolTip('按所选仓单关联的原采购同步实收；无法关联的仓单可点详情核对。')
         elif page.stage == 'return':
             self.primary[0].setEnabled(ready)
+            name = '' if self.saved_handoff else 'primary'
+            if self.primary[0].objectName() != name:
+                self.primary[0].setObjectName(name)
+                self.primary[0].style().unpolish(self.primary[0])
+                self.primary[0].style().polish(self.primary[0])
             title = '导入新版门店回传' if any(h.get('present', {}).get('return') for h in checked) else '导入门店回传单'
             self.primary[0].setText(title)
         self.buttons['勾选本页'].setEnabled(ready and bool(page.records))

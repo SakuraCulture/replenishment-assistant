@@ -13,7 +13,9 @@ CLOSED_RESERVATIONS = {'CANCELLED_BEFORE_UPLOAD', 'SUPERSEDED'}
 
 
 def payment_heads(receipt):
-    return [{**item['payment_head'],
+    # A recovered legacy receipt without this field was valid only for
+    # token 0. preflight_payment rechecks it, including delete / restore.
+    return [{'visibility_token': 0, **item['payment_head'],
              'preview_payment': {'version': item['version'], 'digest': item['payment_digest']}}
             for item in receipt or () if item['stage'] == 'payment' and 'payment_head' in item]
 

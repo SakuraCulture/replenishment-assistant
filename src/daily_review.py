@@ -272,7 +272,7 @@ class ReviewPage(QObject):
             (h.batch_export.text(), h.batch_export), ('仅签发所选', self.selected_sign),
             ('仅确认归档', h.issue_btn), ('分步签发并导出', h.merchant_btn),
             ('返回门店配置', lambda: h.navigate(1)),
-        ]), self.sign))
+        ]), self.sign, h.signing_footer.import_returns))
         self.identity = None
 
     def checked_codes(self):

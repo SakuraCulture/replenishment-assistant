@@ -110,6 +110,10 @@ class Board(QFrame):
 
     def set_decisions(self, rows, *, ready):
         self.decisions = {row.key: row for row in rows}
+        for page in getattr(getattr(self.host, 'fulfillment', None), 'pages', {}).values():
+            bridge = getattr(page, 'layout_bridge', None)
+            if hasattr(bridge, 'update_continuation'):
+                bridge.update_continuation(self.decisions)
         popup = self.notice
         if popup.key and popup.key not in self.decisions:
             popup.dismiss()
@@ -210,6 +214,8 @@ def search_orders(heads):
 
 
 def project(console):
+    from scheduled_snapshots import identity_for, fields_for
+    from business_decisions import allocation_groups
     from business_flow import review_state
     from production_tasks import ACTIVE
     from work_repository import today
@@ -233,8 +239,19 @@ def project(console):
 
     ready, signing = [], []
     when = host.job_day
+    for run in getattr(getattr(host, 'scheduled', None), 'recent', ()):
+        if (run['state'] != 'COMPLETE' or run['day'] != today() or not run.get('stores')
+                or run.get('signed_epoch') == run.get('epoch') or not all(s['state']=='READY' for s in run['stores'])):
+            continue
+        count = len(run['stores'])
+        name = run.get('name') or (run.get('schedule') or {}).get('name') or '定时补货'
+        rows.append(Decision(('scheduled-review', run['id'], run['epoch']), '本批补货计算已完成，等待审核签发',
+                             f"{name} · {run['day']} · {count} 家门店", '审核本批',
+                             partial(host.scheduled.load_ready, run['id'], run['epoch']), notice=True,
+                             search_values=tuple(s['code'] for s in run['stores'])))
     if not host.input_dirty and not host.readonly:
-        for store, result in host.results.items():
+        for store in host.results:
+            result = identity_for(host.results,store)
             if host.states.get(store, {}).get('state') != '已完成':
                 continue
             prior, _, complete = host.production.signed.get(store, (None, set(), False))
@@ -245,13 +262,13 @@ def project(console):
             else:
                 ready.append(store)
         if ready and not host.worker and when == today():
-            token = (when, tuple(sorted((s, id(host.results[s])) for s in ready)))
-            review = sum(review_state('已完成', host.results[s]) == 'review' or s in host.preissue_drafts for s in ready)
+            token = (when, tuple(sorted((s, id(identity_for(host.results,s))) for s in ready)))
+            review = sum(review_state('已完成', fields_for(host.results,s)) == 'review' or s in host.preissue_drafts for s in ready)
             rows.append(Decision(('restock-review', token), '补货结果待审核',
                                  f'{len(ready)} 家已计算 · {review} 家有经营事项待核', '审核补货结果',
                                  partial(open_daily_review, host, ready, token), notice=True))
         if signing and not host.worker and when == today():
-            token = (when, tuple(sorted((s, id(host.results[s])) for s in signing)))
+            token = (when, tuple(sorted((s, id(identity_for(host.results,s))) for s in signing)))
             rows.append(Decision(('restock-sign', token), '补货结果待签发', f'{len(signing)} 家门店已核对',
                                  '核对并签发', partial(open_daily_review, host, signing, token, sign=True)))
     if host.production.replacement_pending and not host.worker:
@@ -287,14 +304,13 @@ def project(console):
                                 ('original', '聚水潭原单结果待核', '核对原平台订单'),
                                 ('submit', '聚水潭预览待提交', '核对并下单'),
                                 ('review', '聚水潭订单需核对', '处理原仓单')):
-        scoped = [r for outcome, r in platform if outcome == slot]
-        if scoped:
+        for scoped in allocation_groups(r for outcome, r in platform if outcome == slot):
             keys = tuple(r['online'] for r in scoped)
             refs = {r['ref'] for r in scoped}
             reference = tuple(sorted((r['online'], r['gid']) for r in scoped))
             rows.append(Decision((f'jst-{slot}', reference), title, f'{len(keys)} 张仓单 · 聚水潭原作业范围',
                                  action, partial(open_jst, host, keys, slot), category=working if slot=='checking' else CATEGORIES[0],
-                                 notice=slot in ('original', 'submit'),risk=bool(refs & unknown),
+                                 notice=slot in ('original', 'submit'),risk=bool(refs & unknown), warehouse_refs=tuple(refs),
                                  search_values=(*keys, *search_orders(h for h in owners if (h['oid'], h['warehouse']) in refs))))
 
     occupied = active_refs | issues | {r['ref'] for _,r in platform}
@@ -316,6 +332,7 @@ def project(console):
                                  partial(host.aoxiang_workflows.open_queue, job['id'],
                                          guided=state == 'ready' and len(items) == len(job['items'])),
                                  category, notice=state == 'ready',risk=state=='review',
+                                 warehouse_refs=tuple(ax_ref(i) for i in items),
                                  search_values=search_orders((i.get('head') or i.get('basis') or {} for i in items))))
 
     returning = [h for h in groups.get('return', ()) if by_key(h) not in occupied]
@@ -354,7 +371,23 @@ def project(console):
     claimed.update(by_key(h) for h in rechecks)
     payment = [h for h in groups.get('payment', ()) if h.get('next') in ('payment','jst_payment')
                and by_key(h) not in claimed and not (h.get('health') or {}).get('payment')]
-    add_orders('payment', [h for h in payment if by_key(h) in ready_payment or needs_person(h,'payment')], '实际付款待确认', '核对付款', 'payment')
+    payable = {by_key(h):h for h in payment}
+    quick = set()
+    for group in allocation_groups(r for r in jst if r['ref'] in payable and r['ref'] in ready_payment
+                                   and r.get('payment_state') == 'READY' and r.get('internal')
+                                   and r['stage'] in ('IMPORTED','AUDITED') and r['gid'] == payable[r['ref']].get('gid')
+                                   and r.get('batch') and payable[r['ref']].get('kind','normal_model') == 'normal_model'):
+        refs = tuple(r['ref'] for r in group)
+        if len(set(refs)) != len(group):
+            continue
+        quick.update(refs)
+        keys = tuple(r['online'] for r in group)
+        first = payable[refs[0]]
+        scope = f"{len(group)} 张仓单 · {first.get('name') or first.get('store')} · {first.get('day','')}"
+        rows.append(Decision(('pay-batch', keys), '实际付款待确认', scope, '核对本批实付',
+                             partial(open_payment, host, keys), notice=True, warehouse_refs=refs,
+                             search_values=(*keys, *search_orders(payable[ref] for ref in refs))))
+    add_orders('payment', [h for h in payment if by_key(h) not in quick and (by_key(h) in ready_payment or needs_person(h,'payment'))], '实际付款待确认', '核对付款', 'payment')
     add_orders('payment-wait',[h for h in payment if by_key(h) not in ready_payment and not needs_person(h,'payment')],
                '等待实际付款依据','查看付款资料','payment',category=outside)
     add_orders('receipts', [h for h in groups.get('receipt', ()) if by_key(h) not in occupied and needs_person(h,'receipt')],
@@ -380,13 +413,20 @@ def project(console):
                                  search_values=(*item.jst_online, *search_orders(h for h in owners if by_key(h) in refs)),
                                  risk=bool(unknown & refs)))
         elif item.state in ('FAILED','PARTIAL') and item.recover:
+            if isinstance(item.key, tuple) and item.key and item.key[0] == 'paid-preview':
+                if item.state == 'FAILED':
+                    rows.append(Decision(('retry', item.key), '实付已保存 · 采购预览未就绪',
+                                         item.scope + ' · ' + item.message[:100], '原批重试预览', item.recover,
+                                         notice=True, warehouse_refs=tuple(item.order_refs)))
+                continue
             rows.append(Decision(('retry', item.key or item.id), item.title + '需处理', item.message,
                                  '处理原作业', item.recover))
     return rows
 
 
 def open_daily_review(host, codes, token, *, sign=False):
-    valid = [s for s, version in token[1] if id(host.results.get(s)) == version]
+    from scheduled_snapshots import identity_for
+    valid = [s for s, version in token[1] if id(identity_for(host.results,s)) == version]
     if host.job_day != token[0] or len(valid) != len(codes) or host.worker or host.input_dirty:
         host.home_console.refresh_decisions()
         return
@@ -415,4 +455,9 @@ def start_allocation(host, heads):
 
 def open_jst(host, keys, slot):
     from jst_auto_order_ui import open_background_orders
-    return open_background_orders(host, host, keys, confirmation=slot == 'submit')
+    return open_background_orders(host, host, keys, guided=slot == 'preview', confirmation=slot == 'submit')
+
+
+def open_payment(host, keys):
+    from jst_fulfillment_ui import open_ready_payment
+    return open_ready_payment(host, keys)

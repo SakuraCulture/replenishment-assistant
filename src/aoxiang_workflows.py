@@ -121,10 +121,32 @@ class Workflows:
             if 'item_id' not in item:
                 basis=item.get('head') or item.get('basis') or {}
                 item['item_id']=uuid.uuid5(uuid.NAMESPACE_URL,job['id']+'|'+item['key']+'|'+str(basis.get('oid'))).hex
+            if (job['kind']=='upload' and item_id == item['item_id'] and item['state']=='BOUND'
+                    and job.get('follow_receipts') and not item.get('receipt_watch')):
+                self._watch_bound(db, item)
         job = {**job, 'sequence': job.get('sequence', 0) + 1, 'updated_at': self.clock()}
         db.execute('INSERT INTO ax_workflows VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,payload=excluded.payload', (job['id'], job['state'], encoded(job)))
         db.execute('INSERT INTO ax_workflow_events VALUES(?,?,?)', (job['id'], job['sequence'], encoded({'at': job['updated_at'], 'event': event, 'state': job['state'], 'message': job.get('message'),'item_id':item_id})))
         return job
+
+    def _watch_bound(self, db, item):
+        """Register the exact verified PO in the same transaction as its binding."""
+        basis = item.get('receipt_basis')
+        binding = (item.get('result') or {}).get('binding') or {}
+        po = binding.get('orderId')
+        purchase = (item.get('package') or {}).get('id')
+        if not basis or not po or not purchase or binding.get('status') == '已作废' or item.get('error'):
+            return
+        now = self.clock()
+        schedule = dict(id=purchase, basis=basis, order_id=po, enabled=True, automation_paused=False,
+                        terminal=False, final_pending=False, failures=0, active_job=None, created_at=now,
+                        updated_at=now, interval_seconds=3600, next_at=now,
+                        display_name=item['head'].get('name'), source='daily-bound')
+        # A later verification must never override a pause, retirement or
+        # terminal acknowledgement, nor transfer an existing watch to a new PO.
+        created = db.execute('INSERT OR IGNORE INTO ax_schedules VALUES(?,?)',
+                             (purchase,encoded(schedule))).rowcount
+        item['receipt_watch'] = 'created' if created else 'retained'
 
     def _new(self, db, kind, items, **kw):
         if not items or len(items) > MAX_ORDERS:
@@ -162,9 +184,13 @@ class Workflows:
                 require_orders(self.business_path,items)
                 if payments is not None and existing_tasks(self.business_path, self.folder, heads, db=db):
                     raise ValueError('所选仓单已有原采购任务，请刷新并继续原批次。')
-            return self._new(db, 'prepare', items)
+            daily = False
+            if self.business_path and payments:
+                from platform_order_scope import groups
+                daily = set(groups(self.business_path, heads)) == {'normal_model'}
+            return self._new(db, 'prepare', items, daily_preview=daily)
 
-    def upload(self, prepared_id, positions, expected_sequence, *, max_inflight=None):
+    def upload(self, prepared_id, positions, expected_sequence, *, max_inflight=None, follow_receipts=False):
         # Keep the old keyword callable by existing integrations, but a positive
         # legacy value no longer limits how many accepted jobs may wait online.
         if max_inflight is not None and (type(max_inflight) is not int or max_inflight<1):
@@ -199,8 +225,14 @@ class Workflows:
                     if item.get('expected_payment'):
                         preflight_payment(self.business_path, item['head'], expected=item['expected_payment'],
                                           require_quantity=True)
+            if follow_receipts:
+                if not original.get('daily_preview') or not self.business_path:
+                    raise ValueError('只可对本次已核对的日常采购启用自动同步')
+                from daily_purchase_continuity import monitor_basis
+                for item in items:
+                    item['receipt_basis'] = monitor_basis(item)
             return self._new(db, 'upload', items, prepared_id=prepared_id, confirmed_sequence=expected_sequence,
-                             upload_policy='submit_all_then_observe',max_inflight=None)
+                             upload_policy='submit_all_then_observe',max_inflight=None, follow_receipts=bool(follow_receipts))
 
     def rebuild_selected(self,id,keys,expected_sequence,heads,*,unsubmitted=False):
         """Durable explicit replacement plan; never silently repeats an upload."""
@@ -338,6 +370,27 @@ class Workflows:
                 job['items'][position].update(copy.deepcopy(changes or {}))
             job.update(copy.deepcopy(job_changes))
             return self._save(db, job, 'UPDATED',item_id=item_id)
+
+    def defer_local_preview(self, id, token):
+        """Resume only unreserved daily work. A prior upload is never replayed."""
+        with self.db(True) as db:
+            job = self._get(db,id)
+            if (not token or token != job.get('execution_token') or job['kind'] != 'prepare'
+                    or job['state'] != 'RUNNING' or not job.get('daily_preview')):
+                return None
+            attempts = job.get('local_waits',0)
+            if attempts >= 2:
+                return None
+            for item in job['items']:
+                if item['state'] in DONE_ITEM:
+                    continue
+                if (item['state'] not in ('PENDING','RUNNING') or item.get('package')
+                        or item.get('purchase_id') or item.get('submission_started')):
+                    return None
+                item.update(state='PENDING',error=None)
+            job.update(state='QUEUED',local_waits=attempts+1,next_poll_at=self.clock()+1+attempts,
+                       message='实付已保存，资料库忙，原批采购预览将自动继续')
+            return self._save(db,job,'WAIT_LOCAL_PREVIEW')
 
     def resume(self, id):
         with self.db(True) as db:

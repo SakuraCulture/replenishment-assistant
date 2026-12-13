@@ -223,6 +223,78 @@ class Manager(QObject):
         self.dialog.finished.connect(lambda _:setattr(self,'dialog',None));self.dialog.show()
         if any(r['state'] in ('COMPLETE','REVIEW','PAUSED','RUNNING') for r in self.recent):self.dialog.tabs.setCurrentIndex(1)
 
+    def load_ready(self, rid, epoch):
+        """Load the exact frozen run. No takeover while the operator is elsewhere."""
+        from PySide6.QtWidgets import QApplication
+        from work_repository import today
+        h = self.host
+        center = h.production_tasks
+        if self.busy():
+            center.notice('定时补货', '当前作业仍在运行，请稍后从本批接手。')
+            return
+        if getattr(h,'scheduled_source_run',None) == rid and getattr(self, 'review_epoch', None) == (rid, epoch):
+            h.show_section(1)
+            h.navigate(3)
+            return
+
+        def load(progress, cancel):
+            run = self.repo.get(rid)
+            if (run['epoch'] != epoch or run['day'] != today() or run['state'] != 'COMPLETE'
+                    or run.get('signed_epoch') == epoch):
+                raise ValueError('本次定时作业已变化，请刷新首页后核对。')
+            checkpoint(cancel)
+            record = workbench_record(self.repo, rid)
+            checkpoint(cancel)
+            latest = self.repo.get(rid)
+            if latest['epoch'] != epoch or latest['state'] != 'COMPLETE' or latest.get('signed_epoch') == epoch:
+                raise ValueError('核对期间原任务已变化，请重新打开。')
+            return record
+
+        before = (h.loaded, h.production)
+
+        def ready(value):
+            focus = QApplication.focusWidget()
+            if (self.busy() or h.loaded is not before[0] or h.production is not before[1]
+                    or not h.home_console.decisions.isVisible() or QApplication.activeModalWidget()
+                    or (focus and (focus.inherits('QLineEdit') or focus.inherits('QTextEdit')
+                                   or focus.inherits('QAbstractSpinBox') or focus.window() != h))):
+                center.notice('定时结果仍保留', '未切换当前作业，可从首页接手本批。')
+                return
+            if h.leave_current('审核定时补货'):
+                self.adopt_run(value, rid, epoch)
+
+        center.submit(load, (), '读取本批定时补货结果', key=('scheduled-review', rid, epoch),
+                      success=ready, route=lambda:self.load_ready(rid, epoch), resources=('files',))
+
+    def adopt_run(self, value, rid, epoch):
+        h = self.host
+        record, basis = value
+        h.restore_job(record, owned=True)
+        h._calculation_profile = record['payload']['profile']
+        h._calculation_input = h.loaded
+        h._calculation_settings = copy.deepcopy(basis['jobs'])
+        self.review_epoch = (rid, epoch)
+        h.show_section(1)
+        h.navigate(3)
+        self.repo.change(rid, epoch=epoch, viewed=True)
+
+    def mark_signed(self):
+        from scheduled_snapshots import identity_for
+        h = self.host
+        rid = getattr(h,'scheduled_source_run',None)
+        if not rid or not getattr(self, 'review_epoch', None) or self.review_epoch[0] != rid:
+            return
+        run = next((r for r in self.recent if r['id'] == rid), None)
+        if not run or run['state'] != 'COMPLETE' or run['epoch'] != self.review_epoch[1]:
+            return
+        for shop in run['stores']:
+            code = shop['code']
+            original, _, complete = h.production.signed.get(code, (None, None, False))
+            if not complete or original is not identity_for(h.results,code):
+                return
+        self.repo.change(rid, epoch=run['epoch'], signed_epoch=run['epoch'])
+        run['signed_epoch'] = run['epoch']
+
     def prepare_close(self):
         was_closing=self.closing
         self.closing=True;self.timer.stop()
@@ -612,10 +684,8 @@ class Window(QDialog):
             if self.m.busy():raise ValueError('工作台有正在执行的操作，请结束后核对')
             if not h.leave_current():return
             def adopt(value):
-                record,basis=value;h.restore_job(record,owned=True)
-                h._calculation_profile=record['payload']['profile'];h._calculation_input=h.loaded;h._calculation_settings=copy.deepcopy(basis['jobs'])
-                h.show_section(1);h.navigate(3)
-                self.m.repo.change(r['id'],viewed=True);self.accept()
+                self.m.adopt_run(value,r['id'],r['epoch'])
+                self.accept()
             self.call(lambda _:workbench_record(self.m.repo,r['id']),adopt)
         self.guard(act)
     def parameters(self):

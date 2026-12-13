@@ -402,12 +402,15 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
             payment_match_commit.validate(
                 path, db, plan['payment_matching'], plan.get('payment_matching_digest'), plan['plans'],
             )
-        staged={};replayed=set()
+        staged={};replayed=set();payment_visibility={}
         from store_consumables import require_document
         for p in plan['plans']:
             verified=p.get('_read_proofs')
-            checkpoint(cancel); purchases.validate_head(db, p['head'])
+            checkpoint(cancel)
+            visibility = purchases.validate_head(db, p['head'])
             identity=(*key(p['head']),p['stage'])
+            if p['stage']=='payment':
+                payment_visibility[identity] = visibility
             if identity in staged:raise ValueError('同一订单同一环节只能保存一份完整单据')
             paid_only = p['stage'] == 'receipt' and p['payload']['basis'].get('payment_only',False)
             if not paid_only and _allocation_token(db,p['head'],p['stage'],staged) != p['payload'].get('allocation_round'):
@@ -457,6 +460,10 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
         for p, (offset,length) in zip(plan['plans'], positions):
             v = p['expected'] or 0; h = p['head']
             identity=(*key(h),p['stage'])
+            if p['stage']=='payment':
+                # JST's compact header omits archive state. Carry the exact
+                # validated state to the next step without changing its digest.
+                h = dict(h, visibility_token=payment_visibility[identity])
             zero = store.no_demand(h,p['stage'],p['payload'])
             if identity in replayed:
                 receipts.append(store.save_receipt(h,p['stage'],staged[identity]['version'],p['changed'],p['digest'],zero=zero))
@@ -486,8 +493,19 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                 if not store.event_exists(db, h, p['stage'], v, action, detail):
                     store.insert_event(db, wr.now(), h, p['stage'], v, action, detail)
             receipts.append(store.save_receipt(h, p['stage'], v, p['changed'], p['digest'],zero=zero))
+        if plan.get('continue_purchase') and plan.get('jst_fulfillment'):
+            # validate_guard checked each native line against the exact online
+            # number under this write lock. Never follow a replacement order.
+            for receipt, part in zip(receipts, plan['plans']):
+                if 'payment_head' in receipt:
+                    raw = part['payload']['raw_rows']
+                    if raw and raw[0].get('adapter') == 'jst_allocated':
+                        receipt['payment_head']['payment_online'] = raw[0]['source_order']['线上订单号']
         if plan.get('payment_matching'):
             payment_match_commit.apply(db, plan['payment_matching'])
+        if plan.get('continue_purchase'):
+            from daily_purchase_continuity import register
+            register(db, receipts)
         try:db.commit()
         except sqlite3.OperationalError as exc:
             code=getattr(exc,'sqlite_errorcode',None)

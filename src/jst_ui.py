@@ -740,6 +740,11 @@ class GenerationDialog(QDialog):
                     self.receipt['prepare_platform'] = True
                     self.next_platform.hide()
             self.publish_receipt()
+            if (self.guided and self.receipt and self.receipt.get('prepare_platform')
+                    and not self.receipt['errors'] and not self.stock_failures and not self.export_worker
+                    and not self.auto_export.isChecked() and not self.host.closing):
+                self._completed = True
+                self.accept()
             return
         if self.close_pending and not self.export_worker:self._completed=True;self.accept()
         elif (self.guided and not self.export_worker and self.receipt and self.receipt['generated']
@@ -866,6 +871,10 @@ def configure_automatic_preview(dialog, center, key, heads, reopen, saved):
         center.decisions_changed.emit()
 
     def on_saved(receipt):
+        for page in getattr(getattr(dialog.host, 'fulfillment', None), 'pages', {}).values():
+            bridge = getattr(page, 'layout_bridge', None)
+            if hasattr(bridge, 'advance_after_allocation'):
+                bridge.advance_after_allocation(key[4], receipt)
         release()
         saved(receipt)
 

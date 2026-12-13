@@ -356,6 +356,10 @@ class LifecycleWidget(QWidget):
             if count := sum(bool(r.get('no_demand')) for r in receipt):
                 self.host.status.setText(f'已保存 · {count} 张仓单本轮无需求，无需新分配。原占用和已有款货仍按原单处理。')
             self.layout_bridge.set_handoff(receipt)
+            paid = [row['payment_head'] for row in receipt if row.get('payment_head')]
+            active = getattr(self.desk,'current',None)
+            if paid and active is not self and isinstance(active, LifecycleWidget):
+                active.layout_bridge.payment_saved(paid)
             revisions = [item for item in receipt if item['stage'] == 'operations' and item['changed']
                          and item.get('head') and not item.get('no_demand')]
             if revisions and not self.host.closing:
@@ -476,21 +480,24 @@ class LifecycleWidget(QWidget):
             active = {service.key(h): h['preview_payment'] for h in self.purchase_scope}
             invalid.extend(key for key, h in self.checked.items()
                            if key in active and active[key] != h.get('preview_payment'))
-        # A legacy stage handoff may only know the signing revision. Bind it to
-        # the matching snapshot on first read. Do not overwrite a stamped
-        # selection with a later return, operations decision or signing.
+        # Refresh both visible and off-page statuses, but never take a new
+        # execution basis (or silently adopt a new payment for a preview).
         from order_keys import execution_reference
-        for row in data['records']:
+        for row in data.get('selected_rows', data['records']):
             key = service.key(row)
             prior = self.checked.get(key)
             if not prior:
                 continue
             old = execution_reference(prior)
             new = execution_reference(row)
-            if len(old) == 5 and old == new[:5]:
-                self.checked[key] = row
-            elif old != new or (self.stage=='payment' and prior.get('gid')!=row.get('gid')):
+            legacy = len(old) == 5 and old == new[:5]
+            if (not legacy and old != new or
+                    prior.get('visibility_token', 0) != row.get('visibility_token', 0) or
+                    self.stage == 'payment' and ('gid' in prior and prior['gid'] != row.get('gid') or
+                    prior.get('preview_payment') and prior['preview_payment'] != row.get('preview_payment'))):
                 invalid.append(key)
+            else:
+                self.checked[key] = row
         invalid = list(dict.fromkeys(invalid))
         for key in invalid:self.checked.pop(key,None)
         self.records=data['records'];self.page=data['page'];self.count=data['count'];self.bar.hide();self.table.setEnabled(True)

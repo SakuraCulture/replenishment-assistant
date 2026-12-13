@@ -19,6 +19,7 @@ class Decision:
     notice: bool = False
     search_values: tuple = ()
     risk: bool = False
+    warehouse_refs: tuple = ()
 
 
 CATEGORIES = ('需要我办', '机器执行中', '等外部', '已完成', '风险阻断')
@@ -55,6 +56,13 @@ def read_platform(path, ax_path):
                            FROM jst_auto_orders WHERE stage NOT IN ('WITHDRAWN','CANCELLED')
                            ORDER BY updated DESC""")]
                 handoffs = manual_successors(db)
+                if exists(db, 'jst_generation_batches'):
+                    batches = {gid:(batch, pos) for gid, batch, pos in db.execute(
+                        """SELECT b.gid,b.batch_id,b.position FROM jst_auto_orders o
+                           JOIN jst_generation_batches b ON b.gid=o.gid
+                           WHERE o.stage NOT IN ('WITHDRAWN','CANCELLED')""")}
+                    for record in jst:
+                        record['batch'],record['position'] = batches.get(record['gid'], ('',0))
                 for record in jst:
                     if record['online'] in handoffs:
                         record['stage']='MANUAL_HANDOFF'
@@ -72,6 +80,15 @@ def read_platform(path, ax_path):
                     AND json_extract(payload,'$.kind') IN ('prepare','upload','receipt')
                     ORDER BY rowid DESC""")]
     return jst, ax
+
+
+def allocation_groups(records):
+    """Keep current allocation batches separate, preserving their original order."""
+    grouped = {}
+    for record in records:
+        grouped.setdefault(record.get('batch') or '', []).append(record)
+    for batch in grouped.values():
+        yield sorted(batch, key=lambda r:r.get('position', 0))
 
 
 def jst_decisions(records, heads):

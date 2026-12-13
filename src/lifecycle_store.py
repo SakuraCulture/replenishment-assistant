@@ -97,7 +97,9 @@ def save_receipt(head, stage, version, changed, digest, *, zero=False):
         if zero:
             receipt['no_demand'] = True
         receipt['head'] = {k: head[k] for k in ('oid', 'warehouse', 'revision', 'current_revision', 'digest',
-                           'execution_epoch', 'day', 'number', 'store', 'name', 'kind') if k in head}
+                           'execution_epoch', 'day', 'number', 'store', 'name', 'kind', 'visibility_token') if k in head}
+    if stage == 'return':
+        receipt['return_digest'] = digest
     if stage == 'payment':
         receipt['payment_head'] = {k: v for k, v in head.items() if k != 'products'}
         receipt['payment_digest'] = digest
