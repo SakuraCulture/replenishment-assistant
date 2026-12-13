@@ -40,9 +40,9 @@ class Repository:
         with closing(sqlite3.connect(self.path)) as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='replenishment_plans'").fetchone():return []
             return [validate(json.loads(row[0])) for row in db.execute('SELECT payload FROM replenishment_plans ORDER BY created,id')]
-    def save(self,value,expected=None):
-        return self.save_batch([(value, expected)])[0]
-    def save_batch(self, edits, *, expected_snapshot=None):
+    def save(self,value,expected=None,*,progress=None,cancel=None):
+        return self.save_batch([(value, expected)], progress=progress, cancel=cancel)[0]
+    def save_batch(self, edits, *, expected_snapshot=None, progress=None, cancel=None):
         """Save reviewed plans and their audit events together."""
         from storage_chunks import backup_before_write
         from parameter_presets import MODE, check, read, resolve
@@ -61,8 +61,10 @@ class Repository:
             prepared.append((value, expected))
         if not prepared:
             return []
-        backup_before_write(self.path,lambda _:None)
-        with transaction(self.path) as db:
+        backup_before_write(self.path,cancel=cancel)
+        # A concurrent reader may block COMMIT. Wait on the same transaction
+        # so a new plan ID and its audit entry can never be replayed separately.
+        with transaction(self.path,cancel,operation='replenishment_plan.save',progress=progress) as db:
             self.schema(db)
             data = read(db) if expected_snapshot is not None or any(v.get('parameter_mode') == MODE for v, _ in prepared) else None
             check(data, expected_snapshot)
@@ -78,10 +80,10 @@ class Repository:
                            (value['id'], value['created'], dumps(value)))
                 self.event(db, '保存' if expected_snapshot is None else '批量导入', expected, value)
         return [value for value, _ in prepared]
-    def delete(self,expected):
+    def delete(self,expected,*,progress=None,cancel=None):
         from storage_chunks import backup_before_write
-        backup_before_write(self.path,lambda _:None)
-        with transaction(self.path) as db:
+        backup_before_write(self.path,cancel=cancel)
+        with transaction(self.path,cancel,operation='replenishment_plan.delete',progress=progress) as db:
             self.schema(db);self.check(db,expected)
             db.execute('DELETE FROM replenishment_plans WHERE id=?',(expected['id'],));self.event(db,'删除',expected,None)
     @staticmethod
@@ -175,8 +177,10 @@ def refresh(host):
 
 def persist(path,value,expected=None,progress=lambda _:None,cancel=None):
     from runtime_support import checkpoint
-    checkpoint(cancel);progress('备份并保存补货计划…');return Repository(path).save(value,expected)
+    checkpoint(cancel);progress('备份并保存补货计划…')
+    return Repository(path).save(value,expected,progress=progress,cancel=cancel)
 
 def remove(path,value,progress=lambda _:None,cancel=None):
     from runtime_support import checkpoint
-    checkpoint(cancel);progress('备份并删除所选计划，保留历史快照…');Repository(path).delete(value)
+    checkpoint(cancel);progress('备份并删除所选计划，保留历史快照…')
+    Repository(path).delete(value,progress=progress,cancel=cancel)
