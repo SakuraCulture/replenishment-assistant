@@ -77,6 +77,58 @@ def start_smoke(app,win,args):
     def button(widget,title):
         return next(b for b in widget.findChildren(QPushButton) if b.text()==title)
 
+    def calculation_wait(expected):
+        """Constrain the reported headroom only. Use the real pool and task window."""
+        from threading import Event
+        from unittest.mock import patch
+        from performance_counters import Counters
+        import batch_service
+        release=Event()
+        system=Counters().system
+        execute=batch_service.run
+        samples=[]
+        def headroom():
+            actual=system()
+            room=actual['commit_limit_bytes']-actual['commit_total_bytes']
+            reported=min(room,1054*1024**2) if samples and not release.is_set() else room
+            samples.append(dict(time=time(),real=room,reported=reported))
+            return {**actual,'commit_limit_bytes':actual['commit_total_bytes']+reported}
+        def injected(*args,**kwargs):
+            return execute(*args,**kwargs,system=headroom)
+        center=win.production_tasks
+        win.concurrency.setValue(1)
+        with patch.object(batch_service,'run',injected):
+            try:
+                win.start_calculation(list(expected),background=True)
+                assert win.worker
+                item,=[i for i in center.items if i.worker is win.worker]
+                center.open()
+                view=center.window
+                wait(lambda:item.state=='WAITING' and item.progress=='1/3' and item.elapsed()[0]>1,'后台等待资源',90)
+                view.refresh()
+                note=view.note.text()
+                assert view.item() is item and '已完成 1/3 家' in note and '等待内存' in note and '提交余量' in note
+                assert '自动继续' in note and item.status()=='等待资源'
+                assert sum(win.states[s]['state']=='已完成' for s in expected)==1
+                first=next(s for s in expected if win.states[s]['state']=='已完成')
+                saved=win.results[first]
+                shot(view,'后台等待内存')
+                record('等待资源',id=item.id,state=item.status(),note=note,progress=item.progress,
+                       times=item.times(),first=first,samples=samples.copy())
+            finally:
+                release.set()
+            wait(lambda:win.worker is None and item.worker is None,'资源恢复自动继续',120)
+        view.refresh()
+        assert item.state=='COMPLETE' and item.progress=='3/3' and item.waited>=.9
+        assert item.id==next(v['id'] for v in report['log'] if v['step']=='等待资源')
+        assert all(win.states[s]['state']=='已完成' for s in expected) and win.results[first] is saved
+        assert '等待内存' not in item.message
+        shot(view,'后台恢复完成')
+        record('原任务自动完成',id=item.id,state=item.status(),note=item.message,progress=item.progress,
+               times=item.times(),wait_seconds=item.waited,stores=sorted(expected),first_result_preserved=True,
+               samples=samples)
+        view.hide()
+
     def load():
         from jst_auto_order_ui import Profiles, delivery
         files=spec['files']
@@ -111,6 +163,9 @@ def start_smoke(app,win,args):
         win.navigate(1)
         for code in expected:
             win.store_widgets[code]['mode'].setCurrentIndex(1)
+        if spec.get('memory_wait'):
+            assert len(expected)==3
+            return calculation_wait(expected)
         win.concurrency.setValue(2)
         start=monotonic()
         win.start_calculation(list(expected),background=True)

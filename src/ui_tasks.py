@@ -43,9 +43,38 @@ class Worker(QThread):
             self.failed.emit(task_failure(e,last[0]))
 
 
+class CalculationProgress:
+    """Track the next admission separately from stores already computing."""
+    def __init__(self,total):
+        self.total=total
+        self.active=set()
+        self.terminal={}
+        self.hold=None
+
+    def update(self,store,state,error):
+        if state in ('排队中','等待内存'):
+            self.hold=(store,error)
+        else:
+            if self.hold and self.hold[0]==store:
+                self.hold=None
+            if state=='计算中':
+                self.active.add(store)
+            elif state in ('已完成','计算失败','已停止'):
+                self.active.discard(store)
+                self.terminal[store]=state
+        parts=[f'已完成 {sum(s=="已完成" for s in self.terminal.values())}/{self.total} 家']
+        for name in ('计算失败','已停止'):
+            count=sum(s==name for s in self.terminal.values())
+            if count:parts.append(f'{name} {count} 家')
+        if self.active:parts.append(f'计算中 {len(self.active)} 家')
+        if self.hold:parts.append(f'{self.hold[0]} 等待内存，{self.hold[1]}')
+        return bool(self.hold and not self.active),' · '.join(parts)
+
+
 class BatchWorker(QThread):
     changed=Signal(str,str,object,str);failed=Signal(str)
     prepared=Signal(object);row_progress=Signal(int,int)
+    status=Signal(str);waiting=Signal(bool)
     def __init__(self,loaded,jobs,profile,workers,parent):
         super().__init__(parent);self.loaded=loaded;self.jobs=jobs;self.profile=profile;self.workers=workers;self.cancel=threading.Event()
     def run(self):
@@ -55,14 +84,20 @@ class BatchWorker(QThread):
                 self.prepare_jobs(self.jobs)
                 self.prepared.emit(self.jobs)
             with performance_log.begin('calculation.batch') as metrics:
-                completed=0
+                progress=CalculationProgress(len(self.jobs))
+                waiting=False
                 def notify(store,state,result,error):
-                    nonlocal completed
+                    nonlocal waiting
+                    held,message=progress.update(store,state,error)
                     if state in ('已完成','计算失败','已停止'):
-                        completed+=1;metrics.progress(RowProgress('门店计算'+state,completed,len(self.jobs)))
-                        self.row_progress.emit(completed,len(self.jobs))
-                    elif state=='排队中':metrics.progress('门店计算等待内存')
+                        metrics.progress(RowProgress('门店计算'+state,len(progress.terminal),len(self.jobs)))
+                    elif held:metrics.progress('门店计算等待内存')
                     else:metrics.progress('门店计算中')
+                    self.row_progress.emit(len(progress.terminal),len(self.jobs))
+                    if held!=waiting:
+                        waiting=held
+                        self.waiting.emit(held)
+                    if not self.cancel.is_set():self.status.emit(message)
                     self.changed.emit(store,state,result,error)
                 batch_service.run(self.loaded,self.jobs,self.profile,self.workers,notify,self.cancel,borrow_input=True)
         except engine.Cancelled:

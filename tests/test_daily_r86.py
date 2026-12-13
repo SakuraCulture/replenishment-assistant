@@ -18,6 +18,27 @@ import supply_statistics as supply
 
 
 class RetryMessage(unittest.TestCase):
+    def test_memory_wait_starts_only_when_the_last_active_store_finishes(self):
+        from ui_tasks import CalculationProgress
+        p=CalculationProgress(3)
+        assert not p.update('A','计算中','')[0]
+        held,text=p.update('B','排队中','提交余量 1,054 MiB')
+        self.assertFalse(held)
+        self.assertIn('计算中 1 家',text)
+        self.assertIn('B 等待内存',text)
+        held,text=p.update('A','已完成','')
+        self.assertTrue(held)
+        self.assertIn('已完成 1/3 家',text)
+        self.assertIn('1,054 MiB',text)
+        held,text=p.update('B','计算中','')
+        self.assertFalse(held)
+        self.assertNotIn('等待',text)
+        p.update('B','计算失败','')
+        p.update('C','排队中','提交余量不足')
+        held,text=p.update('C','已停止','')
+        self.assertFalse(held)
+        self.assertEqual(text,'已完成 1/3 家 · 计算失败 1 家 · 已停止 1 家')
+
     def test_persisted_write_retry_has_the_same_deadline_as_the_operator_sees(self):
         from datetime import datetime
         from unittest.mock import Mock

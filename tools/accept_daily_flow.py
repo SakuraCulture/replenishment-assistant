@@ -106,6 +106,9 @@ def main():
     if case not in ('reopen','manual_reopen'):
         meta=prepare(root,case,*( [Path(sys.argv[4]).resolve(),Path(sys.argv[5]).resolve(),int(sys.argv[6])]
                                        if case=='load' else [None,None,0]))
+        if case=='load' and sys.argv[7:]==['--memory-wait']:
+            assert len(meta['orders'])==3
+            meta['memory_wait']=True
         (root/'synthetic.json').write_text(json.dumps(meta,ensure_ascii=False,default=str,indent=2),'utf8')
     command=([sys.executable,'-B'] if entry.suffix=='.py' else [])+[str(entry),'--daily-flow-smoke',str(root),case]
     record=dict(entry=str(entry),sha256=digest(entry),windows=platform.platform(),case=case,started=time.time())
