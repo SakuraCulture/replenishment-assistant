@@ -85,6 +85,18 @@ class Receipts(unittest.TestCase):
         self.assertEqual(receipt_comparison(order),(None,None))
         self.assertIn('对照付款',receipt_explanation(order))
 
+    def test_complete_document_note_shows_the_actual_result_only(self):
+        from fulfillment_detail import receipt_note
+        from lifecycle_stages import DOCUMENTS_COMPLETE_NOTE
+        for received, expected in ((dict(A=10,B=10),'逐款数量相符'),
+                                   (dict(A=10,B=8),'少收 1 款 2 件'),
+                                   (dict(A=10),'1 款数量待核')):
+            row=self.order(received,native=False)
+            self.assertEqual(receipt_note(row,receipt_explanation(row),DOCUMENTS_COMPLETE_NOTE),
+                             '单据已齐 · 对照付款 · '+expected)
+        self.assertIn('数量尚未核实',receipt_note(row,'',DOCUMENTS_COMPLETE_NOTE))
+        self.assertEqual(receipt_note(row,'需复核','原单有退款记录'),'需复核\n原单有退款记录')
+
     def test_superseded_po_is_searchable_but_not_current(self):
         old=dict(number='PO-OLD',status='已作废',state='SUPERSEDED',receipt_state='VOIDED',
                  payment_version=1,payment_digest='P')
@@ -190,3 +202,6 @@ class Coverage(unittest.TestCase):
         self.assertEqual(stats['quantity']['gap'],140)
         self.assertIn('准入待核 1 款次',supply.caption(stats,'quantity'))
         self.assertIn('分配待核 1 款次',supply.caption(stats,'quantity'))
+        self.assertIn('对应需求 100 包',supply.caption(stats,'value',units=['包']))
+        self.assertIn('对应需求 100（多单位）',supply.caption(stats,'quantity',units=['包','瓶']))
+        self.assertNotIn('100 件',supply.caption(stats,'quantity',units=['单位未留存']))

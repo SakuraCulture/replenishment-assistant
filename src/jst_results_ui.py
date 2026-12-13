@@ -218,13 +218,18 @@ class ResultsPage(QWidget):
                 self.status.setText('旧分配已失效，不能直接导出。请勾选仓单，按原批更正后重新核对实际付款。')
             elif c['ready']:
                 self.status.setText('查询完成；业务进度见各单状态。可重复导出有效结果，不重新分配。')
+            elif self.desk_layout is not None and not self.batch_id and any(r.get('hold_token') for r in self.records):
+                self.status.setText('标「旧」的是原分配金额。单独勾选待交接仓单，按新需求预览。保存新分配时才交接占用。')
             elif any((r.get('gid') or r.get('original_zero')) and r['state']=='stale' for r in self.records):
                 self.status.setText('旧分配已失效。请勾选要更正的仓单，再点「重新分配勾选单」。')
+            elif self.desk_layout is not None and not self.batch_id and self.records and all(r.get('withdrawn') for r in self.records):
+                self.status.setText('旧占用已释放，更正后的需求已保留。勾选仓单后点「计算库存分配」。')
             else:
                 self.status.setText('当前范围没有可导出结果：尚未回传请先确认回传；已回传请准备分配批次，或选择原批继续。')
         if self.payment_notice:self.status.setText(self.payment_notice)
         if any(r.get('withdrawn') and service.key(r['head']) in self.chosen for r in self.records):
-            self.status.setText('已勾选撤销完成的仓单。点「准备新分配批次」，按仓刷新资料，再预览并确认生成。')
+            action='计算库存分配' if self.desk_layout is not None and not self.batch_id else '准备新分配批次'
+            self.status.setText(f'已勾选撤销完成的仓单。点「{action}」，按仓刷新资料，再预览并确认生成。')
         redo_scope = self.redo_targets & self.chosen
         if redo_scope:
             ready = sum(r['state']=='ready' and service.key(r['head']) in redo_scope for r in self.records)
@@ -323,6 +328,9 @@ class ResultsPage(QWidget):
             for r in rs:
                 m=service.aggregate([r]);reason=r['reason']+(' · 已关联自动下单' if r.get('auto_internal') else ' · 有历史下单标记' if r['locked'] else '')
                 child=QTreeWidgetItem([r['head']['warehouse']+' · '+r['head']['number'],reason,*[review.amount_text(m,k) if r['projection'] else '待处理' for k in ('demand','allocated','reduced')],str(m['reduced_sku']) if r['projection'] else '—',r['last_export']])
+                if r.get('hold_token') and r['projection']:
+                    for col in (2,3,4,5):
+                        child.setText(col, '旧 ' + child.text(col))
                 if self.desk_layout is not None:
                     for i, value in enumerate(self.desk_layout.quantities(m, r), 7):
                         child.setText(i, value)
@@ -648,10 +656,18 @@ class ResultsPage(QWidget):
         self.reviewing=True
         self.controls()
         try:
-            reason,ok=QInputDialog.getText(owner,'终止旧分配并释放占用',
-                f"{head['name']} · {head['warehouse']} · {head['number']}\n{row['reason']}\n"
-                '仅终止未发送的旧分配，保留更正后的需求。请确认从未上传并填写核实依据。')
-            if not ok:return
+            dialog=QInputDialog(owner)
+            dialog.setWindowTitle('终止旧分配并释放占用')
+            dialog.setLabelText(f"{head['name']} · {head['warehouse']} · {head['number']}\n"
+                f"仅终止未发送的旧分配，释放 {row['held_quantity']} 件，保留更正后的需求。\n"
+                '若要重新分配，可取消后直接预览新需求。确认旧单从未上传，请填写核实依据。')
+            dialog.setOkButtonText('确认终止并释放占用')
+            dialog.setCancelButtonText('取消，保留占用')
+            try:
+                if not dialog.exec():return
+                reason=dialog.textValue()
+            finally:
+                dialog.deleteLater()
             if not reason.strip():
                 QMessageBox.information(owner,'未释放占用','核实依据不能为空，原分配保持不变。')
                 return

@@ -10,6 +10,7 @@ PENDING = {
     'receipt': '待收货',
 }
 FINISHED = '已收齐'
+DOCUMENTS_COMPLETE_NOTE = '单据已收齐；不代表数量完全一致'
 TITLES = {
     'return': '门店回传单',
     'payment': '门店付款单',
@@ -73,4 +74,4 @@ def progress_state(summaries, legacy=None, operations_required=False, *, shipmen
         if not document:
             return PENDING[s],s,order_note,health
         if not health[s]:return PENDING[s],s,order_note if s=='payment' and order_note else TITLES[s]+'对照依据已更新或未就绪，请重新核对',health
-    return STATUSES[-1],None,order_note or '单据已收齐；不代表数量完全一致',health
+    return STATUSES[-1],None,order_note or DOCUMENTS_COMPLETE_NOTE,health

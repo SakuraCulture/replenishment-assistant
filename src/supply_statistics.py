@@ -70,15 +70,16 @@ def scope_caption(stats):
             f"规则排除 {stats['excluded']} 款次 · 运营依据未齐 {stats['no_demand_basis']} 款次")
 
 
-def caption(stats, mode):
+def caption(stats, mode, *, units=()):
     def fmt(value, rate=False):
         if value is None:
             return '待核' if not rate else '—'
         return f'{value:.2%}' if rate else f'{value:,.2f}'.rstrip('0').rstrip('.')
     v = stats[mode]
+    unit = ' ' + units[0] if len(units)==1 and units[0]!='单位未留存' else '（多单位）' if len(units)>1 else ''
     label = {'quantity':'数量','skus':'店仓单商品款次','value':'签发价货值'}[mode]
     return (f"{label}　已核需求覆盖率 {fmt(v['coverage'],True)}　分配数量比率 {fmt(v['ratio'],True)}　"
             f"可比需求满足率 {fmt(v['rate'],True)}　缺口 {fmt(v['gap'])}　超需求 {fmt(v['extra'])}\n"
-            f"分配待核 {stats['pending_lines']} 款次　对应需求 {fmt(stats['quantity']['pending'])} 件　"
+            f"分配待核 {stats['pending_lines']} 款次　对应需求 {fmt(stats['quantity']['pending'])}{unit}　"
             f"需求货值 {fmt(stats['value']['pending'])} 元　缺价 {stats['missing_prices']} 款次\n"
             +scope_caption(stats))

@@ -131,7 +131,7 @@ class Dashboard(QWidget):
         self.periods=wf.trends(rows,self.report['query']['from'],self.report['query']['to'],grain,mode)
         m=wf.summary(rows,mode)
         import supply_statistics
-        self.supply.setText(supply_statistics.caption(supply_statistics.summary(rows),mode))
+        self.supply.setText(supply_statistics.caption(supply_statistics.summary(rows),mode,units=m['units']))
         for col,s in enumerate(wf.STAGES):self.nodes.setItem(0,col,QTableWidgetItem(display(m['stages'][s])));self.nodes.setColumnWidth(col,145)
         points=[]
         for r in self.periods:

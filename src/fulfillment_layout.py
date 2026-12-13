@@ -32,8 +32,9 @@ STAGE_COLUMNS = {
                    ('status', '运营状态', 103)],
     'payment': [('trade', '原单金额', 95), ('payment_state', '付款状态', 90), ('purchase_state', '采购状态', 107),
                 ('next', '下一步', 104), ('attention', '待核', 59)],
-    'receipt': [('purchase_qty', '采购数量', 87), ('receipt_value', '平台实收入库额', 113), ('receipt_rate', '实收总量比', 92),
-                ('receipt_gap', '逐款少收', 92), ('receipt_state', '收货状态与差异', 186)],
+    'receipt': [('receipt_state', '收货状态与差异', 210), ('purchase_qty', '采购数量', 87),
+                ('receipt_value', '平台实收入库额', 113), ('receipt_rate', '实收／采购', 96),
+                ('receipt_gap', '较采购少收', 100)],
     'history': STATUS + [('stage_value', '留存货值', 100), ('signed_at', '签发时间', 146), ('attention', '待核', 58)],
 }
 OPTIONAL_COLUMNS = {
@@ -58,7 +59,7 @@ CARDS = {
     'return': ('待回传', '已回传', '正式签发货值', '回传差额'),
     'operations': ('待运营签发', '门店回传货值', '运营签发货值', '运营修正差额'),
     'payment': ('付款采购待办', '待付款资料核对', '待采购生成', '异常待核'),
-    'receipt': ('待收货', '部分收货', '逐款少收数量', '实收总量比'),
+    'receipt': ('待收货', '部分收货', '较采购逐款少收', '实收／采购'),
     'history': ('查询仓单', '已结束', '存在历史修订', '待重新核对'),
 }
 NUMERIC = frozenset(('stage_value', 'waiting', 'signed_value', 'return_value', 'return_rate', 'return_delta',

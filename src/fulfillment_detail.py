@@ -59,6 +59,16 @@ def receipt_explanation(head):
     return ' · '.join(parts)
 
 
+def receipt_note(head, comparison, reason):
+    """Keep actual platform warnings. Replace only the generic completion disclaimer."""
+    from lifecycle_stages import DOCUMENTS_COMPLETE_NOTE
+    if not head.get('next') and reason == DOCUMENTS_COMPLETE_NOTE:
+        if comparison:
+            return '单据已齐 · ' + comparison
+        return '单据已齐 · 数量尚未核实，请查看收货依据'
+    return '\n'.join(filter(None,(comparison,reason)))
+
+
 def current_value(head):
     following = head.get('next')
     stages = {
@@ -168,7 +178,7 @@ class OrderDetails(QWidget):
         form, self.values = form_fields((
             '正式签发货值', '回传货值', '运营货值', '回传差额', '运营修正差额',
             '留存分配货值', '聚水潭原单金额', '实付金额', '付款状态', '采购状态',
-            '采购数量', '实收数量', '平台实收入库额', '逐款少收数量', '实收总量比', '最近同步记录',
+            '采购数量', '实收数量', '平台实收入库额', '较采购少收', '实收／采购', '最近同步记录',
         ))
         overview.addLayout(form)
         self.todo = plain('当前待处理', 'consoleRowTitle')
@@ -262,9 +272,14 @@ class OrderDetails(QWidget):
             gap, rate = receipt_comparison(head)
             values = {'采购数量': value(facts(head, 'purchase').get('quantity')),
                       '实收数量': value(facts(head, 'receipt').get('quantity')),
-                      '平台实收入库额': money('receipt'), '逐款少收数量': value(gap),
-                      '实收总量比': f'{rate:.1%}' if rate is not None else '—',
+                      '平台实收入库额': money('receipt'), '较采购少收': value(gap),
+                      '实收／采购': f'{rate:.1%}' if rate is not None else '—',
                       '最近同步记录': stamp(tracking.get('receipt_observed_at'))}
+            # Manual receipt evidence can be compared to paid lines without a verified PO.
+            received = facts(head,'receipt')
+            if received.get('receipt_breakdown') and not received.get('purchase'):
+                for key in ('较采购少收','实收／采购'):
+                    del values[key]
         for name, (caption, result) in self.values.items():
             caption.setVisible(name in values)
             result.setVisible(name in values)
@@ -272,8 +287,7 @@ class OrderDetails(QWidget):
         reason = head.get('note') or tracking.get('detail') or ''
         comparison = receipt_explanation(head)
         self.receipt_diff_btn.setVisible(bool(comparison and facts(head,'receipt').get('purchase_diff')))
-        if comparison:
-            reason = comparison+('\n'+reason if reason else '')
+        reason = receipt_note(head,comparison,reason)
         self.todo.setText('实收核对' if comparison and not head.get('next') else '当前待处理')
         self.todo.setVisible(bool(reason))
         self.reason.setText(reason)

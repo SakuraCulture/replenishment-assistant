@@ -331,6 +331,9 @@ class AllocationLayout:
         values = [f'{rate:.1%}' if rate is not None else '—', str(projection['unallocated'])]
         if record is None:
             return ['—', *values, '—']
+        if record.get('hold_token'):
+            # A protected allocation is historical. Its rate cannot describe the new demand.
+            values = ['—', '—']
         return [(record.get('batch_id') or '')[:8] or '—', *values,
                 '已关联内部单号' if record.get('auto_internal') else '—']
 
@@ -400,7 +403,7 @@ class AllocationLayout:
         data = {
             '实际分配批次': found.get('batch_id') or self.page.batch_id or '—',
             '库存快照': basis or '—',
-            '需求版本': ('运营签发' if projection.get('demand_stage') == 'operations' else '门店回传') + f' V{version:03d}' if type(version) is int else '—',
+            '需求版本': ('旧 ' if found.get('hold_token') else '') + ('运营签发' if projection.get('demand_stage') == 'operations' else '门店回传') + f' V{version:03d}' if type(version) is int else '—',
             '分配货值': currency(amounts.get('allocated'), partial) if priced and found['state'] == 'ready' else
                         currency(0) if found['state'] == 'zero' else '—',
             '减量': f'{sum(bits[1] for bits in flag.values())} 款' if projection else '—',
@@ -429,6 +432,8 @@ class AllocationLayout:
         single = held.get(next(iter(chosen))) if len(chosen)==1 else None
         can_replace = bool(single and not batch and not single['locked'] and not single.get('replacement_blocker')
                            and single['state']=='stale' and not single.get('paid_correction'))
+        # Only for this exact single eligible selection do both buttons open the same preview.
+        page.reallocate_btn.setVisible(not can_replace)
         page.prepare_btn.setText('按新需求重新分配' if can_replace else '计算库存分配')
         page.prepare_btn.setToolTip('先预览新分配。确认保存时交接旧占用，取消预览保留旧占用。' if can_replace else '')
         self.release_btn.setVisible(bool(single))
