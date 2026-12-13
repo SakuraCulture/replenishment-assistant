@@ -10,7 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = {'normal-close': 'CLOSED', 'scheduled': 'CLOSED', 'before-commit': 'CLOSED', 'receipt-pending': 'CLOSED',
-         'wait-before-commit': 'CLOSED', 'wait-before-link': 'CLOSED', 'after-link': 'CLOSED',
+         'wait-before-commit': 'CLOSED', 'wait-before-link': 'CLOSED', 'after-link': 'CLOSED', 'wait-twice':'CLOSED',
          'disabled': 'DISABLED', 'crash-loop': 'LIMIT_REACHED',
          'stockout-queued': 'CLOSED','stockout-claimed': 'CLOSED'}
 
@@ -95,18 +95,31 @@ def verify(mode, out, command):
             else:
                 assert report['completed'] == [1, 1 if mode == 'receipt-pending' else 2] and report['reserve_calls'] == 1
                 assert len(report['local_jobs'])==1 and report['local_jobs'][0][0]==report['platform_command']
+                assert report['actions']==read(out/'platform-actions.json')
+                assert report['configuration_sources']==read(out/'configuration-reads.json')
+                assert report['link_attempts']==read(out/'link-attempts.json')
+                assert report['configuration_reads']==len(report['configuration_sources'])
+                assert report['configuration_sources'].count('export')==len(report['link_attempts'])
+                assert report['configuration_sources'].count('binding')==sum(not w['external'].get('ax') for w in report['write_waits'])
                 if mode=='after-link':
                     assert report['actions'][-3:]==['status','reserve','status']
-                if mode in ('wait-before-commit','wait-before-link'):
+                if mode in ('wait-before-commit','wait-before-link','wait-twice'):
                     rollback=read(out/'busy-rollback.json')
                     wait=report['write_wait']
                     assert rollback['run_id']==wait['id']==report['run_id'] and not rollback['committed']
                     assert report['uncommitted_result_absent_on_restart'] and wait['automatic_retry']>=1
                     assert rollback['epoch']<report['precommit_epoch']<report['recovered_epoch']
-                    if mode=='wait-before-link':
+                    assert report['write_waits']==read(out/'write-waits.json')
+                    if mode in ('wait-before-link','wait-twice'):
                         assert rollback['local_jobs']==wait['local_jobs']==[]
                         assert rollback['command_id']!=report['platform_command']
-                        assert report['actions'][:4]==['configuration']*3+['reserve']
+                        assert report['actions']==['configuration']*report['configuration_reads']+['reserve','status']
+                        assert report['configuration_sources'][-3:]==['export','binding','export']
+                    if mode=='wait-twice':
+                        basis=read(out/'basis-rollback.json')
+                        assert basis['run_id']==report['run_id'] and not basis['committed']
+                        assert basis['epoch']<rollback['epoch'] and report['configuration_reads']>=4
+                        assert report['configuration_sources'][0]=='binding'
         result['desktop'] = report
     return result
 

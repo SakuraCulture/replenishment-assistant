@@ -27,6 +27,8 @@ class RecordedCollection:
         self.folder = out / 'controlled-aoxiang'
         self.path = out / 'platform-command.json'
         self.trace = out / 'platform-actions.json'
+        self.config_log = out / 'configuration-reads.json'
+        self.caller = threading.local()
         self.sources = manifest['files']
         self.pending = pending
         self.account = {'account_id': 'isolated', 'merchant_code': 'isolated'}
@@ -36,6 +38,8 @@ class RecordedCollection:
         events = read_json(self.trace) if self.trace.exists() else []
         atomic_json(self.trace, events + [action])
         if action == 'configuration':
+            reads=read_json(self.config_log) if self.config_log.exists() else []
+            atomic_json(self.config_log,reads+[self.caller.purpose])
             return {'configured': True, 'enabled': True, 'account_binding': self.account, 'store_mapping_version': '0'*64,
                     'targets': [{'buyerWarehouseCode': f['warehouse_code'], 'mappingVerifiedAt': 'fixture'} for f in self.sources]}
         if action == 'reserve':
@@ -94,7 +98,7 @@ def start_smoke(app, win, args):
     mode = marker['mode']
     pending = mode == 'receipt-pending'
     linked_crash = mode == 'after-link'
-    locked = mode in ('wait-before-commit','wait-before-link')
+    locked = mode in ('wait-before-commit','wait-before-link','wait-twice')
     precommit = locked or mode == 'before-commit'
     session = current().process_recovery
     manager = win.scheduled
@@ -183,7 +187,14 @@ def start_smoke(app, win, args):
 
     def set_backend(catalogs, manifest):
         collection = RecordedCollection(out, manifest, pending)
-        manager.platform = lambda cancel: RetryPlatforms(manager.repo, catalogs, manifest, cancel, {'calls': []}, collection)
+        class ObservedPlatforms(RetryPlatforms):
+            def check_saved(self, basis, progress):
+                collection.caller.purpose='binding'
+                return super().check_saved(basis,progress)
+            def sales(self, runner, basis):
+                collection.caller.purpose='export'
+                return super().sales(runner,basis)
+        manager.platform = lambda cancel: ObservedPlatforms(manager.repo, catalogs, manifest, cancel, {'calls': []}, collection)
 
     def local_jobs():
         from contextlib import closing
@@ -223,16 +234,34 @@ def start_smoke(app, win, args):
             assert len(jobs)==1 and jobs[0][0]==prior['command_id'] and jobs[0][2]>0,jobs
             assert jobs[0][1]==('NEEDS_REVIEW' if pending else 'SUCCEEDED') and not run.get('ax_registration')
             report['local_jobs']=jobs
-            # Distinguish a lock before configuration from a rollback of the
-            # command link after configuration. A requeue without a saved ID
-            # needs one saved-binding check and one new-collection check.
-            expected=['configuration']
-            if (out/'write-wait.json').is_file():
-                wait=read_json(out/'write-wait.json')
-                if not wait['external'].get('ax'):
-                    assert not wait['local_jobs'] and wait['actions'] in ([],['configuration']),wait
-                    expected=wait['actions']+['configuration','configuration']
-                report['write_wait']=wait
+            # Match every wait to its actual attempt. A lock before any
+            # configuration read and a later registration rollback can occur
+            # on the same task. Never infer request counts from the first wait.
+            waits=read_json(out/'write-waits.json') if (out/'write-waits.json').exists() else []
+            reads=read_json(out/'configuration-reads.json')
+            attempts=read_json(out/'link-attempts.json')
+            assert attempts[-1]['command_id']==run['external']['ax']
+            assert len({a['epoch'] for a in attempts})==len(attempts)
+            expected_reads=[]
+            waiting_epochs=set()
+            for index,wait in enumerate(waits,1):
+                assert wait['id']==run['id'] and wait['state']=='WAITING' and wait['wait_code']=='WAIT_WRITE_LOCK'
+                assert wait['automatic_retry']==index and wait['epoch'] not in waiting_epochs
+                assert wait['next_check'][11:19] in wait['message'] and '自动复查' in wait['message']
+                waiting_epochs.add(wait['epoch'])
+                if wait['external'].get('ax'):
+                    assert wait['external']['ax']==run['external']['ax']
+                    continue
+                if any(a['epoch']==wait['epoch'] for a in attempts):
+                    expected_reads.append('export')
+                assert wait['local_jobs']==[] and wait['actions']==['configuration']*len(expected_reads),wait
+                assert wait['reads']==expected_reads,wait
+                expected_reads.append('binding')
+            assert all(a['epoch'] in waiting_epochs for a in attempts[:-1])
+            expected_reads.append('export')
+            assert reads==expected_reads,(reads,expected_reads)
+            expected=['configuration']*len(expected_reads)
+            report.update(write_waits=waits,configuration_sources=reads,link_attempts=attempts)
             if linked_crash:
                 assert prior['phase']=='AFTER_LINK' and not prior['local_jobs']
                 expected.append('status')
@@ -241,10 +270,21 @@ def start_smoke(app, win, args):
             report['actions']=actions
             report['configuration_reads']=actions.count('configuration')
             if locked:
-                delay=read_json(out/'write-wait.json')
+                rollback=read_json(out/'busy-rollback.json')
+                delay,=[w for w in waits if w['epoch']==rollback['epoch']]
                 assert delay['id']==run['id'] and delay['state']=='WAITING' and delay['wait_code']=='WAIT_WRITE_LOCK'
                 assert delay['epoch']<prior['epoch']<run['epoch'] and not delay['external']
-                assert delay['actions']==(['configuration'] if mode=='wait-before-link' else [])
+                if mode=='wait-before-commit':
+                    assert delay['reads']==[]
+                else:
+                    assert delay['reads'][-1]=='export'
+                    assert any(a['command_id']==rollback['command_id'] and a['epoch']==delay['epoch'] for a in attempts[:-1])
+                if mode=='wait-twice':
+                    early=read_json(out/'basis-rollback.json')
+                    assert not early['committed'] and early['run_id']==run['id']
+                    assert waits[0]['epoch']==early['epoch']<delay['epoch'] and not waits[0]['reads']
+                    assert len(waits)>=2 and reads[-3:]==['export','binding','export']
+                atomic_json(out/'write-wait.json',delay)
                 assert delay['next_check'][11:19] in delay['message'] and '自动复查' in delay['message']
                 report.update(write_wait=delay,precommit_epoch=prior['epoch'],recovered_epoch=run['epoch'])
             if linked_crash:
@@ -301,16 +341,23 @@ def start_smoke(app, win, args):
                                 'result_a': signature(manager.repo.value(rid, 'result:A')), 'pid': os.getpid(),'workers':active_workers(),
                                 'status_count': read_json(out / 'platform-actions.json').count('status')})
                     _interrupt_current_fixture()
-            if mode in ('wait-before-link','after-link'):
-                link=manager.repo.link_export
+            link=manager.repo.link_export
+            attempts=[]
+            def trace_link(rid,epoch,registration):
+                assert rid==run['id']
+                attempts.append({'epoch':epoch,'command_id':registration['command']['command_id']})
+                atomic_json(out/'link-attempts.json',attempts)
+                return link(rid,epoch,registration)
+            manager.repo.link_export=trace_link
+            if mode in ('wait-before-link','wait-twice','after-link'):
                 attempted=threading.Event()
                 def interrupt_link(rid, epoch, registration):
                     if attempted.is_set():
-                        return link(rid,epoch,registration)
+                        return trace_link(rid,epoch,registration)
                     attempted.set()
                     assert rid==run['id'] and not local_jobs()
                     if linked_crash:
-                        link(rid,epoch,registration)
+                        trace_link(rid,epoch,registration)
                         current_run=manager.repo.get(rid)
                         cid=current_run['external']['ax']
                         assert current_run['ax_registration']==registration
@@ -325,7 +372,7 @@ def start_smoke(app, win, args):
                     with closing(sqlite3.connect(manager.repo.path)) as reader:
                         reader.execute('BEGIN')
                         assert reader.execute('SELECT state FROM scheduled_runs WHERE id=?',(rid,)).fetchone()==('RUNNING',)
-                        try:link(rid,epoch,registration)
+                        try:trace_link(rid,epoch,registration)
                         except CommitBusy:
                             assert not local_jobs() and not manager.repo.get(rid)['external']
                             atomic_json(out/'busy-rollback.json',{'run_id':rid,'epoch':epoch,'committed':False,
@@ -338,7 +385,7 @@ def start_smoke(app, win, args):
                 writing=threading.local()
                 contention=threading.Event()
                 def mark_first_result(rid,name,value,epoch,**options):
-                    if mode=='wait-before-commit' and rid==run['id'] and name=='basis' and not contention.is_set():
+                    if mode in ('wait-before-commit','wait-twice') and rid==run['id'] and name=='basis' and not contention.is_set():
                         import sqlite3
                         from contextlib import closing
                         from sqlite_write import CommitBusy
@@ -351,7 +398,8 @@ def start_smoke(app, win, args):
                             try:save(rid,name,value,epoch,**options)
                             except CommitBusy:
                                 assert not reader.execute("SELECT 1 FROM scheduled_values WHERE run_id=? AND name='basis'",(rid,)).fetchone()
-                                atomic_json(out/'busy-rollback.json',{'run_id':rid,'epoch':epoch,'committed':False})
+                                target='basis-rollback.json' if mode=='wait-twice' else 'busy-rollback.json'
+                                atomic_json(out/target,{'run_id':rid,'epoch':epoch,'committed':False})
                                 raise
                             raise AssertionError('合成读锁未阻断本次提交')
                     writing.business_result=value if rid==run['id'] and name=='result:A' else None
@@ -388,12 +436,17 @@ def start_smoke(app, win, args):
                     if current_run['state']=='WAITING' and current_run.get('wait_code')=='WAIT_WRITE_LOCK':
                         # A persisted retry is not a worker failure. It may
                         # continue only via the regular timer on this run ID.
-                        if not (out/'write-wait.json').exists():
+                        path=out/'write-waits.json'
+                        seen=read_json(path) if path.exists() else []
+                        if not seen or seen[-1]['epoch']!=current_run['epoch']:
                             trace=out/'platform-actions.json'
+                            configs=out/'configuration-reads.json'
                             wait={k:current_run[k] for k in
                                 ('id','epoch','state','wait_code','automatic_retry','updated','next_check','message','external')}
-                            atomic_json(out/'write-wait.json',dict(wait,local_jobs=local_jobs(),
-                                        actions=read_json(trace) if trace.exists() else []))
+                            wait.update(local_jobs=local_jobs(),actions=read_json(trace) if trace.exists() else [],
+                                        reads=read_json(configs) if configs.exists() else [])
+                            atomic_json(path,seen+[wait])
+                            atomic_json(out/'write-wait.json',wait)
                     else:
                         finish(f"原运行未达到模拟崩溃断点：{current_run['message']}")
                         return
@@ -416,7 +469,7 @@ def start_smoke(app, win, args):
             action.trigger()
             assert not session.enabled()
             _interrupt_current_fixture()
-        elif mode in ('scheduled', 'receipt-pending', 'before-commit','wait-before-commit','wait-before-link','after-link'):
+        elif mode in ('scheduled', 'receipt-pending', 'before-commit','wait-before-commit','wait-before-link','wait-twice','after-link'):
             first_run()
 
     timer = QTimer(win)
