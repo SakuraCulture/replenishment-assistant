@@ -25,6 +25,47 @@ class UiContracts(unittest.TestCase):
         shiboken6.delete(self.parent);self.tmp.cleanup()
     def dialog(self,**kw):
         d=ParameterDialog(self.parent,self.config,self.preset,**kw);self.dialogs.append(d);return d
+
+    def test_scheduled_refresh_wait_keeps_rows_and_operator_receipt(self):
+        import sqlite3
+        from contextlib import closing
+        from scheduled_replenishment import Repository
+        from scheduled_ui import Window
+        repo=Repository(self.parent.work_repository.path)
+        repo.ensure()
+        with repo.db(True) as db:
+            run=repo._create(db,{'name':'两店'},'manual:test',repo.clock())
+        win=Window(SimpleNamespace(host=self.parent,repo=repo))
+        self.dialogs.append(win)
+        win.timer.stop()
+        def settle():
+            self.assertTrue(win.worker.wait(6000))
+            self.app.processEvents()
+            self.assertIsNone(win.worker)
+            self.assertEqual(win.current,run['id'])
+        settle()
+        win.note.setText('原操作已登记')
+        with closing(sqlite3.connect(repo.path)) as lock:
+            lock.execute('BEGIN EXCLUSIVE')
+            win.refresh()
+            settle()
+            self.assertIn('自动刷新',win.read_status.text())
+            self.assertEqual(win.runs.item(0,4).text(),run['message'])
+            self.assertEqual(win.note.text(),'原操作已登记')
+        repo.change(run['id'],message='后续状态')
+        win.refresh()
+        settle()
+        self.assertEqual(win.read_status.text(),'')
+        self.assertTrue(win.read_status.isHidden())
+        self.assertEqual(win.runs.item(0,4).text(),'后续状态')
+        self.assertEqual(win.note.text(),'原操作已登记')
+        with patch.object(repo,'list',side_effect=sqlite3.OperationalError('no such table: missing')):
+            win.refresh()
+            settle()
+        self.assertIn('no such table',win.read_status.text())
+        self.assertNotIn('无需重试',win.read_status.text())
+        self.assertEqual(win.note.text(),'原操作已登记')
+
     def test_store_editor_cannot_persist_presets(self):
         d=self.dialog(scope='所选 1 家门店');texts=[b.text() for b in d.findChildren(QPushButton)]
         self.assertNotIn('保存方案新版本',texts);self.assertNotIn('复制另存方案',texts);self.assertTrue(d.retire_btn.isHidden())

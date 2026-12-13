@@ -415,7 +415,15 @@ class Window(QDialog):
             b=button(text,fn,text=='核对已完成门店');self.run_actions[text]=b;actions.addWidget(b)
         details=QHBoxLayout();details.addWidget(button('查看所选门店当时参数',self.parameters));details.addWidget(button('查看本次采用仓资料',self.catalog_details))
         details.addWidget(button('采用本任务仓资料为默认',self.publish));details.addWidget(button('按新资料另跑',self.repeat_with_current));bv.addLayout(details)
-        self.note=label('','muted');v.addWidget(self.note);bottom=QHBoxLayout();bottom.addWidget(button('刷新',self.refresh));bottom.addWidget(button('关闭',self.close));v.addLayout(bottom)
+        self.note=label('','muted')
+        self.read_status=label('','muted')
+        self.read_status.setWordWrap(True)
+        self.read_status.hide()
+        notices=QHBoxLayout()
+        notices.addWidget(self.note,1)
+        notices.addWidget(self.read_status,1)
+        v.addLayout(notices)
+        bottom=QHBoxLayout();bottom.addWidget(button('刷新',self.refresh));bottom.addWidget(button('关闭',self.close));v.addLayout(bottom)
         self.timer=QTimer(self);self.timer.setInterval(2000);self.timer.timeout.connect(self.refresh);self.timer.start();self.refresh()
 
     def select_run(self,rid):
@@ -423,9 +431,9 @@ class Window(QDialog):
         self.group.setCurrentIndex(self.group.findData('all'))
         self.tabs.setCurrentIndex(1);self.refresh()
 
-    def call(self,fn,success=lambda _:None):
+    def call(self,fn,success=lambda _:None,*,failure=None):
         if self.worker:return
-        task=Call(fn,self);self.worker=task;task.succeeded.connect(success);task.failed.connect(self.note.setText)
+        task=Call(fn,self);self.worker=task;task.succeeded.connect(success);task.failed.connect(failure or self.note.setText)
         def done():self.worker=None;task.deleteLater()
         task.finished.connect(done);task.start()
 
@@ -433,8 +441,22 @@ class Window(QDialog):
         if self.editor:return
         # Capture widget values on GUI thread, never read widgets in a background worker.
         q=self.query.text().strip();g=self.group.currentData();offset=self.offset
-        def read(_):return self.m.repo.schedules(),self.m.repo.list(offset=offset,limit=50,query=q,group=g)
+        def read(_):
+            from sqlite_write import is_busy
+            try:
+                return self.m.repo.schedules(),self.m.repo.list(offset=offset,limit=50,query=q,group=g)
+            except OperationalError as exc:
+                if not is_busy(exc):raise
+                return None
+        def notice(text):
+            # List polling must never replace a receipt for an operator action.
+            self.read_status.setText(text)
+            self.read_status.setVisible(bool(text))
         def show(value):
+            if value is None:
+                notice('本地资料正被占用，列表暂未更新。稍后自动刷新，无需重试。')
+                return
+            notice('')
             selected=self.current;ai=self.arrangements.currentRow();store_code=self.focused_store()
             self.ss,page=value;self.total=page['total']
             current={r['id']:r for r in self.records}
@@ -449,7 +471,7 @@ class Window(QDialog):
             if store_code and index>=0:
                 si=next((i for i,s in enumerate(self.records[index]['stores']) if s['code']==store_code),-1)
                 if si>=0:self.stores.selectRow(si)
-        self.call(read,show)
+        self.call(read,show,failure=lambda error:notice('读取定时记录未完成，'+error))
 
     def search(self):self.offset=0;self.refresh()
     def turn(self,n):self.offset=max(0,min(max(0,(getattr(self,'total',0)-1)//50*50),self.offset+n*50));self.refresh()

@@ -195,14 +195,18 @@ def start_smoke(app, win, args):
             return [list(r) for r in db.execute('SELECT id,state,sequence FROM ax_jobs ORDER BY rowid')]
 
     def complete():
+        # This is a read-only assertion probe. A running writer is not a
+        # failed recovery. In particular, never close the GUI from the probe
+        # while the worker is committing a store result.
+        if manager.worker or manager.publisher:
+            return
         try:
             prior = read_json(out / 'checkpoint.json')
             run = manager.repo.get(prior['run_id'])
-            if not pending and not manager.worker and run['state']=='REVIEW':
+            if not pending and run['state']=='REVIEW':
                 raise AssertionError(run['message'])
-            if manager.worker or run['state'] != ('REVIEW' if pending else 'COMPLETE'):
+            if run['state'] != ('REVIEW' if pending else 'COMPLETE'):
                 return
-            timer.stop()
             stores = [entry['state'] for entry in run['stores']]
             assert stores == ['READY', 'FAILED' if pending else 'READY'] and run['external']['ax'] == prior['command_id']
             a=manager.repo.value(run['id'],'result:A')
@@ -262,8 +266,15 @@ def start_smoke(app, win, args):
                            uncommitted_result_absent_on_restart=precommit or linked_crash,
                            status_lookups_after_restart=actions.count('status')-prior['status_count'])
             win.grab().save(str(out / '恢复后的工作台.png'))
+            timer.stop()
             finish()
-        except Exception:
+        except Exception as error:
+            from sqlite_write import is_busy
+            if is_busy(error):
+                # Only retry the read. The original watchdog deadline, request
+                # count, complete row checks and result digests remain in force.
+                report['busy_observations']=report.get('busy_observations',0)+1
+                return
             timer.stop()
             finish(traceback.format_exc())
 
@@ -365,7 +376,15 @@ def start_smoke(app, win, args):
             manager.start(run)
             def unexpected_finish():
                 if manager.worker is None and not (out / 'checkpoint.json').exists():
-                    current_run=manager.repo.get(run['id'])
+                    try:
+                        current_run=manager.repo.get(run['id'])
+                    except Exception as error:
+                        from sqlite_write import is_busy
+                        if is_busy(error):
+                            QTimer.singleShot(250,unexpected_finish)
+                        else:
+                            finish(traceback.format_exc())
+                        return
                     if current_run['state']=='WAITING' and current_run.get('wait_code')=='WAIT_WRITE_LOCK':
                         # A persisted retry is not a worker failure. It may
                         # continue only via the regular timer on this run ID.
