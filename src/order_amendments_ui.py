@@ -33,7 +33,8 @@ class Editor(QDialog):
         fit_window(self, 1310, 790)
         layout = QVBoxLayout(self)
         layout.addWidget(label(f"{head['name']} · {head['warehouse']} · {head['number']} · V{head['revision']:03d}", 'section'))
-        layout.addWidget(label(f"{title} · 数量按库存单位 · 原版本 {snapshot['version']} · {snapshot['saved']}", 'muted'))
+        version='当前分配' if stage=='allocation' else '原版本 '+str(snapshot['version'])
+        layout.addWidget(label(f"{title} · {version} · {snapshot['saved']} · 数量按库存单位。核对并保存后新增更正版，原记录保留。", 'muted'))
         self.model = ProductRows(stage, snapshot, self)
         groups = {'edited': '本次已调整'}
         if stage in ('allocation', 'operations'):
@@ -267,16 +268,50 @@ def close_editors(host):
     return True
 
 
+class CorrectionChooser(QDialog):
+    def __init__(self, parent, head, options):
+        super().__init__(parent)
+        self.setWindowTitle('手动更正')
+        self.setMinimumWidth(490)
+        self.stage = None
+        self.choices = {}
+        layout = QVBoxLayout(self)
+        layout.addWidget(label(head['warehouse']+' · '+head['number'], 'section'))
+        names = {**TITLES,'signed':'本地签发','allocation':'库存分配'}
+        available = [row for row in options if not row['reason']]
+        layout.addWidget(label('选择要更正的环节。核对并保存后新增版本，原件保留。' if available
+                               else '本仓单当前没有可更正的环节。'))
+        for row in available:
+            stage = row['stage']
+            version = row['version'] or (head['revision'] if stage=='signed' else None)
+            title = names[stage]+(f" · 当前第 {version} 版" if version else ' · 当前分配')
+            control = button(title, lambda checked=False, key=stage:self.choose(key))
+            control.setAutoDefault(False)
+            self.choices[stage] = control
+            layout.addWidget(control)
+        unavailable = [names[row['stage']]+'　'+row['reason'] for row in options if row['reason']]
+        if unavailable:
+            layout.addWidget(label('当前只读', 'section'))
+            text = label('\n'.join(unavailable), 'muted')
+            text.setTextFormat(Qt.TextFormat.PlainText)
+            layout.addWidget(text)
+        layout.addWidget(label('查看原件可从「单据与依据」打开相应环节。', 'muted'))
+        layout.addWidget(button('关闭', self.reject))
+
+    def choose(self, stage):
+        self.stage = stage
+        self.accept()
+
+
 def choose_stage(parent, host, head, view):
-    titles = {}
-    material = head.get('kind') == 'material'
-    if not material:
-        titles['本地签发'] = 'signed'
-    for stage in ('return', 'operations', 'allocation', 'payment', 'receipt'):
-        if stage == 'allocation':
-            titles['库存分配'] = stage
-        elif view['documents'].get(stage) and not (material and stage in ('return', 'operations')):
-            titles[TITLES[stage]] = stage
-    title, ok = QInputDialog.getItem(parent,'手动更正','选择本仓单的更正环节',list(titles),0,False)
-    if ok:
-        return open_editor(parent,host,head,titles[title])
+    from order_amendments import correction_options
+    from lifecycle_ui import warn
+    versions={key:doc['version'] for key,doc in view['documents'].items() if doc}
+    try:
+        options=run(parent,correction_options,(host.work_repository.path,head,versions),'核对本仓单可更正环节')
+    except Exception as exc:
+        warn(parent,exc)
+        return
+    dialog=CorrectionChooser(parent,head,options)
+    if dialog.exec()==QDialog.DialogCode.Accepted and dialog.stage:
+        return open_editor(parent,host,head,dialog.stage)

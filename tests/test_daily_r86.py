@@ -18,6 +18,40 @@ import supply_statistics as supply
 
 
 class Receipts(unittest.TestCase):
+    def test_differences_keep_distinct_skus_and_unknown_quantities(self):
+        from fulfillment_data import receipt_breakdown
+        products={sku:dict(quantity='10') for sku in ('B','A','C','D','E')}
+        rows=[dict(sku=sku,base_quantity=q)for sku,q in [('A','8'),('B','12'),('C','0'),('D',None),('F','1')]]
+        details=[]
+        out=receipt_breakdown(products,rows,details=details)
+        delta={r['sku']:r['difference']for r in details}
+        self.assertEqual(delta,{'A':-2,'B':2,'C':-10,'D':None,'E':None,'F':1})
+        self.assertEqual((out['short'],out['extra'],out['pending']),('12','3',2))
+
+    def test_only_current_receipt_details_are_reopened(self):
+        import test_lifecycle
+        import order_lifecycle as lifecycle
+        from fulfillment_data import receipt_difference_rows
+        from order_amendments import correction_options
+        import work_repository as wr
+        obj=test_lifecycle.LifecycleTests()
+        obj.setUp()
+        self.addCleanup(obj.tearDown)
+        obj.h=next(h for h in obj.heads if h['warehouse']=='河北仓')
+        for stage in ('return','operations','payment','receipt'):
+            obj.save(stage,[{'供货仓':'河北仓','商品编码':'0001'}])
+        view=lifecycle.tracking_snapshot(obj.path,obj.h,fulfillment=True)
+        head=dict(obj.h,fulfilment_facts=view['fulfillment_facts'])
+        doc=head['fulfilment_facts']['receipt']
+        self.assertEqual(receipt_difference_rows(obj.path,head),[])
+        doc['version']-=1
+        with self.assertRaises(wr.Conflict):
+            receipt_difference_rows(obj.path,head)
+        stages=correction_options(obj.path,obj.h,dict(receipt=1,payment=1,operations=1,**{'return':1}))
+        self.assertEqual([x['stage']for x in stages if not x['reason']],['receipt','payment'])
+        stale=correction_options(obj.path,obj.h,{'receipt':2})
+        self.assertIn('版本已变',stale[0]['reason'])
+
     def order(self, quantities, *, native=True):
         raw=[{'sku':key, 'base_quantity':q, 'amount':q,
               'adapter':'aoxiang_actual_receipt' if native else 'manual',

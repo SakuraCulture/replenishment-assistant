@@ -110,7 +110,12 @@ class Manager(QObject):
         host.destroyed.connect(self.shutdown)
 
     def status(self, text):
-        self.message = text
+        self.message = {
+            'VOIDED':'已查到采购作废，正在核对本机收货记录。',
+            'VOIDED_REVIEW':'原采购已作废，收货依据待核。请保留原单，暂勿重建。',
+            'BOUND':'已查到采购关联，正在核对本机记录。',
+            'NEEDS_REVIEW':'采购结果待核，请保留原任务。',
+        }.get(text, text)
         self.changed.emit()
 
     def can_dispatch(self):
@@ -359,6 +364,11 @@ class QueueDialog(QDialog):
         self.table.cellDoubleClicked.connect(lambda *_:self.details())
         self.table.itemChanged.connect(self.check_controls)
         v.addWidget(self.table, 1)
+        self.row_hint = label('')
+        self.row_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self.row_hint.setWordWrap(True)
+        self.row_hint.setVisible(False)
+        v.addWidget(self.row_hint)
         row = QHBoxLayout()
         self.preview_btn = button('查看采购预览', self.details)
         row.addWidget(self.preview_btn)
@@ -366,7 +376,7 @@ class QueueDialog(QDialog):
         row.addWidget(self.reason_btn)
         self.manual_btn = button('人工处理', self.manual_purchase)
         row.addWidget(self.manual_btn)
-        self.table.itemSelectionChanged.connect(self.detail_controls)
+        self.table.currentCellChanged.connect(self.detail_controls)
         row.addStretch()
         self.evidence = QPushButton('平台标识及依据')
         self.evidence.setCheckable(True)
@@ -740,6 +750,14 @@ class QueueDialog(QDialog):
     def detail_controls(self):
         n=self.table.currentRow()
         item=self.current['items'][n] if self.current and 0<=n<len(self.current['items']) else None
+        hint=''
+        if item and self.current['kind']=='upload' and (voided(item) or item.get('rebuild_to') or
+                item.get('error') or item['state'] in ('ACCEPTED','REVIEW') or original_pending(item)):
+            msg=self.table.item(n,7)
+            if msg and msg.text():
+                hint=f"当前行 · {item['key']}　{msg.text()}"
+        self.row_hint.setText(hint)
+        self.row_hint.setVisible(bool(hint))
         self.preview_btn.setEnabled(bool(item and item.get('package')))
         self.reason_btn.setEnabled(bool(item and item.get('error')))
         self.reason_btn.setVisible(self.reason_btn.isEnabled())

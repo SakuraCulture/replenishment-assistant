@@ -174,8 +174,11 @@ class OrderDetails(QWidget):
         self.todo = plain('当前待处理', 'consoleRowTitle')
         self.reason = plain('', 'consoleNote')
         self.next_btn = button('处理本单', owner.next_order, True)
+        self.receipt_diff_btn = button('查看逐款收货差异',self.receipt_differences)
+        self.receipt_diff_btn.hide()
         overview.addWidget(self.todo)
         overview.addWidget(self.reason)
+        overview.addWidget(self.receipt_diff_btn)
         overview.addWidget(self.next_btn)
         overview.addStretch(1)
 
@@ -268,6 +271,7 @@ class OrderDetails(QWidget):
             result.setText(values.get(name, ''))
         reason = head.get('note') or tracking.get('detail') or ''
         comparison = receipt_explanation(head)
+        self.receipt_diff_btn.setVisible(bool(comparison and facts(head,'receipt').get('purchase_diff')))
         if comparison:
             reason = comparison+('\n'+reason if reason else '')
         self.todo.setText('实收核对' if comparison and not head.get('next') else '当前待处理')
@@ -279,6 +283,31 @@ class OrderDetails(QWidget):
         self.next_btn.setText('查看原采购与收货' if receipt else '原单取消付款重核' if cancelled else
                               '查看原上传批次' if head.get('purchase_history') else '处理本单')
         self.next_btn.setVisible(self.owner.next_applies(head))
+
+    def receipt_differences(self):
+        head,page=self.head,self.owner.page
+        if head is None or not page.table.isEnabled():
+            return
+        from business_ui import run
+        from fulfillment_data import receipt_difference_rows
+        from lifecycle_ui import warn
+        from readable_ui import details
+        receipt=facts(head,'receipt')
+        reference='采购' if receipt.get('purchase') else '付款'
+        try:
+            rows=run(page,receipt_difference_rows,(page.host.work_repository.path,head),'读取逐款收货差异')
+        except Exception as exc:
+            warn(page,exc)
+            return
+        display=[]
+        for r in rows:
+            diff=r['difference']
+            display.append([r['sku'] or '待核',r['name'],'依据外' if r['outside'] else value(r['expected']),
+                            value(r['received']),'数量待核' if diff is None else '少收' if diff<0 else '多收',
+                            value(abs(diff)) if diff is not None else '—'])
+        details(page,'逐款收货差异 · '+head['number'],['商品编码','商品名称',reference+'数量','实收数量','核对结果','相差件数'],
+                display,f"{head['warehouse']} · 实收第 {receipt['version']} 版 · "+receipt_explanation(head)+
+                '。仅列差异与待核商品，缺失数量不按 0 计算。')
 
     def delta(self, earlier, later):
         a, b = facts(self.head, earlier), facts(self.head, later)

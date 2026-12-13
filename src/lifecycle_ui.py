@@ -264,7 +264,7 @@ class Document(QDialog):
     def __init__(self,parent,host,head,stage):
         super().__init__(parent); self.host=host; self.head=head; self.stage=stage; self.setWindowTitle(io.TITLES[stage]+' · '+head['number']); self.resize(1200,730); v=QVBoxLayout(self)
         v.addWidget(label(head_text(head),'section')); self.versions=QComboBox(); v.addWidget(self.versions); self.table,self.model=grid(self,['商品编码','商品名称','本版数量（库存单位）','源单数量','源单单位','实际金额','币种','外部单号','日期','源表 / 行','备注']); v.addWidget(self.table,1); self.files=QComboBox(); v.addWidget(self.files); row=QHBoxLayout(); row.addWidget(button('下载此版本原文件',self.download)); row.addWidget(button('关闭',self.reject)); v.addLayout(row)
-        self.edit_btn=button('手动更正本环节',self.correct);row.insertWidget(0,self.edit_btn)
+        self.edit_btn=button('新增本环节更正版',self.correct);row.insertWidget(0,self.edit_btn)
         self.correction_note=label('','muted');self.correction_note.setWordWrap(True);v.insertWidget(2,self.correction_note)
         self.changed=False
         self.duplicate_audit=button('查看重复商品采用记录',self.show_duplicate_audit)
@@ -276,7 +276,8 @@ class Document(QDialog):
                       (self.host.work_repository.path,self.head,self.stage),'读取单据版本')
         self.versions.clear()
         for d in self.docs:
-            self.versions.addItem(f"第{d['version']}版 · {d['saved']}"+(' · 手动更正' if d['payload'].get('manual_correction') else ''),d)
+            current=d['effective'] and self.versions.count()==0
+            self.versions.addItem(('当前 · ' if current else '历史只读 · ')+f"第{d['version']}版 · {d['saved']}"+(' · 手动更正' if d['payload'].get('manual_correction') else ''),d)
         self.show_version();self.update_duplicate_audit()
     def correct(self):
         from order_amendments_ui import open_editor
@@ -296,8 +297,11 @@ class Document(QDialog):
                                  and not (self.head.get('kind')=='material' and self.stage in ('return','operations')))
         audit=d['payload'].get('manual_correction') if d else None
         note=f"经办人 {audit['operator']} · 原版本 {audit['prior']['version']} · {audit['reason']}" if audit else ''
-        if d and not d['effective']:
-            note='历史依据 · 只读'+(' · '+note if note else '')
+        if d:
+            access=('当前版。可下载原文件，保存更正会另存新版本。' if self.edit_btn.isEnabled() else
+                    '历史依据 · 只读。可下载此版本原文件。' if not d['effective'] or self.versions.currentIndex()!=0 else
+                    '本环节只读。可下载此版本原文件。')
+            note=access+(' · '+note if note else '')
         self.correction_note.setText(note)
         self.correction_note.setVisible(bool(note))
         self.model.replace([[r['sku'],r['name'],r['base_quantity'],r['quantity'],r['unit'],r['amount'],r['currency'],r['document_number'],r['document_date'],'；'.join(s['file']+'/'+s['sheet']+':'+str(s['row']) for s in r['sources']), '；'.join(str(x) for x in (r.get('processing_note'),r.get('note')) if x)] for r in d['payload']['rows']] if d else [])
@@ -431,7 +435,11 @@ class LifecycleDialog(QDialog):
             self.filter_products()
             self.display_view()
         next_stage = self.view['next']
-        status = '已完成' if self.view['status'] == '已收齐' else self.view['status']
+        status = self.view['status']
+        if status=='已收齐':
+            from fulfillment_detail import receipt_explanation
+            comparison=receipt_explanation({'fulfilment_facts':self.view.get('fulfillment_facts',{})})
+            status='单据已齐'+(' · '+comparison if comparison else '')
         self.note.setText(status + ' · ' + (self.view.get('note') or ('下一步：导入'+io.TITLES[next_stage]
                            if next_stage else '资料已留存')) + ('；已有旧版回传资料，原版本继续保留。'
                            if self.view['legacy_return'] else ''))

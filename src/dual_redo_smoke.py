@@ -93,7 +93,7 @@ class Dual(Exercise):
         select.now_btn.click()
         def complete():
             return any(r['kind']=='receipt' and r['state'].startswith('COMPLETED') for r in self.manager.store.list())
-        self.wait(complete,'核对原采购')
+        self.wait(lambda:complete() and not self.manager.worker,'核对原采购并等待本轮结束')
         with closing(sqlite3.connect(self.ax.ledger.as_uri()+'?mode=ro',uri=True)) as db:
             observed=json.loads(db.execute('SELECT payload FROM purchase_receipts WHERE id=?',(record['id'],)).fetchone()[0])
         self.details['observation']=observed
@@ -103,6 +103,13 @@ class Dual(Exercise):
         self.details['after_sync']=[queue.summary.text(),queue.table.item(0,4).text(),queue.table.item(0,7).text()]
         assert '作废' in queue.table.item(0,4).text() and '已关联采购0单' in queue.summary.text(), self.details['after_sync']
         assert ('收货待核' if held else '更新所选采购预览') in ''.join(self.details['after_sync'])
+        assert queue.row_hint.isVisible() and queue.table.item(0,7).text() in queue.row_hint.text()
+        assert ('暂不能重建' if held else '更新所选采购预览') in queue.row_hint.text()
+        assert queue.rebuild_btn.isEnabled() and not queue.note.text().startswith('VOIDED')
+        if self.data['scenario']!='legacy':
+            assert queue.table.item(0,5).text()==str(self.data['quantity'][self.wh])
+            assert queue.table.item(0,9).text()==self.data['old_preview']['intent']['totalAmount']
+        self.details['visible_action']=queue.row_hint.text()
         self.shot(queue,'核对作废后')
         self.steps.append('按原采购号核对 '+self.data['old_po']+' · '+observed['state'])
         queue.reject()

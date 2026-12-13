@@ -33,6 +33,44 @@ def _target(db, head, stage):
     return doc
 
 
+def correction_options(path, head, versions, progress=lambda _: None, cancel=None):
+    """Assess a single warehouse snapshot, without opening editors or claiming work.
+
+    The real editor and save still re-read all guards, including version tokens.
+    A changed document must be reloaded before offering it as the basis of an edit.
+    """
+    import allocation_amendments
+    import signing_amendments
+    checkpoint(cancel)
+    head = lifecycle.full_head(path, head)
+    material = head.get('kind') == 'material'
+    result = []
+    with closing(wr.read_connection(path)) as db:
+        db.execute('BEGIN')
+        for stage in ('receipt','payment','allocation','operations','return','signed'):
+            checkpoint(cancel)
+            if material and stage in ('signed','return','operations'):
+                continue
+            if stage not in ('signed','allocation') and stage not in versions:
+                continue
+            if stage == 'allocation' and not jst_order_store.active(db,head):
+                continue
+            reason = ''
+            try:
+                if stage == 'signed':
+                    signing_amendments._scope(db,head)
+                elif stage == 'allocation':
+                    allocation_amendments._scope(db,head)
+                else:
+                    doc = _target(db,head,stage)
+                    if not doc or doc['version'] != versions[stage]:
+                        raise wr.Conflict('单据版本已变，请刷新本仓单')
+            except ValueError as exc:
+                reason = str(exc) or '本环节依据待核'
+            result.append(dict(stage=stage, version=versions.get(stage), reason=reason))
+    return result
+
+
 def _token(db, head, stage, doc):
     values = [doc['version'] if doc else None, doc['digest'] if doc else None,
               jst_order_store.active(db, head), jst_tasks.state(db, head)]

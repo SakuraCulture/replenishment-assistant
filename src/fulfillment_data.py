@@ -30,12 +30,14 @@ STAGE_NAMES = {
 }
 
 
-def receipt_breakdown(products, raw, cancel=None):
+def receipt_breakdown(products, raw, cancel=None, *, details=None):
     """Compare original observed base quantities, never inferred blanks or netted SKU totals."""
-    observed, unknown = {}, set()
+    observed, unknown, names = {}, set(), {}
     for row in raw:
         checkpoint(cancel)
         sku = row.get('sku')
+        if details is not None and row.get('name'):
+            names[sku] = row['name']
         q = number(row.get('base_quantity'))
         if not sku or q is None or row.get('quantity_origin') in ('blank','missing'):
             unknown.add(sku)
@@ -43,10 +45,17 @@ def receipt_breakdown(products, raw, cancel=None):
             observed[sku] = observed.get(sku, Decimal(0)) + q
     short = extra = Decimal(0)
     short_lines = extra_lines = 0
-    for sku in products.keys() | observed.keys():
+    for sku in products.keys() | observed.keys() | unknown:
+        checkpoint(cancel)
         expected = number(products[sku].get('quantity')) if sku in products else Decimal(0)
+        received = observed.get(sku) if sku not in unknown else None
         if expected is None or sku not in observed:
             unknown.add(sku)
+        if details is not None and (sku in unknown or expected!=received):
+            product=products.get(sku) or {}
+            details.append(dict(sku=sku,name=product.get('name') or names.get(sku,''),
+                                outside=sku not in products,expected=expected,received=received,
+                                difference=None if sku in unknown else received-expected))
         if sku in unknown:
             continue
         difference = observed[sku] - expected
@@ -61,7 +70,26 @@ def receipt_breakdown(products, raw, cancel=None):
                 short_lines=short_lines,extra_lines=extra_lines,pending=len(unknown))
 
 
-def document_facts(document, stage, cancel, signed_products=None):
+def receipt_difference_rows(path,head,progress=lambda _:None,cancel=None):
+    """Fetch detail on demand for the same effective version as the visible summary."""
+    from contextlib import closing
+    import order_lifecycle
+    import work_repository as wr
+    current=facts(head,'receipt')
+    with closing(wr.read_connection(path)) as db:
+        db.execute('BEGIN')
+        doc=order_lifecycle.current(db,head,'receipt')
+    if not doc or doc['version']!=current.get('version'):
+        raise wr.Conflict('实收版本已变化，请刷新仓单后重新核对')
+    rows=[]
+    checked=document_facts(doc,'receipt',cancel,receipt_details=rows)
+    if (not current.get('receipt_breakdown') or checked['receipt_breakdown']!=current['receipt_breakdown']
+            or checked['purchase']!=current.get('purchase')):
+        raise wr.Conflict('实收对照依据已变化，请刷新仓单后重新核对')
+    return sorted(rows,key=lambda r:str(r['sku']))
+
+
+def document_facts(document, stage, cancel, signed_products=None, *, receipt_details=None):
     """Use only explicitly saved quantities and monetary facts."""
     payload = document['payload']
     rows = payload['rows']
@@ -116,7 +144,7 @@ def document_facts(document, stage, cancel, signed_products=None):
     if (stage=='receipt' and basis.get('ready') and basis.get('products')
             and not payload.get('pending') and not payload.get('aoxiang_payment_review')
             and (purchase or basis.get('stage')=='payment')):
-        differences = receipt_breakdown(basis['products'],raw,cancel)
+        differences = receipt_breakdown(basis['products'],raw,cancel,details=receipt_details)
         if differences['pending']:
             quantity = None
     signed_quantity = None

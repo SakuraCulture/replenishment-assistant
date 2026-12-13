@@ -61,7 +61,20 @@ def seed_pair(folder,wh,variant,component):
         api=ControlledAx(folder,spec,component,'seed')
         api.start()
         api.request('purchase.reserve',package_file=p['package_file'],package_sha256=p['package_sha256'])
-        queued=case.queue(wh,p)
+        # Populate the original batch with its frozen preview, like the runner.
+        # A legacy ledger may have no original financial summary.
+        if variant=='legacy':
+            queued=case.queue(wh,p)
+        else:
+            intent=p['intent']
+            summary=dict(quantity=intent['totalQuantity'],amount=intent['totalAmount'],
+                         sku_count=len(intent['rows']),supplier=intent['supplierCode'],
+                         payment_amount=intent['paymentTotalAmount'],rounding_delta=intent['roundingDelta'])
+            preview=case.workflow.prepare([case.heads[wh]])
+            preview=case.workflow.update(preview['id'],state='READY',position=0,changes={
+                'state':'PREPARED','summary':summary,
+                'package':{k:p[k] for k in ('id','package_file','package_sha256','plan_file','plan_sha256')}})
+            queued=case.workflow.upload(preview['id'],[0],preview['sequence'])
         runner=Runner(case.workflow,api,component,case.path,cancel=Event(),delay=.01,verification_wait=1,verification_interval=.01)
         original=runner.run(queued['id'])
         item=original['items'][0]

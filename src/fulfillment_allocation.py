@@ -427,6 +427,10 @@ class AllocationLayout:
         chosen = page.chosen & visible
         held = getattr(self,'held',{})
         single = held.get(next(iter(chosen))) if len(chosen)==1 else None
+        can_replace = bool(single and not batch and not single['locked'] and not single.get('replacement_blocker')
+                           and single['state']=='stale' and not single.get('paid_correction'))
+        page.prepare_btn.setText('按新需求重新分配' if can_replace else '计算库存分配')
+        page.prepare_btn.setToolTip('先预览新分配。确认保存时交接旧占用，取消预览保留旧占用。' if can_replace else '')
         self.release_btn.setVisible(bool(single))
         self.release_btn.setEnabled(bool(single) and not busy and not page.closing)
         if single:
