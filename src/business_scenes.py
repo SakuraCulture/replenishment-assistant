@@ -154,8 +154,10 @@ class SigningFooter(QWidget):
         if not paths:
             return
         desk = self.host.fulfillment
-        desk.open_handoff('return', heads)
-        page = desk.get_page('return')
+        # Keep an order-level view throughout the batch. The separate return
+        # tab is still available for historic files, corrections and exports.
+        desk.open_handoff(None, heads, signed_batch=True)
+        page = desk.current
         import_batch(page, self.host, 'return', scope=heads, paths=paths, guided=True, on_saved=page.imported)
 
     def refresh_receipt(self):

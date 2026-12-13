@@ -36,6 +36,7 @@ class OrderQuery(QWidget):
         self.sort.currentIndexChanged.connect(lambda _: page.query(reuse=True))
         page.search.setPlaceholderText('门店／补货单号／聚水潭／翱象采购单号')
         quick = button('全部未完成', self.unfinished) if page.view != 'history' else None
+        self.unfinished_shortcut = quick
         search = owner.buttons['查询']
         dates = (self.dates, quick) if quick is not None else (self.dates,)
         controls = row(*dates, page.warehouse_filter, page.order_kind, page.search,

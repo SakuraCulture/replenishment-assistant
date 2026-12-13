@@ -95,6 +95,12 @@ def project_purchase_progress(path,records,cancel):
             reason='原采购已受理，请沿原任务核对并关联采购单。'
         elif tracking.get('ax_numbers'):
             reason='已有翱象采购记录，请核对本仓单最终关联的有效采购单。'
+        elif (task and task.get('ready_for_authorization') and tracking.get('payment_positive')
+              and not tracking.get('purchase_issue') and not tracking.get('receipt_needs_review')):
+            # Keep the original task and all preflight guards. An unsubmitted,
+            # verified preview needs a decision, not exception recovery.
+            head['purchase_preview_ready'] = True
+            reason='实付已保存，请核对采购预览后授权。'
         elif task:
             reason=task['message']
         else:
@@ -269,6 +275,9 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
                         'filtered_value': scoped_value(matched, 'signed'),
                         'matched_keys': [(r['oid'], r['warehouse']) for r in matched],
                         'selection_refs': [execution_reference(r) for r in matched]}
+        if display_view is None and request.get('scope_refs'):
+            presentation['awaiting_returns'] = [(r['oid'], r['warehouse']) for r in matched
+                if r.get('next') == 'return' and not r.get('present', {}).get('return')]
         if request.get('initial_scope_refs') is not None:
             initial = {tuple(ref) for ref in request['initial_scope_refs']}
             presentation['initial_heads'] = [r for r in matched if selected_reference(r, initial)

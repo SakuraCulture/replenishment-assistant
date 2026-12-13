@@ -96,6 +96,8 @@ class FulfillmentDesk(QWidget):
     def mark_stage(self, stage):
         self.stage = stage
         text = TITLES[stage] + '  ·  ' + GUIDANCE[stage]
+        if stage is None and self.current.layout_bridge.signed_batch:
+            text = self.current.layout_bridge.batch_guide()
         self.guidance.setText(text)
         self.guidance.setAccessibleName(text)
         for key, control in self.nav.items():
@@ -140,7 +142,7 @@ class FulfillmentDesk(QWidget):
             page.search.setText(search)
 
     def switch(self, stage, *, source=None, heads=None, independent=False, batch_id=None,
-               prepare_payment=False, strict=False, allocate=False):
+               prepare_payment=False, strict=False, allocate=False, signed_batch=False):
         if self.host.closing or stage not in STAGES:
             return
         old = self.current
@@ -175,6 +177,8 @@ class FulfillmentDesk(QWidget):
         changed = scope != self.scope_of(target)
         if changed:
             self.apply_scope(target, scope)
+        if stage is None and (heads is not None or independent):
+            target.layout_bridge.use_signed_batch(signed_batch)
         self.stack.setCurrentWidget(target)
         self.mark_stage(stage)
         if stage == 'jst':
@@ -206,18 +210,18 @@ class FulfillmentDesk(QWidget):
                 target.status.setCurrentIndex(target.layout_bridge.query_bar.default_status())
             target.layout_bridge.choose_group('all' if heads or stage is None else 'pending')
             target.checked.clear()
-            target.initial_selection = bool(heads and (stage or strict))
+            target.initial_selection = bool(heads and (stage or strict) and not signed_batch)
             if independent and stage is None:
                 target.checked.clear()
             changed = True
         # Only use measurements from a request that is still on screen.
         target.query(keep_page=not changed, reuse=True)
 
-    def open_handoff(self, stage, heads, *, allocate=False):
+    def open_handoff(self, stage, heads, *, allocate=False, signed_batch=False):
         if not heads:
             return
         self.host.tracking_tabs.setCurrentIndex(0)
-        self.switch(stage, heads=heads, independent=True, strict=True, allocate=allocate)
+        self.switch(stage, heads=heads, independent=True, strict=True, allocate=allocate, signed_batch=signed_batch)
         self.host.show_section(3)
 
     def open_home(self, stage, heads=None, *, batch_id=None, unfinished=False):

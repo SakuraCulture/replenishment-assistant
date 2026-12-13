@@ -14,7 +14,8 @@ def needs_attention(row):
                 or row.get('execution_conflict') or row.get('purchase_history')
                 or tracking.get('receipt_needs_review')
                 or (row.get('stock_hold') and row.get('next') == 'jst_generate')
-                or row.get('status') in ('分配待核', '原执行待核', '占用待处理', '采购待核对')
+                or row.get('status') in ('分配待核', '原执行待核', '占用待处理')
+                or (row.get('status')=='采购待核对' and not row.get('purchase_preview_ready'))
                 or task.get('status') in ('failed', 'blocked', 'needs_review'))
 
 

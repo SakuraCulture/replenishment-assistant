@@ -137,6 +137,7 @@ class HomeTasks(QFrame):
     def ready(self, data):
         self.finish()
         self.busy_retries = 0
+        self.note.setToolTip('')
         self.data, self.updated = data, clock()
         for key, b in self.buttons.items():
             rows = data['groups'][key]

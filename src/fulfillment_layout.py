@@ -293,11 +293,13 @@ class OrderLayout:
         root.addWidget(self.sections, 1)
 
         self.operation_scope = Brief()
+        self.signed_batch = False
         self.saved_handoff = None
         self.paid_refresh = set()
         self.preview_notice = ''
         self.continuation_refs = set()
         self.next_decision = None
+        self.decision_refs = set()
         self.handoff_operations = ()
         self.recovery = button('核对并继续原作业', self.resume_original)
         self.recovery.hide()
@@ -307,12 +309,15 @@ class OrderLayout:
         self.quick_issue.hide()
         self.returns_to_issue = ()
         self.primary = self.footer_actions()
+        self.more_returns = button('导入待回传仓单', self.import_remaining)
+        self.more_returns.hide()
         footer = QWidget()
         footer.setObjectName('fulfillmentFooter')
         scope = menus('操作范围', [('查看已勾选仓单', self.show_checked),
                                   ('查看筛选外勾选', lambda: page.show_selection(True)),
                                   ('查看当前筛选范围', self.show_filtered), page.excluded_btn])
-        actions = row(self.operation_scope, scope, self.recovery, *self.primary, self.next_scope, self.quick_issue)
+        actions = row(self.operation_scope, scope, self.recovery, *self.primary, self.more_returns,
+                      self.next_scope, self.quick_issue)
         actions.setStretch(0, 1)
         actions.setContentsMargins(7, 3, 7, 3)
         footer.setLayout(actions)
@@ -391,17 +396,118 @@ class OrderLayout:
             return [self.buttons['勾选单批量同步翱象收货']]
         return [page.primary_actions[0]]
 
+    def use_signed_batch(self, active):
+        if not (active or self.signed_batch):
+            return
+        self.signed_batch = active
+        self.report = None
+        self.head = None
+        self.desk.nav[None].setText('本批进度' if active else TITLES[None])
+        self.query_bar.unfinished_shortcut.setVisible(not active)
+        single = self.detail.next_btn
+        single.setObjectName('' if active else 'primary')
+        single.style().unpolish(single)
+        single.style().polish(single)
+        self.reset_handoff()
+        self.more_returns.hide()
+        self.primary[0].setVisible(not active)
+
+    def remaining_returns(self):
+        if not self.signed_batch or not self.report or not self.page.table.isEnabled():
+            return []
+        keys = {tuple(k) for k in self.report.get('awaiting_returns', ())}
+        if self.page.checked:
+            keys.intersection_update((h['oid'],h['warehouse']) for h in self.page.action_heads())
+        return [h for h in self.page.fixed_scope or () if (h['oid'],h['warehouse']) in keys]
+
+    def import_remaining(self):
+        from lifecycle_batch_ui import import_batch
+        from PySide6.QtWidgets import QFileDialog
+        heads = self.remaining_returns()
+        if heads:
+            paths, _ = QFileDialog.getOpenFileNames(self.page, '选择待回传仓单文件', '', 'Excel (*.xlsx)')
+            if paths:
+                import_batch(self.page, self.page.host, 'return', scope=heads, paths=paths,
+                             guided=True, on_saved=self.page.imported)
+
+    def batch_guide(self):
+        if not self.report:
+            return '本批进度  ·  按本次签发的仓单跟踪办理进度。'
+        counts = self.report.get('navigation_counts', {})
+        if self.paid_refresh:
+            return '实付已保存  ·  正在核对原付款并准备采购预览，无需重新付款。'
+        if self.returns_to_issue:
+            return '运营签发  ·  按回传量直接核对签发，需要调量可打开运营签发。'
+        if self.continuation_refs and self.next_decision:
+            kind = self.next_decision[0]
+            if kind == 'pay-batch':
+                return '实付核对  ·  对照实配和平台商品、数量、金额及运费，实际付款由经办人确认。'
+            if kind in ('ax','retry'):
+                return '翱象采购  ·  ' + (self.preview_notice or '请核对原采购任务，勿重复上传。')
+            return '聚水潭下单  ·  核对店铺、数量及金额。已有任务按原单继续。'
+        if self.saved_handoff and not self.continuation_refs:
+            if self.saved_handoff[0]=='jst':
+                return '库存分配  ·  运营已签发。核对本批实配和仓缺，确认后准备平台预览。'
+            return '运营签发  ·  请核对本轮回传。'
+        if counts.get('finished') and counts['finished']==len(self.page.fixed_scope or ()):
+            return '本批已结束  ·  如需查看依据，可打开仓单详情。'
+        if counts.get('receipt'):
+            return '收货核对  ·  按已关联的采购单核对实收。未到货保持等待。'
+        if self.preview_notice:
+            return self.preview_notice
+        if counts.get('return'):
+            return f"门店回传  ·  当前范围还有 {counts['return']} 张待办。只导入尚未回传的仓单，已有回传可在门店回传页修订。"
+        return '本批进度  ·  机器作业完成后按原仓单更新，查看下方可办理的下一步。'
+
+    def display_batch_progress(self):
+        if not self.signed_batch:
+            return
+        page = self.page
+        waiting = self.remaining_returns()
+        self.more_returns.setVisible(bool(waiting))
+        self.more_returns.setText(f'导入待回传 {len(waiting)} 张')
+        allowed = self.batch_action_matches()
+        if self.saved_handoff:
+            self.quick_issue.setVisible(allowed and bool(self.returns_to_issue))
+            self.next_scope.setVisible(allowed and bool(self.next_decision or not self.continuation_refs))
+        self.primary[0].setVisible(not allowed or (not self.saved_handoff and not waiting and self.primary[0].isEnabled()))
+        if self.desk.current is page:
+            if self.report is None and page.table.isEnabled():
+                text = '本批进度暂未读到  ·  已保存的单据无需重做，点「查询」刷新后继续。'
+            elif allowed or not page.table.isEnabled():
+                text = self.batch_guide()
+            else:
+                text = '当前筛选或勾选已改变  ·  可按当前范围办理，恢复原范围后继续整批。'
+            self.desk.guidance.setText(text)
+            self.desk.guidance.setAccessibleName(text)
+
+    def batch_action_matches(self):
+        # The archive selection uses (oid, revision, warehouse). The page's
+        # matched keys and the decision board both use (oid, warehouse).
+        if not self.signed_batch or not self.saved_handoff:
+            return True
+        keys = self.decision_refs if self.continuation_refs else {
+            (h['oid'], h['warehouse']) for h in self.saved_handoff[1]}
+        if not keys.issubset(self.page.matched_keys):
+            return False
+        return not self.page.checked or keys.issubset(
+            (h['oid'],h['warehouse']) for h in self.page.action_heads())
+
+    def reset_handoff(self):
+        self.saved_handoff = None
+        self.paid_refresh.clear()
+        self.preview_notice = ''
+        self.continuation_refs.clear()
+        self.next_decision = None
+        self.decision_refs.clear()
+        self.handoff_operations = ()
+        self.returns_to_issue = ()
+        self.quick_issue.hide()
+        self.next_scope.hide()
+
     def clear_changed_handoff(self, changed):
         if self.saved_handoff and any((h['oid'],h['warehouse']) in changed for h in self.saved_handoff[1]):
-            self.saved_handoff = None
-            self.paid_refresh.clear()
-            self.preview_notice = ''
-            self.continuation_refs.clear()
-            self.next_decision = None
-            self.handoff_operations = ()
-            self.returns_to_issue = ()
-            self.quick_issue.hide()
-            self.next_scope.hide()
+            self.reset_handoff()
             self.selection_changed()
 
     def set_handoff(self, receipt):
@@ -413,6 +519,11 @@ class OrderLayout:
         if not groups:
             return
         stage = 'operations' if 'operations' in groups else 'return'
+        if self.signed_batch:
+            from order_keys import execution_reference
+            signed = {execution_reference(h)[:5] for h in self.page.fixed_scope or ()}
+            if any(execution_reference(h)[:5] not in signed for h in groups[stage]):
+                return
         target, caption = ('jst', '计算本批库存分配') if stage == 'operations' else ('operations', '核对本批运营签发')
         self.saved_handoff = (target, groups[stage])
         self.paid_refresh.clear()
@@ -489,6 +600,7 @@ class OrderLayout:
                              or d.key[0]=='ax' and d.key[2]=='review'), None)
         previous = self.next_decision
         self.next_decision = decision.key if decision else None
+        self.decision_refs = set(decision.warehouse_refs) if decision else set()
         if decision:
             if decision.key[0]=='retry':
                 self.preview_notice = '实付已保存，采购预览未完成。仅重试预览，无需重新付款'
@@ -511,6 +623,8 @@ class OrderLayout:
             self.page.query(keep_page=True)
 
     def follow_handoff(self):
+        if not self.batch_action_matches():
+            return
         if self.continuation_refs:
             if self.next_decision:
                 self.page.host.home_console.decisions.open(self.next_decision)
@@ -525,7 +639,7 @@ class OrderLayout:
 
     def review_returns(self):
         from operations_ui import adopt
-        if self.returns_to_issue:
+        if self.returns_to_issue and self.batch_action_matches():
             adopt(self.page, self.page.host, self.returns_to_issue, initial_returns=True)
 
     def resume_original(self):
@@ -679,10 +793,21 @@ class OrderLayout:
         def partial(fact):
             return amount(fact.get('value')) + ('（部分）' if fact.get('value') is not None and fact.get('unpriced') else '')
 
+        ready = head.get('purchase_preview_ready')
+        next_step = '核对采购预览' if ready else NEXT.get(head.get('next'), '查看归档' if finished else '—')
+        if self.signed_batch and head['status']=='已结束' and finished:
+            next_step = '无需操作'
+        elif self.signed_batch and self.next_decision and (head['oid'], head['warehouse']) in self.decision_refs:
+            kind = self.next_decision[0]
+            if kind=='ax':
+                next_step = '核对采购预览' if self.next_decision[2]=='ready' else '核对原采购'
+            else:
+                next_step = {'pay-batch':'核对实付','retry':'重试采购预览','jst-submit':'核对并下单',
+                             'jst-original':'核对原任务'}.get(kind, next_step)
         return {'store': head['name'], 'warehouse': head['warehouse'], 'day': head['day'],
                 'number': head['number'], 'online': '、'.join(tracking.get('jst_numbers', [])),
                 'purchase': '、'.join(tracking.get('ax_numbers', [])) or (head.get('purchase_history') or {}).get('order_id',''), 'type': KIND_NAMES.get(head.get('kind'), '补货单'),
-                'status': head['status'], 'next': NEXT.get(head.get('next'), '查看归档' if finished else '—'),
+                'status': node_state(head,'purchase') if ready else head['status'], 'next': next_step,
                 'note': head.get('note'), 'stage_value': partial(current),
                 'signed_at': stamp(head.get('saved')), 'revision': f"V{head.get('child_revision') or head['revision']:03d}",
                 'attention': '待核' if display_group(head, self.page.view, 'attention') else '—',
@@ -696,7 +821,7 @@ class OrderLayout:
                 'ops_rate': f'{adjusted[1]/adjusted[0]:.1%}' if compare_ops and adjusted[0] else '—',
                 'generated': '已生成' if head.get('gid') else '未生成', 'payment_state': stage_state(head, 'payment'),
                 'trade': amount(facts(head, 'jst_order').get('value')), 'paid': amount(pay.get('value')),
-                'purchase_state': node_state(head,'purchase') if head.get('purchase_history') else purchase.get('status') or ('已关联' if tracking.get('linked_purchase') else
+                'purchase_state': node_state(head,'purchase') if ready or head.get('purchase_history') else purchase.get('status') or ('已关联' if tracking.get('linked_purchase') else
                     '受理待核' if tracking.get('await_binding') else head['status'] if head['status'] in ('待建采购', '采购待核对') else '—'),
                 'receipt_state': ' · '.join(filter(None,(tracking.get('receipt_status'),receipt_explanation(head)))),
                 'receipt_skus': quantity(receipt.get('skus')),
@@ -730,7 +855,7 @@ class OrderLayout:
             stores = {h.get('store') for h in checked} - {None, ''}
             summary = (f"已勾选 {len(checked)} 张" + (f" · {len(stores)} 家" if stores else '') + limit
                        + f" · 签发货值 {total_value(scoped_value(checked, 'signed'))}")
-        elif self.head and self.next_applies(self.head) and page.view is None:
+        elif self.head and self.next_applies(self.head) and page.view is None and not self.signed_batch:
             summary = '未勾选 · 继续当前仓单 ' + self.head['name'] + ' · ' + self.head['warehouse']
         elif self.continuation_refs:
             heads = (page.host.home_tasks.data or {}).get('heads', ())
@@ -811,6 +936,7 @@ class OrderLayout:
             self.primary[0].setText(title)
         self.buttons['勾选本页'].setEnabled(ready and bool(page.records))
         self.buttons['清空勾选'].setEnabled(bool(page.checked))
+        self.display_batch_progress()
 
     def show_checked(self):
         from readable_ui import details

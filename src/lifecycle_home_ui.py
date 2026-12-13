@@ -154,6 +154,10 @@ class LifecycleWidget(QWidget):
         self.set_dates(day or wr.today(), day or wr.today())
 
     def release_scope(self):
+        if self.desk and self.layout_bridge.signed_batch:
+            self.layout_bridge.use_signed_batch(False)
+            if self.desk.current is self:
+                self.desk.mark_stage(None)
         self.strict_scope = False
         self.fixed_scope = None
         self.checked.clear()

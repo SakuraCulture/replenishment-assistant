@@ -137,6 +137,145 @@ class PaymentHandoff(unittest.TestCase):
         self.assertEqual(len(seen),2)
 
 
+class SignedBatchProgress(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        from fulfillment_layout import OrderLayout
+        self.bridge = b = OrderLayout.__new__(OrderLayout)
+        self.hb, self.sd = heads = [dict(oid='shop', warehouse=w, revision=1, digest='frozen')
+                                   for w in ['河北仓','山东仓']]
+        self.keys = {(h['oid'],h['warehouse']) for h in heads}
+        b.signed_batch = True
+        b.saved_handoff = ('operations', heads)
+        b.page = SimpleNamespace(fixed_scope=heads,checked={},matched_keys=set(self.keys),
+                                 table=SimpleNamespace(isEnabled=lambda:True))
+        b.continuation_refs = set()
+        b.decision_refs = set()
+
+    def test_filtered_out_or_unchecked_sibling_cannot_run_in_batch(self):
+        b = self.bridge
+        self.assertTrue(b.batch_action_matches())
+        b.page.matched_keys.remove(('shop','山东仓'))
+        self.assertFalse(b.batch_action_matches())
+        b.page.matched_keys = self.keys
+        b.page.checked = {('shop',1,'河北仓'):self.hb}
+        b.page.action_heads = lambda:[self.hb]
+        self.assertFalse(b.batch_action_matches())
+        b.continuation_refs = self.keys
+        b.decision_refs = {('shop','河北仓')}
+        self.assertTrue(b.batch_action_matches())
+        b.decision_refs = {('shop','山东仓')}
+        self.assertFalse(b.batch_action_matches())
+
+    def test_late_handoff_cannot_replace_current_batch(self):
+        b = self.bridge
+        recorded = b.saved_handoff
+        for head in (dict(self.sd,oid='another'),dict(self.hb,revision=2),dict(self.sd,digest='changed')):
+            b.set_handoff([dict(stage='operations',head=head,version=1)])
+            self.assertIs(b.saved_handoff,recorded)
+
+    def test_remaining_returns_preserve_original_selection_and_identity(self):
+        b = self.bridge
+        b.report = {'awaiting_returns':[['shop','山东仓'],['other','河北仓']]}
+        self.assertEqual(b.remaining_returns(), [self.sd])
+        b.page.checked = {('shop',1,'河北仓'):self.hb}
+        b.page.action_heads = lambda:[self.hb]
+        self.assertEqual(b.remaining_returns(), [])
+
+
+class TrackingContinuity(unittest.TestCase):
+    def test_only_matching_daily_local_preview_clears_exception(self):
+        from business_flow import needs_attention
+        import daily_batch
+        head = dict(oid='a',warehouse='河北仓',number='A-HB',store='a',revision=1,current_revision=1,
+                    visibility_token=0,digest='signed',execution_epoch=0)
+        item = dict(key='A-HB',state='PREPARED',head=head,
+                    package=dict(id='preview',package_sha256='sha'),
+                    expected_payment=dict(version=1,digest='paid'))
+        job = dict(kind='prepare',state='READY',daily_preview=True,items=[item])
+        with TemporaryDirectory() as name:
+            path = Path(name)/'workbench.sqlite3'
+            folder = path.parent/'aoxiang'
+            folder.mkdir()
+            state = folder/'component-state'
+            state.mkdir()
+            with closing(sqlite3.connect(state/'state.sqlite')) as component, component:
+                basis = dict(head, signedDigest='signed',paymentVersion=1,paymentDigest='paid')
+                component.execute('CREATE TABLE purchase_creates(id,state,platform_order,payload)')
+                component.execute("INSERT INTO purchase_creates VALUES ('preview','RESERVED',NULL,?)",
+                                  (json.dumps(dict(intent=dict(basis=basis),uploadAttempted=False)),))
+            with closing(sqlite3.connect(folder/'workflows.sqlite3')) as db:
+                db.execute('CREATE TABLE ax_workflows(id,payload)')
+                def project(batch=job, version=1, epoch=0, **tracking):
+                    db.execute('DELETE FROM ax_workflows')
+                    db.execute('INSERT INTO ax_workflows VALUES (?,?)',('p',json.dumps(batch)))
+                    db.commit()
+                    row = dict(head, next='receipt',execution_epoch=epoch,
+                               present={'payment':True},health={'payment':True},
+                               platform_tracking=dict(payment_positive=True,payment_basis=(version,'paid'),**tracking))
+                    daily_batch.project_purchase_progress(path,[row],None)
+                    return row
+                valid = project()
+                self.assertTrue(valid['purchase_preview_ready'])
+                self.assertFalse(needs_attention(valid))
+                self.assertEqual(valid['status'],daily_batch.PURCHASE_REVIEW)
+                self.assertTrue(needs_attention(dict(valid, execution_conflict=True)))
+                for other in (project(version=2), project(epoch=1), project(await_binding=True),
+                              project(purchase_issue='待核原单'), project(dict(job,kind='upload')),
+                              project(dict(job,items=[item,item])),project(dict(job, state='PAUSED')),
+                              project(dict(job,items=[dict(item,submission_started=True)]))):
+                    self.assertFalse(other.get('purchase_preview_ready'))
+                    self.assertTrue(needs_attention(other))
+                with closing(sqlite3.connect(state/'state.sqlite')) as component, component:
+                    component.execute("UPDATE purchase_creates SET state='SUBMITTING'")
+                self.assertTrue(needs_attention(project()))
+
+    def test_commit_mid_query_discards_mixed_page_and_keeps_scope(self):
+        import daily_batch
+        import normal_orders
+        import work_repository as wr
+        from tracking_query import Query
+        from test_signing_row_blocks import signing_fixture
+        with TemporaryDirectory() as root:
+            repo = normal_orders.Repository(wr.Repository(root))
+            fixture = signing_fixture([('A', ('河北仓', '山东仓'), 12)], count=3)
+            head, = repo.confirm(fixture, ['A'], None, {}, headers_only=True)
+            request = {'kind':'daily_batch', 'from':wr.today(), 'to':wr.today(),
+                       'scope':[[head['oid'],wh] for wh in ('河北仓','山东仓')], 'page':0}
+            page = daily_batch.page
+            attempts = []
+            def during_read(path, req, result):
+                snapshot = page(path, req, result)
+                attempts.append([row['warehouse'] for row in snapshot['records']])
+                if len(attempts)==1:
+                    with closing(repo.work.writer()) as db, db:
+                        db.execute("UPDATE warehouse_execution_heads SET state='not_participating' "
+                                   "WHERE oid=? AND warehouse='山东仓'",(head['oid'],))
+                return snapshot
+            with closing(Query(repo.work.path, Path(root)/'cache.sqlite3')) as reader, \
+                 patch.object(daily_batch,'page',during_read):
+                final = reader.read(request, None, lambda _:None)
+                self.assertCountEqual(attempts[0], ['河北仓','山东仓'])
+                self.assertEqual(attempts[1:], [['河北仓']])
+                self.assertEqual(final['tracking_metrics']['snapshot_retries'],1)
+                self.assertEqual([row['warehouse'] for row in final['records']],['河北仓'])
+                self.assertEqual(len(request['scope']),2)
+
+    def test_repeat_drift_bounded_and_does_not_retry_other_conflicts(self):
+        from tracking_query import Query, _SnapshotChanged
+        with closing(Query('unused',None)) as reader, patch('tracking_query.time.sleep'), \
+             patch.object(reader, '_read_once',side_effect=_SnapshotChanged('变更')) as read:
+            with self.assertRaisesRegex(Conflict,'变更'):
+                reader.read({},None,lambda _:None)
+            self.assertEqual(read.call_count,4)
+            self.assertIsNone(reader.result)
+            self.assertIsNone(reader.projection)
+            read.side_effect = Conflict('依据已变')
+            with self.assertRaisesRegex(Conflict,'依据已变'):
+                reader.read({},None,lambda _:None)
+            self.assertEqual(read.call_count,5)
+
+
 class BatchIsolation(unittest.TestCase):
     def test_recovery_poll_does_not_take_a_live_foreground_batch(self):
         case = orders.Service()

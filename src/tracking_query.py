@@ -9,6 +9,10 @@ from runtime_support import checkpoint
 import work_repository as wr
 
 
+class _SnapshotChanged(wr.Conflict):
+    """The tracking reader saw different committed versions in one projection."""
+
+
 class Query:
     def __init__(self, path, cache):
         self.path, self.cache = Path(path), cache
@@ -51,6 +55,34 @@ class Query:
     def read(self, request, cancel, progress):
         started = time.perf_counter()
         before = self.counters.process().get('read_bytes')
+        # A large signature can finish while the next allocation job updates
+        # the same database. Discard the mixed projection and only re-read.
+        # Keep the exact page, revisions and checks. Never replay a business action.
+        delays = (0, .06, .18, .40)
+        for attempt, delay in enumerate(delays):
+            checkpoint(cancel)
+            if delay:
+                time.sleep(delay)
+                checkpoint(cancel)
+            try:
+                result = self._read_once(request, cancel, progress)
+            except (_SnapshotChanged, sqlite3.OperationalError) as exc:
+                if (isinstance(exc, sqlite3.OperationalError) and
+                        (getattr(exc, 'sqlite_errorcode', 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+                    raise
+                self.result = self.projection = None
+                if attempt == len(delays)-1:
+                    raise
+            else:
+                break
+        read = self.counters.process().get('read_bytes')
+        result['tracking_metrics'].update(
+            snapshot_retries=attempt, seconds=round(time.perf_counter()-started, 6),
+            logical_read_bytes=None if before is None or read is None else read-before,
+            page=result['page']+1, visible=len(result['records']), total=result['count'])
+        return result
+
+    def _read_once(self, request, cancel, progress):
         metrics = {'snapshot_decodes': 0, 'header_orders': 0, 'reused': False}
         select_all = request.get('_fulfillment_selection', False)
         key = {k: v for k, v in request.items()
@@ -82,7 +114,7 @@ class Query:
             after = self._version()
             if version is not None and after is not None:
                 if version != after:
-                    raise wr.Conflict('仓单作业状态在查询期间变化，请刷新')
+                    raise _SnapshotChanged('仓单作业状态持续变化，原办理范围已保留，请稍后点「查询」。')
                 self.result = (key, version, matched)
                 if projection is not None:
                     self.projection = (scope, version, projection)
@@ -110,8 +142,4 @@ class Query:
                     except ValueError:
                         invalid.append(warehouse_revision(head))
             result = {**result, 'invalid_selection': invalid}
-        read = self.counters.process().get('read_bytes')
-        metrics.update(seconds=round(time.perf_counter()-started, 6),
-                       logical_read_bytes=None if before is None or read is None else read-before,
-                       page=result['page']+1, visible=len(result['records']), total=result['count'])
         return {**result, 'tracking_metrics': metrics}

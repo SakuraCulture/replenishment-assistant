@@ -302,6 +302,18 @@ class Walk:
                     return btn
                 return None
             control = self.wait(ready,phrase,timeout)
+            if phrase=='查看采购预览' and self.scenario in ('clean','selection'):
+                self.wait(lambda: ready() and self.page.records and all(
+                    h.get('purchase_preview_ready') for h in self.page.records),
+                    '采购预览就绪同步到本批清单',15)
+                counts = self.bridge.report['fulfillment']['counts']
+                self.mark('待授权的正常预览不报异常',counts['attention']==0,
+                          exceptions=counts['attention'],count=self.page.count)
+            self.mark('本批进度与办理环节一致',self.desk.stage is None
+                      and self.bridge.signed_batch and stage in self.desk.guidance.text()
+                      and not self.bridge.primary[0].isVisible(),
+                      title=self.desk.guidance.text(), action=control.text(), stage=stage,
+                      tracking=(self.bridge.report or {}).get('tracking_metrics'))
         self.shot(self.win,self.prefix+phrase)
         self.press(control)
 
@@ -311,15 +323,14 @@ class Walk:
         self.stage = '门店回传'
         self.result.setdefault('feedback_started',stamp())
         if second:
-            self.wait(lambda:self.page.table.isEnabled() and self.bridge.primary[0].isEnabled(),'继续办理另一批')
-            self.press(self.bridge.primary[0])
+            self.wait(lambda:self.page.table.isEnabled() and self.bridge.more_returns.isVisible(),
+                      '继续办理另一批')
+            self.press(self.bridge.more_returns)
         else:
             self.press(self.win.signing_footer.import_returns)
         self.page = self.desk.current
         self.bridge = self.page.layout_bridge
         d = self.wait(lambda:self.view(BatchImport),'打开批量回传',15)
-        if second:
-            self.press(visible(d,'选择文件'))
         self.wait(lambda:not d.busy and d.pages.currentIndex()==1,'读取回传文件',300)
         self.mark('回传核对覆盖整批',len(d.plan['plans'])==count,files=len(d.plan['plans']))
         self.shot(d,'门店回传')
@@ -328,6 +339,8 @@ class Walk:
         self.press(d.review.save,decision=True)
         self.wait(lambda:self.bridge.quick_issue.isVisible() and self.bridge.quick_issue.isEnabled(),
                   '运营签发就绪',180)
+        self.mark('回传后直接显示运营签发',self.desk.stage is None and
+                  '运营签发' in self.desk.guidance.text(),title=self.desk.guidance.text())
         self.shot(self.win,'待运营签发')
         self.stage='运营签发'
         self.press(self.bridge.quick_issue)
@@ -439,6 +452,13 @@ class Walk:
         heads = (self.win.home_tasks.data or {}).get('heads',())
         self.mark('首页履约结果无需人工刷新',sum(h['status']=='已结束' for h in heads)==total,
                   statuses={h['number']:h['status'] for h in heads})
+        if total==self.n and self.phase!='recover':
+            self.wait(lambda:self.page.table.isEnabled() and '本批已结束' in self.desk.guidance.text(),
+                      '本批进度自动收尾',40)
+            self.mark('本批已结束，无需重导或回看',not self.bridge.more_returns.isVisible()
+                      and not self.bridge.next_scope.isVisible()
+                      and self.bridge.report['navigation_counts']['finished']==self.n,
+                      guidance=self.desk.guidance.text(),orders=self.n)
         self.shot(self.win,self.prefix+'同步结果')
         self.mark('同步已核对原采购号',len(self.ax.state['acknowledged'])==total,
                   count=len(self.ax.state['acknowledged']))

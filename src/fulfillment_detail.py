@@ -104,6 +104,8 @@ def node_state(head, key):
         if key == 'receipt':
             return '原实收已归档'
     if key == 'purchase':
+        if head.get('purchase_preview_ready'):
+            return '采购待授权'
         if head.get('purchase_history'):
             if head['purchase_history'].get('voided'):
                 return '已作废，收货待核' if tracking.get('receipt_needs_review') else '原采购已作废'
@@ -244,7 +246,7 @@ class OrderDetails(QWidget):
             return
         self.heading.setText(head['name'] + ' · ' + head['warehouse'])
         self.identity.setText(head['day'] + '  ·  ' + head['number'])
-        self.status.setText(head['status'])
+        self.status.setText(node_state(head,'purchase') if head.get('purchase_preview_ready') else head['status'])
         self.refresh_summary()
         self.refresh_nodes()
         self.refresh_references()

@@ -48,14 +48,15 @@ def _batches(db, numbers, cancel):
         return {}
     matches = {}
     sql = """
-        SELECT w.id, json_extract(w.payload,'$.kind'), i.value
+        SELECT w.id, json_extract(w.payload,'$.kind'), i.value,
+               json_extract(w.payload,'$.state'), json_extract(w.payload,'$.daily_preview')
           FROM ax_workflows w, json_each(w.payload,'$.items') i
          WHERE json_extract(w.payload,'$.kind') IN ('prepare','upload')
            AND json_extract(w.payload,'$.successor') IS NULL
            AND json_extract(i.value,'$.key') IN (SELECT value FROM json_each(?))
          ORDER BY CASE json_extract(w.payload,'$.kind') WHEN 'upload' THEN 0 ELSE 1 END, w.rowid DESC
     """
-    for batch, kind, raw in db.execute(sql, (numbers,)):
+    for batch, kind, raw, state, daily in db.execute(sql, (numbers,)):
         checkpoint(cancel)
         item = json.loads(raw)
         if item.get('source_deleted') or item.get('ended_locally') or item.get('rebuild_to'):
@@ -66,6 +67,10 @@ def _batches(db, numbers, cancel):
         purchase_id = (item.get('package') or {}).get('id') or (item.get('result') or {}).get('purchase_id')
         matches.setdefault(_scope(head), []).append({
             'head': head, 'batch': batch, 'task_kind': kind, 'purchase_id': purchase_id,
+            'ready_payment': (item.get('expected_payment') if daily and kind=='prepare'
+                              and state in ('READY','COMPLETED_WITH_ERRORS') and item['state']=='PREPARED'
+                              and purchase_id and (item.get('package') or {}).get('package_sha256')
+                              and not item.get('error') and not item.get('submission_started') else None),
             'order_id': ((item.get('result') or {}).get('binding') or {}).get('orderId')})
     return matches
 
@@ -81,16 +86,20 @@ def _reservations(db, numbers, cancel):
         return {}
     matches = {}
     sql = """
-        SELECT id,state,platform_order,json_extract(payload,'$.intent.basis')
+        SELECT id,state,platform_order,json_extract(payload,'$.intent.basis'),
+               json_type(payload,'$.uploadAttempted')='false'
+                 AND json_extract(payload,'$.taskId') IS NULL
+                 AND json_extract(payload,'$.binding') IS NULL
           FROM purchase_creates
          WHERE json_extract(payload,'$.intent.basis.number') IN (SELECT value FROM json_each(?))
          ORDER BY rowid DESC
     """
-    for purchase_id, state, order_id, raw in db.execute(sql, (numbers,)):
+    for purchase_id, state, order_id, raw, unsent in db.execute(sql, (numbers,)):
         checkpoint(cancel)
         head = json.loads(raw or '{}')
         matches.setdefault(_scope(head), []).append({
-            'head': head, 'purchase_id': purchase_id, 'state': state, 'order_id': order_id})
+            'head': head, 'purchase_id': purchase_id, 'state': state, 'order_id': order_id,
+            'reserved_only': state=='RESERVED' and bool(unsent)})
     return matches
 
 
@@ -130,7 +139,22 @@ def existing_tasks(path, folder, heads, *, db=None, cancel=None):
             result[_warehouse(head)] = {'state': 'blocked', 'message': '同号原采购与当前仓单身份待核。'}
             continue
         order_id = (record or task)['order_id'] or (task or {}).get('order_id')
+        ready = False
+        if (record and record['reserved_only'] and not order_id and len(tasks)==1
+                and isinstance(task.get('ready_payment'), dict)):
+            expected = task['ready_payment']
+            token = (head.get('platform_tracking') or {}).get('payment_basis')
+            basis = record['head']
+            ready = bool(head.get('health',{}).get('payment') and expected.get('digest')
+                         and tuple(token or ())==(expected.get('version'),expected['digest'])
+                         and tuple(token or ())==(basis.get('paymentVersion'),basis.get('paymentDigest'))
+                         and basis.get('oid')==head.get('oid') and basis.get('revision')==head.get('revision')
+                         and basis.get('signedDigest')==head.get('digest')
+                         and basis.get('visibilityToken',0)==head.get('visibility_token',0)
+                         and all(owner.get(k)==head.get(k) for k in
+                                 ('revision','digest','execution_epoch','visibility_token')))
         result[_warehouse(head)] = {
+            'ready_for_authorization': ready,
             'state': 'linked' if order_id else 'original',
             'message': ('已关联采购单 '+str(order_id) if order_id else
                         '已有原采购批次，继续原任务。' if task else '已有原采购记录，继续核对。'),
