@@ -320,9 +320,12 @@ class Manager(QObject):
 
 
 class QueueDialog(QDialog):
+    WAITING_NOTE='已确认更新预览，等后台检查结束后自动继续。更改勾选或关闭窗口会取消等待。'
+
     def __init__(self, parent, manager, id=None, *, guided=False):
         super().__init__(parent)
         self.manager, self.id, self.current = manager, id, None
+        self.pending_rebuild = None
         self.inherited_preview = id if guided else None
         self.authorizing = False
         self.authorized_keys = set()
@@ -455,6 +458,7 @@ class QueueDialog(QDialog):
                 self.set_batch_checks(False)
 
     def set_batch_checks(self, checked):
+        self.cancel_rebuild_wait()
         self.inherited_preview = None
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
         with QSignalBlocker(self.table):
@@ -468,6 +472,7 @@ class QueueDialog(QDialog):
         if changed is not None:
             if changed.column() != 0:
                 return
+            self.cancel_rebuild_wait()
             self.inherited_preview = None
         selected = available = 0
         if self.current:
@@ -577,6 +582,7 @@ class QueueDialog(QDialog):
         open_receipt_selection(self,self.manager.host,heads)
 
     def selected(self):
+        self.cancel_rebuild_wait()
         self.id = self.jobs.currentData();self.current = None;self.refresh()
 
     def refresh(self):
@@ -628,7 +634,7 @@ class QueueDialog(QDialog):
                  job['state']=='PAUSED' and 'dispatch_keys' in job and not any(
                      i['key'] in job['dispatch_keys'] and i['state'] not in DONE_ITEM for i in job['items'])))
             self.end_local_btn.setEnabled(bool(job and not active and any(can_end_local(job,i) for i in job['items'])))
-            self.rebuild_btn.setEnabled(bool(job and job['kind'] in ('prepare','upload') and job['state']!='RUNNING' and not self.manager.worker))
+            self.update_rebuild_button(job)
             if not job:
                 self.current = None
                 self.detail_controls()
@@ -647,6 +653,8 @@ class QueueDialog(QDialog):
             else:
                 self.blocked_at=None
                 self.note.setToolTip('')
+            if self.pending_rebuild:
+                self.note.setText(self.WAITING_NOTE)
             done = sum(i['state'] in DONE_ITEM for i in job['items'])
             self.bar.setRange(0, len(job['items']));self.bar.setValue(done)
             self.bar.setFormat(f'已检查 {done} / {len(job["items"])} 单 · 就绪/成功 {counts(job)["success"]} 单')
@@ -878,11 +886,23 @@ class QueueDialog(QDialog):
         except Exception as exc:
             self.note.setText('未开始上传 · '+str(exc))
 
+    def update_rebuild_button(self,job):
+        self.rebuild_btn.setEnabled(bool(job and job['kind'] in ('prepare','upload') and job['state']!='RUNNING'
+                                        and not self.manager.worker and not self.pending_rebuild))
+
+    def cancel_rebuild_wait(self):
+        if self.pending_rebuild:
+            self.pending_rebuild=None
+            self.update_rebuild_button(self.current)
+            self.note.setText('已取消等待，未更新采购预览。')
+
     def rebuild_selected(self):
-        if not self.current:return
+        if not self.current or self.pending_rebuild:return
         selected=[self.current['items'][n] for n in self.checked_rows()]
         if not selected:
             QMessageBox.information(self,'选择重建范围','请先勾选需要结束并重建的采购任务。');return
+        # Capture the version before opening the modal. Its event loop can refresh the batch.
+        batch_id,sequence,keys=self.current['id'],self.current['sequence'],[i['key'] for i in selected]
         names='\n'.join((i.get('head') or i.get('basis') or {}).get('name','')+' · '+i['key']+' · '+STATES.get(i['state'],i['state'])+
             '\n原任务号：'+str((i.get('purchase_observation') or {}).get('taskId') or '未取得')+'；原采购单号：'+str((i.get('result') or {}).get('binding',{}).get('orderId') or '未关联') for i in selected)
         text=('按当前有效签发和付款核对重建范围：\n'+names+
@@ -893,15 +913,34 @@ class QueueDialog(QDialog):
         if self.current['kind'] != 'prepare':
             if QMessageBox.question(self,'核对原采购并更新预览',text,QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:
                 return
+        self.pending_rebuild=(batch_id,sequence,keys,selected,time.monotonic()+10)
+        self._continue_rebuild(self.pending_rebuild)
+
+    def _continue_rebuild(self,request):
+        # Wait only for a local queue scan. Never replay a submitted action, or
+        # continue across a different selection, version or closed dialog.
+        if self.pending_rebuild is not request:return
+        batch_id,sequence,keys,selected,deadline=request
         try:
             from business_ui import run
             from aoxiang_rebuild import current_heads
-            batch_id,sequence,keys=self.current['id'],self.current['sequence'],[i['key'] for i in selected]
+            if (self.id!=batch_id or not self.current or self.current['sequence']!=sequence or
+                    [self.current['items'][n]['key'] for n in self.checked_rows()]!=keys):
+                raise ValueError('批次、版本或勾选范围已变化，未更新预览。请核对当前仓单。')
+            self.manager.ensure_owner(for_maintenance=True)
+            if self.manager.queue_reader and not self.manager.worker and time.monotonic()<deadline:
+                self.rebuild_btn.setEnabled(False)
+                self.note.setText(self.WAITING_NOTE)
+                QTimer.singleShot(50,self,lambda:self._continue_rebuild(request))
+                return
+            self.pending_rebuild=None
             with self.manager.maintenance():
                 heads=run(self,current_heads,(self.manager.host.work_repository.path,selected),'核对仍有效的原仓单')
                 job=self.manager.store.rebuild_selected(batch_id,keys,sequence,heads)
             self.id=job['id'];self.current=None;self.inherited_preview=job['id'];self.manager.retry_queue();self.refresh()
         except Exception as exc:
+            self.pending_rebuild=None
+            self.update_rebuild_button(self.current)
             self.blocked_at=getattr(self,'rendered_stamp',None)
             self.blocked_reason='采购预览待处理 · '+str(exc)
             self.note.setText(self.blocked_reason)
@@ -976,6 +1015,7 @@ class QueueDialog(QDialog):
         except Exception as exc:QMessageBox.warning(self, '未取消', str(exc))
 
     def done(self, result):
+        self.pending_rebuild=None
         if self.authorizing:
             self.hide()
         else:

@@ -31,6 +31,19 @@ class QueueLockRecovery(unittest.TestCase):
             start=time.perf_counter();self.m.tick()
             self.assertLess(time.perf_counter()-start,.5);self.assertFalse(self.m.busy);self.assertFalse(self.m.stopping)
         finally:db.rollback();db.close()
+    def test_retry_queue_with_only_queued_preview_avoids_empty_write(self):
+        store=self.m.store
+        with store.db(True) as db:
+            db.execute('INSERT INTO ax_workflows VALUES(?,?,?)',('preview','QUEUED','{}'))
+        db=sqlite3.connect(store.path)
+        try:
+            db.execute('BEGIN')
+            before=db.execute('SELECT * FROM ax_workflows').fetchall()
+            self.assertEqual(before,[('preview','QUEUED','{}')])
+            with patch('aoxiang_workflows.writer',side_effect=AssertionError('no running items to recover')):
+                store.recover(timeout=0)
+            self.assertEqual(db.execute('SELECT * FROM ax_workflows').fetchall(),before)
+        finally:db.rollback();db.close()
     def test_fatal_error_reported_but_owned_maintenance_possible(self):
         with patch.object(self.m.store,'enqueue_due',side_effect=ValueError('合成结构错误')):self.m.tick()
         self.assertTrue(self.m.stopping)

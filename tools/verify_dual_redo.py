@@ -147,6 +147,7 @@ def main():
     a.add_argument('--warehouse',choices=['河北仓','山东仓'],default='河北仓')
     a.add_argument('--variant',choices=['dual','jst','ax','partial','disconnect','late','unknown','legacy'],default='dual')
     a.add_argument('--only',nargs='+')
+    a.add_argument('--queue-lock',action='store_true',help='Block the first recovery read of a new preview in the isolated queue')
     args=a.parse_args()
     root=args.out.resolve()
     exe=args.exe.resolve() if args.exe else None
@@ -159,6 +160,9 @@ def main():
     else:
         root.parent.mkdir(parents=True,exist_ok=True)
         data=seed_pair(root,args.warehouse,args.variant,component)
+        if args.queue_lock:
+            data['queue_lock_probe']=True
+            write(root/'synthetic.json',data)
         print('sealed',data['warehouse'],data['old_po'],flush=True)
     phases=args.only or {
         'dual':['void','cancel','allocate','recover','prepay','review','rebuild','verify'],

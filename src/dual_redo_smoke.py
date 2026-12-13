@@ -1,5 +1,5 @@
 """Drive the production workbench in a synthetic, offline two-platform run."""
-from contextlib import closing
+from contextlib import closing,contextmanager
 import json
 import os
 from pathlib import Path
@@ -185,12 +185,122 @@ class Dual(Exercise):
         assert dlg.id==self.data['upload']
         return dlg
 
+    @contextmanager
+    def scanning(self):
+        from threading import Event
+        release=Event()
+        scan=self.manager.scan_queue
+        def delayed(progress):
+            release.wait(8)
+            return scan(progress)
+        self.wait(lambda:not self.manager.queue_reader and not self.manager.worker,'原本地队列空闲')
+        with patch.object(self.manager,'scan_queue',delayed):
+            self.manager.tick()
+        assert self.manager.queue_reader
+        try:yield
+        finally:release.set()
+
+    def cancel_wait(self):
+        dlg=self.original_batch()
+        uid=self.data['upload']
+        ids={job['id'] for job in self.manager.store.list()}
+        assert len(ids)>1
+        result=self.details['cancel_wait']=[]
+        for action in ('清空后重新勾选','切换批次再返回','关闭窗口'):
+            dlg.select_all_btn.click()
+            assert dlg.checked_rows()==[0] and dlg.rebuild_btn.isEnabled()
+            with self.scanning():
+                self.confirmation(dlg.rebuild_btn.click,'核对原采购并更新预览',self.data['old_po'])
+                assert dlg.pending_rebuild and not dlg.rebuild_btn.isEnabled()
+                self.shot(dlg,'等待中-'+action)
+                if action=='关闭窗口':
+                    dlg.reject()
+                elif action=='清空后重新勾选':
+                    dlg.clear_checks_btn.click()
+                    dlg.select_all_btn.click()
+                else:
+                    dlg.jobs.setCurrentIndex(next(i for i in range(dlg.jobs.count()) if dlg.jobs.itemData(i)!=uid))
+                    dlg.jobs.setCurrentIndex(dlg.jobs.findData(uid))
+                assert dlg.pending_rebuild is None
+            self.wait(lambda:not self.manager.queue_reader,'检查安全结束')
+            QTest.qWait(180)
+            assert ids=={job['id'] for job in self.manager.store.list()}
+            assert not self.manager.store.get(uid)['items'][0].get('rebuild_to')
+            assert not any(a in ('purchase.reserve','purchase.rebuild','purchase.submit') for a,_ in self.ax.calls)
+            result.append(dict(action=action,batches=sorted(ids),successor=None))
+            self.steps.append(action+'后未建预览，未上传')
+
+    def queue_lock_probe(self, dlg):
+        """Contend on the actual queue once. Only the production timer can resume it."""
+        manager=self.manager
+        store=manager.store
+        recover=store.recover
+        probe=self.details['queue_lock']={'period_ms':manager.timer.interval(),'attempts':[]}
+        begin=monotonic()
+        def elapsed():return round((monotonic()-begin)*1000)
+        def contested(*,timeout):
+            probe['attempts'].append(elapsed())
+            if len(probe['attempts'])>1:
+                return recover(timeout=timeout)
+            with closing(sqlite3.connect(store.path,timeout=3)) as blocker:
+                blocker.execute('BEGIN EXCLUSIVE')
+                row,=blocker.execute("SELECT id FROM ax_workflows WHERE state='QUEUED'").fetchall()
+                probe['queued']=row[0]
+                try:
+                    recover(timeout=timeout)
+                except sqlite3.OperationalError as exc:
+                    probe['code']=exc.sqlite_errorcode
+                    raise
+                finally:
+                    blocker.rollback()
+                    probe['release_ms']=elapsed()
+        def watch():
+            if manager.busy and 'busy_ms' not in probe:
+                probe.update(busy_ms=elapsed(),message=manager.message)
+        # Hold a real background scan across confirmation, then contend on the
+        # next scheduler read. Neither pause issues a second confirmation.
+        self.wait(lambda:not manager.queue_reader and not manager.worker,'原本地队列空闲')
+        manager.changed.connect(watch)
+        try:
+            with patch.object(store,'recover',contested):
+                with self.scanning():
+                    self.confirmation(dlg.rebuild_btn.click,'核对原采购并更新预览',self.data['old_po'])
+                    probe['waiting']=dlg.note.text()
+                    assert dlg.pending_rebuild and not dlg.rebuild_btn.isEnabled() and dlg.id==self.data['upload']
+                    self.shot(dlg,'等后台检查自动继续')
+                self.wait(lambda:dlg.pending_rebuild is None,'后台读完自动更新已确认的预览')
+                assert dlg.id!=self.data['upload'],(dlg.note.text(),getattr(dlg,'blocked_reason',''))
+                self.wait(lambda:len(probe['attempts'])>=2 and not manager.busy,'释放锁后自动恢复原任务')
+        finally:
+            manager.changed.disconnect(watch)
+        assert probe.get('code')==sqlite3.SQLITE_BUSY and 'busy_ms' in probe,probe
+        assert probe['queued']==dlg.id and manager.timer.isActive(),probe
+        assert not any(action=='purchase.submit' for action,_ in self.ax.calls)
+        self.steps.append('队列独占锁解除后原预览自动继续，未点重试')
+
+    def resume_preview(self):
+        original=self.manager.store.get(self.data['upload'])
+        preview=original['items'][0]['rebuild_to']
+        assert self.manager.store.get(preview)['state'] in ('QUEUED','RUNNING','READY')
+        self.details['original_preview']=preview
+        dlg=self.queue(preview)
+        self.wait(lambda:dlg.current and dlg.current['state']=='READY' and not self.manager.worker,'已排队预览自动恢复')
+        assert dlg.id==preview and not any(action=='purchase.submit' for action,_ in self.ax.calls)
+        self.steps.append('重启后同一预览自动就绪，确认前没有上传')
+        dlg.select_all_btn.click()
+        self.confirm_preview(dlg)
+        dlg.reject()
+
     def rebuild(self,blocked=False):
         dlg=(self.queue(self.data['upload']) if self.phase=='prepay' or self.data['scenario']=='jst'
              else self.original_batch())
         dlg.select_all_btn.click()
         assert dlg.checked_rows()==[0]
-        self.confirmation(dlg.rebuild_btn.click,'核对原采购并更新预览',self.data['old_po'])
+        if self.phase=='rebuild' and self.data.get('queue_lock_probe'):
+            self.queue_lock_probe(dlg)
+        else:
+            self.confirmation(dlg.rebuild_btn.click,'核对原采购并更新预览',self.data['old_po'])
+            self.wait(lambda:dlg.pending_rebuild is None,'后台安全检查完成')
         if blocked:
             msg=dlg.note.text()
             assert dlg.id==self.data['upload'] and not self.manager.store.get(dlg.id)['items'][0].get('rebuild_to'),msg
@@ -202,36 +312,39 @@ class Dual(Exercise):
             self.steps.append('保留原采购，无新任务')
         else:
             assert dlg.id!=self.data['upload'],dlg.note.text()
-            self.wait(lambda:dlg.current and dlg.current['state']=='READY' and not self.manager.worker,'新采购预览')
-            dlg.refresh()
-            self.shot(dlg,'逐款确认新预览')
-            self.details['preview']=dlg.id
-            assert dlg.upload_btn.isEnabled() and len(dlg.checked_uploads())==1
-            dlg.upload_btn.click()
-            dlg.upload_btn.click()
-            expected='PAUSED' if self.phase=='ax-drop' else 'COMPLETED'
-            self.wait(lambda:dlg.current and dlg.current['kind']=='upload' and dlg.current['state'].startswith(expected) and not self.manager.worker,'后继上传')
-            dlg.refresh()
-            self.shot(dlg,'确认后')
-            self.details['new_upload']=dlg.id
-            self.details['upload_result']=dlg.current['items'][0]['state']
-            if self.phase in ('ax-unknown','ax-late'):
-                old,new=self.snapshots()
-                assert not new.get('binding') and not new.get('receipt')
-                assert self.details['upload_result'] in ('FAILED','REVIEW'),self.details['upload_result']
-                if self.phase=='ax-late':
-                    assert not new['uploadAttempted'] and len(old['additionalTaskIds'])==1
-                    assert old['binding']['orderId']==self.data['old_po']
-                else:
-                    assert new['uploadAttempted'] and new['state']=='NEEDS_REVIEW'
-                self.details['hold_text']=dlg.table.item(0,7).text()
-            elif self.phase=='ax-drop':
-                new=self.snapshots()[-1]
-                assert new['state']=='ACCEPTED' and '待核' in dlg.table.item(0,4).text()
-                self.details['accepted_task']=new['receipt']['taskId']
-            else:assert self.details['upload_result']=='BOUND'
-            self.steps.append('原上传批次更新预览，确认后重复点击')
+            self.confirm_preview(dlg)
         dlg.reject()
+
+    def confirm_preview(self,dlg):
+        self.wait(lambda:dlg.current and dlg.current['state']=='READY' and not self.manager.worker,'新采购预览')
+        dlg.refresh()
+        self.shot(dlg,'逐款确认新预览')
+        self.details['preview']=dlg.id
+        assert dlg.upload_btn.isEnabled() and len(dlg.checked_uploads())==1
+        dlg.upload_btn.click()
+        dlg.upload_btn.click()
+        expected='PAUSED' if self.ax.phase=='ax-drop' else 'COMPLETED'
+        self.wait(lambda:dlg.current and dlg.current['kind']=='upload' and dlg.current['state'].startswith(expected) and not self.manager.worker,'后继上传')
+        dlg.refresh()
+        self.shot(dlg,'确认后')
+        self.details['new_upload']=dlg.id
+        self.details['upload_result']=dlg.current['items'][0]['state']
+        if self.ax.phase in ('ax-unknown','ax-late'):
+            old,new=self.snapshots()
+            assert not new.get('binding') and not new.get('receipt')
+            assert self.details['upload_result'] in ('FAILED','REVIEW'),self.details['upload_result']
+            if self.ax.phase=='ax-late':
+                assert not new['uploadAttempted'] and len(old['additionalTaskIds'])==1
+                assert old['binding']['orderId']==self.data['old_po']
+            else:
+                assert new['uploadAttempted'] and new['state']=='NEEDS_REVIEW'
+            self.details['hold_text']=dlg.table.item(0,7).text()
+        elif self.ax.phase=='ax-drop':
+            new=self.snapshots()[-1]
+            assert new['state']=='ACCEPTED' and '待核' in dlg.table.item(0,4).text()
+            self.details['accepted_task']=new['receipt']['taskId']
+        else:assert self.details['upload_result']=='BOUND'
+        self.steps.append('确认新预览后重复点击上传')
 
     def recheck(self):
         before=self.snapshots()
@@ -303,12 +416,18 @@ class Dual(Exercise):
         self.steps.append('重开后旧记录仍在，收货指向后继采购')
 
     def run(self):
-        self.ax=ControlledAx(self.root,self.data,self.component,self.phase)
+        fault={'late':'ax-late','unknown':'ax-unknown','disconnect':'ax-drop'}.get(self.data['scenario'])
+        phase=fault if self.phase=='resume-preview' and fault else self.phase
+        self.ax=ControlledAx(self.root,self.data,self.component,phase)
+        assert self.manager.timer.isActive()
+        self.details['queue_timer_ms']=self.manager.timer.interval()
         if self.phase=='void': self.void()
         elif self.phase in ('cancel','reject'): self.cancel(self.phase=='reject')
         elif self.phase in ('allocate','recover'): self.jst_order()
         elif self.phase=='review': self.review()
         elif self.phase in ('guard','prepay','rebuild','ax-drop','ax-unknown','ax-late'): self.rebuild(self.phase in ('guard','prepay'))
+        elif self.phase=='resume-preview': self.resume_preview()
+        elif self.phase=='cancel-wait': self.cancel_wait()
         elif self.phase=='recheck': self.recheck()
         elif self.phase=='ax-resume': self.resume_upload()
         elif self.phase=='verify': self.verify()
@@ -335,7 +454,8 @@ def start_smoke(app,win,args):
     win.jst_generator.stopped=True
     win.browser_status.paused=True
     win.browser_status.initial.stop()
-    for job in (win.jst_generator,win.aoxiang_workflows,win.browser_status,win.jst_fulfillment_runner,win.scheduled):
+    # Keep the actual two-second purchase queue timer, including its busy retry.
+    for job in (win.jst_generator,win.browser_status,win.jst_fulfillment_runner,win.scheduled):
         job.timer.stop()
     from version_info import diagnostic
     x=Dual(app,win,root,data,phase)

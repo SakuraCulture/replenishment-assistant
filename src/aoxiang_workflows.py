@@ -487,6 +487,14 @@ class Workflows:
             return self._save(db,job,'ENDED_SELECTED_LOCAL_PREPARATION')
 
     def recover(self, *, timeout=10):
+        # An empty recovery still needs an exclusive lock at COMMIT in SQLite's
+        # rollback-journal mode. Don't race a read of the just-saved preview.
+        # Only the scheduler owner runs recovery. Recheck all candidates under
+        # the writer lock before changing a task, as for enqueue_due().
+        if self.path.is_file() and self.path.stat().st_size:
+            with self.db(timeout=timeout) as db:
+                if not db.execute("SELECT 1 FROM ax_workflows WHERE state='RUNNING' LIMIT 1").fetchone():
+                    return
         with self.db(True,timeout=timeout) as db:
             for row in db.execute("SELECT payload FROM ax_workflows WHERE state='RUNNING'").fetchall():
                 job = json.loads(row[0])
