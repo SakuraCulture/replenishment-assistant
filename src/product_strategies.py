@@ -315,12 +315,14 @@ def maintenance_request(request, by_pair, day):
     return request
 
 
-def prepare(policies, requests, stores, products, day):
+def prepare(policies, requests, stores, products, day, *, cancel=None):
     current = {row['id']: row for row in policies}
     by_pair = grouped(policies)
     notices, revisions, touched, changes = [], [], set(), []
     identifiers, keys = Counter(), Counter()
     for index, request in enumerate(requests, 1):
+        if not index%512:
+            checkpoint(cancel)
         line = request.get('line', index)
         try:
             request = maintenance_request(request, by_pair, day)
@@ -357,7 +359,9 @@ def prepare(policies, requests, stores, products, day):
     for change in changes:
         value = change['values']
         change_by_pair[value['store'],value['sku']].append(change)
-    for store, sku in sorted(touched):
+    for idx, (store, sku) in enumerate(sorted(touched)):
+        if not idx%512:
+            checkpoint(cancel)
         pair = store, sku
         old, new = by_pair[pair], after[pair]
         modified = [change['values'] for change in change_by_pair[pair]]
@@ -435,7 +439,7 @@ class Repository:
     def preview(self, requests, stores, products, day=None):
         return prepare(self.list(requests=requests), requests, stores, products, day or today())
 
-    def save(self, proposal, stores, products, operator, source=None, progress=lambda _: None, cancel=None):
+    def save(self, proposal, stores, products, operator, source=None, progress=lambda _: None, cancel=None, *, finalize=None):
         operator = text(operator)
         if not operator or len(operator) > 60:
             raise ValueError('请填写维护人员（1～60 字）')
@@ -445,7 +449,7 @@ class Repository:
             return []
         stamp = now()
         with transaction(self.path, cancel, operation='product_holding.save', progress=progress) as db:
-            latest = prepare(read(db, requests=proposal['requests']), proposal['requests'], stores, products, proposal['day'])
+            latest = prepare(read(db, requests=proposal['requests']), proposal['requests'], stores, products, proposal['day'], cancel=cancel)
             if latest != proposal:
                 raise Conflict('策略或重叠范围在预览后已变化，请重新核对')
             for statement in SCHEMA:
@@ -483,4 +487,6 @@ class Repository:
                            (ident, entry['store'], entry['sku'], entry['enabled'], entry['start'],
                             entry['end'], revision, payload))
                 saved.append(entry)
+            if finalize is not None:
+                finalize(db, saved, stamp)
             return saved

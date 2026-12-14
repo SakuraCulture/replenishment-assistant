@@ -1,0 +1,417 @@
+"""One isolated, revisioned editing job. Drafts never enter the model's strategy tables."""
+from collections import defaultdict
+from contextlib import closing
+from copy import copy
+from dataclasses import dataclass, field, asdict
+from decimal import Decimal
+from product_catalog import Query
+from datetime import date
+from hashlib import sha256
+import json
+from uuid import uuid4
+import zlib
+
+import product_strategies as rules
+from product_strategies_io import scan, maintenance
+from purchase_io import code
+from runtime_support import checkpoint
+from work_repository import Conflict, read_connection, now, today
+from workbench_writer import transaction
+
+ADD, ADJUST, TEMP, CLEAR, STOP, RESUME = ACTIONS = ('新增策略','调整策略','临时调整','清除限制','停用','恢复')
+MODES = ('全部统一','按商品','按门店','逐组合')
+SIDES = ('minimum','maximum')
+TABLE = 'product_strategy_drafts_v2'
+ARCHIVE = 'product_strategy_submissions_v2'
+
+
+def pack(data):
+    return zlib.compress(json.dumps(data, ensure_ascii=False, separators=(',', ':'), allow_nan=False,
+                                    default=lambda x:x.isoformat()[:10] if isinstance(x,date) else str(x)).encode(), 2)
+
+
+def unpack(data):
+    return json.loads(zlib.decompress(data))
+
+
+def pair_of(row):
+    return tuple(str(row.get(k, '')).strip() for k in ('store','sku'))
+
+
+def sheet_job(path, repo, day, progress=lambda _:None, cancel=None):
+    entries, _, source = scan(path, progress, cancel, capture=True)
+    if not entries:
+        raise ValueError('维护表没有记录。')
+    j = Job('Excel', day, source=source)
+    j.rows = {n:{**v, '_bad':bad} for n,v,bad in entries}
+    j.basis = rules.grouped(repo.list(requests=list(j.rows.values())))
+    j.active = set(j.rows)
+    j.renumber()
+    return j
+
+
+def action(row, fallback):
+    return {'启用':RESUME,'停用':STOP,'修改':ADJUST,'新增':ADD}.get(row.get('operation'),fallback)
+
+
+def matching(rows, op):
+    if op == RESUME:
+        return [p for p in rows if not p['enabled']]
+    if op == STOP:
+        return [p for p in rows if p['enabled']]
+    return list(rows)
+
+
+def describe(rule):
+    if not rule:
+        return '无原策略'
+    return (rule['name'] + '  ' + rules.range_text(rule.get('minimum'),rule.get('maximum'))
+            + '  ' + rule['start'] + ' 至 ' + (rule.get('end') or '长期')
+            + ('  已停用' if not rule['enabled'] else '') + f"  V{rule['revision']:03d}  {rule['id'][:8]}")
+
+
+@dataclass
+class Job:
+    kind: str
+    day: str = field(default_factory=today)
+    uid: str = field(default_factory=lambda:uuid4().hex)
+    rev: int = 0
+    disk: int = 0
+    reason: str = ''
+    start: str = ''
+    end: str = ''
+    name: str = ''
+    stores: tuple = ()
+    skus: tuple = ()
+    rows: dict = field(default_factory=dict)
+    basis: dict = field(default_factory=dict)
+    edits: dict = field(default_factory=dict)
+    active: set = field(default_factory=set)
+    source: dict | None = None
+    trail: list = field(default_factory=list)
+    specs: dict = field(default_factory=dict)
+    routes: dict = field(default_factory=dict)
+    unresolved: int = 0
+    excluded: int = 0
+    scale: int = 3
+    operator: str = ''
+    withdrawn: set = field(default_factory=set)
+    period: int = -1
+    only_marked: bool = False
+    marks: tuple = ()
+    query: str = ''
+    drill: tuple | None = None
+
+    def snapshot(self):
+        # Published edit records are replaced, never edited in place.
+        other = copy(self)
+        for k in ('rows','basis','edits','active','withdrawn','trail','routes','specs'):
+            setattr(other,k,getattr(self,k).copy())
+        return other
+
+    def renumber(self):
+        pairs = [pair_of(self.row(n)) for n in self.active]
+        self.stores = tuple(sorted({p[0] for p in pairs}))
+        self.skus = tuple(sorted({p[1] for p in pairs}))
+
+    def row(self,n):
+        return {**self.rows[n], **self.edits.get(n,{})}
+
+    def dirty(self,n):
+        return (self.source is not None or n in self.edits or
+                (self.kind==ADJUST and n not in self.withdrawn and bool(self.reason or self.name or self.start or self.end)))
+
+    def original(self,n):
+        row=self.row(n)
+        return next((p for p in self.basis.get(pair_of(row),()) if p['id']==row.get('id')),None)
+
+    def seed(self, pairs, previous, records=None):
+        # Preserve exact sparse selections. Never expand a checked diagonal into a rectangle.
+        records = records or {}
+        index = {(pair_of(r),self.row(n).get('id') if records else None):n for n,r in self.rows.items()}
+        wanted = set()
+        serial = max(self.rows,default=0)
+        for pair,chosen in pairs:
+            if pair not in self.basis:
+                self.basis[pair] = previous.get(pair,[])
+            found=matching(self.basis[pair],self.kind)
+            existing=chosen or (found[0] if len(found)==1 else None)
+            entry = {'store':pair[0],'sku':pair[1]}
+            if self.kind not in (ADD,TEMP) and existing:
+                entry.update(id=existing['id'],revision=existing['revision'])
+            key=pair,entry.get('id') if records else None
+            n=index.get(key)
+            if n is None:
+                serial+=1
+                index[key]=n=serial
+                self.rows[n]=entry
+                if self.kind in (STOP,RESUME):
+                    self.edits[n]={}
+            wanted.add(n)
+        self.active=wanted
+        self.renumber()
+        self.rev+=1
+
+    def resize(self, scope, previous):
+        if self.source:
+            raise ValueError('导入作业以原表行为准。请在表内修正范围。')
+        chosen=defaultdict(list)
+        if self.kind not in (ADD,TEMP):
+            for n in self.rows:
+                row=self.row(n)
+                if row.get('id'):
+                    chosen[pair_of(row)].append(row)
+        def items():
+            for p in scope.rows:
+                for item in chosen.get(p,[None]):
+                    yield p,item
+        self.seed(items(),previous,records=bool(chosen))
+        self.stores,self.skus=tuple(scope.stores),tuple(scope.products)
+        self.routes=dict(scope.warehouses)
+        self.unresolved,self.excluded=scope.unresolved,scope.excluded
+
+    def edit(self, updates, cause='表格编辑'):
+        if not updates:
+            return
+        if not set(updates)<=self.active:
+            raise ValueError('存在配置范围以外的操作对象，请重新核对。')
+        self.withdrawn.difference_update(updates)
+        for n, patch in updates.items():
+            old=self.edits.get(n,{})
+            fields={**old,**patch}
+            if self.source:
+                self.trail.append((n,now(),cause,patch))
+            self.edits[n]=fields
+        if self.source and any(set(d)&{'store','sku'} for d in updates.values()):
+            self.renumber()
+        self.rev+=1
+
+    def undo(self, keys):
+        for n in list(keys):
+            if self.source and n in self.edits:
+                self.trail.append((n,now(),'撤销修正',{}))
+            self.edits.pop(n,None)
+            if not self.source:
+                self.withdrawn.add(n)
+        if self.source:
+            self.renumber()
+        self.rev+=1
+
+    def rebind(self,n,entries,p):
+        row=self.row(n)
+        if pair_of(p)!=pair_of(row):
+            raise ValueError('门店或商品与原行不一致。')
+        if row.get('id') and row['id']!=p['id']:
+            raise ValueError('原策略身份不一致。请回原记录重新发起。')
+        self.basis[pair_of(row)]=entries
+        self.edit({n:{'id':p['id'],'revision':p['revision']}},'重新核对指定版本')
+
+    def request(self, n, current):
+        raw=self.row(n)
+        s,k=pair_of(raw)
+        if not s or not k:
+            raise ValueError('门店编码缺失' if not s else '商品编码缺失')
+        pair=code(raw['store']),code(raw['sku'])
+        base=self.basis.get(pair,())
+        if self.source:
+            if set(raw.get('_bad',())) - set(self.edits.get(n,{})):
+                raise ValueError('公式或错误值须改成实际值')
+            values={key:v for key,v in raw.items() if not key.startswith('_') and v is not None and v!=''}
+            req=maintenance(values,n)
+            if req.get('import_match') and not req.get('id'):
+                req=rules.maintenance_request(req,{pair:base},self.day)
+                if not req.get('id'):
+                    req.pop('import_match',None)
+            if req.get('enabled') and req.get('id'):
+                old=next((p for p in base if p['id']==req['id']),None)
+                if old and not old['enabled'] and old.get('end') and old['end']<self.day:
+                    raise ValueError('原策略已经到期，请先明确调整有效期再恢复')
+        else:
+            req=dict(line=n, store=s,sku=k)
+            if self.kind not in (ADD,TEMP):
+                if not raw.get('id'):
+                    raise ValueError('缺少原策略身份，请定位一条具体规则')
+                req.update(id=raw['id'],expected=raw['revision'])
+            if self.kind in (STOP,RESUME):
+                req['enabled']=self.kind==RESUME
+                original=self.original(n)
+                if not original or original['enabled']==req['enabled']:
+                    raise ValueError('原策略当前状态不适用，请核对原记录')
+                if req['enabled'] and original['end'] and original['end']<self.day:
+                    raise ValueError('原策略已经到期，请先明确调整有效期再恢复')
+            else:
+                for key in SIDES:
+                    if key in raw:
+                        if self.kind==CLEAR and raw[key] is not None:
+                            raise ValueError('清除限制只能选择要移除的一侧')
+                        req[key]=raw[key]
+                if self.kind==CLEAR and not any(k in req for k in SIDES):
+                    raise ValueError('请选择要清除的下限或上限')
+                if self.kind!=CLEAR:
+                    if self.reason.strip():
+                        req['reason']=self.reason.strip()
+                    if self.name.strip():
+                        req['name']=self.name.strip()
+                    if self.kind==TEMP and not (self.start and self.end):
+                        raise ValueError('临时调整必须明确生效日期和截止日期')
+                    if self.start:
+                        req['start']=rules.end_date(self.start)
+                    if self.end:
+                        req['end']=None if self.end=='长期' else rules.end_date(self.end)
+                    if self.kind==TEMP and not req.get('end'):
+                        raise ValueError('临时调整必须指定截止日期')
+        # Compare the whole pair, including other overlapping records.
+        if rules.pair_version(base)!=rules.pair_version(current.get(pair,())):
+            raise ValueError('原版本已变化，请核对最新正式值')
+        req['pair_version']=rules.pair_version(base)
+        return req
+
+    def export_state(self, omit=()):
+        skip=set(omit)
+        kept=self.rows.keys()-skip
+        pairs={pair_of(self.row(n)) for n in kept}
+        common={k:getattr(self,k) for k in ('kind','day','uid','rev','reason','start','end','name','stores','skus',
+                                           'scale','unresolved','excluded','operator','period','only_marked','query','drill')}
+        common.update(marks=sorted(set(self.marks)&kept),withdrawn=sorted(self.withdrawn & kept),
+                      specs={k:{f:(sorted(v) if isinstance(v,frozenset) else v)
+                                for f,v in asdict(q).items()} for k,q in self.specs.items()},
+                      rows=[(i,d) for i,d in self.rows.items() if i in kept],
+                      edits=[(i,d) for i,d in self.edits.items() if i in kept],
+                      basis=[(p,v) for p,v in self.basis.items() if p in pairs and v],
+                      active=sorted(self.active-skip),trail=self.trail,
+                      routes=list(self.routes.items()),file=self.source['file'] if self.source else None)
+        return pack(common)
+
+
+def drafts(repo):
+    with closing(read_connection(repo.path)) as db:
+        if not db.execute('SELECT 1 FROM sqlite_schema WHERE name=?',(TABLE,)).fetchone():
+            return []
+        return db.execute(f'SELECT id,title,stamp FROM {TABLE} ORDER BY stamp DESC').fetchall()
+
+
+def load_job(repo,uid):
+    with closing(read_connection(repo.path)) as db:
+        rec=db.execute(f'SELECT version,payload,original FROM {TABLE} WHERE id=?',(uid,)).fetchone()
+    if not rec:
+        raise Conflict('原作业已处理，请刷新草稿。')
+    disk,data,content=rec
+    obj=unpack(data)
+    info=obj.pop('file')
+    obj['source']={'content':content,'file':info} if info else None
+    for key in ('edits','rows'):
+        obj[key]=dict(obj[key])
+    obj['active']=set(obj['active'])
+    obj['marks']=tuple(obj.get('marks',()))
+    obj['withdrawn']=set(obj.get('withdrawn',()))
+    for key,d in obj.get('specs',{}).items():
+        for f in ('tags','excluded','batch'):
+            if d.get(f) is not None:
+                d[f]=frozenset(d[f])
+        d['category']=tuple(d['category'])
+        for f in ('price','box','outbound'):
+            d[f]=tuple(None if x is None else Decimal(str(x)) for x in d[f])
+        obj['specs'][key]=Query(**d)
+    for key in ('basis','routes'):
+        obj[key]={tuple(p):v for p,v in obj[key]}
+    for key in ('stores','skus'):
+        obj[key]=tuple(obj[key])
+    return Job(**obj,disk=disk)
+
+
+def persist(db,j,payload):
+    db.execute(f'''CREATE TABLE IF NOT EXISTS {TABLE}(
+        id TEXT PRIMARY KEY,version INTEGER,title TEXT,stamp TEXT,payload BLOB,original BLOB)''')
+    actual=db.execute(f'SELECT version FROM {TABLE} WHERE id=?',(j.uid,)).fetchone()
+    if (actual[0] if actual else 0)!=j.disk:
+        raise Conflict('草稿已被其他窗口更新或正式保存，请重新打开。')
+    if payload is None:
+        db.execute(f'DELETE FROM {TABLE} WHERE id=?',(j.uid,))
+        return
+    title=f'{j.kind} · {j.reason or (j.source or {}).get("file",{}).get("name","未填写原因")} · {j.uid[:8]}'
+    db.execute(f'INSERT OR REPLACE INTO {TABLE} VALUES(?,?,?,?,?,?)',
+               (j.uid,j.disk+1,title,now(),payload,j.source['content'] if j.source else None))
+
+
+def save_job(repo,j,progress=lambda _:None,cancel=None):
+    data=j.export_state()
+    with transaction(repo.path,cancel,operation='product_strategy.draft') as db:
+        persist(db,j,data)
+    return j.disk+1
+
+
+def abandon(repo,j):
+    if j.disk:
+        with transaction(repo.path,operation='product_strategy.discard') as db:
+            persist(db,j,None)
+
+
+def classify(issue):
+    text=issue['reason']
+    if text.startswith('库存上下限冲突'):
+        return '上下限冲突'
+    for kind,parts in (
+        ('日期错误',('Invalid isoformat','day is out of range','month must','有效期','到期','日期')),
+        ('版本变化',('已变化','已有变更','已变更')),('缺少原策略或版本',('版本','身份不一致','匹配多条','原策略','可修改')),
+        ('重复记录',('重复','相同策略')),('上下限冲突',('冲突',)),('门店匹配',('门店','店铺')),
+        ('商品匹配',('商品','单位','编码')),('缺少经营原因',('经营原因',)),
+        ('操作类型',('操作','状态','明确新增')),('数量格式',('数量','持有量','数值','库存限制','实际值'))):
+        if any(t in text for t in parts):
+            return kind
+    return '其他待修正'
+
+
+def examine(j, keys, repo, catalog, stores, cancel=None):
+    keys=tuple(sorted(keys))
+    requests,issues=[],[]
+    original=[j.row(n) for n in keys]
+    current=rules.grouped(repo.list(requests=original))
+    for i,n in enumerate(keys):
+        if i%256==0:
+            checkpoint(cancel)
+        try:
+            requests.append(j.request(n,current))
+        except (ValueError,TypeError,OverflowError,ArithmeticError) as exc:
+            store,sku=pair_of(original[i])
+            msg=str(exc)
+            if any(t in msg for t in ('Invalid isoformat','day is out of range','month must')):
+                msg='日期错误，请按年-月-日填写有效日期'
+            issues.append(dict(line=n,store=store,sku=sku,reason=msg))
+    products=catalog.validation({r['sku'] for r in requests}) if catalog else {}
+    proposal=rules.prepare([p for rows in current.values() for p in rows],requests,stores,products,j.day,cancel=cancel)
+    proposal['notices']+=issues
+    return proposal,products,current
+
+
+def commit(j,review,repo,cache,stores,actor,progress,cancel):
+    from product_strategy_ui import save_checked,roster
+    if not actor.strip() or actor!=j.operator:
+        raise Conflict('经办人已变化，请重新核对。')
+    if review['key']!=(j.uid,j.rev) or review['proposal']['notices'] or j.day!=today():
+        raise Conflict('日期、草稿或核对结果已变化，请重新核对。')
+    if not review['proposal']['changes']:
+        raise ValueError('没有实际变更。')
+    keys=frozenset(review['keys'])
+    if not keys<=j.active or {req['line'] for req in review['proposal']['requests']}!=keys:
+        raise Conflict('提交清单与核对范围不一致。')
+    if j.source and keys!=j.active:
+        raise Conflict('Excel 需完整核对所有导入行。')
+    pending=any(j.dirty(n) and n not in keys for n in j.rows)
+    payload=j.export_state(keys) if pending else None
+    proposal=review['proposal']
+    snapshot=roster(repo.path)
+    def finalize(db, saved, stamp):
+        if j.day!=today():
+            raise Conflict('核对日已变更，请按最新业务日期重新核对。')
+        persist(db,j,payload)
+        db.execute(f'''CREATE TABLE IF NOT EXISTS {ARCHIVE}(
+            token TEXT PRIMARY KEY,job TEXT,stamp TEXT,operator TEXT,details BLOB)''')
+        trail=dict(job=j.uid,revision=j.rev,operation=j.kind,corrections=j.trail,
+                   day=j.day,model=review['model'],catalog_sha256=sha256(pack(review['signatures'])).hexdigest(),
+                   saved_lines=[c['line'] for c in proposal['changes']],
+                   file=j.source['file'] if j.source else None,submitted=sorted(keys),
+                   saved=[(c['line'],p['id'],p['revision'],p['action']) for c,p in zip(proposal['changes'],saved)])
+        db.execute(f'INSERT INTO {ARCHIVE} VALUES(?,?,?,?,?)',
+                   (review['token'],j.uid,stamp,actor,pack(trail)))
+    return save_checked(repo,cache,proposal,snapshot,review['products'],review['signatures'],
+                        actor,j.source,progress,cancel,finalize=finalize),pending
