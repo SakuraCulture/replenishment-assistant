@@ -284,8 +284,10 @@ class Table(QTableView):
 
 
 SUMMARY=('预计增购金额','预计减少金额','预计净变动','涉及数','实际变更','未达下限','待核数',
-         '理论缺口','缺口成本估值','已达下限','预计增加量','预计减少量','已核价缺口数','已核增购数')
-METRICS=('cost','saving','net','count','changed','unmet','waiting','gap','gap_cost','met','increase','decrease','gap_cost_known','cost_known')
+         '理论缺口','缺口成本估值','已达下限','预计增加量','预计减少量','已核价缺口数','已核增购数',
+         '下限目标货值','下限已估组数','上限目标货值','上限已估组数','联动未改组数')
+METRICS=('cost','saving','net','count','changed','unmet','waiting','gap','gap_cost','met','increase','decrease','gap_cost_known','cost_known',
+         'target','target_known','ceiling','ceiling_known','indirect')
 DETAIL=('门店','商品','商品编码','原有效区间','新有效区间','可用','有效在途','库存位置','月销','理论缺口','超上限',
         '供货仓','采购价','缺口成本估值','下限售价估值','上限售价估值','原建议','新建议','增加量','减少量','增购金额',
         '减少金额','预计深度/天','箱规','出库步长','资料日期','仓资料版本','采购价依据','测算依据','待核原因')
@@ -321,11 +323,12 @@ def analysis_table(table,review,mode,stores,catalog,*,visible=None,editor=None):
 
 def summary(review):
     a=review['summary']
+    linked=f"含 {a['indirect']} 组联动，未改其策略   " if a.get('indirect') else ''
     if not a['increase_known']:
         return (f"理论缺口 {fmt(a['gap'])}   缺口成本估值 {amount(a['gap_cost'])}   已核价缺口 {a['gap_cost_known']}/{a['count']}  "
                 f"待核 {a['waiting']}  ·  暂无可比的采购金额")
     top=max((t['cost'] for t in review['stores'].values() if t['cost'] is not None),default=None)
-    return (f"预计增购 {amount(a['cost'])}   减少 {amount(a['saving'])}   净变动 {amount(a['net'])}   "
+    return (linked+f"预计增购 {amount(a['cost'])}   减少 {amount(a['saving'])}   净变动 {amount(a['net'])}   "
             f"缺口成本估值 {amount(a['gap_cost'])}   单店最高 {amount(top)}   已核增购 {a['cost_known']}/{a['count']}   待核 {a['waiting']}")
 
 

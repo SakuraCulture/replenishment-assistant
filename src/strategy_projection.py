@@ -399,7 +399,7 @@ class Projection:
     def detail_patch(self,edits):
         if not all(self.writable(k,c) for k,c,_ in edits):
             return self.problem('仅可编辑本作业内身份明确的下限和上限。')
-        return self.apply_cells([(self.direct[k],c-2,v) for k,c,v in edits])
+        return self.apply_cells([((self.direct[k],),c-2,v) for k,c,v in edits])
 
     def delta_note(self):
         current=self.review or self.last

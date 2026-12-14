@@ -4,7 +4,7 @@ from time import monotonic
 
 from PySide6.QtCore import QObject, QTimer, QEventLoop, QDateTime, Signal, Slot
 
-from strategy_job import save_job
+from strategy_job import save_job, view_stamp
 
 
 class Autosave(QObject):
@@ -21,6 +21,7 @@ class Autosave(QObject):
         self.future=None
         self.generation=0
         self.written=0
+        self.written_view=None
         self.failed=''
         self.stamp=''
         self.closed=False
@@ -51,7 +52,8 @@ class Autosave(QObject):
             self.editor.buttons()
         self.message('正在自动保存草稿…')
         snapshot=self.editor.capture()
-        self.future=self.pool.submit(save_job,self.editor.owner.repo,snapshot)
+        self.saving_view=view_stamp(snapshot)
+        self.future=self.pool.submit(save_job,self.editor.owner.repo,snapshot,written=self.written_view)
         self.future.add_done_callback(self.completed.emit)
 
     @Slot(object)
@@ -71,6 +73,7 @@ class Autosave(QObject):
         self.failed=''
         self.editor.retry_auto.hide()
         self.written=self.pending
+        self.written_view=self.saving_view
         self.stamp=QDateTime.currentDateTime().toString('HH:mm:ss')
         if self.written==self.generation:
             self.message('草稿已自动保存 '+self.stamp+' · 未生效')

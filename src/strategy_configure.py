@@ -169,6 +169,7 @@ class Editor(Projection,QDialog):
             ('移出可见勾选范围',self.remove),('查看范围外草稿',self.show_outside),
             ('重新核对原策略',self.bind),('导出待修正记录',self.export_errors)])
         self.range_actions=tuple(self.actions.menu().actions()[2:5])
+        self.batch_dialog=None
         self.check_results=button('勾选当前结果',self.select_all)
         self.cancel_marks=button('清空勾选',self.uncheck)
         self.body.addLayout(row(self.scale,self.search,self.only,self.issue,self.focus_filter,
@@ -379,12 +380,12 @@ class Editor(Projection,QDialog):
         names=title(self.owner.stores,s),product(self.catalog,k)
         name=('全部统一',names[1],names[0],names[0]+' / '+names[1])[mode]
         fields=[set() for _ in range(6)]
+        quick=j.kind in (ADD,TEMP) and not j.source
         for n in ids:
-            r=j.row(n)
-            pair=pair_of(r)
-            base=j.basis.get(pair,())
-            b=j.original(n)
-            old=(b.get('minimum'),b.get('maximum')) if b else active_range(base,j.day)
+            r=j.edits.get(n,{}) if quick else j.row(n)
+            base=j.basis.get(self.index[n][:2],())
+            b=j.original(n) if base and not quick else None
+            old=(b.get('minimum'),b.get('maximum')) if b else active_range(base,j.day) if base else (None,None)
             for f,v in zip(fields,(*old,r.get('minimum','未改'),r.get('maximum','未改'),
                                    self.issues.get(n,'待改' if j.dirty(n) else '—'),r.get('operation',j.kind))):
                 if len(f)<2:
@@ -408,7 +409,10 @@ class Editor(Projection,QDialog):
                 op,ids[0] if one else '—',s if one or mode==2 else '多店',info.get('month'),info.get('available'))
 
     def changes(self):
-        return self.j.pending()
+        if getattr(self,'pending_revision',None)!=self.j.rev:
+            self.pending_keys=self.j.pending()
+            self.pending_revision=self.j.rev
+        return self.pending_keys
 
     def checked(self):
         # Preserve unrelated and temporarily hidden checks, including mixed grouped rows.
@@ -567,24 +571,43 @@ class Editor(Projection,QDialog):
                 ('含差异化设置，未填字段保持不变' if len(values)>1 else '未填字段保持不变'))
 
     def patch(self,edits):
-        return self.apply_cells([(n,col-5,raw) for key,col,raw in edits for n in self.members[key]])
+        return self.apply_cells((self.members[key],col-5,raw) for key,col,raw in edits)
 
     def apply_cells(self,cells):
         if self.busy or self.resolving:
             return self.problem('范围或提交仍在核对，请稍后修改。')
         updates={}
         try:
-            for n,side,raw in cells:
+            for ids,side,raw in cells:
                 change=verify_fields(self.j,raw if side==0 else '',raw if side==1 else '')
-                updates.setdefault(n,{}).update(change)
+                for n in ids:
+                    updates.setdefault(n,{}).update(change)
             if len(updates)>1:
                 fields='、'.join(t for k,t in zip(SIDES,('下限','上限')) if any(k in ch for ch in updates.values()))
                 overwritten=sum(any(k in self.j.edits.get(n,{}) and self.j.edits[n][k]!=v for k,v in ch.items())
                                 for n,ch in updates.items())
                 desc=(f'本次将修改当前单元格涉及的 {len(updates):,} 组{fields}，覆盖 {overwritten:,} 组已有草稿。'
                       '\n分组编辑作用于整组可见对象，保留其他字段。仅修改草稿，继续吗？')
-                if QMessageBox.question(self,'核对批量范围',desc)!=QMessageBox.StandardButton.Yes:
+                # Do not start a superseded whole-store simulation while Qt is
+                # in the nested event loop for scope authorization.
+                restart=self.review is None and bool(self.changes())
+                self.delay.stop()
+                self.worker.stop()
+                rev=self.j.rev
+                if self.batch_dialog is None:
+                    box=self.batch_dialog=QMessageBox(self)
+                    box.setWindowTitle('核对批量范围')
+                    box.setIcon(QMessageBox.Icon.Question)
+                    box.setStandardButtons(QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No)
+                    box.setDefaultButton(QMessageBox.StandardButton.No)
+                self.batch_dialog.setText(desc)
+                if self.batch_dialog.exec()!=QMessageBox.StandardButton.Yes:
+                    if restart:
+                        self.delay.start()
                     return False
+                if rev!=self.j.rev or not updates.keys()<=self.j.active:
+                    self.invalidate(persist=False)
+                    return self.problem('批量范围已变化，请重新核对后再修改。')
             self.j.edit(updates,'编辑或粘贴数量')
         except ValueError as exc:
             return self.problem(exc)
@@ -783,15 +806,17 @@ class Editor(Projection,QDialog):
         keys=self.changes()
         report=self.review
         eligible=keys & self.marked
-        outside=len(j.pending(outside=True))
-        hidden=len(keys-set(self.filtered)) if not self._view else None
+        outside=len(j.pending(outside=True)) if len(j.rows)!=len(j.active) else 0
+        hidden=len(keys-set(self.filtered)) if not self._view and len(self.filtered)<len(j.active) else 0
         reason=''
         count=len(keys)
         picked=len(eligible)
         if report and not report['issues']:
-            actual={c['line']:pair_of(c['values']) for c in report['proposal']['changes']}
-            count=len(set(actual.values()))
-            picked=len({p for n,p in actual.items() if n in eligible})
+            # The worker already counted distinct changed pairs. Do not rebuild
+            # the 90k-row map on every tab change, operator keystroke or scroll.
+            count=report['summary']['changed']
+            if eligible:
+                picked=len({pair_of(c['values']) for c in report['proposal']['changes'] if c['line'] in eligible})
         if self.resolving:
             reason='正在读取配置范围'
         elif j.day!=today():

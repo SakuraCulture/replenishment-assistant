@@ -439,6 +439,11 @@ def scale_case(win,m,repo,day,root,modal,check,wait,shot,report,start,choose,fil
              'sample':'隔离合成，按供货仓实价和有差异的店品库存核理论缺口，未提供可重放的模型资料'}
     report['performance']=metrics
     marks=metrics['timings']
+    approvals=metrics['draft_authorizations']=[]
+    def approve(operation,size):
+        t=clock()
+        modal(operation,'核对批量范围',lambda x:x.button(QMessageBox.StandardButton.Yes).click())
+        approvals.append({'groups':size,'seconds_including_application':round(clock()-t,4)})
     pulse=QTimer(win)
     times=[]
     pulse.timeout.connect(lambda:times.append(clock()))
@@ -479,7 +484,7 @@ def scale_case(win,m,repo,day,root,modal,check,wait,shot,report,start,choose,fil
         d.table.setCurrentIndex(d.table.rows.index(0,6))
         items=list(d.table.rows.identities)
         paste=lambda:d.table.paste('\n'.join(f'{2+j%11}\t{40+j%7}' for j in range(500)))
-        modal(paste,'核对批量范围',lambda x:x.button(QMessageBox.StandardButton.Yes).click())
+        approve(paste,count)
         for s in shops:
             for j,k in enumerate(items):
                 expected[s,k]=2+j%11,40+j%7
@@ -489,7 +494,7 @@ def scale_case(win,m,repo,day,root,modal,check,wait,shot,report,start,choose,fil
         log('按门店',t)
         for i,s in enumerate(shops):
             if i%5==1:
-                modal(lambda:edit(s,6,1+i%4),'核对批量范围',lambda x:x.button(QMessageBox.StandardButton.Yes).click())
+                approve(lambda:edit(s,6,1+i%4),len(skus))
                 for k in skus:
                     expected[s,k]=(1+i%4,expected[s,k][1])
         t=clock()

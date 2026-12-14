@@ -93,6 +93,42 @@ class DecisionCycleTests(TestCase):
             job.load_job(self.repo,j.uid)
         self.assertEqual(self.repo.list(),[])
 
+    def test_view_switch_reuses_disk_segments_and_checks_stale_writer(self):
+        j=self.build(400)
+        j.disk=job.save_job(self.repo,j)
+        written=job.view_stamp(j)
+        blocks=self.blocks(j)
+        losing=j.snapshot()
+        j.context={'view':2,'locations':{'2':{'query':'商品','position':{'y':5}}}}
+        j.query='商品'
+        j.operator='乙'
+        with patch('strategy_job.encode_draft',side_effect=AssertionError('不应重写数量分段')):
+            j.disk=job.save_job(self.repo,j,written=written)
+            with self.assertRaises(wr.Conflict):
+                job.save_job(self.repo,losing,written=written)
+        self.assertEqual(blocks,self.blocks(j))
+        restored=job.load_job(self.repo,j.uid)
+        self.assertEqual((restored.context,restored.operator,restored.edits),(j.context,'乙',j.edits))
+        j.marks=(456,)
+        j.disk=job.save_job(self.repo,j,written=written)
+        self.assertEqual(job.load_job(self.repo,j.uid).marks,j.marks)
+        written=job.view_stamp(j)
+        j.edit({456:{'minimum':'11'}})
+        j.disk=job.save_job(self.repo,j,written=written)
+        self.assertEqual(job.load_job(self.repo,j.uid).row(456)['minimum'],'11')
+
+    def test_indirect_and_target_are_distinct_from_costs(self):
+        first=analyze(((None,None),(5,10)),dict(position=Decimal(3),price=Decimal(2),
+                      sale=Decimal(3),wh='山东仓'),(Decimal(0),Decimal(6)))
+        second=analyze(((None,None),(None,None)),dict(position=Decimal(0),price=Decimal(2),
+                      sale=Decimal(3),wh='山东仓'),(Decimal(6),Decimal(0)))
+        first['changed']=True
+        second['indirect']=True
+        a=total([first,second])
+        self.assertEqual((a['changed'],a['indirect'],a['count']),(1,1,2))
+        self.assertEqual((a['target'],a['target_known'],a['ceiling']),(15,1,30))
+        self.assertEqual((a['gap_cost'],a['cost'],a['saving'],a['net']),(4,12,12,0))
+
     def test_second_autosave_fails_after_first_window_wins(self):
         j=self.build(340)
         j.disk=job.save_job(self.repo,j)

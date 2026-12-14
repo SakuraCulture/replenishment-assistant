@@ -58,10 +58,12 @@ def input_signatures(shops,inventory,loaded,profile,cancel=None):
         h.update(pickle.dumps(raw[s],protocol=5))
         for k in ('version','effective_settings','import_audit','product_holding_identity','new_products','preissue'):
             h.update(pickle.dumps(result.get(k),protocol=5))
-        for r in result.get('rows',()):
-            # Raw observations may lack an executable order row. Fingerprinting
-            # them must neither require a model result nor synthesize quantity 0.
-            h.update(pickle.dumps(r,protocol=5))
+        rows=result.get('rows',())
+        # Keep the working buffer bounded, but share field names within each
+        # block. No executable order row is required for an inventory observation.
+        for i in range(0,len(rows),256):
+            checkpoint(cancel)
+            h.update(pickle.dumps(rows[i:i+256],protocol=5))
         signatures[s]=h.hexdigest()
     return signatures
 
@@ -197,10 +199,11 @@ def simulate(loaded,profile,result,store,existing,changes,day,cancel):
 def total(rows):
     items=list(rows)
     out=dict(count=len(items),changed=sum(1 for r in items if r.get('changed')),
+             indirect=sum(1 for r in items if r.get('indirect')),
              met=sum(1 for r in items if r.get('gap')==0),
              unmet=sum(1 for r in items if (r.get('gap') or 0)>0),
              waiting=sum(bool(r.get('pending')) for r in items))
-    for k in ('gap','gap_cost','increase','decrease','cost','saving','net'):
+    for k in ('gap','gap_cost','increase','decrease','cost','saving','net','target','ceiling'):
         known=[r[k] for r in items if r.get(k) is not None]
         out[k]=sum(known) if known else None
         out[k+'_known']=len(known)

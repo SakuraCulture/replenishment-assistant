@@ -234,7 +234,7 @@ def cycle(ui,win,m,repo,day,products,full):
             spend+=max(change,0)
             reduced+=max(-change,0)
         assert a['cost']==spend and a['saving']==reduced and spend>0
-        for key in ('cost','net','saving','increase','decrease','gap_cost','gap'):
+        for key in ('cost','net','saving','increase','decrease','gap_cost','gap','target'):
             for axis in ('stores','skus'):
                 assert sum(x[key] for x in r[axis].values())==a[key],(stage,key,axis)
         ui.check(len(jobs)==1 and d.j.uid in jobs,stage+' 原作业、店汇总、商品汇总和明细逐项相符')
@@ -380,16 +380,17 @@ def cycle(ui,win,m,repo,day,products,full):
                 out.writerow([*pair,24,expected[pair],*(x[k] for k in fields)])
 
         ui.measure(out_start,'验收对账','导出店品核对记录')
+        committed=[]
         def confirm(x):
             ui.check(x.tabs.widget(0).rows.rowCount()==total,'清单与最终拟改条数一致')
             ui.shot('09-一次正式确认',x)
-            t_save=clock()
+            committed.append(clock())
             ui.click(x.save)
-            ui.times['正式写入至返回']=round(clock()-t_save,4)
         start=clock()
         ui.modal(lambda:ui.click(d.save),'productStrategyPreview',confirm)
         if not d.closed:
             raise AssertionError(d.note.original)
+        ui.times['点击正式确认至写入返回']=round(clock()-committed[0],4)
         ui.times['含核对与正式写入']=round(clock()-start,4)
     def pick():
         def visit(d):
@@ -696,6 +697,7 @@ def continuation(ui,win,m,repo,day,mode):
         ui.typed(d.who,'QA94','本会话首次填写经办人')
         ui.typed(d.lo,'2','修改拟定下限')
         r=ui.ready(d,'单行编辑自动预览')
+        assert '含 1 组联动' in d.fin.original and r['summary']['indirect']==1
         ui.check(r['details'][key]['proposed']==6 and r['details']['QA02','000002']['indirect']
                  and r['details']['QA02','000002']['proposed']==6,'A09 同店间接受影响的非选中款也重新计算')
         ui.shot('D-01-直接改量',d)

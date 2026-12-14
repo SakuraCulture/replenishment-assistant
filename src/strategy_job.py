@@ -422,7 +422,26 @@ def persist(db,j,payload,blocks=None,*,title=None):
         db.execute(f'INSERT INTO {TABLE} VALUES(?,?,?,?,?,?)',(j.uid,*meta,j.source['content'] if j.source else None))
 
 
-def save_job(repo,j,progress=lambda _:None,cancel=None):
+def view_stamp(j):
+    return j.uid,j.rev,j.day,j.marks
+
+
+def save_job(repo,j,progress=lambda _:None,cancel=None,*,written=None):
+    if j.disk and len(j.rows)>512 and written==view_stamp(j):
+        # The same writer flushed this exact revision and set of checkmarks.
+        # Only replace its view header; never regenerate rows for a tab switch.
+        with transaction(repo.path,cancel,operation='product_strategy.draft') as db:
+            found=db.execute(f'SELECT version,payload FROM {TABLE} WHERE id=?',(j.uid,)).fetchone()
+            if not found or found[0]!=j.disk:
+                raise Conflict('草稿已被其他窗口更新或正式保存，请重新打开。')
+            doc=unpack(found[1])
+            if (doc['uid'],doc['rev'],doc['day'])!=written[:3] or '_blocks' not in doc:
+                raise Conflict('草稿与已保存的版本不符，请重新打开。')
+            for name in ('scale','query','drill','context','only_marked','operator'):
+                doc[name]=getattr(j,name)
+            db.execute(f'UPDATE {TABLE} SET version=?,stamp=?,payload=? WHERE id=?',
+                       (j.disk+1,now(),pack(doc),j.uid))
+        return j.disk+1
     data,blocks=encode_draft(j)
     title=draft_title(j)
     with transaction(repo.path,cancel,operation='product_strategy.draft') as db:
