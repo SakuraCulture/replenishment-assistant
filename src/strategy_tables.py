@@ -63,10 +63,11 @@ class Rows(QAbstractTableModel):
         self.editable=()
         self.access=lambda key:()
         self.checkable=False
+        self.writable=None
         self.patch=None
         self.cache={}
 
-    def replace(self,headers,keys,access,checked=None,editable=(),patch=None):
+    def replace(self,headers,keys,access,checked=None,editable=(),patch=None,writable=None):
         self.beginResetModel()
         self.checkable=checked is not None
         self.headers=(('勾选',) if self.checkable else ())+tuple(headers)
@@ -74,6 +75,7 @@ class Rows(QAbstractTableModel):
         self.access=access
         self.ticked=set() if checked is None else checked
         self.editable=editable
+        self.writable=writable
         self.patch=patch
         self.cache.clear()
         self.endResetModel()
@@ -95,12 +97,15 @@ class Rows(QAbstractTableModel):
             self.cache[key]=self.access(key)
         return self.cache[key]
 
+    def can_edit(self,key,c):
+        return c in self.editable and (self.writable is None or self.writable(key,c))
+
     def flags(self,index):
         f=super().flags(index)
         if index.isValid():
             if self.checkable and not index.column():
                 f|=Qt.ItemFlag.ItemIsUserCheckable
-            if index.column()-self.checkable in self.editable:
+            if index.row()<len(self.identities) and self.can_edit(self.identities[index.row()],index.column()-self.checkable):
                 f|=Qt.ItemFlag.ItemIsEditable
         return f
 
@@ -118,7 +123,7 @@ class Rows(QAbstractTableModel):
             if role==EDIT and v in ('未改','混合值','未设置','—'):
                 return ''
             return fmt(v)
-        if role==Qt.ItemDataRole.BackgroundRole and c in self.editable:
+        if role==Qt.ItemDataRole.BackgroundRole and self.can_edit(k,c):
             return QColor('#E6F5F1')
 
     def setData(self,index,value,role=EDIT):
@@ -133,7 +138,9 @@ class Rows(QAbstractTableModel):
             self.dataChanged.emit(index,index,[CHECK])
             self.checkedChanged.emit()
             return True
-        if role==EDIT and index.column()-self.checkable in self.editable and str(value).strip():
+        if role==EDIT and self.can_edit(k,index.column()-self.checkable) and str(value).strip():
+            if str(value).strip()==fmt(self.values(k)[index.column()-self.checkable]):
+                return True
             return self.patch([(k,index.column()-self.checkable,str(value).strip())])
         return False
 
@@ -143,9 +150,13 @@ class Rows(QAbstractTableModel):
             return
         def by(k):
             val=self.sort_value(k,c) if hasattr(self,'sort_value') else self.access(k)[c]
+            if val is None or val in ('待核','—','未改','未设置'):
+                # Unknown values never displace known high investments at the top of the list.
+                return (-1 if order==Qt.SortOrder.DescendingOrder else 2,0)
             if c in self.editable:
                 try:
-                    return (0,Decimal(str(val)))
+                    number=Decimal(str(val))
+                    return (0,number) if number.is_finite() else (1,fmt(val))
                 except ArithmeticError:
                     return (1,fmt(val))
             if isinstance(val,(int,float,Decimal)):
@@ -173,20 +184,54 @@ class Table(QTableView):
         install(self)
 
     def order_by(self,c):
-        self.desc=not self.desc if self.last==c else False
+        if self.rows.checkable and c==0:
+            return
+        financial=('预计增购金额','增购金额','月销','理论缺口','缺口成本估值')
+        self.order(c,not self.desc if self.last==c else self.rows.headers[c] in financial)
+
+    def order(self,c,desc):
+        if not 0<=c<len(self.rows.headers):
+            return
+        self.desc=desc
         self.last=c
-        self.rows.sort(c,Qt.SortOrder.DescendingOrder if self.desc else Qt.SortOrder.AscendingOrder)
+        which=Qt.SortOrder.DescendingOrder if self.desc else Qt.SortOrder.AscendingOrder
+        self.rows.sort(c,which)
+        self.horizontalHeader().setSortIndicator(c,which)
+        self.horizontalHeader().setSortIndicatorShown(True)
+
+    def position(self):
+        return dict(column=self.last,descending=self.desc,y=self.verticalScrollBar().value(),
+                    x=self.horizontalScrollBar().value(),key=self.current())
+
+    def restore(self,state):
+        if state.get('column',-1)>=0:
+            self.order(state['column'],bool(state.get('descending')))
+        else:
+            self.last=-1
+            self.horizontalHeader().setSortIndicatorShown(False)
+        key=state.get('key')
+        if isinstance(key,list):
+            key=tuple(key)
+        if key is not None and key in self.rows.identities:
+            self.setCurrentIndex(self.rows.index(self.rows.identities.index(key),0))
+        self.verticalScrollBar().setValue(state.get('y',0))
+        self.horizontalScrollBar().setValue(state.get('x',0))
 
     def current(self):
         idx=self.currentIndex()
         if idx.isValid() and idx.row()<self.rows.rowCount():
             return self.rows.identities[idx.row()]
 
-    def show_rows(self,headers,keys,access,checked=None,editable=(),patch=None):
+    def show_rows(self,headers,keys,access,checked=None,editable=(),patch=None,writable=None):
         self.setObjectName(self.objectName() or 'strategyData')
         previous=self.rows.headers
-        self.rows.replace(headers,keys,access,checked,editable,patch)
+        self.rows.replace(headers,keys,access,checked,editable,patch,writable)
         if previous!=self.rows.headers:
+            self.last=-1
+            self.horizontalHeader().setSortIndicatorShown(False)
+            self.reading_controller.preferred_widths=tuple(
+                260 if h=='店品' else 185 if h in ('门店','商品','门店编码','商品编码') else
+                224 if h in ('经营原因','待核原因','最后保存') else 0 for h in self.rows.headers)
             for i,h in enumerate(self.rows.headers):
                 width=57 if h=='勾选' else 198 if h in ('门店','商品','店品','身份','策略名称') else (
                        285 if any(t in h for t in ('依据','待核原因','记录','生效规则','说明','经营原因','修正','变化过程')) else max(94,25+len(h)*15))
@@ -218,7 +263,7 @@ class Table(QTableView):
                     continue
                 y=self.currentIndex().row()+dy
                 x=self.currentIndex().column()+dx-m.checkable
-                if y>=len(m.identities) or x not in m.editable:
+                if y>=len(m.identities) or not m.can_edit(m.identities[y],x):
                     return self.window().problem('粘贴超出可编辑范围，整次未应用。')
                 edits.append((m.identities[y],x,value.strip()))
         if edits:
@@ -238,9 +283,9 @@ class Table(QTableView):
         super().keyPressEvent(event)
 
 
-SUMMARY=('涉及数','实际变更','已达下限','未达下限','理论缺口','缺口成本估值','预计增加量','预计减少量',
-         '预计增购金额','预计减少金额','预计净变动','待核数','已核价缺口数','已核增购数')
-METRICS=('count','changed','met','unmet','gap','gap_cost','increase','decrease','cost','saving','net','waiting','gap_cost_known','cost_known')
+SUMMARY=('预计增购金额','预计减少金额','预计净变动','涉及数','实际变更','未达下限','待核数',
+         '理论缺口','缺口成本估值','已达下限','预计增加量','预计减少量','已核价缺口数','已核增购数')
+METRICS=('cost','saving','net','count','changed','unmet','waiting','gap','gap_cost','met','increase','decrease','gap_cost_known','cost_known')
 DETAIL=('门店','商品','商品编码','原有效区间','新有效区间','可用','有效在途','库存位置','月销','理论缺口','超上限',
         '供货仓','采购价','缺口成本估值','下限售价估值','上限售价估值','原建议','新建议','增加量','减少量','增购金额',
         '减少金额','预计深度/天','箱规','出库步长','资料日期','仓资料版本','采购价依据','测算依据','待核原因')
@@ -248,28 +293,40 @@ FACTS=('available','transit','position','month','gap','over','wh','price','gap_c
        'proposed','increase','decrease','cost','saving','depth','box','step','date','revision','why_price')
 
 
-def analysis_table(table,review,mode,stores,catalog):
+def analysis_table(table,review,mode,stores,catalog,*,visible=None,editor=None):
     if mode in (0,1):
         data=review['stores' if mode==0 else 'skus']
         def line(key):
             return ((title(stores,key) if mode==0 else product(catalog,key)),key,*(data[key][m] for m in METRICS))
-        table.show_rows((('门店' if mode==0 else '商品'),'编码',*SUMMARY),data,line)
+        table.show_rows((('门店' if mode==0 else '商品'),'编码',*SUMMARY),data if visible is None else visible,line)
     else:
         def detail(pair):
             d=review['details'][pair]
             context='同源模型对照' if 'original' in d else '仅理论测算'
             if d['indirect']:
                 context+=' · 联动影响，未改规则'
-            return (title(stores,pair[0]),product(catalog,pair[1]),pair[1],range_text(*d['old']),
+            record=(title(stores,pair[0]),product(catalog,pair[1]),pair[1],range_text(*d['old']),
                     range_text(*d['new']),*(d.get(k) for k in FACTS),context,d['pending'] or '—')
-        table.show_rows(DETAIL,sorted(review['details']),detail)
+            if editor is None:
+                return record
+            return (*record[:2],*editor.proposed(pair),record[20],record[3],record[4],record[2],*record[5:20],*record[21:])
+        keys=sorted(review['details']) if visible is None else visible
+        if editor is None:
+            table.show_rows(DETAIL,keys,detail)
+        else:
+            table.show_rows((*DETAIL[:2],'拟定下限','拟定上限',DETAIL[20],DETAIL[3],DETAIL[4],DETAIL[2],
+                             *DETAIL[5:20],*DETAIL[21:]),keys,detail,editable=(2,3),patch=editor.detail_patch,
+                             writable=editor.writable)
 
 
 def summary(review):
     a=review['summary']
+    if not a['increase_known']:
+        return (f"理论缺口 {fmt(a['gap'])}   缺口成本估值 {amount(a['gap_cost'])}   已核价缺口 {a['gap_cost_known']}/{a['count']}  "
+                f"待核 {a['waiting']}  ·  暂无可比的采购金额")
     top=max((t['cost'] for t in review['stores'].values() if t['cost'] is not None),default=None)
-    return (f"缺口成本估值 {amount(a['gap_cost'])}   预计增购 {amount(a['cost'])}   预计减少 {amount(a['saving'])}   "
-            f"单店最高增购 {amount(top)}   已核增购 {a['cost_known']}/{a['count']}   待核 {a['waiting']}")
+    return (f"预计增购 {amount(a['cost'])}   减少 {amount(a['saving'])}   净变动 {amount(a['net'])}   "
+            f"缺口成本估值 {amount(a['gap_cost'])}   单店最高 {amount(top)}   已核增购 {a['cost_known']}/{a['count']}   待核 {a['waiting']}")
 
 
 class Confirmation(QDialog):
@@ -292,6 +349,8 @@ class Confirmation(QDialog):
         v.addWidget(label(f"确认变更   {len(set(s for s,k in pairs))} 家门店 · {len(set(k for s,k in pairs))} 款商品 · {len(pairs):,} 组",
                           'consoleHeading'))
         v.addWidget(Brief('    '.join(f'{k} {a:,}' for k,a in counts.items())+'     经办人 '+job.operator+'     核对日 '+job.day))
+        v.addWidget(Brief(review.get('scope_note','全部待改')+
+            f"  ·  实写 {len(changes):,} 条版本  ·  本次不变 {len(review['keys'])-len(changes):,} 条  ·  回执 {review['token'][:10]}"))
         v.addWidget(Brief(summary(review)))
         v.addWidget(Brief('汇总只计已核值，未知项不计作 0。理论缺口按采购成本估值，目标货值按基本售价估值。'))
         tabs=QTabWidget()

@@ -2,9 +2,9 @@
 from collections import Counter,defaultdict
 from functools import partial
 from datetime import date
-from PySide6.QtCore import QTimer,Qt,QSignalBlocker
+from PySide6.QtCore import QTimer,Qt,QSignalBlocker,Signal
 from PySide6.QtWidgets import (QDialog,QVBoxLayout,QWidget,QCheckBox,QInputDialog,QMessageBox,
-                               QStackedWidget,QApplication,QDialogButtonBox)
+                               QStackedWidget,QApplication,QTabBar)
 
 from business_ui import run
 from configuration_ui import fit_dialog
@@ -17,15 +17,15 @@ from product_strategy_batch import read_scope,common
 from product_strategies import active_range,range_text,pair_version,grouped
 from product_strategies_io import COLUMNS
 from replenishment_plans import Repository
-from strategy_job import (ADD,ADJUST,TEMP,STOP,RESUME,CLEAR,MODES,SIDES,Job,abandon,save_job,
+from strategy_job import (ADD,ADJUST,TEMP,STOP,RESUME,CLEAR,MODES,SIDES,Job,abandon,
                           pair_of,describe,commit)
-from strategy_analysis import run_review,stamp
+from strategy_analysis import run_review,stamp,input_signatures
+from strategy_projection import Projection
+from strategy_autosave import Autosave
 from strategy_tables import (edit,choice,Table,Confirmation,analysis_table,title,product,summary,fmt)
 from ui_controls import label,button
 from work_repository import today
 
-HEADERS=('店品','商品编码','涉及组数','原下限','原上限','新下限','新上限','待核或修正','拟有效区间','库存位置',
-         '有效在途','理论缺口','预计增购金额','原记录','经营原因','生效日','截止日','操作','源行','门店编码')
 PATCH_FIELDS=dict(COLUMNS)
 
 
@@ -51,7 +51,8 @@ def verify_fields(job,lo,hi):
     return out
 
 
-class Editor(QDialog):
+class Editor(Projection,QDialog):
+    model_progress=Signal(int,int,int)
     def __init__(self,owner,job):
         super().__init__(owner)
         self.owner,self.j=owner,job
@@ -60,18 +61,21 @@ class Editor(QDialog):
         self.setObjectName('strategyConfiguration')
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
         self.review=None
-        self.previous={}
+        cached=getattr(owner,'last_trial',None)
+        self.previous=cached[2] if cached and cached[:2]==(job.uid,job.disk) else {}
+        owner.last_trial=None
+        self.model_progress.connect(self.show_progress)
         self.filtered=[]
         self.members={}
         self.marked=set(job.marks)
-        self.explicit=bool(job.marks) or job.only_marked
         self.pending_amounts={}
         self.issues={}
         self.issue_sets={}
         self.drill=job.drill
         self.busy=False
         self.closed=False
-        self.persisted=job.rev if job.disk else -1
+        self.single_id=None
+        self.hint_wait=when(self,120,self.batch_hint)
         self.worker=LatestRead(self)
         self.worker.ready.connect(self.on_review)
         self.delay=when(self,340,self.refresh)
@@ -85,12 +89,12 @@ class Editor(QDialog):
         self.head=label('策略配置工作台  /  '+job.kind,'consoleHeading')
         self.head.setWordWrap(False)
         self.who=edit('填写实际经办人')
-        self.who.setText(job.operator or getattr(owner,'operator',''))
+        self.who.setText(getattr(owner.host,'_strategy_operator',''))
         self.j.operator=self.who.text().strip()
         self.who.setMaxLength(60)
         self.who.setMaximumWidth(185)
         self.body.addLayout(row(self.head,label('作业 '+job.uid[:8]),None,label('核对日 '+job.day),
-                                label('维护人员'),self.who))
+                                label('经办人'),self.who))
         self.reason=edit('新建必填经营原因，调整留空沿用')
         self.reason.setMaxLength(200)
         self.name=edit('策略名称（可选）')
@@ -125,6 +129,20 @@ class Editor(QDialog):
         self.scope_bar=row(self.store_btn,self.product_btn)
         self.scope_bar.addWidget(self.scope_note,1)
         self.body.addLayout(self.scope_bar)
+        self.auto_note=Brief('已恢复最近自动保存的草稿' if job.disk else '编辑后自动保存草稿 · 未生效')
+        self.retry_auto=button('重试自动保存',lambda:self.autosave.launch())
+        self.retry_auto.hide()
+        self.autosave=Autosave(self)
+        self.view=QTabBar()
+        self.view.setExpanding(False)
+        self.view.setDrawBase(False)
+        for t in ('全部配置','按门店汇总','按商品汇总','店品明细'):
+            self.view.addTab(t)
+        self.view.currentChanged.connect(self.change_view)
+        self.adjust=button('调整所选门店',self.adjust_current)
+        self.return_summary=button('返回门店资金汇总',self.return_summary_view)
+        self.return_all=button('返回全部配置',self.return_full)
+        self.body.addLayout(row(self.view,self.adjust,self.return_summary,self.return_all,None))
         self.scale=choice(MODES)
         self.scale.setCurrentIndex(job.scale)
         self.scale.currentIndexChanged.connect(self.change_scale)
@@ -136,14 +154,25 @@ class Editor(QDialog):
         self.issue=choice(['全部问题'])
         self.issue.currentIndexChanged.connect(self.change_issue)
         self.issue.hide()
+        self.focus_filter=choice(['全部影响','只看预计增购','只看未达下限','只看资料待核'])
+        self.focus_filter.currentIndexChanged.connect(self.change_filter)
+        self.metric_filter=choice(['数值筛选','增购金额','月销','库存位置'])
+        self.metric_filter.currentIndexChanged.connect(self.change_filter)
+        self.low_cut=edit('≥ 最小值',76)
+        self.high_cut=edit('≤ 最大值',76)
+        for c in (self.low_cut,self.high_cut):
+            c.setMaximumWidth(98)
+            c.textChanged.connect(lambda *_:self.filter_wait.start())
         self.reset_view=button('重置筛选',self.reset_filter)
         self.actions=menu_button('更多操作',[
-            ('撤销勾选行',self.undo_checked),('撤销本行',self.undo_current),('撤销所有待改',self.undo_all),
-            ('移出勾选范围',self.remove),('查看范围外草稿',self.show_outside),
+            ('撤销可见勾选行',self.undo_checked),('撤销本行',self.undo_current),('撤销所有待改',self.undo_all),
+            ('移出可见勾选范围',self.remove),('查看范围外草稿',self.show_outside),
             ('重新核对原策略',self.bind),('导出待修正记录',self.export_errors)])
+        self.range_actions=tuple(self.actions.menu().actions()[2:5])
         self.check_results=button('勾选当前结果',self.select_all)
-        self.cancel_marks=button('取消勾选',self.uncheck)
-        self.body.addLayout(row(self.scale,self.search,self.only,self.issue,self.reset_view,
+        self.cancel_marks=button('清空勾选',self.uncheck)
+        self.body.addLayout(row(self.scale,self.search,self.only,self.issue,self.focus_filter,
+                                self.metric_filter,self.low_cut,self.high_cut,self.reset_view,
                                 self.check_results,self.cancel_marks,self.actions))
         self.lo=edit('下限，空白保留')
         self.hi=edit('上限，空白保留')
@@ -153,29 +182,32 @@ class Editor(QDialog):
         self.lower=button('清除下限',lambda:self.uniform('minimum'))
         self.upper=button('清除上限',lambda:self.uniform('maximum'))
         self.undo_btn=button('撤销勾选',self.undo_checked)
-        self.numbers.setLayout(row(self.lo,self.hi,self.apply,self.lower,self.upper,self.paste,self.undo_btn))
-        self.numbers.setVisible(job.kind not in (STOP,RESUME))
-        for b in (self.lo,self.hi,self.apply,self.paste):
-            b.setVisible(job.kind!=CLEAR)
-        if job.kind in (ADD,TEMP):
-            self.lower.hide()
-            self.upper.hide()
+        self.single_undo=button('撤销本行修改',lambda:self.undo(list(self.j.active)))
+        self.lo_title=label('拟定下限')
+        self.hi_title=label('拟定上限')
+        self.lo.textEdited.connect(self.number_edited)
+        self.hi.textEdited.connect(self.number_edited)
+        self.numbers.setLayout(row(self.lo_title,self.lo,self.hi_title,self.hi,self.apply,self.lower,self.upper,self.paste,self.undo_btn,self.single_undo))
         self.body.addWidget(self.numbers)
         self.fix_field=choice(list(PATCH_FIELDS))
         self.fix_field.setCurrentText('操作')
         self.fix_value=edit('选择同类异常后填修正值')
         self.fix_btn=button('修正勾选行',self.repair)
+        self.fix_bar=QWidget()
         if job.source:
-            self.body.addLayout(row(self.fix_field,self.fix_value,self.fix_btn,
+            self.fix_bar.setLayout(row(self.fix_field,self.fix_value,self.fix_btn,
                 button('定位原策略',self.bind),button('导出问题',self.export_errors)))
+            self.body.addWidget(self.fix_bar)
         self.guide=Brief()
         self.body.addWidget(self.guide)
-        self.view=choice(['编辑策略','按门店汇总','按商品汇总','店品明细'])
-        self.view.currentIndexChanged.connect(self.change_view)
         self.fin=Brief()
-        impact=row(self.view)
-        impact.addWidget(self.fin,1)
-        self.body.addLayout(impact)
+        self.fin.setObjectName('strategyImpact')
+        self.delta=Brief()
+        self.delta.setObjectName('strategyDelta')
+        self.impact_state()
+        self.delta.setStyleSheet('color:#184d68;background:#edf4f9;padding:4px 8px;')
+        self.body.addWidget(self.fin)
+        self.body.addWidget(self.delta)
         self.table=Table(self)
         self.table.rows.sort_value=self.sort_value
         self.table.setObjectName('configurationRows')
@@ -188,17 +220,24 @@ class Editor(QDialog):
         self.body.addWidget(self.stack,1)
         self.note=Brief()
         self.body.addWidget(self.note)
-        self.submit_checked=QCheckBox('本次只保存勾选行')
-        self.submit_checked.setVisible(not job.source)
-        self.submit_checked.setChecked(job.only_marked)
-        self.submit_checked.toggled.connect(self.change_submission)
-        self.save=button('核对并保存',self.confirm,True)
-        self.draft_btn=button('保存草稿',self.store)
-        self.body.addLayout(row(button('放弃本次作业',self.discard),self.draft_btn,button('保留草稿并返回',self.back),
-                                None,self.submit_checked,button('核对原记录',self.bind),button('重新测算',self.recheck),self.save))
+        self.save=button('核对并保存全部',lambda:self.confirm(False),True)
+        self.save_marked=button('仅核对并保存勾选',lambda:self.confirm(True))
+        self.quit_btn=button('返回管理',self.back)
+        self.recalc=button('重新测算',self.recheck)
+        self.bind_btn=button('核对原记录',self.bind)
+        self.discard_btn=button('放弃草稿',self.discard)
+        foot=row(self.quit_btn,self.discard_btn)
+        foot.addWidget(self.auto_note,1)
+        for control in (self.retry_auto,self.bind_btn,self.recalc,self.save_marked,self.save):
+            foot.addWidget(control)
+        self.body.addLayout(foot)
         self.who.textChanged.connect(self.operator)
+        self.restore_view()
         self.update_range()
+        self.invalidate(persist=not job.disk)
+        QApplication.instance().aboutToQuit.connect(self.quitting)
         fit_dialog(self,1470,863)
+
 
     def date_visibility(self):
         v=self.dates.currentIndex()
@@ -206,6 +245,14 @@ class Editor(QDialog):
         self.end.setVisible(v in (1,3))
         self.start.setPlaceholderText('生效 '+self.j.day)
         self.end.setPlaceholderText('截止 含当天')
+
+    def impact_state(self,mode='waiting'):
+        colors={'waiting':('#184d68','#edf4f9'),'partial':('#774012','#fff1d9'),
+                'failed':('#8f271f','#fff0ef'),'ready':('#07594e','#e3f3ee')}
+        if mode!=getattr(self,'impact_mode',None):
+            self.impact_mode=mode
+            fore,back=colors[mode]
+            self.fin.setStyleSheet(f'color:{fore};background:{back};padding:5px 8px;font-weight:600;')
 
     def change_dates(self,index):
         self.j.period=index
@@ -219,7 +266,9 @@ class Editor(QDialog):
 
     def operator(self,x):
         self.j.operator=x.strip()
-        self.persisted=-1
+        self.owner.host._strategy_operator=self.j.operator
+        self.owner.operator=self.j.operator
+        self.autosave.changed()
         self.buttons()
 
     def common(self,k,t):
@@ -236,7 +285,9 @@ class Editor(QDialog):
         if not self.closed and self.catalog is not catalog:
             self.catalog=catalog
             self.previous={}
-            self.invalidate()
+            self.last=self.reference=self.review=None
+            self.update_range()
+            self.invalidate(persist=False)
 
     def choose_stores(self):
         p=StorePicker(self,self.owner.stores,preselected=self.j.stores,
@@ -303,103 +354,21 @@ class Editor(QDialog):
         if self.pending_amounts:
             self.j.edit({n:self.pending_amounts[k] for n in self.j.active if (k:=self.j.row(n)['sku']) in self.pending_amounts},'选品时设量')
             self.pending_amounts={}
-        self.explicit=False
-        self.marked.clear()
-        self.reset_filter()
-
-    def update_range(self):
-        j=self.j
-        self.index={}
-        for n in j.rows:
-            s,k=pair_of(j.row(n))
-            self.index[n]=(s,k,(s+' '+title(self.owner.stores,s)+' '+k+' '+product(self.catalog,k)).casefold())
-        self.change_filter()
-
-    def reset_filter(self):
-        self.drill=None
-        with QSignalBlocker(self.search), QSignalBlocker(self.only), QSignalBlocker(self.issue):
-            self.search.clear()
-            self.only.setChecked(False)
-            self.issue.setCurrentIndex(0)
-        self.view.setCurrentIndex(0)
-        self.update_range()
-
-    def change_filter(self,*_):
-        self.filter_wait.stop()
-        if self.search.text()!=self.j.query or self.drill!=self.j.drill:
-            self.persisted=-1
-        query=self.search.text().casefold().split()
-        def match(n):
-            s,k,hay=self.index[n]
-            return (not self.drill or (s,k)[self.drill[0]]==self.drill[1]) and all(t in hay for t in query)
-        self.allowed=self.j.active.copy() if not query and not self.drill else {n for n in self.j.active if match(n)}
-        self.marked.intersection_update(self.allowed)
-        self.render()
-        self.invalidate()
-
-    def change_scale(self,i):
-        self.j.scale=i
-        self.persisted=-1
-        self.view.setCurrentIndex(0)
-        self.render()
-
-    def change_issue(self,*_):
-        self.marked.clear()
-        self.view.setCurrentIndex(0)
-        self.render()
-
-    def change_view(self,index):
-        self.stack.setCurrentIndex(int(index!=0))
-        if index and self.review:
-            analysis_table(self.matrix,self.review,index-1,self.owner.stores,self.catalog)
-        elif index:
-            self.matrix.show_rows(('正在更新测算',),[],lambda k:())
-        self.selection()
-
-    def drilldown(self,idx):
-        key=self.matrix.rows.identities[idx.row()]
-        mode=self.view.currentIndex()-1
-        if mode not in (0,1):
-            return
-        self.drill=(mode,key)
-        self.scale.setCurrentIndex(3)
-        self.view.setCurrentIndex(0)
-        self.change_filter()
-
-    def render(self):
-        if self.closed:
-            return
-        mode=self.j.scale
-        part=self.issue_sets.get(self.issue.currentData(),None)
-        ids=self.allowed if part is None else self.allowed&part
-        if self.only.isChecked():
-            ids={n for n in ids if self.j.dirty(n)}
-        self.filtered=sorted(ids)
-        members=defaultdict(list)
-        for n in self.filtered:
-            s,k,_=self.index[n]
-            key=('全部',k,s,n)[mode]
-            members[key].append(n)
-        self.members=dict(members)
-        simple=(len(self.j.rows)==1 and self.j.scale==3 and not self.j.source and not self.search.text()
-                and not self.only.isChecked() and not self.drill and not self.submit_checked.isChecked())
-        for w in (self.scale,self.search,self.only,self.reset_view,self.check_results,self.cancel_marks,self.submit_checked):
-            w.setVisible(not simple and (w is not self.submit_checked or not self.j.source))
-        if simple:
-            self.explicit=False
-        self.ticked={key for key,seq in members.items() if all(i in self.marked for i in seq)}
-        editable=(5,6) if self.j.kind not in (STOP,RESUME,CLEAR) else ()
-        self.table.show_rows(HEADERS,self.members,self.values,self.ticked,editable,self.patch)
-        self.selection()
+        self.marked.intersection_update(self.j.active)
+        self.reset_range()
 
     def sort_value(self,key,c):
         if self.j.scale==3:
             if c==1:
-                return self.index[key][1]
+                return self.index[key][0 if self.drill and self.drill[0] else 1]
             if c in (5,6):
                 return self.j.row(key).get(SIDES[c-5],'未改')
             if c==19:
                 return self.index[key][0]
+            if c in (9,10,11,12,20,21):
+                current=self.review or self.last
+                info=current['details'].get(self.index[key][:2],{}) if current else {}
+                return info.get({9:'position',10:'transit',11:'gap',12:'cost',20:'month',21:'available'}[c])
         return self.values(key)[c]
 
     def values(self,key):
@@ -424,94 +393,211 @@ class Editor(QDialog):
                 break
         a,b,x,y,status,op=(common(f,'清除' if i in (2,3) else '未设置') for i,f in enumerate(fields))
         row=j.row(ids[0])
-        info=self.review['details'].get((s,k),{}) if self.review and len(ids)==1 else {}
+        identity=k if mode==1 or len(ids)==1 else '多款'
+        if self.drill and mode==3:
+            name=names[1-self.drill[0]]
+            identity=s if self.drill[0] else k
+        view=self.review or self.last
+        info=view['details'].get((s,k),{}) if view and len(ids)==1 else {}
         new=range_text(*info['new']) if info else '—'
         one=len(ids)==1
-        return (name,k if mode==1 or one else '多款',len(ids),a,b,x,y,status,new,
+        return (name,identity,len(ids),a,b,x,y,status,new,
                 *(info.get(t) for t in ('position','transit','gap','cost')),
                 describe(j.original(ids[0])) if one else '切到逐组合查看',row.get('reason',j.reason) if one else j.reason,
                 row.get('start',j.start) if one else j.start,row.get('end',j.end) if one else j.end,
-                op,ids[0] if one else '—',s if one or mode==2 else '多店')
+                op,ids[0] if one else '—',s if one or mode==2 else '多店',info.get('month'),info.get('available'))
 
     def changes(self):
-        j=self.j
-        if j.source:
-            return self.allowed
-        scope=self.allowed & self.marked if self.submit_checked.isChecked() else self.allowed
-        if j.kind==ADJUST and (j.reason or j.name or j.start or j.end):
-            return scope-j.withdrawn
-        return j.edits.keys()&scope
-
-    def change_submission(self,*_):
-        self.persisted=-1
-        self.invalidate()
+        return self.j.pending()
 
     def checked(self):
-        self.explicit=True
-        self.persisted=-1
+        # Preserve unrelated and temporarily hidden checks, including mixed grouped rows.
+        for k in self.ticked-self.old_ticks:
+            self.marked.update(self.members[k])
+        for k in self.old_ticks-self.ticked:
+            self.marked.difference_update(self.members[k])
+        self.old_ticks=set(self.ticked)
         self.selection()
+        self.buttons()
+        self.autosave.changed()
+
+    def visible_marks(self):
+        return self.marked.intersection(self.filtered)
+
+    def targets(self):
+        return self.visible_marks() if self.marked else self.filtered
 
     def selection(self):
-        if not hasattr(self,'ticked'):
+        if not hasattr(self,'filtered'):
             return
-        active={n for g in self.ticked for n in self.members[g]}
-        changed=active!=self.marked
-        self.marked=active
-        if changed and self.submit_checked.isChecked():
-            self.invalidate()
-        count=len(active) if self.explicit else len(self.filtered)
-        scope='勾选' if self.explicit else '当前全部'
-        self.apply.setText(f'设置{scope} {count:,} 行' if len(self.j.rows)>1 else '填写至本行')
-        self.upper.setText(f'清除上限 · {scope} {count:,} 行')
-        self.lower.setText(f'清除下限 · {scope} {count:,} 行')
-        writable=not self.view.currentIndex() and not self.resolving
+        j=self.j
+        grid=not self._view
+        active=self.visible_marks() if grid else set()
+        count=len(active) if self.marked else len(self.filtered)
+        scope='可见勾选' if self.marked else '当前可见'
+        self.apply.setText(f'设置{scope} {count:,} 组')
+        self.upper.setText(f'清除上限 · {count:,} 组')
+        self.lower.setText(f'清除下限 · {count:,} 组')
+        writable=grid and not self.resolving
         self.numbers.setEnabled(bool(count) and writable)
-        if self.j.source:
+        self.undo_btn.setEnabled(bool(active))
+        if j.source:
             self.fix_btn.setEnabled(bool(active) and writable)
-        self.scope_note.update_text(f'{len(self.j.stores):,} 店 × {len(self.j.skus):,} 款  ·  理论 {len(self.j.stores)*len(self.j.skus):,} 组  ·  '
-                f'配置 {len(self.j.active):,} 行  ·  所见 {len(self.filtered):,}  ·  勾选 {len(active):,}  ·  资料待核 {self.j.unresolved:,}  ·  排除 {self.j.excluded:,}')
-        if self.j.source:
-            hint='按原表行修正。问题筛选只用于定位，整表有效后才能确认。'
-        elif self.j.kind==TEMP:
-            hint='新增临时规则并保留长期值。下限取大、上限取小，截止日含当天。'
-        elif self.j.kind in (STOP,RESUME):
-            hint='只办理已定位的原策略。需缩小提交范围请用「更多操作 → 移出勾选范围」。'
+        total=len(j.active)
+        if self.simple:
+            n=next(iter(j.active))
+            s,k,_=self.index[n]
+            base=j.original(n)
+            text=title(self.owner.stores,s)+' / '+product(self.catalog,k)+'  ·  '+k+'  ·  '+describe(base)
+            if base:
+                text+='  ·  原因 '+str(base.get('reason') or '—')
         else:
-            hint='浅绿色列可双击或粘贴。清除上限会解除该条限制，上限 0 会停止新增补货。'
-        self.guide.update_text(hint+('  批量只改勾选行。' if self.explicit else '  当前可批量设置全部所见行。')+
-                               ('  当前下钻，点重置筛选返回。' if self.drill else ''))
+            text=f'全局 {len(j.stores):,} 店 / {len(j.skus):,} 款 · 配置 {total:,} 组'
+            if self.drill:
+                text+=f' · 局部 {len(self.local_seed):,} 组'
+            text+=f' · 可见 {len(self.filtered) if grid else self.matrix.rows.rowCount():,} 行 · 勾选 {len(self.marked):,}'
+            if grid and self.marked-active:
+                text+=f'（隐藏 {len(self.marked-active):,}）'
+            if j.unresolved or j.excluded:
+                text+=f' · 资料待核 {j.unresolved:,} · 排除 {j.excluded:,}'
+        self.scope_note.update_text(text)
+        if self._view in (1,2):
+            hint='双击'+('门店' if self._view==1 else '商品')+'直接调整，点击金额列可按投入排序。筛选只影响显示，金额按全局方案汇总。'
+        elif self._view==3:
+            hint='双击浅绿色拟定数量可直接修改。联动影响、多个原策略及复杂操作只读。未知金额不计为 0。'
+        elif j.source:
+            hint='保留原表行和原件。只修正可见勾选行，保存时核对整张表。'
+        elif j.kind in (STOP,RESUME):
+            hint='只办理已定位的原策略。需要缩小提交范围可选择仅保存勾选。'
+        elif self.simple and j.kind!=CLEAR:
+            hint='输入直接更新草稿。留空沿用原值，上限 0 表示停止新增补货。'
+        elif j.kind==CLEAR:
+            hint=f'点击清除一侧限制，仅作用于{scope} {count:,} 组。上限 0 与清除上限含义不同。'
+        elif self.drill:
+            hint='点击增购金额或月销列排序。双击绿色列可改量，撤销局部勾选回到本次进入时的值。'
+        elif j.kind==TEMP:
+            hint='临时调整保留长期值，截止日含当天。下限取大，上限取小。'
+        else:
+            hint='双击浅绿色列可设量或粘贴。批量只对'+scope+'生效，未填的一侧保持不变。'
+        if grid and self.marked and not count:
+            hint='勾选都在视野外。请勾选当前行或清空勾选后再操作。'
+        self.guide.update_text(self.filter_error or hint)
+        if grid and not self.simple and (self.lo.text() or self.hi.text()) and j.kind!=CLEAR:
+            self.batch_hint()
+        self.delta_note()
 
     def uncheck(self):
-        self.persisted=-1
-        self.explicit=True
         self.marked.clear()
-        self.render()
-        if self.submit_checked.isChecked():
-            self.invalidate()
+        self.remember()
+        self.render(restore=True)
+        self.buttons()
+        self.autosave.changed()
 
     def select_all(self):
-        self.persisted=-1
-        self.explicit=True
-        self.marked=set(self.filtered)
-        self.render()
-        if self.submit_checked.isChecked():
-            self.invalidate()
+        self.marked.update(self.filtered)
+        self.remember()
+        self.render(restore=True)
+        self.buttons()
+        self.autosave.changed()
+
+    def sync_single(self):
+        if not self.simple:
+            if self.single_id is not None:
+                self.lo.clear()
+                self.hi.clear()
+                self.single_id=None
+            return
+        n=next(iter(self.j.active))
+        self.single_id=n
+        row=self.j.row(n)
+        original=self.j.original(n) or {}
+        for side,control in zip(SIDES,(self.lo,self.hi)):
+            value=row.get(side,original.get(side))
+            text='清除' if side in row and value is None else '' if value is None else str(value)
+            if control.text()!=text:
+                control.setText(text)
+
+    def number_edited(self,*_):
+        if not self.simple:
+            self.hint_wait.start()
+            return
+        n=self.single_id
+        if n is None or n not in self.j.active:
+            return
+        patch=dict(self.j.edits.get(n,{}))
+        for side,control in zip(SIDES,(self.lo,self.hi)):
+            if control is not self.sender():
+                continue
+            raw=control.text().strip()
+            if not raw:
+                patch.pop(side,None)
+            else:
+                # Keep even unfinished input in the business draft. The common validator blocks saving it.
+                patch[side]=None if raw=='清除' else raw
+        self.j.edits.pop(n,None)
+        if patch:
+            self.j.edit({n:patch})
+        else:
+            self.j.rev+=1
+        self.after_quantity()
+
+    def batch_hint(self):
+        if self.closed or self.simple or self._view:
+            return
+        fields={k:x.text().strip() for k,x in zip(SIDES,(self.lo,self.hi)) if x.text().strip()}
+        if not fields:
+            self.guide.update_text('设置时仅作用于当前可见范围。双击浅绿色单元格也可直接修改。')
+            return
+        ids=self.targets()
+        self.guide.update_text(self.batch_description(ids,fields))
+
+    def batch_description(self,ids,fields):
+        values=set()
+        changed=0
+        for n in ids:
+            prev=self.j.edits.get(n,{})
+            if self.j.kind in (ADJUST,CLEAR):
+                prev={**(self.j.original(n) or {}),**prev}
+            values.add(tuple(str(prev.get(k,'未改')) for k in fields))
+            if any(k in prev and str(prev[k])!=str(v) for k,v in fields.items()):
+                changed+=1
+        names='、'.join('下限' if k=='minimum' else '上限' for k in fields)
+        target='可见勾选' if self.marked else '当前可见'
+        return (f'{target} {len(ids):,} 组 · 设置{names} · 覆盖已有设置 {changed:,} 组 · '+
+                ('含差异化设置，未填字段保持不变' if len(values)>1 else '未填字段保持不变'))
 
     def patch(self,edits):
+        return self.apply_cells([(n,col-5,raw) for key,col,raw in edits for n in self.members[key]])
+
+    def apply_cells(self,cells):
+        if self.busy or self.resolving:
+            return self.problem('范围或提交仍在核对，请稍后修改。')
         updates={}
         try:
-            for key,col,raw in edits:
-                change=verify_fields(self.j,raw if col==5 else '',raw if col==6 else '')
-                for n in self.members[key]:
-                    updates.setdefault(n,{}).update(change)
+            for n,side,raw in cells:
+                change=verify_fields(self.j,raw if side==0 else '',raw if side==1 else '')
+                updates.setdefault(n,{}).update(change)
+            if len(updates)>1:
+                fields='、'.join(t for k,t in zip(SIDES,('下限','上限')) if any(k in ch for ch in updates.values()))
+                overwritten=sum(any(k in self.j.edits.get(n,{}) and self.j.edits[n][k]!=v for k,v in ch.items())
+                                for n,ch in updates.items())
+                desc=(f'本次将修改当前单元格涉及的 {len(updates):,} 组{fields}，覆盖 {overwritten:,} 组已有草稿。'
+                      '\n分组编辑作用于整组可见对象，保留其他字段。仅修改草稿，继续吗？')
+                if QMessageBox.question(self,'核对批量范围',desc)!=QMessageBox.StandardButton.Yes:
+                    return False
             self.j.edit(updates,'编辑或粘贴数量')
         except ValueError as exc:
             return self.problem(exc)
-        self.invalidate()
-        m=self.table.rows
-        if m.rowCount():
-            m.dataChanged.emit(m.index(0,0),m.index(m.rowCount()-1,m.columnCount()-1))
+        self.after_quantity()
+        self.sync_single()
         return True
+
+    def after_quantity(self):
+        self.invalidate()
+        for m in (self.table.rows,self.matrix.rows):
+            m.cache.clear()
+            if m.rowCount():
+                m.dataChanged.emit(m.index(0,0),m.index(m.rowCount()-1,m.columnCount()-1))
 
     def uniform(self,side=None):
         try:
@@ -520,15 +606,25 @@ class Editor(QDialog):
             if self.filter_wait.isActive():
                 self.change_filter()
                 return self.problem('筛选范围刚刚更新，请确认行数后再设置。')
-            ids=self.marked if self.explicit else self.filtered
+            ids=self.targets()
+            if not ids or self._view or self.resolving or self.busy:
+                return self.problem('请先选定本次可修改的范围。')
+            if side and len(ids)>1:
+                if QMessageBox.question(self,'核对清除范围',self.batch_description(ids,updates)+'。确定清除这一侧？')!=QMessageBox.StandardButton.Yes:
+                    return
             self.j.edit(dict.fromkeys(ids,updates),'批量设量')
         except ValueError as exc:
             return self.problem(exc)
-        self.render()
-        self.invalidate()
+        self.after_quantity()
+        if not self.simple:
+            self.lo.clear()
+            self.hi.clear()
+        self.sync_single()
+        self.selection()
+
 
     def repair(self):
-        ids=self.marked
+        ids=self.visible_marks()
         if not ids:
             return self.problem('先勾选要修正的原表行。')
         if not any(ids<=lines for lines in self.issue_sets.values()) and self.issue_sets:
@@ -545,18 +641,32 @@ class Editor(QDialog):
         if not value or (field=='operation' and value not in ('新增','修改','启用','停用')):
             return self.problem('请填有效修正值。操作支持新增、修改、启用、停用。')
         self.j.edit(dict.fromkeys(ids,patch),'原位修正')
-        self.marked.clear()
-        self.reset_filter()
+        self.marked.difference_update(ids)
+        self.reset_range()
 
     def undo(self,ids):
         if not ids:
             return self.problem('请先勾选待撤销的行。')
-        self.j.undo(ids)
-        self.marked.clear()
-        self.reset_filter()
+        if self.drill and not self.j.source:
+            for n in ids:
+                prior,withdrawn=self.local_seed[n]
+                if prior is None:
+                    self.j.edits.pop(n,None)
+                else:
+                    self.j.edits[n]=prior
+                if withdrawn:
+                    self.j.withdrawn.add(n)
+                else:
+                    self.j.withdrawn.discard(n)
+            self.j.rev+=1
+        else:
+            self.j.undo(ids)
+        self.marked.difference_update(ids)
+        self.after_quantity()
+        self.change_filter()
 
     def undo_checked(self):
-        self.undo(set(self.marked))
+        self.undo(self.visible_marks())
 
     def undo_current(self):
         key=self.table.current()
@@ -566,18 +676,21 @@ class Editor(QDialog):
 
     def undo_all(self):
         if QMessageBox.question(self,'撤销待改量','撤销当前作业所有待改量和表内修正？正式策略不变。')==QMessageBox.StandardButton.Yes:
-            self.undo(list(self.j.rows))
+            self.j.undo(list(self.j.rows))
+            self.marked.clear()
+            self.reset_range()
 
     def remove(self):
         if self.j.source:
             return self.problem('Excel 作业需整表核对。重复行请修正或回原表整理。')
-        if not self.marked:
+        ids=self.visible_marks()
+        if not ids:
             return self.problem('请先勾选要移出的行。')
-        self.j.active.difference_update(self.marked)
+        self.j.active.difference_update(ids)
         self.j.renumber()
         self.j.rev+=1
-        self.marked.clear()
-        self.reset_filter()
+        self.marked.difference_update(ids)
+        self.reset_range()
 
     def show_outside(self):
         outside=sorted(self.j.rows.keys()-self.j.active)
@@ -597,7 +710,7 @@ class Editor(QDialog):
             self.j.active.update(marked)
             self.j.renumber()
             self.j.rev+=1
-            self.reset_filter()
+            self.reset_range()
 
 
     def bind(self):
@@ -623,7 +736,7 @@ class Editor(QDialog):
         value,ok=QInputDialog.getItem(self,'核对原策略及版本',tip+'\n选择最新正式记录为本次依据',names,0,False)
         if ok:
             self.j.rebind(n,entries,choices[names.index(value)])
-            self.reset_filter()
+            self.reset_range()
 
     def export_errors(self):
         if self.review and self.review['proposal']['notices']:
@@ -631,21 +744,34 @@ class Editor(QDialog):
         else:
             self.problem('当前没有已核对的问题清单。')
 
-    def invalidate(self):
+    def invalidate(self,*,persist=True):
         self.worker.stop()
-        self.review=None
+        self.impact_state()
         self.delay.stop()
+        if self.review and self.review['key']!=(self.j.uid,self.j.rev):
+            self.reference=self.review
+        self.review=None
         self.issues={}
         self.issue_sets={}
         self.table.rows.cache.clear()
-        self.fin.update_text('测算待更新 · 未知库存和采购成本不计为 0' if self.changes() else '设置数量后自动测算，已知金额和待核分开统计')
-        if self.view.currentIndex():
-            self.matrix.show_rows(('测算待更新',),[],lambda k:())
+        self.matrix.rows.cache.clear()
+        if persist:
+            self.autosave.changed()
+        if self.changes():
+            self.fin.update_text('正在更新 · '+('下方测算为上轮参考，不能提交' if self.last else '核对库存、价格与策略依据'))
+            if not self.resolving:
+                self.delay.start()
+        else:
+            self.last=self.reference=None
+            self.fin.update_text('设置数量后自动测算。未知库存、在途和采购成本不计为 0。')
+            if self._view:
+                self.matrix.show_rows(('尚无待改',),[],lambda k:())
+        self.delta_note()
         self.buttons()
-        if not self.resolving and self.changes():
-            self.delay.start()
 
     def recheck(self):
+        if self.busy or self.resolving:
+            return
         self.j.day=today()
         self.previous={}
         self.invalidate()
@@ -653,28 +779,27 @@ class Editor(QDialog):
         self.refresh()
 
     def buttons(self):
-        keys=self.changes()
         j=self.j
-        hidden=(len(j.rows.keys()-self.allowed-j.withdrawn) if j.kind==ADJUST and (j.reason or j.name or j.start or j.end)
-                else len(j.edits.keys()-self.allowed) if not j.source else len(j.active-self.allowed))
-        if self.submit_checked.isChecked():
-            hidden=(len(j.rows.keys()-j.withdrawn) if j.kind==ADJUST and (j.reason or j.name or j.start or j.end)
-                    else len(j.edits))-len(keys)
+        keys=self.changes()
         report=self.review
+        eligible=keys & self.marked
+        outside=len(j.pending(outside=True))
+        hidden=len(keys-set(self.filtered)) if not self._view else None
         reason=''
         count=len(keys)
-        if report:
-            count=len({pair_of(c['values']) for c in report['proposal']['changes']})
+        picked=len(eligible)
+        if report and not report['issues']:
+            actual={c['line']:pair_of(c['values']) for c in report['proposal']['changes']}
+            count=len(set(actual.values()))
+            picked=len({p for n,p in actual.items() if n in eligible})
         if self.resolving:
             reason='正在读取配置范围'
         elif j.day!=today():
             reason='原作业日期已变化，点重新测算按今天核对'
         elif not j.active:
-            reason='请选择门店和商品，或将移出的行重新纳入'
+            reason='选择门店和商品，或从「更多操作」重新纳入范围外草稿'
         elif not keys:
-            reason='请勾选要保存的待改行' if self.submit_checked.isChecked() else '请编辑数量或要调整的字段'
-        elif j.source and hidden:
-            reason='请重置筛选，完整核对导入表'
+            reason='请编辑数量或要调整的字段'
         elif j.kind in (ADD,TEMP) and not j.reason:
             reason='请填写经营原因'
         elif self.dates.currentIndex()==1 and (not j.start or not j.end):
@@ -683,16 +808,36 @@ class Editor(QDialog):
             reason='请补齐所选生效方式的日期'
         elif not report:
             reason='正在核对待改内容'
-        elif report['issues']:
-            reason=f"待修正 {len(report['issues']):,} 行 · "+next(iter(report['issues'].values()))
-        elif not count:
-            reason='与已有策略一致，无需生成版本'
         elif not j.operator:
-            reason='请在右上填写本次维护人员'
-        self.save.setEnabled(not self.busy and not reason)
-        self.save.setText(f'核对并保存 {count:,} 组变更' if report and not report['issues'] else '核对并保存')
-        self.problem(f'本次待核对 {len(keys):,} 行   ·   未纳入的待改 {hidden:,} 行，未纳入   ·   '+
-                     (reason or '可保存 · 最终范围以本次核对清单为准'))
+            reason='请在右上填写本次经办人'
+        if report and report['issues']:
+            blocked=f"待修正 {len(report['issues']):,} 行 · "+next(iter(report['issues'].values()))
+        elif not count:
+            blocked='与已有策略一致，无需生成版本'
+        else:
+            blocked=''
+        self.save.setEnabled(not self.busy and not reason and not blocked)
+        self.save_marked.setEnabled(not self.busy and not reason and not j.source and bool(picked)
+                                    and not (report and set(report['issues'])&eligible))
+        self.save.setText(f'核对并保存全部 {count:,} 组' if not self.simple else '核对并保存')
+        self.save_marked.setText(f'仅核对并保存勾选 {picked:,} 组')
+        self.save_marked.setVisible(not j.source and bool(self.marked) and not self.simple)
+        status=f'全局待核对 {len(keys):,} 行'
+        if report and not report['issues']:
+            status+=f' · 实际变更 {count:,} 组'
+        if hidden:
+            status+=f' · 含隐藏待改 {hidden:,} 行'
+        if self.marked:
+            status+=f' · 勾选待改 {len(eligible):,} 行'
+        if outside:
+            status+=f' · 范围外保留 {outside:,} 行'
+        self.problem(status+'    |    '+(reason or blocked or '未确认前不影响正式策略'))
+
+    def build_args(self,j,keys):
+        h=self.owner.host
+        return (j,keys,self.owner.repo,self.owner.stores,self.catalog,self.inventory().copy(),
+                h.loaded if h.job_day==j.day and not h.input_dirty else None,
+                h.profile,stamp(h,self.catalog,j.day),self.previous)
 
     def refresh(self):
         if self.closed or self.resolving or self.busy:
@@ -700,132 +845,187 @@ class Editor(QDialog):
         keys=tuple(sorted(self.changes()))
         if not keys:
             return self.buttons()
-        j=self.j.snapshot()
-        h=self.owner.host
-        catalog=self.catalog
-        args=(j,keys,self.owner.repo,self.owner.stores,catalog,self.inventory().copy(),
-              h.loaded if h.job_day==j.day and not h.input_dirty else None,h.profile,stamp(h,catalog,j.day),self.previous)
-        self.fin.update_text('正在后台核对数量、重叠与经营影响，可继续编辑')
-        self.worker.submit(lambda cancel:run_review(*args,cancel))
+        args=self.build_args(self.j.snapshot(),keys)
+        self.fin.update_text('正在更新 · 后台核对策略和同源模型，可继续编辑'+(' · 所示金额为上轮参考' if self.last else ''))
+        signal=self.model_progress
+        def work(cancel):
+            def advance(i,total):
+                if not cancel.is_set():
+                    signal.emit(args[0].rev,i,total)
+            return run_review(*args,cancel,progress=advance)
+        self.worker.submit(work)
+
+    def show_progress(self,rev,i,total):
+        if not self.closed and not self.review and self.j.rev==rev and not self.busy:
+            self.fin.update_text(f'正在更新 · 核对第 {i} / {total} 家门店，可继续编辑或返回管理'+
+                                 (' · 所示金额为上轮参考' if self.last else ''))
 
     def on_review(self,r,error):
         if self.closed or self.busy:
             return
         if error:
-            self.fin.update_text('本轮核对未完成，点重新测算')
+            self.impact_state('failed')
+            self.fin.update_text('计算失败 · '+('所示为上轮参考 · ' if self.last else '')+'请重新测算')
             return self.problem(error)
-        if r['key']!=(self.j.uid,self.j.rev) or r['stamp']!=stamp(self.owner.host,self.catalog,self.j.day):
-            return self.invalidate()
-        self.review=r
+        if r['key']!=(self.j.uid,self.j.rev):
+            return
+        if r['stamp']!=stamp(self.owner.host,self.catalog,self.j.day):
+            return self.invalidate(persist=False)
+        if any(t.state()==t.State.EditingState for t in (self.table,self.matrix)):
+            serial=self.worker.serial
+            QTimer.singleShot(90,self,lambda:self.on_review(r,'') if self.worker.serial==serial else None)
+            return
+        self.remember()
+        self.review=self.last=r
         self.previous=r['cache']
         self.issues=r['issues']
         self.issue_sets=r['groups']
-        key=self.issue.currentData()
+        key=self.issue.currentData() or self.issue_key
         with QSignalBlocker(self.issue):
             self.issue.clear()
             self.issue.addItem('全部行')
             for k,lines in self.issue_sets.items():
                 self.issue.addItem(f'{k} {len(lines):,}',k)
             self.issue.setCurrentIndex(max(0,self.issue.findData(key)))
-            self.issue.setVisible(bool(self.issue_sets))
-        self.fin.update_text(summary(r))
-        # Do not reset an active delegate when a late background calculation completes.
-        m=self.table.rows
-        m.cache.clear()
-        if self.table.state()!=self.table.State.EditingState:
-            if key:
-                self.render()
-            elif m.rowCount():
-                m.dataChanged.emit(m.index(0,0),m.index(m.rowCount()-1,m.columnCount()-1))
-        self.change_view(self.view.currentIndex())
-        self.buttons()
+            self.issue_key=self.issue.currentData()
+        a=r['summary']
+        state=('部分模型计算失败' if r['model_errors'] else '配置待修正' if self.issues else
+               '缺同源模型 · 仅理论测算' if not a['increase_known'] else '部分待核' if a['waiting'] else '结果有效')
+        self.impact_state('failed' if r['model_errors'] or self.issues else 'ready' if state=='结果有效' else 'partial')
+        self.fin.update_text(state+'  |  '+summary(r))
+        self.change_filter(restore=True,save=False)
 
-    def confirm(self):
-        if self.busy or not self.review or not self.save.isEnabled():
+    def freeze_marked(self,snapshot,keys):
+        args=self.build_args(snapshot,keys)
+        def work(progress,cancel):
+            return run_review(*args,cancel)
+        return run(self,work,(),'核对勾选范围 · 按同店完整模型重算')
+
+    def commit_frozen(self,snapshot,frozen,inventory,loaded,profile,progress,cancel):
+        # Fingerprint again before starting the writer, including in-place edits between previews.
+        if input_signatures(frozen['stores'],inventory,loaded,profile,cancel)!=frozen['inputs']:
+            raise ValueError('库存、销量或测算依据已变化，请重新核对。')
+        return commit(snapshot,frozen,self.owner.repo,self.owner.manager.cache,self.owner.stores,
+                      snapshot.operator,progress,cancel)
+
+    def confirm(self,marked=False):
+        if self.busy or not self.review or not (self.save_marked if marked else self.save).isEnabled():
             return
         if self.filter_wait.isActive():
-            return self.change_filter()
-        frozen=self.review
-        snapshot=self.j.snapshot()
-        snapshot.only_marked=self.submit_checked.isChecked()
-        snapshot.query=self.search.text()
-        snapshot.drill=self.drill
-        snapshot.marks=tuple(self.marked)
-        if tuple(sorted(self.changes()))!=frozen['keys'] or stamp(self.owner.host,self.catalog,self.j.day)!=frozen['stamp']:
+            self.change_filter()
+        full=self.review
+        pending=self.changes()
+        keys=tuple(sorted(pending & self.marked if marked else pending))
+        if not keys or tuple(sorted(pending))!=full['keys'] or stamp(self.owner.host,self.catalog,self.j.day)!=full['stamp']:
             return self.invalidate()
+        if not self.autosave.drain():
+            return
         self.busy=True
         self.save.setEnabled(False)
+        self.save_marked.setEnabled(False)
         done=False
+        message=''
         try:
+            snapshot=self.capture()
+            frozen=self.freeze_marked(snapshot,keys) if keys!=full['keys'] else dict(full)
+            if (self.review is not full or snapshot.rev!=self.j.rev or frozen['keys']!=keys or
+                    frozen['stamp']!=stamp(self.owner.host,self.catalog,self.j.day)):
+                raise ValueError('作业或输入依据已变化，请重新核对。')
+            if frozen['issues'] or not frozen['proposal']['changes']:
+                raise ValueError(next(iter(frozen['issues'].values()),'所选范围未发生实际变化。'))
+            remain=len(pending)-len(keys)+len(snapshot.pending(outside=True))
+            frozen['scope_note']=('仅保存勾选' if marked else '全部配置范围')+f' · 核对 {len(keys):,} 行 · 另保留 {remain:,} 行草稿'
             d=Confirmation(self,snapshot,frozen)
-            if not d.exec():
-                return
-            if (self.review is not frozen or self.j.rev!=snapshot.rev or
+            try:
+                if not d.exec():
+                    return
+            finally:
+                d.deleteLater()
+            if (self.review is not full or self.j.rev!=snapshot.rev or self.j.operator!=snapshot.operator or
                 stamp(self.owner.host,self.catalog,self.j.day)!=frozen['stamp']):
                 raise ValueError('核对依据已变化，请重新核对。')
-            saved,kept=run(self,commit,(snapshot,frozen,self.owner.repo,self.owner.manager.cache,
-                  self.owner.stores,snapshot.operator),'保存商品经营策略',cancellable=False)
+            h=self.owner.host
+            saved,kept=run(self,self.commit_frozen,(snapshot,frozen,self.inventory().copy(),
+                    h.loaded if not h.input_dirty and h.job_day==snapshot.day else None,h.profile),
+                    '保存商品经营策略',cancellable=False)
             counts=Counter(p['action'] for p in saved)
             self.owner.operator=snapshot.operator
             self.owner.receipt='已保存 '+str(len(saved))+' 条 · '+'  '.join(f'{k} {v}' for k,v in counts.items())
             if kept:
-                self.owner.receipt+=' · 其余待改已保留，可恢复草稿'
+                self.owner.receipt+=f' · 另保留 {remain:,} 行，点「未完成作业」继续'
             self.owner.receipt+=' · 回执 '+frozen['token'][:10]
             self.owner.host.__dict__.pop('_product_holding_scope_cache',None)
-            self.owner.host.daily_desk.schedule()
             done=True
             self.accept()
+            self.owner.host.daily_desk.schedule()
         except Exception as exc:
+            message='保存未确认，请核对当前记录。'+str(exc)
             self.busy=False
-            self.invalidate()
-            self.problem('保存未确认，请核对当前记录。'+str(exc))
+            self.previous={}
+            self.invalidate(persist=False)
+            self.problem(message)
         finally:
             if self.busy and not done:
                 self.busy=False
                 self.buttons()
                 if self.review is None:
-                    self.invalidate()
+                    self.invalidate(persist=False)
 
-    def store(self):
-        if self.resolving or self.busy:
-            return self.problem('当前范围正在核对，请稍后保存草稿。')
-        try:
-            if self.filter_wait.isActive():
-                self.change_filter()
-            self.j.only_marked=self.submit_checked.isChecked()
-            self.j.query=self.search.text()
-            self.j.drill=self.drill
-            self.j.marks=tuple(self.marked)
-            self.j.disk=run(self,save_job,(self.owner.repo,self.j.snapshot()),'保存本次草稿')
-            self.persisted=self.j.rev
-            self.problem('草稿已保存 · '+self.j.uid[:8]+' · 不参与补货')
-            return True
-        except Exception as e:
-            return self.problem(e)
+    def ensure_written(self):
+        if self.resolving or self.busy or self.autosave.draining:
+            return self.problem('正在核对，请稍后返回。')
+        focus=QApplication.focusWidget()
+        if focus and self.isAncestorOf(focus):
+            focus.clearFocus()
+        if self.filter_wait.isActive():
+            self.change_filter()
+        self.autosave.changed()
+        return self.autosave.drain()
 
     def back(self):
-        if self.store():
-            self.done(QDialog.DialogCode.Rejected)
+        self.reject()
 
     def discard(self):
-        if self.busy:
+        if self.busy or self.autosave.draining:
             return
         if QMessageBox.question(self,'放弃配置作业','放弃这次作业及已存草稿？正式策略不变。')==QMessageBox.StandardButton.Yes:
             try:
+                self.autosave.drain(flush=False)
                 abandon(self.owner.repo,self.j)
                 self.done(QDialog.DialogCode.Rejected)
-            except ValueError as exc:
-                self.problem(exc)
+            except Exception as exc:
+                self.problem(str(exc))
 
     def reject(self):
-        if self.busy:
+        if self.closed:
             return
-        if self.persisted!=self.j.rev and (self.j.rows or self.j.reason or self.j.source or self.j.stores or self.j.skus):
-            return self.back()
-        super().reject()
+        if self.ensure_written():
+            # Short, in-session hand-off only. The reader compares the full model inputs,
+            # store versions, constraints, catalog and edits before it reuses each store.
+            if self.previous and self.review and self.review['inputs'] and len(self.review['details'])<=25000:
+                owner=self.owner
+                key=self.j.uid,self.j.disk
+                owner.last_trial=(*key,self.previous)
+                def expire():
+                    if owner.last_trial and owner.last_trial[:2]==key:
+                        owner.last_trial=None
+                QTimer.singleShot(120000,owner,expire)
+            self.done(QDialog.DialogCode.Rejected)
+        elif self.autosave.failed:
+            if QMessageBox.question(self,'自动保存未完成',self.autosave.failed+
+                '\n请留在本页继续核对，或明确放弃本窗口尚未保存的修改并退出。已存草稿不删除。确定放弃未保存的修改？',
+                QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)==QMessageBox.StandardButton.Yes:
+                self.done(QDialog.DialogCode.Rejected)
+
+    def quitting(self):
+        if not self.closed and not self.busy:
+            self.worker.stop()
+            self.ensure_written()
 
     def done(self,result):
         self.closed=True
-        for work in (self.delay,self.worker,self.filter_wait,self.resolver):
+        for work in (self.delay,self.worker,self.filter_wait,self.resolver,self.hint_wait):
             work.stop()
+        self.autosave.close()
         super().done(result)

@@ -341,7 +341,7 @@ def prepare_data(repo, cache, day, requests, stores, progress, cancel, *, contex
     return (*baseline,catalog,preview_counts(proposal,catalog,context,cancel))
 
 
-def save_checked(repo,cache,proposal,stores,products,signatures,operator,source,progress,cancel, *, finalize=None):
+def save_checked(repo,cache,proposal,stores,products,signatures,operator,source,progress,cancel, *, finalize=None, preflight=None):
     from app_defaults import WAREHOUSES
     from catalog_write_lock import acquire
     with ExitStack() as stack:
@@ -350,7 +350,8 @@ def save_checked(repo,cache,proposal,stores,products,signatures,operator,source,
                 stack.enter_context(acquire(cache.repository.folder,warehouse,cancel))
             if cache.signatures() != signatures:
                 raise Conflict('仓商品资料在预览后已变化，请重新核对。')
-        return repo.save(proposal,stores,products,operator,source,progress,cancel,finalize=finalize)
+        checks={'preflight':preflight} if preflight is not None else {}
+        return repo.save(proposal,stores,products,operator,source,progress,cancel,finalize=finalize,**checks)
 
 
 class StrategyServices(QWidget):

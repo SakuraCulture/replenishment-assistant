@@ -20,11 +20,13 @@ from version_info import diagnostic
 from warehouse_catalog import revision
 
 
-def stores(win, total=3):
+def stores(win, total=3, *, prefixes=()):
     from aoxiang_directory import atomic_json, directory_version
     from store_profiles import Repository, prepare
     rows = [{'code':code,'name':name,'source_rows':[i]} for i,(code,name) in enumerate(
         [('QA01','义堂店（验收）'),('QA02','琅琊古城店（验收）'),('QA03','五莲店（验收）')]+[(f'QA{i:02d}',f'第{i}店（验收）') for i in range(4,total+1)],2)]
+    for row,prefix in zip(rows,prefixes):
+        row['name']=prefix+row['name']
     target = win.work_repository.path.parent/'aoxiang/store-directory.json'
     atomic_json(target,{'schema':1,'items':rows,'version':directory_version(rows)})
     repo = Repository(win.work_repository.path)
@@ -131,6 +133,16 @@ def start_smoke(app, win, args):
         day = win.job_day
         try:
             app.setQuitOnLastWindowClosed(False)
+            if mode in ('cycle','pilot'):
+                from strategy_cycle_smoke import start
+                start(win,repo,day,root,modal,check,wait,shot,report,mode)
+                report['passed']=True
+                return
+            if mode in ('boundary','reopen','crash','recovery','guardrails','switch'):
+                from strategy_cycle_smoke import boundaries
+                boundaries(win,repo,day,root,modal,check,wait,shot,report,mode)
+                report['passed']=True
+                return
             stores(win,180 if mode.startswith("scale") else 3)
             win.showMaximized()
             report['dpi'] = win.devicePixelRatioF()

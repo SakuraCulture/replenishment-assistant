@@ -179,8 +179,9 @@ def start_smoke(app, win, args):
                             d.reason.setText('验收临时收紧')
                             d.start.setText(day)
                             d.end.setText((date.fromisoformat(day)+timedelta(days=2)).isoformat())
-                        d.hi.setText(str(hi))
-                        d.apply.click()
+                        d.hi.setFocus()
+                        d.hi.selectAll()
+                        QTest.keyClicks(d.hi,str(hi))
                     wait(lambda:d.review is not None,'预览完成')
                     shot(name,d)
                     if kind==TEMP:

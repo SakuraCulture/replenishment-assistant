@@ -46,15 +46,22 @@ def exercise_v2(win,m,repo,day,root,modal,check,wait,shot,report,abc,mode):
         wait(lambda:not d.resolving,'商品确认完成')
         check(len(d.j.active)==len(shops)*len(skus),f'带入 {len(shops)} 店 × {len(skus)} 款')
     def fill(d,qty='',hi=''):
-        d.lo.setText(str(qty))
-        d.hi.setText(str(hi))
-        d.apply.click()
+        if d.simple:
+            for control,value in ((d.lo,qty),(d.hi,hi)):
+                if value!='':
+                    control.setFocus()
+                    control.selectAll()
+                    QTest.keyClicks(control,str(value))
+        else:
+            d.lo.setText(str(qty))
+            d.hi.setText(str(hi))
+            d.apply.click()
     def updated(d,timeout=35):
-        wait(lambda:d.review is not None or '未完成' in d.fin.text(),'测算完成',timeout)
+        wait(lambda:d.review is not None or '计算失败' in d.fin.original and '部分' not in d.fin.original,'测算完成',timeout)
         if not d.review:
             raise AssertionError(d.note.text())
         return d.review
-    def save(d,name='',page=0,timeout=35):
+    def save(d,name='',page=0,timeout=35,*,selected=False):
         r=updated(d,timeout)
         check(d.save.isEnabled(),d.note.text())
         if name:
@@ -70,7 +77,7 @@ def exercise_v2(win,m,repo,day,root,modal,check,wait,shot,report,abc,mode):
             if name:
                 shot(name+'-确认',x)
             x.save.click()
-        modal(d.save.click,'productStrategyPreview',confirm)
+        modal(d.save_marked.click if selected else d.save.click,'productStrategyPreview',confirm)
         if not d.closed:
             raise AssertionError(d.note.text())
         return r
@@ -127,9 +134,8 @@ def exercise_v2(win,m,repo,day,root,modal,check,wait,shot,report,abc,mode):
         d.reason.setText('两行只存一行')
         fill(d,8)
         tick(d.table,1)
-        d.submit_checked.click()
-        check(len(updated(d)['proposal']['changes'])==1 and len(d.j.edits)==2,'B06 只存勾选行，另一行保留')
-        save(d,'04-两行只存勾选的一行')
+        check(len(updated(d)['proposal']['changes'])==2 and d.save_marked.isEnabled(),'B06 全部两组或仅保存勾选一组')
+        save(d,'04-两行只存勾选的一行',selected=True)
     start(ADD,subset)
     check(len({(s,'000012'),(s,'000013')}&m.ledger.keys())==1,'已写入一行')
     from strategy_job import abandon
@@ -167,13 +173,13 @@ def exercise_v2(win,m,repo,day,root,modal,check,wait,shot,report,abc,mode):
               and r['proposal']['changes'][0]['values']['minimum']==30,'B01 恢复草稿后期限与数量30、原因一致')
         save(d,'06-恢复临时调整',4)
     def reopen_handler(x):
-        from PySide6.QtWidgets import QComboBox
-        combo=x.findChild(QComboBox)
-        combo.setCurrentIndex(next(i for i in range(combo.count()) if token[:8] in combo.itemText(i)))
-        x.accept()
+        model=x.table.rows
+        i=next(i for i,k in enumerate(model.identities) if token[:8] in model.values(k)[0])
+        x.table.setCurrentIndex(model.index(i,0))
+        x.resume.click()
     def restore_job(handler):
         def pick():
-            modal(m.reopen.click,'恢复草稿',reopen_handler)
+            modal(m.reopen.click,'strategyResume',reopen_handler)
         modal(pick,'strategyConfiguration',handler)
         wait(lambda:m.ready,'恢复作业完成')
     restore_job(restore)
@@ -208,7 +214,11 @@ def exercise_v2(win,m,repo,day,root,modal,check,wait,shot,report,abc,mode):
         def cell(mode,key,v):
             d.scale.setCurrentIndex(mode)
             model=d.table.rows
-            assert model.setData(model.index(model.identities.index(key),6),str(v),Qt.ItemDataRole.EditRole)
+            action=lambda:model.setData(model.index(model.identities.index(key),6),str(v),Qt.ItemDataRole.EditRole)
+            if mode in (1,2):
+                modal(action,'核对批量范围',lambda x:x.button(QMessageBox.StandardButton.Yes).click())
+            else:
+                assert action()
         cell(1,keys[0],3)
         shot('12-按商品调整',d)
         cell(2,'QA02',1)
@@ -229,7 +239,7 @@ def exercise_v2(win,m,repo,day,root,modal,check,wait,shot,report,abc,mode):
         check(len(d.j.edits)==6 and len(d.j.active)==4,'B02 缩至两店，四组在内两组在外')
         d.search.setText('QA02')
         wait(lambda:len(d.allowed)==2,'筛选到门店二')
-        check(len(updated(d)['proposal']['changes'])==2,'B06 筛选外不参加本次保存')
+        check(len(updated(d)['proposal']['changes'])==4,'B06 普通筛选只见两组，全部保存仍含四组')
         d.reset_view.click()
         for i in (1,2,3,0):
             d.view.setCurrentIndex(i)
@@ -250,7 +260,7 @@ def exercise_v2(win,m,repo,day,root,modal,check,wait,shot,report,abc,mode):
     def discard(d):
         choose(d,[s],['000007'])
         fill(d,3)
-        d.store()
+        wait(lambda:d.j.disk and d.autosave.written==d.autosave.generation,'自动留稿成功')
         check(len(drafts(repo))==before+1,'E10 两个独立作业同时保留')
         modal(d.discard,'放弃配置作业',lambda x:x.button(QMessageBox.StandardButton.Yes).click())
     start(ADD,discard)
@@ -468,7 +478,8 @@ def scale_case(win,m,repo,day,root,modal,check,wait,shot,report,start,choose,fil
         t=clock()
         d.table.setCurrentIndex(d.table.rows.index(0,6))
         items=list(d.table.rows.identities)
-        d.table.paste('\n'.join(f'{2+j%11}\t{40+j%7}' for j in range(500)))
+        paste=lambda:d.table.paste('\n'.join(f'{2+j%11}\t{40+j%7}' for j in range(500)))
+        modal(paste,'核对批量范围',lambda x:x.button(QMessageBox.StandardButton.Yes).click())
         for s in shops:
             for j,k in enumerate(items):
                 expected[s,k]=2+j%11,40+j%7
@@ -478,7 +489,7 @@ def scale_case(win,m,repo,day,root,modal,check,wait,shot,report,start,choose,fil
         log('按门店',t)
         for i,s in enumerate(shops):
             if i%5==1:
-                edit(s,6,1+i%4)
+                modal(lambda:edit(s,6,1+i%4),'核对批量范围',lambda x:x.button(QMessageBox.StandardButton.Yes).click())
                 for k in skus:
                     expected[s,k]=(1+i%4,expected[s,k][1])
         t=clock()

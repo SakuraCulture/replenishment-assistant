@@ -3,6 +3,9 @@ from collections import defaultdict, Counter
 from copy import deepcopy
 from decimal import Decimal, ROUND_HALF_UP
 from uuid import uuid4
+from hashlib import sha256
+import pickle
+from time import monotonic, sleep
 
 from product_stock_limits import stock_position
 from product_strategy_batch import warehouse_evidence
@@ -29,6 +32,38 @@ def stamp(host,catalog,day):
     jobs=getattr(host,'results',{}) or {}
     return (MODEL_VERSION,day,host.job_day,id(host.loaded),id(host.profile),id(catalog),bool(host.input_dirty),
             tuple(sorted((s,id(r),id(r.get('rows')),(r.get('task') or {}).get('finished')) for s,r in jobs.items() if isinstance(r,dict))))
+
+
+def input_signatures(shops,inventory,loaded,profile,cancel=None):
+    """Fingerprint only; never deserialize. Run off the UI thread, including the final check."""
+    if not inventory:
+        return {}
+    wanted=set(shops)&inventory.keys()
+    if not wanted:
+        return {}
+    raw=defaultdict(list)
+    common=sha256()
+    if loaded:
+        for field in ('config','hashes','blocked','supply_route','import_audit','catalogs'):
+            common.update(pickle.dumps(loaded.get(field),protocol=5))
+        common.update(pickle.dumps(profile,protocol=5))
+        for source in loaded.get('normalized',()):
+            if source[0].get('B') in wanted:
+                raw[source[0]['B']].append(source)
+    signatures={}
+    for s in sorted(wanted):
+        checkpoint(cancel)
+        result=inventory[s]
+        h=common.copy()
+        h.update(pickle.dumps(raw[s],protocol=5))
+        for k in ('version','effective_settings','import_audit','product_holding_identity','new_products','preissue'):
+            h.update(pickle.dumps(result.get(k),protocol=5))
+        for r in result.get('rows',()):
+            # Raw observations may lack an executable order row. Fingerprinting
+            # them must neither require a model result nor synthesize quantity 0.
+            h.update(pickle.dumps(r,protocol=5))
+        signatures[s]=h.hexdigest()
+    return signatures
 
 
 def evidence(result,store,skus,catalog,day,cancel):
@@ -125,7 +160,7 @@ def simulate(loaded,profile,result,store,existing,changes,day,cancel):
         values={}
         for r in rows:
             sku=r['E']
-            if (sku in values or r.get('_signing_block') or r.get('_meta',{}).get('blocking')
+            if (sku in values or not r.get('_source') or r.get('_signing_block') or r.get('_meta',{}).get('blocking')
                 or not numeric(order_quantity(r))):
                 values[sku]=None
             else:
@@ -142,7 +177,15 @@ def simulate(loaded,profile,result,store,existing,changes,day,cancel):
         if bound:
             job['product_holding']=bound
         # Input objects and frozen run settings stay untouched. Model writes only to private copies.
-        r=calculate_store(loaded,store,job,profile,cancel=cancel)
+        last=monotonic()
+        def cooperate(_):
+            nonlocal last
+            if monotonic()-last>=.035:
+                # Yield the interpreter between model steps, including to the GUI and draft writer.
+                checkpoint(cancel)
+                sleep(.001)
+                last=monotonic()
+        r=calculate_store(loaded,store,job,profile,cancel=cancel,progress=cooperate)
         answers.append(mapping(r['rows']))
     old,new=answers
     if not actual.keys()==old.keys()==new.keys():
@@ -171,7 +214,7 @@ def rollup(details,axis):
     return {k:total(v) for k,v in buckets.items()}
 
 
-def run_review(job,keys,repo,stores,catalog,inventory,loaded,profile,context,cache,cancel):
+def run_review(job,keys,repo,stores,catalog,inventory,loaded,profile,context,cache,cancel,progress=None):
     proposal,products,current=examine(job,keys,repo,catalog,stores,cancel)
     groups=defaultdict(set)
     problems={}
@@ -187,14 +230,21 @@ def run_review(job,keys,repo,stores,catalog,inventory,loaded,profile,context,cac
     details={}
     model_errors={}
     reuse={}
+    store_versions={}
+    signatures=input_signatures(pairs,inventory,loaded,profile,cancel)
     models_possible=loaded and not proposal['notices']
-    for store,entries in pairs.items():
+    for i_store,(store,entries) in enumerate(pairs.items(),1):
         checkpoint(cancel)
+        if progress is not None and (i_store==1 or i_store%3==0 or i_store==len(pairs)):
+            progress(i_store,len(pairs))
         result=inventory.get(store)
         cached=cache.get(store)
         original=repo.list([store]) if models_possible and result and changes[store] else None
         signature=rules.pair_version(original or ()) if original is not None else None
-        if cached and cached[0]==context and cached[1]==changes[store] and cached[2]==entries and cached[4]==signature:
+        if signature is not None:
+            store_versions[store]=signature
+        source_key=(context,signatures.get(store))
+        if cached and cached[0]==source_key and cached[1]==changes[store] and cached[2]==entries and cached[4]==signature:
             details.update(cached[3])
             reuse[store]=cached
             continue
@@ -209,6 +259,8 @@ def run_review(job,keys,repo,stores,catalog,inventory,loaded,profile,context,cac
                     raise
                 except Exception as exc:
                     model_errors[store]=str(exc)[:140]
+            else:
+                raise ValueError('核对过程中原策略发生变化，请重新测算。')
         affected={k for k,v in comparison.items() if v[0]!=v[1]}-entries.keys()
         stock=evidence(result,store,set(entries)|affected,catalog,job.day,cancel)
         modified={r['values']['sku'] for r in changes[store]}
@@ -227,7 +279,7 @@ def run_review(job,keys,repo,stores,catalog,inventory,loaded,profile,context,cac
             block[store,sku]=row
         details.update(block)
         if store not in model_errors:
-            reuse[store]=(context,changes[store],entries,block,signature)
+            reuse[store]=(source_key,changes[store],entries,block,signature)
     checkpoint(cancel)
     must_check=any(r.get('enabled') is not False or not r.get('id') or
                    any(k in r for k in ('minimum','maximum','name','reason','start','end'))
@@ -236,4 +288,4 @@ def run_review(job,keys,repo,stores,catalog,inventory,loaded,profile,context,cac
                 products=products,signatures=catalog.signatures if must_check and catalog else None,
                 issues=problems,groups=dict(groups),current=current,details=details,
                 stores=rollup(details,0),skus=rollup(details,1),summary=total(details.values()),
-                cache=reuse,model_errors=model_errors)
+                cache=reuse,model_errors=model_errors,store_versions=store_versions,inputs=signatures)

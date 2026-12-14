@@ -439,7 +439,7 @@ class Repository:
     def preview(self, requests, stores, products, day=None):
         return prepare(self.list(requests=requests), requests, stores, products, day or today())
 
-    def save(self, proposal, stores, products, operator, source=None, progress=lambda _: None, cancel=None, *, finalize=None):
+    def save(self, proposal, stores, products, operator, source=None, progress=lambda _: None, cancel=None, *, finalize=None, preflight=None):
         operator = text(operator)
         if not operator or len(operator) > 60:
             raise ValueError('请填写维护人员（1～60 字）')
@@ -449,6 +449,8 @@ class Repository:
             return []
         stamp = now()
         with transaction(self.path, cancel, operation='product_holding.save', progress=progress) as db:
+            if preflight is not None:
+                preflight(db)
             latest = prepare(read(db, requests=proposal['requests']), proposal['requests'], stores, products, proposal['day'], cancel=cancel)
             if latest != proposal:
                 raise Conflict('策略或重叠范围在预览后已变化，请重新核对')

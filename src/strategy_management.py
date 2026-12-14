@@ -5,7 +5,7 @@ from functools import partial
 
 from PySide6.QtCore import Qt,QDate,QSignalBlocker
 from PySide6.QtWidgets import (QVBoxLayout,QDialog,QDateEdit,QFileDialog,QWidget,QInputDialog,
-                                QSplitter,QTextBrowser,QButtonGroup,QHBoxLayout)
+                                QSplitter,QTextBrowser,QButtonGroup,QHBoxLayout,QMessageBox)
 from business_ui import run
 from daily_desk import row,Brief,menu_button
 from configuration_ui import fit_dialog
@@ -17,7 +17,7 @@ from replenishment_plans import Repository
 from runtime_support import checkpoint
 from work_repository import today,read_connection,loads
 from strategy_job import (ACTIONS,ADD,TEMP,RESUME,STOP,Job,describe,sheet_job,load_job,drafts,
-                          pair_of,ARCHIVE,unpack)
+                          pair_of,ARCHIVE,unpack,abandon)
 from product_strategy_batch import Scope
 from strategy_analysis import evidence,analyze
 from strategy_configure import Editor,when
@@ -115,7 +115,7 @@ class Management(StrategyServices):
             ('导出当前范围',lambda:self.perform(lambda:self.export('filtered',self.visible_policies()))),
             ('导出全部策略',lambda:self.perform(self.export_all)),
             ('当前有效库存上下限',lambda:self.perform(lambda:self.export('effective',self.effective_export())))])
-        self.reopen=button('恢复草稿',lambda:self.perform(self.restore))
+        self.reopen=button('未完成作业',lambda:self.perform(self.restore))
         layout.addLayout(row(*tabs,None,label('业务日期'),self.date,self.reopen,self.export_btn))
         self.metrics=label('正在读取本地策略','consoleHeading')
         layout.addWidget(self.metrics)
@@ -192,7 +192,7 @@ class Management(StrategyServices):
         self.ready=True
         self.toolbar.setEnabled(True)
         self.history_bar.setEnabled(True)
-        self.reopen.setText(f'恢复草稿 ({len(drafts(self.repo))})')
+        self.reopen.setText(f'未完成作业 ({len(drafts(self.repo))})')
         self.render()
 
     def preselect(self,shops):
@@ -422,16 +422,52 @@ class Management(StrategyServices):
             self.ticked.clear()
             self.reload()
         else:
-            self.reopen.setText(f'恢复草稿 ({len(drafts(self.repo))})')
+            self.reopen.setText(f'未完成作业 ({len(drafts(self.repo))})')
 
     def restore(self):
-        jobs=drafts(self.repo)
+        jobs=drafts(self.repo,versions=True)
         if not jobs:
-            return self.message('还没有保存过草稿。点业务动作开始新作业。')
-        names=[f'{t}  {s}' for _,s,t in jobs]
-        val,ok=QInputDialog.getItem(self,'恢复草稿','选择要继续的作业',names,0,False)
-        if ok:
-            self.open_job(load_job(self.repo,jobs[names.index(val)][0]))
+            return self.message('暂无未完成配置。选择业务动作开始新作业。')
+        d=QDialog(self)
+        d.setObjectName('strategyResume')
+        d.setWindowTitle('未完成配置作业')
+        body=QVBoxLayout(d)
+        body.addWidget(label('继续配置','consoleHeading'))
+        body.addWidget(label('仅恢复最后成功保存的草稿。异常退出前尚未写入的输入可能丢失。草稿不影响日常补货。'))
+        table=d.table=Table(d)
+        body.addWidget(table,1)
+        table.show_rows(('作业及范围','最后保存','草稿版本'),range(len(jobs)),
+                        lambda i:jobs[i][1:])
+        table.setCurrentIndex(table.rows.index(0,0))
+        table.doubleClicked.connect(lambda *_:d.accept())
+        d.resume=button('继续配置',d.accept,True)
+        d.drop=button('放弃选中草稿',lambda:d.done(2))
+        body.addLayout(row(d.drop,None,button('返回',d.reject),d.resume))
+        fit_dialog(d,1070,430)
+        table.horizontalHeader().setStretchLastSection(False)
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QHeaderView
+        def widths():
+            table.horizontalHeader().setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch)
+            table.setColumnWidth(1,240)
+            table.setColumnWidth(2,100)
+        QTimer.singleShot(0,d,widths)
+        result=d.exec()
+        i=table.current()
+        d.deleteLater()
+        if not result or i is None:
+            return
+        uid,description,_,version=jobs[i]
+        if result==2:
+            if QMessageBox.question(self,'放弃配置作业',description+'\n仅移除此作业的未提交内容，正式策略不变。确认放弃？',
+                    QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)==QMessageBox.StandardButton.Yes:
+                abandon(self.repo,Job('',uid=uid,disk=version))
+                self.reopen.setText(f'未完成作业 ({len(drafts(self.repo))})')
+                self.message('已放弃选中的草稿，其他作业与正式策略不变。')
+            return
+        def read(progress,cancel):
+            return load_job(self.repo,uid)
+        self.open_job(run(self,read,(),'恢复原配置与核对依据'))
 
     def import_xls(self):
         path,_=QFileDialog.getOpenFileName(self,'批量导入商品经营策略','','Excel (*.xlsx)')
