@@ -92,16 +92,51 @@ def fmt_probability(value):
     return f'{value:.0%}' if value is not None else '未设置'
 
 
+def delivery_status(record):
+    """Local contact completeness only. Platform binding is checked at order preview."""
+    from jst_auto_order_template import CONTACT, MAX_CELL, cell_length, validate_phone
+
+    if record is None:
+        return '待补齐（未填写）'
+    if not isinstance(record, dict) or not isinstance(record.get('values'), dict) or not record.get('version'):
+        return '待核（记录异常）'
+    values = record['values']
+    missing = []
+    for key, (_, title) in CONTACT.items():
+        value = values.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            missing.append(title)
+        elif not isinstance(value, str) or cell_length(value) > MAX_CELL:
+            return f'待核（{title}）'
+    if missing:
+        fields = '、'.join(missing) if len(missing) <= 2 else f'{len(missing)} 项'
+        return f'待补齐（缺{fields}）'
+    try:
+        validate_phone(values)
+    except ValueError:
+        return '待核（手机须为11位数字）'
+    return '已完善'
+
+
 def store_context(path, code):
     with closing(wr.read_connection(path)) as db:
         db.execute('BEGIN')
         registered = admission.snapshot(path, code, db=db)['record']
-        try:
-            names = payment_shop_names.records(db, store=code)
-            shop_error = ''
-        except ValueError as exc:
-            names, shop_error = {}, str(exc)
-        shipping = {wh: jst_auto_order_store.profile(db, code, wh) for wh in payment_shop_names.WAREHOUSES}
+        # Keep an unreadable local record from obscuring the other warehouse.
+        names, shop_errors, shipping = {}, {}, {}
+        for wh in payment_shop_names.WAREHOUSES:
+            try:
+                records = payment_shop_names.records(db, store=code, warehouse=wh)
+                shop = records.get(payment_shop_names.key(code, wh))
+                names[wh] = shop['name'].strip() if shop else ''
+                if shop and not shop['version']:
+                    shop_errors[wh] = '店铺名称版本待核'
+            except ValueError:
+                shop_errors[wh] = '店铺名称记录异常，请核对'
+            try:
+                shipping[wh] = jst_auto_order_store.profile(db, code, wh)
+            except ValueError:
+                shipping[wh] = {}  # Invalid record, distinct from an absent profile (None).
     day = admission.today()
     qualifications = registered.get('qualification', {})
     refusals = registered.get('refusals', {})
@@ -109,9 +144,8 @@ def store_context(path, code):
         'qualification': qualifications,
         'qualification_state': admission_overview.qualification_state(qualifications, day),
         'refusals': sum(admission_overview.refusal_state(value, day) == '拒收中' for value in refusals.values()),
-        'names': {wh: names.get(payment_shop_names.key(code, wh), {}).get('name')
-                  for wh in payment_shop_names.WAREHOUSES},
-        'shop_error': shop_error,
+        'names': names,
+        'shop_errors': shop_errors,
         'shipping': shipping,
     }
 

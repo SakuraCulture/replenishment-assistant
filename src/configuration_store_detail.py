@@ -4,15 +4,48 @@ from PySide6.QtWidgets import QDialog, QHBoxLayout, QMessageBox, QVBoxLayout, QW
 
 from business_ui import grid
 from configuration_actions import configuration_history, full_strategy, parameter_files
-from configuration_data import budget, cycle, effective, preset_caption, shown, source, strategy_summary
+from configuration_data import budget, cycle, delivery_status, effective, preset_caption, shown, source, strategy_summary
 from configuration_history_ui import EventPage
-from configuration_ui import Tabs, fit_dialog, heading
+from configuration_ui import Tabs, fit_dialog, heading, panel
+from console_layout import ResponsiveGrid
 from daily_desk import menu_button
 from parameter_maintenance import mapping_snapshot
 from store_profile_dialogs import as_text, history, origin_caption
 from store_profiles import FIELDS, TARGETS, missing, target_origins
 from store_profile_query import schedule_label
 from ui_controls import button, label
+
+
+class DeliverySummary(ResponsiveGrid):
+    """Keep saved data status independent of the three maintenance actions."""
+    warehouses = ('河北仓', '山东仓')
+
+    def __init__(self):
+        states = {}
+        cards = []
+        for warehouse in self.warehouses:
+            card, layout = panel((12, 7, 12, 7))
+            row = QHBoxLayout()
+            row.addWidget(label(warehouse, 'consoleRowTitle'))
+            row.addSpacing(10)
+            for field in ('配送资料', '店铺名称'):
+                row.addWidget(label(field, 'muted'))
+                state = label('')
+                state.setAccessibleName(warehouse + field)
+                states[warehouse, field] = state
+                row.addWidget(state)
+                row.addStretch()
+            layout.addLayout(row)
+            cards.append(card)
+        super().__init__(cards, 2, 410)
+        self.states = states
+
+    def display(self, warehouse, delivery, shop):
+        for field, text in (('配送资料', delivery), ('店铺名称', shop)):
+            state = self.states[warehouse, field]
+            state.setText(text)
+            color = '#176C63' if text == '已完善' else '#875811'
+            state.setStyleSheet(f'color:{color};font-weight:600;')
 
 
 class StoreDetail(QDialog):
@@ -48,7 +81,7 @@ class StoreDetail(QDialog):
         self.profile = self.page.snapshot['profiles'][self.code]
         self.identity.setText(' · '.join((self.code, shown(self.profile['store_type']),
                                          shown(self.profile['status']),
-                                         '待完善' if missing(self.profile) else '档案完整')))
+                                         '经营档案待完善' if missing(self.profile) else '经营档案完整')))
         for view in self.tabs.views.values():
             if isinstance(view, DetailSection):
                 view.refresh()
@@ -120,6 +153,9 @@ class DetailSection(QWidget):
         }
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        if kind == 'delivery':
+            self.summary = DeliverySummary()
+            layout.addWidget(self.summary)
         headers, widths = (('资料项', '当前模板参考', '门店实际目标或档案记录', '来源与状态'),
                            (190, 145, 255, 260)) if kind == 'business' else (
                                ('资料项', '当前记录', '来源'), (240, 360, 235))
@@ -139,7 +175,7 @@ class DetailSection(QWidget):
         for title, action in actions[kind]:
             leaves = title in ('查看补货计划库', '维护商品经营策略', '定位补货策略中心')
             control = button(title, lambda checked=False, fn=action, close=leaves: self.detail.edit(fn, reload=not close),
-                             title == actions[kind][0][0])
+                             primary=kind != 'delivery' and title == actions[kind][0][0])
             if title == '查看本次已采用':
                 control.setVisible(self.code in self.host.store_widgets)
             controls.addWidget(control)
@@ -156,9 +192,12 @@ class DetailSection(QWidget):
         from sqlite3 import Error
         try:
             self.model.replace(self.data_sources[self.kind]())
-            self.note.clear()
+            self.note.setText('仅检查本机资料，聚水潭店铺匹配情况以平台预览为准。' if self.kind == 'delivery' else '')
         except (OSError, ValueError, RuntimeError, Error) as exc:
             self.model.replace([])
+            if self.kind == 'delivery':
+                for warehouse in self.summary.warehouses:
+                    self.summary.display(warehouse, '待核', '待核')
             self.note.setText('资料待核 · '+str(exc))
 
     def business(self):
@@ -289,9 +328,14 @@ class DetailSection(QWidget):
         rows = [('翱象目录门店编码', self.code if self.code in snapshot['directory'] else '目录待核', '翱象门店目录'),
                 ('翱象目录名称', shown(snapshot['directory'].get(self.code)), '翱象门店目录')]
         for warehouse, record in context['shipping'].items():
+            name = context['names'].get(warehouse)
+            error = context['shop_errors'].get(warehouse)
+            self.summary.display(warehouse, delivery_status(record),
+                                 '待核' if error else '已完善' if name else '待补齐')
             rows.append((warehouse+' · 聚水潭店铺名称',
-                         context['shop_error'] or shown(context['names'].get(warehouse)), '聚水潭店铺名称维护'))
-            values = (record or {}).get('values', {})
-            rows.extend((warehouse+' · '+title, shown(values.get(key)), '分仓配送资料')
+                         error or shown(name), '聚水潭店铺名称维护'))
+            values = record.get('values') if isinstance(record, dict) else None
+            unreadable = record is not None and not isinstance(values, dict)
+            rows.extend((warehouse+' · '+title, '待核' if unreadable else shown((values or {}).get(key)), '分仓配送资料')
                         for key, (_, title) in CONTACT.items())
         return rows
