@@ -15,7 +15,7 @@ def digest(path):
         return hashlib.file_digest(f, 'sha256').hexdigest()
 
 
-def fixture(root, count):
+def fixture(root, count, *, zeros=False):
     import warehouse_catalog as wc
     from jst_one_click_fixture import SKUS, WAREHOUSES
 
@@ -28,6 +28,8 @@ def fixture(root, count):
         book = openpyxl.Workbook()
         book.active.append([*wc.REQUIRED, '商品标签', '商品名称'])
         book.active.append([SKUS[wh], '测试', 2, 1, '启用', 20000, '', '合成商品'+wh])
+        if zeros:
+            book.active.append(['88'+SKUS[wh], '测试', 2, 1, '启用', 20000, '', '原单零量'+wh])
         book.save(catalog / (wh+'.xlsx'))
         book.close()
     plan = {}
@@ -42,6 +44,8 @@ def fixture(root, count):
         warehouses = WAREHOUSES if n % 2 == 0 else WAREHOUSES[:1]
         for wh in warehouses:
             sheet.append([store,code,SKUS[wh],'合成商品'+wh,'件',5,35,150,2,0,0,'正常'])
+            if zeros:
+                sheet.append([store,code,'88'+SKUS[wh],'原单零量'+wh,'件',5,35,150,2,0,0,'正常'])
             requested = 40 if count == 1 else 12 + n%11 + (3 if wh=='山东仓' else 0)
             supply = (17 if wh=='河北仓' else 12) if count == 1 else requested
             plan[code+'|'+wh] = dict(store=code, name=store, warehouse=wh, sku=SKUS[wh],
@@ -91,7 +95,7 @@ def seed(root, source, mode, scenario):
     payment_shop_names.save(work.path, payment_shop_names.prepare({'names':names,'records':{}}, patches))
     Directory(root/'settings/aoxiang').save_suppliers({'河北仓':'SYNHB','山东仓':'SYNSD'})
     schedule = None
-    if mode == 'scheduled':
+    if mode == 'scheduled' or scenario == 'handoff':
         plan = replenishment_plans.Repository(work.path).save({'name':'隔离早班',
             'stores':[dict(code=c,name=n) for c,n in names.items()],
             'config':spi.base()['preset']['config'],'parameter_fields':[]})
@@ -111,7 +115,8 @@ def main():
     parser.add_argument('count',type=int,choices=(1,2,10,40))
     parser.add_argument('mode', choices=('manual','scheduled'))
     parser.add_argument('scenario', choices=('clean','partial','restart','preview-fault','preview-ack',
-                                            'parallel','unknown','no-id','receipt-wait','selection','busy'))
+                                            'parallel','unknown','no-id','receipt-wait','selection','busy',
+                                            'handoff','merge-wait','zero-rows','payment-entry','no-demand','mixed-payment','large-return'))
     args = parser.parse_args()
     root = args.root.resolve()
     root.mkdir(parents=True,exist_ok=False)
@@ -121,8 +126,15 @@ def main():
         os.environ[var]=str(root/folder)
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
     source = args.frozen.resolve()
+    if args.scenario == 'large-return':
+        source = source.with_name(source.name+'-returns')
+        if not (source/'frozen.json').is_file():
+            raise ValueError('缺少脱敏回传样本')
+    zeros = args.scenario == 'zero-rows'
+    if zeros:
+        source = source.with_name(source.name+'-zeros')
     if not source.exists():
-        fixture(source, args.count)
+        fixture(source, args.count, zeros=zeros)
     if json.loads((source/'frozen.json').read_text('utf8'))['stores'] != args.count:
         raise ValueError('门店数与样本不一致')
     seed(root, source, args.mode, args.scenario)

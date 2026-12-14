@@ -27,6 +27,36 @@ def buyer_issue(receipt):
     return ''
 
 
+EXCEPTION_STATES = frozenset(('异常', '被合并', '被拆分'))
+
+
+def observation(receipt):
+    status = receipt.get('native_status')
+    info = dict(internal=receipt['internal'], status=status)
+    if status == '异常' and receipt.get('exception_kind') == 'waiting_merge':
+        info['waiting_merge'] = True
+    return info
+
+
+def exception_title(info):
+    return '等待订单合并' if info.get('waiting_merge') else info['status']
+
+
+def exception_note(order, info, issue=''):
+    head = order['payload']['head']
+    title = '异常／等待订单合并' if info.get('waiting_merge') else info['status']
+    action = {'被合并':'请核对合并去向和承接单，不能用承接单替换原单。',
+              '被拆分':'请核对拆分去向及各子单，不能直接按原数量认定。'}.get(
+                  info['status'], '请先在聚水潭处理合并等待。' if info.get('waiting_merge')
+                  else '请先在聚水潭查看异常原因，如显示等待订单合并，请先核实合并去向。')
+    company = ((order.get('proof') or {}).get('binding') or {}).get('company')
+    location = ' · '.join(filter(None, (head['warehouse'], company, order['payload']['shop']['name'])))
+    return (f"{location} · 聚水潭原单{title}。"
+            f"在「订单 → 订单」查线上单号 {order['online']}，页面内部号 {info['internal']}。"
+            + (issue + '。' if issue else '') + action +
+            '原单恢复或取消后点「核对原平台订单」。暂不确认付款，不重复导入。')
+
+
 def bound_cancelled_order(order, receipt):
     """An earlier verified internal number can anchor the native cancellation status."""
     binding = (order.get('proof') or {}).get('binding')

@@ -32,10 +32,7 @@ def adopt_plan(path, heads, progress=lambda _:None, cancel=None):
             basis=lc.upstream(db,h,'operations')
             if not basis['ready']:raise ValueError(h['number']+'：回传尚未确认，请先完成回传；可留存运营文件待核')
             rows=returned_rows(db,h,basis)
-            p=lc.make_plan(db,h,'operations',rows,[])
-            p['payload']['source_kind']='采用已确认回传'
-            p['digest']=lc.fingerprint(p['payload'])
-            old=lc.current(db,h,'operations');p['changed']=not old or old['digest']!=p['digest']
+            p=lc.make_plan(db,h,'operations',rows,[],adopt_return=True)
             plans.append(p)
             progress({'done':len(plans),'total':len(heads)})
     if not plans:raise ValueError('请勾选要采用的仓单')

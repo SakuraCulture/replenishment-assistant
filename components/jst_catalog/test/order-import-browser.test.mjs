@@ -91,6 +91,7 @@ const pages = {
       '<div class="shopname">'+shop+'</div></div><div class="_jt_cell_pay_amount">20.00</div>'+
       '<div class="_jt_cell_items" onclick="if(parent.itemPopoverAvailable)details.hidden=false">明细</div>'+
       '<div class="_jt_cell_checked"><input type="checkbox" id="selected"></div></div>')+':"";'+
+    'if(count&&parent.statusCell)results.firstChild.insertAdjacentHTML("beforeend",parent.statusCell);'+
     '_jt_pagebar.textContent=count?"共 "+count+"条 1/1页":"总共 1 页 0 条记录";details.hidden=true;}'+
     'function audit(){if(document.querySelectorAll("._jt_row input:checked").length===1&&selected.checked){'+
     'parent.auditCount++;parent.statusValue="waitfconfirm";}}</script>',
@@ -104,7 +105,7 @@ async function openFixture(t,{large=[],split=false,shortShop=false,pinned=false,
   const nativeItem=(sku,qty)=>({sku_id:sku,qty,price:'2',amount:String(Number(qty)*2)});
   const nativeItems=large.length ? large.map(([sku,qty])=>nativeItem(sku,qty)) : [nativeItem('00001','10')];
   const nativeOrder=state=>({o_id:'9001',so_id:online,shop_name:shop,co_id:'55',shop_id:'102',
-    status:{waitconfirm:'已付款待审核',waitfconfirm:'已客审待财审',delivering:'发货中',sent:'已发货',cancelled:'已取消'}[state],
+    status:{question:'异常',waitconfirm:'已付款待审核',waitfconfirm:'已客审待财审',delivering:'发货中',sent:'已发货',cancelled:'已取消'}[state],
     item_actual_count:nativeItems.length,shop_buyer_id:listBuyer,pay_amount:'20.00',freight:'0'});
   const server=http.createServer(async (req,res)=>{
     if(req.method==='POST' && req.url===listPath) {
@@ -576,6 +577,30 @@ test('recover and audit an existing 232-item order without a product popover or 
   assert.equal(audited.status,'audited');
   assert.equal(audited.native_status,'已客审待财审');
   assert.deepEqual(await page.evaluate(()=>[importCount,auditCount,otherAction]),[0,1,0]);
+});
+
+test('waiting for merge is evidence only on the exact abnormal order and visible status cell',
+  {skip:!fs.existsSync(edge),timeout:60000},async t=>{
+  const {page,account,flow}=await openFixture(t,{listBuyer:'***',detailBuyer:'***'});
+  const bound={...spec,phase:'IMPORT_UNKNOWN',binding:{
+    warehouse:wh,shop,coid:account.expectedCoid,uid:account.expectedUid,
+    company:account.expectedCompany,version:account.bindingVersion,shop_id:'102'}};
+  const status='<div class="_jt_cell_status">异常<br>等待订单合并</div>';
+  for (const [state,cell,expected] of [
+    ['question',status,'waiting_merge'],
+    ['question','<div class="_jt_cell_status">异常<span hidden>等待订单合并</span></div>',undefined],
+    ['question','<div class="_jt_cell_note">等待订单合并</div>',undefined],
+    ['question','<div class="_jt_cell_status">异常<br>等待订单合并已处理</div>',undefined],
+    ['waitconfirm',status,undefined],
+  ]) {
+    await page.evaluate(([s,c])=>{window.statusValue=s;window.statusCell=c;},[state,cell]);
+    const result=await flow.run('lookup',{spec:bound,identity_only:true,include_payment:true},account);
+    assert.equal(result.internal,'9001');
+    assert.equal(result.online,online);
+    assert.equal(result.exception_kind,expected);
+    assert.equal(result.native_status,state==='question'?'异常':'已付款待审核');
+  }
+  assert.deepEqual(await page.evaluate(()=>[importCount,auditCount,otherAction]),[0,0,0]);
 });
 
 test('shipping status is recorded for review without importing or auditing',{skip:!fs.existsSync(edge),timeout:60000},async t=>{

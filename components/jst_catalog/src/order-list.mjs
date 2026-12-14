@@ -125,6 +125,10 @@ export async function queryOrder(page, frame, spec, status, signal, {readOnly=fa
       shop:(r.querySelector('._jt_cell_shop_buyer_id .shopname')?.textContent||'').trim(),
       buyer:text(r.querySelector('._jt_cell_shop_buyer_id > span')),
       amount:text(r.querySelector('._jt_cell_pay_amount')),
+      // Only the uniquely matched, visible order row can supply this hint.
+      // Never infer it from status=question, another row, or a page banner.
+      waitingMerge:r.getClientRects().length>0 && [...r.querySelectorAll('._jt_cell_status')].some(cell=>
+        cell.getClientRects().length>0 && /^(?:异常\s*)?等待订单合并$/.test((cell.innerText||'').trim())),
     };
   }, {online:spec.online,total,pagerCountPattern,pinned}, {timeout:10000,polling:100})
     .catch(()=>fail('原订单列表未刷新到唯一精确结果'));
@@ -166,6 +170,7 @@ export async function readImportResult(page,frame,spec,signal,{includePayment=fa
   const {internal,online,shop,native,native_status}=found;
   const [status]=Object.values(statuses).find(([,label])=>label===native_status);
   const result={found:true,internal,online,shop,shop_id:native.shop_id,status,native_status};
+  if (native_status==='异常' && found.waitingMerge) result.exception_kind='waiting_merge';
   const buyer=checkBuyer(native.buyer,spec.contact?.buyer);
   const identity={...result,...buyerEvidence(buyer)};
   const needsBuyerDetails=buyer!=='verified'&&buyer!=='mismatch';

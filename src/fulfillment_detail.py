@@ -290,7 +290,11 @@ class OrderDetails(QWidget):
         comparison = receipt_explanation(head)
         self.receipt_diff_btn.setVisible(bool(comparison and facts(head,'receipt').get('purchase_diff')))
         reason = receipt_note(head,comparison,reason)
-        self.todo.setText('实收核对' if comparison and not head.get('next') else '当前待处理')
+        from order_tracking_refs import lookup_note
+        lookup = lookup_note(tracking, self.owner.page.search.text())
+        if lookup:
+            reason = '\n'.join(filter(None, (lookup, reason)))
+        self.todo.setText('查单提示' if lookup else '实收核对' if comparison and not head.get('next') else '当前待处理')
         self.todo.setVisible(bool(reason))
         self.reason.setText(reason)
         self.reason.setVisible(bool(reason))

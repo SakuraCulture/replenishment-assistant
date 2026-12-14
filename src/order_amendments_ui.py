@@ -164,16 +164,10 @@ class Editor(QDialog):
             changes = list(self.model.edits.values())
             plan=run(self,self.prepare,(self.path,self.head,self.stage,self.snapshot['token'],changes,
                                         self.operator.text().strip(),self.reason.text().strip(),self.evidence),'核对更正依据')
-            rows=[]
-            for change in plan['changes']:
-                before, after = change['before'], change['after']
-                def display(row, key):
-                    return '—' if row is None else '空白' if row.get(key) is None else row[key]
-                rows.append([change['sku'], '新增' if before is None else '删除' if after is None else '更正',
-                             display(before,'base_quantity'), display(after,'base_quantity'),
-                             display(before,'amount'), display(after,'amount')])
-            headers=['商品编码','更正操作','更正前数量','更正后数量','更正前金额','更正后金额']
+            rows, headers = change_rows(plan['changes'], self.stage, self.snapshot.get('signed', {}))
             note=self.head['number']+' · '+self.head['warehouse']+f" · 共 {len(rows)} 项更正。已核对数量采用库存单位。"
+            if self.stage == 'operations':
+                note += '\n货值按签发时基本售价 × 数量估算，缺价显示待核，实际付款另行核对。'
             if self.stage == 'allocation':
                 note += '\n确认后由原分配服务校验仓库存及更换本仓占用，后续平台作业从库存分配页办理。'
             if self.snapshot.get('draft_operations'):
@@ -202,6 +196,27 @@ class Editor(QDialog):
             warn(self,exc)
         finally:
             self.working = False
+
+
+def change_rows(changes, stage, signed):
+    from product_decision_table import decimal_value
+    from fulfillment_layout import quantity
+    rows = []
+    for change in changes:
+        before, after = change['before'], change['after']
+        price = decimal_value(signed.get(change['sku'], {}).get('price'))
+        def display(row, key):
+            if row is None:
+                return '—'
+            if key == 'amount' and stage == 'operations':
+                count = decimal_value(row.get('base_quantity'))
+                return f'{price * count:,.2f}' if price is not None and count is not None else '待核'
+            return '空白' if row.get(key) is None else quantity(row[key])
+        rows.append([change['sku'], '新增' if before is None else '删除' if after is None else '更正',
+                     display(before, 'base_quantity'), display(after, 'base_quantity'),
+                     display(before, 'amount'), display(after, 'amount')])
+    metric = '估算货值' if stage == 'operations' else '金额'
+    return rows, ['商品编码','更正操作','更正前数量','更正后数量','更正前'+metric,'更正后'+metric]
 
 
 def open_editor(parent, host, head, stage, *, on_saved=None):

@@ -280,6 +280,9 @@ class ReviewPage(QObject):
 
     def review_signing(self):
         from signing_review_ui import open_review
+        from daily_signing_state import writable
+        if not writable(self.h) or self.h.worker:
+            return
         open_review(self.h, {code for code in self.checked if self.h.states[code]['state'] == '已完成'})
 
     def change_view(self, index):
@@ -397,7 +400,9 @@ class ReviewPage(QObject):
             flags.add('failed')
         if is_current and code in self.signed:
             flags.add('signed')
-            flags.discard('ready')
+        if kind in ('ready', 'review') and h.production.fully_signed(code):
+            flags.add('signed')
+            flags.discard(kind)
         return flags
 
     def order_codes(self, keys, results):
@@ -421,7 +426,9 @@ class ReviewPage(QObject):
         h = self.h
         self.observe()
         footer = h.signing_footer
-        self.sign.setEnabled(h.merchant_btn.isEnabled())
+        from daily_signing_state import writable
+        footer.sync()
+        self.sign.setEnabled(h.merchant_btn.isEnabled() and writable(h))
         self.receipt_note.update_text(footer.summary.text() if footer.receipt else '')
         self.receipt_note.setVisible(bool(footer.receipt))
         from product_holding_workbench import caption, read_impact
@@ -499,9 +506,12 @@ class ReviewPage(QObject):
                     state, tone = '调整待核对','review'
                 elif 'review' in flags:
                     state, tone = '经营待核','review'
+                elif 'signed' in flags and 'ready' not in flags and r:
+                    state, tone = '本轮已签发','ready'
                 else:
                     state, tone = ('可核对','ready') if r else ('待计算','muted')
-                content = (state, f'V{self.signed[code]:03d}' if 'signed' in flags else '—',
+                version = self.signed.get(code) if self.signed_day == h.job_day and 'signed' in flags else None
+                content = (state, f'V{version:03d}' if version else '—',
                            f"{d['after']/d['demand']:.1f}" if d and d['demand'] else '—',
                            f"{d['out_covered']} / {d['out']}" if d and d['out'] else '—',
                            f"{m['manual_delta']:+,.2f}" if m else '—', str(m['manual_count']) if m else '—', code)

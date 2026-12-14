@@ -65,7 +65,7 @@ def verify_import_items(order, receipt, cancel=None):
             if actual != Decimal(quantity):
                 raise ValueError(f'商品 {sku} 的数量与原生成单不同（原单 {quantity}，平台 {decimal_text(actual)}）')
     except (ValueError, TypeError, ArithmeticError) as exc:
-        raise ValueError(f'{buyer_issue(receipt)} · {exc}') from None
+        raise ValueError(' · '.join(filter(None,(buyer_issue(receipt),str(exc))))) from None
     return expected, items
 
 

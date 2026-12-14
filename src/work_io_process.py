@@ -207,6 +207,10 @@ def serve(connection,path,cancel):
                     # full canonical JSON document and all decoded work rows.
                     with stage('读取并校验作业快照',progress):
                         result=ro.get_job(arguments, paths=paths, progress=progress, bounded=op=='load')
+                    if op == 'load' and result:
+                        from daily_signing_state import resume
+                        with stage('核对此草稿已签发的仓单版本', progress):
+                            resume(path, result, cancel)
                     if op=='copy_config' and result:result={k:result['payload'].get((k,)) for k in ('store_presets','store_ui','active_plan')}
                 else:raise ValueError('未知作业操作')
                 if not writing:checkpoint(cancel)

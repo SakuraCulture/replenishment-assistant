@@ -91,5 +91,5 @@ def amount_text(m,key):
 def caption(m):
     rate=f"{m['rate']:.1%}" if m['rate'] is not None else '—'
     extra=f"  ·  箱规增配 {amount_text(m,'increased')} 元" if m.get('increased',0) else ''
-    return (f"回传需求 {amount_text(m,'demand')} 元  →  已分配 {amount_text(m,'allocated')} 元  ·  减少 {amount_text(m,'reduced')} 元{extra}  ·  金额满足率 {rate}\n"
+    return (f"分配依据金额 {amount_text(m,'demand')} 元  →  已分配 {amount_text(m,'allocated')} 元  ·  减少 {amount_text(m,'reduced')} 元{extra}  ·  金额满足率 {rate}\n"
             f"涉及 {m['sku']} 款次；已安排 {m['arranged']}，有减量 {m['reduced_sku']}，完全未安排 {m['unallocated']}；金额待核 {m['unknown']}。")

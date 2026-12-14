@@ -170,10 +170,22 @@ class Walk:
                 require(Path(dialog.destination.text()).resolve()==self.export,dialog.destination.text())
                 require(sum(map(len,dialog.warehouses().values())) == self.n, dialog.warehouses())
                 self.press(dialog.ok,decision=True)
+            elif self.scenario=='large-return' and dialog.windowTitle()=='核对手动更正':
+                from daily_safety_smoke import inspect_changes
+                self.last_modal = dialog
+                inspect_changes(self,dialog)
             elif isinstance(dialog,Review):
                 self.last_modal = dialog
                 require(self.stage=='运营签发', self.stage)
                 self.shot(dialog,'运营确认')
+                if self.scenario=='large-return':
+                    from daily_safety_smoke import inspect_store_review
+                    inspect_store_review(self,dialog)
+                if self.scenario=='zero-rows':
+                    from daily_safety_smoke import verify_zeros
+                    verify_zeros(self,dialog,'运营')
+                    self.press(visible(dialog,'取消'))
+                    return
                 if dialog.complete.isVisible() and not dialog.complete.isChecked():
                     self.press(dialog.complete)
                 self.press(dialog.save,decision=True)
@@ -212,7 +224,7 @@ class Walk:
         self.timer.start()
         self.log('就绪 '+str(self.result['build'].get('build_id')))
 
-    def schedule(self, files):
+    def schedule(self, files, *, previous=False):
         from scheduled_smoke import SyntheticPlatforms
         mm = self.win.scheduled
         self.wait(lambda:not mm.reader,'定时准备')
@@ -221,7 +233,13 @@ class Walk:
         manifest = {'files':[{'file':str(p),'warehouse_code':p.stem,'sha256':file_hash(p)} for p in files]}
         calls = self.result['schedule_reads'] = {'calls':[]}
         mm.platform = lambda cancel:SyntheticPlatforms(mm.repo,catalogs,manifest,cancel,calls)
-        task = mm.repo.manual(self.spec['schedule'])
+        if previous:
+            from datetime import timedelta
+            clock = mm.repo.clock
+            with patch.object(mm.repo, 'clock', lambda: clock() - timedelta(days=2)):
+                task = mm.repo.manual(self.spec['schedule'])
+        else:
+            task = mm.repo.manual(self.spec['schedule'])
         self.result['schedule_id'] = task['id']
         mm.poll()
         def finished():
@@ -231,6 +249,8 @@ class Walk:
             return r if r['state'] not in ('REGISTERED','QUEUED','RUNNING') else None
         run = self.wait(finished,'定时计算完成',500)
         self.mark('定时任务计算完成',run['state']=='COMPLETE',state=run['state'],message=run.get('message'))
+        if previous:
+            return run
         mm.timer.start()
         mm.poll()
         self.wait(lambda:visible(self.board,'审核本批'),'首页审核本批',25)
@@ -272,17 +292,23 @@ class Walk:
                       signed=[(k,x is identity_for(w.results,k),list(y),z) for k,(x,y,z) in w.production.signed.items()])
         self.stage='模拟门店填单'
         self.result['store_started'] = stamp()
+        if self.scenario=='large-return':
+            from daily_safety_smoke import fill_from_trial
+            return fill_from_trial(self, files)
         seen = set()
         for file in files:
             book = openpyxl.load_workbook(file)
             sheet = book['中心仓动销补货清单']
             code, sku = str(sheet.cell(2,2).value), str(sheet.cell(2,5).value)
+            if self.scenario=='zero-rows':
+                sku = min(str(sheet.cell(i,5).value) for i in (2,3))
             key = code+'|'+('河北仓' if sku=='0001' else '山东仓')
             expected = self.orders[key]
-            require(key not in seen and expected['sku']==sku and sheet.max_row==2
+            require(key not in seen and expected['sku']==sku and sheet.max_row==(3 if self.scenario=='zero-rows' else 2)
                     and sheet.cell(1,17).value=='补货数量',file.name)
             seen.add(key)
-            sheet.cell(2,17).value=expected['requested']
+            for i in range(2,sheet.max_row+1):
+                sheet.cell(i,17).value=expected['requested']
             book.save(self.returns/file.name)
             self.store_files.setdefault(code, []).append(str(self.returns/file.name))
             book.close()
@@ -334,16 +360,28 @@ class Walk:
         self.wait(lambda:not d.busy and d.pages.currentIndex()==1,'读取回传文件',300)
         self.mark('回传核对覆盖整批',len(d.plan['plans'])==count,files=len(d.plan['plans']))
         self.shot(d,'门店回传')
+        if self.scenario in ('zero-rows','no-demand'):
+            from daily_safety_smoke import verify_zeros
+            verify_zeros(self,d.review,'回传')
         if d.review.complete.isVisible() and not d.review.complete.isChecked():
             self.press(d.review.complete)
         self.press(d.review.save,decision=True)
+        if self.scenario=='no-demand':
+            from daily_safety_smoke import no_demand
+            return no_demand(self)
         self.wait(lambda:self.bridge.quick_issue.isVisible() and self.bridge.quick_issue.isEnabled(),
                   '运营签发就绪',180)
         self.mark('回传后直接显示运营签发',self.desk.stage is None and
                   '运营签发' in self.desk.guidance.text(),title=self.desk.guidance.text())
         self.shot(self.win,'待运营签发')
         self.stage='运营签发'
+        if self.scenario=='large-return':
+            from daily_safety_smoke import adjust
+            return adjust(self)
         self.press(self.bridge.quick_issue)
+        if self.scenario=='zero-rows':
+            self.wait(lambda:'运营' in self.result['zero_checks'],'确认运营统计',12)
+            return
         self.next_action('库存分配','库存分配')
         d = self.wait(lambda:self.view(GenerationDialog),'显示库存分配',20)
         self.wait(lambda:d.generate_btn.isEnabled(),'库存预览就绪',240)
@@ -555,6 +593,9 @@ class Walk:
                       actual=len(self.ledger))
 
     def walk(self, stack):
+        if self.scenario in ('handoff', 'merge-wait', 'zero-rows', 'payment-entry','no-demand','mixed-payment','large-return'):
+            from daily_safety_smoke import exercise
+            return exercise(self, stack)
         if self.phase=='exercise':
             self.sign()
         stack.enter_context(patch('catalog_session_ui.manager',lambda *_: SimpleNamespace(session=self.jst)))

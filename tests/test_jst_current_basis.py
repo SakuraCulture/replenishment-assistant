@@ -31,6 +31,29 @@ class CurrentBasis(unittest.TestCase):
     def test_other_current_warehouse_medical_tag_blocks(self):
         self.save();self.save('二类医疗',warehouse='山东仓');p=orders.prepare_checked(self.path,[self.f.h])
         self.assertEqual(p['payload']['plans'][0]['rows'][0]['quantity'],'0')
+    def test_peer_inventory_refresh_does_not_discard_another_warehouse_preview(self):
+        self.save();self.save(warehouse='山东仓')
+        p=orders.prepare_checked(self.path,[self.f.h])
+        self.save(stock=20,price=90,warehouse='山东仓')
+        result=orders.commit(self.path,p)
+        self.assertFalse(result['errors']);self.assertEqual(self.f.balances(),60)
+    def test_peer_refresh_between_two_independent_commits(self):
+        other=self.f.second_store();self.save()
+        p=orders.prepare_checked(self.path,[self.f.h,other]);refreshed=[]
+        def progress(value):
+            if hasattr(value,'business_event') and not refreshed:
+                refreshed.append(self.save(warehouse='山东仓'))
+        r=orders.commit(self.path,p,progress=progress)
+        self.assertTrue(refreshed);self.assertFalse(r['errors']);self.assertEqual(len(r['generated']),2)
+    def test_peer_medical_change_and_own_stock_change_still_block(self):
+        self.save();self.save(warehouse='山东仓')
+        for tag in ('二类医疗',''):
+            p=orders.prepare_checked(self.path,[self.f.h])
+            self.save(tag,warehouse='山东仓')
+            r=orders.commit(self.path,p,True)
+            self.assertTrue(r['errors']);self.assertFalse(r['generated'])
+        p=orders.prepare_checked(self.path,[self.f.h]);self.save(stock=101)
+        self.assertTrue(orders.commit(self.path,p)['errors']);self.assertEqual(self.f.balances(),100)
     def test_ordinary_generation_panel_export_rejects_old_stock(self):
         _,gid=self.f.generated();self.f.refresh(20);self.assertEqual(results.export_plan(self.read())['entries'],[])
         # This is the service bound by the generation panel, before/after the fix.

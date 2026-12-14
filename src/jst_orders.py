@@ -141,6 +141,7 @@ def prepare_checked(path,heads,manual_order=False,correction=False,progress=lamb
 
 def prepare(path, heads, manual_order=False, correction=False, progress=lambda _: None, cancel=None,*,enforce_admission=False,batch=None,current_catalogs=None):
     import jst_batches
+    from jst_auto_order_store import allocation_status
     runid = uuid.uuid4().hex; orders = []; skipped = []; states = {}; bases = {}; seen = set()
     replace_allocations = bool(batch and batch.get('replace_allocations'))
     with closing(sqlite3.connect(path)) as db:
@@ -178,6 +179,7 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
                 compact['kind'] = 'material'
             round_token = (allocation_round(db,h) or (None,))[0]
             orders.append({'head': compact, 'basis': basis, 'rows': rows, 'saved': saved, 'old': old, 'signed_products':signed_products,'previous_payment':previous_payment,'material':is_material,'old_round':round_token,
+                           'platform_at_preview':allocation_status(db,h) if replace_allocations else None,
                            'warehouse_allocation_basis':allocation_basis(db,h)})
         kinds = {o['material'] for o in orders}
         if len(kinds) > 1:
@@ -235,6 +237,9 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
                 evidence=execution_evidence(path,o['head']['store'],wh,[r['sku'] for r in o['rows']],catalogs=catalogs,db=db)
                 evidence['default_catalog_revisions']=defaults
                 evidence['catalog_sources']=admission_sources
+                if not material:
+                    from admission import VERSION
+                    evidence['peer_medical_basis']=VERSION
                 current=current_catalogs.get(wh,{})
                 if current and current['revision']!=b['catalog']['revision']:
                     for sku, entry in evidence['items'].items():
@@ -268,7 +273,8 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
                     member=next((m for m in batch['members'] if (m['head']['oid'],m['head']['warehouse'])==(o['head']['oid'],wh)),None)
                     if not member or member['status']=='cancelled':raise wr.Conflict('订单不在本批有效范围')
                     value['position']=member['position']
-            if replace_allocations:value['replace_allocations']=True
+            if replace_allocations:
+                value.update(replace_allocations=True,platform_at_preview=o['platform_at_preview'])
             if o['warehouse_allocation_basis'] is not None:
                 value['warehouse_allocation_basis']=o['warehouse_allocation_basis']
             if o['old_round'] is not None:value['old_round']=o['old_round']
@@ -289,7 +295,10 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
 
 
 def validate_replacement(db,p):
+    from jst_auto_order_store import allocation_status
     head = p['head']
+    if 'platform_at_preview' in p and p['platform_at_preview'] != allocation_status(db,head):
+        raise wr.Conflict('聚水潭原单状态已变化，请先在订单跟踪核对原单：'+head['number'])
     if active(db,head)!=p['old'] or (allocation_round(db,head) or (None,))[0]!=p.get('old_round'):
         raise wr.Conflict('本仓单的分配已变化，请重新预览：'+head['number'])
 
@@ -306,7 +315,7 @@ def validate_allocation_gate(db, plan, *, correction):
         raise wr.Conflict('付款依据已变化，请重新预览分配：'+head['number'])
 
 
-def validate_plan(db, p, catalog_revisions=None):
+def validate_plan(db, p, catalog_revisions=None, *, peer_tags=None):
     h = p['head']
     require_document(db, h, (r['sku'] for r in p['rows'] if Decimal(r['quantity']) > 0))
     if allocation_basis(db,h) != p.get('warehouse_allocation_basis'):
@@ -317,9 +326,14 @@ def validate_plan(db, p, catalog_revisions=None):
     if p.get('admission'):
         from admission import snapshot
         if snapshot('',h['store'],db=db)!=p['admission']['context']:raise wr.Conflict('门店准入已变化，请重新分配：'+h['number'])
-        folder=Path(db.execute('PRAGMA database_list').fetchone()[2]).parent
-        latest=catalog_revisions if catalog_revisions is not None else {w:c['revision'] for w,c in warehouse_catalog.Repository(folder).catalogs().items()}
-        if latest!=p['admission']['default_catalog_revisions']:raise wr.Conflict('仓资料标签依据已更新，请重新分配：'+h['number'])
+        from admission import allocation_catalog_matches,peer_medical_tags
+        if catalog_revisions is None:
+            folder=Path(db.execute('PRAGMA database_list').fetchone()[2]).parent
+            catalogs=warehouse_catalog.Repository(folder).catalogs()
+            catalog_revisions={w:c['revision'] for w,c in catalogs.items()}
+            peer_tags=peer_medical_tags(catalogs,p['admission']['items'])
+        if not allocation_catalog_matches(p['admission'],h['warehouse'],catalog_revisions,peer_tags):
+            raise wr.Conflict('仓资料标签依据已更新，请重新分配：'+h['number'])
     purchases.validate_head(db, h)
     validate_replacement(db,p)
     if p.get('batch_id') and h.get('kind')!='material':
@@ -390,7 +404,10 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
     run_oids={p['head']['oid'] for p in v['plans']}|{p.get('head',{}).get('oid') for p in v.get('skipped',[])}
     run_removed=frozenset()
     blocked=set()
-    catalog_check=warehouse_catalog.CatalogRevisionCheck(Path(path).parent)
+    from admission import peer_medical_tags
+    skus={sku for plan_item in v['plans'] for sku in (plan_item.get('admission') or {}).get('items',{})}
+    catalog_check=warehouse_catalog.CatalogRevisionCheck(
+        Path(path).parent,project=lambda catalogs:peer_medical_tags(catalogs,skus))
     while waiting:
         initial_group, may_retry=waiting.popleft()
         group=initial_group
@@ -405,7 +422,7 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
         try:
             checkpoint(cancel)
             # Catalog locks precede the DB lock, matching warehouse maintenance.
-            # Parse/validate at most once, before opening the write transaction.
+            # Parse at most once per catalog version before the write transaction.
             with catalog_check.guard(any(p.get('admission') for p in group),cancel) as catalog_revisions, \
                     transaction(path,cancel,operation='jst.allocation',progress=progress) as db:
                 schema(db)
@@ -446,7 +463,7 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
                 for w in whs:
                     actual=jst_batches.state(db,v['batch_id'],w) if v.get('batch_id') else state(db,w)
                     if actual!=expected[w]:raise wr.Conflict(w+'库存基准或预留已变化，请重新预览')
-                for p in group:checkpoint(cancel);validate_plan(db,p,catalog_revisions)
+                for p in group:checkpoint(cancel);validate_plan(db,p,catalog_revisions,peer_tags=catalog_check.projection)
                 for p in group:
                     supersedes=p.get('replace_allocations') or p.get('warehouse_allocation_basis') is not None
                     if supersedes:supersede_allocation(db,p)

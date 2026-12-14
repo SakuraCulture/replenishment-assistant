@@ -77,11 +77,18 @@ def project(db, row, tokens, *, cache=None):
     if not (present.get('payment') or present.get('receipt') or health.get(JST_ORDER)):
         from jst_auto_order_store import exists
         if exists(db):
-            original = db.execute('SELECT stage,online FROM jst_auto_orders WHERE oid=? AND warehouse=?',
+            original = db.execute("SELECT stage,online,json_extract(proof,'$.original_exception') "
+                                  "FROM jst_auto_orders WHERE oid=? AND warehouse=?",
                                   (head['oid'],head['warehouse'])).fetchone()
             if original and original[0] in ('IMPORT_UNKNOWN','AUDIT_UNKNOWN','MANUAL_HANDOFF'):
-                row.update(status='原执行待核',next='jst_generate',
-                           note='请在自动下单任务核对原线上号 '+original[1]+'，不可重复提交')
+                note = '请在自动下单任务核对原线上号 '+original[1]+'，不可重复提交'
+                if original[2]:
+                    from jst_order_confirmation import exception_title
+                    import json
+                    info = json.loads(original[2])
+                    note = (f"聚水潭原单{exception_title(info)} · 页面内部号 {info['internal']} 待核。"
+                            f"在「订单 → 订单」查 {original[1]}，处理后核对原单，暂不付款，勿重复导入。")
+                row.update(status='原执行待核',next='jst_generate',note=note)
                 return
     if (any(present.get(k) or health.get(k) for k in ('payment','receipt',JST_ORDER))
             or row.get('shipment') or row.get('cancelled_payment_hold') or row.get('locked')

@@ -254,8 +254,7 @@ def project(console):
             result = identity_for(host.results,store)
             if host.states.get(store, {}).get('state') != '已完成':
                 continue
-            prior, _, complete = host.production.signed.get(store, (None, set(), False))
-            if prior is result and complete:
+            if host.production.fully_signed(store):
                 continue
             if host.production.reviewed.get(store) is result:
                 signing.append(store)
@@ -426,8 +425,10 @@ def project(console):
 
 def open_daily_review(host, codes, token, *, sign=False):
     from scheduled_snapshots import identity_for
-    valid = [s for s, version in token[1] if id(identity_for(host.results,s)) == version]
-    if host.job_day != token[0] or len(valid) != len(codes) or host.worker or host.input_dirty:
+    from daily_signing_state import writable
+    valid = [s for s, version in token[1] if id(identity_for(host.results,s)) == version
+             and not host.production.fully_signed(s)]
+    if host.job_day != token[0] or set(valid) != set(codes) or host.worker or not writable(host):
         host.home_console.refresh_decisions()
         return
     host.show_section(1)

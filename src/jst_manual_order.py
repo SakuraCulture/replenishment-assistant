@@ -60,7 +60,8 @@ _lookup = automatic.lookup_scoped
 def _ready_for_handoff(order):
     proof=order['proof'] or {}
     receipt=proof.get('import_receipt') or {}
-    return (not order.get('historical') and not order['internal'] and not proof.get('manual_proposal') and (
+    return (not order.get('historical') and not order['internal'] and not proof.get('manual_proposal')
+            and not proof.get('original_exception') and (
         order['stage'] in ('PREPARED','PREVIEWED')
         or order['stage']=='IMPORT_UNKNOWN' and receipt.get('online')==order['online']
         and receipt.get('success_count')==0 and receipt.get('fail_count')==1))
@@ -156,6 +157,14 @@ def _evidence(browser, order, internal, cancel):
     if (result.get('found') is not True or not isinstance(found,str) or not re.fullmatch(r'[1-9]\d{0,39}',found)
             or (internal and internal!=found) or order['internal'] not in (None,found)):
         raise automatic.Check('按原线上单号未核实唯一内部单号，请核对原单')
+    observed = (order.get('proof') or {}).get('original_exception')
+    if observed and observed['internal'] != found:
+        raise automatic.Check('内部单号与原异常记录不同，请核对合并或拆分去向，原单继续待核')
+    if result.get('native_status') in confirmation.EXCEPTION_STATES:
+        raise automatic.Check(confirmation.exception_note(
+            order, confirmation.observation(result), confirmation.buyer_issue(result)))
+    if result.get('native_status') == '已取消':
+        raise automatic.Check('平台原单已取消，请返回「核对原单」核实取消，再按原仓单处理重做。')
     detail=browser.action('payment_detail',{**row,'internal':found})
     if (detail.get('found') is not True or detail.get('online')!=order['online'] or detail.get('internal')!=found
             or detail.get('binding')!=row['proof']['binding'] or detail.get('native_status') not in confirmation.PAYMENT_STATES

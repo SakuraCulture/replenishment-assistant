@@ -604,12 +604,15 @@ class ResultsPage(QWidget):
             if not heads:
                 self.status.setText('请勾选待分配仓单；已完成可准备平台下单，待核对象可查看原依据。')
                 return
+            replacements = {service.key(r['head']): tuple(r['allocation_stamp']) for r in selected
+                            if (redo or r['state'] == 'stale') and r.get('allocation_stamp')}
             self.reviewing=True;self.controls()
             try:
                 if getattr(self.host,'production_tasks',None):
-                    jst_ui.generate(self,self.host,heads,fresh=True,guided=guided,on_receipt=self.allocation_saved)
+                    jst_ui.generate(self,self.host,heads,fresh=True,guided=guided,on_receipt=self.allocation_saved,
+                                    replacements=replacements)
                     return
-                receipt=jst_ui.generate(self,self.host,heads,fresh=True,guided=guided)
+                receipt=jst_ui.generate(self,self.host,heads,fresh=True,guided=guided,replacements=replacements)
                 if receipt and (receipt['generated'] or receipt['zero']):
                     if receipt.get('prepare_platform') and not getattr(self, 'auto_payment_scope', None):
                         self.platform_after_allocation = tuple(receipt['generated'])
@@ -913,6 +916,7 @@ class ResultsPage(QWidget):
                 failed = {(r['number'],r['warehouse']) for r in value['failed']}
                 center.submit(service, (path, keys, manager(host).session, 'preview'), title,
                               order_refs={ref for name,ref in refs.items() if name not in failed}, jst_online=keys,
+                              key=('jst-order-preview', tuple(sorted(keys))),
                               scope=f'{len(keys)} 张生成仓单', route=open_result, outcome=outcome,
                               success=lambda rows: records.update(preview=rows),
                               finished=lambda _: host.home_console.read_metadata())

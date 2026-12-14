@@ -34,7 +34,8 @@ class OrderQuery(QWidget):
             self.sort.addItem(caption, key)
         self.sort.hide()
         self.sort.currentIndexChanged.connect(lambda _: page.query(reuse=True))
-        page.search.setPlaceholderText('门店／补货单号／聚水潭／翱象采购单号')
+        page.search.setPlaceholderText('门店／补货单号／聚水潭线上或内部号／采购单号')
+        page.search.setToolTip('聚水潭线上单号、页面待核内部号请粘贴完整号码。查旧单请切到已结束订单 → 全部历史订单，核对日期和本批范围。')
         quick = button('全部未完成', self.unfinished) if page.view != 'history' else None
         self.unfinished_shortcut = quick
         search = owner.buttons['查询']

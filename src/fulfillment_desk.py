@@ -214,8 +214,36 @@ class FulfillmentDesk(QWidget):
             if independent and stage is None:
                 target.checked.clear()
             changed = True
+        # A remembered empty subfilter must not hide work behind a positive
+        # badge. Fallback applies only once, on stage entry, never on filtering.
+        if stage == 'payment' and heads is None and source is None and not independent:
+            target.align_payment_entry = True
         # Only use measurements from a request that is still on screen.
-        target.query(keep_page=not changed, reuse=True)
+        target.query(keep_page=not changed, reuse=not getattr(self.host, 'tracking_stale', False))
+
+    def platform_changed(self):
+        """Refresh local stage counts after a lookup/import. Never launch a new allocation."""
+        h = self.host
+        h.tracking_stale = True
+        if h.closing:
+            return
+        if hasattr(h, 'home_tasks'):
+            h.home_tasks.invalidate()
+        if not self.isVisible():
+            return
+        page = self.current
+        if self.stage == 'jst':
+            if page.worker or page.reviewing:
+                page.query_on_enter = True
+                return
+            page.refresh()
+        else:
+            page.query(keep_page=True)
+        h.tracking_stale = False
+
+    def review_received(self):
+        self.task_dialog.hide()
+        self.host.jst_fulfillment_runner.open_review()
 
     def open_handoff(self, stage, heads, *, allocate=False, signed_batch=False):
         if not heads:
@@ -241,7 +269,7 @@ class FulfillmentDesk(QWidget):
         self.host.tracking_stale = False
         shown = self.current
         if self.stage == 'jst':
-            if shown.data is None and not shown.reading:
+            if stale or shown.data is None and not shown.reading:
                 shown.refresh()
         elif shown.needs_query or getattr(shown, 'applied_request', None) is None or stale:
             shown.query(keep_page=True, reuse=not stale)
@@ -252,7 +280,7 @@ class FulfillmentDesk(QWidget):
             self.task_layout.addLayout(row(
                 button('自动下单任务', self.open_auto_tasks),
                 button('翱象批次作业', self.host.aoxiang_workflows.open_queue),
-                button('核对回读付款资料', self.host.jst_fulfillment_runner.open_review)))
+                button('核对回读付款资料', self.review_received)))
             self.task_layout.addWidget(button('关闭', self.task_dialog.reject))
         self.task_dialog.show()
         self.task_dialog.raise_()

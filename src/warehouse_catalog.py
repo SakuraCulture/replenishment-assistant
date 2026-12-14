@@ -185,8 +185,9 @@ class CatalogRevisionCheck:
     Identity checks also reject normal out-of-band replacements/in-place edits.
     No SKU tree or persisted cache is retained after this commit call.
     """
-    def __init__(self,folder):
+    def __init__(self,folder,*,project=None):
         self.repository=Repository(folder);self.tokens=None;self.revisions=None
+        self.project=project;self.projection=None
     def identities(self):
         values={}
         for wh in WAREHOUSES:
@@ -204,13 +205,18 @@ class CatalogRevisionCheck:
         from catalog_write_lock import acquire
         with ExitStack() as locks:
             for wh in WAREHOUSES:locks.enter_context(acquire(self.repository.folder,wh,cancel))
-            if self.tokens is None:
+            # Only opt-in callers compare dependencies per document. Refresh
+            # their projection between transactions, never inside a transaction.
+            if self.tokens is None or (self.project is not None and self.identities()!=self.tokens):
                 tokens=self.identities()
-                revisions={w:c['revision'] for w,c in self.repository.catalogs().items()}
+                catalogs=self.repository.catalogs()
+                revisions={w:c['revision'] for w,c in catalogs.items()}
+                projection=self.project(catalogs) if self.project is not None else None
+                del catalogs
                 if self.identities()!=tokens:
                     from work_repository import Conflict
                     raise Conflict('读取期间仓资料已变化，请重新预览分配')
-                self.tokens=tokens;self.revisions=revisions
+                self.tokens=tokens;self.revisions=revisions;self.projection=projection
             self.verify()
             yield self.revisions
 

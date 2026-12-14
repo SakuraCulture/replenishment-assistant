@@ -103,7 +103,7 @@ class SigningFooter(QWidget):
     def __init__(self, host):
         super().__init__(host.overview_page)
         self.host = host
-        self.receipt = None
+        self.receipt = self._scope = None
         self.setObjectName('signingExportFooter')
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
@@ -124,34 +124,95 @@ class SigningFooter(QWidget):
         self.folder.setEnabled(False)
         host.signing_footer = self
 
+    def clear(self):
+        self.receipt = self._scope = None
+        self.summary.setText('本轮尚无签发导出回执')
+        self.results.setEnabled(False)
+        self.folder.setEnabled(False)
+        for widget in (self.import_returns, self.followup):
+            widget.setEnabled(False)
+            widget.hide()
+        review = getattr(getattr(self.host, 'daily_desk', None), 'review', None)
+        if review:
+            review.receipt_note.update_text('')
+            review.receipt_note.hide()
+
+    def scope(self, receipt):
+        from daily_signing_state import key
+        from scheduled_snapshots import identity_for
+        h = self.host
+        if not receipt or not receipt.get('files') or receipt.get('kind') != 'merchant':
+            return None
+        files = []
+        for item in receipt['files']:
+            day, store, wh = (item.get(k) for k in ('day', 'store', 'warehouse'))
+            head = item.get('head') or {}
+            if (not store or not wh or day != h.job_day or store not in h.results or
+                    head and (head.get('day'), head.get('store'), head.get('warehouse')) != (day, store, wh)):
+                return None
+            files.append((store, wh, id(identity_for(h.results, store)), key(head)))
+        return (id(h.production), id(h.loaded), getattr(h, 'scheduled_source_run', None), h.job_day, receipt.get('id'), tuple(files))
+
     def update_receipt(self, receipt):
+        self._scope = self.scope(receipt)
+        if self._scope is None:
+            self.clear()
+            return
         self.receipt = receipt
         self.summary.setText(signing_export_summary(receipt))
         self.results.setEnabled(True)
-        self.folder.setEnabled(bool(receipt.get('files')))
-        self.followup.setVisible(bool(self.successful_heads()))
-        self.import_returns.setVisible(bool(self.successful_heads()))
+        self.folder.setEnabled(True)
+        self.sync()
+
+    def sync(self):
+        if not self.receipt:
+            return
+        if self._scope != self.scope(self.receipt):
+            self.clear()
+            return
+        from daily_signing_state import writable
+        visible = writable(self.host) and bool(self.successful_heads())
+        for widget in (self.import_returns, self.followup):
+            widget.setVisible(visible)
+            widget.setEnabled(visible and not self.host.worker)
 
     def successful_heads(self):
         from export_receipts import finished_file
-        return [f['head'] for f in (self.receipt or {}).get('files', ())
-                if f.get('head') and finished_file(f)]
+        if not self.receipt or self.receipt.get('pending_signature'):
+            return []
+        return [f['head'] for f in self.receipt['files'] if f.get('head') and finished_file(f)]
+
+    def current_heads(self):
+        import sqlite3
+        from daily_signing_state import writable, require_current
+        if not writable(self.host) or self.host.worker or not self.refresh_receipt():
+            return []
+        heads = self.successful_heads()
+        if heads:
+            try:
+                require_current(self.host.work_repository.path, heads)
+            except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+                self.host.status.setText('无法核实原签发仓单，已停止本轮回传。' + str(exc))
+                return []
+        return heads
 
     def open_followup(self):
-        self.refresh_receipt()
-        heads = self.successful_heads()
+        heads = self.current_heads()
         if heads:
             self.host.fulfillment.open_handoff('return', heads)
 
     def import_signed_returns(self):
         from PySide6.QtWidgets import QFileDialog
         from lifecycle_batch_ui import import_batch
-        self.refresh_receipt()
-        heads = self.successful_heads()
+        heads = self.current_heads()
         if not heads:
             return
+        scope = self._scope
         paths, _ = QFileDialog.getOpenFileNames(self.host, '选择本轮门店回传文件', '', 'Excel (*.xlsx)')
         if not paths:
+            return
+        if self._scope != scope or self.current_heads() != heads:
+            self.host.status.setText('选择文件期间，可办理的签发批次或仓单已变化。未导入，请核对本轮回传范围。')
             return
         desk = self.host.fulfillment
         # Keep an order-level view throughout the batch. The separate return
@@ -162,11 +223,16 @@ class SigningFooter(QWidget):
 
     def refresh_receipt(self):
         from export_recovery import load
+        self.sync()
         if self.receipt and self.receipt.get('id'):
             try:
                 receipt = load(self.host.work_repository.path, self.receipt['id'])
-            except (OSError, ValueError):
-                return self.receipt
+                if self.scope(receipt) != self._scope:
+                    raise ValueError('本次签发的仓单范围或版本已变更')
+            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                self.clear()
+                self.host.status.setText('本轮导出回执无法核实，请在订单跟踪核对原单。' + str(exc))
+                return None
             self.update_receipt(receipt)
         return self.receipt
 
@@ -179,7 +245,10 @@ class SigningFooter(QWidget):
         from pathlib import Path
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QDesktopServices
-        files = self.receipt['files']
+        receipt = self.refresh_receipt()
+        if not receipt:
+            return
+        files = receipt['files']
         path = next((f['recovered']['path'] for f in files if f.get('recovered', {}).get('path')), None)
         if not path:
             path = next((f['path'] for f in files if f.get('path')), None)
@@ -241,8 +310,13 @@ def issue_result(host, receipt):
 
     def retry():
         import export_recovery_ui
+        original = host.signing_footer.refresh_receipt()
+        if not original or original.get('id') != receipt['id']:
+            return
         export_recovery_ui.show(dialog, host.work_repository.path, task_id=receipt['id'])
-        refresh(host.signing_footer.refresh_receipt() or receipt)
+        current = host.signing_footer.refresh_receipt()
+        if current and current.get('id') == receipt['id']:
+            refresh(current)
     retry_button = button('按原签发记录重试', retry)
     row.addWidget(retry_button)
     refresh(receipt)

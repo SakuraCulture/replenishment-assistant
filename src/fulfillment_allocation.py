@@ -339,6 +339,14 @@ class AllocationLayout:
 
     def refresh(self, _rows):
         data = self.page.data
+        if self.desk.current is self.page and 'navigation' in data:
+            from fulfillment_data import navigation_counts
+            from order_tracking_refs import matches
+            wh = self.page.warehouse.currentText() if self.page.warehouse.currentIndex() else ''
+            terms = self.page.search.text().lower().split()
+            self.desk.update_nav_counts(navigation_counts(
+                h for h in data['navigation'] if (not wh or h['warehouse'] == wh)
+                and (not terms or matches(h, terms, ('name','store','warehouse','number')))))
         metric = data['metrics']
         rate = metric['rate']
         self.records_by_key = {service.key(r['head']): r for r in data['records']}

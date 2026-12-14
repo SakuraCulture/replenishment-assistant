@@ -49,6 +49,7 @@ class Item:
     key: object = None
     order_refs: frozenset = frozenset()
     jst_online: frozenset = frozenset()
+    advanced: frozenset = frozenset()
 
     @property
     def can_stop(self):
@@ -67,6 +68,28 @@ class Item:
 
     def times(self):
         return tuple(f'{part:.1f} 秒' for part in self.elapsed())
+
+
+def resolve_review(center, kind, online, message):
+    """Retire just the completed step, and only after its last warehouse moved on."""
+    completed = frozenset(online)
+    if not completed:
+        return
+    changed = False
+    for item in center.items:
+        if (item.state != 'REVIEW' or not item.jst_online or not item.key
+                or item.key[0] != kind or not completed.intersection(item.jst_online)):
+            continue
+        item.advanced |= completed.intersection(item.jst_online)
+        remaining = item.jst_online - item.advanced
+        if remaining:
+            item.message = f'{len(item.advanced)} 张已进入后续环节，另 {len(remaining)} 张仍待处理。'
+        else:
+            item.state, item.message = 'COMPLETE', message
+        changed = True
+    if changed:
+        center.changed.emit()
+        center.decisions_changed.emit()
 
 
 class Center(QObject):

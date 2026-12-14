@@ -315,6 +315,10 @@ class Orders(QDialog):
         evidence.toggled.connect(toggle_evidence)
         summary.addWidget(evidence)
         pane.addLayout(summary)
+        self.exception_hint = label('', 'muted')
+        self.exception_hint.setWordWrap(True)
+        self.exception_hint.hide()
+        pane.addWidget(self.exception_hint)
 
         self.buttons={'probe':self.more_action('核对平台账号和店铺',lambda:self.perform('probe'))}
         self.export=self.more_action('保存核对用 XLS',self.save_file)
@@ -409,7 +413,12 @@ class Orders(QDialog):
         else:
             linked=sum(bool(r['ok'] and r.get('internal')) for r in result)
             what='导入结果' if action=='submit' else '原单'
-            summary=f'已核对{what} {count} 张 · 查回 {linked} 张 · {count-linked} 张待处理'
+            held=sum(bool(r.get('original_exception')) for r in result)
+            if held:
+                summary=(f'已核对{what} {count} 张 · 已关联 {linked} 张 · 平台原单异常待核 {held} 张'
+                         f' · 其余待处理 {count-linked-held} 张。请核对原单，勿重复导入。')
+            else:
+                summary=f'已核对{what} {count} 张 · 查回 {linked} 张 · {count-linked} 张待处理'
         self.set_job(summary,details)
 
     def reload(self):
@@ -440,6 +449,8 @@ class Orders(QDialog):
             reason = r['reason']
             if r.get('retained_allocation'):
                 payment_label = '旧单付款资料'
+            elif r.get('original_exception'):
+                payment_label = '原单待核，暂不付款'
             elif r['stage'] not in ('IMPORT_UNKNOWN','IMPORT_FAILED'):
                 reason = (state or {}).get('message') or reason
             values=(r['name'] or r['store'],r['warehouse'],r['number'],r['shop'],r['sku_count'],r['quantity'],
@@ -496,7 +507,7 @@ class Orders(QDialog):
     def eligible(self,rows,action):
         if action=='preview':
             return [r for r in rows if r['stage'] in ('PREPARED','PREVIEWED','IMPORT_UNKNOWN','IMPORT_FAILED')
-                    and not (r['historical'] or r['internal'] or r.get('allocation_superseded') or r['import_outcome']=='accepted')]
+                    and not (r['historical'] or r['internal'] or r.get('allocation_superseded') or r.get('original_exception') or r['import_outcome']=='accepted')]
         if action=='submit':
             return [r for r in rows if r['stage']=='PREVIEWED'
                     and not (r['historical'] or r['internal'] or r.get('allocation_superseded'))]
@@ -534,10 +545,18 @@ class Orders(QDialog):
         partial = '（部分待核）' if len(known) < len(submit) else ''
         execution = (f' · 数量 {qty:,f} · 平台金额 ¥{amount:,.2f} · 较分配差额 ¥{delta:+,.2f}{partial}'
                      if submit else '')
-        self.authorization.setText(f'可提交 {len(submit)} 张 · 有原单 {originals} 张 · 其余待处理 {pending} 张' + execution)
+        held = [r for r in rows if r.get('original_exception')]
+        if held:
+            linked = sum(bool(r['internal']) and not r.get('original_exception') for r in rows)
+            remaining = len(rows) - len(submit) - linked - len(held)
+            self.authorization.setText(f'可提交 {len(submit)} 张 · 已关联 {linked} 张 · 平台原单异常待核 {len(held)} 张'
+                                       f' · 其余待处理 {remaining} 张' + execution)
+        else:
+            self.authorization.setText(f'可提交 {len(submit)} 张 · 有原单 {originals} 张 · 其余待处理 {pending} 张' + execution)
         self.buttons['submit'].setToolTip('确认后提交勾选范围中的就绪仓单。' if submit else
                                            '请勾选有效预览。已有原单可直接核对，依据更新时需重做分配。')
         self.buttons['recover'].setToolTip('沿原平台单号核对。请勾选已有原单或结果待核的仓单。')
+        self.show_exceptions(rows)
         self.more_btn.setEnabled(not self.busy)
         hidden_checked=len(self.selected(visible_only=False))-len(rows)
         hint=f'显示 {self.visible_count}/{len(self.records)} 张 · 已勾选 {len(rows)} 张'
@@ -561,6 +580,23 @@ class Orders(QDialog):
         self.manual_btn.setEnabled(free and len(rows)==1 and 'WITHDRAWN' not in stages)
         self.fact_btn.setEnabled(free and len(rows)==1 and not rows[0].get('historical')
                                  and not rows[0].get('allocation_superseded'))
+
+    def show_exceptions(self, rows):
+        from jst_order_confirmation import exception_title
+        pending = [r for r in rows if r.get('original_exception') and not r.get('historical')]
+        self.exception_hint.setVisible(bool(pending))
+        if pending:
+            first = pending[0]
+            info = first['original_exception']
+            location = ' · '.join(filter(None, (first['warehouse'], first.get('company'), first['shop'])))
+            accepted = '已受理' if first.get('import_outcome') == 'accepted' else '已查到平台原单'
+            hint = (f"{location} · {accepted} · {exception_title(info)} · "
+                    f"聚水潭「订单 → 订单」查 {first['online']}，页面内部号 {info['internal']}。"
+                    "先核实平台原单，处理后点「核对原平台订单」，暂不付款，勿重复导入。")
+            if len(pending) > 1:
+                hint += f" 共 {len(pending)} 张待核，逐单查看平台标识及依据。"
+            self.exception_hint.setText(hint)
+            self.exception_hint.setToolTip(first['reason'])
 
     @staticmethod
     def amount_delta(row):
@@ -804,7 +840,7 @@ class Orders(QDialog):
             self.busy=False
             self.reload()
         if self.guided and action=='submit' and result:
-            keys = {item['online'] for item in result if item['stage'] in ('IMPORT_UNKNOWN', 'AUDIT_UNKNOWN')}
+            keys = {item['online'] for item in result if item['stage'] in ('IMPORT_UNKNOWN', 'AUDIT_UNKNOWN') and not item.get('original_exception')}
             if keys:
                 from PySide6.QtCore import QTimer
                 QTimer.singleShot(0, self, lambda: self.recover_unknown(keys))
@@ -823,8 +859,14 @@ class Orders(QDialog):
             changes = {r['replaces']: r['online'] for r in result if r.get('replaces')}
             self.focus = [changes.get(key, key) for key in self.focus]
             self.remember_job(action, result, rows)
+            if action in ('submit', 'recover'):
+                from production_tasks import resolve_review
+                advanced = [r['online'] for r in result if r['stage'] in (
+                    'IMPORTED', 'AUDITED', 'IMPORT_UNKNOWN', 'AUDIT_UNKNOWN', 'CANCELLED', 'REVIEW')]
+                resolve_review(center, 'jst-order-preview', advanced,
+                               '本批已进入原单核对。请按原线上单号查看下单结果，不重复提交。')
             if self.guided and action == 'submit':
-                unknown.update(r['online'] for r in result if r['stage'] in ('IMPORT_UNKNOWN','AUDIT_UNKNOWN'))
+                unknown.update(r['online'] for r in result if r['stage'] in ('IMPORT_UNKNOWN','AUDIT_UNKNOWN') and not r.get('original_exception'))
             if self.guided and action in ('submit', 'recover'):
                 saved.update(r['online'] for r in result if r.get('ok') and r['stage'] in ('IMPORTED','AUDITED')
                              and (r.get('payment') or {}).get('state')=='READY')
@@ -839,6 +881,8 @@ class Orders(QDialog):
                 console.read_metadata()
             if self.host.closing or center.closing:
                 return
+            if action in ('submit', 'recover', 'redo') and hasattr(self.host, 'fulfillment'):
+                self.host.fulfillment.platform_changed()
             if saved == set(keys) == set(self.focus) and not self.batch_redo_targets and not self.redo_target:
                 self.host.home_tasks.invalidate()
                 self.accept()

@@ -90,6 +90,8 @@ def _order(db, online, expected=None, *, check_current_basis=False):
     order = orders.read(db, online)
     if order and (order.get('historical') or order['stage'] == 'CANCELLED'):
         raise ValueError('聚水潭原单已取消，请在付款核对重新核对原付款')
+    if order and (order.get('proof') or {}).get('original_exception'):
+        raise ValueError('原平台订单异常，请先按原线上号核对原单，暂不确认付款。')
     if not order or not re.fullmatch(r'[1-9]\d*', order['internal'] or ''):
         raise ValueError('原任务尚未确认聚水潭内部订单号，请先核对原单')
     payload = order['payload']

@@ -108,6 +108,15 @@ def token(payload):
     return sha256(wr.dumps(payload).encode('utf-8')).hexdigest()
 
 
+def allocation_status(db, head):
+    """Immutable markers of the current platform action, excluding routine observation times."""
+    if not exists(db):
+        return None
+    row = db.execute('SELECT online,gid,stage,internal FROM jst_auto_orders WHERE oid=? AND warehouse=?',
+                     (head['oid'],head['warehouse'])).fetchone()
+    return list(row) if row else None
+
+
 def state(db, head):
     if not exists(db):
         return None
@@ -234,7 +243,10 @@ def manual_pending(order):
     return not order['internal'] and bool(proof.get('manual_handoff') or proof.get('manual_proposal'))
 
 
-def display_reason(stage, reason, receipt, not_sent=None):
+def display_reason(stage, reason, receipt, not_sent=None, observed=None):
+    if observed:
+        accepted = (receipt or {}).get('success_count') == 1
+        return ('已受理，原单待核。' if accepted else '已在平台查到原单，暂不重复导入。') + (reason or '')
     if stage=='IMPORT_FAILED' and receipt:
         summary=f"聚水潭导入失败（成功 {receipt['success_count']} 张、失败 {receipt['fail_count']} 张），可重新平台预览"
     elif stage=='IMPORT_UNKNOWN':
@@ -397,36 +409,44 @@ def list_orders(path):
             if not exists(db, table):
                 continue
             fields = ('online','stage','sequence','store','name','warehouse','number','shop',
-                      'sku_count','quantity','amount','preview_amount','internal','status','reason','import_receipt','import_not_sent','manual_handoff','manual_proposal','oid','gid','revision','upstream_stamp')
+                      'sku_count','quantity','amount','preview_amount','internal','status','reason','import_receipt','import_not_sent','manual_handoff','manual_proposal','oid','gid','revision','upstream_stamp','original_exception','company')
             for row in db.execute('''SELECT online,stage,sequence,json_extract(payload,'$.head.store'),
                    json_extract(payload,'$.head.name'),warehouse,json_extract(payload,'$.head.number'),
                    json_extract(payload,'$.shop.name'),json_extract(payload,'$.stats.sku_count'),
                    json_extract(payload,'$.stats.quantity'),json_extract(payload,'$.stats.amount'),
                    json_extract(proof,'$.amount'),internal,platform_status,reason,
                    json_extract(proof,'$.import_receipt'),json_extract(proof,'$.import_not_sent'),json_extract(proof,'$.manual_handoff.id'),
-                   json_extract(proof,'$.manual_proposal.id'),oid,gid,json_extract(payload,'$.head.revision'),json_extract(payload,'$.generation.stamp')
+                   json_extract(proof,'$.manual_proposal.id'),oid,gid,json_extract(payload,'$.head.revision'),json_extract(payload,'$.generation.stamp'),
+                   json_extract(proof,'$.original_exception'),json_extract(proof,'$.binding.company')
                    FROM '''+table+' ORDER BY created DESC,rowid'):
                 record=dict(zip(fields,row))
                 raw=record.pop('import_receipt')
                 receipt=wr.loads(raw) if raw else None
                 raw=record.pop('import_not_sent')
                 not_sent=wr.loads(raw) if raw else None
-                record['stage']=display_stage(record['stage'],receipt)
+                if record['stage'] in ('CANCELLED','WITHDRAWN'):
+                    record['original_exception'] = None
+                if not record['original_exception']:
+                    record['stage']=display_stage(record['stage'],receipt)
                 record['import_outcome']=('accepted' if receipt and receipt.get('success_count')==1 else
                                           'rejected' if receipt and receipt.get('fail_count')==1 else
                                           'not_sent' if not_sent else None)
                 if (record['stage'] in ('IMPORT_UNKNOWN','IMPORT_FAILED') and
                         not record['internal'] and (record['manual_handoff'] or record['manual_proposal'])):
                     record['stage']='MANUAL_HANDOFF'
-                record['reason']=display_reason(record['stage'],record['reason'],receipt,not_sent)
+                record['reason']=display_reason(record['stage'],record['reason'],receipt,not_sent,record['original_exception'])
                 record['stage_label']=STAGES[record['stage']]
+                if record.get('original_exception'):
+                    from jst_order_confirmation import exception_title
+                    record['original_exception']=wr.loads(record['original_exception'])
+                    record['stage_label']=exception_title(record['original_exception'])+' · 原单待核'
                 if table != HISTORY and record['online'] in manual_files:
                     record['stage']='MANUAL_HANDOFF'
                     record['stage_label']='手工导入待回绑'
                     record['cancel_export']=not record['manual_proposal']
                     record['reason']=('按新线上单号核对已有订单，确认关联' if record['manual_proposal'] else
                                       '更多操作可重导原文件。手工上传一次后，核对并回绑新号。')
-                if record['stage']=='IMPORT_UNKNOWN':
+                if record['stage']=='IMPORT_UNKNOWN' and not record['original_exception']:
                     record['stage_label']=('导入已受理，待核原单' if record['import_outcome']=='accepted' else
                                            '未发送，待重新预览' if not_sent else '导入结果待核')
                 scope=(record.pop('oid'),record['warehouse'],record.pop('revision'))

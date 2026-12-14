@@ -1,4 +1,5 @@
 """Read-only platform references for the warehouse-order tracking list."""
+import json
 import sqlite3
 
 from analytics_identifiers import external,registrations
@@ -17,7 +18,50 @@ def matches(record,terms,fields=('day','store','name','warehouse','number')):
     tracking=record.get('platform_tracking',{})
     haystack=' '.join([*(str(record[k]) for k in fields),*tracking.get('jst_numbers',[]),
                        *tracking.get('ax_numbers',[]),*tracking.get('ax_history',[])]).lower()
-    return all(term in haystack for term in terms)
+    # A few digits of an arbitrary online id must not expand a store filter.
+    references=tracking.get('jst_lookup', {})
+    return all(term in haystack or term in references for term in terms)
+
+
+def lookup_numbers(db, records, cancel=None):
+    """Search-only references, never evidence for a binding, payment or a retry.
+
+    Use only the immutable order/warehouse identity in this read projection.
+    No workbook, address or goods data is copied. A lookup may find a former
+    attempt. The active order and its eligibility still come from registrations.
+    """
+    from jst_auto_order_store import HISTORY, exists
+    wanted = {(r['oid'], r['warehouse']) for r in records}
+    ids = json.dumps(sorted({oid for oid, _ in wanted}))
+    result = {}
+    for table in ('jst_auto_orders', HISTORY):
+        if not exists(db, table):
+            continue
+        sql = f"""SELECT oid,warehouse,online,internal,
+                   CASE WHEN stage IN ('IMPORT_UNKNOWN','REVIEW','CANCELLED') AND proof IS NOT NULL
+                        THEN json_extract(proof,'$.original_exception.internal') END
+                  FROM {table} WHERE oid IN (SELECT value FROM json_each(?))"""
+        for oid, wh, online, internal, observed in db.execute(sql, (ids,)):
+            checkpoint(cancel)
+            if (oid, wh) not in wanted:
+                continue
+            numbers = result.setdefault((oid, wh), {})
+            prefix = '历史' if table == HISTORY else ''
+            if online:
+                numbers[str(online).lower()] = prefix+'线上单号'
+            if internal:
+                numbers[str(internal).lower()] = prefix+'内部单号'
+            elif observed:
+                numbers[str(observed).lower()] = prefix+'页面内部号（待核，未关联）'
+    return result
+
+
+def lookup_note(tracking, search):
+    refs = tracking.get('jst_lookup', {})
+    matches = [refs[n]+' '+n.upper() for n in dict.fromkeys(search.lower().split()) if n in refs]
+    if matches:
+        return '按聚水潭' + '、'.join(matches) + '找到本仓单。仅供定位，关联和实付请按原单核对。'
+    return ''
 
 
 def read_purchases(path, heads, cancel=None):
@@ -45,11 +89,16 @@ def attach(path,db,records,cancel=None):
     try:registered=registrations(db,records,cancel)
     except (sqlite3.Error,ValueError,KeyError,TypeError):
         registered={};local_errors.append('聚水潭登记需核对')
+    try:lookups=lookup_numbers(db,records,cancel)
+    except (sqlite3.Error,ValueError,KeyError,TypeError):
+        lookups={};local_errors.append('聚水潭查单标识读取待核')
     links,purchase_unavailable=read_purchases(path,records,cancel)
     if purchase_unavailable:local_errors.append('翱象关联读取待核')
     for head in records:
         checkpoint(cancel)
         tracking=head['platform_tracking'];number=head['number']
+        refs=lookups.get((head.get('oid'),head.get('warehouse')))
+        if refs:tracking['jst_lookup']=refs
         if number in registered:tracking.update(jst_numbers=[str(registered[number])],jst_source='本机登记')
         elif tracking['jst_numbers']:tracking['jst_source']='聚水潭原生付款表'
         else:tracking['jst_source']='未提供'

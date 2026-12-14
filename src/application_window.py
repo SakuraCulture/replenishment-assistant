@@ -545,15 +545,32 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         return p
 
     def restore_job(self,record,owned=False):
+        self.signing_footer.clear()
         self.production = PreparationFlow(self)
         clone=(lambda value:value) if owned else copy.deepcopy
         self.execution_warehouses=clone(record['payload'].get('execution_warehouses',{}))
         self.warehouse_deletion_generations=clone(record['payload'].get('warehouse_deletion_generations',{}))
         self.preissue_drafts=clone(record['payload'].get('preissue_drafts',{}))
         self.source_modes=dict(record['payload'].get('new_product_modes',{}))
-        self.new_bases=clone(record['payload'].get('new_product_bases',{}));self.new_focus=clone(record['payload'].get('new_focus'));super().restore_job(record,owned=owned);self.refresh_focus();self.selection_changed()
+        self.new_bases=clone(record['payload'].get('new_product_bases',{}));self.new_focus=clone(record['payload'].get('new_focus'))
+        super().restore_job(record,owned=owned)
+        self._hydrating = True
+        try:
+            self.refresh_focus()
+            self.selection_changed()
+            if not self.readonly:
+                self.production.record_signatures(record.get('verified_signatures', ()))
+                if record.get('verified_export'):
+                    self.signing_footer.update_receipt(record['verified_export'])
+        finally:
+            self._hydrating = False
+        self.refresh_job_label()
+        self.daily_desk.review.invalidate()
+        self.home_console.refresh_decisions()
 
     def reset_job(self):
+        if hasattr(self, 'signing_footer'):
+            self.signing_footer.clear()
         if hasattr(self, 'production'):
             self.production = PreparationFlow(self)
         self._review_amounts_cache={};self._risk_counts={}
@@ -565,6 +582,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         except Exception as exc:self.offered_focus=None;self.status.setText("新品关注清单未加载："+str(exc))
         self.refresh_focus()
     def loaded_ok(self,loaded,*,stay_current=False):
+        self.signing_footer.clear()
         existing_drafts = dict(self.preissue_drafts)
         for s,r in self.results.items():
             if r.get('preissue', {}).get('edits') and s not in self.preissue_drafts:
@@ -843,7 +861,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
     def delivery_done(self,receipt,*,inline=False):
         self.tracking_stale=True
         self.production.record_signatures(receipt.get('orders', ()))
-        if self.scheduled_source_run and receipt.get('orders') and hasattr(self, 'scheduled'):
+        if getattr(self, 'scheduled_source_run', None) and receipt.get('orders') and hasattr(self, 'scheduled'):
             try:
                 self.scheduled.mark_signed()
             except Exception:

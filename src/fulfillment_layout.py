@@ -547,8 +547,11 @@ class OrderLayout:
         self.quick_issue.setToolTip('只核对刚保存的回传版本。需调量、修订或改选仓单请用运营签发。')
         self.handoff_operations = tuple((item['head']['oid'], item['head']['warehouse'], item['version'])
                                         for item in receipt if item['stage']=='operations' and item.get('head') and not item.get('no_demand'))
+        warehouses = sorted({h['warehouse'] for h in groups[stage]})
+        if stage == 'operations' and len(warehouses) == 1:
+            caption = f'办理{warehouses[0]}库存分配'
         self.next_scope.setText(caption)
-        self.next_scope.setToolTip(f'继续本次已保存的 {len(groups[stage])} 张仓单。')
+        self.next_scope.setToolTip(f"继续本次已保存的 {len(groups[stage])} 张仓单 · " + '、'.join(warehouses))
         self.next_scope.show()
         self.selection_changed()
 
@@ -901,6 +904,12 @@ class OrderLayout:
             importing = page.primary_actions[0]
             importing.setEnabled(ready)
             importing.setText('导入新版运营需求' if any(h.get('present', {}).get('operations') for h in checked) else '导入运营签发单')
+            # Selecting another warehouse for issue must not lead to the
+            # previously issued warehouse's allocation. Its task stays available.
+            if self.saved_handoff and self.saved_handoff[0] == 'jst' and not self.continuation_refs:
+                issued = {(h['oid'],h['warehouse']) for h in self.saved_handoff[1]}
+                chosen = {(h['oid'],h['warehouse']) for h in checked}
+                self.next_scope.setVisible(not page.checked or chosen == issued)
             next_visible = self.saved_handoff is not None and self.next_scope.isVisibleTo(page)
             for control, primary in ((adopt, available and not next_visible),
                                      (importing, not available and not next_visible)):

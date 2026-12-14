@@ -53,7 +53,8 @@ def _ready(document, tokens):
             or not payload.get('pending') and payload.get('basis',{}).get('dependencies')==tokens)
 
 
-def upstream(db, head, stage, staged=None,*,receipt_payment_only=False,_proofs=None,_verified=None):
+def upstream(db, head, stage, staged=None,*,receipt_payment_only=False,_proofs=None,_verified=None,
+             confirmed_zeros=None):
     """Freeze every dependency; absence is also a token checked at commit."""
     if stage == 'receipt' and receipt_payment_only:
         from aoxiang_payment_preflight import payment_row_status, provided_rows
@@ -80,6 +81,12 @@ def upstream(db, head, stage, staged=None,*,receipt_payment_only=False,_proofs=N
         valid=valid and _ready(doc,tokens)
         tokens[s]=rules.basis_token(doc)
         previous=doc
+    # A confirmed zero is a member of the return, not a stock request.
+    # Keep products and the persisted dependency token positive-only. Neither
+    # allocation nor an older unmodified document gets a different basis.
+    if stage == 'operations' and previous and valid and confirmed_zeros is not None:
+        confirmed_zeros.update(r['sku'] for r in previous['payload']['rows']
+                               if r.get('base_quantity') is not None and Decimal(str(r['base_quantity'])) == 0)
     products=head['products'] if stage=='return' else rules.positive(previous['payload']['rows']) if previous and valid else {}
     return {'stage':next(reversed(tokens)) if tokens else 'signed', 'dependencies':tokens, 'signed_digest':head['digest'], 'ready':stage=='return' or valid, 'products':products}
 

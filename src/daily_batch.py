@@ -116,6 +116,11 @@ def project(path, cache, request, cancel=None, progress=lambda _:None, *, metric
     track_platform = request.get('platform_tracking') or request.get('stage_filter') == PURCHASE_FILTER
     base=lifecycle_home.read(path,cache,{**request,'status':'','all_records':True,'_with_tokens':True,
                                        'platform_tracking':track_platform},cancel,progress,metrics=metrics)
+    return project_headers(path, base, cancel, track_platform=track_platform, financials=request.get('_fulfillment'))
+
+
+def project_headers(path, base, cancel, *, track_platform, financials=False):
+    """Project the same next step for the overview and the allocation screen."""
     records=base['records']
     batches=list(oid_batches(r['oid'] for r in records))
     with closing(wr.read_connection(path)) as db:
@@ -133,7 +138,7 @@ def project(path, cache, request, cancel=None, progress=lambda _:None, *, metric
             token = base['_basis_tokens'][key][earlier]
             r['generation_current'] = bool(g and not g[1].get('hold_since') and token and token == g[1]['return']
                                            and r['revision'] == g[1]['revision'] and r['health'].get(earlier))
-            if r['generation_current'] and request.get('_fulfillment'):
+            if r['generation_current'] and financials:
                 summary = g[1]['summary']
                 r['fulfilment_facts']['allocation'] = {
                     'skus': summary.get('positive'), 'quantity': summary.get('quantity'),

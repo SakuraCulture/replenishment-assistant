@@ -131,6 +131,9 @@ def resolve(path, online, sequence, decision, operator, reason, evidence_type, e
                 raise wr.Conflict('提交结果不明，需平台明确的未建单终态依据')
         else:
             internal=internal or order['internal'] or ''
+            observed = proof.get('original_exception')
+            if observed and internal != observed['internal']:
+                raise wr.Conflict('与平台已查到的原内部单号不符。请按原线上单号核实原单及合并去向。')
             if (not re.fullmatch(r'[1-9]\d{0,39}',internal) or order['internal'] not in (None,internal)
                     or order['stage']=='CANCELLED'):
                 raise wr.Conflict('请核实唯一原内部单号，已核实取消时直接沿原单重做')
@@ -153,6 +156,8 @@ def resolve(path, online, sequence, decision, operator, reason, evidence_type, e
             tasks.archive_withdrawn(db,order,proof)
             successor=tasks.after_withdrawals(db,online)
         else:
+            if proof.get('original_exception'):
+                proof['prior_exception'] = proof.pop('original_exception')
             old=tasks.update(db,order,'CANCELLED',internal=internal,proof=proof,
                              reason='经办人核实旧单取消，人工依据已留存')
             cancellation.record(db,old)

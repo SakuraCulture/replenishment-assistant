@@ -53,6 +53,10 @@ class ProductRows(QAbstractTableModel):
         if not index.isValid():
             return None
         value = self.rows[index.row()][index.column()]
+        if index.column() in self.numeric_indices and isinstance(value, str) and 'e' in value.lower():
+            number = decimal_value(value)
+            if number is not None and abs(number.adjusted()) < 100:
+                value = number
         if role in (R.DisplayRole, R.ToolTipRole):
             return number_text(value)
         if role == R.EditRole:

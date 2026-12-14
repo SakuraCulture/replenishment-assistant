@@ -326,7 +326,7 @@ class Console(QScrollArea):
         self.decisions.set_decisions(project(self), ready=self.tasks.data is not None and 'platform' in self.metadata)
 
     def read_value(self):
-        day = self.host.job_day
+        day = wr.today()
         if not self.tasks.data or self._retire or self.host.closing:
             return
         key = day, self.tasks.updated
@@ -368,9 +368,9 @@ class Console(QScrollArea):
             num.style().polish(num)
 
     def render_kpis(self):
-        day = self.host.job_day
+        day = wr.today()
         updated = time_text(self.tasks.updated, '%m-%d %H:%M:%S') if self.tasks.updated else '待读取'
-        self.dates.setText(f'当前日期 {wr.today()}  ·  业务日期 {day}  ·  订单刷新 {updated}')
+        self.dates.setText(f'当前日期 {wr.today()}  ·  业务日期 {self.host.job_day}  ·  订单刷新 {updated}')
         data = self.tasks.data
         heads = data['signed'].get(day, []) if data else []
         source = day + ' · 日常补货'
@@ -579,7 +579,13 @@ class Console(QScrollArea):
         if h.worker:
             daily_title = '返回本轮补货作业'
         elif not h.input_dirty and any(row['state'] == '已完成' for row in h.states.values()):
-            daily_title = '继续审核本轮结果'
+            complete = [s for s, row in h.states.items() if row['state'] == '已完成']
+            if h.readonly or h.job_day != wr.today():
+                daily_title = '查看历史补货结果'
+            elif all(h.production.fully_signed(s) for s in complete):
+                daily_title = '查看本轮已签发结果'
+            else:
+                daily_title = '继续审核本轮结果'
         else:
             daily_title = '开始日常补货'
         self.start_btn.setText(daily_title)

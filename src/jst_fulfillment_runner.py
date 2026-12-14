@@ -168,10 +168,11 @@ class Runner(QObject):
         self.changed.emit()
 
     def open_review(self):
-        if self.worker or self.stopping or QApplication.activeModalWidget():
+        if self.stopping or QApplication.activeModalWidget():
             return
-        self.refresh_pending()
-        if not self.pending:
+        if not self.refresh_pending() or not self.pending:
+            self.host.status.setText(self.message if self.message.startswith('付款待核对清单暂不可读')
+                                     else '暂无已就绪的未确认付款资料，请在订单跟踪核对原单状态。')
             return
         if getattr(self.host,'production_tasks',None):
             from jst_fulfillment_ui import queue_payment_pull

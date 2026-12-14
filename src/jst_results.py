@@ -124,7 +124,7 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
         batch_members={key(m['head']):m for m in batch_context['members']}
         days=[m['head']['day'] for m in batch_context['members']];day=min(days);date_end=max(days)
     date_end=date_end or day;date.fromisoformat(date_end)
-    base=lifecycle_home.read(path,cache,{'from':day,'to':date_end,'all_records':True,'platform_tracking':platform_tracking,'order_kind':order_kind},cancel,home_progress)
+    base=lifecycle_home.read(path,cache,{'from':day,'to':date_end,'all_records':True,'_with_tokens':batch_details,'platform_tracking':platform_tracking,'order_kind':order_kind},cancel,home_progress)
     selected={tuple(k) for k in scope} if scope is not None else None
     from order_keys import selected_reference
     refs = {tuple(ref) for ref in scope_refs} if scope_refs is not None else None
@@ -170,9 +170,11 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
                             owner=legacy_runs[runid]
                         if owner!=batch_id:continue
                     events[(oid,wh)]=(eid,action,raw)
+        from allocation_visit import stamp
         for n,h in enumerate(heads):
             checkpoint(cancel);validate_visibility(db,h)
             item={'head':h,'gid':None,'projection':None,'state':'pending','reason':'等待生成','locked':False,'last_export':'—','sequence':None}
+            item['allocation_stamp'] = stamp(db, h)
             if key(h) in automatic:item['auto_internal']=automatic[key(h)]
             token=return_token(db,h);task=tasks.get(key(h));hit=active.get(key(h))
             if batch_details:
@@ -269,6 +271,11 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
     for g in grouped.values():g['metrics']=aggregate([r for r in g['records'] if r['state'] in ('ready','zero')])
     display = {}
     if batch_details:
+        from daily_batch import project_headers
+        projection = {**base, 'records':[dict(h) for h in base['records']]}
+        navigation = project_headers(path, projection, cancel, track_platform=platform_tracking)
+        display['navigation'] = [{k:h[k] for k in ('warehouse','store','name','number','next','platform_tracking')
+                                  if k in h} for h in navigation]
         display['batch_headers'] = batches.listing(path, cancel=cancel)
         if batch_id:
             display['batch_stock_keys'] = {wh: values[0] for wh, values in batch_context['states'].items()}

@@ -31,6 +31,24 @@ from lifecycle_store import attachment_files, decode, exists, fingerprint, schem
 from sqlite_write import begin
 COMMIT_BOUNDARY = '正在原子提交单据；提交完成前不可取消'
 
+def _previous_operations(payload, confirmed_zeros):
+    """Compare old annotations against today's preview without rewriting history."""
+    if not confirmed_zeros.intersection(payload.get('extra', ())):
+        return payload
+    rows = []
+    origins = {r['sku']:r.get('quantity_origin') for r in payload.get('raw_rows', ())}
+    for row in payload['rows']:
+        if row.get('outside_basis') and row['sku'] in confirmed_zeros:
+            origin = row['quantity_origin']
+            if origin == 'zero' and origins.get(row['sku']) in ('blank', 'missing'):
+                origin = origins[row['sku']]
+            row = dict(row, outside_basis=False, upstream_quantity='0',
+                       difference=str(Decimal(str(row['base_quantity'])) - Decimal(0)),
+                       quantity_origin=origin, processing_note=rules.LABELS[origin])
+        rows.append(row)
+    return dict(payload, rows=rows, extra=[s for s in payload['extra'] if s not in confirmed_zeros])
+
+
 def business_fingerprint(payload, *, by_sku=False):
     """Equality for a new import only; persisted snapshot hashes stay unchanged."""
     evidence={'source','sources','raw_headers','raw_values'}
@@ -163,14 +181,17 @@ def _allocation_token(db,head,stage,staged):
 
 
 def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=False, *, staged=None,_verified=None,
-              aoxiang_payment_review=None, known_zero_skus=(), receipt_payment_only=False, receipt_purchase=None):
+              aoxiang_payment_review=None, known_zero_skus=(), receipt_payment_only=False, receipt_purchase=None,
+              adopt_return=False):
     if stage in ('return','operations'):
         from material_stock import has_material, is_material
         if has_material(db) and is_material(db, head['oid']):
             raise ValueError('物料单按已确认的物料需求和分配留存。请从「物料单」处理原申请')
     proofs={}
     receipt_payment_only = bool(receipt_payment_only or receipt_purchase)
-    basis=upstream(db,head,stage,staged,receipt_payment_only=receipt_payment_only,_proofs=proofs,_verified=_verified)
+    confirmed_zeros = set()
+    basis=upstream(db,head,stage,staged,receipt_payment_only=receipt_payment_only,_proofs=proofs,
+                   _verified=_verified, confirmed_zeros=confirmed_zeros)
     if receipt_purchase:
         from aoxiang_receipt_scope import check_manual_payment
         check_manual_payment(db,head,receipt_purchase,basis)
@@ -180,7 +201,7 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
     restricted = document_codes(db, head, incoming | basis['products'].keys())
     require_allowed(incoming, restricted, head['number'])
     products = {sku: row for sku, row in basis['products'].items() if sku not in restricted}
-    effective=rules.reconcile(raw_rows,products,pending=not basis['ready'])
+    effective=rules.reconcile(raw_rows,products,pending=not basis['ready'],confirmed_zeros=confirmed_zeros)
     payment_basis = None
     pending = not basis['ready']
     if stage == 'payment':
@@ -199,6 +220,8 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
         if missing or extra or any(r.get('base_quantity') is None for r in raw_rows):
             raise ValueError('请逐款填写本采购单实收数量，未收到的商品明确填 0；请核对清单外商品')
     payload={'schema':SCHEMA,'rule':rules.RULE,'stage':stage,'head':{k:head[k] for k in ('oid','revision','warehouse','number','store','day','digest')},'basis':basis,'pending':pending,'raw_rows':raw_rows,'rows':effective,'files':files,'missing':missing,'extra':extra,'explicit_zero':explicit_zero}
+    if adopt_return:
+        payload['source_kind'] = '采用已确认回传'
     if stage=='payment':
         kinds=list(dict.fromkeys(r.get('adapter','payment_file') for r in raw_rows))
         if 'jst_import_return' in kinds:
@@ -222,7 +245,8 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
             if any(a.get(k)!=b.get(k) for k in ('base_quantity','amount','document_number')):
                 calibration.append([sku,b.get('name') or a.get('name'),a.get('base_quantity'),b.get('base_quantity'),a.get('amount'),b.get('amount'),a.get('document_number'),b.get('document_number')])
     evidence=None
-    if old and old['digest']!=digest and business_fingerprint(old['payload'],by_sku=payment_basis is not None)==business_fingerprint(payload,by_sku=payment_basis is not None):
+    previous = old and _previous_operations(old['payload'], confirmed_zeros)
+    if old and old['digest']!=digest and business_fingerprint(previous,by_sku=payment_basis is not None)==business_fingerprint(payload,by_sku=payment_basis is not None):
         evidence={'files':[{k:f[k] for k in ('name','sha')} for f in files],'source_digest':digest}
         # Downstream dependencies must refer to the exact retained version, not
         # a hypothetical digest containing different source cells or filenames.
@@ -232,7 +256,11 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
     if (writer_basis:=document_basis(db,head,receipt_payment_only=receipt_payment_only)) is not None:
         plan['warehouse_writer_basis']=writer_basis
     if payment_basis is not None:plan['payment_warehouse_basis']=payment_basis
-    if evidence:plan['source_evidence']=evidence
+    if evidence:
+        plan['source_evidence']=evidence
+        if previous is not payload:
+            plan['review_extra'] = extra
+            plan['review_origins'] = [r['quantity_origin'] for r in effective]
     if proofs:plan['_read_proofs']=proofs
     return plan
 
@@ -300,7 +328,8 @@ def recheck(path, head, stage, progress=lambda _:None, cancel=None):
             receipt_purchase = manual_purchase(path,head,raw,cancel)
         plan=make_plan(db,head,stage,raw,p['files'],explicit_zero=p.get('explicit_zero',False),
                        receipt_payment_only=paid_only,receipt_purchase=receipt_purchase,
-                       aoxiang_payment_review=p.get('aoxiang_payment_review'))
+                       aoxiang_payment_review=p.get('aoxiang_payment_review'),
+                       adopt_return=stage=='operations' and p.get('source_kind')=='采用已确认回传')
     return {'plans':[plan],'files':p['files'],'archived_sources':True}
 
 def zero_plan(path, head, stage, progress=lambda _:None, cancel=None):

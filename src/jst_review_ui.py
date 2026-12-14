@@ -33,7 +33,7 @@ class AllocationReview(QWidget):
         self.pages=QStackedWidget();v.addWidget(self.pages,1)
         overview=QWidget();ov=QVBoxLayout(overview);ov.setContentsMargins(0,0,0,0)
         ov.addWidget(label('选择门店，可查看缺口商品、仓单及具体原因。','muted'))
-        self.store_table,self.store_model=grid(self,['门店','仓单数','回传需求（元）','已分配（元）','减少（元）','金额满足率','涉及商品款数','减量款数','金额待核款数','箱规增配（元）'])
+        self.store_table,self.store_model=grid(self,['门店','仓单数','分配依据金额（元）','已分配（元）','减少（元）','金额满足率','涉及商品款数','减量款数','金额待核款数','箱规增配（元）'])
         for i,w in enumerate((210,65,115,115,115,95,80,80,100,115)):self.store_table.setColumnWidth(i,w)
         ov.addWidget(self.store_table,1);self.pages.addWidget(overview);self.store_table.clicked.connect(self.open_store)
         detail=QWidget();dv=QVBoxLayout(detail);dv.setContentsMargins(0,0,0,0);dv.addWidget(button('← 返回门店汇总',lambda:self.pages.setCurrentIndex(0)))
@@ -42,7 +42,7 @@ class AllocationReview(QWidget):
         self.search=QLineEdit();self.search.setPlaceholderText('商品编码 / 名称 / 原因 / 补货单号');self.search.setClearButtonEnabled(True)
         filters.addWidget(self.warehouse);filters.addWidget(self.kind);filters.addWidget(self.search,1);dv.addLayout(filters)
         self.detail_note=label('','muted');dv.addWidget(self.detail_note)
-        self.table,self.model=grid(self,['仓','补货单号','商品编码','商品名称','回传量','分配量','减少量','单价','需求金额','分配金额','减少金额','原因','箱规','资料可用','分配前余额','分配后余额','箱规增配量','箱规增配金额'])
+        self.table,self.model=grid(self,['仓','补货单号','商品编码','商品名称','确认需求量','分配量','减少量','单价','需求金额','分配金额','减少金额','原因','箱规','资料可用','分配前余额','分配后余额','箱规增配量','箱规增配金额'])
         for i,w in enumerate((75,215,135,200,75,75,75,80,100,100,100,160,65,80,95,95,95,115)):self.table.setColumnWidth(i,w)
         dv.addWidget(self.table,1);self.pages.addWidget(detail)
         self.pages.currentChanged.connect(self.overview_visible)
@@ -52,7 +52,7 @@ class AllocationReview(QWidget):
         self.supply.setVisible(index == 0 and bool(self.groups))
         self.definition.setVisible(index == 0 and bool(self.definition.text()))
 
-    def replace(self,plans,scope='本次分配预览'):
+    def replace(self,plans,scope='本次分配预览', *, saved=False):
         self.groups=review.stores(plans);all_entries=[entry for g in self.groups for entry in g['entries']]
         self.total.setText(f'{scope} · {len(self.groups)} 家门店 / {len(plans)} 张仓单\n'+review.caption(review.metrics(all_entries)))
         qty = review.quantities(all_entries)
@@ -61,7 +61,8 @@ class AllocationReview(QWidget):
         pending = qty['pending']
         suffix = f" · 待核需求 {q(qty['pending_demand'])} 件（{pending} 行）" if pending else ''
         scope_note = '已核' if pending and qty['quantity'] is not None else ''
-        self.supply.setText(f"确认需求 {q(qty['demand'])} · 可供 {available} · {scope_note}预计分配 {q(qty['quantity'])}"
+        stage = '当时实配' if saved else '预计分配'
+        self.supply.setText(f"确认需求 {q(qty['demand'])} · 可供 {available} · {scope_note}{stage} {q(qty['quantity'])}"
                             f" · {scope_note}未满足 {q(qty['missing'])}{suffix}")
         reasons = qty['reasons']
         explanation = ' · '.join(f'{reason}（{count} 行）' for reason, count in reasons)

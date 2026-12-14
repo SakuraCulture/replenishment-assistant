@@ -392,10 +392,44 @@ def _legacy_audit_not_dispatched(order):
             and order['reason']=='原订单商品详情尚未关闭')
 
 
+def _pending_exception(path, order, result, cancel):
+    """Keep a native observation distinct from a verified order/payment binding."""
+    from warehouse_execution import validate_visibility
+    info = confirmation.observation(result)
+    reason = confirmation.exception_note(order, info, confirmation.buyer_issue(result))
+    proof = {**order['proof'], 'original_exception':info}
+    if order.get('historical') or order['stage'] == 'CANCELLED':
+        raise Check(reason)
+    if order['proof'].get('original_exception') == info and order['reason'] == reason:
+        return {**order, 'lookup_exception':True}
+    head = order['payload']['head']
+    with closing(store.connection(path)) as db, db:
+        begin(db, cancel)
+        validate_visibility(db, head)
+        if allocations.active(db, head) != order['gid']:
+            raise wr.Conflict(GENERATION_CHANGED)
+        # An unverified number must never enter the internal field, a live
+        # mapping, a successor or the payment queue.
+        stage = 'REVIEW' if order['internal'] else 'IMPORT_UNKNOWN'
+        saved = store.update(db, order, stage, proof=proof, status='exception', reason=reason)
+        if order['internal']:
+            from jst_fulfillment_store import current as candidate, observe
+            confirmation.record(db, saved, info['status'])
+            prior = candidate(db, order['online'])
+            if prior:
+                observe(db, order['online'], 'PAYMENT_SOURCE_PENDING', reason, prior.get('digest'))
+        _event(db, saved, '聚水潭原单异常待核', {'observed':info, 'bound':bool(order['internal'])})
+        commit(db, cancel)
+    return {**saved, 'lookup_exception':True}
+
+
 def _record_found(path, order, result, cancel, *, identity_only=False, manual_proof=None):
     from jst_cancellation import CANCELLED, PAYMENT_REVIEW, record as record_cancellation
     not_dispatched=_legacy_audit_not_dispatched(order)
     if result.get('found') is not True:
+        if (order.get('proof') or {}).get('original_exception'):
+            return {**order,'lookup_missing':True,
+                    'reason':'本次未查到原号，保留上次异常记录，请核对合并或拆分去向。'}
         if not_dispatched:
             return {**order,'reason':'尚未查到唯一原单，请继续核对'}
         if order['stage'] in ('IMPORT_UNKNOWN','IMPORT_FAILED'):
@@ -410,10 +444,28 @@ def _record_found(path, order, result, cancel, *, identity_only=False, manual_pr
     internal=result.get('internal')
     if not isinstance(internal,str) or not re.fullmatch(r'[0-9]{1,40}',internal) or order['internal'] not in (None,internal):
         raise Check('原线上单号尚未对应唯一的聚水潭内部订单号')
+    observed = proof.get('original_exception')
+    if observed and observed.get('internal') != internal:
+        raise Check('本次内部单号与原异常记录不同，请沿原线上单号核对合并或拆分去向，不自动换号')
     reported_state=result.get('status')
     native_status=result.get('native_status')
     if identity_only and native_status not in confirmation.PAYMENT_STATES | confirmation.REVERSED:
         raise Check('已查到原单，平台状态仍待核')
+    if native_status in confirmation.EXCEPTION_STATES:
+        if manual_proof is not None:
+            raise Check(confirmation.exception_note(order, confirmation.observation(result)))
+        return _pending_exception(path, order, result, cancel)
+    if observed:
+        if native_status in confirmation.PAYMENT_STATES and identity_only and manual_proof is None:
+            details = result.get('payment_receipt') or result
+            if details.get('native_status') != native_status:
+                raise Check('原异常单状态发生变化，请继续核对原单')
+            order_payment.verify_details({**order, 'internal':internal}, details, cancel)
+            if not proof.get('manual_binding') and not confirmation.buyer_issue(details):
+                order_payment.verify_import_items(order, details, cancel)
+        elif native_status != CANCELLED and manual_proof is None:
+            raise Check('原单异常尚未核清，请按原线上单号继续核对，不重复导入')
+        proof = {k:v for k,v in proof.items() if k != 'original_exception'}
     identity_basis = None
     if identity_only:
         buyer_problem = confirmation.buyer_issue(result)
@@ -428,7 +480,8 @@ def _record_found(path, order, result, cancel, *, identity_only=False, manual_pr
                 order_payment.verify_details(order,result,cancel)
                 identity_basis = 'manual_binding_and_native_items'
             elif native_status in confirmation.PAYMENT_STATES or native_status == CANCELLED:
-                order_payment.verify_import_items(order, result, cancel)
+                if not observed or native_status == CANCELLED:
+                    order_payment.verify_import_items(order, result, cancel)
                 identity_basis = 'original_preview_and_item_details'
             else:
                 hint = f'聚水潭原单当前为“{native_status}” · {buyer_problem}'
@@ -578,7 +631,7 @@ def lookup_scoped(browser, order, *, allow_unbound=True):
 
 def _review(path, browser, order, cancel, *, identity_only=False, include_payment=False):
     options={'identity_only':True} if identity_only else {}
-    if identity_only and include_payment:
+    if identity_only and (include_payment or (order.get('proof') or {}).get('original_exception')):
         options['include_payment']=True
     result=browser.action('lookup',order,**options)
     saved=_record_found(path,order,result,cancel,identity_only=identity_only)
@@ -663,6 +716,8 @@ def _preview_pending(path,browser,order,cancel):
     binding=proof.get('binding')
     if order['internal'] or not binding or proof.get('file_sha')!=order['file_sha']:
         raise Check('原文件或店铺绑定无法核实，请核对原单')
+    if proof.get('original_exception'):
+        raise Check('已查到平台原单，请点「核对原单」继续，不能再次预览导入')
     lookup=browser.action('lookup',order,identity_only=True)
     if lookup.get('binding')!=binding or lookup.get('online')!=order['online']:
         raise Check('本次查询的仓账号、店铺或线上单号与原任务不同')
@@ -844,6 +899,8 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
                 order['workbook']=original_file
             result=_process(path,browser,order,action,cancel,expected_binding=expected_binding,
                             include_payment=bool(prepare_payment),progress=progress)
+            if result.get('lookup_exception'):
+                ok=False
         except Cancelled:
             raise
         except ValueError as exc:
@@ -859,15 +916,18 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
             result={**(current or order),'reason':str(exc)}
         proof=result.get('proof') or {}
         receipt=proof.get('import_receipt')
-        stage=store.display_stage(result['stage'],receipt)
+        stage=result['stage'] if proof.get('original_exception') else store.display_stage(result['stage'],receipt)
         if ok and (action=='probe' or action=='preview' and stage=='IMPORT_UNKNOWN'):
             reason=result['reason']
         else:
-            reason=store.display_reason(stage,result['reason'],receipt,proof.get('import_not_sent'))
+            reason=store.display_reason(stage,result['reason'],receipt,proof.get('import_not_sent'),
+                                        proof.get('original_exception'))
         response={'online':online,'stage':stage,'reason':reason,
                   'ok':ok and not result.get('lookup_missing') and stage!='IMPORT_FAILED'
                        and not (action=='submit' and proof.get('import_not_sent')),
                   'sequence':result['sequence'],'internal':result.get('internal')}
+        if proof.get('original_exception'):
+            response['original_exception'] = proof['original_exception']
         if action=='recover_delete':
             response.update(check_reason=result['reason'],check_code=error_code or
                             ('ORIGINAL_NOT_FOUND' if result.get('lookup_missing') else None))

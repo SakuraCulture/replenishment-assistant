@@ -53,6 +53,16 @@ class PreparationFlow:
             if eligible and not eligible <= saved:
                 self.reviewed[store] = result
 
+    def fully_signed(self, code):
+        from scheduled_snapshots import identity_for
+        result, _, covered = self.signed.get(code, (None, None, False))
+        if not covered or result is None or identity_for(self.host.results, code) is not result:
+            return False
+        if code in self.host.preissue_drafts:
+            from preissue import draft_needs_review
+            return not draft_needs_review(self.host.results[code], self.host.preissue_drafts[code])
+        return True
+
     def record_acquisition(self, manifest):
         for item in manifest['files']:
             self.acquisition_issues.pop(item['warehouse_code'], None)

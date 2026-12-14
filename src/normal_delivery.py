@@ -226,6 +226,7 @@ def execute_batch(repository,batch,destination,progress=lambda s:None,cancel=Non
             receipt['state']='正在归档';receipt['signature']='签发结果待核';receipts.update(repository.work.path,receipt)
             progress('后台归档所选门店与完整来源（一次事务）…')
             def remember(heads):
+                receipt['work_revision'] = heads[0]['work_revision']
                 failure_context.heads=[dict(h) for h in heads]
                 by_child=selected_heads(repository,heads,warehouses)
                 for item in receipt['files']:item['head']=warehouse_identity(by_child[item['store'],item['warehouse']],item['warehouse'])

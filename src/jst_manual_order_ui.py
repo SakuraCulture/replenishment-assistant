@@ -63,7 +63,7 @@ class ManualOrderDialog(QDialog):
         stage=store.display_stage(self.row['stage'],receipt)
         values=[f"{store.STAGES[stage]} · 执行轮次 {self.row['gid']}",
                 f"内部单号 {self.row['internal'] or '未关联'}",
-                store.display_reason(stage,self.row['reason'],receipt)]
+                store.display_reason(stage,self.row['reason'],receipt,observed=proof.get('original_exception'))]
         if store.cancelled_file(self.row) and not self.row['internal']:
             values=['手工导入待回绑 · 沿用同一新号和分配文件，不重复上传。',
                     '手工上传一次后，点击「核对已有聚水潭订单」读取明细，再确认关联。']

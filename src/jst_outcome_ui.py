@@ -43,8 +43,12 @@ def choose(parent, row):
 
     def update():
         mode=action.currentText()
-        blocked=mode==ABSENT and (row['internal'] or row.get('import_outcome')=='accepted')
-        if blocked:
+        observed = row.get('original_exception')
+        blocked = mode == ABSENT and bool(row['internal'] or observed or row.get('import_outcome')=='accepted')
+        if mode == CANCEL and observed:
+            note.setText('平台曾查到内部号 ' + observed['internal'] + '。请在网页核实该原单确已取消，等待合并不能当作取消。')
+            blocked = observed['internal'] != internal.text().strip()
+        elif blocked:
             note.setText('已有关联或受理凭据，请先核对原平台任务。')
         else:
             note.setText('查询超时、查无结果不能证明未成单。保留原凭据，平台重新提交需另行授权。')

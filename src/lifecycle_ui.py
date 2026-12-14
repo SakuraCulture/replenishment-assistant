@@ -112,6 +112,8 @@ class Review(QDialog):
         from aoxiang_payment_preflight import payment_row_status
         for p in plan['plans']:
             h=p['head'];payload=p['payload'];basis=payload['basis'];origins=[r['quantity_origin'] for r in payload['rows']]
+            origins = p.get('review_origins', origins)
+            outside = p.get('review_extra', payload['extra'])
             is_payment = p['stage'] == 'payment'
             omitted_payment = {r['sku'] for r in payload['rows'] if is_payment and r['quantity_origin'] == 'missing'}
             blank_payment = {r['sku'] for r in payload['rows'] if is_payment and r['quantity_origin'] == 'blank'}
@@ -125,8 +127,8 @@ class Review(QDialog):
                 payment_problem, explanation = payment_row_status(p)
                 status = explanation if payment_problem else '实付明细可用于采购'
             basis_text='签发建议' if basis['stage']=='signed' else io.TITLES[basis['stage']]
-            summary.append(head_text(h)+' · '+io.TITLES[p['stage']]+(' · 更新已有单据' if p['expected'] else ' · 新增单据')+f"\n依据：{basis_text}；系统自动读取上环节数量；{len(payload['rows'])}款；明确0 {origins.count('zero')}款、{blank} {origins.count('blank')}款、{missing} {origins.count('missing')}款；清单外 {len(payload['extra'])}款；同值重复 {p['duplicates']}行"+(f'；{status}' if payload['pending'] or is_payment else '')+('；本次明确确认整单为0，不生成原始Excel。' if payload['explicit_zero'] else ''))
-            stats.append([h['number'],io.TITLES[p['stage']],len(payload['rows']),origins.count('zero'),origins.count('blank'),origins.count('missing'),len(payload['extra']),p['duplicates'],status])
+            summary.append(head_text(h)+' · '+io.TITLES[p['stage']]+(' · 更新已有单据' if p['expected'] else ' · 新增单据')+f"\n依据：{basis_text}；系统自动读取上环节数量；{len(payload['rows'])}款；明确0 {origins.count('zero')}款、{blank} {origins.count('blank')}款、{missing} {origins.count('missing')}款；清单外 {len(outside)}款；同值重复 {p['duplicates']}行"+(f'；{status}' if payload['pending'] or is_payment else '')+('；本次明确确认整单为0，不生成原始Excel。' if payload['explicit_zero'] else ''))
+            stats.append([h['number'],io.TITLES[p['stage']],len(payload['rows']),origins.count('zero'),origins.count('blank'),origins.count('missing'),len(outside),p['duplicates'],status])
             source=next((r['source_order'] for r in payload['raw_rows'] if r.get('source_order')),None)
             resolved=sum(bool(r.get('duplicate_resolution')) for r in payload['raw_rows'])
             if resolved:summary.append(f'本次明确选择了 {resolved} 款重复商品的原始行；未采用行不累加，保存后可在单据版本中查看采用记录。')
@@ -168,7 +170,7 @@ class Review(QDialog):
         if (has_unknown or has_payment) and any(p['stage']=='return' for p in plan['plans']):
             confirmation += ' 门店回传的空白数量和缺行按0保存。'
         self.complete=QCheckBox(confirmation+(' 此表确为已付款商品明细，商品金额即实付。' if has_payment else ''));v.addWidget(self.complete)
-        self.extra_ack=QCheckBox('清单外商品已逐项核对，确属所选门店和仓单；完全匹配不上时已重新核对订单。');self.extra_ack.setVisible(any(p['payload']['extra'] for p in plan['plans']));self.extra_ack.setChecked(not any(p['payload']['extra'] for p in plan['plans']));v.addWidget(self.extra_ack)
+        self.extra_ack=QCheckBox('清单外商品已逐项核对，确属所选门店和仓单；完全匹配不上时已重新核对订单。');self.extra_ack.setVisible(any(p.get('review_extra', p['payload']['extra']) for p in plan['plans']));self.extra_ack.setChecked(not any(p.get('review_extra', p['payload']['extra']) for p in plan['plans']));v.addWidget(self.extra_ack)
         v.addWidget(label('数量与推荐不同不阻止环节完成。确认后独立留存新版本和原件，不修改签发、计算或其它环节。','muted'))
         row=QHBoxLayout(); cancel=button('取消',self.reject); cancel.setDefault(True); row.addWidget(cancel); self.save=button('确认保存完整单据',self.accept,True); self.save.setEnabled(False); self.save.setAutoDefault(False);self.complete.toggled.connect(self.allow_save);self.extra_ack.toggled.connect(self.allow_save);row.addWidget(self.save);v.addLayout(row)
         from lifecycle_review_layout import arrange

@@ -470,6 +470,16 @@ class LifecycleWidget(QWidget):
             self.layout_bridge.reading()
         self.reader.request(request,lambda data,r=request:self.query_ready(data,r),self.failed,self.progress)
     def query_ready(self,data,request):
+        if getattr(self, 'align_payment_entry', False):
+            self.align_payment_entry = False
+            counts = data.get('fulfillment', {}).get('counts', {})
+            if not data.get('matched_keys') and counts.get('pending'):
+                group = 'confirmation' if counts.get('confirmation') == counts['pending'] else 'pending'
+                with QSignalBlocker(self.status):
+                    self.status.setCurrentIndex(self.layout_bridge.query_bar.default_status())
+                self.layout_bridge.choose_group(group)
+                self.query(reuse=True)
+                return
         self.applied_request = {k: v for k, v in request.items() if k not in ('_reuse_tracking_query', '_fulfillment_chosen')}
         if data.get('tracking_metrics'):
             from performance_log import tracking_query

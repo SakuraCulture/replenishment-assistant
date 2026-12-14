@@ -102,6 +102,40 @@ def catalog_meta(catalogs,warehouse,sku):
     item=catalogs.get(warehouse,{}).get('items',{}).get(sku,{})
     sources=[{'warehouse':wh,'revision':c['revision'],'raw':c['items'][sku].get('商品标签'),'row':c['items'][sku].get('_row')} for wh,c in catalogs.items() if sku in c['items'] and medical(c['items'][sku].get('商品标签'))]
     return {'product_tags':item.get('商品标签'),'product_tags_known':'商品标签' in item,'medical_sources':sources}
+
+
+def peer_medical_tags(catalogs, skus):
+    """The only cross-warehouse input of catalog_meta is a medical label."""
+    return {wh: {sku: raw for sku in skus
+                 if medical(raw := catalog['items'].get(sku, {}).get('商品标签'))}
+            for wh, catalog in catalogs.items()}
+
+
+def allocation_catalog_matches(evidence, warehouse, revisions, peer_tags):
+    defaults = evidence['default_catalog_revisions']
+    if defaults == revisions:
+        return True
+    if (peer_tags is None or evidence.get('peer_medical_basis') != VERSION
+            or defaults.get(warehouse) != revisions.get(warehouse)):
+        return False
+    # Explicit inventory snapshots are not interchangeable with newly
+    # published defaults. Fail closed for old, incomplete or withdrawn data.
+    for other in defaults.keys() | revisions.keys():
+        if defaults.get(other) == revisions.get(other):
+            continue
+        source = evidence['catalog_sources'].get(other)
+        if other not in peer_tags or (source and source['kind'] != 'current_default'):
+            return False
+        for sku, record in evidence['items'].items():
+            if record.get('version') != VERSION or 'medical_sources' not in record:
+                return False
+            previous = next((s['raw'] for s in record['medical_sources']
+                             if s['warehouse'] == other), None)
+            if peer_tags[other].get(sku) != previous:
+                return False
+    return True
+
+
 def execution_evidence(path,store,warehouse,skus,*,catalogs=None,db=None):
     from warehouse_catalog import Repository
     catalogs=catalogs if catalogs is not None else Repository(Path(path).parent).catalogs()

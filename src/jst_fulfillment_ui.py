@@ -228,7 +228,11 @@ def queue_payment_pull(parent, host, keys, *, on_saved=None):
     selected = tuple(dict.fromkeys(keys))
     if not selected:
         raise ValueError('所选范围暂没有可核对的聚水潭原单，请查看订单依据')
+    review_key = ('review-paid-orders', tuple(sorted(selected)))
+    if review_key in center.views:
+        return center.show_view(review_key, lambda: None)
     path, original = host.work_repository.path, {}
+    before = review_context(host)
     owner = manager(host).session
 
     def retry():
@@ -237,8 +241,10 @@ def queue_payment_pull(parent, host, keys, *, on_saved=None):
 
     def open_result():
         rows = original.get('blocked', ())
-        if original.get('review'):
-            present_payment(host, original['review'], on_saved)
+        if original.get('ready'):
+            # Re-read the retained evidence, never re-open a cached copy of a
+            # payment decision that another window may already have saved.
+            return open_ready_payment(host, original['ready'], on_saved=on_saved)
         elif rows:
             show_rows(host, '原单付款资料待核', ['原任务','处理提示'],
                       [[row['online'],row.get('message','')] for row in rows])
@@ -248,9 +254,15 @@ def queue_payment_pull(parent, host, keys, *, on_saved=None):
         summary = f'{ready} 单待确认付款 · {matched} 单沿用已确认事实 · {blocked} 单待核'
         return ('PARTIAL' if (ready or matched) and blocked else 'REVIEW' if ready or blocked else 'COMPLETE', summary)
 
+    def ready(result):
+        original.update({key:result[key] for key in ('ready','blocked')})
+        if result.get('review'):
+            show_current_payment(host, result['ready'], result['review'], on_saved, before, parent,
+                                 blocked=result.get('blocked', ()))
+
     return center.submit(fetch_payment_scope, (path, selected, owner), '核对聚水潭原单付款资料',
                          scope=f'{len(selected)} 张原仓单', route=open_result, recover=retry,
-                         outcome=state, success=original.update, key=('jst-payment-read', selected))
+                         outcome=state, success=ready, key=('jst-payment-read', tuple(sorted(selected))), jst_online=selected)
 
 
 def verify_and_commit(path, plan, guards, owner, progress, cancel):
@@ -325,9 +337,39 @@ def queue_shipping_check(host, heads):
         order_refs=[(h['oid'],h['warehouse']) for h in heads])
 
 
-def open_ready_payment(host, keys):
-    """Use the retained platform reads, with an explicit human review before any save."""
+def review_context(host):
+    return host.sections.currentIndex(), host.fulfillment.current
+
+
+def show_current_payment(host, keys, prepared, on_saved, before, requester, *, blocked=()):
+    """An explicit review opens in place. A background refresh cannot steal focus."""
     from PySide6.QtWidgets import QApplication
+    center = host.production_tasks
+    if host.closing or center.closing:
+        return
+    focus = QApplication.focusWidget()
+    if (before != review_context(host) or QApplication.activeModalWidget()
+            or (focus and (focus.window() not in (host, requester)
+                           or focus.inherits('QLineEdit') or focus.inherits('QAbstractSpinBox')
+                           or focus.inherits('QTextEdit')))):
+        center.notice('付款资料已就绪', '保留当前操作，可在首页或原作业核对本批实付。')
+        return
+    key = ('review-paid-orders', tuple(sorted(keys)))
+
+    def review_dialog():
+        dialog = make_review(host, *prepared)
+        if blocked:
+            dialog.payment_total.setText(dialog.payment_total.text() +
+                                         f" · 另 {len(blocked)} 张待核，不在本次保存范围")
+            dialog.payment_total.setToolTip('\n'.join(r['online'] + ' · ' + r.get('message','') for r in blocked))
+        dialog.accepted.connect(lambda:submit_payment(host, prepared, on_saved))
+        return dialog
+
+    return center.show_view(key, review_dialog)
+
+
+def open_ready_payment(host, keys, *, on_saved=None):
+    """Use the retained platform reads, with an explicit human review before any save."""
     center = host.production_tasks
     keys = tuple(dict.fromkeys(keys))
     key = ('review-paid-orders', tuple(sorted(keys)))
@@ -335,27 +377,14 @@ def open_ready_payment(host, keys):
         return
     if key in center.views:
         return center.show_view(key, lambda: None)
-    before = (host.sections.currentIndex(), host.fulfillment.current)
+    before = review_context(host)
 
     def show(prepared):
-        if host.closing or center.closing:
-            return
-        focus = QApplication.focusWidget()
-        if (before != (host.sections.currentIndex(), host.fulfillment.current) or QApplication.activeModalWidget()
-                or (focus and (focus.window() != host or focus.inherits('QLineEdit')
-                               or focus.inherits('QAbstractSpinBox') or focus.inherits('QTextEdit')))):
-            center.notice('付款资料已就绪', '当前操作未切换，可从首页核对本批实付。')
-            return
-
-        def review_dialog():
-            dialog = make_review(host, *prepared)
-            dialog.accepted.connect(lambda:submit_payment(host, prepared, None))
-            return dialog
-        center.show_view(key, review_dialog)
+        show_current_payment(host, keys, prepared, on_saved, before, host)
 
     return center.submit(service.prepare_review, (host.work_repository.path, keys), '整理本批已核实的商品和金额',
                          scope=f'{len(keys)} 张仓单', key=key, jst_online=keys, success=show,
-                         route=lambda:open_ready_payment(host,keys),
+                         route=lambda:open_ready_payment(host,keys,on_saved=on_saved),
                          recover=lambda:host.fulfillment.open_handoff('payment', [
                              h for h in (host.home_tasks.data or {}).get('heads', ())
                              if (h['oid'],h['warehouse']) in {r['ref'] for r in host.home_console.metadata.get(
@@ -382,6 +411,8 @@ def submit_payment(host, prepared, on_saved):
     def saved(receipt):
         if host.closing:
             return
+        from production_tasks import resolve_review
+        resolve_review(host.production_tasks, 'jst-payment-read', keys, '本批实付已保存。后续采购预览单独处理。')
         if guards and getattr(host,'home_console',None):
             from aoxiang_preview_scope import payment_heads
             follow_saved_payment(host, payment_heads(receipt))
