@@ -1,9 +1,10 @@
 """Virtual rows for strategy management, editable scopes and a shared confirmation view."""
 from decimal import Decimal
 
-from PySide6.QtCore import Qt,QAbstractTableModel,QModelIndex,Signal
+from PySide6.QtCore import Qt,QAbstractTableModel,QModelIndex,Signal,QSignalBlocker
 from PySide6.QtGui import QKeySequence,QColor
-from PySide6.QtWidgets import QAbstractItemView,QApplication,QTableView,QVBoxLayout,QDialog,QLineEdit,QComboBox,QTabWidget
+from PySide6.QtWidgets import (QAbstractItemView,QApplication,QTableView,QVBoxLayout,QDialog,QLineEdit,
+                               QComboBox,QTabWidget,QWidget,QHBoxLayout,QSpinBox,QLabel)
 from configuration_ui import fit_dialog
 from daily_desk import Brief,row
 from table_readability import install
@@ -54,10 +55,15 @@ def amount(v):
 
 
 class Rows(QAbstractTableModel):
+    # A Windows accessibility query can visit every cell synchronously on the GUI
+    # thread. Only the rendered slice is paged. Keys, sorting, paste and checked
+    # state always span *all* matching rows.
+    page_size=200
     checkedChanged=Signal()
     def __init__(self,table):
         super().__init__(table)
         self.identities=[]
+        self.offset=0
         self.headers=[]
         self.ticked=set()
         self.editable=()
@@ -72,6 +78,7 @@ class Rows(QAbstractTableModel):
         self.checkable=checked is not None
         self.headers=(('勾选',) if self.checkable else ())+tuple(headers)
         self.identities=list(keys)
+        self.offset=0
         self.access=access
         self.ticked=set() if checked is None else checked
         self.editable=editable
@@ -81,14 +88,32 @@ class Rows(QAbstractTableModel):
         self.endResetModel()
 
     def rowCount(self,parent=QModelIndex()):
-        return 0 if parent.isValid() else len(self.identities)
+        return 0 if parent.isValid() else min(self.page_size,len(self.identities)-self.offset)
+
+    def key_at(self,row):
+        return self.identities[self.offset+row]
+
+    @property
+    def pages(self):
+        return max(1,(len(self.identities)+self.page_size-1)//self.page_size)
+
+    @property
+    def page(self):
+        return self.offset//self.page_size+1
+
+    def show_page(self,page):
+        offset=(max(1,min(page,self.pages))-1)*self.page_size
+        if offset!=self.offset:
+            self.beginResetModel()
+            self.offset=offset
+            self.endResetModel()
 
     def columnCount(self,parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.headers)
 
     def headerData(self,i,orient,role=DISPLAY):
         if role==DISPLAY:
-            return self.headers[i] if orient==Qt.Orientation.Horizontal and i<len(self.headers) else str(i+1)
+            return self.headers[i] if orient==Qt.Orientation.Horizontal and i<len(self.headers) else str(self.offset+i+1)
 
     def values(self,key):
         if key not in self.cache:
@@ -105,14 +130,14 @@ class Rows(QAbstractTableModel):
         if index.isValid():
             if self.checkable and not index.column():
                 f|=Qt.ItemFlag.ItemIsUserCheckable
-            if index.row()<len(self.identities) and self.can_edit(self.identities[index.row()],index.column()-self.checkable):
+            if index.row()<self.rowCount() and self.can_edit(self.key_at(index.row()),index.column()-self.checkable):
                 f|=Qt.ItemFlag.ItemIsEditable
         return f
 
     def data(self,index,role=DISPLAY):
-        if not index.isValid() or index.row()>=len(self.identities):
+        if not index.isValid() or index.row()>=self.rowCount():
             return
-        k=self.identities[index.row()]
+        k=self.key_at(index.row())
         c=index.column()-self.checkable
         if c<0:
             if role==CHECK:
@@ -127,9 +152,9 @@ class Rows(QAbstractTableModel):
             return QColor('#E6F5F1')
 
     def setData(self,index,value,role=EDIT):
-        if not index.isValid():
+        if not index.isValid() or index.row()>=self.rowCount():
             return False
-        k=self.identities[index.row()]
+        k=self.key_at(index.row())
         if role==CHECK and self.checkable and index.column()==0:
             if value in (Qt.CheckState.Checked,Qt.CheckState.Checked.value):
                 self.ticked.add(k)
@@ -164,6 +189,7 @@ class Rows(QAbstractTableModel):
             return (1,fmt(val))
         self.beginResetModel()
         self.identities.sort(key=by,reverse=order==Qt.SortOrder.DescendingOrder)
+        self.offset=0
         self.endResetModel()
 
 
@@ -188,6 +214,7 @@ class Table(QTableView):
             return
         financial=('预计增购金额','增购金额','月销','理论缺口','缺口成本估值')
         self.order(c,not self.desc if self.last==c else self.rows.headers[c] in financial)
+        self.scrollToTop()
 
     def order(self,c,desc):
         if not 0<=c<len(self.rows.headers):
@@ -201,7 +228,7 @@ class Table(QTableView):
 
     def position(self):
         return dict(column=self.last,descending=self.desc,y=self.verticalScrollBar().value(),
-                    x=self.horizontalScrollBar().value(),key=self.current())
+                    x=self.horizontalScrollBar().value(),key=self.current(),page=self.rows.page)
 
     def restore(self,state):
         if state.get('column',-1)>=0:
@@ -209,18 +236,20 @@ class Table(QTableView):
         else:
             self.last=-1
             self.horizontalHeader().setSortIndicatorShown(False)
+        self.rows.show_page(state.get('page',1))
         key=state.get('key')
         if isinstance(key,list):
             key=tuple(key)
-        if key is not None and key in self.rows.identities:
-            self.setCurrentIndex(self.rows.index(self.rows.identities.index(key),0))
+        window=self.rows.identities[self.rows.offset:self.rows.offset+self.rows.rowCount()]
+        if key is not None and key in window:
+            self.setCurrentIndex(self.rows.index(window.index(key),0))
         self.verticalScrollBar().setValue(state.get('y',0))
         self.horizontalScrollBar().setValue(state.get('x',0))
 
     def current(self):
         idx=self.currentIndex()
         if idx.isValid() and idx.row()<self.rows.rowCount():
-            return self.rows.identities[idx.row()]
+            return self.rows.key_at(idx.row())
 
     def show_rows(self,headers,keys,access,checked=None,editable=(),patch=None,writable=None,*,widths=()):
         self.setObjectName(self.objectName() or 'strategyData')
@@ -261,7 +290,7 @@ class Table(QTableView):
             for dx,value in enumerate(line.split('\t')):
                 if not value.strip():
                     continue
-                y=self.currentIndex().row()+dy
+                y=m.offset+self.currentIndex().row()+dy
                 x=self.currentIndex().column()+dx-m.checkable
                 if y>=len(m.identities) or not m.can_edit(m.identities[y],x):
                     return self.window().problem('粘贴超出可编辑范围，整次未应用。')
@@ -281,6 +310,62 @@ class Table(QTableView):
             QApplication.clipboard().setText('\n'.join('\t'.join(line) for line in out.values()))
             return
         super().keyPressEvent(event)
+
+
+class PageBar(QWidget):
+    """One page selector for a table or the visible table in a tab/stack."""
+    navigated=Signal()
+
+    def __init__(self,source,hint=''):
+        super().__init__(source.parentWidget())
+        self.hint=hint
+        self.caption=QLabel()
+        self.back=button('上一页',lambda:self.go(self.number.value()-1))
+        self.forward=button('下一页',lambda:self.go(self.number.value()+1))
+        self.number=QSpinBox()
+        self.number.setAccessibleName('跳至第几页')
+        self.number.setKeyboardTracking(False)
+        self.number.setAccelerated(True)
+        self.number.valueChanged.connect(self.go)
+        layout=QHBoxLayout(self)
+        layout.setContentsMargins(0,0,0,0)
+        layout.addWidget(self.caption,1)
+        for w in (self.back,self.number,self.forward):
+            layout.addWidget(w)
+        if isinstance(source,Table):
+            self.current=lambda:source
+            source.rows.modelReset.connect(self.sync)
+        else:
+            self.current=source.currentWidget
+            source.currentChanged.connect(self.sync)
+            for i in range(source.count()):
+                source.widget(i).rows.modelReset.connect(self.sync)
+        self.sync()
+
+    def sync(self,*_):
+        table=self.current()
+        if table is None:
+            self.hide()
+            return
+        m=table.rows
+        with QSignalBlocker(self.number):
+            self.number.setRange(1,m.pages)
+            self.number.setSuffix(f' / {m.pages} 页')
+            self.number.setValue(m.page)
+        self.back.setEnabled(m.page>1)
+        self.forward.setEnabled(m.page<m.pages)
+        self.caption.setText(f'第 {m.offset+1:,}–{m.offset+m.rowCount():,} 行，共 {len(m.identities):,} 行'+self.hint)
+        self.setVisible(m.pages>1)
+
+    def go(self,page):
+        table=self.current()
+        if table is None or page==table.rows.page:
+            return
+        x=table.horizontalScrollBar().value()
+        table.rows.show_page(page)
+        table.scrollToTop()
+        table.horizontalScrollBar().setValue(x)
+        self.navigated.emit()
 
 
 SUMMARY=('预计增购金额','预计减少金额','预计净变动','涉及数','实际变更','未达下限','待核数',
@@ -361,6 +446,8 @@ class Confirmation(QDialog):
         v.addWidget(tabs,1)
         for name in ('配置差异','门店资金影响','商品资金影响','店品明细','生效时间','待核事项'):
             tabs.addTab(Table(self),name)
+        self.pages=PageBar(tabs,'  ·  翻页与搜索不改变本次确认范围')
+        v.addWidget(self.pages)
         self.find=edit('在差异中查门店或商品，不改变正式提交范围')
         v.insertWidget(v.indexOf(tabs),self.find)
         original={ (p['store'],p['sku']):p for p in review['proposal']['pairs'] }

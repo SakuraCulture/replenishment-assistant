@@ -22,7 +22,7 @@ from strategy_job import (ADD,ADJUST,TEMP,STOP,RESUME,CLEAR,MODES,SIDES,Job,aban
 from strategy_analysis import run_review,stamp,input_signatures
 from strategy_projection import Projection
 from strategy_autosave import Autosave
-from strategy_tables import (edit,choice,Table,Confirmation,analysis_table,title,product,summary,fmt)
+from strategy_tables import (edit,choice,Table,PageBar,Confirmation,analysis_table,title,product,summary,fmt)
 from ui_controls import label,button
 from work_repository import today
 
@@ -165,12 +165,12 @@ class Editor(Projection,QDialog):
             c.textChanged.connect(lambda *_:self.filter_wait.start())
         self.reset_view=button('重置筛选',self.reset_filter)
         self.actions=menu_button('更多操作',[
-            ('撤销可见勾选行',self.undo_checked),('撤销本行',self.undo_current),('撤销所有待改',self.undo_all),
-            ('移出可见勾选范围',self.remove),('查看范围外草稿',self.show_outside),
+            ('撤销筛选内勾选行',self.undo_checked),('撤销本行',self.undo_current),('撤销所有待改',self.undo_all),
+            ('移出筛选内勾选范围',self.remove),('查看范围外草稿',self.show_outside),
             ('重新核对原策略',self.bind),('导出待修正记录',self.export_errors)])
         self.range_actions=tuple(self.actions.menu().actions()[2:5])
         self.batch_dialog=None
-        self.check_results=button('勾选当前结果',self.select_all)
+        self.check_results=button('勾选全部筛选结果',self.select_all)
         self.cancel_marks=button('清空勾选',self.uncheck)
         self.body.addLayout(row(self.scale,self.search,self.only,self.issue,self.focus_filter,
                                 self.metric_filter,self.low_cut,self.high_cut,self.reset_view,
@@ -219,6 +219,9 @@ class Editor(Projection,QDialog):
         self.stack.addWidget(self.table)
         self.stack.addWidget(self.matrix)
         self.body.addWidget(self.stack,1)
+        self.pages=PageBar(self.stack,'  ·  排序和批量设置按全部筛选结果，复制限本页')
+        self.pages.navigated.connect(self.autosave.changed)
+        self.body.addWidget(self.pages)
         self.note=Brief()
         self.body.addWidget(self.note)
         self.save=button('核对并保存全部',lambda:self.confirm(False),True)
@@ -438,7 +441,7 @@ class Editor(Projection,QDialog):
         grid=not self._view
         active=self.visible_marks() if grid else set()
         count=len(active) if self.marked else len(self.filtered)
-        scope='可见勾选' if self.marked else '当前可见'
+        scope='筛选内勾选' if self.marked else '全部筛选结果'
         self.apply.setText(f'设置{scope} {count:,} 组')
         self.upper.setText(f'清除上限 · {count:,} 组')
         self.lower.setText(f'清除下限 · {count:,} 组')
@@ -459,7 +462,7 @@ class Editor(Projection,QDialog):
             text=f'全局 {len(j.stores):,} 店 / {len(j.skus):,} 款 · 配置 {total:,} 组'
             if self.drill:
                 text+=f' · 局部 {len(self.local_seed):,} 组'
-            text+=f' · 可见 {len(self.filtered) if grid else self.matrix.rows.rowCount():,} 行 · 勾选 {len(self.marked):,}'
+            text+=f' · 筛选内 {len(self.filtered) if grid else len(self.matrix.rows.identities):,} {"组" if grid else "行"} · 勾选 {len(self.marked):,}'
             if grid and self.marked-active:
                 text+=f'（隐藏 {len(self.marked-active):,}）'
             if j.unresolved or j.excluded:
@@ -470,7 +473,7 @@ class Editor(Projection,QDialog):
         elif self._view==3:
             hint='双击浅绿色拟定数量可直接修改。联动影响、多个原策略及复杂操作只读。未知金额不计为 0。'
         elif j.source:
-            hint='保留原表行和原件。只修正可见勾选行，保存时核对整张表。'
+            hint='保留原表行和原件。只修正筛选内勾选行，保存时核对整张表。'
         elif j.kind in (STOP,RESUME):
             hint='只办理已定位的原策略。需要缩小提交范围可选择仅保存勾选。'
         elif self.simple and j.kind!=CLEAR:
@@ -484,7 +487,7 @@ class Editor(Projection,QDialog):
         else:
             hint='双击浅绿色列可设量或粘贴。批量只对'+scope+'生效，未填的一侧保持不变。'
         if grid and self.marked and not count:
-            hint='勾选都在视野外。请勾选当前行或清空勾选后再操作。'
+            hint='勾选都在筛选范围外。请勾选当前行或清空勾选后再操作。'
         self.guide.update_text(self.filter_error or hint)
         if grid and not self.simple and (self.lo.text() or self.hi.text()) and j.kind!=CLEAR:
             self.batch_hint()
@@ -550,7 +553,7 @@ class Editor(Projection,QDialog):
             return
         fields={k:x.text().strip() for k,x in zip(SIDES,(self.lo,self.hi)) if x.text().strip()}
         if not fields:
-            self.guide.update_text('设置时仅作用于当前可见范围。双击浅绿色单元格也可直接修改。')
+            self.guide.update_text('批量设置覆盖当前筛选的所有页，有勾选时仅改筛选内勾选项。双击浅绿色单元格可直接修改。')
             return
         ids=self.targets()
         self.guide.update_text(self.batch_description(ids,fields))
@@ -566,7 +569,7 @@ class Editor(Projection,QDialog):
             if any(k in prev and str(prev[k])!=str(v) for k,v in fields.items()):
                 changed+=1
         names='、'.join('下限' if k=='minimum' else '上限' for k in fields)
-        target='可见勾选' if self.marked else '当前可见'
+        target='筛选内勾选' if self.marked else '全部筛选结果'
         return (f'{target} {len(ids):,} 组 · 设置{names} · 覆盖已有设置 {changed:,} 组 · '+
                 ('含差异化设置，未填字段保持不变' if len(values)>1 else '未填字段保持不变'))
 
@@ -587,7 +590,7 @@ class Editor(Projection,QDialog):
                 overwritten=sum(any(k in self.j.edits.get(n,{}) and self.j.edits[n][k]!=v for k,v in ch.items())
                                 for n,ch in updates.items())
                 desc=(f'本次将修改当前单元格涉及的 {len(updates):,} 组{fields}，覆盖 {overwritten:,} 组已有草稿。'
-                      '\n分组编辑作用于整组可见对象，保留其他字段。仅修改草稿，继续吗？')
+                      '\n粘贴按排序可跨页，分组编辑作用于筛选内整组对象。仅修改草稿，继续吗？')
                 # Do not start a superseded whole-store simulation while Qt is
                 # in the nested event loop for scope authorization.
                 restart=self.review is None and bool(self.changes())
@@ -720,6 +723,7 @@ class Editor(Projection,QDialog):
         t.show_rows(('门店','商品','新下限','新上限'),outside,
             lambda n:(*self.index[n][:2],*(self.j.row(n).get(k,'未改') for k in SIDES)),marked)
         v.addWidget(t)
+        v.addWidget(PageBar(t,'  ·  可跨页勾选'))
         v.addLayout(row(button('返回',d.reject),button('重新纳入勾选组合',d.accept,True)))
         fit_dialog(d,830,470)
         if d.exec() and marked:

@@ -289,7 +289,7 @@ class Projection:
         mode=self._view-1
         if mode not in (0,1) or not idx.isValid() or idx.row()>=self.matrix.rows.rowCount():
             return
-        key=self.matrix.rows.identities[idx.row()]
+        key=self.matrix.rows.key_at(idx.row())
         ids=[n for n in self.j.active if self.index[n][mode]==key]
         if not ids:
             return self.problem('此项仅受同店策略联动影响，不在本次配置范围内。')
@@ -314,7 +314,7 @@ class Projection:
     def place(self,table,restore):
         pos=self.locations.get(self.where(),{}).get('position',{})
         if not restore:
-            pos={**pos,'x':0,'y':0,'key':None}
+            pos={**pos,'x':0,'y':0,'key':None,'page':1}
         table.restore(pos)
         self.refresh_id+=1
         serial=self.refresh_id

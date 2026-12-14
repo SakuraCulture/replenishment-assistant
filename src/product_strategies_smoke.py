@@ -133,7 +133,7 @@ def start_smoke(app, win, args):
         day = win.job_day
         try:
             app.setQuitOnLastWindowClosed(False)
-            if mode in ('cycle','pilot'):
+            if mode in ('cycle','pilot','paging'):
                 from strategy_cycle_smoke import start
                 start(win,repo,day,root,modal,check,wait,shot,report,mode)
                 report['passed']=True

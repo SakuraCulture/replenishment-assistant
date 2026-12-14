@@ -126,9 +126,9 @@ class Driver:
         table.scrollTo(idx)
         box=table.visualRect(idx)
         pt=QPoint(box.left()+10,box.center().y())
-        self.event('勾选 '+str(table.rows.identities[i]))
+        self.event('勾选 '+str(table.rows.key_at(i)))
         QTest.mouseClick(table.viewport(),CLICK,NONE,pt)
-        assert idx.data(Qt.ItemDataRole.CheckStateRole)==Qt.CheckState.Checked, (idx.row(),table.rows.identities[i])
+        assert idx.data(Qt.ItemDataRole.CheckStateRole)==Qt.CheckState.Checked, (idx.row(),table.rows.key_at(i))
 
     def header(self,table,label):
         header=table.horizontalHeader()
@@ -382,7 +382,9 @@ def cycle(ui,win,m,repo,day,products,full):
         ui.measure(out_start,'验收对账','导出店品核对记录')
         committed=[]
         def confirm(x):
-            ui.check(x.tabs.widget(0).rows.rowCount()==total,'清单与最终拟改条数一致')
+            rows=x.tabs.widget(0).rows
+            ui.check(rows.identities==list(range(total)) and rows.rowCount()==min(total,rows.page_size)
+                     and rows.pages==(total+rows.page_size-1)//rows.page_size,'清单与最终拟改条数一致')
             ui.shot('09-一次正式确认',x)
             committed.append(clock())
             ui.click(x.save)
@@ -424,7 +426,7 @@ def cycle(ui,win,m,repo,day,products,full):
 
 def start(win,repo,day,root,modal,check,wait,shot,report,mode):
     full=mode=='cycle'
-    n,k=(40,500) if full else (4,24)
+    n,k=(3,500) if mode=='paging' else (40,500) if full else (4,24)
     fixture=(root/'anonymous.json').read_bytes()
     products=json.loads(fixture)['goods'][:k]
     report['source_hash']=sha256(fixture).hexdigest()
@@ -450,7 +452,124 @@ def start(win,repo,day,root,modal,check,wait,shot,report,mode):
     wait(lambda:m.ready,'策略管理工作台就绪')
     assert not repo.list() and not drafts(repo)
     driver=Driver(root,report,modal,check,wait,shot)
+    if mode=='paging':
+        return page_checks(driver,m,repo,n,k)
     cycle(driver,win,m,repo,day,products,full)
+
+
+def page_checks(ui,m,repo,n,k):
+    """Exercise non-zero row offsets on all three writable paths."""
+    total=n*k
+    goal={(f'QA{s:02}',f'{sku:06}'):24 for s in range(1,n+1) for sku in range(1,k+1)}
+    def verify(d,label):
+        ui.ready(d,label)
+        assert {pair_of(d.j.row(i)):int(d.j.row(i)['minimum']) for i in d.j.active}==goal
+        assert {p:int(v['new'][0]) for p,v in d.review['details'].items()}==goal
+        assert d.review['summary']['count']==total
+
+    def advance(d):
+        ui.click(d.pages.forward,'下一页')
+        QApplication.processEvents()
+
+    def edit_job(d):
+        ui.typed(d.who,'QA-PAGES','经办人')
+        ui.typed(d.reason,'PAGES','经营原因')
+        ui.choose_all(d,n,k)
+        ui.typed(d.lo,24,'设置跨页下限')
+        ui.click(d.apply)
+        verify(d,'分页初始试算')
+        rows=d.table.rows
+        ui.check(rows.pages==8 and rows.rowCount()==200 and len(rows.identities)==total
+                 and d.pages.isVisible(),'跨 8 页批量设置覆盖 1,500 组')
+        chosen=[]
+        for page in (1,2):
+            if page==2:
+                advance(d)
+            ui.tick(d.table,0)
+            chosen.append(rows.key_at(0))
+        assert chosen[0]!=chosen[1] and d.marked==set(chosen)
+        for key in chosen:
+            goal[pair_of(d.j.row(key))]=2
+        ui.typed(d.lo,2,'只改跨页勾选的两组')
+        ui.click(d.apply)
+        verify(d,'两页勾选改量')
+        ui.check(rows.page==2 and len(d.changes())==total and len(d.visible_marks())==2,
+                 '跨页仅修改勾选的 2 组，全局 1,500 组未变')
+        ui.shot('P-01-跨页两组',d)
+        ui.click(d.cancel_marks)
+        assert not d.marked and rows.page==2
+        # Inject text at the same paste handler without touching the user's clipboard.
+        d.table.setCurrentIndex(rows.index(rows.rowCount()-1,6))
+        for line,v in zip(rows.identities[399:401],(5,7)):
+            goal[pair_of(d.j.row(line))]=v
+        ui.modal(lambda:d.table.paste('5\n7'),'核对批量范围',
+                 lambda box:ui.click(box.button(QMessageBox.StandardButton.Yes),'确认跨页粘贴'))
+        verify(d,'跨页粘贴')
+        ui.check(rows.page==2,'第二页末跨至第三页，只有第 400、401 行分别为 5、7')
+        ui.tab(d,2)
+        ui.header(d.matrix,'预计增购金额')
+        advance(d)
+        sku=d.matrix.rows.key_at(0)
+        assert d.matrix.rows.page==2 and d.matrix.rows.values(sku)[1]==sku
+        ui.double(d.matrix,0,0,'下钻第二页首款')
+        ui.check(d.drill==(1,sku) and len(d.filtered)==n,'第二页下钻保留排序后的商品身份')
+        ui.click(d.return_summary)
+        assert d.matrix.rows.page==2 and d.matrix.current()==sku and d.matrix.desc
+        ui.shot('P-02-返回商品汇总原页',d)
+        ui.tab(d,3)
+        advance(d)
+        target=d.matrix.rows.key_at(0)
+        goal[target]=13
+        rev=d.j.rev
+        ui.direct(d.matrix,0,2,13)
+        ui.wait(lambda:d.j.rev>rev,'跨页单行编辑')
+        verify(d,'跨页明细改量')
+        assert d.matrix.rows.page==2
+        ui.tab(d,0)
+        ui.check(d.table.rows.page==2,'明细直接编辑正确对象，返回原配置页')
+        ui.report['job']=d.j.uid
+        ui.click(d.quit_btn)
+
+    ui.modal(lambda:ui.click(m.action_btn[ADD]),'strategyConfiguration',edit_job)
+    assert len(drafts(repo))==1 and not repo.list()
+
+    def resume(d):
+        verify(d,'分页恢复原草稿')
+        ui.check(d.j.uid==ui.report['job'] and d.table.rows.page==2,'恢复原作业、原页及全部跨页差异')
+        ui.report['submission']=d.review['token']
+        def confirm(dialog):
+            rows=dialog.tabs.widget(0).rows
+            all_lines=[]
+            for i in range(1,rows.pages+1):
+                if i>1:
+                    advance(dialog)
+                assert rows.page==i
+                all_lines.extend(rows.values(rows.key_at(j))[-1] for j in range(rows.rowCount()))
+            ui.check(len(all_lines)==total and set(all_lines)==d.j.active,'确认窗口遍历 8 页，所有行恰好一次')
+            ui.shot('P-03-末页保存全量',dialog)
+            ui.click(dialog.save)
+        ui.modal(lambda:ui.click(d.save),'productStrategyPreview',confirm)
+    def enter_job():
+        ui.modal(lambda:ui.click(m.reopen),'strategyResume',lambda x:ui.click(x.resume))
+    ui.modal(enter_job,'strategyConfiguration',resume)
+    ui.wait(lambda:m.ready and len(m.ledger)==total,'分页保存管理台刷新')
+    assert len(repo.list())==total and {pair_of(x):x['minimum'] for x in repo.list()}==goal and not drafts(repo)
+    advance(m)
+    ui.tick(m.table,0)
+    assert m.ticked=={m.table.rows.identities[200]}
+    ui.check(len(m.visible_policies())==total,'管理台第二页首行命中第201项，完整导出来源仍有 1,500 条')
+    page=m.pages.number
+    ui.click(page,'输入末页页码')
+    QTest.keyClick(page,Qt.Key.Key_A,Qt.KeyboardModifier.ControlModifier)
+    QTest.keyClicks(page,'8')
+    QTest.keyClick(page,Qt.Key.Key_Return)
+    assert m.table.rows.page==8 and m.table.rows.rowCount()==100 and not m.pages.forward.isEnabled()
+    ui.click(m.pages.back,'上一页')
+    ui.check(m.table.rows.page==7 and m.ticked=={m.table.rows.identities[200]},
+             '直接跳至不足整页的最后 100 行再返回，原勾选不丢失')
+    ui.shot('P-04-管理台回执',m)
+    ui.report['edits']=[(s,k,v) for (s,k),v in sorted(goal.items()) if v!=24]
+    ui.finish()
 
 
 
@@ -579,7 +698,7 @@ def boundary_checks(ui,win,m,repo,day):
         def select_remove():
             menu=d.actions.menu()
             action=next(x for x in menu.actions() if x.text().startswith('移出'))
-            ui.event('移出可见勾选范围')
+            ui.event('移出筛选内勾选范围')
             QTest.mouseClick(menu,CLICK,NONE,menu.actionGeometry(action).center())
         QTimer.singleShot(90,d,select_remove)
         ui.click(d.actions)

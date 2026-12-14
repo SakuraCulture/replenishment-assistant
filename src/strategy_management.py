@@ -21,7 +21,7 @@ from strategy_job import (ACTIONS,ADD,TEMP,RESUME,STOP,Job,describe,sheet_job,lo
 from product_strategy_batch import Scope
 from strategy_analysis import evidence,analyze
 from strategy_configure import Editor,when
-from strategy_tables import Table,edit,choice,title,fmt
+from strategy_tables import Table,PageBar,edit,choice,title,fmt
 from ui_controls import button,label
 import product_strategies as rules
 
@@ -163,6 +163,9 @@ class Management(StrategyServices):
         split.setSizes([970,265])
         split.setStretchFactor(0,1)
         layout.addWidget(split,1)
+        self.pages=PageBar(self.table,'  ·  勾选筛选结果、导出当前范围均含全部页')
+        self.table.rows.modelReset.connect(self.detail)
+        layout.addWidget(self.pages)
         self.count=Brief()
         self.note=Brief()
         layout.addLayout(row(self.count,None,button('所选记录历史',lambda:self.perform(self.line_history)),
@@ -439,6 +442,7 @@ class Management(StrategyServices):
         # shrink every job title to the same few characters after the dialog opens.
         table.setObjectName('strategyResumeJobs')
         body.addWidget(table,1)
+        body.addWidget(PageBar(table))
         table.show_rows(('作业及范围','最后保存','草稿版本'),range(len(jobs)),
                         lambda i:jobs[i][1:],widths=(610,240,100))
         d.scope=label('')
