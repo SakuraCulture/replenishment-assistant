@@ -670,18 +670,11 @@ class Editor(Projection,QDialog):
     def undo(self,ids):
         if not ids:
             return self.problem('请先勾选待撤销的行。')
-        if self.drill and not self.j.source:
-            for n in ids:
-                prior,withdrawn=self.local_seed[n]
-                if prior is None:
-                    self.j.edits.pop(n,None)
-                else:
-                    self.j.edits[n]=prior
-                if withdrawn:
-                    self.j.withdrawn.add(n)
-                else:
-                    self.j.withdrawn.discard(n)
-            self.j.rev+=1
+        if self.drill:
+            try:
+                self.j.undo_local(ids,self.local_seed)
+            except ValueError as exc:
+                return self.problem(exc)
         else:
             self.j.undo(ids)
         self.marked.difference_update(ids)

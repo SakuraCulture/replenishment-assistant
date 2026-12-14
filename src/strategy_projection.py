@@ -47,7 +47,13 @@ class Projection:
     def restore_view(self):
         ctx=self.j.context
         self.locations=dict(ctx.get('locations',{}))
-        self.local_seed={int(n):v for n,v in ctx.get('local_seed',{}).items()}
+        self.local_seed=self.j.restored_baseline()
+        if self.drill and not self.local_seed:
+            # An older partial submission may have consumed every item of this view.
+            self.drill=self.j.drill=None
+            self.j.query=''
+            self.locations={}
+            ctx={}
         self._view=0 if self.drill else ctx.get('view',0)
         self.last=None
         self.reference=None
@@ -288,7 +294,7 @@ class Projection:
         if not ids:
             return self.problem('此项仅受同店策略联动影响，不在本次配置范围内。')
         self.remember()
-        self.local_seed={n:(self.j.edits.get(n),n in self.j.withdrawn) for n in ids}
+        self.local_seed=self.j.local_baseline(ids)
         self.drill=(mode,key)
         self._view=0
         with QSignalBlocker(self.view):

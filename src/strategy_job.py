@@ -208,6 +208,40 @@ class Job:
             self.renumber()
         self.rev+=1
 
+    def local_baseline(self,keys):
+        # edit() replaces each row patch. Never retain the mutable edits mapping itself.
+        return {n:(self.edits.get(n),n in self.withdrawn) for n in keys}
+
+    def restored_baseline(self):
+        if not self.drill:
+            return {}
+        # r92b1 saved the drill-down and query but no undo baseline. Only the
+        # edits present on disk at handover are known, never invent an earlier value.
+        axis,key=self.drill
+        ids={n for n in self.active if axis in (0,1) and pair_of(self.row(n))[axis]==key}
+        prior={int(n):v for n,v in self.context.get('local_seed',{}).items() if int(n) in ids}
+        return {**self.local_baseline(ids-prior.keys()),**prior}
+
+    def undo_local(self,keys,baseline):
+        keys=set(keys)
+        if not keys<=self.active or not keys<=baseline.keys():
+            raise ValueError('局部范围已变化，请返回汇总重新进入后再撤销。')
+        for n in keys:
+            prior,withdrawn=baseline[n]
+            if self.source and prior!=self.edits.get(n):
+                self.trail.append((n,now(),'撤销局部调整',prior or {}))
+            if prior is None:
+                self.edits.pop(n,None)
+            else:
+                self.edits[n]=prior
+            if withdrawn:
+                self.withdrawn.add(n)
+            else:
+                self.withdrawn.discard(n)
+        if self.source:
+            self.renumber()
+        self.rev+=1
+
     def rebind(self,n,entries,p):
         row=self.row(n)
         if pair_of(p)!=pair_of(row):

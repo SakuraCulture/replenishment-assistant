@@ -455,7 +455,7 @@ def boundary_inputs(win,day,mode,ui):
     goods=[dict(wh=WAREHOUSES[0],unit='个',price='2',sale='3',step=6,box=6,
                 sales=[[0,0,1,1,0]]*3) for _ in range(2)]
     catalogs={w:catalog_sample(w,day,goods) for w in WAREHOUSES}
-    if mode in ('boundary','guardrails','switch'):
+    if mode in ('boundary','guardrails','switch','legacy'):
         stores(win,3,prefixes=('G1-','G1-','G2-'))
         for data in catalogs.values():
             win.catalog_repository.save(data)
@@ -603,9 +603,62 @@ def boundaries(win,repo,day,root,modal,check,wait,shot,report,mode):
         guardrails(ui,win,m,repo)
     elif mode=='switch':
         switch_while_running(ui,win,m,repo)
+    elif mode=='legacy':
+        resume_legacy(ui,m,repo)
     else:
         continuation(ui,win,m,repo,day,mode)
     ui.finish()
+
+
+def resume_legacy(ui,m,repo):
+    """The input database is seeded by the unmodified r92b1 archive in an isolated directory."""
+    [(uid,_,_)]=drafts(repo)
+    prior=load_job(repo,uid)
+    assert not prior.context and prior.drill==(0,'QA01') and prior.only_marked and prior.marks==(1,)
+    assert len(prior.pending())==6 and not repo.list()
+    def resume(visit):
+        ui.modal(lambda:ui.modal(lambda:ui.click(m.reopen),'strategyResume',lambda p:ui.click(p.resume)),
+                 'strategyConfiguration',visit)
+    def first(d):
+        ui.ready(d,'核对旧版单店草稿')
+        ui.check(d.drill==prior.drill and d.j.uid==uid and len(d.local_seed)==2 and d.filtered==[1]
+                 and d.marked=={1} and not d.who.text(),'旧版单店视图、勾选和检索保留，不继承旧经办人')
+        ui.shot('L-01-旧草稿恢复到局部',d)
+        ui.direct(d.table,0,6,5)
+        ui.wait(lambda:d.j.row(1)['minimum']=='5','编辑旧草稿')
+        ui.ready(d,'局部调整后测算')
+        ui.click(d.undo_btn)
+        ui.wait(lambda:d.j.row(1)['minimum']=='12','撤销旧草稿本轮修改')
+        ui.ready(d,'回到恢复时数值')
+        ui.check(d.j.edits==prior.edits and d.changes()==prior.pending(),'旧草稿 12→5→12，六组原值不变')
+        ui.shot('L-02-撤销回到原值12',d)
+        ui.direct(d.table,0,6,8)
+        ui.wait(lambda:d.j.row(1)['minimum']=='8','关闭前新改量')
+        # Deliver the actual Qt close event. QTest key clicks are delivered to a
+        # widget and do not go through Windows' Alt+F4 window manager shortcut.
+        ui.event('关闭策略配置窗口','Qt 关闭事件',0)
+        assert d.autosave.written!=d.autosave.generation
+        assert d.close()
+        ui.wait(lambda:d.closed,'关闭并完成写入',5)
+    resume(first)
+    ui.wait(lambda:m.ready and m.reopen.isEnabled(),'未完成作业入口')
+    ui.check(load_job(repo,uid).row(1)['minimum']=='8','正常关闭立即刷入新下限8')
+    def again(d):
+        ui.ready(d,'新草稿再次进入')
+        ui.check(d.j.row(1)['minimum']=='8' and d.local_seed[1][0]['minimum']=='12',
+                 '继续原作业仍保留进入局部时的撤销依据')
+        ui.tick(d.table,0)
+        ui.click(d.undo_btn)
+        ui.ready(d,'再次撤销')
+        ui.check(d.j.edits==prior.edits,'二次进入后撤销到原12')
+        ui.click(d.return_all)
+        ui.shot('L-03-全局仍是六组',d)
+        ui.click(d.quit_btn)
+    resume(again)
+    after=load_job(repo,uid)
+    ui.check(after.edits==prior.edits and len(drafts(repo))==1 and not repo.list(),
+             '沿原编号恢复并退出，一份草稿，正式策略零写入')
+    ui.report['legacy']=dict(uid=uid,counts=[6,6],local=[12,5,12,8,12],formal=0)
 
 
 

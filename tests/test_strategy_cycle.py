@@ -62,6 +62,40 @@ class DecisionCycleTests(TestCase):
         self.assertEqual(other.query,'B')
         self.assertEqual(other.edits,j.edits)
 
+    def test_legacy_drill_restores_local_undo_from_disk_and_ignores_outside(self):
+        for axis,key in ((0,'A'),(1,'000')):
+            j=self.build()
+            j.drill=(axis,key)
+            data=j.state()
+            data.pop('context')
+            with transaction(self.repo.path,operation='product_strategy.draft') as db:
+                job.persist(db,j,job.pack(data))
+            copy=job.load_job(self.repo,j.uid)
+            before=copy.restored_baseline()
+            match={n for n in j.active if job.pair_of(j.row(n))[axis]==key}
+            self.assertEqual(set(before),match)
+            n=min(match)
+            copy.edit({n:{'minimum':'3'}})
+            with self.assertRaises(ValueError):
+                copy.undo_local([n,min(j.active-match)],before)
+            self.assertEqual(copy.row(n)['minimum'],'3')
+            copy.undo_local([n],before)
+            self.assertEqual(copy.edits,j.edits)
+            copy.active.difference_update(match)
+            self.assertFalse(copy.restored_baseline())
+
+    def test_local_undo_preserves_prior_excel_correction_and_identity(self):
+        j=self.build()
+        j.source={'file':{'name':'隔离.xlsx'},'content':b'original'}
+        j.kind='Excel'
+        j.edit({1:{'operation':'新增'}},'原位修正')
+        seed=j.local_baseline([1])
+        j.edit({1:{'minimum':'12'}})
+        j.undo_local([1],seed)
+        self.assertEqual(j.edits[1],{'operation':'新增','minimum':'7'})
+        self.assertEqual(j.trail[-1][2:],('撤销局部调整',j.edits[1]))
+        self.assertEqual(j.source['content'],b'original')
+
     def test_segmented_autosave_reuses_unmodified_blocks_with_recovery_context(self):
         j=self.build(500)
         j.drill=(0,'A')
@@ -77,6 +111,8 @@ class DecisionCycleTests(TestCase):
         self.assertEqual(loaded.drill,j.drill)
         self.assertEqual(loaded.marks,j.marks)
         self.assertEqual(loaded.context,j.context)
+        self.assertEqual(loaded.restored_baseline()[1][0],{'minimum':'7'})
+        self.assertEqual(len(loaded.restored_baseline()),500)
         self.assertEqual(loaded.edits,j.edits)
         self.assertEqual(len(loaded.pending()),1500)
         self.assertEqual(self.repo.list(),[])
