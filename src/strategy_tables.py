@@ -222,20 +222,20 @@ class Table(QTableView):
         if idx.isValid() and idx.row()<self.rows.rowCount():
             return self.rows.identities[idx.row()]
 
-    def show_rows(self,headers,keys,access,checked=None,editable=(),patch=None,writable=None):
+    def show_rows(self,headers,keys,access,checked=None,editable=(),patch=None,writable=None,*,widths=()):
         self.setObjectName(self.objectName() or 'strategyData')
         previous=self.rows.headers
         self.rows.replace(headers,keys,access,checked,editable,patch,writable)
         if previous!=self.rows.headers:
             self.last=-1
             self.horizontalHeader().setSortIndicatorShown(False)
-            self.reading_controller.preferred_widths=tuple(
+            self.reading_controller.preferred_widths=widths or tuple(
                 260 if h=='店品' else 185 if h in ('门店','商品','门店编码','商品编码') else
                 224 if h in ('经营原因','待核原因','最后保存') else 0 for h in self.rows.headers)
             for i,h in enumerate(self.rows.headers):
                 width=57 if h=='勾选' else 198 if h in ('门店','商品','店品','身份','策略名称') else (
                        285 if any(t in h for t in ('依据','待核原因','记录','生效规则','说明','经营原因','修正','变化过程')) else max(94,25+len(h)*15))
-                self.setColumnWidth(i,width)
+                self.setColumnWidth(i,widths[i] if widths else width)
             from PySide6.QtCore import QTimer
             heads=self.rows.headers
             def restore_widths():
@@ -245,7 +245,7 @@ class Table(QTableView):
                     width=49 if h=='勾选' else (240 if h=='店品' else 172 if h in ('门店','商品') else
                         225 if h in ('待核或修正','经营原因','待核原因','策略身份') else
                         175 if h=='商品编码' else 121 if '区间' in h else max(76,16+len(h)*14))
-                    self.setColumnWidth(i,width)
+                    self.setColumnWidth(i,widths[i] if widths else width)
             QTimer.singleShot(0,self,restore_widths)
 
     def paste(self,raw=None):

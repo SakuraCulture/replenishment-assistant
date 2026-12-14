@@ -394,6 +394,10 @@ def cycle(ui,win,m,repo,day,products,full):
         ui.times['含核对与正式写入']=round(clock()-start,4)
     def pick():
         def visit(d):
+            ui.check(d.table.columnWidth(0)>=500 and d.scope.isVisible() and
+                     'PLAN-40' in d.scope.text() and f'{shops} 店 / {items} 款' in d.scope.text()
+                     and f'{total:,} 组' in d.scope.text() and ui.report['job'][:8] in d.scope.text(),
+                     '未完成作业直接显示原作业编号、原因、范围和待核对数')
             ui.shot('07-继续未完成作业',d)
             ui.click(d.resume)
         ui.modal(lambda:ui.click(m.reopen),'strategyResume',visit)
@@ -672,7 +676,12 @@ def continuation(ui,win,m,repo,day,mode):
         i=next(i for i,k in enumerate(table.rows.identities) if uid[:8] in table.rows.values(k)[0])
         ui.event('选择作业 '+uid[:8])
         QTest.mouseClick(table.viewport(),CLICK,NONE,table.visualRect(table.rows.index(i,0)).center())
-        assert table.current()==i
+        assert table.current()==table.rows.identities[i] and uid[:8] in d.scope.text()
+        if mode=='reopen' and 'scope_label' not in ui.report:
+            ui.check(table.columnWidth(0)>=500 and d.scope.isVisible() and d.resume.isEnabled()
+                     and d.drop.isEnabled(),'C06 两份草稿可直接区分，当前选中范围与作业编号对应')
+            ui.report['scope_label']=d.scope.text()
+            ui.shot('C-06-双草稿范围和编号',d)
 
     def reopen(uid,handler):
         def resume(p):

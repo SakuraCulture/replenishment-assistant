@@ -435,23 +435,38 @@ class Management(StrategyServices):
         body.addWidget(label('继续配置','consoleHeading'))
         body.addWidget(label('仅恢复最后成功保存的草稿。异常退出前尚未写入的输入可能丢失。草稿不影响日常补货。'))
         table=d.table=Table(d)
+        # Use a separate width preference. A shared three-column table can otherwise
+        # shrink every job title to the same few characters after the dialog opens.
+        table.setObjectName('strategyResumeJobs')
         body.addWidget(table,1)
         table.show_rows(('作业及范围','最后保存','草稿版本'),range(len(jobs)),
-                        lambda i:jobs[i][1:])
-        table.setCurrentIndex(table.rows.index(0,0))
+                        lambda i:jobs[i][1:],widths=(610,240,100))
+        d.scope=label('')
+        d.scope.setTextFormat(Qt.TextFormat.PlainText)
+        d.scope.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        body.addWidget(d.scope)
         table.doubleClicked.connect(lambda *_:d.accept())
         d.resume=button('继续配置',d.accept,True)
         d.drop=button('放弃选中草稿',lambda:d.done(2))
+        def selected(*_):
+            key=table.current()
+            d.resume.setEnabled(key is not None)
+            d.drop.setEnabled(key is not None)
+            if key is None:
+                d.scope.setText('请选择要继续的作业。')
+                return
+            uid,description,_,_=jobs[key]
+            suffix=' · '+uid[:8]
+            description=' '.join(description.removesuffix(suffix).split())
+            if len(description)>112:
+                description=description[:53]+'…'+description[-58:]
+            d.scope.setText(f'已选作业 {uid[:8]}　{description}')
+        table.selectionModel().currentChanged.connect(selected)
+        table.rows.modelReset.connect(selected)
+        table.setCurrentIndex(table.rows.index(0,0))
         body.addLayout(row(d.drop,None,button('返回',d.reject),d.resume))
         fit_dialog(d,1070,430)
         table.horizontalHeader().setStretchLastSection(False)
-        from PySide6.QtCore import QTimer
-        from PySide6.QtWidgets import QHeaderView
-        def widths():
-            table.horizontalHeader().setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch)
-            table.setColumnWidth(1,240)
-            table.setColumnWidth(2,100)
-        QTimer.singleShot(0,d,widths)
         result=d.exec()
         i=table.current()
         d.deleteLater()
