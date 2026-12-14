@@ -311,7 +311,9 @@ class DetailSection(QWidget):
         day = today()
         rules = Repository(self.detail.page.repo.path).list((self.code,), day)
         counts = synopsis({'items': {sku: policies for _, sku, _, policies in effective_rows(rules, day)}})
-        rows = [(title, f'{counts[key]} 款', '当日生效商品经营策略') for key, title in (
+        # With no active SKU, synopsis has no per-bound counters. This tab is
+        # also refreshed when the user returns from a delivery editor.
+        rows = [(title, f"{counts[key] if counts['products'] else 0} 款", '当日生效商品经营策略') for key, title in (
             ('floor', '指定最低持有量'), ('ceiling', '指定最高持有量'), ('interval', '同时设置上下限'),
             ('stop', '停止新增补货'), ('waiting', '策略待核'))]
         return rows + [('二类医疗资质', context['qualification_state'], '门店准入'),

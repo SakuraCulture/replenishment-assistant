@@ -179,6 +179,10 @@ def start_smoke(app, win, args):
               f'{title} 控件在主窗口范围内 · {[ (p.x(),p.y(),s.width(),s.height()) for p,s in boxes ]}')
 
     def delivery_checks(dialog, code, *, blank=False):
+        press(dialog, '商品经营与准入')
+        admission = dialog.tabs.views['商品经营与准入']
+        check([row[1] for row in admission.model.rows if row[2] == '当日生效商品经营策略'] == ['0 款'] * 5,
+              '门店无生效策略时五项显示零，保留该页再维护履约资料')
         press(dialog, '履约资料')
         view = dialog.tabs.views['履约资料']
         actions = [b for b in view.findChildren(QPushButton) if b.isVisible()]
