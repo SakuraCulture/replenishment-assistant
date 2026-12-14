@@ -139,8 +139,8 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
         automatic={}
         if 'jst_auto_orders' in tables:
             for h in heads:
-                row=db.execute('SELECT internal FROM jst_auto_orders WHERE oid=? AND warehouse=? AND internal IS NOT NULL',key(h)).fetchone()
-                if row:automatic[key(h)]=row[0]
+                row=db.execute('SELECT internal,online,gid,stage FROM jst_auto_orders WHERE oid=? AND warehouse=?',key(h)).fetchone()
+                if row:automatic[key(h)]=row
         if 'jst_tasks' in tables:
             for raw,token,status,message in db.execute('SELECT head,token,status,message FROM jst_tasks ORDER BY created,rowid'):
                 h=wr.loads(raw)
@@ -175,7 +175,10 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
             checkpoint(cancel);validate_visibility(db,h)
             item={'head':h,'gid':None,'projection':None,'state':'pending','reason':'等待生成','locked':False,'last_export':'—','sequence':None}
             item['allocation_stamp'] = stamp(db, h)
-            if key(h) in automatic:item['auto_internal']=automatic[key(h)]
+            if key(h) in automatic:
+                internal,online,gid,stage=automatic[key(h)]
+                if internal is not None:item['auto_internal']=internal
+                item['automatic_order']={'online':online,'gid':gid,'stage':stage}
             token=return_token(db,h);task=tasks.get(key(h));hit=active.get(key(h))
             if batch_details:
                 member = batch_members.get(key(h)) if batch_members else None

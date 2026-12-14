@@ -8,6 +8,8 @@ from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QDateEdit,QLineEd
 from ui_controls import label,button
 from ui_tasks import Worker
 from history_tasks import HistoryReader
+from allocation_result_refresh import AllocationRefresh
+from jst_preparation_notice import PreparationNotice, active_orders, preparation_outcome
 from business_ui import run
 from interaction_ui import confirm
 from jst_review_ui import SummaryLabel,AllocationReview
@@ -37,6 +39,7 @@ class ResultsPage(QWidget):
         self.redo_handoff={}
         self.strict_scope = False
         self.auto_allocate = False
+        self.order_handoff = None
         self.platform_after_allocation = ()
         self.reader=HistoryReader(self.path,host.repository.folder/'jst_result_index.sqlite3',self)
         v=QVBoxLayout(self);v.setContentsMargins(0,0,0,0)
@@ -44,7 +47,7 @@ class ResultsPage(QWidget):
         row=QHBoxLayout();row.addWidget(label('业务日期'));self.day=QDateEdit();self.day.setCalendarPopup(True);self.day.setDisplayFormat('yyyy-MM-dd')
         self.day.setDate(QDate.fromString(min(h['day'] for h in scope) if scope else wr.today(),'yyyy-MM-dd'));row.addWidget(self.day)
         self.end=QDateEdit();self.end.setCalendarPopup(True);self.end.setDisplayFormat('yyyy-MM-dd');self.end.setDate(QDate.fromString(max(h['day'] for h in scope) if scope else wr.today(),'yyyy-MM-dd'));row.addWidget(label('至'));row.addWidget(self.end)
-        self.refresh_btn=button('刷新列表',self.refresh);row.addWidget(self.refresh_btn)
+        self.refresh_btn=button('刷新列表',self.refresh_list);row.addWidget(self.refresh_btn)
         self.scope_btn=button('解除所选单限制',self.clear_scope);row.addWidget(self.scope_btn);self.scope_btn.setVisible(scope is not None)
         row.addStretch();self.prepare_btn=button('准备新分配批次',self.prepare);row.addWidget(self.prepare_btn);v.addLayout(row)
         self.scope_note=label('','muted');v.addWidget(self.scope_note)
@@ -88,7 +91,8 @@ class ResultsPage(QWidget):
         row=QHBoxLayout();self.retry_btn=button('重试未完成导出',self.retry);self.stop_btn=button('停止本次导出',self.stop)
         row.addWidget(self.retry_btn);row.addWidget(self.stop_btn);self.tools_btn=button('其他订单操作',self.tools);row.addWidget(self.tools_btn);v.addLayout(row)
         self.day.dateChanged.connect(self.day_changed);self.end.dateChanged.connect(self.day_changed);self.search.textChanged.connect(self.filter_changed);self.warehouse.currentIndexChanged.connect(self.filter_changed)
-        self.timer=QTimer(self);self.timer.setInterval(3000);self.timer.timeout.connect(self.poll);self.timer.start()
+        self.updates = AllocationRefresh(self)
+        self.timer = self.updates.timer
         for field in (self.day, self.end):
             field.setDateRange(QDate(1, 1, 1), QDate(9999, 12, 31))
             field.setSpecialValueText('不限日期')
@@ -96,7 +100,12 @@ class ResultsPage(QWidget):
             from fulfillment_allocation import AllocationLayout
             self.desk_layout = AllocationLayout(self, desk)
         else:
-            QTimer.singleShot(0,self.refresh)
+            QTimer.singleShot(0,self,self.refresh)
+        self.sheet_notice = PreparationNotice(self)
+        activity = getattr(getattr(host, 'production_tasks', None), 'order_activity_changed', None)
+        if activity is not None:
+            activity.connect(self.order_activity)
+        v.insertWidget(max(0, v.count()-2) if desk else v.indexOf(self.status), self.sheet_notice)
         self.controls()
 
     def date_range(self):
@@ -107,9 +116,16 @@ class ResultsPage(QWidget):
         # Capture only the matching rows across pages. Saved receipts carry their own frozen IDs.
         return self.chosen.intersection(service.key(r['head']) for r in self.visible_records())
 
+    def order_activity(self):
+        # Other order windows can start or finish work on the same warehouse.
+        if not self.closing and self.preparing_orders != active_orders(self.host.production_tasks):
+            self.controls()
+
     def controls(self):
         busy=self.worker is not None or self.reviewing;ready=self.data is not None and not self.closing and not self.reading
-        visible={service.key(r['head']) for r in self.visible_records()} if self.data else set()
+        visible_rows = self.visible_records() if self.data else []
+        visible={service.key(r['head']) for r in visible_rows}
+        running = self.preparing_orders = active_orders(getattr(self.host, 'production_tasks', None))
         transferable = {service.key(r['head']) for r in self.records if r.get('gid') and r['state'] == 'ready'}
         n=len(transferable & visible)
         effective = visible & self.chosen
@@ -122,11 +138,14 @@ class ResultsPage(QWidget):
         self.payment_all_btn.setText(f'按当前筛选核对付款（{n}单）');self.payment_selected_btn.setText(f'按勾选核对付款（{m}单）')
         self.payment_all_btn.setEnabled(ready and not busy and n>0);self.payment_selected_btn.setEnabled(ready and not busy and m>0)
         self.auto_prepare_btn.setText(f'准备勾选单自动下单（{m}单）')
-        self.auto_prepare_btn.setEnabled(ready and not busy and bool(effective))
+        preparing = bool(effective & running) and not ((transferable & effective) - running)
+        self.auto_prepare_btn.setEnabled(ready and not busy and bool(effective) and not preparing)
+        if preparing:
+            self.auto_prepare_btn.setText('正在制表或预览…')
         if effective and not m:self.auto_prepare_btn.setText('查看暂不能制表的原因')
         chosen=len(self.chosen & visible)
         self.one_click_btn.setText(f'一键分配下单（{chosen}单）')
-        self.one_click_btn.setEnabled(ready and not self.reading and not busy and chosen>0 and not getattr(self.host,'closing',False))
+        self.one_click_btn.setEnabled(ready and not self.reading and not busy and not preparing and chosen>0 and not getattr(self.host,'closing',False))
         self.auto_profiles_btn.setEnabled(not busy and not self.closing)
         self.auto_tasks_btn.setEnabled(not busy and not self.closing)
         for b in (self.payment_all_btn,self.payment_selected_btn):b.setToolTip('直接使用已保存生成单，无需导出再导入；核对实际已付款后才保存。')
@@ -148,8 +167,8 @@ class ResultsPage(QWidget):
         self.reallocate_btn.setEnabled(ready and not self.reading and not busy and count>0)
         self.refresh_adjustment()
         if self.desk_layout is not None and hasattr(self.desk_layout, 'platform_btn'):
-            self.desk_layout.platform_btn.setText(f'准备平台预览（{m}单）')
-            self.desk_layout.platform_btn.setEnabled(ready and not busy and not self.reading and m > 0)
+            self.desk_layout.platform_btn.setText('正在制表或预览…' if preparing else f'准备平台预览（{m}单）')
+            self.desk_layout.platform_btn.setEnabled(ready and not busy and not preparing and m > 0)
         tooltip = ('沿用原批库存更正所选物料仓单。' if self.order_kind=='material' else
                    '使用原批冻结库存，保存分配后重新核对实际付款。' if paid_correction else
                    '按最新聚水潭库存预览所选仓单，确认后保存分配。')
@@ -159,6 +178,24 @@ class ResultsPage(QWidget):
         self.stop_btn.setEnabled(self.worker is not None and not self.worker.cancel.is_set());self.retry_btn.setEnabled(bool(self.remaining) and not busy and not self.closing)
         if self.desk_layout is not None:
             self.desk_layout.update_actions(visible, n, m)
+        if hasattr(self, 'sheet_notice'):
+            self.sheet_notice.display(visible_rows)
+        self.updates.resume()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.updates.visible(True)
+
+    def hideEvent(self, event):
+        self.updates.visible(False)
+        super().hideEvent(event)
+
+    def refresh_list(self):
+        if self.data is None:
+            if not self.reading:
+                self.refresh()
+        else:
+            self.updates.schedule()
 
     def refresh(self):
         if self.closing or self.worker or self.reviewing:return
@@ -169,21 +206,24 @@ class ResultsPage(QWidget):
         if self.data is None:self.progress.show();self.progress.setRange(0,0)
         if self.desk_layout is not None:
             self.desk_layout.refresh_scope()
+        self.updates.request()
+
+    def result_query(self):
         from order_keys import execution_reference
+        start, end = self.date_range()
         request = {'kind':'jst_results','day':start or '0001-01-01','date_end':end or '9999-12-31','batch_id':self.batch_id,'scope':[list(service.key(h)) for h in self.scope] if self.scope is not None else None,'platform_tracking':True,'order_kind':self.order_kind,'batch_details':self.desk_layout is not None}
         if self.scope is not None and self.strict_scope:
             request['scope_refs'] = [execution_reference(h) for h in self.scope]
-        self.reader.request(request,self.ready,self.failed_read,self.read_progress)
-    def poll(self):
-        if self.isVisible() and not self.worker and not self.reading and not self.closing and not self.reviewing:self.refresh()
+        return request
     def read_progress(self,p):
         if self.data is None:self.progress.setRange(0,max(1,p['total']));self.progress.setValue(p['done']);self.status.setText(p['text'])
     def failed_read(self,message):
+        self.order_handoff = None
         self.reading=False;self.data=None;self.records=[];self.count=0;self.chosen.clear();self.table.clear();self.total.setText('结果读取失败，请刷新');self.status.setText(message);self.progress.setRange(0,1);self.controls()
         if self.desk_layout is not None:
             self.progress.hide()
             self.desk_layout.show_empty('分配结果读取失败', '可点「刷新」后重试。')
-    def ready(self,data):
+    def ready(self,data,*,passive=False):
         if self.closing:return
         changed=data!=self.data;old={r['gid'] for r in self.records if r['state']=='ready'};new={r['gid'] for r in data['records'] if r['state']=='ready'}
         changed_selection = set()
@@ -193,7 +233,10 @@ class ResultsPage(QWidget):
             changed_selection.update(k for k,expected in self.redo_handoff.items() if actual.get(k)!=expected)
             self.chosen.difference_update(changed_selection)
             self.redo_handoff.clear()
-        own_generations, self.own_generations = self.own_generations, {}
+        # A second receipt can arrive during a read of the first. Do not
+        # consume the newer acknowledgement on that older snapshot.
+        own_generations = self.own_generations
+        self.own_generations = dict(own_generations) if self.updates.pending else {}
         if self.chosen and self.records:
             identity = ('revision', 'digest', 'execution_epoch', 'demand_basis')
             previous = {service.key(r['head']): (tuple(r['head'].get(k) for k in identity),r.get('gid')) for r in self.records}
@@ -203,6 +246,8 @@ class ResultsPage(QWidget):
                 if key in self.chosen and key in previous:
                     old_basis, old_gid = previous[key]
                     same_save = key in own_generations and own_generations[key] == r.get('gid')
+                    if same_save:
+                        self.own_generations.pop(key, None)
                     if (tuple(head.get(k) for k in identity) != old_basis or
                             (r.get('gid') != old_gid and not same_save)):
                         changed_selection.add(key)
@@ -244,14 +289,21 @@ class ResultsPage(QWidget):
         self.progress.hide();self.controls()
         if self.desk_layout is not None:
             self.desk_layout.refresh_scope()
+        if passive:
+            return
+        if self.order_handoff:
+            gid, self.order_handoff = self.order_handoff, None
+            if self.isVisible():
+                self.resume_order(gid)
+            return
         if self.auto_allocate and self.isVisible():
             self.auto_allocate = False
-            QTimer.singleShot(0, self.prepare)
+            QTimer.singleShot(0, self, self.prepare)
         if self.platform_after_allocation and self.isVisible():
             ids, self.platform_after_allocation = self.platform_after_allocation, ()
-            QTimer.singleShot(0, lambda: self.open_platform_preview(ids))
+            QTimer.singleShot(0, self, lambda: self.open_platform_preview(ids))
         if getattr(self,'auto_payment_scope',None) and self.isVisible():
-            QTimer.singleShot(0,self.prepare_payment_automatically)
+            QTimer.singleShot(0,self,self.prepare_payment_automatically)
 
     def prepare_payment_automatically(self):
         scope=getattr(self,'auto_payment_scope',None)
@@ -269,11 +321,15 @@ class ResultsPage(QWidget):
             self.status.setText('付款已保存；可进入收货核对。' if result else '已准备付款核对；本次未确认付款，分配结果保留，可再次点击核对付款。')
         except Exception as exc:self.status.setText('分配结果已保留；付款准备未完成：'+str(exc)+'。可点击核对付款重试。')
         finally:self.reviewing=False;self.controls()
-    def day_changed(self,*_):
+    def day_changed(self,*_,order_gid=None):
+        self.order_handoff = order_gid
         if self.desk_layout is not None:
             self.desk_layout.page_no = 0
             self.desk_layout.show_empty('正在查询分配结果')
-        self.reader.cancel();self.data=None;self.records=[];self.table.clear();self.clear_selection()
+        self.updates.cancel()
+        self.updates.accepted = None
+        self.own_generations.clear()
+        self.data=None;self.records=[];self.table.clear();self.clear_selection()
         if self.desk_layout is None:
             self.remaining = []
             self.last_plan = None
@@ -423,7 +479,7 @@ class ResultsPage(QWidget):
             fn,args=evidence.export_generations,(self.path,gids)
         target,_=export_locations.save_file(self,'导出实际采用仓资料','聚水潭实际采用仓资料.xlsx','Excel (*.xlsx)')
         if not target:self.status.setText('已取消选择导出位置；未导出文件。');return
-        self.reviewing=True;self.reader.cancel();self.reading=False;self.controls()
+        self.reviewing=True;self.updates.cancel();self.controls()
         try:
             result=run(self,fn,(*args,target),'导出实际采用仓资料')
             self.status.setText('实际采用仓资料已导出：'+str(result))
@@ -465,7 +521,7 @@ class ResultsPage(QWidget):
             rows=self.ready_scope('核对付款范围',selected=selected)
             if not rows:return
             entries=jst_payment.selection(rows)
-            self.reviewing=True;self.reader.cancel();self.reading=False;self.controls()
+            self.reviewing=True;self.updates.cancel();self.controls()
             receipt=jst_payment_ui.review(self,self.host,entries)
             self.payment_receipt=receipt
             if receipt is not None:self.payment_notice=f'付款核对完成 {len(receipt)} 单，新增或更新 {sum(r["changed"] for r in receipt)} 单。'
@@ -477,7 +533,7 @@ class ResultsPage(QWidget):
             if not self.closing:self.refresh()
     def begin(self,plan):
         if self.worker or self.closing or not plan['entries']:return
-        self.reader.cancel();self.reading=False;self.last_plan=copy.deepcopy(plan);self.last_folder=self.folder.text();self.remaining=[]
+        self.updates.cancel();self.last_plan=copy.deepcopy(plan);self.last_folder=self.folder.text();self.remaining=[]
         w=Worker(service.export,(self.path,self.last_plan,self.last_folder),self);self.worker=w
         w.status.connect(self.status.setText);w.row_progress.connect(self.export_progress);w.success.connect(self.export_done);w.failed.connect(self.export_failed);w.cancelled.connect(lambda:self.export_failed('导出已取消，尚未完成的原结果可重试'))
         w.finished.connect(self.export_finished);self.progress.setRange(0,len(plan['entries']));self.progress.setValue(0);self.status.setText(f"正在导出 {len(plan['entries'])} 份；范围已固定。")
@@ -494,10 +550,10 @@ class ResultsPage(QWidget):
     def export_finished(self):
         w=self.worker;self.worker=None;w.deleteLater();self.controls()
         if self.close_pending is not None:
-            QTimer.singleShot(0,lambda:self.window().done(self.close_pending))
+            QTimer.singleShot(0,self,lambda:self.window().done(self.close_pending))
         elif getattr(self, 'close_host_when_finished', False):
             self.close_host_when_finished = False
-            QTimer.singleShot(0, self.host.close)
+            QTimer.singleShot(0, self.host, self.host.close)
         else:
             self.refresh()
     def retry(self):
@@ -581,7 +637,9 @@ class ResultsPage(QWidget):
             jst_ui.generate(self,self.host,heads,bid,correction,guided=selection is not None and self.desk_layout is not None,
                             on_receipt=self.allocation_saved)
         except Exception as exc:self.status.setText(str(exc))
-        finally:self.reviewing=False;self.controls();self.refresh()
+        finally:
+            self.reviewing=False
+            self.resume_results()
     def prepare(self, *, redo=False):
         if not self.data or self.worker or self.reviewing:
             return
@@ -621,7 +679,7 @@ class ResultsPage(QWidget):
                     self.remaining=[]
             finally:
                 self.reviewing=False
-                self.refresh()
+                self.resume_results()
             return
         rows=[r for r in self.visible_records() if (not self.chosen or service.key(r['head']) in self.chosen) and not r['gid'] and not r.get('original_zero') and not r['locked']]
         if not rows:
@@ -629,6 +687,15 @@ class ResultsPage(QWidget):
             if selected and all((r.get('gid') or r.get('original_zero')) and r.get('batch_id') for r in selected) and any(r['state']=='stale' for r in selected):self.reallocate();return
             QMessageBox.information(self,'没有可加入新批的订单','有效生成单可直接导出。回传已变化时，请勾选并按原批重新分配。已有下游单据时请先核对对应环节。');return
         jst_ui.generate(self,self.host,[r['head'] for r in rows],on_receipt=self.allocation_saved);self.refresh()
+
+    def resume_results(self):
+        # Returning from a non-blocking dialog should not lock an unchanged list.
+        if (self.data is None or self.auto_allocate or self.platform_after_allocation
+                or self.order_handoff or getattr(self, 'auto_payment_scope', None)):
+            self.refresh()
+        else:
+            self.controls()
+            self.updates.schedule()
 
     def allocation_saved(self, receipt):
         if self.closing or self.host.closing or not getattr(self.host,'production_tasks',None):
@@ -642,7 +709,10 @@ class ResultsPage(QWidget):
         if receipt.get('prepare_platform') and receipt.get('generated_heads'):
             self.queue_platform(receipt['generated_heads'], True)
         self.host.home_tasks.invalidate()
-        self.refresh()
+        if getattr(self, 'auto_payment_scope', None) and self.isVisible():
+            self.refresh()
+        else:
+            self.updates.schedule()
     def terminate_held(self,parent=None):
         if self.worker or self.reviewing or self.reading or self.closing or self.host.closing:return
         import getpass
@@ -702,7 +772,7 @@ class ResultsPage(QWidget):
             if not heads:
                 QMessageBox.information(d,'请先勾选','返回结果页勾选要核对的仓单。')
                 return
-            self.reviewing=True;self.reader.cancel();self.reading=False;self.controls()
+            self.reviewing=True;self.updates.cancel();self.controls()
             try:
                 released = jst_ui.cancel_orders(d,self.host,heads)
                 if released:
@@ -788,6 +858,23 @@ class ResultsPage(QWidget):
             self.controls()
             if not self.host.closing:self.refresh()
 
+    def resume_order(self, gid):
+        """One explicit handoff, never a side effect of a passive refresh."""
+        rows = [r for r in self.visible_records() if r.get('gid') == gid
+                and service.key(r['head']) in self.chosen]
+        if len(rows) != 1 or rows[0]['state'] != 'ready':
+            self.chosen.clear()
+            self.render()
+            self.controls()
+            self.status.setText('原分配或仓单状态已变化，未制表。请返回订单跟踪核对本仓单。')
+            return
+        task = rows[0].get('automatic_order')
+        if task and (task['gid'] == gid or task['stage'] not in ('PREPARED', 'PREVIEWED')):
+            from jst_auto_order_ui import open_background_orders
+            open_background_orders(self, self.host, (task['online'],), on_redo=self.focus_redo)
+            return
+        self.open_platform_preview((gid,))
+
     def open_platform_preview(self, gids=()):
         if self.closing or self.worker or self.reviewing or not self.isVisible():
             return
@@ -857,14 +944,33 @@ class ResultsPage(QWidget):
         try:notify(self,prepare)
         finally:self.reviewing=False;self.refresh()
 
-    def auto_tasks(self):
+    def auto_tasks(self, *, source=None):
+        refs = None
+        if source is None or source is self:
+            if self.chosen:
+                refs = self.effective_keys()
+            elif (self.scope is not None or self.batch_id or self.desk_layout is not None
+                  or self.search.text().strip() or self.warehouse.currentIndex()):
+                refs = {service.key(r['head']) for r in self.visible_records()}
+        else:
+            # The stage menu follows the current query across pages. The
+            # independent task center remains an explicit unrestricted entry.
+            refs = set(source.matched_keys) if source.table.isEnabled() else set()
+            heads = source.input_scope()
+            if heads is not None:
+                refs.intersection_update(service.key(h) for h in heads)
+        return self.open_tasks_for(refs)
+
+    def open_tasks_for(self, refs):
         from jst_auto_order_ui import notify,open_orders,open_background_orders
-        if self.worker or self.reviewing:return
+        if self.closing or self.host.closing:
+            return
         if getattr(self.host, 'production_tasks', None):
-            open_background_orders(self, self.host, on_redo=self.focus_redo)
+            return open_background_orders(self, self.host, on_redo=self.focus_redo, warehouse_scope=refs)
+        if self.worker or self.reviewing:
             return
         self.reviewing=True;self.controls()
-        try:self.focus_redo(notify(self,lambda:open_orders(self,self.host)))
+        try:self.focus_redo(notify(self,lambda:open_orders(self,self.host,warehouse_scope=refs)))
         finally:self.reviewing=False;self.refresh()
 
     def queue_platform(self, selected, preflight):
@@ -877,6 +983,14 @@ class ResultsPage(QWidget):
 
         host, center, path = self.host, self.host.production_tasks, self.path
         records = {}
+        running = active_orders(center)
+        if running:
+            requested = len(selected)
+            selected = [row for row in selected if service.key(row['head']) not in running]
+            if len(selected) < requested:
+                self.status.setText(f'{requested-len(selected)} 张仓单正在制表或预览，请查看原作业。')
+                if not selected:
+                    return
         source = tuple(row['head']['number'] for row in selected)
         refs = {(h['number'],h['warehouse']):(h['oid'],h['warehouse']) for h in (r['head'] for r in selected)}
         title = '准备聚水潭平台预览' if preflight else '按仓单制表'
@@ -901,10 +1015,19 @@ class ResultsPage(QWidget):
             elif records.get('failed'):
                 show_job_details(host, failure_rows(records['failed']))
 
+        def preview_finished(_):
+            if not host.closing:
+                if not self.closing:
+                    self.updates.schedule()
+                host.home_console.read_metadata()
+
         def prepared(value):
             records.update(value)
             if host.closing or center.closing:
                 return
+            if not self.closing:
+                self.sheet_notice.record(selected, value)
+                self.controls()
             if value['ready'] and preflight:
                 keys = tuple(value['ready'])
                 service = partial(run_order_actions, queued=True)
@@ -919,16 +1042,13 @@ class ResultsPage(QWidget):
                               key=('jst-order-preview', tuple(sorted(keys))),
                               scope=f'{len(keys)} 张生成仓单', route=open_result, outcome=outcome,
                               success=lambda rows: records.update(preview=rows),
-                              finished=lambda _: host.home_console.read_metadata())
-            self.refresh()
-
-        def outcome(value):
-            good, blocked = len(value['ready']), len(value['failed'])
-            return ('PARTIAL' if good and blocked else 'FAILED' if blocked else 'COMPLETE',
-                    f'{good} 张制表成功 · {blocked} 张待核')
+                              finished=preview_finished)
+            if not self.closing:
+                self.updates.schedule()
 
         center.submit(prepare, (path, list(selected)), '按所选仓单制表',
-                      scope=f'{len(source)} 张仓单', route=open_result, outcome=outcome,
+                      scope=f'{len(source)} 张仓单', route=open_result, outcome=preparation_outcome,
+                      key=('jst-prepare', tuple(sorted(row['gid'] for row in selected))),
                       success=prepared, resources=('files',), order_refs=refs.values())
 
     def focus_redo(self,heads):
@@ -961,11 +1081,19 @@ class ResultsPage(QWidget):
         self.controls()
 
     def auto_profiles(self):
+        heads=[r['head'] for r in self.visible_records() if service.key(r['head']) in self.chosen]
+        self.open_profiles(heads)
+
+    def open_profiles(self, heads):
         from jst_auto_order_ui import notify,profiles
         if self.worker or self.reviewing:return
-        heads=[r['head'] for r in self.visible_records() if service.key(r['head']) in self.chosen]
         self.reviewing=True;self.controls()
         try:notify(self,lambda:profiles(self,self.host,heads))
-        finally:self.reviewing=False;self.refresh()
+        finally:
+            self.reviewing=False
+            self.resume_results()
 
-    def shutdown(self):self.closing=True;self.timer.stop();self.reader.shutdown()
+    def shutdown(self):
+        self.closing=True
+        self.updates.visible(False)
+        self.reader.shutdown()

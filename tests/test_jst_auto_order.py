@@ -649,6 +649,20 @@ class AutoOrders(unittest.TestCase):
         self.assertEqual(self.read(north)['sequence'],original['sequence']+1)
         self.assertEqual(self.read(south,workbook=True),untouched)
 
+    def test_task_scope_limits_both_current_and_historical_rows(self):
+        selected = self.dual_selection()
+        hb, sd = service.prepare(self.path, selected)['ready']
+        hb_ref, sd_ref = [(r['head']['oid'],r['head']['warehouse']) for r in selected]
+        self.assertEqual(store.list_orders(self.path, warehouse_scope=set()), [])
+        import sqlite3
+        with closing(sqlite3.connect(self.path)) as db, db:
+            store._archive(db, store.read(db,hb))
+        for ref, online, historical in ((hb_ref,hb,True),(sd_ref,sd,False)):
+            records = store.list_orders(self.path, warehouse_scope={ref})
+            self.assertEqual([(r['online'],r['historical']) for r in records], [(online,historical)])
+            self.assertEqual((records[0]['oid'],records[0]['warehouse']), ref)
+        self.assertEqual({r['online'] for r in store.list_orders(self.path)}, {hb,sd})
+
     def test_one_store_two_warehouses_have_independent_profiles_and_submit_keys(self):
         selected=self.dual_selection()
         result=service.prepare(self.path,selected)

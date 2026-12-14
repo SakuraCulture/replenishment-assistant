@@ -89,7 +89,10 @@ def seed(root, source, mode, scenario):
     patches = []
     for row in info['orders'].values():
         code, wh = row['store'], row['warehouse']
-        patches.append(dict(store=code,warehouse=wh,value=code+wh+'隔离店铺'))
+        if scenario != 'warehouse-tasks' or code != 'QA87001':
+            patches.append(dict(store=code,warehouse=wh,value=code+wh+'隔离店铺'))
+        if scenario in ('allocation-refresh', 'allocation-version'):
+            continue
         automatic.save_profile(work.path, code, wh, dict(buyer='00012345',recipient='合成收货人',
              phone='01234567890',province='山东省',city='济南市',district='历下区',address='合成测试路1号'), None)
     payment_shop_names.save(work.path, payment_shop_names.prepare({'names':names,'records':{}}, patches))
@@ -116,7 +119,8 @@ def main():
     parser.add_argument('mode', choices=('manual','scheduled'))
     parser.add_argument('scenario', choices=('clean','partial','restart','preview-fault','preview-ack',
                                             'parallel','unknown','no-id','receipt-wait','selection','busy',
-                                            'handoff','merge-wait','zero-rows','payment-entry','no-demand','mixed-payment','large-return'))
+                                            'handoff','merge-wait','zero-rows','payment-entry','no-demand','mixed-payment','large-return',
+                                            'allocation-refresh','warehouse-tasks','allocation-version'))
     args = parser.parse_args()
     root = args.root.resolve()
     root.mkdir(parents=True,exist_ok=False)

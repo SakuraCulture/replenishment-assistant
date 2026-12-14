@@ -664,6 +664,9 @@ class GenerationDialog(QDialog):
         self.committing=on;self.stop_btn.setEnabled(not on);self.stop_btn.setText('正在提交，暂不能停止' if on else '停止剩余任务')
         if not on and self.close_pending:self.stop()
     def saved_order(self,value):
+        signal = getattr(getattr(self.host, 'production_tasks', None), 'allocation_committed', None)
+        if signal is not None:
+            signal.emit(value, getattr(self, 'allocation_owner', None))
         if not value['positive']:return
         gid=value['gid']
         if gid in self.saved:return
@@ -836,6 +839,7 @@ def generate(parent,host,heads,batch_id=None,correction=False,*,fresh=False,guid
             dialog.return_task = dialog.visit = reopen
             dialog.finished.connect(lambda _: reopen.end('原预览已关闭，请从订单跟踪继续未完成仓单。'))
             dialog.on_receipt = on_receipt
+            dialog.allocation_owner = getattr(on_receipt, '__self__', None)
             if automatic_versions:
                 configure_automatic_preview(dialog, center, key, heads, reopen, on_receipt)
             return dialog

@@ -142,7 +142,7 @@ class FulfillmentDesk(QWidget):
             page.search.setText(search)
 
     def switch(self, stage, *, source=None, heads=None, independent=False, batch_id=None,
-               prepare_payment=False, strict=False, allocate=False, signed_batch=False):
+               prepare_payment=False, strict=False, allocate=False, signed_batch=False, order_gid=None):
         if self.host.closing or stage not in STAGES:
             return
         old = self.current
@@ -192,14 +192,14 @@ class FulfillmentDesk(QWidget):
                 if strict:
                     with QSignalBlocker(target.desk_layout.orders):
                         target.desk_layout.orders.setCurrentIndex(0)
-                target.day_changed()
+                target.day_changed(order_gid=order_gid)
                 if heads:
                     from jst_results import key
                     target.chosen = {key(h) for h in heads}
                     if prepare_payment:
                         target.auto_payment_scope = set(target.chosen)
             elif target.query_on_enter or not target.reading:
-                target.refresh()
+                target.refresh_list()
             target.query_on_enter = False
             return
 
@@ -236,7 +236,7 @@ class FulfillmentDesk(QWidget):
             if page.worker or page.reviewing:
                 page.query_on_enter = True
                 return
-            page.refresh()
+            page.refresh_list()
         else:
             page.query(keep_page=True)
         h.tracking_stale = False
@@ -270,7 +270,7 @@ class FulfillmentDesk(QWidget):
         shown = self.current
         if self.stage == 'jst':
             if stale or shown.data is None and not shown.reading:
-                shown.refresh()
+                shown.refresh_list()
         elif shown.needs_query or getattr(shown, 'applied_request', None) is None or stale:
             shown.query(keep_page=True, reuse=not stale)
 
@@ -278,7 +278,7 @@ class FulfillmentDesk(QWidget):
         if not self.task_actions_added:
             self.task_actions_added = True
             self.task_layout.addLayout(row(
-                button('自动下单任务', self.open_auto_tasks),
+                button('全部自动下单任务', lambda: self.get_page('jst').open_tasks_for(None)),
                 button('翱象批次作业', self.host.aoxiang_workflows.open_queue),
                 button('核对回读付款资料', self.review_received)))
             self.task_layout.addWidget(button('关闭', self.task_dialog.reject))
@@ -286,7 +286,7 @@ class FulfillmentDesk(QWidget):
         self.task_dialog.raise_()
 
     def open_auto_tasks(self):
-        self.get_page('jst').auto_tasks()
+        self.get_page('jst').auto_tasks(source=self.current)
 
     def prepare_close(self):
         allocation = self.pages.get('jst')

@@ -349,10 +349,33 @@ def execute(path,cache,request,cancel,progress,*,evidence_cache=None):
     raise ValueError('未知历史读取任务')
 
 
+class AllocationSnapshot:
+    """Match a probe to the last *accepted* result in this same reader.
+
+    SQLite data_version is connection-local. The tracking reader already owns
+    persistent read-only connections and detects replaced source files. Keep
+    the version from BEFORE the read, so a concurrent commit cannot be lost.
+    """
+    def __init__(self, version):
+        self.version = version
+        self.previous = None
+
+    def read(self, token, request, load):
+        previous = request.get('_if_current')
+        key = {k:v for k,v in request.items() if k != '_if_current'}
+        version = self.version()
+        if previous is not None and version is not None and self.previous == (previous, key, version):
+            return None
+        result = load()
+        self.previous = (token, key, version) if version is not None else None
+        return result
+
+
 def worker_main(conn,cancel,path,cache):
     from tracking_query import Query
     tracking = Query(path, cache)
     evidence_cache = EvidenceCache(tracking._version)
+    allocations = AllocationSnapshot(tracking._version)
     try:
         while True:
             task=conn.recv()
@@ -363,6 +386,12 @@ def worker_main(conn,cancel,path,cache):
                     conn.send((token, 'progress', value))
                 if request['kind'] == 'daily_batch' and not request.get('all_matched'):
                     result = tracking.read(request, cancel, progress)
+                elif request.get('kind') == 'jst_results' and '_if_current' in request:
+                    result = allocations.read(token, request, lambda:
+                        execute(path, cache, request, cancel, progress, evidence_cache=evidence_cache))
+                    if result is None:
+                        conn.send((token,'done',None))
+                        continue
                 else:
                     result = execute(path, cache, request, cancel, progress, evidence_cache=evidence_cache)
                 conn.send((token,'done',result))

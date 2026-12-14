@@ -95,6 +95,8 @@ def resolve_review(center, kind, online, message):
 class Center(QObject):
     changed = Signal()
     decisions_changed = Signal()
+    order_activity_changed = Signal()
+    allocation_committed = Signal(object, object)  # committed warehouse, originating page (if known)
 
     def __init__(self, host):
         super().__init__(host)
@@ -127,6 +129,8 @@ class Center(QObject):
                     frozenset(resources), monotonic(), outcome=outcome, cancellable=cancellable, key=key,
                     order_refs=frozenset(order_refs), jst_online=frozenset(jst_online))
         self.items.insert(0, item)
+        if item.order_refs:
+            self.order_activity_changed.emit()
         for signal, slot in (('status', lambda message: self.progress(item, message)),
                              ('row_progress', lambda n, total: self.count(item, n, total)),
                              ('waiting', lambda value: self.waiting(item, value)),
@@ -239,6 +243,8 @@ class Center(QObject):
             item.waiting_since = 0
         item.ended = monotonic()
         item.worker = None
+        if item.order_refs and not self.closing:
+            self.order_activity_changed.emit()
         item.outcome = None
         self.items = self.items[:100] + [i for i in self.items[100:] if i.worker]
         self.schedule()

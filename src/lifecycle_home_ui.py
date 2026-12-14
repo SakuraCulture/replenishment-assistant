@@ -734,6 +734,15 @@ class LifecycleWidget(QWidget):
             self._review_cancelled_payment(head);return
         if daily_batch.purchase_action(head):
             self.aoxiang_prepare([head]);return
+        if self.desk is not None and s=='jst_generate' and head.get('kind','normal_model')=='normal_model':
+            if head.get('status')=='原执行待核':
+                self.desk.get_page('jst').open_tasks_for({(head['oid'],head['warehouse'])})
+                return
+            if head.get('status')=='待下单' and head.get('gid'):
+                # "处理本单" always refers to the focused warehouse, even when
+                # several are checked. Re-read this exact revision and allocation.
+                self.desk.switch('jst',heads=[head],independent=True,strict=True,order_gid=head['gid'])
+                return
         if not self.stage:self.open_stage({'jst_generate':'jst','jst_payment':'payment'}.get(s,s),[head]);return
         if s in ('jst_generate','jst_payment'):
             from jst_ui import generate,payment

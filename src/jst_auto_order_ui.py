@@ -215,11 +215,12 @@ def profiles(parent,host,heads=(), *, focus=None):
 
 
 class Orders(QDialog):
-    def __init__(self,parent,host,focus=(),failures=(),*,guided=False):
+    def __init__(self,parent,host,focus=(),failures=(),*,guided=False,warehouse_scope=None):
         super().__init__(parent)
         self.path=host.work_repository.path
         self.host=host
         self.focus=list(focus)
+        self.warehouse_scope = None if warehouse_scope is None else frozenset(warehouse_scope)
         self.guided = guided
         self.records=[]
         self.visible_count=0
@@ -237,6 +238,10 @@ class Orders(QDialog):
         instruction.setWordWrap(False)
         instruction.setSizePolicy(policy.Ignored,policy.Fixed)
         pane.addWidget(instruction)
+        self.scope_hint = label('', 'muted')
+        self.scope_hint.setWordWrap(True)
+        self.scope_hint.setVisible(self.warehouse_scope is not None)
+        pane.addWidget(self.scope_hint)
 
         filters=QHBoxLayout()
         self.search=QLineEdit()
@@ -423,7 +428,19 @@ class Orders(QDialog):
 
     def reload(self):
         chosen={r['online'] for r in self.selected(visible_only=False)}
-        all_rows=list_orders(self.path)
+        all_rows = list_orders(self.path, warehouse_scope=self.warehouse_scope)
+        if self.warehouse_scope is not None:
+            # Browsing the selected warehouse history is distinct from a guided
+            # list of online numbers. Never promote an empty subset to "all".
+            matched = len({(r['oid'],r['warehouse']) for r in all_rows})
+            n = len(self.warehouse_scope)
+            self.setWindowTitle(f'聚水潭自动下单 · 限定 {n} 张仓单')
+            hint = f'仅查看所选 {n} 张仓单的任务及历史，已有记录 {matched} 张。'
+            if not n:
+                hint = '当前筛选内没有可用的勾选仓单。请返回列表重新选择。'
+            elif matched < n:
+                hint += f'另 {n-matched} 张暂无下单任务，请到「库存分配」查看制表原因或准备平台预览。'
+            self.scope_hint.setText(hint)
         keyed={r['online']:r for r in all_rows}
         self.records=[keyed[key] for key in self.focus if key in keyed] if self.focus else all_rows
         from contextlib import closing
@@ -936,7 +953,8 @@ class Orders(QDialog):
             super().closeEvent(event)
 
 
-def open_background_orders(parent, host, focus=(), failures=(), *, guided=False, on_redo=None, confirmation=False):
+def open_background_orders(parent, host, focus=(), failures=(), *, guided=False, on_redo=None, confirmation=False,
+                           warehouse_scope=None):
     center = getattr(host, 'production_tasks', None)
     def handoff(targets):
         if not targets or getattr(host,'closing',False):
@@ -955,12 +973,12 @@ def open_background_orders(parent, host, focus=(), failures=(), *, guided=False,
         elif on_redo:
             on_redo(targets)
     if center is None:
-        targets = open_orders(parent, host, focus, failures, guided=guided)
+        targets = open_orders(parent, host, focus, failures, guided=guided, warehouse_scope=warehouse_scope)
         handoff(targets)
         return
 
     def build():
-        dialog = Orders(host, host, focus, failures, guided=guided)
+        dialog = Orders(host, host, focus, failures, guided=guided, warehouse_scope=warehouse_scope)
         dialog.parallel = True
         dialog.parallel_workflow = True
         dialog.protect_editor_while_waiting = True
@@ -971,11 +989,17 @@ def open_background_orders(parent, host, focus=(), failures=(), *, guided=False,
             handoff(dialog.batch_redo_targets or ([dialog.redo_target] if dialog.redo_target else [])))
         return dialog
 
+    if warehouse_scope is not None:
+        key = ('jst-warehouse-tasks', frozenset(warehouse_scope))
+        existing = center.views.get(key)
+        if existing is not None and not existing.busy:
+            existing.reload()
+        return center.show_view(key, build)
     return center.show_view(('jst-orders', tuple(focus)), build)
 
 
-def open_orders(parent,host,focus=(),failures=(),*,guided=False):
-    dialog=Orders(parent,host,focus,failures,guided=guided)
+def open_orders(parent,host,focus=(),failures=(),*,guided=False,warehouse_scope=None):
+    dialog=Orders(parent,host,focus,failures,guided=guided,warehouse_scope=warehouse_scope)
     try:
         dialog.exec()
         return dialog.batch_redo_targets or ([dialog.redo_target] if dialog.redo_target else [])

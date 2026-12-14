@@ -501,7 +501,8 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
                 (result['generated'] if p['summary']['positive'] else result['zero']).append(p['gid'] if p['summary']['positive'] else p['head']['number'])
                 label = '已保存可导出' if p['summary']['positive'] else '分配待核' if p['head']['number'] in reviews else '分配为零'
                 notice=RowProgress(label+'：'+p['head']['number'],len(result['generated'])+len(result['zero']),len(v['plans']))
-                notice.business_event={'gid':p['gid'],'number':p['head']['number'],'positive':bool(p['summary']['positive'])}
+                notice.business_event={'gid':p['gid'],'number':p['head']['number'],'positive':bool(p['summary']['positive']),
+                                       'oid':p['head']['oid'],'warehouse':p['head']['warehouse'],'day':p['head']['day']}
                 progress(notice)
         except Cancelled:
             result['cancelled']=True;break

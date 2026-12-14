@@ -389,6 +389,9 @@ class Walk:
         v = d.plan['payload']
         self.mark('核实分配预览全范围',len(v['plans'])==count,
                   count=len(v['plans']),failures=d.stock_failures,skipped=str(v['skipped'])[:260])
+        if self.scenario in ('allocation-refresh', 'allocation-version'):
+            from allocation_refresh_smoke import observe
+            observe(self, d)
         self.press(d.generate_btn,decision=True)
         self.wait(lambda:not self.view(GenerationDialog),'分配完成自动返回',200)
 
@@ -593,6 +596,9 @@ class Walk:
                       actual=len(self.ledger))
 
     def walk(self, stack):
+        if self.scenario in ('allocation-refresh', 'warehouse-tasks', 'allocation-version'):
+            from allocation_refresh_smoke import exercise
+            return exercise(self, stack)
         if self.scenario in ('handoff', 'merge-wait', 'zero-rows', 'payment-entry','no-demand','mixed-payment','large-return'):
             from daily_safety_smoke import exercise
             return exercise(self, stack)

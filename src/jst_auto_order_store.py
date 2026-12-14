@@ -394,8 +394,18 @@ def _archive(db, order):
         raise wr.Conflict('原下单任务状态已变化，请重新核对')
 
 
-def list_orders(path):
+def list_orders(path, *, warehouse_scope=None):
     from jst_order_guards import upstream_stamp
+
+    where, params = '', ()
+    if warehouse_scope is not None:
+        if not warehouse_scope:
+            return []
+        # Filter current AND historical rows before decoding large payloads.
+        # One JSON parameter also handles cross-page selections.
+        where = """ WHERE (oid,warehouse) IN
+            (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?))"""
+        params = (wr.dumps(sorted(warehouse_scope)),)
 
     with closing(wr.read_connection(path)) as db:
         db.execute('BEGIN')
@@ -418,7 +428,7 @@ def list_orders(path):
                    json_extract(proof,'$.import_receipt'),json_extract(proof,'$.import_not_sent'),json_extract(proof,'$.manual_handoff.id'),
                    json_extract(proof,'$.manual_proposal.id'),oid,gid,json_extract(payload,'$.head.revision'),json_extract(payload,'$.generation.stamp'),
                    json_extract(proof,'$.original_exception'),json_extract(proof,'$.binding.company')
-                   FROM '''+table+' ORDER BY created DESC,rowid'):
+                   FROM '''+table+where+' ORDER BY created DESC,rowid',params):
                 record=dict(zip(fields,row))
                 raw=record.pop('import_receipt')
                 receipt=wr.loads(raw) if raw else None
@@ -475,6 +485,8 @@ def list_orders(path):
                         record['reason']='旧分配已失效，可核对聚水潭原单。'+record['reason']
                     else:
                         record.update(stage_label='旧分配已失效',reason='请按本次分配重新制表')
+                if warehouse_scope is not None:
+                    record['oid'] = scope[0]
                 rows.append({**record, 'historical':table == HISTORY})
         return rows
 
