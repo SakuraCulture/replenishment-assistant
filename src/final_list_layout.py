@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from final_list_insights import (COVERAGE_HELP, GROUP_HELP, GROUPS, GROUP_SECTIONS, INVENTORY_COLUMNS,
-                                 number_text, warehouse_available)
+                                 gap_text, number_text, warehouse_available)
 from product_decision_widgets import Groups, group_visibility_control, product_search, scope_navigation, title_row
 from product_holding import FINAL_COLUMNS, evidence as product_evidence
 from product_stock_limits import AUDIT_FIELDS as LIMIT_COLUMNS, exception_text, manual_excess
@@ -23,18 +23,18 @@ LIMIT_START = 32 + len(FINAL_COLUMNS)
 LIMIT_FIELDS = tuple(range(LIMIT_START, LIMIT_START+len(LIMIT_COLUMNS)))
 INVENTORY_FIELDS = tuple(range(LIMIT_START+len(LIMIT_COLUMNS), LIMIT_START+len(LIMIT_COLUMNS)+len(INVENTORY_COLUMNS)))
 COLUMN_ORDER = (0, 4, 1, 2, 3, 28, 30, 29, 18, 19, 20, 5, 6, 21, 22, 7, 31, 23, 8, 9, 10, 11, 12,
-                *INVENTORY_FIELDS, 15, 24, 25, 26, 27, 14, 13, 16, 17, 33, *LIMIT_FIELDS,
+                14, *INVENTORY_FIELDS, 15, 24, 25, 26, 27, 13, 16, 17, 33, *LIMIT_FIELDS,
                 *(column for column in range(32,LIMIT_START) if column != 33))
-COLUMN_WIDTHS = (47, 99, 66, 130, 168, 68, 50, 82, 73, 86, 76, 100, 100, 175, 265, 92, 90,
+COLUMN_WIDTHS = (47, 99, 66, 130, 168, 68, 50, 82, 73, 86, 76, 100, 100, 175, 252, 92, 90,
                  110, 64, 64, 85, 103, 103, 85, 96, 96, 96, 95, 130, 87, 115, 88,
                  *(width for _, _, width in (*FINAL_COLUMNS,*LIMIT_COLUMNS)), *(width for _,width in INVENTORY_COLUMNS))
 BASE_COLUMNS = frozenset((0, 4, 9))
 VIEWS = {
     '常规补货': (1, 2, 19, 5, 6, 7, 8, 11, 15),
     '库存深度': (1, 2, 20, 5, 6, 21, 22, 8, 12, 15),
-    '库存数量': (1, 2, 5, 6, 12, *INVENTORY_FIELDS),
+    '库存数量': (1, 2, 5, 6, *INVENTORY_FIELDS, 14),
     '资金治理': (1, 2, 23, 24, 25, 11, 26, 27),
-    '风险核对': (1, 2, 11, 14, 13, 5, 21, 22, 15, 7, 29),
+    '风险核对': (1, 2, 11, 14, 13, 5, 6, 21, 22, 15, 7, 29),
     '商品经营策略': (1, 2, 31, *range(32,LIMIT_START), *LIMIT_FIELDS),
     '全部字段': tuple(range(len(COLUMN_WIDTHS))),
 }
@@ -573,6 +573,8 @@ def apply_columns(dialog):
     prefs['view'] = name
     custom = prefs.get('columns', {}).get(name, {})
     shown = (set(VIEWS[name]) | BASE_COLUMNS)
+    if name == '库存数量' and len(dialog.results) == 1:
+        shown.discard(1)  # The sole store is already identified in the inspector.
     for col in range(dialog.model.columnCount()):
         dialog.table.setColumnHidden(col, not custom.get(str(col), col in shown))
     dialog.table.update_frozen()
@@ -628,6 +630,12 @@ def detail_html(model, index):
         ('计算时归属仓可供', warehouse_available(row)),
         ('补前深度（天）', model.column_value(index, 21)), ('模型保护期（天）', basis.target),
     ))
+    quantities = (('库存目标量', basis.inventory_target), ('补后净持有量', choice.supply.position),
+                  ('补后缺口量', gap_text(choice.stock_shortage)))
+    if choice.supply.text:
+        body += section('缺货归因', (('本轮判断', choice.supply.text),
+            *quantities,
+            ('核对口径', '可用库存保留负数，加全部在途和拟签发量。到货时间需另行核实。')))
     original = model.money.rows[model.key(index)]
     body += section('模型决策', (('自动安排', model.automatic(index)), ('首要依据', sem.explanation(original) or '未留存'),
                                    ('净需求', original.get('AQ')), ('取整前保护目标', sem.pre_round_target(original))))
@@ -647,9 +655,9 @@ def detail_html(model, index):
         ('原因', model.edit_for(index).get('reason') or '—'),
     ))
     body += section('调整结果', (
-        ('补后持有量', choice.held), ('有效库存目标', basis.inventory_target), ('补后库存缺口', choice.stock_shortage),
+        *(() if choice.supply.text else quantities),
         ('补后深度（天）', model.column_value(index, 15)), ('拟签发货值（元）', choice.amount),
-        ('资金变化（元）', model.column_value(index, 27)), ('风险', model.risk_text(index) or '—'),
+        ('资金变化（元）', model.column_value(index, 27)), ('风险与提示', model.risk_text(index) or '—'),
         ('预算约束', business_presenter.value_text(model.results[store]['budget'].get('limit'), 'budget')),
     ))
     parameter_lines = business_presenter.parameter_rows(model.results[store], original)

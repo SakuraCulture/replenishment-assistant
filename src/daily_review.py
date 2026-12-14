@@ -12,8 +12,9 @@ from aoxiang_ui_common import Call
 from business_flow import review_state
 from daily_desk import Brief, Indicators, Sections, menu_button, panel, row
 from daily_tables import TONES
-from final_list_insights import (COVERAGE_HELP, ZERO, confirmed_no_sales, depth, effective_daily, holding, numeric, protection_days)
-from preissue import draft_needs_review
+from final_list_insights import (COVERAGE_HELP, ZERO, depth, effective_daily, holding, numeric, protection_days)
+from preissue import draft_needs_review, product_block
+from supply_review import assess
 import result_semantics as sem
 import review_amounts
 from scheduled_snapshots import fields_for, head_for
@@ -36,22 +37,35 @@ VIEWS = (
 )
 
 
-def collect_rows(result):
+def collect_rows(result, draft=None):
     rows = result['rows']
-    metrics = dict.fromkeys(('risk', 'under', 'over', 'out', 'out_covered', 'out_unplanned', 'admission', 'strategy_risk'), 0)
+    # The draft is a complete overlay, including removal of a prior edit.
+    # Use it for the shortage badges only. Saved costs and coverage stay frozen.
+    edits = (draft or {}).get('edits', result.get('preissue', {}).get('edits', {}))
+    metrics = dict.fromkeys(('risk', 'under', 'over', 'out', 'out_covered', 'out_unplanned', 'inbound_covered',
+                             'inbound_short', 'out_no_inbound', 'out_pending', 'admission', 'strategy_risk'), 0)
     before = after = demand = ZERO
     for record in rows:
         metrics['risk'] += bool(sem.inbound_risk(record))
         metrics['admission'] += bool(record.get('_meta', {}).get('admission', {}).get('reasons'))
         if not sem.work_eligible(record):
             continue
-        available, count = numeric(record.get('K')), numeric(sem.order_quantity(record))
+        saved = sem.order_quantity(record)
+        available, count = numeric(record.get('K')), numeric(saved)
         if available is not None and available <= 0:
             metrics['out'] += 1
-            if count is not None and count > 0:
+            edit = edits.get(record['E'], {})
+            auto = record.get('_preissue', {}).get('automatic_quantity', saved)
+            planned = numeric(edit.get('quantity', auto))
+            if record.get('_source') == '资料匹配' and product_block(record):
+                planned = ZERO
+            if planned is not None and planned > 0:
                 metrics['out_covered'] += 1
-            elif count == 0 and record.get('_source') == '资料匹配' and not confirmed_no_sales(record):
-                metrics['out_unplanned'] += 1
+            elif planned == 0:
+                supply = assess(record, planned, edit)
+                if supply.group:
+                    metrics[supply.group] += 1
+                    metrics['out_unplanned'] += supply.unplanned
         metrics['strategy_risk'] += bool((record.get('_product_limit') or {}).get('problem'))
         if record.get('_source') != '资料匹配':
             continue
@@ -68,7 +82,16 @@ def collect_rows(result):
     return {**metrics, 'before': before, 'after': after, 'demand': demand, 'money': review_amounts.summarize(rows)}
 
 
-def collect(path, work, day, read_headers, read_context, warehouse_repo, cancel):
+def shortage_note(metrics):
+    return (f"当前缺货 {metrics['out']:,} 款 · 有拟签发量 {metrics['out_covered']:,} 款\n"
+            f"在途已覆盖，待到货 {metrics.get('inbound_covered', 0):,} 款 · "
+            f"缺货且未安排补货 {metrics.get('out_unplanned', 0):,} 款"
+            f"（其中在途不足 {metrics.get('inbound_short', 0):,} 款） · "
+            f"缺货保障待核 {metrics.get('out_pending', 0):,} 款\n"
+            "缺货总数含无动销等未列入缺货待办的商品。在途衔接风险另行核对。")
+
+
+def collect(path, work, day, read_headers, read_context, warehouse_repo, cancel, drafts=None):
     from work_repository import read_connection, loads
     signed, profiles, scenes, current = None, None, None, None
     if read_headers or read_context:
@@ -89,7 +112,8 @@ def collect(path, work, day, read_headers, read_context, warehouse_repo, cancel)
     for code, result in work.items():
         if cancel():
             break
-        details[code] = (result, collect_rows(result))
+        draft = (drafts or {}).get(code)
+        details[code] = (result, collect_rows(result, draft), draft)
     return details, signed, profiles, scenes, current
 
 
@@ -181,7 +205,7 @@ class ReviewPage(QObject):
         self.view.addItems([title for title,_ in VIEWS])
         main.addLayout(row(self.sort, self.view, None))
         self.table.setColumnCount(CODE+1)
-        for index, title in enumerate(('选', '审核状态', '签发记录', '补后覆盖（天）', '缺货有安排', '人工增减（元）',
+        for index, title in enumerate(('选', '审核状态', '签发记录', '补后覆盖（天）', '有拟签发量 / 当前缺货', '人工增减（元）',
                                        '已改商品', '门店编码'), CHECK):
             self.table.setHorizontalHeaderItem(index, QTableWidgetItem(title))
         self.table.horizontalHeaderItem(CHECK).setToolTip('勾选门店后，可使用「签发所选」')
@@ -297,13 +321,16 @@ class ReviewPage(QObject):
 
     def projection(self, code, result):
         metric = self.projections.get(code)
-        return metric[1] if metric is not None and metric[0] is result else None
+        if metric and metric[0] is result and metric[2] is self.h.preissue_drafts.get(code):
+            return metric[1]
+        return None
 
     def observe(self):
         h = self.h
         entries = {s: fields_for(h.results,s) for s, state in h.states.items()
                    if state['state']=='已完成' and head_for(h.results,s) is None}
-        self.projections = {s: pair for s, pair in self.projections.items() if entries.get(s) is pair[0]}
+        self.projections = {s: pair for s, pair in self.projections.items()
+                            if entries.get(s) is pair[0] and h.preissue_drafts.get(s) is pair[2]}
         self.failed_projections = {s: r for s,r in self.failed_projections.items() if entries.get(s) is r}
         if self.pending is not None or h.closing:
             return
@@ -319,8 +346,9 @@ class ReviewPage(QObject):
         self.cancel = Event()
         day, path = h.job_day, h.work_repository.path
         cancelled = self.cancel.is_set
+        drafts = {s: h.preissue_drafts.get(s) for s in work}
         def read(_):
-            return key, collect(path,work,day,headers,context,repository,cancelled)
+            return key, collect(path,work,day,headers,context,repository,cancelled,drafts)
         worker = self.pending = Call(read, h)
         worker.succeeded.connect(self.accept_projection)
         worker.failed.connect(lambda message: self.projection_error(key,work,repository,message))
@@ -392,7 +420,7 @@ class ReviewPage(QObject):
                 flags.add('new')
             if metrics and metrics['over']:
                 flags.add('over')
-            if s.get('holding_gaps') or metrics and metrics.get('out_unplanned'):
+            if s.get('holding_gaps') or metrics and (metrics.get('out_unplanned') or metrics.get('out_pending')):
                 flags.add('out')
             if (result.get('daily_policy') or {}).get('issues'):
                 flags.add('policy')
@@ -482,9 +510,10 @@ class ReviewPage(QObject):
         if before is not None:
             details.extend((f'可核预计补前持有 {before:.1f} 天',
                             f"低于保护期 {sum(d['under'] for d in complete_metrics):,} 店款 · "
-                            f"超出保护期 {sum(d['over'] for d in complete_metrics):,} 店款",
-                            f"缺货有拟签发量 {sum(d['out_covered'] for d in complete_metrics):,} / "
-                            f"{sum(d['out'] for d in complete_metrics):,} 店款"))
+                            f"超出保护期 {sum(d['over'] for d in complete_metrics):,} 店款"))
+        if complete_metrics:
+            details.append(shortage_note({key: sum(d.get(key, 0) for d in complete_metrics) for key in (
+                'out', 'out_covered', 'inbound_covered', 'out_unplanned', 'inbound_short', 'out_pending')}))
         if self.error:
             details.append(self.error)
         self.operating.setToolTip('\n'.join(details))
@@ -523,6 +552,8 @@ class ReviewPage(QObject):
                     if cell.text()!=value:
                         cell.setText(value)
                         cell.setToolTip(value)
+                    if column == COVERED:
+                        cell.setToolTip(shortage_note(d) if d else value)
                     if column==STATE:
                         cell.setForeground(QBrush(QColor(TONES[tone])))
         if selected_key in h.overview_codes and self.selected_key()!=selected_key:
@@ -632,6 +663,7 @@ class ReviewPage(QObject):
                   ('inbound_risk', '在途衔接风险', inbound),
                   ('admission', '商品准入问题', metrics.get('admission', 0)),
                   ('out_unplanned', '缺货且未安排补货', metrics.get('out_unplanned', 0)),
+                  ('out_pending', '缺货保障待核', metrics.get('out_pending', 0)),
                   ('must_gap', '必采持有不足', summary.get('holding_gaps', 0)),
                   ('strategy_risk', '库存策略冲突', metrics.get('strategy_risk', 0)))
         return [(key, title, count) for key, title, count in values if count]

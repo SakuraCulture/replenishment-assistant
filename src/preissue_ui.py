@@ -28,7 +28,7 @@ import product_stock_limits as stock_limits
 
 HEADERS = (
     '勾选', '门店', '归属仓', '商品编码', '商品名称', '可用库存', '在途', '箱规 / 单位',
-    '自动安排', '拟签发数量', '调整差额', '拟签发货值', '补后持有量', '调整原因', '风险与待核',
+    '自动安排', '拟签发数量', '调整差额', '拟签发货值', '补后持有量', '调整原因', '缺货归因 / 风险与待核',
     '补后深度/天', '清单目标', '清单超目标量', '周销', '月销', '有效日均', '补前深度（天）',
     '目标深度（天）', '基本售价', '现货货值', '在途货值', '补后货值', '调整金额', '条码',
     '必采状态', '商品类目', '库存单位',
@@ -41,8 +41,9 @@ ROW_FIELDS = {2: 'AU', 3: 'E', 4: 'D', 5: 'K', 6: 'L', 18: 'I', 19: 'J', 23: 'V'
 STOCK_LIMIT_START = 32 + len(holding_policy.FINAL_COLUMNS)
 INVENTORY_COLUMN = STOCK_LIMIT_START + len(stock_limits.AUDIT_FIELDS)
 LIVE_COLUMNS = frozenset((9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27, INVENTORY_COLUMN-2,
-                         INVENTORY_COLUMN-1, INVENTORY_COLUMN+1))
-LIVE_GROUPS = frozenset(('review_scope', 'planned', 'out_unplanned', 'stock_shortage', 'under', 'over', 'high_value', 'pack_over', 'must_gap', 'edited', 'risk', 'planned_clear', 'business_review', 'execution_blocked',
+                         INVENTORY_COLUMN-1, INVENTORY_COLUMN+1, INVENTORY_COLUMN+2))
+LIVE_GROUPS = frozenset(('review_scope', 'planned', 'out_unplanned', 'inbound_covered', 'inbound_short',
+                         'out_no_inbound', 'out_pending', 'stock_shortage', 'under', 'over', 'high_value', 'pack_over', 'must_gap', 'edited', 'risk', 'planned_clear', 'business_review', 'execution_blocked',
                          'product_holding_covered', 'product_holding_gap', 'product_limit_manual', 'budget_gap', 'unpriced'))
 
 
@@ -189,8 +190,10 @@ class FinalModel(QAbstractTableModel):
         reason = '请填写调整原因' if edit and not edit.get('reason') else ''
         block = self.basis[i].signing_block
         issue = ('本次签发量 0 · '+block) if block else self.blocks[i]
+        supply = self.decisions[i].supply
         return '；'.join(dict.fromkeys(filter(None, (
-            self.invalid.get(key) or issue, *(v for v in self.decisions[i].risks if v != block), note, reason))))
+            self.invalid.get(key) or issue, *(v for v in self.decisions[i].risks if v != block), note, reason,
+            supply.text if supply.group == 'inbound_covered' else ''))))
 
     def column_value(self, i, column):
         store, row = self.entries[i]
@@ -200,6 +203,8 @@ class FinalModel(QAbstractTableModel):
             return self.basis[i].inventory_target
         if column == INVENTORY_COLUMN + 1:
             return self.decisions[i].stock_shortage
+        if column == INVENTORY_COLUMN + 2:
+            return self.decisions[i].supply.position
         if column >= STOCK_LIMIT_START:
             key = stock_limits.AUDIT_FIELDS[column-STOCK_LIMIT_START][0]
             if key == 'lower' and not row.get('_product_limit'):
@@ -312,6 +317,10 @@ class FinalModel(QAbstractTableModel):
             return ('+' if value > 0 else '') + insights.number_text(value)
         if value is None and column in (20, 21, 22, 15):
             return '待核'
+        if value is None and column >= INVENTORY_COLUMN and self.basis[i].center:
+            return '待核'
+        if column == INVENTORY_COLUMN + 1 and value is not None:
+            return insights.gap_text(value)
         return '—' if value is None or value == '' else insights.number_text(value)
 
     def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
@@ -632,7 +641,7 @@ class FinalListDialog(AsyncDialog):
         self.apply_proxy()
         self.update_filter_summary()
         self.update_metrics()
-        if key == 'stock_shortage':
+        if key in ('stock_shortage', 'out_unplanned', 'inbound_covered', 'inbound_short', 'out_no_inbound', 'out_pending'):
             self.column_view.setCurrentText('库存数量')
         elif key == insights.CONSUMABLES:
             self.status(insights.CONSUMABLE_REASON)
@@ -844,7 +853,9 @@ class FinalListDialog(AsyncDialog):
         path = path if path.lower().endswith('.xlsx') else path + '.xlsx'
         scope = '本次全部结果' if not filtered else ('当前筛选 ' + self.business_summary.text()
                                                     + ' · 搜索 ' + self.search.text() + f' · {len(rows):,} 行')
-        write = partial(export_xlsx, model_version=getattr(self.host, 'saved_job_model_version', None))
+        # Decisions are immutable. Do not let the background export read live widgets or re-plan.
+        review = {row['E']: self.model.decisions[self.model.positions[(store, row['E'])]] for row in rows}
+        write = partial(export_xlsx, review=review, model_version=getattr(self.host, 'saved_job_model_version', None))
         self.run(write, (result, path, rows, scope), lambda saved: self.status(f'内部明细已导出 · {saved}'))
 
     def changed(self, edited=True):

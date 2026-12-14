@@ -56,8 +56,7 @@ def value(row, key, quantity, view=None, basis=None):
     if key == 'after_depth':
         return insights.depth_display(held + q, daily, insights.confirmed_no_sales(row))
     if key == 'stock_shortage':
-        target = insights.inventory_target(row)
-        return max(Decimal(0), target - held - q) if target is not None else None
+        return insights.assess(row, q).gap
     return held + q
 
 

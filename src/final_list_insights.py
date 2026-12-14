@@ -8,6 +8,7 @@ import preissue
 import product_holding as holding_policy
 import product_stock_limits as stock_limits
 import result_semantics as sem
+from supply_review import EMPTY, Supply, assess, confirmed_no_sales, inventory_target
 from store_consumables import CATEGORY, GROUP as CONSUMABLES, REASON as CONSUMABLE_REASON, is_row as is_consumable
 
 
@@ -19,6 +20,10 @@ GROUPS = {
     'planned': '有拟签发数量',
     'out': '当前缺货',
     'out_unplanned': '缺货且未安排补货',
+    'inbound_covered': '在途已覆盖，待到货',
+    'inbound_short': '在途不足，本轮未补',
+    'out_no_inbound': '无在途且本轮未补',
+    'out_pending': '缺货保障待核',
     'under': '补后低于目标深度',
     'stock_shortage': '补后低于库存目标',
     'over': '补后超过目标深度',
@@ -47,14 +52,19 @@ GROUPS = {
 }
 
 GROUP_HELP = {
-    'review_scope': '含拟签发商品及当前需要处理或建议核对的门店商品，包括部分零补货商品。',
+    'review_scope': '含拟签发、待核和在途已覆盖的原审核商品。待到货提示单独列示，便于沿用原批量调整范围。',
     CONSUMABLES: CONSUMABLE_REASON,
     'planned_clear': '拟签发大于 0，且没有商品级待处理或经营核对提示。正式签发须通过所选仓单核对。',
     'business_review': '查看现有经营风险。选中商品可核对具体数量、金额及计算依据。',
     'execution_blocked': '资料异常的商品签发量按 0。选中可查看原因；同仓其他合规商品可继续签发。',
     'out': '可用库存小于或等于 0。到货之前，在途不等于现货。',
     'under': '预计持有天数低于商品当时的保护期（备货天数 + 到货天数）。',
-    'stock_shortage': '以库存单位比较补后持有量和该商品的有效库存目标；补后持有量含可用库存、在途及本次拟签发量。',
+    'out_unplanned': '有动销或动销待核，现货不足、未安排补货，且无在途或在途未覆盖目标。资料不足另列待核。',
+    'inbound_covered': '可用库存加在途已达到有效库存目标。待到货为普通提示，其他经营风险仍单独核对。',
+    'inbound_short': '可用库存加全部在途仍低于目标，本轮拟签发为 0。查看具体限制，缺口不能直接当作下单量。',
+    'out_no_inbound': '可用库存不足、在途明确为 0 且本轮拟签发为 0。',
+    'out_pending': '在途数量或有效库存目标缺失、异常，无法确认覆盖情况。',
+    'stock_shortage': '有效库存目标减去补后净持有量，最低为 0。净持有量为可用库存（保留负数）加全部在途和拟签发量。',
     'over': '预计持有天数高于商品当时的保护期。',
     'fast_thin': '月销达到当时的低销量约束退出线，且现货覆盖短于到货周期。缺少口径的商品待核。',
     'slow_heavy': '月销不超过当时的严格约束上界，且现货加在途的覆盖已超过保护期。缺少口径的商品待核。',
@@ -66,12 +76,14 @@ GROUP_HELP = {
 GROUP_SECTIONS = (
     ('作业范围', ('review_scope', 'all', CONSUMABLES, 'auto', 'planned', 'edited', 'checked')),
     ('待处理与建议核对', ('execution_blocked', 'business_review', 'risk', 'planned_clear', 'unpriced')),
-    ('缺货与供应保障', ('out', 'out_unplanned', 'stock_shortage', 'under', 'fast_thin', 'must_gap', 'inbound_risk')),
+    ('缺货与供应保障', ('out', 'out_unplanned', 'inbound_covered', 'inbound_short', 'out_no_inbound',
+                   'out_pending', 'inbound_risk', 'stock_shortage', 'under', 'fast_thin', 'must_gap')),
     ('库存与资金', ('over', 'slow_heavy', 'high_value', 'pack_over', 'budget_gap')),
     ('商品经营策略', (*holding_policy.GROUPS, *stock_limits.GROUPS, 'strategy_risk')),
     ('特殊商品及资料', ('new', 'local', 'excluded', 'admission', 'uncomputed')),
 )
-COMBINATION_GROUPS = ('out', 'out_unplanned', 'fast_thin', 'slow_heavy', 'stock_shortage', 'under', 'over', 'planned',
+COMBINATION_GROUPS = ('out', 'out_unplanned', 'inbound_covered', 'inbound_short', 'out_no_inbound', 'out_pending',
+                      'fast_thin', 'slow_heavy', 'stock_shortage', 'under', 'over', 'planned',
                       'high_value', 'product_holding_gap', 'strategy_risk', 'inbound_risk', 'unpriced')
 
 COVERAGE_HELP = (
@@ -83,7 +95,7 @@ COVERAGE_HELP = (
 ZERO = Decimal(0)
 CENT = Decimal('.01')
 NO_SALES = '无动销'
-INVENTORY_COLUMNS = (('库存目标量', 108), ('补后缺口量', 108))
+INVENTORY_COLUMNS = (('库存目标量', 83), ('补后缺口量', 83), ('补后净持有量', 99))
 
 
 def numeric(value):
@@ -94,15 +106,6 @@ def effective_daily(row):
     """Same forecast basis as existing coverage and the full product detail."""
     base, trend = numeric(row.get('AN')), numeric(row.get('AM'))
     return forecast_daily(base, trend) if base is not None and trend is not None and base >= 0 and trend >= 0 else None
-
-
-def confirmed_no_sales(row):
-    """Identify recorded zero sales with a valid, zero base forecast."""
-    if row.get('_source') != '资料匹配':
-        return False
-    sales_and_forecast = (row.get(key) for key in ('H', 'I', 'J', 'AN'))
-    trend = row.get('AM')
-    return all(sem.numeric(value) and value == 0 for value in sales_and_forecast) and sem.numeric(trend) and trend >= 0
 
 
 def holding(row):
@@ -142,27 +145,6 @@ def warehouse_available(row):
 def protection_days(row):
     days, lead = numeric(row.get('AG')), numeric(row.get('AH'))
     return days + lead if days is not None and lead is not None and days >= 0 and lead >= 0 and days + lead > 0 else None
-
-
-def inventory_target(row):
-    """Use the frozen policy target, or the model target before outbound rounding."""
-    cap = row.get('_product_limit') or {}
-    floor = row.get('_product_holding') or {}
-    if cap.get('problem'):
-        return None
-    if cap:
-        target = numeric(cap.get('effective_target'))
-    elif floor:
-        target = numeric(floor.get('effective_target'))
-    else:
-        target = numeric(sem.pre_round_target(row))
-    if target is None:
-        return None
-    required = row.get('_mandatory_holding') or {}
-    if required.get('state') == '已核验':
-        target = max(target, numeric(required.get('minimum')) or ZERO)
-    ceiling = numeric(cap.get('upper'))
-    return max(ZERO, min(target, ceiling) if ceiling is not None else target)
 
 
 def effective_parameters(result, row):
@@ -220,7 +202,11 @@ class Decision:
     amount: Decimal | None
     flags: frozenset
     risks: tuple
-    stock_shortage: Decimal | None = None
+    supply: Supply = EMPTY
+
+    @property
+    def stock_shortage(self):
+        return self.supply.gap
 
 
 def decision(basis, row, quantity, edit, blocked, invalid=''):
@@ -231,9 +217,8 @@ def decision(basis, row, quantity, edit, blocked, invalid=''):
     days = depth(held, basis.daily)
     amount = ZERO if q == 0 else q * basis.price if q is not None and basis.price is not None else None
     flags, risks = set(), []
-    shortage = (max(ZERO, basis.inventory_target - held)
-                if basis.inventory_target is not None and held is not None else None)
-    if shortage:
+    supply = assess(row, q, edit, basis=basis)
+    if supply.gap:
         flags.add('stock_shortage')
     if basis.work:
         flags.add('all')
@@ -249,9 +234,12 @@ def decision(basis, row, quantity, edit, blocked, invalid=''):
         flags.add('planned')
     if basis.work and basis.available is not None and basis.available <= 0:
         flags.add('out')
-        if basis.center and q == 0 and not basis.no_sales:
-            flags.add('out_unplanned')
-            risks.append('当前缺货，未安排补货')
+        if supply.group:
+            flags.add(supply.group)
+            if supply.unplanned:
+                flags.add('out_unplanned')
+            if supply.group != 'inbound_covered':
+                risks.append(supply.text)
     if days is not None and basis.target is not None and basis.center:
         if days < basis.target:
             flags.add('under')
@@ -275,8 +263,8 @@ def decision(basis, row, quantity, edit, blocked, invalid=''):
     if row.get('_product_holding'):
         flags.update(key for key in holding_policy.GROUPS if holding_policy.applies(row, key, quantity))
         if 'product_holding_gap' in flags:
-            shortage, why = holding_policy.gap_info(row, quantity)
-            if edit and shortage and basis.automatic is not None and q is not None and q < basis.automatic:
+            floor_gap, why = holding_policy.gap_info(row, quantity)
+            if edit and floor_gap and basis.automatic is not None and q is not None and q < basis.automatic:
                 why = '本次调整后，指定商品最低持有量目标未满足'
             risks.append(why or '指定商品最低持有量待核')
     if cap := row.get('_product_limit'):
@@ -307,7 +295,13 @@ def decision(basis, row, quantity, edit, blocked, invalid=''):
     if row.get('_budget_overrun') or budget_gap > 0 and not edit:
         flags.add('budget_gap')
         risks.append('原预算安排存在超支或缺口')
-    return Decision(q, held, days, amount, frozenset(flags), tuple(risks), shortage)
+    return Decision(q, held, days, amount, frozenset(flags), tuple(risks), supply)
+
+
+def gap_text(value):
+    if value is not None and ZERO < value < CENT:
+        return '<0.01'
+    return number_text(value)
 
 
 def number_text(value, digits=2):

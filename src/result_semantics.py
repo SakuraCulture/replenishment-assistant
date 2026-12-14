@@ -187,7 +187,11 @@ def order_status(d):
         return '人工不补' if order_quantity(d)==0 else '签发前调整'
     if d.get('_budget_gap',0)>0:return '预算部分分配' if numeric(order_quantity(d)) and order_quantity(d)>0 else '预算暂缓'
     if orderable(d):return '纳入补货'
-    if numeric(d.get('AS')):return '无需补货'
+    if numeric(d.get('AS')):
+        if numeric(d.get('K')) and d['K'] <= 0 and order_quantity(d) == 0:
+            from supply_review import assess
+            return assess(d, 0).text or '无需补货'
+        return '无需补货'
     return '地采未计算' if d.get('_source')=='地采商品' else '待核'
 
 

@@ -1,5 +1,6 @@
 """Ordered UI/export field definitions; single and batch report scopes remain distinct."""
 from result_semantics import *
+from supply_review import REVIEW_HEADERS, review_values
 
 
 def priority_text(row):
@@ -36,13 +37,25 @@ DEMAND_HEADERS=['趋势调整前保护期需求','趋势调整后保护期需求
 
 
 def single_headers():
-    return [h for h,f in COLUMNS]+['周销','14天日均','缺货天数','基本售价','原模型建议','原模型金额','例外新增金额','预测日均','BH额度日均','BN增长额度日均','库存额度总量','按计算建议持有天数','备注','导出源行','资料源行']+DEMAND_HEADERS
+    return [h for h,f in COLUMNS]+['周销','14天日均','缺货天数','基本售价','原模型建议','原模型金额','例外新增金额','预测日均','BH额度日均','BN增长额度日均','库存额度总量','按计算建议持有天数','备注','导出源行','资料源行']+DEMAND_HEADERS+list(REVIEW_HEADERS)
 
-def single_values(d,result):
+def _review_status(d, choice):
+    # Execution columns are archived facts. Do not describe a saved zero as
+    # "本轮未补" after an operator has already added this product to the draft.
+    if choice is not None and numeric(d.get('K')) and d['K'] <= 0:
+        qty = order_quantity(d)
+        if qty == 0 and choice.quantity is not None and choice.quantity > 0:
+            return '本次已有拟签发量'
+        if numeric(qty) and qty > 0 and choice.quantity == 0:
+            return choice.supply.text or '本次拟签发为 0'
+    return order_status(d)
+
+
+def single_values(d,result,choice=None):
     r=d['AN']*d['AM'] if numeric(d.get('AN')) and numeric(d.get('AM')) else None
     demand=[d.get('AO'),d.get('AP'),effective_probability(result,d),d.get('BF'),
             d.get('BG'),d.get('AL'),pre_round_target(d),d.get('AQ'),net_demand_reason(d)]
-    return [f(d) for h,f in COLUMNS]+[d.get('I'),d.get('H'),d.get('N'),d.get('V'),d.get('_base_qty'),d.get('_base_amount'),d.get('_audit',{}).get('incremental_amount',0),r,d.get('BH'),d.get('BN'),d.get('库存额度目标量'),coverage(d),'；'.join(d['_meta']['notes']),d['_meta']['export_row'],d['_meta'].get('product_row')]+demand
+    return [_review_status(d,choice) if f is order_status else f(d) for h,f in COLUMNS]+[d.get('I'),d.get('H'),d.get('N'),d.get('V'),d.get('_base_qty'),d.get('_base_amount'),d.get('_audit',{}).get('incremental_amount',0),r,d.get('BH'),d.get('BN'),d.get('库存额度目标量'),coverage(d),'；'.join(d['_meta']['notes']),d['_meta']['export_row'],d['_meta'].get('product_row')]+demand+review_values(d,choice)
 
 def batch_headers():
-    return ["门店编码","门店名称"]+[h for h,f in COLUMNS]+["来源文件","来源工作表","来源行"]
+    return ["门店编码","门店名称"]+[h for h,f in COLUMNS]+["来源文件","来源工作表","来源行"]+list(REVIEW_HEADERS)
