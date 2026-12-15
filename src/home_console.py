@@ -301,6 +301,11 @@ class Console(QScrollArea):
 
     def metadata_ready(self, result):
         values, self.errors = result
+        # Keep a stale, already-running local read from offering a second authorization.
+        if 'platform' in values:
+            pending = getattr(self.host.aoxiang_workflows, 'authorized_previews', {})
+            for job in values['platform'][1]:
+                pending.pop(job['id'],None)
         self.metadata.update(values)
         self.refresh_live()
 

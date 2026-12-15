@@ -414,9 +414,11 @@ class WorkStrip(QWidget):
 
     def note_ax(self,item,message):
         if not item.ended and item.worker:
-            process_note(item.pulse,message,time.monotonic())
             if clean(message) and not str(message).isascii():
+                process_note(item.pulse,message,time.monotonic())
                 item.message=message
+            else:
+                item.pulse.beat(time.monotonic())
             self.schedule()
 
     def update_ax(self,item,data):

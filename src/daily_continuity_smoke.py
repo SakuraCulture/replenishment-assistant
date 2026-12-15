@@ -322,6 +322,9 @@ class Walk:
             self.shot(w,'计算完成')
             self.press(run)
         self.wait(lambda:w.signing_footer.import_returns.isVisible(),'签发落盘')
+        if self.spec['mode']!='scheduled' and self.scenario in ('clean','ux-short'):
+            self.mark('全范围签发后不提示再次审核计算结果',
+                      '结果可审核' not in w.work_strip.title.text(),message=w.work_strip.title.text())
         self.result['sign_done'] = stamp()
         self.shot(w,'已签发')
         files = sorted(self.export.glob('*.xlsx'))
@@ -538,6 +541,9 @@ class Walk:
                   selected=len(d.checked_uploads()),batch=d.current['id'])
         self.mark('按关联采购单自动查实收提示',d.follow_receipts.isVisible() and d.follow_receipts.isChecked())
         self.shot(d,self.prefix+'翱象授权')
+        if self.scenario=='ux-split':
+            from progress_smoke import split_upload
+            return split_upload(self,d)
         self.press(d.upload_btn,decision=True)
         self.wait(lambda:not self.view(QueueDialog),'授权后返回',40)
         self.result['authorization_done'] = stamp()

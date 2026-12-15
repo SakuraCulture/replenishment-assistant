@@ -140,13 +140,14 @@ def ax_ref(item):
     return ('ax', item['key'])
 
 
-def ax_decisions(jobs, heads, occupied=()):
+def ax_decisions(jobs, heads, occupied=(), *, just_authorized=()):
     from aoxiang_workflow_state import ACTIVE, original_pending
     from aoxiang_purchase_messages import waiting
 
     current = {(row['oid'], row['warehouse']): row for row in heads}
     authorized = {(job['prepared_id'], item['key']) for job in jobs if job.get('prepared_id')
                   for item in job['items']}
+    authorized.update(just_authorized)
     claimed = set(occupied)
     for job in jobs:  # newest first, from read_platform
         if job.get('successor') or job['state'] in ('CANCELLED','COMPLETED'):

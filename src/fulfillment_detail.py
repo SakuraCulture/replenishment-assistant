@@ -260,6 +260,21 @@ class OrderDetails(QWidget):
         self.refresh_summary()
         self.refresh_nodes()
         self.refresh_references()
+        if line:=self.owner.uploading(head):
+            self.show_upload(line)
+
+    def show_upload(self,line):
+        self.status.setText(line.status)
+        if 'purchase' in self.nodes:
+            self.nodes['purchase'][0].setText(line.status)
+        if '采购状态' in self.values and self.owner.page.view=='payment':
+            self.values['采购状态'][1].setText(line.status)
+        self.todo.setText('采购进度')
+        self.todo.show()
+        self.reason.setText(line.reason)
+        self.reason.show()
+        self.next_btn.setText('查看原上传批次')
+        self.next_btn.show()
 
     def refresh_summary(self):
         head, stage = self.head, self.owner.page.view

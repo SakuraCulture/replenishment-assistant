@@ -208,6 +208,8 @@ def owner(row):
         return 'human'
     if row.get('next') is None:
         return 'complete'
+    if row.get('upload_running'):
+        return 'system'
     if row.get('finance_review') or row.get('purchase_preview_ready'):
         return 'human'
     if row.get('automatic_handoff') or (t.get('original_read')=='WAIT' and not row.get('present',{}).get('payment')):

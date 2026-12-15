@@ -69,6 +69,7 @@ def _batches(db, numbers, cancel):
         matches.setdefault(_scope(head), []).append({
             'head': head, 'batch': batch, 'task_kind': kind, 'purchase_id': purchase_id,
             'job_state':state, 'item_state':item['state'], 'daily_preview':bool(daily),
+            'expected_payment':item.get('expected_payment'),
             'error_code':(item.get('error') or {}).get('code'),
             'ready_payment': (item.get('expected_payment') if daily and kind=='prepare'
                               and state in ('READY','COMPLETED_WITH_ERRORS') and item['state']=='PREPARED'
@@ -158,7 +159,16 @@ def existing_tasks(path, folder, heads, *, db=None, cancel=None):
                          and basis.get('visibilityToken',0)==head.get('visibility_token',0)
                          and all(owner.get(k)==head.get(k) for k in
                                  ('revision','digest','execution_epoch','visibility_token')))
+        token = (head.get('platform_tracking') or {}).get('payment_basis')
+        expected = (task or {}).get('expected_payment') or {}
+        running=bool(task and task['task_kind']=='upload' and task['job_state'] in ('QUEUED','RUNNING','YIELDED')
+                     and task['item_state'] in ('PENDING','RUNNING','ACCEPTED')
+                     and head.get('health',{}).get('payment') and expected.get('digest')
+                     and tuple(token or ())==(expected.get('version'),expected['digest'])
+                     and all(owner.get(k)==head.get(k) for k in
+                             ('revision','digest','execution_epoch','visibility_token')))
         result[_warehouse(head)] = {
+            'upload_running':running,
             'ready_for_authorization': ready,
             'unsubmitted_preview': bool(record and record['reserved_only'] and not order_id
                                         and len(tasks)==1 and task['task_kind']=='prepare'

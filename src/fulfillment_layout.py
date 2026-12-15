@@ -539,7 +539,7 @@ class OrderLayout:
             kind = self.next_decision[0]
             if kind == 'pay-batch':
                 return '实付核对  ·  批量导入财务付款单，核对商品、差异、运费和实际付款后确认。'
-            if kind in ('ax','retry'):
+            if kind in ('ax','retry','upload-progress'):
                 return '翱象采购  ·  ' + (self.preview_notice or '请核对原采购任务，勿重复上传。')
             return '聚水潭下单  ·  核对店铺、数量及金额。已有任务按原单继续。'
         if self.saved_handoff and not self.continuation_refs:
@@ -688,6 +688,11 @@ class OrderLayout:
 
     def update_continuation(self, decisions):
         if not self.continuation_refs:
+            if self.saved_handoff and self.saved_handoff[0]=='jst' and self.prepared_allocation():
+                entry=next((d for d in decisions.values() if d.key[:2]==('allocation',None) and
+                            d.key[4:]==(self.handoff_operations,)),None)
+                self.next_scope.setText('核对本批库存分配预览' if entry else '查看本批库存分配进度')
+                self.next_scope.setToolTip(entry.scope if entry else '打开原分配作业，不重复拉取库存。')
             return
         candidates = [d for d in decisions.values()
                       if d.warehouse_refs and self.continuation_refs.issuperset(d.warehouse_refs)
@@ -698,6 +703,8 @@ class OrderLayout:
         if not decision:
             decision = next((d for d in candidates if d.key[0] in ('jst-original','jst-preview','jst-review')
                              or d.key[0]=='ax' and d.key[2]=='review'), None)
+        if not decision:
+            decision = next((d for d in candidates if d.key[0]=='upload-progress'),None)
         previous = self.next_decision
         self.next_decision = decision.key if decision else None
         self.decision_refs = set(decision.warehouse_refs) if decision else set()
@@ -706,20 +713,23 @@ class OrderLayout:
                 self.preview_notice = '实际付款已保存，采购预览准备未完成，无需重新确认付款。'
             elif decision.key[0]=='ax' and decision.key[2]=='ready':
                 self.preview_notice = f'实付已保存，{len(decision.warehouse_refs)} 张采购预览待授权'
+            elif decision.key[0]=='upload-progress':
+                self.preview_notice = '采购已授权，按原批次继续，无需重复上传。'
             else:
                 self.preview_notice = ''
             self.next_scope.setText(f'{decision.action} {len(decision.warehouse_refs)} 张')
             self.next_scope.setToolTip(decision.title+' · '+decision.scope)
             self.next_scope.setEnabled(True)
-        elif previous and previous[0] in ('ax','retry'):
+        elif previous and previous[0] in ('ax','retry','upload-progress'):
             self.preview_notice = ''
         self.next_scope.setVisible(bool(decision))
         self.selection_changed()
-        if decision and previous != decision.key and self.page.isVisible():
+        if decision and previous != decision.key and decision.key[0]!='upload-progress' and self.page.isVisible():
             QTimer.singleShot(0, self.page, self.refresh_continuation)
 
     def refresh_continuation(self):
-        if self.page.isVisible() and self.next_decision and not self.page.search.hasFocus():
+        if (self.page.isVisible() and self.next_decision and self.next_decision[0]!='upload-progress'
+                and not self.page.search.hasFocus()):
             self.page.query(keep_page=True)
 
     def follow_handoff(self):
@@ -825,6 +835,8 @@ class OrderLayout:
         self.prev.setEnabled(False)
         self.next_page.setEnabled(False)
         if self.paid_refresh:
+            if hasattr(self,'pipeline'):
+                self.pipeline.setText(self.preview_notice+'，正在更新本批进度。')
             self.show_empty('实付已保存', '正在刷新原仓单状态，无需再次确认付款。')
         elif self.report is None or not self.page.records:
             self.show_empty('正在查询仓单', '查询完成后会更新清单。')
@@ -845,6 +857,7 @@ class OrderLayout:
         page, table = self.page, self.page.table
         self.paid_refresh.clear()
         self.report = data
+        self.upload_bases={tuple(s[0][:2]):s for s in data['fulfillment'].get('pending_uploads',())}
         self.update_cards()
         counts = data['fulfillment']['counts']
         for i, (key, caption) in enumerate(GROUPS[page.view]):
@@ -893,11 +906,62 @@ class OrderLayout:
         self.query_bar.refresh()
         self.query_bar.remember()
         self.focus()
+        self.paint_upload()
+
+    def uploading(self, head):
+        if self.page.view not in (None,'payment'):
+            return None
+        from upload_presentation import line_for
+        return line_for(self.page.host,head)
+
+    def paint_upload(self):
+        """Patch visible cells only. Do not re-query or alter the underlying selection."""
+        from upload_presentation import active,summary,project
+        page=self.page
+        if page.view not in (None,'payment') or not self.report or not page.table.isEnabled():
+            return
+        jobs=active(page.host)
+        if not jobs:
+            return
+        lines,counts=project(jobs,self.upload_bases,self.report['fulfillment']['counts'])
+        if not lines:
+            return
+        for index,(key,caption) in enumerate(GROUPS[page.view]):
+            if key in ('human','system','external','purchase_review'):
+                self.groups.item(index).setText(f'{caption}  {counts[key]}')
+        if hasattr(self,'pipeline'):
+            self.pipeline.setText('本范围已授权的采购 · '+summary(lines)+' · 原批结束后更新环节统计')
+        with QSignalBlocker(page.table):
+            for i,h in enumerate(page.records):
+                if not (line:=self.uploading(h)):
+                    continue
+                fields=self.live_values(line)
+                for col,(key,_,_) in enumerate(self.definitions[1:],1):
+                    value=fields.get(key)
+                    cell=page.table.item(i,col)
+                    if cell and value and cell.text()!=value:
+                        cell.setText(value)
+                        cell.setToolTip(line.reason)
+        if self.head and self.uploading(self.head):
+            self.detail.show_upload(self.uploading(self.head))
+
+    @staticmethod
+    def live_values(line):
+        fields={'status':line.status,'purchase_state':line.status,
+                'next':'查看原上传批次','note':line.reason}
+        if line.po:
+            fields['purchase']=line.po
+        return fields
 
     def row_values(self, head):
-        return display_values(head,self.page.view,self.signed_batch,self.next_decision,self.decision_refs)
+        values=display_values(head,self.page.view,self.signed_batch,self.next_decision,self.decision_refs)
+        if line:=self.uploading(head):
+            values.update(self.live_values(line))
+        return values
 
     def cell_tooltip(self, head, field, rendered):
+        if (line:=self.uploading(head)) and field in self.live_values(line):
+            return line.reason
         if field == 'waiting':
             return '现有订单档案未统一记录进入当前环节的时间。'
         if field == 'stage_value':
@@ -1040,6 +1104,8 @@ class OrderLayout:
                 [[h[k] for k in ('number', 'name', 'warehouse', 'day', 'status')] for h in rows], synopsis)
 
     def next_applies(self, head):
+        if self.uploading(head):
+            return True
         if self.page.view == 'history' or head['warehouse'] == '旧版未标仓':
             return False
         stage = self.page.stage
@@ -1056,6 +1122,8 @@ class OrderLayout:
 
     def next_order(self):
         if self.head is not None and self.page.table.isEnabled() and self.next_applies(self.head):
+            if line:=self.uploading(self.head):
+                return self.page.host.aoxiang_workflows.open_queue(line.job)
             self.page.next(self.head)
 
     def apply_to_selection(self):

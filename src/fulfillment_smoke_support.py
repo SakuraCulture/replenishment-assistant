@@ -54,7 +54,7 @@ def instrument(walk):
                     configure(walk,key)
                     reply['binding']['method']='known_import_task_and_exact_native_rows'
                     walk.ax.persist(walk.ax.state['records'][key])
-                if service=='ax' and walk.scenario in ('ux-long','ux-short','ux-stable','ux-drift','visual-desk'):
+                if service=='ax' and walk.scenario in ('ux-long','ux-short','ux-stable','ux-drift','ux-split','visual-desk'):
                     from progress_smoke import simulated_wait
                     reply=simulated_wait(walk,action,key,reply,row)
                 if isinstance(reply,dict):

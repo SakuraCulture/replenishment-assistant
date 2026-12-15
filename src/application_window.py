@@ -880,9 +880,25 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         if not inline:
             self.signing_footer.show_result()
 
+    def update_signed_calculation(self):
+        calc=getattr(self,'_calculation_notice',None)
+        if calc and calc[0] is self._calculation_scope and calc[2] and calc[2].state=='COMPLETE':
+            _,codes,item=calc
+            covered=sum(self.production.fully_signed(code) for code in codes)
+            if covered:
+                remaining=len(codes)-covered
+                item.message=(f'{covered} 家已签发' + (f' · {remaining} 家待核对或签发' if remaining else ''))
+                if strip:=getattr(self,'work_strip',None):
+                    strip.render()
+
     def delivery_done(self,receipt,*,inline=False):
         self.tracking_stale=True
         self.production.record_signatures(receipt.get('orders', ()))
+        try:
+            self.update_signed_calculation()
+        except Exception:
+            import logging
+            logging.exception('签发已保存，计算任务的显示状态待更新')
         if getattr(self, 'scheduled_source_run', None) and receipt.get('orders') and hasattr(self, 'scheduled'):
             try:
                 self.scheduled.mark_signed()

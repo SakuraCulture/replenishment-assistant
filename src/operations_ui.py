@@ -1,8 +1,18 @@
 """Operations reuses the return review. These actions never call a platform."""
 from PySide6.QtWidgets import QMessageBox
 from business_ui import run
+from export_progress import RowProgress
 from lifecycle_ui import Review,commit,warn
 import operations_flow
+
+
+def review_progress(progress):
+    def report(value):
+        if isinstance(value,dict) and 'done' in value and 'total' in value:
+            done,total=value['done'],value['total']
+            value=RowProgress(f'运营签发已核对 {done}/{total} 张 · 剩余 {total-done} 张 · 尚未保存',done,total)
+        progress(value)
+    return report
 
 
 def adopt(parent,host,heads,*,initial_returns=False):
@@ -12,7 +22,7 @@ def adopt(parent,host,heads,*,initial_returns=False):
         from operations_rework import impact, show_review
 
         def prepare(path, selected, progress, cancel):
-            value = operations_flow.adoption_review(path, selected, progress, cancel)
+            value = operations_flow.adoption_review(path, selected, review_progress(progress), cancel)
             return impact(path,value,progress,cancel) if value['plans'] else value
 
         plan=run(parent,prepare,(host.work_repository.path,heads),f'核对运营签发 · 采用已确认回传 {len(heads)} 张')

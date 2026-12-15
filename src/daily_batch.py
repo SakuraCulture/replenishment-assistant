@@ -91,6 +91,10 @@ def project_purchase_progress(path,records,cancel):
             reason=f"原上传批次留有采购单 {task['order_id']}。当前关联依据待核，请查看原批次，不要重复建单。"
         elif tasks is None or tracking.get('purchase_unavailable'):
             reason='翱象采购记录读取待核，请先核对原任务。'
+        elif ((task or {}).get('upload_running') and not tracking.get('void_numbers')
+              and not tracking.get('receipt_needs_review') and not tracking.get('purchase_basis_changed')):
+            head['upload_running']=True
+            reason='采购已授权，按原上传批次继续核对，请勿重复上传。'
         elif tracking.get('await_binding'):
             reason='原采购已受理，请沿原任务核对并关联采购单。'
         elif tracking.get('ax_numbers'):

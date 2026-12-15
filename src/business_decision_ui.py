@@ -351,7 +351,22 @@ def project(console):
                                  search_values=(*keys, *search_orders(h for h in owners if (h['oid'], h['warehouse']) in refs))))
 
     occupied = active_refs | issues | {r['ref'] for _,r in platform}
-    for job, scopes in ax_decisions(ax, owners, occupied):
+    from upload_presentation import active,summary
+    uploads = active(host)
+    for job in reversed(tuple(uploads.values())):
+        members = [h for ref,line in job.lines.items() if ref not in occupied
+                   and (h:=active_heads.get(ref)) and line.matches(h)]
+        if members:
+            refs=tuple(by_key(h) for h in members)
+            occupied.update(refs)
+            rows.append(Decision(('upload-progress',job.ident),'翱象采购已授权',
+                                 summary([job.lines[k] for k in refs]),'查看采购进度',
+                                 partial(host.aoxiang_workflows.open_queue,job.ident),working,
+                                 warehouse_refs=refs,filter_members=order_members(members),
+                                 search_values=search_orders(members)))
+    registering=getattr(getattr(host,'aoxiang_workflows',None),'authorized_previews',{})
+    just_authorized={k for keys in registering.values() for k in keys}
+    for job, scopes in ax_decisions(ax, owners, occupied, just_authorized=just_authorized):
         for state, items in scopes.items():
             if state == 'ready_amount' or not items:
                 continue

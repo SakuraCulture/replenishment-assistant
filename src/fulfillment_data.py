@@ -349,7 +349,7 @@ def display_group(row, stage, group, today=None):
     if group == 'confirmation':
         return paid_facts.status(row)==paid_facts.CONFIRM
     if group in ('purchase', 'purchase_review'):
-        return row['status'] == ('待建采购' if group == 'purchase' else '采购待核对')
+        return not row.get('upload_running') and row['status'] == ('待建采购' if group == 'purchase' else '采购待核对')
     if group == 'unbound':
         return bool(tracking.get('await_binding')) and not tracking.get('linked_purchase')
     if group == 'changes':
@@ -375,6 +375,7 @@ def navigation_counts(scope):
 
 
 def fulfillment_summary(scope, stage, today=None):
+    from upload_presentation import snapshot
     groups = (g for g, _ in GROUPS[stage])
     counts = {group: sum(bool(display_group(row, stage, group, today)) for row in scope) for group in groups}
     if stage == 'receipt' and not any(facts(row, 'receipt').get('purchase_diff') is not None for row in scope):
@@ -393,6 +394,7 @@ def fulfillment_summary(scope, stage, today=None):
                and number(r['receipt_breakdown']['short']) is not None for r in parts):
             short=str(sum(number(r['receipt_breakdown']['short']) for r in parts))
     return {'counts': counts, 'orders': len(scope), 'stores': len({row['store'] for row in scope}),
+            'pending_uploads':[s for r in scope if (s:=snapshot(r))] if stage in (None,'payment') else [],
             'pipeline':paid_facts.overview(scope) if stage in (None,'payment') else '',
             'receipt_short':short,'receiving':rp.summary(scope) if stage=='receipt' else None,
             'unfinished': len(pending), 'queue_value': scoped_value(pending, 'signed'),

@@ -157,7 +157,7 @@ def simulated_wait(w,action,key,reply,row):
             from time import sleep
             sleep(.28)
         n=len([1 for a,k in w.ax.calls if a=='purchase.start'])
-        limit=w.n//2 if w.scenario=='ux-drift' else w.n
+        limit=w.n//2 if w.scenario in ('ux-drift','ux-split') else w.n
         if n==limit and w.scenario!='ux-stable' and not w.ax.delayed.is_set():
             w.test_wait_started=monotonic()
             w.pending_probe=key
@@ -192,6 +192,63 @@ def after_notification(w):
            and '原批重试预览' in w.bridge.next_scope.text(),'回到原批原位重试',10)
 
 
+def split_upload(w,d):
+    from aoxiang_workflow_ui import QueueDialog
+    from daily_safety_smoke import click_at
+    from daily_continuity_smoke import visible,stamp
+
+    def back(view):
+        w.press(visible(view,'收起'))
+        w.wait(lambda:not w.view(QueueDialog),'返回当前仓单范围',8)
+
+    preview=d.current['id']
+    keys=[i['key'] for i in d.current['items']]
+    assert w.n==2 and d.checked_uploads()==[0,1]
+    rect=d.table.visualRect(d.table.model().index(1,0))
+    pt=rect.center()
+    pt.setX(rect.left()+9)
+    click_at(w,d.table.viewport(),pt,'取消第二仓勾选')
+    w.wait(lambda:d.checked_uploads()==[0],'仅首仓需授权',3)
+    w.shot(d,'只授权第一仓')
+    w.press(d.upload_btn,decision=True)
+    w.wait(lambda:d.current and d.current['kind']=='upload' and not d.authorizing,'首仓进入原任务',10)
+    first=d.id
+    back(d)
+    w.wait(w.ax.delayed.is_set,'原采购平台有任务号',20)
+    b=w.bridge
+    w.wait(lambda:b.next_scope.isVisible() and b.next_scope.isEnabled() and b.next_scope.text()=='查看采购预览 1 张'
+           and w.page.table.isEnabled() and len(w.page.records)==2,'保留另一仓的授权入口',12)
+    def status():
+        return [w.page.table.item(i,next(j for j,(k,*_) in enumerate(b.definitions)
+                                        if k=='status')).text() for i in range(2)]
+    w.wait(lambda:status().count('采购待授权')==1 and
+           any('已受理' in s or '正在核对' in s for s in status()),'首仓已受理，仅未授权仓保留待授权',6)
+    w.mark('一仓等待原采购，另一仓仍可授权',
+           len(w.ax.state['uploads'])==1 and len(b.decision_refs)==1 and
+           b.next_decision[1]==preview and '1 张采购预览待授权' in b.preview_notice,
+           preview=preview,first=first,states=status(),guide=w.desk.guidance.text(),pipeline=b.pipeline.text())
+    w.shot(w.win,'单仓授权与另一仓待办')
+    w.next_action('翱象采购','查看采购预览',15)
+    d=w.wait(lambda:w.view(QueueDialog),'打开剩余预览',6)
+    w.wait(lambda:d.current and d.id==preview and len(d.authorized_keys)==1,'核对剩余可选仓单',8)
+    if d.select_all_btn.isEnabled():
+        w.press(d.select_all_btn)
+    w.mark('重新全选仅包含第二仓',d.checked_uploads()==[1] and keys[0] in d.authorized_keys and
+           d.follow_receipts.isChecked(),selected=d.checked_uploads(),previous=keys[0])
+    w.shot(d,'全选仍不能重复授权第一仓')
+    w.press(d.upload_btn,decision=True)
+    w.wait(lambda:d.current and d.current['kind']=='upload' and not d.authorizing,'第二仓进入原任务',12)
+    second=d.id
+    w.mark('同一预览分两次授权，各只有原来的一张',first!=second and
+           [i['key'] for i in d.current['items']]==[keys[1]],first=first,second=second,keys=keys)
+    w.result['authorization_done']=stamp()
+    back(d)
+    w.wait(lambda:b.next_scope.isVisible() and '查看采购进度' in b.next_scope.text()
+           and '待授权' not in w.desk.guidance.text() and '待授权' not in ''.join(status()),'两仓均转原任务',10)
+    w.shot(w.win,'两张分别进原任务')
+    w.ax.proceed.set()
+
+
 def long_wait(w):
     from aoxiang_workflow_ui import QueueDialog
     from PySide6.QtTest import QTest
@@ -206,7 +263,11 @@ def long_wait(w):
     w.wait(w.ax.delayed.is_set,'保留原任务，平台仍在处理',70)
     item=w.wait(stuck,'确认工作台展示等待中',15)
     p=item.pulse
-    w.wait(lambda: str(done)+'/'+str(w.n) in strip.title.text(),'等待关联进度可见',6)
+    w.wait(lambda: str(done)+'/'+str(w.n) in strip.title.text() and '等平台' in strip.title.text(),
+           '等待实际关联进度与等平台提示同时可见',6)
+    w.mark('单张平台状态不覆盖整批业务进度',
+           not any(code in strip.title.text() for code in ('ACCEPTED','BOUND','READY','NEEDS_REVIEW','VERIFYING'))
+           and '已关联采购' in strip.title.text(),title=strip.title.text(),timing=strip.timing.text())
     f=p.origins['ax']
     start=p.advanced_at
     first=p.queried_at
@@ -215,6 +276,23 @@ def long_wait(w):
            all(sum(g.values()) for g in f['by_wh'].values()) and f['groups']['已关联采购']==done and
            len(set(w.ax.state['uploads']))==len(w.ax.state['uploads'])==w.n,
            groups=f['groups'],by_wh=f['by_wh'],id=item.id,title=strip.title.text(),timing=strip.timing.text())
+    bridge=w.bridge
+    w.wait(lambda: f'已关联采购 {done}/{w.n} 张' in bridge.pipeline.text()
+           and bridge.next_scope.isVisible() and '查看采购进度' in bridge.next_scope.text(),
+           '本批主表显示上传原作业',5)
+    table=w.page.table
+    cells=[[table.item(i,j).text() for j in range(1,table.columnCount())] for i in range(table.rowCount())]
+    groups=[bridge.groups.item(i).text() for i in range(1,4)]
+    details=[bridge.detail.status.text(),bridge.detail.reason.text(),bridge.detail.next_btn.text()]
+    main=[w.desk.guidance.text(),bridge.pipeline.text(),bridge.next_scope.text()]
+    w.mark('授权后原位转进度，主表、分组与原任务一致',
+           sum('已关联采购' in row for row in cells)==done and
+           all('查看原上传批次' in row for row in cells) and
+           '查看原上传批次' in details and not any('待授权' in x or '核对采购预览' in x for x in
+           [*main,*details,*(s for row in cells for s in row)]) and
+           [int(g.split()[-1]) for g in groups]==[0,w.n-done,done]
+           and bridge.next_decision==('upload-progress',item.id),
+           main=main,groups=groups,detail=details,table=cells,batch=item.id)
     w.shot(w.win,'上传已受理待核原单')
     if w.scenario=='ux-drift':
         w.wait(lambda:p.quiet(monotonic())>=6,'模拟末单变慢',10)

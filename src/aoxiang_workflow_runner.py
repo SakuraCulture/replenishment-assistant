@@ -33,6 +33,22 @@ def item_error(exc):
     return error
 
 
+def query_note(action,record,active):
+    """One response describes a single platform request, never a batch result."""
+    if active:
+        stage=str(record.get('stage') or '').strip()
+        if stage and not stage.isascii():
+            return stage
+        return {'template.status':'正在获取本批采购模板',
+                'receipt.status':'正在核对本张采购的入库记录',
+                'purchase.status':'正在查回原采购任务，不重复上传'}.get(action,'正在核对原平台任务')
+    # The local transaction may still fail. Only report an outcome through
+    # the batch facts after the corresponding item has been recorded.
+    return {'VOIDED':'本张采购已作废，正在核对本机收货记录',
+            'VOIDED_REVIEW':'本张采购作废依据待核，暂勿重建',
+            'NEEDS_REVIEW':'正在核对本张采购的待核原因'}.get(record.get('state'))
+
+
 class Runner:
     def __init__(self, store, client, component_root, business_path, *, cancel, progress=lambda _: None, delay=.8,
                  verification_wait=30, verification_interval=3):
@@ -46,12 +62,14 @@ class Runner:
         while True:
             r = self.client.request(action, **{id_field: id})
             active=bool(r.get('active',r.get('state')=='RUNNING'))
-            report('query',wait=active,reason='正在查回原平台任务，不重复上传',
+            note=query_note(action,r,active)
+            report('query',wait=active,reason=note or '正在核对原任务',
                    milestone=(action,id,r['state']) if r.get('state') in ('BOUND','ACCEPTED','SYNCED','OBSERVED','READY') else None,
                    next_check=time.time()+self.delay if active and self.delay else None)
             notify(r)
-            self.progress(r.get('stage') or r.get('state', '等待平台任务'))
-            if not r.get('active', r.get('state') == 'RUNNING'):
+            if note:
+                self.progress(note)
+            if not active:
                 return r
             if self.cancel.wait(self.delay):
                 self.client.request(cancel_action, **{id_field: id})

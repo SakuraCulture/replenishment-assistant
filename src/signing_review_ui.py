@@ -193,6 +193,12 @@ def open_review(host, stores, *, warehouse_scope=None, destination=None):
     from application_window import signing_available, signing_feedback
     if not signing_available(host, '签发导出', new_signature=False):
         return
+    board=getattr(getattr(host,'home_console',None),'decisions',None)
+    popup=getattr(board,'notice',None)
+    if popup and popup.key and popup.key[0] in ('restock-review','restock-sign'):
+        key=popup.key[1]
+        if key[0]==host.job_day and all(code in stores for code,_ in key[1]):
+            popup.dismiss()
     pending = ()
     try:
         with Session(host.work_repository.path) as session:

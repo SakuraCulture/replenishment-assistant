@@ -18,6 +18,7 @@ from aoxiang_workflow_runner import Runner
 from aoxiang_client import ProcessClient
 from aoxiang_ui_common import ComponentDialog, Call, component_root, show_modal
 from runtime_support import Cancelled
+from upload_presentation import capture, LIVE
 
 KINDS = {'prepare': '采购预览', 'upload': '采购上传与核对', 'receipt': '收货同步'}
 from aoxiang_purchase_messages import business_note
@@ -87,6 +88,9 @@ class Manager(QObject):
         self.session = SessionOwner(lambda: self.client_factory(component_root(), self.store.folder / 'component-state'))
         self.session_closer = self.queue_reader = None
         self.worker = self.token = None
+        self.live_uploads = {}
+        self.authorized_previews = {}
+        self.upload_dirty = False
         self.stopping = self.explicit_stop = self.close_requested = False
         self.message = '翱象队列空闲'
         self.check_handoffs = True
@@ -123,13 +127,62 @@ class Manager(QObject):
         host.destroyed.connect(self.shutdown)
 
     def status(self, text):
-        self.message = {
-            'VOIDED':'已查到采购作废，正在核对本机收货记录。',
-            'VOIDED_REVIEW':'原采购已作废，收货依据待核。请保留原单，暂勿重建。',
-            'BOUND':'已查到采购关联，正在核对本机记录。',
-            'NEEDS_REVIEW':'采购结果待核，请保留原任务。',
-        }.get(text, text)
+        self.message = text
         self.changed.emit()
+
+    def registered_upload(self, job):
+        """Switch away from the preview only after local authorization committed."""
+        if job.get('kind')!='upload' or not job.get('prepared_id'):
+            return
+        try:
+            self.authorized_previews[job['id']] = {(job['prepared_id'],i['key']) for i in job['items']}
+            update = capture(job)
+            if update and job['state'] in LIVE:
+                self.live_uploads[job['id']] = update
+            else:
+                self.live_uploads.pop(job['id'],None)
+            self.paint_upload(refresh_home=True)
+        except Exception:
+            logging.exception('未能更新本批授权提示，原上传任务已保留')
+
+    def retire_upload(self,ident):
+        """An explicit local stop or supersession invalidates a queued display."""
+        if self.live_uploads.pop(ident,None) is None:
+            return
+        try:
+            self.purchase_links_changed.emit()
+            console=getattr(self.host,'home_console',None)
+            if console:
+                console.read_metadata()
+        except Exception:
+            logging.exception('原上传状态已变，清单显示待刷新')
+
+    def committed_upload(self, event):
+        update=event.get('upload')
+        if not update or self.sender() is not self.worker:
+            return
+        last=self.live_uploads.get(update.ident)
+        if not last or update.sequence<=last.sequence:
+            return
+        self.live_uploads[update.ident]=update
+        if not self.upload_dirty and last.lines!=update.lines:
+            self.upload_dirty=True
+            QTimer.singleShot(90,self,self.paint_upload)
+
+    def paint_upload(self, refresh_home=False):
+        self.upload_dirty=False
+        if self.host.closing:
+            return
+        try:
+            console=getattr(self.host,'home_console',None)
+            if refresh_home and console:
+                console.refresh_decisions()
+            page=getattr(getattr(self.host,'fulfillment',None),'current',None)
+            bridge=getattr(page,'layout_bridge',None)
+            if bridge and page.isVisible():
+                bridge.paint_upload()
+        except Exception:
+            logging.exception('原上传进度未能在清单显示，仍可查看原批次')
 
     def can_dispatch(self):
         return not (self.owner is None or self.worker or self.stopping or self.maintenance_depth
@@ -204,6 +257,9 @@ class Manager(QObject):
             self.token = token
             self.worker = QueueWorker(self, job, token)
             self.worker.progress.connect(self.status)
+            if job['kind']=='upload':
+                self.registered_upload(job)
+                self.worker.activity.connect(self.committed_upload,Qt.ConnectionType.QueuedConnection)
             if strip:=getattr(self.host,'work_strip',None):
                 try:
                     strip.watch_ax(self,self.worker,job)
@@ -258,11 +314,16 @@ class Manager(QObject):
     def finished(self):
         previous, self.worker = self.worker, None
         self.token = None
+        outcome = previous.outcome or {}
+        if previous.job['kind']=='upload':
+            if outcome.get('state') in LIVE:
+                self.registered_upload(outcome)
+            else:
+                self.live_uploads.pop(previous.job['id'],None)
         if previous.job['kind']=='receipt':
             self.receipt_progress.emit(tuple(i['key'] for i in previous.job['items']))
         if previous.job['kind'] in ('upload', 'receipt'):
             self.purchase_links_changed.emit()
-        outcome = previous.outcome or {}
         if strip:=getattr(self.host,'work_strip',None):
             try:
                 strip.finish_ax(previous.job['id'],outcome)
@@ -948,7 +1009,10 @@ class QueueDialog(QDialog):
             scope = self._confirm_selection('结束所选本地准备', items, '只结束所列本地准备，未选任务和业务订单保留，不操作平台。', '结束本地准备')
             if not scope:return
             batch_id, sequence, keys = scope
-            self.manager.store.end_local_items(batch_id,list(keys),sequence);self.current=None;self.refresh()
+            self.manager.store.end_local_items(batch_id,list(keys),sequence)
+            self.manager.retire_upload(batch_id)
+            self.current=None
+            self.refresh()
         except Exception as exc:QMessageBox.warning(self,'未结束',str(exc))
 
     def details(self):
@@ -990,6 +1054,7 @@ class QueueDialog(QDialog):
 
         def queued(job):
             registered.append(job['id'])
+            self.manager.registered_upload(job)
             self.manager.tick()
             if self.id == prepared_id:
                 self.id = job['id']
@@ -1124,6 +1189,7 @@ class QueueDialog(QDialog):
                 self._check_selection(token, single)
                 keys = [item['key'] for item in selected]
                 job = self.manager.store.rebuild_selected(batch_id,keys,sequence,heads)
+                self.manager.retire_upload(batch_id)
             self.pending_rebuild = None
             self.id=job['id'];self.current=None;self.inherited_preview=job['id'];self.manager.retry_queue();self.refresh()
         except Cancelled:
@@ -1203,14 +1269,20 @@ class QueueDialog(QDialog):
             scope = self._confirm_selection('删除勾选本地任务', items, '只删除本地任务记录，业务订单保留。含平台采购身份的任务不能删除。', '删除本地任务')
             if not scope:return
             batch_id, sequence, keys = scope
-            result=self.manager.store.delete_local_items(batch_id,list(keys),sequence);self.current=None
+            result=self.manager.store.delete_local_items(batch_id,list(keys),sequence)
+            self.manager.retire_upload(batch_id)
+            self.current=None
             if result is None:self.id=None
             self.refresh()
         except Exception as exc:QMessageBox.warning(self,'未删除本地任务',str(exc))
 
     def cancel(self):
         if QMessageBox.question(self, '取消剩余任务', '只取消本批剩余排队动作；已创建的平台单据与预留采购意图保留。确认取消？', QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:return
-        try:self.manager.ensure_owner();self.manager.store.cancel_queued(self.id);self.refresh()
+        try:
+            self.manager.ensure_owner()
+            self.manager.store.cancel_queued(self.id)
+            self.manager.retire_upload(self.id)
+            self.refresh()
         except Exception as exc:QMessageBox.warning(self, '未取消', str(exc))
 
     def done(self, result):

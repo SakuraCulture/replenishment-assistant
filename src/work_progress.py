@@ -42,7 +42,8 @@ def committed_job(job):
     if _CALLBACK.get() is not None:
         try:
             from work_feedback import ax_facts
-            report('job',facts=ax_facts(job))
+            from upload_presentation import capture
+            report('job',facts=ax_facts(job),upload=capture(job))
         except Exception:
             logging.exception('无法汇总作业进度，请查看原批明细')
 

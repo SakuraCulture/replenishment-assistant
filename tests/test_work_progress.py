@@ -11,6 +11,60 @@ from work_feedback import ax_facts,accept_job,process_note,event,allocation_fact
 
 
 class WorkProgress(unittest.TestCase):
+    def test_scope_progress_is_bound_to_payment_revision_and_warehouse(self):
+        from upload_presentation import capture, project, stamp
+        def row(warehouse):
+            return dict(oid='one',revision=3,digest='signed',execution_epoch=4,visibility_token=5,
+                        warehouse=warehouse,number='one-'+warehouse,
+                        platform_tracking={'payment_basis':[2,'paid']})
+        sd,hb=row('山东仓'),row('河北仓')
+        p=dict(version=2,digest='paid')
+        items=[dict(head=sd,expected_payment=p,state='BOUND',result={'binding':{'orderId':'PO-SD'}}),
+               dict(head=hb,expected_payment=p,state='ACCEPTED')]
+        job=dict(id='upload',kind='upload',state='RUNNING',items=items,sequence=3,prepared_id='preview')
+        captured=capture(job)
+        key=('one','山东仓')
+        line=captured.lines[key]
+        self.assertTrue(line.matches(sd))
+        self.assertFalse(line.matches(hb))
+        for wrong in [dict(revision=5),dict(digest='stale'),dict(execution_epoch=1),
+                      dict(visibility_token=0),dict(number='wrong'),dict(cancelled_payment_hold=True),
+                      dict(platform_tracking={'payment_basis':[1,'paid']}),
+                      dict(platform_tracking={'payment_basis':[2,'held']}),
+                      dict(platform_tracking={'payment_basis':[2,'paid'],'void_numbers':['PO-SD']})]:
+            self.assertFalse(line.matches({**sd,**wrong}))
+        self.assertIsNone(capture(dict(job,items=items+items)))
+        old=dict(human=4,system=0,external=0,purchase_review=3)
+        snapshots={(h['oid'],h['warehouse']):(stamp(h),h['number'],[2,'paid'],'human',True,[]) for h in (sd,hb)}
+        expected=dict(human=2,system=1,external=1,purchase_review=1)
+        for _ in range(3):
+            lines,adjusted=project({'upload':captured},snapshots,old)
+            self.assertEqual(expected,adjusted)
+            self.assertEqual(2,len(lines))
+            self.assertEqual(old['human'],4)
+        self.assertEqual(project({'upload':captured},{key:snapshots[key]},old)[1]['human'],3)
+        self.assertEqual(project({'upload':captured,'overlap':captured},snapshots,old),([],old))
+
+    def test_authorized_members_not_offered_again_while_metadata_is_stale(self):
+        from business_decisions import ax_decisions
+        heads=[dict(oid='X',revision=2,warehouse=w) for w in ('山东仓','河北仓')]
+        job=dict(kind='prepare',state='READY',id='prepared',items=[
+            dict(key=h['warehouse'],head=h,state='PREPARED',package={'id':i},summary={'amount':'1.50'})
+            for i,h in enumerate(heads)])
+        _,groups=next(ax_decisions([job],heads,just_authorized={('prepared','河北仓')}))
+        self.assertEqual([r['key'] for r in groups['ready']],['山东仓'])
+        self.assertEqual(str(groups['ready_amount']),'1.50')
+
+    def test_operations_check_shows_actual_scope_without_claiming_commit(self):
+        from operations_ui import review_progress
+        seen=[]
+        review_progress(seen.append)({'done':48,'total':60})
+        self.assertEqual((seen[0].current,seen[0].total),(48,60))
+        self.assertIn('已核对 48/60 张',seen[0])
+        self.assertIn('剩余 12 张',seen[0])
+        self.assertIn('尚未保存',seen[0])
+        self.assertNotIn('{',seen[0])
+
     def stable(self,n=10):
         history=Rates()
         for _ in range(n):
@@ -109,6 +163,43 @@ class WorkProgress(unittest.TestCase):
         accept_job(p,ax_facts(job),31)
         self.assertEqual(p.current,12)
         self.assertEqual(p.advanced_at,31)
+
+    def test_request_status_goes_to_evidence_only_and_not_batch_label(self):
+        from threading import Event
+        from unittest.mock import Mock
+        from aoxiang_workflow_runner import Runner
+        # Even a terminal remote BOUND is not a committed local association.
+        for action,terminal in (('purchase','ACCEPTED'),('purchase','BOUND'),('template','READY'),
+                                ('receipt','OBSERVED'),('receipt','SYNCED'),('purchase','NEEDS_REVIEW')):
+            with self.subTest(action=action,state=terminal):
+                raw=[dict(state='RUNNING',stage='POLLING'),dict(state=terminal,active=False)]
+                client=Mock()
+                client.request.side_effect=raw
+                notes=[]
+                evidence=[]
+                runner=Runner(None,client,'.','.',cancel=Event(),progress=notes.append,delay=0)
+                last=runner.wait_status(action+'.status','id','ORIGINAL',
+                                        cancel_action=action+'.pause',notify=evidence.append)
+                self.assertIs(last,raw[-1])
+                self.assertEqual(evidence,raw)
+                self.assertTrue(notes)
+                self.assertTrue(all(not text.isascii() and terminal not in text for text in notes))
+                self.assertNotIn('已关联采购',''.join(notes))
+                self.assertEqual(client.request.call_count,2)
+
+    def test_unknown_single_request_code_cannot_change_batch_progress(self):
+        from types import SimpleNamespace
+        from work_feedback_ui import WorkStrip
+        from aoxiang_workflow_runner import query_note
+        self.assertEqual(query_note('receipt.status',{'stage':'正在查回原件'},True),'正在查回原件')
+        item=SimpleNamespace(worker=True,pulse=Pulse(10,'upload'),message='保留原任务',ended=None)
+        item.pulse.enter('run',11,'核对原采购')
+        item.pulse.measure(11,12,12,label='已关联采购')
+        strip=SimpleNamespace(schedule=lambda:None)
+        WorkStrip.note_ax(strip,item,'FUTURE_CODE')
+        self.assertEqual((item.pulse.reason,item.message),('核对原采购','保留原任务'))
+        self.assertIn('11/12',item.pulse.count_text())
+        self.assertEqual(item.pulse.advanced_at,12)
 
     def test_allocation_counts_only_owned_commit_records(self):
         plans=[dict(operation=x,rows=[{},{}],head={'warehouse':wh})
