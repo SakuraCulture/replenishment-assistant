@@ -23,12 +23,12 @@ from daily_safety_smoke import counts
 KILLS=('load-kill','publish-kill','allocate-kill')
 
 
-def connection(w):
-    return sqlite3.connect(w.path.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)
+def connection(w,timeout=1):
+    return sqlite3.connect(w.path.resolve().as_uri()+'?mode=ro',uri=True,timeout=timeout)
 
 
-def snapshot(w):
-    with closing(connection(w)) as db:
+def snapshot(w,*,timeout=1):
+    with closing(connection(w,timeout)) as db:
         db.execute('BEGIN')
         names={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         def rows(table,columns='*',tail=''):
@@ -136,10 +136,26 @@ def boundary(w,stack):
     stack.enter_context(patch.object(jst_orders,'transaction',observe))
 
 
+def read_during_commit(w):
+    """A probe is not a decision to close the window and cancel the real writer."""
+    from sqlite_write import is_busy
+    try:
+        return snapshot(w,timeout=.025)
+    except sqlite3.OperationalError as exc:
+        if not is_busy(exc):
+            raise
+        # The caller still owns the 120 s deadline and checks the complete snapshot.
+        # Pump the GUI between probes, releasing the read connection each time.
+        w.result.setdefault('read_busy',[]).append(dict(at=stamp(),message=str(exc)))
+        return None
+
+
 def verified(w, *, ready_first=()):
     plan=w.result['allocation']
     def done():
-        status=snapshot(w)
+        status=read_during_commit(w)
+        if status is None:
+            return None
         if status['batches'] and status['batches'][0][1]=='paused':
             raise AssertionError((status['batches'],w.win.jst_generator.note.text(),status['members'][:2]))
         return status if status['batches'] and status['batches'][0][1]=='complete' else None
