@@ -195,9 +195,16 @@ def watch(w,dialog):
         w.shot(dialog,'逐款进度')
         model=dialog.findChild(QTableView).model()
         data=[[model.index(i,j).data() for j in range(model.columnCount())] for i in range(model.rowCount())]
-        w.mark('逐款明细合计与列表相同',len(data)==2 and sum(Decimal(str(v[3])) for v in data)==1000
-               and sum(Decimal(str(v[4])) for v in data)==600 and sum(Decimal(str(v[5])) for v in data)==-400,
-               rows=data)
+        if w.scenario=='correct-bound':
+            from PySide6.QtWidgets import QLabel
+            notice=' '.join(label.text() for label in dialog.findChildren(QLabel) if label.isVisible())
+            w.mark('原采购明细明确保留真实进度及付款待核提示',
+                   len(data)==1 and Decimal(str(data[0][3]))==Decimal(str(data[0][4]))==17 and
+                   '付款待核' in notice and '实付差额' in notice and '河北仓' in notice,rows=data,note=notice[:260])
+        else:
+            w.mark('逐款明细合计与列表相同',len(data)==2 and sum(Decimal(str(v[3])) for v in data)==1000
+                   and sum(Decimal(str(v[4])) for v in data)==600 and sum(Decimal(str(v[5])) for v in data)==-400,
+                   rows=data)
         from PySide6.QtWidgets import QPushButton
         w.press(next(b for b in dialog.findChildren(QPushButton)
                      if b.isVisible() and (b.toolTip()=='关闭' or b.text()=='关闭')))
@@ -238,6 +245,10 @@ def export(w,page,round_name,expected):
         book.close()
     w.mark('进度 Excel、筛选和列表一致 '+round_name,len(data)==len(expected) and
            all(correct(r,expected[r['仓']]) for r in data),rows=data,path=str(target))
+    if round_name=='更正待核':
+        w.mark('更正待核仅导出所选范围，原采购未提前登记',
+               len(data)==1 and data[0]['仓']=='河北仓' and '付款待核' in data[0]['收货状态']
+               and '实付差额' in data[0]['风险及待核'] and data[0]['正式实收']=='未归档',rows=data)
     if round_name=='断线':
         w.mark('两种断线提示与原观察时间一并导出',all('滞后' in r['收货状态'] and '断' in r['风险及待核']
                 and r['最近同步时间'] for r in data),rows=data)

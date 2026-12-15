@@ -32,6 +32,64 @@ class Observations(unittest.TestCase):
     def project(self,o=None):
         return rp.project(self.i,self.b,self.r,o)
 
+    def test_pay_change_keeps_quantity_and_all_visible_projections_flag_the_one_po(self):
+        from fulfillment_data import display_group
+        value=self.project(self.observe(350,250))
+        head=dict(oid='o',number='n',warehouse='河北仓',
+                  platform_tracking=dict(payment_basis=(2,'new')),health=dict(payment=True,receipt=False))
+        ref=dict(purchase_id='buy',state='BOUND',number='PO',payment_version=1,payment_digest='old')
+        enrich(None,[head],{'n':[ref]},{'buy':value})
+        p=rp.view(head)
+        self.assertEqual((p['quantity'],p['received'],p['percent']),('1000','600','60'))
+        self.assertIn('付款',rp.fields(p,str)['receipt_state'])
+        self.assertTrue(display_group(head,'receipt','receipt_review'))
+        self.assertTrue(display_group(head,'receipt','partial'))
+        self.assertFalse(value['review'])
+        head['platform_tracking']['payment_basis']=(1,'old')
+        enrich(None,[head],{'n':[ref]},{'buy':value})
+        self.assertFalse(display_group(head,'receipt','receipt_review'))
+        self.assertNotIn('付款',rp.fields(rp.view(head),str)['receipt_state'])
+
+    def test_receipt_review_must_correspond_to_this_purchase_approval_and_payment(self):
+        from unittest.mock import patch
+        value=self.project(self.observe(600,400,True))
+        value.update(observation_sha='proof')
+        head=dict(oid='o',number='n',warehouse='河北仓',
+                  platform_tracking=dict(payment_basis=(2,'new')),health=dict(payment=True,receipt=True))
+        ref=dict(purchase_id='buy',state='BOUND',number='PO',payment_version=1,payment_digest='old')
+        review=dict(original={'version':1,'digest':'old'},current={'version':2,'digest':'new'},
+                    order_id='PO',purchase_id='buy',observation_sha='proof',reviewer='QA',basis='核对差额')
+        for change in ({},{'current':{'version':3,'digest':'newer'}},{'original':{'version':1,'digest':'other'}},
+                       {'order_id':'old-po'},{'observation_sha':'other'},{'purchase_id':'another'},{'reviewer':''}):
+            with self.subTest(change=change),patch('lifecycle_facts.current',return_value={
+                    'payload':{'aoxiang_payment_review':{**review,**change}}}):
+                enrich(None,[head],{'n':[ref]},{'buy':value})
+                self.assertEqual(rp.view(head)['review'],bool(change))
+        self.assertFalse(value['review'])
+
+    def test_export_and_detail_require_the_visible_payment_and_receipt(self):
+        from unittest.mock import patch
+        from receipt_projection import _require_current
+        import sqlite3
+        from contextlib import closing
+        head={'number':'n','oid':'o','warehouse':'河北仓','revision':2,
+              'platform_tracking':dict(payment_basis=(2,'now'),receipt_basis=(None,None))}
+        with closing(sqlite3.connect(':memory:')) as db,patch('warehouse_execution.validate_visibility') as guard:
+            db.execute('CREATE TABLE lifecycle_versions (oid,revision,warehouse,stage,version,digest)')
+            db.execute("INSERT INTO lifecycle_versions VALUES ('o',2,'河北仓','payment',2,'now')")
+            db.execute("INSERT INTO lifecycle_versions VALUES ('o',2,'山东仓','receipt',1,'elsewhere')")
+            db.execute("INSERT INTO lifecycle_versions VALUES ('o',1,'河北仓','receipt',1,'retired')")
+            _require_current(db,head)
+            guard.assert_called_once_with(db,head)
+            db.execute("INSERT INTO lifecycle_versions VALUES ('o',2,'河北仓','receipt',1,'settled')")
+            with self.assertRaisesRegex(ValueError,'刷新'):
+                _require_current(db,head)
+            head['platform_tracking']['receipt_basis']=(1,'settled')
+            _require_current(db,head)
+            db.execute("INSERT INTO lifecycle_versions VALUES ('o',2,'河北仓','payment',3,'new')")
+            with self.assertRaisesRegex(ValueError,'刷新'):
+                _require_current(db,head)
+
     def test_primary_row_proof_required_without_observation(self):
         p=self.project()
         self.assertEqual(p['quantity'],'1000')

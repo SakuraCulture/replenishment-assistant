@@ -237,8 +237,10 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
                 search = ' '.join(str(record[k]) for k in ('day', 'store', 'name', 'warehouse', 'number')).lower()
                 if track_platform:
                     payment=summaries['payment'] or {}
+                    received={} if retained else (summaries['receipt'] or {})
                     record['platform_tracking']={'jst_numbers':payment.get('jst_numbers',[]),
                         'payment_basis':(payment.get('version'),payment.get('digest')),
+                        'receipt_basis':(received.get('version'),received.get('digest')),
                         'purchase_issue':payment.get('purchase_issue',''),'purchase_issue_code':payment.get('purchase_issue_code',''),
                         'payment_positive':payment.get('positive',0),'receipt_saved':bool(summaries['receipt'])}
                     records.append(record)

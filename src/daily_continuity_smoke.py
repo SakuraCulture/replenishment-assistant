@@ -187,7 +187,7 @@ class Walk:
                 from allocation_scope_smoke import check_dialog
                 self.last_modal=dialog
                 return check_dialog(self,dialog)
-            if self.scenario.startswith('receipt-') and dialog.windowTitle().startswith(('逐款入库进度','导出收货进度')):
+            if (self.scenario.startswith('receipt-') or self.scenario=='correct-bound') and dialog.windowTitle().startswith(('逐款入库进度','导出收货进度')):
                 self.last_modal=dialog
                 from receipt_progress_smoke import watch
                 watch(self,dialog)

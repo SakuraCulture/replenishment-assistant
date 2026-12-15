@@ -307,6 +307,57 @@ def _share(db, value, owner, by_oid):
     return parts
 
 
+def _payment_notice(db,head,ref,value):
+    """A current PO is still observable after a payment correction. Do not imply settlement."""
+    paid=(head.get('platform_tracking') or {}).get('payment_basis')
+    if paid is None or head.get('kind','normal_model')!='normal_model':
+        return value
+    original=(ref.get('payment_version'),ref.get('payment_digest'))
+    if tuple(paid)==original and all(original):
+        return value
+    if (head.get('health',{}).get('receipt') and not head.get('retained_receipt')
+            and value.get('final') and value.get('observation_sha') and all(original) and all(paid)):
+        from lifecycle_facts import current
+        try:
+            saved=current(db,head,'receipt')
+            approval=(saved or {}).get('payload',{}).get('aoxiang_payment_review') or {}
+            if (approval.get('purchase_id')==ref['purchase_id'] and approval.get('order_id')==ref['number']
+                    and approval.get('observation_sha')==value['observation_sha']
+                    and approval.get('original')==dict(zip(('version','digest'),original))
+                    and approval.get('current')==dict(zip(('version','digest'),paid))
+                    and approval.get('reviewer') and approval.get('basis')):
+                return value
+        except BAD+(sqlite3.Error,):
+            pass
+    # Leave the cached PO and other warehouses untouched. A change in the
+    # working payment version must also invalidate an already open detail.
+    row=dict(value)
+    if row.get('token'):
+        row['token']=_token((row['token'],original,paid))
+    if '付款待核' not in row['status']:
+        row['status']='付款待核 · '+row['status']
+    return rp.warning(row,'原采购与当前付款依据不一致，请核对原采购及实付差额。入库进度仅按此采购单展示。')
+
+
+def _require_current(db,head):
+    """Validate just the selected warehouse before opening details or exporting a stale list."""
+    info=head.get('platform_tracking') or {}
+    if head.get('kind','normal_model')!='normal_model' or 'payment_basis' not in info:
+        return
+    from warehouse_execution import validate_visibility
+    from lifecycle_store import latest_version
+    validate_visibility(db,head)
+    for stage in ('payment','receipt'):
+        known=info.get(stage+'_basis')
+        if known is None:
+            continue
+        if not all(known) and not db.execute("SELECT 1 FROM sqlite_master WHERE name='lifecycle_versions'").fetchone():
+            continue
+        actual=latest_version(db,head,stage,effective=True)
+        if tuple(known)!=tuple(actual or (None,None)):
+            raise ValueError('付款或收货依据已更新，请刷新收货清单后再查看或导出 '+head['number'])
+
+
 def enrich(db, heads, links, observed, *, details=False):
     by_oid={h['oid']:h for h in heads if h.get('kind')=='opening'}
     def key(h):
@@ -342,7 +393,7 @@ def enrich(db, heads, links, observed, *, details=False):
                 elif oid==h['oid']:
                     candidates[key(h)].append(part)
         else:
-            candidates[key(h)].append(value)
+            candidates[key(h)].append(_payment_notice(db,h,ref,value))
     for h in heads:
         values=candidates.get(key(h))
         if not values:
@@ -370,6 +421,7 @@ def detail(path, head, progress=lambda _:None, cancel=None):
     observed={}
     with closing(wr.read_connection(path)) as db:
         db.execute('BEGIN')
+        _require_current(db,current)
         scope=with_anchors(db,[current])
         links=external(path,scope,cancel,tracking=True,progress=observed,sku_rows=True)
         enrich(db,scope,links,observed,details=True)
@@ -393,6 +445,9 @@ def export_table(path,heads,cancel=None):
     observed={}
     with closing(wr.read_connection(path)) as db:
         db.execute('BEGIN')
+        for h in selected:
+            checkpoint(cancel)
+            _require_current(db,h)
         scope=with_anchors(db,selected)
         links=external(path,scope,cancel,tracking=True,progress=observed)
         enrich(db,scope,links,observed)

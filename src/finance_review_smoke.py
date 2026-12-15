@@ -58,6 +58,19 @@ def exercise(w):
         w.ax.hold=True
         w.authorize(w.n)
         w.wait(lambda:len(w.ax.state['receipts'])==w.n and w.idle(),'原PO已关联',55)
+        # Binding seeds the local receipt records before the first scheduled
+        # observation. Measure page traffic only after that round has finished.
+        def observed():
+            if w.idle():
+                rows=w.manager.store.schedules()
+                if len(rows)==w.n and all(x.get('last_state')=='IDLE' and x['enabled']
+                                          and not x['terminal'] for x in rows):
+                    return rows
+        rows=w.wait(observed,'原PO首次后台同步完成，等待下一轮',55)
+        starts=[t['key'] for t in w.result['platform_times'] if t['action']=='receipt.start']
+        w.mark('付款更正前原采购仅各查一次，均未归档',
+               len(starts)==w.n and set(starts)==set(w.ax.state['receipts']) and not w.stage_count('receipt'),
+               starts=starts,next_sync=[x['next_at'] for x in rows])
     else:
         w.wait(lambda:w.bridge.next_scope.isEnabled() and '查看采购预览' in w.bridge.next_scope.text()
                and len(w.ax.state['records'])==w.n and w.idle(),'等待首批预览',45)
@@ -84,3 +97,21 @@ def exercise(w):
                and all(current[k][1]=='SUPERSEDED' if v[2]==updated else current[k]==v for k,v in before.items()),
                before=before,after=current,payable=str(paid),rounded=str(expected),rounding=str(expected-paid))
     w.shot(w.win,'付款更正后的原仓单')
+    if bound:
+        from receipt_progress_smoke import open_list, refresh, group, correct, export
+        w.stage='收货核对'
+        calls=len(w.result['platform_times'])
+        page=open_list(w)
+        data=refresh(w,page,'付款更正后原采购仍可见')
+        expected=(17,34,'100%',0,0)
+        w.mark('只提示更正仓的实付差异，两仓保留各自的真实平台入库量',
+               len(data)==2 and correct(data['河北仓'],expected)
+               and '付款待核' in data['河北仓']['收货状态']
+               and correct(data['山东仓'],(12,24,'100%',0,0))
+               and '待核' not in data['山东仓']['收货状态'],rows=data)
+        group(w,page,'receipt_review',1)
+        w.press(page.layout_bridge.detail.receipt_diff_btn)
+        export(w,page,'更正待核',{'河北仓':expected})
+        w.mark('仅查看与导出更正记录不触发平台查询、不登记实收',
+               not w.stage_count('receipt') and calls==len(w.result['platform_times']) and before==observations(),
+               new_calls=w.result['platform_times'][calls:])
