@@ -98,7 +98,7 @@ def start_smoke(app,win,args):
                 'purchase_observation':{'state':'NEEDS_REVIEW','taskId':'TASK-synthetic-1','uploadAttempted':True}})
             dialog=QueueDialog(host,manager,job['id']);dialogs.append(dialog);dialog.resize(1380,780);dialog.show();app.processEvents()
             assert dialog.retry_btn.isEnabled() and dialog.retry_btn.text()=='继续核对未完成采购'
-            assert dialog.table.item(0,4).text()=='采购结果需核对'
+            assert dialog.table.item(0,4).text()=='需要人工处理'
             assert '没有唯一受理任务号' not in dialog.table.item(0,7).text()
             dialog.grab().save(str(out/'01-旧待核记录可继续.png'));checks.append('旧版五笔误待核可一键沿原采购任务继续，原因显示处理路径')
             dialog.table.selectRow(1)
@@ -112,7 +112,7 @@ def start_smoke(app,win,args):
             assert all(a==b for n,(a,b) in enumerate(zip(one['items'],job['items'])) if n!=1)
             checks.append('D16缺回执显示专门提示，实际单项按钮只派发原单核对，同批其他项保留')
             dialog.refresh()
-            assert dialog.table.item(1,4).text()=='已关联采购单'
+            assert dialog.table.item(1,4).text()=='已关联采购'
             assert '已留存 1 款基础单位差异或缺失记录' in dialog.table.item(1,7).text()
             dialog.grab().save(str(out/'09-基础单位差异随原采购留存.png'))
             checks.append('续查原任务完成后，基础单位差异作为留存说明显示，仓单已关联')
@@ -136,7 +136,7 @@ def start_smoke(app,win,args):
             manager.store.update(waiting_job['id'],position=0,changes={'state':'FAILED',
                 'error':{'code':'TASK_PENDING','message':'原任务未完成'},'purchase_observation':{'taskId':'TASK-synthetic-7','uploadAttempted':True}})
             dialog.id=waiting_job['id'];dialog.current=None;dialog.refresh()
-            assert dialog.table.item(0,4).text()=='已受理，等待核对'
+            assert dialog.table.item(0,4).text()=='已受理待核对'
             assert '已受理待核对1单' in dialog.summary.text() and '失败' not in dialog.jobs.currentText()
             dialog.grab().save(str(out/'03-已受理等待核对.png'));checks.append('平台处理中单独计为已受理待核对，批次标题不显示失败')
             unknown=batch([8],['REVIEW']);records['synthetic-8'].update(taskId=None,state='NEEDS_REVIEW')
@@ -148,7 +148,7 @@ def start_smoke(app,win,args):
             checks.append('真正没有回执时保持保护，弹框说明可能已建单及核对路径')
             dialog.accept();dialogs.remove(dialog);dialog.deleteLater()
             reopened=QueueDialog(host,manager,job['id']);dialogs.append(reopened);reopened.show();app.processEvents()
-            assert all(reopened.table.item(n,4).text()=='已关联采购单' for n in range(6))
+            assert all(reopened.table.item(n,4).text()=='已关联采购' for n in range(6))
             assert not reopened.retry_btn.isEnabled()
             reopened.table.cellWidget(1,8).click()
             wait(lambda:manager.worker is None and manager.store.get(job['id'])['items'][1]['state']=='BOUND')

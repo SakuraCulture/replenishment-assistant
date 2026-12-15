@@ -145,7 +145,7 @@ def due_payment_locks(path, *, now=None, limit=10, online=None):
                 if observed.get((oid, revision, wh), {}).get('payment_lock') != {'version':version, 'digest':digest}][:max(1, min(10, limit))]
 
 
-def originals_for_scope(path, heads):
+def originals_for_scope(path, heads, *, blocked=None):
     """Resolve selected warehouse revisions before queuing original payment reads."""
     from payment_evidence import same_head
     from purchases import validate_head
@@ -153,16 +153,28 @@ def originals_for_scope(path, heads):
     with closing(wr.read_connection(path, timeout=.15)) as db:
         db.execute('BEGIN')
         keys = []
+        skipped = [] if blocked is None else blocked
+        last = None
         for head in heads:
-            original = orders.read_warehouse_order(db, head)
-            if not original or not original['internal']:
-                raise ValueError(head['number'] + ' 尚未绑定聚水潭内部订单号')
-            source = original['payload']['head']
-            if (not same_head(head, source) or generations.active(db, source) != original['gid']
-                    or head.get('gid', original['gid']) != original['gid']):
-                raise wr.Conflict(head['number'] + ' 的签发或分配已变化，请刷新后核对原仓单')
-            validate_head(db, source)
-            if original['stage'] == 'CANCELLED':
-                raise ValueError(head['number'] + ' 原单已取消，请从原单与付款重核处理')
-            keys.append(original['online'])
+            original = None
+            try:
+                original = orders.read_warehouse_order(db, head)
+                if not original or not original['internal']:
+                    raise ValueError(head['number'] + ' 尚未绑定聚水潭内部订单号')
+                source = original['payload']['head']
+                if (not same_head(head, source) or generations.active(db, source) != original['gid']
+                        or head.get('gid', original['gid']) != original['gid']):
+                    raise wr.Conflict(head['number'] + ' 的签发或分配已变化，请刷新后核对原仓单')
+                validate_head(db, source)
+                if original['stage'] == 'CANCELLED':
+                    raise ValueError(head['number'] + ' 原单已取消，请从原单与付款重核处理')
+                if original.get('historical') or (original.get('proof') or {}).get('original_exception'):
+                    raise ValueError(head['number']+' 原单拆分、合并或已换版，请从原任务核对')
+                keys.append(original['online'])
+            except ValueError as exc:
+                last = exc
+                skipped.append(dict(online=(original or {}).get('online',''),number=head['number'],
+                                    state='NEEDS_REVIEW',message=str(exc)))
+        if not keys and last is not None and blocked is None:
+            raise last
         return list(dict.fromkeys(keys))

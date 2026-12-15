@@ -286,7 +286,7 @@ export class AoxiangUI {
     if(!sameIdentity(this.identity,expectedIdentity))fail('WRONG_IDENTITY','历史记录登录身份变化，保留原任务');
     return found;
   }
-  async click(locator){await this.activate();return guardedClick(locator,this.timeoutMs);}
+  async click(locator,timeout=this.timeoutMs){await this.activate();return guardedClick(locator,timeout);}
   async closeHistory(){const modal=this.historyDialog();this.taskCache.clear();if(await modal.isVisible()){await this.click(modal.getByRole('button',{name:'Close',exact:true}));await modal.waitFor({state:'hidden',timeout:15000});}}
   async activate(){
     if(!this.focusSession){

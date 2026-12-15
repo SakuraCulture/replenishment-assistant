@@ -14,7 +14,7 @@ function onPortal(url){
   return location.origin==='https://www.erp321.com'&&/^\/epaas\/?$/.test(location.pathname);
 }
 
-async function readPortalOrderIdentity(page,account){
+async function readPortalOrderIdentity(page,account,readOriginal=false){
   if(!onPortal(page.url()))return null;
   // This is the portal's native user-info query. No company or user IDs are sent,
   // so the result identifies the current authenticated session.
@@ -33,6 +33,11 @@ async function readPortalOrderIdentity(page,account){
     }catch{return null;}
   },userInfoUrl);
   if(observed?.loginRequired)throw new CatalogError('LOGIN_REQUIRED','本仓聚水潭登录已失效，请重新登录后继续原单');
+  if(readOriginal){
+    if(!observed?.uid||observed.uid!==account.expectedUid)
+      throw new CatalogError('WRONG_ACCOUNT','原仓会话用户未核实，请检查本仓登录后继续查原单');
+    return {uid:observed.uid};
+  }
   if(!observed?.company||!/^[1-9]\d*$/.test(observed.coid)||!/^[1-9]\d*$/.test(observed.uid))return null;
   requireWarehouseAccount(observed,account);
   if(observed.company.replace(/\s+/g,'')!==account.expectedCompany.replace(/\s+/g,''))
@@ -215,7 +220,13 @@ export class AccountSessions {
     if(!cookies.length||!onPortal(page.url())||documentId!==await page.evaluate(()=>performance.timeOrigin))return null;
     return sha(canonical([documentId,identity,cookies]));
   }
-  async orderScope(page,account,{fresh=false}={},query=queryAll){
+  async orderScope(page,account,{fresh=false,readOriginal=false}={},query=queryAll){
+    if(readOriginal){
+      const scope=await readPortalOrderIdentity(page,account,true);
+      if(!scope)throw new CatalogError('LOGIN_REQUIRED','请检查原仓登录后继续核对原单');
+      // Never populate the cache used to authorize a later import/audit.
+      return {scope};
+    }
     const key=canonical([account.warehouse,account.binding,account.bindingVersion,
       account.expectedCompany,account.expectedCoid,account.expectedUid]);
     const mark=await this.orderMark(page,account);

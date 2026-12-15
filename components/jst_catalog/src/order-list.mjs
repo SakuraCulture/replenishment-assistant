@@ -102,7 +102,7 @@ export async function queryOrder(page, frame, spec, status, signal, {readOnly=fa
   // only the pinned columns. A read can use one bound response plus an exact
   // visible internal ID. This never proves absence or authorizes a UI write.
   const pinned = readOnly && native && digits.test(native.internal) && native.online===spec.online
-    && native.shop===spec.shop && digits.test(native.coid) && native.coid===spec.binding?.coid
+    && native.shop===spec.shop && (spec.originalRead||digits.test(native.coid) && native.coid===spec.binding?.coid)
     && digits.test(native.shop_id) && native.shop_id===spec.binding?.shop_id
     && (!spec.internal || spec.internal===native.internal) ? native.internal : null;
   const rendered = await frame.waitForFunction(({online,total,pagerCountPattern,pinned})=>{
@@ -147,20 +147,24 @@ export async function queryOrder(page, frame, spec, status, signal, {readOnly=fa
   // The listing can abbreviate the display label. The matching native row
   // may supply the full name only with the same frozen company and shop IDs.
   const bound=native&&native.internal===identity.internal&&native.online===spec.online&&native.shop===spec.shop
-    &&native.coid===spec.binding?.coid&&native.shop_id===spec.binding?.shop_id;
+    &&(spec.originalRead||native.coid===spec.binding?.coid)&&native.shop_id===spec.binding?.shop_id;
   if (identity.shop!==spec.shop&&!bound) fail('查回的店铺名称与原单不同');
   return {row,...identity,shop:bound?native.shop:identity.shop,native};
 }
 
+// Only the immediately following detail read on this very frame can reuse
+// the list observation. The detail reply still proves the IDs and full rows.
+const justBound = new WeakMap();
 async function locateNativeOrder(page,frame,spec,signal){
+  justBound.delete(frame);
   const found=await queryOrder(page,frame,spec,null,signal,{readOnly:true});
   if(!found)return null;
   const identity=found.native;
   if(!identity||identity.internal!==found.internal||identity.online!==spec.online||identity.shop!==spec.shop
-      ||identity.coid!==spec.binding?.coid||identity.shop_id!==spec.binding?.shop_id)
+      ||!spec.originalRead&&identity.coid!==spec.binding?.coid||identity.shop_id!==spec.binding?.shop_id)
     fail('查询的企业、店铺或原单与已保存的关联不同');
   const status=nativeStatus(identity.status);
-  if(!Object.values(statuses).some(([,label])=>label===status)) fail('原单当前状态尚不能核实');
+  if(!spec.originalRead&&!Object.values(statuses).some(([,label])=>label===status)) fail('原单当前状态尚不能核实');
   return {...found,found:true,native_status:status};
 }
 
@@ -168,9 +172,13 @@ export async function readImportResult(page,frame,spec,signal,{includePayment=fa
   const found=await locateNativeOrder(page,frame,spec,signal);
   if(!found)return {found:false,shop_id:spec.binding.shop_id,online:spec.online,exact_absence:true};
   const {internal,online,shop,native,native_status}=found;
-  const [status]=Object.values(statuses).find(([,label])=>label===native_status);
+  const [status]=Object.values(statuses).find(([,label])=>label===native_status)??['review'];
   const result={found:true,internal,online,shop,shop_id:native.shop_id,status,native_status};
   if (native_status==='异常' && found.waitingMerge) result.exception_kind='waiting_merge';
+  if(spec.originalRead){
+    if(canReadPayment(native_status))justBound.set(frame,{found,page,warehouse:spec.warehouse,until:Date.now()+3000});
+    return {...result,match_count:1};
+  }
   const buyer=checkBuyer(native.buyer,spec.contact?.buyer);
   const identity={...result,...buyerEvidence(buyer)};
   const needsBuyerDetails=buyer!=='verified'&&buyer!=='mismatch';
@@ -199,12 +207,17 @@ export async function readImportResult(page,frame,spec,signal,{includePayment=fa
 }
 
 export async function readNativeOrder(page,frame,spec,{payment=false}={},signal){
-  const observed=await locateNativeOrder(page,frame,spec,signal);
+  const prior=justBound.get(frame);
+  justBound.delete(frame);
+  const same=payment&&spec.originalRead&&prior&&prior.page===page&&prior.until>Date.now()
+    &&prior.warehouse===spec.warehouse&&prior.found.online===spec.online&&prior.found.internal===spec.internal
+    &&prior.found.native.shop===spec.shop&&prior.found.native.shop_id===spec.binding?.shop_id;
+  const observed=same?prior.found:await locateNativeOrder(page,frame,spec,signal);
   if(!observed)return {found:false};
   const {native:identity,native_status:status}=observed;
   const listBuyer=checkBuyer(identity.buyer,spec.contact?.buyer);
   const result=payment?{...observed,...buyerEvidence(listBuyer)}:observed;
-  if ((payment&&listBuyer==='mismatch')||!(payment?canReadPayment(status):status==='已发货')) return result;
+  if ((payment&&!spec.originalRead&&listBuyer==='mismatch')||!(payment?canReadPayment(status):status==='已发货')) return result;
   try {
     const count=Number(identity.count);
     const facts=await fullOrder(frame,spec,{coid:identity.coid,shop_id:identity.shop_id,count,payment},signal);

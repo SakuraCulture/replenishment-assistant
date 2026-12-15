@@ -202,7 +202,7 @@ def pull_and_review(parent, host, keys):
     return review(parent, host, pending) if pending else None
 
 
-def fetch_payment_scope(path, keys, owner, progress, cancel):
+def fetch_payment_scope(path, keys, owner, progress, cancel, *, skipped=()):
     from jst_fulfillment_jobs import waiting_review
     ready = set(waiting_review(path, include_paid=True))
     missing = [key for key in keys if key not in ready]
@@ -211,11 +211,12 @@ def fetch_payment_scope(path, keys, owner, progress, cancel):
     selected = [key for key in keys if key in ready]
     match = sum(row['state']=='MATCHES_PAYMENT' for row in rows)
     blocked = [row for row in rows if row['state'] not in ('READY','MATCHES_PAYMENT')]
-    return {'ready': selected, 'matched': match, 'blocked': blocked,
-            'review': service.prepare_review(path, selected, progress=progress, cancel=cancel) if selected else None}
+    review = service.prepare_review(path, selected, progress, cancel, blocked=blocked) if selected else None
+    return {'ready': [g['online'] for g in review[0]['jst_fulfillment']] if review else [],
+            'matched': match, 'blocked': [*blocked,*skipped], 'review': review}
 
 
-def queue_payment_pull(parent, host, keys, *, on_saved=None):
+def queue_payment_pull(parent, host, keys, *, on_saved=None,skipped=()):
     center = getattr(host, 'production_tasks', None)
     if center is None:
         receipt = pull_and_review(parent, host, keys)
@@ -236,8 +237,11 @@ def queue_payment_pull(parent, host, keys, *, on_saved=None):
     owner = manager(host).session
 
     def retry():
-        failed = tuple(row['online'] for row in original.get('blocked', ())) or selected
-        queue_payment_pull(host, host, failed, on_saved=on_saved)
+        failed = tuple(row['online'] for row in original.get('blocked', ()) if row.get('online') in selected)
+        if failed:
+            queue_payment_pull(host, host, failed, on_saved=on_saved)
+        else:
+            open_result()
 
     def open_result():
         rows = original.get('blocked', ())
@@ -260,7 +264,9 @@ def queue_payment_pull(parent, host, keys, *, on_saved=None):
             show_current_payment(host, result['ready'], result['review'], on_saved, before, parent,
                                  blocked=result.get('blocked', ()))
 
-    return center.submit(fetch_payment_scope, (path, selected, owner), '核对聚水潭原单付款资料',
+    from functools import partial
+    task = partial(fetch_payment_scope, skipped=tuple(skipped)) if skipped else fetch_payment_scope
+    return center.submit(task, (path, selected, owner), '核对聚水潭原单付款资料',
                          scope=f'{len(selected)} 张原仓单', route=open_result, recover=retry,
                          outcome=state, success=ready, key=('jst-payment-read', tuple(sorted(selected))), jst_online=selected)
 
@@ -358,10 +364,11 @@ def show_current_payment(host, keys, prepared, on_saved, before, requester, *, b
 
     def review_dialog():
         dialog = make_review(host, *prepared)
-        if blocked:
+        excluded = blocked or prepared[0].get('blocked', ())
+        if excluded:
             dialog.payment_total.setText(dialog.payment_total.text() +
-                                         f" · 另 {len(blocked)} 张待核，不在本次保存范围")
-            dialog.payment_total.setToolTip('\n'.join(r['online'] + ' · ' + r.get('message','') for r in blocked))
+                                         f" · 另 {len(excluded)} 张待核，不在本次保存范围")
+            dialog.payment_total.setToolTip('\n'.join((r.get('number') or r['online']) + ' · ' + r.get('message','') for r in excluded))
         dialog.accepted.connect(lambda:submit_payment(host, prepared, on_saved))
         return dialog
 

@@ -68,10 +68,12 @@ test('核对主单首次缺回执有专门提示，普通继续不自动新发�
   await assert.rejects(()=>engine.run(scope),error=>{
     assert.equal(error.code,'PURCHASE_VERIFY_EXPORT_UNKNOWN');
     assert.equal(error.details.sourceId,'D16');
-    assert.equal(error.details.canRecoverMain,true);
+    assert.equal(error.details.canRecoverMain,false);
     assert.equal(error.details.cause,'WORKER_RESPONSE_UNKNOWN');
     return true;
   });
+  await assert.rejects(()=>engine.run(scope),{code:'PURCHASE_VERIFY_EXPORT_UNKNOWN'});
+  engine.verification.retryRunId=ctx.state.rows('purchase_runs')[0].id;
   await assert.rejects(()=>engine.run(scope),{code:'PURCHASE_VERIFY_EXPORT_UNKNOWN'});
   assert.equal(stats.submits,1);
 });

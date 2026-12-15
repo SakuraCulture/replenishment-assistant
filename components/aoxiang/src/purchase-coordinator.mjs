@@ -67,7 +67,8 @@ export class PurchaseCoordinator{
     if(!sameIdentity(run.identity,this.config.tenantBinding))fail('WRONG_IDENTITY','采购作业与当前商家隔离域不同');
     const verification=!!(this.verification?.importTaskId&&this.verification.orderId===run.orderId&&this.hostPurchaseId&&
       run.hostPurchaseId===this.hostPurchaseId&&run.hostOrderId===this.hostOrderId&&run.hostWarehouse===this.hostWarehouse);
-    if(this.verification?.importTaskId&&!verification&&canRecoverVerificationMain(run.exports.D16))
+    if(this.verification?.importTaskId&&!verification&&
+        (run.hostPurchaseId||Object.values(run.exports).some(e=>BAD.has(e.stage))))
       fail('PURCHASE_VERIFICATION_SCOPE','原主单核对任务与本次仓单的采购记录不符，请核对原任务',{runId:run.id,sourceId:'D16'});
     if(run.status==='EMPTY'){await this.progress('PURCHASE_EMPTY',{runId:run.id,warehouseCode:run.target.buyerWarehouseCode,day:run.from});return run;}
     await this.progress('PURCHASE_RUNNING',{runId:run.id,warehouseCode:run.target.buyerWarehouseCode,day:run.from});
@@ -123,7 +124,9 @@ export class PurchaseCoordinator{
         do{
           this.stopped();task=await this.adapter.purchaseTask(e.taskId,sourceId,e.query||run.query);
           if(task.taskStatus==='FINISHED')break;if(['FAILED','FAILURE','CANCELLED'].includes(task.taskStatus)){update(sourceId,{stage:'FAILED_CONFIRMED'});fail('PURCHASE_TASK_FAILED','采购原任务未成功');}
-          update(sourceId,{stage:'RUNNING'});if(Date.now()>=until)fail('TASK_PENDING','采购任务仍在处理；继续时跟踪原任务');await this.pause(this.config.resourceLimits.pollIntervalMs);
+          update(sourceId,{stage:'RUNNING'});
+          if(verification||Date.now()>=until)fail('TASK_PENDING','采购任务仍在处理；继续时跟踪原任务',{runId:run.id,sourceId,taskId:e.taskId});
+          await this.pause(this.config.resourceLimits.pollIntervalMs);
         }while(true);
         const taskSummary={taskId:e.taskId,code:task.taskCode||task.code,successCount:countValue(task.successCount),failCount:countValue(task.failCount)};
         if(taskSummary.failCount){update(sourceId,{stage:'FAILED_CONFIRMED',taskSummary});fail('PURCHASE_TASK_FAILED','采购原任务包含失败行');}if(taskSummary.code!==PURCHASE_CODES[sourceId])fail('PURCHASE_TASK_TYPE','原采购任务类型不匹配');

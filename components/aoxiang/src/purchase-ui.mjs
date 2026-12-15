@@ -6,6 +6,7 @@ import {PURCHASE_CODES,checkPurchaseQuery,checkPurchaseReceipt,exportScope,dateB
 import {fileHash} from './workbook-validator.mjs';
 import {downloadNativePurchaseTemplate} from './purchase-template-download.mjs';
 import {selectPurchaseStore} from './purchase-store-selector.mjs';
+import {purchaseBody,readAfterAction} from './purchase-response.mjs';
 
 const QUERY='/saas/chain/plan/supply/purchase/order/pageQuery',CREATE='/ebai/gei/create/export/task',TASKS='/ebai/gei/task/list';
 const RESULT_ORIGIN='https://sc-gei-tc-supply-chain-portal.ele.me';
@@ -14,14 +15,21 @@ export class PurchaseUI extends AoxiangUI{
   constructor(page,options={}){
     super(page,options);page.off('response',this.listener);
     this.exportNotice=page.locator('.next-dialog').filter({hasText:/正在导出数据|请点击\s*历史记录\s*查看结果/}).filter({visible:true});
-    this.listener=async r=>{try{
+    this.pendingReceipts=new Set();
+    const observe=async r=>{try{
       if(!this.isBusinessResponse(r,CREATE))return;
-      const j=parseResponse(await r.text()),request=parseResponse(r.request().postData()||'{}');if(j.success!==true||!j.data?.taskId||!Object.values(PURCHASE_CODES).includes(request.code))return;
+      const j=parseResponse(await purchaseBody(r,'导出回执',this.timeoutMs)),request=parseResponse(r.request().postData()||'{}');if(j.success!==true||!j.data?.taskId||!Object.values(PURCHASE_CODES).includes(request.code))return;
       const receipt={intentId:this.requestIntents.get(r.request())||null,taskId:String(j.data.taskId),code:request.code,scope:typeof request.query==='string'?parseResponse(request.query):request.query,acceptedAt:now()};
-      this.receipts.push(receipt);this.onReceipt?.(receipt);
-    }catch{}};page.on('response',this.listener);
+      this.receipts.push(receipt);await this.onReceipt?.(receipt);
+    }catch(error){this.lastExportReadError=error.code||error.name;}};
+    this.listener=r=>{
+      if(!this.isBusinessResponse(r,CREATE))return;
+      const work=observe(r);this.pendingReceipts.add(work);
+      void work.finally(()=>this.pendingReceipts.delete(work));
+    };page.on('response',this.listener);
   }
   async open(expected,{reuseExistingPage=false}={}){
+    await Promise.all([...this.pendingReceipts]);
     await this.activate();
     const url=SITE+'/#/chain/order/purchase';
     if(reuseExistingPage&&this.identity&&this.loginReadUrl&&this.page.url()===url&&await this.page.locator('#storeCodeList').isVisible()){
@@ -50,9 +58,7 @@ export class PurchaseUI extends AoxiangUI{
     const f=e.closest('form');if(!f)throw Error('采购筛选表单结构已变化');return {inputs:[...f.querySelectorAll('input,textarea')].map(n=>({id:n.id,placeholder:n.placeholder,value:n.value,checked:n.checked||false})),tags:[...f.querySelectorAll('.next-tag-body')].map(n=>n.textContent),flags:[...document.querySelectorAll('input[type=checkbox]')].filter(n=>!n.closest('table')).map(n=>({checked:n.checked,disabled:n.disabled}))};
   });}
   async queryAction(action){
-    const sent=this.page.waitForRequest(r=>this.isBusinessResponse(r,QUERY),{timeout:this.timeoutMs});sent.catch(()=>{});await action();
-    const request=await sent,response=await bounded(request.response(),this.timeoutMs,'PURCHASE_QUERY_TIMEOUT','采购查询未取得响应');if(!response)fail('PURCHASE_QUERY_FAILED','采购查询失败');
-    const j=parseResponse(await bounded(response.text(),this.timeoutMs,'PURCHASE_QUERY_TIMEOUT','采购查询响应读取超时'));
+    const {request,response,j}=await readAfterAction(this,QUERY,'采购列表',action);
     // Live AX uses null/null for a successful empty purchase list. Do not turn
     // arbitrary missing values into zero: require both success flags, HTTP and
     // the corresponding visible empty table + zero total before accepting it.
@@ -126,32 +132,36 @@ export class PurchaseUI extends AoxiangUI{
   async submitPurchase({intentId,query,sourceId}){
     idValue(intentId);if(this.spentIntents.has(intentId))fail('INTENT_ALREADY_DISPATCHED','同一采购提交意图不能重放');await this.preflightScope(query);this.spentIntents.add(intentId);this.activeIntentId=intentId;
     try{
-      const response=this.waitResponse(CREATE);await this.click(this.page.getByRole('button',{name:/^导出/}).filter({visible:true}));
+      const response=this.waitResponse(CREATE,this.timeoutMs,r=>this.requestIntents.get(r.request())===intentId);
+      await this.click(this.page.getByRole('button',{name:/^导出/}).filter({visible:true}));
       await this.click(this.page.getByText(sourceId==='D16'?'导出主单':'导出子单明细',{exact:true}).filter({visible:true}));
       const confirm=this.page.locator('.next-dialog-quick').filter({visible:true,hasText:'确认现在导出吗？'}).getByRole('button',{name:'确定',exact:true});
       const first=await Promise.race([response.then(raw=>({raw})),confirm.waitFor({state:'visible',timeout:this.timeoutMs}).then(()=>({confirm:true}))]);
-      if(first.confirm)await this.click(confirm);const raw=first.raw||await response,j=parseResponse(await raw.text()),request=parseResponse(raw.request().postData()||'{}');
+      if(first.confirm)await this.click(confirm);const raw=first.raw||await response,j=parseResponse(await purchaseBody(raw,'导出回执',this.timeoutMs)),request=parseResponse(raw.request().postData()||'{}');
       if(j.success!==true||!j.data?.taskId)fail('SUBMISSION_UNKNOWN','采购导出没有返回明确受理ID');
       const receipt={intentId,taskId:String(j.data.taskId),code:request.code,scope:typeof request.query==='string'?parseResponse(request.query):request.query,acceptedAt:now()};
       if(!checkPurchaseReceipt(receipt,sourceId,query))fail('WRONG_SCOPE_ACCEPTED','采购导出已受理，但实际范围不同',{taskId:receipt.taskId});return receipt;
-    }finally{this.activeIntentId=null;}
+    }finally{this.activeIntentId=null;await Promise.all([...this.pendingReceipts]);}
   }
   async history(){
-    await this.activate();const modal=this.historyModal(),open=await modal.count();const sent=this.page.waitForRequest(r=>this.isBusinessResponse(r,TASKS),{timeout:this.timeoutMs});sent.catch(()=>{});
-    if(open)await this.click(modal.getByRole('button',{name:'刷新列表',exact:true}));
-    else{
+    await this.activate();const modal=this.historyModal(),open=await modal.count();
+    const {j}=await readAfterAction(this,TASKS,'采购历史记录',async()=>{
+      if(open)return this.click(modal.getByRole('button',{name:'刷新列表',exact:true}));
       const uploadNotice=this.page.getByRole('dialog',{name:'已提交上传文件',exact:true}).filter({visible:true});
       const history=await uploadNotice.count()?uploadNotice.getByRole('button',{name:'历史记录',exact:true}):
         this.page.locator('button:not(.next-dialog button)').filter({hasText:/^历史记录$/}).filter({visible:true});
       await this.click(history);
-    }
-    const request=await sent,response=await bounded(request.response(),this.timeoutMs,'TASK_LIST_TIMEOUT','采购历史查询响应超时');if(!response)fail('TASK_LIST_FAILED','采购历史查询失败');const j=parseResponse(await bounded(response.text(),this.timeoutMs,'TASK_LIST_TIMEOUT','采购历史响应读取超时'));
+    });
     if(!Array.isArray(j.data)||j.success===false||j.status===false)fail('TASK_LIST_FAILED','采购历史记录响应无效');await this.historyModal().waitFor({state:'visible'});
     for(const t of j.data)this.taskCache.set(String(t.taskId),t);return {data:j.data,total:countValue(j.total)};
   }
   async findTask(taskId){
     idValue(taskId);let {data,total}=await this.history(),found=data.find(t=>t.taskId===taskId),seen=data.length,pages=1;
-    while(!found&&seen<total&&pages<1000){const sent=this.waitResponse(TASKS);await this.click(this.historyModal().getByRole('button',{name:/^下一页/}));const j=parseResponse(await(await sent).text());if(!Array.isArray(j.data)||!j.data.length)break;data=j.data;pages++;seen+=data.length;for(const t of data)this.taskCache.set(t.taskId,t);found=data.find(t=>t.taskId===taskId);}
+    while(!found&&seen<total&&pages<1000){
+      const {j}=await readAfterAction(this,TASKS,'采购历史翻页',()=>this.click(this.historyModal().getByRole('button',{name:/^下一页/})));
+      if(j.success===false||j.status===false||!Array.isArray(j.data)||!j.data.length)break;
+      data=j.data;pages++;seen+=data.length;for(const t of data)this.taskCache.set(t.taskId,t);found=data.find(t=>t.taskId===taskId);
+    }
     if(!found)fail('TASK_NOT_FOUND','采购历史30天范围内未定位原任务；不能据此重提',{taskId});return found;
   }
   async purchaseTask(taskId,sourceId,query){

@@ -157,7 +157,7 @@ def start_smoke(app, win, args):
                         '有受理号的数据库锁定项排队再查原单，等待时会话已释放')
                 dialog.refresh()
                 dialog.table.scrollToItem(dialog.table.item(14,4))
-                require(dialog.table.item(14,4).text()=='等待自动核对' and '本地资料暂被占用' in dialog.table.item(14,7).text(),
+                require(dialog.table.item(14,4).text()=='等待自动恢复' and '本地资料暂被占用' in dialog.table.item(14,7).text(),
                         '界面提示自动核对及数据库占用原因')
                 dialog.grab().save(str(out/'01-采购批次等待自动核对.png'))
                 dialog.accept()
@@ -186,7 +186,7 @@ def start_smoke(app, win, args):
                 dialog.show()
                 dialog.table.scrollToItem(dialog.table.item(30,4))
                 require([dialog.table.item(n,4).text() for n in (27,28,29,30)]==
-                        ['已关联采购单','导入失败','部分成功','采购结果需核对'],
+                        ['已关联采购','导入失败','部分成功','需要人工处理'],
                         '重新打开批次可见恢复成功及三类真实异常')
                 dialog.grab().save(str(out/'02-采购批次自动续跑完成.png'))
             report.update(passed=True, checks=checks, submissions=dict(submissions), verifications=dict(verifications),

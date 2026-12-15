@@ -315,8 +315,13 @@ class LifecycleWidget(QWidget):
         from jst_fulfillment_ui import queue_payment_pull
         if not heads:QMessageBox.information(self,'选择付款核对范围','请勾选需要核对的原仓单。');return
         try:
-            keys=originals_for_scope(self.host.work_repository.path,heads)
-            queue_payment_pull(self,self.host,keys,on_saved=self.imported)
+            skipped=[]
+            keys=originals_for_scope(self.host.work_repository.path,heads,blocked=skipped)
+            if not keys:
+                from interaction_ui import show_rows
+                return show_rows(self,'所选原单均需先核对',['仓单','原因与下一步'],
+                                 [[r['number'],r['message']] for r in skipped])
+            queue_payment_pull(self,self.host,keys,on_saved=self.imported,skipped=skipped)
         except Exception as exc:warn(self,exc)
     def retry_generation(self):
         from business_ui import run

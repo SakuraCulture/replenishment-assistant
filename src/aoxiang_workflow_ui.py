@@ -20,6 +20,8 @@ from aoxiang_ui_common import ComponentDialog, Call, component_root, show_modal
 from runtime_support import Cancelled
 
 KINDS = {'prepare': '采购预览', 'upload': '采购上传与核对', 'receipt': '收货同步'}
+from aoxiang_purchase_messages import business_note
+from aoxiang_workflow_state import upload_phase, upload_totals
 from aoxiang_workflow_state import (can_end_local, local_preparation, summary as task_summary, counts, recoverable,
                                    automatic_purchase_wait, original_pending)
 from aoxiang_purchase_messages import (waiting, item_message, voided, void_review, PAYMENT_PREPARATION_CODES,
@@ -661,7 +663,7 @@ class QueueDialog(QDialog):
             old_authorized = self.authorized_keys
             self.authorized_keys = self.manager.store.authorized_keys(selected) if job and job['kind'] == 'prepare' else set()
             active = bool(self.manager.worker and self.manager.worker.job['id'] == selected)
-            self.note.setText(self.manager.message)
+            self.note.setText(business_note(self.manager.message))
             self.stop_btn.setEnabled(active)
             self.stop_btn.setVisible(active)
             self.retry_btn.setText('继续核对未完成采购' if job and job['kind']=='upload' else '重跑全部失败项')
@@ -709,8 +711,14 @@ class QueueDialog(QDialog):
             if self.pending_rebuild:
                 self.note.setText(self.WAITING_NOTE)
             done = sum(i['state'] in DONE_ITEM for i in job['items'])
-            self.bar.setRange(0, len(job['items']));self.bar.setValue(done)
-            self.bar.setFormat(f'已检查 {done} / {len(job["items"])} 单 · 就绪/成功 {counts(job)["success"]} 单')
+            self.bar.setRange(0, len(job['items']))
+            if job['kind']=='upload':
+                phases = upload_totals(job)[0]
+                self.bar.setValue(phases['已关联采购'])
+                self.bar.setFormat(f'已关联采购 {phases["已关联采购"]} / {len(job["items"])} 单 · 需人工 {phases["需要人工处理"]} 单')
+            else:
+                self.bar.setValue(done)
+                self.bar.setFormat(f'已检查 {done} / {len(job["items"])} 单 · 就绪/成功 {counts(job)["success"]} 单')
             if preview and self.authorized_keys:
                 ready=sum(bool(self.is_upload_ready(i)) for i in job['items'])
                 claimed=sum(i['key'] in self.authorized_keys for i in job['items'])
@@ -775,10 +783,18 @@ class QueueDialog(QDialog):
                     state_text = '等待自动核对' if retry['mode'] == 'verify' else '等待本地资料'
                 is_queued=i['item_id'] in job.get('verification_queue', [])
                 if is_queued and not auto_retry:state_text='已排入原单核对'
+                if job['kind']=='upload' and not (refresh_template or i.get('rebuild_to') or voided(i)
+                                                   or import_failure(i.get('purchase_observation'))):
+                    state_text=upload_phase(job,i)
+                note = business_note(item_message(i,job['kind'],auto_retry=auto_retry))
+                if auto_retry:
+                    note = f"第 {retry['attempt']} 次重查 · {datetime.fromtimestamp(retry['at']):%H:%M:%S} 起 · "+note
+                elif is_queued and job['kind']=='upload':
+                    note = '已排入原单核对，仅查原任务。'+note
                 if i['key'] in self.authorized_keys:state_text='已转原上传批次'
                 values = [i.get('display_name') or h.get('name') or h.get('store'), h.get('warehouse'), h.get('number'), state_text,
                           summary.get('quantity', '—'), self.purchase_number(i) or '—',
-                          item_message(i,job['kind'],auto_retry=auto_retry), '', summary.get('amount', '—'), summary.get('rounding_delta', '—'),
+                          note, '', summary.get('amount', '—'), summary.get('rounding_delta', '—'),
                           summary.get('sku_count', '—'), summary.get('payment_amount', '—')]
                 for c, x in enumerate(values, 1):
                     item = QTableWidgetItem(str(x));item.setToolTip(str(x));self.table.setItem(n, c, item)

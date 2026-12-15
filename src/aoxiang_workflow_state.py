@@ -1,6 +1,6 @@
 """Shared local task evidence rules. No browser calls or business writes."""
 import copy
-from aoxiang_purchase_messages import waiting, voided
+from aoxiang_purchase_messages import waiting, voided, void_review
 
 ACTIVE = ('QUEUED', 'RUNNING', 'YIELDED', 'PAUSED')
 SUCCESS = ('PREPARED', 'BOUND', 'SYNCED')
@@ -81,7 +81,56 @@ def counts(job):
             'skipped':sum(i['state']=='SKIPPED' for i in items)}
 
 
+UPLOAD_PHASES = ('未上传', '已发出待核', '已受理待核对', '正在核对', '等待自动恢复', '已关联采购', '需要人工处理', '已结束或跳过')
+
+
+def upload_phase(job, item):
+    """One current bucket. A prior receipt is a fact, not a second status."""
+    state = item['state']
+    observed = item.get('purchase_observation') or {}
+    if void_review(item):
+        return UPLOAD_PHASES[6]
+    if item.get('rebuild_to') or item.get('source_deleted') or state == 'SKIPPED' or voided(item):
+        return UPLOAD_PHASES[7]
+    if automatic_purchase_wait(job, item):
+        return UPLOAD_PHASES[4]
+    if item.get('item_id') in job.get('verification_queue', ()) and job['state'] in ('RUNNING', 'YIELDED', 'QUEUED'):
+        return UPLOAD_PHASES[3]
+    if state == 'BOUND':
+        return UPLOAD_PHASES[5]
+    if state in ('REVIEW', 'FAILED') and not waiting(item, 'upload'):
+        return UPLOAD_PHASES[6]
+    if observed.get('state') == 'VERIFYING':
+        return UPLOAD_PHASES[3]
+    if state == 'ACCEPTED' or observed.get('taskId') or waiting(item, 'upload'):
+        return UPLOAD_PHASES[2]
+    if observed.get('uploadAttempted') or item.get('submission_unresolved') or state == 'RUNNING':
+        return UPLOAD_PHASES[1]
+    return UPLOAD_PHASES[0]
+
+
+def upload_totals(job):
+    phases = dict.fromkeys(UPLOAD_PHASES, 0)
+    accepted, sent, uncertain = set(), 0, 0
+    for item in job['items']:
+        phases[upload_phase(job, item)] += 1
+        obs = item.get('purchase_observation') or {}
+        accepted.update(t for t in [obs.get('taskId'), *(obs.get('additionalTaskIds') or [])] if t)
+        if type(obs.get('confirmedImportRequests')) is int:
+            sent += obs['confirmedImportRequests']
+        elif obs.get('uploadAttempted') or item.get('submission_unresolved'):
+            uncertain += 1
+    return phases, sent, len(accepted), uncertain
+
+
 def summary(job):
+    if job['kind'] == 'upload':
+        phases, sent, accepted, uncertain = upload_totals(job)
+        parts = ' · '.join(f'{name}{n}单' for name, n in phases.items() if n or name == '已关联采购')
+        extra = f' · 另有{uncertain}单发送次数待核' if uncertain else ''
+        if n_void := sum(bool(voided(i)) for i in job['items']):
+            extra += f' · 其中已核实作废{n_void}单'
+        return f"本批{len(job['items'])}单 · {parts}\n累计有凭据上传 {sent} 次 · 受理任务 {accepted} 个{extra}"
     c=counts(job)
     prefix='正在处理' if job['state']=='RUNNING' else '等待处理' if (c['pending'] or c['waiting']) and job['state']!='CANCELLED' else '检查结束'
     success='预览就绪' if job['kind']=='prepare' else '已关联采购' if job['kind']=='upload' else '实收已同步'

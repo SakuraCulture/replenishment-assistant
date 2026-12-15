@@ -177,6 +177,8 @@ def read(db, online, *, workbook=False):
     value['payload']=wr.loads(value['payload'])
     need(value['payload'],value['digest'],value['online'],value['gid'])
     value['proof']=wr.loads(value['proof']) if value['proof'] else None
+    from daily_order_rounds import daily
+    value['_daily']=daily(db,value['payload']['head'])
     if not historical and value['stage'] in ('PREPARED','PREVIEWED') and not value['internal']:
         handoff=manual_successors(db,online).get(online)
         if handoff:
@@ -334,6 +336,10 @@ def update(db, order, stage, *, proof=None, internal=None, status=None, reason='
     current=db.execute('SELECT sequence,stage FROM jst_auto_orders WHERE online=?',(order['online'],)).fetchone()
     if current!=(order['sequence'],order['stage']):
         raise wr.Conflict('下单任务状态已变化，请刷新原记录')
+    if internal and db.execute(
+            'SELECT 1 FROM jst_auto_orders WHERE warehouse=? AND internal=? AND online<>?',
+            (order['payload']['head']['warehouse'], internal, order['online'])).fetchone():
+        raise wr.Conflict('聚水潭内部单号已经关联本仓其他订单，请核对原单')
     if (internal and exists(db, HISTORY) and db.execute(
             'SELECT 1 FROM '+HISTORY+' WHERE warehouse=? AND internal=?',
             (order['payload']['head']['warehouse'], internal)).fetchone()):
@@ -487,6 +493,9 @@ def list_orders(path, *, warehouse_scope=None):
                         record.update(stage_label='旧分配已失效',reason='请按本次分配重新制表')
                 if warehouse_scope is not None:
                     record['oid'] = scope[0]
+                if table != HISTORY and not record.get('allocation_superseded') and record['stage'] in RELEASED:
+                    from daily_jst_reads import description
+                    record['reason']=description(db,record['online']) or record['reason']
                 rows.append({**record, 'historical':table == HISTORY})
         return rows
 

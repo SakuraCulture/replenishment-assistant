@@ -17,14 +17,31 @@ def verification_retryable(error):
     details = error.get('details') or {}
     if database_busy_error(error) or code in (
         'TASK_PENDING', 'TASK_NOT_FOUND', 'PURCHASE_VERIFY_TIMEOUT', 'IDENTITY_RESPONSE_TIMEOUT',
+        'PURCHASE_RESPONSE_LOST', 'PURCHASE_TASK_PENDING', 'BROWSER_DISCONNECTED', 'WORKER_RESPONSE_UNKNOWN',
         'PURCHASE_STATUS_CHANGED', 'PURCHASE_DOWNLOAD_HTTP', 'DOWNLOAD_FAILED', 'DOWNLOAD_TIMEOUT', 'SAVE_BLOCKED',
     ):
+        return True
+    if response_lost(error):
         return True
     if code == 'PURCHASE_NOT_UNIQUE':
         return details.get('orderIds') == []  # Not visible yet. Multiple matches require review.
     return (code in ('SUBMISSION_UNKNOWN', 'PURCHASE_VERIFY_EXPORT_UNKNOWN')
             and details.get('sourceId') == 'D16' and details.get('runId')
-            and not details.get('taskId') and details.get('canRecoverMain', True))
+            and not details.get('taskId') and details.get('canRecoverMain') is True)
+
+
+def response_lost(error):
+    text = str(error.get('message', '')).lower()
+    return error.get('code') == 'PURCHASE_RESPONSE_LOST' or any(
+        part in text for part in ('network.getresponsebody', 'no resource with given identifier', 'navigated away from'))
+
+
+def business_note(message, fallback='本次操作未完成，请查看原因与下一步，原始记录保留在详情。'):
+    text = str(message or '')
+    if any(part in text.lower() for part in ('traceback (most recent', 'protocol error', 'network.getresponsebody',
+            'no resource with given identifier', 'navigated away from', 'response.text:', 'call log:', '\n    at ', 'playwright.')):
+        return fallback
+    return text
 
 
 def observation(record):
@@ -101,13 +118,16 @@ def explain(error, known=None):
         return message
     if database_busy_error(error):
         return '本地资料暂被其他作业占用。采购原任务及已有回执保留，可继续核对原单。'
+    if response_lost(error):
+        return ('原采购已受理，页面响应未读完整。继续核对原采购任务及采购单，无需再次上传。'
+                if known.get('taskId') else '页面响应未读完整，请核对原采购记录。受理情况未明时禁止重传。')
     if details.get('stage') and code in ('TASK_NOT_FOUND','PURCHASE_VERIFY_TIMEOUT'):
-        return error.get('message') or details['stage']+'未完成，保留原任务。'
+        return business_note(error.get('message') or details['stage']+'未完成，保留原任务。')
     source = details.get('sourceId')
     if known.get('taskId') and source in ('D16', 'D17') and code in ('SUBMISSION_UNKNOWN', 'PURCHASE_VERIFY_EXPORT_UNKNOWN'):
-        if source == 'D16' and not details.get('taskId') and details.get('canRecoverMain', True) and not known.get('additionalTaskIds'):
+        if source == 'D16' and not details.get('taskId') and details.get('canRecoverMain') is True and not known.get('additionalTaskIds'):
             return ('原采购导入已受理，采购主单核对导出缺少回执。点击“继续核对采购结果”，只处理原采购单的核对资料。'
-                    '已有导出回执时沿用原导出任务，缺回执时重新导出核对主单，采购单不会重复上传。')
+                    '已有导出回执时沿用原导出任务，确认尚未发出时才重新导出核对主单，采购单不会重复上传。')
         label = '采购主单' if source == 'D16' else '采购商品明细'
         return '原采购导入受理号已保留。' + label + '核对导出的受理情况待核，请核对该导出的原任务记录。'
     if code == 'SUBMISSION_UNKNOWN':
@@ -118,7 +138,7 @@ def explain(error, known=None):
         return '此记录尚未完成上传结果核对。请先点击“继续核对采购结果”重新读取原任务；若仍缺少回执，再到单据详情核对已有采购单。'
     if code == 'BROWSER_OPERATION_FAILED' and ('next-tree-node-label' in str(error.get('message')) or 'storeCodeList' in str(error.get('message'))):
         return messages['PURCHASE_STORE_NOT_FOUND']
-    return messages.get(code) or error.get('message') or '当前没有异常记录。'
+    return messages.get(code) or business_note(error.get('message')) or '当前没有异常记录。'
 
 
 def template_refresh_needed(item):
@@ -162,7 +182,7 @@ def item_message(item, kind, *, auto_retry=False):
             return '已有原采购任务，本次没有重复上传。可继续原任务；需要重做时，勾选本单后点击“更新所选采购预览”，旧采购记录保留。'
         if kind == 'prepare' and (item.get('error') or {}).get('code') in PAYMENT_PREPARATION_CODES:
             return explain(item['error'])
-        return (item.get('error') or {}).get('message', '')
+        return business_note((item.get('error') or {}).get('message', ''))
     if item['state'] == 'BOUND':
         if item.get('error'):
             return '已有关联保留。本次核对未完成，'+explain(item['error'], item.get('purchase_observation'))

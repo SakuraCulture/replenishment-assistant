@@ -221,6 +221,8 @@ def install(host):
     from ui_controls import button, label
 
     runner = Runner(host)
+    from daily_jst_reads import install as install_original_reads
+    install_original_reads(host,runner)
     panel = QWidget(host)
     row = QHBoxLayout(panel)
     row.setContentsMargins(0, 0, 0, 0)

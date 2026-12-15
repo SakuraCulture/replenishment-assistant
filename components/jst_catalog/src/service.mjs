@@ -79,9 +79,12 @@ export class CatalogService {
       close:()=>this.sessions.close(),
     };
     this.orders=new OrderFlow(this.driver,{pages:orderPages});
+    this.dailyFlows=new Map();
+    this.dailyActive=new Map();
+    this.newDailyFlow=()=>new OrderFlow(this.driver,{pages:orderPages});
     this.allocations=new AllocationFlow(this.driver,{store:this.store,root:stateRoot,pages:new SaleoutPages()});
   }
-  allActive(){return [this.ordersActive,...this.catalogActive.values()].filter(Boolean);}
+  allActive(){return [this.ordersActive,...this.dailyActive.values(),...this.catalogActive.values()].filter(Boolean);}
   get active(){return this.allActive()[0]||null;}
   requireScope(c,warehouses){
     if(c.scoped&&warehouses.some(wh=>!c.scope.includes(wh)))
@@ -138,7 +141,8 @@ export class CatalogService {
   }
   command(c){
     if(['capabilities','sync.status','session.health','sync.stop','shutdown'].includes(c.action))return this.dispatch(c);
-    if(c.scoped&&c.action==='order.payment_detail'){
+    if(c.scoped&&(c.action==='order.payment_detail'||c.daily_order_session===true&&
+        ['order.probe','order.preview','order.stage_import','order.import','order.lookup'].includes(c.action))){
       // Register the read under the same guard as sync.start, but do not
       // serialize an independent warehouse behind its page response.
       const admitted=this.controlTail.catch(()=>{}).then(()=>this.beginPaymentRead(c));
@@ -158,7 +162,15 @@ export class CatalogService {
     if(this.shuttingDown)throw new CatalogError('CLOSING','采集服务正在安全关闭');
   }
   async beginPaymentRead(c){
-    await this.verifyReadSlot(c,c.spec?.warehouse);
+    const wh=c.spec?.warehouse??c.warehouse;
+    if(c.warehouse&&c.warehouse!==wh)throw new CatalogError('SESSION_CONFLICT','原订单没有本仓权限');
+    await this.verifyReadSlot(c,wh);
+    if(c.daily_order_session===true){
+      const entry=this.dailyFlows.get(wh);
+      if(entry?.owner!==c.lease_id){
+        this.dailyFlows.set(wh,{owner:c.lease_id,orders:this.newDailyFlow()});
+      }
+    }
     return {response:this.orderOperation(c)};
   }
   async dispatch(c){
@@ -174,7 +186,7 @@ export class CatalogService {
         if(active&&active.owner!==c.lease_id)throw new CatalogError('SESSION_CONFLICT','本次回执不属于该活动原任务');
       }
     }
-    if(action==='capabilities')return {protocol:'jst.catalog.v1',component_version:'0.31.0',dedicated_browser:true,password_login:false,warehouse_slots:true,background_payment_slot:true};
+    if(action==='capabilities')return {protocol:'jst.catalog.v1',component_version:'0.31.0',dedicated_browser:true,password_login:false,warehouse_slots:true,background_payment_slot:true,daily_order_slots:true};
     // Callers follow one acknowledged account operation without copying its history into the reply.
     if(action==='sync.status')return this.status(c.batch_id,{
       includeBatches:c.include_batches!==false,includeOperationHistory:false,operationId:c.operation_id,
@@ -188,6 +200,9 @@ export class CatalogService {
       const owned=this.allActive().filter(item=>!c.lease_id||item.owner===c.lease_id);
       for(const item of owned)item.controller.abort();
       if(!c.scoped&&!owned.length&&!this.active)this.orders.permits.clear();
+      if(!owned.length)for(const [wh,entry] of this.dailyFlows){
+        if(!c.lease_id||entry.owner===c.lease_id)this.dailyFlows.delete(wh);
+      }
       return {idle:!owned.length};
     }
     if(action==='sync.stop'||action==='shutdown'){
@@ -235,6 +250,7 @@ export class CatalogService {
     if(['order.probe','order.preview','order.stage_import','order.import','order.lookup','order.stage_audit','order.audit','order.allocation','order.payment_detail'].includes(action))
       return this.orderOperation(c);
     if(action==='session.reset'){
+      this.dailyFlows.delete(c.warehouse);
       const a=this.store.read().accounts?.[c.warehouse];
       if(!a||!WAREHOUSES.includes(c.warehouse))throw new CatalogError('ACCOUNT_UNVERIFIED','请先保存本仓账号配置');
       if(!this.sessions)throw new CatalogError('SESSION_UNAVAILABLE','当前连接不支持主动重连');
@@ -275,10 +291,13 @@ export class CatalogService {
     const active={id:crypto.randomUUID(),kind:'order',owner:c.lease_id,scoped:!!c.scoped,
       warehouses:[wh],controller:new AbortController(),
       phase:{phase:'ORDER',message:'聚水潭订单操作',warehouse:wh,at:now()}};
-    this.ordersActive=active;
+    const daily=c.scoped&&c.daily_order_session===true;
+    const flow=daily?this.dailyFlows.get(wh)?.orders:this.orders;
+    if(daily)this.dailyActive.set(wh,active);
+    else this.ordersActive=active;
     let page;
     try{
-      active.promise=this.operation.run(active,()=>c.action==='order.allocation'?this.allocations.run(c,account,active.controller.signal):this.orders.run(c.action.slice(6),c,account,active.controller.signal,p=>{page=p;}));
+      active.promise=this.operation.run(active,()=>c.action==='order.allocation'?this.allocations.run(c,account,active.controller.signal):flow.run(c.action.slice(6),c,account,active.controller.signal,p=>{page=p;}));
       return await active.promise;
     }catch(e){
       if (process.env.JST_AUTO_ORDER_DIAGNOSTIC==='1') {
@@ -287,7 +306,7 @@ export class CatalogService {
         console.error('订单页面诊断 '+JSON.stringify({action:c.action,name:e?.name,
           code:e instanceof CatalogError?e.code:undefined,operation,location}));
       }
-      if(c.action==='order.payment_detail'){
+      if(c.action==='order.payment_detail'||c.action==='order.lookup'&&c.identity_only){
         const fault=browserFault(e,page);
         if(fault==='connection')throw new CatalogError('JST_CONNECTION_LOST','查询原单时本仓浏览器连接中断');
         if(fault==='location')throw new CatalogError('JST_PAGE_LOCATION','本仓原订单查询页面未能定位所需控件');
@@ -297,6 +316,7 @@ export class CatalogService {
       throw new CatalogError('ORDER_PAGE_CHANGED','聚水潭页或连接响应待核');
     }finally{
       if(this.ordersActive===active)this.ordersActive=null;
+      if(this.dailyActive.get(wh)===active)this.dailyActive.delete(wh);
     }
   }
   async configure(c,verified=null){

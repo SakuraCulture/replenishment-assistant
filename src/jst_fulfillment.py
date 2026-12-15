@@ -60,14 +60,15 @@ class Browser(automatic.Browser):
             try:
                 return self.lease.request('order.payment_detail', timeout=180, **values)
             except ComponentError as exc:
-                if exc.code not in ('JST_CONNECTION_LOST', 'JST_PAGE_LOCATION') or reconnected:
+                if exc.code not in ('JST_CONNECTION_LOST', 'JST_PAGE_LOCATION', 'CONTROL_NOT_READY') or reconnected:
                     raise
                 if self.retained_only and self.lease.owner.scheduled_waiting:
                     # Finish this read as retryable and release before another browser action.
                     raise
-                if exc.code == 'JST_PAGE_LOCATION' and not reentered:
+                if exc.code in ('JST_PAGE_LOCATION','CONTROL_NOT_READY') and not reentered:
                     with performance_log.begin('jst_fulfillment.reenter_page'):
                         reentered = True
+                        values = {**values, 'reenter_page': True}
                     continue
                 with performance_log.begin('jst_fulfillment.reconnect_warehouse'):
                     self.lease.request('session.reset', warehouse=warehouse)
@@ -78,6 +79,8 @@ class Browser(automatic.Browser):
         if action not in ('allocation', 'payment_detail'):
             raise ValueError('付款资料仅允许查回原单')
         payload = order['payload']
+        if action=='payment_detail' and confirmation.daily_read(order):
+            extra['daily_original']=True
         return self.request(action, spec={
             'warehouse': payload['head']['warehouse'], 'shop': payload['shop']['name'],
             'online': order['online'], 'internal': order['internal'], 'phase': order['stage'],
@@ -98,7 +101,8 @@ def _order(db, online, expected=None, *, check_current_basis=False):
     binding = (order['proof'] or {}).get('binding') or {}
     if (binding.get('warehouse') != payload['head']['warehouse']
             or binding.get('shop') != payload['shop']['name']
-            or not all(binding.get(k) for k in ('company', 'coid', 'uid', 'shop_id', 'version'))):
+            or not binding.get('shop_id')
+            or not confirmation.daily_read(order) and not all(binding.get(k) for k in ('company', 'coid', 'uid', 'version'))):
         raise ValueError('原任务缺少完整企业、仓和店铺身份，请核对原关联')
     purchases.validate_head(db, payload['head'])
     if generations.active(db, payload['head']) != order['gid']:
@@ -241,7 +245,35 @@ def _existing_payment(db, payload, payment):
     return order_payment.existing_payment(payload, payment, original_internal=original)
 
 
-def prepare_review(path, keys, progress=lambda _: None, cancel=None):
+def prepare_review(path, keys, progress=lambda _: None, cancel=None, *, blocked=None):
+    """Only return complete rows, files and guards belonging to the same original."""
+    combined = {'plans': [], 'files': [], 'jst_fulfillment': [], 'blocked': []}
+    overview = []
+    last = None
+    for key in dict.fromkeys(keys):
+        checkpoint(cancel)
+        try:
+            prepared, summary = _prepare_review(path, [key], progress, cancel)
+        except (ValueError, OSError) as exc:
+            last = exc
+            item = dict(online=key,state='NEEDS_REVIEW', message=str(exc))
+            combined['blocked'].append(item)
+            if blocked is not None:
+                blocked.append(item)
+            continue
+        for field in ('plans','files','jst_fulfillment'):
+            combined[field].extend(prepared[field])
+        overview.extend(summary)
+    if not overview:
+        if blocked is not None:
+            return None
+        if last is not None:
+            raise last
+        raise ValueError('请选择需要核对实配的原仓单')
+    return combined, overview
+
+
+def _prepare_review(path, keys, progress, cancel):
     plans, files, guards, overview = [], [], [], []
     for online in dict.fromkeys(keys):
         checkpoint(cancel)
@@ -395,7 +427,15 @@ def _observe_payment(path, order, state, message, native_status, candidate, canc
                 if old.get('source_kind') == order_payment.LEGACY_KIND and order_payment.same_order_facts(old,payload):
                     payload, raw = old, original
             saved_payment = lifecycle.current(db,payload['head'],'payment')
-            formal = _existing_payment(db,payload,saved_payment)
+            try:
+                formal = _existing_payment(db,payload,saved_payment)
+            except ValueError as exc:
+                if not confirmation.daily_read(current):
+                    raise
+                # The identity of the payment document can be disputed without
+                # discarding an independently identified platform order.
+                formal = None
+                state, message = 'NEEDS_REVIEW', '平台明细已保存，原付款需复核 · '+str(exc)
             if formal:
                 payment_checked = True
                 version = f"V{formal['version']:03d}"
@@ -408,7 +448,8 @@ def _observe_payment(path, order, state, message, native_status, candidate, canc
                 else:
                     freight = '，另需核对运费' if formal['freight_to_check'] else ''
                     message = f"与正式付款 {version} 有 {formal['changed_skus']} 款商品差异{freight}，等待人工核对"
-            confirmation.record(db, current, native_status, rows=payload['rows'])
+            confirmation.record(db, current, native_status, rows=payload['rows'],
+                                totals=payload.get('totals'), source=payload.get('file'))
             digest = sources.save(db, online, payload, raw, message, state=state)
         else:
             if native_status in confirmation.REVERSED:
@@ -417,6 +458,11 @@ def _observe_payment(path, order, state, message, native_status, candidate, canc
         if native_status in confirmation.PAYMENT_STATES | confirmation.REVERSED:
             payment_locked = observe_payment_read(db, current, native_status, payment_checked=payment_checked,
                                                   matched_payment=matched_payment, source_digest=digest)
+        from daily_jst_reads import later,finish
+        if state in ('RETRY_PAYMENT_READ','WAIT_CONNECTION'):
+            later(db,current,'detail',message)
+        else:
+            finish(db,current,'DONE' if candidate else 'REVIEW',message,phase='detail')
         commit(db, cancel)
         return {'online': online, 'state': state, 'digest': digest, 'message': message,
                 'order_stage': current['stage'], 'payment_locked': payment_locked}
@@ -444,14 +490,14 @@ def pull_order_payment(path, keys, browser, progress=lambda _: None, cancel=None
             else:
                 checkpoint(cancel)
                 binding = (order['proof'] or {}).get('binding')
-                if any(receipt.get(k) != v for k, v in {'binding': binding, 'online': online, 'internal': order['internal']}.items()):
+                if not confirmation.same_original(order,receipt) or receipt.get('internal') != order['internal']:
                     state, message = 'NEEDS_REVIEW', '付款资料的原单身份不同，请核对原关联'
                 elif receipt.get('state') == 'WAIT_CONNECTION' or receipt.get('found') is not True:
                     state, message = 'RETRY_PAYMENT_READ', receipt.get('message') or '尚未读到唯一原单，保留原内部订单号继续核对'
                 else:
                     status = receipt.get('native_status') or '未知状态'
-                    buyer_problem = confirmation.buyer_issue(receipt)
-                    if receipt.get('buyer_check') in ('mismatch', 'masked_conflict'):
+                    buyer_problem = '' if confirmation.daily_read(order) else confirmation.buyer_issue(receipt)
+                    if buyer_problem and receipt.get('buyer_check') in ('mismatch', 'masked_conflict'):
                         state, message, status = 'NEEDS_REVIEW', buyer_problem, ''
                     elif status == '已取消' and buyer_problem and not confirmation.bound_cancelled_order(order, receipt):
                         state, message, status = 'NEEDS_REVIEW', buyer_problem, ''
