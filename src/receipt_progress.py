@@ -52,6 +52,13 @@ def warning(row, reason, *, stale=False):
     return row
 
 
+def sync_failure(row,error):
+    from aoxiang_purchase_messages import business_note
+    why=business_note(error.get('message') if isinstance(error,dict) else str(error),
+                      '平台连接中断，请按原单继续同步')
+    return warning(row,'最近同步失败 · '+why+(' · 数据可能滞后' if row.get('observed_at') else ''),stale=True)
+
+
 def empty(po, status='尚未同步', reason=''):
     result = dict(po=po, status=status, reason=reason, review=bool(reason), observed_at=None,
                   full=False,partial=False,missing=False,extra=False,final=False,short=False,
@@ -130,9 +137,7 @@ def project(intent, binding, record=None, observation=None):
             warning(result,why)
     error=record.get('error')
     if error:
-        from aoxiang_purchase_messages import business_note
-        why=business_note(error.get('message') if isinstance(error,dict) else str(error),'平台连接中断，请按原单继续同步')
-        warning(result,'最近同步失败 · '+why+(' · 数据可能滞后' if result.get('observed_at') else ''),stale=True)
+        sync_failure(result,error)
     if record.get('state')=='NEEDS_REVIEW' and not result['review']:
         warning(result,'平台同步待核，请检查原采购与商品明细')
     return result
@@ -307,19 +312,24 @@ def view(head):
     receipt=(head.get('fulfilment_facts') or {}).get('receipt') or {}
     po=receipt.get('receipt_order_id')
     archived=bool(head.get('health',{}).get('receipt') and not head.get('retained_receipt'))
-    if (p and p.get('observed_at')) or (p and not archived):
+    # A valid historical booking is not evidence that a conflicting current
+    # binding, execution epoch, unit or split belongs to it. Keep the booking
+    # available in history without reintroducing its figures in this view.
+    if p and (p.get('observed_at') or not archived or p.get('review')):
         return p
     if tr.get('void_numbers') and not tr.get('linked_purchase'):
         return empty('','原采购已失效','请核对当前有效采购关联')
     if tr.get('receipt_needs_review') or tr.get('purchase_unavailable') or tr.get('await_binding'):
         return p or empty('',tr.get('receipt_status') or '关联待核','请核对当前采购与收货依据')
-    if p and (not po or p['po']!=po or p.get('group') or p.get('status')=='关联待核'):
+    if p and (not po or p['po']!=po or p.get('group')):
         return p
     if not archived or not receipt.get('purchase') or not po:
         return p
     if tr.get('ax_numbers') and po not in tr['ax_numbers']:
         return empty('','关联待核','实收原件与当前采购号不一致')
     q=number(receipt['purchase'].get('quantity'))
+    if p and p.get('quantity') is not None and number(p['quantity'])!=q:
+        return empty(po,'资料待核','已核实采购数量与实收归档依据不一致')
     r=number(receipt.get('quantity'))
     s=receipt.get('receipt_breakdown') or {}
     if not q or r is None or s.get('pending',True):

@@ -98,7 +98,9 @@ def project_local(base, intent, binding, record, *, details=False):
                 rp.warning(value,'收货原件缺失或变化，最终少收待核')
         if observation and not value.get('observed_at') and value['review']:
             return value
-        value.update(token=token,purchase_id=intent['id'],observation_sha=(record.get('manifest') or {}).get('sha256'))
+        value.update(token=token,purchase_id=intent['id'],basis_token=_token(intent['basis']),
+                     run_id=(observation or {}).get('runId'),
+                     observation_sha=(record.get('manifest') or {}).get('sha256'))
         if not details:
             value.pop('lines',None)
             if not pending_close:
@@ -108,6 +110,44 @@ def project_local(base, intent, binding, record, *, details=False):
         value=rp.project(intent,binding,record)
         value.update(status='资料待核',purchase_id=intent.get('id'))
         return rp.warning(value,'本地观察文件缺失或摘要异常，请沿原采购同步')
+
+
+def schedule_warning(value,schedule):
+    """The host can lose its connection before the component receives the request."""
+    error=schedule.get('last_error')
+    summary=schedule.get('summary') or {}
+    if (not error or schedule.get('retired') or schedule.get('last_state') in ('SYNCED','VOIDED','VOIDED_REVIEW')
+            or schedule.get('id')!=value.get('purchase_id') or schedule.get('order_id')!=value.get('po')
+            or _token(schedule.get('basis'))!=value.get('basis_token')
+            or summary.get('observedAt')!=value.get('observed_at')
+            or summary.get('runId')!=value.get('run_id')):
+        return value
+    if isinstance(error,dict) and error.get('code') in ('RECEIPT_PAYMENT_REVIEW','RECEIPT_SOURCE_RETIRED'):
+        return value
+    # The projection cache belongs to the component snapshot. Host failures
+    # clear independently on the next successful query and must not stick.
+    return rp.sync_failure(dict(value),error)
+
+
+def observe_failures(path,observed):
+    """Read only the relevant local schedules once, never the browser or the platform."""
+    file=Path(path).parent/'aoxiang/workflows.sqlite3'
+    if not observed or not file.is_file():
+        return
+    try:
+        with closing(sqlite3.connect(file.resolve().as_uri()+'?mode=ro',uri=True,timeout=.2)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='ax_schedules'").fetchone():
+                return
+            query='SELECT id,payload FROM ax_schedules WHERE id IN (SELECT value FROM json_each(?))'
+            for key,raw in db.execute(query,(json.dumps(list(observed)),)):
+                try:
+                    observed[key]=schedule_warning(observed[key],json.loads(raw))
+                except BAD:
+                    observed[key]=rp.warning(dict(observed[key]),'同步记录异常，最近查询结果待核',stale=True)
+    except (OSError,sqlite3.Error):
+        for key,item in observed.items():
+            if not item.get('final'):
+                observed[key]=rp.warning(dict(item),'未读到最近同步状态，显示上次进度',stale=True)
 
 
 def ledger_record(db, tables, base, head, purchase_id, binding, *, details=False):
@@ -272,13 +312,19 @@ def enrich(db, heads, links, observed, *, details=False):
     def key(h):
         return h['oid'],h['warehouse']
     candidates=defaultdict(list)
+    inactive=set()
     owners=defaultdict(set)
     for h in heads:
-        valid=active(links.get(h['number'],()))
+        references=links.get(h['number'],())
+        valid=active(references)
         if len(valid)>1:
             candidates[key(h)].append(rp.empty('','关联待核','多张采购单有效，请先确认最终采购单'))
             continue
         if not valid:
+            if any(ref.get('number') and (ref.get('state')=='SUPERSEDED'
+                    or ref.get('status') in rp.RETIRED
+                    or ref.get('receipt_state') in ('VOIDED','VOIDED_REVIEW')) for ref in references):
+                inactive.add(key(h))
             continue
         ref=valid[0]
         value=observed.get(ref.get('purchase_id'))
@@ -300,6 +346,10 @@ def enrich(db, heads, links, observed, *, details=False):
     for h in heads:
         values=candidates.get(key(h))
         if not values:
+            # Apply after resolving the group: another anchor may already
+            # have supplied this warehouse's share of a replacement PO.
+            if key(h) in inactive:
+                h['receipt_progress']=rp.empty('','原采购已失效','请核对当前有效采购关联')
             continue
         value=values[0].copy()
         if len(values)>1 or len(owners[value['po']])>1:
@@ -349,7 +399,7 @@ def export_table(path,heads,cancel=None):
     for h in selected:
         checkpoint(cancel)
         old=expected[h['oid'],h['warehouse']].get('receipt_progress')
-        if old is not None and old!=h.get('receipt_progress'):
+        if old!=h.get('receipt_progress'):
             raise ValueError('原采购关联或收货进度有更新，请刷新后再导出 '+h['number'])
         p=rp.view(h)
         if p:

@@ -125,7 +125,7 @@ def attach(path,db,records,cancel=None):
         # for this exact signed revision may select a receipt on its behalf.
         if any(p.get('purchase_id') for p in all_purchases):
             candidates=[p for p in purchases if p['state']=='BOUND' and p.get('purchase_id')
-                        and p['number'] and (not linked or p['number']==linked)]
+                        and p['number'] and p['number']==linked]
             tracking['receipt_binding']=({'purchase_id':candidates[0]['purchase_id'],
                                           'orderId':candidates[0]['number']}
                                          if len(candidates)==1 else None)

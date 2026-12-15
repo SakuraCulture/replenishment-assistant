@@ -36,7 +36,17 @@ def pick(a, table, row, label, column=0):
     a.pump()
     rect = table.visualRect(index).intersected(table.viewport().rect())
     require(rect.isValid(), label)
+    def evidence():
+        i=table.model().index(row,column)
+        return dict(row=row,column=column,current=table.currentIndex()==i,
+                    selected=table.selectionModel().isSelected(i),checked=str(i.data(Qt.CheckStateRole)),
+                    display=str(i.data(Qt.DisplayRole))[:88])
+    before=evidence()
+    n=len(a.ledger)
     click_at(a, table.viewport(), rect.center(), label)
+    after=evidence()
+    a.ledger[n].update(cell_before=before,cell_after=after,
+                       already_active=before==after and before['current'] and before['selected'])
 
 
 def navigate(a, key):

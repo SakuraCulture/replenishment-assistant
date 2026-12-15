@@ -134,8 +134,10 @@ def original_response(walk,action,reply):
     elif walk.scenario=='identity-reject':
         if wh=='河北仓':value.update(multiple=True,match_count=2)
         else:value['binding']['shop_id']='wrong-shop'
-    elif walk.scenario=='detail-lag' and wh=='河北仓' and action=='order.payment_detail':
-        value.update(items=[],detail_error='原单已关联，隔离模拟明细尚未返回')
+    elif walk.scenario in ('detail-lag','detail-retry') and wh=='河北仓' and action=='order.payment_detail':
+        walk.delayed_queries=getattr(walk,'delayed_queries',0)+1
+        if walk.delayed_queries==1 or walk.scenario=='detail-lag':
+            value.update(items=[],detail_error='原单已关联，隔离模拟明细尚未返回')
     return value
 
 

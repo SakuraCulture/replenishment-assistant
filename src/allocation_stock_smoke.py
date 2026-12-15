@@ -138,6 +138,9 @@ def preview(w,d):
                actions(hb)==['reconnect'] and n(sd,'query')==3 and n(hb,'query')==2)
     elif w.scenario=='stock-line':
         w.mark('山东单独重连，河北不重入',actions(sd)==['reconnect'] and actions(hb)==[])
+    elif w.scenario=='stock-line-hb':
+        w.mark('河北单独重连，山东不重入',actions(hb)==['reconnect'] and actions(sd)==[]
+               and n(sd,'query')==1 and n(hb,'query')==2)
     elif w.scenario=='stock-timeout':
         w.mark('仅补查一次，未派发',n(sd,'query')==2 and '未派发' in d.status.text())
     elif w.scenario=='stock-unknown':

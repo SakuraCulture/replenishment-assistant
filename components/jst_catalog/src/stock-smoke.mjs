@@ -39,7 +39,7 @@ const driver={
     const w=p.warehouse;
     const n=await log('query',w);
     if(scenario==='stock-loc'&&w===sd&&n<=2)fail('CONTROL_NOT_READY','本仓商品页暂未就绪');
-    if((scenario==='stock-loc'&&w===hb||scenario==='stock-line'&&w===sd)&&n===1)
+    if(((scenario==='stock-loc'||scenario==='stock-line-hb')&&w===hb||scenario==='stock-line'&&w===sd)&&n===1)
       fail('JST_CONNECTION_LOST','本仓连接中断');
     if(scenario==='stock-timeout'&&w===sd)fail('QUERY_TIMEOUT','导出前读取超时');
     await new Promise(r=>setTimeout(r,120));

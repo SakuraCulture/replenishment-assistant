@@ -116,6 +116,52 @@ class Observations(unittest.TestCase):
             self.assertIsNone(p['quantity'])
             self.assertIsNone(p['percent'])
 
+    def archived(self):
+        receipt=dict(receipt_order_id='PO',purchase=dict(quantity='1000'),quantity='950',
+                     value='4750',receipt_breakdown=dict(short='50',extra='0',pending=0))
+        return dict(oid='o',warehouse='河北仓',number='n',health={'receipt':True},
+                    fulfilment_facts={'receipt':receipt},platform_tracking={'ax_numbers':['PO']})
+
+    def test_archived_receipt_cannot_override_current_conflict(self):
+        h=self.archived()
+        self.assertEqual(rp.view(h)['shortage'],'50')
+        for status in ('版本待核','单位待核','归属待核','关联待核','原采购已失效','资料待核'):
+            with self.subTest(status=status):
+                h['receipt_progress']=rp.empty('PO',status,'原关联不能证明当前进度')
+                self.assertEqual(rp.view(h)['status'],status)
+                self.assertIsNone(rp.view(h)['percent'])
+                self.assertEqual(rp.summary([h])['known'],0)
+                self.assertEqual(h['fulfilment_facts']['receipt']['quantity'],'950')
+
+    def test_retirement_does_not_resurrect_archived_numbers_without_successor(self):
+        for state,status in [('BOUND',s) for s in rp.RETIRED]+[('SUPERSEDED','已完成')]:
+            with self.subTest(state=state,status=status):
+                h=self.archived()
+                link=dict(number='PO',state=state,status=status,purchase_id='old')
+                enrich(None,[h],{'n':[link]},dict(old=self.project(self.observe(550,400,True))))
+                display=rp.view(h)
+                self.assertIsNone(display['quantity'])
+                self.assertIsNone(display['received'])
+                self.assertTrue(display['review'])
+                self.assertFalse(display['final'])
+                self.assertEqual(h['fulfilment_facts']['receipt']['quantity'],'950')
+
+    def test_failed_host_query_matches_one_purchase_and_observation_only(self):
+        from receipt_projection import _token, schedule_warning
+        o=self.observe(400,200)
+        value=dict(self.project(o),purchase_id='buy',basis_token=_token(self.i['basis']),run_id='run')
+        schedule=dict(id='buy',order_id='PO',basis=self.i['basis'],last_state='IDLE',
+                      summary=dict(runId='run',observedAt=o['observedAt']),
+                      last_error=dict(code='BROWSER_DISCONNECTED',message='原单连接断开'))
+        failure=schedule_warning(value,schedule)
+        self.assertTrue(failure['stale'] and failure['review'])
+        self.assertEqual((failure['received'],failure['observed_at']),('600',o['observedAt']))
+        self.assertFalse(value['stale'])
+        for change in ({'id':'other'},{'order_id':'X'},{'basis':dict(self.i['basis'],revision=1)},
+                       {'retired':True},{'summary':dict(schedule['summary'],runId='earlier')},
+                       {'summary':dict(schedule['summary'],observedAt='earlier')},{'last_error':None}):
+            self.assertFalse(schedule_warning(value,{**schedule,**change})['stale'])
+
     def test_warehouse_is_part_of_identity(self):
         heads=[dict(oid='o',warehouse=w,number=w) for w in ('河北仓','山东仓')]
         links={w:[dict(purchase_id=w,number=w,state='BOUND')] for w in ('河北仓','山东仓')}

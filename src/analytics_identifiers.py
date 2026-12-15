@@ -116,6 +116,9 @@ def external(path, heads, cancel=None, *, tracking=False, quantity=False, detail
             if tracking:result[head['number']][-1].update(observed_at=observed_at,receipt_state=receipt_state)
             if quantity and state == 'BOUND' and status != '已作废':
                 result[head['number']][-1].update(quantity=confirmed, amount=amount)
+    if progress:
+        from receipt_projection import observe_failures
+        observe_failures(path,progress)
     return result
 
 

@@ -64,6 +64,29 @@ def read(w):
                     reads=list(map(list,db.execute("select online,phase,tries,outcome from daily_jst_original_reads order by online"))))
 
 
+def delayed_details(w):
+    """Observe the actual next-at timer, without driving it or forcing a refresh."""
+    before=read(w)
+    by_wh={r[1]:r for r in before['current']}
+    hb,sd=(by_wh[k][0] for k in ('河北仓','山东仓'))
+    w.mark('原单号已回填，河北明细等待、山东已完成，尚未确认付款',
+           all(r[2]=='IMPORTED' and r[3] for r in by_wh.values()) and
+           [hb,'detail',0,'WAIT'] in before['reads'] and [sd,'detail',0,'DONE'] in before['reads']
+           and not w.stage_count('payment'),snapshot=before)
+    w.shot(w.win,'已关联待明细')
+    clicks=len(w.result['steps'])
+    w.wait(lambda:[hb,'detail',1,'DONE'] in read(w)['reads'],'等待后台按河北原单号核回明细',45)
+    after=read(w)
+    def queries(action):
+        return sorted(row['key'] for row in w.result['platform_times'] if row['action']==action)
+    w.mark('等到河北明细后仍沿两张原单，山东未重查、未重复导入、无需点击',
+           before['current']==after['current'] and after['history']==before['history']
+           and len(w.result['steps'])==clicks and queries('order.payment_detail')==sorted([hb,hb,sd])
+           and queries('order.import')==sorted([hb,sd]) and not w.stage_count('payment')
+           and w.stage_count('jst_order')==2,snapshot=after,detail_queries=queries('order.payment_detail'))
+    w.shot(w.win,'原单明细自动恢复')
+
+
 def resume(w):
     w.stage='查回原聚水潭单'
     prior=json.loads((w.root/'exercise-result.json').read_text('utf8'))

@@ -88,6 +88,11 @@ def configure(w,key):
 def intercept(w,key):
     a=w.ax
     r=copy.deepcopy(a.variants[key][a.index])
+    if w.scenario=='receipt-retry' and a.index==1 and r['basis']['warehouse']=='河北仓':
+        # Nothing new could be stored by the component. Only the host schedule
+        # knows why it was unable to refresh the previous valid snapshot.
+        from aoxiang_client import ComponentError
+        raise ComponentError('BROWSER_DISCONNECTED','收货查询前断线，稍后沿原采购继续')
     a.state['receipts'][key]=r
     a.persist()
     a.calls.append(['receipt.start',key])
@@ -102,6 +107,11 @@ def next_sample(w,index):
         w.log(f'隔离观察推进至第 {index+1} 轮 · 计划时钟偏移 {w.advanced}')
     def ready():
         rows=w.manager.store.schedules()
+        if w.scenario=='receipt-retry' and index==1:
+            if w.idle() and len(rows)==w.n and all((r.get('last_error') or {}).get('code')=='BROWSER_DISCONNECTED'
+                                               for r in rows):
+                return rows
+            return
         if w.idle() and len(rows)==w.n and all(r.get('sequence')==index+1 for r in ax.state['receipts'].values()):
             return rows
     rows=w.wait(ready,'本轮两仓收货记录已返回',30)
@@ -228,6 +238,9 @@ def export(w,page,round_name,expected):
         book.close()
     w.mark('进度 Excel、筛选和列表一致 '+round_name,len(data)==len(expected) and
            all(correct(r,expected[r['仓']]) for r in data),rows=data,path=str(target))
+    if round_name=='断线':
+        w.mark('两种断线提示与原观察时间一并导出',all('滞后' in r['收货状态'] and '断' in r['风险及待核']
+                and r['最近同步时间'] for r in data),rows=data)
 
 
 def correct(row,expected):
@@ -276,6 +289,7 @@ def inventory(w,page,idx,actual):
             before=w.result['receiving'][0]['rows']
             assert set(r['最近同步时间'] for r in before)==set(r['最近同步时间'] for r in actual.values())
             group(w,page,'receipt_review',2)
+            export(w,page,'断线',dict.fromkeys(actual,expected))
             group(w,page,'all',2)
     if w.scenario=='receipt-history':
         w.mark('旧采购已取消、作废、替换和不同签发版本不计进新单',len(actual)==2
@@ -309,6 +323,64 @@ def check_final(w):
         expected=dict.fromkeys(actual,complete)
     w.mark('最终按商品单独核定少收',len(actual)==2 and all(correct(row,expected[wh]) for wh,row in actual.items()),
            expected=expected,rows=actual)
+    if w.scenario=='receipt-history':
+        archived_conflicts(w,page)
+
+
+def archived_conflicts(w,page):
+    """Replace synthetic component responses temporarily. Never touch the host's receipt."""
+    assert w.spec['synthetic'] and not w.spec['live_platform'] and (w.root/'synthetic.json').is_file()
+    assert w.ax.ledger.resolve().is_relative_to(w.root.resolve())
+    original=facts(w)
+    calls=len(w.result['platform_times'])
+    variants={}
+    def check(name):
+        w.press(page.layout_bridge.buttons['查询'])
+        w.wait(lambda:page.table.isEnabled(),'读取本地采购关联',12)
+        w.pump(250)
+        w.shot(w.win,name)
+        actual={r['仓']:r for r in table(page)}
+        variants[name]=actual
+        return actual
+    with closing(sqlite3.connect(w.ax.ledger)) as db:
+        saved={}
+        for key,r in w.ax.state['records'].items():
+            assert r['basis']['store'].startswith('QA87')
+            raw=db.execute('SELECT state,payload FROM purchase_creates WHERE id=?',(key,)).fetchone()
+            rec=db.execute('SELECT payload FROM purchase_receipts WHERE id=?',(key,)).fetchone()[0]
+            saved[key]=(*raw,rec)
+        try:
+            for n,name in enumerate(('已归档后版本冲突与采购取消','已归档后单位待核与原单替换')):
+                with db:
+                    for key,(state,payload,receipt) in saved.items():
+                        p=json.loads(payload)
+                        record=json.loads(receipt)
+                        if p['intent']['basis']['warehouse']=='河北仓':
+                            if n==0:
+                                p['intent']['basis']['executionEpoch']=90909
+                            else:
+                                p['binding']['unitDifferences']=[{'sku':p['intent']['rows'][0]['sku']}]
+                        elif n==0:
+                            record['summary']['status']='已取消'
+                        else:
+                            state=p['state']='SUPERSEDED'
+                        db.execute('UPDATE purchase_creates SET state=?,payload=? WHERE id=?',(state,json.dumps(p),key))
+                        db.execute('UPDATE purchase_receipts SET payload=? WHERE id=?',(json.dumps(record),key))
+                rows=check(name)
+                w.mark(name+'不能用历史正式实收填当前进度',len(rows)==2 and
+                       ('版本待核','单位待核')[n] in rows['河北仓']['收货状态'] and
+                       '原采购已失效' in rows['山东仓']['收货状态'] and all(
+                           row['收货进度']=='待核' and row['已入库数量']=='待核' and row['最终少收数量']=='—'
+                           for row in rows.values()) and facts(w)==original,rows=rows)
+        finally:
+            with db:
+                for key,(state,payload,receipt) in saved.items():
+                    db.execute('UPDATE purchase_creates SET state=?,payload=? WHERE id=?',(state,payload,key))
+                    db.execute('UPDATE purchase_receipts SET payload=? WHERE id=?',(receipt,key))
+    after=check('还原隔离采购关联后')
+    w.mark('历史正式结果保留，普通刷新不查平台',len(after)==2 and
+           all(correct(row,(1000,5000,'100%',0,0)) for row in after.values())
+           and facts(w)==original and calls==len(w.result['platform_times']),rows=after,changes=variants)
 
 
 def opening_group(w,qty):

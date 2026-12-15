@@ -730,6 +730,9 @@ class Walk:
                 from fulfillment_smoke_support import reject_identity
                 return reject_identity(self)
             self.submit(first)
+            if self.scenario=='detail-retry':
+                from daily_order_checks_smoke import delayed_details
+                delayed_details(self)
             if self.scenario=='order-late':
                 from daily_order_checks_smoke import late
                 return late(self)
