@@ -100,6 +100,11 @@ class Picker(QWidget):
         self.filters.addWidget(self.search, 2)
         body = QHBoxLayout()
         self.table = named(QTableWidget(0, len(columns)+1), name+'候选')
+        from joined_filter_ui import bind_cells
+        from joined_fields import column_key
+        self.joined = bind_cells('selector.'+column_key(name+'|'.join(columns)),self,root,self.table,
+            columns,self.rebuild,offset=1,scope='在可选'+name+'内筛选 · 跨页保留已选',
+            rows=lambda:self.keys.values(),compact=True)
         self.table.setHorizontalHeaderLabels(('勾选', *columns))
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.horizontalHeader().setStretchLastSection(True)
@@ -144,6 +149,7 @@ class Picker(QWidget):
         term = self.search.text().casefold().split()
         self.matches = [key for key, row in self.keys.items() if self.predicate(key)
                         and all(t in ' '.join(map(str, row)).casefold() for t in term)]
+        self.matches = self.joined.match_cells(self.matches,self.keys.__getitem__,lambda k:k,offset=1)
         self.page = 0
         self.draw()
 
@@ -171,8 +177,10 @@ class Picker(QWidget):
                     cell.setToolTip(cell.text())
             if current_key in keys:
                 self.table.setCurrentCell(keys.index(current_key), column)
-            elif keys:
+            elif keys and (not self.joined.plan or current_key is None):
                 self.table.setCurrentCell(0, 0)
+            elif current_key is not None and self.joined.plan:
+                self.table.setCurrentCell(-1, -1)
         self.prev.setEnabled(self.page > 0)
         self.next.setEnabled((self.page+1)*self.PAGE_SIZE < len(self.matches))
         self.all_page.setEnabled(bool(keys))
@@ -216,7 +224,9 @@ class Picker(QWidget):
         if index >= 0 and self.selected.count():
             self.selected.setCurrentRow(min(index, self.selected.count()-1))
         pages = max(1, (len(self.matches)+self.PAGE_SIZE-1)//self.PAGE_SIZE)
-        self.status.setText(f'筛选结果 {len(self.matches)} · 第 {self.page+1}/{pages} 页 · 已选 {len(self.checked)}')
+        outside = len(self.checked.keys() - set(self.matches)) if self.checked else 0
+        self.status.setText(f'筛选结果 {len(self.matches)} · 第 {self.page+1}/{pages} 页 · 已选 {len(self.checked)}'
+                            + (f' · 筛选外已选 {outside}' if outside else ''))
         self.selection_changed.emit()
 
 

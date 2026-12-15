@@ -114,7 +114,11 @@ class WarehouseUi:
         table=QTableWidget(len(rows),len(fields));table.setHorizontalHeaderLabels(fields);table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers);table.setColumnWidth(0,180);table.setColumnWidth(1,320);v.addWidget(table,1)
         for i,r in enumerate(rows):
             for j,k in enumerate(fields):table.setItem(i,j,QTableWidgetItem(semantics.fmt(r.get(k))))
-        search.textChanged.connect(lambda text:[table.setRowHidden(i,text.lower() not in (str(r.get('商品编码',''))+' '+str(r.get('商品名称',''))).lower()) for i,r in enumerate(rows)])
+        from joined_filter_ui import readonly_table, Field
+        filters=readonly_table('warehouse.saved',dialog,v,table,fields,index=v.indexOf(table),
+            scope=warehouse+' · 已保存的仓资料快照',mapping={3:Field('available','可用数','number')},
+            base=lambda i:search.text().casefold() in (str(rows[i].get('商品编码',''))+' '+str(rows[i].get('商品名称',''))).casefold())
+        search.textChanged.connect(filters.refresh_rows)
         v.addWidget(button('关闭',dialog.accept));dialog.exec()
     def show_recent(self,warehouse,*,catalogs=None):
         from warehouse_new_ui import NewWarehouseProducts

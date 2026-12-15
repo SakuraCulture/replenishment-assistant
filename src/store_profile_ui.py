@@ -177,6 +177,14 @@ class Page(QWidget):
         ]))
         self.strategy_button = button('查看商品经营策略', lambda: self.call(self.product_strategy))
         self.board.summary.layout().addWidget(self.strategy_button)
+        from joined_filter_ui import bind_cells, Field
+        self.joined = bind_cells('store.profiles',self,layout,self.table,[label for _,label,_ in columns],
+            self.filter,scope='在当前分组及档案范围内筛选 · 勾选跨筛选保留',detail=self.board.summary,
+            rows=lambda:(self.table_row(r) for r in self.directory_rows.values()),
+            mapping={3:Field('store_type','店型','enum'),4:Field('primary','主供仓','enum'),
+                     7:Field('funds','资金目标','money','元'),9:Field('status','档案状态','enum'),
+                     10:Field('city','城市','enum'),15:Field('supply','供货关系','enum')},
+            pins=('city','primary','funds'))
         layout.addWidget(self.board, 1)
 
         self.feedback = Brief('')
@@ -245,6 +253,7 @@ class Page(QWidget):
         self.advanced.exec()
 
     def clear_filters(self):
+        if self.joined.plan: self.joined.clear()
         for widget in self.filters.values():
             with QSignalBlocker(widget):
                 if isinstance(widget, QLineEdit):
@@ -393,6 +402,7 @@ class Page(QWidget):
             else:
                 all_rows = [self.directory_rows[code] for code in self.snapshot['profiles']]
             matched = query(all_rows, values)
+            matched = self.joined.match_cells(matched,self.table_row,lambda r:r['code'])
         except (ValueError, OSError, RuntimeError, SQLiteError) as exc:
             self.feedback.update_text(str(exc))
             self.table.setEnabled(False)
