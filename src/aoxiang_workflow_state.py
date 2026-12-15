@@ -81,7 +81,8 @@ def counts(job):
             'skipped':sum(i['state']=='SKIPPED' for i in items)}
 
 
-UPLOAD_PHASES = ('未上传', '已发出待核', '已受理待核对', '正在核对', '等待自动恢复', '已关联采购', '需要人工处理', '已结束或跳过')
+UPLOAD_PHASES = ('未上传', '已发出待核', '已受理待核对', '正在核对', '等待自动恢复', '已关联采购', '需要人工处理', '已结束或跳过',
+                 '正在办理，尚无发送凭据','是否发出待核')
 
 
 def upload_phase(job, item):
@@ -104,8 +105,12 @@ def upload_phase(job, item):
         return UPLOAD_PHASES[3]
     if state == 'ACCEPTED' or observed.get('taskId') or waiting(item, 'upload'):
         return UPLOAD_PHASES[2]
-    if observed.get('uploadAttempted') or item.get('submission_unresolved') or state == 'RUNNING':
+    if type(observed.get('confirmedImportRequests')) is int and observed['confirmedImportRequests']>0:
         return UPLOAD_PHASES[1]
+    if observed.get('uploadAttempted') or item.get('submission_unresolved'):
+        return UPLOAD_PHASES[9]
+    if state=='RUNNING':
+        return UPLOAD_PHASES[8]
     return UPLOAD_PHASES[0]
 
 

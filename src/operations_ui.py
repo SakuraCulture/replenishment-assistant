@@ -15,7 +15,7 @@ def adopt(parent,host,heads,*,initial_returns=False):
             value = operations_flow.adoption_review(path, selected, progress, cancel)
             return impact(path,value,progress,cancel) if value['plans'] else value
 
-        plan=run(parent,prepare,(host.work_repository.path,heads),'采用已确认回传')
+        plan=run(parent,prepare,(host.work_repository.path,heads),f'核对运营签发 · 采用已确认回传 {len(heads)} 张')
         excluded = plan.get('excluded_selection', ())
         if excluded and not plan['plans'] and not plan.get('operations_effects'):
             from readable_ui import details

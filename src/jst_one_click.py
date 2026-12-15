@@ -359,7 +359,8 @@ def execute(path, approved, owner, progress=lambda _: None, cancel=None, *, shar
     def refresh(wh,report):
         return _refresh(path,owner,wh,new_by_warehouse[wh],report,cancel,trace,shared)
     receipts = {}
-    for wh,(response,error) in by_warehouse(owner,new_by_warehouse,refresh,progress,cancel).items():
+    sizes={wh:len(items) for wh,items in new_by_warehouse.items()}
+    for wh,(response,error) in by_warehouse(owner,new_by_warehouse,refresh,progress,cancel,sizes=sizes).items():
         receipt,issue = response or (None, None)
         if receipt:
             receipts[wh] = receipt

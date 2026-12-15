@@ -94,7 +94,10 @@ def fetch_stock(owner, path, wh, progress, cancel, trace, *, purpose='default_ca
                 intent.update(native_task_ref=task, recovery_remaining=len(DELAY_SECONDS)-turn-1,
                               recovery_until=int(until*1000))
             if delay:
-                progress(f'{wh} 原任务 {task} 等待恢复 · {delay} 秒后核对原文件，其他仓可继续')
+                from work_progress import report
+                text=f'恢复第 {turn+1}/{len(DELAY_SECONDS)} 轮 · {delay} 秒后核对原文件'
+                report('stock',warehouse=wh,state='retry',text=text,next_check=time.time()+delay)
+                progress(f'{wh} 原任务 {task} 等待恢复 · {text}，其他仓可继续')
                 cancel.wait(delay) if cancel else time.sleep(delay)
                 checkpoint(cancel)
                 if time.time() >= until:
@@ -122,13 +125,14 @@ def fetch_stock(owner, path, wh, progress, cancel, trace, *, purpose='default_ca
 
 
 
-def by_warehouse(owner, warehouses, worker, progress, cancel):
+def by_warehouse(owner, warehouses, worker, progress, cancel, *, sizes=None):
     """Keep deterministic input order. Only the SessionOwner grants browser capacity."""
     from runtime_support import Cancelled, CommitProgress
     scope = list(dict.fromkeys(warehouses))
     lock, publishing = threading.RLock(), set()
 
     def work(wh):
+        from work_progress import report as measured
         def report(event):
             with lock:
                 if isinstance(event, CommitProgress):
@@ -141,10 +145,16 @@ def by_warehouse(owner, warehouses, worker, progress, cancel):
                 progress(event)
         checkpoint(cancel)
         try:
-            return worker(wh, report), None
+            measured('stock',warehouse=wh,state='checking',text='核对库存',size=(sizes or {}).get(wh))
+            value=worker(wh, report)
+            issue=value[1] if isinstance(value,tuple) and len(value)==2 and not value[0] else None
+            measured('stock',warehouse=wh,state='review' if issue else 'adopted',
+                     text=str(issue) if issue else '库存已采用',size=(sizes or {}).get(wh))
+            return value, None
         except Cancelled:
             raise
         except Exception as exc:
+            measured('stock',warehouse=wh,state='review',text=str(exc) or '采集待核',size=(sizes or {}).get(wh))
             return None, str(exc) or type(exc).__name__
 
     if len(scope)<2 or not hasattr(owner,'acquire_wait') or not getattr(owner,'resources',None):
@@ -152,7 +162,8 @@ def by_warehouse(owner, warehouses, worker, progress, cancel):
     # A waiting warehouse gives up its session between retries. SessionOwner
     # can still serialize the pair under pressure and isolates simultaneous leases.
     with ThreadPoolExecutor(max_workers=2,thread_name_prefix='allocation-stock') as pool:
-        jobs = {wh:pool.submit(work,wh) for wh in scope}
+        from contextvars import copy_context
+        jobs = {wh:pool.submit(copy_context().run,work,wh) for wh in scope}
         return {wh:job.result() for wh,job in jobs.items()}
 
 

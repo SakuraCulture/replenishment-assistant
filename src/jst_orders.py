@@ -424,6 +424,9 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
     from allocation_dependencies import Holds
     from allocation_confirmation import already_committed,resolve_ack
     prior=already_committed(path,v)
+    from work_feedback import allocation_event
+    confirmed=set(prior)
+    allocation_event(v,confirmed)
     for item in v['plans']:
         if item['operation'] in prior:
             wh=item['head']['warehouse']
@@ -549,6 +552,8 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
                 notice.business_event={'gid':p['gid'],'number':p['head']['number'],'positive':bool(p['summary']['positive']),
                                        'oid':p['head']['oid'],'warehouse':p['head']['warehouse'],'day':p['head']['day']}
                 progress(notice)
+            confirmed.update(p['operation'] for p in group)
+            allocation_event(v,confirmed)
         except Cancelled:
             result['cancelled']=True;break
         except Exception as exc:
@@ -575,13 +580,15 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
                 for p in group:
                     (result['generated'] if p['summary']['positive'] else result['zero']).append(p['gid'] if p['summary']['positive'] else p['head']['number'])
                 result.setdefault('recovered_operations',[]).extend(p['operation'] for p in group)
+                confirmed.update(p['operation'] for p in group)
+                allocation_event(v,confirmed)
                 continue
             if busy and may_retry:
                 expected=before
                 del result['generated'][generated_before:]
                 del result['zero'][zero_before:]
                 waiting.appendleft((initial_group,False))
-                progress('资料库仍在忙，已保留前序结果，正在沿原批继续当前仓单')
+                progress('等待写锁 · '+ '、'.join(sorted(whs))+' · 前序结果保留，原批自动恢复第 1 次')
                 continue
             for p in group:blocked.add(p)
             if busy and v.get('batch_id') and not v['correction']:

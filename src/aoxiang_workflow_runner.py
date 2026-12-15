@@ -42,8 +42,13 @@ class Runner:
         self.verification_wait, self.verification_interval = verification_wait, verification_interval
 
     def wait_status(self, action, id_field, id, *, cancel_action, notify=lambda _: None):
+        from work_progress import report
         while True:
             r = self.client.request(action, **{id_field: id})
+            active=bool(r.get('active',r.get('state')=='RUNNING'))
+            report('query',wait=active,reason='正在查回原平台任务，不重复上传',
+                   milestone=(action,id,r['state']) if r.get('state') in ('BOUND','ACCEPTED','SYNCED','OBSERVED','READY') else None,
+                   next_check=time.time()+self.delay if active and self.delay else None)
             notify(r)
             self.progress(r.get('stage') or r.get('state', '等待平台任务'))
             if not r.get('active', r.get('state') == 'RUNNING'):

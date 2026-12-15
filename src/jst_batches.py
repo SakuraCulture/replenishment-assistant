@@ -534,11 +534,15 @@ def _execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=Non
             c = db.execute('SELECT epoch FROM jst_batches WHERE batch_id=?',(bid,)).fetchone()
             if c and c[0] == prepared['payload']['batch_epoch']:
                 remaining = db.execute("SELECT count(*) FROM jst_batch_members WHERE batch_id=? AND status IN ('pending','failed')",(bid,)).fetchone()[0]
-                at=None
+                deferred=None
                 if remaining and receipt.get('retryable') and not receipt['cancelled']:
-                    at=confirmation.retry_later(db,bid,prepared['payload']['runid'],receipt['errors'][0]['error'])
-                if at:
-                    receipt.update(retry_at=at,recovery_warning='已保存的仓单保留，等待写锁释放，原批将在后台自动恢复')
+                    deferred=confirmation.retry_later(db,bid,prepared['payload']['runid'],receipt['errors'][0]['error'])
+                if deferred:
+                    at,number=deferred
+                    from datetime import datetime
+                    next_time=datetime.fromtimestamp(at).strftime('%H:%M:%S')
+                    receipt.update(retry_at=at,retry_number=number,recovery_warning=(
+                        f'已保存结果保留，{remaining} 张待写锁释放。第 {number} 次自动恢复，下次检查 {next_time}'))
                 elif receipt['errors'] or receipt['cancelled'] or remaining:
                     db.execute("UPDATE jst_batches SET status='paused',epoch=epoch+1 WHERE batch_id=?",(bid,))
                     _restore_switch(db,bid,prepared['payload']['runid'])

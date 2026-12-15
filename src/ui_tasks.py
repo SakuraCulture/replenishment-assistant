@@ -9,6 +9,7 @@ from export_progress import RowProgress
 from runtime_support import ResourceWait
 
 class Worker(QThread):
+    activity=Signal(object)
     status=Signal(str);row_progress=Signal(int,int);success=Signal(object);failed=Signal(str);cancelled=Signal()
     commit_state=Signal(bool);business_event=Signal(object)
     waiting=Signal(bool)
@@ -27,7 +28,9 @@ class Worker(QThread):
                     self.waiting.emit(isinstance(message,ResourceWait))
                     self.row_progress.emit(message.current,message.total) if isinstance(message,RowProgress) else self.row_progress.emit(0,0)
                     self.status.emit(last[0])
-                result=self.fn(*self.args,progress=report,cancel=self.cancel)
+                from work_progress import listening
+                with listening(self.activity.emit):
+                    result=self.fn(*self.args,progress=report,cancel=self.cancel)
                 owner=self.parent()
                 if hasattr(owner,'work_repository'):
                     from source_archive import retained_import

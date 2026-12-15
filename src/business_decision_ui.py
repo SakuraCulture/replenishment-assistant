@@ -120,6 +120,8 @@ class Board(QFrame):
 
     def set_decisions(self, rows, *, ready):
         self.decisions = {row.key: row for row in rows}
+        if strip:=getattr(self.host,'work_strip',None):
+            strip.decisions(self.decisions.values())
         for page in getattr(getattr(self.host, 'fulfillment', None), 'pages', {}).values():
             bridge = getattr(page, 'layout_bridge', None)
             if hasattr(bridge, 'update_continuation'):

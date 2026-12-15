@@ -27,6 +27,7 @@ class Generator(QObject):
         if self.worker or self.stopped or h.closing or getattr(h,'_data_location_preparing',False) or h.worker or (io and not io.property('jstResults')) or (modal and not modal.property('jstResults')):return
         self.active_work=False
         w=Worker(self.drain,(h.work_repository.path,h.repository.folder),self);self.worker=w
+        w.activity.connect(self.recovery_progress)
         w.business_event.connect(self.committed)
         w.status.connect(self.note.setText);w.row_progress.connect(self.progress);w.commit_state.connect(self.boundary)
         w.success.connect(self.ready);w.failed.connect(lambda s:self.note.setText('回传已保存；生成未完成：'+s))
@@ -36,6 +37,9 @@ class Generator(QObject):
         if self.worker and self.active_work:
             self.stop.setEnabled(not self.committing and not self.stopped)
             self.resume.setEnabled(False)
+    def recovery_progress(self,data):
+        if strip:=getattr(self.host,'work_strip',None):
+            strip.resume_allocation(data,self.worker)
     def drain(self,path,folder,progress,cancel):
         # Empty periodic queue checks are not an executing allocation task.
         # This plain state flag is set before the first real batch operation;
@@ -57,6 +61,9 @@ class Generator(QObject):
             signal.emit(event, None)
     def ready(self,rows):
         if not rows:return
+        if strip:=getattr(self.host,'work_strip',None):
+            for receipt in rows:
+                strip.allocation_result(receipt)
         errors=[r['error'] for r in rows if r.get('error')]+[e['error'] for r in rows for e in r.get('errors',[])]
         count=sum(len(r.get('generated',[]))+len(r.get('zero',[])) for r in rows)
         retry=sum(1 for r in rows if r.get('retry_at'))
@@ -76,6 +83,11 @@ class Generator(QObject):
             self.host.followup.query(keep_page=True)
     def finished(self):
         if self.active_work:
+            if strip:=getattr(self.host,'work_strip',None):
+                for item in tuple(strip.entries.values()):
+                    if item.worker is self.worker and 'allocation' in item.pulse.origins:
+                        strip.allocation_result(dict(batch_id=item.id,cancelled=self.stopped,
+                            error='' if self.stopped else '原批已停止等待，保存结果待核'))
             self.committed({})  # Include final batch status even after stop or recovery.
         w=self.worker;self.worker=None;self.committing=False;self.active_work=False;w.deleteLater();self.bar.setVisible(False)
         self.stop.setEnabled(False);self.resume.setEnabled(True)

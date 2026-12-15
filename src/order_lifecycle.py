@@ -367,7 +367,16 @@ _SAVE_BUSY_SECONDS=10
 
 def commit(path, plan, progress=lambda _: None, cancel=None):
     import lifecycle_recovery
-    return lifecycle_recovery.execute(path,plan,progress,cancel,_commit)
+    from work_progress import report
+    documents=plan.get('plans',())
+    count=len(documents)
+    label={'return':'门店回传','operations':'运营签发'}.get(documents[0].get('stage')) if count else ''
+    if label:
+        report('done',current=0,total=count,label='已保存',text=f'正在核对 {label} {count} 张，提交完成后登记')
+    result=lifecycle_recovery.execute(path,plan,progress,cancel,_commit)
+    if label and isinstance(result,(list,tuple)):
+        report('done',current=len(result),total=count,label='已保存',text=f'{label}已核实保存 {len(result)}/{count} 张')
+    return result
 
 
 def _commit(path, plan, progress=lambda _: None, cancel=None):
@@ -400,7 +409,7 @@ def _commit(path, plan, progress=lambda _: None, cancel=None):
         count = len(plan['plans'])
         for i, item in enumerate(plan['plans'],1):
             checkpoint(cancel)
-            progress(RowProgress(f'编码单据 {i}/{count}',i,count))
+            progress(RowProgress(f'准备保存单据 {i}/{count}，尚未提交',i-1,count))
             offset = encoded.tell()
             _, digest = encode(item['payload'],retain=item['changed'],write=encoded.write)
             if digest != item['digest']:

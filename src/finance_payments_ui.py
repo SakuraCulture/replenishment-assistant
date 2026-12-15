@@ -311,6 +311,8 @@ def intake(page, *, retained=False, requested=None):
         files,_ = QFileDialog.getOpenFileNames(page,'批量导入财务付款单','','财务付款单 (*.xlsx *.xlsm *.xls)')
         if not files:
             return
+    from work_feedback_ui import checking
+    checking(host,'实付核对 · 正在匹配财务付款单'+(f' · 本次 {len(heads)} 张仓单' if heads else ' · 按文件范围'))
     before = review_context(host)
     path = host.work_repository.path
     args = (path,heads) if retained else (path,files,heads or None)

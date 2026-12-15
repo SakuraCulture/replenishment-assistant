@@ -215,6 +215,8 @@ class PreparationFlow:
         if not self.has_catalog():
             h.status.setText('请先准备对应仓的商品资料。可在右侧刷新或导入仓资料。')
             return
+        from work_feedback_ui import checking
+        checking(h,'日常补货 · 正在核对本轮门店和计算资料')
         self.fetch_attempted = False
         if not h.sales.paths and (not h.loaded or h.input_dirty):
             self.fetch_attempted = True

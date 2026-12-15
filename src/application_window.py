@@ -186,7 +186,14 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
         body.addWidget(self.navigation)
-        body.addWidget(self.sections, 1)
+        from work_feedback_ui import WorkStrip
+        self.work_strip=WorkStrip(self)
+        content=QVBoxLayout()
+        content.setContentsMargins(0,0,0,0)
+        content.setSpacing(0)
+        content.addWidget(self.sections,1)
+        content.addWidget(self.work_strip)
+        body.addLayout(content,1)
         v.setContentsMargins(0, 0, 0, 0)
         v.addLayout(body, 1)
         self.browser_status.bind_console(self.home_console)
@@ -428,6 +435,12 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.archive_note.setText('等待查询…');self.archive_timer.start()
 
     def closeEvent(self,event):
+        # A user close is distinct from the existing asynchronous close
+        # callbacks. Ask before any worker's cancellation flag is changed.
+        if (event.spontaneous() and not self.closing and getattr(self,'work_strip',None)
+                and not self.work_strip.exit_warning()):
+            event.ignore()
+            return
         from daily_product_decision import close_editors
         from order_amendments_ui import close_editors as close_stage_editors
         if not close_editors(self) or not close_stage_editors(self):

@@ -11,6 +11,7 @@ from business_ui import grid
 from readable_ui import failure_message
 from ui_controls import button, label
 from ui_tasks import Worker
+from work_feedback import setup,process_note,event as progress_event,count_local
 
 
 LABELS = {
@@ -50,6 +51,7 @@ class Item:
     order_refs: frozenset = frozenset()
     jst_online: frozenset = frozenset()
     advanced: frozenset = frozenset()
+    pulse: object = None
 
     @property
     def can_stop(self):
@@ -94,6 +96,7 @@ def resolve_review(center, kind, online, message):
 
 class Center(QObject):
     changed = Signal()
+    activity = Signal(object)
     decisions_changed = Signal()
     order_activity_changed = Signal()
     allocation_committed = Signal(object, object)  # committed warehouse, originating page (if known)
@@ -128,10 +131,12 @@ class Center(QObject):
         item = Item(f'local-{next(self.serial)}', title, scope, route, recover, worker,
                     frozenset(resources), monotonic(), outcome=outcome, cancellable=cancellable, key=key,
                     order_refs=frozenset(order_refs), jst_online=frozenset(jst_online))
+        item.pulse=setup(item)
         self.items.insert(0, item)
         if item.order_refs:
             self.order_activity_changed.emit()
-        for signal, slot in (('status', lambda message: self.progress(item, message)),
+        for signal, slot in (('activity',lambda data:self.business_progress(item,data)),
+                             ('status', lambda message: self.progress(item, message)),
                              ('row_progress', lambda n, total: self.count(item, n, total)),
                              ('waiting', lambda value: self.waiting(item, value)),
                              ('commit_state', lambda value: self.commit_state(item, value)),
@@ -141,6 +146,7 @@ class Center(QObject):
             if hasattr(worker, signal):
                 getattr(worker, signal).connect(slot, Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(lambda: self.finished(item), Qt.ConnectionType.QueuedConnection)
+        self.activity.emit(item)
         self.changed.emit()
         self.schedule()
         return item
@@ -152,6 +158,7 @@ class Center(QObject):
         if options.get('key') is not None:
             active = next((item for item in self.items if item.worker and item.key == options['key']), None)
             if active:
+                self.activity.emit(active)
                 return active
         worker = Worker(fn, args, self)
         if success:
@@ -180,37 +187,59 @@ class Center(QObject):
             if not item.worker or item.started:
                 continue
             if not item.worker.cancel.is_set() and busy & item.resources:
-                item.message = '等待同类本地作业完成'
+                other=next((s.title for s in self.items if s.worker and s.started and item.resources & s.resources),None)
+                item.message = '等待'+(other or ('定时补货' if 'calculation' in item.resources else '同类本地作业'))+'完成'
+                item.pulse.enter('queue',monotonic(),item.message)
+                self.activity.emit(item)
                 continue
             item.started = monotonic()
+            item.pulse.enter('run',item.started)
             item.state = 'RUNNING'
             item.message = '准备执行'
             if not item.worker.cancel.is_set():
                 busy.update(item.resources)
             item.worker.start()
+            self.activity.emit(item)
         self.changed.emit()
+
+    def business_progress(self,item,data):
+        if item.pulse and not item.ended:
+            progress_event(item.pulse,data,monotonic())
+            self.activity.emit(item)
 
     def progress(self, item, message):
         item.message = str(message)
+        if item.pulse:
+            process_note(item.pulse,item.message,monotonic())
+        self.activity.emit(item)
         self.changed.emit()
 
     def count(self, item, current, total):
         if total:
             item.progress = f'{current}/{total}'
+            if item.pulse:
+                count_local(item.pulse,current,total,monotonic())
+                self.activity.emit(item)
 
     def commit_state(self, item, value):
         item.committing = value
+        self.activity.emit(item)
         self.changed.emit()
 
     def waiting(self, item, waiting):
         if waiting:
             if not item.waiting_since:
                 item.waiting_since = monotonic()
+                if item.pulse and item.pulse.mode!='stop':
+                    item.pulse.enter('resource',item.waiting_since)
             item.state = 'WAITING'
         elif item.waiting_since:
             item.waited += monotonic() - item.waiting_since
             item.waiting_since = 0
             item.state = 'RUNNING'
+            if item.pulse and item.pulse.mode=='resource':
+                item.pulse.enter('run',monotonic())
+        self.activity.emit(item)
         self.changed.emit()
 
     def success(self, item, result):
@@ -243,6 +272,9 @@ class Center(QObject):
             item.waiting_since = 0
         item.ended = monotonic()
         item.worker = None
+        if item.pulse:
+            item.pulse.finish(item.ended,success=item.state=='COMPLETE')
+            self.activity.emit(item)
         if item.order_refs and not self.closing:
             self.order_activity_changed.emit()
         item.outcome = None
@@ -261,6 +293,9 @@ class Center(QObject):
         if item.can_stop:
             item.worker.cancel.set()
             item.message = '已请求停止剩余动作，等待安全退出'
+            if item.pulse:
+                item.pulse.enter('stop',monotonic(),item.message)
+            self.activity.emit(item)
             self.schedule()
 
     def notice(self, title, message):

@@ -3,7 +3,7 @@ import multiprocessing,threading,time
 from contextlib import ExitStack
 import draft_spool
 import performance_log
-from PySide6.QtCore import QThread,Signal,QTimer
+from PySide6.QtCore import QThread,Signal,QTimer,Qt
 from PySide6.QtWidgets import QDialog,QVBoxLayout,QHBoxLayout,QProgressBar
 from ui_controls import label,button
 from runtime_support import Cancelled,CommitProgress
@@ -193,6 +193,9 @@ class Progress(QDialog):
         self.cancel_btn=button('正在保存，暂不能取消' if operation in ('save','review_export') else '取消准备',self.reject);self.cancel_btn.setEnabled(operation not in ('save','review_export'));v.addWidget(self.cancel_btn)
         if operation in ('delete_orders','delete_job'):self.cancel_btn.setText('取消删除')
         self.task=Request(session,operation,value,self);self.task.commit.connect(self.commit_state);self.task.progress.connect(self.update_stage);self.task.rows.connect(self.update_count);self.task.finished.connect(self.completed)
+        from work_progress import Pulse
+        self.pulse=Pulse(self.started,'export' if operation=='delivery_execute' else '','local')
+        self.pulse.enter('run',self.started)
         self.clock=QTimer(self);self.clock.setInterval(500);self.clock.timeout.connect(self.update_health);self.clock.start();self.update_health()
     def commit_state(self,active):
         self.committed=self.committed or (self.committing and not active);self.committing=active;self.cancel_btn.setEnabled(not active and not self.cancelling and self.operation not in ('save','review_export'));self.cancel_btn.setText('正在提交，暂不能取消' if active or self.operation in ('save','review_export') else '停止剩余导出' if self.operation=='delivery_execute' and self.committed else '取消准备')
@@ -202,6 +205,11 @@ class Progress(QDialog):
     def update_stage(self,text):
         self.last_progress=time.monotonic()
         if self.operation == 'delivery_execute' and text.startswith('签发导出 · '):
+            import re
+            if match:=re.match(r'签发导出 · (\d+) / (\d+) 份 · 成功 (\d+) · 失败 (\d+)',text):
+                processed,total,ok,failed=map(int,match.groups())
+                self.pulse.measure(ok,total,time.monotonic(),label='已生成文件',unit='份')
+                self.pulse.summary=f'已生成 {ok}/{total} 份 · 失败 {failed} 份 · 剩余 {max(0,total-processed)} 份'
             footer = getattr(self.parentWidget(), 'signing_footer', None)
             if footer is not None:
                 footer.summary.setText(text)
@@ -210,24 +218,36 @@ class Progress(QDialog):
         if not self.cancelling:self.note.setText(text)
     def update_count(self,n,total):
         if total:
+            if self.operation!='delivery_execute':
+                self.pulse.measure(n,total,time.monotonic(),label='当前步骤',unit='项')
             self.bar.setRange(0,1000);self.bar.setValue(min(1000,int(n*1000/total)));self.bar.setFormat('当前阶段 %p%')
         else:self.bar.setRange(0,0)
     def update_health(self):
-        now=time.monotonic();elapsed=int(now-self.started);quiet=int(now-self.last_progress)
+        now=time.monotonic()
         alive=self.session.process.is_alive()
-        status=('进程仍存活，当前阶段暂无新进展' if quiet>=10 else '处理中') if alive else '处理进程已退出，正在核对结果'
-        self.health.setText(f'已用时 {elapsed//60:02d}:{elapsed%60:02d} · 最近进展 {quiet} 秒前 · {status}')
+        status=('正在提交，暂勿关闭' if self.committing else '前台办理，请保持窗口打开')
+        if self.cancelling:
+            status='已请求停止，请等待当前步骤结束'
+        if not alive:
+            status='工作进程已退出，正在核对结果'
+        self.health.setText(' · '.join(filter(None,(status,self.pulse.count_text(),self.pulse.timing(now,alive=alive)))))
     def reject(self):
         if self._completed:super().reject();return
         if self.committing:self.cancel_after_commit=True;self.note.setText('最终提交已开始，完成后停止后续操作。');return
         if self.operation in ('save','review_export'):self.note.setText('正在完成本次提交，结束后可关闭；不会中途终止写入。');return
         self.cancelling=True;self.session.cancel.set();self.cancel_btn.setEnabled(False);self.cancel_btn.setText('正在停止…');self.note.setText('正在停止后续导出；原签发修订及已完成文件保留，未完成项可从历史按原修订重试。' if self.committed or self.exporting else '正在取消准备；提交前会回滚。备份或缓存可能已产生，原正式记录保留。')
         if self.operation in ('delete_orders','delete_job'):self.note.setText('删除已经提交，正在接收完成结果。' if self.committed else '正在取消删除，已进入事务的变更会整体回滚；请等待安全结束。')
+    def keyPressEvent(self,event):
+        if event.key()==Qt.Key.Key_Escape and not self._completed:
+            self.update_health()
+            return
+        super().keyPressEvent(event)
     def closeEvent(self,event):
         if self._completed:event.accept()
-        else:self.reject();event.ignore()
+        else:self.update_health();event.ignore()
     def completed(self):
         self._completed=True;self.clock.stop()
+        self.pulse.finish(time.monotonic(),success=self.task.error is None)
         if self.task.error is None:self.bar.setRange(0,1000);self.bar.setValue(1000);self.note.setText('操作完成')
         self.accept()
 

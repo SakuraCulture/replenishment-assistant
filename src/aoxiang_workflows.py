@@ -400,7 +400,12 @@ class Workflows:
             if position is not None and item_id is None:
                 job['items'][position].update(copy.deepcopy(changes or {}))
             job.update(copy.deepcopy(job_changes))
-            return self._save(db, job, 'UPDATED',item_id=item_id)
+            saved=self._save(db, job, 'UPDATED',item_id=item_id)
+        # The transaction context has committed. Never show an optimistic PO
+        # binding or a formal receipt while its transaction might roll back.
+        from work_progress import committed_job
+        committed_job(saved)
+        return saved
 
     def defer_local_preview(self, id, token, *, reason='资料库忙'):
         """Resume only unreserved daily work. A prior upload is never replayed."""

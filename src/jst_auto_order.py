@@ -131,7 +131,7 @@ def prepare(path, selected, progress=lambda _:None, cancel=None, *, order_phone=
     for i, row in enumerate(selected,1):
         checkpoint(cancel)
         h=row['head']; stats={}
-        progress(RowProgress('制表 '+show_name(h),i,len(selected)))
+        progress(RowProgress('制表 '+show_name(h),i-1,len(selected)))
         try:
             with closing(wr.read_connection(path)) as db:
                 db.execute('BEGIN')
@@ -180,6 +180,10 @@ def prepare(path, selected, progress=lambda _:None, cancel=None, *, order_phone=
             ready.append(online)
         except ValueError as exc:
             failed.append({'order':show_name(h),'warehouse':h['warehouse'],'number':h['number'],'reason':str(exc),'stats':stats})
+        finally:
+            from work_progress import report
+            report('done',current=len(ready),total=len(selected),label='已备表',
+                   text=f'已备表或沿用 {len(ready)}/{len(selected)} 张 · 待核 {len(failed)} 张 · 本步不导入')
     return {'ready':ready,'failed':failed}
 
 
@@ -685,6 +689,8 @@ def _review(path, browser, order, cancel, *, identity_only=False, include_paymen
     if identity_only and not daily and (include_payment or (order.get('proof') or {}).get('original_exception')):
         options['include_payment']=True
     result=browser.action('lookup',order,**options)
+    from work_progress import report
+    report('query')
     saved=_record_found(path,order,result,cancel,identity_only=identity_only)
     receipt=result.get('payment_receipt')
     if include_payment and not daily and isinstance(receipt,dict):
@@ -913,10 +919,12 @@ def _process(path, browser, order, action, cancel, *, expected_binding=None, inc
     if not _same_order(_preview_for_submit(order,fresh),order['proof']) or not fresh.get('permit'):
         raise Check('平台预览或目标店铺已变化，请重新预览')
     intent=_save(path,order,'IMPORT_UNKNOWN',cancel,check_plan=True,reason='已保存导入意图，等待原单回查')
+    progress('正在办理聚水潭导入，已保存原编号，尚未核实平台结果')
     dispatched=_send_intent(path,browser,intent,'import',fresh['permit'])
     intent=_save_import_receipt(path,intent,dispatched,fresh['permit'])
     if intent['proof'].get('import_not_sent') or store.display_stage(intent['stage'],intent['proof'].get('import_receipt'))=='IMPORT_FAILED':
         return intent
+    progress('正在按原线上单号核对平台回执，请勿重复导入')
     return _review(path,browser,intent,cancel,identity_only=True,include_payment=include_payment)
 
 
@@ -929,6 +937,11 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
             heads = [order['payload']['head'] for key in keys if (order := store.read(db,key))]
         require_single(path,heads)
     responses=[]
+    from work_progress import report
+    progress_label='预览就绪' if action=='preview' else '已核回原单' if action in ('submit','recover') else '已检查'
+    def seen(key,ok):
+        report('order-result',key=key,ok=bool(ok),label=progress_label,total=len(keys),
+               only_preview=action=='preview')
     for i,online in enumerate(dict.fromkeys(keys),1):
         checkpoint(cancel)
         with closing(wr.read_connection(path)) as db:
@@ -937,12 +950,14 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
             if len(keys)==1:
                 raise Check('原下单任务已找不到，请刷新')
             responses.append(dict(online=online,stage='REVIEW',ok=False,reason='原下单任务已找不到，请刷新'))
+            seen(online,False)
             continue
         if approved is not None and order['sequence']!=approved.get(online):
             responses.append({'online':online,'stage':order['stage'],'ok':False,
                               'reason':'确认范围内的任务已更新，请刷新后重新核对'})
+            seen(online,False)
             continue
-        progress(RowProgress(show_name(order['payload']['head']),i,len(keys)))
+        progress(RowProgress(show_name(order['payload']['head']),i-1,len(keys)))
         ok=True
         error_code=None
         try:
@@ -1014,6 +1029,13 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
             response['payment']=payment
             response['stage']=payment.get('order_stage',response['stage'])
         responses.append(response)
+        if action=='preview':
+            seen(online,response.get('previewed'))
+        elif action in ('submit','recover'):
+            seen(online,response.get('original_bound') or
+                 (response['ok'] and response.get('internal') and response.get('stage') in ('IMPORTED','AUDITED')))
+        else:
+            seen(online,response['ok'])
     return responses
 
 

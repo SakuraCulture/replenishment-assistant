@@ -98,7 +98,8 @@ def preview_fresh(path, heads, owner, manual_order, retained=None, progress=lamb
         pending.append(wh)
     def fetch(wh, report):
         return refreshed_receipt(owner, path, wh, report, cancel, trace)
-    for wh, (receipt, error) in by_warehouse(owner,pending,fetch,progress,cancel).items():
+    sizes={w:sum(warehouse==w for _,warehouse in candidates) for w in pending}
+    for wh, (receipt, error) in by_warehouse(owner,pending,fetch,progress,cancel,sizes=sizes).items():
         if error:
             failures[wh] = error
         else:
@@ -227,6 +228,7 @@ class GenerationDialog(QDialog):
         self.bar=QProgressBar();self.bar.setRange(0,1);v.addWidget(self.bar);self.status=label('待预览','muted');self.status.setWordWrap(True)
         feedback=QHBoxLayout();feedback.addWidget(self.status,1);feedback.addWidget(self.stock_records_btn);feedback.addWidget(self.cached_btn);v.addLayout(feedback)
         actions=QHBoxLayout();self.generate_btn=button('确认生成',self.generate,True);self.generate_btn.setEnabled(False);actions.addWidget(self.generate_btn);self.stop_btn=button('停止剩余任务',self.stop);self.stop_btn.setEnabled(False);actions.addWidget(self.stop_btn);close_button=button('关闭',self.reject);close_button.setObjectName('');close_button.setIcon(QIcon());close_button.setText('关闭');actions.addWidget(close_button);v.addLayout(actions)
+        self.close_button=close_button
         self.completed=QListWidget();self.completed.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);self.completed.setMaximumHeight(115);v.addWidget(self.completed)
         self.completed.hide()
         actions=QHBoxLayout();self.completed_note=label('已生成0单 · 已选择0单','muted');actions.addWidget(self.completed_note)
@@ -454,6 +456,12 @@ class GenerationDialog(QDialog):
         if self.previewing:
             self.status.setText(message)
 
+    def show_meter(self,item):
+        from work_feedback_ui import inline
+        inline(self,item)
+        if getattr(self,'parallel_workflow',False):
+            self.close_button.setText('收起，后台继续')
+
     def open_stock_records(self):
         if self.stock_busy() or not self.fresh or not self.stock_failures:return
         from catalog_sync_ui import open_sync
@@ -679,6 +687,7 @@ class GenerationDialog(QDialog):
             if not review_rows(self,'确认生成聚水潭订单',('仓','补货单号','分配金额（元）'),rows,
                                f"将按预览顺序生成{len(rows)}单，保存库存预留与待核对付款草稿。尚未付款。"+payment_notice,
                                '确认生成',widths=(86,238,138)):return
+        self.status.setText(f"正在核对本次 {len(v['plans'])} 张仓单，尚未保存分配。")
         self.folder=export_locations.initial_directory(self);self.saved=[];self.completed.clear();self.completed.show();self.receipt=None;self.stop_requested=False
         approved=self.plan
         if self.guided and self.fresh and not self.batch_id and not self.plan['payload']['correction']:
@@ -690,8 +699,10 @@ class GenerationDialog(QDialog):
         self.completed_selection();self.stop_btn.setEnabled(True)
         if getattr(self,'parallel_workflow',False):
             w.failed.connect(self.status.setText)
-            self.host.production_tasks.track(w,'保存库存分配',scope=f"{len(v['plans'])} 张仓单",route=self.visit.saved_result,
+            item=self.host.production_tasks.track(w,'保存库存分配',scope=f"{len(v['plans'])} 张仓单",route=self.visit.saved_result,
+                                             order_refs=[(p['head']['oid'],p['head']['warehouse']) for p in v['plans']],
                                              resources=('allocation-commit',),outcome=self.allocation_outcome)
+            self.show_meter(item)
         else:
             w.failed.connect(lambda s:warn(self,RuntimeError(s)))
             w.start()
@@ -749,6 +760,8 @@ class GenerationDialog(QDialog):
 
     def generation_done(self,r):
         plans=self.plan['payload']['plans'] if self.plan else []
+        if strip:=getattr(self.host,'work_strip',None):
+            strip.allocation_result(r,plans)
         committed=[p for p in plans if p['gid'] in r['generated'] or p['head']['number'] in r['zero']]
         if any(p.get('previous_payment') and not p['previous_payment'].get('redo') for p in committed):
             r['recheck_payment'] = True
@@ -816,6 +829,7 @@ class GenerationDialog(QDialog):
             self.on_receipt(receipt)
 
     def worker_finished(self):
+        self.close_button.setText('关闭')
         w=self.worker;self.worker=None;w.deleteLater();self.committing=False;self.stop_btn.setEnabled(False)
         for b in (self.preview_btn,self.update_btn,self.default_btn,self.order_mode,self.restore_order_btn,self.correction,self.order_list,self.auto_export,self.sync_btn,self.evidence_btn):b.setEnabled(True)
         self.apply_mode();self.bar.hide();self.completed_selection()
@@ -855,7 +869,13 @@ class GenerationDialog(QDialog):
         if getattr(self,'parallel_workflow',False) and self.stock_busy():
             self.hide()
             return
-        if self.worker or self.export_worker:self.close_pending=True;self.stop();return
+        if self.stock_busy():
+            if self.host.closing:
+                self.close_pending=True
+                self.stop()
+            else:
+                self.status.setText('正在前台办理，请保持窗口打开。需要停止时请点“停止剩余任务”，已保存结果保留。')
+            return
         self._completed=True
         super().reject()
     def closeEvent(self,event):

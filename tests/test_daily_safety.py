@@ -193,6 +193,8 @@ class AllocationScope(unittest.TestCase):
 
     def test_old_closed_preview_cannot_reopen_a_new_dialog_with_same_key(self):
         d, task = self.open()
+        token=d.plan['payload']['runid']
+        digest=d.plan['digest']
         d.reject()
         self.f.app.processEvents()
         self.assertEqual(task.state, 'CANCELLED')
@@ -201,7 +203,18 @@ class AllocationScope(unittest.TestCase):
             task.route()
             info.assert_called_once()
         self.assertIs(other_task.route(), other)
+        # The same unconfirmed scope restores its stock and ordering, not an old dialog.
+        self.assertIsNot(task,other_task)
+        self.assertTrue(other.plan['resumed'])
+        self.assertEqual((other.plan['payload']['runid'],other.plan['digest']),(token,digest))
+        self.assertIn('尚未确认',other.status.text())
+        self.assertEqual(self.f.saved,[])
+        self.assertEqual(self.f.requests,[self.wh])
+        other.preview_btn.click()
+        self.f.wait(lambda: not other.previewing)
         self.assertEqual(self.f.requests, [self.wh]*2)
+        self.assertNotEqual(other.plan['payload']['runid'],token)
+        self.assertEqual(self.f.saved,[])
 
     def test_new_allocation_in_another_window_rejects_stale_confirmation(self):
         d, task = self.open()
@@ -383,9 +396,17 @@ class ExceptionRecovery(unittest.TestCase):
         self.assertIn('不自动换号',self.action()['reason'])
         self.portal.orders[self.online]['internal']='6001'
         self.portal.qty, self.portal.total = '39','78'
-        self.assertIn('数量与原生成单不同',self.action()['reason'])
-        self.assertIsNone(self.f.base.read(self.online)['internal'])
-        self.assertFalse(waiting_review(self.path))
+        # V2.2 F19. Confirm the unchanged order identity and log the actual
+        # product change, without inferring real payment or repeating import.
+        changed=self.action()
+        self.assertTrue(changed['ok'] and changed['original_bound'])
+        self.assertEqual((changed['internal'],changed['payment']['state']),('6001','READY'))
+        with closing(wr.read_connection(self.path)) as db:
+            actual=lifecycle.current(db,self.f.base.head,lifecycle.JST_ORDER)['payload']
+            self.assertEqual(actual['differences'],[dict(sku='0001',actual=['39','2'],
+                                                       allocated=['40','2'],reasons=['减量'])])
+            self.assertIsNone(lifecycle.current(db,self.f.base.head,'payment'))
+        self.assertEqual(self.portal.calls.count(('import',self.online)),1)
         self.portal.qty, self.portal.total = '40','80'
         result = self.action()
         self.assertEqual((result['stage'],result['internal'],result['payment']['state']),('IMPORTED','6001','READY'))

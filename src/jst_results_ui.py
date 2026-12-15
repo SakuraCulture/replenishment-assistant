@@ -660,6 +660,10 @@ class ResultsPage(QWidget):
             blocked = [r for r in selected if r.get('replacement_blocker')]
             selected = [r for r in selected if not r.get('replacement_blocker')]
             if paid and (redo or not selected):
+                untouched=[r for r in rows if service.key(r['head']) in self.chosen and not r.get('paid_correction')]
+                if untouched:
+                    self.status.setText(f"本次只更正原款 {len(paid)} 张。其余 {len(untouched)} 张保留勾选，"
+                                        f"如 {untouched[0]['head']['number']}。待分配请用“准备新分配批次”。")
                 self.open_existing(True,selection=paid)
                 return
             if blocked and not selected:

@@ -209,11 +209,21 @@ class Review(QDialog):
         if hasattr(self,'view_scope'):self.view_scope.setText(f'当前查看 {self.model.rowCount()} / {len(self.all_rows)} 行；确认保存范围仍为本批全部 {self.review_count} 份。切换查看不缩小保存范围。')
 
 def commit(parent,host,plan):
+    stages={p['stage'] for p in plan.get('plans',())}
+    title={frozenset(['return']):'保存门店回传',frozenset(['operations']):'保存运营签发',
+           frozenset(['payment']):'保存实际付款'}.get(frozenset(stages),'保存完整单据')
+    title+=f" · {len(plan.get('plans',()))} 张"
     if getattr(parent,'parallel_workflow',False):
         if plan.get('plans') and all(p['stage'] == 'payment' for p in plan['plans']):
             plan = dict(plan, continue_purchase=True)
-        return run(parent,service.commit,(host.work_repository.path,plan),'保存完整单据')
-    task=Task(parent,service.commit,(host.work_repository.path,plan),'保存完整单据')
+        def saved(result):
+            what=('请继续运营签发' if stages=={'return'} else '请继续库存分配' if stages=={'operations'}
+                  else '请在原批查看结果')
+            return 'COMPLETE',f'已核实保存 {len(result)} 张 · '+what
+        return run(parent,service.commit,(host.work_repository.path,plan),title,outcome=saved)
+    from work_feedback_ui import checking
+    checking(host,title+' · 正在核对仓单及版本')
+    task=Task(parent,service.commit,(host.work_repository.path,plan),title)
     def boundary(message):
         if message==service.COMMIT_BOUNDARY:task.cancellable=False;task.cancel_btn.setEnabled(False);task.cancel_btn.setText('正在提交，暂不能取消')
     task.worker.status.connect(boundary); previous=getattr(host,'_large_io_dialog',None);host._large_io_dialog=task

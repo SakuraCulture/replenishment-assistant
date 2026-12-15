@@ -153,19 +153,23 @@ def _record(path,items,files,restored,cancel,progress):
 
 
 def prepare(path,paths,heads=None,progress=lambda _:None,cancel=None,*,retained=None,restored=None):
+    from work_progress import report
     files,lines=finance_files.read(paths,progress,cancel,retained=retained)
     with closing(wr.read_connection(path)) as db:
         db.execute('BEGIN')
         items=matching.classify(db,lines,heads,cancel)
+        report('done',current=0,total=len(items),label='已核对',rows=len(lines),unit='项')
         for n,item in enumerate(items,1):
             checkpoint(cancel)
             if not item.get('online') or item.get('outside'):
+                report('done',current=n,total=len(items),label='已核对',unit='项')
                 continue
             progress(f"按原单核实财务凭据 {n}/{len(items)} · {item['head']['number']}")
             try:
                 _prepare(db,item)
             except (ValueError,ArithmeticError) as exc:
                 _mark(item,str(exc))
+            report('done',current=n,total=len(items),label='已核对',unit='项')
     _impact(path,items,cancel)
     _record(path,items,files,restored,cancel,progress)
     targets={(r['head']['oid'],r['head']['warehouse']) for r in items if r.get('head')}
@@ -318,6 +322,7 @@ def commit(path,items,approval,progress=lambda _:None,cancel=None):
     Unknown outcomes are never replayed. Only recover committed receipts.
     """
     pairs=list(zip(items,approval['entries'],strict=True))
+    from work_progress import report
     saved=[]
     blocked=[]
     original=[]
@@ -330,6 +335,11 @@ def commit(path,items,approval,progress=lambda _:None,cancel=None):
                 original.append(receipt)
             else:
                 ready.append((item,entry))
+
+    def update_scope():
+        done=len(original)+len(saved)
+        report('done',current=done,total=len(pairs),label='已核实保存实付',
+               text=f'已核实保存实付 {done}/{len(pairs)} 张 · 待核 {len(blocked)} 张 · 剩余 {len(pairs)-done-len(blocked)} 张')
 
     def write(rows):
         checkpoint(cancel)
@@ -345,6 +355,7 @@ def commit(path,items,approval,progress=lambda _:None,cancel=None):
                 observed=[lookup(db,entry) for _,entry in rows]
             if all(observed):
                 original.extend(observed)
+                update_scope()
                 return
             if any(observed) or not isinstance(exc,ValueError):
                 raise
@@ -357,7 +368,10 @@ def commit(path,items,approval,progress=lambda _:None,cancel=None):
             write(rows[pivot:])
         else:
             saved.extend(batch)
+            update_scope()
 
+    update_scope()
     if ready:
         write(ready)
+    update_scope()
     return dict(saved=saved,recovered=original,blocked=blocked)

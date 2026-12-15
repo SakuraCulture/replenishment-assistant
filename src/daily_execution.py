@@ -127,6 +127,8 @@ class RunPage:
                 h.states.get(code, {}).get('state') != '已完成' or code not in h.results for code in codes):
             h.status.setText('本轮范围或资料已变化，请查看已完成结果。')
             return
+        from work_feedback_ui import checking
+        checking(h,f'日常补货 · 正在核对 {len(codes)} 家门店的签发依据')
         h.navigate(3)
         open_review(h, codes)
 

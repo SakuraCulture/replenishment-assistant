@@ -74,6 +74,8 @@ class Walk:
             checks=[],passed=False)
         from fulfillment_smoke_support import instrument
         instrument(self)
+        from progress_smoke import Evidence
+        self.paint_trace=Evidence(self)
         self.modal_error = None
         self.last_modal = None
         self.selection = []
@@ -101,7 +103,11 @@ class Walk:
 
     def shot(self, widget, name):
         path = self.images/f'{len(self.shots)+1:02d}-{name}.png'
-        require(widget.grab().save(str(path)),path)
+        self.paint_trace.screen_capture=True
+        try:
+            require(widget.grab().save(str(path)),path)
+        finally:
+            self.paint_trace.screen_capture=False
         self.shots.append(dict(file=str(path.relative_to(self.root)),at=stamp(),click=len(self.ledger)))
         return self.shots[-1]['file']
 
@@ -138,6 +144,7 @@ class Walk:
         def acted(*_):
             row['trigger'] = True
         control.clicked.connect(acted)
+        self.paint_trace.begin(control,row)
         begin = time.perf_counter()
         try:
             QTest.mouseClick(control,Qt.MouseButton.LeftButton,pos=point)
@@ -153,6 +160,7 @@ class Walk:
         self.pump(35)
 
     def watch(self):
+        self.paint_trace.sample()
         from signing_review_ui import SigningReview
         from lifecycle_ui import Review
         now = time.perf_counter()
@@ -177,6 +185,12 @@ class Walk:
             if isinstance(dialog,QMessageBox):
                 self.last_modal = dialog
                 self.shot(dialog,'待处理')
+                if self.scenario in ('ux-long','ux-short') and dialog.windowTitle()=='有作业尚未结束':
+                    self.mark('退出前提示仍在工作，默认保持运行',
+                              dialog.defaultButton().text()=='保持运行' and '已发送的只查原编号' in dialog.informativeText(),
+                              warning=dialog.text(),explanation=dialog.informativeText())
+                    self.close_warning_seen=True
+                    return self.press(visible(dialog,'保持运行'))
                 if self.scenario=='alloc-unknown' and dialog.windowTitle()=='请核对待核商品':
                     self.result['unknown_warning']=dialog.text()
                     return self.press(dialog.button(QMessageBox.Ok))
@@ -691,6 +705,9 @@ class Walk:
         else:
             self.mark('重启后已提交的实付仍存在',self.stage_count('payment')==self.n)
         self.authorize(first)
+        if self.scenario in ('ux-long','ux-short','ux-drift'):
+            from progress_smoke import long_wait
+            long_wait(self)
         if self.scenario=='slow-ax':
             from fulfillment_smoke_support import verify_wait
             verify_wait(self)
@@ -737,6 +754,7 @@ class Walk:
         finally:
             self.ax.proceed.set()
             self.timer.stop()
+            self.paint_trace.end()
             self.result['finished'] = stamp()
             try:
                 self.result['status'] = self.status()

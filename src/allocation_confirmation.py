@@ -92,7 +92,7 @@ def retry_later(db,bid,runid,message):
     at=now+DELAY_SECONDS[ordinal]
     proof.update(deadline=deadline,retry=ordinal,retry_at=at,reason=message)
     write_header(db,header)
-    return at
+    return at,ordinal+1
 
 
 def record_remaining(db,v,receipt):

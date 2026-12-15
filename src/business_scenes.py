@@ -211,6 +211,8 @@ class SigningFooter(QWidget):
         paths, _ = QFileDialog.getOpenFileNames(self.host, '选择本轮门店回传文件', '', 'Excel (*.xlsx)')
         if not paths:
             return
+        from work_feedback_ui import checking
+        checking(self.host,f'门店回传 · 正在识别 {len(paths)} 份文件 · 原范围 {len(heads)} 张仓单')
         if self._scope != scope or self.current_heads() != heads:
             self.host.status.setText('选择文件期间，可办理的签发批次或仓单已变化。未导入，请核对本轮回传范围。')
             return

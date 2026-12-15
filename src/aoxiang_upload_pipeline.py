@@ -183,6 +183,8 @@ def run_upload(runner, job):
 
     def status(item):
         record = client.request('purchase.status', purchase_id=item['package']['id'])
+        from work_progress import report
+        report('query')
         return record, remember(item, record)
 
     def wait_for_action(item):

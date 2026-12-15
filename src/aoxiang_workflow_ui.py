@@ -38,6 +38,7 @@ def database_busy(exc):
 
 class QueueWorker(QThread):
     progress = Signal(str)
+    activity = Signal(object)
     def __init__(self, manager, job, token):
         super().__init__(manager)
         self.manager, self.job, self.token = manager, job, token
@@ -52,13 +53,15 @@ class QueueWorker(QThread):
             client = m.session.lease()
             client.start()
             runner=Runner(m.store, client, component_root(), m.host.work_repository.path, cancel=self.token, progress=self.progress.emit)
-            self.outcome = runner.run(self.job['id'])
+            from work_progress import listening
+            with listening(self.activity.emit):
+                self.outcome = runner.run(self.job['id'])
         except Exception as exc:
             resume = isinstance(exc,Cancelled) and not m.explicit_stop and (m.gate.yielding or
                      m.close_requested and self.job.get('daily_preview') and self.job['kind']=='prepare')
             state = 'YIELDED' if resume else 'PAUSED'
             try:
-                m.store.update(self.job['id'], execution_token=getattr(runner,'execution_token',None), state=state,
+                self.outcome = m.store.update(self.job['id'], execution_token=getattr(runner,'execution_token',None), state=state,
                                stop_requested=bool(m.explicit_stop),message=str(exc))
             except Exception as failed:
                 self.progress.emit('队列状态保存失败，请保留原记录：' + str(failed))
@@ -201,6 +204,11 @@ class Manager(QObject):
             self.token = token
             self.worker = QueueWorker(self, job, token)
             self.worker.progress.connect(self.status)
+            if strip:=getattr(self.host,'work_strip',None):
+                try:
+                    strip.watch_ax(self,self.worker,job)
+                except Exception:
+                    logging.exception('进度栏无法显示该任务，仍可查看原批次作业')
             self.worker.finished.connect(self.finished)
             self.status(KINDS[job['kind']] + ' · 正在开始本批作业')
             self.worker.start()
@@ -255,6 +263,11 @@ class Manager(QObject):
         if previous.job['kind'] in ('upload', 'receipt'):
             self.purchase_links_changed.emit()
         outcome = previous.outcome or {}
+        if strip:=getattr(self.host,'work_strip',None):
+            try:
+                strip.finish_ax(previous.job['id'],outcome)
+            except Exception:
+                logging.exception('进度栏未能同步结果，请查看原批次')
         previous.deleteLater()
         continuing = outcome.get('state') == 'QUEUED'
         if previous.job.get('daily_preview') and not continuing and not self.host.closing:
@@ -472,6 +485,8 @@ class QueueDialog(QDialog):
         commands.addWidget(self.upload_btn)
         close_btn = QPushButton('收起')
         close_btn.setToolTip('收起窗口后，已排队作业仍会继续。')
+        close_btn.setShortcut('Alt+H')
+        close_btn.setAccessibleName('收起 Alt+H，保持补货助手运行')
         close_btn.clicked.connect(self.accept)
         commands.addWidget(close_btn)
         v.addLayout(commands)
@@ -669,7 +684,7 @@ class QueueDialog(QDialog):
             old_authorized = self.authorized_keys
             self.authorized_keys = self.manager.store.authorized_keys(selected) if job and job['kind'] == 'prepare' else set()
             active = bool(self.manager.worker and self.manager.worker.job['id'] == selected)
-            self.note.setText(business_note(self.manager.message))
+            self.note.setText(business_note(self.manager.message) if active or not job else business_note(job.get('message') or ''))
             self.stop_btn.setEnabled(active)
             self.stop_btn.setVisible(active)
             self.retry_btn.setText('继续核对未完成采购' if job and job['kind']=='upload' else '重跑全部失败项')
@@ -718,13 +733,25 @@ class QueueDialog(QDialog):
                 self.note.setText(self.WAITING_NOTE)
             done = sum(i['state'] in DONE_ITEM for i in job['items'])
             self.bar.setRange(0, len(job['items']))
+            from work_feedback import ax_facts
+            facts=ax_facts(job)
             if job['kind']=='upload':
                 phases = upload_totals(job)[0]
                 self.bar.setValue(phases['已关联采购'])
                 self.bar.setFormat(f'已关联采购 {phases["已关联采购"]} / {len(job["items"])} 单 · 需人工 {phases["需要人工处理"]} 单')
             else:
-                self.bar.setValue(done)
-                self.bar.setFormat(f'已检查 {done} / {len(job["items"])} 单 · 就绪/成功 {counts(job)["success"]} 单')
+                self.bar.setValue(facts['done'])
+                self.bar.setFormat(f'{facts["label"]} {facts["done"]} / {facts["total"]} 张 · 已检查 {done} 张 · 待处理 {facts["manual"]} 张')
+            strip=getattr(getattr(self.manager,'host',None),'work_strip',None)
+            meter=strip.entries.get(job['id']) if strip else None
+            if not self.pending_rebuild and getattr(self,'blocked_at',None)!=stamp:
+                if (active or job['state'] in ('QUEUED','YIELDED')):
+                    clock=meter.pulse.timing(time.monotonic(),alive=bool(active and self.manager.worker.isRunning())) if meter else '等待开始'
+                    self.note.setText(clock+' · 可切页或收起，保持补货助手运行。'+self.note.text())
+                elif facts['manual'] and job.get('daily_preview') and job['kind']=='prepare':
+                    self.note.setText('实付已保存，采购预览待恢复。请核对未完成项，无需重新确认付款。')
+                elif job['state'] not in ('CANCELLED','PAUSED') and job['kind']=='receipt':
+                    self.note.setText(facts['next'])
             if preview and self.authorized_keys:
                 ready=sum(bool(self.is_upload_ready(i)) for i in job['items'])
                 claimed=sum(i['key'] in self.authorized_keys for i in job['items'])
@@ -1479,6 +1506,8 @@ def queue_preview_after_payment(host, heads):
     except ValueError as exc:
         manager.check_handoffs = True
         center.notice('实际付款已保存，采购预览准备未完成，无需重新确认付款。', str(exc))
+        if strip:=getattr(host,'work_strip',None):
+            strip.paid_failure(identity,len(heads),str(exc),route,retry)
         return
     for old in center.items:
         if old.key == identity and not old.worker:
