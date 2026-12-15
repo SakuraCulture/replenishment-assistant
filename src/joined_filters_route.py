@@ -39,6 +39,8 @@ def journey(run):
                 run.check('P13 原分配两仓',2,view.model.rowCount())
                 apply(view.joined_detail.active,'line6','gt','25')
                 run.check('P13 仅剩山东减量28',[1,'山东仓'],[view.model.rowCount(),view.model.rows[view.model.indices[0]][0]])
+                run.check('P13 明细按实际可见计数，分配保持整批',True,
+                          '当前查看 1 / 2 行' in view.detail_note.text() and '筛选不改变分配和导出范围' in view.detail_note.text())
                 run.check('P13 分配内容与优先顺序完整',True,before==repr(widget.plan['payload']['plans']))
                 run.shot('筛选-库存分配',widget)
                 click(find(widget,'← 返回门店汇总',text=True))

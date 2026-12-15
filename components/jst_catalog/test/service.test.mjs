@@ -178,6 +178,25 @@ test('allocation preview holds unknown receipt while the other warehouse can exp
   assert.deepEqual(counts.recovers,[]);
 });
 
+test('allocation retries only a confirmed unsent item in the original batch',async t=>{
+  const {service:s,counts}=await archiveFixture(t),[sd]=warehouses;
+  const query=s.driver.query;let tries=0;
+  s.driver.query=async(p,a)=>{if(++tries===1)throw new CatalogError('HOST_TIMEOUT','test');return query(p,a);};
+  const batch=await finish(s,(await s.command(allocation('host_retry',sd))).batch_id);
+  const id=batch.items[0].id;
+  const cmd={action:'sync.retry_unsubmitted',allocation_preview:true,batch_id:batch.id,item_ids:[id]};
+  assert.equal(batch.items[0].stage,'QUEUED');assert.equal(counts.exports.length,0);
+  await s.patch(batch.id,id,{stage:'SUBMISSION_UNKNOWN'});
+  await assert.rejects(s.command(cmd),{code:'SUBMISSION_UNKNOWN'});
+  await s.patch(batch.id,id,{stage:'QUEUED',native:{stage:'INTENT_RECORDED'}});
+  await assert.rejects(s.command(cmd),{code:'SUBMISSION_UNKNOWN'});
+  assert.equal(counts.exports.length,0);
+  await s.patch(batch.id,id,{native:null});
+  const reply=await s.command(cmd);assert.equal(reply.batch_id,batch.id);
+  assert.equal((await finish(s,batch.id)).state,'FILES_READY');
+  await assert.rejects(s.command(cmd),{code:'SUBMISSION_UNKNOWN'});
+  assert.equal(tries,2);assert.deepEqual(counts.exports,[sd]);
+});
 test('allocation uses the original job and only reopens the affected warehouse',async t=>{
   const {service:s,counts}=await archiveFixture(t),[sd,hb]=warehouses;
   const reset=[],query=s.driver.query;let tries=0;

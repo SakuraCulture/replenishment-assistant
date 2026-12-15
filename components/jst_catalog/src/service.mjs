@@ -254,7 +254,8 @@ export class CatalogService {
     if(c.action==='sync.retry_unsubmitted'&&ids.some(id=>{
       const item=b.items.find(i=>i.id===id),n=item.native;
       return item.adoption||item.receipt||n?.nativeTaskRef||n?.submissions>0||
-        ['SUBMITTING','SUBMISSION_UNKNOWN','ACCEPTED'].includes(n?.stage);
+        !['QUEUED','INTENT_RECORDED'].includes(item.stage)||
+        (n&&(n.stage!=='INTENT_RECORDED'||n.submissions!==0));
     }))throw new CatalogError('SUBMISSION_UNKNOWN','该项可能已经提交，只能核对原任务');
     if(c.allocation_preview&&(b.purpose!=='default_catalog'||ids.length!==1))
       throw new CatalogError('REPORT_SCOPE','库存分配预览只可继续原仓的库存任务');

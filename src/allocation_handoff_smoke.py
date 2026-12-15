@@ -197,6 +197,20 @@ def exercise(ui):
     assert all([tuple(Decimal(r[k]) for k in ('demand','quantity')) for r in rows if r['warehouse']==wh]
                == [(8,8),(6,2)] for wh in whs),rows
     assert all(sum(c['submissions'] for c in calls if c['warehouse']==wh)==1 for wh in whs)
+    if ui.case=='dual_takeover':
+        from joined_filters_cases import select_cell
+        from joined_filters_smoke import apply
+        from joined_fields import column_key
+        detail=view.review
+        select_cell(detail.store_table,detail.store_model.index(1,0))
+        ui.tick(150)
+        assert detail.current['store']=='U' and '当前查看 2 / 2 行' in detail.detail_note.text()
+        apply(detail.joined_detail.active,column_key('仓'),'in','山东仓')
+        assert detail.model.rowCount()==1 and '当前查看 1 / 2 行' in detail.detail_note.text()
+        assert detail.model.rows[detail.model.indices[0]][0]=='山东仓'
+        assert '4 张' in view.scope_hint.text() and len(view.plan['payload']['plans'])==4
+        ui.log('局部查货保持整批确认',scope=view.scope_hint.text(),caption=detail.detail_note.text())
+        ui.shot('04b-门店明细只看山东确认仍为四张',view)
     if ui.case=='dual_strategy':
         from strategy_management import Management
         from scheduled_snapshots import Results

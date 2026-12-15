@@ -45,12 +45,13 @@ class AllocationReview(QWidget):
         filters=QHBoxLayout();self.warehouse=QComboBox();self.kind=QComboBox();self.kind.addItems(['全部商品','有减量','完全未安排','已安排','资料待核'])
         self.search=QLineEdit();self.search.setPlaceholderText('商品编码 / 名称 / 原因 / 补货单号');self.search.setClearButtonEnabled(True)
         filters.addWidget(self.warehouse);filters.addWidget(self.kind);filters.addWidget(self.search,1);dv.addLayout(filters)
-        self.detail_note=label('','muted');dv.addWidget(self.detail_note)
+        self.detail_note=label('','muted');self.detail_note.setWordWrap(True);dv.addWidget(self.detail_note)
         self.table,self.model=grid(self,['仓','补货单号','商品编码','商品名称','确认需求量','分配量','减少量','单价','需求金额','分配金额','减少金额','原因','箱规','资料可用','分配前余额','分配后余额','箱规增配量','箱规增配金额'])
         for i,w in enumerate((75,215,135,200,75,75,75,80,100,100,100,160,65,80,95,95,95,115)):self.table.setColumnWidth(i,w)
         self.joined_detail=business_grid('orders.allocation.lines',detail,dv,self.table,'查商品 · 确认仍按整批',
                                          mapping={i:Field('line'+str(i),self.model.headers[i],'number')
                                                   for i in (4,5,6,12,13,14,15,16)})
+        self.model.modelReset.connect(self.update_detail_note)
         dv.addWidget(self.table,1);self.pages.addWidget(detail)
         self.pages.currentChanged.connect(self.overview_visible)
         self.warehouse.currentIndexChanged.connect(self.filter);self.kind.currentIndexChanged.connect(self.filter);self.search.textChanged.connect(self.filter)
@@ -108,4 +109,10 @@ class AllocationReview(QWidget):
             extra=max(amount-needed,0) if needed is not None and amount is not None else None
             fmt=lambda n:'待核' if n is None else review.money(n)
             rows.append([h['warehouse'],h['number'],r['sku'],r.get('name'),r.get('demand'),r.get('quantity') if q is not None else '待核',str(reduced) if reduced is not None else '待核',r.get('price') if price is not None else '待核',fmt(needed),fmt(amount),fmt(cut),r.get('reason'),r.get('step'),r.get('stock'),r.get('before'),r.get('after'),str(increased) if increased is not None else '待核',fmt(extra)])
-        self.model.replace(rows);self.detail_note.setText(f'当前筛选 {len(rows)} 行；上方金额为本店全部仓单合计，筛选不改变分配和导出。')
+        self.model.replace(rows)
+
+    def update_detail_note(self):
+        # Both the original controls and the combined filter reset this model.
+        self.detail_note.setText(
+            f'当前查看 {self.model.rowCount():,} / {len(self.entries):,} 行 · '
+            '上方金额按本店全部仓单合计，筛选不改变分配和导出范围。')
