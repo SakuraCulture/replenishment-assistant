@@ -215,7 +215,7 @@ def iter_cuts(repo,options,dimensions,*,cancel=None):
             checkpoint(cancel);yield rate(row)
 
 
-def filter_values(repo,options,dimension,*,search='',offset=0,limit=200,cancel=None):
+def filter_values(repo,options,dimension,*,search='',search_mode='phrase',offset=0,limit=200,cancel=None):
     """Bounded suggestions, constrained by other dimensions; selected values live in the UI."""
     dimension_keys([dimension]);options=validate(options)
     options['filters'].pop(dimension,None)
@@ -223,13 +223,13 @@ def filter_values(repo,options,dimension,*,search='',offset=0,limit=200,cancel=N
     if not isinstance(search,str) or len(search)>200:raise ValueError('筛选搜索最多200字')
     condition='1=1'
     if search.strip():
-        term='%'+search.strip().replace('\\','\\\\').replace('%','\\%').replace('_','\\_')+'%'
+        from joined_stockout import keyword_sql
         label=("CASE source WHEN 'center' THEN '中心仓' WHEN 'local' THEN '地采' ELSE '归属待核' END" if dimension=='source' else
                "CASE mandatory WHEN 1 THEN '必采' WHEN 0 THEN '非必采' ELSE '属性待核' END" if dimension=='mandatory' else
                f"coalesce(CAST({dimension} AS TEXT),'待核')")
-        condition=label+" LIKE ? ESCAPE '\\'";terms.append(term)
-        if dimension in ('store','sku'):
-            condition+=f" OR {dimension}_name LIKE ? ESCAPE '\\'";terms.append(term)
+        columns=[label]
+        if dimension in ('store','sku'):columns.append(dimension+'_name')
+        condition,terms=keyword_sql(columns,search,search_mode)
     offset=max(0,offset)
     with repo.connect() as db:
         sql,args=cut_statement(options,[dimension],db)

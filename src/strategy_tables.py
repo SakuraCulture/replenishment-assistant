@@ -473,7 +473,24 @@ class Confirmation(QDialog):
         tabs.widget(0).show_rows(('门店','商品','商品编码','操作','原指定区间','新指定区间','原有效区间','新有效区间','生效日',
             '截止日','经营原因','重叠数','原记录','保存后生效规则','源行'),range(len(changes)),diff)
 
+        from joined_filter_ui import Surfaces
+        from joined_fields import columns
+        snapshots={}
+        self.joined=Surfaces(self,v,'strategy.confirm',lambda:locate(self.find.text()))
+        self.joined.at=v.indexOf(tabs)
         def locate(text):
+            i=tabs.currentIndex()
+            table=tabs.widget(i)
+            if i not in snapshots:
+                model=table.rows
+                snapshots[i]=tuple(model.headers),tuple(model.identities),model.access
+            headers,keys,values=snapshots[i]
+            bar=self.joined.show(str(i),columns(headers),table,'仅查核对明细 · 不改变本次正式保存范围')
+            if i==0 and text.strip():keys=searched(text)
+            result=bar.match_cells(keys,values,lambda key:key)
+            table.show_rows(headers,result,values)
+            if table.last>=0:table.order(table.last,table.desc)
+        def searched(text):
             words=text.strip().casefold().split()
             keys=[]
             for i,change in enumerate(changes):
@@ -481,8 +498,7 @@ class Confirmation(QDialog):
                 name=' '.join((title(parent.owner.stores,x['store']),x['store'],x['product'],x['sku'])).casefold()
                 if all(w in name for w in words):
                     keys.append(i)
-            grid=tabs.widget(0)
-            grid.show_rows(grid.rows.headers,keys,diff)
+            return keys
         self.find.textChanged.connect(locate)
         tabs.currentChanged.connect(lambda i:self.find.setVisible(i==0))
 
@@ -508,7 +524,9 @@ class Confirmation(QDialog):
                 tabs.widget(i).show_rows(('门店','商品','待核原因','测算说明'),rows,
                     lambda k:(title(parent.owner.stores,k[0]),product(parent.catalog,k[1]),rows[k]['pending'],
                               review['model_errors'].get(k[0],'待核项不计入已知金额')))
+            locate(self.find.text())
         tabs.currentChanged.connect(tab)
+        tab(0)
         self.save=button('确认保存策略',self.accept,True)
         v.addLayout(row(label('仅修改商品经营策略，已锁定的补货作业不变，不生成订单。'),None,
                         button('返回修改',self.reject),self.save))

@@ -34,8 +34,14 @@ class OrderTests(TestCase):
             path=Path(root)
             work,repo=seed(path,5)
             tree=Group((Rule('warehouse','in',('河北仓',)),Rule('item_sku','in',('0001',))),scope='item')
-            data=daily_batch.read(work.path,path/'index.sqlite3',self.request(tree))
+            import pickle
+            events=[]
+            def receive(p):
+                events.append(pickle.loads(pickle.dumps(p)))
+            data=daily_batch.read(work.path,path/'index.sqlite3',self.request(tree),progress=receive)
             self.assertEqual(data['count'],4)
+            self.assertTrue(all(isinstance(m,dict) and 0<=m['done']<=m['total'] for m in events))
+            self.assertEqual(events[-1],dict(text='查原签发明细',done=4,total=4))
             tree=Group((Rule('item_sku','in',('1',)),))
             data=daily_batch.read(work.path,path/'index.sqlite3',self.request(tree))
             self.assertFalse(data['records'])

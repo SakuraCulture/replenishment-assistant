@@ -656,6 +656,7 @@ class FinalListDialog(AsyncDialog):
             self.status('')
 
     def filter(self, *_):
+        self._edit_filter_pending = False
         self.timer.stop()
         self.proxy.needle = tuple(self.search.text().lower().split())
         self.proxy.store, self.proxy.warehouse = self.stores.currentData(), self.warehouses.currentData()
@@ -675,11 +676,20 @@ class FinalListDialog(AsyncDialog):
             from joined_daily import evaluate
             evaluate(self)
             self.proxy.invalidate()
+            index = self.proxy.mapFromSource(current)
+            moved = current.isValid() and not index.isValid() and bool(self.joined.plan)
             if self.display is not self.proxy:
-                index = self.proxy.mapFromSource(current)
-                self.display.show_page(index.row()//self.display.size if index.isValid() else 0)
-                shown = self.display.mapFromSource(index) if index.isValid() else self.display.index(0, NAME)
-                self.table.setCurrentIndex(shown)
+                # Preserve the page for an edited SKU leaving the view. A new
+                # query with no matching current row starts on its first page.
+                fallback = self.display.page if moved and getattr(self, '_edit_filter_pending', False) else 0
+                self.display.show_page(index.row()//self.display.size if index.isValid() else fallback)
+                if not moved:
+                    shown = self.display.mapFromSource(index) if index.isValid() else self.display.index(0, NAME)
+                    self.table.setCurrentIndex(shown)
+            self._edit_filter_pending = False
+            if moved:
+                self.table.setCurrentIndex(QModelIndex())
+                self.joined.note('原定位商品已移出筛选范围 · '+str(self.model.key(current.row())[1]))
             self.visible_keys = None
             self.proxy_dirty = False
             self.refresh_detail()
@@ -744,11 +754,16 @@ class FinalListDialog(AsyncDialog):
         text = ' 且 '.join(filter(None, parts))
         self.business_summary.setText(text)
         self.business_summary.setToolTip(text)
-        self.condition_button.setText(f'筛选条件（{len(business_filters.conditions(self.business_spec))}）')
+        total=(len(business_filters.conditions(self.business_spec))+self.joined.rule_count()
+               +sum(c.currentIndex()>0 for c in self.facets.fields.values())
+               +int(bool(self.search.text().strip()))+int(self.proxy.mode!='全部'))
+        self.condition_button.setText(f'筛选条件（{total}）')
+        self.condition_button.setToolTip(text+(' · '+self.joined.plan.describe() if self.joined.plan else ''))
 
     def filter_menu(self):
         menu = self.condition_menu
         menu.clear()
+        self.joined.add_to_menu(menu)
         for kind, key, caption in business_filters.conditions(self.business_spec):
             menu.addAction('移除 ' + caption, lambda checked=False, k=kind, v=key: self.remove_condition(k, v))
         for combo in self.facets.fields.values():
@@ -790,6 +805,23 @@ class FinalListDialog(AsyncDialog):
         save_layout(self)
 
     def load_filter(self, saved):
+        try:
+            if self.joined.session.draft is not None:
+                raise ValueError('请先处理当前筛选草稿')
+            if not isinstance(saved,dict) or set(saved)-{'business','quick','query','mode','facets'}:
+                raise ValueError('视图字段不再可用')
+            spec=saved.get('business',{})
+            if not isinstance(spec,dict) or set(spec)-{'categories','profiles','numbers','groups','high_value_threshold',*business_filters.STATES}:
+                raise ValueError('高级条件已失效')
+            business_filters.validate(spec)
+            if saved.get('quick',self.start_group) not in self.quick_items or self.scope.findText(saved.get('mode','全部'))<0:
+                raise ValueError('原有分组或范围已失效')
+            for key,value in saved.get('facets',{}).items():
+                if key not in self.facets.fields or self.facets.fields[key].findText(value)<0:
+                    raise ValueError('原选项已失效 '+str(value))
+        except (KeyError,TypeError,ValueError,AttributeError) as exc:
+            self.joined.note('视图未应用，原条件保留 · '+str(exc))
+            return
         if self.joined.plan: self.joined.clear()
         with ExitStack() as locks:
             for widget in (self.quick_list, self.search, self.scope, self.facets):
@@ -890,6 +922,7 @@ class FinalListDialog(AsyncDialog):
             self.model.changed_keys.update(key for key in old_risks if key in self.model.positions)
             if old_risks:
                 self.model.notify(RISK, RISK, (self.model.positions[key] for key in old_risks if key in self.model.positions))
+            self._edit_filter_pending = bool(self.joined.plan)
             numeric_conditions = self.proxy.business.get('numbers', {})
             self.proxy_dirty |= (
                 bool(self.joined.plan) or self.proxy.quick in LIVE_GROUPS or self.proxy.mode not in ('全部', '可调整', '资料待核', '不可安排', '已勾选')

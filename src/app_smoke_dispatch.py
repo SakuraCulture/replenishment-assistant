@@ -3,6 +3,7 @@ from importlib import import_module
 
 
 WINDOW_SMOKES = {
+    '--joined-filters-smoke': 'joined_filters_smoke',
     '--daily-continuity-smoke': 'daily_continuity_smoke',
     '--daily-validation-smoke': 'daily_validation_smoke',
     '--daily-flow-smoke': 'daily_flow_smoke',

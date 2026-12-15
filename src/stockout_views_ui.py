@@ -123,7 +123,9 @@ class FilterDialog(QDialog):
         body=QHBoxLayout();self.dimensions=QListWidget();body.addWidget(self.dimensions,1)
         for key in DIMENSIONS:item=QListWidgetItem(NAMES[key]);item.setData(Qt.ItemDataRole.UserRole,key);self.dimensions.addItem(item)
         right=QVBoxLayout();search=QHBoxLayout();self.search=QLineEdit();self.search.setMaxLength(200);self.search.setPlaceholderText('搜索编码或名称；回车查询')
-        search.addWidget(self.search);self.search_btn=button('搜索',self.restart);search.addWidget(self.search_btn);right.addLayout(search)
+        from joined_stockout_ui import search_mode
+        self.search_mode=search_mode()
+        search.addWidget(self.search,1);search.addWidget(self.search_mode);self.search_btn=button('搜索',self.restart);search.addWidget(self.search_btn);right.addLayout(search)
         self.selected_only=QCheckBox('只看本维度已勾选项（可逐项取消）');right.addWidget(self.selected_only)
         self.values=QListWidget();right.addWidget(self.values);self.note=QLabel('');self.note.setWordWrap(True);right.addWidget(self.note)
         pages=QHBoxLayout();self.prev=button('上一页',lambda:self.turn(-1));self.next=button('下一页',lambda:self.turn(1));pages.addWidget(self.prev);pages.addWidget(self.next)
@@ -148,15 +150,16 @@ class FilterDialog(QDialog):
         if not self.active:return
         self.token+=1;token=self.token;key=self.key();self.values.clear();self.next_offset=None;self.pending=False
         if self.selected_only.isChecked():
-            needle=self.search.text().strip().casefold();values=self.filters.get(key,[])
+            from joined_stockout import matches_text
+            needle=self.search.text().strip();values=self.filters.get(key,[])
             rows=[{key:v,**({key+'_name':self.names.get((key,v),'名称未提供')} if key in ('store','sku') else {})} for v in values]
-            rows=[r for r in rows if needle in self.row_text(key,r).casefold()]
+            rows=[r for r in rows if matches_text(self.row_text(key,r),needle,self.search_mode.currentData())]
             self.show_values({'dimension':key,'items':rows[self.offset:self.offset+200],'total':len(rows),'offset':self.offset,'next_offset':self.offset+200 if self.offset+200<len(rows) else None});return
         self.pending=True;self.note.setText('正在查询候选项…')
         options={**self.page.options(),'filters':deepcopy(self.filters)}
         def ready(value):
             if self.active and token==self.token:self.pending=False;self.show_values(value)
-        self.entry.start('filter_values',{'query':options,'dimension':key,'search':self.search.text(),'offset':self.offset},ready)
+        self.entry.start('filter_values',{'query':options,'dimension':key,'search':self.search.text(),'search_mode':self.search_mode.currentData(),'offset':self.offset},ready)
         self.controls()
 
     def row_text(self,key,row):

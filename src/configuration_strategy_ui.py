@@ -118,9 +118,11 @@ class StoreStrategies(QWidget):
         current_action = next(action for action in menu.actions() if action.text() == '编辑本次作业参数')
         menu.aboutToShow.connect(lambda: self.configure_current_action(current_action))
         self.board.toolbar.insertWidget(2, operations)
-        from joined_filter_ui import bind_cells
+        from joined_filter_ui import bind_cells,Field
+        self.original_rows=[]
         self.joined = bind_cells('config.store',self,layout,self.board.table,[c[1] for c in columns],
-                                self.filter,scope='保留全部勾选门店',compact=True)
+                                self.filter,scope='保留全部勾选门店',compact=True,rows=lambda:self.original_rows,
+                                mapping={10:Field('budget','默认预算','money','元')})
         layout.addWidget(self.board, 1)
         self.note = Brief('')
         self.note.setObjectName('muted')
@@ -186,7 +188,8 @@ class StoreStrategies(QWidget):
                     control.setCurrentRow(0)
                 else:
                     control.setCurrentIndex(0)
-        self.filter()
+        if self.joined.plan:self.joined.clear()
+        else:self.filter()
 
     def filter(self, *_):
         words = self.search.text().lower().split()
@@ -214,6 +217,7 @@ class StoreStrategies(QWidget):
                                 data.source(p), ui.get('secondary') or '无从仓', data.budget(ui),
                                 '开启' if config['exception'] else '关闭', *self.switch_labels(config),
                                 '已设置' if valid else '参数待核', kind)))
+        self.original_rows=[cells for _,cells in rows]
         rows = self.joined.match_cells(rows,lambda r:r[1],lambda r:r[0])
         self.board.replace(rows, self.records)
 

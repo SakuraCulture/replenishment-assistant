@@ -712,4 +712,6 @@ class Page(QWidget):
             widget = self.filters[key]
             shown = widget.itemText(widget.findData(value)) if isinstance(widget, QComboBox) and widget.findData(value) >= 0 else '是' if value is True else value
             filters.append((FILTER_LABELS[key], shown))
+        if self.joined.plan:
+            filters.append(('组合筛选',self.joined.plan.describe()))
         self._export('门店筛选名单.xlsx', list(self.visible), filters)

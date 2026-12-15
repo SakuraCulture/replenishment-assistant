@@ -236,8 +236,9 @@ def where(options, db=None):
     text=options.get('search','').strip()
     if text:
         if len(text)>200:raise ValueError('搜索内容过长')
-        escaped=text.replace('!','!!').replace('%','!%').replace('_','!_')
-        parts.append("(f.sku LIKE ? ESCAPE '!' OR f.name LIKE ? ESCAPE '!' OR f.supplier LIKE ? ESCAPE '!')");values.extend(['%'+escaped+'%']*3)
+        from joined_stockout import keyword_sql
+        sql,args=keyword_sql(('f.sku','f.name','f.supplier'),text,options.get('search_mode','phrase'))
+        parts.append(sql);values.extend(args)
     mode=options.get('mode','all')
     if mode=='included':parts.append('f.excluded=0')
     if mode=='excluded':parts.append('f.excluded=1')
@@ -311,10 +312,11 @@ def detail(repo,options,*,offset=0,cancel=None):
     return {'rows':rows[:200],'more':len(rows)>200,'offset':offset}
 
 
-def filter_values(repo,options,key,search=''):
+def filter_values(repo,options,key,search='',search_mode='phrase'):
+    from joined_stockout import matches_text
     dimensions([key]);local={**options,'filters':{k:v for k,v in options.get('filters',{}).items() if k!=key}}
     result=[]
     for row in iter_cuts(repo,local,[key]):
-        if search.casefold() in row[key].casefold():result.append(row[key])
+        if matches_text(row[key],search,search_mode):result.append(row[key])
         if len(result)>1000:break
     return {'values':result[:1000],'more':len(result)>1000}

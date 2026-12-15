@@ -1,7 +1,7 @@
 """Batch review backed by the original results, signing and merchandise tools."""
 from contextlib import closing
 
-from PySide6.QtCore import QObject, QSignalBlocker, Qt, Slot
+from PySide6.QtCore import QObject, QSignalBlocker, Qt, Slot, QEvent
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QComboBox, QHeaderView, QLabel, QLineEdit, QListWidget, QStyle,
@@ -179,6 +179,10 @@ class ReviewPage(QObject):
         self.kpis.values['较自动增减'].setToolTip(review_amounts.MANUAL_HELP)
         self.kpis.values['新品货值'].setToolTip(review_amounts.NEW_HELP)
         page.addWidget(self.kpis)
+        self.inline_metrics=Brief()
+        self.inline_metrics.hide()
+        page.addWidget(self.inline_metrics)
+        h.overview_page.installEventFilter(self)
         self.operating = Brief()
         page.addWidget(self.operating)
         h.signing_footer.hide()
@@ -197,13 +201,14 @@ class ReviewPage(QObject):
         self.search.setClearButtonEnabled(True)
         self.search.setPlaceholderText('搜索门店名称或编码')
         self.search.textChanged.connect(self.filter)
-        main.addWidget(self.search)
         self.sort = QComboBox()
         self.sort.addItems(('按风险排序', '按货值排序', '按补后覆盖排序', '按门店排序'))
         self.sort.currentIndexChanged.connect(lambda *_: h.refresh_tables())
         self.view = QComboBox()
         self.view.addItems([title for title,_ in VIEWS])
-        main.addLayout(row(self.sort, self.view, None))
+        lookup=row(self.search,self.sort,self.view)
+        lookup.setStretch(0,1)
+        main.addLayout(lookup)
         self.table.setColumnCount(CODE+1)
         for index, title in enumerate(('选', '审核状态', '签发记录', '补后覆盖（天）', '有拟签发量 / 当前缺货', '人工增减（元）',
                                        '已改商品', '门店编码'), CHECK):
@@ -462,6 +467,13 @@ class ReviewPage(QObject):
             return (priority,s)
         return sorted(keys, key=order)
 
+    def eventFilter(self,obj,event):
+        if event.type() in (QEvent.Type.Resize,QEvent.Type.Show):
+            compact=obj.height()<390
+            self.kpis.setVisible(not compact)
+            self.inline_metrics.setVisible(compact)
+        return False
+
     def refresh(self):
         h = self.h
         self.observe()
@@ -502,6 +514,8 @@ class ReviewPage(QObject):
                        ('待汇总' if unknown else show(values['manual_amount'])),
                        ('待汇总' if unknown else f"¥{values['manual_delta']:+,.2f}" if finished else '—'),
                        ('待汇总' if unknown else show(values['new_amount']))))))
+        self.inline_metrics.update_text('    '.join(k+' '+v.text() for k,v in self.kpis.values.items()))
+        self.inline_metrics.setToolTip('\n'.join(k+' '+v.text()+'  '+v.toolTip() for k,v in self.kpis.values.items()))
         complete_metrics = [d for code,r in results.items() if (d := self.projection(code,r)) is not None]
         demand = sum(d['demand'] for d in complete_metrics)
         coverage = sum(d['after'] for d in complete_metrics)/demand if demand else None

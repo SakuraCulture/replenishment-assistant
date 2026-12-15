@@ -109,3 +109,24 @@ def counts(repo,query,*,warehouse=False,cancel=None):
         rows=dict(db.execute(f'SELECT ({sql}) matched,sum({weight})'+source+' WHERE '+condition+' GROUP BY matched',
                              [*params,*args]))
     return dict(total=sum(rows.values()),hits=rows.get(1,0),pending=rows.get(None,0))
+
+
+def terms(text,mode):
+    if mode not in ('phrase','words','some'):raise FilterError('请重新选择关键词关系')
+    if not isinstance(text,str) or len(text)>200:raise FilterError('筛选搜索最多200字')
+    return tuple(dict.fromkeys(text.split())) if mode!='phrase' else (text.strip(),) if text.strip() else ()
+
+
+def keyword_sql(columns,text,mode):
+    """Both inputs for SQL expressions and joins are fixed by the report schema."""
+    sql='('+' OR '.join(c+" LIKE ? ESCAPE '!'" for c in columns)+')'
+    values=terms(text,mode)
+    join=' OR ' if mode=='some' else ' AND '
+    return ('('+join.join(sql for _ in values)+')' if values else '1=1',
+            ['%'+v.replace('!','!!').replace('%','!%').replace('_','!_')+'%' for v in values for _ in columns])
+
+
+def matches_text(value,text,mode):
+    items=terms(text,mode)
+    select=any if mode=='some' else all
+    return not items or select(t.casefold() in value.casefold() for t in items)

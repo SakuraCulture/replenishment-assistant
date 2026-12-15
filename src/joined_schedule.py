@@ -33,3 +33,60 @@ def predicate(plan,states,hits,pending):
         if ok is True: hits.append(r['id'])
         return ok is True
     return accept
+
+
+def collections(root,schedule,reports,claimed,plan,cancel=None):
+    # Worker receives repositories and plain values only.
+    from scheduled_replenishment import STATES as schedule_states
+    from stockout_schedule_queue import Queue
+    from stockout_hub_service import Journal
+    from runtime_support import Cancelled
+    from timed_exports import STATES
+    if not schedule.exists(): scheduled=[]
+    elif not plan: scheduled=schedule.list(limit=50)['items']
+    else:
+        # Reuse the repository's read transaction, never trigger a refresh.
+        scheduled=[]
+        def collect(record):
+            if cancel and cancel.is_set(): raise Cancelled()
+            scheduled.append(record)
+            return False
+        schedule.list(projection=collect)
+    journal={r['id']:r for r in Journal(root).recent(limit=None if plan else 100)}
+    status={'QUEUED':'已排队','CLAIMED':'执行中','PAUSED':'已暂停','PARTIAL':'部分完成',
+            'REVIEW':'待核','COMPLETE':'已完成','MISSED':'错过','ENDED':'已结束','RUNNING':'执行中','PREPARED':'待开始'}
+    rows=[]
+    for r in scheduled:
+        summary=str(sum(s['state']=='READY' for s in r['stores']))+'/'+str(len(r['stores']))+' 店 · '
+        planned=(r.get('planned_at') or r['day'])[:16].replace('T',' ')
+        detail=summary+'业务日 '+r['day']+' · '+r['message']
+        pending_retry=r['state']=='REVIEW' and r['schedule'].get('_dispatch',{}).get('retry') and not r.get('dispatch_retry')
+        rows.append(('补货',planned,'待自动补跑' if pending_retry else schedule_states[r['state']],detail,r['id'],r))
+    known={r['id'] for r in scheduled}
+    for _,when,rid,_,_ in schedule.triggers.pending():
+        if rid not in known:
+            rows.append(('补货登记',when[:16].replace('T',' '),'已排队','等待业务库写入名额',rid,{}))
+    for r in Queue(root).entries(limit=-1 if plan else 50):
+        orig=journal.pop(r['id'],None)
+        detail=r.get('message') or ('等待执行槽或同仓浏览器' if r['state']=='QUEUED' else '查看原运行')
+        if r['state']=='CLAIMED' and claimed:
+            detail=claimed
+        if orig and orig.get('errors') and r['state'] not in ('QUEUED','CLAIMED'):detail='；'.join(orig['errors'].values())
+        if orig:detail='业务日 '+orig['day']+' · '+detail
+        pending_retry=r['state'] in ('PARTIAL','REVIEW') and r.get('dispatch',{}).get('retry') and not r.get('dispatch_retry')
+        rows.append(('缺货定时',r['slot'][:16].replace('T',' '),'待自动补跑' if pending_retry else
+                     status.get(r['state'],r['state']),detail,r['id'],r))
+    for r in reports.runs(limit=-1 if plan else 50):
+        pending_retry=r['state']=='REVIEW' and r['plan'].get('_dispatch',{}).get('retry') and not r.get('dispatch_retry')
+        rows.append(('报表',r['scheduled_at'][:16].replace('T',' '),'待自动补跑' if pending_retry else STATES[r['state']],
+                     r['plan']['name']+' · '+r['message'],r['id'],r))
+    for r in journal.values():
+        rows.append(('缺货手动',r['day'],status.get(r['state'],r['state']),'；'.join(r.get('errors',{}).values()),r['id'],r))
+    rows.sort(key=lambda row:row[1],reverse=True)
+    if not plan:return rows,None
+    from joined_fields import fact
+    fields=tuple(plan.fields.values())
+    keys=[(r[0],r[4]) for r in rows]
+    result=plan.select(((key,fact(fields,r[:5],needed=plan.used)) for key,r in zip(keys,rows)))
+    wanted=set(result.hits)
+    return [r for key,r in zip(keys,rows) if key in wanted],result

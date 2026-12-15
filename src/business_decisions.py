@@ -1,6 +1,6 @@
 """Project outstanding human decisions from the existing business evidence."""
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -20,6 +20,8 @@ class Decision:
     search_values: tuple = ()
     risk: bool = False
     warehouse_refs: tuple = ()
+    # Read-only projection. Never substitute a displayed subset for a route's original refs.
+    filter_members: tuple = field(default=(),compare=False,repr=False)
 
 
 CATEGORIES = ('需要我办', '机器执行中', '等外部', '已完成', '风险阻断')

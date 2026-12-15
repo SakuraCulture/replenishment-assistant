@@ -163,8 +163,12 @@ class AnalyticsWidget(QWidget):
         if hasattr(self,'criteria'):self.criteria.controls(busy)
         self.query_btn.setEnabled(not busy);self.export_btn.setEnabled(not busy and self.report is not None and not self.stale)
         self.schedule_btn.setEnabled(self.export_btn.isEnabled())
+        failed_filter=hasattr(self,'criteria') and any(bar and bar.session.error for bar in (self.joined,self.criteria.summary))
+        if failed_filter:
+            self.export_btn.setEnabled(False)
+            self.schedule_btn.setEnabled(False)
         active=self.active_selected()
-        self.selected_btn.setEnabled(not busy and bool(active) and not self.stale);self.cancel_btn.setEnabled(busy)
+        self.selected_btn.setEnabled(not busy and bool(active) and not self.stale and not failed_filter);self.cancel_btn.setEnabled(busy)
         self.selected_btn.setText(f'导出所选订单（{len(active)}）' if self.selected else '导出所选订单')
         if self.key()=='workflow':self.cancel_btn.setVisible(busy)
 
@@ -191,6 +195,8 @@ class AnalyticsWidget(QWidget):
                 failure(self,'分析未完成',message)
         w.failed.connect(failed)
         def finish():
+            if fn is query_for_display and not self.task_succeeded:
+                self.criteria.fail('查询未完成，请重新查询')
             self.timer.stop();self.worker=None;w.deleteLater();self.controls();self.bar.setRange(0,100);self.bar.setValue(100 if self.task_succeeded else 0);self.bar.hide();self.cancel_btn.setText('■ 停止当前任务')
             if self.close_pending:QTimer.singleShot(0,self.host.close)
             elif self.task_succeeded:
@@ -244,6 +250,8 @@ class AnalyticsWidget(QWidget):
                 scope = f"{dates} · {len({h['store'] for h in report['heads']})} 店"
                 if q.get('warehouse'):
                     scope += ' · ' + q['warehouse']
+                if q.get('joined_filter'):
+                    scope += ' · 组合筛选范围'
                 snapshot = {'at': clock(), 'scope': scope,
                             'values': {mode: stage_texts(totals, mode) for mode in ('skus', 'quantity', 'value')}}
             self.host.home_console.save_monitor('fulfilment', snapshot)

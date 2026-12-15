@@ -206,7 +206,7 @@ class Review(QDialog):
         elif kind!='全部':rows=[r for r in rows if kind in r[7]]
         if self.stage_filter.currentIndex():rows=[r for r in rows if r[-1]==self.stage_filter.currentText()]
         self.model.replace(self.display_rows(rows));self.model.filter(self.search.text())
-        if hasattr(self,'view_scope'):self.view_scope.setText(f'当前查看 {self.model.rowCount()} 行；确认保存范围仍为本批全部 {self.review_count} 份。切换门店、环节和筛选不会缩小保存范围。')
+        if hasattr(self,'view_scope'):self.view_scope.setText(f'当前查看 {self.model.rowCount()} / {len(self.all_rows)} 行；确认保存范围仍为本批全部 {self.review_count} 份。切换查看不缩小保存范围。')
 
 def commit(parent,host,plan):
     if getattr(parent,'parallel_workflow',False):

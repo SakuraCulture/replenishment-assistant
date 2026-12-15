@@ -126,7 +126,6 @@ def match(path,rows,request,cancel,progress):
         from work_repository import read_connection
         import warehouse_execution as execution
         import purchases
-        from export_progress import RowProgress
         orders=OrderedDict()
         with closing(read_connection(path)) as db:
             db.execute('BEGIN')
@@ -146,7 +145,9 @@ def match(path,rows,request,cancel,progress):
                 base=header_fact(h,view,plan,as_of)
                 pool=tuple(item_facts(orders[key],h,base,cancel))
                 accept(h,plan.related(pool or (base,)))
-                if i%10==0 or i+1==len(rows): progress(RowProgress('查原签发明细',i+1,len(rows)))
+                if i%10==0 or i+1==len(rows):
+                    # History reader messages cross a process boundary and expect done / total.
+                    progress({'text':'查原签发明细','done':i+1,'total':len(rows)})
     return hits,dict(total=len(rows),pending=pending),skipped
 
 

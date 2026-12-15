@@ -251,13 +251,24 @@ class Management(StrategyServices):
         self.count.update_text(f'当前 {len(self.lookup):,} 行  ·  勾选 {len(self.ticked):,} 行  ·  高亮只看详情'
                                +(f' · 筛选外 {hidden:,}，办理前先核对' if hidden else ''))
 
+    def show_checks(self):
+        # The model holds the same set across pages. Rebuilding resets page, sort and focus.
+        model=self.table.rows
+        if model.checkable and model.rowCount():
+            from PySide6.QtCore import Qt
+            model.dataChanged.emit(model.index(0,0),model.index(model.rowCount()-1,0),
+                                   [Qt.ItemDataRole.CheckStateRole])
+        self.counts()
+
     def select_all(self):
+        if self.search_wait.isActive():
+            self.render()
         self.ticked.update(self.lookup)
-        self.render()
+        self.show_checks()
 
     def reset_checks(self):
         self.ticked.clear()
-        self.render()
+        self.show_checks()
 
     def detail(self,*_):
         listed=self.lookup.get(self.table.current(),[])
@@ -328,7 +339,9 @@ class Management(StrategyServices):
             s,p=pair_of(lookup[k][0])
             return (p,s) if axis==2 else (s,p)
         keys=sorted(lookup,key=sort) if axis else list(lookup)
-        self.ticked.intersection_update(lookup)
+        if self.ticked:
+            self.ticked.intersection_update(self.effective if self.mode==0 else
+                                            ((p['id'],p['revision']) for p in self.records))
         if self.mode==0:
             heads=('门店','商品','商品编码','有效下限','有效上限','可用库存','有效在途','库存位置','保障缺口','超上限',
                    '临时规则','冲突','生效规则','门店编码')
@@ -360,6 +373,8 @@ class Management(StrategyServices):
             vals=lambda k:(sizes[key(k)],*fn(k))
             heads=(('本店行数' if axis==1 else '本商品行数'),*heads)
         self.table.show_rows(heads,keys,vals,self.ticked if self.mode!=2 else None)
+        if self.table.last>=0:
+            self.table.order(self.table.last,self.table.desc)
         self.action_btn[RESUME].setToolTip('恢复已停用的原记录。不会延长有效期。')
         self.fields.menu().clear()
         for i,h in enumerate(self.table.rows.headers):
@@ -389,7 +404,7 @@ class Management(StrategyServices):
         if self.search_wait.isActive():
             self.render()
         if self.ticked - self.lookup.keys():
-            return self.message('有勾选行在当前筛选外。请清除组合筛选核对，或清空勾选后重选当前范围。')
+            return self.message('有勾选行在当前筛选外。请清除相应筛选再核对，或取消勾选后重选当前范围。')
         if kind==RESUME and not self.ticked:
             self.switch(1)
             self.group.setCurrentText('已停用')

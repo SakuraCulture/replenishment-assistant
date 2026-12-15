@@ -86,3 +86,13 @@ class Report:
             else:bar.note('本次查询未完成，显示上次结果')
         finish.joined_failure=fail
         return finish
+
+
+def search_mode():
+    from PySide6.QtWidgets import QComboBox
+    control=QComboBox()
+    control.setAccessibleName('搜索词的关系')
+    for title,key in [('完整短语','phrase'),('包含所有词','words'),('包含任一词','some')]:
+        control.addItem(title,key)
+    control.setToolTip('默认按原来的完整短语搜索；多词请用空格分隔，仅影响当前候选范围')
+    return control

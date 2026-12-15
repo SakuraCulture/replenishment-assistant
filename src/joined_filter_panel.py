@@ -530,9 +530,11 @@ class Editor(QFrame):
         order=pins+[k for k in self.bar.by_key if k not in pins]
         listing=QListWidget()
         listing.setObjectName('joinedPreferences')
+        prior=getattr(self,'preferred_field',None)
         for k in order:
             f=self.bar.by_key[k]
             listing.addItem(('★ ' if k in pins else '　')+f.title+(' · 隐藏列' if self.bar.hidden(f) else ''))
+            listing.item(listing.count()-1).setData(Qt.ItemDataRole.UserRole,k)
         listing.setMinimumHeight(85)
         box.addWidget(listing,1)
         def change(action):
@@ -558,12 +560,23 @@ class Editor(QFrame):
                 if not self.bar.hidden(f) and sum(not t.isColumnHidden(i) for i in range(t.model().columnCount()))<=1:
                     self.comment('至少保留一列',True)
                     return
-                t.setColumnHidden(f.column,not self.bar.hidden(f))
+                toggle=getattr(t,'joined_column_toggle',None)
+                if toggle:
+                    if not toggle(f.column):
+                        self.comment('本页保留识别或操作列，不能隐藏',True)
+                        return
+                elif f.column in getattr(t,'pinned',()):
+                    self.comment('固定识别列不能隐藏',True)
+                    return
+                else:
+                    t.setColumnHidden(f.column,not self.bar.hidden(f))
             elif action=='default':
                 pins[:]=self.bar.defaults
+            self.preferred_field=key
             self.bar.set_pins(pins)
             self.settings()
-        listing.setCurrentRow(0)
+        listing.setCurrentRow(order.index(prior) if prior in order else 0)
+        if listing.currentItem(): listing.scrollToItem(listing.currentItem())
         box.addLayout(line(button('固定 / 取消',partial(change,'pin')),button('前移',partial(change,'up')),
                            button('后移',partial(change,'down')),None))
         box.addLayout(line(button('显示 / 隐藏列',partial(change,'hide')),button('恢复默认快捷项',partial(change,'default')),None))

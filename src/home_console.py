@@ -150,6 +150,7 @@ class Console(QScrollArea):
 
         from business_decision_ui import Board
         self.decisions = Board(host, self.refresh)
+        self.decisions.joined.anchor = self
         layout.addWidget(self.decisions)
         tasks.setParent(self)
         tasks.hide()

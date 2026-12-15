@@ -53,7 +53,7 @@ class NewWarehouseProducts(QDialog):
                     3:Field('age','入库天数','number'),5:Field('available','可用数','number')})
         layout.addWidget(self.table,1)
         actions=QHBoxLayout();layout.addLayout(actions)
-        self.export_button=button('导出新品明细',self.export_new_products,True)
+        self.export_button=button(f"导出全仓新品（{len(self.groups.get('新品',()))} 款）",self.export_new_products,True)
         self.export_button.setToolTip('导出本仓全部符合条件的 45 天新品')
         self.export_button.setEnabled(bool(self.groups.get('新品')))
         actions.addWidget(self.export_button);actions.addStretch();actions.addWidget(button('关闭',self.accept))

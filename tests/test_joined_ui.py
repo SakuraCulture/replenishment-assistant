@@ -33,6 +33,24 @@ class JoinedWidgets(unittest.TestCase):
         QTest.qWait(35)
         return bar
 
+    def test_late_reset_after_bar_disposal(self):
+        import sys
+        import shiboken6
+        from unittest.mock import patch
+        from joined_filter_ui import readonly_table
+        parent=QWidget()
+        layout=QVBoxLayout(parent)
+        table=QTableWidget(1,1)
+        bar=readonly_table('unittest.teardown',parent,layout,table,['商品'],base=lambda _:True)
+        layout.addWidget(table)
+        with patch.object(sys,'excepthook') as errors:
+            shiboken6.delete(bar)
+            table.setRowCount(0)
+            table.model().modelReset.emit()
+            QTest.qWait(15)
+            errors.assert_not_called()
+        parent.close()
+
     def test_header_and_combination(self):
         b=self.bar()
         h=b.heads[0].tools[7]

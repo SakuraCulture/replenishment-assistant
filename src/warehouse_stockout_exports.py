@@ -68,15 +68,16 @@ def write_report(book,repo,options,combos,*,include_detail=True,detail_mode=None
     filters=[[metrics.DIMENSIONS[k][1],'、'.join(v)] for k,v in options.get('filters',{}).items() if v]
     if options.get('joined_filter'):
         from joined_stockout import as_text
-        filters.append(['组合条件（逐仓商品日）',as_text(options,True)])
+        filters.append(['组合筛选（仓商品日）',as_text(options,True)])
     write('口径与覆盖',['项目','说明'],[
         ['导出时间',now()],['日期范围',options['start']+' 至 '+options['end']],['搜索条件',options.get('search','').strip() or '不限'],
+        ['搜索词关系',{'phrase':'完整短语','words':'包含所有词','some':'包含任一词'}[options.get('search_mode','phrase')]],
         *[['筛选：'+key,value] for key,value in filters],
         ['筛选规则','原多维筛选同维为或、异维为且，组合条件在此范围内判断。包含全部匹配结果，不受页面200行限制。'],
         ['已选切面','、'.join(c['name'] for c in combos) or '仅商品明细'],
         ['商品明细范围',DETAIL_MODES[detail_options['mode']] if include_detail else '不附带'],
         ['汇总商品范围',DETAIL_MODES[options.get('mode','all')]],
-        ['明细与汇总','明细范围只限制商品明细；范围汇总和切面仍按日期、搜索及多维筛选统计。'],
+        ['明细与汇总','明细范围只限制商品明细；范围汇总和切面仍按日期、搜索、多维及组合筛选统计。'],
         ['分母','剔除虚拟分类所有淘汰品及精确淘便考核、仓禁用品、商品标签精确日配后的商品支数；不要求有月销。'],
         ['统计口径版本',metrics.VERSION],
         ['分子','分母范围中可用库存≤0的商品支数；负库存计缺货。'],['待核','资料缺失不当作0；存在影响统计的待核行时不出百分比。'],

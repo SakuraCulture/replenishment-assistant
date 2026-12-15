@@ -63,6 +63,11 @@ class BatchImport(QDialog):
         self.source_company.currentIndexChanged.connect(self.rematch);self.match_mode.currentIndexChanged.connect(self.rematch)
         self.table=QTableWidget(0,7);self.table.setHorizontalHeaderLabels(['纳入','来源文件 / 来源订单','环节','商品行数','补货单号（整单关联）','读取范围','识别状态与下一步']);self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         for i,w in enumerate([50,270,130,85,380,260]):self.table.setColumnWidth(i,w)
+        from joined_filter_ui import readonly_table, table_titles
+        from joined_filter import Field
+        self.joined_files=readonly_table('orders.import.sources',queue,v,self.table,table_titles(self.table),
+                  skip=(0,4),mapping={3:Field('lines','商品行数','number')},
+                  scope='仅定位来源 · 核对全部已纳入的来源（含筛选外）')
         v.addWidget(self.table,1)
         self.selection_note=QPlainTextEdit('选择一行查看完整来源、目标签发单及识别原因。');self.selection_note.setReadOnly(True)
         self.selection_note.setMinimumHeight(76);self.selection_note.setMaximumHeight(130);v.addWidget(self.selection_note)
@@ -75,12 +80,27 @@ class BatchImport(QDialog):
         self.note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         v.addWidget(self.note)
         row=QHBoxLayout();row.addWidget(button('取消',self.reject));row.addWidget(button('恢复上次保存并继续',self.recover_save));self.preview_btn=button('核对并准备保存',self.preview,True);row.addWidget(self.preview_btn);v.addLayout(row)
+        self.source_tick=QTimer(self)
+        self.source_tick.setSingleShot(True)
+        self.source_tick.timeout.connect(self.source_count)
+        self.table.itemChanged.connect(lambda it:self.source_tick.start(0) if self.joined_files.plan and it.column()==0 else None)
+        self.joined_files.changed.connect(self.source_count)
         from table_readability import fit_window,install
         fit_window(self,1240,820)
         for table in (self.table,self.issue_table):install(table)
         self.table.reading_controller.apply()
         # Cell widgets may shrink with columns; never paint over the reason.
         for i,w in enumerate([50,240,105,75,340,90,390]):self.table.setColumnWidth(i,w)
+
+    def source_count(self,item=None):
+        if item is not None and hasattr(item,'column') and item.column()!=0:return
+        if not self.joined_files.plan:
+            self.preview_btn.setText('核对并准备保存')
+            return
+        chosen=[i for i in range(self.table.rowCount()) if self.table.item(i,0) and
+                self.table.item(i,0).checkState()==Qt.CheckState.Checked]
+        outside=sum(self.table.isRowHidden(i) for i in chosen)
+        self.preview_btn.setText(f'核对全部已纳入 {len(chosen)} 项（含筛选外 {outside} 项）')
 
     def choose(self):
         paths,_=QFileDialog.getOpenFileNames(self,'选择完整单据（可跨订单、跨环节）','','Excel (*.xlsx)')
@@ -179,6 +199,8 @@ class BatchImport(QDialog):
             self.issue_table.setVisible(bool(self.issues))
         self.table.verticalHeader().setDefaultSectionSize(68);self.issue_table.verticalHeader().setDefaultSectionSize(72)
         if self.documents and self.table.currentRow()<0:self.table.setCurrentCell(0,1)
+        self.joined_files.refresh_rows()
+        self.source_count()
         self.describe_selection()
         self.update_match_summary()
 
@@ -247,7 +269,9 @@ class BatchImport(QDialog):
 
     def describe_selection(self):
         i=self.table.currentRow()
-        if i<0 or i>=len(self.documents) or i>=len(getattr(self,'targets',[])):return
+        if i<0 or i>=len(self.documents) or i>=len(getattr(self,'targets',[])):
+            self.selection_note.clear()
+            return
         source=self.table.item(i,1);status=self.table.item(i,6);target=self.chosen_target(self.targets[i])
         text=('来源：'+source.text() if source else '')+'\n目标签发：'+(f"{target['day']} · {target.get('name',target['store'])} ({target['store']}) · {target['warehouse']} · {target['number']}" if target else '尚未确认')
         if status:text+='\n'+status.text()

@@ -47,7 +47,7 @@ def execute(repo,operation,args,cancel,progress,rpc):
         return value
     if operation=='cuts':return service.cuts(repo,args['options'],args['dimensions'],offset=args.get('offset',0),cancel=cancel)
     if operation=='details':return service.detail(repo,args['options'],offset=args.get('offset',0),cancel=cancel)
-    if operation=='values':return service.filter_values(repo,args['options'],args['dimension'],args.get('search',''))
+    if operation=='values':return service.filter_values(repo,args['options'],args['dimension'],args.get('search',''),args.get('search_mode','phrase'))
     if operation=='save_views':return views.save(repo,args['views'],args['expected'])
     if operation=='export':
         from warehouse_stockout_exports import export

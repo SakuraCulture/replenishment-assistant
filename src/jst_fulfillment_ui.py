@@ -88,7 +88,7 @@ class OriginalPaymentReview(Review):
             rows = [r for r in rows if r[6] is not None and Decimal(str(r[6]))!=0]
         self.model.replace(self.display_rows(rows))
         self.model.filter(self.search.text())
-        self.view_scope.setText(f'当前查看 {self.model.rowCount()} 行。确认保存范围仍为本批全部 {self.review_count} 份。')
+        self.view_scope.setText(f'当前查看 {self.model.rowCount()} / {len(self.all_rows)} 行。确认保存范围仍为本批全部 {self.review_count} 份。')
 
 
 def make_review(parent, plan, overview):

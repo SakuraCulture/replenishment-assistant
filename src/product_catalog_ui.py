@@ -241,12 +241,13 @@ class Browser(QWidget):
         self.host, self.manager = host, manager(host)
         self.picker, self.single, self.store = picker, single, store
         self.excluded_skus = frozenset(excluded_skus)
-        self.data = None
+        self.data = self.display_data = None
         self.keys = []
         self.in_scope = set()
         self.known = {}
         self.last_checked = set()
         self.query_pending = True
+        self.query_error = ''
         self.spec = None
         self.choice_specs = {}
         self.loader = LatestRead(self)
@@ -302,7 +303,7 @@ class Browser(QWidget):
             warehouse_fields(purchase=price_basis=='purchase',offset=self.board.first_data_column),
             self, table=self.board.table, pins=('tags','warehouse','price'),
             scope_note='在上方范围内筛选 · 同一仓档满足整组，按商品编码去重',
-            scopes=WAREHOUSE_SCOPES, deferred=True, compact=picker, detail=self.board.summary,
+            scopes=WAREHOUSE_SCOPES, deferred=True, cancellable=True, compact=picker, detail=self.board.summary,
             as_of=lambda: self.data.day if self.data else None, choices=self.filter_choices)
         self.joined.changed.connect(self.queue)
         self.filters.reset_button.clicked.connect(self.joined.clear)
@@ -333,6 +334,7 @@ class Browser(QWidget):
 
     def queue(self, *_):
         self.query_pending = True
+        self.query_error = ''
         self.loader.stop()
         self.trigger.start()
         self.selection_caption()
@@ -350,8 +352,7 @@ class Browser(QWidget):
     def search(self):
         if self.data is None or self.filters.price_error:
             if self.filters.price_error:
-                self.joined.fail(self.filters.price_error)
-                self.result_note.update_text(self.filters.price_error)
+                self.load_results(None,self.filters.price_error)
             return
         header = self.board.table.horizontalHeader()
         column = max(0, header.sortIndicatorSection() - self.board.first_data_column)
@@ -369,12 +370,15 @@ class Browser(QWidget):
 
     def load_results(self, keys, error):
         if error:
+            self.query_error = str(error)
             self.joined.fail(error)
-            self.result_note.update_text('查询失败，保留原结果 · '+error)
+            self.selection_caption()
             self.results_changed.emit()
             return
         self.query_pending = False
+        self.query_error = ''
         self.spec, result = keys
+        self.display_data = self.data
         current = self.board.current()
         self.joined.accept(result)
         self.keys = list(result.hits)
@@ -390,7 +394,8 @@ class Browser(QWidget):
     def render(self):
         self.pager.total(len(self.keys))
         visible = self.pager.subset(self.keys)
-        rows = [(sku, (('',) if self.picker and not self.single else ()) + display(self.data.products[sku],self.spec))
+        shown = self.display_data or self.data
+        rows = [(sku, (('',) if self.picker and not self.single else ()) + display(shown.products[sku],self.spec))
                 for sku in visible]
         self.board.replace(rows)
         column = self.board.table.horizontalHeader().sortIndicatorSection()-self.board.first_data_column
@@ -401,8 +406,9 @@ class Browser(QWidget):
     def focus(self):
         sku = self.board.current()
         if self.board.summary:
-            item = self.data.products.get(sku) if self.data else None
-            self.board.summary.set_details(item.name if item else '商品资料', detail(item, self.data) if item else ())
+            shown = self.display_data or self.data
+            item = shown.products.get(sku) if shown else None
+            self.board.summary.set_details(item.name if item else '商品资料', detail(item, shown) if item else ())
         self.focused.emit(sku or '')
 
     def activate(self, index):
@@ -414,9 +420,10 @@ class Browser(QWidget):
 
     def details(self):
         sku = self.board.current()
-        item = self.data.products.get(sku) if self.data else None
+        shown = self.display_data or self.data
+        item = shown.products.get(sku) if shown else None
         if item:
-            show_details(self, item, self.data)
+            show_details(self, item, shown)
 
     def remember_selection(self):
         new_keys = self.checked - self.last_checked
@@ -436,6 +443,8 @@ class Browser(QWidget):
     def selection_caption(self, *_):
         self.remember_selection()
         prefix = '正在筛选…' if self.query_pending else f'当前筛选 {len(self.keys):,} 款'
+        if self.query_error:
+            prefix = f'查询失败 · 保留上次 {len(self.keys):,} 款，重试成功前不导出 · '+self.query_error
         if self.picker and not self.single and not self.query_pending:
             outside = len(self.checked - self.in_scope)
             prefix += f' · 已选 {len(self.checked):,} 款 · 筛选外 {outside:,} 款'

@@ -1,10 +1,10 @@
 """Layout and presentation of the final replenishment workbench."""
 from html import escape
 
-from PySide6.QtCore import Qt, QSignalBlocker, QTimer
+from PySide6.QtCore import Qt, QSignalBlocker, QTimer, QObject, QEvent
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
+    QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QBoxLayout,
     QMenu, QSizePolicy, QSplitter, QTableView,
     QTableWidget, QTextBrowser, QToolButton, QVBoxLayout, QWidget,
 )
@@ -63,6 +63,8 @@ class Overview(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.cards = []
+        self.captions = {}
+        self.condensed = None
         self.labels = {}
         self.columns = 0
         self.grid = QGridLayout(self)
@@ -82,6 +84,7 @@ class Overview(QWidget):
             value.setStyleSheet('font-weight:600;color:#176C63;')
             layout.addWidget(value)
             self.cards.append(frame)
+            self.captions[key] = name
             self.labels[key] = value
         self.arrange(4)
 
@@ -103,6 +106,9 @@ class Overview(QWidget):
         widget = self.labels[key]
         widget.setText(value)
         widget.setToolTip(detail or value)
+        if self.condensed is not None:
+            self.condensed.setText('拟签发 '+self.labels['total'].text()+'  ·  '+self.labels['units'].text()+
+                                   '  ·  风险 '+self.labels['risk'].text())
 
 
 class FrozenTable(QTableView):
@@ -235,11 +241,11 @@ class FrozenTable(QTableView):
     def arrange_columns(self):
         if not self.daily_order:
             return
-        compact = self.viewport().width() < 860
+        compact = self.viewport().width() < 985
         if compact == self.compact_columns:
             return
         self.compact_columns = compact
-        priority = (0, 4, 9, 8, 15, 1, 2) if compact else ()
+        priority = (0, 4, 9, 11, 5, 6, 8, 15, 1, 2) if compact else ()
         ordered = (*priority, *(col for col in COLUMN_ORDER if col not in priority))
         header = self.horizontalHeader()
         for i, col in enumerate(ordered):
@@ -278,6 +284,40 @@ def menu_button(text, parent):
     menu = QMenu(widget)
     widget.setMenu(menu)
     return widget, menu
+
+
+class Room(QObject):
+    """Temporary fit by client dimensions. A small screen must not rewrite desktop preferences."""
+    def __init__(self,d):
+        super().__init__(d)
+        self.d=d
+        self.last=None
+        d.installEventFilter(self)
+        d.table_host.installEventFilter(self)
+
+    def eventFilter(self,obj,event):
+        if event.type() in (QEvent.Type.Resize,QEvent.Type.Show):
+            d=self.d
+            if obj is d.table_host:
+                inline=obj.width()>=865 and d.height()<670
+                d.batch_row.setDirection(QBoxLayout.Direction.LeftToRight if inline else QBoxLayout.Direction.TopToBottom)
+                return False
+            band=(d.width()<1170,d.width()<1010,d.height()<665)
+            if band!=self.last:
+                self.last=band
+                left,right,short=band
+                for ctrl,key,fold in ((d.left_toggle,'left',left),(d.right_toggle,'right',right)):
+                    with QSignalBlocker(ctrl):
+                        ctrl.setChecked(not fold and d.layout_preferences.get(key,True))
+                d.overview.setVisible(not short)
+                d.overview.condensed.setVisible(short)
+                d.overview_menu.setVisible(short)
+                d.body.layout().setSpacing(2 if short else 5)
+                d.layout().setSpacing(2 if short else 5)
+                d.table_host.layout().setSpacing(2 if short else 4)
+                d.batch_row.setSpacing(2 if short else 4)
+                d.refresh_panes()
+        return False
 
 
 def assemble(dialog, delegate):
@@ -328,6 +368,17 @@ def assemble(dialog, delegate):
     tools.addStretch()
     body.addLayout(tools)
     d.overview = Overview(d)
+    d.overview_menu, overview_menu = menu_button('经营概览',d)
+    d.overview.condensed = compact_label()
+    d.overview.condensed.setStyleSheet('font-weight:600;color:#176C63;')
+    def overview_now():
+        overview_menu.clear()
+        for key,caption in d.overview.captions.items():
+            entry=overview_menu.addAction(caption+'    '+d.overview.labels[key].text())
+            entry.setToolTip(d.overview.labels[key].toolTip())
+    overview_menu.aboutToShow.connect(overview_now)
+    tools.insertWidget(2,d.overview_menu)
+    tools.insertWidget(3,d.overview.condensed,1)
     body.addWidget(d.overview)
     from console_layout import ResponsiveGrid
     d.review_buttons = {}
@@ -404,7 +455,9 @@ def assemble(dialog, delegate):
     d.selection_scope.setAccessibleName('批量操作范围')
     d.selection_scope.addItems(['当前可见勾选', '全部勾选（含筛选外）'])
     selection.addWidget(d.selection_scope)
-    work.addLayout(selection)
+    d.table_host=center
+    d.batch_row=QBoxLayout(QBoxLayout.Direction.TopToBottom)
+    d.batch_row.addLayout(selection)
     actions = QHBoxLayout()
     d.select_btn = button('勾选当前筛选', lambda: d.check_visible(True))
     d.clear_btn = button('清空勾选', d.clear_checks)
@@ -416,9 +469,19 @@ def assemble(dialog, delegate):
         actions.addWidget(widget)
         widget.setVisible(d.editable)
     actions.addStretch()
-    work.addLayout(actions)
+    d.batch_row.addLayout(actions)
+    work.addLayout(d.batch_row)
     d.table = FrozenTable(d.display, prefs, center, read_only=not d.editable)
     d.table.setObjectName('finalDecisionProducts')
+    def toggle_filter_column(index):
+        if index in BASE_COLUMNS:
+            return False
+        name=d.column_view.currentText()
+        columns=d.layout_preferences.setdefault('columns',{}).setdefault(name,{})
+        columns[str(index)]=d.table.isColumnHidden(index)
+        apply_columns(d)
+        return True
+    d.table.joined_column_toggle=toggle_filter_column
     d.table.setItemDelegateForColumn(9, delegate(d.table))
     work.addWidget(d.table, 1)
     if d.display is not d.proxy:
@@ -427,6 +490,8 @@ def assemble(dialog, delegate):
         note = compact_label('', muted=True)
         previous = button('上一页', lambda: d.change_page(-1))
         following = button('下一页', lambda: d.change_page(1))
+        previous.setObjectName('finalPrevious')
+        following.setObjectName('finalNext')
         pages.addWidget(note, 1)
         pages.addWidget(previous)
         pages.addWidget(following)
@@ -536,9 +601,8 @@ def assemble(dialog, delegate):
     fit_window(d.money_dialog, 1060, 530)
 
     def panels():
-        prefs.update(left=d.left_toggle.isChecked(), right=d.right_toggle.isChecked())
-        d.left.setVisible(prefs['left'])
-        d.right.setVisible(prefs['right'])
+        d.left.setVisible(d.left_toggle.isChecked())
+        d.right.setVisible(d.right_toggle.isChecked())
         sizes = prefs.get('panels', [])
         width = d.splitter.width()
         default = [int(width * .16), int(width * .64), int(width * .20)]
@@ -549,12 +613,20 @@ def assemble(dialog, delegate):
         widths = d.splitter.sizes()
         saved = prefs.get('panels', [200, 780, 245])
         prefs['panels'] = [current or previous for current, previous in zip(widths, saved)]
-    d.left_toggle.toggled.connect(panels)
-    d.right_toggle.toggled.connect(panels)
+    def toggle_pane(side,other,on):
+        if d.width()>=1170:
+            prefs[side]=on
+        elif on:
+            with QSignalBlocker(other): other.setChecked(False)
+        panels()
+    d.refresh_panes=panels
+    d.left_toggle.toggled.connect(lambda on:toggle_pane('left',d.right_toggle,on))
+    d.right_toggle.toggled.connect(lambda on:toggle_pane('right',d.left_toggle,on))
     d.splitter.splitterMoved.connect(splitter_moved)
     fit_window(d, 1510, 875)
     d.left.setVisible(d.left_toggle.isChecked())
     d.right.setVisible(d.right_toggle.isChecked())
+    d._room=Room(d)
     QTimer.singleShot(0, d, panels)
     d.finished.connect(lambda *_: save_layout(d))
 

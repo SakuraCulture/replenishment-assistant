@@ -211,6 +211,7 @@ class ProductTable(QWidget):
     def filter_actions(self):
         menu = self.combo_menu
         menu.clear()
+        self.joined.add_to_menu(menu)
         for _, key, title in filters.conditions(self.spec, self.numeric_fields):
             menu.addAction('移除 '+title, lambda checked=False, k=key:
                            self.set_spec({'numbers': {code: value for code, value in self.spec['numbers'].items() if code != k}}))
@@ -220,12 +221,25 @@ class ProductTable(QWidget):
             menu.addAction('采用 '+name, lambda checked=False, saved=value: self.load_combo(saved))
 
     def save_combo(self):
+        if self.joined.plan:
+            self.joined.save_view()
+            return
         name, ok = QInputDialog.getText(self, '保存常用组合', '组合名称')
         if ok and name.strip():
             self.preferences.setdefault('filters', {})[name.strip()] = {
                 'search': self.search.text(), 'spec': self.spec, 'group': self.group_key()}
 
     def load_combo(self, saved):
+        try:
+            if self.joined.session.draft is not None:
+                raise ValueError('请先处理当前筛选草稿')
+            if (not isinstance(saved,dict) or set(saved)!={'search','spec','group'}
+                    or saved['group'] not in self.groups.items or set(saved['spec'])-{'numbers'}):
+                raise ValueError('原有字段或分组不可用')
+            filters.validate_numbers(saved['spec'].get('numbers',{}), self.numeric_fields)
+        except (ValueError,TypeError,KeyError,AttributeError) as exc:
+            self.joined.note('视图未应用，保留原条件 · '+str(exc))
+            return
         with QSignalBlocker(self.search), QSignalBlocker(self.groups):
             self.search.setText(saved['search'])
             self.groups.select(saved['group'] if saved['group'] in self.groups.items else 'all')
@@ -327,7 +341,11 @@ class ProductTable(QWidget):
             self.proxy.invalidate()
         self.groups.update_counts(counts)
         spec = filters.description(self.spec, self.numeric_fields)
-        self.combo_filters.setText(f'筛选条件（{len(self.rules)}）')
+        self.combo_filters.setText(f'筛选条件（{len(self.rules)+self.joined.rule_count()}）')
+        if plan:
+            self.combo_filters.setToolTip(plan.describe())
+        else:
+            self.combo_filters.setToolTip(spec)
         note = f'当前筛选 {len(visible):,} / {len(self.source.rows):,} 条 · {self.groups.captions.get(group, "全部商品")}'
         if spec:
             note += ' · ' + spec

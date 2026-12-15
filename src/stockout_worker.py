@@ -85,7 +85,7 @@ def execute(repo,operation,args,cancel,progress,rpc):
         return export(repo,args['query'],args['destination'],include_detail=args.get('include_detail',False),
                       dimensions=args.get('dimensions',['store']),combinations=args.get('combinations'),cancel=cancel,progress=progress)
     if operation=='filter_values':
-        return metrics.filter_values(repo,args['query'],args['dimension'],search=args.get('search',''),offset=args.get('offset',0),cancel=cancel)
+        return metrics.filter_values(repo,args['query'],args['dimension'],search=args.get('search',''),search_mode=args.get('search_mode','phrase'),offset=args.get('offset',0),cancel=cancel)
     if operation=='save_views':
         from stockout_views import save
         return save(repo,args['views'],args['expected'])

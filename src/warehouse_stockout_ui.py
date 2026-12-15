@@ -94,7 +94,10 @@ class Filters(QDialog):
         v=QVBoxLayout(self);v.addWidget(label('同维度多选为或，跨维度为且；候选来自日期范围和其他筛选。'))
         row=QHBoxLayout();self.dim=QComboBox()
         for k,(_,name) in DIMENSIONS.items():self.dim.addItem(name,k)
-        row.addWidget(self.dim);self.search=QLineEdit();self.search.setPlaceholderText('搜索候选值，回车查询');row.addWidget(self.search,1);row.addWidget(button('查询',self.load));v.addLayout(row)
+        row.addWidget(self.dim);self.search=QLineEdit();self.search.setPlaceholderText('搜索候选值，回车查询');row.addWidget(self.search,1)
+        from joined_stockout_ui import search_mode
+        self.search.setMaxLength(200);self.search_mode=search_mode()
+        row.addWidget(self.search_mode);row.addWidget(button('查询',self.load));v.addLayout(row)
         self.list=QListWidget();v.addWidget(self.list,1);self.note=label('');v.addWidget(self.note)
         row=QHBoxLayout();row.addWidget(button('勾选本页',lambda:self.set_checks(True)));row.addWidget(button('取消本页',lambda:self.set_checks(False)));row.addWidget(button('清空此维度',self.clear));row.addWidget(button('清空所有筛选',self.clear_all));v.addLayout(row)
         v.addWidget(button('应用筛选',self.accept,True));v.addWidget(button('取消',self.reject));self.dim.currentIndexChanged.connect(self.load);self.search.returnPressed.connect(self.load);self.load()
@@ -109,7 +112,7 @@ class Filters(QDialog):
             if not self.active or token!=self.token:return
             for value in result['values']:item(self.list,value or '（空白／未提供）',value,value in self.filters.get(key,[]))
             self.note.setText('已显示前1000项，请搜索缩小候选范围。' if result['more'] else f'本维度{len(result["values"])}项；已选条件{len(self.filters)}个维度')
-        self.page.entry.start('values',{'options':{**self.page.options(),'filters':self.filters},'dimension':key,'search':self.search.text().strip()},done)
+        self.page.entry.start('values',{'options':{**self.page.options(),'filters':self.filters},'dimension':key,'search':self.search.text().strip(),'search_mode':self.search_mode.currentData()},done)
     def set_checks(self,value):
         for i in range(self.list.count()):self.list.item(i).setCheckState(Qt.CheckState.Checked if value else Qt.CheckState.Unchecked)
     def clear(self):self.set_checks(False);self.filters.pop(self.key,None)
@@ -128,6 +131,8 @@ class Page(QWidget):
         row=QHBoxLayout();self.start=QDateEdit(QDate.fromString((date.fromisoformat(today())-timedelta(days=29)).isoformat(),'yyyy-MM-dd'));self.end=QDateEdit(QDate.currentDate())
         for field in (self.start,self.end):field.setCalendarPopup(True);field.setDisplayFormat('yyyy-MM-dd')
         row.addWidget(label('观测日期'));row.addWidget(self.start);row.addWidget(label('至'));row.addWidget(self.end);self.search=QLineEdit();self.search.setPlaceholderText('商品编码／名称／上游供应商');row.addWidget(self.search,1)
+        from joined_stockout_ui import search_mode
+        self.search.setMaxLength(200);self.search_mode=search_mode();row.addWidget(self.search_mode)
         self.query_btn=button('查询',self.query);self.filter_btn=button('多维筛选',self.filter_dialog);self.clear_btn=button('清空筛选',self.clear_filters);self.export_btn=button('导出大仓报表…',self.export);self.export_btn.setEnabled(False)
         for b in (self.query_btn,self.filter_btn,self.clear_btn,self.export_btn):row.addWidget(b)
         v.addLayout(row)
@@ -155,12 +160,12 @@ class Page(QWidget):
     def controls(self):
         active=self.entry.worker is not None;self.collect.setEnabled(not active);self.pause.setEnabled(active)
         exporting=self.exporting();self.export_btn.setEnabled(not active and self.views is not None)
-        for w in (self.start,self.end,self.search,self.query_btn,self.filter_btn,self.clear_btn,self.tabs,self.joined):w.setEnabled(not exporting)
+        for w in (self.start,self.end,self.search,self.search_mode,self.query_btn,self.filter_btn,self.clear_btn,self.tabs,self.joined):w.setEnabled(not exporting)
     def exporting(self):return getattr(self.entry.worker,'operation',None)=='export'
     def leave_setting(self,value):
         if self.entry.worker:self.entry.background=value
     def selected(self):return [wh for wh,box in self.warehouses.items() if box.isChecked()]
-    def options(self):return {'start':self.start.date().toString('yyyy-MM-dd'),'end':self.end.date().toString('yyyy-MM-dd'),'filters':copy.deepcopy(self.filters),'search':self.search.text().strip(),**self.joined_report.options()}
+    def options(self):return {'start':self.start.date().toString('yyyy-MM-dd'),'end':self.end.date().toString('yyyy-MM-dd'),'filters':copy.deepcopy(self.filters),'search':self.search.text().strip(),**({'search_mode':self.search_mode.currentData()} if self.search_mode.currentIndex()>0 else {}),**self.joined_report.options()}
     def refresh_metadata(self):
         if not self.exporting():self.entry.start('open',{},self.metadata)
     def metadata(self,value):
@@ -202,7 +207,7 @@ class Page(QWidget):
     def turn(self,direction):self.offset=max(0,self.offset+direction*200);self.view()
     def drill(self,index,column):
         if index<len(self.cut_rows):self.filters.update({k:[self.cut_rows[index][k]] for k in self.cut_keys});self.query()
-    def clear_filters(self):self.filters={};self.search.clear();self.joined_report.clear()
+    def clear_filters(self):self.filters={};self.search.clear();self.search_mode.setCurrentIndex(0);self.joined_report.clear()
     def filter_dialog(self):
         d=Filters(self)
         if d.exec()==QDialog.DialogCode.Accepted:self.filters=d.filters;self.query()

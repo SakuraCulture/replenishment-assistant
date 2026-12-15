@@ -18,11 +18,16 @@ class Journal:
     def run(self,rid):return read_json(self.path(rid))
     def change(self,rid,**values):
         row=self.run(rid);row.update(values,updated=now());atomic_json(self.path(rid),row);return row
-    def recent(self):
+    def recent(self,*,limit=100,include=None):
         folder=self.folder/'runs'
         if not folder.exists():return []
         keys=('id','trigger','mode','day','state','created','updated','stores','warehouses','required','errors','store_run','warehouse_run','planned_at','planned_day','waits','layer_status')
-        return [{k:r[k] for k in keys if k in r} for p in sorted(folder.glob('*.json'),key=lambda p:p.stat().st_mtime,reverse=True)[:100] for r in [read_json(p)]]
+        paths=sorted(folder.glob('*.json'),key=lambda p:p.stat().st_mtime,reverse=True)
+        window=paths[:limit]
+        if include and limit is not None:
+            requested=next((p for p in paths[limit:] if p.stem==include),None)
+            if requested: window.append(requested)
+        return [{k:r[k] for k in keys if k in r} for p in window for r in [read_json(p)]]
     def settings(self,basis):return basis
 
 

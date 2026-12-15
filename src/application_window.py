@@ -935,6 +935,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         else:QMessageBox.information(self,'请选择仓单','先点选一条仓单，再导出。')
 
     def change_archive_visibility(self,deleted=None):
+        if not self.archive_maintenance_allowed():return
         if deleted is not False:
             self.permanent_delete();return
         from archive_orders import change_many, visibility_preview

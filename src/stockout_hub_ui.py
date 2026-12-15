@@ -129,15 +129,17 @@ class Page(QWidget):
         self.collect.setEnabled(not busy);self.stop.setEnabled(busy or queued)
         self.export_btn.setEnabled(not busy)
         self.resume.setEnabled(not busy and self.runs.currentData() is not None);self.end.setEnabled(not busy and self.runs.currentData() is not None);self.reuse.setEnabled(not busy and self.runs.currentData() is not None)
-    def refresh_metadata(self):self.entry.start('hub_open',{},self.metadata)
+    def refresh_metadata(self):
+        self.entry.start('hub_open',{'selected_run':self.entry.selected_run},self.metadata)
     def metadata(self,value):
-        self.metadata_value=value;prior=self.runs.currentData() or self.entry.selected_run;self.runs.blockSignals(True);self.runs.clear()
+        self.metadata_value=value;prior=self.entry.selected_run or self.runs.currentData();self.runs.blockSignals(True);self.runs.clear()
         for r in value['runs']:
             state={'PREPARED':'待开始','RUNNING':'进行中','COMPLETE':'全部完成','PARTIAL':'部分完成','PAUSED':'已暂停','REVIEW':'需继续核对','ENDED':'已结束'}.get(r['state'],r['state'])
             self.runs.addItem(r['created'][5:16]+' · '+state+' · '+str(len(r['stores']))+'店 / '+str(len(r['warehouses']))+'仓',r['id'])
             self.runs.setItemData(self.runs.count()-1,'；'.join(r.get('errors',{}).values()),Qt.ItemDataRole.ToolTipRole)
-        self.runs.setCurrentIndex(max(0,self.runs.findData(prior)));self.runs.blockSignals(False);self.scope.setText(f"分析已采用 {len(value['stores'])} 家门店；同日仓资料可补齐未完成的门店分层")
+        self.runs.setCurrentIndex(self.runs.findData(prior) if prior else 0);self.runs.blockSignals(False);self.scope.setText(f"分析已采用 {len(value['stores'])} 家门店；同日仓资料可补齐未完成的门店分层")
         self.show_run_state()
+        if prior and self.runs.currentIndex()<0: self.note.setText('当前资料未找到原运行号，请重新选择，未切到其他任务。')
         self.controls()
     def show_run_state(self,*_):
         row=next((r for r in self.metadata_value.get('runs',[]) if r['id']==self.runs.currentData()),None)

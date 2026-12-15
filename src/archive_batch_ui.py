@@ -21,6 +21,8 @@ class Preview(QDialog):
             h=item['head'];rows.append([h['day'],h.get('name',h['store']),h['warehouse'],h['number'],f'V{h["revision"]:03d}',item.get('count','—'),item['error'] or '可导出'])
         table,model=grid(self,['业务日期','门店','仓库','补货单号','修订','明细行 / 原文件数','核对状态'],rows)
         for i,width in enumerate([100,135,70,240,60,90,270]):table.setColumnWidth(i,width)
+        from joined_filter_ui import business_grid
+        self.joined=business_grid('trace.export.review',self,v,table,'仅查明细 · 导出按全部已选及原有错误处理')
         v.addWidget(table,1)
         self.summary=label('');v.addWidget(self.summary)
         self.partial=QCheckBox('已核对缺失/失败项，仅导出可用部分（完成页保留缺口）');self.partial.setVisible(any(i['error'] for i in plan['items']));v.addWidget(self.partial)
@@ -128,7 +130,11 @@ class ArchiveBatchActions:
         for b,text in [(self.trash_btn,'彻底删除订单'),(self.restore_btn,'恢复旧版记录')]:
             b.setText(f'{text}（{len(hs)}张）');b.setEnabled(bool(hs) and not pending and not outside)
         self.trash_btn.setStyleSheet('color:#A52A2A;')
+    def archive_maintenance_allowed(self):
+        if getattr(self,'archive_query_pending',False) or getattr(self,'archive_stale',False):return False
+        return not (self.archive_checked.keys()-getattr(self,'archive_visible_keys',set(self.archive_checked)))
     def permanent_delete(self):
+        if not self.archive_maintenance_allowed():return
         from data_maintenance_ui import remove
         remove(self,self,list(self.archive_checked.values()))
     def check_archive(self,heads):

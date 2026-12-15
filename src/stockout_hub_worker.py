@@ -30,7 +30,7 @@ def serve(connection,folder,operation,args,cancel):
                     from warehouse_stockout import Repository as Warehouse
                     store=Repository(folder);warehouse=Warehouse(folder)
                     settings=store.settings() if store.path.exists() else None
-                    result={'runs':repo.recent(),'stores':(settings or {}).get('stores',[]),'warehouses':warehouse.selected()}
+                    result={'runs':repo.recent(include=args.get('selected_run')),'stores':(settings or {}).get('stores',[]),'warehouses':warehouse.selected()}
                 elif operation=='hub_preview':result=preview(folder,args['mode'],args.get('warehouses'))
                 elif operation in ('hub_collect','hub_scheduled'):
                     rid=args.get('resume')

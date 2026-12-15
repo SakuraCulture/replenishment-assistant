@@ -428,7 +428,8 @@ class PolicyWorkspace:
         self.daily_orders.setVisible(not show_original)
         for control in self.order_tools:
             control.setVisible(show_original)
-        self.packet_tools.setEnabled(independent)
+        self.packet_tools.setEnabled(show_original)
+        self.packet_tools.setToolTip('请在原包清单选中仓单' if not show_original else '')
         self.purchase_tools.setEnabled(independent)
         def po_values(r):
             return (versions(r),r.get('po') or '未关联',r['number'],r['warehouse'],quantity(r['purchase']),

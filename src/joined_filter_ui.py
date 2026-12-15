@@ -49,7 +49,7 @@ def active(widget, flag):
         widget.style().polish(widget)
 
 
-def preference(page):
+def preference(page, version=1):
     # Use the same local UI settings directory as the host. No repository rows,
     # operator ids, credentials or checked keys are saved.
     app=QApplication.instance()
@@ -58,7 +58,7 @@ def preference(page):
         settings=getattr(app, '_filter_memory',{})
         app._filter_memory=settings
     who=hashlib.sha256((os.environ.get('USERDOMAIN','')+'\\'+getpass.getuser()).encode()).hexdigest()[:20]
-    for name in ('query_views_v2',who,page):
+    for name in ('query_views_v2',who,page,str(version)):
         if not isinstance(settings.get(name),dict): settings[name]={}
         settings=settings[name]
     if not isinstance(settings.get('views'),dict): settings['views']={}
@@ -118,13 +118,16 @@ class HeaderButtons(QObject):
         return False
 
     def queue(self,*args):
-        if not self.timer.isActive(): self.timer.start(0)
+        if shiboken6.isValid(self.timer) and not self.timer.isActive(): self.timer.start(0)
 
     def render(self):
         h=self.header
         if not shiboken6.isValid(h) or not shiboken6.isValid(self.bar): return
         v=h.viewport()
         used=self.bar.plan.used
+        if used and self.parent() is self.bar.table:
+            hidden=tuple(f.key for f in self.bar.fields if f.key in used and self.bar.hidden(f))
+            if hidden!=self.bar.hidden_active: self.bar.update_strip()
         for col in self.tools.keys()-self.pairs.keys():
             self.tools[col].hide()
         for col, key in self.pairs.items():
@@ -165,7 +168,7 @@ class FilterBar(QFrame):
     changed=Signal()
     def __init__(self, page, fields, parent=None, *, table=None, pins=(), scopes=('row',),
                  scope_note='当前业务范围', as_of=None, version=1, deferred=False, compact=False,
-                 anchor=None, choices=None, preview=None, detail=None, business=None):
+                 anchor=None, choices=None, preview=None, detail=None, business=None, cancellable=False):
         super().__init__(parent)
         self.page=page
         self.fields=tuple(fields)
@@ -176,6 +179,7 @@ class FilterBar(QFrame):
         self.as_of=as_of
         self.version=version
         self.deferred=deferred
+        self.cancellable=cancellable
         self.table=table
         self.anchor=anchor
         self.detail=detail
@@ -184,7 +188,7 @@ class FilterBar(QFrame):
         self.business=business or {}
         self.session=Session()
         self.plan=self.compile(self.session.applied)
-        self.pref=preference(page)
+        self.pref=preference(page,version)
         self.defaults=tuple(pins)
         self.panel=None
         self.previous_focus=None
@@ -231,6 +235,16 @@ class FilterBar(QFrame):
         if table is not None:
             self.attach(table)
         self.update_strip()
+
+    def rule_count(self):
+        return sum(isinstance(n,Rule) for _,n in walk(self.plan.tree))
+
+    def add_to_menu(self,menu):
+        if self.plan:
+            option=menu.addAction(f'查看组合筛选（{self.rule_count()}）',self.open_tree)
+            option.setToolTip(self.plan.describe())
+            menu.addAction('仅清除组合筛选',self.clear).setEnabled(self.session.draft is None)
+            menu.addSeparator()
 
     def compile(self,tree):
         now=self.as_of() if callable(self.as_of) else self.as_of
@@ -328,8 +342,10 @@ class FilterBar(QFrame):
         self.more.setVisible(short)
         self.clear_button.setVisible(bool(tree) or bool(getattr(self,'invalid_tree',None)) or failed)
         self.clear_button.setEnabled(not draft)
-        self.undo.setVisible(self.session.previous is not None and width>=650)
-        self.undo.setEnabled(not busy and not draft)
+        cancelling=self.cancellable and busy and self.plan.tree!=self.session.applied
+        self.undo.setText('取消查询' if cancelling else '撤销')
+        self.undo.setVisible((cancelling and width>=555) or (self.session.previous is not None and width>=650))
+        self.undo.setEnabled((not busy or cancelling) and not draft)
         direct=self.pref.get('direct','')
         self.direct.setVisible(bool(direct) and width>=725)
         if direct:
@@ -343,8 +359,10 @@ class FilterBar(QFrame):
             b.setVisible(room>=0 and (i<3 or self.pref.get('density')=='expanded'))
         result=self.session.result
         text=self.plan.describe() if tree else self.scope_note
-        hidden=[f.title for f in self.fields if f.key in used and self.hidden(f)]
-        if hidden: text+=' · 隐藏列 '+'、'.join(hidden)
+        self.hidden_active=tuple(f.key for f in self.fields if f.key in used and self.hidden(f))
+        if self.hidden_active:
+            names='、'.join(self.by_key[k].title for k in self.hidden_active)
+            text=f'隐藏列 {len(self.hidden_active)} 项（{names}） · '+text
         if self.aux_note: text=self.aux_note+' · '+text
         if busy: text='查询中，仍显示上次结果 · '+text
         if failed: text='条件未应用 · '+self.session.error+' · 保留上次结果，点此重试'
@@ -402,6 +420,9 @@ class FilterBar(QFrame):
             self.session.resolve(self.session.pending,result)
         else:
             self.session.result=result
+            if self.session.error and getattr(self,'invalid_tree',None) is None:
+                self.session.error=''
+                self.session.failed=None
         self.update_strip()
 
     def fail(self,reason):
@@ -421,6 +442,12 @@ class FilterBar(QFrame):
         self.apply(Group())
 
     def undo_last(self):
+        if self.session.pending:
+            if self.cancellable and self.session.draft is None:
+                # A new request invalidates the reader's serial. Re-read last
+                # successful conditions against the current business revision.
+                self.apply(self.session.applied)
+            return
         if self.session.previous is not None and self.session.draft is None:
             self.apply(self.session.previous)
 
@@ -510,6 +537,8 @@ class FilterBar(QFrame):
         menu=QMenu(self)
         blocked=self.session.draft is not None or self.session.pending is not None
         menu.addAction('继续编辑草稿' if self.session.draft is not None else '组合筛选',self.open_tree)
+        if self.cancellable and self.session.pending and self.plan.tree!=self.session.applied:
+            menu.addAction('取消查询，恢复上次条件',self.undo_last).setEnabled(self.session.draft is None)
         if self.session.error: menu.addAction('重试未成功查询',self.retry)
         if self.session.previous is not None:
             menu.addAction('撤销上次条件',self.undo_last).setEnabled(not blocked)
@@ -525,7 +554,7 @@ class FilterBar(QFrame):
             for name in self.pref['views']:
                 remove.addAction(name,lambda _=False,n=name:self.delete_view(n))
         menu.addSeparator()
-        menu.addAction('整理快捷字段与列',lambda:self.editor().settings())
+        menu.addAction('整理快捷字段与列',lambda:self.editor().settings()).setEnabled(not blocked)
         for name,density in [('极简一行','minimal'),('标准两行','standard'),('展开快捷字段','expanded')]:
             act=menu.addAction(name,lambda _=False,k=density:self.density(k))
             act.setCheckable(True)
@@ -615,6 +644,7 @@ def readonly_table(page,parent,layout,table,titles,*,index=None,scope='只读明
     def eligible():
         return (i for i in range(table.model().rowCount()) if not base or base(i))
     def apply():
+        if not shiboken6.isValid(table) or not shiboken6.isValid(bar):return
         keep=set(bar.match_cells(list(eligible()),row))
         table.setUpdatesEnabled(False)
         try:
@@ -633,7 +663,9 @@ def readonly_table(page,parent,layout,table,titles,*,index=None,scope='只读明
     timer.setSingleShot(True)
     timer.timeout.connect(apply)
     def sync(*_):
-        if bar.plan or base: timer.start(0)
+        # The model can emit a last reset as Qt disposes the parent dialog.
+        if shiboken6.isValid(timer) and shiboken6.isValid(bar) and (bar.plan or base):
+            timer.start(0)
     for signal in (table.model().modelReset,table.model().rowsInserted,table.model().rowsRemoved,
                    table.model().layoutChanged,table.model().dataChanged):
         signal.connect(sync)

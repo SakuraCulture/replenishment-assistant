@@ -295,7 +295,11 @@ class Overview(QDialog):
         self.debounce.stop()
 
     def reset_filters(self):
-        self.clear_queries();self.state.setCurrentIndex(0);self.filter();self.model.select_all(False)
+        self.clear_queries()
+        self.state.setCurrentIndex(0)
+        if self.joined.plan:self.joined.clear()
+        else:self.filter()
+        self.model.select_all(False)
 
     def show_all(self):self.focus=None;self.clear_queries();self.filter()
     def selected(self):

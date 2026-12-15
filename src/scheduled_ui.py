@@ -501,11 +501,16 @@ class Window(QDialog):
         self.timer=QTimer(self);self.timer.setInterval(2000);self.timer.timeout.connect(self.refresh);self.timer.start();self.refresh()
 
     def select_run(self,rid):
-        self.current=rid;self.offset=0;self.query.clear()
+        if self.joined.session.draft is not None:
+            self.joined.note('请先处理筛选草稿，再接手原任务')
+            return
+        self.current=rid;self.offset=0
+        # The original run may be older than page one. Keep the identifier visible.
+        self.query.setText(rid)
         self.group.setCurrentIndex(self.group.findData('all'))
         self.tabs.setCurrentIndex(1)
-        if self.joined.plan: self.joined.clear()
-        else: self.refresh()
+        from joined_filter import Group
+        self.joined.apply(Group())
 
     def call(self,fn,success=lambda _:None,*,failure=None):
         if self.worker:return
@@ -524,7 +529,7 @@ class Window(QDialog):
         serial=self.joined.session.serial
         hits=[];pending=[]
         def current_query():
-            return serial==self.joined.session.serial and offset==self.offset
+            return serial==self.joined.session.serial and offset==self.offset and g==self.group.currentData() and q==self.query.text().strip()
         def failed(error):
             if current_query():
                 if self.joined.session.pending:self.joined.fail(error)
@@ -565,7 +570,7 @@ class Window(QDialog):
             if ai>=0 and ai<len(self.ss) and not self.arrangements.isRowHidden(ai):self.arrangements.selectRow(ai)
             self.runs.blockSignals(True);fill(self.runs,[[r['day']+' / '+r['schedule']['name'],sr.STATES[r['state']],r['stage'],f"{sum(s['state']=='READY' for s in r['stores'])}/{len(r['stores'])}",r['message']] for r in self.records]);self.runs.blockSignals(False)
             self.page_note.setText(f'共{self.total}次 · 每页50次 · 当前第{self.offset//50+1}页')
-            index=next((i for i,r in enumerate(self.records) if r['id']==selected),0 if self.records and not (selected and plan) else -1)
+            index=next((i for i,r in enumerate(self.records) if r['id']==selected),0 if self.records and not (selected and (plan or q==selected)) else -1)
             if index<0: self.runs.setCurrentCell(-1,-1)
             if index>=0:self.runs.selectRow(index)
             self.select()

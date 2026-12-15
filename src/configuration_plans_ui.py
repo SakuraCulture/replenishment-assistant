@@ -210,6 +210,10 @@ def show_plan(parent, plan, configs=None, scheme_names=None):
         rows.append((order, entry['name'], code, origin, names, data.supply(ui) if ui is not None else '—'))
     table, _ = grid(dialog, ('执行顺序','门店名称','门店编码','参数来源','指定方案','默认供货关系'), rows)
     table.setObjectName('replenishmentPlanMembers')
+    from joined_filter_ui import business_grid, Field
+    dialog.members=table
+    dialog.joined_members=business_grid('config.plans.members',dialog,layout,table,
+                         '仅查预案 · 不更改执行顺序和计划门店',mapping={0:Field('sequence','执行顺序','number')})
     layout.addWidget(table, 1)
     fit_dialog(dialog, 1080, 660)
     dialog.exec()

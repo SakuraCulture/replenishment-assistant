@@ -105,8 +105,10 @@ class Board(QFrame):
         self.joined = FilterBar('home.todos',(
             Field('title','待办'), Field('scope','门店和仓单'), Field('action','下一步'),
             Field('category','待办分类','enum',choices=tuple(CATEGORIES)),
-            Field('risk','风险阻断','flag'), Field('keys','检索词')),
-            self,compact=True,scope_note='下方按命中统计 · 首页指标按原口径')
+            Field('risk','风险阻断','flag'), Field('keys','检索词'),
+            Field('day','业务日','date'), Field('warehouse','供货仓','enum',choices=('山东仓','河北仓')),
+            Field('code','门店编码','code'),Field('shop','门店名称'),Field('number','补货单号','code')),
+            self,compact=True,scope_note='按同一仓单查待办 · 接手仍为原批 · 首页指标按原口径')
         self.joined.changed.connect(self.filter)
         box.addWidget(self.joined)
         self.rows = QVBoxLayout()
@@ -166,8 +168,8 @@ class Board(QFrame):
                 if not all(term in text for term in query):
                     continue
             found.append(row)
-        for row in self.joined.match(found,lambda x:dict(title=x.title,scope=x.scope,action=x.action,
-                category=x.category,risk=bool(x.risk),keys=' '.join(map(str,x.search_values)))):
+        self.filtered=self.joined.match(found,decision_facts,related=True)
+        for row in self.filtered:
             counts[row.category] += 1
             if row.risk:
                 counts['风险阻断'] += 1
@@ -177,7 +179,8 @@ class Board(QFrame):
             control.setText(f'{name} {counts[name]}' if ready or counts[name] else name)
         self.more.setText(f'展开其余 {len(visible) - self.limit} 项')
         self.more.setVisible(len(visible) > self.limit)
-        state = (self.category, ready, bool(query), [(d.key, d.title, d.scope, d.action) for d in visible[:self.limit]])
+        state = (self.category, ready, bool(query), self.joined.plan.tree,
+                 [(d.key, d.title, d.scope, d.action, d.filter_members) for d in visible[:self.limit]])
         if self.visible_rows == state:
             return
         self.visible_rows = state
@@ -189,8 +192,8 @@ class Board(QFrame):
             text = {'需要我办': '当前没有需要决定的业务事项。',
                     '机器执行中': '当前没有处理中的作业。', '等外部': '当前没有等待外部的事项。',
                     '已完成': '今日暂无已完成仓单。','风险阻断':'当前没有重复执行或关联冲突风险。'}[self.category]
-            if query and ready:
-                text = '当前分类没有匹配的待办。可以更换关键字或分类。'
+            if (query or self.joined.plan) and ready:
+                text = '当前分类没有匹配的待办。可以更换条件或分类。'
             self.rows.addWidget(label(text if ready else '正在读取业务记录…', 'consoleNote'))
         for decision in visible[:self.limit]:
             content = QFrame(self)
@@ -200,7 +203,11 @@ class Board(QFrame):
             words = QVBoxLayout()
             words.setSpacing(1)
             words.addWidget(label(decision.title, 'consoleRowTitle'))
-            scope = label(decision.scope, 'consoleNote')
+            caption=decision.scope
+            if self.joined.plan and decision.filter_members:
+                matched=sum(self.joined.plan.test(r) is True for r in decision_facts(decision))
+                caption+=f' · 符合 {matched}/{len(decision.filter_members)}，接手范围仍为原批'
+            scope = label(caption, 'consoleNote')
             scope.setWordWrap(True)
             scope.setTextFormat(Qt.TextFormat.PlainText)
             words.addWidget(scope)
@@ -218,6 +225,19 @@ class Board(QFrame):
         else:
             self.host.statusBar().showMessage('这项待办已更新，请从当前有效范围继续。', 8000)
             self.refresh_decisions()
+
+
+def order_members(heads):
+    return tuple((r.get('day'),r.get('store'),r.get('name'),r.get('warehouse'),r.get('number')) for r in heads)
+
+
+def decision_facts(decision):
+    values=dict(title=decision.title,scope=decision.scope,action=decision.action,category=decision.category,
+                risk=bool(decision.risk),keys=' '.join(map(str,decision.search_values)))
+    if not decision.filter_members:return (values,)
+    # Date, store and warehouse have to agree on one warehouse order.
+    return tuple(dict(values,day=day,code=code,shop=shop,warehouse=warehouse,number=number)
+                 for day,code,shop,warehouse,number in decision.filter_members)
 
 
 def search_orders(heads):
@@ -247,7 +267,7 @@ def project(console):
         route = route or partial(host.fulfillment.open_handoff, stage, heads)
         reference = order_refs(heads)
         rows.append(Decision((kind, reference), title, f'{len(heads)} 张仓单 · {count} 家门店' + description,
-                             action, route, category, search_values=search_orders(heads),risk=kind in ('held','conflict','payment-correction')))
+                             action, route, category, filter_members=order_members(heads),search_values=search_orders(heads),risk=kind in ('held','conflict','payment-correction')))
 
     ready, signing = [], []
     when = host.job_day
@@ -260,6 +280,7 @@ def project(console):
         rows.append(Decision(('scheduled-review', run['id'], run['epoch']), '本批补货计算已完成，等待审核签发',
                              f"{name} · {run['day']} · {count} 家门店", '审核本批',
                              partial(host.scheduled.load_ready, run['id'], run['epoch']), notice=True,
+                             filter_members=tuple((run['day'],s['code'],s.get('name'),None,None) for s in run['stores']),
                              search_values=tuple(s['code'] for s in run['stores'])))
     if not host.input_dirty and not host.readonly:
         for store in host.results:
@@ -277,11 +298,13 @@ def project(console):
             review = sum(review_state('已完成', fields_for(host.results,s)) == 'review' or s in host.preissue_drafts for s in ready)
             rows.append(Decision(('restock-review', token), '补货结果待审核',
                                  f'{len(ready)} 家已计算 · {review} 家有经营事项待核', '审核补货结果',
-                                 partial(open_daily_review, host, ready, token), notice=True))
+                                 partial(open_daily_review, host, ready, token), notice=True,
+                                 filter_members=tuple((when,s,host.states[s].get('name'),None,None) for s in ready)))
         if signing and not host.worker and when == today():
             token = (when, tuple(sorted((s, id(identity_for(host.results,s))) for s in signing)))
             rows.append(Decision(('restock-sign', token), '补货结果待签发', f'{len(signing)} 家门店已核对',
-                                 '核对并签发', partial(open_daily_review, host, signing, token, sign=True)))
+                                 '核对并签发', partial(open_daily_review, host, signing, token, sign=True),
+                                 filter_members=tuple((when,s,host.states[s].get('name'),None,None) for s in signing)))
     if host.production.replacement_pending and not host.worker:
         rows.append(Decision(('restock-replace', when), '补货资料已替换', '重新核算资料已变更的门店',
                              '更新并重算', host.production.calculate))
@@ -322,6 +345,7 @@ def project(console):
             rows.append(Decision((f'jst-{slot}', reference), title, f'{len(keys)} 张仓单 · 聚水潭原作业范围',
                                  action, partial(open_jst, host, keys, slot), category=working if slot=='checking' else CATEGORIES[0],
                                  notice=slot in ('original', 'submit'),risk=bool(refs & unknown), warehouse_refs=tuple(refs),
+                                 filter_members=order_members(active_heads.get(r['ref'],{}) for r in scoped),
                                  search_values=(*keys, *search_orders(h for h in owners if (h['oid'], h['warehouse']) in refs))))
 
     occupied = active_refs | issues | {r['ref'] for _,r in platform}
@@ -344,6 +368,7 @@ def project(console):
                                          guided=state == 'ready' and len(items) == len(job['items'])),
                                  category, notice=state == 'ready',risk=state=='review',
                                  warehouse_refs=tuple(ax_ref(i) for i in items),
+                                 filter_members=order_members(i.get('head') or i.get('basis') or {} for i in items),
                                  search_values=search_orders((i.get('head') or i.get('basis') or {} for i in items))))
 
     returning = [h for h in groups.get('return', ()) if by_key(h) not in occupied]
@@ -397,6 +422,7 @@ def project(console):
         scope = f"{len(group)} 张仓单 · {first.get('name') or first.get('store')} · {first.get('day','')}"
         rows.append(Decision(('pay-batch', keys), '实际付款待确认', scope, '核对本批实付',
                              partial(open_payment, host, keys), notice=True, warehouse_refs=refs,
+                             filter_members=order_members(payable[ref] for ref in refs),
                              search_values=(*keys, *search_orders(payable[ref] for ref in refs))))
     add_orders('payment', [h for h in payment if by_key(h) not in quick and (by_key(h) in ready_payment or needs_person(h,'payment'))], '实际付款待确认', '核对付款', 'payment')
     add_orders('payment-wait',[h for h in payment if by_key(h) not in ready_payment and not needs_person(h,'payment')],
