@@ -23,6 +23,9 @@ def download_template(parent):
         try:io.template(p if p.lower().endswith('.xlsx') else p+'.xlsx');QMessageBox.information(parent,'已下载','请按填写说明录入；模板中不包含示例订单。')
         except Exception as exc:warn(parent,exc)
 
+from joined_filter_ui import business_grid
+
+
 class PurchaseFiles(ImportDialog):
     def __init__(self,parent):
         QDialog.__init__(self,parent);self.multiple=True;self.paths=[];self.extensions=('.xlsx',);self.setAcceptDrops(True);self.resize(780,380);self.setWindowTitle('导入实际下单资料 · 1/3 选择文件')
@@ -106,7 +109,7 @@ class PurchaseEditor(QDialog):
         super().__init__(parent);self.path=path;self.scan=copy.deepcopy(scan);self.heads=heads;self.docs=docs;self.editing=editing;self.saved=False;self.setWindowTitle('实际下单资料 · 3/3 关联核对');self.resize(1320,760);v=QVBoxLayout(self)
         v.addWidget(label('采购数量独立保存。每单完整新版本替换当前版本，旧版保留；不会重写签发或加盟商确认数。','section'))
         v.addWidget(label('选中商品行后设置关联；多选可一次关联到同一签发单。未关联量保持待核，不当作零；单位不明确时只暂存。','muted'));self.search=QLineEdit();self.search.setPlaceholderText('筛选采购单 / 门店 / 仓 / 商品 / 来源');v.addWidget(self.search)
-        self.table,self.model=grid(self,['采购单','明细号','门店','仓','商品编码','商品名称','实际量','单位','折合库存量','实际金额','关联单 / 修订 / 数量','原始来源']);self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);self.search.textChanged.connect(self.model.filter);v.addWidget(self.table,1)
+        self.table,self.model=grid(self,['采购单','明细号','门店','仓','商品编码','商品名称','实际量','单位','折合库存量','实际金额','关联单 / 修订 / 数量','原始来源']);self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);self.search.textChanged.connect(self.model.filter);business_grid('orders.purchases',self,v,self.table,'查本页业务范围 · 附件及整单对照保留全部商品');v.addWidget(self.table,1)
         actions=QHBoxLayout();actions.addWidget(button('分摊选中一行',self.single_link));actions.addWidget(button('关联所选行至同一签发单',self.bulk_link));actions.addWidget(button('确认选中行单位换算',self.convert));actions.addWidget(button('确认选中行身份（无明细号更新）',self.identify));v.addLayout(actions);self.note=label('');v.addWidget(self.note)
         actions=QHBoxLayout();actions.addWidget(button('预览差异并确认保存',self.save,True));actions.addWidget(button('取消本次修改',self.reject));v.addLayout(actions);self.refresh()
     def indices(self):return [self.model.indices[i.row()] for i in sorted(self.table.selectionModel().selectedRows(),key=lambda i:i.row())]
@@ -199,7 +202,7 @@ def import_purchases(parent,host):
 
 class PurchaseLibrary(QDialog):
     def __init__(self,parent,host):
-        super().__init__(parent);self.host=host;self.path=host.work_repository.path;self.setWindowTitle('实际下单资料 · 独立版本');self.resize(1200,720);v=QVBoxLayout(self);v.addWidget(label('采购版本保留原件与全部明细；选中一单后查看版本或调整关联。','section'));self.search=QLineEdit();self.search.setPlaceholderText('查采购单 / 门店 / 仓 / 日期');v.addWidget(self.search);self.table,self.model=grid(self,['来源','采购单','门店','仓','日期','当前采购版本','明细行','未关联行','保存时间']);self.search.textChanged.connect(self.model.filter);v.addWidget(self.table,1)
+        super().__init__(parent);self.host=host;self.path=host.work_repository.path;self.setWindowTitle('实际下单资料 · 独立版本');self.resize(1200,720);v=QVBoxLayout(self);v.addWidget(label('采购版本保留原件与全部明细；选中一单后查看版本或调整关联。','section'));self.search=QLineEdit();self.search.setPlaceholderText('查采购单 / 门店 / 仓 / 日期');v.addWidget(self.search);self.table,self.model=grid(self,['来源','采购单','门店','仓','日期','当前采购版本','明细行','未关联行','保存时间']);self.search.textChanged.connect(self.model.filter);business_grid('orders.purchases',self,v,self.table,'查本页业务范围 · 附件及整单对照保留全部商品');v.addWidget(self.table,1)
         r=QHBoxLayout();r.addWidget(button('导入实际下单资料',self.import_more));r.addWidget(button('查看选中采购单版本',self.view));r.addWidget(button('修改当前采购版本关联',self.edit));r.addWidget(button('刷新',self.refresh));r.addWidget(button('关闭',self.reject));v.addLayout(r);self.refresh()
     def refresh(self):
         try:
@@ -228,7 +231,7 @@ class PurchaseView(QDialog):
     def __init__(self,parent,host,record):
         super().__init__(parent);self.record=record;self.host=host;self.setWindowTitle('采购版本明细 · 只读');self.resize(1280,700);v=QVBoxLayout(self);v.addWidget(label(f"采购版本 V{record['version']:03d} · 保存 {record['saved']} · 实际金额与模型估算金额独立",'section'))
         fields=[('来源','system'),('采购单','number'),('明细号','line_id'),('日期','day'),('门店','store'),('仓','warehouse'),('商品编码','sku'),('商品','name'),('数量','quantity'),('单位','unit'),('换算系数','factor'),('换算依据','conversion_basis'),('折合库存量','base_quantity'),('实际单价','price'),('实际金额','amount'),('币种','currency'),('状态','status'),('备注','note')]
-        table,model=grid(self,[f for f,k in fields]+['关联签发修订','原文件/页/行'],[[r.get(k) if r.get(k) is not None else '未提供' for f,k in fields]+[links_text(r),f"{r['source']['file']} / {r['source']['sheet']} / {r['source']['row']}"] for r in record['payload']['rows']]);v.addWidget(table,1);r=QHBoxLayout();r.addWidget(button('下载此版本采购原件',self.attachment));r.addWidget(button('关闭',self.reject));v.addLayout(r)
+        table,model=grid(self,[f for f,k in fields]+['关联签发修订','原文件/页/行'],[[r.get(k) if r.get(k) is not None else '未提供' for f,k in fields]+[links_text(r),f"{r['source']['file']} / {r['source']['sheet']} / {r['source']['row']}"] for r in record['payload']['rows']]);business_grid('orders.purchase_version',self,v,table);v.addWidget(table,1);r=QHBoxLayout();r.addWidget(button('下载此版本采购原件',self.attachment));r.addWidget(button('关闭',self.reject));v.addLayout(r)
     def attachment(self):
         files=self.record['payload']['files'];names=[f['name']+' · '+f['sha'][:10] for f in files]
         if not files:QMessageBox.information(self,'无原件','此记录没有留存原件引用。');return
@@ -241,7 +244,7 @@ class PurchaseView(QDialog):
 
 class ComparisonDialog(QDialog):
     def __init__(self,parent,host,head):
-        super().__init__(parent);self.host=host;self.head=head;self.setWindowTitle('签发 → 回传 → 实际下单 · 执行对照');self.resize(1250,740);v=QVBoxLayout(self);v.addWidget(label(head_text(head),'section'));v.addWidget(label('未关联不等于未下单；仅比较已关联范围。收货尚未接入。原签发、回传、采购量分别保存。','muted'));self.search=QLineEdit();self.search.setPlaceholderText('查商品或采购来源');v.addWidget(self.search);self.table,self.model=grid(self,service.COMPARE_HEADERS);self.search.textChanged.connect(self.model.filter);v.addWidget(self.table,1);r=QHBoxLayout();r.addWidget(button('查看门店回传',self.feedback));r.addWidget(button('导入实际下单资料',self.import_more));r.addWidget(button('采购资料与版本',self.library));r.addWidget(button('导出此单执行对照',self.export));r.addWidget(button('刷新',self.refresh));r.addWidget(button('关闭',self.reject));v.addLayout(r);self.refresh()
+        super().__init__(parent);self.host=host;self.head=head;self.setWindowTitle('签发 → 回传 → 实际下单 · 执行对照');self.resize(1250,740);v=QVBoxLayout(self);v.addWidget(label(head_text(head),'section'));v.addWidget(label('未关联不等于未下单；仅比较已关联范围。收货尚未接入。原签发、回传、采购量分别保存。','muted'));self.search=QLineEdit();self.search.setPlaceholderText('查商品或采购来源');v.addWidget(self.search);self.table,self.model=grid(self,service.COMPARE_HEADERS);self.search.textChanged.connect(self.model.filter);business_grid('orders.purchases',self,v,self.table,'查本页业务范围 · 附件及整单对照保留全部商品');v.addWidget(self.table,1);r=QHBoxLayout();r.addWidget(button('查看门店回传',self.feedback));r.addWidget(button('导入实际下单资料',self.import_more));r.addWidget(button('采购资料与版本',self.library));r.addWidget(button('导出此单执行对照',self.export));r.addWidget(button('刷新',self.refresh));r.addWidget(button('关闭',self.reject));v.addLayout(r);self.refresh()
     def refresh(self):
         try:
             data=run(self,service.comparison,(self.host.work_repository.path,self.head),'读取执行对照');self.model.replace([[('未回传' if i==3 else '未关联' if i==4 else '不适用') if x is None else x for i,x in enumerate(r)] for r in data['rows']]);self.model.filter(self.search.text())

@@ -89,6 +89,8 @@ class ReceiptDialog(ComponentDialog):
         for column, width in enumerate((180, 140, 65, 80, 105, 80, 110)):
             self.table.setColumnWidth(column, width)
         self.table.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        from joined_filter_ui import business_grid
+        business_grid('orders.ax.receipt',self,v,self.table,'原采购单商品 · 同步仍按原 PO')
         search.textChanged.connect(self.model.filter)
         v.addWidget(self.table, 1)
         self.note = label('打开本页只读取已保存记录；点击立即同步后才查询平台。空白实收显示“未知”，不当作0。')
@@ -366,6 +368,8 @@ class ReceiptDialog(ComponentDialog):
         layout.addWidget(label('按原采购实收入账。付款差额请按实际凭据说明。','muted'))
         table, model = grid(dialog,['SKU','付款数量','原款（元）','现款（元）','差额（元）'])
         model.replace(change['rows'])
+        from joined_filter_ui import business_grid
+        business_grid('orders.ax.receipt_check',dialog,layout,table)
         layout.addWidget(table,1)
         form = QFormLayout()
         reviewer, basis = QLineEdit(), QLineEdit()

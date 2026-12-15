@@ -137,6 +137,10 @@ class LifecycleWidget(QWidget):
         if desk is not None:
             from fulfillment_layout import OrderLayout
             self.layout_bridge = OrderLayout(self, desk)
+        else:
+            from joined_orders import bind
+            bind(self,v)
+        self.joined_read_id=0
 
     def set_dates(self, start, end, *, history=False):
         self.start.setText(start)
@@ -255,7 +259,8 @@ class LifecycleWidget(QWidget):
             blockers.append(QSignalBlocker(self.generation_filter))
             self.generation_filter.setCurrentIndex(0)
         del blockers
-        self.query()
+        if self.joined.plan:self.joined.clear()
+        else:self.query()
     def import_stage(self,stage):
         if self.checked and not self.action_heads():
             self.note.setText('勾选都在筛选外，请先核对操作范围。');return
@@ -452,6 +457,9 @@ class LifecycleWidget(QWidget):
         self.order_compare_btn.setEnabled(False);self.store_compare_btn.setEnabled(False)
         request={'kind':'daily_batch','from':self.start.text().strip(),'to':self.end.text().strip(),'search':self.search.text().strip(),'status':'' if self.stage or self.status.currentIndex()==0 else self.status.currentText(),'stage_view':self.stage,'stage_filter':self.status.currentText() if self.stage else None,'scope':[[h['oid'],h['warehouse']] for h in self.fixed_scope] if self.fixed_scope is not None else None,'warehouse':'' if self.warehouse_filter.currentIndex()==0 else self.warehouse_filter.currentText(),'page':self.page,'explain_filters':True,'platform_tracking':True}
         request['order_kind']=self.order_kind.currentData()
+        if self.joined.plan:
+            from joined_filter import pack
+            request.update(_joined_filter=pack(self.joined.plan.tree),_joined_day=wr.today())
         from order_keys import execution_reference
         if self.fixed_scope is not None:
             refs = [execution_reference(h) for h in self.fixed_scope]
@@ -468,7 +476,13 @@ class LifecycleWidget(QWidget):
             request.update(self.current_filter())
             self.layout_bridge.select_all.setEnabled(False)
             self.layout_bridge.reading()
-        self.reader.request(request,lambda data,r=request:self.query_ready(data,r),self.failed,self.progress)
+        self.joined_read_id+=1
+        serial=self.joined_read_id
+        def current():
+            return serial==self.joined_read_id and (self.desk is None or self.desk.pages.get(self.desk.stage) is self)
+        self.reader.request(request,lambda data,r=request:self.query_ready(data,r) if current() else None,
+                            lambda message:self.failed(message) if current() else None,
+                            lambda value:self.progress(value) if current() else None)
     def query_ready(self,data,request):
         if getattr(self, 'align_payment_entry', False):
             self.align_payment_entry = False
@@ -484,6 +498,8 @@ class LifecycleWidget(QWidget):
         if data.get('tracking_metrics'):
             from performance_log import tracking_query
             tracking_query(data['tracking_metrics'])
+        from joined_orders import complete
+        complete(self,data)
         self.ready(data)
     def progress(self,p):self.bar.setRange(0,max(1,p['total']));self.bar.setValue(p['done']);self.note.setText(f"读取归档 {p['done']} / {p['total']}")
     def ready(self,data):
@@ -606,6 +622,18 @@ class LifecycleWidget(QWidget):
         details(self,'未显示订单与原因',['补货单号','门店编码','门店名称','仓','当前进度','全部未显示原因'],rows,
                 '以下为当前日期/关键词范围内，被限定范围、环节、仓、锁或进度筛选排除的有效仓单。同一单可有多个原因；符合筛选的其他页订单请翻页查看。')
     def failed(self,message):
+        if self.joined.session.pending is not None or self.joined.plan:
+            self.joined.fail(message)
+            self.bar.hide()
+            if self.records:
+                self.table.setEnabled(False)
+                self.export_btn.setEnabled(False)
+                self.note.setText('条件未应用，保留上次结果 · 请重新查询。')
+                if self.desk is not None:
+                    self.layout_bridge.show_message(self.note.text())
+                    self.layout_bridge.select_all.setEnabled(False)
+                    self.layout_bridge.page_summary.update_text('上次查询结果 · 当前只读')
+                return
         self.purchase_scope = None
         self.purchase_count = 0
         if self.purchase_selection_btn is not None:

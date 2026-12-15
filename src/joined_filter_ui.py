@@ -84,7 +84,7 @@ class HeaderButtons(QObject):
     def __init__(self,bar,table,pairs):
         super().__init__(table)
         self.bar=bar
-        self.header=table.horizontalHeader()
+        self.header=table.horizontalHeader() if hasattr(table,'horizontalHeader') else table.header()
         self.pairs=pairs
         if not self.header.property('joinedInset'):
             self.header.setProperty('joinedInset',True)
@@ -397,6 +397,7 @@ class FilterBar(QFrame):
         return True
 
     def accept(self,result):
+        if not self.session.pending and self.session.result==result and not self.session.error:return
         if self.session.pending:
             self.session.resolve(self.session.pending,result)
         else:
@@ -702,4 +703,58 @@ def list_filter(page,parent,layout,view,search,*,all_words=True,callback=None,
     bar.changed.connect(apply)
     search.textChanged.connect(apply)
     bar.refresh_rows=apply
+    return bar
+
+def business_grid(page,parent,layout,view,scope='只查明细 · 原业务范围不变',*,refresh=None,index=None,mapping=None):
+    """Keep the original row indices of business_ui.GridModel for selections and exports.
+
+    The same view can change columns on a new revision or a payment comparison.
+    A different schema has a separate query, even in that case.
+    """
+    from hashlib import sha256
+    model=view.model()
+    model.query=getattr(model,'query','')
+    if refresh is None:refresh=lambda:model.filter(model.query)
+    surfaces=Surfaces(parent,layout,page,refresh)
+    pos=layout.indexOf(view) if index is None else index
+    if pos>=0: surfaces.at=pos
+    def refine(rows, indices):
+        headers=tuple(map(str,model.headers))
+        schema=sha256('\n'.join(headers).encode()).hexdigest()[:12]
+        if schema not in surfaces.bars:
+            specs=columns(headers, mapping=mapping)
+            def options(key):
+                f=next(f for f in specs if f.key==key)
+                return {str(row[f.column]) for row in model.rows if f.column<len(row) and row[f.column] is not None}
+        else:
+            specs,options=None,None
+        bar=surfaces.show(schema,specs,view,scope,choices=options)
+        return bar.match_cells(indices,rows.__getitem__)
+    model.refine=refine
+    refine(model.rows,model.indices)
+    return surfaces
+
+
+def table_subset(page,parent,layout,view,refresh,*,scope='仅办理筛选内勾选项',skip=(0,),mapping=None):
+    """Intersect a QTableWidget's prior eligibility and new conditions before its own selection logic."""
+    def cells(i):
+        return tuple(it.text() if (it:=view.item(i,j)) else None for j in range(view.columnCount()))
+    pos=layout.indexOf(view)
+    bar=bind_cells(page,parent,layout,view,table_titles(view),refresh,index=pos if pos>=0 else None,
+                   scope=scope,rows=lambda:(cells(i) for i in range(view.rowCount())),skip=skip,
+                   mapping=mapping,compact=True)
+    def subset(indices):
+        keep=set(bar.match_cells(indices,cells))
+        prior=view.updatesEnabled()
+        if prior:view.setUpdatesEnabled(False)
+        try:
+            for i in range(view.rowCount()):
+                if view.isRowHidden(i)==(i in keep): view.setRowHidden(i,i not in keep)
+            if view.currentRow()>=0 and view.currentRow() not in keep:
+                view.clearSelection()
+                view.setCurrentCell(-1,-1)
+        finally:
+            if prior:view.setUpdatesEnabled(True)
+        return len(keep)
+    bar.restrict=subset
     return bar

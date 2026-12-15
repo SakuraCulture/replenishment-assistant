@@ -9,10 +9,26 @@ from runtime_support import Cancelled
 class GridModel(QAbstractTableModel):
     def __init__(self,headers,rows=(),parent=None):super().__init__(parent);self.headers=headers;self.replace(rows)
     def replace(self,rows):
-        self.beginResetModel();self.rows=list(rows);self.tokens=[' '.join(str(v) for v in r).lower() for r in self.rows];self.indices=list(range(len(self.rows)));self.endResetModel()
-    def filter(self,text):
+        rows=list(rows)
+        tokens=[' '.join(str(v) for v in r).lower() for r in rows]
+        if getattr(self,'refine',None):
+            indices=self.refine(rows,self.matching(tokens,self.query))
+        else:
+            indices=list(range(len(rows)))
+        self.beginResetModel()
+        self.rows,self.tokens,self.indices=rows,tokens,indices
+        self.endResetModel()
+    @staticmethod
+    def matching(tokens,text):
         terms=text.lower().split()
-        self.beginResetModel();self.indices=[i for i,t in enumerate(self.tokens) if all(term in t for term in terms)];self.endResetModel()
+        return [i for i,t in enumerate(tokens) if all(term in t for term in terms)]
+    def filter(self,text):
+        indices=self.matching(self.tokens,text)
+        if getattr(self,'refine',None):
+            indices=self.refine(self.rows,indices)
+        self.beginResetModel()
+        self.query,self.indices=text,indices
+        self.endResetModel()
     def rowCount(self,parent=QModelIndex()):return 0 if parent.isValid() else len(self.indices)
     def columnCount(self,parent=QModelIndex()):return 0 if parent.isValid() else len(self.headers)
     def data(self,index,role=Qt.ItemDataRole.DisplayRole):

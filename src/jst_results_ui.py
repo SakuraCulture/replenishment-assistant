@@ -67,6 +67,9 @@ class ResultsPage(QWidget):
         self.table=QTreeWidget();self.table.setColumnCount(7);self.table.setHeaderLabels(['门店 / 仓单','准备情况','需求金额','已分配金额','减少金额','减量SKU','最近导出'])
         self.table.setAlternatingRowColors(True);self.table.setUniformRowHeights(True);self.table.setSortingEnabled(False)
         for i,width in enumerate((320,200,110,110,110,85,160)):self.table.setColumnWidth(i,width)
+        if desk is None:
+            from joined_allocation import attach
+            attach(self,v)
         self.table.itemChanged.connect(self.checked);self.table.itemDoubleClicked.connect(self.detail);v.addWidget(self.table,1)
         self.table.currentItemChanged.connect(lambda *_: self.refresh_adjustment())
         self.selection=label('已勾选0单，可导出0份','muted');v.addWidget(self.selection)
@@ -350,9 +353,10 @@ class ResultsPage(QWidget):
     def visible_records(self):
         from order_tracking_refs import matches
         terms=self.search.text().lower().split();wh=self.warehouse.currentText() if self.warehouse.currentIndex() else ''
-        return [r for r in self.records if (not wh or r['head']['warehouse']==wh)
+        from joined_allocation import filtered
+        return filtered(self,[r for r in self.records if (not wh or r['head']['warehouse']==wh)
                 and (not terms or matches(r['head'],terms,('name','store','warehouse','number')))
-                and (self.desk_layout is None or self.desk_layout.included(r))]
+                and (self.desk_layout is None or self.desk_layout.included(r))])
 
     def render(self):
         if self.data is None:return

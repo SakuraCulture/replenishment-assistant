@@ -224,6 +224,59 @@ def configure_columns(desk, table, key, definitions, default_count, *, defaults=
     menu.aboutToShow.connect(populate)
     header.sectionResized.connect(remember)
     return control
+def display_values(head,view,signed_batch=False,next_decision=None,decision_refs=()):
+    """Business captions shared by row rendering and the read-only query."""
+    tracking = head.get('platform_tracking') or {}
+    r, ops, pay, receipt = (facts(head, s) for s in ('return', 'operations', 'payment', 'receipt'))
+    signed = facts(head, 'signed')
+    _, current = current_value(head)
+    finished = head.get('next') is None
+    returned = compare(head, 'signed', 'return', 'value')
+    adjusted = compare(head, 'return', 'operations', 'value')
+    compare_returns = returned and not (r.get('unpriced') or signed.get('unpriced'))
+    compare_ops = adjusted and not (r.get('unpriced') or ops.get('unpriced'))
+    gap, rate = receipt_comparison(head)
+    purchase = head.get('platform_purchase') or {}
+
+    def partial(fact):
+        return amount(fact.get('value')) + ('（部分）' if fact.get('value') is not None and fact.get('unpriced') else '')
+
+    ready = head.get('purchase_preview_ready')
+    next_step = '核对采购预览' if ready else NEXT.get(head.get('next'), '查看归档' if finished else '—')
+    if signed_batch and head['status']=='已结束' and finished:
+        next_step = '无需操作'
+    elif signed_batch and next_decision and (head['oid'], head['warehouse']) in decision_refs:
+        kind = next_decision[0]
+        if kind=='ax':
+            next_step = '核对采购预览' if next_decision[2]=='ready' else '核对原采购'
+        else:
+            next_step = {'pay-batch':'核对实付','retry':'重试采购预览','jst-submit':'核对并下单',
+                         'jst-original':'核对原任务'}.get(kind, next_step)
+    return {'store': head['name'], 'warehouse': head['warehouse'], 'day': head['day'],
+            'number': head['number'], 'online': '、'.join(tracking.get('jst_numbers', [])),
+            'purchase': '、'.join(tracking.get('ax_numbers', [])) or (head.get('purchase_history') or {}).get('order_id',''), 'type': KIND_NAMES.get(head.get('kind'), '补货单'),
+            'status': node_state(head,'purchase') if ready else head['status'], 'next': next_step,
+            'note': head.get('note'), 'stage_value': partial(current),
+            'signed_at': stamp(head.get('saved')), 'revision': f"V{head.get('child_revision') or head['revision']:03d}",
+            'attention': '待核' if display_group(head, view, 'attention') else '—',
+            'signed_value': partial(signed), 'return_value': partial(r),
+            'return_skus': quantity(r.get('skus')), 'return_qty': quantity(r.get('quantity')),
+            'return_delta': amount(returned[1] - returned[0]) if compare_returns else '—',
+            'return_rate': f'{returned[1]/returned[0]:.1%}' if compare_returns and returned[0] else '—',
+            'ops_qty': quantity(ops.get('quantity')), 'ops_value': partial(ops),
+            'ops_version': f"V{ops['version']:03d}" if ops else '—',
+            'ops_delta': amount(adjusted[1] - adjusted[0]) if compare_ops else '—',
+            'ops_rate': f'{adjusted[1]/adjusted[0]:.1%}' if compare_ops and adjusted[0] else '—',
+            'generated': '已生成' if head.get('gid') else '未生成', 'payment_state': stage_state(head, 'payment'),
+            'trade': amount(facts(head, 'jst_order').get('value')), 'paid': amount(pay.get('value')),
+            'purchase_state': node_state(head,'purchase') if ready or head.get('purchase_history') else purchase.get('status') or ('已关联' if tracking.get('linked_purchase') else
+                '受理待核' if tracking.get('await_binding') else head['status'] if head['status'] in ('待建采购', '采购待核对') else '—'),
+            'receipt_state': ' · '.join(filter(None,(tracking.get('receipt_status'),receipt_explanation(head)))),
+            'receipt_skus': quantity(receipt.get('skus')),
+            'purchase_qty': quantity(facts(head, 'purchase').get('quantity')), 'receipt_qty': quantity(receipt.get('quantity')),
+            'receipt_at': stamp(receipt.get('completed')), 'receipt_rate': f'{rate:.1%}' if rate is not None else '—',
+            'receipt_gap': quantity(gap), 'receipt_value': amount(receipt.get('value'))}
+
 class OrderLayout:
     def __init__(self, page, desk):
         self.page, self.desk = page, desk
@@ -252,6 +305,8 @@ class OrderLayout:
         self.query_bar = OrderQuery(self)
         self.sort = self.query_bar.sort
         root.addWidget(self.query_bar)
+        from joined_orders import bind
+        bind(page,root,self.definitions)
         self.message = Brief()
         root.addWidget(self.message)
         self.message.hide()
@@ -267,6 +322,7 @@ class OrderLayout:
         groups.addWidget(self.groups, 1)
         core, main = panel()
         self.detail = OrderDetails(self)
+        page.joined.detail=self.detail
         self.full, self.next_btn = self.detail.full, self.detail.next_btn
         self.sections = Sections(desk, self.key, core, left=left, right=self.detail, sizes=[155, 735, 291])
         columns = configure_columns(desk, table, self.key, self.definitions, len(default))
@@ -699,7 +755,11 @@ class OrderLayout:
         if not self.page.stage or not self.page.table.isEnabled():
             return
         self.choose_group('all')
-        self.change_group(None)
+        if self.page.joined.plan:
+            with QSignalBlocker(self.page.status):
+                self.page.status.setCurrentIndex(self.query_bar.default_status())
+            self.page.joined.clear()
+        else:self.change_group(None)
 
     def show_empty(self, title, note=''):
         self.see_stage.hide()
@@ -781,56 +841,7 @@ class OrderLayout:
         self.focus()
 
     def row_values(self, head):
-        tracking = head.get('platform_tracking') or {}
-        r, ops, pay, receipt = (facts(head, s) for s in ('return', 'operations', 'payment', 'receipt'))
-        signed = facts(head, 'signed')
-        _, current = current_value(head)
-        finished = head.get('next') is None
-        returned = compare(head, 'signed', 'return', 'value')
-        adjusted = compare(head, 'return', 'operations', 'value')
-        compare_returns = returned and not (r.get('unpriced') or signed.get('unpriced'))
-        compare_ops = adjusted and not (r.get('unpriced') or ops.get('unpriced'))
-        gap, rate = receipt_comparison(head)
-        purchase = head.get('platform_purchase') or {}
-
-        def partial(fact):
-            return amount(fact.get('value')) + ('（部分）' if fact.get('value') is not None and fact.get('unpriced') else '')
-
-        ready = head.get('purchase_preview_ready')
-        next_step = '核对采购预览' if ready else NEXT.get(head.get('next'), '查看归档' if finished else '—')
-        if self.signed_batch and head['status']=='已结束' and finished:
-            next_step = '无需操作'
-        elif self.signed_batch and self.next_decision and (head['oid'], head['warehouse']) in self.decision_refs:
-            kind = self.next_decision[0]
-            if kind=='ax':
-                next_step = '核对采购预览' if self.next_decision[2]=='ready' else '核对原采购'
-            else:
-                next_step = {'pay-batch':'核对实付','retry':'重试采购预览','jst-submit':'核对并下单',
-                             'jst-original':'核对原任务'}.get(kind, next_step)
-        return {'store': head['name'], 'warehouse': head['warehouse'], 'day': head['day'],
-                'number': head['number'], 'online': '、'.join(tracking.get('jst_numbers', [])),
-                'purchase': '、'.join(tracking.get('ax_numbers', [])) or (head.get('purchase_history') or {}).get('order_id',''), 'type': KIND_NAMES.get(head.get('kind'), '补货单'),
-                'status': node_state(head,'purchase') if ready else head['status'], 'next': next_step,
-                'note': head.get('note'), 'stage_value': partial(current),
-                'signed_at': stamp(head.get('saved')), 'revision': f"V{head.get('child_revision') or head['revision']:03d}",
-                'attention': '待核' if display_group(head, self.page.view, 'attention') else '—',
-                'signed_value': partial(signed), 'return_value': partial(r),
-                'return_skus': quantity(r.get('skus')), 'return_qty': quantity(r.get('quantity')),
-                'return_delta': amount(returned[1] - returned[0]) if compare_returns else '—',
-                'return_rate': f'{returned[1]/returned[0]:.1%}' if compare_returns and returned[0] else '—',
-                'ops_qty': quantity(ops.get('quantity')), 'ops_value': partial(ops),
-                'ops_version': f"V{ops['version']:03d}" if ops else '—',
-                'ops_delta': amount(adjusted[1] - adjusted[0]) if compare_ops else '—',
-                'ops_rate': f'{adjusted[1]/adjusted[0]:.1%}' if compare_ops and adjusted[0] else '—',
-                'generated': '已生成' if head.get('gid') else '未生成', 'payment_state': stage_state(head, 'payment'),
-                'trade': amount(facts(head, 'jst_order').get('value')), 'paid': amount(pay.get('value')),
-                'purchase_state': node_state(head,'purchase') if ready or head.get('purchase_history') else purchase.get('status') or ('已关联' if tracking.get('linked_purchase') else
-                    '受理待核' if tracking.get('await_binding') else head['status'] if head['status'] in ('待建采购', '采购待核对') else '—'),
-                'receipt_state': ' · '.join(filter(None,(tracking.get('receipt_status'),receipt_explanation(head)))),
-                'receipt_skus': quantity(receipt.get('skus')),
-                'purchase_qty': quantity(facts(head, 'purchase').get('quantity')), 'receipt_qty': quantity(receipt.get('quantity')),
-                'receipt_at': stamp(receipt.get('completed')), 'receipt_rate': f'{rate:.1%}' if rate is not None else '—',
-                'receipt_gap': quantity(gap), 'receipt_value': amount(receipt.get('value'))}
+        return display_values(head,self.page.view,self.signed_batch,self.next_decision,self.decision_refs)
 
     def cell_tooltip(self, head, field, rendered):
         if field == 'waiting':

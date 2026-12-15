@@ -34,6 +34,8 @@ class JobDetails(QDialog):
         self.search.setAccessibleName('查找作业明细')
         layout.addWidget(self.search)
         self.table, self.model = _grid(self,self.HEADERS,rows,(76,188,220,156,320))
+        from joined_filter_ui import business_grid
+        business_grid('orders.jst.jobs',self,layout,self.table,refresh=lambda:self.filter(self.search.text()))
         layout.addWidget(self.table,3)
         self.reason = QPlainTextEdit()
         self.reason.setReadOnly(True)

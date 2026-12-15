@@ -110,6 +110,8 @@ class AllocationLayout:
         more = menus('环节工具', [page.batch_btn, page.payment_all_btn, page.payment_selected_btn,
                                   page.auto_profiles_btn, page.tools_btn])
         main.addLayout(row(self.orders, selection, exports, None, ordering, recovery, more))
+        from joined_allocation import attach
+        attach(page,main)
         self.body = QStackedWidget()
         self.body.addWidget(page.table)
         empty, self.empty_title, self.empty_text = empty_panel()

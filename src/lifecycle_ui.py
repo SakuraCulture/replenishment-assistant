@@ -267,7 +267,10 @@ def export_selected(parent,host,heads,kind='comparison'):
 class Document(QDialog):
     def __init__(self,parent,host,head,stage):
         super().__init__(parent); self.host=host; self.head=head; self.stage=stage; self.setWindowTitle(io.TITLES[stage]+' · '+head['number']); self.resize(1200,730); v=QVBoxLayout(self)
-        v.addWidget(label(head_text(head),'section')); self.versions=QComboBox(); v.addWidget(self.versions); self.table,self.model=grid(self,['商品编码','商品名称','本版数量（库存单位）','源单数量','源单单位','实际金额','币种','外部单号','日期','源表 / 行','备注']); v.addWidget(self.table,1); self.files=QComboBox(); v.addWidget(self.files); row=QHBoxLayout(); row.addWidget(button('下载此版本原文件',self.download)); row.addWidget(button('关闭',self.reject)); v.addLayout(row)
+        v.addWidget(label(head_text(head),'section')); self.versions=QComboBox(); v.addWidget(self.versions); self.table,self.model=grid(self,['商品编码','商品名称','本版数量（库存单位）','源单数量','源单单位','实际金额','币种','外部单号','日期','源表 / 行','备注']); v.addWidget(self.table,1)
+        from joined_filter_ui import business_grid
+        business_grid('orders.revision',self,v,self.table)
+        self.files=QComboBox(); v.addWidget(self.files); row=QHBoxLayout(); row.addWidget(button('下载此版本原文件',self.download)); row.addWidget(button('关闭',self.reject)); v.addLayout(row)
         self.edit_btn=button('新增本环节更正版',self.correct);row.insertWidget(0,self.edit_btn)
         self.correction_note=label('','muted');self.correction_note.setWordWrap(True);v.insertWidget(2,self.correction_note)
         self.changed=False
@@ -349,6 +352,8 @@ class LifecycleDialog(QDialog):
         product_layout.addLayout(tools)
         self.table, self.model = grid(products, service.HEADERS)
         self.table.setColumnWidth(0, 130)
+        from joined_filter_ui import business_grid
+        self.comparison_filters=business_grid('orders.comparison',self,product_layout,self.table,'查看本单 · 导出整张仓单',refresh=self.filter_products)
         product_layout.addWidget(self.table, 1)
         self.contents.addWidget(products)
         summary = QWidget(self.contents)

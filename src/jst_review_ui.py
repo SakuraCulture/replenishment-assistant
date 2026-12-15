@@ -35,6 +35,10 @@ class AllocationReview(QWidget):
         ov.addWidget(label('选择门店，可查看缺口商品、仓单及具体原因。','muted'))
         self.store_table,self.store_model=grid(self,['门店','仓单数','分配依据金额（元）','已分配（元）','减少（元）','金额满足率','涉及商品款数','减量款数','金额待核款数','箱规增配（元）'])
         for i,w in enumerate((210,65,115,115,115,95,80,80,100,115)):self.store_table.setColumnWidth(i,w)
+        from joined_filter_ui import business_grid
+        from joined_filter import Field
+        self.joined_store=business_grid('orders.allocation.stores',overview,ov,self.store_table,
+                                        '查门店汇总 · 不改分配顺序和本批确认范围')
         ov.addWidget(self.store_table,1);self.pages.addWidget(overview);self.store_table.clicked.connect(self.open_store)
         detail=QWidget();dv=QVBoxLayout(detail);dv.setContentsMargins(0,0,0,0);dv.addWidget(button('← 返回门店汇总',lambda:self.pages.setCurrentIndex(0)))
         self.detail_title=SummaryLabel();dv.addWidget(self.detail_title)
@@ -44,6 +48,9 @@ class AllocationReview(QWidget):
         self.detail_note=label('','muted');dv.addWidget(self.detail_note)
         self.table,self.model=grid(self,['仓','补货单号','商品编码','商品名称','确认需求量','分配量','减少量','单价','需求金额','分配金额','减少金额','原因','箱规','资料可用','分配前余额','分配后余额','箱规增配量','箱规增配金额'])
         for i,w in enumerate((75,215,135,200,75,75,75,80,100,100,100,160,65,80,95,95,95,115)):self.table.setColumnWidth(i,w)
+        self.joined_detail=business_grid('orders.allocation.lines',detail,dv,self.table,'查商品 · 确认仍按整批',
+                                         mapping={i:Field('line'+str(i),self.model.headers[i],'number')
+                                                  for i in (4,5,6,12,13,14,15,16)})
         dv.addWidget(self.table,1);self.pages.addWidget(detail)
         self.pages.currentChanged.connect(self.overview_visible)
         self.warehouse.currentIndexChanged.connect(self.filter);self.kind.currentIndexChanged.connect(self.filter);self.search.textChanged.connect(self.filter)

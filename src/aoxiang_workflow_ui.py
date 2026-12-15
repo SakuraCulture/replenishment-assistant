@@ -400,6 +400,11 @@ class QueueDialog(QDialog):
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.cellDoubleClicked.connect(lambda *_:self.details())
         self.table.itemChanged.connect(self.check_controls)
+        from joined_filter_ui import table_subset
+        from joined_filter import Field
+        self.joined=table_subset('orders.ax.queue',self,v,self.table,self.filter_items,skip=(0,8),
+                                 mapping={6:Field('po','平台采购单','code')},
+                                 scope='按仓单 · 上传仅含可见勾选 · 继续整批仍按原任务')
         v.addWidget(self.table, 1)
         self.row_hint = label('')
         self.row_hint.setTextFormat(Qt.TextFormat.PlainText)
@@ -477,6 +482,11 @@ class QueueDialog(QDialog):
     def purchase_number(item):
         return ((item.get('result') or {}).get('binding') or {}).get('orderId') or item.get('order_id')
 
+    def filter_items(self):
+        self.joined.restrict(list(range(self.table.rowCount())))
+        self.detail_controls()
+        self.check_controls()
+
     def checked_rows(self):
         if not self.current or self.current['id'] != self.id:
             return []
@@ -517,10 +527,12 @@ class QueueDialog(QDialog):
                     selected += item.checkState() == Qt.CheckState.Checked
         self.select_all_btn.setEnabled(selected < available)
         self.clear_checks_btn.setEnabled(selected > 0)
-        self.selection_count.setText(f'已勾选 {selected} 单')
+        outside=sum(self.table.isRowHidden(i) and bool((cell:=self.table.item(i,0))) and
+                    cell.checkState()==Qt.CheckState.Checked for i in range(self.table.rowCount()))
+        self.selection_count.setText(f'已勾选 {selected} 单'+(f' · 筛选外保留 {outside} 单' if outside else ''))
         self.receipt_btn.setToolTip('只在勾选范围内选择采购单，再确认同步。' if selected else
                                     '未勾选时列出本批可见仓单，需在下一步勾选并确认同步。')
-        self.recover_btn.setText('恢复勾选的原任务' if selected else '恢复本批未完任务')
+        self.recover_btn.setText('恢复勾选的原任务' if selected or self.joined.plan else '恢复本批未完任务')
         header = self.table.horizontalHeaderItem(0)
         header.setText('全选' if selected < available else '清空' if selected else '选择')
         header.setToolTip('点击勾选本批所有可选项，包含滚动区域之外的订单；全选后再次点击清空。')
@@ -785,6 +797,7 @@ class QueueDialog(QDialog):
                 self.table.setCurrentCell(row, 1)
                 if current_key:
                     self.table.verticalScrollBar().setValue(position)
+            self.joined.restrict(list(range(self.table.rowCount())))
             blocker.unblock()
             self.detail_controls()
             self.check_controls()
@@ -874,6 +887,8 @@ class QueueDialog(QDialog):
             v.addWidget(label(plan['head']['name'] + ' · ' + plan['head']['warehouse'] + ' · 付款数量 ' + plan['total_quantity'] + ' · 采购金额 ' + plan['total_amount'] + ' 元', 'section'))
             search = QLineEdit();search.setPlaceholderText('查找商品编码或名称');v.addWidget(search)
             table, model = grid(d, HEADERS, preview_rows(plan['rows']))
+            from joined_filter_ui import business_grid
+            business_grid('orders.ax.preview',d,v,table,'仅查明细 · 上传范围按已核对的完整采购预览')
             search.textChanged.connect(model.filter);v.addWidget(table, 1)
             v.addWidget(label('单价按原付款金额÷基础数量四舍五入到两位；采购金额按两位单价计算并四舍五入到分。逐项展示差额，原付款不变。', 'muted'))
             v.addWidget(button('关闭预览', d.accept));d.exec();d.deleteLater()
@@ -1024,6 +1039,9 @@ class QueueDialog(QDialog):
         if not self.current:return
         if not isinstance(keys,list):
             keys=[self.current['items'][n]['key'] for n in self.checked_rows()] or None
+            if self.joined.plan and not keys:
+                self.note.setText('请勾选当前筛选中的仓单再恢复。恢复本批未完任务请先清除筛选。')
+                return
         try:
             self.manager.ensure_owner()
             job=self.manager.store.recover_original(self.id,self.current['sequence'],keys)
@@ -1077,7 +1095,11 @@ class ReceiptSelection(ComponentDialog):
         v = QVBoxLayout(self);v.addWidget(label('立即同步与周期计划分开。打开本页只读取本地记录；周期仅在应用运行时执行。', 'section'))
         self.search = QLineEdit();self.search.setPlaceholderText('筛选门店、仓、补货单号或采购单号');self.search.textChanged.connect(self.filter);v.addWidget(self.search)
         self.history_view=QCheckBox('显示历史及失效关联（仅查看，不执行同步）');self.history_view.toggled.connect(self.load);v.addWidget(self.history_view)
-        self.table = QTableWidget(0, 6);self.table.setHorizontalHeaderLabels(['选择', '门店 / 仓', '补货单号', '采购单号', '周期计划', '平台 / 最终同步']);self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers);v.addWidget(self.table, 1)
+        self.table = QTableWidget(0, 6);self.table.setHorizontalHeaderLabels(['选择', '门店 / 仓', '补货单号', '采购单号', '周期计划', '平台 / 最终同步']);self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        from joined_filter_ui import table_subset
+        self.joined=table_subset('orders.ax.receipt_scope',self,v,self.table,self.filter,
+                                 scope='仅同步可见勾选采购单 · 关联明细沿用原单')
+        v.addWidget(self.table, 1)
         row = QHBoxLayout();row.addWidget(button('勾选当前筛选', self.select_visible));row.addWidget(button('清空勾选', self.clear));self.now_btn = button('立即同步勾选采购单', self.enqueue, True);row.addWidget(self.now_btn);v.addLayout(row)
         row = QHBoxLayout();row.addWidget(QLabel('周期（分钟）'));self.minutes = QSpinBox();self.minutes.setRange(5, 1440);self.minutes.setValue(30);row.addWidget(self.minutes)
         self.enable_btn = button('启用勾选周期同步', lambda:self.configure(True));self.disable_btn = button('停止勾选周期同步', lambda:self.configure(False));row.addWidget(self.enable_btn);row.addWidget(self.disable_btn);v.addLayout(row)
@@ -1138,7 +1160,7 @@ class ReceiptSelection(ComponentDialog):
 
     def filter(self):
         tokens=self.search.text().lower().split()
-        for n,r in enumerate(self.records):self.table.setRowHidden(n,not all(t in str(r).lower() for t in tokens))
+        self.joined.restrict([n for n,r in enumerate(self.records) if all(t in str(r).lower() for t in tokens)])
 
     def select_visible(self):
         for n in range(len(self.records)):

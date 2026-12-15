@@ -51,6 +51,10 @@ class WorkflowUiTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory();self.root = Path(self.tmp.name)
         # This suite exercises UI/gate behavior with minimal fake identities.
         # Real local payment/warehouse validity is covered in ReceiptScopeTests.
+        # ReceiptSelection lazily imports the status captions. Import the module
+        # before patching scope.assess so its own original function is not
+        # replaced for the remainder of the process (including ReceiptUiTests).
+        import aoxiang_receipt_ui
         self.receipt_scope=patch('aoxiang_receipt_scope.assess',side_effect=lambda path,items,**kw:{r.get('key',r.get('id')):{'eligible':True,'reason':'','head':r.get('basis')} for r in items})
         self.receipt_scope.start()
         Client.instances = []

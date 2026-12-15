@@ -264,9 +264,18 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
                     payment['cancellation_review'] = r['cancellation_review']
                 eligible.append({**r, 'preview_payment': payment})
         matched = eligible
+    extra_group = request.get('fulfillment_group')
+    skipped={}
+    joined={}
+    if request.get('_joined_filter') is not None:
+        if request.get('_fulfillment'):
+            from fulfillment_data import display_group
+            group_view=request.get('fulfillment_view') or view
+            matched=[r for r in matched if display_group(r,group_view,extra_group,request.get('fulfillment_today') or wr.today())]
+        from joined_orders import match
+        matched,joined['joined_stats'],skipped=match(path,matched,request,cancel,progress)
     presentation = {'matched_keys': [(r['oid'], r['warehouse']) for r in matched],
                     'selection_refs': [execution_reference(r) for r in matched]}
-    extra_group = request.get('fulfillment_group')
     if request.get('_fulfillment'):
         from fulfillment_data import display_group, fulfillment_summary, navigation_counts, scoped_value, sort_orders
         display_view = request.get('fulfillment_view') or view
@@ -314,11 +323,13 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
                 add('jst_generation',f'聚水潭生成状态筛选：所选“{GENERATION_FILTERS[generation]}”，该单“{actual}”')
             if extra_group and request.get('_fulfillment') and not display_group(r, display_view, extra_group, business_today):
                 add('fulfillment_group', '不符合当前快捷分组')
+            if (r['oid'],r['warehouse']) in skipped:
+                add('joined_filter',skipped[(r['oid'],r['warehouse'])])
             if (r['oid'], r['warehouse']) in purchase_excluded:
                 add('purchase_preview', purchase_excluded[r['oid'], r['warehouse']])
             if reasons:excluded.append({**{k:r[k] for k in ('oid','number','store','name','warehouse','status')},'reason_codes':codes,'reasons':reasons})
         explanation={'filter_explanation':{'excluded_count':len(excluded),'excluded':excluded}}
-    result = {'records': matched, 'count': len(matched), 'counts': counts, 'scope': len(records), **explanation, **presentation}
+    result = {'records': matched, 'count': len(matched), 'counts': counts, 'scope': len(records), **explanation, **presentation, **joined}
     if request.get('all_matched'):
         return result
     if purchase_filter:

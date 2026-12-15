@@ -303,6 +303,9 @@ class Orders(QDialog):
         for column in evidence_columns:
             self.table.setColumnHidden(column, True)
         self.table.itemChanged.connect(self.controls)
+        from joined_filter_ui import table_subset
+        self.joined=table_subset('orders.jst.submit',self,pane,self.table,self.filter_rows,
+                                 scope='仅办理可见勾选 · 预览和导入须单独确认')
         pane.addWidget(self.table,1)
 
         summary=QHBoxLayout()
@@ -487,14 +490,14 @@ class Orders(QDialog):
         status=self.status_filter.currentData()
         tokens=self.search.text().casefold().split()
         keys=('name','store','shop','number','online','internal')
-        self.visible_count=0
+        eligible=[]
         for i,record in enumerate(self.records):
             visible=(not warehouse or record['warehouse']==warehouse) and self.matches_status(record,status)
             if visible and tokens:
                 text=' '.join(str(record.get(key) or '') for key in keys).casefold()
                 visible=all(token in text for token in tokens)
-            self.table.setRowHidden(i,not visible)
-            self.visible_count+=int(visible)
+            if visible: eligible.append(i)
+        self.visible_count=self.joined.restrict(eligible)
         self.controls()
 
     @staticmethod

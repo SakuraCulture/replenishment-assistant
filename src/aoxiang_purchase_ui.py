@@ -66,6 +66,8 @@ class PurchaseDialog(BindingActions, ComponentDialog):
         self.table.setColumnWidth(0, 220)
         self.table.setColumnWidth(2, 170)
         self.table.setColumnWidth(3, 190)
+        from joined_filter_ui import inspect_grid
+        inspect_grid('orders.ax.purchase',self,layout,self.table,'采购商品 · 上传仍按原单全部明细')
         layout.addWidget(self.table, 1)
         self.note = label('单价按付款金额÷基础数量四舍五入到两位；采购金额按两位单价计算，原付款记录不变。')
         self.note.setWordWrap(True)
