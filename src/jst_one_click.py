@@ -1,8 +1,7 @@
 """Run one explicitly approved scope through stock refresh, allocation and original-order readback."""
 from contextlib import closing
 from decimal import Decimal
-from pathlib import Path
-import time
+from uuid import uuid4
 
 import catalog_sync
 import jst_auto_order as automatic
@@ -159,22 +158,20 @@ def _same_account(account, binding):
             ('expectedCoid', 'coid'), ('expectedUid', 'uid'), ('bindingVersion', 'version')))
 
 
-def _refresh(path, lease, warehouse, binding, progress, cancel):
-    progress('获取'+warehouse+'最新库存')
-    value = catalog_sync.run_sync(lease, Path(path).parent, path, [warehouse], 'allocation_baseline',
-                                  progress=progress, cancel=cancel)
-    checkpoint(cancel)
-    batch = value['batch']
-    if batch['purpose'] != 'allocation_baseline' or len(batch['items']) != 1:
-        raise automatic.Check('库存刷新回执的仓或用途不符')
-    item, = batch['items']
-    receipt = item.get('adoption') or {}
-    if (not value['stopped'] and not item.get('retirement') and _same_account(item['account'], binding)
-            and receipt.get('warehouse') == warehouse and receipt.get('purpose') == 'allocation_baseline'
-            and all(receipt.get(k) for k in ('apply_id', 'revision', 'source_sha256'))):
-        return receipt
-    reason = item.get('adoption_error') or (item.get('error') or {}).get('message')
-    raise automatic.Check(reason or '未取得本次库存的有效采用回执，请在仓资料采集记录核对原任务')
+def _refresh(path, owner, warehouse, entries, progress, cancel, trace):
+    from allocation_stock_retry import refreshed_receipt
+    # Preserve the approval-time binding check, without pinning both sessions
+    # during backoff. The worker also checks the returned account and receipt.
+    with automatic.browser_session(owner,progress,cancel,queued=True,warehouse=warehouse) as browser:
+        accounts = browser.lease.request('sync.status',include_batches=False)['accounts']
+    account = next((a for a in accounts if a['warehouse']==warehouse),{})
+    if not all(_same_account(account,e['binding']) for e in entries):
+        return None, '仓账号或绑定版本已变化，请核验本仓及店铺'
+    if not account.get('enabled'):
+        raise automatic.Check('该仓自动同步尚未启用')
+    receipt = refreshed_receipt(owner,path,warehouse,progress,cancel,trace,purpose='allocation_baseline',
+                                check=lambda current:_same_account(current,entries[0]['binding']))
+    return receipt, None
 
 
 def _allocate(path, selected, receipts, results, progress, cancel):
@@ -262,56 +259,45 @@ def execute(path, approved, owner, progress=lambda _: None, cancel=None):
     if not selected:
         return [results[_key(r['head'])] for r in approved]
     checkpoint(cancel)
-    try:
-        lease = owner.acquire()
-    except ComponentError as exc:
-        raise automatic._client_error(exc) from None
-    try:
-        lease.start()
-        browser = automatic.Browser(lease)
-        accounts = {a['warehouse']: a for a in lease.request('sync.status', include_batches=False)['accounts']}
-        new_by_warehouse = {}
-        for entry in selected:
-            head = entry['head']
-            wh = head['warehouse']
-            if entry['mode'] == 'recover':
-                continue
-            account = accounts.get(wh, {})
-            if not _same_account(account, entry['binding']):
-                results[_key(head)] = _result(head, '待核', '仓账号或绑定版本已变化，请核验本仓及店铺')
-            elif entry['mode'] == 'allocate':
-                new_by_warehouse.setdefault(wh, []).append(entry)
-        receipts = {}
-        for wh, entries in new_by_warehouse.items():
-            try:
-                checkpoint(cancel)
-                if not accounts[wh].get('enabled'):
-                    raise automatic.Check('该仓自动同步尚未启用')
-                receipts[wh] = _refresh(path, lease, wh, entries[0]['binding'], progress, cancel)
-            except (ValueError, ComponentError) as exc:
-                for entry in entries:
+    from allocation_stock_retry import by_warehouse
+    trace = uuid4().hex[:12]
+    new_by_warehouse = {}
+    for entry in selected:
+        if entry['mode']=='allocate':
+            new_by_warehouse.setdefault(entry['head']['warehouse'],[]).append(entry)
+    def refresh(wh,report):
+        return _refresh(path,owner,wh,new_by_warehouse[wh],report,cancel,trace)
+    receipts = {}
+    for wh,(response,error) in by_warehouse(owner,new_by_warehouse,refresh,progress,cancel).items():
+        receipt,issue = response or (None, None)
+        if receipt:
+            receipts[wh] = receipt
+        else:
+            for entry in new_by_warehouse[wh]:
+                head = entry['head']
+                results[_key(head)] = _result(head,'待核' if issue else '库存刷新待核',issue or error)
+    pending = [r for r in selected if _key(r['head']) not in results]
+    if receipts:
+        pending = _unchanged(path, pending, results, progress, cancel)
+    new = [r for r in pending if r['mode'] == 'allocate']
+    needed = {r['head']['warehouse'] for r in new}
+    gids = _allocate(path, new, {w: receipts[w] for w in needed}, results, progress, cancel) if new else {}
+    pending = [r for r in pending if _key(r['head']) not in results]
+    if pending:
+        try:
+            with automatic.browser_session(owner,progress,cancel,queued=True) as browser:
+                accounts = {a['warehouse']:a for a in browser.lease.request('sync.status',include_batches=False)['accounts']}
+                for entry in pending:
+                    checkpoint(cancel)
                     head = entry['head']
-                    results[_key(head)] = _result(head, '库存刷新待核', str(exc))
-        pending = [r for r in selected if _key(r['head']) not in results]
-        if receipts:
-            pending = _unchanged(path, pending, results, progress, cancel)
-        new = [r for r in pending if r['mode'] == 'allocate']
-        needed = {r['head']['warehouse'] for r in new}
-        gids = _allocate(path, new, {w: receipts[w] for w in needed}, results, progress, cancel) if new else {}
-        for entry in pending:
-            checkpoint(cancel)
-            head = entry['head']
-            key = _key(head)
-            if key in results:
-                continue
-            try:
-                results[key] = _order(path, entry, gids.get(key, entry.get('gid')), browser, progress, cancel)
-            except ValueError as exc:
-                results[key] = _result(head, '原任务待核', str(exc))
-    except ComponentError as exc:
-        raise automatic._client_error(exc) from None
-    finally:
-        while not lease.close(timeout=.5):
-            progress('等待聚水潭原动作安全结束')
-            time.sleep(.2)
+                    key = _key(head)
+                    if entry['mode']!='recover' and not _same_account(accounts.get(head['warehouse'],{}),entry['binding']):
+                        results[key] = _result(head,'待核','仓账号或绑定版本已变化，请核验本仓及店铺')
+                        continue
+                    try:
+                        results[key] = _order(path, entry, gids.get(key, entry.get('gid')), browser, progress, cancel)
+                    except ValueError as exc:
+                        results[key] = _result(head, '原任务待核', str(exc))
+        except ComponentError as exc:
+            raise automatic._client_error(exc) from None
     return [results[_key(r['head'])] for r in approved]

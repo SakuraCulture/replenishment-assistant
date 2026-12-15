@@ -22,11 +22,12 @@ const scopedActions=new Set(['sync.start','sync.resume','sync.retry_unsubmitted'
 
 // Only a new allocation preview selects work automatically. Explicit recovery
 // still addresses the original batch/item, including its account and manifest.
-function pendingStockExports(data,{warehouse,expected_catalog_digest:current}){
+const stockPurposes=new Set(['default_catalog','allocation_baseline']);
+function pendingStockExports(data,{warehouse,expected_catalog_digest:current},purpose){
   const pending=[];
   let latestApplied=-Infinity;
   for(const batch of Object.values(data.batches)){
-    if(batch.purpose!=='default_catalog')continue;
+    if(!stockPurposes.has(batch.purpose))continue;
     for(const item of batch.items){
       if(item.account.warehouse!==warehouse||retired(item))continue;
       const n=item.native;
@@ -44,13 +45,20 @@ function pendingStockExports(data,{warehouse,expected_catalog_digest:current}){
       pending.push({batch,item,queried});
     }
   }
-  return pending.filter(({item,queried})=>{
+  return pending.filter(({batch,item,queried})=>{
     if(item.migration?.needs_binding)return true;
     if(queried<latestApplied)return false;
     // A scheduled or manual publication can also replace the host's basis.
     // A validated file may be awaiting only its host acknowledgement after a crash.
     const changed=current&&Object.hasOwn(item,'expected_catalog_digest')&&item.expected_catalog_digest!==current;
-    return !changed||!!item.receipt&&!item.adoption_error;
+    if(changed&&(!item.receipt||item.adoption_error))return false;
+    if(item.stopped||batch.state==='STOPPED')
+      throw new CatalogError('PENDING_TASK',warehouse+'原采集已人工停止。请在仓资料采集记录明确继续或结束原批 '+batch.id);
+    if(batch.purpose!==purpose){
+      if(!item.native?.nativeTaskRef)return false;
+      throw new CatalogError('PENDING_TASK',warehouse+'已受理另一用途的库存采集，请在仓资料采集记录核对原批 '+batch.id+'，未重复导出');
+    }
+    return true;
   });
 }
 
@@ -273,12 +281,16 @@ export class CatalogService {
         !['QUEUED','INTENT_RECORDED'].includes(item.stage)||
         (n&&(n.stage!=='INTENT_RECORDED'||n.submissions!==0));
     }))throw new CatalogError('SUBMISSION_UNKNOWN','该项可能已经提交，只能核对原任务');
-    if(c.allocation_preview&&(b.purpose!=='default_catalog'||ids.length!==1))
+    if(c.allocation_preview&&(!stockPurposes.has(b.purpose)||ids.length!==1||c.purpose&&c.purpose!==b.purpose))
       throw new CatalogError('REPORT_SCOPE','库存分配预览只可继续原仓的库存任务');
+    if(c.allocation_preview&&(b.state==='STOPPED'||b.items.some(i=>ids.includes(i.id)&&i.stopped)))
+      throw new CatalogError('PENDING_TASK','原采集已人工停止，请在仓资料采集记录明确继续');
     const warehouses=b.items.filter(i=>ids.includes(i.id)).map(i=>i.account.warehouse);
     this.requireScope(c,warehouses);
     if(c.recover_only&&b.items.some(i=>ids.includes(i.id)&&!i.native?.nativeTaskRef))
       throw new CatalogError('NEEDS_ORIGINAL_TASK','本次仅回收已受理原任务，未取得原平台编号的仓项继续待核');
+    if(c.native_task_ref&&b.items.some(i=>ids.includes(i.id)&&i.native?.nativeTaskRef!==c.native_task_ref))
+      throw new CatalogError('REPORT_SCOPE','原库存任务号已变化，请核对仓资料采集记录');
     await this.requireSlot(warehouses,!!c.scoped);
     this.launch(b.id,'batch',(signal,active)=>this.run(b.id,ids,signal,active),warehouses,c);return {batch_id:b.id};
   }
@@ -364,6 +376,9 @@ export class CatalogService {
   launch(id,kind,fn,warehouses=[],command={}){
     if(this.shuttingDown)throw new CatalogError('CLOSING','正在安全关闭，未开始新动作');
     const active={id,kind,owner:command.lease_id,scoped:!!command.scoped,allocationPreview:command.allocation_preview===true,warehouses,controller:new AbortController(),phase:{phase:'STARTING',message:'准备中',at:now()}};
+    active.recoveryLimit=Number.isInteger(command.recovery_remaining)?Math.max(0,Math.min(4,command.recovery_remaining)):4;
+    if(command.action==='sync.retry_unsubmitted')active.recoveryLimit=0;
+    active.recoveryUntil=Number.isSafeInteger(command.recovery_until)?command.recovery_until:null;
     this.catalogActive.set(id,active);active.promise=Promise.resolve().then(()=>this.operation.run(active,()=>fn(active.controller.signal,active))).catch(async e=>{
       await this.store.write(d=>{if(kind==='batch'){if(d.batches[id].items.every(i=>i.adoption||retired(i)))return;d.batches[id].error=safeError(e);d.batches[id].state='NEEDS_ATTENTION';}else if(d.operations?.[id]&&!d.operations[id].retirement)Object.assign(d.operations[id],{state:'FAILED',error:safeError(e)});});
     }).finally(()=>this.catalogActive.delete(id));
@@ -420,7 +435,7 @@ export class CatalogService {
     if(!Array.isArray(c.items)||!c.items.length||c.items.length>2||new Set(c.items.map(i=>i.warehouse)).size!==c.items.length)throw Error('请选择一仓或两仓，不可重复');
     const warehouses=c.items.map(i=>i.warehouse);this.requireScope(c,warehouses);
     const allocationPreview=c.allocation_preview===true;
-    if(allocationPreview&&(c.purpose!=='default_catalog'||warehouses.length!==1))
+    if(allocationPreview&&(!stockPurposes.has(c.purpose)||warehouses.length!==1))
       throw new CatalogError('REPORT_SCOPE','库存分配预览须按单仓刷新');
     const data=this.store.read(),fingerprint=sha(canonical({operation_id:c.operation_id,purpose:c.purpose,items:c.items,
       ...(allocationPreview?{allocation_preview:true}:{})}));
@@ -429,7 +444,7 @@ export class CatalogService {
     if(c.recover_only)throw new CatalogError('NEEDS_ORIGINAL_TASK','未找到原仓导出任务；本次仅核对原记录');
     if(allocationPreview){
       const warehouse=warehouses[0];
-      const pending=pendingStockExports(data,c.items[0]);
+      const pending=pendingStockExports(data,c.items[0],c.purpose);
       if(pending.length>1)
         throw new CatalogError('PENDING_TASK',warehouse+'有多笔未完成的库存采集，请在仓商品资料采集记录核对原任务');
       if(pending.length===1){
@@ -468,15 +483,16 @@ export class CatalogService {
     if(signal.aborted)return;
     const id=initial.id,a=initial.account;
     const batch=this.store.batch(batchId);
-    const preview=batch.purpose==='default_catalog'&&active.allocationPreview;
+    const preview=stockPurposes.has(batch.purpose)&&active.allocationPreview;
     const unattended=preview||['scheduled_replenishment','stockout_analysis'].includes(batch.purpose);
-    let page,lastPhase='CONNECTING',reentered=false,reconnected=false;
+    let page,lastPhase='CONNECTING',reentered=false,reconnected=false,remaining=active.recoveryLimit;
     const phase=async(stage,message)=>{
       lastPhase=stage;
       active.phase={phase:stage,message,warehouse:a.warehouse,at:now()};
     };
     const getPage=async()=>{page=null;page=await this.driver.page(a,signal);return page;};
     try{
+      if(initial.stopped)await this.patch(batchId,id,{stopped:false});
       for(;;){
         try{
           await this.collectItem(batchId,id,a,signal,phase,getPage,reentered||reconnected);
@@ -490,8 +506,12 @@ export class CatalogService {
           // while a platform export is being accepted. Never cross that boundary.
           const queryTimeout=preview&&lastPhase==='QUERYING'&&!n?.nativeTaskRef&&
             (error?.code==='QUERY_TIMEOUT'||error?.name==='TimeoutError');
-          const fault=browserFault(error,page)||(queryTimeout?'query':null);
+          const fault=(queryTimeout&&!error.pageLocation?'query':browserFault(error,page));
           if(!fault||fault==='query'&&reentered)throw error;
+          if(preview){
+            active.recoveryUntil??=Date.now()+120000;
+            if(remaining--<=0||Date.now()>=active.recoveryUntil)throw error;
+          }
           const reconnect=fault==='connection'||reentered;
           if(reconnect&&!this.driver.disconnect)throw error;
           const event={at:now(),step:lastPhase,action:reconnect?'reconnect':'reenter',reason:fault,
@@ -539,6 +559,8 @@ export class CatalogService {
         const received=await receive.call(this.driver,page,{recordId:item.native.nativeTaskRef,scope:item.native.scope,
           expectedRows:item.native.scope.expectedRows,output:path.join(this.stateRoot,'downloads',batchId,id),
           expectedPath:item.native.nativeFilePath?new URL(item.native.nativeFilePath).pathname:undefined,signal,onProgress:phase});
+        if(item.native.sha256&&item.native.sha256!==received.sha256)
+          throw new CatalogError('FILE_IDENTITY','原库存文件摘要不一致，未采用，请核对原文件');
         await this.patch(batchId,id,{native:{...item.native,...received,stage:'DOWNLOADED',nativeFilePath:received.nativePath},stage:'DOWNLOADED'});
       }else{
         if(item.native?.submissions>0)throw new CatalogError('SUBMISSION_UNKNOWN','缺少原任务号，禁止再次提交');

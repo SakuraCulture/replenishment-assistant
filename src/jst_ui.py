@@ -65,7 +65,7 @@ def stock_receipt(receipt, warehouse):
 
 
 def preview_fresh(path, heads, owner, manual_order, retained=None, progress=lambda _:None, cancel=None, *, scope=None):
-    from allocation_stock_retry import fetch_stock
+    from allocation_stock_retry import by_warehouse, refreshed_receipt
     from runtime_support import checkpoint
     from performance_log import allocation_stock
     from uuid import uuid4
@@ -76,6 +76,7 @@ def preview_fresh(path, heads, owner, manual_order, retained=None, progress=lamb
     failures = {}
     skipped = []
     candidates = set()
+    pending = []
     for wh in dict.fromkeys(h['warehouse'] for h in heads):
         checkpoint(cancel)
         selected = [h for h in heads if h['warehouse'] == wh]
@@ -89,30 +90,14 @@ def preview_fresh(path, heads, owner, manual_order, retained=None, progress=lamb
             allocation_stock(trace, wh, 'reuse', 'APPLIED')
             receipts[wh] = retained[wh]
             continue
-        progress('从聚水潭获取'+wh+'最新可用库存')
-        try:
-            result, batch, item = fetch_stock(owner, path, wh, progress, cancel, trace)
-            receipt = item.get('adoption') or {}
-            if (result['stopped'] or batch['purpose']!='default_catalog' or item.get('retirement')
-                    or not stock_receipt(receipt,wh)):
-                error = item.get('error') or {}
-                reason = item.get('adoption_error') or result.get('adoption_errors',{}).get(item.get('id')) or error.get('message')
-                if not reason:
-                    reason = '采集已停止，库存刷新回执尚未取得。' if result['stopped'] else '未取得本次库存刷新回执，请核对本仓连接后重新预览。'
-                step = item.get('failurePhase') or item.get('stage')
-                code = error.get('code') or ('ADOPTION_FAILED' if item.get('receipt') else 'OTHER')
-                allocation_stock(trace, wh, 'failed', step, code)
-                if task := (item.get('native') or {}).get('nativeTaskRef'):
-                    reason += '\n原导出任务 '+str(task)
-                elif code=='SUBMISSION_UNKNOWN' or item.get('stage') in ('SUBMITTING','SUBMISSION_UNKNOWN'):
-                    reason += '。待核原导出，请在「查看仓资料采集记录」核对。未重新提交。'
-                raise ValueError(reason)
-            allocation_stock(trace, wh, 'adopted', 'APPLIED')
+        pending.append(wh)
+    def fetch(wh, report):
+        return refreshed_receipt(owner, path, wh, report, cancel, trace)
+    for wh, (receipt, error) in by_warehouse(owner,pending,fetch,progress,cancel).items():
+        if error:
+            failures[wh] = error
+        else:
             receipts[wh] = receipt
-        except Cancelled:
-            raise
-        except Exception as exc:
-            failures[wh] = str(exc) or type(exc).__name__
     checkpoint(cancel)
     ready = [h for h in heads if (h['oid'], h['warehouse']) in candidates and h['warehouse'] in receipts]
     if not ready:

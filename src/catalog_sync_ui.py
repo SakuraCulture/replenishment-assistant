@@ -54,7 +54,8 @@ def shutdown(client,progress=lambda _:None,cancel=None):
 
 def collect_scoped(owner, folder, dbpath, warehouses, purpose, resume, scope,
                    progress=lambda _: None, cancel=None, *, allocation_preview=False, report_unavailable=False):
-    client = owner.acquire_wait(scope, cancel, progress)
+    client = (owner.acquire_wait(scope, cancel, progress)
+              if hasattr(owner,'acquire_wait') else owner.acquire())
     try:
         client.start()
         if report_unavailable:

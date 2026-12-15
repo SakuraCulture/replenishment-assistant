@@ -400,6 +400,9 @@ class Walk:
         d = self.wait(lambda:self.view(GenerationDialog),'显示库存分配',20)
         self.wait(lambda:d.generate_btn.isEnabled(),'库存预览就绪',240)
         self.shot(d,'库存分配')
+        if self.scenario.startswith('stock-'):
+            from allocation_stock_smoke import preview
+            return preview(self,d)
         v = d.plan['payload']
         self.mark('核实分配预览全范围',len(v['plans'])==count,
                   count=len(v['plans']),failures=d.stock_failures,skipped=str(v['skipped'])[:260])
@@ -626,6 +629,10 @@ class Walk:
         if self.phase=='exercise':
             self.sign()
         stack.enter_context(patch('catalog_session_ui.manager',lambda *_: SimpleNamespace(session=self.jst)))
+        if self.scenario.startswith('stock-'):
+            from allocation_stock_smoke import prepare
+            prepare(self,stack)
+            return self.feedback(self.n)
         if self.scenario=='parallel':
             first, second = list(self.store_files.values())
             self.selection = first

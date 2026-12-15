@@ -457,3 +457,50 @@ test('task IDs and download paths are strict; URLs with secrets are not task IDs
   assert.equal(nativeFileUrl('https://jstzbstatic.erp321.com/export/abc.xlsx').pathname,'/export/abc.xlsx');
   assert.throws(()=>nativeFileUrl('https://evil.test/export/abc.xlsx'));assert.throws(()=>nativeFileUrl('http://jstzbstatic.erp321.com/export/abc.xlsx'));
 });
+
+test('both allocation routes preserve purpose, original id and one shared recovery limit',async t=>{
+  const {service:s,counts,failure}=await archiveFixture(t),[sd,hb]=warehouses;
+  const direct={...allocation('one_click_1',sd),purpose:'allocation_baseline'};
+  const query=s.driver.query;let tries=0;
+  s.driver.query=async(p,a)=>{
+    if(a.warehouse===sd&&++tries===1)throw new CatalogError('JST_CONNECTION_LOST','dropped');
+    return query(p,a);
+  };
+  s.driver.disconnect=async a=>assert.equal(a.warehouse,sd);
+  failure[sd]='download';
+  const first=await finish(s,(await s.command(direct)).batch_id);
+  assert.deepEqual(first.items[0].recovery.map(x=>x.action),['reconnect']);
+  const original=first.items[0].native.nativeTaskRef;
+  await assert.rejects(s.command(allocation('normal_1',sd)),{code:'PENDING_TASK'});
+  const resume={action:'sync.resume',allocation_preview:true,purpose:direct.purpose,
+    item_ids:[first.items[0].id],batch_id:first.id,recover_only:true,native_task_ref:original};
+  await assert.rejects(s.command({...resume,native_task_ref:'999'}),{code:'REPORT_SCOPE'});
+  await assert.rejects(s.command({...resume,purpose:'default_catalog'}),{code:'REPORT_SCOPE'});
+  s.driver.query=async()=>{throw new CatalogError('CONTROL_NOT_READY','no reentry');};
+  const limited=await finish(s,(await s.command({...resume,recovery_remaining:0})).batch_id);
+  assert.equal(limited.items[0].recovery.length,1);
+  s.driver.query=query;delete failure[sd];
+  const completed=await finish(s,(await s.command(resume)).batch_id);
+  assert.ok(completed.items[0].receipt);
+  assert.deepEqual(counts.recovers,[[sd,original]]);
+  assert.deepEqual(counts.exports,[sd]);
+  failure[hb]='unknown';
+  const unknown=await finish(s,(await s.command({...allocation('direct_2',hb),purpose:direct.purpose})).batch_id);
+  assert.equal(unknown.items[0].stage,'SUBMISSION_UNKNOWN');
+  await assert.rejects(s.command(allocation('other_2',hb)),{code:'SUBMISSION_UNKNOWN'});
+  assert.deepEqual(counts.exports,[sd,hb]);
+});
+test('no implicit stock resume after an operator stop; explicit original still works',async t=>{
+  const {service:s,counts,failure}=await archiveFixture(t),[sd]=warehouses;
+  failure[sd]='download';
+  const initial=await finish(s,(await s.command(allocation('stop_testing',sd))).batch_id);
+  const id=initial.items[0].id;
+  await s.patch(initial.id,id,{stopped:true});
+  delete failure[sd];
+  await assert.rejects(s.command(allocation('fresh_after_stop',sd)),{code:'PENDING_TASK'});
+  assert.deepEqual(counts.recovers,[]);
+  const completed=await finish(s,(await s.command({action:'sync.resume',batch_id:initial.id,item_ids:[id]})).batch_id);
+  assert.equal(completed.items[0].stopped,false);
+  assert.ok(completed.items[0].receipt);
+  assert.deepEqual(counts.exports,[sd]);
+});

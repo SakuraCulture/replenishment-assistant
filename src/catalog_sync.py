@@ -139,14 +139,18 @@ class Adoptions:
 def adopt_allocation_stock(adoptions,batch,item,progress,cancel):
     """Retry only local adoption, on the original validated download and apply ID."""
     from sqlite_write import CommitBusy, is_busy
+    from catalog_binding_guard import BindingBusy
+    from catalog_write_lock import FileLockBusy
     delay = .15
     deadline = time.monotonic() + 10
     while True:
         checkpoint(cancel)
         try:
             return adoptions.apply(batch,item,progress,cancel)
-        except (sqlite3.OperationalError, CommitBusy) as exc:
-            if not isinstance(exc,CommitBusy) and not is_busy(exc):
+        except (sqlite3.OperationalError, CommitBusy, ValueError, FileLockBusy) as exc:
+            if not (isinstance(exc,(CommitBusy,BindingBusy,FileLockBusy))
+                    or isinstance(exc.__cause__,FileLockBusy)
+                    or isinstance(exc,sqlite3.OperationalError) and is_busy(exc)):
                 raise
             if time.monotonic()+delay>deadline:
                 raise
@@ -167,6 +171,10 @@ def run_sync(client,folder,dbpath,warehouses,purpose='default_catalog',resume=No
         recovery = {'recover_only':True} if resume.get('recover_only') else {}
         if allocation_preview:
             recovery['allocation_preview']=True
+            recovery['purpose']=purpose
+            for key in ('native_task_ref','recovery_remaining','recovery_until'):
+                if key in resume:
+                    recovery[key]=resume[key]
         action='sync.retry_unsubmitted' if allocation_preview and resume.get('unsubmitted') else 'sync.resume'
         result=client.request(action,batch_id=resume['batch_id'],item_ids=resume['item_ids'],**recovery)
         bid=result['batch_id']
@@ -185,6 +193,14 @@ def run_sync(client,folder,dbpath,warehouses,purpose='default_catalog',resume=No
         if cancel is not None and cancel.is_set() and not sent_stop:
             client.request('sync.stop',batch_id=bid);sent_stop=True
         state=client.request('sync.status',batch_id=bid);batch=state['batches'][0]
+        if allocation_preview:
+            matching=[i for i in batch['items'] if i['account']['warehouse'] in scope]
+            if (batch.get('purpose')!=purpose or len(matching)!=1 or
+                    resume and (matching[0]['id'] not in resume['item_ids'] or
+                        resume.get('native_task_ref') and resume['native_task_ref']!=(matching[0].get('native') or {}).get('nativeTaskRef'))):
+                raise ValueError('仓库存采集依据与原任务不一致，未采用。请核对仓资料采集记录')
+            if batch.get('state')=='STOPPED' or matching[0].get('stopped'):
+                sent_stop=True
         for item in batch['items']:
             if item.get('retirement') or scope and item['account']['warehouse'] not in scope:continue
             if item['stage']=='WAIT_HOST' and not item.get('observation') and not sent_stop:
@@ -205,7 +221,10 @@ def run_sync(client,folder,dbpath,warehouses,purpose='default_catalog',resume=No
                     client.request('sync.record_adoption_error',batch_id=bid,item_id=item['id'],message=str(exc))
         signature=json.dumps({'batch':batch,'active':state['active'],'errors':adoption_errors},ensure_ascii=False,sort_keys=True)
         if signature!=last:
-            progress(SyncProgress('正在处理仓商品资料' if state['running'] else '本轮采集结束',{'kind':'status','state':state,'adoption_errors':dict(adoption_errors)}));last=signature
+            active=state['active'] if isinstance(state['active'],dict) else {}
+            description=(active.get('phase') or {}) if isinstance(active.get('phase'),dict) else active
+            text=description.get('message') or '正在处理仓商品资料'
+            progress(SyncProgress(text if state['running'] else '本轮采集结束',{'kind':'status','state':state,'adoption_errors':dict(adoption_errors)}));last=signature
         if not state['running']:
             final=client.request('sync.status',batch_id=bid)['batches'][0]
             return {'batch':final,'adoption_errors':adoption_errors,'stopped':sent_stop,'adopted':sum(bool(i.get('adoption')) for i in final['items'])}
