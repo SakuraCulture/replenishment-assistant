@@ -211,7 +211,8 @@ class ProductFilter(QSortFilterProxyModel):
     def __init__(self,parent=None):super().__init__(parent);self.needle='';self.warehouse='';self.category='';self.only_selected=False
     def filterAcceptsRow(self,i,parent):
         model=self.sourceModel();d=model.items[i]
-        return (not self.only_selected or d['sku'] in model.checked) and selection.matches(d,self.needle,self.warehouse,self.category)
+        return ((not self.only_selected or d['sku'] in model.checked) and selection.matches(d,self.needle,self.warehouse,self.category)
+                and (getattr(self,'joined_keys',None) is None or d['sku'] in self.joined_keys))
 
 
 class ProductPicker(AsyncDialog):
@@ -224,6 +225,16 @@ class ProductPicker(AsyncDialog):
         self.warehouse.setMinimumWidth(150);self.category.setMinimumWidth(150)
         for w in (self.search,self.warehouse,self.category,self.only_selected):filters.addWidget(w,1 if w is self.search else 0)
         b.addLayout(filters);self.table=QTableView();self.table.setSortingEnabled(True);self.table.setAlternatingRowColors(True);self.table.verticalHeader().hide();b.addWidget(self.table,1)
+        from joined_filter_ui import FilterBar,Field
+        from joined_fields import WAREHOUSE_SCOPES
+        self.joined=FilterBar('stocking.products',(
+            Field('sku','商品编码','code',column=1),Field('name','商品名称',column=2),
+            Field('warehouse','资料仓','enum',column=3), Field('category','分类','enum',column=4),
+            Field('status','商品状态','enum',column=5)),self,table=self.table,compact=True,
+            scopes=WAREHOUSE_SCOPES,choices=lambda k: {v[k] for d in self.model.items for v in d['variants']} if self.model else (),
+            scope_note='同一仓资料内查找 · 两仓同编码只选一次')
+        b.insertWidget(b.indexOf(self.table),self.joined)
+        self.joined.changed.connect(self.filter)
         actions=QHBoxLayout();actions.addWidget(button('勾选当前筛选',self.check_visible));actions.addWidget(button('清空全部勾选',self.clear_checks));self.count=label('','muted');actions.addWidget(self.count,1);b.addLayout(actions)
         footer=QHBoxLayout();self.add_btn=button('加入清单',lambda:self.finish(False));self.preview_btn=button('选好并预览补足',lambda:self.finish(True),True);self.preview_btn.setVisible(can_preview)
         for btn in (self.add_btn,self.preview_btn):btn.setEnabled(False);btn.setAutoDefault(False);footer.addWidget(btn)
@@ -241,7 +252,22 @@ class ProductPicker(AsyncDialog):
         if not items:self.message.setText('暂无可选商品，请先维护仓库商品资料，或检查已匹配的门店数据。')
     def filter(self,*_):
         if self.model is None:return
-        self.proxy.needle=self.search.text().strip();self.proxy.warehouse=self.warehouse.currentData() or '';self.proxy.category=self.category.currentData() or '';self.proxy.only_selected=self.only_selected.isChecked();self.proxy.invalidateFilter();self.changed(False)
+        self.proxy.needle=self.search.text().strip();self.proxy.warehouse=self.warehouse.currentData() or '';self.proxy.category=self.category.currentData() or '';self.proxy.only_selected=self.only_selected.isChecked()
+        self.proxy.joined_keys=None
+        if self.joined.plan:
+            wh,cat=self.proxy.warehouse,self.proxy.category
+            def rows():
+                for d in self.model.items:
+                    if self.proxy.only_selected and d['sku'] not in self.model.checked:continue
+                    if not selection.matches(d,self.proxy.needle,wh,cat):continue
+                    yield d['sku'],[dict(v,sku=d['sku'],name=d['name']) for v in d['variants']
+                                    if (not wh or v['warehouse']==wh) and (not cat or v['category']==cat)]
+            result=self.joined.plan.select(rows(),related=True)
+            self.proxy.joined_keys=set(result.hits)
+            self.joined.accept(result)
+        else:self.joined.accept(None)
+        self.proxy.invalidateFilter()
+        self.changed(False)
     def changed(self,refresh=True):
         if self.model is None:return
         if refresh:self.proxy.invalidateFilter()

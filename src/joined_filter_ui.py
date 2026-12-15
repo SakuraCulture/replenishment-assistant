@@ -112,9 +112,11 @@ class HeaderButtons(QObject):
         if not shiboken6.isValid(h) or not shiboken6.isValid(self.bar): return
         v=h.viewport()
         used=self.bar.plan.used
+        for col in self.tools.keys()-self.pairs.keys():
+            self.tools[col].hide()
         for col, key in self.pairs.items():
             tool=self.tools.get(col)
-            if key not in self.bar.by_key or col>=h.count() or h.isSectionHidden(col):
+            if self.bar.isHidden() or key not in self.bar.by_key or col>=h.count() or h.isSectionHidden(col):
                 if tool: tool.hide()
                 continue
             x=h.sectionViewportPosition(col)
@@ -276,6 +278,18 @@ class FilterBar(QFrame):
         self.aux_note=text
         self.update_strip()
 
+    def showEvent(self,e):
+        super().showEvent(e)
+        for h in self.heads: h.queue()
+        for shortcut in self.shortcuts: shortcut.setEnabled(True)
+
+    def hideEvent(self,e):
+        super().hideEvent(e)
+        for h in self.heads:
+            if shiboken6.isValid(h): h.queue()
+        for shortcut in self.shortcuts:
+            if shiboken6.isValid(shortcut): shortcut.setEnabled(False)
+
     def resizeEvent(self,e):
         super().resizeEvent(e)
         self.update_strip()
@@ -298,7 +312,7 @@ class FilterBar(QFrame):
         self.logic.setEnabled(not busy and not draft)
         self.views.setVisible(not short)
         self.more.setVisible(short)
-        self.clear_button.setVisible(bool(tree) or failed)
+        self.clear_button.setVisible(bool(tree) or bool(getattr(self,'invalid_tree',None)) or failed)
         self.clear_button.setEnabled(not draft)
         self.undo.setVisible(self.session.previous is not None and width>=650)
         self.undo.setEnabled(not busy and not draft)
@@ -359,6 +373,7 @@ class FilterBar(QFrame):
             self.note('未应用 · '+str(exc))
             return False
         self.aux_note=''
+        self.invalid_tree=None
         self.session.draft=None
         ticket=self.session.issue(tree)
         self.update_strip()
@@ -608,3 +623,34 @@ def readonly_table(page,parent,layout,table,titles,*,index=None,scope='只读明
                    table.model().layoutChanged,table.model().dataChanged):
         signal.connect(sync)
     return bar
+
+
+class Surfaces:
+    """One query context per projection, even when two projections share a table."""
+    def __init__(self, owner, layout, page, refresh):
+        self.owner=owner
+        self.page=page
+        self.layout=layout
+        self.at=layout.count()
+        self.refresh=refresh
+        self.active=None
+        self.bars={}
+
+    def show(self,name,fields,table,caption,*,pins=(),detail=None,choices=None,as_of=None):
+        bar=self.bars.get(name)
+        if bar is None:
+            bar=FilterBar(self.page+'.'+name,fields,self.owner,table=table,pins=pins,compact=True,
+                          scope_note=caption,detail=detail,choices=choices,as_of=as_of)
+            self.bars[name]=bar
+            self.layout.insertWidget(self.at,bar)
+            bar.changed.connect(self.refresh)
+        if bar is not self.active:
+            if self.active is not None:
+                for action in self.active.shortcuts: action.setEnabled(False)
+                self.active.hide()
+                for h in self.active.heads: h.queue()
+            self.active=bar
+            for action in bar.shortcuts: action.setEnabled(True)
+            bar.show()
+            bar.update_strip()
+        return bar

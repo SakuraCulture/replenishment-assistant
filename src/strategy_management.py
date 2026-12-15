@@ -162,6 +162,8 @@ class Management(StrategyServices):
         split.addWidget(self.side)
         split.setSizes([970,265])
         split.setStretchFactor(0,1)
+        from joined_filter_ui import Surfaces
+        self.joined=Surfaces(self,layout,'strategy.management',self.render)
         layout.addWidget(split,1)
         self.pages=PageBar(self.table,'  ·  勾选筛选结果、导出当前范围均含全部页')
         self.table.rows.modelReset.connect(self.detail)
@@ -235,6 +237,7 @@ class Management(StrategyServices):
             self.render()
 
     def reset(self):
+        if self.joined.active and self.joined.active.plan: self.joined.active.clear()
         self.store_set=self.sku_set=()
         self.search.clear()
         self.hist_begin.clear()
@@ -244,7 +247,9 @@ class Management(StrategyServices):
         self.render()
 
     def counts(self):
-        self.count.update_text(f'当前 {len(self.lookup):,} 行  ·  勾选 {len(self.ticked):,} 行  ·  高亮只看详情')
+        hidden=len(self.ticked-self.lookup.keys())
+        self.count.update_text(f'当前 {len(self.lookup):,} 行  ·  勾选 {len(self.ticked):,} 行  ·  高亮只看详情'
+                               +(f' · 筛选外 {hidden:,}，办理前先核对' if hidden else ''))
 
     def select_all(self):
         self.ticked.update(self.lookup)
@@ -323,7 +328,6 @@ class Management(StrategyServices):
             s,p=pair_of(lookup[k][0])
             return (p,s) if axis==2 else (s,p)
         keys=sorted(lookup,key=sort) if axis else list(lookup)
-        self.lookup=lookup
         self.ticked.intersection_update(lookup)
         if self.mode==0:
             heads=('门店','商品','商品编码','有效下限','有效上限','可用库存','有效在途','库存位置','保障缺口','超上限',
@@ -345,6 +349,10 @@ class Management(StrategyServices):
                     rules.range_text(p['minimum'],p.get('maximum')),p['start'],p['end'] or '长期',p['reason'],
                     p['action'],p['operator'],p['revision'],p['id'],p['name'],p['created'],p['saved'],p['store'],
                     p.get('source',{}).get('name','—'))
+        from joined_strategy import management_filter
+        keys=management_filter(self,heads,keys,vals,axis)
+        self.lookup={k:lookup[k] for k in keys}
+        lookup=self.lookup
         if axis:
             key=lambda ident:pair_of(lookup[ident][0])[axis-1]
             sizes=Counter(key(k) for k in keys)
@@ -380,6 +388,8 @@ class Management(StrategyServices):
             return
         if self.search_wait.isActive():
             self.render()
+        if self.ticked - self.lookup.keys():
+            return self.message('有勾选行在当前筛选外。请清除组合筛选核对，或清空勾选后重选当前范围。')
         if kind==RESUME and not self.ticked:
             self.switch(1)
             self.group.setCurrentText('已停用')

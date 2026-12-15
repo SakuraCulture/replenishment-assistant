@@ -106,6 +106,8 @@ class PolicyWorkspace:
         layout.removeWidget(desk.policy_list)
         center, center_layout = panel()
         center_layout.addWidget(label('政策清单','consoleHeading'))
+        from joined_filter_ui import Surfaces
+        desk.overview_filters=Surfaces(center,center_layout,'policy.overview',desk.draw_policy_list)
         center_layout.addWidget(desk.policy_list, 1)
         detail, detail_layout = panel()
         detail_layout.addWidget(label('当前政策', 'consoleHeading'))
@@ -199,6 +201,12 @@ class PolicyWorkspace:
         self.target_grid = table('正式政策目标',
             ('门店名称 / 编码','商品名称 / SKU','目标类型','目标量','供货仓','目标状态','资料来源'),
             (236,278,113,97,122,104,143))
+        from joined_policy import plan_bar
+        from joined_filter import Field
+        self.target_joined=plan_bar(page,layout,self.target_grid,self.render_targets,'targets',
+            scope='在选定版本内查看目标 · 全版与筛选导出分开',mapping={
+                0:Field('store','门店名称或编码'),1:Field('product','商品名称或编码'),
+                3:Field('quantity','目标量','number')})
         detail, details = panel()
         details.addWidget(label('目标配置','consoleHeading'))
         self.target_detail = read_only()
@@ -214,7 +222,8 @@ class PolicyWorkspace:
         split.setSizes([820,225])
         layout.addWidget(split,1)
         layout.addLayout(row(button('返回政策总览',lambda:self.goto(self.desk.policy_list_page)), None,
-                             button('历史版本',self.history),button('导出目标',self.export_targets),
+                             button('历史版本',self.history),button('导出全部目标',lambda:self.export_targets(False)),
+                             button('导出筛选目标',lambda:self.export_targets(True)),
                              button('查看分配与差额',lambda:self.goto(self.desk.round_page),True)))
         return page
 
@@ -253,6 +262,11 @@ class PolicyWorkspace:
             ('实际采用版本','业务日','轮次','仓单号','供货仓','政策关联签发量','原执行阶段','PO 关联状态'),
             (120,110,118,260,90,131,143,122))
         self.daily_orders.doubleClicked.connect(lambda _: self.open_execution())
+        from joined_policy import plan_bar
+        from joined_filter import Field
+        self.order_joined=plan_bar(desk.packet_page,layout,self.daily_orders,self.render_execution,'orders',
+            scope='按原执行仓单及实际版本查看，不改变办理范围',
+            mapping={5:Field('quantity','政策关联签发量','number')})
         layout.addWidget(self.daily_orders,1)
         self.open_order = button('查看所选仓单',self.open_execution,True)
         self.order_tools = actions(layout.itemAt(1).layout())
@@ -279,7 +293,12 @@ class PolicyWorkspace:
             ('实际采用版本','采购单号','原仓单','供货仓','采购量','实收量','实收差额','平台状态','实收依据'),
             (115,162,240,95,93,93,99,120,140))
         self.purchase_grid.doubleClicked.connect(lambda _: self.open_execution(purchase=True))
-        layout.insertWidget(2,self.purchase_grid,1)
+        from joined_policy import plan_bar
+        from joined_filter import Field
+        self.po_joined=plan_bar(desk.purchase_page,layout,self.purchase_grid,self.render_execution,'purchase',
+            index=2,scope='按关联采购明细查看 · 采购单按 PO 去重',
+            mapping={4:Field('purchase','采购量','number'),5:Field('received','实收量','number')})
+        layout.insertWidget(3,self.purchase_grid,1)
         desk.detail.hide()
         desk.detail.textChanged.connect(lambda:desk.detail.setVisible(bool(desk.detail.toPlainText())))
         layout.addLayout(row(None,button('查看所选原仓单',lambda:self.open_execution(purchase=True),True)))
@@ -364,15 +383,20 @@ class PolicyWorkspace:
         self.viewed_body = body
         term = self.target_filter.text().strip().casefold()
         rows = []
+        target_ids=[]
         for line in body['lines'] if body else ():
             active = Decimal(line['target'])>0
             field = (line.get('store_name') or line['store'],line.get('name') or line['sku'])
             if ((self.target_state.currentIndex()==1 and not active) or (self.target_state.currentIndex()==2 and active)
                     or term and term not in ' '.join((*field,line['store'],line['sku'])).casefold()):
                 continue
+            target_ids.append((line['store'],line['sku']))
             rows.append((field[0]+'\n'+line['store'], field[1]+'\n'+line['sku'],
                          line.get('goal_type',body['mode']),line['target'],revision.route(line),
                          '采用' if active else '本版取消', '原表行 '+str(line['source_row'])))
+        selected=self.target_joined.match_cells(list(range(len(rows))),rows.__getitem__)
+        self.visible_target_keys={target_ids[i] for i in selected}
+        rows=[rows[i] for i in selected]
         self.target_grid.model().reset(rows)
         if body:
             self.target_note.update_text(f'{version_title(body["version"])} · {plans.execution_state(body)} · '
@@ -399,19 +423,23 @@ class PolicyWorkspace:
         self.shown_purchases = [item for item in purchases if matching(item,purchase_version)]
         # The old specialist callbacks operate on the original independent package table.
         independent = bool(self.body and self.body.get('execution')!='daily')
-        show_original = independent and not order_version and not term
+        show_original = independent and not order_version and not term and not self.order_joined.plan
         self.desk.orders.setVisible(show_original)
         self.daily_orders.setVisible(not show_original)
         for control in self.order_tools:
             control.setVisible(show_original)
         self.packet_tools.setEnabled(independent)
         self.purchase_tools.setEnabled(independent)
-        self.purchase_grid.model().reset([
-            (versions(r),r.get('po') or '未关联',r['number'],r['warehouse'],quantity(r['purchase']),
-             quantity(r['received']),quantity(r['gap']),r['platform'],r['receipt_status']) for r in self.shown_purchases])
-        self.daily_orders.model().reset([
-            (versions(r),r['day'],r['wave'],r['number'],r['warehouse'],quantity(r['quantity']),
-             r['stage'],r['state']) for r in self.shown_orders])
+        def po_values(r):
+            return (versions(r),r.get('po') or '未关联',r['number'],r['warehouse'],quantity(r['purchase']),
+                    quantity(r['received']),quantity(r['gap']),r['platform'],r['receipt_status'])
+        def order_values(r):
+            return (versions(r),r['day'],r['wave'],r['number'],r['warehouse'],quantity(r['quantity']),
+                    r['stage'],r['state'])
+        self.shown_purchases=self.po_joined.match_cells(self.shown_purchases,po_values)
+        self.shown_orders=self.order_joined.match_cells(self.shown_orders,order_values)
+        self.purchase_grid.model().reset([po_values(r) for r in self.shown_purchases])
+        self.daily_orders.model().reset([order_values(r) for r in self.shown_orders])
         if show_original:
             self.order_note.update_text('所有原仓单保留实际采用版本。选择版本可查看对应仓单清单。')
         else:
@@ -501,8 +529,9 @@ class PolicyWorkspace:
         fit_dialog(dialog,1000,555)
         dialog.exec()
 
-    def export_targets(self):
+    def export_targets(self,filtered=False):
         body = self.viewed_body
+        keys=self.visible_target_keys if filtered else None
         if not body:
             return
         path,_ = QFileDialog.getSaveFileName(self.desk,'导出政策目标',f'政策目标-{version_title(body["version"])}.xlsx',
@@ -515,6 +544,7 @@ class PolicyWorkspace:
             sheet = book.create_sheet('逐店目标')
             sheet.append(('政策编号','版本','门店编码','门店','商品编码','商品','目标类型','目标量','供货仓','原行'))
             for r in body['lines']:
+                if keys is not None and (r['store'],r['sku']) not in keys:continue
                 from openpyxl.cell import WriteOnlyCell
                 values = (body['plan'],version_title(body['version']),r['store'],r.get('store_name',''),r['sku'],
                           r.get('name',''),r.get('goal_type',body['mode']),r['target'],revision.route(r),r['source_row'])

@@ -137,6 +137,11 @@ class Overview(QDialog):
         self.table,self.model=grid(self,overview.QUAL_HEADERS if kind=='qualification' else overview.REF_HEADERS)
         widths=[145,200,115,95,95,115,115,105,190] if kind=='qualification' else [140,180,150,180,220,115,100]
         for i,width in enumerate(widths):self.table.setColumnWidth(i,width)
+        from joined_filter_ui import bind_cells
+        self.joined=bind_cells('admission.'+kind,self,v,self.table,
+            overview.QUAL_HEADERS if kind=='qualification' else overview.REF_HEADERS,self.filter,
+            offset=int(kind=='refusals'),scope='当前准入范围 · 沿用原准入限制，切换筛选会清空拒收操作勾选',
+            rows=lambda:self.data[kind] if self.data else (),compact=True)
         self.table.doubleClicked.connect(lambda _:self.details());v.addWidget(self.table,1)
         row=QHBoxLayout();row.addWidget(button('查看所选详情',self.details));self.edit_btn=button('维护所选门店' if kind=='qualification' else '维护所选记录',self.edit);row.addWidget(self.edit_btn)
         if kind=='refusals':
@@ -179,10 +184,11 @@ class Overview(QDialog):
         if not self.data:return
         allrows=self.data[self.kind];state=self.state.currentText()
         conditions=tuple(w.text() for w in self.search_fields)+self.match_codes if self.kind=='refusals' else (self.search.text(),)
-        signature=(id(self.data),state,conditions,frozenset(self.focus) if self.focus is not None else None)
+        signature=(id(self.data),state,conditions,self.joined.plan.tree,frozenset(self.focus) if self.focus is not None else None)
         if signature!=self._filter_signature:
             if self.kind=='refusals':self.filtered=overview.select_refusals(allrows,state,self.focus,*conditions)
             else:self.filtered=overview.select_rows(allrows,self.kind,state,*conditions,focus=self.focus)
+            self.filtered=self.joined.match_cells(self.filtered,lambda r:r,offset=int(self.kind=='refusals'))
             self.model.replace(self.filtered);self._filter_signature=signature
             if self.filtered:self.table.selectRow(0)
         self.clear_focus.setVisible(self.focus is not None)

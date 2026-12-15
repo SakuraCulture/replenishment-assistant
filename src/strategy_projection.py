@@ -88,7 +88,13 @@ class Projection:
         j.marks=tuple(sorted(self.marked & j.active))
         j.query=self.search.text()
         j.drill=self.drill
+        from joined_filter import pack
+        saved=dict(j.context.get('filter_v2',{}))
+        for name,bar in getattr(getattr(self,'joined',None),'bars',{}).items():
+            if bar.session.applied: saved[name]=pack(bar.session.applied)
+            elif not getattr(bar,'invalid_tree',None): saved.pop(name,None)
         j.context=dict(view=self._view,locations=dict(self.locations),local_seed=dict(self.local_seed))
+        if saved: j.context['filter_v2']=saved
         return j.snapshot()
 
     def apply_location(self,state):
@@ -134,7 +140,10 @@ class Projection:
     def reset_filter(self):
         # Clear observation conditions only, including when working within a local scope.
         self.apply_location({'scale':self.j.scale})
-        self.change_filter()
+        if hasattr(self,'joined') and self.joined.active and self.joined.active.plan:
+            self.joined.active.clear()
+        else:
+            self.change_filter()
 
     def reset_range(self):
         self.drill=None
@@ -158,7 +167,8 @@ class Projection:
         j=self.j
         self.simple=(len(j.rows)==1 and len(j.active)==1 and not j.source and not drill
                      and grid and not self.search.text() and not self.only.isChecked() and j.scale==3
-                     and not self.focus_filter.currentIndex() and not self.metric_filter.currentIndex())
+                     and not self.focus_filter.currentIndex() and not self.metric_filter.currentIndex()
+                     and not (getattr(self,'joined',None) and self.joined.active and self.joined.active.plan))
         heading='策略配置  /  '+self.local_name() if drill else '策略配置  /  '+j.kind
         self.head.setText(self.head.fontMetrics().elidedText(heading,Qt.TextElideMode.ElideRight,460))
         self.head.setToolTip(heading)
@@ -233,6 +243,8 @@ class Projection:
         self.filter_wait.stop()
         if not restore:
             self.remember()
+        from joined_strategy import configure_filter
+        configure_filter(self)
         self.controls()
         words=self.search.text().casefold().split()
         limits=self.filters()
@@ -348,6 +360,14 @@ class Projection:
                 keys=None
             else:
                 keys=[k for k in rows if match(k)]
+            from joined_strategy import summary_facts
+            bar=self.joined.active
+            if getattr(bar,'invalid_tree',None): keys=[]
+            elif bar.plan:
+                keys=bar.match(list(rows) if keys is None else keys,
+                               lambda k:summary_facts(self,mode,k,rows[k]),lambda k:k)
+            else:
+                bar.accept(None)
             analysis_table(self.matrix,data,mode,self.owner.stores,self.catalog,visible=keys,editor=self)
             self.place(self.matrix,restore)
         self.adjust.setEnabled(bool(self.matrix.rows.rowCount()))
@@ -361,7 +381,11 @@ class Projection:
         ids=self.allowed if part is None else self.allowed&part
         if self.only.isChecked():
             ids={n for n in ids if self.j.dirty(n)}
-        self.filtered=sorted(ids)
+        from joined_strategy import edit_facts
+        data=self.review or self.last
+        details=data['details'] if data else {}
+        if getattr(self.joined.active,'invalid_tree',None): ids=set()
+        self.filtered=self.joined.active.match(sorted(ids),lambda n:edit_facts(self,n,details),lambda n:n)
         members=defaultdict(list)
         for n in self.filtered:
             s,k,_=self.index[n]

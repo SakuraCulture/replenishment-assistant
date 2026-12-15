@@ -39,6 +39,10 @@ class Editor(QDialog):
         page=QWidget();pv=QVBoxLayout(page);pv.addWidget(label('到期当天仍有效；不填到期日则持续到手动解除。解除不会自动给旧结果加量。','muted'))
         self.search=QLineEdit();self.search.setPlaceholderText('搜索现有拒收商品名称或编码');pv.addWidget(self.search)
         self.table=QTableWidget(0,5);self.table.setHorizontalHeaderLabels(['商品编码','商品名称','拒收原因','到期日','当前状态']);self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers);self.table.setColumnWidth(0,190);self.table.setColumnWidth(2,250);pv.addWidget(self.table,1)
+        from joined_filter_ui import bind_cells
+        self.joined=bind_cells('admission.refusal.store',page,pv,self.table,
+            ['商品编码','商品名称','拒收原因','到期日','当前状态'],self.filter,index=pv.indexOf(self.table),
+            scope='当前门店已登记的拒收记录',compact=True)
         self.search.textChanged.connect(self.filter);line=QHBoxLayout();self.add_btn=button('搜索并添加拒收商品',self.add);self.release_btn=button('解除选中商品拒收',self.release);line.addWidget(self.add_btn);line.addWidget(self.release_btn);pv.addLayout(line);tabs.addTab(page,'门店拒收清单');self.refresh()
         if section=='qualification':tabs.setTabVisible(1,False)
         if section=='refusals':tabs.setCurrentIndex(1);tabs.setTabVisible(0,False)
@@ -58,7 +62,11 @@ class Editor(QDialog):
         self.filter()
     def filter(self):
         words=self.search.text().lower().split()
-        for i in range(self.table.rowCount()):self.table.setRowHidden(i,any(x not in ' '.join(self.table.item(i,j).text() for j in range(5)).lower() for x in words))
+        def cells(i):return [self.table.item(i,j).text() for j in range(5)]
+        rows=[i for i in range(self.table.rowCount()) if all(x in ' '.join(cells(i)).lower() for x in words)]
+        visible=set(self.joined.match_cells(rows,cells))
+        for i in range(self.table.rowCount()):self.table.setRowHidden(i,i not in visible)
+        if self.table.currentRow() not in visible:self.table.setCurrentCell(-1,-1)
     def add(self):
         if self.readonly:return
         from warehouse_catalog import Repository

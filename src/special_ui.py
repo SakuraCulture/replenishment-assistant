@@ -322,6 +322,8 @@ class Desk(QDialog):
             button(options,'查看关联政策',self.related_policy)
             button(options,'核对仓库存占用',self.stock_inclusion)
             p.addLayout(options)
+        from joined_filter_ui import Surfaces
+        self.preview_filters=Surfaces(page,p,'special.'+kind,lambda:self.render_preview_rows(self.preview_rows))
         p.addWidget(self.rows,1)
         if kind=='policy':
             paging=QHBoxLayout()
@@ -456,6 +458,11 @@ class Desk(QDialog):
                     continue
                 row=(f'{title} · {version}',*overview.cells(stats),status,n,mode,window.replace('T',' '))
             self.pending_rows.append((keys,row))
+        if hasattr(self,'overview_filters'):
+            from joined_fields import columns
+            current=self.overview_filters.show('stores' if stores else 'policies',columns(headings),
+                self.policy_list,'在当前政策列表进一步筛选 · 概览按全部政策统计')
+            self.pending_rows=current.match_cells(self.pending_rows,lambda entry:entry[1])
         fill(self.policy_list,[row for _,row in self.pending_rows])
         decorate(self,stores)
         active=self.plans.currentData()
@@ -576,7 +583,17 @@ class Desk(QDialog):
             self.preview_page=0
             self.reset_preview_page()
         else:
-            fill(self.rows,[self.preview_values(r) for r in rows[:200]])
+            subset=self.preview_subset(rows)
+            fill(self.rows,[self.preview_values(r) for r in subset[:200]])
+
+    def preview_subset(self,rows):
+        from joined_fields import columns,column_key
+        from joined_filter import Field
+        headers=[self.rows.horizontalHeaderItem(i).text() for i in range(self.rows.columnCount())]
+        data=columns(headers,mapping={i:Field(column_key(t),t,'number') for i,t in enumerate(headers)
+                     if t in ('目标','当前持有','可新下','本轮','确认量','已占或已收','分配前','分配后','超目标','门店持有')})
+        bar=self.preview_filters.show(column_key('|'.join(headers)),data,self.rows,'查看目标明细 · 分配仍按原范围')
+        return bar.match_cells(rows,self.preview_values)
 
     def preview_values(self,row):
         if row.get('_policy_round'):
@@ -600,6 +617,7 @@ class Desk(QDialog):
     def draw_preview_page(self):
         term=self.preview_search.text().casefold().strip()
         filtered=[row for row in self.preview_rows if term in ' '.join(str(row.get(k) or '') for k in ('store_name','store','warehouse','sku','name','goal_type','reason','number','po','round_state','status')).casefold()]
+        filtered=self.preview_subset(filtered)
         offset=self.preview_page*100
         self.page_rows=filtered[offset:offset+100]
         fill(self.rows,[self.preview_values(row) for row in self.page_rows])

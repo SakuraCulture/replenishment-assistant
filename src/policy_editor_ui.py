@@ -497,6 +497,10 @@ class PolicyEditor(QDialog):
         layout.addWidget(self.review_note)
         self.grid = named(QTableWidget(0, 7), '门店商品目标核对表')
         self.grid.setHorizontalHeaderLabels(('采用', '门店', '商品编码', '供货仓', '商品名称', '目标数量', '核对结果'))
+        from joined_filter_ui import readonly_table
+        self.legacy_query=readonly_table('policy.legacy',self,layout,self.grid,
+            ['采用','门店编码','商品编码','供货仓','说明','目标数量','核对结果'],skip=(0,),
+            scope='仅定位 · 采用按全表复核')
         layout.addWidget(self.grid, 1)
         self.grid.itemChanged.connect(self.change_target)
         readable_table(self.grid)
@@ -734,6 +738,7 @@ class PolicyEditor(QDialog):
             if self.grid.item(i, 0).checkState() == Qt.CheckState.Unchecked:
                 continue
             if problem:
+                if self.grid.isRowHidden(i): self.legacy_query.clear()
                 self.grid.setCurrentCell(i, 6)
                 self.grid.setFocus()
                 raise ValueError(f'{row["store"]}／{row["sku"]}：{problem}')
@@ -808,6 +813,10 @@ class ImportReview(QDialog):
             self.table.setColumnWidth(2,200)
             self.table.setColumnWidth(3,230)
         self.table.horizontalHeader().setStretchLastSection(True)
+        from joined_filter_ui import readonly_table
+        self.import_query=readonly_table('policy.import.'+str(self.table.columnCount())+str(daily),
+            self,root,self.table,[self.table.horizontalHeaderItem(i).text() for i in range(self.table.columnCount())],
+            skip=(0,),scope='仅查原表 · 加入全表勾选，含筛选外')
         root.addWidget(self.table, 1)
         self.message = named(QLabel(), '导入选择问题')
         root.addWidget(self.message)
