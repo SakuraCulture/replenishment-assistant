@@ -226,24 +226,24 @@ def verify_recovery(w,d,v):
            and not counts(w).get('order.import'),calls=counts(w))
 
 
-def replace_operations(w,head):
+def replace_operations(w,head,stage="operations"):
     """Second clerk submits a genuinely changed sheet via the normal import service."""
     import openpyxl
     import lifecycle_io as io
     import order_lifecycle as lifecycle
-    stage='operations'
     original=w.orders[head['store']+'|'+head['warehouse']]
     fields=io.fields(stage)
     book=openpyxl.Workbook()
     sh=book.active
     sh.append(fields)
-    for sku,source in original['lines'].items():
+    lines=original['lines'] if 'lines' in original else {original['sku']:dict(qty=original['requested'])}
+    for sku,source in lines.items():
         record={'补货单号':head['number'],'签发修订':head['revision'],'门店编码':head['store'],
                 '供货仓':head['warehouse'],'商品编码':sku,'商品名称':'合成商品'+sku,
                 '数量单位':'库存单位',io.QUANTITIES[stage]:source['qty']-1,
                 io.DOCNUM[stage]:'QA-SECOND',io.DOCDATE[stage]:head['day']}
         sh.append([record.get(k) for k in fields])
-    path=w.root/'第二窗口运营调整.xlsx'
+    path=w.root/('第二窗口运营调整.xlsx' if stage=='operations' else '第二窗口门店回传调整.xlsx')
     book.save(path)
     book.close()
     file,=io.inspect([path])

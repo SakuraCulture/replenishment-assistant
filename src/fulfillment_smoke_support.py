@@ -18,6 +18,9 @@ def instrument(walk):
                 if action=='receipt.start' and key in getattr(walk.ax,'variants',{}):
                     from receipt_progress_smoke import intercept
                     reply=intercept(walk,key)
+                elif action=='purchase.start' and walk.scenario=='export-cut':
+                    from native_verification_smoke import observe
+                    reply=observe(walk,key,kwargs,row,function)
                 elif action=='purchase.start' and walk.scenario=='slow-ax':
                     if delayed_response(walk,key,kwargs,row) is _delayed:
                         reply=dict(walk.ax.state['records'][key])
@@ -25,8 +28,17 @@ def instrument(walk):
                         reply=function(action,*args,**kwargs)
                 else:
                     reply=function(action,*args,**kwargs)
+                if action=='purchase.submit' and walk.scenario=='export-cut':
+                    number=walk.ax.state['uploads'].index(key)+1
+                    task=f'GEI@SAAS-CHAIN-PLAN-QZC-SUPPLY-PURCHASE-ORDER-MULTI-UNIT-IMPORT-V2@261215120000@{number}'
+                    record=walk.ax.state['records'][key]
+                    record['taskId']=reply['taskId']=task
+                    walk.ax.persist(record)
                 if action in ('order.lookup','order.payment_detail') and reply.get('found'):
                     reply=original_response(walk,action,reply)
+                if service=='jst' and walk.scenario in ('order-restart','order-late'):
+                    from daily_order_checks_smoke import after_transport
+                    reply=after_transport(walk,action,key,reply)
                 if action=='purchase.start' and reply.get('binding'):
                     validate_synthetic_match(walk,key,reply)
                     from receipt_progress_smoke import configure

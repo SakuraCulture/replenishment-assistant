@@ -168,9 +168,17 @@ class Dual(Exercise):
         self.steps.append('付款页和核款窗口均提示作废采购待核，未登记后继，不保存核款')
 
     def jst_order(self):
-        page=self.step('jst')
         self.jst.drop_import_response=self.phase=='allocate'
-        self.one_click(page,recovery=self.phase=='recover')
+        if self.phase=='recover':
+            # The durable immediate reader is already scheduled on reopening.
+            # A second confirmation is neither necessary nor safe here.
+            online=self.redo_case()['successor']
+            self.win.show_section(3)
+            self.wait(lambda:self.task(online)['stage']=='IMPORTED' and not self.jst.running,'按原号自动找回后继单')
+            assert sum(c[0]=='order.lookup' for c in self.jst.calls)==1,self.jst.calls
+            self.step('payment')
+        else:
+            self.one_click(self.step('jst'),recovery=False)
         new=self.task(self.redo_case()['successor'])
         self.details['jst_stage']=new['stage']
         assert new['stage']==('IMPORT_UNKNOWN' if self.phase=='allocate' else 'IMPORTED'),new['stage']

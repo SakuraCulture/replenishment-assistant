@@ -472,8 +472,10 @@ class OrderLayout:
             self.invoices = button('批量导入财务付款单',lambda:intake(page),True)
             self.invoices.setToolTip('未勾选时按文件匹配，可跨批次。已勾选时仅核对筛选内的勾选仓单。')
             self.verify = button('核对并确认付款',lambda:intake(page,retained=True))
-            self.visible_primary = [self.invoices,self.verify,self.buttons['勾选单批量生成翱象采购预览']]
-            return [self.buttons['勾选单批量生成翱象采购预览'], self.buttons['核对聚水潭付款资料']]
+            review=self.buttons['原单取消付款重核']
+            review.hide()
+            self.visible_primary = [self.invoices,self.verify,review,self.buttons['勾选单批量生成翱象采购预览']]
+            return [self.buttons['勾选单批量生成翱象采购预览'],review]
         if page.stage == 'receipt':
             return [self.buttons['勾选单批量同步翱象收货']]
         return [page.primary_actions[0]]
@@ -759,7 +761,6 @@ class OrderLayout:
             buying = self.group_key() in ('purchase', 'purchase_review', 'preview', 'unbound') or self.page.status.currentText() in (
                 '待建采购', '采购待核对', '可生成采购预览')
             self.primary[0].setVisible(buying)
-            self.primary[1].hide()
             nums = (count('pending'), count('payment_check'), count('purchase'), f"{stats['attention']} 单")
             alerts = ('异常待核',) if stats['attention'] else ()
         elif stage == 'receipt':
@@ -973,13 +974,16 @@ class OrderLayout:
             relevant = [h for h in checked if purchase_action(h)]
             lookup = sum(bool(h.get('purchase_history')) for h in relevant)
             purchase.setText('查看原上传批次' if lookup==len(relevant)==1 else '核对勾选仓单的采购范围' if lookup else '勾选单批量生成翱象采购预览')
-            cancelled = len(checked)==1 and checked[0].get('cancelled_payment_hold') and checked[0].get('next')=='payment'
-            paid.setText('原单取消付款重核' if cancelled else '核对聚水潭付款资料')
+            cancelled = bool(len(checked)==1 and checked[0].get('cancelled_payment_hold') and checked[0].get('next')=='payment')
+            paid.setVisible(cancelled)
+            paid.setEnabled(ready and cancelled)
+            self.invoices.setVisible(not cancelled)
+            self.verify.setVisible(not cancelled)
             if checked:
-                purchase.setVisible(bool(relevant))
-                paid.hide()
-            purchase.setEnabled(ready and bool(relevant))
-            paid.setEnabled(ready and bool(checked) and len(relevant) < len(checked))
+                purchase.setVisible(bool(relevant) and not cancelled)
+            purchase.setEnabled(ready and bool(relevant) and not cancelled)
+            self.buttons['核对聚水潭付款资料'].setEnabled(
+                ready and bool(checked) and not cancelled and len(relevant)<len(checked))
         elif page.stage == 'receipt':
             self.primary[0].setEnabled(ready and bool(checked))
             self.primary[0].setToolTip('按所选仓单关联的原采购同步实收；无法关联的仓单可点详情核对。')

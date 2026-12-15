@@ -445,7 +445,16 @@ class Walk:
         self.wait(lambda:not d.busy and d.buttons['submit'].isEnabled(),'聚水潭可提交',80)
         self.mark('聚水潭授权范围',len(d.selected())==count,count=len(d.selected()))
         self.shot(d,self.prefix+'聚水潭授权')
-        self.press(d.buttons['submit'],decision=True)
+        if self.scenario=='order-restart':
+            from daily_order_checks_smoke import duplicate
+            duplicate(self,d.buttons['submit'])
+        else:
+            self.press(d.buttons['submit'],decision=True)
+        if self.scenario=='order-late':
+            self.wait(lambda:not self.view(Orders) or not d.busy,'同期更正后核对原导入范围',45)
+            if self.view(Orders):
+                self.shot(d,'旧单回执归属')
+                self.press(d.close_btn)
         self.wait(lambda:not self.view(Orders),'下单完成自动返回',300)
         self.jst.ship()
 
@@ -656,6 +665,9 @@ class Walk:
         if self.phase=='exercise':
             self.sign()
         stack.enter_context(patch('catalog_session_ui.manager',lambda *_: SimpleNamespace(session=self.jst)))
+        if self.scenario=='order-restart' and self.phase=='recover':
+            from daily_order_checks_smoke import resume
+            return resume(self)
         if self.scenario.startswith('alloc-') or self.scenario in ('allocate-kill','load-kill','publish-kill'):
             from allocation_recovery_smoke import exercise
             return exercise(self,stack)
@@ -690,8 +702,14 @@ class Walk:
                 from fulfillment_smoke_support import reject_identity
                 return reject_identity(self)
             self.submit(first)
+            if self.scenario=='order-late':
+                from daily_order_checks_smoke import late
+                return late(self)
             self.fault(stack)
             self.payment(first)
+            if self.scenario=='order-modified':
+                from daily_order_checks_smoke import modified
+                return modified(self)
             if self.scenario in ('correct-preview','correct-bound'):
                 from finance_review_smoke import exercise
                 return exercise(self)
@@ -711,6 +729,9 @@ class Walk:
         if self.scenario=='slow-ax':
             from fulfillment_smoke_support import verify_wait
             verify_wait(self)
+        if self.scenario=='export-cut':
+            from native_verification_smoke import check
+            check(self)
         if self.scenario=='no-id':
             self.late_reply()
         self.receipts(first)

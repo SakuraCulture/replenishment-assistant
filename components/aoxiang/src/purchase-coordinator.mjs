@@ -21,6 +21,17 @@ function dateCell(value){
   if(/^\d+(?:\.\d+)?$/.test(value))return Math.round((Number(value)-25569)*86400000)-28800000;
   if(!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value))fail('PURCHASE_FILE_DATE','采购明细时间列格式变化或为空');return Date.parse(value.replace(' ','T')+'+08:00');
 }
+// A finished, validated export is immutable. When only the sibling export
+// was interrupted, do not wait for the older task to still exist on the site.
+// The pair is read and verified again before it is published.
+async function retainedVerification(run,source,e){
+  const {taskId,taskSummary:t,downloaded:d,validation:v,receipt:r}=e;
+  if(e.stage!=='VALIDATED'||!taskId||e.additionalTaskIds?.length||!r||!e.query?.request||!d?.file||!v?.sha256)return false;
+  if(t?.taskId!==taskId||t.code!==PURCHASE_CODES[source]||t.failCount!==0||t.successCount!==v.rows||
+    r.taskId!==taskId||r.intentId!==e.intentId||d.taskId!==taskId||d.sha256!==v.sha256||
+    canonical(e.query.request)!==canonical(run.query.request)||!checkPurchaseReceipt(r,source,run.query))return false;
+  return await exists(d.file)&&await fileHash(d.file)===v.sha256;
+}
 export function validatePurchasePair(run,main,detail){
   const expected=new Set(run.query.orderIds),parents=new Map();
   for(const r of main.capturedRows){if(parents.has(r.orderId))fail('PURCHASE_PARENT_DUPLICATE','主单文件包含重复采购单号');if(!expected.has(r.orderId))fail('PURCHASE_PARENT_COVERAGE','主单文件包含查询范围之外的采购单');parents.set(r.orderId,purchaseSkuCount(r.skuCount));}
@@ -86,6 +97,7 @@ export class PurchaseCoordinator{
         if(e.stage==='SUCCEEDED'){
           try{const file=await this.sourceFile(this.state.getPurchase(run.id),sourceId);if(this.onSourceValidated)await this.onSourceValidated({run:this.state.getPurchase(run.id),sourceId,file});continue;}catch(error){if(!e.taskId)throw error;const file=await outputPath(this.binding.outputRoot,e.asset.relativePath);if(await exists(file))throw error;update(sourceId,{stage:'ACCEPTED',downloaded:null});e=this.state.getPurchase(run.id).exports[sourceId];}
         }
+        if(verification&&!this.onSourceValidated&&await retainedVerification(run,sourceId,e))continue;
         const resumeMain=verification&&this.verification.retryRunId===run.id&&sourceId==='D16'&&canRecoverVerificationMain(e);
         if(BAD.has(e.stage)&&!resumeMain)unconfirmedExport(run,sourceId,verification);
         if(e.stage==='FAILED_CONFIRMED')fail('PURCHASE_TASK_FAILED','采购原任务包含失败；请核对平台错误后再显式重跑');
@@ -140,7 +152,12 @@ export class PurchaseCoordinator{
         if(this.onSourceValidated)await this.onSourceValidated({run:this.state.getPurchase(run.id),sourceId,file:downloaded.file});
       }
       run=this.state.getPurchase(run.id);this.stopped();const validations={};
-      for(const sourceId of ['D16','D17']){const e=run.exports[sourceId],file=e.stage==='SUCCEEDED'?await this.sourceFile(run,sourceId):e.downloaded.file;validations[sourceId]=await validateWorkbook(file,{warehouseCode:run.target.buyerWarehouseCode,expectedRows:e.taskSummary.successCount,contract:purchaseContract(sourceId),maxCompressedBytes:67108864});}
+      for(const sourceId of ['D16','D17']){
+        const e=run.exports[sourceId],file=e.stage==='SUCCEEDED'?await this.sourceFile(run,sourceId):e.downloaded.file;
+        const result=await validateWorkbook(file,{warehouseCode:run.target.buyerWarehouseCode,expectedRows:e.taskSummary.successCount,contract:purchaseContract(sourceId),maxCompressedBytes:67108864});
+        if(verification&&result.sha256!==(e.asset?.sha256||e.validation?.sha256))fail('PURCHASE_PROOF_CHANGED','原采购核对导出已改变，请核对原件',{sourceId});
+        validations[sourceId]=result;
+      }
       const pair=validatePurchasePair(run,validations.D16,validations.D17),folder=`采购单/${safeName(run.identity.merchantCode)}/${safeName(run.target.buyerWarehouseCode)}/${scopeLabel}_${run.dateBasis}/${run.id}`;
       run=this.save({...run,pairValidation:pair,status:'PUBLISHING'});
       for(const sourceId of ['D16','D17']){

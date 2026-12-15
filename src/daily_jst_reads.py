@@ -169,6 +169,10 @@ def install(host,runner):
             return
         def finished(item):
             runner.refresh_pending()
+            # Home joins stage heads to a separate cache of platform identities.
+            # Refresh that local projection as well after an unattended lookup.
+            if console:=getattr(host,'home_console',None):
+                console.read_metadata()
             if desk:=getattr(host,'fulfillment',None):
                 desk.platform_changed()
             timer.start(500)
