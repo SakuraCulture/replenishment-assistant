@@ -164,6 +164,11 @@ class Walk:
         if not dialog or dialog is self.last_modal:
             return
         try:
+            if self.scenario.startswith('receipt-') and dialog.windowTitle().startswith(('逐款入库进度','导出收货进度')):
+                self.last_modal=dialog
+                from receipt_progress_smoke import watch
+                watch(self,dialog)
+                return
             if isinstance(dialog,QMessageBox):
                 self.last_modal = dialog
                 self.shot(dialog,'待处理')
@@ -223,7 +228,7 @@ class Walk:
         for job in (w.browser_status, w.jst_fulfillment_runner, w.scheduled):
             job.timer.stop()
         self.manager.client_factory = lambda *_:self.ax
-        if self.scenario == 'receipt-wait':
+        if self.scenario.startswith('receipt-'):
             self.manager.store.clock = lambda: time.time()+self.advanced
         w.resize(1470,880)
         self.timer.start()
@@ -480,6 +485,9 @@ class Walk:
 
     def receipts(self, total):
         self.stage = '收货同步'
+        if self.scenario.startswith('receipt-') and self.scenario!='receipt-wait':
+            from receipt_progress_smoke import inspect
+            inspect(self)
         if self.scenario == 'receipt-wait':
             def held():
                 if not self.idle():
@@ -503,13 +511,16 @@ class Walk:
         heads = (self.win.home_tasks.data or {}).get('heads',())
         self.mark('首页履约结果无需人工刷新',sum(h['status']=='已结束' for h in heads)==total,
                   statuses={h['number']:h['status'] for h in heads})
-        if total==self.n and self.phase!='recover':
+        if total==self.n and self.phase!='recover' and not hasattr(self.ax,'variants'):
             self.wait(lambda:self.page.table.isEnabled() and '本批已结束' in self.desk.guidance.text(),
                       '本批进度自动收尾',40)
             self.mark('本批已结束，无需重导或回看',not self.bridge.more_returns.isVisible()
                       and not self.bridge.next_scope.isVisible()
                       and self.bridge.report['navigation_counts']['finished']==self.n,
                       guidance=self.desk.guidance.text(),orders=self.n)
+        if hasattr(self.ax,'variants'):
+            from receipt_progress_smoke import check_final
+            check_final(self)
         self.shot(self.win,self.prefix+'同步结果')
         self.mark('同步已核对原采购号',len(self.ax.state['acknowledged'])==total,
                   count=len(self.ax.state['acknowledged']))

@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 
 from PySide6.QtCore import Qt
+import receipt_progress as rp
 from PySide6.QtWidgets import QFormLayout, QTabWidget, QVBoxLayout, QWidget
 
 from analytics_stage_totals import finite_number
@@ -183,6 +184,7 @@ class OrderDetails(QWidget):
         form, self.values = form_fields((
             '正式签发货值', '回传货值', '运营货值', '回传差额', '运营修正差额',
             '留存分配货值', '聚水潭原单金额', '实付金额', '付款状态', '采购状态',
+            '已入库数量', '平台入库金额', '最终少收数量', '收货进度', '待入库数量', '最近同步时间',
             '采购数量', '实收数量', '平台实收入库额', '较采购少收', '实收／采购', '最近同步记录',
         ))
         overview.addLayout(form)
@@ -236,7 +238,12 @@ class OrderDetails(QWidget):
         layout = QVBoxLayout(pane)
         layout.setContentsMargins(7, 7, 7, 7)
         layout.setSpacing(5)
-        self.tabs.addTab(pane, title)
+        from PySide6.QtWidgets import QScrollArea, QFrame
+        scroller=QScrollArea(self.tabs)
+        scroller.setWidgetResizable(True)
+        scroller.setFrameShape(QFrame.Shape.NoFrame)
+        scroller.setWidget(pane)
+        self.tabs.addTab(scroller, title)
         return layout
 
     def show_order(self, head):
@@ -286,14 +293,27 @@ class OrderDetails(QWidget):
             if received.get('receipt_breakdown') and not received.get('purchase'):
                 for key in ('较采购少收','实收／采购'):
                     del values[key]
+        obs=rp.view(head) if stage=='receipt' else None
+        if obs:
+            metrics=rp.fields(obs,stamp)
+            self.value_label.setText('采购单 '+(obs.get('po') or '待核'))
+            self.main_value.setText(metrics['receipt_rate'])
+            self.status.setText(metrics['receipt_state'])
+            values={caption:metrics[key] for key,caption,_ in rp.COLUMNS if key not in ('receipt_state','receipt_rate')}
         for name, (caption, result) in self.values.items():
             caption.setVisible(name in values)
             result.setVisible(name in values)
             result.setText(values.get(name, ''))
         reason = head.get('note') or tracking.get('detail') or ''
         comparison = receipt_explanation(head)
-        self.receipt_diff_btn.setVisible(bool(comparison and facts(head,'receipt').get('purchase_diff')))
+        show_progress=bool(obs and obs.get('token'))
+        self.receipt_diff_btn.setText('查看逐款入库进度' if show_progress else '查看逐款收货差异')
+        self.receipt_diff_btn.setVisible(show_progress or bool(comparison and facts(head,'receipt').get('purchase_diff')))
         reason = receipt_note(head,comparison,reason)
+        if obs:
+            reason='\n'.join(filter(None,(obs.get('reason'),
+                '合并采购已归档' if obs.get('group_posted') else '实收已归档'
+                if head.get('health',{}).get('receipt') else '仅为进度观察，未登记正式实收。')))
         from order_tracking_refs import lookup_note
         lookup = lookup_note(tracking, self.owner.page.search.text())
         if lookup:
@@ -316,6 +336,27 @@ class OrderDetails(QWidget):
         from fulfillment_data import receipt_difference_rows
         from lifecycle_ui import warn
         from readable_ui import details
+        obs=rp.view(head) if page.stage=='receipt' else None
+        if obs and obs.get('token'):
+            from receipt_projection import detail
+            try:
+                verified=run(page,detail,(page.host.work_repository.path,head),'读取本机采购及入库明细')
+            except Exception as exc:
+                warn(page,exc)
+                return
+            rows=[]
+            for item in verified['lines']:
+                diff=finite_number(item['difference'])
+                reason=item['reason'] or ('待核' if diff is None else '多收' if diff>0 else
+                       '最终少收' if diff<0 and verified['final'] else '待入库' if diff<0 else '一致')
+                rows.append([item['sku'],item['name'],item['unit'],rp.show(item['quantity']),
+                             rp.show(item['received']),value(diff) if diff is not None else '待核',
+                             rp.show(item['amount'],True),reason])
+            details(page,'逐款入库进度 · '+head['number'],['商品编码','商品名称','单位','采购数量','已入库数量',
+                            '入库减采购','平台入库金额','状态与原因'],rows,
+                    ' · '.join(filter(None,(verified['po'],head['warehouse'],verified['status'],
+                        '最近同步 '+stamp(verified.get('observed_at')),verified.get('reason')))))
+            return
         receipt=facts(head,'receipt')
         reference='采购' if receipt.get('purchase') else '付款'
         try:

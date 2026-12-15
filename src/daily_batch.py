@@ -228,6 +228,10 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
                 and r.get('flow_version')==2 and r.get('kind','normal_model')=='normal_model'
                 and r['next']=='return'):
             return True
+        if view=='receipt' and request.get('_fulfillment') and kind=='本环节全部' and (
+                r.get('receipt_progress') or {}).get('group'):
+            # Show each attributable package. The group PO still has one execution anchor.
+            return True
         if view=='payment' and kind in PURCHASE_STATUSES:return r['status']==kind
         if view=='payment' and kind=='本环节全部' and r['next']=='jst_generate':
             # Keep manual facts and generation filters accessible without

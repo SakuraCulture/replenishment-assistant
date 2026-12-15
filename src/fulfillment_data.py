@@ -1,5 +1,6 @@
 """Read-only presentation of warehouse fulfilment facts and their coverage."""
 from collections import Counter
+import receipt_progress as rp
 from decimal import Decimal
 
 from analytics_stage_totals import finite_number, number
@@ -21,7 +22,7 @@ GROUPS = {
                 ('original_hold', '原单与付款重核'), ('purchase', '待采购生成'),
                 ('purchase_review', '采购待授权或复核'), ('unbound', '平台结果待确认'),
                 ('preview', '可生成采购预览'), ('generation', '待生成导入单'), ('all', '本环节全部')),
-    'receipt': (('pending', '全部待办'), ('missing', '尚未收货'), ('partial', '部分收货'),
+    'receipt': (('pending', '全部待办'), *rp.GROUPS,
                 ('changes', '收货差异待核'), ('done', '实收已归档'), ('recheck', '待重新核对'), ('all', '本环节全部')),
     'history': (('finished', '已结束'), ('all', '全部历史订单'),
                 ('revised', '存在历史修订'), ('recheck', '待重新核对')),
@@ -136,7 +137,7 @@ def document_facts(document, stage, cancel, signed_products=None, *, receipt_det
         if stage=='payment' and payload.get('finance_document'):
             value = payload['finance_document']['goods']
     file_names = list(dict.fromkeys(f.get('name', '') for f in payload.get('files', ()) if f.get('name')))
-    purchase, completed = None, None
+    purchase, completed, native = None, None, {}
     raw = payload.get('raw_rows', rows)
     if stage == 'receipt' and raw and all(row.get('adapter') == 'aoxiang_actual_receipt' for row in raw):
         native = raw[0].get('aoxiang_receipt') or {}
@@ -169,7 +170,7 @@ def document_facts(document, stage, cancel, signed_products=None, *, receipt_det
             'increase': increases and not missing, 'decrease': decreases and not missing,
             'purchase': purchase, 'receipt_breakdown': differences,
             'purchase_diff': bool(differences['short_lines'] or differences['extra_lines'] or differences['pending']) if differences else None,
-            'completed': completed}
+            'completed': completed,'receipt_order_id': native.get('order_id'),'receipt_observed_at':native.get('observed_at')}
 
 
 def detail_facts(view, snapshot_rows, signed, cancel):
@@ -315,6 +316,8 @@ def display_group(row, stage, group, today=None):
         return following is not None and bool(today and row['day'] < today)
     if group == 'revised':
         return bool(row.get('old_revision') or (evidence.get('version') or 0) > 1)
+    if stage=='receipt' and group in ('done','pending') and (progress:=row.get('receipt_progress')) and progress.get('group'):
+        return bool(progress.get('group_posted'))==(group=='done')
     if group == 'done':
         return (bool(row.get('health', {}).get(stage)) if stage != 'receipt'
                 else row['status'] == '已结束' and bool(row.get('health', {}).get(stage)))
@@ -324,6 +327,14 @@ def display_group(row, stage, group, today=None):
         if stage == 'receipt':
             return following == 'receipt' or tracking.get('receipt_partial') or needs_recheck(row, stage)
         return following == stage or needs_recheck(row, stage)
+    if stage=='receipt' and group in rp.FLAGS:
+        obs=rp.view(row)
+        if obs:
+            return bool(obs[rp.FLAGS[group]])
+        if group=='receipt_review':
+            return needs_recheck(row,stage) or bool(tracking.get('receipt_partial'))
+        if group=='missing' and tracking.get('linked_purchase'):
+            return False
     if group == 'missing':
         return following == stage and not row.get('present', {}).get(stage) and (
             stage != 'receipt' or not tracking.get('receipt_partial'))
@@ -383,7 +394,7 @@ def fulfillment_summary(scope, stage, today=None):
             short=str(sum(number(r['receipt_breakdown']['short']) for r in parts))
     return {'counts': counts, 'orders': len(scope), 'stores': len({row['store'] for row in scope}),
             'pipeline':paid_facts.overview(scope) if stage in (None,'payment') else '',
-            'receipt_short':short,
+            'receipt_short':short,'receiving':rp.summary(scope) if stage=='receipt' else None,
             'unfinished': len(pending), 'queue_value': scoped_value(pending, 'signed'),
             'attention': sum(bool(display_group(row, stage, 'attention')) for row in scope),
             'values': {s: {metric: scoped_value(scope, s, metric) for metric in modes} for s in sources}}

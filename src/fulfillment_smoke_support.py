@@ -15,7 +15,10 @@ def instrument(walk):
             row=dict(platform=service,action=action,key=key,start=time.time())
             observations.append(row)
             try:
-                if action=='purchase.start' and walk.scenario=='slow-ax':
+                if action=='receipt.start' and key in getattr(walk.ax,'variants',{}):
+                    from receipt_progress_smoke import intercept
+                    reply=intercept(walk,key)
+                elif action=='purchase.start' and walk.scenario=='slow-ax':
                     if delayed_response(walk,key,kwargs,row) is _delayed:
                         reply=dict(walk.ax.state['records'][key])
                     else:
@@ -26,6 +29,8 @@ def instrument(walk):
                     reply=original_response(walk,action,reply)
                 if action=='purchase.start' and reply.get('binding'):
                     validate_synthetic_match(walk,key,reply)
+                    from receipt_progress_smoke import configure
+                    configure(walk,key)
                     reply['binding']['method']='known_import_task_and_exact_native_rows'
                     walk.ax.persist(walk.ax.state['records'][key])
                 if isinstance(reply,dict):

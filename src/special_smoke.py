@@ -403,6 +403,7 @@ class Drive:
             if (self.root/'lose-receipt-response').exists():
                 self.wait(lambda:self.controlled.state.get('dropped') and not w.worker
                           and not self.win.aoxiang_workflows.worker,50)
+                self.wait(lambda:not w.worker and w.reload_btn.isEnabled())
                 self.press(w,'刷新本地记录')
                 self.wait(lambda:not w.worker and w.save_btn.isEnabled() and w.posted_receipt,35)
                 self.snap(w,'正式入账后补回执')
@@ -410,6 +411,7 @@ class Drive:
             if w.queued:
                 self.wait(lambda:self.controlled.state.get('receipt',{}).get('state')=='SYNCED'
                           and not self.win.aoxiang_workflows.worker,50)
+                self.wait(lambda:not w.worker and w.reload_btn.isEnabled())
                 self.press(w,'刷新本地记录')
             self.wait(lambda:not w.worker and (w.current or {}).get('state')=='SYNCED',35)
             self.snap(w,'原采购实收')
@@ -479,6 +481,10 @@ class Drive:
         assert metrics['全部']['实收件数']==str(qty) and metrics['普通']['实收件数']=='0',metrics
         write(self.root/'经营口径.json',metrics)
         self.snap(d,'组实收汇总')
+        if (self.root/'inputs/show-receiving').is_file():
+            from receipt_progress_smoke import opening_group
+            d.close()
+            opening_group(self,qty)
         return dict(packages=counts,amounts=sums,original=row[0][0],received=str(qty),records=len(row),group=row[0][1],
                     creates=self.controlled.state['create'],accepted=self.controlled.state['accepted'],queries=self.controlled.state['queries'])
 

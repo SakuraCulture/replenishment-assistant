@@ -147,13 +147,19 @@ def all_heads(path,cache,request,progress=lambda _:None,cancel=None):
 
 def export(path,heads,target,level='order',scope='',progress=lambda _:None,cancel=None):
     from xlsx_exports import stream_book,write_table
-    if level not in ('order','store'):raise ValueError('未知汇总层级')
+    if level not in ('order','store','progress'):raise ValueError('未知汇总层级')
     target=Path(target).resolve()
     if target.suffix.lower()!='.xlsx' or target.exists():raise ValueError('请选择新的.xlsx文件，保留已有文件')
     items=collect(path,heads,progress,cancel);tabs=[]
     if level=='store':tabs.extend([('门店级对比',STORE_HEADERS,store_rows(items)),('门店分仓对比',STORE_HEADERS,store_rows(items,True))])
-    tabs.extend([('订单级对比',ORDER_HEADERS,[order_row(i) for i in items]),('差异商品明细',DETAIL_HEADERS,[r for i in items for r in i['details']]),('实际付款金额',PAY_HEADERS,[[*i['prefix'],i['metrics']['payment']['state'],c,g['value'],g['missing']] for i in items for c,g in i['payment'].items()])])
+    if level!='progress':tabs.extend([('订单级对比',ORDER_HEADERS,[order_row(i) for i in items]),('差异商品明细',DETAIL_HEADERS,[r for i in items for r in i['details']]),('实际付款金额',PAY_HEADERS,[[*i['prefix'],i['metrics']['payment']['state'],c,g['value'],g['missing']] for i in items for c,g in i['payment'].items()])])
     notes=[['导出时间',datetime.now().astimezone().isoformat()],['范围',scope or '仅所选订单'],['订单数',len(items)],['门店数',len({i['head']['store'] for i in items})],['计价口径','所有环节货值按签发时基本售价计价；付款实际金额独立按原币种列出，不使用最新商品资料。'],['缺数据','未导入、待重新核对和无需环节不当0；已确认回传/付款/收货中的0、空白、缺行遵循原保存口径。'],['汇总口径','各环节仅汇总有效订单。货值是已计价部分；差额仅汇总两环节有效、数量/差额价格齐全的订单。按可比订单数判断覆盖范围，不直接相减全范围环节合计。'],['商品款数','订单按SKU计数；门店按编码去重。同商品跨天/跨仓货值按每张单分别相加。不同库存单位不相加为总数量。'],['追加商品','签发中没有的商品视作未签发；无签发价不反填当前价格，提示缺价并保留在差异明细。'],['差额方向','后环节减前环节；负值表示减少。差异明细包括数量变化、缺价或待核资料，数量仍为各商品库存单位。'],['实际付款','单一币种显示数值；多币种不混加，见实际付款金额。未标币种保持未标；门店实际付款合计只含有效付款单。'],['历史保护','本导出只读，不更新模型、签发、生命周期、生成单或库存。当前所选签发变化时拒绝旧选择。']]
+    if level=='progress' or any(h.get('receipt_progress') for h in heads):
+        from receipt_projection import export_table
+        tabs.append(export_table(path,heads,cancel))
+        notes.append(['收货进度','按当前有效采购的基础数量核对。入库金额取平台观察。逐款少收不冲抵多收。未归档数据只显示进度，不计正式实收。'])
+        if level=='progress':
+            notes=notes[:4]+notes[-1:]
     tabs.append(('统计口径',['项目','说明'],notes));fd,tmp=tempfile.mkstemp(dir=target.parent,suffix='.xlsx');os.close(fd)
     try:
         with stream_book() as book:

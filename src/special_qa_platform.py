@@ -51,6 +51,20 @@ class Platform:
         return True
     def save(self):
         atomic_json(self.statepath,self.state)
+        if (self.root/'inputs/show-receiving').is_file() and self.state.get('purchase',{}).get('binding'):
+            import sqlite3
+            from contextlib import closing
+            ledger=self.root/'settings/aoxiang/component-state/state.sqlite'
+            ledger.parent.mkdir(exist_ok=True,parents=True)
+            with closing(sqlite3.connect(ledger)) as db, db:
+                p={**self.state['purchase'],'intent':self.state['intent']}
+                db.execute('CREATE TABLE IF NOT EXISTS purchase_creates(id TEXT PRIMARY KEY,state TEXT,platform_order TEXT,payload TEXT)')
+                db.execute('INSERT OR REPLACE INTO purchase_creates VALUES(?,?,?,?)',
+                    (p['id'],p['state'],p['binding']['orderId'],json.dumps(p,ensure_ascii=False)))
+                if (r:=self.state.get('receipt')):
+                    db.execute('CREATE TABLE IF NOT EXISTS purchase_receipts(id TEXT PRIMARY KEY,payload TEXT)')
+                    db.execute('INSERT OR REPLACE INTO purchase_receipts VALUES(?,?)',
+                               (r['id'],json.dumps(r,ensure_ascii=False)))
     def observation(self,intent):
         original='QA-AX-1001'
         common=dict(orderId=original,status='已完成',store=intent['basis']['store'],supplier=intent['supplierCode'])
@@ -75,7 +89,8 @@ class Platform:
         value=dict(schema=1,operation='purchase.receipt.observation',purchaseId=intent['id'],identity=intent['identity'],basis=intent['basis'],
                    supplierCode=intent['supplierCode'],orderId=original,eligible=True,terminal=True,issues=[],main=main,rows=rows,files=files,
                    observedAt='2026-11-26T12:00:00+08:00',quantityBasis='native_actual_inventory_quantity_no_conversion')
-        f=self.root/'native-observation.json'
+        f=self.root/'settings/aoxiang/component-state/receipt-observations/native-observation.json'
+        f.parent.mkdir(exist_ok=True,parents=True)
         atomic_json(f,value)
         return dict(file=str(f),sha256=file_hash(f))
 

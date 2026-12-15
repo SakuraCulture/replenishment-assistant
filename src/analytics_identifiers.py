@@ -65,7 +65,7 @@ def source_basis(path, id, basis):
     return {**basis,'oid':h['oid'],'revision':h['revision'],'signedDigest':h['digest']}
 
 
-def external(path, heads, cancel=None, *, tracking=False, quantity=False, details=None):
+def external(path, heads, cancel=None, *, tracking=False, quantity=False, details=None, progress=None, sku_rows=False):
     file=Path(path).parent/'aoxiang/component-state/state.sqlite'
     result={h['number']:[] for h in heads}
     if not file.is_file() or not heads:return result
@@ -110,6 +110,9 @@ def external(path, heads, cancel=None, *, tracking=False, quantity=False, detail
                 from purchase_facts import native
                 intent=db.execute("SELECT json_extract(payload,'$.intent') FROM purchase_creates WHERE id=?", (id,)).fetchone()
                 details[id]=native(json.loads(intent[0]),binding)
+            if progress is not None and state == 'BOUND':
+                from receipt_projection import ledger_record
+                progress[id]=ledger_record(db,tables,file.parent,head,id,binding,details=sku_rows)
             if tracking:result[head['number']][-1].update(observed_at=observed_at,receipt_state=receipt_state)
             if quantity and state == 'BOUND' and status != '已作废':
                 result[head['number']][-1].update(quantity=confirmed, amount=amount)

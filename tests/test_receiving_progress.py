@@ -1,0 +1,136 @@
+"""No browser. Verify the read projection independently from the formal intake."""
+import copy
+import unittest
+from decimal import Decimal
+
+import receipt_progress as rp
+from receipt_projection import enrich, split
+from aoxiang_receipts import validate_observation
+
+
+class Observations(unittest.TestCase):
+    def setUp(self):
+        self.lines=[dict(sku=k,unit='件',quantity=str(q),amount=str(q*5)) for k,q in [('100',600),('200',400)]]
+        basis=dict(oid='o',number='n',warehouse='河北仓',store='A',revision=2,signedDigest='v')
+        self.i=dict(id='buy',identity={'accountId':'a'},basis=basis,supplierCode='SUP',rows=self.lines,
+                    totalQuantity='1000',totalAmount='5000')
+        self.r=dict(id='buy',scope=dict(orderId='PO',store='A',supplier='SUP'),state='IDLE')
+        self.b=dict(orderId='PO',method='known_import_task_and_exact_native_rows',status='待提交')
+
+    def observe(self,a,b,closed=False):
+        fields=dict(orderId='PO',store='A',supplier='SUP',status='已完成' if closed else '部分入库' if a or b else '待签收')
+        def delivery(x):
+            return dict(receivedQuantity=str(x),receivedAmount=str(5*x)) if x is not None else {}
+        main=dict(**fields,skuCount=2,quantity='1000',amount='5000',**delivery(a+b if None not in (a,b) else None))
+        return dict(schema=1,operation='purchase.receipt.observation',orderId='PO',purchaseId='buy',
+             identity=self.i['identity'],basis=self.i['basis'],supplierCode='SUP',observedAt='2026-12-15T00:00:00Z',
+             quantityBasis='native_actual_inventory_quantity_no_conversion',terminal=closed,eligible=closed,
+             main=main,rows=[dict(**fields,**item,_sourceRow=i,**delivery(q))
+                             for i,(item,q) in enumerate(zip(self.lines,(a,b)),2)],
+             files=[dict(source=k) for k in ('D16','D17')],issues=[])
+
+    def project(self,o=None):
+        return rp.project(self.i,self.b,self.r,o)
+
+    def test_primary_row_proof_required_without_observation(self):
+        p=self.project()
+        self.assertEqual(p['quantity'],'1000')
+        self.assertIsNone(p['received'])
+        self.b.pop('method')
+        self.assertIsNone(self.project()['quantity'])
+        self.assertEqual(self.project(self.observe(0,0))['quantity'],'1000')
+
+    def test_primary_partial_and_final_are_independent(self):
+        for a,b,done,q,left,short,over,percent in [
+            (0,0,False,0,1000,None,0,0),(350,250,False,600,400,None,0,60),
+            (800,0,False,800,400,None,200,80),(550,400,True,950,0,50,0,95),
+            (600,400,True,1000,0,0,0,100),(750,350,True,1100,0,50,150,110)]:
+            o=self.observe(a,b,done)
+            old=copy.deepcopy(o)
+            p=self.project(o)
+            actual=[p[name] for name in ('received','remaining','shortage','over','percent','amount')]
+            self.assertEqual(actual,[str(v) if v is not None else None for v in (q,left,short,over,percent,q*5)])
+            self.assertEqual(o,old)
+            if not done:
+                with self.assertRaises(ValueError):
+                    validate_observation(o,self.i)
+            self.assertEqual(p['final'],done)
+
+    def test_unknown_and_incomplete_are_not_zero(self):
+        p=self.project(self.observe(None,None))
+        self.assertIsNone(p['received'])
+        self.assertFalse(p['missing'])
+        self.assertEqual(p['pending'],2)
+        p=self.project(self.observe(20,None))
+        self.assertEqual(p['known_received'],'20')
+        self.assertEqual(p['known_amount'],'100')
+        self.assertIsNone(p['remaining'])
+        self.assertTrue(p['review'])
+        self.assertIn('1 款待核',rp.fields(p,str)['receipt_qty'])
+        self.assertIsNone(p['percent'])
+        x=self.observe(20,None)
+        x['main'].update(receivedQuantity=25)
+        p=self.project(x)
+        self.assertEqual(p['received'],'25')
+        self.assertIsNone(p['remaining'])
+
+    def test_wrong_or_insufficient_evidence_never_final(self):
+        o=self.observe(550,400,True)
+        for edit in (lambda x:x['main'].update(receivedQuantity=999),
+                     lambda x:x['main'].update(receivedAmount=0),
+                     lambda x:x['rows'][0].update(orderId='PO-old'),
+                     lambda x:x['rows'][0].update(unit='箱'),lambda x:x['rows'][0].update(sku='500'),
+                     lambda x:x.update(files=[]),lambda x:x.update(eligible=False),
+                     lambda x:x['rows'].pop(),lambda x:x.update(basis={**x['basis'],'revision':1})):
+            v=copy.deepcopy(o)
+            edit(v)
+            p=self.project(v)
+            self.assertFalse(p['final'],p)
+            self.assertTrue(p['review'],p)
+            self.assertIsNone(p['shortage'])
+
+    def test_wrong_claimed_supplier_or_po(self):
+        self.r['scope']['orderId']='OLD'
+        p=self.project(self.observe(400,200))
+        self.assertTrue(p['review'])
+        self.assertIsNone(p['received'])
+        self.assertIsNone(p['percent'])
+
+    def test_disconnect_keeps_credible_record(self):
+        o=self.observe(400,200)
+        self.r.update(error={'message':'查询超时'},state='NEEDS_REVIEW')
+        p=self.project(o)
+        self.assertTrue(p['review'] and p['stale'])
+        self.assertEqual(p['observed_at'],o['observedAt'])
+        self.assertEqual(p['received'],'600')
+        self.assertIn('滞后',p['reason'])
+
+    def test_cancelled_and_voided_not_projected(self):
+        for name in ('已取消','已作废','已关闭','已终止'):
+            self.b['status']=name
+            p=self.project(self.observe(400,200))
+            self.assertIsNone(p['quantity'])
+            self.assertIsNone(p['percent'])
+
+    def test_warehouse_is_part_of_identity(self):
+        heads=[dict(oid='o',warehouse=w,number=w) for w in ('河北仓','山东仓')]
+        links={w:[dict(purchase_id=w,number=w,state='BOUND')] for w in ('河北仓','山东仓')}
+        obs={h['number']:{**self.project(self.observe(100*k,20)),'po':h['number']} for k,h in enumerate(heads)}
+        enrich(None,heads,links,obs)
+        self.assertEqual([h['receipt_progress']['received'] for h in heads],['20','120'])
+        self.assertEqual(rp.summary(heads)['rate'],'7')
+
+    def test_grouped_partial_same_sku_never_distributed_by_ratio(self):
+        keys=[dict(oid=f'o{n}',gid=f'g{n}',online=f'on{n}',payment=3,internal=f'i{n}') for n in (1,2)]
+        grouped=[dict(**self.lines[0],unit_price='5',sources=[dict(**k,quantity='300',sku='100') for k in keys]),
+                 dict(**self.lines[1],unit_price='5',sources=[dict(**keys[0],quantity='400',sku='200')])]
+        frozen=dict(id='f',inputs=keys,rows=grouped)
+        pieces=split(self.project(self.observe(400,200)),frozen)
+        self.assertEqual([p['quantity'] for p in pieces.values()],['700','300'])
+        self.assertTrue(all(v['received'] is None and v['review'] for v in pieces.values()))
+        pieces=split(self.project(self.observe(600,200,True)),frozen)
+        self.assertEqual([p['shortage'] for p in pieces.values()],['200','0'])
+        self.assertEqual(sum(Decimal(p['amount']) for p in pieces.values()),4000)
+        grouped[0]['sources'][0]['payment']=4
+        with self.assertRaises(ValueError):
+            split(self.project(self.observe(600,400,True)),frozen)

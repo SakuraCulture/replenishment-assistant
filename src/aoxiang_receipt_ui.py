@@ -287,6 +287,15 @@ class ReceiptDialog(ComponentDialog):
             note+='\n待人工核对。可继续查询原采购，取得完整实收后由业务核对差额并保存。'
         if record.get('error'):
             note += '\n' + record['error']['message']
+            if o:note+=' · 保留最近成功的观察，数据可能滞后。'
+        if o and not record.get('terminal'):
+            if o['main'].get('status')=='部分入库':
+                note='部分入库·未最终结算。'+note
+            from receipt_progress import show,number
+            qty=number(o['main'].get('quantity'))
+            observed=number(o['main'].get('receivedQuantity'))
+            if qty and observed is not None and not o.get('issues'):
+                note+=f" 本采购单已入库 {show(observed)}/{show(qty)}，进度 {observed*100/qty:.1f}%。"
         if o and o['issues']:
             note += '\n' + '；'.join(dict.fromkeys(i['message'] for i in o['issues']))
         self.note.setText(note)

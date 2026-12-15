@@ -64,20 +64,20 @@ def lookup_note(tracking, search):
     return ''
 
 
-def read_purchases(path, heads, cancel=None):
+def read_purchases(path, heads, cancel=None, *, progress=None):
     try:
-        return external(path, heads, cancel, tracking=True), False
+        return external(path, heads, cancel, tracking=True,progress=progress), False
     except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
         return {}, True
 
 
 def apply_receipt_progress(record, purchases):
     """Project a unique live binding for the current warehouse order."""
-    numbers = {p['number'] for p in purchases if p['number'] and p['state'] == 'BOUND'
-               and p['status'] != '已作废' and p.get('receipt_state') not in ('VOIDED', 'VOIDED_REVIEW')}
-    if len(numbers) != 1:
+    from purchase_facts import active
+    valid = active(purchases)
+    if len(valid) != 1:
         return None
-    number, = numbers
+    number = valid[0]['number']
     if not record['health'].get('receipt'):
         record.update(status=PENDING['receipt'], next='receipt', note='已关联翱象采购单 '+number)
     return number
@@ -92,7 +92,11 @@ def attach(path,db,records,cancel=None):
     try:lookups=lookup_numbers(db,records,cancel)
     except (sqlite3.Error,ValueError,KeyError,TypeError):
         lookups={};local_errors.append('聚水潭查单标识读取待核')
-    links,purchase_unavailable=read_purchases(path,records,cancel)
+    from receipt_projection import enrich,with_anchors
+    observed={}
+    scope=with_anchors(db,records)
+    links,purchase_unavailable=read_purchases(path,scope,cancel,progress=observed)
+    enrich(db,scope,links,observed)
     if purchase_unavailable:local_errors.append('翱象关联读取待核')
     for head in records:
         checkpoint(cancel)
@@ -163,4 +167,9 @@ def attach(path,db,records,cancel=None):
         tracking['receipt_needs_review'] = (bool(retained) or '实收待核' in statuses or '作废后实收待核' in statuses or
                                            tracking['receipt_saved'] and not head['health'].get('receipt'))
         tracking['receipt_observed_at'] = receipt_observed_at
+        if progress:=head.get('receipt_progress'):
+            if progress.get('group') and progress.get('po') and not tracking['ax_numbers']:
+                tracking['ax_numbers']=[progress['po']]
+            if progress['reason']:
+                notes.append(progress['reason'])
         tracking['detail']='\n'.join(dict.fromkeys(notes))

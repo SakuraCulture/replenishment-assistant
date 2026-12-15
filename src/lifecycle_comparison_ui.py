@@ -8,12 +8,12 @@ import export_locations,lifecycle_comparison as service
 
 class Scope(QDialog):
     def __init__(self,parent,level,selected,count):
-        super().__init__(parent);self.setObjectName('lifecycleComparisonScope');self.setWindowTitle('导出'+('订单级对比' if level=='order' else '门店级对比'));self.resize(720,280)
-        v=QVBoxLayout(self);v.addWidget(label('货值统一按签发价比较；实际付款金额单列。未导入与已确认0分开。','section'))
+        super().__init__(parent);self.setObjectName('lifecycleComparisonScope');self.setWindowTitle('导出'+('收货进度' if level=='progress' else '订单级对比' if level=='order' else '门店级对比'));self.resize(720,280)
+        v=QVBoxLayout(self);v.addWidget(label('入库数量、金额为观察值。正式实收另列归档状态。' if level=='progress' else '货值统一按签发价比较；实际付款金额单列。未导入与已确认0分开。','section'))
         self.scope=QComboBox()
         if selected:self.scope.addItem(f'仅勾选的 {selected} 张订单（含跨页勾选）','selected')
         if count:self.scope.addItem(f'当前查询筛选的全部 {count} 张订单（跨所有页）','filtered')
-        v.addWidget(self.scope);v.addWidget(label('门店汇总仅包含上述范围内的订单，同时附门店分仓、订单对比和差异商品。' if level=='store' else '每张店仓单一行，附差异商品和实际付款金额；不拆成多个文件。','muted'))
+        v.addWidget(self.scope);v.addWidget(label('每张仓单一行，只读本机最近同步记录。' if level=='progress' else '门店汇总仅包含上述范围内的订单，同时附门店分仓、订单对比和差异商品。' if level=='store' else '每张店仓单一行，附差异商品和实际付款金额；不拆成多个文件。','muted'))
         row=QHBoxLayout();back=button('取消',self.reject);back.setDefault(True);row.addWidget(back);row.addWidget(button('选择保存位置并导出',self.accept,True));v.addLayout(row)
 
 def check_filtered_heads(heads, count, expected):
@@ -42,7 +42,7 @@ def open_export(widget,level):
     dialog=Scope(widget,level,len(selected),count if request else 0)
     if dialog.exec()!=QDialog.DialogCode.Accepted:dialog.deleteLater();return
     scope=dialog.scope.currentData();dialog.deleteLater()
-    title='订单级生命周期对比' if level=='order' else '门店级生命周期对比'
+    title='收货进度' if level=='progress' else '订单级生命周期对比' if level=='order' else '门店级生命周期对比'
     target,_=export_locations.save_file(widget,'保存'+title,title+'_'+datetime.now().strftime('%Y%m%d_%H%M%S')+'.xlsx','Excel (*.xlsx)')
     if not target:return
     def calculate(progress, cancel):
@@ -63,6 +63,7 @@ def open_export(widget,level):
         return service.export(host.work_repository.path,heads,target,level,scope_text,progress=progress,cancel=cancel)
 
     def summary(receipt):
+        if level=='progress':return f"已导出 {receipt['orders']} 张仓单的收货进度，未改变正式实收。"
         return f"{receipt['stores']} 家门店、{receipt['orders']} 张店仓单。货值按签发价。"
 
     if center := getattr(host,'production_tasks',None):

@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
 )
 
 from analytics_stage_totals import finite_number
+import receipt_progress as rp
 from daily_desk import Brief, Sections, menu_button, panel, row, stash
 from fulfillment_data import GROUPS, STAGE_NAMES, compare, display_group, facts, scoped_value
 from fulfillment_detail import OrderDetails, current_value, node_state, receipt_comparison, receipt_explanation, stamp
@@ -32,9 +33,7 @@ STAGE_COLUMNS = {
                    ('status', '运营状态', 103)],
     'payment': [('trade', '原单金额', 95), ('payment_state', '付款状态', 145), ('purchase_state', '采购状态', 107),
                 ('next', '下一步', 104), ('attention', '待核', 59)],
-    'receipt': [('receipt_state', '收货状态与差异', 210), ('purchase_qty', '采购数量', 87),
-                ('receipt_value', '平台实收入库额', 113), ('receipt_rate', '实收／采购', 96),
-                ('receipt_gap', '较采购少收', 100)],
+    'receipt': list(rp.COLUMNS),
     'history': STATUS + [('stage_value', '留存货值', 100), ('signed_at', '签发时间', 146), ('attention', '待核', 58)],
 }
 OPTIONAL_COLUMNS = {
@@ -43,7 +42,7 @@ OPTIONAL_COLUMNS = {
     'operations': [('return_qty', '回传数量', 88), ('ops_qty', '运营数量', 88),
                    ('ops_rate', '运营转化率', 96), ('ops_version', '运营版本', 84)],
     'payment': [('paid', '实付金额', 98), ('generated', '导入单', 87)],
-    'receipt': [('receipt_qty', '实收数量', 89), ('receipt_skus', '实收款次', 84), ('receipt_at', '收货时间', 150)],
+    'receipt': [('receipt_skus', '实收款次', 84), ('receipt_at', '平台完成时间', 150)],
     'history': [('signed_value', '签发货值', 98), ('revision', '签发版本', 83)],
 }
 LEGACY_COLUMNS = {
@@ -59,12 +58,12 @@ CARDS = {
     'return': ('待回传', '已回传', '正式签发货值', '回传差额'),
     'operations': ('待运营签发', '门店回传货值', '运营签发货值', '运营修正差额'),
     'payment': ('付款采购待办', '待付款资料核对', '待采购生成', '异常待核'),
-    'receipt': ('待收货', '部分收货', '较采购逐款少收', '实收／采购'),
+    'receipt': ('待收货', '部分入库', '最终少收数量', '收货进度'),
     'history': ('查询仓单', '已结束', '存在历史修订', '待重新核对'),
 }
 NUMERIC = frozenset(('stage_value', 'waiting', 'signed_value', 'return_value', 'return_rate', 'return_delta',
                      'return_skus', 'return_qty', 'ops_value', 'ops_delta', 'ops_qty', 'ops_rate',
-                     'trade', 'paid', 'purchase_qty', 'receipt_value', 'receipt_rate', 'receipt_qty', 'receipt_skus', 'receipt_gap'))
+                     'trade', 'paid', 'purchase_qty', 'receipt_value', 'receipt_rate', 'receipt_qty', 'receipt_skus', 'receipt_remaining', 'receipt_gap'))
 NEXT = {'return': '处理回传', 'operations': '运营签发', 'payment': '处理付款／采购',
         'jst_payment': '核对付款', 'jst_generate': '分配／下单', 'receipt': '核对收货'}
 
@@ -258,7 +257,7 @@ def display_values(head,view,signed_batch=False,next_decision=None,decision_refs
         else:
             next_step = {'pay-batch':'核对实付','retry':'重试采购预览','jst-submit':'核对并下单',
                          'jst-original':'核对原任务'}.get(kind, next_step)
-    return {'store': head['name'], 'warehouse': head['warehouse'], 'day': head['day'],
+    result={'store': head['name'], 'warehouse': head['warehouse'], 'day': head['day'],
             'number': head['number'], 'online': '、'.join(tracking.get('jst_numbers', [])),
             'purchase': '、'.join(tracking.get('ax_numbers', [])) or (head.get('purchase_history') or {}).get('order_id',''), 'type': KIND_NAMES.get(head.get('kind'), '补货单'),
             'status': node_state(head,'purchase') if ready else head['status'], 'next': next_step,
@@ -282,7 +281,15 @@ def display_values(head,view,signed_batch=False,next_decision=None,decision_refs
             'receipt_skus': quantity(receipt.get('skus')),
             'purchase_qty': quantity(facts(head, 'purchase').get('quantity')), 'receipt_qty': quantity(receipt.get('quantity')),
             'receipt_at': stamp(receipt.get('completed')), 'receipt_rate': f'{rate:.1%}' if rate is not None else '—',
-            'receipt_gap': quantity(gap), 'receipt_value': amount(receipt.get('value'))}
+            'receipt_gap': quantity(gap), 'receipt_value': amount(receipt.get('value')),
+            'receipt_sync':stamp(tracking.get('receipt_observed_at')), 'receipt_remaining':'—'}
+    observation=rp.view(head)
+    if observation:
+        result.update(rp.fields(observation,stamp))
+        result['note']=' · '.join(filter(None,(observation['reason'],result['note'])))
+        if observation['po']:
+            result['purchase']=observation['po']
+    return result
 
 class OrderLayout:
     def __init__(self, page, desk):
@@ -415,6 +422,9 @@ class OrderLayout:
             controls.insert(0, self.buttons['导出原签发单'])
         if page.stage is None:
             controls.insert(0, self.buttons['导出勾选签发单'])
+        if page.stage=='receipt':
+            from lifecycle_comparison_ui import open_export
+            controls.insert(0,('导出收货进度',lambda:open_export(page,'progress')))
         return menus('导出', controls)
 
     def recovery_menu(self):
@@ -753,10 +763,18 @@ class OrderLayout:
             nums = (count('pending'), count('payment_check'), count('purchase'), f"{stats['attention']} 单")
             alerts = ('异常待核',) if stats['attention'] else ()
         elif stage == 'receipt':
-            _, rate = paired(values, 'purchase', 'receipt', 'quantity')
+            obs=stats.get('receiving') or {}
+            rate=finite_number(obs.get('rate'))
+            if not obs.get('known'):
+                _, archive_rate=paired(values, 'purchase', 'receipt', 'quantity')
+                if not obs and archive_rate is not None:
+                    rate=archive_rate*100
+            coverage='（部分）' if obs.get('known',0)<obs.get('scope',0) else ''
             nums = (count('pending'), count('partial'),
-                    quantity(stats.get('receipt_short')), f'{rate:.1%}' if rate is not None else '—')
-            self.cards.setToolTip('实收总量比按实收合计除以采购合计。逐款少收分别累计，不与其他商品多收抵扣。缺少可核对的采购或实收时显示横线。')
+                    quantity(obs.get('shortage') or stats.get('receipt_short')),
+                    f'{rate:.1f}%'+coverage if rate is not None else '待核')
+            self.cards.setToolTip(f"收货进度按可核实的 {obs.get('known',0)}/{obs.get('scope',0)} 张仓单已入库合计除以采购合计。"
+                                  f"最终少收仅计 {obs.get('closed',0)} 张完成单，不跨款抵扣。观察数据不计入正式实收。")
         else:
             left, right = ('return', 'operations') if stage == 'operations' else ('signed', 'return')
             delta, _ = paired(values, left, right, 'value')

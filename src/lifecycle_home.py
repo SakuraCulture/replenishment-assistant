@@ -108,7 +108,7 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
         def document_key(identity):
             oid, _, warehouse, stage = identity
             prefix=('financial-v2' if track_platform else 'financial-v2-local') if stage=='payment' else 'lifecycle-v2'
-            projection='fulfillment-5/' if stage in ('receipt',JST_ORDER) else 'fulfillment-3/'
+            projection='fulfillment-6/' if stage=='receipt' else 'fulfillment-5/' if stage==JST_ORDER else 'fulfillment-3/'
             parts=[(projection+prefix) if fulfilment else prefix,source,*identity,versions[identity]]
             if stage==JST_ORDER:
                 parts.append(active_generations.get((oid,warehouse)))

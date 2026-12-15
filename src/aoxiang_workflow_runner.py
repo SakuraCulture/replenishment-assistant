@@ -13,6 +13,12 @@ from aoxiang_workflows import DONE_ITEM
 from sqlite_write import CommitBusy, is_busy
 
 RETRYABLE = {'TASK_PENDING', 'PURCHASE_DOWNLOAD_HTTP', 'DOWNLOAD_FAILED', 'DOWNLOAD_TIMEOUT', 'TASK_NOT_FOUND', 'SAVE_BLOCKED'}
+# Only queries of the already bound PO may continue on the existing schedule.
+# Identity conflicts, changed orders and ambiguous uploads still require review.
+RECEIPT_READ_BACKOFF = RETRYABLE | {
+    'CONNECTION_LOST','BROWSER_DISCONNECTED','PURCHASE_QUERY_TIMEOUT',
+    'IDENTITY_RESPONSE_TIMEOUT','TASK_LIST_TIMEOUT','PURCHASE_RESPONSE_TIMEOUT',
+}
 SESSION_ERRORS = {'COMPONENT_EXITED', 'COMPONENT_DISCONNECTED', 'PROTOCOL_FRAME', 'FRAME_TOO_LARGE', 'DISPATCH_UNKNOWN', 'RESPONSE_UNKNOWN', 'WORKER_RESPONSE_UNKNOWN', 'WRONG_IDENTITY', 'CONNECTION_NOT_ESTABLISHED', 'LOGIN_REQUIRED'}
 
 
@@ -309,7 +315,7 @@ class Runner:
                     if job['kind']=='prepare' and job.get('daily_preview') and code=='LOCAL_DB_BUSY':
                         raise
                     if job['kind'] == 'receipt':
-                        self.store.observe_schedule(item['purchase_id'], None, error=error, review=code not in RETRYABLE)
+                        self.store.observe_schedule(item['purchase_id'], None, error=error, review=code not in RECEIPT_READ_BACKOFF)
                     if code in SESSION_ERRORS:
                         update(changes={'state': 'PENDING', 'error': error})
                         raise
@@ -319,7 +325,8 @@ class Runner:
                         update(changes={'state':'PENDING','error':error,
                                         'prepare_retries':item.get('prepare_retries',0)+1})
                         continue
-                    update(changes={'state': 'FAILED' if code in RETRYABLE else 'REVIEW', 'error': error})
+                    transient=code in (RECEIPT_READ_BACKOFF if job['kind']=='receipt' else RETRYABLE)
+                    update(changes={'state': 'FAILED' if transient else 'REVIEW', 'error': error})
             except SourceDeleted:
                 continue
         try:current = self.store.get(id)

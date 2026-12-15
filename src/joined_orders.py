@@ -28,7 +28,7 @@ COLUMNS=(
     ('type','单据类型','enum'),('attention','异常待核','flag'),('recheck','需重新核对','flag'),
     ('generated','导入单','enum'),('locked','已锁定','flag'),('note','资料提示','text'),
     ('payment_state','付款状态','enum'),('purchase_state','采购状态','enum'),
-    ('receipt_state','收货状态与差异','text'),('next','下一步','text'),
+    ('receipt_state','收货状态','text'),('next','下一步','text'),
     ('signed_value','签发货值','money'),('signed_qty','签发数量','number'),
     ('stage_value','阶段货值','money'),('return_qty','回传数量','number'),
     ('return_value','回传货值','money'),('return_rate','回传率 %','number'),
@@ -37,9 +37,10 @@ COLUMNS=(
     ('ops_rate','运营转化率 %','number'),('ops_version','运营版本','number'),
     ('ops_delta','修正差额','money'),('allocated','分配数量','number'),
     ('trade','原单金额','money'),('paid','实付金额','money'),('purchase_qty','采购数量','number'),
-    ('receipt_qty','实收数量','number'),('receipt_skus','实收款次','number'),
-    ('receipt_value','平台实收入库额','money'),('receipt_at','收货日期','date'),
-    ('receipt_gap','较采购少收','number'),('receipt_rate','实收／采购 %','number'),
+    ('receipt_qty','已入库数量','number'),('receipt_skus','实收款次','number'),
+    ('receipt_value','平台入库金额','money'),('receipt_at','收货日期','date'),
+    ('receipt_gap','最终少收数量','number'),('receipt_rate','收货进度 %','number'),
+    ('receipt_remaining','待入库数量','number'),('receipt_sync','最近同步时间','date'),
 )
 
 
@@ -78,6 +79,9 @@ def header_fact(head,view,plan,today):
         if key in plan.used:
             data=facts(head,stage)
             row[key]=None if metric=='value' and data.get('unpriced') else data.get(metric)
+    import receipt_progress as rp
+    if plan.used & rp.METRICS.keys() and (obs:=rp.view(head)):
+        row.update({key:obs[field] for key,field in rp.METRICS.items() if key in plan.used})
     extra=plan.used-row.keys()-ITEM_KEYS
     if head.get('purchase_preview_ready') and 'status' in plan.used: extra.add('status')
     if extra:
