@@ -199,7 +199,7 @@ class ResultsPage(QWidget):
             if not self.reading:
                 self.refresh()
         else:
-            self.updates.schedule()
+            self.updates.manual()
 
     def refresh(self):
         if self.closing or self.worker or self.reviewing:return
@@ -681,9 +681,26 @@ class ResultsPage(QWidget):
                 if paid or blocked:
                     self.status.setText(f'本次仅预览 {len(heads)} 张。旧款更正 {len(paid)} 张请点「按原批更正勾选单」，'
                                         f'待核 {len(blocked)} 张请查看原依据。其他勾选保留。')
-                if getattr(self.host,'production_tasks',None):
-                    jst_ui.generate(self,self.host,heads,fresh=True,guided=guided,on_receipt=self.allocation_saved,
-                                    replacements=replacements)
+                center=getattr(self.host,'production_tasks',None)
+                if center:
+                    # Returning to an already visible preview only raises it.
+                    # Acknowledge this click before validating the stored basis.
+                    scope=f'{len(heads)} 张仓单'
+                    notice=self.status.text() if paid or blocked else ''
+                    previous=tuple(center.views.values())
+                    checking=f'正在核对 {scope}的库存分配预览，核对期间请稍候。'
+                    self.status.setText(checking)
+                    self.status.repaint()
+                    view=jst_ui.generate(self,self.host,heads,fresh=True,guided=guided,on_receipt=self.allocation_saved,
+                                         replacements=replacements)
+                    if self.status.text()==checking:
+                        if view is None:
+                            message='预览未打开，请查看核对原因后重试。'
+                        elif any(view is other for other in previous):
+                            message=f'已接回 {scope}的原分配预览，未重复取库存。'
+                        else:
+                            message=f'已打开 {scope}的库存分配窗口，请在窗口中核对预览。'
+                        self.status.setText((notice+' ' if notice else '')+message)
                     return
                 receipt=jst_ui.generate(self,self.host,heads,fresh=True,guided=guided,replacements=replacements)
                 if receipt and (receipt['generated'] or receipt['zero']):

@@ -22,6 +22,8 @@ def click_at(a, control, pos, text):
                x=pt.x(), y=pt.y(), trigger=False, at=stamp(), business=False, exception=False)
     a.ledger.append(row)
     a.log(text)
+    if getattr(a,'paint_trace',None):
+        a.paint_trace.begin(control,row,pos)
     begin = time.perf_counter()
     QTest.mouseClick(control, Qt.MouseButton.LeftButton, pos=pos)
     row.update(trigger=True, elapsed_ms=round((time.perf_counter()-begin)*1000, 2))

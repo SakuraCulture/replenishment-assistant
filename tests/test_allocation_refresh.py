@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-from PySide6.QtWidgets import QApplication, QLabel, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QWidget, QPushButton
 
 from allocation_result_refresh import AllocationRefresh
 from history_read import AllocationSnapshot
@@ -82,8 +82,33 @@ class PageRefresh(unittest.TestCase):
         p.chosen = {('A', '河北仓')}
         p.own_generations = {}
         p.status = QLabel('上次结果', p)
+        p.refresh_btn = QPushButton('刷新',p)
         self.updates = AllocationRefresh(p)
         self.addCleanup(self.updates.visible, False)
+
+    def test_manual_read_reports_once_and_does_not_clear_selection_or_hide_errors(self):
+        p, u = self.page, self.updates
+        u.poll()
+        _, first_done, _=p.reader.request.call_args.args
+        self.assertEqual(p.refresh_btn.text(),'刷新')
+        u.manual()
+        self.assertEqual(p.refresh_btn.text(),'刷新中')
+        first_done(None)
+        self.assertEqual(p.refresh_btn.text(),'刷新中')
+        u.flush()
+        u.manual()
+        self.assertFalse(u.pending or p.reading)
+        self.assertEqual(p.reader.request.call_count,2)
+        p.reader.request.call_args.args[2]('读取超时')
+        self.assertIn('读取超时',p.status.text())
+        self.assertEqual(p.refresh_btn.text(),'刷新')
+        self.assertEqual(p.chosen,{('A','河北仓')})
+        u.manual()
+        u.flush()
+        u.cancel()
+        p.reader.request.call_args.args[1]({'rows':['stale']})
+        self.assertEqual(p.refresh_btn.text(),'刷新')
+        p.ready.assert_not_called()
 
     def test_burst_during_read_hides_no_selection_and_equal_data_never_repaints(self):
         p, u = self.page, self.updates

@@ -172,6 +172,16 @@ class Walk:
         if not dialog or dialog is self.last_modal:
             return
         try:
+            if (self.scenario=='alloc-pause' and self.phase=='recover'
+                    and dialog.windowTitle()=='确认生成聚水潭订单'):
+                from PySide6.QtWidgets import QTableView
+                self.last_modal=dialog
+                model=dialog.findChild(QTableView).model()
+                require(model.rowCount()==1 and model.index(0,1).data()==self.result['allocation']['plans'][1]['number'],
+                        '手动继续只确认原批剩余一单')
+                self.shot(dialog,'手动确认范围')
+                self.press(visible(dialog,'确认生成'),decision=True)
+                return
             if self.scenario in ('alloc-one','alloc-except') and dialog.windowTitle() in (
                     '确认一键分配下单','所选仓单待核','一键作业结果'):
                 from allocation_scope_smoke import check_dialog

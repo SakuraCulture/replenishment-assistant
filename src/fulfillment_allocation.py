@@ -50,6 +50,8 @@ class AllocationLayout:
         self.kind.currentIndexChanged.connect(self.change_kind)
         query = QWidget()
         compact_query(query, page.search)
+        page.refresh_btn.setText('刷新中')
+        page.refresh_btn.setMinimumWidth(page.refresh_btn.sizeHint().width())
         page.refresh_btn.setText('刷新')
         query_row = row(self.dates, page.warehouse, self.kind, page.search, page.scope_btn, page.refresh_btn, spacing=5)
         query_row.setStretch(query_row.indexOf(page.search), 1)

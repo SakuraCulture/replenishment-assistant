@@ -58,8 +58,16 @@ class Callbacks(unittest.TestCase):
         tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup);path=Path(tmp.name)/'work.sqlite3'
         sqlite3.connect(path).close();repo=sr.Repository(path);repo.ensure()
         m=scheduled_ui.Manager.__new__(scheduled_ui.Manager);QObject.__init__(m)
-        m.host=SimpleNamespace(_large_io_dialog=None,aoxiang_workflows=SimpleNamespace(maintenance_depth=0))
-        m.repo=repo;m.reader=None;m.worker=None;m.publisher=None;m.owner=False;m.closing=False;m.status=QLabel();m.recent=[];m.schedules=[]
+        m.catalog_owner=SimpleNamespace(lease=None,set_scheduled_queue=unittest.mock.Mock())
+        m.host=SimpleNamespace(_large_io_dialog=None,aoxiang_workflows=SimpleNamespace(maintenance_depth=0),
+            catalog_sessions=SimpleNamespace(session=m.catalog_owner),jst_generator=SimpleNamespace(worker=None),
+            timed_workbench=SimpleNamespace(worker=None,repo=None,backend=None),loaded=False,job_dirty=False)
+        m.folder=path.parent;m.active_retry=None;m.recovered=True;m.dispatch=scheduled_ui.Dispatch(repo)
+        m.dispatch.plans.initialize(create=True)
+        m.dispatch.recover_and_handoff=unittest.mock.Mock()
+        m.dispatch.ready=unittest.mock.Mock(return_value=None)
+        m.platform=unittest.mock.Mock()
+        m.repo=repo;m.reader=None;m.worker=None;m.publisher=None;m.owner=True;m.closing=False;m.status=QLabel();m.recent=[];m.schedules=[]
         def cleanup():
             if m.reader:m.reader.wait();self.app.processEvents()
             shiboken6.delete(m.status);shiboken6.delete(m)
@@ -69,8 +77,9 @@ class Callbacks(unittest.TestCase):
         try:
             for modal,depth in ((SimpleNamespace(_completed=False),0),(None,1)):
                 m.host._large_io_dialog=modal;m.host.aoxiang_workflows.maintenance_depth=depth
-                with patch.object(m.repo,'exists',side_effect=AssertionError('UI touched database')):
+                with patch.object(m.repo,'list',side_effect=AssertionError('UI touched database')):
                     m.poll();self.assertIsNone(m.reader)
+                m.dispatch.ready.assert_not_called()
                 self.assertIn('等待',m.status.text())
         finally:c.rollback();c.close()
         self.assertEqual(self.errors,[])
@@ -82,7 +91,8 @@ class Callbacks(unittest.TestCase):
             self.wait(lambda:m.reader is None);self.assertGreater(len(beats),10)
             self.assertIn('等待数据库释放',m.status.text());self.assertEqual(self.errors,[])
         finally:c.rollback();c.close();timer.stop()
-        m.poll();self.wait(lambda:m.reader is None);self.assertIn('未启用安排',m.status.text())
+        m.poll();self.wait(lambda:m.reader is None);self.assertIn('定时工作台 · 等待任务',m.status.text())
+        self.assertEqual(m.recent,[]);self.assertEqual(m.schedules,[]);self.assertEqual(self.errors,[])
         with closing(sqlite3.connect(path)) as db:self.assertEqual(db.execute('SELECT count(*) FROM scheduled_runs').fetchone()[0],0)
     def test_maintenance_rejects_running_scheduler_without_mutation(self):
         for worker,publisher in ((object(),None),(None,object())):
@@ -92,11 +102,13 @@ class Callbacks(unittest.TestCase):
     def test_read_started_before_maintenance_cannot_launch_queued_run(self):
         m,path=self.manager();m.owner=True;m.host.aoxiang_workflows.maintenance_depth=1
         # The read has already finished: exercise its GUI completion callback.
-        m.host.catalog_sessions=SimpleNamespace(session=SimpleNamespace(lease=None))
-        m.host.jst_generator=SimpleNamespace(worker=None)
-        with patch.object(m,'start') as start,patch.object(m.repo,'exists',return_value=True),patch.object(m.repo,'due'),patch.object(m.repo,'schedules',return_value=[]),patch.object(m.repo,'list',return_value={'items':[]}),patch.object(m.repo,'next_queued',return_value={'id':'queued'}):
+        m.dispatch.ready.return_value=('restock',{'id':'queued'},None,False,False)
+        with patch.object(m,'start_dispatch') as start:
             m.host.aoxiang_workflows.maintenance_depth=0;m.poll()
+            self.assertIsNotNone(m.reader)
             m.host.aoxiang_workflows.maintenance_depth=1
             self.wait(lambda:m.reader is None);start.assert_not_called()
+            m.dispatch.ready.assert_called_once()
+            self.assertEqual(self.errors,[])
 
 if __name__=='__main__':unittest.main()

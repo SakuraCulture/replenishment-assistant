@@ -12,6 +12,7 @@ class AllocationRefresh(QObject):
         self.in_flight = False
         self.pending = False
         self.warning = None
+        self.manual_label = None
         self.timer = QTimer(self)
         self.timer.setInterval(15000)
         self.timer.timeout.connect(self.poll)
@@ -54,6 +55,21 @@ class AllocationRefresh(QObject):
         self.pending = True
         self.resume()
 
+    def manual(self):
+        """Coalesce repeated clicks with one requested read. Silent polls stay silent."""
+        p=self.page
+        if p.closing or self.manual_label is not None:
+            return
+        self.manual_label=p.refresh_btn.text()
+        p.refresh_btn.setText('刷新中')
+        p.refresh_btn.repaint()
+        self.schedule()
+
+    def finish_manual(self):
+        if self.manual_label is not None:
+            self.page.refresh_btn.setText(self.manual_label)
+            self.manual_label=None
+
     def available(self):
         p = self.page
         return (p.isVisible() and p.data is not None and not p.closing
@@ -74,6 +90,7 @@ class AllocationRefresh(QObject):
 
     def cancel(self):
         self.serial += 1
+        self.finish_manual()
         self.page.reader.cancel()
         self.in_flight = False
         self.page.reading = False
@@ -97,6 +114,8 @@ class AllocationRefresh(QObject):
             if silent and not self.available():
                 self.schedule()
                 return
+            if not self.pending:
+                self.finish_manual()
             if self.warning and p.status.text() == self.warning[1]:
                 p.status.setText(self.warning[0])
             self.warning = None
@@ -113,6 +132,8 @@ class AllocationRefresh(QObject):
             self.accepted = None
             if p.closing:
                 return
+            if not self.pending:
+                self.finish_manual()
             if not silent:
                 p.failed_read(message)
             elif self.available():

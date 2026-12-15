@@ -3,7 +3,7 @@ from time import perf_counter,monotonic,time
 import re
 
 from PySide6.QtCore import QObject,QEvent,Qt
-from PySide6.QtWidgets import QLabel,QProgressBar,QAbstractButton,QDialog
+from PySide6.QtWidgets import QLabel,QProgressBar,QAbstractButton,QDialog,QMenu,QAbstractItemView
 
 
 class Evidence(QObject):
@@ -27,8 +27,14 @@ class Evidence(QObject):
             return (widget.text().strip(),widget.isChecked())
         return ''
 
-    def begin(self,control,row):
+    def begin(self,control,row,point=None):
         before={}
+        self.target_cell=None
+        if point is not None and isinstance(control.parentWidget(),QAbstractItemView):
+            view=control.parentWidget()
+            index=view.indexAt(point)
+            if index.isValid() and view.viewport() is control:
+                self.target_cell=view,point,self.cell_state(view,index)
         for top in self.w.app.topLevelWidgets():
             if top.isVisible():
                 before[top]=self.review(top)
@@ -38,6 +44,10 @@ class Evidence(QObject):
                             before[widget]=self.review(widget)
         self.request=control,row,before,perf_counter()
 
+    @staticmethod
+    def cell_state(view,index):
+        return index.row(),index.column(),view.currentIndex()==index,index.data(Qt.CheckStateRole)
+
     def eventFilter(self,widget,e):
         if self.request is None or self.screen_capture:
             return False
@@ -46,7 +56,7 @@ class Evidence(QObject):
                 self.observe(widget)
             elif e.type()==QEvent.Type.Hide and isinstance(widget,QDialog):
                 btn,row,_,at=self.request
-                if row['action'] in ('收起','保持运行','关闭','稍后处理','取消') and btn.window() is widget:
+                if row['action'] in ('收起','保持运行','关闭','稍后处理','取消','OK','确定') and btn.window() is widget:
                     row.update(feedback_ms=round(1000*(perf_counter()-at),2),feedback_type='Hide',
                                feedback_window=row['window'],feedback_name='',feedback_text='已收起 '+row['window'])
                     self.request=None
@@ -57,6 +67,22 @@ class Evidence(QObject):
 
     def observe(self,widget):
         control,row,before,at=self.request
+        if self.target_cell and widget is control and widget.isVisible():
+            view,point,previous=self.target_cell
+            index=view.indexAt(point)
+            if index.isValid() and self.cell_state(view,index)!=previous:
+                row.update(feedback_ms=round(1000*(perf_counter()-at),2),feedback_type='Selection',
+                           feedback_window=view.window().windowTitle(),feedback_name=view.objectName(),
+                           feedback_text='点选或勾选变化 '+str(self.cell_state(view,index)))
+                self.request=None
+            return
+        if isinstance(widget,QMenu) and isinstance(control,QAbstractButton) and widget.isVisible() and (
+                getattr(control,'menu',lambda:None)() is widget):
+            row.update(feedback_ms=round(1000*(perf_counter()-at),2),feedback_type='Menu',
+                       feedback_window=row['window'],feedback_name=widget.objectName(),
+                       feedback_text='菜单已展开 '+row['action'])
+            self.request=None
+            return
         if not isinstance(widget,(QDialog,QLabel,QAbstractButton)) or not widget.isVisible():
             return
         now=perf_counter()

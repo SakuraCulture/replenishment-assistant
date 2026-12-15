@@ -336,6 +336,11 @@ def preserve(w,d):
     def windows():
         return [x for x in w.center.views.values() if isinstance(x,GenerationDialog) and x.isVisible()]
     w.mark('同范围点击合并原作业，未再取库存',windows()==[d] and counts(w).get('sync.start')==2,calls=counts(w))
+    action=w.ledger[-1]
+    w.mark('原位提示接回同一预览，300 毫秒内可见',
+           '接回' in page.status.text() and action.get('feedback_ms',301)<=300
+           and '库存分配预览' in action.get('feedback_text',''),action=action,notice=page.status.text())
+    w.shot(w.win,'已接回原分配预览')
     menu_action(w,page,'勾选','清空勾选')
     w.wait(lambda:quiet(page) and not page.chosen,'清空上次勾选',8)
     t=page.table

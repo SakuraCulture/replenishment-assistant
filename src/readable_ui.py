@@ -111,7 +111,10 @@ def review_table(box,headers,rows,*,total=None):
     bar_area=QWidget(box)
     form=QVBoxLayout(bar_area)
     form.setContentsMargins(0,0,0,0)
-    box.joined_review=business_grid('records.review',box,form,table,'仅筛选已载入内容 · 原确认范围不变')
+    # The filter model keeps the layout's owner alive. Use the child pane
+    # here so closing the dialog releases it even when a layout callback
+    # or an external observer still holds a reference to the filter.
+    box.joined_review=business_grid('records.review',bar_area,form,table,'仅筛选已载入内容 · 原确认范围不变')
     if isinstance(box,ReviewDialog):
         box.body.addWidget(caption);box.body.addWidget(search);box.body.addWidget(bar_area)
         box.body.addWidget(table,1);box.body.addWidget(detail)

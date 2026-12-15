@@ -227,6 +227,9 @@ def interactive(a, p, saved, stack):
     with patch.object(p.reader,'request',slow_read),patch.object(jst_auto_order,'prepare',slow_write):
         a.press(p.refresh_btn)
         a.wait(lambda:p.updates.in_flight, '保留一笔未送达的读取回执',4)
+        click=a.ledger[-1]
+        a.mark('手动刷新有即时反馈，不闪动清单',p.refresh_btn.text()=='刷新中'
+               and click.get('feedback_text')=='刷新中' and click['feedback_ms']<=300,action=click)
         a.shot(a.win,'静默读取期间可操作')
         a.mark('读取中仍可办单',btn.isEnabled() and not p.reading and len(p.chosen)==2)
         a.press(btn)
@@ -236,6 +239,7 @@ def interactive(a, p, saved, stack):
         QTest.mouseClick(btn,Qt.MouseButton.LeftButton,pos=btn.rect().center())
         a.mark('重复点击未触发第二项作业',len(tasks(a))==before+1, enabled=btn.isEnabled())
         a.wait(lambda:a.idle() and quiet(p),'慢读结束及制表回执',12)
+        a.mark('刷新完成，已恢复按钮文字',p.refresh_btn.text()=='刷新')
     a.mark('两次点击只新增一次制表，未向平台发出订单',
            len(tasks(a))==before+1 and btn.isEnabled() and len(p.chosen)==2 and
            counts(a)=={'sync.start':2}, before=before,after=len(tasks(a)),calls=counts(a))

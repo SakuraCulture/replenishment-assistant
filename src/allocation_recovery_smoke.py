@@ -173,6 +173,65 @@ def verified(w, *, ready_first=()):
     w.shot(w.win,'已恢复并完成预览')
 
 
+def continue_paused(w, original, state):
+    """Re-enter a deliberately stopped batch from the normal results list."""
+    from allocation_refresh_smoke import quiet
+    from daily_safety_smoke import pick
+    from jst_ui import GenerationDialog
+    page=w.desk.current
+    listing=page.desk_layout.batch_list
+    batch=original['allocation']['batch']
+    def target():
+        if quiet(page):
+            return next((i+1 for i in range(listing.count())
+                         if listing.item(i).data(Qt.ItemDataRole.UserRole)==batch),None)
+    index=w.wait(target,'找到原暂停批次',12)-1
+    w.stage='明确继续原分配批次'
+    pick(w,listing,index,'选择暂停批次')
+    w.wait(lambda:page.batch_id==batch and quiet(page) and page.continue_btn.isEnabled(),
+           '继续原分配批次可用',12)
+    w.shot(w.win,'手动接回原暂停批次')
+    w.press(page.continue_btn)
+    dialog=w.wait(lambda:w.view(GenerationDialog),'继续原批窗口',10)
+    w.wait(lambda:dialog.preview_btn.isEnabled() and not dialog.stock_busy(),'就绪',10)
+    w.press(dialog.preview_btn)
+    w.wait(lambda:dialog.plan and dialog.generate_btn.isEnabled(),'预览未完成仓单',15)
+    payload=dialog.plan['payload']
+    plans=[vector(p) for p in payload['plans']]
+    previous=original['allocation']['plans'][1]
+    w.mark('原批只展示未办仓单，预览沿用原顺序与快照，尚未重新保存',
+           payload['batch_id']==batch and len(plans)==1 and
+           all(plans[0][key]==previous[key] for key in
+               ('oid','warehouse','number','store','revision','position','quantity','amount','lines'))
+           and snapshot(w)['steps']==state['steps'] and not counts(w),plans=plans)
+    w.shot(dialog,'仅预览原批未完成单')
+    w.press(dialog.generate_btn)
+    w.wait(lambda:not dialog.worker and dialog.receipt,'接续保存完成',28)
+    after=w.result['after']=snapshot(w)
+    # The batch retains each original bid. Only the newly saved warehouse
+    # advances its reservation serial, once.
+    expected_stock=[[*row[:3],row[3]+int(row[1]==previous['warehouse'])] for row in state['stock']]
+    w.mark('手动接回后原结果不变，仅保存余单，不重取库存或自行下单',
+           len(after['batches'])==1 and after['batches'][0][1]=='complete'
+           and len(after['steps'])==len(after['generations'])==len(after['events'])==len(after['active'])==2
+           and all(after[k][:1]==state[k] for k in ('steps','generations','events'))
+           and after['stock']==expected_stock and not after['imported'] and not counts(w) and not w.ax.calls,
+           actual=after)
+    w.result['user_resumed']=True
+    w.shot(dialog,'手动接回保存完成')
+    w.press(dialog.close_button)
+    from daily_safety_smoke import navigate
+    navigate(w,'home')
+    def reconciled():
+        items=[(x.title,x.scope) for x in w.board.decisions.values()]
+        return (not any(t=='库存待分配' for t,_ in items)
+                and any(t=='仓单分配已确认' and s.startswith('2 张仓单') for t,s in items))
+    w.wait(reconciled,'首页两张分配已确认，旧待办退出',15)
+    w.mark('首页只保留待准备平台预览的两张仓单',reconciled(),
+           decisions=[(x.title,x.action,x.scope) for x in w.board.decisions.values()])
+    w.shot(w.win,'首页接回后')
+
+
 def exercise(w,stack):
     if w.scenario =='alloc-ready' and w.phase=='recover':
         from allocation_scope_smoke import reopen
@@ -191,7 +250,7 @@ def exercise(w,stack):
                    state['batches'][0][1]=='paused' and state['steps']==original['before']['steps']
                    and state['events']==original['before']['events'] and not counts(w),actual=state)
             w.shot(w.win,'暂停仍然有效')
-            return
+            return continue_paused(w,original,state)
         return verified(w)
     if w.scenario in KILLS or w.scenario in ('alloc-pause','alloc-double'):
         boundary(w,stack)

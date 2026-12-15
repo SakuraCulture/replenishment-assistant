@@ -83,11 +83,27 @@ class ReconciliationTests(unittest.TestCase):
     def test_return_export_keeps_template_zero_rows_and_original_signed(self):
         import normal_exports as ne
         f=self.f;before=copy.deepcopy(f.repo.get(wr.today(),'T'));f.save('return',[{'门店确认数量':None}]);result=lc.export(f.path,[f.h],f.root,'return');self.assertIsNone(result['error'])
-        original=f.root/'signed.xlsx';ne.export(before,original,warehouse='河北仓');a=openpyxl.load_workbook(original);b=openpyxl.load_workbook(result['files'][0])
+        # Issued copies have an editable V marker and W+ formula area. The
+        # read-back copy preserves the 21-column lifecycle layout and styles.
+        original=f.root/'signed.xlsx';ne.export(before,original,warehouse='河北仓')
+        layout=f.root/'return-layout.xlsx';ne.export(before,layout,warehouse='河北仓',_lifecycle_template=True)
+        a=openpyxl.load_workbook(layout);b=openpyxl.load_workbook(result['files'][0]);issued=openpyxl.load_workbook(original)
         try:
             self.assertEqual(a.sheetnames,b.sheetnames)
+            self.assertEqual(issued.sheetnames,b.sheetnames)
             found=False
             for wa,wb in zip(a,b):
+                source=issued[wa.title]
+                self.assertEqual(source.max_row,wa.max_row)
+                if wa.title!='系统关联信息':
+                    self.assertEqual([v.value for v in source[1]],ne.BUSINESS_HEADERS+['标记'])
+                    self.assertEqual([v.value for v in wb[1]],ne.BUSINESS_HEADERS)
+                    self.assertEqual((source.max_column,wb.max_column),(22,21))
+                else:
+                    self.assertEqual(source.max_column,wb.max_column)
+                for cell in (cell for row in wa for cell in row):
+                    original_cell=source[cell.coordinate]
+                    self.assertEqual((original_cell.value,original_cell.data_type),(cell.value,cell.data_type))
                 self.assertEqual((wa.max_row,wa.max_column),(wb.max_row,wb.max_column))
                 self.assertEqual(list(wa.column_dimensions),list(wb.column_dimensions))
                 for ra,rb in zip(wa,wb):
@@ -96,7 +112,7 @@ class ReconciliationTests(unittest.TestCase):
                         if ca.column==17 and ca.row>1:self.assertEqual(cb.value,0);found=True
                         else:self.assertEqual((ca.value,ca.data_type),(cb.value,cb.data_type))
             self.assertTrue(found)
-        finally:a.close();b.close()
+        finally:a.close();b.close();issued.close()
         self.assertEqual(f.repo.get(wr.today(),'T'),before)
     def test_return_two_warehouse_batch_and_no_missing_fake_document(self):
         f=self.f;h=f.heads[1];f.save('return',[{}, {'商品编码':'0002','供货仓':'山东仓','补货单号':h['number']}])
