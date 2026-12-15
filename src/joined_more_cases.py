@@ -369,7 +369,7 @@ def editing_rows(run,d,n):
     def edit(at,value):
         src=target(at)
         before=state()
-        run.log('修改前 '+str(before))
+        run.log('修改前 '+str(before)+' · 活动窗口 '+str(d.isActiveWindow()))
         QTest.keyClick(t,Qt.Key_F2)
         pause(70)
         editor=next((o for o in d.findChildren(PackInput) if o.isVisible()),None)
@@ -459,6 +459,7 @@ def controls(run):
     run.shot('01b-弱色下已应用与待核',d)
     # Keyboard navigation and draft cancellation.
     select_cell(d.table,d.table.model().index(0,9))
+    run.log('快捷键前 · 活动窗口 '+str(d.isActiveWindow())+' · 焦点 '+type(QApplication.focusWidget()).__name__)
     QTest.keyClick(d.table,Qt.Key_F,Qt.ControlModifier|Qt.ShiftModifier)
     pause(110)
     run.check('U13 快捷键进入组合',True,p.isVisible() and p.mode=='groups')

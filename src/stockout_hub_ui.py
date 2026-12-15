@@ -1,6 +1,6 @@
 """Compact hub controls; only the selected analysis page is constructed."""
 from PySide6.QtCore import QDate, QSignalBlocker, Qt
-from PySide6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QTabBar,QComboBox,QCheckBox,QMessageBox,QFileDialog,QDialog,QDialogButtonBox,QLineEdit
+from PySide6.QtWidgets import QScrollArea,QFrame,QWidget,QVBoxLayout,QHBoxLayout,QTabBar,QComboBox,QCheckBox,QMessageBox,QFileDialog,QDialog,QDialogButtonBox,QLineEdit
 from ui_controls import button,label
 from stockout_common import WAREHOUSES,today
 
@@ -11,7 +11,13 @@ class Page(QWidget):
         saved_view = entry.view_preferences
         self.queries.update(saved_view.get('queries', {}))
         from stockout_hub_service import MODES
-        v=QVBoxLayout(self);v.setContentsMargins(8,4,8,4)
+        shell=QVBoxLayout(self);shell.setContentsMargins(0,0,0,0)
+        self.scroll=QScrollArea();self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        shell.addWidget(self.scroll)
+        self.content=QWidget()
+        v=QVBoxLayout(self.content);v.setContentsMargins(8,4,8,4)
+        self.scroll.setWidget(self.content)
         row=QHBoxLayout();row.addWidget(label('缺货率','title'));self.mode=QComboBox()
         for key,text in MODES.items():self.mode.addItem(text,key)
         self.mode.setCurrentIndex(2);row.addWidget(self.mode);self.warehouses={}
@@ -41,9 +47,9 @@ class Page(QWidget):
         self.export_btn=button('统一导出',self.export);row.addWidget(self.export_btn);v.addLayout(row)
         daily=QHBoxLayout()
         daily.addWidget(button('门店缺货率日报（经营版）', self.operating_report))
-        daily.addStretch()
+        self.tabs=QTabBar();self.tabs.addTab('门店缺货');self.tabs.addTab('大仓缺货')
+        daily.insertWidget(0,self.tabs,1)
         v.addLayout(daily)
-        self.tabs=QTabBar();self.tabs.addTab('门店缺货');self.tabs.addTab('大仓缺货');v.addWidget(self.tabs)
         self.body=QVBoxLayout();v.addLayout(self.body,1);self.note=label('按需加载；固定剔除虚拟分类淘便考核','muted');v.addWidget(self.note)
         self.tabs.setCurrentIndex(1 if getattr(entry,'initial_kind','store')=='warehouse' else 0)
         self.tabs.currentChanged.connect(self.show_child);self.show_child(self.tabs.currentIndex())
@@ -64,12 +70,24 @@ class Page(QWidget):
         if child and child.page:
             page = child.page
             query = page.options()
+            # Keep only the last successful expression for THIS tab. A query in
+            # flight can have changed bar.plan before its results are accepted.
+            query.pop('joined_filter', None)
+            query.pop('joined_date', None)
+            from joined_filter import pack
+            session = page.joined.session
+            if session.applied:
+                query['joined_filter'] = pack(session.applied)
+            if session.draft is not None:
+                query['joined_draft'] = pack(session.draft)
+            if session.previous is not None:
+                query['joined_previous'] = pack(session.previous)
             if self.current == 'store':
                 query.update(dimensions=page.dimensions(), only_zero=page.only_zero.isChecked(),
                              excluded=page.excluded.isChecked(), sku=page.sku.text(),
                              tab=page.tabs.currentIndex())
             else:
-                query['tab'] = page.tabs.currentIndex()
+                query.update(tab=page.tabs.currentIndex(), detail_mode=page.mode.currentData())
             self.queries[self.current] = query
 
     def snapshot_view(self):
@@ -97,9 +115,25 @@ class Page(QWidget):
             page.update_filter_note()
         else:
             page.search.setText(query.get('search', ''))
+            for control, key in ((page.search_mode, 'search_mode'), (page.mode, 'detail_mode')):
+                with QSignalBlocker(control):
+                    control.setCurrentIndex(max(0, control.findData(query.get(key))))
+        from joined_filter import unpack
+        if query.get('joined_filter'):
+            tree = unpack(query['joined_filter'])
+            # refresh_metadata below owns the one fresh query, including counts.
+            with QSignalBlocker(page.joined):
+                if page.joined.apply(tree):
+                    page.joined.session.applied = tree
+        if 'joined_previous' in query:
+            page.joined.session.previous = unpack(query['joined_previous'])
+        if 'joined_draft' in query:
+            page.joined.session.draft = unpack(query['joined_draft'])
+        page.joined.update_strip()
         tab = query.get('tab', 0)
         with QSignalBlocker(page.tabs):
             page.tabs.setCurrentIndex(tab)
+        page.joined.setVisible(tab != 3)
 
     def show_child(self,index):
         kind='store' if index==0 else 'warehouse'
@@ -110,19 +144,43 @@ class Page(QWidget):
                 self.save_child_view()
                 old.discard_pending('已切换分析子页',foreground_only=True)
                 if old.worker and not old.background:old.pause('切换分析子页，正在安全暂停；可在原作业继续')
-                self.body.removeWidget(old.page);old.page.deleteLater();old.page=None;old.callback=None;old.generation+=1
+                # Removing from a layout leaves the widget visible. A modal or
+                # busy event loop may postpone deleteLater for several frames.
+                previous=old.page
+                old.page=None;old.callback=None;old.generation+=1
+                previous.hide()
+                # The editor is anchored outside the scroll content. Retire it
+                # with its own page, including any delayed draft estimate.
+                panel=previous.joined.panel
+                if panel is not None:
+                    panel.timer.stop()
+                    panel.hide()
+                    panel.deleteLater()
+                self.body.removeWidget(previous)
+                previous.deleteLater()
         self.current=kind;child=self.entry.children[kind];child.generation+=1;child.index=self.entry.index
         child.page=child.make_page();self.body.addWidget(child.page)
         child.page.note.hide()
         for i in (0,1):
             widget=child.page.layout().itemAt(i).widget()
             if widget:widget.hide()
-        self.restore_child_view(child.page, kind)
-        # Collection/scheduling for new work is owned by the three explicit hub modes.
-        for name in ('collect','stop','background','schedule'):
-            widget=getattr(child.page,name,None)
-            if hasattr(widget,'hide'):widget.hide()
-        child.page.refresh_metadata()
+        page=child.page
+        page.tabs.setMinimumHeight(230)
+        page.joined.anchor=self
+        # The hub owns collection and its warehouse scope. The independent
+        # file import is still on the warehouse page.
+        controls=[page.collect,page.background]
+        if kind=='warehouse':
+            controls.extend([page.pause,page.schedule_btn,*page.warehouses.values()])
+            page.source_line.removeWidget(page.import_btn)
+            page.filter_line.addWidget(page.import_btn)
+        else:
+            controls.extend([page.stop,page.schedule])
+        for widget in controls:widget.hide()
+        self.restore_child_view(page, kind)
+        self.scroll.verticalScrollBar().setValue(0)
+        self.scroll.horizontalScrollBar().setValue(0)
+        page.refresh_metadata()
     def controls(self):
         busy=bool(self.entry.worker or any(c.worker for c in self.entry.children.values()))
         queued=bool(self.entry.queued or any(c.queued for c in self.entry.children.values()))

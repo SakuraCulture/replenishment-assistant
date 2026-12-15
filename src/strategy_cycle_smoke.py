@@ -148,8 +148,10 @@ class Driver:
 
     def direct(self,table,i,col,value):
         table.scrollTo(table.rows.index(i,col))
+        trace(self.root,'编辑前 · 活动窗口 '+str(table.isActiveWindow())+' · 焦点 '+type(QApplication.focusWidget()).__name__)
         self.double(table,i,col,'直接修改'+table.rows.headers[col])
         focus=QApplication.focusWidget()
+        trace(self.root,'双击后 · 活动窗口 '+str(table.isActiveWindow())+' · 焦点 '+type(focus).__name__)
         assert isinstance(focus,QLineEdit) and table.isAncestorOf(focus),str(focus)
         QTest.keyClick(focus,Qt.Key.Key_A,Qt.KeyboardModifier.ControlModifier)
         QTest.keyClicks(focus,str(value))

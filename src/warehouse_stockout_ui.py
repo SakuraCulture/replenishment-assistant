@@ -127,7 +127,8 @@ class Page(QWidget):
         row=QHBoxLayout();self.warehouses={}
         for wh in WAREHOUSES:
             box=QCheckBox(wh);box.setChecked(True);self.warehouses[wh]=box;row.addWidget(box)
-        self.collect=button('采集今日大仓资料',self.collect_today,True);row.addWidget(self.collect);self.pause=button('安全暂停',lambda:entry.pause());row.addWidget(self.pause);self.background=QCheckBox('离开后继续采集');self.background.toggled.connect(self.leave_setting);row.addWidget(self.background);row.addWidget(button('每日采集计划',self.schedule));row.addWidget(button('导入独立仓原表',self.ingest));v.addLayout(row)
+        self.collect=button('采集今日大仓资料',self.collect_today,True);row.addWidget(self.collect);self.pause=button('安全暂停',lambda:entry.pause());row.addWidget(self.pause);self.background=QCheckBox('离开后继续采集');self.background.toggled.connect(self.leave_setting);row.addWidget(self.background);self.schedule_btn=button('每日采集计划',self.schedule);row.addWidget(self.schedule_btn)
+        self.import_btn=button('导入独立仓原表',self.ingest);row.addWidget(self.import_btn);self.source_line=row;v.addLayout(row)
         row=QHBoxLayout();self.start=QDateEdit(QDate.fromString((date.fromisoformat(today())-timedelta(days=29)).isoformat(),'yyyy-MM-dd'));self.end=QDateEdit(QDate.currentDate())
         for field in (self.start,self.end):field.setCalendarPopup(True);field.setDisplayFormat('yyyy-MM-dd')
         row.addWidget(label('观测日期'));row.addWidget(self.start);row.addWidget(label('至'));row.addWidget(self.end);self.search=QLineEdit();self.search.setPlaceholderText('商品编码／名称／上游供应商');row.addWidget(self.search,1)
@@ -136,7 +137,9 @@ class Page(QWidget):
         self.query_btn=button('查询',self.query);self.filter_btn=button('多维筛选',self.filter_dialog);self.clear_btn=button('清空筛选',self.clear_filters);self.export_btn=button('导出大仓报表…',self.export);self.export_btn.setEnabled(False)
         for b in (self.query_btn,self.filter_btn,self.clear_btn,self.export_btn):row.addWidget(b)
         v.addLayout(row)
-        self.total=label('尚未查询','section');v.addWidget(self.total);self.coverage=label('','muted');v.addWidget(self.coverage);self.filter_note=label('当前筛选：全部','muted');v.addWidget(self.filter_note)
+        self.total=label('尚未查询','section');v.addWidget(self.total);self.coverage=label('','muted');v.addWidget(self.coverage);self.filter_note=label('','muted')
+        self.filter_line=QHBoxLayout();self.filter_line.addWidget(self.filter_note,1)
+        v.addLayout(self.filter_line)
         self.tabs=QTabWidget();self.tables=[]
         for name in ('总览与趋势','切面分析','商品与待核','采集与快照'):
             page=QWidget();layout=QVBoxLayout(page);self.tabs.addTab(page,name)
@@ -183,7 +186,8 @@ class Page(QWidget):
             rate='—' if result['rate'] is None else f'{result["rate"]:.2%}'
             self.total.setText(f'大仓缺货率 {rate} · 缺货 {result["zero"]:,} / 剩余支数 {result["base"]:,} · 剔除 {result["excluded"]:,} · 待核 {result["pending"]:,}')
             self.coverage.setText(f'实际覆盖 {len(result["coverage"])} 个仓日；期间按仓商品日加权，未采日期不补0。'+('影响基数或库存的资料待核，暂不显示百分比。' if result['pending'] else ''))
-            self.filter_note.setText('当前筛选：'+'；'.join(DIMENSIONS[k][1]+'='+ '、'.join(v) for k,v in self.filters.items()) if self.filters else '当前筛选：全部商品维度');self.view()
+            self.filter_note.setText('多维筛选 · '+'；'.join(DIMENSIONS[k][1]+'='+ '、'.join(v) for k,v in self.filters.items()) if self.filters else '')
+            self.view()
         options=self.options()
         self.entry.start('query',options,self.joined_report.wrap(options,done))
     def changed_tab(self):self.offset=0;self.view()

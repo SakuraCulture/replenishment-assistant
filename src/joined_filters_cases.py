@@ -1167,6 +1167,35 @@ def stock(run):
         run.wait(lambda:owner.page is not None and not owner.worker and
                  not owner.queued and not owner.page.joined_report.waiting,'缺货率查询结果',60)
         if owner.page.joined_report.failed:raise AssertionError(owner.page.last_error)
+    def switch(index,stage):
+        import shiboken6
+        from PySide6.QtWidgets import QWidget
+        from joined_filters_smoke import show_target
+        prior=hub.entry.children[hub.current].page
+        click(hub.tabs,hub.tabs.tabRect(index).center())
+        owner=run.win.warehouse_stockout if index else run.win.stockout
+        run.check(stage+' 退出页立即隐藏',True,
+                  not shiboken6.isValid(prior) or prior.isHidden())
+        stable(owner)
+        page=owner.page
+        visible=[p for p in hub.findChildren(QWidget)
+                 if hasattr(p,'joined_report') and p.isVisible()]
+        run.check(stage+' 仅本子页可见',[1,True,1],[len(visible),visible==[page],hub.body.count()])
+        run.check(stage+' 无重复采集入口',[1,1,1],
+                  [sum(b.isVisible() and b.text()==s for b in hub.findChildren(QPushButton))
+                   for s in ('按所选范围采集','安全暂停','每日计划')])
+        if index:
+            run.check(stage+' 仓标记与导入入口',[0,True,False],
+                      [sum(b.isVisible() for b in page.warehouses.values()),page.import_btn.isVisible(),page.schedule_btn.isVisible()])
+        for widget,name in ((page.joined.add,'添加筛选'),(page.total,'本页分母'),(page.tabs.tabBar(),'页签'),
+                            (page.page_note,'本页翻页') if index else (page.export_btn,'导出')):
+            show_target(widget);pause(45)
+            point=widget.mapTo(hub,widget.rect().center())
+            target=hub.childAt(point)
+            run.check(stage+' 无遮挡 '+name,True,
+                      widget.isVisible() and (target==widget or target is not None and widget.isAncestorOf(target)))
+        show_target(page.joined);pause(35)
+        return page
     def export(owner,name,expected,wh=False):
         d=owner.page
         target=run.root/(name+'.xlsx')
@@ -1207,15 +1236,16 @@ def stock(run):
     stable(owner)
     run.log(d.total.text())
     stats=d.joined.session.result
+    run.check('P16 仅组合筛选时无额外全量说明','',d.filter_note.text())
     run.check('P16 剔除前两款命中',[3,2,0],[stats.total,len(stats.hits),len(stats.pending)])
     run.check('P16 剔除考核后仅一款计入',[True,True],['缺货 1 / 有销 1' in d.total.text(),'剔除有销 1' in d.total.text()])
     run.check('P16 明细款',['001'],[r['sku'] for r in d.detail_rows])
     run.shot('02-店品日分母')
     export(owner,'03-门店缺货率',['001','003'])
-    click(hub.tabs,hub.tabs.tabRect(1).center())
+    store_filter=d.joined_report.options()
+    d=switch(1,'P17 门店切大仓')
     owner=run.win.warehouse_stockout
-    stable(owner)
-    d=owner.page
+    run.check('P17 未沿用门店条件',{},d.joined_report.options())
     run.log(d.total.text())
     run.shot('04-大仓全量')
     show_tab(d.tabs,2)
@@ -1226,11 +1256,22 @@ def stock(run):
     stable(owner)
     run.log(d.total.text())
     stats=d.joined.session.result
+    run.check('P17 仅组合筛选时无额外全量说明','',d.filter_note.text())
     run.check('P17 按仓按供应商命中两款',[9,2,0],[stats.total,len(stats.hits),len(stats.pending)])
     run.check('P17 未挪用门店分母',True,'缺货 2 / 剩余支数 2' in d.total.text())
     run.check('P17 明细款',['001','002'],sorted(d.tables[2].item(i,2).text() for i in range(d.tables[2].rowCount())))
     run.shot('05-仓品日分母')
     export(owner,'06-大仓缺货率',['001','002'],True)
+    wh_filter=d.joined_report.options()
+    for repeat in (1,2):
+        s=switch(0,f'P16 返回门店 {repeat}')
+        run.check(f'P16 门店独立条件与结果 {repeat}',[2,store_filter,['001']],
+                  [s.tabs.currentIndex(),s.joined_report.options(),[r['sku'] for r in s.detail_rows]])
+        run.shot('06-切回门店-'+str(repeat))
+        d=switch(1,f'P17 再进大仓 {repeat}')
+        run.check(f'P17 大仓独立条件与结果 {repeat}',[2,wh_filter,['001','002']],
+                  [d.tabs.currentIndex(),d.joined_report.options(),sorted(d.tables[2].item(i,2).text() for i in range(d.tables[2].rowCount()))])
+        run.shot('06-切回大仓-'+str(repeat))
     click(d.joined.clear_button)
     stable(owner)
     apply(d.joined,'product_tags','all','冷链','日配')

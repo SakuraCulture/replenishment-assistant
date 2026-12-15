@@ -34,9 +34,13 @@ class ReviewMoneyUiTests(unittest.TestCase):
         from PySide6.QtTest import QTest
         deadline=monotonic()+5
         w=self.win
-        while any(state['state']=='已完成' and w.daily_desk.review.projection(s,w.results[s]) is None
-                  for s,state in w.states.items()):
-            if monotonic()>deadline:self.fail('未收到门店金额摘要')
+        # succeeded publishes the projection before finished redraws the table.
+        # Observe both signals, without forcing a redraw or waiting for the expected values.
+        review=w.daily_desk.review
+        while review.pending is not None or any(
+                state['state']=='已完成' and review.projection(s,w.results[s]) is None
+                for s,state in w.states.items()):
+            if monotonic()>deadline:self.fail('门店金额摘要或界面刷新未完成')
             QTest.qWait(15)
 
     def tearDown(self):

@@ -105,7 +105,7 @@ class Editor(QFrame):
         self.apply_button.setStyleSheet('QPushButton{background:#146e63;color:white;font-weight:600;}'
                                        'QPushButton:disabled{background:#849f9d;}')
         root.addLayout(line(self.back,None,self.cancel_button,self.apply_button))
-        self.tree=bar.plan.tree
+        self.tree=bar.session.draft if bar.session.draft is not None else bar.plan.tree
         self.body=None
         self.mode=''
         self.history=[]

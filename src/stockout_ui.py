@@ -70,7 +70,7 @@ class Page(QWidget):
         layout.addLayout(exclusions)
         filter_row=QHBoxLayout();self.filter_btn=button('多维筛选…',self.edit_filters);filter_row.addWidget(self.filter_btn)
         filter_row.addWidget(button('用 AI 分析当前范围',self.ai_analysis))
-        self.filter_note=label('当前筛选：全部已选门店、全部商品维度');self.filter_note.setWordWrap(True);filter_row.addWidget(self.filter_note,1);layout.addLayout(filter_row)
+        self.filter_note=label('');self.filter_note.setWordWrap(True);filter_row.addWidget(self.filter_note,1);layout.addLayout(filter_row)
         self.total=label('尚未取得本范围的完整分析结果','section');layout.addWidget(self.total)
         self.coverage=label('未采日期保持空白；需要连续日快照时请单独启用每日采集。','muted');self.coverage.setWordWrap(True);layout.addWidget(self.coverage)
         self.space=label('','muted');layout.addWidget(self.space)
@@ -325,7 +325,7 @@ class Page(QWidget):
             name=self.identity_names.get((key,value))
             return name+'（'+str(value)+'）' if name else display(value,key)
         text='；'.join(names.get(k,k)+'='+','.join(title(k,v) for v in values[:3])+(f' 等{len(values)}项' if len(values)>3 else '') for k,values in self.filters.items())
-        self.filter_note.setText('当前筛选：'+(text or '全部已选门店、全部商品维度'))
+        self.filter_note.setText('多维筛选 · '+text if text else '')
 
     def clear_filters(self):
         self.filters={};self.reset_pages();self.update_filter_note();self.joined_report.clear()
