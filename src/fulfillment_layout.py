@@ -22,6 +22,10 @@ TITLES = {
 }
 KIND_NAMES = {'normal_model': '补货单', 'material': '物料单', 'policy': '政策订单', 'opening': '新店开业'}
 IDENTITY = [('selected', '选', 35), ('store', '门店', 154), ('warehouse', '仓', 59), ('day', '业务日期', 96)]
+# The summary and filter names remain explicit in saved views and exports.
+# Reserve space beside the short labels for the count, including a scrollbar.
+RECEIPT_FILTERS = {'received_short': '完成有少收', 'received_extra': '多收或货差',
+                   'receipt_review': '同步失败/待核'}
 LINKS = [('number', '补货单号', 230), ('online', '聚水潭内部单号', 137), ('purchase', '翱象采购单号', 160),
          ('type', '单据类型', 92), ('signed_at', '签发时间', 145), ('note', '资料提示', 220)]
 STATUS = [('status', '当前环节', 111)]
@@ -58,7 +62,7 @@ CARDS = {
     'return': ('待回传', '已回传', '正式签发货值', '回传差额'),
     'operations': ('待运营签发', '门店回传货值', '运营签发货值', '运营修正差额'),
     'payment': ('付款采购待办', '待付款资料核对', '待采购生成', '异常待核'),
-    'receipt': ('待收货', '部分入库', '最终少收数量', '收货进度'),
+    'receipt': ('收货待办', '部分入库', '最终少收数量', '收货进度'),
     'history': ('查询仓单', '已结束', '存在历史修订', '待重新核对'),
 }
 NUMERIC = frozenset(('stage_value', 'waiting', 'signed_value', 'return_value', 'return_rate', 'return_delta',
@@ -298,6 +302,12 @@ class OrderLayout:
         self.report = None
         self.key = page.view or 'overview'
         default = IDENTITY + STAGE_COLUMNS[page.view]
+        if page.view == 'receipt':
+            # Put status and progress before the horizontal fold. Column
+            # preferences still bind to field names (including the date).
+            near = ('selected', 'store', 'warehouse', 'receipt_rate', 'receipt_state',
+                    'purchase_qty', 'receipt_qty', 'day')
+            default.sort(key=lambda col: near.index(col[0]) if col[0] in near else len(near))
         seen = {field for field, *_ in default}
         self.definitions = default + [d for d in OPTIONAL_COLUMNS[page.view] + LINKS if d[0] not in seen]
         table = page.table
@@ -332,6 +342,9 @@ class OrderLayout:
         left, groups = panel('当前环节筛选')
         self.groups = QListWidget()
         self.groups.setObjectName('fulfillmentGroups')
+        if page.view == 'receipt':
+            self.groups.setWordWrap(True)
+            self.groups.setTextElideMode(Qt.TextElideMode.ElideNone)
         self.groups.addItems([caption for _, caption in GROUPS[page.view]])
         with QSignalBlocker(page.status):
             page.status.setCurrentIndex(self.query_bar.default_status())
@@ -772,7 +785,7 @@ class OrderLayout:
                     rate=archive_rate*100
             coverage='（部分）' if obs.get('known',0)<obs.get('scope',0) else ''
             nums = (count('pending'), count('partial'),
-                    quantity(obs.get('shortage') or stats.get('receipt_short')),
+                    quantity(obs.get('shortage') if obs else stats.get('receipt_short')),
                     f'{rate:.1f}%'+coverage if rate is not None else '待核')
             self.cards.setToolTip(f"收货进度按可核实的 {obs.get('known',0)}/{obs.get('scope',0)} 张仓单已入库合计除以采购合计。"
                                   f"最终少收仅计 {obs.get('closed',0)} 张完成单，不跨款抵扣。观察数据不计入正式实收。")
@@ -836,7 +849,11 @@ class OrderLayout:
         counts = data['fulfillment']['counts']
         for i, (key, caption) in enumerate(GROUPS[page.view]):
             count = counts[key]
-            self.groups.item(i).setText(f'{caption}  {count}' if count is not None and key != 'preview' else caption)
+            item = self.groups.item(i)
+            if page.view == 'receipt':
+                item.setToolTip(caption)
+                caption = RECEIPT_FILTERS.get(key, caption)
+            item.setText(f'{caption}  {count}' if count is not None and key != 'preview' else caption)
         previous = self.head
         with QSignalBlocker(table):
             table.setRowCount(len(page.records))

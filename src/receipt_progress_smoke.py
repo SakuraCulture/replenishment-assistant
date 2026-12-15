@@ -141,6 +141,14 @@ def inspect(w):
         historical_variants(w)
     page=open_list(w)
     actual=refresh(w,page,'第一轮收货')
+    t,groups=page.table,page.layout_bridge.groups
+    fields={t.horizontalHeaderItem(i).text():t.columnViewportPosition(i)+t.columnWidth(i)
+            for i in range(t.columnCount()) if not t.isColumnHidden(i)}
+    w.mark('收货进度首屏可见且快捷分组无需横滚',
+           groups.horizontalScrollBar().maximum()==0 and
+           all(0<fields.get(f,0)<=t.viewport().width() for f in ('仓','收货进度','收货状态')),
+           columns=fields,viewport=t.viewport().width(),filters=groups.viewport().width(),
+           scroll=groups.horizontalScrollBar().maximum())
     w.mark('已关联采购独立显示千件',len(actual)==2 and all(r['采购数量']=='1000' for r in actual.values()),rows=actual)
     inventory(w,page,0,actual)
     for idx in range(1,len(next(iter(w.ax.variants.values())))-1):

@@ -354,7 +354,9 @@ def fields(p,stamp):
                 return f'{partial} 款待核'
             return f'{label} · {partial} 款待核'
         return label
-    note=' · 可能滞后' if p['stale'] else ' · 待核' if p['review'] and '待核' not in p['status'] else ''
+    # Put a failed sync first so that even a narrowed column shows the warning.
+    prefix=('可能滞后 · ' if p.get('observed_at') else '同步失败 · ') if p['stale'] else ''
+    note=' · 待核' if not prefix and p['review'] and '待核' not in p['status'] else ''
     missing='尚未同步' if not p['observed_at'] and not p['review'] else '待核'
     pct=number(p.get('percent'))
     if pct is not None:
@@ -363,7 +365,7 @@ def fields(p,stamp):
             rate=show(pct.quantize(Decimal('.01')))+'%'
     else:
         rate=missing
-    return dict(receipt_state=p['status']+note,purchase_qty=show(p['quantity']),
+    return dict(receipt_state=prefix+p['status']+note,purchase_qty=show(p['quantity']),
                 receipt_qty=metric('received','known_received','pending'),
                 receipt_value=metric('amount','known_amount','amount_pending',True),
                 receipt_rate=rate,

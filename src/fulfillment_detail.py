@@ -349,7 +349,7 @@ class OrderDetails(QWidget):
                 diff=finite_number(item['difference'])
                 reason=item['reason'] or ('待核' if diff is None else '多收' if diff>0 else
                        '最终少收' if diff<0 and verified['final'] else '待入库' if diff<0 else '一致')
-                rows.append([item['sku'],item['name'],item['unit'],rp.show(item['quantity']),
+                rows.append([item['sku'],item['name'] or '名称未提供',item['unit'] or '单位待核',rp.show(item['quantity']),
                              rp.show(item['received']),value(diff) if diff is not None else '待核',
                              rp.show(item['amount'],True),reason])
             details(page,'逐款入库进度 · '+head['number'],['商品编码','商品名称','单位','采购数量','已入库数量',

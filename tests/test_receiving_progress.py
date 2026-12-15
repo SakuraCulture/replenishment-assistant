@@ -104,6 +104,10 @@ class Observations(unittest.TestCase):
         self.assertEqual(p['observed_at'],o['observedAt'])
         self.assertEqual(p['received'],'600')
         self.assertIn('滞后',p['reason'])
+        self.assertTrue(rp.fields(p,str)['receipt_state'].startswith('可能滞后'))
+        no_observation=rp.fields(self.project(),str)
+        self.assertTrue(no_observation['receipt_state'].startswith('同步失败'))
+        self.assertNotEqual(no_observation['receipt_qty'],'0')
 
     def test_cancelled_and_voided_not_projected(self):
         for name in ('已取消','已作废','已关闭','已终止'):
