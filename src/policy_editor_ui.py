@@ -149,7 +149,10 @@ class Picker(QWidget):
         term = self.search.text().casefold().split()
         self.matches = [key for key, row in self.keys.items() if self.predicate(key)
                         and all(t in ' '.join(map(str, row)).casefold() for t in term)]
-        self.matches = self.joined.match_cells(self.matches,self.keys.__getitem__,lambda k:k,offset=1)
+        if getattr(self,'joined_sites',None):
+            self.matches=self.joined.match(self.matches,self.joined_sites,lambda k:k,related=True)
+        else:
+            self.matches = self.joined.match_cells(self.matches,self.keys.__getitem__,lambda k:k,offset=1)
         self.page = 0
         self.draw()
 

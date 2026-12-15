@@ -417,6 +417,7 @@ class FinalFilter(QSortFilterProxyModel):
         self.needle = ()
         self.store = self.warehouse = ''
         self.mode, self.quick = '全部', 'all'
+        self.joined_rows = None
         self.facets, self.business = {}, {}
         self.focused, self.focus_known = set(), False
         # Re-evaluate edits after the delegate releases its source identity.
@@ -466,7 +467,9 @@ class FinalFilter(QSortFilterProxyModel):
             flags.add('high_value')
         return flags
 
-    def filterAcceptsRow(self, i, parent, ignore_facets=False, ignore_quick=False):
+    def filterAcceptsRow(self, i, parent, ignore_facets=False, ignore_quick=False, outer_only=False):
+        if self.joined_rows is not None and not (ignore_facets or ignore_quick):
+            return i in self.joined_rows
         model = self.sourceModel()
         store, row = model.entries[i]
         if ((self.store and store != self.store) or (self.warehouse and row.get('AU') != self.warehouse)
@@ -506,7 +509,7 @@ class FinalFilter(QSortFilterProxyModel):
         if not ignore_facets and self.facets and not filters.accepts(model.money.views[key], self.facets,
                                                                     self.focused, self.focus_known):
             return False
-        if ignore_quick:
+        if ignore_quick or outer_only:
             return True
         if self.quick == 'all':
             return model.basis[i].work or mode in ('不可安排', '全部记录（含排除）')
@@ -596,6 +599,8 @@ class FinalListDialog(AsyncDialog):
         self.detail_token = None
         from final_list_layout import apply_columns, assemble, field_menu
         assemble(self, PackDelegate)
+        from joined_daily import bind
+        bind(self,HEADERS)
         self.column_view.currentIndexChanged.connect(lambda *_: apply_columns(self))
         self.field_menu.aboutToShow.connect(lambda: field_menu(self))
         apply_columns(self)
@@ -667,6 +672,8 @@ class FinalListDialog(AsyncDialog):
     def apply_proxy(self):
         if self.proxy_dirty and self.table.state() != QTableView.State.EditingState:
             current = self.current_product_index()
+            from joined_daily import evaluate
+            evaluate(self)
             self.proxy.invalidate()
             if self.display is not self.proxy:
                 index = self.proxy.mapFromSource(current)
@@ -700,6 +707,7 @@ class FinalListDialog(AsyncDialog):
             self.facets.reset()
             self.quick_list.select(self.start_group)
             self.proxy.quick = self.start_group
+        if self.joined.plan: self.joined.clear()
         self.set_business_filters({})
 
     def edit_business_filters(self):
@@ -767,6 +775,9 @@ class FinalListDialog(AsyncDialog):
         self.set_business_filters(spec)
 
     def save_filter(self):
+        if self.joined.plan:
+            self.joined.save_view()
+            return
         name, accepted = QInputDialog.getText(self, '保存常用组合', '组合名称')
         if not accepted or not name.strip():
             return
@@ -779,6 +790,7 @@ class FinalListDialog(AsyncDialog):
         save_layout(self)
 
     def load_filter(self, saved):
+        if self.joined.plan: self.joined.clear()
         with ExitStack() as locks:
             for widget in (self.quick_list, self.search, self.scope, self.facets):
                 locks.enter_context(QSignalBlocker(widget))
@@ -800,6 +812,7 @@ class FinalListDialog(AsyncDialog):
             self.search.clear()
             self.scope.setCurrentIndex(0)
             self.facets.reset()
+        if self.joined.plan: self.joined.clear()
         self.set_business_filters({})
         self.open_review_group(key)
 
@@ -879,7 +892,7 @@ class FinalListDialog(AsyncDialog):
                 self.model.notify(RISK, RISK, (self.model.positions[key] for key in old_risks if key in self.model.positions))
             numeric_conditions = self.proxy.business.get('numbers', {})
             self.proxy_dirty |= (
-                self.proxy.quick in LIVE_GROUPS or self.proxy.mode not in ('全部', '可调整', '资料待核', '不可安排', '已勾选')
+                bool(self.joined.plan) or self.proxy.quick in LIVE_GROUPS or self.proxy.mode not in ('全部', '可调整', '资料待核', '不可安排', '已勾选')
                 or self.proxy.sortColumn() in LIVE_COLUMNS or bool(self.proxy.facets)
                 or bool(self.proxy.business.get('risk'))
                 or any(key in numeric_conditions for key in ('amount', 'held', 'after_depth', 'stock_shortage'))
@@ -887,7 +900,7 @@ class FinalListDialog(AsyncDialog):
             if had_review:
                 self.status('数量或原因已变动，请重新核对。')
             self.update_money()
-        elif self.proxy.quick == 'checked' or self.proxy.mode == '已勾选':
+        elif self.proxy.quick == 'checked' or self.proxy.mode == '已勾选' or 'quick.checked' in self.joined.plan.used:
             self.proxy_dirty = True
         self.update_metrics()
         if self.model.revised:
@@ -927,10 +940,13 @@ class FinalListDialog(AsyncDialog):
         if not self.proxy.business.get('high_value_threshold'):
             group_counts['high_value'] = '未设置'
         self.quick_list.update_counts(group_counts)
+        if self.joined.plan:
+            for k,btn in self.quick_items.items():
+                btn.setToolTip(insights.GROUP_HELP.get(k,'') + ' · 数量按原范围统计，未叠加组合筛选。')
         for key, control in self.review_buttons.items():
             caption = {'all': '全部商品', 'review_scope': '审核范围'}.get(key, insights.GROUPS[key])
             control.setText(f'{caption} {self.quick_counts[key]:,}')
-            control.setToolTip(insights.GROUP_HELP.get(key, caption) + ' · 按当前门店、仓及筛选统计。')
+            control.setToolTip(insights.GROUP_HELP.get(key, caption) + (' · 原范围统计，未叠加组合筛选。' if self.joined.plan else ' · 按当前门店、仓及筛选统计。'))
         self.model.changed_keys.clear()
         self.model.revised.clear()
 

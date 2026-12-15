@@ -225,6 +225,18 @@ class ReviewPage(QObject):
         self.table.setMinimumWidth(285)
         self.table.itemChanged.connect(self.check)
         self.table.currentCellChanged.connect(self.detail)
+        from joined_filter_ui import FilterBar,table_titles
+        from joined_fields import columns
+        from joined_filter import Field
+        fields=columns(table_titles(self.table),skip=(CHECK,),mapping={
+            i:Field('metric'+str(i),self.table.horizontalHeaderItem(i).text(),kind)
+            for i,kind in ((2,'money'),(3,'money'),(4,'money'),(5,'money'),(6,'money'),(7,'money'),
+                           (8,'money'),(9,'number'),(DEPTH,'number'),(DELTA,'money'),(MANUAL,'number'))})
+        group_fields=tuple(Field('status.'+k,title,'flag') for k,title in GROUPS if k!='all')
+        self.joined=FilterBar('daily.review',fields+group_fields,middle,table=self.table,
+                  compact=True,scope_note='本轮门店 · 卡片统计全批，签发按已勾')
+        self.joined.changed.connect(self.filter)
+        main.addWidget(self.joined)
         main.addWidget(self.table, 1)
         tools, side = panel('决策审核工具')
         self.focused = label('选择一行核对门店', 'consoleRowTitle')
@@ -564,9 +576,22 @@ class ReviewPage(QObject):
         group = GROUPS[max(0,self.group.currentRow())][0] if use_group else 'all'
         old_group = (None, 'blocking', 'review', 'complete')[self.h.review_filter.currentIndex()]
         tokens = self.search.text().casefold().split()
-        return {code for code,flags in self.flags.items()
+        eligible={code for code,flags in self.flags.items()
                 if group in flags and (old_group is None or old_group in flags)
                 and all(t in (code+' '+self.h.states[code]['name']).casefold() for t in tokens)}
+
+        if not use_group or not self.joined.plan:
+            if use_group:self.joined.accept(None)
+            return eligible
+        from joined_fields import fact
+        indices={k:i for i,k in enumerate(self.h.overview_codes)}
+        def project(code):
+            i=indices[code]
+            cells=[(v.text() if (v:=self.table.item(i,c)) else None) for c in range(self.table.columnCount())]
+            data=fact(self.joined.fields,cells)
+            data.update(('status.'+k,k in self.flags[code]) for k,_ in GROUPS)
+            return data
+        return set(self.joined.match(sorted(eligible.intersection(indices)),project,lambda k:k))
 
     def filter(self, *_):
         h = self.h

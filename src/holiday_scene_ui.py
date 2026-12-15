@@ -73,6 +73,13 @@ def preview_loaded(loaded,jobs,profile,progress,cancel):
     return result
 
 
+def result_filters(owner,layout,view):
+    from joined_filter_ui import readonly_table
+    from joined_filter import Field
+    return readonly_table('scene.preview',owner,layout,view,HEADERS,scope='场景明细 · 供货按全部已设店品',
+           mapping={i:Field('metric'+str(i),HEADERS[i],'number') for i in (*range(3,13),15,16,17)})
+
+
 def show_results(host):
     dialog=QDialog(host)
     dialog.setWindowTitle('本轮场景核对')
@@ -84,6 +91,7 @@ def show_results(host):
         if code in host.results:
             rows.extend(report_rows(host.results[code]))
     layout.addWidget(QLabel(f'本轮已计算的场景明细 {len(rows)} 行' if rows else '本轮已计算的所选门店按日常供货，未命中场景。'))
+    result_filters(dialog,layout,view)
     layout.addWidget(view)
     display(view,rows)
     close=QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
@@ -155,6 +163,8 @@ class SceneDialog(QDialog):
         self.skus.filters.addWidget(self.tag)
         self.skus.predicate=lambda k: not self.tag.currentIndex() or self.tag.currentText() in self.products[k][1]
         self.tag.currentIndexChanged.connect(self.skus.rebuild)
+        self.skus.joined_sites=self.item_sites
+        self.skus.joined.scope_note='标签在同一仓档判断 · 批量设置按勾选并复核实际供货仓'
         self.skus.set_rows((k,(n,k,'、'.join(sorted(ts)))) for k,(n,ts) in self.products.items())
         self.tabs.addTab(self.skus,'按标签选商品')
         manage=QWidget()
@@ -163,11 +173,20 @@ class SceneDialog(QDialog):
         self.targets.setHorizontalHeaderLabels(('门店','商品','SKU','幅度 %','幅度基数','最低持有','历史平日参照','历史活动涨跌 %','设置依据'))
         self.targets.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.targets.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        from joined_filter_ui import readonly_table
+        from joined_filter import Field
+        self.target_query=readonly_table('scene.assigned',manage,mv,self.targets,
+             [self.targets.horizontalHeaderItem(i).text() for i in range(9)],scope='仅定位 · 预览按全部已设店品',
+             mapping={i:Field('metric'+str(i),self.targets.horizontalHeaderItem(i).text(),'number') for i in (3,5,7)})
         mv.addWidget(self.targets)
         mv.addWidget(button('从草稿移除选中行',self.remove_rows))
         self.tabs.addTab(manage,'已设店品')
         self.preview_table=grid()
-        self.tabs.addTab(self.preview_table,'供货预览')
+        preview_page=QWidget()
+        previews=QVBoxLayout(preview_page)
+        self.preview_query=result_filters(preview_page,previews,self.preview_table)
+        previews.addWidget(self.preview_table,1)
+        self.tabs.addTab(preview_page,'供货预览')
         actions=QHBoxLayout()
         self.basis=QComboBox()
         self.basis.addItem('本轮去趋势日常','neutral')
@@ -280,24 +299,43 @@ class SceneDialog(QDialog):
             self.status.setText(f'已读取 {len(self.series)} 个店品的参照。批量设置时采用，已设店品可重新勾选更新。')
         except (ValueError,OSError) as e:self.status.setText(str(e))
 
+    def item_fact(self,sku,values):
+        from joined_fields import fact, column_key
+        result=fact(self.skus.joined.fields,self.skus.keys[sku],offset=1)
+        result[column_key('商品标签')]=values
+        return result
+
+    def item_sites(self,sku):
+        tag=self.tag.currentText() if self.tag.currentIndex() else None
+        groups=[tags(v['商品标签']) if v.get('商品标签') is not None else None
+                for v in self.catalog.products.get(sku,{}).values()]
+        if not groups:
+            groups=[v[1] for (store,k),v in self.local.items() if k==sku]
+        return [self.item_fact(sku,v) for v in groups if not tag or tag in (v or ())] or None
+
     def assign(self,history):
         try:
             if not self.shops.checked or not self.skus.checked:raise ValueError('请至少勾选一家门店和一款商品')
             updates={}
-            skipped=0
+            from joined_fields import column_key
+            skipped=pending=0
+            plan=self.skus.joined.plan
+            verify=column_key('商品标签') in plan.used
             basis=self.basis.currentData()
             minimum=self.minimum.value()
             if not (history or minimum or self.pct.value()):
                 raise ValueError('请填写供货增减幅或最低持有量')
             for s in self.shops.checked:
                 for sku in self.skus.checked:
-                    if self.tag.currentIndex():
+                    if self.tag.currentIndex() or verify:
                         try:
                             _,item=self.catalog.supply(s,sku)
-                            matched=tags(item.get('商品标签'))
+                            matched=tags(item['商品标签']) if item.get('商品标签') is not None else None
                         except ValueError:
-                            matched=self.local.get((s,sku),('',set()))[1]
-                        if self.tag.currentText() not in matched:
+                            matched=self.local.get((s,sku),('',None))[1]
+                        ok=plan.test(self.item_fact(sku,matched)) if verify else True
+                        if (self.tag.currentIndex() and self.tag.currentText() not in (matched or ())) or ok is not True:
+                            pending+=int(matched is None or ok is None)
                             skipped+=1
                             continue
                     old=self.lines.get((s,sku),{})
@@ -318,7 +356,7 @@ class SceneDialog(QDialog):
             self.lines.update(updates)
             self.render()
             self.tabs.setCurrentIndex(2)
-            self.status.setText(f'本次设置 {len(updates)} 行，跳过 {skipped} 行。可继续选择其他标签并设置不同幅度。')
+            self.status.setText(f'勾选 {len(self.shops.checked)*len(self.skus.checked)} 个店品，本次设置 {len(updates)} 行，跳过 {skipped} 行（其中标签待核 {pending}）。可继续选择其他标签并设置不同幅度。')
         except ValueError as e:self.status.setText(str(e))
 
     def render(self):
@@ -333,7 +371,8 @@ class SceneDialog(QDialog):
 
     def remove_rows(self):
         keys=list(self.lines)
-        for i in {index.row() for index in self.targets.selectedIndexes()}:self.lines.pop(keys[i])
+        for i in {index.row() for index in self.targets.selectedIndexes() if not self.targets.isRowHidden(index.row())}:
+            self.lines.pop(keys[i])
         self.render()
 
     def body(self):

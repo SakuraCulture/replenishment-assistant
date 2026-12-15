@@ -93,7 +93,14 @@ class FilterModel(QSortFilterProxyModel):
         if model:
             blocker=QSignalBlocker(model)
             try:
-                for d,item in zip(model.rows,model.items):item.setData('1' if self.accepts(d) else '0',PASS_ROLE)
+                bar=getattr(self,'joined',None)
+                if bar and bar.plan:
+                    from joined_daily import result_rows
+                    keep=result_rows(bar,model,self)
+                    for i,item in enumerate(model.items): item.setData('1' if i in keep else '0',PASS_ROLE)
+                else:
+                    if bar: bar.accept(None)
+                    for d,item in zip(model.rows,model.items):item.setData('1' if self.accepts(d) else '0',PASS_ROLE)
             finally:del blocker
         super().endFilterChange(directions)
     def invalidateFilter(self):self.beginFilterChange();self.endFilterChange()

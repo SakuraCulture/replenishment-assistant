@@ -79,6 +79,10 @@ class RunPage:
         self.table.setMinimumWidth(285)
         self.table.doubleClicked.connect(self.activate)
         self.table.selectionModel().currentChanged.connect(self.detail)
+        from joined_filter_ui import bind_cells
+        from joined_filter import Field
+        self.joined=bind_cells('daily.execution',middle,tasks,self.table,self.table.source.headers,self.filter,
+            compact=True,scope='当次任务 · 统计全批，筛选不重试',mapping={4:Field('seconds','耗时（秒）','number')})
         tasks.addWidget(self.table, 1)
         side, details = panel('执行详情')
         self.detail_title = label('选择一项任务', 'consoleRowTitle')
@@ -175,8 +179,12 @@ class RunPage:
 
     def filter(self, *_):
         state = self.filters.currentText()
-        self.table.proxy.filter_keys({s for s,cells in self.table.source.values.items()
-                                     if not self.filters.currentIndex() or state == cells[1].text})
+        rows=self.table.source.values
+        items=[s for s,cells in rows.items() if not self.filters.currentIndex() or state == cells[1].text]
+        def cells_for(key):
+            return tuple((c.sort if i in (4,6) else c.text) if isinstance(c,Cell) else c
+                         for i,c in enumerate(rows[key]))
+        self.table.proxy.filter_keys(set(self.joined.match_cells(items,cells_for,lambda s:s)))
 
     def can_retry(self, key):
         h = self.h

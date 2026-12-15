@@ -75,6 +75,8 @@ class ResultsView:
         self.table.sortByColumn(10,Qt.SortOrder.DescendingOrder)
         from table_readability import install
         install(self.table)
+        from joined_daily import result_bar
+        self.proxy.joined=result_bar(self,v,self.proxy,self.table,self.filter_changed)
         splitter.addWidget(self.table)
         self.detail_panel=QWidget();dv=QVBoxLayout(self.detail_panel);dv.setContentsMargins(8,0,0,0);dr=QHBoxLayout();dr.addWidget(label('商品计算依据','section'));dr.addStretch();dr.addWidget(button('关闭',self.detail_panel.hide));dv.addLayout(dr)
         self.details=QTextBrowser();dv.addWidget(self.details);self.detail_panel.setMinimumWidth(340);splitter.addWidget(self.detail_panel);splitter.setStretchFactor(0,3);splitter.setStretchFactor(1,1);self.detail_panel.hide();v.addWidget(splitter,1)
@@ -99,6 +101,8 @@ class ResultsView:
         rows=[[r['E'],r.get('D'),r.get('AU'),r['_meta'].get('product_tags'),'；'.join(r['_meta'].get('admission',{}).get('reasons',[]))] for r in (self.result or {}).get('rows',[]) if r['_meta'].get('admission',{}).get('reasons')]
         v.addWidget(label(f'{len(rows)}款未安排；原计算建议保留。保存准入变更后需重算本店。','section'))
         table,model=grid(d,['商品编码','商品名称','仓库','标签原文','原因'],rows);v.addWidget(table,1)
+        from joined_filter_ui import inspect_grid
+        inspect_grid('daily.restricted',d,v,table)
         v.addWidget(button('维护本店资质 / 拒收',lambda:(d.accept(),open_editor(self,self,self.selected_store())),True));v.addWidget(button('关闭',d.reject));d.exec()
 
     def set_rows(self,rows,calculated):
@@ -172,7 +176,9 @@ class ResultsView:
 
     def reset_result_filters(self):
         locks=[QSignalBlocker(w) for w in (self.search,self.warehouse_filter,self.category_filter,self.mode,self.result_facets)]
-        self.search.clear();self.warehouse_filter.setCurrentIndex(0);self.category_filter.setCurrentIndex(0);self.mode.setCurrentText('全部商品');self.result_facets.reset();del locks;self.filter_changed()
+        self.search.clear();self.warehouse_filter.setCurrentIndex(0);self.category_filter.setCurrentIndex(0);self.mode.setCurrentText('全部商品');self.result_facets.reset();del locks
+        if self.proxy.joined.plan: self.proxy.joined.clear()
+        else: self.filter_changed()
 
     def show_excluded(self):
         d=QDialog(self);d.setWindowTitle('排除商品 · 只读，不参与签发');d.resize(1050,650);v=QVBoxLayout(d)
@@ -182,6 +188,8 @@ class ResultsView:
         table=QTableView();table.setModel(proxy);table.setSortingEnabled(True);table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers);table.setAlternatingRowColors(True);v.addWidget(table,1);count=label('');v.addWidget(count)
         def refresh(*_):
             proxy.mode=scope.currentText();proxy.search=search.text().strip();proxy.invalidateFilter();count.setText(f'排除商品 {proxy.rowCount()} 款；原结果不变。')
+        from joined_daily import result_bar
+        proxy.joined=result_bar(d,v,proxy,table,refresh,excluded=True)
         scope.currentIndexChanged.connect(refresh);search.textChanged.connect(refresh);refresh();v.addWidget(button('关闭',d.accept));d.exec()
 
     def stop_filtered_summary(self):

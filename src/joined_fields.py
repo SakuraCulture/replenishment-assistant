@@ -34,7 +34,7 @@ def auto_kind(title):
         return 'text' if not title.endswith(('状态','结论')) else 'enum'
     if re.search(r'金额|货值|元[）)]?$|资金目标|增购额|销售额|采购价|售价|单价',title):
         return 'money'
-    if re.search(r'数量|天数|深度|^在途$|^可用$|^库存$|销量|份数|款数|件数|门店数|上限$|下限$|差额$|^周销$|^月销$|^目标SKU$|^参考SKU$|^拟签发数$',title):
+    if re.search(r'数量|天数|深度|^在途(?:数|库存)?$|^可用(?:数|库存)?$|^库存$|销量|份数|款数|件数|门店数|上限$|下限$|差额$|^周销$|^月销$|^目标SKU$|^参考SKU$|^拟签发数$',title):
         return 'number'
     if re.search(r'类目|分类|仓$|仓库|类型|省份|区县|店型|城市|单位|业务阶段|^是否|模式|主供|^来源$|频次|供货关系|^进度$',title):
         return 'enum'
@@ -70,7 +70,7 @@ def cell_value(f, v):
     if f.kind in ('number','money'):
         # Composite totals, percentages, partial strings and unknowns never become a known 0.
         v = v.replace('−','-')
-        m = re.fullmatch(r'[￥¥]?\s*([+-]?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.\d+)?)\s*(?:元|件|款|天|家|行|单|组)?',v)
+        m = re.fullmatch(r'[￥¥]?\s*([+-]?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.\d+)?)\s*(?:元|件|款|天|家|行|单|组|%|％)?',v)
         return m[1].replace(',','') if m else None
     if f.kind == 'tags' and v in ('无标签','明确无标签'):
         return ()

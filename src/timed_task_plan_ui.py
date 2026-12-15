@@ -449,6 +449,8 @@ class PlansPanel(QWidget):
         left.addWidget(label('计划','section'))
         self.table = table(['名称','北京时间','下次时点','状态'])
         self.table.itemSelectionChanged.connect(self.show_preview)
+        from joined_filter_ui import inspect_grid
+        self.joined=inspect_grid('timed.schedules',self,left,self.table,'仅定位 · 启用状态不变')
         left.addWidget(self.table,1)
         row = QHBoxLayout();left.addLayout(row)
         row.addWidget(button('新建计划',lambda:self.edit(),True))
@@ -478,6 +480,7 @@ class PlansPanel(QWidget):
                 if not current or p['id']==current['id']:
                     self.table.selectRow(i);break
             self.table.blockSignals(False)
+            if self.joined.plan: self.joined.refresh_rows()
             self.show_preview()
         except Exception as exc:
             self.note.setText(str(exc))

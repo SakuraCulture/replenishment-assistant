@@ -46,6 +46,11 @@ class NewWarehouseProducts(QDialog):
         self.table.setHorizontalHeaderLabels(DETAIL_HEADERS)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         for column,width in enumerate((185,240,110,79,76,78,240)):self.table.setColumnWidth(column,width)
+        from joined_filter_ui import bind_cells
+        from joined_filter import Field
+        self.joined=bind_cells('new.warehouse',self,layout,self.table,DETAIL_HEADERS,self.refresh,compact=True,
+              scope='本仓档案 · 导出为全仓 45 天新品',mapping={2:Field('first','首次入库日期','date'),
+                    3:Field('age','入库天数','number'),5:Field('available','可用数','number')})
         layout.addWidget(self.table,1)
         actions=QHBoxLayout();layout.addLayout(actions)
         self.export_button=button('导出新品明细',self.export_new_products,True)
@@ -83,6 +88,7 @@ class NewWarehouseProducts(QDialog):
         search=self.search.text().strip().casefold()
         rows=[row for row in self.groups.get(self.scope.currentData(),[]) if search in
               (row[0]+' '+str(row[1] or '')).casefold()]
+        rows=self.joined.match_cells(rows,lambda r:r)
         self.table.setRowCount(len(rows))
         for i,row in enumerate(rows):
             for j,value in enumerate(row):

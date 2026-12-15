@@ -190,17 +190,16 @@ class ReportStorePicker(QDialog):
         self.apply = button('采用所选门店', self.use_checked, True)
         actions.addWidget(self.apply)
         layout.addLayout(actions)
-        self.search.textChanged.connect(self.filter)
+        from joined_filter_ui import list_filter
+        self.joined=list_filter('timed.report.shops',self,layout,self.listing,self.search,callback=self.update_count,
+            record=lambda item:(names.get(item.data(Qt.ItemDataRole.UserRole)),item.data(Qt.ItemDataRole.UserRole)))
         self.listing.itemChanged.connect(self.update_count)
         self.update_count()
         self.search.setFocus()
 
     def filter(self, text):
-        terms = normalize('NFKC', text).casefold().split()
-        for item in self.items:
-            text = normalize('NFKC', item.text()).casefold()
-            item.setHidden(not all(term in text for term in terms))
-        self.update_count()
+        if self.search.text()!=text: self.search.setText(text)
+        else: self.joined.refresh_rows()
 
     def checked(self):
         return [item.data(Qt.ItemDataRole.UserRole) for item in self.items
@@ -512,6 +511,11 @@ class Workbench(QDialog):
         self.runs = table(['原定时点', '业务日', '安排', '报表', '状态', '当前阶段 / 缺项'])
         from timed_task_plan_ui import PlansPanel
         self.plan_panel=PlansPanel(manager,plan_page)
+        from joined_filter_ui import bind_cells,table_titles
+        from joined_filter import Field
+        self.joined=bind_cells('timed.report.runs',self,run_layout,self.runs,table_titles(self.runs),
+            self.search_runs,compact=True,mapping={0:Field('time','原定日期','date'),1:Field('business','业务日范围')},
+            scope='仅查看 · 执行仍按原运行号')
         run_layout.addWidget(self.runs, 1)
         plan_layout.addWidget(self.plan_panel, 1)
         self.runs.itemSelectionChanged.connect(self.select)
@@ -537,6 +541,8 @@ class Workbench(QDialog):
         run_layout.addLayout(paging)
         collect_layout=QVBoxLayout(collect_page)
         self.collect_runs=table(['类别','业务日 / 原时点','状态','阶段 / 下一步','原运行号'])
+        self.collect_filter=bind_cells('timed.collect',self,collect_layout,self.collect_runs,
+              table_titles(self.collect_runs),self.refresh_collections,compact=True,scope='当前汇总 · 仅定位原运行')
         collect_layout.addWidget(self.collect_runs,1)
         collect_actions=QHBoxLayout()
         collect_actions.addWidget(button('打开原工作页',lambda:self.guard(self.open_collection)))
@@ -565,10 +571,19 @@ class Workbench(QDialog):
                           '新作业恢复串行。已领取的作业继续安全完成。')
 
     def refresh(self):
-        self.run_rows = self.manager.repo.runs(offset=self.offset)
+        if self.joined.plan:
+            matches=self.joined.match_cells(self.manager.repo.runs(limit=-1),
+                        lambda r:(r['scheduled_at'][:10],' 至 '.join(dict.fromkeys(r['dates'])),r['plan']['name'],
+                                 KINDS[r['plan']['type']],STATES[r['state']],r['message'].split('\n')[0]),lambda r:r['id'])
+            self.offset=min(self.offset,max(0,(len(matches)-1)//50*50))
+            self.run_rows=matches[self.offset:self.offset+50]
+        else:
+            self.joined.accept(None)
+            self.run_rows = self.manager.repo.runs(offset=self.offset)
         self.plan_panel.refresh()
         existing = self.manager.selected_run
         self.runs.blockSignals(True)
+        self.runs.setCurrentCell(-1,-1)
         fill(self.runs, [[r['scheduled_at'][:16].replace('T', ' '), ' 至 '.join(dict.fromkeys(r['dates'])),
                           r['plan']['name'], KINDS[r['plan']['type']], STATES[r['state']], r['message'].split('\n')[0]]
                          for r in self.run_rows])
@@ -619,7 +634,8 @@ class Workbench(QDialog):
             rows.append(('缺货手动',r['day'],status.get(r['state'],r['state']),'；'.join(r.get('errors',{}).values()),r['id'],r))
         current=self.collect_runs.currentRow()
         previous=self.collect_rows[current][4] if hasattr(self,'collect_rows') and 0<=current<len(self.collect_rows) else None
-        self.collect_rows=sorted(rows,key=lambda row:row[1],reverse=True)
+        self.collect_rows=self.collect_filter.match_cells(sorted(rows,key=lambda row:row[1],reverse=True),lambda row:row[:5])
+        self.collect_runs.setCurrentCell(-1,-1)
         fill(self.collect_runs,[list(row[:5]) for row in self.collect_rows])
         if previous:
             for i,row in enumerate(self.collect_rows):
@@ -748,6 +764,10 @@ class Workbench(QDialog):
     def open_folder(self):
         run, artifact = self.run()
         _open(Path(artifact['path']).parent if artifact else run['plan']['directory'])
+
+    def search_runs(self):
+        self.offset=0
+        self.refresh()
 
     def turn(self, delta):
         self.offset = max(0, self.offset + delta)

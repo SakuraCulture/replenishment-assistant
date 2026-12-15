@@ -58,6 +58,18 @@ class StoresPage:
         ])
         main.addLayout(row(label('门店配置', 'consoleHeading'), None, self.operation))
         main.addWidget(h.store_search)
+        from joined_filter import Field
+        from joined_fields import columns
+        from joined_filter_ui import FilterBar
+        from daily_tables import STORE_FIELDS
+        fields=columns(STORE_FIELDS,mapping={2:Field('rows','商品行','number'),6:Field('budget','本次预算','money'),
+                7:Field('template','方案','enum'),10:Field('local','地采行','number')})
+        fields+= (Field('type','经营店型','enum'),Field('tags','门店标签','tags'),Field('region','区域','enum'))
+        fields+=tuple(Field('flag'+str(i),name,'flag') for i,name in enumerate(self.GROUPS) if i)
+        self.joined=FilterBar('daily.stores',fields,middle,table=tables,compact=True,
+            scope_note='本批门店 · 计算仍按全部勾选',choices=self.options,pins=('type','template'))
+        self.joined.changed.connect(h.filter_stores)
+        main.addWidget(self.joined)
         main.addLayout(row(self.quick, self.preset, self.edit, self.select))
         main.addWidget(tables, 1)
         main.addWidget(scope_bar)
@@ -106,6 +118,29 @@ class StoresPage:
         return (True, selected, not selected, entry.get('invalid'), bool(primary and not secondary),
                 bool(primary and secondary), mode == 2, mode == 1, h._mapping_error or entry.get('parameter_problem'))
 
+    def source(self,code):
+        from daily_tables import Cell
+        from joined_fields import fact
+        cells=self.h.store_table.source.values.get(code,())
+        raw=tuple((v.text if v.sort is None or i!=6 else v.sort) if isinstance(v,Cell) else v for i,v in enumerate(cells))
+        row=fact(self.joined.fields,raw)
+        profile=self.desk.review.profiles.get(code,{})
+        row.update(type=profile.get('store_type'),region=profile.get('region'),tags=profile.get('tags'))
+        flags=self.facets(code,self.h.store_widgets[code])
+        row.update(('flag'+str(i),bool(v)) for i,v in enumerate(flags) if i)
+        return row
+
+    def options(self,key):
+        from joined_filter import standard
+        f=self.joined.by_key[key]
+        values=set()
+        for code in self.h.store_widgets:
+            value=self.source(code).get(key)
+            if value is None: continue
+            if f.kind=='tags': values.update(standard(f,value))
+            else: values.add(value)
+        return values
+
     def filter_keys(self):
         h = self.h
         search = h.store_search.text().strip().casefold()
@@ -130,6 +165,7 @@ class StoresPage:
             title = f'{name}  {counts[i]}'
             if self.groups.item(i).text() != title:
                 self.groups.item(i).setText(title)
+        matches=set(self.joined.match(sorted(matches),self.source,lambda k:k))
         before = h.store_table.key()
         h.store_table.proxy.filter_keys(matches)
         if h.store_table.key() is None:

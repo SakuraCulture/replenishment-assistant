@@ -475,6 +475,8 @@ class Window(QDialog):
         self.detail=label('选择一次任务，查看门店进度。','muted');self.detail.setWordWrap(True);bv.addWidget(self.detail)
         self.bar=QProgressBar();bv.addWidget(self.bar)
         self.stores=table(['勾选','门店','处理状态','金额','说明']);bv.addWidget(self.stores,1)
+        from joined_schedule import bind
+        bind(self,av,bv)
         self.stores.itemChanged.connect(self.store_checked)
         self.stores.itemSelectionChanged.connect(self.retry_controls)
         choices=QHBoxLayout();bv.addLayout(choices)
@@ -501,21 +503,39 @@ class Window(QDialog):
     def select_run(self,rid):
         self.current=rid;self.offset=0;self.query.clear()
         self.group.setCurrentIndex(self.group.findData('all'))
-        self.tabs.setCurrentIndex(1);self.refresh()
+        self.tabs.setCurrentIndex(1)
+        if self.joined.plan: self.joined.clear()
+        else: self.refresh()
 
     def call(self,fn,success=lambda _:None,*,failure=None):
         if self.worker:return
         task=Call(fn,self);self.worker=task;task.succeeded.connect(success);task.failed.connect(failure or self.note.setText)
-        def done():self.worker=None;task.deleteLater()
+        def done():
+            self.worker=None
+            task.deleteLater()
+            if self.joined.session.pending: QTimer.singleShot(0,self.refresh)
         task.finished.connect(done);task.start()
 
     def refresh(self):
         if self.editor:return
         # Capture widget values on GUI thread, never read widgets in a background worker.
         q=self.query.text().strip();g=self.group.currentData();offset=self.offset
+        plan=self.joined.plan
+        serial=self.joined.session.serial
+        hits=[];pending=[]
+        def current_query():
+            return serial==self.joined.session.serial and offset==self.offset
+        def failed(error):
+            if current_query():
+                if self.joined.session.pending:self.joined.fail(error)
+                notice('读取定时记录未完成，'+error)
         def read(_):
             from sqlite_write import is_busy
             try:
+                if plan:
+                    from joined_schedule import predicate
+                    return self.m.repo.schedules(),self.m.repo.list(offset=offset,limit=50,query=q,group=g,
+                                         projection=predicate(plan,sr.STATES,hits,pending))
                 return self.m.repo.schedules(),self.m.repo.list(offset=offset,limit=50,query=q,group=g)
             except OperationalError as exc:
                 if not is_busy(exc):raise
@@ -525,25 +545,34 @@ class Window(QDialog):
             self.read_status.setText(text)
             self.read_status.setVisible(bool(text))
         def show(value):
+            if not current_query(): return
             if value is None:
+                if self.joined.session.pending:self.joined.fail('资料正被占用，原筛选保留')
                 notice('本地资料正被占用，列表暂未更新。稍后自动刷新，无需重试。')
                 return
             notice('')
             selected=self.current;ai=self.arrangements.currentRow();store_code=self.focused_store()
+            prior_id=self.ss[ai]['id'] if 0<=ai<len(getattr(self,'ss',())) else None
             self.ss,page=value;self.total=page['total']
+            from joined_filter import Outcome
+            self.joined.accept(Outcome(tuple(hits),tuple(pending),page['source_count']) if plan and 'source_count' in page else None)
+            ai=next((i for i,r in enumerate(self.ss) if r['id']==prior_id),-1)
+            self.arrangements.setCurrentCell(-1,-1)
             current={r['id']:r for r in self.records}
             self.records=[current[r['id']] if r['id'] in current and current[r['id']]['revision']>r['revision'] else r for r in page['items']]
             fill(self.arrangements,[[s['name'],s.get('plan_name') or '预案待核对',('每周 '+''.join('一二三四五六日'[i] for i in s.get('weekdays',[])) if s['kind']=='weekly' else s['date'])+' '+s['time'],(s.get('next_at') or '—')[:16].replace('T',' '),'已启用' if s['enabled'] else '未启用'] for s in self.ss])
-            if ai>=0 and ai<len(self.ss):self.arrangements.selectRow(ai)
+            if self.arrange_filter.plan: self.arrange_filter.refresh_rows()
+            if ai>=0 and ai<len(self.ss) and not self.arrangements.isRowHidden(ai):self.arrangements.selectRow(ai)
             self.runs.blockSignals(True);fill(self.runs,[[r['day']+' / '+r['schedule']['name'],sr.STATES[r['state']],r['stage'],f"{sum(s['state']=='READY' for s in r['stores'])}/{len(r['stores'])}",r['message']] for r in self.records]);self.runs.blockSignals(False)
             self.page_note.setText(f'共{self.total}次 · 每页50次 · 当前第{self.offset//50+1}页')
-            index=next((i for i,r in enumerate(self.records) if r['id']==selected),0 if self.records else -1)
+            index=next((i for i,r in enumerate(self.records) if r['id']==selected),0 if self.records and not (selected and plan) else -1)
+            if index<0: self.runs.setCurrentCell(-1,-1)
             if index>=0:self.runs.selectRow(index)
             self.select()
             if store_code and index>=0:
                 si=next((i for i,s in enumerate(self.records[index]['stores']) if s['code']==store_code),-1)
-                if si>=0:self.stores.selectRow(si)
-        self.call(read,show,failure=lambda error:notice('读取定时记录未完成，'+error))
+                if si>=0 and not self.stores.isRowHidden(si):self.stores.selectRow(si)
+        self.call(read,show,failure=failed)
 
     def search(self):self.offset=0;self.refresh()
     def turn(self,n):self.offset=max(0,min(max(0,(getattr(self,'total',0)-1)//50*50),self.offset+n*50));self.refresh()
@@ -581,7 +610,9 @@ class Window(QDialog):
                 item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(Qt.CheckState.Checked if code in self.checked_stores else Qt.CheckState.Unchecked)
             self.stores.item(i,4).setToolTip(s['message'])
-        self.stores.blockSignals(False);self.retry_controls()
+        self.stores.blockSignals(False)
+        if self.stores_filter.plan:self.stores_filter.refresh_rows()
+        self.retry_controls()
 
     def focused_store(self):
         row=self.stores.currentRow()

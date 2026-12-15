@@ -231,7 +231,7 @@ class Repository:
                 mapping[day]=run['id'];self._save(db,original,'已登记跨日取数步骤 '+run['id'])
             return run
 
-    def list(self,*,offset=0,limit=50,query='',group='all',start=None,end=None):
+    def list(self,*,offset=0,limit=50,query='',group='all',start=None,end=None,projection=None):
         if type(limit) is not int or not 1<=limit<=100 or type(offset) is not int or offset<0:raise ValueError('分页范围无效')
         if not self.exists():return {'items':[],'total':0,'next_offset':None}
         where=[];args=[]
@@ -243,6 +243,18 @@ class Repository:
         elif group!='all':raise ValueError('状态筛选无效')
         condition=' WHERE '+' AND '.join('('+w+')' for w in where) if where else ''
         with self.db() as db:
+            if projection is not None:
+                # One snapshot for the full predicate, count and page. Do not store the full payload history.
+                items=[]
+                total=source_count=0
+                for raw, in db.execute('SELECT payload FROM scheduled_runs'+condition+' ORDER BY rowid DESC',args):
+                    record=wr.loads(raw)
+                    source_count+=1
+                    if not projection(record): continue
+                    if offset<=total<offset+limit: items.append(record)
+                    total+=1
+                return dict(items=items,total=total,source_count=source_count,
+                            next_offset=offset+limit if offset+limit<total else None)
             total=db.execute('SELECT COUNT(*) FROM scheduled_runs'+condition,args).fetchone()[0]
             rows=db.execute('SELECT payload FROM scheduled_runs'+condition+' ORDER BY rowid DESC LIMIT ? OFFSET ?',args+[limit,offset]).fetchall()
         return {'items':[wr.loads(x[0]) for x in rows],'total':total,'next_offset':offset+limit if offset+limit<total else None}

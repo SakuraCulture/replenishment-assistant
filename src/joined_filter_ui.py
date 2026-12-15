@@ -86,6 +86,9 @@ class HeaderButtons(QObject):
         self.bar=bar
         self.header=table.horizontalHeader()
         self.pairs=pairs
+        if not self.header.property('joinedInset'):
+            self.header.setProperty('joinedInset',True)
+            self.header.setStyleSheet(self.header.styleSheet()+'\nQHeaderView::section:horizontal{padding-left:3px;padding-right:22px;}')
         self.tools={}
         self.icons=(funnel(False),funnel(True))
         self.timer=QTimer(self)
@@ -100,6 +103,16 @@ class HeaderButtons(QObject):
         self.queue()
 
     def eventFilter(self, obj, e):
+        if e.type()==QEvent.Type.ToolTip and shiboken6.isValid(self.bar) and self.bar.isVisible():
+            col=self.header.logicalIndexAt(e.pos())
+            if col in self.pairs and self.pairs[col] in self.bar.by_key:
+                from PySide6.QtWidgets import QToolTip
+                text=self.bar.by_key[self.pairs[col]].title
+                order=(' · 升序' if self.header.sortIndicatorOrder()==Qt.SortOrder.AscendingOrder else ' · 降序'
+                       ) if self.header.isSortIndicatorShown() and self.header.sortIndicatorSection()==col else ''
+                old=self.header.model().headerData(col,Qt.Orientation.Horizontal,Qt.ItemDataRole.ToolTipRole)
+                QToolTip.showText(e.globalPos(),text+order+(' · '+str(old) if old and old!=text else ''),obj)
+                return True
         if e.type() in (QEvent.Type.Resize,QEvent.Type.Show,QEvent.Type.LayoutRequest):
             self.queue()
         return False
@@ -127,15 +140,16 @@ class HeaderButtons(QObject):
                 continue
             if tool is None:
                 tool=QToolButton(v)
-                tool.setObjectName('columnFilter_'+key)
                 tool.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                 tool.setCursor(Qt.CursorShape.PointingHandCursor)
-                tool.setStyleSheet('QToolButton{border:none;background:#eaf1f2;border-radius:3px;}'
+                tool.setStyleSheet('QToolButton{border:none;background:#eaf1f2;border-radius:3px;padding:0;margin:0;min-width:0;min-height:0;}'
                                    'QToolButton:hover{background:#c7e6e2;}')
-                tool.clicked.connect(lambda _=False,k=key:self.bar.open_field(k))
+                tool.clicked.connect(lambda _=False,n=col:self.bar.open_field(self.pairs[n]))
                 self.tools[col]=tool
             title=self.bar.by_key[key].title
-            status='已筛 · ' if selected else ''
+            tool.setObjectName('columnFilter_'+key)
+            expressions=sum(1 for _,n in walk(self.bar.plan.tree) if isinstance(n,Rule) and n.key==key) if selected else 0
+            status=f'已筛 {expressions} 项 · ' if selected else ''
             desc=f'{title} · {status}筛选此列（Alt+下）'
             tool.setAccessibleName(desc)
             tool.setToolTip(desc+('\n'+self.bar.plan.describe() if selected else ''))
@@ -654,3 +668,38 @@ class Surfaces:
             bar.show()
             bar.update_strip()
         return bar
+
+
+def table_titles(view):
+    m=view.model()
+    return tuple(m.headerData(i,Qt.Orientation.Horizontal,Qt.ItemDataRole.DisplayRole) or ''
+                 for i in range(m.columnCount()))
+
+
+def inspect_grid(page,parent,layout,view,scope='只查明细 · 原业务范围不变',**kw):
+    if 'index' not in kw:
+        pos=layout.indexOf(view)
+        if pos>=0: kw['index']=pos
+    return readonly_table(page,parent,layout,view,table_titles(view),scope=scope,**kw)
+
+
+def list_filter(page,parent,layout,view,search,*,all_words=True,callback=None,
+                fields=('门店名称','门店编码'),record=None,scope='仅过滤显示 · 保留全部勾选'):
+    """Full QListWidget with a set of checked items that persists across filters."""
+    from unicodedata import normalize
+    def normal(value):return normalize('NFKC',value).casefold()
+    def apply(*_):
+        query=normal(search.text())
+        words=query.split() if all_words else [query]
+        items=[view.item(i) for i in range(view.count())]
+        keep=[i for i in range(len(items)) if all(w in normal(items[i].text()) for w in words)]
+        visible=set(bar.match_cells(keep,lambda i:record(items[i])))
+        for i,item in enumerate(items):
+            if item.isHidden()==(i in visible): item.setHidden(i not in visible)
+        if callback: callback()
+    bar=FilterBar(page,columns(fields),parent,compact=True,scope_note=scope)
+    layout.insertWidget(layout.indexOf(view),bar)
+    bar.changed.connect(apply)
+    search.textChanged.connect(apply)
+    bar.refresh_rows=apply
+    return bar
