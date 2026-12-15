@@ -1,5 +1,6 @@
 """Read durable component evidence before ending a host purchase task."""
 import json
+from dataclasses import dataclass
 from contextlib import closing, nullcontext
 from pathlib import Path
 import re
@@ -119,7 +120,9 @@ def jst_redo_note(path, head):
 
 def replaceable(original, observed):
     if (original.get('state') in UNSENT and original.get('uploadAttempted') is False
-            and not any(original.get(k) for k in ('receipt','binding','additionalTaskIds','manualHandoff'))):
+            and not (original.get('verification') or {}).get('orderId')
+            and not any(original.get(k) for k in ('taskId','receipt','binding','additionalTaskIds','manualHandoff',
+                                                  'candidateOrderId','confirmedImportRequests','importResult'))):
         return True
     intent = original.get('intent') or {}
     expected, bound = intent.get('basis') or {}, original.get('binding') or {}
@@ -138,25 +141,37 @@ def replaceable(original, observed):
                 and scope.get('identity') == intent.get('identity') and observed.get('basis') == expected)
 
 
-def require_rebuildable(folder, business_path, purchase_ids, scopes, *, current_heads=None):
+@dataclass(frozen=True)
+class RebuildProof:
+    scope: tuple
+    task: str
+    order: str
+    problem: str
+    hint: str
+    state: str
+    error_code: str
+
+
+def rebuild_proofs(folder, business_path, purchase_ids, scopes, *, current_heads=None):
+    """Read the same durable evidence for the selection review and the final guard.
+
+    An absent record is never proof of non-submission. Callers must compare the
+    returned keys with every ID referenced by the selected and related tasks.
+    """
     component = Path(folder)/'component-state/state.sqlite'
     purchase_ids = set(purchase_ids)
     if not component.is_file():
-        if purchase_ids:
-            raise ValueError(MESSAGE)
-        return
+        return {}
     with closing(sqlite3.connect(component.resolve().as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
         db.execute('BEGIN')
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if 'purchase_creates' not in tables:
-            if purchase_ids:
-                raise ValueError(MESSAGE)
-            return
+            return {}
         rows = db.execute('''SELECT id,payload FROM purchase_creates
             WHERE id IN (SELECT value FROM json_each(?))
                OR json_extract(payload,'$.intent.basis.oid') IN (SELECT value FROM json_each(?))''',
-                          (json.dumps(sorted(purchase_ids)),json.dumps(sorted({oid for oid,_ in scopes}))))
-        seen = set()
+                          (json.dumps(sorted(purchase_ids)),json.dumps(sorted({oid for oid,_ in scopes if oid}))))
+        proofs = {}
         with (closing(wr.read_connection(business_path)) if business_path else nullcontext()) as host:
             for id, raw in rows:
                 item = json.loads(raw)
@@ -164,7 +179,11 @@ def require_rebuildable(folder, business_path, purchase_ids, scopes, *, current_
                 key = basis.get('oid'),basis.get('warehouse')
                 if id not in purchase_ids and key not in scopes:
                     continue
-                seen.add(id)
+                binding = item.get('binding') or {}
+                task = item.get('receipt') or {}
+                order = binding.get('orderId') or ''
+                task_id = task.get('taskId') or item.get('taskId') or ''
+                problem = detail = ''
                 observed = None
                 if 'purchase_receipts' in tables and item.get('binding'):
                     observed = db.execute('SELECT payload FROM purchase_receipts WHERE id=?',(id,)).fetchone()
@@ -173,20 +192,32 @@ def require_rebuildable(folder, business_path, purchase_ids, scopes, *, current_
                            or (observed and receiving_hold(db, component, tables, id, observation))
                            or _arrival(item.get('binding') or {}))
                 if arrival or not replaceable(item,observation):
-                    binding = item.get('binding') or {}
-                    task = item.get('receipt') or {}
                     detail = ('有入库记录或历史收货依据待核，请核实收货、退货和付款。'
-                              if arrival else '原采购仍有关联，先在「本批收货同步」核对原单状态。'
+                              if arrival else '请在「本批收货同步」核对原单状态。'
                               if binding.get('orderId') else
                               '已转人工，请在原任务核对手工导入结果。' if item.get('manualHandoff') else '')
-                    raise ValueError(MESSAGE+' '+str(binding.get('orderId') or task.get('taskId') or id)+' '+detail)
-                if host and item.get('binding') and key in scopes:
+                    problem = MESSAGE+' '+str(order or task_id or id)+' '+detail
+                elif host and item.get('binding') and key in scopes:
                     from jst_cancellation import payment_state, read
                     from lifecycle_facts import current
                     head=(current_heads or {}).get(key,basis)
                     if read(host,head):
                         hold,_ = payment_state(host,head,current(host,head,'payment'))
                         if hold:
-                            raise ValueError(str(item['binding']['orderId'])+' · '+hold)
-        if not purchase_ids <= seen:
-            raise ValueError(MESSAGE+' 缺少原任务登记。')
+                            detail = hold
+                            problem = str(order)+' · '+hold
+                proofs[id] = RebuildProof(key, task_id, order, problem, detail, item.get('state'),
+                                          (item.get('error') or {}).get('code'))
+        return proofs
+
+
+def require_rebuildable(folder, business_path, purchase_ids, scopes, *, current_heads=None, references=None):
+    purchase_ids = set(purchase_ids)
+    proofs = rebuild_proofs(folder, business_path, purchase_ids, scopes, current_heads=current_heads)
+    for proof in proofs.values():
+        if proof.problem:
+            raise ValueError(proof.problem)
+    if not purchase_ids <= proofs.keys():
+        raise ValueError(MESSAGE+' 缺少原任务登记。')
+    if references and any(proofs[pid].scope != key for key, ids in references.items() for pid in ids):
+        raise ValueError(MESSAGE+' 原采购任务与仓单归属不符。')

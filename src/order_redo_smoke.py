@@ -101,6 +101,12 @@ class Exercise:
 
     def confirmation(self, trigger, title, expected):
         def yes(dialog):
+            from aoxiang_batch_confirm import BatchConfirmation
+            if isinstance(dialog,BatchConfirmation):
+                assert dialog.table.findItems(expected,Qt.MatchFlag.MatchContains),dialog.detail.toPlainText()
+                assert dialog.cancel_btn.isDefault() and not dialog.action_btn.isDefault()
+                (dialog.action_btn if dialog.action_btn.isEnabled() else dialog.cancel_btn).click()
+                return
             assert isinstance(dialog,QMessageBox) and expected in dialog.text(),dialog.text()
             default=dialog.defaultButton()
             assert default is not None and dialog.standardButton(default) in (
@@ -467,7 +473,7 @@ class Exercise:
         def run(dialog):
             dialog.select_all_btn.click()
             assert dialog.rebuild_btn.isEnabled()
-            self.confirmation(dialog.rebuild_btn.click,'确认结束并重建采购预览',number)
+            self.confirmation(dialog.rebuild_btn.click,'核对原采购并更新预览',number)
             self.wait(lambda:self.manager.worker is None and dialog.id != self.data['queued']
                       and self.manager.store.get(dialog.id)['state']=='READY','付款重核后的新采购预览')
             dialog.refresh()

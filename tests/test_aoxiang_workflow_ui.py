@@ -186,6 +186,20 @@ class WorkflowUiTests(unittest.TestCase):
         self.assertEqual([s['id'] for s in self.m.store.schedules()], ['p2','p1'])
         self.assertTrue(all(s['enabled'] for s in self.m.store.schedules()))
 
+    def answer_batch(self, trigger, key, allow):
+        from aoxiang_batch_confirm import BatchConfirmation
+        seen = []
+        def respond():
+            box = QApplication.activeModalWidget()
+            if isinstance(box, BatchConfirmation):
+                seen.append((box.cancel_btn.isDefault(),box.action_btn.isDefault(),box.table.rowCount(),
+                             box.table.item(0, 2).text()))
+                (box.action_btn if allow else box.cancel_btn).click()
+            elif box:box.reject()
+        QTimer.singleShot(10,respond)
+        trigger()
+        self.assertEqual(seen, [(True,False,1,key)])
+
     def test_local_failure_has_reason_not_fake_preview_and_can_end_selected(self):
         j=self.m.store.prepare([head(1),head(2)])
         for pos in (0,1):j=self.m.store.update(j['id'],position=pos,changes={'state':'REVIEW','error':{'code':'BUSINESS_REVIEW','message':'付款单尚未确认'}})
@@ -196,10 +210,9 @@ class WorkflowUiTests(unittest.TestCase):
         with patch('aoxiang_workflow_ui.QMessageBox.information') as info:
             d.details();self.assertIn('未进入上传',info.call_args.args[-1]);self.assertNotIn('翱象收货页',info.call_args.args[-1])
         d.table.item(0,0).setCheckState(Qt.CheckState.Checked)
-        with patch('aoxiang_workflow_ui.QMessageBox.question',return_value=QMessageBox.StandardButton.No) as ask:
-            d.end_local();self.assertEqual(ask.call_args.args[-1],QMessageBox.StandardButton.No)
+        self.answer_batch(d.end_local,'BH-1',False)
         self.assertEqual(self.m.store.get(j['id']),j)
-        with patch('aoxiang_workflow_ui.QMessageBox.question',return_value=QMessageBox.StandardButton.Yes):d.end_local()
+        self.answer_batch(d.end_local,'BH-1',True)
         kept=self.m.store.get(j['id']);self.assertEqual(kept['items'][0]['state'],'SKIPPED');self.assertEqual(kept['items'][1],j['items'][1])
         self.assertEqual(Client.instances,[]);d.accept();d.deleteLater()
 
@@ -262,13 +275,13 @@ class WorkflowUiTests(unittest.TestCase):
         j=self.m.store.prepare([head(1),head(2)]);j=self.m.store.update(j['id'],state='PAUSED')
         d=QueueDialog(self.host,self.m,j['id']);d.timer.stop()
         d.table.item(1,0).setCheckState(Qt.CheckState.Checked)
-        with patch.object(self.m,'tick'),patch('aoxiang_workflow_ui.QMessageBox.question',return_value=QMessageBox.StandardButton.Yes):
-            d.selected_btn.trigger()
+        with patch.object(self.m,'tick'):
+            self.answer_batch(d.selected_btn.trigger,'BH-2',True)
         out=self.m.store.get(j['id']);self.assertEqual(out['dispatch_keys'],['BH-2'])
         self.assertEqual([i['state'] for i in out['items']],['PENDING','PENDING'])
-        with patch('aoxiang_workflow_ui.QMessageBox.question',return_value=QMessageBox.StandardButton.No):d.delete_local_btn.trigger()
+        self.answer_batch(d.delete_local_btn.trigger,'BH-2',False)
         self.assertEqual(len(self.m.store.get(j['id'])['items']),2)
-        with patch('aoxiang_workflow_ui.QMessageBox.question',return_value=QMessageBox.StandardButton.Yes):d.delete_local_btn.trigger()
+        self.answer_batch(d.delete_local_btn.trigger,'BH-2',True)
         self.assertEqual([i['key'] for i in self.m.store.get(j['id'])['items']],['BH-1'])
         self.assertEqual(Client.instances,[]);d.accept();d.deleteLater()
 

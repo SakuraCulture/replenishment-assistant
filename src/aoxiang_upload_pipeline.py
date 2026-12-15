@@ -7,7 +7,7 @@ from aoxiang_workflow_runner import SESSION_ERRORS, item_error
 from runtime_support import checkpoint,Cancelled
 from deletion_barrier import SourceDeleted
 from aoxiang_purchase_messages import (observation, import_failure, import_failure_message,
-                                       database_busy_error, verification_retryable)
+                                       database_busy_error, verification_retryable, template_refresh_needed)
 
 # Delayed passes yield the shared browser and preserve the same batch and receipt.
 RETRY_DELAYS = {'prepare': (2, 5, 15), 'verify': (3, 10, 30, 60, 120, 240)}
@@ -82,6 +82,11 @@ def run_verification(runner, job):
                 record = client.request('purchase.status', purchase_id=pid)
                 changes['purchase_observation'] = original_observation(item,record)
                 if not record.get('taskId') and record['state'] != 'BOUND':
+                    # Checking a failed preflight is read-only. Don't lose the
+                    # reason or prompt another status query when there was no upload.
+                    if (record['state']=='FAILED_PRECHECK' and
+                            template_refresh_needed({**item, **changes, 'error':record.get('error')})):
+                        raise ComponentError('PURCHASE_TEMPLATE_STALE', '采购模板已变化，本次未上传。请更新采购预览。')
                     if (record.get('uploadAttempted') is False and
                             (item.get('error') or {}).get('code')=='PURCHASE_ORIGINAL_UNRESOLVED'):
                         raise ComponentError('PURCHASE_ORIGINAL_UNRESOLVED','原采购仍有待核事项，本轮未上传')

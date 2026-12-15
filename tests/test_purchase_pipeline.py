@@ -122,6 +122,38 @@ class PipelineTests(unittest.TestCase):
         result=self.run_batch(job,platform)
         self.assertEqual(platform.events,[])
         self.assertEqual(result['items'][0]['error']['code'],'SUBMISSION_UNKNOWN')
+    def test_verify_stale_template_precheck_preserves_action_without_upload(self):
+        from aoxiang_purchase_messages import template_refresh_needed, item_message
+        job=self.batch(1)
+        job=self.store.update(job['id'],state='COMPLETED_WITH_ERRORS',position=0,
+                              changes={'state':'REVIEW','error':{'code':'SUBMISSION_UNKNOWN'}})
+        self.store.queue_verification(job['id'],[job['items'][0]['item_id']])
+        platform=Platform(['p0'])
+        platform.records['p0'].update(state='FAILED_PRECHECK',error={'code':'PURCHASE_TEMPLATE_STALE'})
+        item=self.run_batch(job,platform)['items'][0]
+        self.assertEqual(platform.events,[])
+        self.assertTrue(template_refresh_needed(item))
+        self.assertIn('更新本单预览',item_message(item,'upload'))
+        self.assertFalse(template_refresh_needed({**item,'submission_unresolved':True}))
+        for evidence in ({'taskId':'TASK-1'},{'orderId':'PO1'},{'uploadAttempted':True},
+                         {'additionalTaskIds':['old']},{'candidateOrderId':'maybe'},{'confirmedImportRequests':1}):
+            self.assertFalse(template_refresh_needed({**item,'purchase_observation':{
+                **item['purchase_observation'],**evidence}}),evidence)
+
+    def test_final_rebuild_rejects_wrong_scope_or_late_evidence_despite_unsent_flag(self):
+        job=self.batch(1)
+        original=self.store.update(job['id'],state='COMPLETED_WITH_ERRORS')
+        before=self.store.list()
+        self.unsent_component_record(0)
+        for extra in ({'intent':{'basis':head(1)}},{'taskId':'TASK'},{'candidateOrderId':'PO'},
+                      {'verification':{'orderId':'PO'}},{'confirmedImportRequests':1}):
+            record={'id':'p0','state':'RESERVED','uploadAttempted':False,'intent':{'basis':head(0)},**extra}
+            with closing(sqlite3.connect(self.root/'component-state/state.sqlite')) as db,db:
+                db.execute('UPDATE purchase_creates SET payload=? WHERE id=?',(json.dumps(record),'p0'))
+            with self.assertRaisesRegex(ValueError,'继续核对原采购'):
+                self.store.rebuild_selected(job['id'],[head(0)['number']],original['sequence'],[head(0)])
+            self.assertEqual(self.store.list(),before)
+
     def test_all_uploads_precede_first_observation_without_pending_cap(self):
         job=self.batch(9);client=Platform(['p'+str(n) for n in range(9)],pending=1)
         out=self.run_due_passes(job,client)

@@ -121,10 +121,25 @@ def explain(error, known=None):
     return messages.get(code) or error.get('message') or '当前没有异常记录。'
 
 
+def template_refresh_needed(item):
+    """Suggestion only. The rebuild entry still checks the durable ledger and payment."""
+    observed = item.get('purchase_observation') or {}
+    return (item.get('state') in ('FAILED', 'REVIEW') and not item.get('source_deleted')
+            and not item.get('rebuild_to') and not item.get('submission_unresolved')
+            and not item.get('order_id') and not (item.get('result') or {}).get('binding')
+            and (item.get('error') or {}).get('code') == 'PURCHASE_TEMPLATE_STALE'
+            and observed.get('uploadAttempted') is False
+            and observed.get('state') in ('RESERVED', 'FAILED_PRECHECK', 'PAUSED', None)
+            and not any(observed.get(k) for k in ('taskId', 'additionalTaskIds', 'orderId', 'importResult',
+                                                   'candidateOrderId', 'confirmedImportRequests')))
+
+
 def item_message(item, kind, *, auto_retry=False):
     if kind=='upload' and (item.get('purchase_observation') or {}).get('state')=='MANUAL_HANDOFF':
         return '本单人工处理待核。请选择本行打开“人工处理”，导出原件或核对已有采购。'
     if item.get('rebuild_to'):return '旧任务已转入新预览，原采购记录保留。可从本行查看后继批次。'
+    if kind == 'upload' and not auto_retry and template_refresh_needed(item):
+        return '采购模板已变化，本次未上传。点「更新本单预览」或勾选后点「更新所选采购预览」，核对后另行确认上传。'
     if (kind=='upload' and (item.get('error') or {}).get('code')=='PURCHASE_ORIGINAL_UNRESOLVED'
             and (item.get('purchase_observation') or {}).get('uploadAttempted') is False):
         return '本轮未上传。'+explain(item['error'])

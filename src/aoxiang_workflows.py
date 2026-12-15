@@ -22,6 +22,39 @@ def _purchase_id(item):
     return reserved or item.get('purchase_id') or (item.get('package') or {}).get('id')
 
 
+def _scope(item):
+    basis = item.get('head') or item.get('basis') or {}
+    return basis.get('oid'), basis.get('warehouse')
+
+
+def rebuild_references(db, batch_id, selected):
+    """Index related jobs once per selection, including scheduled original POs."""
+    ids = {_scope(i): set() for i in selected}
+    running, related = set(), []
+    for item in selected:
+        if pid := _purchase_id(item):
+            ids[_scope(item)].add(pid)
+    for row in db.execute('SELECT payload FROM ax_schedules'):
+        schedule = json.loads(row[0])
+        if (key := _scope(schedule)) in ids:
+            ids[key].add(schedule['id'])
+    for row in db.execute("SELECT payload FROM ax_workflows WHERE id<>?", (batch_id,)):
+        job = json.loads(row[0])
+        if job['kind'] not in ('prepare', 'upload'):
+            continue
+        matching = [i for i in job['items'] if _scope(i) in ids and not i.get('rebuild_to')]
+        if not matching:
+            continue
+        related.append((job, matching))
+        for item in matching:
+            key = _scope(item)
+            if job['state'] == 'RUNNING':
+                running.add(key)
+            if pid := _purchase_id(item):
+                ids[key].add(pid)
+    return ids, running, related
+
+
 class Workflows:
     def __init__(self, folder, *, clock=time.time, business_path=None):
         self.folder = Path(folder)
@@ -253,7 +286,7 @@ class Workflows:
                 return self._get(db,next(iter(successors)))
             if any(successors):raise ValueError('部分所选任务已有后继预览，请分别打开后继批次；未改变任何任务')
             if old['sequence']!=expected_sequence:raise ValueError('原任务状态已变化，请刷新后确认')
-            fresh={(h['oid'],h['warehouse']):h for h in heads};items=[];prior_ids=set()
+            fresh={(h['oid'],h['warehouse']):h for h in heads};items=[]
             for item in selected:
                 basis=item.get('head') or item.get('basis') or {}
                 h=fresh.get((basis.get('oid'),basis.get('warehouse')))
@@ -262,7 +295,6 @@ class Workflows:
                 if not purchase_id and (item.get('submission_started') or item['state'] in ('ACCEPTED','BOUND')
                                         or (item.get('error') or {}).get('code')=='SUBMISSION_UNKNOWN'):
                     raise ValueError(MESSAGE)
-                if purchase_id:prior_ids.add(purchase_id)
                 items.append({'key':h['number'],'head':{k:copy.deepcopy(h[k]) for k in HEAD_FIELDS},
                               'rebuild':{'operation_id':uuid.uuid4().hex,'purchase_id':purchase_id,'batch_id':id,'item_id':item['item_id']}})
                 if h.get('preview_payment'):
@@ -272,24 +304,18 @@ class Workflows:
             if self.business_path:
                 from aoxiang_order_guard import require_orders
                 require_orders(self.business_path,items)
-            others=[json.loads(r[0]) for r in db.execute('SELECT payload FROM ax_workflows').fetchall()]
             scopes={(i['head']['oid'],i['head']['warehouse']) for i in items};related=[]
-            for row in db.execute('SELECT payload FROM ax_schedules'):
-                s=json.loads(row[0]);b=s.get('basis') or {}
-                if (b.get('oid'),b.get('warehouse')) in scopes:prior_ids.add(s['id'])
-            for job in others:
-                if job['id']!=id and job['kind'] in ('prepare','upload'):
-                    matching=[i for i in job['items'] if ((i.get('head') or i.get('basis') or {}).get('oid'),(i.get('head') or i.get('basis') or {}).get('warehouse')) in scopes and not i.get('rebuild_to')]
-                    if matching and job['state']=='RUNNING':raise ValueError('所选仓单仍有原动作运行，请等待安全退出')
-                    if matching:
-                        for i in matching:
-                            pid=_purchase_id(i)
-                            if pid:prior_ids.add(pid)
-                            i.update(state='SKIPPED',rebuild_pending=True)
-                        job['execution_token']=uuid.uuid4().hex
-                        if not any(i['state'] in ('PENDING','ACCEPTED') for i in job['items']):job=reconcile({**job,'state':'COMPLETED'})
-                        self._save(db,job,'REBUILD_ENDED_RELATED_ITEMS');related.append(job['id'])
-            require_rebuildable(self.folder,self.business_path,prior_ids,scopes,current_heads=fresh)
+            refs, running, jobs = rebuild_references(db, id, selected)
+            if running:
+                raise ValueError('所选仓单仍有原动作运行，请等待安全退出')
+            prior_ids = set().union(*refs.values())
+            require_rebuildable(self.folder,self.business_path,prior_ids,scopes,current_heads=fresh,references=refs)
+            for job, matching in jobs:
+                for i in matching:
+                    i.update(state='SKIPPED',rebuild_pending=True)
+                job['execution_token']=uuid.uuid4().hex
+                if not any(i['state'] in ('PENDING','ACCEPTED') for i in job['items']):job=reconcile({**job,'state':'COMPLETED'})
+                self._save(db,job,'REBUILD_ENDED_RELATED_ITEMS');related.append(job['id'])
             for item in selected:item.update(state='SKIPPED',rebuild_pending=True)
             old['execution_token']=uuid.uuid4().hex
             if not any(i['state'] in ('PENDING','RUNNING','ACCEPTED') for i in old['items']):old=reconcile({**old,'state':'COMPLETED'})

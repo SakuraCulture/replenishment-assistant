@@ -25,11 +25,15 @@ def start_smoke(app,win,args):
             while not predicate() and time.monotonic()<until:app.processEvents();QTest.qWait(15)
             if not predicate():raise TimeoutError('Isolated condition timed out')
         def confirm(action,answer,name):
+            from aoxiang_batch_confirm import BatchConfirmation
             captured=[];answers=QTimer();answers.setInterval(20)
             def respond():
                 box=QApplication.activeModalWidget()
                 if isinstance(box,QMessageBox):
                     answers.stop();captured.append(box.text());box.grab().save(str(out/name));box.button(answer).click()
+                elif isinstance(box,BatchConfirmation):
+                    answers.stop();captured.append(box.note.text());box.grab().save(str(out/name))
+                    (box.action_btn if answer==QMessageBox.StandardButton.Yes else box.cancel_btn).click()
             answers.timeout.connect(respond);answers.start()
             try:action()
             finally:answers.stop()

@@ -22,8 +22,8 @@ class SelectedQueueTests(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name)
         self.path=self.root/'workbench.sqlite3'
         with closing(sqlite3.connect(self.path)) as db:
-            db.execute('CREATE TABLE normal_orders(oid TEXT PRIMARY KEY,day TEXT,store TEXT)')
-            db.executemany('INSERT INTO normal_orders VALUES(?,?,?)',[(str(n),head(n)['day'],str(n)) for n in (1,2,3)])
+            db.execute('CREATE TABLE normal_orders(oid TEXT PRIMARY KEY,day TEXT,store TEXT,kind TEXT NOT NULL)')
+            db.executemany('INSERT INTO normal_orders VALUES(?,?,?,?)',[(str(n),head(n)['day'],str(n),'normal_model') for n in (1,2,3)])
             db.execute('CREATE TABLE archive_visibility(oid TEXT,warehouse TEXT,deleted INTEGER)');db.commit()
         self.s=Workflows(self.root/'aoxiang',business_path=self.path);self.called=[];self.api=[];test=self
         class Client:

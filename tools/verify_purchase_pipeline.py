@@ -37,7 +37,9 @@ def verify(exe,out,unknown):
 const state=await StateStore.open(process.argv[1]),ledger=await PurchaseCreates.open(state),id=process.argv[2];
 let r=ledger.get(id);for(const phase of ['PREPARING','READY','SUBMITTING','NEEDS_REVIEW'])r=ledger.update(id,r.sequence,phase,phase==='SUBMITTING'?{uploadAttempted:true}:phase==='NEEDS_REVIEW'?{error:{code:'SUBMISSION_UNKNOWN',message:'SYNTHETIC offline interruption; no platform request'}}:{});state.close();"""
     if unknown:subprocess.run([str(component/'runtime/node.exe'),'--input-type=module','-e',script,str(out/'settings/aoxiang/component-state'),package['id']],cwd=component,check=True,capture_output=True)
-    atomic_json(out/'pipeline-fixture.json',{**f,'package':package,'unknown_upload':unknown})
+    from prepare_ax_confirmation_fixture import seed_batches
+    batches = None if unknown else seed_batches(out/'batches')
+    atomic_json(out/'pipeline-fixture.json',{**f,'package':package,'unknown_upload':unknown,'batches':batches})
     env={**os.environ,'REPLENISHMENT_DATA_DIR':str(out/'settings'),'LOCALAPPDATA':str(out/'localappdata'),'PYTHONUTF8':'1'}
     for key in ('PYTHONHOME','QT_PLUGIN_PATH','QT_QPA_PLATFORM'):env.pop(key,None)
     command=[str(exe.resolve())] if exe else [sys.executable,str(ROOT/'src/app.py')]

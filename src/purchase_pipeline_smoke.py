@@ -18,6 +18,7 @@ def start_smoke(app,win,args):
         from aoxiang_workflows import Workflows
         from aoxiang_workflow_runner import Runner
         from aoxiang_rebuild import current_heads
+        from aoxiang_batch_smoke import exercise, respond
         from business_ui import run as background
         checks=[];beats=[];dialog=None;calls=[];manager=win.aoxiang_workflows
         report={'passed':False,'frozen_exe':bool(getattr(sys,'frozen',False)),'live_platform':False,'checks':checks}
@@ -42,6 +43,8 @@ def start_smoke(app,win,args):
                 return super().request(action,**values)
         try:
             manager.timer.stop();manager.client_factory=LocalClient
+            if fixture.get('batches'):
+                exercise(win, out, fixture['batches'], report)
             old_package=fixture['package'];head=fixture['head'];unknown=fixture['unknown_upload']
             import purchases
             sibling=next(h for h in purchases.targets(win.work_repository.path) if h['warehouse']!=head['warehouse'])
@@ -64,16 +67,14 @@ def start_smoke(app,win,args):
             checks.append('实际批量勾选与清空即时更新数量，批次和平台请求均无变化')
             dialog.table.item(0,0).setCheckState(Qt.CheckState.Checked)
             before=manager.store.get(job['id'])
-            with patch.object(QMessageBox,'question',return_value=QMessageBox.StandardButton.No):dialog.rebuild_btn.click()
+            respond(dialog.rebuild_btn.click,lambda box:box.note.text(),escape=True)
             assert manager.store.get(job['id'])==before
             checks.append('取消重建确认不改变旧任务、采购记录或未选项')
-            answers=QTimer();answers.setInterval(20);confirmed=[]
-            def answer():
-                box=QApplication.activeModalWidget()
-                if isinstance(box,QMessageBox):
-                    answers.stop();confirmed.append(box.text());box.grab().save(str(out/'01-明确重建范围.png'))
-                    box.button(QMessageBox.StandardButton.Yes).click()
-            answers.timeout.connect(answer);answers.start()
+            confirmed=[]
+            def capture(box):
+                assert box.action_btn.isEnabled()==(not unknown)
+                confirmed.append(box.note.text()+box.detail.toPlainText())
+                assert box.grab().save(str(out/'01-明确重建范围.png'))
             # Keep the normal scheduler on for the rebuild. A second handle
             # legitimately owning the queue DB must not require a manual retry.
             import sqlite3
@@ -104,7 +105,7 @@ def start_smoke(app,win,args):
             if not unknown:
                 conflict.start()
             try:
-                dialog.rebuild_btn.click()
+                respond(dialog.rebuild_btn.click,capture,allow=not unknown)
                 if not unknown:
                     new_id = dialog.id
                     assert new_id != job['id']
@@ -121,7 +122,6 @@ def start_smoke(app,win,args):
                     assert calls.count('purchase.rebuild') == 1 and 'purchase.submit' not in calls
                     checks.append('实际写锁阻塞已入队预览，保持原任务编号，正常后台自动恢复一次，无手动重试或上传')
             finally:
-                answers.stop()
                 if not unknown:
                     manager.timer.stop()
                     conflict.stop()
