@@ -143,6 +143,8 @@ def attach(path,db,records,cancel=None):
             elif status == '部分入库':statuses.append('部分入库')
             else:statuses.append(PENDING['receipt'])
             if p['state']=='BOUND' and (p['payment_version'],p['payment_digest'])!=tracking['payment_basis']:
+                if p['number']==linked:
+                    tracking['purchase_basis_changed']=True
                 notes.append(p['number']+' · 原采购对应的付款依据待核')
             notes.append(p['number']+' · '+status+(' · 观察 '+observed_at if observed_at else ''))
         if retained:

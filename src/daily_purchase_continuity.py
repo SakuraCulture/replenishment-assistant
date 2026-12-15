@@ -80,3 +80,77 @@ def monitor_basis(item):
     if intent['id'] != package['id'] or any(basis.get(k) != v for k,v in expected.items()):
         raise ValueError('采购预览与原仓单或付款版本不符，请核对后再授权')
     return basis
+
+
+
+def reconcile(path, store, heads, progress, cancel):
+    """Reconcile *before* enqueue. Even a lost queue COMMIT reply is read back.
+
+    The accepted payment key is not a permission to upload. A replacement is
+    restricted to a demonstrably unsubmitted preview of that same order.
+    """
+    from aoxiang_preview_scope import MAX_ORDERS, enqueue, inspect_scope
+    from aoxiang_workflow_ui import replace_unsubmitted_preview
+    from platform_order_scope import groups
+    from special_settlement import resolve_head
+    from runtime_support import checkpoint
+
+    original=request_key(heads)
+    values={}
+    rows=[]
+    for h in heads:
+        checkpoint(cancel)
+        try:
+            value=resolve_head(path,h)
+            values.setdefault((value['oid'],value['warehouse']),value)
+        except ValueError as exc:
+            rows.append(dict(head=h,state='blocked',message=str(exc)))
+    materialized=list(values.values())
+    if materialized:
+        rows.extend(inspect_scope(path,store.folder,materialized,progress=progress,cancel=cancel))
+    jobs=[]
+    started=set()
+
+    def create(subset):
+        if not subset:
+            return
+        checkpoint(cancel)
+        ready=[{**row['head'],'preview_payment':row['payment']} for row in subset]
+        try:
+            job=enqueue(store,ready,progress=progress,cancel=cancel)
+        except ValueError as exc:
+            # An identity can change between the initial read and the queue
+            # write. A new inspection, never a replay of the old selection.
+            if len(subset)==1:
+                latest,=inspect_scope(path,store.folder,ready,cancel=cancel)
+                if latest['state']=='ready':
+                    subset[0].update(state='blocked',message=str(exc))
+                else:
+                    subset[0].update(latest)
+                return
+            midpoint=len(subset)//2
+            create(subset[:midpoint])
+            create(subset[midpoint:])
+        else:
+            jobs.append(job)
+            started.update(h['number'] for h in ready)
+
+    ready=[r for r in rows if r['state']=='ready']
+    for entries in groups(path,ready,lambda r:r['head']).values():
+        for start in range(0,len(entries),MAX_ORDERS):
+            create(entries[start:start+MAX_ORDERS])
+    for row in rows:
+        checkpoint(cancel)
+        if row['state']=='original' and row.get('batch') and row['head'].get('preview_payment'):
+            try:
+                updated=replace_unsubmitted_preview(path,store,row,cancel)
+            except ValueError as exc:
+                row.update(requires_review=True,message=str(exc))
+                continue
+            if updated:
+                jobs.append(updated)
+                started.add(row['head']['number'])
+    originals=list(dict.fromkeys(row['batch'] for row in rows if row.get('batch')
+        and row['state']=='original' and row['head']['number'] not in started and not row.get('requires_review')))
+    acknowledge(path,original)
+    return dict(rows=rows,jobs=jobs,ready=len(started),originals=originals)

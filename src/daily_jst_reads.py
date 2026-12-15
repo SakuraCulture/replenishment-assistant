@@ -144,7 +144,6 @@ def run(path, keys, owner, progress, cancel):
 
 def install(host,runner):
     from PySide6.QtCore import QTimer
-    from catalog_session_ui import manager
     timer=QTimer(runner)
     timer.setSingleShot(True)
     runner.immediate_timer=timer
@@ -163,6 +162,7 @@ def install(host,runner):
         if not keys or not center:
             timer.start(max(500,min(5000,int((at-time.time())*1000))) if at else 5000)
             return
+        from catalog_session_ui import manager
         owner=manager(host).session
         if owner.scheduled_waiting:
             timer.start(1500)

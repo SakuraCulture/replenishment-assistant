@@ -1,6 +1,7 @@
 """Read-only order/store lifecycle analytics using signed prices and exact document facts."""
 from collections import OrderedDict
 from contextlib import closing
+from payment_facts import effective_rows
 from decimal import Decimal,InvalidOperation
 from datetime import datetime
 from pathlib import Path
@@ -38,7 +39,7 @@ def stage_state(view,stage):
 
 def facts(view,order,cancel=None):
     h=view['head'];result=order['payload']['result'];signed={d['E']:d for rs in ne.groups(result,order['payload'].get('new_focus')).values() for d in rs if ao.warehouse(d)==h['warehouse']}
-    status={s:stage_state(view,s) for s in STAGES};maps={s:{r['sku']:r for r in d['payload']['rows']} if d else {} for s,d in view['documents'].items()}
+    status={s:stage_state(view,s) for s in STAGES};maps={s:{r['sku']:r for r in effective_rows(d)} if d else {} for s,d in view['documents'].items()}
     legacy=view.get('legacy_return')
     if not view['documents']['return'] and legacy:maps['return']={sku:{'base_quantity':v} for sku,v in legacy['values'].items()}
     metrics={s:{'state':status[s][0],'valid':status[s][1],'skus':set(),'value':Decimal(0),'unknown_qty':0,'unpriced':0} for s in STAGES}

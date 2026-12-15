@@ -268,3 +268,18 @@ test('rebuild confirmation is required in the protocol but cannot waive replacem
   for(const change of [{acknowledge_uncertainty:false},{sequence:0},{operation_id:'bad'},{extra:'x'}])assert.throws(()=>validateRequest({...p,...change}),{code:'REQUEST_SCHEMA'});
   validateRequest({protocol_version:1,request_id:'r',action:'purchase.submit',purchase_id:'old'});
 });
+
+test('automatic refresh is limited to a single unsent preview under the ledger write lock',async t=>{
+  const f=await fixture(t),p=reserve(f),q=intent('second'),r=intent('third');
+  const req={protocol_version:1,request_id:'payment',action:'purchase.rebuild',purchase_id:p.id,sequence:1,
+    package_file:'C:/isolated/new.json',package_sha256:h,operation_id:op,reason:'付款更正',unsubmitted_only:true};
+  validateRequest(req);
+  assert.throws(()=>validateRequest({...req,acknowledge_uncertainty:true}),{code:'REQUEST_SCHEMA'});
+  f.ledger.rebuild(p.id,1,q,hash(q),op,req.reason,true);
+  assert.equal(f.ledger.get(p.id).state,'SUPERSEDED');
+  const started=sent(f,q);
+  f.ledger.update(q.id,started.sequence,'NEEDS_REVIEW',{error:{code:'SUBMISSION_UNKNOWN'}});
+  const old=f.ledger.get(q.id);
+  assert.throws(()=>f.ledger.rebuild(q.id,old.sequence,r,hash(r),op,req.reason,true),{code:'PURCHASE_ORIGINAL_UNRESOLVED'});
+  assert.deepEqual(f.ledger.get(q.id),old);
+});

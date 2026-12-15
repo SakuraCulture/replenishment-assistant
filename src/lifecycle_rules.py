@@ -59,6 +59,17 @@ def document_summary(doc):
     if not doc:return None
     p=doc['payload']
     basis=p.get('basis',{})
-    return {'version':doc['version'],'digest':doc['digest'],'schema':p.get('schema',1),'pending':p.get('pending',False),
+    from payment_facts import effective_pending
+    extra={}
+    if p.get('stage')=='payment':
+        if proof:=doc.get('payment_projection'):
+            extra['payment_projection']=proof
+        if p.get('finance_document') or (doc.get('payment_projection') or {}).get('missing'):
+            extra['financial_confirmation']=True
+        extra['paid_difference']=(bool(p['finance_document']['differences']) if p.get('finance_document')
+                                  else bool(p.get('missing') or p.get('extra') or any(
+                                      r.get('difference') and Decimal(r['difference'])!=0 for r in p['rows'])))
+    return {'version':doc['version'],'digest':doc['digest'],'schema':p.get('schema',1),'pending':effective_pending(doc),
+            **extra,
             'dependencies':basis.get('dependencies',{}),'positive':len(positive(p['rows'])),
             **({'payment_only':True} if basis.get('payment_only') else {})}

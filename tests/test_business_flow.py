@@ -31,9 +31,13 @@ class ProjectionTests(unittest.TestCase):
             dict(status='占用待处理'), dict(status='待分配', stock_hold='t', next='jst_generate'),
             dict(status='待付款', execution_conflict=True),
             dict(status='待收货', platform_tracking={'receipt_needs_review':True}),
+            dict(status='待收货', platform_tracking={'linked_purchase':True}),
+            dict(status='待收货', present={'payment':True}, health={'payment':True},
+                 platform_tracking={'linked_purchase':True, 'purchase_basis_changed':True}),
         ]
         regular = [dict(status=x) for x in ('待回传','待运营签发','待分配','待下单','待付款','待建采购','待收货','已结束')]
-        regular.append(dict(status='待收货', platform_tracking={'linked_purchase':True}))
+        regular.append(dict(status='待收货', present={'payment':True}, health={'payment':True},
+                            platform_tracking={'linked_purchase':True}, paid_difference=True))
         regular.append(dict(status='已结束', supply_end='本轮无可供'))
         rows = warnings + regular
         for i, row in enumerate(rows):

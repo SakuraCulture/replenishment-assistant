@@ -35,10 +35,13 @@ def current(db, head, stage, version=None,*,as_of=None,_proofs=None,_verified=No
             if _proofs is not None:_proofs[stage]=_verified[stage]
             return reused
     document=decode(row)
+    if document and stage=='payment' and not as_of:
+        from payment_facts import project
+        document=project(db,head,document)
     if stage==rules.JST_ORDER and document and not as_of:
         if document['payload']['reference']['gid']!=jst_orders.active(db,head):
             return None
-    if _proofs is not None and document:
+    if _proofs is not None and document and not document.get('payment_projection'):
         from lifecycle_read_proofs import make
         proof=make(head,stage,row,document)
         if proof is not None:_proofs[stage]=proof
@@ -49,8 +52,9 @@ def _ready(document, tokens):
     if not document:
         return False
     payload=document['payload']
+    from payment_facts import effective_pending
     return (payload.get('schema')!=SCHEMA
-            or not payload.get('pending') and payload.get('basis',{}).get('dependencies')==tokens)
+            or not effective_pending(document) and payload.get('basis',{}).get('dependencies')==tokens)
 
 
 def upstream(db, head, stage, staged=None,*,receipt_payment_only=False,_proofs=None,_verified=None,

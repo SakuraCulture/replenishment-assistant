@@ -53,6 +53,9 @@ class Walk:
         self.images.mkdir()
         self.jst = Jst(root,self.scenario,self.sample['stores'],phase)
         self.ax = Aoxiang(root,self.spec,self.orders,phase)
+        if 'catalog_items' in self.sample:
+            self.jst.catalog_items = self.sample['catalog_items']
+            self.jst.stock = dict.fromkeys(self.jst.stock,20000)
         self.manager = win.aoxiang_workflows
         self.center, self.desk, self.board = win.production_tasks, win.fulfillment, win.home_console.decisions
         self.ledger = []
@@ -69,6 +72,8 @@ class Walk:
             sample_sha256=self.spec['frozen_sha256'],shots=self.shots,steps=self.ledger,waits=self.waits,
             heartbeat_ms=self.beats,slow_heartbeats=[],platform_calls=dict(jst=self.jst.calls,ax=self.ax.calls),
             checks=[],passed=False)
+        from fulfillment_smoke_support import instrument
+        instrument(self)
         self.modal_error = None
         self.last_modal = None
         self.selection = []
@@ -302,13 +307,17 @@ class Walk:
             code, sku = str(sheet.cell(2,2).value), str(sheet.cell(2,5).value)
             if self.scenario=='zero-rows':
                 sku = min(str(sheet.cell(i,5).value) for i in (2,3))
-            key = code+'|'+('河北仓' if sku=='0001' else '山东仓')
+            key = code+'|'+('河北仓' if sku.startswith('0001') else '山东仓')
             expected = self.orders[key]
-            require(key not in seen and expected['sku']==sku and sheet.max_row==(3 if self.scenario=='zero-rows' else 2)
-                    and sheet.cell(1,17).value=='补货数量',file.name)
+            detail=expected.get('lines')
+            if detail:
+                require(set(detail)=={str(sheet.cell(i,5).value) for i in range(2,sheet.max_row+1)},file.name)
+            else:
+                require(expected['sku']==sku and sheet.max_row==(3 if self.scenario=='zero-rows' else 2),file.name)
+            require(key not in seen and sheet.cell(1,17).value=='补货数量',file.name)
             seen.add(key)
             for i in range(2,sheet.max_row+1):
-                sheet.cell(i,17).value=expected['requested']
+                sheet.cell(i,17).value=detail[str(sheet.cell(i,5).value)]['qty'] if detail else expected['requested']
             book.save(self.returns/file.name)
             self.store_files.setdefault(code, []).append(str(self.returns/file.name))
             book.close()
@@ -406,7 +415,10 @@ class Walk:
         self.jst.ship()
 
     def payment(self, count):
-        from lifecycle_ui import Review
+        from finance_payments_ui import Review
+        from fulfillment_smoke_support import invoice
+        from decimal import Decimal
+        total=invoice(self,count)
         if self.scenario=='selection':
             self.wait(lambda:self.page.table.isEnabled() and self.page.count==self.n
                       and self.bridge.select_all.isEnabled(),'选择完整仓单范围')
@@ -416,15 +428,10 @@ class Walk:
             self.mark('实付前保留原勾选',self.n>len(self.page.records),
                       count=self.n,visible=len(self.page.records))
             self.shot(self.win,'跨页勾选')
-        self.next_action('实付核对','核对本批实付',240)
-        d = self.wait(lambda:self.view(Review),'显示实付明细',180)
-        lines = d.model.rows
-        self.mark('实配与平台逐款核对，仓缺未算作付款差额',
-                  len(lines)==count and not d.payment_differences and not d.complete.isChecked()
-                  and not d.save.isEnabled() and all(row[3]==row[4] and row[5]=='0'
-                  and row[6]==row[9] and row[7]=='0.00' for row in lines),
-                  orders=count, shown=len(lines), totals=d.payment_total.text(),
-                  example=lines[0][:10] if lines else [], columns=d.model.headers)
+        self.next_action('实付核对','批量导入财务付款单',240)
+        d = self.wait(lambda:self.view(Review),'显示实付明细',60)
+        from fulfillment_smoke_support import inspect_review
+        inspect_review(self,d,count,total)
         if self.scenario=='parallel' and self.ax.delayed.is_set():
             self.mark('前批仍在核对，后批已进入实付审核',not self.ax.proceed.is_set() and bool(self.manager.worker))
             d.search.setFocus()
@@ -442,6 +449,9 @@ class Walk:
             QTest.keyClick(d.search,Qt.Key.Key_Backspace)
         self.shot(d,self.prefix+'实付核对')
         self.press(d.complete)
+        if d.extra.isVisible():
+            self.mark('新增商品需单独核实',not d.save.isEnabled())
+            self.press(d.extra)
         self.press(d.save,decision=True)
         self.wait(lambda:not self.view(Review),'实付保存自动返回',180)
         self.result['paid_at'] = stamp()
@@ -545,13 +555,13 @@ class Walk:
                     threading.Event().wait(55)
                 return original(path,value)
             stack.enter_context(patch.object(lifecycle_recovery,'_publish',before_ack))
-        elif self.scenario in ('preview-fault','preview-ack'):
+        elif self.scenario in ('preview-fault','preview-ack','preview-auto'):
             import aoxiang_preview_scope
             original = aoxiang_preview_scope.enqueue
             attempts = self.result['preview_attempts'] = []
             def interrupt(*args,**kwargs):
                 attempts.append(stamp())
-                if self.scenario=='preview-fault' and len(attempts)<=2:
+                if (self.scenario=='preview-fault' and len(attempts)<=4 or self.scenario=='preview-auto' and len(attempts)<=2):
                     raise OSError('隔离注入，采购预览登记前暂不可用')
                 reply = original(*args,**kwargs)
                 if self.scenario=='preview-ack' and len(attempts)==1:
@@ -579,9 +589,9 @@ class Walk:
         self.mark('实付与实收按原仓单各一次',
                   self.stage_count('payment')==self.stage_count('receipt')==self.n,
                   payment=self.stage_count('payment'),receipt=self.stage_count('receipt'))
-        if self.scenario in ('preview-fault','preview-ack','busy'):
+        if self.scenario in ('preview-fault','preview-ack','preview-auto','busy'):
             attempts = len(self.result['preview_attempts'])
-            expected = {'preview-fault':3,'preview-ack':1,'busy':self.n+1}[self.scenario]
+            expected = {'preview-fault':5,'preview-auto':3,'preview-ack':1,'busy':self.n+1}[self.scenario]
             self.mark('预览中断后无重复登记',attempts==expected and
                       sum(j['kind']=='prepare' for j in self.manager.store.list())==1,attempts=attempts)
         if self.scenario=='unknown':
@@ -628,9 +638,17 @@ class Walk:
         if self.phase=='exercise':
             self.feedback(self.n)
             self.next_action('聚水潭下单','核对并下单',270)
+            if self.scenario=='identity-reject':
+                from fulfillment_smoke_support import reject_identity
+                return reject_identity(self)
             self.submit(first)
             self.fault(stack)
             self.payment(first)
+            if self.scenario in ('correct-preview','correct-bound'):
+                from finance_review_smoke import exercise
+                return exercise(self)
+            if self.scenario in ('finance-split','finance-scope'):
+                first=self.n-2 if self.scenario=='finance-split' else 3
             if self.scenario=='preview-fault':
                 self.prefix = '异常'
                 self.next_action('翱象采购','原批重试预览',40)
@@ -639,9 +657,18 @@ class Walk:
         else:
             self.mark('重启后已提交的实付仍存在',self.stage_count('payment')==self.n)
         self.authorize(first)
+        if self.scenario=='slow-ax':
+            from fulfillment_smoke_support import verify_wait
+            verify_wait(self)
         if self.scenario=='no-id':
             self.late_reply()
         self.receipts(first)
+        if self.scenario in ('finance-split','finance-scope'):
+            self.mark('仅确认范围产生付款采购和实收',
+                      self.stage_count('payment')==self.stage_count('receipt')==len(set(self.ax.state['uploads']))==
+                      len(self.ax.state['uploads'])==first, paid=self.stage_count('payment'),
+                      uploaded=self.ax.state['uploads'],held=self.n-first)
+            return
         if incomplete:
             self.mark('正常单独立完成，失败单没有下单',
                       len(self.jst.blocked)==incomplete and not self.jst.blocked.intersection(self.jst.orders)

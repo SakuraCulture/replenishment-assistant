@@ -54,9 +54,12 @@ class QueueWorker(QThread):
             runner=Runner(m.store, client, component_root(), m.host.work_repository.path, cancel=self.token, progress=self.progress.emit)
             self.outcome = runner.run(self.job['id'])
         except Exception as exc:
-            state = 'YIELDED' if isinstance(exc, Cancelled) and m.gate.yielding and not m.explicit_stop else 'PAUSED'
+            resume = isinstance(exc,Cancelled) and not m.explicit_stop and (m.gate.yielding or
+                     m.close_requested and self.job.get('daily_preview') and self.job['kind']=='prepare')
+            state = 'YIELDED' if resume else 'PAUSED'
             try:
-                m.store.update(self.job['id'], execution_token=getattr(runner,'execution_token',None), state=state, message=str(exc))
+                m.store.update(self.job['id'], execution_token=getattr(runner,'execution_token',None), state=state,
+                               stop_requested=bool(m.explicit_stop),message=str(exc))
             except Exception as failed:
                 self.progress.emit('队列状态保存失败，请保留原记录：' + str(failed))
         finally:
@@ -279,7 +282,10 @@ class Manager(QObject):
     def prepare_close(self):
         self.stopping = True
         self.close_requested = True
-        self.stop()
+        if self.token and self.worker and self.worker.job.get('daily_preview') and self.worker.job['kind']=='prepare':
+            self.token.set()
+        else:
+            self.stop()
         if self.worker is not None or self.session_closer is not None or self.queue_reader is not None:
             return False
         if self.session.client is None:
@@ -1405,51 +1411,29 @@ def submit_preview(host, heads, *, success=None, failed=None, finished=None):
 
 
 def queue_preview_after_payment(host, heads):
-    from aoxiang_preview_scope import MAX_ORDERS, enqueue, inspect_scope
-    from daily_purchase_continuity import acknowledge, request_key
-    from platform_order_scope import groups
-    from special_settlement import resolve_head
+    from daily_purchase_continuity import reconcile as transfer, request_key
     manager, center = host.aoxiang_workflows, host.production_tasks
     path = host.work_repository.path
     original = {}
     request = request_key(heads)
     identity = ('paid-preview', request)
 
-    def reconcile(progress, cancel):
-        values = list({(h['oid'],h['warehouse']):h for h in (resolve_head(path,x) for x in heads)}.values())
-        rows = inspect_scope(path, manager.store.folder, values, progress=progress, cancel=cancel)
-        ready = [{**r['head'], 'preview_payment':r['payment']} for r in rows if r['state']=='ready']
-        jobs = []
-        count = 0
-        if len(values) <= MAX_ORDERS and len(groups(path, values)) == 1:
-            if ready:
-                jobs.append(enqueue(manager.store, ready, progress=progress, cancel=cancel))
-                count += len(ready)
-            for row in rows:
-                if row['state'] == 'original' and row.get('batch') and row['head'].get('preview_payment'):
-                    updated = replace_unsubmitted_preview(path, manager.store, row, cancel)
-                    if updated:
-                        jobs.append(updated)
-                        count += 1
-        originals = list(dict.fromkeys(row['batch'] for row in rows
-                                       if row.get('batch') and row['state'] == 'original'
-                                       and not row.get('requires_review')))
-        acknowledge(path, request)
-        return {'rows': rows, 'jobs':jobs, 'ready':count, 'originals': originals}
-
     def prepare(progress, cancel):
         from sqlite_write import CommitBusy
-        try:
-            return reconcile(progress, cancel)
-        except (OSError, sqlite3.OperationalError, CommitBusy) as exc:
-            if isinstance(exc, sqlite3.OperationalError) and not database_busy(exc):
-                raise
-            # Re-read original tasks before any retry, even if the queue's
-            # COMMIT succeeded but its acknowledgement never arrived.
-            if cancel is not None and cancel.wait(.3):
-                raise Cancelled()
-            progress('实付已保存，正在查找原采购预览并继续')
-            return reconcile(progress, cancel)
+        for attempt,delay in enumerate((0,.3,1.5,5)):
+            if delay:
+                progress(f'实际付款已保存，采购预览准备未完成，无需重新确认付款。第 {attempt} 次核对原批次，{delay:g} 秒后继续')
+                if cancel is not None and cancel.wait(delay):
+                    raise Cancelled()
+                if cancel is None:
+                    time.sleep(delay)
+            try:
+                return transfer(path,manager.store,heads,progress,cancel)
+            except (OSError, sqlite3.OperationalError, CommitBusy) as exc:
+                if isinstance(exc,sqlite3.OperationalError) and not database_busy(exc):
+                    raise
+                if attempt==3:
+                    raise ValueError('实际付款已保存，采购预览准备未完成，无需重新确认付款。请仅重试预览。') from exc
 
     def route():
         if jobs := original.get('jobs'):
@@ -1493,13 +1477,14 @@ def queue_preview_after_payment(host, heads):
     try:
         manager.ensure_owner()
     except ValueError as exc:
-        center.notice('实付已保存，采购预览待核', str(exc))
+        manager.check_handoffs = True
+        center.notice('实际付款已保存，采购预览准备未完成，无需重新确认付款。', str(exc))
         return
     for old in center.items:
         if old.key == identity and not old.worker:
             old.recover = None
     return center.submit(prepare, (), '实付已保存 · 准备采购预览', scope=f'{len(heads)} 张仓单',
-                         route=route, recover=retry, success=ready, outcome=outcome, key=identity,
+                         route=route, recover=retry, success=ready, outcome=outcome, key=identity, cancellable=False,
                          resources=(('paid-continuation',request),),
                          order_refs=[(h['oid'], h['warehouse']) for h in heads])
 

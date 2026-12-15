@@ -889,7 +889,7 @@ class Orders(QDialog):
                 unknown.update(r['online'] for r in result if r['stage'] in ('IMPORT_UNKNOWN','AUDIT_UNKNOWN') and not r.get('original_exception'))
             if self.guided and action in ('submit', 'recover'):
                 saved.update(r['online'] for r in result if r.get('ok') and r['stage'] in ('IMPORTED','AUDITED')
-                             and (r.get('payment') or {}).get('state')=='READY')
+                             and (r.get('original_bound') or (r.get('payment') or {}).get('state')=='READY'))
 
         def failed(message):
             self.set_job('作业遇到异常 · 可从原任务继续核对',
@@ -927,6 +927,12 @@ class Orders(QDialog):
                 self.reject()
 
         def state(result):
+            if action in ('submit','recover') and any(r.get('original_bound') for r in result):
+                bound=sum(bool(r.get('original_bound')) for r in result)
+                details=sum(bool(r.get('original_bound')) and (r.get('payment') or {}).get('state')=='READY' for r in result)
+                return ('COMPLETE' if bound==len(keys)==details else 'PARTIAL'), (
+                    f'已回绑 {bound}/{len(keys)} 张 · 已读回原单明细 {details} 张 · '
+                    f'{bound-details} 张明细待核，可独立导入财务付款单 · {len(keys)-bound} 张核对原单')
             good = sum(bool(r.get('ok')) for r in result)
             remaining = len(keys) - good
             followup = sum(bool(r.get('payment')) and r['payment'].get('state') == 'READY' for r in result)

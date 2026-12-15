@@ -66,7 +66,7 @@ export class PurchaseCreates{
       .all(id,basis.warehouse,basis.oid??null,basis.oid??null,basis.number,basis.store,identity.merchantCode)
       .map(r=>JSON.parse(r.payload));
   }
-  rebuild(id,sequence,intent,requestHash,operationId,reason){
+  rebuild(id,sequence,intent,requestHash,operationId,reason,unsubmittedOnly=false){
     requireUnretired(this.db,id);requireUnretired(this.db,intent.id,intent.basis?.oid,intent.basis?.warehouse);requireHostOrder(intent.basis?.oid,intent.basis?.warehouse);validatePurchaseIntent(intent);
     if(id===intent.id)fail('PURCHASE_REBUILD_SCOPE','重建必须生成新的采购命令，不能覆盖原记录');
     return this.state.write(()=>{
@@ -94,6 +94,9 @@ export class PurchaseCreates{
       if(!candidates.some(r=>r.id===old.id))candidates.push(old);
       for(const extra of candidates){
         if(extra.intent.basis.oid!==intent.basis.oid)continue;
+        if(unsubmittedOnly&&(extra.id!==id||extra.state!=='RESERVED'||extra.uploadAttempted!==false||
+          extra.receipt||extra.binding||extra.verification?.orderId||extra.additionalTaskIds?.length))
+          fail('PURCHASE_ORIGINAL_UNRESOLVED','仅可自动更新该仓单未上传的预览，请核对原采购');
         if(['PREPARING','READY','SUBMITTING','VERIFYING'].includes(extra.state))fail('PURCHASE_CREATE_BUSY','同一原仓单还有动作未安全退出');
         requireReplaceable(this.db,extra);
         // Rotate only the retired reservation key; preserve frozen intent,

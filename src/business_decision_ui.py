@@ -409,8 +409,11 @@ def project(console):
                and by_key(h) not in claimed and not (h.get('health') or {}).get('payment')]
     payable = {by_key(h):h for h in payment}
     quick = set()
-    for group in allocation_groups(r for r in jst if r['ref'] in payable and r['ref'] in ready_payment
-                                   and r.get('payment_state') == 'READY' and r.get('internal')
+    # A finance file is independent of the JST line-read. Its own approval
+    # checks the identity and version again, including when readback is delayed.
+    for group in allocation_groups(r for r in jst if r['ref'] in payable and r.get('internal')
+                                   and not payable[r['ref']].get('present',{}).get('payment')
+                                   and not payable[r['ref']].get('platform_tracking',{}).get('native_cancelled')
                                    and r['stage'] in ('IMPORTED','AUDITED') and r['gid'] == payable[r['ref']].get('gid')
                                    and r.get('batch') and payable[r['ref']].get('kind','normal_model') == 'normal_model'):
         refs = tuple(r['ref'] for r in group)
@@ -420,12 +423,15 @@ def project(console):
         keys = tuple(r['online'] for r in group)
         first = payable[refs[0]]
         scope = f"{len(group)} 张仓单 · {first.get('name') or first.get('store')} · {first.get('day','')}"
-        rows.append(Decision(('pay-batch', keys), '实际付款待确认', scope, '核对本批实付',
-                             partial(open_payment, host, keys), notice=True, warehouse_refs=refs,
+        targets = tuple(payable[ref] for ref in refs)
+        retained = all(h.get('finance_review') and not h['finance_review'].get('issue') for h in targets)
+        rows.append(Decision(('pay-batch', keys), '财务付款单待确认' if retained else '等待财务付款单', scope,
+                             '核对并确认付款' if retained else '批量导入财务付款单',
+                             partial(open_finance, host, targets, retained), notice=True, warehouse_refs=refs,
                              filter_members=order_members(payable[ref] for ref in refs),
                              search_values=(*keys, *search_orders(payable[ref] for ref in refs))))
     add_orders('payment', [h for h in payment if by_key(h) not in quick and (by_key(h) in ready_payment or needs_person(h,'payment'))], '实际付款待确认', '核对付款', 'payment')
-    add_orders('payment-wait',[h for h in payment if by_key(h) not in ready_payment and not needs_person(h,'payment')],
+    add_orders('payment-wait',[h for h in payment if by_key(h) not in quick and by_key(h) not in ready_payment and not needs_person(h,'payment')],
                '等待实际付款依据','查看付款资料','payment',category=outside)
     add_orders('receipts', [h for h in groups.get('receipt', ()) if by_key(h) not in occupied and needs_person(h,'receipt')],
                '实收差异待核', '核对实收', 'receipt')
@@ -497,6 +503,6 @@ def open_jst(host, keys, slot):
     return open_background_orders(host, host, keys, guided=slot == 'preview', confirmation=slot == 'submit')
 
 
-def open_payment(host, keys):
-    from jst_fulfillment_ui import open_ready_payment
-    return open_ready_payment(host, keys)
+def open_finance(host, heads, retained):
+    from finance_payments_ui import intake
+    return intake(host.fulfillment.get_page('payment'), requested=heads, retained=retained)

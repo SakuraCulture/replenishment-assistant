@@ -278,7 +278,9 @@ class Workflows:
             selected=[i for i in old['items'] if i['key'] in keys]
             if not keys or len(set(keys))!=len(keys) or len(selected)!=len(keys):raise ValueError('所选任务范围已变化')
             if unsubmitted and (old['kind'] != 'prepare' or set(keys) & self._authorized_keys(db,id)
-                                or any(i['state'] != 'PREPARED' or i.get('submission_started') for i in selected)):
+                                or old['state'] in ('CANCELLED','PAUSED')
+                                or any(i['state'] not in ('PREPARED','FAILED','REVIEW','PENDING')
+                                       or i.get('submission_started') or i.get('ended_locally') for i in selected)):
                 raise ValueError('原预览已有授权或状态已变化，请核对原任务。')
             successors={i.get('rebuild_to') for i in selected}
             if len(successors)==1 and None not in successors:
@@ -297,6 +299,8 @@ class Workflows:
                     raise ValueError(MESSAGE)
                 items.append({'key':h['number'],'head':{k:copy.deepcopy(h[k]) for k in HEAD_FIELDS},
                               'rebuild':{'operation_id':uuid.uuid4().hex,'purchase_id':purchase_id,'batch_id':id,'item_id':item['item_id']}})
+                if unsubmitted:
+                    items[-1]['rebuild']['unsubmitted_only']=True
                 if h.get('preview_payment'):
                     items[-1]['expected_payment'] = copy.deepcopy(h['preview_payment'])
                     if h.get('execution_epoch'):
@@ -320,7 +324,8 @@ class Workflows:
             old['execution_token']=uuid.uuid4().hex
             if not any(i['state'] in ('PENDING','RUNNING','ACCEPTED') for i in old['items']):old=reconcile({**old,'state':'COMPLETED'})
             self._save(db,old,'REBUILD_REQUESTED')
-            new=self._new(db,'prepare',items,rebuild_from=id)
+            new=self._new(db,'prepare',items,rebuild_from=id,
+                          daily_preview=bool(old.get('daily_preview') and unsubmitted))
             old=self._get(db,id)
             for item in old['items']:
                 if item['key'] in keys:item['rebuild_to']=new['id']
@@ -397,7 +402,7 @@ class Workflows:
             job.update(copy.deepcopy(job_changes))
             return self._save(db, job, 'UPDATED',item_id=item_id)
 
-    def defer_local_preview(self, id, token):
+    def defer_local_preview(self, id, token, *, reason='资料库忙'):
         """Resume only unreserved daily work. A prior upload is never replayed."""
         with self.db(True) as db:
             job = self._get(db,id)
@@ -415,7 +420,7 @@ class Workflows:
                     return None
                 item.update(state='PENDING',error=None)
             job.update(state='QUEUED',local_waits=attempts+1,next_poll_at=self.clock()+1+attempts,
-                       message='实付已保存，资料库忙，原批采购预览将自动继续')
+                       message=f'实际付款已保存，{reason}，原批采购预览将在 {1+attempts} 秒后自动继续')
             return self._save(db,job,'WAIT_LOCAL_PREVIEW')
 
     def resume(self, id):
@@ -578,6 +583,12 @@ class Workflows:
             for row in db.execute("SELECT payload FROM ax_workflows WHERE state='RUNNING'").fetchall():
                 job = json.loads(row[0])
                 job.update(state='YIELDED' if job.get('automatic') else 'PAUSED', message='上次中断；保留确切采购及下载任务，继续前读取原状态')
+                if (job.get('daily_preview') and job['kind']=='prepare' and not job.get('stop_requested')
+                        and all(i.get('expected_payment') and not i.get('submission_started') for i in job['items'])):
+                    for i in job['items']:
+                        if i['state']=='RUNNING':
+                            i['state']='PENDING'
+                    job.update(state='QUEUED',message='实际付款已保存，重启后核验原付款版本并继续未完成预览')
                 if job.get('verification_queue'):
                     job.update(state='QUEUED', verification_only=True, next_poll_at=0)
                 self._save(db, job, 'RECOVERED_WITHOUT_REPLAY')

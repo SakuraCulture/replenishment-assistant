@@ -117,6 +117,8 @@ def enrich(rows,head,view,allocation,signed_at,*,needs_reallocation=False):
     docs={s:d for s,d in view['documents'].items() if s!=lc.JST_ORDER}
     if view['health'].get(lc.JST_ORDER):
         docs['payment']=view['documents'][lc.JST_ORDER]
+    elif (docs.get('payment') or {}).get('payload',{}).get('finance_document'):
+        docs['payment']=None
     saved={'model':None,'signed':signed_at,**{s:d['saved'] if d else None for s,d in docs.items()},'allocation':allocation['saved'] if allocation else None}
     versions={s:{'version':d['version'],'digest':d['digest']} for s,d in docs.items() if d}
     allocation_basis={k:allocation[k] for k in ('gid','digest','catalog','bid')} if allocation else None

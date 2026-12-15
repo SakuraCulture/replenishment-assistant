@@ -30,7 +30,7 @@ STAGE_COLUMNS = {
                ('return_delta', '回传差额', 96), ('status', '回传状态', 100)],
     'operations': [('return_value', '回传货值', 97), ('ops_value', '运营货值', 97), ('ops_delta', '修正差额', 96),
                    ('status', '运营状态', 103)],
-    'payment': [('trade', '原单金额', 95), ('payment_state', '付款状态', 90), ('purchase_state', '采购状态', 107),
+    'payment': [('trade', '原单金额', 95), ('payment_state', '付款状态', 145), ('purchase_state', '采购状态', 107),
                 ('next', '下一步', 104), ('attention', '待核', 59)],
     'receipt': [('receipt_state', '收货状态与差异', 210), ('purchase_qty', '采购数量', 87),
                 ('receipt_value', '平台实收入库额', 113), ('receipt_rate', '实收／采购', 96),
@@ -106,6 +106,9 @@ def paired(rollup, left, right, mode):
 
 
 def stage_state(head, stage):
+    if stage == 'payment' and head.get('kind','normal_model') == 'normal_model':
+        from payment_facts import status
+        return status(head)
     if stage == 'payment':
         if head.get('cancelled_payment_hold'):
             return '取消待重核'
@@ -243,6 +246,9 @@ def display_values(head,view,signed_batch=False,next_decision=None,decision_refs
 
     ready = head.get('purchase_preview_ready')
     next_step = '核对采购预览' if ready else NEXT.get(head.get('next'), '查看归档' if finished else '—')
+    if view == 'payment' and head.get('kind','normal_model') == 'normal_model':
+        from payment_facts import next_label
+        next_step = next_label(head) or next_step
     if signed_batch and head['status']=='已结束' and finished:
         next_step = '无需操作'
     elif signed_batch and next_decision and (head['oid'], head['warehouse']) in decision_refs:
@@ -268,7 +274,8 @@ def display_values(head,view,signed_batch=False,next_decision=None,decision_refs
             'ops_delta': amount(adjusted[1] - adjusted[0]) if compare_ops else '—',
             'ops_rate': f'{adjusted[1]/adjusted[0]:.1%}' if compare_ops and adjusted[0] else '—',
             'generated': '已生成' if head.get('gid') else '未生成', 'payment_state': stage_state(head, 'payment'),
-            'trade': amount(facts(head, 'jst_order').get('value')), 'paid': amount(pay.get('value')),
+            'trade': amount(facts(head, 'jst_order').get('value')) if facts(head, 'jst_order').get('value') is not None else '未留存',
+            'paid': amount(pay.get('payable') or pay.get('value')),
             'purchase_state': node_state(head,'purchase') if ready or head.get('purchase_history') else purchase.get('status') or ('已关联' if tracking.get('linked_purchase') else
                 '受理待核' if tracking.get('await_binding') else head['status'] if head['status'] in ('待建采购', '采购待核对') else '—'),
             'receipt_state': ' · '.join(filter(None,(tracking.get('receipt_status'),receipt_explanation(head)))),
@@ -302,6 +309,10 @@ class OrderLayout:
         root.setSpacing(6)
         self.cards = Metrics(CARDS[page.view], '指标按日期、供货仓、单据类型及关键词汇总。分组、排序和勾选只改变清单。')
         root.addWidget(self.cards)
+        if page.view in (None,'payment'):
+            self.pipeline = label('', 'consoleNote')
+            self.pipeline.setWordWrap(True)
+            root.addWidget(self.pipeline)
         self.query_bar = OrderQuery(self)
         self.sort = self.query_bar.sort
         root.addWidget(self.query_bar)
@@ -372,7 +383,7 @@ class OrderLayout:
         scope = menus('操作范围', [('查看已勾选仓单', self.show_checked),
                                   ('查看筛选外勾选', lambda: page.show_selection(True)),
                                   ('查看当前筛选范围', self.show_filtered), page.excluded_btn])
-        actions = row(self.operation_scope, scope, self.recovery, *self.primary, self.more_returns,
+        actions = row(self.operation_scope, scope, self.recovery, *getattr(self,'visible_primary',self.primary), self.more_returns,
                       self.next_scope, self.quick_issue)
         actions.setStretch(0, 1)
         actions.setContentsMargins(7, 3, 7, 3)
@@ -430,7 +441,7 @@ class OrderLayout:
         if '聚水潭导入单' in self.buttons:
             controls.append(self.buttons['聚水潭导入单'])
         if page.stage == 'payment':
-            controls += [page.primary_actions[0], self.buttons['使用聚水潭导入单作为付款来源'],
+            controls += [self.buttons['核对聚水潭付款资料'],page.primary_actions[0], self.buttons['使用聚水潭导入单作为付款来源'],
                          self.buttons['原单取消付款重核'], ('核对回读付款资料', page.host.jst_fulfillment_runner.open_review),
                          ('自动下单任务', self.desk.open_auto_tasks), ('翱象批次作业', page.host.aoxiang_workflows.open_queue)]
         if page.stage == 'receipt':
@@ -447,6 +458,11 @@ class OrderLayout:
             self.adjust_operations = button('调整运营需求', page.adjust_operations)
             return [self.adjust_operations, self.buttons['采用回传并运营签发'], page.primary_actions[0]]
         if page.stage == 'payment':
+            from finance_payments_ui import intake
+            self.invoices = button('批量导入财务付款单',lambda:intake(page),True)
+            self.invoices.setToolTip('未勾选时按文件匹配，可跨批次。已勾选时仅核对筛选内的勾选仓单。')
+            self.verify = button('核对并确认付款',lambda:intake(page,retained=True))
+            self.visible_primary = [self.invoices,self.verify,self.buttons['勾选单批量生成翱象采购预览']]
             return [self.buttons['勾选单批量生成翱象采购预览'], self.buttons['核对聚水潭付款资料']]
         if page.stage == 'receipt':
             return [self.buttons['勾选单批量同步翱象收货']]
@@ -497,7 +513,7 @@ class OrderLayout:
         if self.continuation_refs and self.next_decision:
             kind = self.next_decision[0]
             if kind == 'pay-batch':
-                return '实付核对  ·  对照实配和平台商品、数量、金额及运费，实际付款由经办人确认。'
+                return '实付核对  ·  批量导入财务付款单，核对商品、差异、运费和实际付款后确认。'
             if kind in ('ax','retry'):
                 return '翱象采购  ·  ' + (self.preview_notice or '请核对原采购任务，勿重复上传。')
             return '聚水潭下单  ·  核对店铺、数量及金额。已有任务按原单继续。'
@@ -662,7 +678,7 @@ class OrderLayout:
         self.decision_refs = set(decision.warehouse_refs) if decision else set()
         if decision:
             if decision.key[0]=='retry':
-                self.preview_notice = '实付已保存，采购预览未完成。仅重试预览，无需重新付款'
+                self.preview_notice = '实际付款已保存，采购预览准备未完成，无需重新确认付款。'
             elif decision.key[0]=='ax' and decision.key[2]=='ready':
                 self.preview_notice = f'实付已保存，{len(decision.warehouse_refs)} 张采购预览待授权'
             else:
@@ -719,6 +735,8 @@ class OrderLayout:
         alerts = ()
         count = lambda key: f"{counts[key]} 单"
         navigation = self.report.get('navigation_counts')
+        if hasattr(self,'pipeline'):
+            self.pipeline.setText(stats.get('pipeline',''))
         if navigation is not None and stage != 'history':
             self.desk.update_nav_counts(navigation)
         if stage is None:
@@ -731,7 +749,7 @@ class OrderLayout:
             buying = self.group_key() in ('purchase', 'purchase_review', 'preview', 'unbound') or self.page.status.currentText() in (
                 '待建采购', '采购待核对', '可生成采购预览')
             self.primary[0].setVisible(buying)
-            self.primary[1].setVisible(not buying)
+            self.primary[1].hide()
             nums = (count('pending'), count('payment_check'), count('purchase'), f"{stats['attention']} 单")
             alerts = ('异常待核',) if stats['attention'] else ()
         elif stage == 'receipt':
@@ -931,6 +949,8 @@ class OrderLayout:
                     control.style().polish(control)
         elif page.stage == 'payment':
             purchase, paid = self.primary
+            self.invoices.setEnabled(ready and (not page.checked or bool(checked)))
+            self.verify.setEnabled(ready and bool(checked))
             from daily_batch import purchase_action
             relevant = [h for h in checked if purchase_action(h)]
             lookup = sum(bool(h.get('purchase_history')) for h in relevant)
@@ -939,7 +959,7 @@ class OrderLayout:
             paid.setText('原单取消付款重核' if cancelled else '核对聚水潭付款资料')
             if checked:
                 purchase.setVisible(bool(relevant))
-                paid.setVisible(len(relevant) < len(checked))
+                paid.hide()
             purchase.setEnabled(ready and bool(relevant))
             paid.setEnabled(ready and bool(checked) and len(relevant) < len(checked))
         elif page.stage == 'receipt':

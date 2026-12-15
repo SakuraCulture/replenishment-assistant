@@ -42,6 +42,8 @@ def validate(win, root, phase):
 
 
 class Jst(JstManual):
+    scheduled_waiting = False
+
     def __init__(self, root, scenario, count, phase):
         super().__init__(root/'component')
         self.scenario = scenario
@@ -83,7 +85,7 @@ class Aoxiang(Ax):
                         recordFile=str(root/'isolated-template.json'))
         atomic_json(template['recordFile'],template)
         stores = {row['store']:row['name'] for row in orders.values()}
-        config = dict(configured=True,enabled=True,purchase_pipeline=True,
+        config = dict(configured=True,enabled=True,purchase_pipeline=True,purchase_rebuild=True,
                       account_binding=dict(account_id='A',merchant_code='M'),store_mapping_version='mapping-1',
                       targets=[dict(buyerWarehouseCode=k,displayName=v) for k,v in stores.items()])
         super().__init__(root, dict(ax_config=config,template=template), component, phase)

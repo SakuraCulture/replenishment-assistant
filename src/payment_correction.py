@@ -74,7 +74,7 @@ def collect(path, entries, cancel=None):
                 if number:
                     reference = f"{number} · {link.get('status') or '平台状态待核'}"
                     action = LINKED
-                elif task.get('state') != 'blocked' and task.get('task_kind') != 'upload' and (task.get('purchase_state') == 'PREPARED'
+                elif task.get('state') != 'blocked' and task.get('task_kind') != 'upload' and (task.get('unsubmitted_preview')
                         or task.get('task_kind') == 'prepare' and not task.get('purchase_state')) and not purchases:
                     reference, action = '原采购预览', PREVIEW
                 else:

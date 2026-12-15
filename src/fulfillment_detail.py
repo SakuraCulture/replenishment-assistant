@@ -89,6 +89,9 @@ def current_value(head):
 def node_state(head, key):
     tracking = head.get('platform_tracking') or {}
     available = facts(head, key)
+    if key == 'payment' and head.get('kind','normal_model') == 'normal_model':
+        from payment_facts import status
+        return status(head)
     if key == 'payment':
         if head.get('cancelled_payment_hold'):
             return '取消待重核'
@@ -267,8 +270,9 @@ class OrderDetails(QWidget):
             values = {'回传货值': money('return'), '运营货值': money('operations'),
                       '运营修正差额': self.delta('return', 'operations')}
         elif stage == 'payment':
-            values = {'留存分配货值': money('allocation'), '聚水潭原单金额': money('jst_order'),
-                      '实付金额': money('payment'), '付款状态': node_state(head, 'payment'),
+            pay = facts(head,'payment')
+            values = {'留存分配货值': money('allocation'), '聚水潭原单金额': money('jst_order') if facts(head,'jst_order').get('value') is not None else '未留存',
+                      '实付金额': value(pay['payable'],money=True) if pay.get('payable') else money('payment'), '付款状态': node_state(head, 'payment'),
                       '采购状态': node_state(head, 'purchase')}
         elif stage == 'receipt':
             gap, rate = receipt_comparison(head)

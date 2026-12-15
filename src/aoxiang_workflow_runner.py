@@ -85,9 +85,15 @@ class Runner:
         if rebuild.get('purchase_id'):
             if not configuration.get('purchase_rebuild'):raise ValueError('当前组件不支持采购重建，请使用完整新版程序')
             old=self.client.request('purchase.status',purchase_id=rebuild['purchase_id'])
+            if rebuild.get('unsubmitted_only') and (
+                    old.get('state') not in ('RESERVED','SUPERSEDED') or old.get('uploadAttempted') is not False
+                    or any(old.get(k) for k in ('taskId','binding','candidateOrderId','additionalTaskIds'))):
+                raise ValueError('原采购已进入上传环节或依据不明，请沿原采购任务核对。已保存的实付不受影响。')
             accepted=self.client.request('purchase.rebuild',purchase_id=rebuild['purchase_id'],sequence=old['sequence'],
                 package_file=p['package_file'],package_sha256=p['package_sha256'],operation_id=rebuild['operation_id'],
-                reason='业务确认按已核实的原采购事实重建预览',acknowledge_uncertainty=True)
+                reason=('付款已更正，更新尚未上传的本单预览' if rebuild.get('unsubmitted_only') else
+                        '业务确认按已核实的原采购事实重建预览'),
+                **({'unsubmitted_only': True} if rebuild.get('unsubmitted_only') else {'acknowledge_uncertainty':True}))
         else:
             accepted = self.client.request('purchase.reserve', package_file=p['package_file'], package_sha256=p['package_sha256'])
         if accepted['record']['uploadAttempted']:
@@ -195,9 +201,12 @@ class Runner:
             return self._run_claimed(id,job)
         except Exception as exc:
             if (job['kind']=='prepare' and job.get('daily_preview')
-                    and (is_busy(exc) or isinstance(exc,CommitBusy))):
+                    and (is_busy(exc) or isinstance(exc,CommitBusy) or
+                         getattr(exc,'code',None) in ('COMPONENT_DISCONNECTED','CONNECTION_NOT_ESTABLISHED',
+                                                      'COMPONENT_EXITED','WORKER_RESPONSE_UNKNOWN'))):
                 checkpoint(self.cancel)
-                deferred=self.store.defer_local_preview(id,self.execution_token)
+                deferred=self.store.defer_local_preview(id,self.execution_token,
+                    reason='等待翱象连接恢复' if getattr(exc,'code',None) in SESSION_ERRORS else '资料库忙')
                 if deferred:
                     return deferred
             raise
@@ -304,6 +313,12 @@ class Runner:
                     if code in SESSION_ERRORS:
                         update(changes={'state': 'PENDING', 'error': error})
                         raise
+                    if (job['kind']=='prepare' and job.get('daily_preview') and code in RETRYABLE
+                            and item.get('prepare_retries',0)<2 and not item.get('submission_started')
+                            and not item.get('package') and not self.store.get(id)['items'][position].get('package')):
+                        update(changes={'state':'PENDING','error':error,
+                                        'prepare_retries':item.get('prepare_retries',0)+1})
+                        continue
                     update(changes={'state': 'FAILED' if code in RETRYABLE else 'REVIEW', 'error': error})
             except SourceDeleted:
                 continue
@@ -313,6 +328,9 @@ class Runner:
             scope=current.get('dispatch_keys')
             if scope is not None and not any(i['state']=='PENDING' and i['key'] in scope for i in current['items']):
                 return self.store.update(id,execution_token=self.execution_token,state='PAUSED',message='勾选范围已处理；未勾选项保留，等待另行选择，不自动执行')
+            if job.get('daily_preview'):
+                return self.store.update(id,execution_token=self.execution_token,state='QUEUED',
+                    next_poll_at=self.store.clock()+2,message='实际付款已保存，2 秒后仅重试本批未完成的采购预览')
             return self.store.update(id,execution_token=self.execution_token,state='QUEUED',message='继续处理本批执行范围中新排入的失败重跑项')
         bad = sum(i['state'] in ('FAILED', 'REVIEW') for i in current['items'])
         from aoxiang_workflow_state import summary

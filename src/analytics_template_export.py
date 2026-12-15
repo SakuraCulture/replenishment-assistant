@@ -9,6 +9,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from decimal import Decimal
 import warnings
+import purchase_facts
 
 from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -426,6 +427,8 @@ def append_summary(book, report, rows, progress=lambda _: None, cancel=None):
 
 
 def retain_detail_row(row, *, include_retired=False):
+    if row.get('scope') != '排除' and (row.get('paid_quantity') or row.get('actual_purchase')):
+        return True
     if include_retired and row.get('warehouse_retired') is True:
         return True
     return row.get('scope') != '排除' and (_quantity(row, 'model') != 0 or any(
@@ -452,6 +455,11 @@ def append_detail(book, report, rows, progress=lambda _: None, cancel=None):
         elif row['scope'] != '排除':
             detail.append(row)
     widths = [18, 18, 16, 22] + [16] * 5 + [24, 20, 16, 56] + [16] * 20 + [20] + [16] * 8 + [24, 16, 27, 16, 26, 30]
+    extra = any('paid_difference' in r or r.get('actual_purchase') for r in detail)
+    headers = DETAIL_HEADERS
+    if extra:
+        headers = [*headers,*purchase_facts.HEADERS,'实付商品金额']
+        widths.extend([18,21,18,26,18,18,20,18])
     sheet = _Sheet(book, 'SKU完整明细', widths, cancel, wrap_columns=(13,))
     sheet.ws.freeze_panes = 'E8'; sheet.ws.print_title_rows = '6:7'
     for reference in ('A2:R2', 'A3:R3', 'A4:R4', 'A5:R5', 'A6:E6', 'F6:I6', 'J6:M6', 'N6:O6',
@@ -464,12 +472,15 @@ def append_detail(book, report, rows, progress=lambda _: None, cancel=None):
                '库存分配读取当时的仓单记录。'], 'note')
     sheet.row(['仓库分配数量比率＝当前有效分配记录的实际分配量÷其采用的运营回传量。'
                '商品标记取签发时归属仓资料。' + DISPLAY_NOTE], 'note')
-    groups = [None] * len(DETAIL_HEADERS)
+    groups = [None] * len(headers)
+    if extra:
+        groups[48]='已核实业务事实 · 金额为商品行金额，观察进度不计入实收'
+        sheet.merge('AW6:BD6')
     for col, label in ((1, '订单与商品'), (6, '建议与回传数量'), (10, '库存分配'), (14, '下单与收货数量'),
                        (16, '环节转化'), (22, '最终履行'), (24, '统一单价与六阶段货值'), (31, '订单与商品属性'),
                        (37, '库存与订货约束'), (44, '签发参考与供货商'), (46, '仓商品标记'), (47, '外部订单号')):
         groups[col - 1] = label
-    sheet.row(groups, 'header', overrides={22: 'card_header', 23: 'card_header'}); sheet.row(DETAIL_HEADERS, 'header', height=42)
+    sheet.row(groups, 'header', overrides={22: 'card_header', 23: 'card_header'}); sheet.row(headers, 'header', height=42)
     total = len(detail)
     row_progress(progress, sheet.ws.title, 0, total)
     stage_cols = [DETAIL_HEADERS.index(label) + 1 for label in STAGE_LABELS]
@@ -525,9 +536,11 @@ def append_detail(book, report, rows, progress=lambda _: None, cancel=None):
                   *[number(key) for key in ('stock', 'monthly_sales', 'in_transit', 'target_holding', 'pack_size', 'minimum_holding')],
                   _text(attrs.get('stock_snapshot_at')), number('warehouse_stock'), _text(row.get('upstream_supplier')),
                   retired_mark, *ids[1:]]
+        if extra:
+            values.extend([*purchase_facts.cells(row),row.get('payment_amount') if row.get('paid_quantity') is not None else None])
         sheet.row(values,'body' if index%2 else 'even',formats,height=48)
         if index % 500 == 0: row_progress(progress, sheet.ws.title, index, total)
-    sheet.table(DETAIL_HEADERS, 7, 'AnalyticsSkuLifecycle')
+    sheet.table(headers, 7, 'AnalyticsSkuLifecycle')
     row_progress(progress, sheet.ws.title, total, total)
     names = [sheet.ws.title]
     if retired:

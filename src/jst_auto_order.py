@@ -984,6 +984,8 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
                   'ok':ok and not result.get('lookup_missing') and stage!='IMPORT_FAILED'
                        and not (action=='submit' and proof.get('import_not_sent')),
                   'sequence':result['sequence'],'internal':result.get('internal')}
+        if confirmation.daily_read(result) and result.get('internal') and not proof.get('original_exception'):
+            response['original_bound'] = result['stage'] in ('IMPORTED','AUDITED')
         if proof.get('original_exception'):
             response['original_exception'] = proof['original_exception']
         if action=='recover_delete':

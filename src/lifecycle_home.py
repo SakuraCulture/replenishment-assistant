@@ -107,8 +107,8 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
 
         def document_key(identity):
             oid, _, warehouse, stage = identity
-            prefix='lifecycle-v5' if track_platform and stage=='payment' else 'lifecycle-v2'
-            projection='fulfillment-4/' if stage=='receipt' else 'fulfillment-3/'
+            prefix=('financial-v2' if track_platform else 'financial-v2-local') if stage=='payment' else 'lifecycle-v2'
+            projection='fulfillment-5/' if stage in ('receipt',JST_ORDER) else 'fulfillment-3/'
             parts=[(projection+prefix) if fulfilment else prefix,source,*identity,versions[identity]]
             if stage==JST_ORDER:
                 parts.append(active_generations.get((oid,warehouse)))
@@ -170,7 +170,10 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
                     identity=(*warehouse_revision(head),s)
                     doc_key=doc_keys.get(identity) or document_key(identity)
                     cached=cached_documents.get(doc_key)
-                    if cached and hashlib.sha256(cached[0].encode()).hexdigest()==cached[1]:summary=json.loads(cached[0])
+                    # Historical correction depends on proof outside the sealed
+                    # version. Do not cache it past a missing file or audit event.
+                    if (cached and '"payment_projection"' not in cached[0]
+                            and hashlib.sha256(cached[0].encode()).hexdigest()==cached[1]):summary=json.loads(cached[0])
                     else:
                         document=current(db,head,s,version);summary=document_summary(document)
                         if fulfilment and summary:
@@ -207,6 +210,10 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
                 parent_number=h.get('parent_number',h['number'])
                 record = {**h, 'warehouse': wh, 'name': part['name'], 'number': ao.number(parent_number, wh), 'parent_number': parent_number, 'current_revision': h.get('current_revision',h['revision']), 'visibility_token': vis.get('token', 0), 'present': present, 'status': status, 'next': next_stage, 'old_revision': old, 'legacy_return': bool(legacy), 'legacy_incomplete': bool(legacy and not legacy['complete']), 'wait_days': max(0, (date.fromisoformat(wr.today()) - date.fromisoformat(h['saved'][:10])).days)}
                 record.update(note=note,health=health,flow_version=2 if required else 1,shipment=shipment)
+                payment_summary=summaries.get('payment') or {}
+                record['paid_difference']=payment_summary.get('paid_difference',False)
+                if audit:=payment_summary.get('payment_projection'):
+                    record['payment_projection']=audit
                 from order_keys import demand_basis
                 record['demand_basis'] = demand_basis(summaries.get('return'), summaries.get('operations'))
                 if retained:

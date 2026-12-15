@@ -4,17 +4,20 @@ from decimal import Decimal
 
 from analytics_stage_totals import finite_number, number
 from business_flow import needs_attention
+import payment_facts as paid_facts
 from runtime_support import checkpoint
 
 
+OWNERS = (('human','需要我处理'), ('system','系统处理中'), ('external','等待外部条件'), ('complete','已完成'))
 GROUPS = {
-    None: (('all', '全部订单'), ('unfinished', '全部未完成'), ('today', '今日新增'),
+    None: (('all', '全部订单'), *OWNERS, ('unfinished', '全部未完成'), ('today', '今日新增'),
            ('backlog', '跨日积压'), ('attention', '异常待核'), ('recheck', '需重新核对')),
     'return': (('pending', '全部待办'), ('missing', '尚未回传'), ('recheck', '回传待核'),
                ('done', '已回传'), ('revised', '存在修订'), ('changes', '存在回传差异'), ('all', '本环节全部')),
     'operations': (('pending', '待运营签发'), ('done', '已运营签发'),
                    ('changes', '存在运营调整'), ('recheck', '资料待核'), ('all', '本环节全部')),
-    'payment': (('pending', '全部待办'), ('payment_check', '待付款资料核对'), ('confirmation', '待付款确认'),
+    'payment': (('pending', '全部待办'), *OWNERS, ('intake', '待导入财务单'), ('confirmation', '待确认付款'),
+                ('payment_check', '待付款资料核对'),
                 ('original_hold', '原单与付款重核'), ('purchase', '待采购生成'),
                 ('purchase_review', '采购待授权或复核'), ('unbound', '平台结果待确认'),
                 ('preview', '可生成采购预览'), ('generation', '待生成导入单'), ('all', '本环节全部')),
@@ -92,7 +95,8 @@ def receipt_difference_rows(path,head,progress=lambda _:None,cancel=None):
 def document_facts(document, stage, cancel, signed_products=None, *, receipt_details=None):
     """Use only explicitly saved quantities and monetary facts."""
     payload = document['payload']
-    rows = payload['rows']
+    from payment_facts import effective_rows
+    rows = effective_rows(document)
     basis = payload.get('basis') or {}
     if stage == 'return' and signed_products is None:
         signed_products = basis.get('products')
@@ -127,6 +131,10 @@ def document_facts(document, stage, cancel, signed_products=None, *, receipt_det
         currencies = {str(row.get('currency') or '').upper() for row in payload.get('raw_rows', rows)}
         if amounts and currencies <= {'CNY', 'RMB', '人民币', '元', '¥'} and all(a is not None for a in amounts):
             value = str(sum(amounts))
+        if stage=='jst_order' and payload.get('totals'):
+            value = payload['totals'].get('payable')
+        if stage=='payment' and payload.get('finance_document'):
+            value = payload['finance_document']['goods']
     file_names = list(dict.fromkeys(f.get('name', '') for f in payload.get('files', ()) if f.get('name')))
     purchase, completed = None, None
     raw = payload.get('raw_rows', rows)
@@ -153,6 +161,8 @@ def document_facts(document, stage, cancel, signed_products=None, *, receipt_det
         if all(n is not None for n in counts):
             signed_quantity = str(sum(counts))
     return {'version': document['version'], 'saved': document.get('saved') or document.get('at'),
+            **{key: val for key,val in (payload.get('finance_document') or payload.get('totals') or {}).items()
+               if key in ('payable','goods','freight')},
             'skus': len(positive), 'quantity': str(quantity) if quantity is not None and not missing else None,
             'value': value, 'unpriced': unpriced, 'source': '、'.join(file_names[:2]),
             'signed_quantity': signed_quantity,
@@ -277,7 +287,7 @@ def needs_recheck(row, stage=None):
                   and not (k=='payment' and row.get('reviewed_payment')) for k in documents)
     tracking = row.get('platform_tracking') or {}
     return bool(changed or ('return' in documents and row.get('legacy_incomplete'))
-                or ('payment' in documents and row.get('cancelled_payment_hold'))
+                or ('payment' in documents and (row.get('cancelled_payment_hold') or paid_facts.attention(row)))
                 or ('receipt' in documents and tracking.get('receipt_needs_review')))
 
 
@@ -287,6 +297,10 @@ def display_group(row, stage, group, today=None):
     following = row.get('next')
     tracking = row.get('platform_tracking') or {}
     evidence = facts(row, stage)
+    if group in ('human','system','external','complete'):
+        return paid_facts.owner(row)==group
+    if group == 'intake':
+        return bool(tracking.get('jst_numbers')) and paid_facts.status(row)==paid_facts.WAIT
     if group == 'attention':
         return needs_attention(row)
     if group == 'recheck':
@@ -322,8 +336,7 @@ def display_group(row, stage, group, today=None):
     if group == 'original_hold':
         return bool(row.get('cancelled_payment_hold'))
     if group == 'confirmation':
-        from lifecycle_rules import JST_ORDER
-        return following == 'payment' and row.get('health', {}).get(JST_ORDER) and not row.get('health', {}).get('payment')
+        return paid_facts.status(row)==paid_facts.CONFIRM
     if group in ('purchase', 'purchase_review'):
         return row['status'] == ('待建采购' if group == 'purchase' else '采购待核对')
     if group == 'unbound':
@@ -369,6 +382,7 @@ def fulfillment_summary(scope, stage, today=None):
                and number(r['receipt_breakdown']['short']) is not None for r in parts):
             short=str(sum(number(r['receipt_breakdown']['short']) for r in parts))
     return {'counts': counts, 'orders': len(scope), 'stores': len({row['store'] for row in scope}),
+            'pipeline':paid_facts.overview(scope) if stage in (None,'payment') else '',
             'receipt_short':short,
             'unfinished': len(pending), 'queue_value': scoped_value(pending, 'signed'),
             'attention': sum(bool(display_group(row, stage, 'attention')) for row in scope),

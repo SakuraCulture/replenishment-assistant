@@ -140,8 +140,10 @@ def make_review(parent, plan, overview):
         for index in (4,5,6,8,9):
             if row[index] is not None:row[index]=format(Decimal(str(row[index])),'f')
     dialog.filter_rows()
-    dialog.complete.setText('我已核对原单、商品数量、金额及运费，并确认已实际付款。')
-    dialog.save.setText('人工确认付款并保存')
+    dialog.complete.setText(f'已核对本批全部 {len(overview)} 张的商品、数量、金额及运费，确认已实际付款（含筛选外明细）。')
+    dialog.save.setText(f'人工确认付款并保存全部 {len(overview)} 张')
+    for signal in (dialog.category.currentIndexChanged,dialog.search.textChanged,dialog.scope_tree.currentItemChanged):
+        signal.connect(lambda *_:dialog.complete.setChecked(False))
     def differences():
         from readable_ui import details
         rows = []

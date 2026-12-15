@@ -19,7 +19,7 @@ const fields={ping:[],'session.release':[],'session.status':[],'session.health':
   'setup.cancel':['setup_id'],'setup.commit':['setup_id'],
   'template.start':[],'template.status':['template_id'],'template.cancel':['template_id'],
   'purchase.reserve':['package_file','package_sha256'],'purchase.start':['purchase_id','expected_task_id'],'purchase.submit':['purchase_id'],'purchase.verify':['purchase_id','original_units'],
-  'purchase.rebuild':['purchase_id','sequence','package_file','package_sha256','operation_id','reason','acknowledge_uncertainty'],
+  'purchase.rebuild':['purchase_id','sequence','package_file','package_sha256','operation_id','reason','acknowledge_uncertainty','unsubmitted_only'],
   'purchase.status':['purchase_id'],'purchase.pause':['purchase_id'],'purchase.cancel':['purchase_id'],'purchase.list':['offset','limit'],
   'purchase.handoff':['purchase_id','sequence','operator','reason','host_facts'],
   'purchase.export_source':['purchase_id','usage','host_facts'],
@@ -68,7 +68,9 @@ export function validateRequest(value){
   if(value.action==='receipt.synced'&&(!/^[a-f0-9]{64}$/.test(value.manifest_sha256||'')||!value.receipt||Object.keys(value.receipt).some(k=>!['number','revision','stage','version','changed'].includes(k))))fail('REQUEST_SCHEMA','正式实收回执或快照哈希无效');
   if(['purchase.reserve','purchase.rebuild'].includes(value.action)&&(typeof value.package_file!=='string'||!value.package_file||value.package_file.length>2048||!(/^[a-f0-9]{64}$/).test(value.package_sha256||'')))fail('REQUEST_SCHEMA','采购任务文件及哈希无效');
   if(value.action==='purchase.rebuild'&&(!Number.isSafeInteger(value.sequence)||value.sequence<1||!/^[a-f0-9]{32}$/.test(value.operation_id||'')||
-    typeof value.reason!=='string'||!value.reason.trim()||value.reason.length>200||value.acknowledge_uncertainty!==true))fail('REQUEST_SCHEMA','请明确确认旧结果可能未核清并提供有效重建范围');
+    typeof value.reason!=='string'||!value.reason.trim()||value.reason.length>200||
+    !(value.unsubmitted_only===true&&value.acknowledge_uncertainty===undefined||
+      value.acknowledge_uncertainty===true&&value.unsubmitted_only===undefined)))fail('REQUEST_SCHEMA','请明确未上传预览或人工重建范围');
   if(value.action==='setup.start'){
     const text=v=>typeof v==='string'&&v.trim().length>0&&v.length<=1024;
     const candidate=value.candidate;

@@ -17,7 +17,8 @@ def payment_heads(receipt):
     # token 0. preflight_payment rechecks it, including delete / restore.
     return [{'visibility_token': 0, **item['payment_head'],
              'preview_payment': {'version': item['version'], 'digest': item['payment_digest']}}
-            for item in receipt or () if item['stage'] == 'payment' and 'payment_head' in item]
+            for item in receipt or () if item['stage'] == 'payment' and 'payment_head' in item
+            and not item.get('hold_purchase') and item.get('changed',True)]
 
 
 def _scope(head):
@@ -67,6 +68,8 @@ def _batches(db, numbers, cancel):
         purchase_id = (item.get('package') or {}).get('id') or (item.get('result') or {}).get('purchase_id')
         matches.setdefault(_scope(head), []).append({
             'head': head, 'batch': batch, 'task_kind': kind, 'purchase_id': purchase_id,
+            'job_state':state, 'item_state':item['state'], 'daily_preview':bool(daily),
+            'error_code':(item.get('error') or {}).get('code'),
             'ready_payment': (item.get('expected_payment') if daily and kind=='prepare'
                               and state in ('READY','COMPLETED_WITH_ERRORS') and item['state']=='PREPARED'
                               and purchase_id and (item.get('package') or {}).get('package_sha256')
@@ -89,6 +92,8 @@ def _reservations(db, numbers, cancel):
         SELECT id,state,platform_order,json_extract(payload,'$.intent.basis'),
                json_type(payload,'$.uploadAttempted')='false'
                  AND json_extract(payload,'$.taskId') IS NULL
+                 AND json_extract(payload,'$.receipt') IS NULL
+                 AND COALESCE(json_array_length(payload,'$.additionalTaskIds'),0)=0
                  AND json_extract(payload,'$.binding') IS NULL
           FROM purchase_creates
          WHERE json_extract(payload,'$.intent.basis.number') IN (SELECT value FROM json_each(?))
@@ -155,11 +160,16 @@ def existing_tasks(path, folder, heads, *, db=None, cancel=None):
                                  ('revision','digest','execution_epoch','visibility_token')))
         result[_warehouse(head)] = {
             'ready_for_authorization': ready,
+            'unsubmitted_preview': bool(record and record['reserved_only'] and not order_id
+                                        and len(tasks)==1 and task['task_kind']=='prepare'
+                                        and task['item_state']=='PREPARED'
+                                        and task['job_state'] in ('READY','COMPLETED_WITH_ERRORS')),
             'state': 'linked' if order_id else 'original',
             'message': ('已关联采购单 '+str(order_id) if order_id else
                         '已有原采购批次，继续原任务。' if task else '已有原采购记录，继续核对。'),
             'order_id': order_id,
             'batch': task['batch'] if task else None,
+            **({k:task.get(k) for k in ('job_state','item_state','daily_preview','error_code')} if task else {}),
             'purchase_id': (record or task)['purchase_id'],
             'task_kind': task['task_kind'] if task else None,
             'purchase_state': record['state'] if record else None,

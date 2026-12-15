@@ -24,6 +24,9 @@ def provided_rows(payment):
 
 def payment_row_status(payment, cancel=None):
     """Status of the saved actual payment rows, independent of demand comparisons."""
+    audit = payment.get('payment_projection') or {}
+    if audit.get('held'):
+        return 'PAYMENT_PENDING', audit['reason']
     positive = False
     seen = set()
     for row in provided_rows(payment):

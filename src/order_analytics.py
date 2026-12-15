@@ -6,6 +6,7 @@ Quantity/price arithmetic uses Decimal; JSON/Excel conversion is presentation on
 from collections import OrderedDict
 from contextlib import closing
 from datetime import date, datetime, timezone, timedelta
+from payment_facts import effective_rows
 from decimal import Decimal
 from pathlib import Path
 import hashlib
@@ -263,12 +264,15 @@ def build_facts(order, head, view, evidence, cancel=None, *, spec=None, mode='fu
     raw=[r for r in result['rows'] if ao.warehouse(r)==head['warehouse']]
     bysku={r['E']:r for r in raw}
     if len(bysku)!=len(raw): raise ValueError('签发快照商品编码重复，不能合计')
-    maps={s:{r['sku']:r for r in d['payload']['rows']} if d else {} for s,d in view['documents'].items()}
+    maps={s:{r['sku']:r for r in effective_rows(d)} if d else {} for s,d in view['documents'].items()}
     payment=view['documents']['payment']
     paid_rows=maps['payment']
+    finance=(payment or {}).get('payload',{}).get('finance_document') or {}
     ordered=view['documents'].get(lifecycle.JST_ORDER) if view['health'].get(lifecycle.JST_ORDER) else None
     if ordered:
         maps['payment']=maps[lifecycle.JST_ORDER]
+    elif finance:
+        maps['payment']={}
     legacy=view.get('legacy_return')
     if not view['documents']['return'] and legacy:
         maps['return']={sku:{'base_quantity':q} for sku,q in legacy['values'].items()}
@@ -277,10 +281,16 @@ def build_facts(order, head, view, evidence, cancel=None, *, spec=None, mode='fu
         for sku in maps.get(s,{}):
             if sku not in seen:
                 skus.append(sku);seen.add(sku)
+    for sku in paid_rows:
+        if sku not in seen:
+            skus.append(sku)
     states={'model':('当时自动建议',True),'signed':('已签发',True),
             **{s:comparison.stage_state(view,s) for s in lifecycle.STAGES}}
     if ordered:
-        states['payment']=('聚水潭已客审',True)
+        states['payment']=('聚水潭已回读',True)
+    elif finance:
+        states['payment']=('聚水潭原单未留存',False)
+    differences={d['sku']:'、'.join(d['reasons']) for d in finance.get('differences',())}
     spec=spec or {}
     terms=spec.get('search','').casefold().split()
     if mode=='analysis_detail':
@@ -289,7 +299,7 @@ def build_facts(order, head, view, evidence, cancel=None, *, spec=None, mode='fu
     rows=[]
     for sku in skus:
         checkpoint(cancel);r=bysku.get(sku)
-        name=r.get('D') if r else next((maps[s][sku].get('name','') for s in lifecycle.ALL_STAGES if sku in maps.get(s,{})),'')
+        name=r.get('D') if r else next((maps[s][sku].get('name','') for s in lifecycle.ALL_STAGES if sku in maps.get(s,{})),paid_rows.get(sku,{}).get('name',''))
         category=r.get('U') if r else None
         if spec.get('category') and category!=spec['category']:continue
         if terms and not all(t in (result['store_name']+' '+head['number']+' '+sku+' '+str(name)).casefold() for t in terms):continue
@@ -301,7 +311,7 @@ def build_facts(order, head, view, evidence, cancel=None, *, spec=None, mode='fu
             continue
         quantities={'model':num(r.get('AS')) if r else None,'signed':num(sem.order_quantity(r)) if r else Decimal(0)}
         for s in lifecycle.STAGES:
-            doc=(ordered or payment) if s=='payment' else view['documents'][s]
+            doc=(ordered or (None if finance else payment)) if s=='payment' else view['documents'][s]
             if sku in maps[s]: quantities[s]=num(maps[s][sku].get('base_quantity'))
             elif doc and doc['payload'].get('schema')==lifecycle.SCHEMA: quantities[s]=Decimal(0)
             else: quantities[s]=None
@@ -324,9 +334,17 @@ def build_facts(order, head, view, evidence, cancel=None, *, spec=None, mode='fu
                 if row['valid'][stage]:
                     gain=min(contribution(r),contribution(r,quantities[stage]))
                     row['policy_note']+=' · '+NAMES[stage]+('政策增量 '+str(gain) if gain else '无政策增量')
-        if ordered:
-            row['payment_valid']=bool(view['health']['payment'] and (
+        if ordered or finance:
+            row['payment_valid']=bool(payment and view['health']['payment'] and (
                 paid_rows.get(sku,{}).get('base_quantity') is not None or payment['payload'].get('schema')==lifecycle.SCHEMA))
+        if mode not in ('overview','business_daily') and (ordered or payment or view['documents']['receipt'] or view['documents'].get(lifecycle.JST_ORDER)):
+            if row.get('payment_valid',bool(view['health']['payment'])):
+                row['paid_quantity']=num(paid_rows.get(sku,{}).get('base_quantity','0'))
+                if row['paid_quantity']==0 and finance and row['payment_amount'] is None:
+                    row.update(payment_amount=Decimal(0),payment_currency='CNY')
+            row['paid_difference']=differences.get(sku,'')
+            row['actual_order_amount']=num(maps['payment'].get(sku,{}).get('amount')) if ordered else None
+            row['archive_receipt_amount']=num(maps['receipt'].get(sku,{}).get('amount')) if row['valid']['receipt'] else None
         if mode=='business_daily':
             row['order_values']={}
             for stage in ('return','payment'):
@@ -587,11 +605,24 @@ def collect(path, spec, progress=lambda _:None, cancel=None, *, _coverage=True, 
             order=view=allocation=payment=row=saved_rows=saved_row=None
         if set(spec['stores'])-seen_stores:raise ValueError('所选门店在日期和仓范围内没有有效签发：'+'、'.join(sorted(set(spec['stores'])-seen_stores)))
         if set(spec['orders'])-seen_orders:raise ValueError('所选订单不存在、已删除或不在查询范围，请重新查询')
-        identifier_token=attach(path,db,heads,identifiers,cancel)
+        purchase_lines={} if not spec.get('as_of') and _mode in ('full','analysis_detail','detail') else None
+        identifier_token=attach(path,db,heads,identifiers,cancel,details=purchase_lines)
+        if purchase_lines:
+            from purchase_facts import index
+            purchases=index(identifiers,purchase_lines)
+            for entry in identifiers:
+                if entry['order'] in purchases:
+                    entry['purchase_items']=purchases[entry['order']]
     checkpoint(cancel)
     from analytics_snapshot import snapshot_digest
     snapshot_id=snapshot_digest(VERSION,spec,tokens,rows,payments,identifiers,cancel)
     if verifying:return {'snapshot_id':snapshot_id}
+    # The hashed per-order index also covers the streamed validation path.
+    if purchase_lines:
+        for row in rows:
+            item=purchases.get(row['order'],{}).get(row['sku'])
+            if item:
+                row['actual_purchase']=item
     report={'schema':VERSION,'query':spec,'as_of':spec.get('as_of') or datetime.now(timezone(timedelta(hours=8))).isoformat(timespec='seconds'),
             'snapshot_id':snapshot_id,'data_stamp':stamp,'identifier_token':identifier_token,
             'heads':heads,'rows':rows,'payments':payments,'identifiers':identifiers}

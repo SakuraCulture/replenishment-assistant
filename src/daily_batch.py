@@ -101,6 +101,14 @@ def project_purchase_progress(path,records,cancel):
             # verified preview needs a decision, not exception recovery.
             head['purchase_preview_ready'] = True
             reason='实付已保存，请核对采购预览后授权。'
+        elif task and task.get('daily_preview') and task.get('task_kind')=='prepare':
+            head['preview_batch']=task.get('batch')
+            working=(task.get('job_state') in ('RUNNING','YIELDED','QUEUED')
+                     and task.get('item_state') in ('RUNNING','PENDING','PREPARED'))
+            head['automatic_handoff']=working
+            head['preview_needs_review']=not working
+            reason=('实际付款已保存，正在原批次准备采购预览，无需再次确认付款。' if working else
+                    '实际付款已保存，采购预览准备未完成，无需重新确认付款。请继续原批次的未完成项。')
         elif task:
             reason=task['message']
         else:
@@ -182,6 +190,10 @@ def project_headers(path, base, cancel, *, track_platform, financials=False):
                     r['note']='原任务回执冲突，暂停本仓新提交，按原线上号核对。'+r.get('note','')
     if track_platform:
         project_purchase_progress(path,records,cancel)
+        from payment_facts import attach
+        with closing(wr.read_connection(path)) as db:
+            db.execute('BEGIN')
+            attach(db,records,cancel)
     return records
 
 
