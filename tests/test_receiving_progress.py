@@ -120,11 +120,37 @@ class Observations(unittest.TestCase):
         self.assertEqual([h['receipt_progress']['received'] for h in heads],['20','120'])
         self.assertEqual(rp.summary(heads)['rate'],'7')
 
-    def test_grouped_partial_same_sku_never_distributed_by_ratio(self):
+    def group(self):
         keys=[dict(oid=f'o{n}',gid=f'g{n}',online=f'on{n}',payment=3,internal=f'i{n}') for n in (1,2)]
         grouped=[dict(**self.lines[0],unit_price='5',sources=[dict(**k,quantity='300',sku='100') for k in keys]),
                  dict(**self.lines[1],unit_price='5',sources=[dict(**keys[0],quantity='400',sku='200')])]
-        frozen=dict(id='f',inputs=keys,rows=grouped)
+        return dict(id='f',inputs=keys,rows=grouped)
+
+    def test_split_must_not_revive_conflicting_totals_or_reopen_closed_po(self):
+        for metric,field in [('receivedQuantity','received'),('receivedAmount','amount')]:
+            with self.subTest(metric=metric):
+                observation=self.observe(600,200)
+                observation['main'][metric]='1'
+                pieces=split(self.project(observation),self.group())
+                for p in pieces.values():
+                    self.assertTrue(p['review'])
+                    self.assertIsNone(p[field])
+                    if field=='received':
+                        self.assertIsNone(p['percent'])
+                        self.assertIsNone(p['remaining'])
+        for changes in (dict(eligible=False),dict(files=[])):
+            with self.subTest(changes=changes):
+                observation={**self.observe(600,200,True),**changes}
+                for p in split(self.project(observation),self.group()).values():
+                    self.assertFalse(p['partial'])
+                    self.assertFalse(p['full'])
+                    self.assertIsNone(p['shortage'])
+                    self.assertIsNone(p['remaining'])
+                    self.assertIn('待核',p['status'])
+
+    def test_grouped_partial_same_sku_never_distributed_by_ratio(self):
+        frozen=self.group()
+        grouped=frozen['rows']
         pieces=split(self.project(self.observe(400,200)),frozen)
         self.assertEqual([p['quantity'] for p in pieces.values()],['700','300'])
         self.assertTrue(all(v['received'] is None and v['review'] for v in pieces.values()))

@@ -175,7 +175,17 @@ class JstUI(unittest.TestCase):
         with patch.object(GenerationDialog,'load_catalogs'):
             d=GenerationDialog(self.win,self.win,[]);self.app.processEvents()
             d.worker=SimpleNamespace(cancel=threading.Event());d.boundary(True);d.reject()
-            self.assertTrue(d.close_pending);self.assertFalse(d.worker.cancel.is_set())
+            self.assertFalse(d.close_pending)
+            self.assertIn('保持窗口打开',d.status.text())
+            self.assertFalse(d.worker.cancel.is_set())
+            d.boundary(False)
+            self.assertFalse(d.worker.cancel.is_set())
+            # A user closing this view must not silently cancel the work.
+            # Only an actual application shutdown stops at a safe boundary.
+            with patch.object(self.win,'closing',True):
+                d.boundary(True)
+                d.reject()
+                self.assertTrue(d.close_pending);self.assertFalse(d.worker.cancel.is_set())
             d.boundary(False);self.assertTrue(d.worker.cancel.is_set())
             d.worker=None;d.reject();d.deleteLater();self.app.processEvents()
 

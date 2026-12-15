@@ -324,6 +324,9 @@ class Walk:
                       signed=[(k,x is identity_for(w.results,k),list(y),z) for k,(x,y,z) in w.production.signed.items()])
         self.stage='模拟门店填单'
         self.result['store_started'] = stamp()
+        if self.scenario=='combined':
+            from combined_policy_smoke import fill
+            return fill(self,files)
         if self.scenario=='large-return':
             from daily_safety_smoke import fill_from_trial
             return fill_from_trial(self, files)
@@ -427,6 +430,9 @@ class Walk:
         if self.scenario.startswith('alloc-') or self.scenario in ('allocate-kill','load-kill','publish-kill'):
             from allocation_recovery_smoke import preview
             return preview(self,d)
+        if self.scenario=='combined':
+            from combined_policy_smoke import preview
+            return preview(self,d)
         if self.scenario.startswith('stock-'):
             from allocation_stock_smoke import preview
             return preview(self,d)
@@ -478,8 +484,12 @@ class Walk:
         inspect_review(self,d,count,total)
         if self.scenario=='parallel' and self.ax.delayed.is_set():
             self.mark('前批仍在核对，后批已进入实付审核',not self.ax.proceed.is_set() and bool(self.manager.worker))
-            d.search.setFocus()
-            QTest.keyClicks(d.search,'QA87')
+            if count>10:
+                from concurrent_batches_smoke import exercise
+                exercise(self,d,count)
+            else:
+                d.search.setFocus()
+                QTest.keyClicks(d.search,'QA87')
             self.pump(80)
             self.shot(d,'前批等待平台后批编辑')
             self.ax.proceed.set()
@@ -675,8 +685,16 @@ class Walk:
             from allocation_stock_smoke import prepare
             prepare(self,stack)
             return self.feedback(self.n)
+        if self.scenario=='combined':
+            self.jst.stock=self.sample['stock']
+            self.jst.carton=4
+            return self.feedback(self.n)
+        if self.scenario=='separate-holds':
+            from concurrent_batches_smoke import retained
+            return retained(self)
         if self.scenario=='parallel':
-            first, second = list(self.store_files.values())
+            first,*rest = list(self.store_files.values())
+            second=[path for files in rest for path in files]
             self.selection = first
             self.feedback(len(first))
             self.next_action('聚水潭下单','核对并下单',100)
@@ -717,6 +735,9 @@ class Walk:
                 first=self.n-2 if self.scenario=='finance-split' else 3
             if self.scenario=='preview-fault':
                 self.prefix = '异常'
+                from progress_smoke import after_notification
+                self.wait(lambda:'原批重试预览' in self.bridge.next_scope.text(),'等待平台预览本轮恢复耗尽',40)
+                after_notification(self)
                 self.next_action('翱象采购','原批重试预览',40)
                 self.mark('仅重试采购预览，原实付完整',self.stage_count('payment')==self.n)
                 self.prefix = ''
@@ -792,4 +813,7 @@ def start_smoke(app, win, args):
     root, phase = Path(args[0]).resolve(), args[1]
     walk = win._daily_qa = Walk(app,win,root,phase)
     walk.begin()
+    if walk.scenario=='visual-desk':
+        from daily_visual_observer import install
+        return install(walk)
     QTimer.singleShot(10,walk.run)

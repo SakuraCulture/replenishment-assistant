@@ -54,7 +54,7 @@ def paid_retry(item):
 def guide(item,now):
     p=item.pulse
     if paid_retry(item):
-        return PAID_DELAY
+        return f'{item.scope} · 可切页，点「仅重试预览」继续原批'
     if item.state in ACTIVE:
         if p.mode=='stop':
             return '正在安全停止，已保存或已发送的动作保留'
@@ -312,6 +312,8 @@ class WorkStrip(QWidget):
         if self.width()<1100 and how==AWAY:
             how='可切页或收起，保持软件运行'
         clock=p.timing(now,alive=is_running(item))
+        if paid_retry(item):
+            clock=clock.replace('已用','上次用时',1)
         self.timing.display('　'.join(filter(None,(how,clock))))
         enabled=ready_to_return(item)
         self.original.setText(endpoint(item))

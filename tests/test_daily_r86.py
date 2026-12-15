@@ -143,11 +143,12 @@ class Receipts(unittest.TestCase):
         old=dict(number='PO-OLD',purchase_id='old',status='已作废',state='SUPERSEDED',receipt_state='VOIDED',
                  payment_version=1,payment_digest='P')
         new=dict(old,number='PO-NEW',purchase_id='new',status='待提交',state='BOUND',receipt_state='IDLE')
-        row=dict(number='BH',name='测试',day='2026-12-13',store='T',warehouse='河北仓',health={},
+        row=dict(oid='O',number='BH',name='测试',day='2026-12-13',store='T',warehouse='河北仓',health={},
                  platform_tracking=dict(payment_basis=(1,'P'),jst_numbers=[],receipt_saved=False))
         with patch.object(tracking,'registrations',return_value={}), patch.object(
                 tracking,'read_purchases',return_value=({'BH':[old,new]},False)):
-            tracking.attach(None,None,[row])
+            with closing(sqlite3.connect(':memory:')) as db:
+                tracking.attach(None,db,[row])
         t=row['platform_tracking']
         self.assertEqual(t['ax_numbers'],['PO-NEW'])
         self.assertEqual(t['receipt_binding'],dict(purchase_id='new',orderId='PO-NEW'))
@@ -186,12 +187,16 @@ class Receipts(unittest.TestCase):
     def test_no_automatic_selection_for_two_current_pos(self):
         p=dict(number='PO-A',purchase_id='a',status='待提交',state='BOUND',receipt_state='IDLE',
                payment_version=1,payment_digest='P')
-        row=dict(number='BH',health={},platform_tracking=dict(payment_basis=(1,'P'),jst_numbers=[],receipt_saved=False))
+        row=dict(oid='O',number='BH',warehouse='河北仓',health={},
+                 platform_tracking=dict(payment_basis=(1,'P'),jst_numbers=[],receipt_saved=False))
         with patch.object(tracking,'registrations',return_value={}), patch.object(
                 tracking,'read_purchases',return_value=({'BH':[p,dict(p,number='PO-B',purchase_id='b')]},False)):
-            tracking.attach(None,None,[row])
+            with closing(sqlite3.connect(':memory:')) as db:
+                tracking.attach(None,db,[row])
         self.assertIsNone(row['platform_tracking']['receipt_binding'])
         self.assertFalse(row['platform_tracking']['linked_purchase'])
+        self.assertTrue(row['receipt_progress']['review'])
+        self.assertIsNone(row['receipt_progress']['received'])
 
     def test_old_payment_requires_review_before_receipt_even_with_current_po(self):
         row=dict(warehouse='山东仓',health={'payment':True},present={'payment':True},next='receipt',

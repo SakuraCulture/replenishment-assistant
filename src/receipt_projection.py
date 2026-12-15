@@ -159,6 +159,10 @@ def split(progress, frozen):
         if value['unit'] and value['unit']!=line['unit']:
             raise ValueError('采购计量单位不同')
         received,amount=number(value.get('received')),number(value.get('amount'))
+        if progress.get('quantity_conflict'):
+            received=None
+        if progress.get('amount_conflict'):
+            amount=None
         for oid,q in refs.items():
             r,m,reason=received,amount,value['reason']
             if len(refs)>1:
@@ -173,6 +177,8 @@ def split(progress, frozen):
                     r=m=None
                 if r is None or m is None:
                     reason='合并采购同款分属多张仓单，实收份额待核'
+            if progress.get('quantity_conflict') or progress.get('amount_conflict'):
+                reason=progress['reason'] or '原采购主单与明细待核'
             items[oid].append({**value,'quantity':rp.text(q),'received':rp.text(r),'amount':rp.text(m),
                                'difference':rp.text(r-q) if r is not None else None,'reason':reason})
     result={}
@@ -184,18 +190,19 @@ def split(progress, frozen):
         over=sum((max(v,rp.ZERO) for v in gaps),rp.ZERO) if rq is not None else None
         left=sum((max(-v,rp.ZERO) for v in gaps),rp.ZERO) if rq is not None else None
         final=bool(progress['final'] and left is not None and amount is not None)
-        partial=bool(not final and rq and progress.get('observed_at'))
+        closed=progress['final'] or progress.get('platform_complete')
+        partial=bool(not closed and rq and progress.get('observed_at'))
         short=bool(final and left)
         status=('已完成·有少收' if short else '已完成·有多收' if final and over else
-                '已全部入库' if final else '部分入库·未最终结算' if partial else
+                '已全部入库' if final else '已完成·依据待核' if closed else '部分入库·未最终结算' if partial else
                 '尚未收货' if rq==0 else '分摊待核' if progress.get('observed_at') else '尚未同步')
         part={**progress,'lines':rows,'quantity':rp.text(qty),'received':rp.text(rq),'amount':rp.text(amount),
               'pending':sum(v['received'] is None for v in rows),'amount_pending':sum(v['amount'] is None for v in rows),
               'known_received':None,'known_amount':None,'status':status,'short':short,'over':rp.text(over),
-              'remaining':rp.text(rp.ZERO if final else left if not progress['final'] else None),
+              'remaining':rp.text(rp.ZERO if final else left if not closed else None),
               'percent':rp.text(rq*100/qty) if qty and rq is not None else None,
               'full':bool(final and not left and not over),'shortage':rp.text(left) if final else None,
-              'extra':bool(over),'final':final,'missing':rq==0 and not progress['final'],'partial':partial,
+              'extra':bool(over),'final':final,'missing':rq==0 and not closed,'partial':partial,
               'source':'合并采购 · 本仓单份额','token':_token((progress.get('token'),oid,frozen['id']))}
         if progress.get('observed_at') and (rq is None or amount is None):
             rp.warning(part,'合并采购逐款归属待核，未按比例估算')

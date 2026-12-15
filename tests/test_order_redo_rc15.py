@@ -131,6 +131,26 @@ class Regressions(TestCase):
     reopen = fixtures.FollowUp.reopen
     fail_lookup = fixtures.FollowUp.fail_lookup
 
+    def test_legacy_company_only_change_does_not_hide_verified_cancellation(self):
+        seed=os.environ.get('REPLENISHMENT_RC13_CANCEL_FIXTURES')
+        if not seed:
+            self.skipTest('Uses the versioned rc13 upgrade fixtures created by seed_rc13.py')
+        for wh in WAREHOUSES:
+            with self.subTest(warehouse=wh):
+                root=Path(self.enterContext(tempfile.TemporaryDirectory()))
+                case,data=old_copy(root,seed,wh)
+                head,online=case.heads[wh],data['online'][wh]
+                original=lifecycle.history(case.path,head,'payment')
+                with self.fail_lookup(case,'company_changed',online):
+                    receipt=case.recover(online)
+                self.assertEqual(receipt['stage'],'CANCELLED')
+                self.reopen(case)
+                self.assertEqual(lifecycle.history(case.path,head,'payment'),original)
+                self.assertEqual(case.remaining(data['gids'][wh]),STOCK[wh]-QUANTITY[wh])
+                with self.assertRaisesRegex(ValueError,'付款待重新核对'):
+                    preflight_payment(case.path,head)
+                self.assertFalse(case.ax.uploads)
+
     def test_upgrade_recovers_cancellation_overwritten_in_rc13(self):
         seed = os.environ.get('REPLENISHMENT_RC13_CANCEL_FIXTURES')
         if not seed:

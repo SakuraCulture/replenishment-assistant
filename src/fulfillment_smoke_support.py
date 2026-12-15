@@ -28,6 +28,10 @@ def instrument(walk):
                         reply=function(action,*args,**kwargs)
                 else:
                     reply=function(action,*args,**kwargs)
+                if action=='purchase.submit' and walk.scenario in ('ux-short','ux-long','visual-desk'):
+                    count=walk.ax.state['uploads'].count(key)
+                    walk.ax.state['records'][key]['confirmedImportRequests']=reply['confirmedImportRequests']=count
+                    walk.ax.persist(walk.ax.state['records'][key])
                 if action=='purchase.submit' and walk.scenario=='export-cut':
                     number=walk.ax.state['uploads'].index(key)+1
                     task=f'GEI@SAAS-CHAIN-PLAN-QZC-SUPPLY-PURCHASE-ORDER-MULTI-UNIT-IMPORT-V2@261215120000@{number}'
@@ -36,6 +40,11 @@ def instrument(walk):
                     walk.ax.persist(record)
                 if action in ('order.lookup','order.payment_detail') and reply.get('found'):
                     reply=original_response(walk,action,reply)
+                if service=='jst' and walk.scenario=='visual-desk' and action=='order.import':
+                    with walk.observer.finance:
+                        if len(walk.jst.orders)==walk.n and not getattr(walk,'invoiced',None):
+                            walk.jst.ship()
+                            invoice(walk,walk.n)
                 if service=='jst' and walk.scenario in ('order-restart','order-late'):
                     from daily_order_checks_smoke import after_transport
                     reply=after_transport(walk,action,key,reply)
@@ -45,7 +54,7 @@ def instrument(walk):
                     configure(walk,key)
                     reply['binding']['method']='known_import_task_and_exact_native_rows'
                     walk.ax.persist(walk.ax.state['records'][key])
-                if service=='ax' and walk.scenario in ('ux-long','ux-short','ux-stable','ux-drift'):
+                if service=='ax' and walk.scenario in ('ux-long','ux-short','ux-stable','ux-drift','visual-desk'):
                     from progress_smoke import simulated_wait
                     reply=simulated_wait(walk,action,key,reply,row)
                 if isinstance(reply,dict):

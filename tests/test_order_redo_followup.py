@@ -105,9 +105,12 @@ class FollowUp(TestCase):
             if operation == 'lookup' and task['online'] == original:
                 if failure == 'missing':
                     return {'found': False}
-                if failure == 'identity':
+                if failure in ('identity','company_changed'):
                     result = action(operation, task, **kwargs)
-                    return {**result, 'binding': {**result['binding'], 'coid': 'other-account'}}
+                    # The post-import identity fence is the warehouse/shop/online id.
+                    # A changed enterprise field alone is no longer that failure.
+                    changed={'shop_id':'other-shop'} if failure=='identity' else {'coid':'other-account'}
+                    return {**result, 'binding': {**result['binding'], **changed}}
                 raise automatic.Check('合成平台查询超时')
             return action(operation, task, **kwargs)
         return patch.object(case.jst, 'action', side_effect=controlled)
@@ -205,14 +208,20 @@ class FollowUp(TestCase):
             component.accounts = [{'warehouse':head['warehouse'], 'expectedCompany':b['company'],
                                    'expectedCoid':b['coid'], 'expectedUid':b['uid'],
                                    'bindingVersion':b['version'], 'mappingVerified':True, 'enabled':True}]
-        def refresh(path, lease, wh, binding, progress, cancel):
+        def refresh(owner, path, wh, progress, cancel, trace, *, purpose, check):
+            self.assertEqual((path,wh,purpose),(case.path,head['warehouse'],'allocation_baseline'))
+            self.assertTrue(trace)
+            self.assertTrue(check(component.accounts[0]))
             value = case.stock(wh, STOCK[wh])
-            return {'revision':value['revision'], 'source_sha256':value['source_sha256']}
+            return {'revision':value['revision'], 'source_sha256':value['source_sha256'],
+                    'verified_account':component.accounts[0]}
         case.jst.disconnected = disconnect
         try:
-            with patch.object(automatic, 'Browser', return_value=case.jst), patch.object(jst_one_click, '_refresh', side_effect=refresh) as sync:
+            with patch.object(case.jst, 'lease', component, create=True), patch.object(
+                    automatic, 'Browser', return_value=case.jst), patch(
+                    'allocation_stock_retry.refreshed_receipt', side_effect=refresh) as sync:
                 result, = jst_one_click.execute(case.path, [entry], component)
-            self.assertEqual(sync.call_count, int(entry['mode']=='allocate'))
+            self.assertEqual(sync.call_count, int(entry['mode']=='allocate'),result)
             return result, entry['mode']
         finally:
             case.jst.disconnected = False

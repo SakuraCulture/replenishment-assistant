@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QDialog, QLineEdit, QMessageBox
+from PySide6.QtWidgets import QDialog, QLineEdit, QMessageBox, QComboBox, QToolButton
 
 import aoxiang_directory
 from aoxiang_purchase_ui import PurchaseDialog
@@ -245,11 +245,44 @@ class Cases(Exercise):
         self.enter_stage('receipt',check_receipt)
         self.steps.append('确认关联后可直接进入原采购的待收货列表')
 
+    def corrected_cancelled(self,page):
+        # The fixture changes an already reviewed, cancelled JST payment from
+        # v2 to v3. The v2 decision must not release a different version.
+        self.choose(page,[self.wh])
+        row,=page.records
+        assert row.get('cancelled_payment_hold') and row['platform_tracking']['linked_purchase']
+        control=page.layout_bridge.primary[1]
+        assert control.text()=='原单取消付款重核' and control.isEnabled() and control.isVisible()
+        def review(dialog):
+            choice,=dialog.findChildren(QComboBox)
+            reviewer,basis=dialog.findChildren(QLineEdit)
+            choice.setCurrentIndex(choice.findData('correct'))
+            reviewer.setText('隔离验收核对人')
+            basis.setText('核对本轮更正付款 13.25 与原采购 12.25，保留原采购')
+            self.shot(dialog,'更正后须按新付款版本重核')
+            button(dialog,'保存本轮人工核对').click()
+        self.dialog(control.click,'原单取消付款重核',review)
+        from jst_cancellation import review_context
+        with closing(wr.read_connection(self.path)) as db:
+            decision=review_context(db,self.head)['review']
+            assert (decision['payment_version'],decision['payment_digest'],decision['decision'])==(
+                3,self.data['payment_digest'],'correct')
+            assert not lifecycle.current(db,self.head,'receipt')
+        self.steps.append('新付款版本重新核实，旧授权未复用，原采购保留')
+
     def native(self,page):
         self.choose(page,[self.wh])
-        control=page.layout_bridge.primary[1]
-        assert control.isEnabled() and control.isVisible()
-        control.click()
+        control,=(b for b in page.findChildren(QToolButton) if b.text()=='环节工具' and b.isVisible())
+        menu=control.menu()
+        menu.popup(control.mapToGlobal(control.rect().bottomLeft()))
+        try:
+            self.wait(menu.isVisible,'打开付款环节工具')
+            item,=(a for a in menu.actions() if a.text()=='核对聚水潭付款资料')
+            assert item.isEnabled() and item.isVisible()
+            self.shot(menu,'付款环节工具')
+            item.trigger()
+        finally:
+            menu.close()
         def completed():
             return [row for row in self.win.production_tasks.items if '核对聚水潭原单付款资料' in row.title
                     and row.state in ('COMPLETE','PARTIAL','REVIEW','FAILED')]
@@ -318,6 +351,8 @@ def start_smoke(app,win,args):
                 if phase in ('binding','native'):
                     case.enter_stage('payment',getattr(case,phase))
                 else:
+                    if phase=='amount':
+                        case.enter_stage('payment',case.corrected_cancelled)
                     case.enter_stage('receipt',case.manual if phase=='manual' else case.receipt)
             assert not errors,errors
             assert all(a not in ('purchase.start','purchase.upload','purchase.reserve') for a,_ in case.ax.calls)

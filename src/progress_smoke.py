@@ -132,13 +132,38 @@ def simulated_wait(w,action,key,reply,row):
             sleep(.28)
         n=len([1 for a,k in w.ax.calls if a=='purchase.start'])
         limit=w.n//2 if w.scenario=='ux-drift' else w.n
-        if n==limit and w.scenario!='ux-stable':
+        if n==limit and w.scenario!='ux-stable' and not w.ax.delayed.is_set():
+            w.test_wait_started=monotonic()
             w.pending_probe=key
             w.ax.delayed.set()
+    if w.scenario=='visual-desk' and w.ax.delayed.is_set() and monotonic()-w.test_wait_started>80:
+        w.ax.proceed.set()
     if w.ax.delayed.is_set() and key==w.pending_probe and not w.ax.proceed.is_set():
         row['withheld']=True
         return dict(reply,active=True,state='VERIFYING',binding=None,stage='正在等待平台核对原任务')
     return reply
+
+
+def after_notification(w):
+    """Wait beyond a transient toast, then re-enter the original scope."""
+    start=monotonic()
+    strip=w.win.work_strip
+    w.wait(lambda:strip.original.isVisible() and strip.original.text()=='仅重试预览','显示原位恢复',8)
+    identity=strip.target
+    w.press(w.win.navigation.buttons['home'])
+    w.wait(lambda:monotonic()-start>13,'观察短通知消失后的持久待办',17)
+    w.mark('离开超过十二秒仍能判断上一步及待办',
+           strip.isVisible() and strip.target==identity and strip.original.isEnabled() and
+           '实付已保存' in strip.title.text() and '采购预览待恢复' in strip.title.text() and
+           '可切页' in strip.timing.text() and '仅重试预览' in strip.timing.text() and
+           strip.original.text()=='仅重试预览' and
+           w.stage_count('payment')==w.n and not w.ax.state['uploads'],
+           elapsed=round(monotonic()-start,2),status=strip.title.text(),note=strip.timing.text(),
+           action=strip.original.text(),original=identity)
+    w.shot(w.win,'通知消失后仍显示实付及仅重试预览')
+    w.press(w.win.navigation.buttons['tracking'])
+    w.wait(lambda:w.bridge.next_scope.isVisible() and w.bridge.next_scope.isEnabled()
+           and '原批重试预览' in w.bridge.next_scope.text(),'回到原批原位重试',10)
 
 
 def long_wait(w):
@@ -175,6 +200,8 @@ def long_wait(w):
     w.press(w.win.navigation.buttons['home'])
     w.pump(500)
     w.shot(w.win,'首页跟踪同一笔')
+    if w.scenario=='ux-short':
+        keyboard(w,item)
     w.press(strip.original)
     d=w.wait(lambda:w.view(QueueDialog),'首页返回采购原任务',10)
     w.wait(lambda:d.current and d.id==item.id and d.bar.value()==w.n-1,'按原编号查看已关联量',8)
@@ -215,3 +242,60 @@ def long_wait(w):
     w.press(w.win.navigation.buttons['tracking'])
     w.wait(lambda:w.desk.guidance.isVisible(),'回到订单跟踪，仍能看到本批上下文',8)
     w.ax.proceed.set()
+
+
+def keyboard(w,item):
+    """A small client area on the real Windows monitor; retain physical DPI evidence."""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtTest import QTest
+    strip=w.win.work_strip
+    host=w.win
+    old=host.size()
+    dpr=host.devicePixelRatioF()
+    requested=(910,508) if dpr>1.4 else (1010,570)
+    host.showNormal()
+    host.resize(*requested)
+    host.activateWindow()
+    w.pump(800)
+    w.shot(host,'小窗口底栏完整显示')
+    box=strip.geometry()
+    items={}
+    for name,child in (('progress',strip.title),('timing',strip.timing),('todo',strip.todo),('original',strip.original),('more',strip.more)):
+        point=child.mapTo(host,QPoint(0,0))
+        items[name]=[point.x(),point.y(),child.width(),child.height(),child.text(),
+                     child.visibleRegion().boundingRect().getRect()]
+    w.result['viewport']=view=dict(requested=requested,actual=host.size().toTuple(),scale=dpr,
+            screen=host.screen().availableGeometry().getRect(),strip=box.getRect(),controls=items)
+    strip.more.setFocus()
+    QTest.keyClick(strip.more,Qt.Key.Key_Backtab,Qt.KeyboardModifier.ShiftModifier)
+    w.pump(140)
+    QTest.keyClick(host.focusWidget(),Qt.Key.Key_Backtab,Qt.KeyboardModifier.ShiftModifier)
+    w.pump(240)
+    assert strip.todo.hasFocus(),host.focusWidget()
+    QTest.keyClick(strip.todo,Qt.Key.Key_J,Qt.KeyboardModifier.AltModifier)
+    dlg=w.wait(lambda:strip.dialog and strip.dialog.isVisible() and strip.dialog,'Alt+J 进入本批进度',5)
+    dlg.activateWindow()
+    w.pump(460)
+    focus=[]
+    for _ in range(10):
+        control=dlg.focusWidget()
+        focus.append(type(control).__name__ if control else '无')
+        if control==dlg.hide_button:
+            break
+        QTest.keyClick(control or dlg,Qt.Key.Key_Tab)
+        w.pump(100)
+    text=dlg.body.toPlainText()
+    view.update(dialog=dlg.size().toTuple(),max_horizontal=dlg.body.horizontalScrollBar().maximum(),text=text,tab=focus)
+    w.shot(dlg,'快捷键进入原任务与收起')
+    w.mark('小窗口不用横向滚动，键盘可切到待办，Alt+J 查看进度及收起',
+           host.width()<=requested[0] and host.height()<=requested[1]
+           and all(x>=0 and y>=0 and x+b<=host.width() and y+h<=host.height() and area[2:]==(b,h)
+                  for x,y,b,h,_,area in items.values())
+           and dlg.width()<=requested[0] and dlg.height()<=requested[1] and not view['max_horizontal']
+           and dlg.combo.currentData()==item.id and dlg.hide_button.hasFocus()
+           and '11/12' in text and '已用' in text and '离开' in text,viewport=view)
+    QTest.keyClick(dlg.hide_button,Qt.Key.Key_Space)
+    w.wait(lambda:not dlg.isVisible(),'键盘收起，保持原作业',5)
+    host.resize(old)
+    host.activateWindow()
+    w.pump(420)

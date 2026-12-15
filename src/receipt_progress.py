@@ -232,7 +232,9 @@ def calculate(intent,binding,o,verified):
     for issue in issues:
         if issue.get('code')!='RECEIPT_NUMBER_UNKNOWN':
             notes.append(issue.get('message') or '原始资料待核')
-    if any(t.get('code') in ('RECEIPT_PURCHASE_CHANGED','RECEIPT_SKU_CONFLICT','RECEIPT_UNIT_UNKNOWN') for t in issues):
+    basis_issue=any(t.get('code') in ('RECEIPT_PURCHASE_CHANGED','RECEIPT_SKU_CONFLICT','RECEIPT_UNIT_UNKNOWN')
+                    for t in issues)
+    if basis_issue:
         rq=None
         subq=None
     if q is None or q<=0:
@@ -267,7 +269,13 @@ def calculate(intent,binding,o,verified):
            '部分入库·未最终结算' if partial else '尚未收货' if not_yet else '入库待核')
     if extra and short:
         title='已完成·有少收及多收'
+    # A split may expose known lines when other items lack values. It must
+    # never reconstruct a total explicitly rejected at the PO level or turn
+    # an already closed, unverified PO back into an in-progress delivery.
     result.update(status=title,source='平台主单及逐款明细',observed_at=o['observedAt'],
+        platform_complete=status=='已完成',
+        quantity_conflict=bool(bad_total or bad_receipt or unit_failure or mismatch or basis_issue),
+        amount_conflict=bool(bad_amount or mismatch),
         quantity=text(q),received=text(rq),amount=text(amount),pending=pending,amount_pending=missing_amount,
         known_received=text(subq) if pending and not (bad_receipt or mismatch) else None,
         known_amount=text(subtotal) if missing_amount and not (bad_amount or mismatch) else None,

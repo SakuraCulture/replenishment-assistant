@@ -81,7 +81,7 @@ class Component:
             sku, price = getattr(self, 'trial_product', {}).get(wh, (SKUS[wh],2))
             products = getattr(self, 'catalog_items', {}).get(wh) or {sku:price}
             for sku, price in products.items():
-                book.active.append([sku, '测试', float(price), 1, '启用', self.stock[wh], '', '合成商品'])
+                book.active.append([sku, '测试', float(price), getattr(self, 'carton', 1), '启用', self.stock[wh], '', '合成商品'])
             book.save(source)
             book.close()
             sha = catalog_sync_validation.digest(source)
