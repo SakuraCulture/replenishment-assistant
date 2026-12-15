@@ -6,7 +6,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import analytics_stage_totals as stages
 from PySide6.QtCore import Qt, QTimer, QSignalBlocker
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLineEdit,QComboBox,QTabWidget,
-    QProgressBar,QMessageBox,QInputDialog,QTableWidget,QTableWidgetItem,QAbstractItemView,QSpinBox)
+    QProgressBar,QMessageBox,QInputDialog,QTableWidget,QTableWidgetItem,QAbstractItemView,QSpinBox,QScrollArea)
 from ui_controls import button,label
 from business_ui import grid
 from ui_tasks import Worker
@@ -53,7 +53,18 @@ class AnalyticsWidget(QWidget):
         super().__init__(host);self.host=host;self.worker=None;self.basis_worker=None;self.stale=False;self.report=None;self.page=0;self.drill=None;self.selected=set();self.close_pending=False
         self.details=None
         self.views_path=Path(host.repository.folder)/'analytics_views.json'
-        v=QVBoxLayout(self);self.heading=heading=label('经营分析 · 六阶段汇总与漏斗趋势','section');heading.setToolTip('门店回传 → 运营签发 → 聚水潭分配 → 付款 → 收货；原五段比率定义保留。');v.addWidget(heading)
+        # A small workspace must scroll instead of forcing the fixed-height
+        # funnel, both filter bars and the result table onto the same pixels.
+        frame=QVBoxLayout(self)
+        frame.setContentsMargins(0,0,0,0)
+        self.surface=QScrollArea(self)
+        self.surface.setWidgetResizable(True)
+        self.surface.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.surface.setAccessibleName('经营分析条件、漏斗与报表')
+        body=QWidget()
+        self.surface.setWidget(body)
+        frame.addWidget(self.surface)
+        v=QVBoxLayout(body);self.heading=heading=label('经营分析 · 六阶段汇总与漏斗趋势','section');heading.setToolTip('门店回传 → 运营签发 → 聚水潭分配 → 付款 → 收货；原五段比率定义保留。');v.addWidget(heading)
         f=QHBoxLayout();self.start=QLineEdit(date.today().isoformat());self.end=QLineEdit(date.today().isoformat())
         for title,edit in [('业务日期',self.start),('至',self.end)]:f.addWidget(label(title));edit.setMaximumWidth(130);f.addWidget(edit)
         for days,text in ((1,'今天'),(7,'近7天'),(30,'近30天'),(90,'多轮复盘·近90天')):f.addWidget(button(text,lambda checked=False,n=days:self.set_dates(n)))
@@ -106,6 +117,7 @@ class AnalyticsWidget(QWidget):
         self.workflow=Dashboard(self);self.tabs.addTab(self.workflow,'全流程与漏斗率趋势')
         from joined_analytics_ui import Criteria
         self.criteria=Criteria(self,v)
+        self.tabs.setMinimumHeight(215)
         self.tabs.currentChanged.connect(self.change_tab);v.addWidget(self.tabs,1)
         self.navigation_row=row=QHBoxLayout();row.addWidget(button('← 返回全部',self.back));row.addWidget(button('◀ 上一页',lambda:self.turn(-1)));row.addWidget(button('下一页 ▶',lambda:self.turn(1)));self.page_note=label('');row.addWidget(self.page_note,1)
         row.addWidget(button('清空订单勾选',self.clear_selected));v.addLayout(row)
@@ -469,7 +481,29 @@ class AnalyticsWidget(QWidget):
 
     def change_tab(self,*_):self.page=0;self.render()
     def turn(self,step):self.page=max(0,self.page+step);self.render()
-    def back(self):self.drill=None;self.render_funnel();self.page=0;self.tabs.setCurrentIndex(0);self.render()
+    def back(self):
+        # Navigation must not turn a row position into a different store after
+        # a refresh. The order selection and applied criteria are independent.
+        origin = (self.drill or {}).get('store')
+        self.drill = None
+        self.render_funnel()
+        self.tabs.setCurrentIndex(0)
+        stores = (self.report or {}).get('stores', ())
+        index = next((i for i, item in enumerate(stores) if origin and item['store']==origin), None)
+        self.page = index//100 if index is not None else 0
+        self.render()
+        if not origin:
+            return
+        table = self.tables['store']
+        if index is None:
+            table.selectionModel().clear()
+            self.page_note.setText(self.page_note.text()+' · 原门店已不在当前范围，未自动选择其他门店')
+        elif (index < len(self.display_items) and self.display_items[index]['store']==origin):
+            target = table.model().index(index%100, 0)
+            table.setCurrentIndex(target)
+            table.scrollTo(target)
+            point = table.viewport().mapTo(self.surface.widget(), table.visualRect(target).center())
+            self.surface.ensureVisible(point.x(),point.y(),90,min(215,max(0,self.surface.viewport().height()//2-15)))
 
     def open_detail(self,key,index):
         if not self.report:return

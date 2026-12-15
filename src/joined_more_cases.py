@@ -239,6 +239,87 @@ def inbox(run):
     after=signed_proof(run)
     dump(run.root/'接手前后原业务数据.json',dict(before=before,after=after))
     run.check('P01 仅定位未写业务单据',True,before==after)
+    # Keep the four-item reception open while another fifty stores arrive.
+    from joined_filters_cases import menu
+    from PySide6.QtWidgets import QPushButton
+    scope={(r['store'],r['warehouse']) for r in p.records}
+    baseline=signed_cases(run,54,extend_from=4)
+    run.report['sample']='原批4店双仓，接手4张后再入50店双仓，跨页共54张待回传'
+    run.check('F14 接手原批为固定范围',4,len(p.fixed_scope or ()))
+    def ready(page):
+        settled(run,page.joined)
+        run.wait(lambda:not page.reader.active and not page.reader.pending and page.table.isEnabled(),'固定范围读取',15)
+        pause(100)
+    bar=p.joined
+    apply(bar,'warehouse','in','山东仓')
+    ready(p)
+    apply(bar,'item_must','yes')
+    ready(p)
+    click(bar.logic)
+    ready(p)
+    run.check('F14 任一分支包含其他批次时只返回原批',scope,{(r['store'],r['warehouse']) for r in p.records})
+    def save(dialog):
+        enter(dialog.findChild(QLineEdit),'双仓门店定界')
+        click(next(x for x in dialog.findChildren(QPushButton) if x.isVisible() and x.isDefault()))
+    def launch():
+        click(bar.views if bar.views.isVisible() else bar.more)
+        menu('将当前组合另存为视图…')
+    run.modal(launch,save)
+    click(bar.clear_button)
+    ready(p)
+    if bar.direct.isVisible():click(bar.direct)
+    else:
+        click(bar.views if bar.views.isVisible() else bar.more)
+        menu('★ 双仓门店定界')
+    ready(p)
+    run.check('F14 切换个人视图不扩大原批',[4,'or',sorted(scope)],
+              [p.count,bar.plan.tree.mode,sorted((r['store'],r['warehouse']) for r in p.records)])
+    run.shot('05-个人视图仍只限原四单')
+    click(bar.clear_button)
+    ready(p)
+    run.nav('home')
+    click(find(b,'刷新待办',text=True))
+    run.wait(lambda:any(d.key[0]=='return-wait' and len(d.filter_members)==54 for d in b.decisions.values()),
+             '等待54张待办',15)
+    if b.joined.plan:click(b.joined.clear_button)
+    pause(220)
+    click(find(b,'查看或导入回传',text=True))
+    p=w.fulfillment.current
+    ready(p)
+    run.check('P01 新批次完整接手54张',[54,50,0],[p.count,len(p.records),p.page])
+    pane=p.layout_bridge
+    if bar.direct.isVisible():click(bar.direct)
+    else:
+        click(bar.views if bar.views.isVisible() else bar.more)
+        menu('★ 双仓门店定界')
+    ready(p)
+    run.check('F14 同一任一视图在扩大后的合法批次命中54张',[54,'or'],[p.count,bar.plan.tree.mode])
+    run.shot('05b-同一视图切换新批54张')
+    click(bar.clear_button)
+    ready(p)
+    click(pane.buttons['清空勾选'])
+    click(pane.buttons['勾选本页'])
+    first={(r['store'],r['warehouse']) for r in p.records}
+    run.check('P01 第一页50张',50,len(first))
+    click(pane.next_page)
+    ready(p)
+    run.check('P01 第二页4张',[1,4],[p.page,len(p.records)])
+    click(pane.buttons['勾选本页'])
+    chosen={(r['store'],r['warehouse']) for r in p.action_heads()}
+    expected=scope|{(f'QA{i:02d}','河北仓' if i<=29 else '山东仓') for i in range(5,55)}
+    run.check('P01 跨页操作对象逐键核对',expected,chosen)
+    run.check('P01 跨页勾选不重叠',4,len(chosen-first))
+    run.shot('06-跨页54张操作范围')
+    click(p.primary_actions[0])
+    from lifecycle_batch_ui import BatchImport
+    snapshots=lambda:[v for v in w.production_tasks.views.values() if isinstance(v,BatchImport) and v.isVisible()]
+    run.wait(snapshots,'打开跨页回传导入')
+    form,=snapshots()
+    run.shot('07-接手回传导入时范围',form)
+    run.check('P01 接手回传入口54张未漂移',expected,{(r['store'],r['warehouse']) for r in form.scope})
+    form.reject()
+    pause(120)
+    run.check('P01 跨页取消后无业务写入',True,baseline==signed_proof(run))
 
 
 
@@ -369,6 +450,13 @@ def controls(run):
     verify('U02 顶部切换任一保留原值',[1,2,3,4,5,6,7,9,10])
     click(b.undo)
     verify('U02 撤销回交集',[1])
+    # Neutralise the test app's accent colours. All decisions must remain
+    # visible in text, independent of selection tint or changed control colour.
+    from joined_filters_cases import neutral_colors
+    if not run.report.get('weak_color'):
+        neutral_colors(run)
+    run.check('U13 弱色下已应用和待核均有文字',True,'命中' in b.count.toolTip() and '待核' in b.count.toolTip())
+    run.shot('01b-弱色下已应用与待核',d)
     # Keyboard navigation and draft cancellation.
     select_cell(d.table,d.table.model().index(0,9))
     QTest.keyClick(d.table,Qt.Key_F,Qt.ControlModifier|Qt.ShiftModifier)
@@ -388,6 +476,7 @@ def controls(run):
     pause(90)
     run.check('U13 键盘切换草稿关系',['or','and'],[p.tree.mode,b.plan.tree.mode])
     run.layout('编辑条件',d.table,{'应用':p.apply_button,'取消':p.cancel_button,'收起':p.fold,'关系':find(p,'groupMode_'+p.tree.uid)})
+    run.check('U13 弱色下草稿与原条件有文字区分',True,'草稿' in b.full_summary)
     run.shot('02-键盘切换草稿',d)
     QTest.keyClick(QApplication.focusWidget(),Qt.Key_Escape)
     pause(80)

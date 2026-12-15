@@ -42,7 +42,15 @@ def write_csv(out,size,pairs,mode):
         wr.writerow(['门店','仓','商品编码','金额分'])
         wr.writerows(rec(i,amt,size) for i,amt in pairs)
     return hashlib.sha256(p.read_bytes()).hexdigest()
-def one(size,out):
+def one(size,out,t0=0):
+    spans=[]
+    def stage(label):
+        point=round(time.monotonic()-t0,4)
+        if spans:
+            spans[-1]['end']=point
+        if label:
+            spans.append(dict(name=label,start=point))
+    stage('构造独立样本')
     start=clock()
     plan=Plan(fields,rule)
     compile_ms=t(start)
@@ -52,13 +60,16 @@ def one(size,out):
         db.commit()
         table=db.execute('SELECT COUNT(*),COUNT(DISTINCT id) FROM t').fetchone()
         assert table==(size,size)
+        stage('本地判定')
         fkeys=tuple(f.key for f in fields)
         start=clock()
         picked=plan.select((i,dict(zip(fkeys,row))) for i,*row in db.execute('SELECT * FROM t ORDER BY id'))
         local=t(start)
+        stage('本地排序')
         start=clock()
         local_pairs=sorted(((i,(i*7+15)%1307) for i in picked.hits),key=lambda a:(-a[1],a[0]))
         local_sort=t(start)
+        stage('SQLite全量判定及排序')
         start=clock()
         expression,params=plan.sql(db,dict(zip(fkeys,fkeys)))
         query='SELECT id,cents,'+expression+' AS matches FROM t ORDER BY cents DESC,id'
@@ -67,6 +78,7 @@ def one(size,out):
         sql_first=t(start)
         remaining=cursor.fetchall()
         sql_ms=t(start)
+        stage('分区与逐条独立验算')
         actual=first+remaining
         sqlite_pairs=[(i,c) for i,c,m in actual if m==1]
         sqlite_pending=sorted(i for i,c,m in actual if m is None)
@@ -85,6 +97,7 @@ def one(size,out):
         assert list(picked.pending)==sqlite_pending==pending
         assert sqlite_miss==miss and picked.misses==len(miss)
         assert len(set(picked.hits)|set(picked.pending)|set(miss))==size
+        stage('双份导出与校验')
         start=clock();local_sha=write_csv(out,size,local_pairs,'本地'); export_t=t(start)
         start=clock();sql_sha=write_csv(out,size,sqlite_pairs,'SQLite');sql_t=t(start)
         assert local_sha==sql_sha
@@ -94,6 +107,8 @@ def one(size,out):
                   sql_first_raw_200_ms=sql_first,sql_all_sorted_ms=sql_ms,local_csv_ms=export_t,sqlite_csv_ms=sql_t,
                   checks=['命中键与全局顺序','待核键','未命中键','三分区无交叉','金额分与逐行导出字节相同'])
 
+        stage(None)
+        data['spans']=spans
         return data
 
 
@@ -109,7 +124,7 @@ def exercise(run):
         for count in (1000,20000,600000):
             run.log(f'校验 {count} 行')
             start=len(run.beats)
-            job=pool.submit(one,count,run.root)
+            job=pool.submit(one,count,run.root,run.t0)
             if count==600000:
                 apply(bar,'tags','all','饮料','节庆')
                 settled(run,bar)
@@ -126,6 +141,10 @@ def exercise(run):
             data=job.result()
             pause(50)
             data['front_max_interval_ms']=max((x[1] for x in run.beats[start:]),default=0)
+            for span in data['spans']:
+                # For a delayed GUI tick retain every stage overlapping its interval.
+                span['max_tick_ms']=max((ms for t,ms in run.beats[start:]
+                                         if t>=span['start'] and t-ms/1000<=span['end']),default=0)
             metrics.append(data)
             run.check(f'{count} 行分区完整',count,data['hit']+data['unknown']+data['miss'])
             for field in ('local_ms','sort_ms','sql_first_raw_200_ms','sql_all_sorted_ms','local_csv_ms','sqlite_csv_ms'):

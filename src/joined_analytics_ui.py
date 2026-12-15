@@ -22,7 +22,7 @@ class Criteria:
             self.level.addItem('再筛'+title,value)
         self.level.setToolTip('先筛商品再重算合计，最后保留满足合计条件的完整分组。清空汇总条件后可换分组。')
         keys=('day','store','store_name','warehouse','order','sku','name','unit','category','group','price',*STAGES)
-        self.detail=FilterBar('analytics.lines',DETAIL,page,scope_note='先筛商品明细 · 再按命中明细重算汇总',
+        self.detail=FilterBar('analytics.lines',DETAIL,page,anchor=page,scope_note='先筛商品明细 · 再按命中明细重算汇总',
                               pins=('warehouse','group','sku','price'),deferred=True,compact=True,as_of=self.today)
         page.joined=self.detail
         self.detail.changed.connect(page.query)
@@ -50,7 +50,7 @@ class Criteria:
         if not level:return
         if level not in self.bars:
             fields=group_fields(level)
-            bar=FilterBar('analytics.groups.'+level,fields,self.page,
+            bar=FilterBar('analytics.groups.'+level,fields,self.page,anchor=self.page,
                           pins=('value_signed','quantity_payment','missing_receipt'),
                           scope_note='按筛选后'+LEVELS[level][0]+'汇总 · 已知合计与待核款数分列',
                           deferred=True,compact=True,as_of=self.today)

@@ -733,6 +733,36 @@ def policy(run):
     d.reject()
 
 
+def neutral_colors(run):
+    """Application-only monochrome palette, leaving Windows and other apps untouched."""
+    import re
+    from PySide6.QtGui import QColor,QPalette
+    app=QApplication.instance()
+    palette=app.palette()
+    def gray(c):
+        g=round(.21*c.red()+.72*c.green()+.07*c.blue())
+        return QColor(g,g,g,c.alpha())
+    for group in (QPalette.Active,QPalette.Inactive,QPalette.Disabled):
+        for role in QPalette.ColorRole:
+            if role not in (QPalette.NoRole,QPalette.NColorRoles):
+                palette.setColor(group,role,gray(palette.color(group,role)))
+    app.setPalette(palette)
+    pattern=r'#[0-9a-fA-F]{6}(?![0-9a-fA-F])'
+    def muted(css):
+        return re.sub(pattern,lambda m:gray(QColor(m.group())).name(),css)
+    original=app.styleSheet()
+    app.setStyleSheet(muted(original))
+    changed=0
+    for widget in app.allWidgets():
+        css=widget.styleSheet()
+        if css and css!=muted(css):
+            widget.setStyleSheet(muted(css))
+            changed+=1
+    pause(80)
+    run.report['weak_color']=dict(app_palette=True,styles=changed,app_css_changed=original!=app.styleSheet())
+    run.check('U13 验收进程弱化配色',True,changed>0 or original!=app.styleSheet())
+
+
 def late(run):
     import product_catalog_ui
     from threading import Event
@@ -788,6 +818,8 @@ def late(run):
         apply(bar,'tags','any',*PAIRS)
         run.wait(lambda:bar.session.error,'出现查询失败')
         run.check('F22 失败保留1款并拦截导出',[[1],False,True],[current(),page.export_button.isEnabled(),'查询失败' in b.result_note.original])
+        neutral_colors(run)
+        run.check('U13 弱色下失败有文字说明且导出禁用',True,'查询失败' in b.result_note.original and not page.export_button.isEnabled())
         run.shot('03-失败保留一款')
         about_menu(run,bar.summary,'重试上次查询')
         settled(run,bar)
@@ -828,7 +860,7 @@ def frozen_book(path,headers,rows):
     return path
 
 
-def signed_cases(run,n=24):
+def signed_cases(run,n=24,*,extend_from=0):
     from contextlib import closing
     import engine,model,work_repository as wr,normal_orders as no,order_lifecycle as life
     import result_semantics as sem
@@ -848,9 +880,14 @@ def signed_cases(run,n=24):
     run.log('隔离签发快照 '+day)
     with closing(work.connect()) as db,db:
         life.schema(db)
-        if db.execute('SELECT COUNT(*) FROM normal_orders').fetchone()[0]:raise ValueError('仅允许空库')
-        db.execute('INSERT INTO normal_work_revisions VALUES(?,?,?)',('frozen',day,no.encode({'catalogs':catalogs},db)))
-        for i in range(n):
+        if extend_from:
+            assert run.mode=='inbox' and extend_from==4 and n==54
+            assert db.execute('SELECT COUNT(*) FROM normal_orders').fetchone()[0]==extend_from
+            assert {r[0] for r in db.execute("SELECT oid FROM normal_orders")}=={f'joined-{i:03d}' for i in range(4)}
+        else:
+            if db.execute('SELECT COUNT(*) FROM normal_orders').fetchone()[0]:raise ValueError('仅允许空库')
+            db.execute('INSERT INTO normal_work_revisions VALUES(?,?,?)',('frozen',day,no.encode({'catalogs':catalogs},db)))
+        for i in range(extend_from,n):
             store='QA%02d'%(i+1)
             oid='joined-%03d'%i
             rows=[]
@@ -866,7 +903,7 @@ def signed_cases(run,n=24):
                                _candidate_amount=row['BV'],_must_sell=bool(k%2),_category='饮品')
                     rows.append(row)
                 # In the first half only Shandong has a returned document. Reverse for the rest.
-                if (i<n//2)==(j==0):
+                if (i<(n+extend_from)//2)==(j==0):
                     doc={'schema':1,'files':[],'rows':[{'sku':v['E'],'name':v['D'],'base_quantity':'5'} for v in rows[-12:]]}
                     db.execute('INSERT INTO lifecycle_versions VALUES(?,?,?,?,?,?,?,?)',
                                (oid,1,wh,'return',1,wr.now(),life.fingerprint(doc),wr.dumps(doc)))
@@ -1043,6 +1080,43 @@ def analytics(run):
     finally:wb.close()
     run.check('F19 筛选导出逐单逐SKU及签发量',keys,actual)
     run.shot('06-导出成功')
+    # In the report the original order is reachable from a store via its
+    # warehouse. Test the whole navigation chain without changing quantities.
+    show_tab(page.tabs,0)
+    pick(page.metric_choice,'value')
+    ready()
+    original=[r['store'] for r in page.display_items]
+    focus=original[2]
+    def drill(key,pos):
+        table=page.tables[key]
+        from joined_filters_smoke import show_target
+        show_target(table)
+        pause(100)
+        idx=table.model().index(pos,0)
+        select_cell(table,idx)
+        QTest.mouseDClick(table.viewport(),Qt.LeftButton,Qt.NoModifier,table.visualRect(idx).center())
+        pause(120)
+        ready()
+    drill('store',2)
+    run.check('F20 非首行门店进入两仓',[focus,focus],[r['store'] for r in page.display_items])
+    run.shot('07-从门店货值进入分仓')
+    wh=page.display_items[1]['warehouse']
+    drill('warehouse',1)
+    run.check('F20 分仓只对应原仓单',[(focus,wh)],[(r['store'],r['warehouse']) for r in page.display_items])
+    ref=page.display_items[0]['order']
+    drill('order',0)
+    run.check('F20 进入原单只含命中商品',sorted(k for k,v in keys if k[0]==ref),
+              sorted((r['order'],r['sku']) for r in page.visible_rows()))
+    run.shot('08-原单与命中款')
+    click(find(page,'← 返回全部',text=True))
+    ready()
+    run.check('F20 返回仍为原组合和相同顺序',['or',original,'store'],[bar.plan.tree.mode,[r['store'] for r in page.display_items],page.key()])
+    run.check('F20 返回后回到原门店行',2,page.tables['store'].currentIndex().row())
+    table=page.tables['store']
+    run.check('F20 原门店仍在实际可见区域',True,
+              table.viewport().visibleRegion().contains(table.visualRect(table.currentIndex()).center()))
+    run.check('F20 返回后保留勾选的原仓单',[ref],sorted(page.selected))
+    run.shot('09-返回原门店位置')
     run.check('F23 报表查询与导出不改签发',True,proof==signed_proof(run))
 
 
