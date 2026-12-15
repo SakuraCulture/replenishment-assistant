@@ -370,13 +370,23 @@ def logs(path,start='',end='',search='',progress=lambda _:None,cancel=None,*,pag
                 # published, surviving child at their own frozen source revision.
                 active=" WHERE (NOT EXISTS(SELECT 1 FROM warehouse_execution_heads x WHERE x.oid=e.oid) OR EXISTS(SELECT 1 FROM warehouse_execution_heads x WHERE x.oid=e.oid AND x.state='active' AND (COALESCE("+wh+",'')='' OR x.warehouse="+wh+" AND EXISTS(SELECT 1 FROM warehouse_execution_revisions v WHERE v.oid=x.oid AND v.warehouse=x.warehouse AND v.source_revision="+revision+"))))"
             parts.append(f"SELECT '{table}:'||e.id AS id,e.at,COALESCE(n.day,{day},substr(e.at,1,10)) AS day,COALESCE(n.store,'') AS store,COALESCE(n.number,'') AS number,{wh} AS warehouse,'{group}' AS kind,e.action,e.detail,e.oid AS oid,{revision} AS revision FROM {table} e LEFT JOIN normal_orders n ON n.oid=e.oid"+active)
-        if not parts:return {'rows':[],'count':0,'page':0} if page is not None else []
+        from joined_journal import Journal
+        combined=isinstance(search,Journal)
+        if not parts:
+            if combined:
+                if page is None and search.signature:
+                    raise ValueError('批次日志不可用，请重新查询。')
+                return {'rows':[],'count':0,'page':0,'total':0,'pending':0,'signature':''} if page is not None else []
+            return {'rows':[],'count':0,'page':0} if page is not None else []
         conditions=[];args=[]
         if start:conditions.append('day>=?');args.append(start)
         if end:conditions.append('day<=?');args.append(end)
-        for term in search.lower().split():
+        for term in (search.text if combined else search).lower().split():
             conditions.append("instr(lower(COALESCE(store,'')||' '||COALESCE(number,'')||' '||COALESCE(warehouse,'')||' '||action||' '||at||' '||detail),?)>0");args.append(term)
         sql='SELECT * FROM ('+' UNION ALL '.join(parts)+')'+(' WHERE '+' AND '.join(conditions) if conditions else '')
+        if combined:
+            from joined_journal import read
+            return read(db,sql,args,search,page,cancel)
         count=db.execute('SELECT count(*) FROM ('+sql+')',args).fetchone()[0] if page is not None else None
         query=sql+' ORDER BY at DESC,id DESC'
         if page is not None:

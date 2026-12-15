@@ -679,10 +679,12 @@ class FilterBar(QFrame):
 
 
 def bind_cells(page, parent, layout, table, titles, refresh, *, index=None, offset=0, mapping=None,
-               skip=(), scope='当前清单', rows=None, **kw):
+               skip=(), scope='当前清单', rows=None, extra_fields=(), extra_choices=None, **kw):
     """Bind a bar to a complete input list. The caller filters before its page slice."""
-    specs=columns(titles,offset=offset,mapping=mapping,skip=skip)
+    specs=columns(titles,offset=offset,mapping=mapping,skip=skip)+tuple(extra_fields)
+    other={f.key for f in extra_fields}
     def options(key):
+        if key in other:return extra_choices(key) if extra_choices else ()
         if not rows: return ()
         f=next(f for f in specs if f.key==key)
         found=set()

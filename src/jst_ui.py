@@ -1104,30 +1104,103 @@ def detail(parent,host,heads,*,frozen_gids=()):
 
 class Logs(QDialog):
     def __init__(self,parent,host,start,end,*,search=''):
-        super().__init__(parent);self.host=host;self.start=start;self.end=end;self.page=0;self.setWindowTitle('日批次作业日志');self.resize(1120,720);v=QVBoxLayout(self)
-        self.search=QLineEdit(search);self.search.setPlaceholderText('门店 / 补货单号 / 仓 / 动作 / 结果');v.addWidget(self.search)
-        row=QHBoxLayout();row.addWidget(button('查询',self.query));row.addWidget(button('上一页',lambda:self.turn(-1)));row.addWidget(button('下一页',lambda:self.turn(1)));row.addWidget(button('导出当前查询日志',self.export));v.addLayout(row)
-        self.table,self.model=grid(self,['业务日期','操作时间','门店','仓','单号','环节','动作']);v.addWidget(self.table,1)
-        from PySide6.QtWidgets import QCheckBox
+        super().__init__(parent)
+        from joined_filter_ui import FilterBar,business_grid
+        from joined_journal import FIELDS
+        self.host=host
+        self.start,self.end=start,end
+        self.page=self.count=0
+        self.snapshot=None
+        self.records=[]
+        self.setWindowTitle('日批次作业日志')
+        self.resize(1120,720)
+        v=QVBoxLayout(self)
+        self.search=QLineEdit(search)
+        self.search.setPlaceholderText('门店编码 / 补货单号 / 仓 / 动作 / 结果（多词全含，与下方组合同时满足）')
+        self.search.setClearButtonEnabled(True)
+        v.addWidget(self.search)
+        row=QHBoxLayout()
+        self.previous=button('上一页',lambda:self.turn(-1))
+        self.next=button('下一页',lambda:self.turn(1))
+        self.export_button=button('导出当前查询日志',self.export)
+        self.summary=label('首次查询中…','muted')
+        self.summary.setWordWrap(True)
+        row.addWidget(button('查询',self.query))
+        row.addWidget(self.previous)
+        row.addWidget(self.next)
+        row.addWidget(self.summary,1)
+        row.addWidget(self.export_button)
+        v.addLayout(row)
+        self.table,self.model=grid(self,['业务日期','操作时间','门店','仓','单号','环节','动作'])
+        self.joined=FilterBar('operations.journal',FIELDS,self,table=self.table,pins=('warehouse','action'),
+                              scope_note='原日期范围内 · 上方关键词全含 · 按完整查询导出',
+                              as_of=end or None,deferred=True)
+        self.joined.changed.connect(self.query)
+        v.addWidget(self.joined)
+        v.addWidget(self.table,1)
         from business_presenter import HEADERS
-        self.technical=QCheckBox('展开完整技术字段');v.addWidget(self.technical);self.technical.toggled.connect(lambda *_:self.show_detail(self.table.currentIndex()))
-        self.detail,self.detail_model=grid(self,HEADERS);v.addWidget(self.detail,1);self.table.clicked.connect(self.show_detail);self.search.returnPressed.connect(self.query);QTimer.singleShot(0,self.query)
-        self.search.setPlaceholderText('门店编码 / 补货单号 / 仓 / 动作 / 结果（与日志导出同一查询范围）')
-    def turn(self,delta):self.page=max(0,self.page+delta);self.query(keep_page=True)
-    def query(self,*_,keep_page=False):
+        self.technical=QCheckBox('展开完整技术字段')
+        v.addWidget(self.technical)
+        self.technical.toggled.connect(lambda *_:self.show_detail(self.table.currentIndex()))
+        self.detail,self.detail_model=grid(self,HEADERS)
+        v.addWidget(self.detail,1)
+        self.detail_filters=business_grid('operations.journal.event',self,v,self.detail,'当前事件明细 · 不影响上方日志及导出')
+        self.table.clicked.connect(self.show_detail)
+        self.search.returnPressed.connect(self.query)
+        self.search.textChanged.connect(self.update_state)
+        self.update_state()
+        QTimer.singleShot(0,self,self.query)
+
+    def update_state(self,*_):
+        valid=self.snapshot is not None and not self.joined.session.error
+        changed=valid and self.search.text()!=self.snapshot.text
+        ready=valid and not changed
+        self.previous.setEnabled(ready and self.page>0)
+        self.next.setEnabled(ready and (self.page+1)*50<self.count)
+        self.export_button.setEnabled(ready and self.count>0)
+        if not valid:
+            self.summary.setText('查询未完成，请重新查询' if not self.records else '查询未完成，仍显示上次结果')
+        elif changed:
+            self.summary.setText('关键词有修改，请查询后再翻页或导出')
+        else:
+            self.summary.setText(f'第 {self.page+1} 页 · 共 {self.count:,} 条 · 导出全部命中日志')
+
+    def turn(self,delta):
+        self.query(page=max(0,self.page+delta))
+
+    def query(self,*_,page=0):
+        from business_log_views import log_page
+        from joined_journal import condition
+        from joined_filter import Outcome
         try:
-            if not keep_page:self.page=0
-            from business_log_views import log_page
-            result=run(self,log_page,(self.host.work_repository.path,self.start,self.end,self.search.text(),self.page),'查询批次日志');self.records=result['rows'];self.page=result['page']
-            self.model.replace([[r.get('display_name',r['store']) if k=='store' else r[k] for k in ('day','at','store','warehouse','number','group','action')] for r in self.records]);self.detail_model.replace([])
-            self.setWindowTitle(f"日批次作业日志 · 共{result['count']}条 · 第{self.page+1}页，每页50条；导出包含全部查询结果")
-        except Exception as exc:warn(self,exc)
+            attempt=condition(self.search.text(),self.joined.plan)
+            result=run(self,log_page,(self.host.work_repository.path,self.start,self.end,attempt,page),'查询批次日志')
+            rows=result['rows']
+            self.model.replace([[r.get('display_name',r['store']) if k=='store' else r[k]
+                                 for k in ('day','at','store','warehouse','number','group','action')] for r in rows])
+            self.detail_model.replace([])
+            self.records=rows
+            self.page,self.count=result['page'],result['count']
+            self.snapshot=condition(attempt.text,self.joined.plan,result['signature'])
+            # No checkbox or business action on this read-only page. Only counts travel.
+            self.joined.accept(Outcome(range(self.count),range(self.count,self.count+result['pending']),result['total']))
+            self.setWindowTitle(f'日批次作业日志 · 共{self.count}条 · 第{self.page+1}页，每页50条；导出包含全部查询结果')
+        except Exception as exc:
+            self.joined.fail(str(exc))
+            warn(self,exc)
+        finally:self.update_state()
+
     def show_detail(self,index):
         if not index.isValid():return
         from business_log_views import detail_rows
-        r=self.records[self.model.indices[index.row()]];self.detail_model.replace(detail_rows(r['detail'],self.technical.isChecked()))
+        r=self.records[self.model.indices[index.row()]]
+        self.detail_model.replace(detail_rows(r['detail'],self.technical.isChecked()))
+
     def export(self):
+        self.update_state()
+        if not self.export_button.isEnabled():return
+        saved=self.snapshot
         p,_=export_locations.save_file(self,'导出批次作业日志','批次作业日志.xlsx','Excel (*.xlsx)')
         if p:
-            try:run(self,daily_batch.export_logs,(self.host.work_repository.path,p,self.start,self.end,self.search.text()),'导出日志')
+            try:run(self,daily_batch.export_logs,(self.host.work_repository.path,p,self.start,self.end,saved),'导出日志')
             except Exception as exc:warn(self,exc)

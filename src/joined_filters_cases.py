@@ -1105,6 +1105,19 @@ def stores_admission(run):
     run.wait(lambda:len(page.visible)==4,'4店已载入')
     bar=page.joined
     run.shot('01-门店档案')
+    apply(bar,'missing','all','单店目标SKU数','参考门店模板')
+    run.check('P20 两个档案缺失字段同时命中',['QA01','QA02','QA03','QA04'],sorted(r['code'] for r in page.visible))
+    with patch('product_strategies.Repository.active_stores',side_effect=ValueError('模拟读取策略失败')):
+        apply(bar,'strategy','in','未配置')
+    run.check('U10 门店查策略失败保留原结果且不可导出',[4,False,True],
+              [len(page.visible),page.export_button.isEnabled(),'读取策略失败' in bar.session.error])
+    run.shot('01a-策略查询失败禁止导出')
+    about_menu(run,bar.summary,'重试上次查询')
+    run.check('P20 只读核实四店未配置商品策略',[4,True,''],[len(page.visible),page.export_button.isEnabled(),bar.session.error])
+    apply(bar,'member_plans','empty')
+    run.check('P20 本地计划明确空集可单独筛选',4,len(page.visible))
+    run.shot('01b-三组未配置条件')
+    click(bar.clear_button)
     apply(bar,'city','in','临沂市')
     run.check('P20 城市按店',['QA01','QA02'],sorted(r['code'] for r in page.visible))
     chooser=find(page.board,'选择',text=True)

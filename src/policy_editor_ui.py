@@ -85,13 +85,14 @@ class Picker(QWidget):
     PAGE_SIZE = 50
     selection_changed = Signal()
 
-    def __init__(self, name, columns, parent=None, *, selected_list=True):
+    def __init__(self, name, columns, parent=None, *, selected_list=True, extra_fields=(), extra_record=None):
         super().__init__(parent)
         self.keys = {}
         self.checked = {}
         self.matches = []
         self.page = 0
         self.predicate = lambda key: True
+        self.extra_record=extra_record
         root = QVBoxLayout(self)
         self.filters = QHBoxLayout()
         root.addLayout(self.filters)
@@ -104,7 +105,7 @@ class Picker(QWidget):
         from joined_fields import column_key
         self.joined = bind_cells('selector.'+column_key(name+'|'.join(columns)),self,root,self.table,
             columns,self.rebuild,offset=1,scope='在可选'+name+'内筛选 · 跨页保留已选',
-            rows=lambda:self.keys.values(),compact=True)
+            rows=lambda:self.keys.values(),compact=True,extra_fields=extra_fields)
         self.table.setHorizontalHeaderLabels(('勾选', *columns))
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.horizontalHeader().setStretchLastSection(True)
@@ -134,7 +135,14 @@ class Picker(QWidget):
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.rebuild)
-        self.search.textChanged.connect(lambda: self.timer.start(140))
+        self.search.textChanged.connect(self.search_pending)
+
+    def search_pending(self,*_):
+        # A paste followed immediately by “select all” must not mark old rows.
+        self.timer.start(140)
+        for btn in (self.prev,self.next,self.all_page,self.all_matches):
+            btn.setEnabled(False)
+        self.status.setText(f'正在筛选 · 已选 {len(self.checked)} · 请等当前结果就绪')
 
     def set_rows(self, rows):
         self.keys = dict(rows)
@@ -146,11 +154,17 @@ class Picker(QWidget):
         return self.matches[start:start+self.PAGE_SIZE]
 
     def rebuild(self, *_):
+        self.timer.stop()
         term = self.search.text().casefold().split()
         self.matches = [key for key, row in self.keys.items() if self.predicate(key)
                         and all(t in ' '.join(map(str, row)).casefold() for t in term)]
         if getattr(self,'joined_sites',None):
             self.matches=self.joined.match(self.matches,self.joined_sites,lambda k:k,related=True)
+        elif self.extra_record is not None:
+            from joined_fields import fact
+            def project(key):
+                return {**fact(self.joined.fields,self.keys[key],offset=1),**self.extra_record(key)}
+            self.matches=self.joined.match(self.matches,project,lambda k:k)
         else:
             self.matches = self.joined.match_cells(self.matches,self.keys.__getitem__,lambda k:k,offset=1)
         self.page = 0
@@ -191,6 +205,7 @@ class Picker(QWidget):
         self.all_matches.setText(f'勾选全部筛选结果（{len(self.matches)}）')
         self.all_matches.setAccessibleName(self.all_matches.text())
         self.update_selection()
+        if self.timer.isActive():self.search_pending()
 
     def changed(self, item):
         if item.column() == 0:

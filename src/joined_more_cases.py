@@ -26,6 +26,7 @@ def other(run):
     actions.update(legacyfair=legacy,legacyscope=legacy,corrections=corrections)
     actions.update(dashboard=dashboard,structure=structure)
     actions.update(reopen=reopen)
+    actions.update(journal=journal)
     if run.mode not in actions:raise ValueError(run.mode)
     return actions[run.mode](run)
 
@@ -1098,6 +1099,26 @@ def corrections(run):
                   review,match=lambda x:x.windowTitle()=='核对导入范围')
     run.check('P08 实际三组未纳入错误行',sorted([('QA01','000001'),('QA02','000001'),('QA01','000002')]),sorted(e.details))
     run.shot('03-仅加入三组',e)
+    chosen=set(e.store_picker.checked)
+    def inspect_stores(dialog):
+        picker=dialog.picker
+        apply(picker.joined,'city','in','临沂市')
+        run.check('P07 门店小窗按城市命中原两店',{'QA01','QA02'},set(picker.matches))
+        apply(picker.joined,column_key('门店编码'),'in','QA01')
+        run.check('P07 按门店求交', ['QA01'],picker.matches)
+        click(picker.joined.logic)
+        run.check('P07 改任一仍保留两店',{'QA01','QA02'},set(picker.matches))
+        picker.search.setFocus()
+        QTest.keyClicks(picker.search,'QA02')
+        run.check('P07 关键词尚未处理时不允许勾选旧全集',False,picker.all_matches.isEnabled())
+        run.wait(lambda:not picker.timer.isActive(),'门店搜索完成')
+        run.check('P07 关键词不因或分支被绕开',['QA02'],picker.matches)
+        run.check('P07 保留筛选外勾选',chosen,set(picker.checked))
+        run.shot('04-选店条件与已选分开',dialog)
+        click(find(dialog,'取消',text=True))
+    run.modal(lambda:click(find(e,'选择门店',text=True)),inspect_stores,match=lambda d:d.windowTitle()=='选择门店')
+    run.check('P07 取消选店不改执行门店',chosen,set(e.store_picker.checked))
+    run.check('P07 取消选店仍有三条有效目标',3,len(e.details))
 
 
 def dashboard(run):
@@ -1199,3 +1220,70 @@ def reopen(run):
     run.check('U09 重开时重新计算',[1,9],sorted(int(key) for key in page.keys))
     run.check('U09 清单不含旧勾选',False,'checked' in bar.pref['views'][bar.pref['direct']])
     run.shot('02-上版存下的条件重新命中两款')
+
+
+def journal(run):
+    from openpyxl import load_workbook
+    from jst_ui import Logs
+    from work_repository import now
+    run.report['entry']='订单跟踪 → 全部订单 → 作业 → 批次作业日志 → 条件组合与导出'
+    baseline=signed_cases(run,4)
+    run.report['sample']='4 店，120 条生命周期日志，每仓 60 条，20 条山东待复核、40 条山东已处理，另有 30 条河北待复核'
+    items={}
+    path=run.win.work_repository.path
+    with closing(run.win.work_repository.connect()) as db,db:
+        if db.execute('SELECT COUNT(*) FROM lifecycle_events').fetchone()[0]:raise ValueError('验收需空的日志区')
+        for i in range(120):
+            wh='山东仓' if i<60 else '河北仓'
+            action='待复核' if (i%3==0 if i<60 else i%2==0) else '已处理'
+            key=f'lifecycle_events:{i+1}'
+            db.execute('INSERT INTO lifecycle_events(id,at,oid,revision,warehouse,action,detail) VALUES(?,?,?,?,?,?,?)',
+                       (i+1,now(),'joined-%03d'%(i%4),1,wh,action,json.dumps({'test':str(i+1)})))
+            items[key]=(f'QA{i%4+1:02}',wh,action)
+    p=order_listing(run)
+    def visit(d):
+        run.wait(lambda:d.snapshot,'日志首次查询')
+        bar=d.joined
+        run.check('P11 日期内全部日志与首页',[120,0,50],[d.count,d.page,len(d.records)])
+        run.shot('02-批次日志',d)
+        apply(bar,'warehouse','in','山东仓')
+        run.check('P11 原 60 条，第一页 50 条',[60,0,50],[d.count,d.page,len(d.records)])
+        sd={k for k,v in items.items() if v[1]=='山东仓'}
+        first={v['id'] for v in d.records}
+        click(d.next)
+        run.check('P11 跨页 50 + 10 逐键',sd,first|{v['id'] for v in d.records})
+        run.check('P11 末页十条',[1,10],[d.page,len(d.records)])
+        run.shot('03-末页10条',d)
+        apply(bar,'action','phrase','待复核')
+        need={k for k,v in items.items() if v[1]=='山东仓' and v[2]=='待复核'}
+        run.check('F06 日志山东且待复核20条',need,{v['id'] for v in d.records})
+        run.shot('04-交集待复核',d)
+        click(bar.logic)
+        hit=sd|{k for k,v in items.items() if v[2]=='待复核'}
+        run.check('F06 交集改为并集90条',[90,50],[d.count,len(d.records)])
+        run.shot('05-山东或待复核',d)
+        file=run.root/'exports'/'批次日志.xlsx'
+        with patch('export_locations.save_file',return_value=(str(file),'')):
+            click(d.export_button)
+        with closing(load_workbook(file,read_only=True)) as book:
+            exported=list(book.active.values)[1:]
+        run.check('P11 当前页50导出全量90条含重复店仓动作',sorted(items[k] for k in hit),
+                  sorted((v[2],v[3],v[6]) for v in exported))
+        enter(d.search,'QA01')
+        run.check('P11 改关键词未查禁止沿旧名单导出',False,d.export_button.isEnabled())
+        click(find(d,'查询',text=True))
+        run.check('P11 关键词约束所有分支',{k for k in hit if items[k][0]=='QA01'},{v['id'] for v in d.records})
+        run.shot('06-原关键词与两组',d)
+        stale=run.root/'exports'/'替换日志不应导出.xlsx'
+        with closing(run.win.work_repository.connect()) as db,db:
+            db.execute('UPDATE lifecycle_events SET action=? WHERE id=1',('变化后',))
+        notices=[]
+        with patch('export_locations.save_file',return_value=(str(stale),'')),patch('jst_ui.warn',lambda _,err:notices.append(str(err))):
+            click(d.export_button)
+        run.check('P11 同数变化提示重查',True,any('日志已变化' in v for v in notices))
+        run.check('P11 拦住旧批次导出',False,stale.exists())
+        run.log('同数变化 '+str(notices))
+        QTest.keyClick(d,Qt.Key.Key_Escape)
+    run.modal(lambda:about_menu(run,find(p,'作业',text=True),'批次作业日志'),visit,
+              match=lambda d:isinstance(d,Logs))
+    run.check('F23 日志读取及导出不修改原单',baseline,signed_proof(run))

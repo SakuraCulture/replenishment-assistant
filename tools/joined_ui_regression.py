@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 SOURCE=Path(__file__).resolve().parents[1]
-MODES='catalog cross daily late strategy all6 policy ledger orders analytics analytics_missing stock stores journey scheduled whole activity material prepared archive inbox editing paged controls nesting oldviews preferences timing parameters opening policydesk jobs compare legacyfair legacyscope corrections dashboard structure reopen'.split()
+MODES='catalog cross daily late strategy all6 policy ledger orders analytics analytics_missing stock stores journey scheduled whole activity material prepared archive inbox editing paged controls nesting oldviews preferences timing parameters opening policydesk jobs compare legacyfair legacyscope corrections dashboard structure reopen journal'.split()
 
 
 def digest(f):
