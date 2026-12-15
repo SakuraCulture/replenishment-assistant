@@ -41,6 +41,76 @@ class StockClient(Client):
         return self.request('capabilities')
 
 
+def inject_receipt_fault(w,stack):
+    """Isolated smoke only. Hold a real lock after host publication, or lose the reply."""
+    from catalog_sync_client import ComponentError
+    request=StockClient.request
+    steps=w.result['adoption_ack']=[]
+    pending={}
+    def submit(client,action,**kwargs):
+        if action=='sync.status' and pending and pending.get('batch')==kwargs.get('batch_id'):
+            reply=request(client,action,**kwargs)
+            it=next(i for b in reply['batches'] for i in b['items'] if i['id']==pending['item'])
+            steps.append(dict(at=time.time(),action='read',saved=it.get('adoption'),stage=it['stage']))
+            pending.clear()
+            return reply
+        if action!='sync.acknowledge_adoption' or kwargs['receipt']['warehouse']!='山东仓':
+            return request(client,action,**kwargs)
+        receipt=kwargs['receipt']
+        first=not steps
+        row=dict(action='ack',at=time.time(),id=receipt['apply_id'],sha=receipt['source_sha256'],
+                 batch=kwargs['batch_id'],item=kwargs['item_id'])
+        steps.append(row)
+        with closing(sqlite3.connect(w.path.as_uri()+'?mode=ro',uri=True)) as db:
+            row['before']=db.execute('SELECT state FROM catalog_sync_applies WHERE id=?',
+                                     (receipt['apply_id'],)).fetchone()[0]
+        if first and w.scenario=='stock-ack-busy':
+            ready=threading.Event()
+            def hold():
+                with closing(sqlite3.connect(client.folder/'binding-change.lock.sqlite',timeout=3)) as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    ready.set()
+                    time.sleep(.44)
+                    db.rollback()
+            thread=threading.Thread(target=hold)
+            thread.start()
+            stack.callback(thread.join)
+            assert ready.wait(4)
+        try:
+            answer=request(client,action,**kwargs)
+            if w.scenario=='stock-ack-lost' and not any(s.get('result')=='RESPONSE_UNKNOWN' for s in steps):
+                raise ComponentError('RESPONSE_UNKNOWN','隔离故障：原回执已登记，但回复中断')
+            row['result']='saved'
+            return answer
+        except ComponentError as exc:
+            row['result']=exc.code
+            pending.update(batch=row['batch'],item=row['item'])
+            raise
+    stack.enter_context(patch.object(StockClient,'request',submit))
+
+
+def verify_receipt_fault(w,job):
+    trace=w.result['adoption_ack']
+    calls=[x for x in trace if x['action']=='ack']
+    reads=[x for x in trace if x['action']=='read']
+    w.mark('本地已生效，沿同一采用号与原文件核对回执',
+           all((x['before'],x['id'],x['sha'],x['batch'],x['item'])==
+               ('APPLIED',job['ack']['apply_id'],job['sha'],job['batch'],job['item']) for x in calls)
+           and len(reads)>0,trace=trace)
+    if w.scenario=='stock-ack-busy':
+        w.mark('回执锁等待后先查后补，实际采用一次',
+               len(calls)>1 and all(x['result']=='ADOPTION_BUSY' for x in calls[:-1])
+               and calls[-1]['result']=='saved' and len(reads)==len(calls)-1
+               and all(not r['saved'] for r in reads) and len(trace)==2*len(reads)+1
+               and all(t['action']==('ack' if i%2==0 else 'read') for i,t in enumerate(trace)))
+    else:
+        w.mark('回执回复丢失，读回已登记，无第二次登记',
+               len(calls)==len(reads)>0 and calls[-1]['result']=='RESPONSE_UNKNOWN'
+               and all(x['result']=='ADOPTION_BUSY' for x in calls[:-1])
+               and all(not r['saved'] for r in reads[:-1])
+               and reads[-1]['saved']==job['ack'])
+
+
 def prepare(w,stack):
     """Called only after daily_continuity_fixture.validate checked the QA marker, paths and shops."""
     accounts = []
@@ -66,11 +136,13 @@ def prepare(w,stack):
                 break
     stack.callback(finish)
     stack.enter_context(patch('catalog_session_ui.manager',lambda *_: SimpleNamespace(session=session)))
+    if w.scenario in ('stock-ack-busy','stock-ack-lost'):
+        inject_receipt_fault(w,stack)
     if w.scenario=='stock-adopt':
         import catalog_sync as sync
         apply = sync.adopt_allocation_stock
         attempts = w.result['adoption_wait']=[]
-        def conflict(adoptions,batch,item,progress,cancel):
+        def conflict(adoptions,batch,item,progress,cancel,*,client):
             def lock():
                 with closing(sqlite3.connect(adoptions.state_root/'binding-change.lock.sqlite',timeout=2)) as db:
                     db.execute('BEGIN IMMEDIATE')
@@ -87,7 +159,7 @@ def prepare(w,stack):
                 thread.start()
                 assert acquired.wait(4)
                 stack.callback(thread.join)
-            return apply(adoptions,batch,item,observe,cancel)
+            return apply(adoptions,batch,item,observe,cancel,client=client)
         stack.enter_context(patch.object(sync,'adopt_allocation_stock',conflict))
 
 
@@ -133,12 +205,16 @@ def preview(w,d):
                 rows=db.execute('SELECT id,source_sha,state FROM catalog_sync_applies WHERE batch_id=?',
                                 (jobs[wh]['batch'],)).fetchall()
             w.mark('按原文件和采用编号核回'+wh,rows==[(jobs[wh]['ack']['apply_id'],jobs[wh]['sha'],'APPLIED')],rows=rows)
+    if w.scenario in ('stock-ack-busy','stock-ack-lost'):
+        verify_receipt_fault(w,jobs[sd])
+        w.mark('两仓原文件各下载一次，全部原仓单进入同一预览',
+               len(d.plan['payload']['plans'])==w.n and all(n(wh,'download')==1 for wh in (sd,hb)))
     if w.scenario=='stock-loc':
         w.mark('山东先重进再重连，河北只重连本仓',actions(sd)==['reenter','reconnect'] and
                actions(hb)==['reconnect'] and n(sd,'query')==3 and n(hb,'query')==2)
     elif w.scenario=='stock-line':
         w.mark('山东单独重连，河北不重入',actions(sd)==['reconnect'] and actions(hb)==[])
-    elif w.scenario=='stock-line-hb':
+    elif w.scenario in ('stock-line-hb','stock-ack-busy'):
         w.mark('河北单独重连，山东不重入',actions(hb)==['reconnect'] and actions(sd)==[]
                and n(sd,'query')==1 and n(hb,'query')==2)
     elif w.scenario=='stock-timeout':
