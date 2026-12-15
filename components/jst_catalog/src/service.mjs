@@ -251,7 +251,13 @@ export class CatalogService {
     if(b.items.some(i=>ids.includes(i.id)&&i.migration?.needs_binding))throw new CatalogError('MIGRATION_BINDING_REQUIRED','迁入任务已暂停；请先在本机核验相同仓账号并确认保存，再继续原任务，不会重发已受理导出');
     if(!ids.length||new Set(ids).size!==ids.length||ids.some(id=>!b.items.some(i=>i.id===id)))throw Error('恢复项无效');
     ids.forEach(id=>requireLive(b.items.find(i=>i.id===id)));
-    if(c.action==='sync.retry_unsubmitted'&&ids.some(id=>b.items.find(i=>i.id===id).native?.submissions>0))throw Error('该项已经提交，只能恢复原任务');
+    if(c.action==='sync.retry_unsubmitted'&&ids.some(id=>{
+      const item=b.items.find(i=>i.id===id),n=item.native;
+      return item.adoption||item.receipt||n?.nativeTaskRef||n?.submissions>0||
+        ['SUBMITTING','SUBMISSION_UNKNOWN','ACCEPTED'].includes(n?.stage);
+    }))throw new CatalogError('SUBMISSION_UNKNOWN','该项可能已经提交，只能核对原任务');
+    if(c.allocation_preview&&(b.purpose!=='default_catalog'||ids.length!==1))
+      throw new CatalogError('REPORT_SCOPE','库存分配预览只可继续原仓的库存任务');
     const warehouses=b.items.filter(i=>ids.includes(i.id)).map(i=>i.account.warehouse);
     this.requireScope(c,warehouses);
     if(c.recover_only&&b.items.some(i=>ids.includes(i.id)&&!i.native?.nativeTaskRef))
@@ -336,7 +342,7 @@ export class CatalogService {
   }
   launch(id,kind,fn,warehouses=[],command={}){
     if(this.shuttingDown)throw new CatalogError('CLOSING','正在安全关闭，未开始新动作');
-    const active={id,kind,owner:command.lease_id,scoped:!!command.scoped,warehouses,controller:new AbortController(),phase:{phase:'STARTING',message:'准备中',at:now()}};
+    const active={id,kind,owner:command.lease_id,scoped:!!command.scoped,allocationPreview:command.allocation_preview===true,warehouses,controller:new AbortController(),phase:{phase:'STARTING',message:'准备中',at:now()}};
     this.catalogActive.set(id,active);active.promise=Promise.resolve().then(()=>this.operation.run(active,()=>fn(active.controller.signal,active))).catch(async e=>{
       await this.store.write(d=>{if(kind==='batch'){if(d.batches[id].items.every(i=>i.adoption||retired(i)))return;d.batches[id].error=safeError(e);d.batches[id].state='NEEDS_ATTENTION';}else if(d.operations?.[id]&&!d.operations[id].retirement)Object.assign(d.operations[id],{state:'FAILED',error:safeError(e)});});
     }).finally(()=>this.catalogActive.delete(id));
@@ -440,7 +446,9 @@ export class CatalogService {
   async runItem(batchId,initial,signal,active){
     if(signal.aborted)return;
     const id=initial.id,a=initial.account;
-    const unattended=['scheduled_replenishment','stockout_analysis'].includes(this.store.batch(batchId).purpose);
+    const batch=this.store.batch(batchId);
+    const preview=batch.purpose==='default_catalog'&&active.allocationPreview;
+    const unattended=preview||['scheduled_replenishment','stockout_analysis'].includes(batch.purpose);
     let page,lastPhase='CONNECTING',reentered=false,reconnected=false;
     const phase=async(stage,message)=>{
       lastPhase=stage;
@@ -457,12 +465,16 @@ export class CatalogService {
           const item=this.current(batchId,id),n=item.native;
           if(!unattended||reconnected||n?.submissions>0&&!n.nativeTaskRef||
               ['SUBMITTING','SUBMISSION_UNKNOWN'].includes(n?.stage))throw error;
-          const fault=browserFault(error,page);
-          if(!fault)throw error;
+          // A timeout of a read before dispatch is different from a timeout
+          // while a platform export is being accepted. Never cross that boundary.
+          const queryTimeout=preview&&lastPhase==='QUERYING'&&!n?.nativeTaskRef&&
+            (error?.code==='QUERY_TIMEOUT'||error?.name==='TimeoutError');
+          const fault=browserFault(error,page)||(queryTimeout?'query':null);
+          if(!fault||fault==='query'&&reentered)throw error;
           const reconnect=fault==='connection'||reentered;
           if(reconnect&&!this.driver.disconnect)throw error;
           const event={at:now(),step:lastPhase,action:reconnect?'reconnect':'reenter',reason:fault,
-            code:safeError(error).code,warehouse:a.warehouse,nativeTaskRef:n?.nativeTaskRef||null};
+            code:fault==='query'?'QUERY_TIMEOUT':safeError(error).code,warehouse:a.warehouse,nativeTaskRef:n?.nativeTaskRef||null};
           await this.patch(batchId,id,{recovery:[...(item.recovery||[]),event].slice(-12)});
           await phase('RECOVERING_BROWSER',a.warehouse+(reconnect?'重新连接本仓专用浏览器':'重新进入原业务页面'));
           check(signal);
@@ -474,6 +486,7 @@ export class CatalogService {
       const item=this.current(batchId,id);
       const uncertain=item.native?.stage==='SUBMITTING';
       await this.patch(batchId,id,{stage:uncertain?'SUBMISSION_UNKNOWN':item.native?.stage||'QUEUED',
+        ...(preview?{failurePhase:lastPhase}:{}),
         connection_state:error.code==='LOGIN_REQUIRED'?'LOGIN_REQUIRED':item.connection_state,
         error:safeError(error),stopped:signal.aborted});
     }

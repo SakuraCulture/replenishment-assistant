@@ -178,6 +178,64 @@ test('allocation preview holds unknown receipt while the other warehouse can exp
   assert.deepEqual(counts.recovers,[]);
 });
 
+test('allocation uses the original job and only reopens the affected warehouse',async t=>{
+  const {service:s,counts}=await archiveFixture(t),[sd,hb]=warehouses;
+  const reset=[],query=s.driver.query;let tries=0;
+  s.driver.disconnect=async a=>reset.push(a.warehouse);
+  s.driver.query=async(p,a)=>{
+    if(a.warehouse===sd&&++tries<=2)throw new CatalogError('CONTROL_NOT_READY','page');
+    return query(p,a);
+  };
+  const first=await finish(s,(await s.command(allocation('clean_hb',hb))).batch_id);
+  const batch=await finish(s,(await s.command(allocation('recover_sd',sd))).batch_id);
+  assert.equal(batch.state,'FILES_READY');
+  assert.deepEqual(reset,[sd]);assert.equal(tries,3);
+  assert.deepEqual(batch.items[0].recovery.map(e=>[e.action,e.warehouse,e.code]),
+    [['reenter',sd,'CONTROL_NOT_READY'],['reconnect',sd,'CONTROL_NOT_READY']]);
+  assert.equal(first.items[0].recovery,undefined);
+  assert.deepEqual(counts.exports,[hb,sd]);
+});
+test('allocation retries a read timeout once and never sends an unverified export',async t=>{
+  const {service:s,counts}=await archiveFixture(t),[sd]=warehouses;
+  let tries=0;
+  s.driver.query=async()=>{tries++;throw new CatalogError('QUERY_TIMEOUT','test');};
+  const batch=await finish(s,(await s.command(allocation('timeout_sd',sd))).batch_id);
+  assert.equal(tries,2);assert.equal(counts.exports.length,0);
+  assert.equal(batch.items[0].failurePhase,'QUERYING');
+  assert.deepEqual(batch.items[0].recovery.map(e=>e.action),['reenter']);
+});
+test('allocation only recovers the native task after a broken connection',async t=>{
+  const {service:s,counts}=await archiveFixture(t),[sd]=warehouses;
+  const reset=[];
+  s.driver.disconnect=async a=>reset.push(a.warehouse);
+  s.driver.exportArchive=async(p,o)=>{
+    counts.exports.push(p.warehouse);
+    await o.onManifest({stage:'ACCEPTED',submissions:1,nativeTaskRef:'9911',scope:{coid:p.expectedCoid,uid:p.expectedUid,expectedRows:1}});
+    throw new CatalogError('JST_CONNECTION_LOST','disconnected');
+  };
+  const batch=await finish(s,(await s.command(allocation('connection_sd',sd))).batch_id);
+  assert.equal(batch.state,'FILES_READY');
+  assert.deepEqual(reset,[sd]);assert.deepEqual(counts.exports,[sd]);assert.deepEqual(counts.recovers,[[sd,'9911']]);
+  await assert.rejects(s.command({action:'sync.retry_unsubmitted',batch_id:batch.id,item_ids:[batch.items[0].id]}),
+    {code:'SUBMISSION_UNKNOWN'});
+});
+test('allocation never re-enters a dispatch of unknown outcome and never crosses accounts',async t=>{
+  const {service:s,counts}=await archiveFixture(t),[sd,hb]=warehouses;
+  const reset=[];
+  s.driver.disconnect=async a=>reset.push(a.warehouse);
+  s.driver.exportArchive=async(p,o)=>{
+    counts.exports.push(p.warehouse);
+    await o.onManifest({stage:'SUBMITTING',submissions:1});
+    throw new CatalogError('JST_CONNECTION_LOST','disconnected');
+  };
+  const batch=await finish(s,(await s.command(allocation('ambiguous_sd',sd))).batch_id);
+  assert.equal(batch.items[0].stage,'SUBMISSION_UNKNOWN');
+  await assert.rejects(s.command(allocation('again_sd',sd)),{code:'SUBMISSION_UNKNOWN'});
+  s.driver.query=async()=>{throw new CatalogError('WRONG_ACCOUNT','wrong account');};
+  const other=await finish(s,(await s.command(allocation('wrong_hb',hb))).batch_id);
+  assert.equal(other.items[0].error.code,'WRONG_ACCOUNT');
+  assert.deepEqual(reset,[]);assert.deepEqual(counts.exports,[sd]);
+});
 test('scheduled pair reopens the failing page first, then resets only its warehouse',async t=>{
   const {service:s,counts}=await fixture(t);
   const reset=[],query=s.driver.query;let misses=0;

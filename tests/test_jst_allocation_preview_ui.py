@@ -121,6 +121,37 @@ class AllocationPreviewUI(unittest.TestCase):
         self.assertEqual(current.current_digest(warehouse), before)
         self.assertEqual(self.requests, [warehouse])
 
+    def test_automatic_list_takeover_keeps_order_scope_versions_and_partial_receipts(self):
+        from allocation_visit import shared_preview
+        from lifecycle_store import latest_version
+        from order_keys import current_demand_basis
+        heads=list(self.case.heads.values())
+        with closing(sqlite3.connect(self.case.path)) as db:
+            versions=tuple((h['oid'],h['warehouse'],latest_version(db,h,'operations',effective=True)[0])
+                           for h in heads)
+            picked=[dict(h,demand_basis=current_demand_basis(db,h)) for h in reversed(heads)]
+        d=generate(self.host,self.host,heads,fresh=True,guided=True,on_receipt=self.saved.append,
+                   automatic_versions=versions)
+        self.wait(lambda: bool(self.center.items) and not d.previewing)
+        self.assertFalse(d.isVisible())
+        self.assertIsNone(shared_preview(self.center,picked[:1]))
+        self.assertIsNone(shared_preview(self.center,[*picked,picked[1]]))
+        self.assertIsNone(shared_preview(self.center,[dict(picked[0],revision=999),picked[1]]))
+        self.assertIsNone(shared_preview(self.center,picked,tuple((*x[:2],99) for x in versions)))
+        self.assertIsNone(shared_preview(self.center,picked,replacements={versions[0][:2]:(1,)}))
+        another=generate(self.host,self.host,picked,fresh=True,guided=True,on_receipt=self.saved.append)
+        self.assertIs(another,d)
+        self.assertTrue(d.isVisible())
+        self.assertEqual(len(self.requests),2)
+        self.assertEqual(d.preview_btn.text(),'仅重试待刷新仓')
+        self.unavailable.clear()
+        d.preview_btn.click()
+        self.assertEqual(self.requests.count('山东仓'),2)
+        self.assertEqual(self.requests.count('河北仓'),1)
+        self.assertEqual(len(d.plan['payload']['plans']),2)
+        self.assertEqual(len(self.center.views),1)
+        self.assertFalse(self.saved)
+
     def test_partial_preview_keeps_ready_warehouse_and_retries_only_failed_one(self):
         heads = [self.case.heads[wh] for wh in ('河北仓', '山东仓')]
         dialog = generate(self.host, self.host, heads, fresh=True, guided=True, on_receipt=self.saved.append)

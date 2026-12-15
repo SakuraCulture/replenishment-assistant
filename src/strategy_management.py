@@ -185,7 +185,10 @@ class Management(StrategyServices):
         self.history_bar.setEnabled(False)
         self.note.update_text((self.receipt+'  ·  ' if self.receipt else '')+'读取本地策略与库存依据…')
         h=self.host
-        items=h.results.copy() if self.day==h.job_day and not h.input_dirty else {}
+        # Scheduled handoffs and partially reviewed drafts may both be lazy.
+        # Capture their references here, leave loading the required stores to read_view.
+        from final_list_preparation import captured_results
+        items=captured_results(h.results, tuple(h.results)) if self.day==h.job_day and not h.input_dirty else {}
         args=self.repo,self.day,self.mode==2,self.manager.data,items
         self.loader.submit(lambda cancel:read_view(*args,cancel))
 

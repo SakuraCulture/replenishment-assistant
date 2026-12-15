@@ -90,6 +90,39 @@ def begin(operation):
     return NULL
 
 
+# The performance export may be shared with support. No file names, contact
+# details, exception text, task numbers or platform payloads belong here.
+_STOCK_ENUMS = {
+    'warehouse': {'SD', 'HB'},
+    'step': {'CONNECTING','QUERYING','WAIT_HOST','VALIDATING','RECOVERING','ACCEPTED',
+             'QUEUED','DOWNLOADED','APPLIED','SUBMITTING','SUBMISSION_UNKNOWN','INTENT_RECORDED'},
+    'action': {'start','reenter','reconnect','unsubmitted','recover','failed','adopted','reuse'},
+    'code': {'OK','CONTROL_NOT_READY','CONTROL_AMBIGUOUS','JST_PAGE_LOCATION','JST_CONNECTION_LOST',
+             'CONNECTION_NOT_ESTABLISHED','BROWSER_SETUP','ECONNRESET','ECONNREFUSED','HOST_TIMEOUT',
+             'QUERY_TIMEOUT','BUSY','RESOURCE_WAIT','CATALOG_STATE_BUSY','DOWNLOAD_FAILED','DOWNLOAD_TIMEOUT',
+             'TASK_PENDING','PENDING_TASK','SUBMISSION_UNKNOWN','WRONG_ACCOUNT','LOGIN_REQUIRED','VALIDATION_FAILED',
+             'CATALOG_FAILED','ADOPTION_FAILED','ACCOUNT_UNVERIFIED','STARTUP_UNKNOWN','REQUEST_UNKNOWN',
+             'NOT_READY','ACCOUNT_DISABLED','REPORT_SCOPE','CONFIG_CHANGED','PLATFORM_FAILED','FILE_IDENTITY',
+             'COMPANY_REQUIRED','CONFLICT','STALE','OTHER'},
+}
+
+
+def stock_record(data):
+    result = {key: data[key] if type(data.get(key)) is str and data[key] in allowed else 'OTHER'
+              for key, allowed in _STOCK_ENUMS.items()}
+    token = data.get('attempt')
+    if type(token) is str and re.fullmatch('[a-f0-9]{12}', token):
+        result['attempt'] = token
+    return result
+
+
+def allocation_stock(attempt, warehouse, action, step, code='OK'):
+    if _current is not None:
+        wh = {'山东仓': 'SD', '河北仓': 'HB'}.get(warehouse)
+        _current.emit('allocation.stock', **stock_record(dict(attempt=attempt, warehouse=wh, action=action,
+                                                              step=step, code=code)))
+
+
 def tracking_query(metrics):
     if _current is not None:
         _current.emit('tracking.query', **metrics)
@@ -384,7 +417,7 @@ def clean_record(raw):
     import math
     if not isinstance(raw,dict) or type(raw.get('at')) not in (int,float) or not math.isfinite(raw['at']):return None
     kind=raw.get('kind');session=raw.get('session')
-    if kind not in ('session','operation_start','operation_end','phase','sample','stopped','tracking.query'):return None
+    if kind not in ('session','operation_start','operation_end','phase','sample','stopped','tracking.query','allocation.stock'):return None
     if type(session) is not str or not re.fullmatch('[a-f0-9]{12}',session):return None
     result={'at':raw['at'],'kind':kind,'session':session}
     if kind in ('operation_start','operation_end','phase'):
@@ -399,6 +432,8 @@ def clean_record(raw):
         result['phases']=numbers(raw.get('phases'),PHASES)
         if result['operation'] in ('payment_matching.index','payment_matching.candidate_snapshots') and 'payment_index' in raw:
             result['payment_index']=payment_counts(raw['payment_index'])
+    elif kind=='allocation.stock':
+        result.update(stock_record(raw))
     elif kind=='tracking.query':
         result.update(numbers(raw, {'seconds','page','visible','total','snapshot_decodes','header_orders','logical_read_bytes'}))
         result['reused'] = raw.get('reused') is True

@@ -75,6 +75,45 @@ class PreviewScope:
         return plan
 
 
+def shared_preview(center, heads, versions=(), replacements=None):
+    """Resolve a fresh preview by the exact signed scope, independent of table sort.
+
+    A list selection may have a demand stamp that the original handoff did not.
+    Validate both against the live basis. Never widen an edited selection, reuse
+    explicit corrections, or replace the order inside an existing preview.
+    """
+    from order_keys import execution_reference
+    requested = {execution_reference(h)[:5]: h for h in heads}
+    if len(requested) != len(heads):
+        return None
+    for key, view in tuple(center.views.items()):
+        if (not isinstance(key, tuple) or len(key) != 5 or key[:3] != ('allocation', None, False)
+                or len(key[3]) != len(requested) or {r[:5] for r in key[3]} != requested.keys()):
+            continue
+        scope = getattr(view, 'preview_scope', None)
+        if (not scope or scope.retired.is_set() or view.batch_id or view.receipt
+                or not view.replace_allocations or view.visit.message):
+            continue
+        if versions and {(oid, wh): v for oid, wh, v in versions} != scope.versions:
+            continue
+        if scope.versions and any(center.allocation_pending.get(ref) != key for ref in scope.versions):
+            continue
+        if scope.replacements != (replacements or {}):
+            continue
+        # A previously stamped selection must never follow a different demand.
+        for old in key[3]:
+            new = execution_reference(requested[old[:5]])
+            if len(old) == len(new) and old != new:
+                break
+        else:
+            with closing(wr.read_connection(view.path, timeout=.25)) as db:
+                db.execute('BEGIN')
+                for h in (*view.heads, *heads):
+                    scope.check(db, h)
+            return view
+    return None
+
+
 class AllocationVisit:
     """The route keeps only IDs after close, never a factory or the editor's rows."""
     def __init__(self, center, key, heads):

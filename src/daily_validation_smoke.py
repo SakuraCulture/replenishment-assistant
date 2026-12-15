@@ -434,8 +434,11 @@ class Session:
             assert not dialog.receipt['errors']
             if dialog.stock_failures:
                 assert len(dialog.receipt['generated'])==len(dialog.receipt['completed_stock_scope'])
+                assert '未保存 2 张' in dialog.scope_hint.text(),dialog.scope_hint.text()
+                self.log('按原选四张保留待刷新范围',caption=dialog.scope_hint.text(),detail=dialog.summary.text())
             assert len(dialog.receipt['generated'])==(4 if self.case=='auto_fetch' else 2)
-            if self.case!='restored' or not dialog.stock_failures:
+            from shiboken6 import isValid
+            if isValid(dialog) and (self.case!='restored' or not dialog.stock_failures):
                 dialog.close()
             self.tick(350)
             self.settle()
@@ -475,8 +478,9 @@ class Session:
                 timer.stop()
             self.log('旧预览',messages=messages,status=dlg.status.text(),receipt=dlg.receipt,active=read())
             self.shot('02-旧预览未落库',dlg)
-            assert not any(read().values()) and ('依据已变化' in dlg.status.text()
-                    or messages or (dlg.receipt or {}).get('errors'))
+            assert not any(read().values()) and dlg.receipt is None
+            assert not dlg.generate_btn.isEnabled() and dlg.plan is None
+            assert 'BH-T-ZC-HB' in dlg.status.text() and '回传或运营签发已更新' in dlg.status.text()
             dlg.close()
             self.tick(350)
             page.refresh()
@@ -1725,7 +1729,10 @@ class Session:
                      'purchase_scope':self.purchase_scope, 'scheduled_yield':self.scheduled_yield,
                      'publish':self.file_recovery,'edited_file':self.file_recovery,'census':self.census, 'actions':self.actions, 'parallel':self.parallel, 'stock':self.stock, 'restored':self.stock, 'auto_fetch':self.stock,
                      'missing':self.missing, 'stale':self.stale, 'redo':self.redo, 'scope':self.scope}
-            if self.case in ["fresh_self","after_self","fresh_sales","after_sales","fresh_transit","after_transit","after_policy_zero","after_policy_partial"]:
+            if self.case in ('dual_direct','dual_takeover','dual_retry','dual_busy','dual_unknown','dual_strategy'):
+                from allocation_handoff_smoke import exercise
+                exercise(self)
+            elif self.case in ["fresh_self","after_self","fresh_sales","after_sales","fresh_transit","after_transit","after_policy_zero","after_policy_partial"]:
                 self.following_day()
             else:
                 cases[self.case]()
@@ -1750,4 +1757,8 @@ def start_smoke(app, win, args):
     win.browser_status.initial.stop()
     import catalog_sync_ui
     catalog_sync_ui.collect_scoped=session.offline
+    if session.case=='dual_visual':
+        from allocation_handoff_smoke import install_visual_fixture
+        install_visual_fixture(session)
+        return
     QTimer.singleShot(550,win,session.run)

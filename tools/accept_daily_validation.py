@@ -241,7 +241,8 @@ def prepare(folder, case, base=None):
             return info,callbacks
         if case in ('publish','edited_file'):
             return info,callbacks
-        stores = ['T','U'] if case in ('stock','stale','missing','restored','auto_fetch') else ['T','U','V'] if case=='census' else ['T']+['T%02d'%n for n in range(1,27)]
+        combined = case in ('dual_direct','dual_takeover','dual_retry','dual_busy','dual_unknown','dual_strategy','dual_visual')
+        stores = ['T','U'] if combined or case in ('stock','stale','missing','restored','auto_fetch') else ['T','U','V'] if case=='census' else ['T']+['T%02d'%n for n in range(1,27)]
         with closing(sqlite3.connect(path)) as db,db:
             ops.schema(db)
             for store in stores:
@@ -266,13 +267,37 @@ def prepare(folder, case, base=None):
             for h in chosen:
                 receive(h)
             ops.adopt(path,chosen)
-        elif case in ('stock','stale','missing','restored','auto_fetch'):
+        elif combined or case in ('stock','stale','missing','restored','auto_fetch'):
             import warehouse_catalog
             import test_jst as tj
             ordered=sorted(heads,key=lambda h:(h['warehouse'],h['store']))
-            for h in ordered:
-                receive(h,8 if h['store']=='T' else 6)
-            ops.adopt(path,ordered)
+            if case=='dual_visual':
+                for h in ordered:
+                    receive(h,8 if h['store']=='T' else 6)
+            elif combined:
+                import openpyxl
+                import lifecycle_io as io
+                wb=openpyxl.Workbook()
+                ws=wb.active
+                ws.title='门店回传'
+                ws.append(io.fields('return'))
+                info['scope']=[]
+                for h in ordered:
+                    q=8 if h['store']=='T' else 6
+                    sku=next(iter(h['products']))
+                    fields={'补货单号':h['number'],'签发修订':1,'门店编码':h['store'],'供货仓':h['warehouse'],
+                            '商品编码':sku,'商品名称':'测试商品','数量单位':'库存单位',io.QUANTITIES['return']:q,
+                            io.DOCNUM['return']:'QR-01',io.DOCDATE['return']:wr.today()}
+                    ws.append([fields.get(k) for k in io.fields('return')])
+                    info['scope'].append(dict(number=h['number'],warehouse=h['warehouse'],sku=sku,requested=q))
+                book=folder/'双仓回传.xlsx'
+                wb.save(book)
+                wb.close()
+                info['book_sha256']=digest(book)
+            else:
+                for h in ordered:
+                    receive(h,8 if h['store']=='T' else 6)
+                ops.adopt(path,ordered)
             for wh in ('河北仓','山东仓'):
                 data=tj.catalog(wh,stock=10)
                 if wh=='山东仓' and case!='missing':

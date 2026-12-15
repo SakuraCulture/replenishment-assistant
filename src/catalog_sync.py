@@ -165,7 +165,10 @@ def run_sync(client,folder,dbpath,warehouses,purpose='default_catalog',resume=No
     if not client.running:client.start()
     if resume:
         recovery = {'recover_only':True} if resume.get('recover_only') else {}
-        result=client.request('sync.resume',batch_id=resume['batch_id'],item_ids=resume['item_ids'],**recovery)
+        if allocation_preview:
+            recovery['allocation_preview']=True
+        action='sync.retry_unsubmitted' if allocation_preview and resume.get('unsubmitted') else 'sync.resume'
+        result=client.request(action,batch_id=resume['batch_id'],item_ids=resume['item_ids'],**recovery)
         bid=result['batch_id']
         if recovery and bid != resume['batch_id']:
             raise ValueError('原报表批次已变化，请核对原任务。')

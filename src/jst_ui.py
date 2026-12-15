@@ -65,9 +65,12 @@ def stock_receipt(receipt, warehouse):
 
 
 def preview_fresh(path, heads, owner, manual_order, retained=None, progress=lambda _:None, cancel=None, *, scope=None):
-    from catalog_sync_ui import collect_scoped
+    from allocation_stock_retry import fetch_stock
     from runtime_support import checkpoint
+    from performance_log import allocation_stock
+    from uuid import uuid4
 
+    trace = uuid4().hex[:12]
     retained = retained or {}
     receipts = {}
     failures = {}
@@ -83,35 +86,12 @@ def preview_fresh(path, heads, owner, manual_order, retained=None, progress=lamb
                 continue
         candidates.update((h['oid'], h['warehouse']) for h in selected)
         if wh in retained:
+            allocation_stock(trace, wh, 'reuse', 'APPLIED')
             receipts[wh] = retained[wh]
             continue
         progress('从聚水潭获取'+wh+'最新可用库存')
         try:
-            result = collect_scoped(owner,Path(path).parent,path,[wh],'default_catalog',None,[wh],progress,cancel,
-                                    allocation_preview=True)
-            checkpoint(cancel)
-            batch = result['batch']
-            items = [item for item in batch['items'] if item['account']['warehouse']==wh]
-            item = items[0] if len(items)==1 else {}
-            native = item.get('native') or {}
-            task = native.get('nativeTaskRef')
-            if (task and not result['stopped'] and not item.get('adoption') and not item.get('receipt')
-                    and not item.get('retirement') and batch['purpose']=='default_catalog'
-                    and item.get('stage') == 'ACCEPTED'
-                    and (item.get('error') or {}).get('code') in ('DOWNLOAD_FAILED','DOWNLOAD_TIMEOUT')):
-                # The staged component requires this original native task. Never
-                # fall back to sync.start or retry unknown dispatch/adoption.
-                checkpoint(cancel)
-                original = dict(batch_id=batch['id'], item_ids=[item['id']], recover_only=True)
-                progress(f'{wh} 已受理 {task}，正在自动续取原文件，不新增导出')
-                result = collect_scoped(owner,Path(path).parent,path,[wh],'default_catalog',original,
-                                        [wh],progress,cancel,allocation_preview=True)
-                batch = result['batch']
-                items = [i for i in batch['items'] if i['id']==item['id'] and i['account']['warehouse']==wh]
-                if (batch['id'] != original['batch_id'] or len(items)!=1
-                        or (items[0].get('native') or {}).get('nativeTaskRef')!=task):
-                    raise ValueError(f'{wh} 原报表 {task} 的任务标识已变化，须核对原任务。')
-                item = items[0]
+            result, batch, item = fetch_stock(owner, path, wh, progress, cancel, trace)
             receipt = item.get('adoption') or {}
             if (result['stopped'] or batch['purpose']!='default_catalog' or item.get('retirement')
                     or not stock_receipt(receipt,wh)):
@@ -119,9 +99,15 @@ def preview_fresh(path, heads, owner, manual_order, retained=None, progress=lamb
                 reason = item.get('adoption_error') or result.get('adoption_errors',{}).get(item.get('id')) or error.get('message')
                 if not reason:
                     reason = '采集已停止，库存刷新回执尚未取得。' if result['stopped'] else '未取得本次库存刷新回执，请核对本仓连接后重新预览。'
+                step = item.get('failurePhase') or item.get('stage')
+                code = error.get('code') or ('ADOPTION_FAILED' if item.get('receipt') else 'OTHER')
+                allocation_stock(trace, wh, 'failed', step, code)
                 if task := (item.get('native') or {}).get('nativeTaskRef'):
                     reason += '\n原导出任务 '+str(task)
+                elif code=='SUBMISSION_UNKNOWN' or item.get('stage') in ('SUBMITTING','SUBMISSION_UNKNOWN'):
+                    reason += '。待核原导出，请在「查看仓资料采集记录」核对。未重新提交。'
                 raise ValueError(reason)
+            allocation_stock(trace, wh, 'adopted', 'APPLIED')
             receipts[wh] = receipt
         except Cancelled:
             raise
@@ -294,7 +280,8 @@ class GenerationDialog(QDialog):
         manual = self.replace_allocations and not self.fresh and not self.batch_id
         self.manual_btn.setVisible(self.replace_allocations and not self.batch_id)
         self.manual_btn.setText('改用聚水潭库存' if manual else '手动分配')
-        self.preview_btn.setText('按所选资料预览' if manual else '刷新库存并预览' if self.fresh and not self.batch_id
+        self.preview_btn.setText('按所选资料预览' if manual else '仅重试待刷新仓' if self.fresh and self.stock_failures and not self.batch_id
+                                 else '刷新库存并预览' if self.fresh and not self.batch_id
                                  else '预览库存分配')
         self.cached_btn.setVisible(self.fresh and self.guided and not self.batch_id)
         self.update_btn.setVisible(not self.replace_allocations or manual)
@@ -557,7 +544,9 @@ class GenerationDialog(QDialog):
                         self.preview_scope.checked(self.path, self.plan)
                 self.catalogs.update(self.plan['payload']['new_batch']['stocks']);self.describe()
             v=self.plan['payload']
-            stock_pending=[{'head':h} for h in heads if not self.batch_id and h['warehouse'] in self.stock_failures]
+            excluded={(s['head']['oid'],s['head']['warehouse']) for s in v['skipped']}
+            stock_pending=[{'head':h} for h in heads if not self.batch_id and h['warehouse'] in self.stock_failures
+                           and (h['oid'],h['warehouse']) not in excluded]
             self.show_order(v['plans'],[*v['skipped'],*stock_pending]);self.review.replace(v['plans'], '本次确认范围')
             self.scope_hint.setText(f"可确认分配 {len(v['plans'])} 张 · 未纳入 {len(v['skipped'])+len(stock_pending)} 张")
             if v['plans'] and not v['skipped'] and not stock_pending and not any(p.get('previous_payment') for p in v['plans']):
@@ -710,8 +699,9 @@ class GenerationDialog(QDialog):
         if getattr(self,'parallel_workflow',False):
             r['generated_heads'] = [{'head':p['head'],'gid':p['gid']} for p in committed if p['gid'] in r['generated']]
         self.review.replace(committed,'本次已保存分配结果')
-        self.scope_hint.setText(f'已保存分配 {len(committed)} 张 · 未保存 {len(plans)-len(committed)} 张')
-        self.summary.setText(f"已保存 {len(committed)} / {len(plans)} 张仓单；取消、失败或尚未处理的预览不计入上方结果。")
+        total = len(self.heads) if self.replace_allocations and not self.batch_id else len(plans)
+        self.scope_hint.setText(f'已保存分配 {len(committed)} 张 · 未保存 {total-len(committed)} 张')
+        self.summary.setText(f"已保存 {len(committed)} / {total} 张仓单。取消、跳过、待刷新及失败的仓单未计入上方已保存结果。")
         self.batch_id=r.get('batch_id',self.batch_id);self.receipt=r
         if committed and hasattr(self, 'visit'):
             self.visit.end(f'本次已保存分配 {len(committed)} 张。打开只读结果，不重新取库存。', r)
@@ -827,6 +817,17 @@ def generate(parent,host,heads,batch_id=None,correction=False,*,fresh=False,guid
     center = getattr(host,'production_tasks',None)
     if center and on_receipt is not None:
         from order_keys import execution_reference
+        if fresh and not batch_id and not correction and not recovered_stock:
+            from allocation_visit import shared_preview
+            try:
+                existing = shared_preview(center, heads, automatic_versions, replacements)
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                center.notice('请核对原分配预览', str(exc))
+                return
+            if existing is not None:
+                if automatic_versions:
+                    return existing
+                return existing.visit()
         key = ('allocation',batch_id,correction,tuple(execution_reference(h) for h in heads), automatic_versions)
         if recovered_stock:
             key += (tuple(sorted((wh,r['apply_id']) for wh,r in recovered_stock.items())),)
