@@ -21,7 +21,7 @@ from joined_fields import fact, columns
 
 BAR_STYLE = """
 QFrame#joinedStrip {background:#f5faf9;border:1px solid #d2e4e2;border-radius:5px}
-QFrame#joinedStrip QPushButton {padding:3px 6px;border-radius:4px;background:white;color:#20464b;}
+QFrame#joinedStrip QPushButton {padding:3px 6px;border:1px solid transparent;border-radius:4px;background:white;color:#20464b;}
 QFrame#joinedStrip QPushButton:hover, QFrame#joinedStrip QPushButton:focus {border:1px solid #11786a;background:#e7f4f1;}
 QFrame#joinedStrip QPushButton:disabled {color:#839a9e;border-color:#e3eceb}
 QFrame#joinedStrip QPushButton[active="true"] {background:#d9eeea;color:#075d55;border:1px solid #73afa6;font-weight:600}
@@ -375,9 +375,15 @@ class FilterBar(QFrame):
             counts=f'命中 {len(result.hits):,} · 待核 {len(result.pending):,}'
             self.count.setText(counts)
             self.count.setToolTip(f'{self.scope_note} · {counts} · 未命中 {result.misses:,}')
-        second=bool((tree or failed or draft or self.aux_note) and
+        # The editor is anchored to the bottom of this strip. Creating its first
+        # draft must not insert a row under the pointer. A folded draft can
+        # expand, and when reopened keeps its existing summary position.
+        on_second=self.summary_line.indexOf(self.summary)>=0
+        editing=self.panel is not None and shiboken6.isValid(self.panel) and not self.panel.isHidden()
+        show_draft_row=draft and (not editing or on_second)
+        second=bool((tree or failed or show_draft_row or self.aux_note) and
                     (width<655 or (not self.compact and self.pref.get('density')!='minimal')))
-        if second != (self.summary_line.indexOf(self.summary)>=0):
+        if second != on_second:
             if second:
                 self.row.removeWidget(self.summary)
                 self.summary_line.addWidget(self.summary,1)

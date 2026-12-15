@@ -172,8 +172,8 @@ class Editor(QFrame):
 
     def fold_editor(self):
         self.bar.session.draft=self.tree
-        self.bar.update_strip()
         self.away()
+        self.bar.update_strip()
 
     def cancel(self):
         self.bar.session.draft=None

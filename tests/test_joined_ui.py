@@ -33,6 +33,42 @@ class JoinedWidgets(unittest.TestCase):
         QTest.qWait(35)
         return bar
 
+    def test_first_draft_does_not_move_candidate_checkboxes(self):
+        for w,h in [(1320,810),(918,470),(580,418)]:
+            with self.subTest(width=w):
+                b=self.bar()
+                self.root.resize(w,h)
+                b.open_field('tags')
+                p=b.panel
+                QTest.qWait(230)
+                def centres():
+                    return [p.listing.viewport().mapTo(self.root,p.listing.visualItemRect(p.listing.item(i)).center())
+                            for i in range(2)]
+                start=centres()
+                for i in (0,1,0,1):
+                    p.listing.setCurrentRow(i)
+                    QTest.keyClick(p.listing,Qt.Key_Space)
+                    QTest.qWait(50)
+                    self.assertEqual(start,centres())
+                    self.assertIn('草稿',b.full_summary)
+                self.assertFalse(p.chosen)
+                p.op.setCurrentIndex(p.op.findData('all'))
+                QTest.qWait(285)
+                self.assertEqual(start,centres())
+                p.fold.click()
+                QTest.qWait(50)
+                b.open_tree()
+                QTest.qWait(50)
+                again=centres()
+                p.listing.setCurrentRow(0)
+                QTest.keyClick(p.listing,Qt.Key_Space)
+                QTest.qWait(50)
+                self.assertEqual(again,centres())
+                p.cancel_button.click()
+                self.assertIsNone(b.session.draft)
+                self.assertFalse(b.plan)
+                self.root.close()
+
     def test_late_reset_after_bar_disposal(self):
         import sys
         import shiboken6

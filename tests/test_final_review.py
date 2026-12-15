@@ -41,8 +41,27 @@ class DraftReviewTests(unittest.TestCase):
         self.assertEqual(v.summary('S1')['manual_delta'],24);self.assertEqual(v.summary('S2')['manual_count'],0)
         self.assertEqual(v.summary()['total'],v.summary('S1')['total']+v.summary('S2')['total'])
     def test_unknown_and_excluded_not_zero_cost(self):
-        r=result([dict(row(),V=None,BV='待核'),dict(row('stop'),S='禁用')]);v=DraftReview({'S1':r},{'S1':{}},{'S1':{}})
+        missing=dict(row(),V=None,BV='待核')
+        stopped=dict(row('stop'),S='禁用')
+        r=result([missing,stopped])
+        before=copy.deepcopy(r)
+        self.assertIn('基本售价',preissue.product_block(missing))
+        blocked=DraftReview({'S1':r},{'S1':{}},{'S1':{}})
+        self.assertEqual(blocked.summary()['total_unknown'],0)
+        self.assertEqual(blocked.summary()['total'],0)
+        self.assertEqual(blocked.summary()['manual_count'],0)
+        frozen=preissue.preview(r,{},DAY,zero_blocked=True)['result']
+        self.assertEqual(set(frozen['preissue']['product_blocks']),{'a'})
+        self.assertEqual(frozen['summary']['amount'],0)
+        self.assertEqual(r,before)
+        # A matched, unblocked row with an unknown amount still counts as
+        # unknown, even beside blocked, excluded and priced products.
+        unknown=dict(row('unknown'),BV='待核')
+        self.assertFalse(preissue.product_block(unknown))
+        r=result([missing,stopped,unknown,row('priced')])
+        v=DraftReview({'S1':r},{'S1':{}},{'S1':{}})
         self.assertEqual(v.summary()['total_unknown'],1);self.assertEqual(v.summary()['manual_count'],0)
+        self.assertEqual(v.summary()['total'],24)
     def test_budget_and_reason_changes_match_preview(self):
         r=result([row('a',24,24,2),row('b',12,12,2)],48)
         self.verify(r,{'a':edit(0),'b':edit(12)})

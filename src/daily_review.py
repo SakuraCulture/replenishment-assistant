@@ -342,18 +342,26 @@ class ReviewPage(QObject):
             return metric[1]
         return None
 
+    def saved_money(self, code, result):
+        # Draft edits change shortage coverage, never the committed row amounts.
+        # A new result (including a recalculation) must supply its own amounts.
+        metric = self.projections.get(code)
+        if result is not None and metric and metric[0] is result:
+            return metric[1]['money']
+        return None
+
     def observe(self):
         h = self.h
         entries = {s: fields_for(h.results,s) for s, state in h.states.items()
                    if state['state']=='已完成' and head_for(h.results,s) is None}
         self.projections = {s: pair for s, pair in self.projections.items()
-                            if entries.get(s) is pair[0] and h.preissue_drafts.get(s) is pair[2]}
+                            if entries.get(s) is pair[0]}
         self.failed_projections = {s: r for s,r in self.failed_projections.items() if entries.get(s) is r}
         if self.pending is not None or h.closing:
             return
         key = (h.job_day, self.generation)
         headers, context = key != self.header_generation, key != self.context_generation
-        work = {s:r for s,r in entries.items() if r is not None and s not in self.projections and s not in self.failed_projections}
+        work = {s:r for s,r in entries.items() if r is not None and self.projection(s, r) is None and s not in self.failed_projections}
         frozen = bool((h.loaded or {}).get('intake', {}).get('frozen'))
         repository = h.catalog_repository if frozen and self.catalogs_current is None and h.pages.currentIndex() == 0 else None
         if not (work or headers or context or repository):
@@ -430,7 +438,7 @@ class ReviewPage(QObject):
                 flags.add('budget')
             head = head_for(h.results, code)
             metrics = self.projection(code,result)
-            money, _ = money_with_head(head, metrics)
+            money = review_amounts.from_head(head) if head is not None else self.saved_money(code, result)
             if money and money['manual_count']:
                 flags.add('manual')
             if money and money['new_amount'] > 0:
@@ -549,7 +557,7 @@ class ReviewPage(QObject):
                 flags = self.flags[code]
                 d = self.projection(code,r)
                 head = head_for(h.results,code)
-                m, _ = money_with_head(head,d)
+                m = review_amounts.from_head(head) if head is not None else self.saved_money(code, r)
                 check = self.table.item(i, CHECK) or QTableWidgetItem()
                 check.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled if r else Qt.ItemFlag.NoItemFlags)
                 check.setCheckState(Qt.CheckState.Checked if code in self.checked and r else Qt.CheckState.Unchecked)

@@ -112,14 +112,33 @@ class ColdHistorySnapshots(unittest.TestCase):
         self.assert_cold_rejected('完整快照校验失败', suffix='full')
 
     def assert_cold_rejected(self, reason, suffix='block'):
+        # Modern tracking lists intentionally read headers only. No corrupt
+        # snapshot may pass either detail/export checks or cold list decoding.
         before = hashlib.sha256(self.path.read_bytes()).digest()
         with self.assertRaisesRegex(ValueError, reason):
             self.archive('bad-archive-' + suffix)
+        with patch.object(lifecycle_home.history_snapshot, 'read',
+                          side_effect=AssertionError('现代仓单列表不应恢复商品快照')):
+            rows = self.lifecycle('headers-' + suffix)['records']
+        self.assertEqual([r['warehouse'] for r in rows], ['河北仓', '山东仓'])
+        target = rows[0]
+        with self.assertRaisesRegex(ValueError, reason):
+            history_read.read_for_export(self.repo, target)
+        self.assertEqual(before, hashlib.sha256(self.path.read_bytes()).digest())
+        # A historic feedback row forces the original lifecycle fallback to
+        # inspect signed products. Keep its original strict rejection assertion.
+        with closing(self.repo.work.connect()) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS merchant_feedback(oid TEXT,revision INTEGER,version INTEGER,saved TEXT,payload TEXT)')
+            db.execute('INSERT INTO merchant_feedback VALUES(?,?,?,?,?)',
+                       ('oid',target['revision'],1,work_repository.now(),work_repository.dumps({'values':{}})))
+        before = hashlib.sha256(self.path.read_bytes()).digest()
         with self.assertRaisesRegex(ValueError, reason):
             self.lifecycle('bad-home-' + suffix)
         with closing(sqlite3.connect(self.root / ('bad-archive-' + suffix + '.sqlite3'))) as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM views').fetchone()[0], 0)
         self.assertEqual(before, hashlib.sha256(self.path.read_bytes()).digest())
+        with closing(self.repo.work.connect()) as db, db:
+            db.execute('DELETE FROM merchant_feedback WHERE oid=?',('oid',))
 
     def test_old_map_layout_uses_existing_verified_restore(self):
         self.payload['result'].update({f'qa_audit_{i:03d}': i for i in range(storage_chunks.BLOCK_ROWS)})

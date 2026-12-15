@@ -246,8 +246,17 @@ class Drive:
 
     def policy(self,case):
         d=self.desk('policy')
+        def historical(raw):
+            # New policies always follow daily replenishment. The allocation
+            # rounds below belong only to previously issued standalone plans.
+            assert raw.get('execution') is None
+            key=sp.publish(d.path,{**raw,'policy_editor':True},'隔离既有独立政策')
+            d.reload(key)
+            self.log_action('隔离装入原独立政策 '+key)
+            assert d.key()==key and d.preview_button.isEnabled()
+            return key
         if case in ('fair','priority'):
-            self.publish(d,self.inputs(case))
+            historical(self.inputs(case))
             view=self.preview(d)
             actual=[r['quantity'] for r in view['rows']]
             assert actual==(['3','2','2'] if case=='fair' else ['4','3','0'])
@@ -286,7 +295,7 @@ class Drive:
             return {'first':[[r['sku'],r['quantity'],r['reason']] for r in first],'approved':[after['quantity'],after['extra']]}
         if case=='scope':
             raw=self.inputs('scope')
-            key=self.publish(d,raw)
+            key=historical(raw)
             rows=self.preview(d)['rows'];assert {r['store'] for r in rows}=={'A','B'}
             def reply(q,v):
                 f=self.root/'reply.json';write(f,dict(plan=key,version=v,store='A',quantities=q));self.file=str(f)

@@ -199,36 +199,79 @@ def input_file(root, name, header, rows):
 def targets(ui, desk):
     from policy_targets import read_import
     def use_products(view):
-        ui.snap(view,'勾选门店')
+        ui.snap(view,'选品填量')
         ui.file=str(input_file(ui.root,'纯商品.xlsx',['商品编码'],[['000001'],['000002'],['000002'],[3]]))
         def confirm(review):
             assert isinstance(review,ImportReview)
             assert review.rows[2]['duplicate'] and review.rows[3]['error']
             ui.snap(review,'纯商品编码核对')
             ui.press(review,'加入所选行')
-        ui.modal(lambda:ui.press(view,'导入纯商品'),confirm,expect=ImportReview)
+        ui.modal(lambda:ui.press(view,'导入商品'),confirm,expect=ImportReview)
         assert set(view.product_picker.checked)=={'000001','000002'}
+        for sku in ('000001','000002'):
+            search(ui,view.product_picker,sku)
+            row=view.product_picker.page_keys().index(sku)
+            view.product_picker.table.item(row,4).setText('1')
         search(ui,view.product_picker,'')
         ui.wait(lambda:len(view.product_picker.matches)>50)
         QTest.mouseClick(view.product_picker.next,Qt.MouseButton.LeftButton)
         assert view.product_picker.page==1 and set(view.product_picker.checked)=={'000001','000002'}
         ui.snap(view,'选品翻页保留勾选')
 
-    def adjust(view):
-        assert view.grid.rowCount()==4
-        view.grid.item(0,5).setText('2')
-        view.grid.setCurrentCell(3,0)
-        QTest.keyClick(view.grid,Qt.Key.Key_Space)
-        assert view.grid.item(3,0).checkState()==Qt.CheckState.Unchecked
-        ui.snap(view,'逐店目标数量核对')
-    p=wizard(ui,desk,'共享货盘',('A','B'),(),inspect=(use_products,adjust))
+    def current_wizard(title,detail=None):
+        from daily_plan_editor import DailyPlanEditor
+        def edit(view):
+            assert isinstance(view,DailyPlanEditor)
+            view.name.setText(title)
+            if detail:
+                ui.file=str(detail)
+                def resolve(review):
+                    choices=[i for i,r in enumerate(review.rows) if r.get('conflict')]
+                    assert len(choices)==2
+                    review.table.setCurrentCell(choices[-1],0)
+                    QTest.keyClick(review.table,Qt.Key.Key_Space)
+                    ui.snap(review,'门店明细导入冲突的原表行')
+                    ui.press(review,'加入所选行')
+                ui.modal(lambda:ui.press(view,'导入门店执行明细'),resolve,expect=ImportReview)
+                assert not view.product_picker.checked
+            else:
+                use_products(view)
+            button(ui,view,'下一步')
+            if not detail:
+                for store in ('A','B'):
+                    search(ui,view.store_picker,store)
+                    press_key(ui,view.store_picker,store)
+            assert set(view.store_picker.checked)=={'A','B'}
+            button(ui,view,'生成逐店计划')
+            model=view.plan_model()
+            if detail:
+                assert model.rowCount()==2
+            else:
+                assert model.rowCount()==4
+                indices={key:i for i,(key,_,_) in enumerate(view.review_rows)}
+                for (store,sku),i in indices.items():
+                    assert model.setData(model.index(i,5),'山东仓' if store=='A' else '河北仓')
+                assert model.setData(model.index(indices['A','000001'],4),'2')
+                last=model.index(indices['B','000002'],0)
+                view.grid.setCurrentIndex(last)
+                QTest.keyClick(view.grid,Qt.Key.Key_Space)
+                assert last.data(Qt.CheckStateRole)==Qt.CheckState.Unchecked
+            ui.snap(view,'逐店目标数量核对')
+            button(ui,view,'核对发布')
+            button(ui,view,'确认发布')
+        ui.modal(lambda:ui.press(desk,'新建政策订单'),edit)
+        assert desk.plans.currentText().startswith(title),desk.status.text()
+        return desk.key()
+    p=current_wizard('共享货盘')
     detailed=input_file(ui.root,'逐店明细.xlsx',['门店编码','商品编码','库存单位','新增数量','供货仓'],[
         ('A','000003','件',2,'山东仓'),('A','000003','件',3,'山东仓'),('B','000004','件',4,'河北仓')])
     assert len(read_import(detailed,detail=True,mode='固定新增'))==3
-    q=wizard(ui,desk,'逐店明细',(),(),import_detail=detailed)
+    q=current_wizard('逐店明细',detailed)
     with plans.connection(desk.path) as db:
-        first=plans.read(db,p)['lines']
-        second=plans.read(db,q)['lines']
+        current,other=plans.read(db,p),plans.read(db,q)
+        assert current['execution']==other['execution']=='daily'
+        first=sorted(current['lines'],key=lambda r:(r['store'],r['sku']))
+        second=other['lines']
     assert [(i['store'],i['sku'],i['target'],i['warehouse']) for i in first]==[
         ('A','000001','2','山东仓'),('A','000002','1','山东仓'),('B','000001','1','河北仓')],first
     assert sorted((i['store'],i['sku'],i['target']) for i in second)==[('A','000003','3'),('B','000004','4')],second

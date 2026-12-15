@@ -575,8 +575,8 @@ class BatchWindow(WarehouseUi,SessionWindow):
                     money = review_amounts.from_head(head)
                 elif review is None:
                     money = review_amounts.cached(self,r)
-                elif metrics is not None:
-                    money = metrics['money']
+                else:
+                    money = review.saved_money(s, r)
             if money is not None:
                 review_totals.append(money)
                 values += [review_amounts.amount_text(money,'manual')+'\n'+review_amounts.delta_text(money),review_amounts.amount_text(money,'new')]

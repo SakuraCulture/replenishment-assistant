@@ -119,7 +119,98 @@ def catalog(run):
     run.shot('08-已还原')
 
 
+def consecutive_tags(run):
+    """Click the original checkbox centres, not auto-relocated list items."""
+    browser=catalog_seed(run,11)
+    bar=browser.joined
+    run.report['entry']='基础管理 → 商品目录 → 商品标签 → 连续勾选 → 切换关系 → 应用、撤销与清除'
+    run.report['sample']='11 款两仓，06 缺标签，11 河北节庆、山东饮料'
+    quick=next((b for b in bar.quick if b.key=='tags' and b.isVisible()),None)
+    if quick:click(quick)
+    else:field(bar,'tags')
+    editor=bar.panel
+    pause(330)
+    viewport=editor.listing.viewport()
+    def points():
+        result={}
+        for i in range(editor.listing.count()):
+            item=editor.listing.item(i)
+            point=editor.listing.visualItemRect(item).center()
+            point.setX(10)
+            loc=viewport.mapTo(run.win,point)
+            result[item.text()]=[loc.x(),loc.y()]
+        return result
+    base=points()
+    def log(label,expected):
+        rows=[editor.listing.item(i) for i in range(editor.listing.count())]
+        checked=sorted(it.text() for it in rows if it.checkState()==Qt.Checked)
+        xy=points()
+        record=dict(step=label,centres=xy,checked=checked,relation=editor.op.currentText(),
+                    summary=bar.full_summary,legend=editor.legend.text(),feedback=editor.feedback.text(),
+                    visible=len(browser.keys),panel=list(editor.geometry().getRect()),strip=bar.height())
+        run.report.setdefault('tag_steps',[]).append(record)
+        run.log(str(record))
+        run.shot(label)
+        run.check(label+' · 选项原位',base,xy)
+        run.check(label+' · 实际勾选',sorted(expected),checked)
+        run.check(label+' · 预览不改单',11,len(browser.keys))
+    def tap(key):
+        pos=viewport.mapFrom(run.win,QPoint(*base[key]))
+        if (not viewport.visibleRegion().contains(pos)
+                or run.win.childAt(QPoint(*base[key])) is not viewport):
+            raise AssertionError('原候选位置被遮挡 '+key+' '+str(pos))
+        QTest.mouseClick(viewport,Qt.LeftButton,Qt.NoModifier,pos)
+        pause(32)
+    log('01-展开',[])
+    tap('节庆')
+    log('02-首次',['节庆'])
+    run.check('首次修改显示草稿',True,'草稿' in bar.full_summary)
+    tap('饮料')
+    pause(325)
+    log('03-连续点',PAIRS)
+    pick(editor.op,'all')
+    pause(300)
+    log('04-包含全部',PAIRS)
+    tap('节庆')
+    log('05-取消一项',['饮料'])
+    tap('饮料')
+    pause(300)
+    log('06-全部取消',[])
+    tap('节庆')
+    tap('饮料')
+    pick(editor.op,'any')
+    pause(300)
+    log('07-任一',PAIRS)
+    run.layout('标签候选',bar.table,{'应用':editor.apply_button,'取消':editor.cancel_button})
+    def result(label,keys,unknown):
+        settled(run,bar)
+        run.wait(lambda:not browser.query_pending,'等商品目录载入')
+        got=bar.session.result
+        run.check(label+' · 商品键',list(keys),sorted(int(k) for k in browser.keys))
+        run.check(label+' · 待核',unknown,sorted(int(k) for k in got.pending) if got else [])
+        run.shot(label)
+    either=[1,2,3,5,8,9,10,11]
+    click(editor.apply_button)
+    result('08-应用任一',either,[6])
+    panel=field(bar,'tags')
+    pick(panel.op,'all')
+    run.check('修改关系保留两值与原摘要',True,panel.chosen==set(PAIRS) and '包含任一' in bar.full_summary)
+    click(panel.apply_button)
+    result('09-应用全部',[1,9],[6])
+    if bar.undo.isVisible():click(bar.undo)
+    else:
+        click(bar.views if bar.views.isVisible() else bar.more)
+        menu('撤销上次条件')
+    result('10-撤销关系',either,[6])
+    click(bar.clear_button)
+    result('11-清除',range(1,12),[])
+
+
 def operate(run):
+    if run.mode=='volume':
+        from joined_volume_smoke import exercise
+        return exercise(run)
+    if run.mode=='taps':return consecutive_tags(run)
     if run.mode=='catalog':return catalog(run)
     if run.mode=='cross':return project_case(run)
     if run.mode=='daily':return daily(run)
