@@ -57,7 +57,14 @@ def progress_state(summaries, legacy=None, operations_required=False, *, shipmen
     if receipt and receipt.get('payment_only') and not receipt['pending']:
         health['receipt'] = True
         return FINISHED,None,'实收已按原采购入账',health
-    order_note='已回读聚水潭原单，待导入财务付款单' if order_valid and not health['payment'] else ''
+    order_note=''
+    if order_valid and not health['payment']:
+        saved=summaries.get('payment')
+        if not saved:
+            order_note='已回读聚水潭原单，待导入财务付款单'
+        else:
+            proof=saved.get('payment_projection') or {}
+            order_note=(proof.get('reason') if proof.get('held') else '') or '付款凭据已保存，资料或版本待核对'
     if not summaries['return'] and not (legacy and legacy['complete']):return PENDING['return'],'return','',health
     payment = summaries.get('payment')
     for i,s in enumerate(stages[1:],1):

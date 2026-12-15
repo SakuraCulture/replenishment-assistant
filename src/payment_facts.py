@@ -162,6 +162,12 @@ def attach(db, records, cancel=None):
         if row['platform_tracking'].get('purchase_basis_changed') and not row.get('cancelled_payment_hold'):
             row['note']='付款依据与已关联原采购不同，请核对原采购及实收，勿重复上传。'
         row['payment_state']=status(row)
+        audit=row.get('payment_projection') or {}
+        if audit.get('held') and row['payment_state']==VERIFY and audit.get('reason'):
+            why=audit['reason']
+            current=row.get('note') or ''
+            if why not in current:
+                row['note']=' · '.join(filter(None,(why,current)))
 
 
 def attention(row):

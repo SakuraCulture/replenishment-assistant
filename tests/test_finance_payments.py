@@ -110,6 +110,21 @@ class Invoices(unittest.TestCase):
         self.assertEqual(self.commit(data)['recovered'],result['saved'])
         self.assertEqual(len(handoff.pending(self.path)),1)
 
+    def test_overview_and_expanded_export_keep_omitted_and_paid_only_items(self):
+        import order_analytics as analysis
+        self.commit(self.read([['9999',3,17,2]]))
+        day=self.head['day']
+        brief=analysis.collect_overview(self.path,{'from':day,'to':day,'orders':[self.head['number']]})
+        for view in [brief,analysis.collect_view(self.path,brief,'detail'),
+                     analysis.collect_view(self.path,brief,'analysis_detail')]:
+            by_code={r['sku']:r for r in view['rows']}
+            for code,n,v in [('0001',0,0),('9999',3,17)]:
+                row=by_code[code]
+                self.assertEqual((n,v,'CNY'),(row['paid_quantity'],row['payment_amount'],row['payment_currency']))
+        self.commit(self.read([['0001',12,33,2]],name='更正'))
+        with self.assertRaisesRegex(ValueError,'重新查询'):
+            analysis.collect_view(self.path,brief,'analysis_detail')
+
     def test_xls_reimport_and_correction_version(self):
         old=self.read([['0001',12,33,2]],extension='xls')
         self.commit(old)

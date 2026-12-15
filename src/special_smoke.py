@@ -199,6 +199,9 @@ class Drive:
         assert Path(self.export).is_file(),d.status.text()
 
     def exercise(self,case):
+        if case=='daily-archive':
+            from daily_archive_smoke import historical
+            return historical(self)
         self.legacy_policy=not case.startswith('workbench-policy')
         from aoxiang_ui_common import ComponentDialog
         from special_qa_platform import Platform

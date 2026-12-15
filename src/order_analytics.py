@@ -291,6 +291,18 @@ def build_facts(order, head, view, evidence, cancel=None, *, spec=None, mode='fu
     elif finance:
         states['payment']=('聚水潭原单未留存',False)
     differences={d['sku']:'、'.join(d['reasons']) for d in finance.get('differences',())}
+    legacy_missing=set(((payment or {}).get('payment_projection') or {}).get('missing',()))
+    legacy_currency='未标币种'
+    if legacy_missing and view['health']['payment']:
+        currencies={v.get('currency') for v in paid_rows.values() if v.get('amount') is not None}
+        if len(currencies)==1:
+            legacy_currency=next(iter(currencies)) or legacy_currency
+        for code,item in paid_rows.items():
+            change=num(item.get('difference'))
+            if code in legacy_missing:
+                differences[code]='已确认完整单据缺行，本次未付款'
+            elif change:
+                differences[code]='较原依据'+('增加' if change>0 else '减少')+format(abs(change),'f')
     spec=spec or {}
     terms=spec.get('search','').casefold().split()
     if mode=='analysis_detail':
@@ -337,11 +349,13 @@ def build_facts(order, head, view, evidence, cancel=None, *, spec=None, mode='fu
         if ordered or finance:
             row['payment_valid']=bool(payment and view['health']['payment'] and (
                 paid_rows.get(sku,{}).get('base_quantity') is not None or payment['payload'].get('schema')==lifecycle.SCHEMA))
+        # Both views must use the same payment amounts and include a paid-only SKU.
+        # collect_view compares every saved overview key with the expanded evidence.
+        if payment and row.get('payment_valid',bool(view['health']['payment'])):
+            row['paid_quantity']=num(paid_rows.get(sku,{}).get('base_quantity','0'))
+            if row['paid_quantity']==0 and (finance or sku in legacy_missing) and row['payment_amount'] is None:
+                row.update(payment_amount=Decimal(0),payment_currency='CNY' if finance else legacy_currency)
         if mode not in ('overview','business_daily') and (ordered or payment or view['documents']['receipt'] or view['documents'].get(lifecycle.JST_ORDER)):
-            if row.get('payment_valid',bool(view['health']['payment'])):
-                row['paid_quantity']=num(paid_rows.get(sku,{}).get('base_quantity','0'))
-                if row['paid_quantity']==0 and finance and row['payment_amount'] is None:
-                    row.update(payment_amount=Decimal(0),payment_currency='CNY')
             row['paid_difference']=differences.get(sku,'')
             row['actual_order_amount']=num(maps['payment'].get(sku,{}).get('amount')) if ordered else None
             row['archive_receipt_amount']=num(maps['receipt'].get(sku,{}).get('amount')) if row['valid']['receipt'] else None
