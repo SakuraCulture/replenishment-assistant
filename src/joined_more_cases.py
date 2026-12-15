@@ -22,6 +22,10 @@ def other(run):
     actions.update(parameters=parameters)
     actions.update(opening=opening)
     actions.update(policydesk=policydesk)
+    actions.update(jobs=jobs,compare=compare)
+    actions.update(legacyfair=legacy,legacyscope=legacy,corrections=corrections)
+    actions.update(dashboard=dashboard,structure=structure)
+    actions.update(reopen=reopen)
     if run.mode not in actions:raise ValueError(run.mode)
     return actions[run.mode](run)
 
@@ -449,6 +453,16 @@ def preferences(run):
     operate('sku','显示 / 隐藏列')
     click(find(p,'完成',text=True))
     run.check('U06 原字段菜单同步',True,'sku' in browser.board.visible_fields and '隐藏列' not in b.full_summary)
+    header=browser.board.table.horizontalHeader()
+    def order_by_name():
+        column=b.by_key['name'].column
+        from PySide6.QtCore import QPoint
+        browser.board.table.horizontalScrollBar().setValue(0)
+        pause()
+        click(header.viewport(),QPoint(header.sectionViewportPosition(column)+27,header.height()//2))
+        run.wait(lambda:not browser.query_pending,'表头排序回执')
+    order_by_name()
+    saved_sort=header.sortIndicatorOrder()
     def save(d):
         enter(d.findChild(QLineEdit),viewname)
         click(next(btn for btn in d.findChildren(QPushButton) if btn.isVisible() and btn.isDefault()))
@@ -458,11 +472,20 @@ def preferences(run):
     run.shot('03-长名称个人视图')
     click(b.clear_button)
     verify('U09 恢复全目录',range(1,11))
+    order_by_name()
+    run.check('U09 先反向排序',True,saved_sort!=header.sortIndicatorOrder())
+    menu_entry('整理快捷字段与列')
+    operate('sku','显示 / 隐藏列')
+    operate('sku','固定 / 取消')
+    click(find(p,'完成',text=True))
     # Replace only the synthetic source revision, not the view.
     catalog_seed(run,8)
     run.wait(lambda:not browser.query_pending and len(browser.keys)==8,'第二组仓档进入当前门店',45)
     click(b.direct)
     verify('U09 资料变更后原视图真实重查',[1])
+    run.check('U09 恢复保存时的表头排序',saved_sort.name,header.sortIndicatorOrder().name)
+    run.check('U09 恢复快捷字段',list(b.defaults),[q.key for q in b.quick])
+    run.check('U09 恢复原商品编码列',True,'sku' in browser.board.visible_fields)
     run.shot('04-按新数据查视图')
     run.check('U15 版本隔离',False,viewname in preference(b.page,b.version+1)['views'])
     with patch('getpass.getuser',return_value='另一个隔离账号'):
@@ -533,6 +556,15 @@ def nesting(run):
     click(p.apply_button)
     verify('F09 递归删空组只余山东仓',[1,3,4,6,9])
     run.shot('04-删空组后余仓条件',d)
+    click(b.builder)
+    apply(b,'warehouse','in','河北仓',stage=True,destination=p.tree)
+    pause(310)
+    run.check('F24 同一行互斥预警',True,'互斥' in p.feedback.text())
+    run.shot('05-互斥条件可修正',d)
+    click(find(p,'groupMode_'+p.tree.uid))
+    click(p.apply_button)
+    verify('F24 同组改或清除冲突',range(1,11))
+    run.check('F24 已无互斥',False,'互斥' in b.full_summary)
     d.reject()
 
 
@@ -824,3 +856,346 @@ def policydesk(run):
         click(w.nav[1])
         run.check('P07 返回保持两项目标',2,len(w.visible_target_keys))
     run.check('P07 查阅未改原目标',True,origin==frozen())
+
+
+def jobs(run):
+    from production_tasks import Item
+    center=run.win.production_tasks
+    run.report.update(entry='底栏后台状态 → 后台作业中心 → 状态、范围、执行用时 → 清除',
+                      sample='4 笔隔离任务，山东与河北各有一笔完成、一笔待核。无实际调度。')
+    injected=[]
+    for idx,(name,scope,state) in enumerate((('查回原单','山东仓','REVIEW'),('等待到货','河北仓','COMPLETE'),
+                                        ('检查采购','山东仓','COMPLETE'),('准备补货','河北仓','REVIEW'))):
+        injected.append(Item('J'+str(idx),name,scope,lambda:errors.append(idx),None,None,
+                             frozenset(),0,state=state,message='隔离演练'))
+    errors=[]
+    center.items.extend(injected)
+    try:
+        click(run.win.browser_status.background)
+        w=center.window
+        run.wait(lambda: w and w.isVisible(),'后台作业中心')
+        bar=w.joined
+        def keys():return [r.id for r in w.rows if r in injected]
+        select_cell(w.table,w.model.index(w.rows.index(injected[2]),0))
+        run.check('P24 先选山东已完成','J2',w.item().id)
+        apply(bar,'state','in','待人工处理')
+        pause(430)
+        run.check('P24 状态两条',['J0','J3'],keys())
+        run.check('P24 原任务移出不自动选另一笔',None,w.item())
+        run.check('P24 不可操作其他任务',[False]*3,[b.isEnabled() for b in (w.open_btn,w.recover_btn,w.stop_btn)])
+        apply(bar,'scope','phrase','河北')
+        run.check('P24 范围与状态交集',['J3'],keys())
+        run.shot('01-任务过滤与选中保护',w)
+        click(bar.logic)
+        run.check('P24 范围与状态并集',['J0','J1','J3'],keys())
+        pick(w.filter,'COMPLETE')
+        run.check('P24 上方固定状态先约束',['J1'],keys())
+        pick(w.filter,'')
+        click(bar.clear_button)
+        pause(375)
+        run.check('P24 原记录回到原任务','J2',w.item().id)
+        apply(bar,'duration','eq','0')
+        run.check('P24 未计时不当作0秒',[],keys())
+        click(bar.clear_button)
+        apply(bar,'duration','missing')
+        run.check('P24 未计时4条待核',['J0','J1','J2','J3'],keys())
+        run.shot('02-未计时单独查',w)
+        run.check('P24 未打开或重跑任务',[],errors)
+        click(find(w,'收起',text=True))
+    finally:
+        center.items[:]=[r for r in center.items if r not in injected]
+
+
+def compare(run):
+    import lifecycle_comparison as service
+    from openpyxl import load_workbook
+    run.report['entry']='订单跟踪 → 全部订单 → 仓与异常待核 → 导出 → 导出订单级对比 → 跨页当前范围'
+    before=signed_cases(run,n=4)
+    p=order_listing(run)
+    bar=p.joined
+    center=run.win.production_tasks
+    allset={(f'QA{i:02}',w) for i in range(1,5) for w in ('山东仓','河北仓')}
+    original=list(p.records)
+    def pairs():return {(h['store'],h['warehouse']) for h in p.records}
+    def check(name,expected):
+        settled(run,bar)
+        run.check(name,expected,pairs())
+    apply(bar,'warehouse','in','山东仓','河北仓')
+    check('F01 两仓包含8单',allset)
+    apply(bar,'attention','yes')
+    check('F01 两仓再与异常待核求交，正常单不应误入',set())
+    run.shot('02-两仓与异常待核')
+    click(bar.clear_button)
+    check('F01 清除恢复8单',allset)
+    apply(bar,'warehouse','in','山东仓')
+    target={(s,w) for s,w in allset if w=='山东仓'}
+    check('P12 导出前4单',target)
+    prior=service.all_heads
+    records=[]
+    def export(name,bad=False):
+        path=run.root/'exports'/(name+'.xlsx')
+        def swap(*a,**kw):
+            rows=prior(*a,**kw)
+            records.append([h['number'] for h in rows])
+            if bad:
+                rows[-1]=next(h for h in original if h['warehouse']=='河北仓')
+                records.append([h['number'] for h in rows])
+            return rows
+        def accept(d):
+            run.check(name+' 选择范围','filtered',d.scope.currentData())
+            run.shot(name+'-全量范围',d)
+            click(find(d,'选择保存位置并导出',text=True))
+        old=set(center.items)
+        with patch.object(service,'all_heads',swap), patch('export_locations.save_file',return_value=(str(path),'')):
+            run.modal(lambda:about_menu(run,find(p,'导出',text=True),'导出订单级对比'),accept,
+                      match=lambda d:d.objectName()=='lifecycleComparisonScope')
+            def item():
+                return next((r for r in center.items if r not in old and '订单级' in r.title),None)
+            run.wait(lambda:item() and item().state in ('REVIEW','FAILED','COMPLETE'),'对比文件生成')
+            run.log(name+' '+item().message)
+            run.check(name+' 后台状态','FAILED' if bad else 'COMPLETE',item().state)
+            run.check(name+' 文件存在',not bad,path.exists())
+            if bad:
+                run.check('P12 同数异单给出核对提示',True,'仓单' in item().message and '变化' in item().message)
+                click(run.win.browser_status.background)
+                w=center.window
+                select_cell(w.table,w.model.index(w.rows.index(item()),0))
+                run.shot('04-相同张数换单已拦截',w)
+                click(find(w,'收起',text=True))
+        return path
+    export('03-同数换单',True)
+    path=export('05-原范围导出')
+    dump(run.root/'对比导出原始序列.json',records)
+    wb=load_workbook(path,read_only=True,data_only=True)
+    try:
+        rows=[row for row in wb['订单级对比'].values if row[1] and str(row[1]).startswith('QA')]
+        run.check('P12 Excel按门店仓精确一致',sorted(target), sorted((row[1],row[3]) for row in rows))
+        scope=next(row[1] for row in wb['统计口径'].values if row[0]=='范围')
+        run.check('P12 导出包含生效组合',True,'组合筛选' in scope and '山东仓' in scope)
+    finally:
+        wb.close()
+    run.check('P12 签发与履约记录未变',before,signed_proof(run))
+
+
+def legacy(run):
+    import special_plans as sp
+    import hashlib
+    from policy_editor_ui import PolicyEditor
+    path=run.win.work_repository.path
+    sp.set_enabled(path,'policy',True)
+    kind=run.mode.removeprefix('legacy')
+    raw=json.loads((run.root/f'inputs/{kind}.json').read_bytes())
+    raw['policy_editor']=True
+    key=sp.publish(path,raw,'隔离历史样本')
+    run.report.update(entry='政策订单 → 既有独立政策 → 修订政策（取消） → 分配与差额 → 计算或继续本轮',
+        sample='旧版已发布独立政策 · '+raw['title']+' · 原始行见 inputs/'+kind+'.json。只查旧轮次，不发布、不分配。')
+    def snapshot():
+        with sp.connection(path) as db:
+            return [sp.read(db,key),db.execute('SELECT count(*) FROM special_runs WHERE plan=?',(key,)).fetchone()[0]]
+    before=snapshot()
+    run.nav('policy')
+    d=run.win.policy_workspace
+    run.wait(lambda:len(d.pending_rows)==1 and d.revise_button.isEnabled(),'载入原政策')
+    run.check('P08 以旧任务进入',key,d.key())
+    run.shot('01-既有独立政策')
+    def edit(e):
+        run.check('P08 原版本编辑入口',True,isinstance(e,PolicyEditor))
+        click(e.forward)
+        stores=e.store_picker
+        chosen=set(stores.checked)
+        apply(stores.joined,column_key('门店编码'),'in','A')
+        run.check('P08 旧政策选店仅看A',['A'],list(stores.matches))
+        run.check('P08 原选店不被缩小',chosen,set(stores.checked))
+        run.shot('02-选店定位',e)
+        click(e.forward)
+        goods=e.product_picker
+        old=set(goods.checked)
+        sku='FAIR' if kind=='fair' else 'K1'
+        apply(goods.joined,column_key('编码'),'in',sku)
+        run.check('P08 定位旧商品',[sku],list(goods.matches))
+        run.check('P08 保留旧选品',old,set(goods.checked))
+        run.shot('03-选品定位',e)
+        QTest.keyClick(e,Qt.Key_Escape)
+    run.modal(lambda:click(d.revise_button),edit,match=lambda x:isinstance(x,PolicyEditor))
+    run.check('P08 取消不改目标与历史',before,snapshot())
+    click(d.workspace.nav[2])
+    run.log('计算入口 '+d.preview_button.text()+' '+d.status.text())
+    click(d.preview_button)
+    run.log('计算结果 '+d.status.text())
+    run.check('P08 旧政策算出本轮',True,bool(d.view))
+    rows=d.view['view']['rows']
+    run.check('P08 原门店范围',set('ABC' if kind=='fair' else 'AB'),{row['store'] for row in rows})
+    if kind=='fair':
+        run.check('P08 三店库存分配规则不变',['3','2','2'],[row['quantity'] for row in rows])
+    else:
+        run.check('P08 仅原来两店各4款',8,len(rows))
+    def stamp():
+        return hashlib.sha256(json.dumps(d.view,sort_keys=True,default=str).encode()).hexdigest()
+    digest=stamp()
+    b=d.preview_filters.active
+    run.log('核对列 '+str([(f.key,f.title) for f in b.fields]))
+    run.shot('04-旧政策完整预览')
+    k=next(f for f in b.fields if '门店' in f.title)
+    sample=next(v for v in b.values(k.key) if 'A' in v) if k.kind=='enum' else 'A'
+    apply(b,k.key,'in' if k.kind in ('code','enum') else 'phrase',sample)
+    run.check('P08 按店核对仅A',{'A'},{r['store'] for r in d.page_rows})
+    run.check('P08 完整预览不变',digest,stamp())
+    run.shot('05-仅看A仍按原范围')
+    click(b.clear_button)
+    run.check('P08 清除定位',len(rows),len(d.page_rows))
+    run.check('P08 无多余正式轮次',before,snapshot())
+
+
+def corrections(run):
+    from openpyxl import Workbook
+    from product_strategies_smoke import example,stores,WAREHOUSES
+    from policy_workbench_editor import PolicyWorkbenchEditor
+    from PySide6.QtWidgets import QApplication
+    run.report.update(entry='政策订单 → 新建政策 → 导入／模板 → 导入逐店目标 → 核对导入范围',
+         sample='2店2款、目标共5行，含一条重复与一条负值。不确认发布。')
+    win=run.win
+    stores(win,2)
+    for wh in WAREHOUSES:
+        data=example(wh,win.job_day,10)
+        win.catalog_repository.save(data)
+        win.current_warehouse_adopted(data)
+    wb=Workbook()
+    ws=wb.active
+    ws.append(['门店编码','商品编码','目标类型','目标数量','供货仓'])
+    for i,sku,q in [(1,1,11),(2,1,12),(1,2,3),(1,2,3),(2,2,-3)]:
+        ws.append([f'QA{i:02}',f'{sku:06}','新增数量',q,WAREHOUSES[0]])
+    path=run.root/'待核目标.xlsx'
+    wb.save(path)
+    run.nav('policy')
+    desk=win.policy_workspace
+    run.wait(lambda:desk.new_button.isEnabled(),'新建可用')
+    click(desk.new_button)
+    def source():
+        return next((w for w in QApplication.topLevelWidgets() if w.isVisible() and isinstance(w,PolicyWorkbenchEditor)),None)
+    run.wait(source,'目标配置')
+    e=source()
+    enter(e.name,'导入核对实测')
+    def review(q):
+        bar=q.import_query
+        grid=q.table
+        def visible():return [i+2 for i in range(grid.rowCount()) if not grid.isRowHidden(i)]
+        def checked():return [i+2 for i in range(grid.rowCount()) if grid.item(i,0).checkState()==Qt.Checked]
+        run.log(str([(r['source_row'],r.get('error'),r.get('duplicate')) for r in q.rows]))
+        run.check('P08 原表5行',[2,3,4,5,6],visible())
+        run.check('P08 初始只选有效行',[2,3,4],checked())
+        run.shot('01-旧有效与待核行',q)
+        apply(bar,column_key('原因'),'phrase','重复')
+        run.check('P08 重复行可定位',[5],visible())
+        apply(bar,column_key('目标数量'),'gt','5')
+        run.check('P08 重复与大于5',[],visible())
+        click(bar.logic)
+        run.check('P08 重复或大于5',[2,3,5],visible())
+        run.check('P08 仍保留原选定行含筛选外第4行',[2,3,4],checked())
+        run.shot('02-三行定位保留原选项',q)
+        click(find(q,'加入所选行',text=True))
+    with patch.object(QFileDialog,'getOpenFileName',return_value=(str(path),'Excel')):
+        run.modal(lambda:about_menu(run,find(e,'导入／模板',text=True),'导入逐店目标'),
+                  review,match=lambda x:x.windowTitle()=='核对导入范围')
+    run.check('P08 实际三组未纳入错误行',sorted([('QA01','000001'),('QA02','000001'),('QA01','000002')]),sorted(e.details))
+    run.shot('03-仅加入三组',e)
+
+
+def dashboard(run):
+    from openpyxl import load_workbook
+    from workflow_analysis import NAMES
+    run.report['entry']='经营分析与报表 → 全流程与漏斗率趋势 → 商品明细 → 本视角导出'
+    before=signed_cases(run,n=4)
+    run.nav('analytics')
+    page=run.win.analytics
+    flow=page.workflow
+    click(page.query_btn)
+    run.wait(lambda:page.report is not None and not page.worker,'经营分析完成')
+    show_tab(page.tabs,page.tabs.indexOf(flow))
+    run.wait(lambda:flow.report is not None and not page.worker,'趋势完成')
+    show_tab(flow.visual_tabs,2)
+    run.check('P18 4店各24款',96,flow.details.rowCount())
+    run.shot('01-96条')
+    apply(flow.joined,'warehouse','in','河北仓')
+    apply(flow.joined,'sku','in','000013','000014','000003')
+    def keys():
+        return sorted((flow.details.item(i,1).text(),flow.details.item(i,4).text())
+                        for i in range(flow.details.rowCount()))
+    expected=sorted((f'QA{n:02}',f'{i:06}') for n in range(1,5) for i in (13,14))
+    run.check('P18 只看河北两款8条',expected,keys())
+    run.check('P18 订单4笔',True,'4单' in flow.note.text())
+    run.shot('02-河北8条')
+    click(find(flow,'导出本视角',text=True))
+    run.wait(lambda:not page.worker,'导出趋势完成')
+    run.log(page.note.text())
+    f=list((run.root/'exports').glob('*.xlsx'))
+    run.check('P18 文件一份',1,len(f))
+    wb=load_workbook(f[0],read_only=True,data_only=True)
+    try:
+        run.log('导出标签 '+str(wb.sheetnames))
+        row=next(r for r in wb['漏斗总览'].values if r[0]==NAMES['signed'])
+        run.check('P18 漏斗汇总签发量、款数与有效行',[176,2,8],[row[1],row[2],row[4]])
+    finally:wb.close()
+    click(flow.joined.clear_button)
+    run.check('P18 清除趋势筛选',96,flow.details.rowCount())
+    run.check('P18 签发数据未改',before,signed_proof(run))
+
+
+def structure(run):
+    from openpyxl import load_workbook
+    run.report['entry']='经营分析与报表 → 货盘结构 → 查询货盘 → 双击门店轮次 → 现货数量与商品编码 → 导出查询范围及全部商品明细'
+    before=signed_cases(run,n=4)
+    run.nav('analytics')
+    w=run.win.inventory
+    show_tab(run.win.tracking_tabs,run.win.tracking_tabs.indexOf(w))
+    click(w.query_btn)
+    def ready():
+        run.wait(lambda:not w.worker,'货盘读取')
+        run.log(w.note.text())
+        if not w._success:raise AssertionError(w.note.text())
+    ready()
+    run.check('P18 保留四店逐轮',4,w.model.rowCount())
+    run.shot('01-大盘')
+    idx=w.model.index(0,0)
+    v=w.table
+    select_cell(v,idx)
+    QTest.mouseDClick(v.viewport(),Qt.LeftButton,Qt.NoModifier,v.visualRect(idx).center())
+    pause(60)
+    ready()
+    run.check('P18 原轮次24款',24,len(w.details))
+    run.shot('02-逐轮明细')
+    base=w.cards.text()
+    apply(w.joined,column_key('现货数量'),'eq','0')
+    run.check('P18 现货0',12,len(w.filtered))
+    apply(w.joined,column_key('商品编码'),'in','000001','000002','000003')
+    run.check('P18 0库存交集',['000001','000003'],sorted(r['sku'] for r in w.filtered))
+    run.check('P18 大盘金额未因定位而变',base,w.cards.text())
+    run.shot('03-仅看2款')
+    target=run.root/'exports/全轮次.xlsx'
+    with patch('export_locations.save_file',return_value=(str(target),'')):
+        click(w.detail_btn)
+        ready()
+    wb=load_workbook(target,read_only=True,data_only=True)
+    try:
+        got=sorted((r[0],r[3]) for r in wb['商品与变化明细'].values if str(r[0]).startswith('QA'))
+        run.check('P18 完整四轮96项逐键',sorted((f'QA{i:02}',f'{k:06}') for i in range(1,5) for k in range(1,25)),got)
+    finally:wb.close()
+    click(w.joined.clear_button)
+    run.check('P18 清除后选中轮次24款',24,len(w.filtered))
+    run.check('P18 原签发与订单未改',before,signed_proof(run))
+
+
+def reopen(run):
+    run.report['entry']='重新启动工作台 → 商品目录 → 上一次保存的快捷视图 → 点击恢复'
+    data=json.loads((run.root/'fixture.json').read_bytes())
+    run.check('U09 独立进程',True,data['parent_pid']!=run.report['pid'])
+    page=catalog_seed(run,12)
+    bar=page.joined
+    run.check('U09 启动时无自动筛选',12,len(page.keys))
+    run.check('U09 已存视图可见',True,bar.direct.isVisible())
+    run.shot('01-新资料12款')
+    click(bar.direct)
+    settled(run,bar)
+    run.wait(lambda:not page.query_pending,'当前仓档读取')
+    run.check('U09 重开时重新计算',[1,9],sorted(int(key) for key in page.keys))
+    run.check('U09 清单不含旧勾选',False,'checked' in bar.pref['views'][bar.pref['direct']])
+    run.shot('02-上版存下的条件重新命中两款')

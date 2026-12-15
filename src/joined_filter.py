@@ -219,6 +219,8 @@ def predicate(spec, rule, as_of):
     if op == 'days':
         if not re.fullmatch(r'[1-9]\d{0,3}', args[0]) or not as_of:
             raise FilterError('请确认业务日并填写 1 至 9999 的整数天数')
+        if as_of.toordinal()<int(args[0]):
+            raise FilterError('所选天数超出有效日期范围')
         op, args = 'between', (as_of - timedelta(days=int(args[0])-1), as_of)
     elif op in NUM:
         if field_type == 'date' and any(not re.fullmatch(r'\d{4}-\d{2}-\d{2}', x) for x in args):
@@ -323,6 +325,33 @@ class Plan:
                 self.tests[node.uid] = predicate(self.fields[node.key], node, self.as_of)
                 self.used.add(node.key)
         self._run = self._bind(self.tree)
+        self.advice = self._conflict()
+
+    def _conflict(self):
+        """Explain an impossible conjunction without deleting it or disabling OR siblings.
+
+        Only scalar tests on the same record can conflict. A multi-tag/multi-code
+        collection or an explicit 'separately exists' scope may match both.
+        """
+        for path, group in walk(self.tree):
+            if not isinstance(group, Group) or group.mode != 'and' or group.scope == 'each':
+                continue
+            allowed, denied = {}, {}
+            for child in group.items:
+                if not isinstance(child, Rule):
+                    continue
+                f = self.fields[child.key]
+                if f.kind == 'enum' and child.op == 'out':
+                    denied.setdefault(f.key, set()).update(child.values)
+                elif f.kind == 'enum' and child.op == 'in' or f.kind == 'flag' and child.op in ('yes','no'):
+                    choices = set(child.values) if f.kind == 'enum' else {child.op}
+                    allowed.setdefault(f.key, choices).intersection_update(choices)
+            for key, options in allowed.items():
+                if not options.difference(denied.get(key, ())):
+                    place = ('第 ' + '.'.join(str(i+1) for i in path) + ' 组') if path else '本组'
+                    caption = self.fields[key].title
+                    return f'{place}内「{caption}」条件互斥，同一条记录无法同时满足。请核对取值或改为满足任一。'
+        return ''
 
     def _bind(self, node):
         if isinstance(node, Rule):

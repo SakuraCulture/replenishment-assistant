@@ -332,6 +332,19 @@ class TaskWindow(QDialog):
         layout.addLayout(controls)
         self.table, self.model = grid(self, ('任务', '范围', '状态', '进度', '排队／等待', '执行用时'),
                                       preferred_widths=(215, 220, 112, 90, 112, 112))
+        from joined_filter import Field
+        from joined_filter_ui import FilterBar
+        fields = (
+            Field('title', '任务', column=0), Field('scope', '范围', column=1, private=True),
+            Field('state', '状态','enum', choices=tuple(LABELS.values()), column=2),
+            Field('progress','进度', column=3), Field('message','处理提示', private=True),
+            Field('wait','排队和等待','number','秒',column=4), Field('duration','执行用时','number','秒',column=5),
+        )
+        self.joined = FilterBar('jobs.center', fields, self, table=self.table, pins=('state','title'),
+                                compact=True, scope_note='在上方状态内查找 · 仅查看，停止或恢复须选中原任务')
+        self.joined.changed.connect(self.refresh)
+        layout.addWidget(self.joined)
+        self._missing_id = None
         self.table.selectionModel().currentChanged.connect(self.update_detail)
         self.table.doubleClicked.connect(lambda _: self.open_selected())
         layout.addWidget(self.table, 1)
@@ -365,7 +378,7 @@ class TaskWindow(QDialog):
 
     def refresh(self, *_):
         item = self.item()
-        identity = item.id if item else None
+        identity = item.id if item else self._missing_id
         bar = self.table.verticalScrollBar()
         scroll = bar.value()
         wanted = self.filter.currentData()
@@ -379,21 +392,37 @@ class TaskWindow(QDialog):
             rows.append(Item(f'{data["target"]}-{data["key"]}', data['title'], data['scope'],
                              lambda r=data: self.center.host.home_console.open_row(r),
                              None, None, frozenset(), 0, state=state, message=context))
-        self.rows = rows
+        # Take a single time sample for displayed seconds and comparisons. History
+        # records have no timer and stay unknown even in a “duration = 0” filter.
+        values = [(i.title, i.scope, i.status(), i.progress,
+                   *(i.times() if i.created else ('—', '—'))) for i in rows]
+        def fact(n):
+            title, scope, state, progress, wait, duration = values[n]
+            return dict(title=title, scope=scope, state=state, progress=progress or None,
+                        message=rows[n].message, wait=wait.removesuffix(' 秒'),
+                        duration=duration.removesuffix(' 秒'))
+        keep = self.joined.match(range(len(rows)), fact)
+        self.rows = rows = [rows[n] for n in keep]
         selection = self.table.selectionModel()
         with QSignalBlocker(selection):
-            self.model.replace([(i.title, i.scope, i.status(), i.progress,
-                                 *(i.times() if i.created else ('—', '—'))) for i in rows])
-            if rows:
-                row = next((n for n, i in enumerate(rows) if i.id == identity), 0)
+            self.model.replace([values[n] for n in keep])
+            row = next((n for n, i in enumerate(rows) if i.id == identity), -1)
+            if row < 0 and identity is None and rows:
+                row = 0
+            self._missing_id = identity if row < 0 else None
+            if row >= 0:
                 self.table.setCurrentIndex(self.model.index(row, 0))
                 self.table.selectRow(row)
+            else:
+                self.table.setCurrentIndex(self.model.index(-1, -1))
+                self.table.clearSelection()
             bar.setValue(scroll)
         self.update_detail()
 
     def update_detail(self, *_):
         item = self.item()
-        self.note.setText(item.message if item else '当前筛选下没有任务。')
+        self.note.setText(item.message if item else
+                          '原任务已移出当前范围，请重新选择。' if self.rows else '当前筛选下没有任务。')
         self.stop_btn.setEnabled(bool(item and item.can_stop))
         self.recover_btn.setEnabled(bool(item and item.recover and item.state in {'FAILED','PARTIAL','CANCELLED','PAUSED','REVIEW'}))
         self.open_btn.setEnabled(bool(item and item.route))

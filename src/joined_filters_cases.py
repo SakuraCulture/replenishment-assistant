@@ -745,7 +745,7 @@ def signed_cases(run,n=24):
     repo=no.Repository(work)
     day=wr.today()
     catalogs={}
-    if run.mode=='analytics':
+    if run.mode in ('analytics','dashboard','structure'):
         import source_archive
         from joined_filters_smoke import sha
         for wh in ('河北仓','山东仓'):

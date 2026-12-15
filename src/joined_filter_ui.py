@@ -363,6 +363,7 @@ class FilterBar(QFrame):
         if self.hidden_active:
             names='、'.join(self.by_key[k].title for k in self.hidden_active)
             text=f'隐藏列 {len(self.hidden_active)} 项（{names}） · '+text
+        if self.plan.advice: text=self.plan.advice+' · '+text
         if self.aux_note: text=self.aux_note+' · '+text
         if busy: text='查询中，仍显示上次结果 · '+text
         if failed: text='条件未应用 · '+self.session.error+' · 保留上次结果，点此重试'
@@ -566,13 +567,79 @@ class FilterBar(QFrame):
         self.persist()
         self.update_strip()
 
+    def view_layout(self):
+        # Store only public field keys. Page, revision, eligible keys and selections
+        # always belong to the current visit, never to a personal shortcut.
+        layout={'pins':[q.key for q in self.quick],
+                'density':self.pref.get('density','standard')}
+        t=self.table
+        if not isinstance(t,QTableView) or not shiboken6.isValid(t) or not t.model():
+            return layout
+        fields={f.column:f.key for f in self.fields
+                if f.column is not None and 0<=f.column<t.model().columnCount()}
+        if callable(getattr(t,'joined_column_toggle',None)):
+            layout['visible']={key:not t.isColumnHidden(i) for i,key in fields.items()}
+        h=t.horizontalHeader()
+        if (t.isSortingEnabled() or callable(getattr(t,'joined_order',None))) and h.isSortIndicatorShown():
+            key=fields.get(h.sortIndicatorSection())
+            if key:
+                layout['sort']=[key,h.sortIndicatorOrder()==Qt.SortOrder.DescendingOrder]
+        return layout
+
+    def check_layout(self,layout):
+        if layout is None:return
+        if not isinstance(layout,dict):
+            raise FilterError('视图布局格式不完整')
+        pins=layout.get('pins')
+        visible=layout.get('visible',{})
+        sort=layout.get('sort')
+        if (not isinstance(pins,list) or any(type(k) is not str or k not in self.by_key for k in pins)
+                or len(set(pins))!=len(pins) or layout.get('density') not in ('minimal','standard','expanded')
+                or not isinstance(visible,dict) or any(k not in self.by_key or type(v) is not bool
+                                                       for k,v in visible.items())):
+            raise FilterError('快捷字段或列布局已变更，请重新核对')
+        if sort is not None and (not isinstance(sort,list) or len(sort)!=2 or
+                type(sort[0]) is not str or sort[0] not in self.by_key or type(sort[1]) is not bool):
+            raise FilterError('排序字段已变更，请重新核对')
+        keys=set(visible)
+        if sort:keys.add(sort[0])
+        if not keys:return
+        t=self.table
+        if (not isinstance(t,QTableView) or not shiboken6.isValid(t) or not t.model()
+                or any(self.by_key[k].column is None or not 0<=self.by_key[k].column<t.model().columnCount()
+                       for k in keys) or (visible and not callable(getattr(t,'joined_column_toggle',None)))
+                or (sort and not (t.isSortingEnabled() or callable(getattr(t,'joined_order',None))))):
+            raise FilterError('当前表格无法恢复原列或排序，请核对视图')
+
+    def restore_layout(self,layout):
+        if layout is None:return
+        self.pref['pins']=layout['pins'].copy()
+        self.pref['density']=layout['density']
+        self.reset_pins()
+        t=self.table
+        # Reuse the host's own immutable-column rules. Reveal columns first so
+        # that an abbreviated view can never hide the only visible column.
+        for k,show in sorted(layout.get('visible',{}).items(),key=lambda pair:not pair[1]):
+            i=self.by_key[k].column
+            if t.isColumnHidden(i)==show and (show or sum(not t.isColumnHidden(c)
+                    for c in range(t.model().columnCount()))>1):
+                t.joined_column_toggle(i)
+        if layout.get('sort'):
+            k,desc=layout['sort']
+            column=self.by_key[k].column
+            if callable(getattr(t,'joined_order',None)):
+                t.joined_order(column,desc)
+            elif t.isSortingEnabled():
+                t.sortByColumn(column,Qt.SortOrder.DescendingOrder if desc else Qt.SortOrder.AscendingOrder)
+
     def save_view(self):
         try:
             data=self.plan.save(self.page,self.version)
+            data['layout']=self.view_layout()
         except FilterError as exc:
             self.note(str(exc))
             return
-        name,ok=QInputDialog.getText(self,'保存组合筛选','视图名称 · 仅保存组合条件，沿用页面当前范围与勾选')
+        name,ok=QInputDialog.getText(self,'保存组合筛选','视图名称 · 保存组合、快捷栏及本页支持的排序和列，沿用当前范围与勾选')
         if not ok: return
         name=name.strip()
         if not name or len(name)>48 or name in self.pref['views']:
@@ -597,11 +664,14 @@ class FilterBar(QFrame):
             self.note('请先处理当前草稿或等待查询')
             return
         try:
-            p=Plan.load(self.pref['views'].get(name),self.fields,self.page,self.version,
+            data=self.pref['views'].get(name)
+            p=Plan.load(data,self.fields,self.page,self.version,
                         as_of=self.compile(Group()).as_of,scopes=self.scopes)
+            self.check_layout(data.get('layout'))
         except (FilterError,ValueError,TypeError) as exc:
             self.note('视图未应用 · '+str(exc))
             return
+        self.restore_layout(data.get('layout'))
         if self.apply(p.tree):
             self.pref['direct']=name
             self.persist()

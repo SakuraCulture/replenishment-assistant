@@ -204,6 +204,7 @@ class Table(QTableView):
         self.setAlternatingRowColors(True)
         self.horizontalHeader().setSectionsClickable(True)
         self.horizontalHeader().sectionClicked.connect(self.order_by)
+        self.joined_order = self.order
         self.desc=False
         self.last=-1
         self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)

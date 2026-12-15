@@ -54,7 +54,8 @@ def columns(titles, *, offset=0, mapping=None, skip=()):
             continue
         f = (mapping or {}).get(i) or (mapping or {}).get(title)
         if f is None:
-            f = Field(column_key(title), title, auto_kind(title))
+            f = Field(column_key(title), title, auto_kind(title),
+                      private=bool(re.search('账号|地址|手机|收件|邮箱|配送资料|经办人|收货信息',title)))
         if f.key in used:
             continue
         used.add(f.key)

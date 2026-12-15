@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 SOURCE=Path(__file__).resolve().parents[1]
-MODES='catalog cross daily late strategy all6 policy ledger orders analytics analytics_missing stock stores journey scheduled whole activity material prepared archive inbox editing paged controls nesting oldviews preferences timing parameters opening policydesk'.split()
+MODES='catalog cross daily late strategy all6 policy ledger orders analytics analytics_missing stock stores journey scheduled whole activity material prepared archive inbox editing paged controls nesting oldviews preferences timing parameters opening policydesk jobs compare legacyfair legacyscope corrections dashboard structure reopen'.split()
 
 
 def digest(f):
@@ -32,7 +32,7 @@ def prepare(args,root):
     mode=args.mode
     if root.exists():
         raise FileExistsError(root)
-    if mode in ('opening','policydesk'):
+    if mode in ('opening','policydesk','legacyfair','legacyscope'):
         sys.path[:0]=[str(SOURCE/'src'),str(SOURCE)]
         from tools.special_fixture import setup
         setup(root,n=1650)
@@ -44,6 +44,17 @@ def prepare(args,root):
                        check=True,cwd=SOURCE)
     else:
         root.mkdir(parents=True)
+    if mode=='reopen':
+        site=root.parent/'preferences'
+        saved=json.loads((site/'report.json').read_bytes())
+        if not saved['passed'] or (args.exe and saved['sha256']!=digest(args.exe)):
+            raise ValueError('重开需同一程序完成个人视图保存')
+        if json.loads((site/'synthetic.json').read_bytes())!={'synthetic':True,'live_platform':False}:
+            raise ValueError('重开只允许隔离样本')
+        (root/'settings').mkdir()
+        old=site/'settings/display_ui.json'
+        shutil.copyfile(old,root/'settings/display_ui.json')
+        (root/'fixture.json').write_text(json.dumps(dict(parent_pid=saved['pid'],sha256=digest(old))),'utf8')
     if mode=='ledger':
         folder=args.cycle.resolve()
         if not folder.is_relative_to(root.parent.parent) or not json.loads((folder/'cycle.json').read_bytes()).get('passed'):

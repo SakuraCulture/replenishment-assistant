@@ -238,6 +238,9 @@ class Editor(QFrame):
         if self.mode not in ('value','groups') or not self.isVisible(): return
         try:
             p=self.bar.compile(self.candidate())
+            if p.advice:
+                self.comment(p.advice,True)
+                return
             if self.bar.preview is not None:
                 result=self.bar.preview(p)
                 if result is not None:
@@ -380,7 +383,7 @@ class Editor(QFrame):
             if item.checkState()==Qt.CheckState.Checked: self.chosen.add(item.text())
             else: self.chosen.discard(item.text())
             self.legend.setText(f'已选 {len(self.chosen)} · 本范围 {len(options)} 项')
-            self.timer.start(180)
+            changed()
         def mode():
             op=self.op.currentData()
             show=op in MULTI and self.using_list
@@ -393,11 +396,14 @@ class Editor(QFrame):
             self.upper.setPlaceholderText('上限 · '+example)
             self.timer.start(180)
         def changed(*_):
-            self.bar.session.draft=self.tree
+            if self.bar.session.draft is None:
+                self.bar.session.draft=self.tree
+                self.bar.update_strip()
             self.timer.start(250)
         self.lookup.textChanged.connect(refill)
         self.listing.itemChanged.connect(picked)
         self.op.currentIndexChanged.connect(mode)
+        self.op.currentIndexChanged.connect(changed)
         self.entry.textChanged.connect(changed)
         self.upper.textChanged.connect(changed)
         self.paste.textChanged.connect(changed)
