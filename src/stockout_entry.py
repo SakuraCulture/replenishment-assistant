@@ -180,6 +180,9 @@ class Entry(QObject):
     def failure(self,message):
         self.status('分析未完成：'+message+'；原补货资料保持不变')
         if self.page:self.page.last_error=message
+        if self.callback and self.callback[0]==self.generation and self.page:
+            fail=getattr(self.callback[1],'joined_failure',None)
+            if fail:fail(message)
 
     def finished(self):
         task=self.worker;self.worker=None;self.callback=None;self.background=False

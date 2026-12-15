@@ -227,7 +227,7 @@ def dimensions(keys):
     return result
 
 
-def where(options):
+def where(options, db=None):
     options=validate(options);parts=['s.day BETWEEN ? AND ?'];values=[options['start'],options['end']]
     for key,choices in options.get('filters',{}).items():
         if choices:
@@ -242,6 +242,10 @@ def where(options):
     if mode=='included':parts.append('f.excluded=0')
     if mode=='excluded':parts.append('f.excluded=1')
     if mode=='pending':parts.append('f.bad=1')
+    if options.get('joined_filter'):
+        from joined_stockout import statement
+        sql,params=statement(options,db,warehouse=True)
+        parts.append(sql);values.extend(params)
     return ' AND '.join(parts),values
 
 
@@ -263,8 +267,8 @@ def metric(row):
 
 
 def query(repo,options):
-    clause,values=where(options)
     with repo.connect() as db:
+        clause,values=where(options,db)
         totals=metric(db.execute('SELECT '+SUMS+LINK+'WHERE '+clause,values).fetchone())
         coverage='s.day BETWEEN ? AND ?';scope=[options['start'],options['end']]
         for key in ('warehouse','day'):
@@ -276,11 +280,12 @@ def query(repo,options):
 
 
 def iter_cuts(repo,options,keys,*,cancel=None):
-    keys=dimensions(keys);clause,values=where(options)
+    keys=dimensions(keys)
     columns=[('s.' if k in ('day','warehouse') else 'f.')+DIMENSIONS[k][0] for k in keys]
     selection=','.join(col+' AS "'+key+'"' for col,key in zip(columns,keys))
     with repo.connect() as db:
         db.set_progress_handler(lambda:1 if cancel is not None and cancel.is_set() else 0,2000)
+        clause,values=where(options,db)
         for row in db.execute('SELECT '+selection+','+SUMS+LINK+'WHERE '+clause+' GROUP BY '+','.join(columns)+' ORDER BY '+','.join(columns),values):
             checkpoint(cancel);yield {**{k:row[k] or '' for k in keys},**metric(row)}
 
@@ -293,8 +298,8 @@ def cuts(repo,options,keys,*,offset=0,cancel=None):
 
 
 def iter_details(repo,options,*,cancel=None):
-    clause,values=where(options)
     with repo.connect() as db:
+        clause,values=where(options,db)
         db.set_progress_handler(lambda:1 if cancel is not None and cancel.is_set() else 0,2000)
         for row in db.execute('SELECT s.day,s.warehouse,s.observed,f.*'+LINK+'WHERE '+clause+' ORDER BY s.day,s.warehouse,f.sku',values):checkpoint(cancel);yield dict(row)
 

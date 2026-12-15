@@ -85,10 +85,14 @@ class SessionWindow(BackgroundJobs,ResultsView,QMainWindow):
             values=([d['warehouse']] if per_warehouse else [])+[d['sku'],d.get('name',''),d.get('category',''),audit.get((d.get('warehouse'),d['sku']),'—')]
             for j,value in enumerate(values):table.setItem(i,j,QTableWidgetItem(value))
         for i,width in enumerate(([90] if per_warehouse else [])+[205,355,120,220]):table.setColumnWidth(i,width)
+        from joined_filter_ui import table_subset
         def filter_list(*_):
+            eligible=[]
             text=search.text().strip().lower();warehouse=warehouse_filter.currentText()
             for i,d in enumerate(self.profile['items']):
-                table.setRowHidden(i,(warehouse!='全部仓' and d.get('warehouse')!=warehouse) or text not in (d['sku']+' '+d.get('name','')).lower())
+                if (warehouse=='全部仓' or d.get('warehouse')==warehouse) and text in (d['sku']+' '+d.get('name','')).lower():eligible.append(i)
+            dialog.joined.restrict(eligible)
+        dialog.joined=table_subset('session.changes',dialog,v,table,filter_list,scope='只读本次清单',skip=())
         search.textChanged.connect(filter_list);warehouse_filter.currentIndexChanged.connect(filter_list)
         v.addWidget(table,1);v.addWidget(button('关闭',dialog.accept));dialog.exec()
 

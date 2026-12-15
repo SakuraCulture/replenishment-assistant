@@ -62,6 +62,9 @@ def _export_verified(path,report,target,level,orders,progress,cancel,check):
     selected=set(orders or [])
     if selected-set(h['number'] for h in report['heads']):raise ValueError('勾选订单不在当前查询范围')
     rows=[r for r in report['rows'] if not selected or r['order'] in selected]
+    if level=='workflow' and report.get('_workflow_options',{}).get('joined_trend'):
+        from joined_analytics import trend_rows
+        rows=trend_rows(rows,report['_workflow_options'])
     if level in ('analysis','analysis_detail','sku_completion'):
         return export_template(path,report,target,level,rows,progress,cancel,_check=check)
     included=[r for r in rows if r['scope']=='纳入'];pending=[r for r in rows if r['scope']=='待核']

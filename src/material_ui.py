@@ -2,6 +2,9 @@
 from contextlib import closing
 from pathlib import Path
 
+from joined_filter import Field
+from joined_filter_ui import FilterBar, business_grid, table_subset
+
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QFileDialog, QFormLayout,
                                QHBoxLayout, QInputDialog, QLineEdit, QListWidget, QListWidgetItem,
@@ -101,6 +104,11 @@ class RequestChoices(QWidget):
         self.list.setAccessibleName(title)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.joined = FilterBar('material.pick.'+title, (
+            Field('code', title+'编码','code'), Field('name', title+'名称'),
+            Field('detail','资料说明')), self, compact=True, scope_note='保留已勾选')
+        self.joined.changed.connect(self.filter)
+        layout.addWidget(self.joined)
         layout.addWidget(self.list,1)
         self.footer = QHBoxLayout()
         self.status = label('','muted')
@@ -121,6 +129,7 @@ class RequestChoices(QWidget):
             for code, name, detail in choices:
                 item = QListWidgetItem(' · '.join(part for part in (name,code,detail) if part))
                 item.setToolTip(item.text())
+                item.setData(Qt.ItemDataRole.UserRole+1,detail)
                 item.setData(Qt.ItemDataRole.UserRole,code)
                 item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(Qt.CheckState.Unchecked)
@@ -132,21 +141,23 @@ class RequestChoices(QWidget):
 
     def filter(self, *_):
         terms = self.search.text().casefold().split()
-        self.visible = []
-        for code, item in self.items.items():
-            text = code.casefold()+' '+self.names[code].casefold()
-            matches = all(term in text for term in terms)
-            item.setHidden(not matches)
-            if matches:
-                self.visible.append(code)
+        candidates = [c for c in self.items if all(term in (c+' '+self.names[c]).casefold() for term in terms)]
+        self.visible = self.joined.match(candidates, lambda c: {
+            'code':c, 'name':self.names[c], 'detail':self.items[c].data(Qt.ItemDataRole.UserRole+1)})
+        visible = set(self.visible)
+        for code,item in self.items.items():
+            item.setHidden(code not in visible)
         self.show_count()
 
     def show_count(self):
-        self.status.setText(f'已勾选 {len(self.checked)} · 显示 {len(self.visible)} / {len(self.items)}')
+        self.status.setText(f'已勾选 {len(self.checked)} · 显示 {len(self.visible)} / {len(self.items)} · 筛选外已选 {len(self.checked.keys()-set(self.visible))}')
 
     def enter_match(self):
         text = self.search.text().strip()
         if not text:
+            return
+        if text in self.items and text not in self.visible:
+            self.status.setText('该编码在筛选范围外，请核对条件')
             return
         if text in self.items:
             self.match_entered.emit(text)
@@ -410,6 +421,8 @@ class MaterialDesk(QDialog):
         layout.addWidget(self.catalog_note)
         self.catalog_table, self.catalog_model = grid(page,('商品编码','商品名','产品分类','状态','库存单位','仓可用数'))
         self.catalog_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.joined_catalog = business_grid('material.catalog',page,layout,self.catalog_table,
+                                            '当前仓已准入物料',mapping={5:Field('stock','仓可用数','number')})
         layout.addWidget(self.catalog_table,1)
         self.tabs.addTab(page,'物料目录')
 
@@ -463,8 +476,12 @@ class MaterialDesk(QDialog):
         self.lines.setColumnWidth(0,48)
         self.lines.setColumnWidth(3,195)
         self.lines.setColumnWidth(8,220)
+        self.joined_lines = table_subset('material.demands',page,layout,self.lines,self.filter_requests,
+            scope='预览按全部勾选 · 含筛选外',skip=(0,7),
+            mapping={i:Field(k,t,'number') for i,k,t in ((4,'qty','申请量'),(5,'allocated','已分配'),(6,'remain','未分配'))})
         layout.addWidget(self.lines,1)
         self.note = label('','muted')
+        self.lines.itemChanged.connect(self.request_summary)
         layout.addWidget(self.note)
         actions = QHBoxLayout()
         actions.addWidget(button('勾选有剩余需求',self.select_remaining))
@@ -541,6 +558,7 @@ class MaterialDesk(QDialog):
         found = list(dict.fromkeys(request['store'] for request in data))
         self.store_order = [s for s in self.store_order if s in found]+[s for s in found if s not in self.store_order]
         self.request_rows = [(r,line) for store in self.store_order for r in data if r['store']==store for line in r['lines']]
+        self.filling = True
         self.lines.setRowCount(len(self.request_rows))
         for i, (request,line) in enumerate(self.request_rows):
             checked, amount = (edits or {}).get((request['id'],line['sku']),(False,line['remaining']))
@@ -555,12 +573,29 @@ class MaterialDesk(QDialog):
                 if col!=7:
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.lines.setItem(i,col,item)
-        self.note.setText(f'共 {len(data)} 笔申请 · {len(self.request_rows)} 行 · 门店顺序 '+ ' → '.join(self.store_order))
+        self.filling = False
+        self.request_total = len(data)
+        self.filter_requests()
+
+    def filter_requests(self):
+        self.joined_lines.restrict(range(len(self.request_rows)))
+        self.request_summary()
+
+    def request_summary(self, item=None):
+        if item is not None and item.column()!=0:
+            return
+        if not hasattr(self,'request_total') or getattr(self,'filling',False):
+            return
+        checked = [i for i in range(len(self.request_rows)) if self.lines.item(i,0).checkState()==Qt.CheckState.Checked]
+        outside = sum(self.lines.isRowHidden(i) for i in checked)
+        self.note.setText(f'共 {self.request_total} 笔申请 · {len(self.request_rows)} 行 · 勾选 {len(checked)} 行（筛选外 {outside}） · 门店顺序 '+ ' → '.join(self.store_order))
 
     def select_remaining(self):
-        for i, (_,line) in enumerate(self.request_rows):
-            if orders.allocation.number(line['remaining'],'未分配'):
-                self.lines.item(i,0).setCheckState(Qt.CheckState.Checked)
+        with QSignalBlocker(self.lines):
+            for i, (_,line) in enumerate(self.request_rows):
+                if not self.lines.isRowHidden(i) and orders.allocation.number(line['remaining'],'未分配'):
+                    self.lines.item(i,0).setCheckState(Qt.CheckState.Checked)
+        self.request_summary()
 
     def move_store(self, direction):
         request = self.selected_request()
@@ -573,7 +608,7 @@ class MaterialDesk(QDialog):
                      for row, (r,line) in enumerate(self.request_rows)}
             self.store_order.insert(target,self.store_order.pop(i))
             self.read_demands(edits)
-            self.lines.selectRow(next(j for j,(r,_) in enumerate(self.request_rows) if r['store']==request['store']))
+            self.lines.selectRow(next(j for j,(r,_) in enumerate(self.request_rows) if r['store']==request['store'] and not self.lines.isRowHidden(j)))
 
     def allocate(self):
         selected = [dict(request=r['id'],version=r['version'],sku=line['sku'],quantity=value(self.lines,i,7))

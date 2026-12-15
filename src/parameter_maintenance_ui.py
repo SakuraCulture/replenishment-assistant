@@ -61,7 +61,13 @@ class PatchDialog(QDialog):
             item.setToolTip(item.toolTip()+'\n'+help_text(f))
             self.table.item(i,1).setToolTip(help_text(f))
             self.controls[f]=(check,mode,edit)
-        self.search.textChanged.connect(lambda t:[self.table.setRowHidden(i,t.lower() not in pm.title(f).lower()) for i,f in enumerate(self.fields)])
+        from joined_filter_ui import table_subset
+        def match(*_):
+            t=self.search.text().lower()
+            self.joined.restrict([i for i,f in enumerate(self.fields) if t in pm.title(f).lower()])
+        self.joined=table_subset('parameter.patch.'+section,self,v,self.table,match,
+                                 scope='仅查找 · 保存全部已勾选参数',skip=(0,3,4))
+        self.search.textChanged.connect(match)
         row=QHBoxLayout();row.addWidget(button('清空勾选',self.clear))
         if section=='common':row.addWidget(button('全部采用默认通用方案',self.defaults))
         row.addStretch();row.addWidget(button('取消',self.reject));row.addWidget(button('核对修改',self.finish,True));v.addLayout(row)

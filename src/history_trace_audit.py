@@ -74,6 +74,8 @@ class AuditDialog(QDialog):
         finder.addWidget(self.problem)
         self.products = RecordTable(self.product_model,self.pref.setdefault('evidence_products',{}),self.queue_save,self.left)
         self.products.fields(('name','signed'))
+        from joined_history import records
+        self.joined=records('evidence',self,finder,self.products,PRODUCT_FIELDS,self.filter_products)
         finder.addWidget(self.products,1)
         self.product_count = Brief()
         finder.addWidget(self.product_count)
@@ -161,6 +163,9 @@ class AuditDialog(QDialog):
         self.table,self.model = grid(self.fields,['项目','当时值','单位','用途／变化说明'])
         self.table.setObjectName('traceEvidenceFields')
         self.table.setProperty('wrap_business_rows',True)
+        from joined_filter_ui import business_grid
+        self.joined_fields = business_grid('trace.basis',self.fields,data,self.table,'当时依据 · 只读',
+                                           refresh=self.filter_fields)
         data.addWidget(self.table,1)
         self.stack.addWidget(self.fields)
         self.search.textChanged.connect(self.filter_fields)
@@ -218,8 +223,9 @@ class AuditDialog(QDialog):
         self.filtering = True
         group = self.problem.currentData()
         terms = self.product_search.text().casefold().split()
-        self.product_model.show_indices(i for i,p in enumerate(self.product_model.rows)
-                                        if group in p['flags'] and all(t in self.product_model.search[i] for t in terms))
+        matches=[i for i,p in enumerate(self.product_model.rows)
+                 if group in p['flags'] and all(t in self.product_model.search[i] for t in terms)]
+        self.product_model.show_indices(self.joined.indices(matches))
         choose_product(self.products,self.product_model,self.sku.text())
         self.product_count.update_text(f'找到 {self.product_model.rowCount():,} / {len(self.product_model.rows):,} 款')
         self.filtering = False

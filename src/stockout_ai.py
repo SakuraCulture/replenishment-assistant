@@ -102,29 +102,29 @@ def analyze(folder,query,dimensions=('store',),progress=lambda _:None,cancel=Non
 
 def compare(repo,query,days,cancel=None):
     if len(days)<2:return {'available':False,'reason':'不足两个有记录日期，不计算变化，也不补0'}
-    before,after=days[-2:];condition,args=metrics.where(query);ex=metrics.excluded_sql(query)
-    statement=f'''WITH observations AS (
-        SELECT s.day,s.store,f.sku,f.eligible,f.zero,f.bad,({ex}) AS excluded
-        FROM {metrics.LINKS} JOIN facts f ON f.snapshot=s.id WHERE {condition} AND s.day IN (?,?)
-      ), pairs AS (
-        SELECT store,sku,
-          max(CASE WHEN day=? THEN 1 ELSE 0 END) AS seen_before,
-          max(CASE WHEN day=? THEN 1 ELSE 0 END) AS seen_after,
-          max(CASE WHEN day=? THEN eligible=1 AND bad=0 AND NOT excluded ELSE 0 END) AS valid_before,
-          max(CASE WHEN day=? THEN eligible=1 AND bad=0 AND NOT excluded ELSE 0 END) AS valid_after,
-          max(CASE WHEN day=? THEN zero ELSE 0 END) AS zero_before,
-          max(CASE WHEN day=? THEN zero ELSE 0 END) AS zero_after
-        FROM observations GROUP BY store,sku
-      ) SELECT count(*) AS observed_union,
-        coalesce(sum(valid_before AND valid_after),0) AS comparable_base,
-        coalesce(sum(valid_before AND valid_after AND zero_before),0) AS before_zero,
-        coalesce(sum(valid_before AND valid_after AND zero_after),0) AS after_zero,
-        coalesce(sum(valid_before AND valid_after AND zero_before AND NOT zero_after),0) AS observed_recovered,
-        coalesce(sum(valid_before AND valid_after AND NOT zero_before AND zero_after),0) AS observed_new_zero,
-        coalesce(sum(valid_before AND NOT valid_after),0) AS left_comparable_scope,
-        coalesce(sum(valid_after AND NOT valid_before),0) AS entered_comparable_scope,
-        coalesce(sum(NOT seen_before OR NOT seen_after),0) AS missing_one_observation FROM pairs'''
     with repo.connect() as db:
+        before,after=days[-2:];condition,args=metrics.where(query,db);ex=metrics.excluded_sql(query)
+        statement=f'''WITH observations AS (
+            SELECT s.day,s.store,f.sku,f.eligible,f.zero,f.bad,({ex}) AS excluded
+            FROM {metrics.LINKS} JOIN facts f ON f.snapshot=s.id WHERE {condition} AND s.day IN (?,?)
+          ), pairs AS (
+            SELECT store,sku,
+              max(CASE WHEN day=? THEN 1 ELSE 0 END) AS seen_before,
+              max(CASE WHEN day=? THEN 1 ELSE 0 END) AS seen_after,
+              max(CASE WHEN day=? THEN eligible=1 AND bad=0 AND NOT excluded ELSE 0 END) AS valid_before,
+              max(CASE WHEN day=? THEN eligible=1 AND bad=0 AND NOT excluded ELSE 0 END) AS valid_after,
+              max(CASE WHEN day=? THEN zero ELSE 0 END) AS zero_before,
+              max(CASE WHEN day=? THEN zero ELSE 0 END) AS zero_after
+            FROM observations GROUP BY store,sku
+          ) SELECT count(*) AS observed_union,
+            coalesce(sum(valid_before AND valid_after),0) AS comparable_base,
+            coalesce(sum(valid_before AND valid_after AND zero_before),0) AS before_zero,
+            coalesce(sum(valid_before AND valid_after AND zero_after),0) AS after_zero,
+            coalesce(sum(valid_before AND valid_after AND zero_before AND NOT zero_after),0) AS observed_recovered,
+            coalesce(sum(valid_before AND valid_after AND NOT zero_before AND zero_after),0) AS observed_new_zero,
+            coalesce(sum(valid_before AND NOT valid_after),0) AS left_comparable_scope,
+            coalesce(sum(valid_after AND NOT valid_before),0) AS entered_comparable_scope,
+            coalesce(sum(NOT seen_before OR NOT seen_after),0) AS missing_one_observation FROM pairs'''
         if cancel:db.set_progress_handler(lambda:int(cancel.is_set()),1000)
         result=dict(db.execute(statement,[*args,before,after,before,after,before,after,before,after]).fetchone())
     base=result['comparable_base']
@@ -135,26 +135,26 @@ def compare(repo,query,days,cancel=None):
 
 
 def repeated(repo,query,offset=0,limit=100,cancel=None):
-    condition,args=metrics.where(query);ex=metrics.excluded_sql(query)
-    sql=f'''WITH observations AS (
-      SELECT s.day,s.store,s.name AS store_name,f.sku,f.name AS sku_name,
-        (f.eligible=1 AND f.bad=0 AND NOT ({ex})) AS valid,
-        (f.zero=1 AND f.bad=0 AND NOT ({ex})) AS is_zero
-      FROM {metrics.LINKS} JOIN facts f ON f.snapshot=s.id WHERE {condition}
-    ), previous AS (
-      SELECT *,lag(day) OVER (PARTITION BY store,sku ORDER BY day) AS previous_day,
-        lag(is_zero) OVER (PARTITION BY store,sku ORDER BY day) AS previous_zero FROM observations
-    ), islands AS (
-      SELECT *,sum(CASE WHEN is_zero AND previous_zero AND date(previous_day,'+1 day')=day THEN 0 ELSE 1 END)
-        OVER (PARTITION BY store,sku ORDER BY day) AS streak_group FROM previous
-    ), streaks AS (
-      SELECT store,sku,streak_group,sum(is_zero) AS length FROM islands GROUP BY store,sku,streak_group
-    ), longest AS (SELECT store,sku,max(length) AS consecutive_days FROM streaks GROUP BY store,sku), totals AS (
-      SELECT store,max(store_name) AS store_name,sku,max(sku_name) AS sku_name,sum(valid) AS valid_observations,
-        sum(is_zero) AS zero_observations,min(day) AS first_day,max(day) AS last_day
-      FROM observations GROUP BY store,sku HAVING sum(is_zero)>0
-    ) SELECT totals.*,longest.consecutive_days FROM totals JOIN longest USING(store,sku)'''
     with repo.connect() as db:
+        condition,args=metrics.where(query,db);ex=metrics.excluded_sql(query)
+        sql=f'''WITH observations AS (
+          SELECT s.day,s.store,s.name AS store_name,f.sku,f.name AS sku_name,
+            (f.eligible=1 AND f.bad=0 AND NOT ({ex})) AS valid,
+            (f.zero=1 AND f.bad=0 AND NOT ({ex})) AS is_zero
+          FROM {metrics.LINKS} JOIN facts f ON f.snapshot=s.id WHERE {condition}
+        ), previous AS (
+          SELECT *,lag(day) OVER (PARTITION BY store,sku ORDER BY day) AS previous_day,
+            lag(is_zero) OVER (PARTITION BY store,sku ORDER BY day) AS previous_zero FROM observations
+        ), islands AS (
+          SELECT *,sum(CASE WHEN is_zero AND previous_zero AND date(previous_day,'+1 day')=day THEN 0 ELSE 1 END)
+            OVER (PARTITION BY store,sku ORDER BY day) AS streak_group FROM previous
+        ), streaks AS (
+          SELECT store,sku,streak_group,sum(is_zero) AS length FROM islands GROUP BY store,sku,streak_group
+        ), longest AS (SELECT store,sku,max(length) AS consecutive_days FROM streaks GROUP BY store,sku), totals AS (
+          SELECT store,max(store_name) AS store_name,sku,max(sku_name) AS sku_name,sum(valid) AS valid_observations,
+            sum(is_zero) AS zero_observations,min(day) AS first_day,max(day) AS last_day
+          FROM observations GROUP BY store,sku HAVING sum(is_zero)>0
+        ) SELECT totals.*,longest.consecutive_days FROM totals JOIN longest USING(store,sku)'''
         if cancel:db.set_progress_handler(lambda:int(cancel.is_set()),1000)
         count=db.execute('SELECT count(*) FROM ('+sql+')',args).fetchone()[0]
         rows=[dict(r) for r in db.execute(sql+' ORDER BY zero_observations DESC,consecutive_days DESC,store,sku LIMIT ? OFFSET ?',[*args,limit,offset])]
@@ -174,8 +174,8 @@ def read(folder,report,level,dimensions=None,offset=0,limit=100,store='',sku='',
         for key,value in (('store',store),('sku',sku)):
             if filters.get(key) and value not in filters[key]:raise ValueError('证据对象不在本次分析范围')
             filters[key]=[value]
-        condition,args=metrics.where({**query,'filters':filters});ex=metrics.excluded_sql(query)
         with repo.connect() as db:
+            condition,args=metrics.where({**query,'filters':filters},db);ex=metrics.excluded_sql(query)
             if cancel:db.set_progress_handler(lambda:int(cancel.is_set()),1000)
             source=f'FROM {metrics.LINKS} JOIN facts f ON f.snapshot=s.id WHERE {condition}'
             count=db.execute('SELECT count(*) '+source,args).fetchone()[0]

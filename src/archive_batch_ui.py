@@ -118,11 +118,15 @@ class ArchiveBatchActions:
         self.selection_status()
     def selection_status(self):
         hs=list(self.archive_checked.values());self.archive_selection_note.setText(f'已选 {len(hs)} 张仓单 · {len({h["store"] for h in hs})} 家店 · {len({h["day"] for h in hs})} 个业务日期；导出前核对订单范围与文件数')
-        pending=getattr(self,'archive_query_pending',False);trash=bool(self.archive_trash.currentIndex())
+        outside=len(self.archive_checked.keys()-getattr(self,'archive_visible_keys',set(self.archive_checked)))
+        if outside:
+            self.archive_selection_note.setText(self.archive_selection_note.text()+f' · 含筛选外 {outside} 张，维护前请先核对并清除筛选外勾选')
+        pending=getattr(self,'archive_query_pending',False) or getattr(self,'archive_stale',False)
+        trash=bool(self.archive_trash.currentIndex())
         for b in [*self.archive_export_buttons,self.reference_btn]:b.setEnabled(bool(hs) and not trash and not pending)
         self.trash_btn.setVisible(True);self.restore_btn.setVisible(trash)
         for b,text in [(self.trash_btn,'彻底删除订单'),(self.restore_btn,'恢复旧版记录')]:
-            b.setText(f'{text}（{len(hs)}张）');b.setEnabled(bool(hs) and not pending)
+            b.setText(f'{text}（{len(hs)}张）');b.setEnabled(bool(hs) and not pending and not outside)
         self.trash_btn.setStyleSheet('color:#A52A2A;')
     def permanent_delete(self):
         from data_maintenance_ui import remove

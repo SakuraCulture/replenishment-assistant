@@ -139,6 +139,8 @@ class Preview(QDialog):
         search.setPlaceholderText('搜索门店、参数或校验错误')
         search.textChanged.connect(self.model.filter)
         v.addWidget(search)
+        from joined_filter_ui import business_grid
+        self.joined=business_grid('parameters.change',self,v,table,'仅定位 · 仍按原变更范围确认')
         v.addWidget(table, 1)
         for i, width in enumerate([145, 180, 270, 160, 160, 250]):
             table.setColumnWidth(i, width)

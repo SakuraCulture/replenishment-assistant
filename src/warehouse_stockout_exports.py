@@ -66,10 +66,13 @@ def write_report(book,repo,options,combos,*,include_detail=True,detail_mode=None
         # Roll over explicitly rather than silently losing Excel overflow.
         paged('商品明细',[v for _,v in DETAIL],([row.get(k) for k,_ in DETAIL] for row in metrics.iter_details(repo,detail_options,cancel=cancel)))
     filters=[[metrics.DIMENSIONS[k][1],'、'.join(v)] for k,v in options.get('filters',{}).items() if v]
+    if options.get('joined_filter'):
+        from joined_stockout import as_text
+        filters.append(['组合条件（逐仓商品日）',as_text(options,True)])
     write('口径与覆盖',['项目','说明'],[
         ['导出时间',now()],['日期范围',options['start']+' 至 '+options['end']],['搜索条件',options.get('search','').strip() or '不限'],
         *[['筛选：'+key,value] for key,value in filters],
-        ['筛选规则','同一维度多选为或，不同维度为且；包含全部匹配结果，不受页面200行限制。'],
+        ['筛选规则','原多维筛选同维为或、异维为且，组合条件在此范围内判断。包含全部匹配结果，不受页面200行限制。'],
         ['已选切面','、'.join(c['name'] for c in combos) or '仅商品明细'],
         ['商品明细范围',DETAIL_MODES[detail_options['mode']] if include_detail else '不附带'],
         ['汇总商品范围',DETAIL_MODES[options.get('mode','all')]],

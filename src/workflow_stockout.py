@@ -17,7 +17,7 @@ def read(path,spec,filters=None,progress=lambda _:None,cancel=None):
         if filters.get(key):q['filters'][target]=filters[key]
     if filters.get('group'):q['filters']['mandatory']=[{'必采':1,'非必采':0,'属性待核':None}[v] for v in filters['group']]
     out={'query':q,'filter_scope':filters,'store':[],'warehouse':[],'notes':[],
-         'basis':'当前已发布观测日报；考核品固定剔除，门店禁采/停采与仓禁用剔除。不由订单数量推算实际库存。历史截至不回滚独立分析库的日报修订。'}
+         'basis':'当前已发布观测日报；考核品固定剔除，门店禁采/停采与仓禁用剔除。不由订单数量推算实际库存。历史截至不回滚独立分析库的日报修订。订单明细、汇总和趋势组合筛选不改变独立日报的观测范围。'}
     if end<spec['from']:
         out['notes'].append('历史截至早于观测范围');out['token']=analytics.digest(out);return out
     for title,repo in [('门店',store),('大仓',warehouse)]:

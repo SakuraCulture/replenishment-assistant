@@ -84,7 +84,7 @@ def validate(query):
     return query
 
 
-def where(query):
+def where(query, db=None):
     query=validate(query)
     conditions=['s.day BETWEEN ? AND ?',"s.state='READY'"]
     args=[query['start'],query['end']]
@@ -97,6 +97,10 @@ def where(query):
                 parts.append(field+' IN ('+','.join('?' for _ in regular)+')');args.extend(regular)
             if None in values:parts.append(field+' IS NULL')
             conditions.append('('+' OR '.join(parts)+')')
+    if query.get('joined_filter'):
+        from joined_stockout import statement
+        sql,values=statement(query,db)
+        conditions.append(sql);args.extend(values)
     return ' AND '.join(conditions),args
 
 
@@ -123,6 +127,9 @@ def aggregation(options):
 
 
 def fact_source(options,dimensions=()):
+    if options.get('joined_filter'):
+        from joined_stockout import required_facts
+        if required_facts(options): return 'facts'
     return 'facts' if 'sku' in dimensions or options['filters'].get('sku') else 'aggregate_facts'
 
 
@@ -144,8 +151,8 @@ def bounded_page(cursor,convert=dict,budget=4*1024*1024):
 
 def query(repo, options, *, cancel=None):
     options=validate(options)
-    condition,args=where(options)
     with repo.connect() as db:
+        condition,args=where(options,db)
         if cancel:db.set_progress_handler(lambda:int(cancel.is_set()),1000)
         # Old summaries used optional assessment exclusion. The dimension summary
         # still has the immutable assessment flag, so apply today's policy there
@@ -173,10 +180,10 @@ def query(repo, options, *, cancel=None):
             'needs_negative_stock_recalculation':needs_recalculation}
 
 
-def cut_statement(options, dimensions):
+def cut_statement(options, dimensions, db=None):
     options=validate(options)
     dimensions=dimension_keys(dimensions)
-    condition,args=where(options)
+    condition,args=where(options,db)
     fields=','.join(DIMENSIONS[k][0]+' AS '+k for k in dimensions)
     for dimension,field in (('store','s.name'),('sku','f.name')):
         if dimension in dimensions:
@@ -189,8 +196,9 @@ def cut_statement(options, dimensions):
 
 
 def cuts(repo, options, dimensions=('store',), *, offset=0, limit=200, cancel=None):
-    sql,args=cut_statement(options,dimensions);offset=max(0,offset)
+    offset=max(0,offset)
     with repo.connect() as db:
+        sql,args=cut_statement(options,dimensions,db)
         if cancel:db.set_progress_handler(lambda:int(cancel.is_set()),1000)
         count=db.execute(f'SELECT count(*) FROM ({sql})',args).fetchone()[0]
         records=bounded_page(db.execute(sql+' ORDER BY zero DESC,base DESC,'+','.join(dimensions)+' LIMIT ? OFFSET ?',[*args,min(200,max(1,limit)),offset]),rate)
@@ -200,8 +208,8 @@ def cuts(repo, options, dimensions=('store',), *, offset=0, limit=200, cancel=No
 def iter_cuts(repo,options,dimensions,*,cancel=None):
     """One grouped query per sheet, streamed without repeated COUNT/OFFSET scans."""
     from runtime_support import checkpoint
-    sql,args=cut_statement(options,dimensions)
     with repo.connect() as db:
+        sql,args=cut_statement(options,dimensions,db)
         if cancel:db.set_progress_handler(lambda:int(cancel.is_set()),1000)
         for row in db.execute(sql+' ORDER BY zero DESC,base DESC,'+','.join(dimensions),args):
             checkpoint(cancel);yield rate(row)
@@ -211,7 +219,7 @@ def filter_values(repo,options,dimension,*,search='',offset=0,limit=200,cancel=N
     """Bounded suggestions, constrained by other dimensions; selected values live in the UI."""
     dimension_keys([dimension]);options=validate(options)
     options['filters'].pop(dimension,None)
-    sql,args=cut_statement(options,[dimension])
+    terms=[]
     if not isinstance(search,str) or len(search)>200:raise ValueError('筛选搜索最多200字')
     condition='1=1'
     if search.strip():
@@ -219,12 +227,14 @@ def filter_values(repo,options,dimension,*,search='',offset=0,limit=200,cancel=N
         label=("CASE source WHEN 'center' THEN '中心仓' WHEN 'local' THEN '地采' ELSE '归属待核' END" if dimension=='source' else
                "CASE mandatory WHEN 1 THEN '必采' WHEN 0 THEN '非必采' ELSE '属性待核' END" if dimension=='mandatory' else
                f"coalesce(CAST({dimension} AS TEXT),'待核')")
-        condition=label+" LIKE ? ESCAPE '\\'";args.append(term)
+        condition=label+" LIKE ? ESCAPE '\\'";terms.append(term)
         if dimension in ('store','sku'):
-            condition+=f" OR {dimension}_name LIKE ? ESCAPE '\\'";args.append(term)
-    filtered=f'SELECT * FROM ({sql}) WHERE {condition}'
+            condition+=f" OR {dimension}_name LIKE ? ESCAPE '\\'";terms.append(term)
     offset=max(0,offset)
     with repo.connect() as db:
+        sql,args=cut_statement(options,[dimension],db)
+        args.extend(terms)
+        filtered=f'SELECT * FROM ({sql}) WHERE {condition}'
         if cancel:db.set_progress_handler(lambda:int(cancel.is_set()),1000)
         count=db.execute(f'SELECT count(*) FROM ({filtered})',args).fetchone()[0]
         records=bounded_page(db.execute(filtered+f' ORDER BY {dimension} LIMIT ? OFFSET ?',[*args,min(200,max(1,limit)),offset]))
@@ -232,17 +242,18 @@ def filter_values(repo,options,dimension,*,search='',offset=0,limit=200,cancel=N
 
 
 def detail(repo, options, *, offset=0, limit=200, only_zero=False, excluded=False, sku='', cancel=None):
-    options=validate(options);condition,args=where(options)
+    options=validate(options)
     ex=excluded_sql(options)
-    condition+=f' AND ({ex})' if excluded else f' AND NOT ({ex})'
-    if only_zero:condition+=' AND f.zero>0'
-    if sku:condition+=' AND f.sku=?';args.append(sku)
     source='facts' if sku else fact_source(options)
     counter='count(*)' if source=='facts' else 'coalesce(sum(f.zero),0)' if only_zero else 'coalesce(sum(f.rows),0)'
-    scope,scope_args=where({**options,'filters':{k:v for k,v in options['filters'].items() if k in ('day','store')}})
+    scope,scope_args=where({**options,'joined_filter':None,'filters':{k:v for k,v in options['filters'].items() if k in ('day','store')}})
     offset=max(0,offset);remaining=min(200,max(1,limit));skip=offset;rows=[];size=0
     with repo.connect() as db:
         if cancel:db.set_progress_handler(lambda:int(cancel.is_set()),1000)
+        condition,args=where(options,db)
+        condition+=f' AND ({ex})' if excluded else f' AND NOT ({ex})'
+        if only_zero:condition+=' AND f.zero>0'
+        if sku:condition+=' AND f.sku=?';args.append(sku)
         count=db.execute(f'SELECT {counter} FROM {LINKS} JOIN {source} f ON f.snapshot=s.id WHERE {condition}',args).fetchone()[0]
         snapshots=db.execute(f'SELECT s.id,s.day,s.store,s.name AS store_name,s.observed,s.source_sha,p.id AS revision FROM {LINKS} WHERE {scope} ORDER BY s.day,s.store',scope_args)
         for snapshot in snapshots:

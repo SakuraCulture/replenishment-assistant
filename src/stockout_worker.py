@@ -76,6 +76,9 @@ def execute(repo,operation,args,cancel,progress,rpc):
         value['details']=metrics.detail(repo,options,offset=args.get('offset',0),only_zero=args.get('only_zero',False),
                                        excluded=args.get('excluded',False),sku=args.get('sku',''),cancel=cancel)
         value['trend']=metrics.trend(repo,options,cancel=cancel)
+        if options.get('joined_filter'):
+            from joined_stockout import counts
+            value['joined_counts']=counts(repo,options,cancel=cancel)
         return value
     if operation=='export':
         from stockout_exports import export

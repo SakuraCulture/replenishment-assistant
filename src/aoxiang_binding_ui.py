@@ -199,6 +199,8 @@ class BindingActions:
             table,model=grid(d,['商品编码','商品名称','原基础单位','平台基础单位','预览数量','采购数量',
                                 '预览采购价','平台采购价','预览金额','平台金额','差异'],rows)
             for column,width in enumerate((170,185,95,100,85,85,95,95,90,90,110)):table.setColumnWidth(column,width)
+            from joined_filter_ui import business_grid
+            d.joined=business_grid('ax.lines',d,v,table,'只读核对 · 关联整单')
             search.textChanged.connect(model.filter);v.addWidget(table,1);v.addWidget(button('关闭',d.accept));d.exec();d.deleteLater()
         except Exception as exc:QMessageBox.warning(self,'未打开关联核对',str(exc))
 

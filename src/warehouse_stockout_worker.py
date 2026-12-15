@@ -39,7 +39,12 @@ def execute(repo,operation,args,cancel,progress,rpc):
             pending=db.execute('SELECT count(*) FROM cleanup').fetchone()[0]
         return {'selected':repo.selected(),'runs':runs,'views':views.load(repo),'pending_cleanup':pending,'database_bytes':repo.path.stat().st_size}
     if operation=='select':return repo.select(args['warehouses'])
-    if operation=='query':return service.query(repo,args)
+    if operation=='query':
+        value=service.query(repo,args)
+        if args.get('joined_filter'):
+            from joined_stockout import counts
+            value['joined_counts']=counts(repo,args,warehouse=True,cancel=cancel)
+        return value
     if operation=='cuts':return service.cuts(repo,args['options'],args['dimensions'],offset=args.get('offset',0),cancel=cancel)
     if operation=='details':return service.detail(repo,args['options'],offset=args.get('offset',0),cancel=cancel)
     if operation=='values':return service.filter_values(repo,args['options'],args['dimension'],args.get('search',''))

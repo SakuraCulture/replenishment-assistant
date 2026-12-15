@@ -78,6 +78,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         av.addWidget(label('数据导出 · 勾选仓单后使用下列独立入口','section'))
         self.setup_archive_exports(av)
         self.archive_table=QTableWidget();self.archive_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers);self.archive_table.cellDoubleClicked.connect(lambda i,c:self.open_archive(self.archive_orders[i]) if c else None);self.archive_table.itemChanged.connect(self.archive_check_changed);av.addWidget(self.archive_table,1)
+        from joined_history import archive as archive_bar
+        self.archive_joined=archive_bar(self,archive,av)
         self.archive_note=label('','muted');av.addWidget(self.archive_note)
         paging=QHBoxLayout();paging.addWidget(button('上一页',lambda:self.archive_turn(-1)));paging.addWidget(button('下一页',lambda:self.archive_turn(1)));av.addLayout(paging)
         row=QHBoxLayout();row.addWidget(label('单据查看请使用每行的“查看单据”；批量操作仅认勾选。','muted'));row.addWidget(button('查看操作记录',self.show_events));row.addWidget(button('刷新',self.refresh_archive));av.addLayout(row);av.addWidget(label('双击查看：签发快照、历史修订、逐商品数量和来源审计。历史页不改今日工作区。','muted'));self.sections.addWidget(archive)
@@ -379,6 +381,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         if self.closing:return
         self.archive_stale=False
         self.archive_query_pending=True;self.archive_table.setEnabled(False)
+        self.selection_status()
         for b in self.archive_export_buttons:b.setEnabled(False)
         self.archive_page=0;self.archive_note.setText('正在读取归档摘要 / 商品索引…（可继续使用工作页）')
         self.history_reader.request({'kind':'list','search':self.archive_search.text(),'day':self.archive_day.currentData() or '', 'from':self.archive_from.text().strip(),'to':self.archive_to.text().strip(), 'store':self.archive_store.currentData() or '', 'warehouse':self.archive_warehouse.currentText() if self.archive_warehouse.currentIndex() else '', 'trash':self.sections.currentIndex()==2 and bool(self.archive_trash.currentIndex())},self.archive_ready,self.archive_failed,
@@ -393,6 +396,10 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         from archive_batch import key
         valid={key(h) for h,m in zip(self.archive_all,self.archive_matches) if m}
         self.archive_checked={k:h for k,h in self.archive_checked.items() if k in valid}
+        self.archive_base = self.archive_matches
+        if hasattr(self,'archive_joined'):
+            from joined_history import refine
+            refine(self,render=False)
         self.archive_query_pending=False;self.archive_table.setEnabled(True)
         for combo,choices in [(self.archive_day,[('全部日期','')]+[(day,day) for day in dict.fromkeys(r['day'] for r in self.archive_all)]),(self.archive_store,[('全部门店','')]+list(dict.fromkeys((r['name']+' ('+r['store']+')',r['store']) for r in self.archive_all)))]:
             selected=combo.currentData();blocker=QSignalBlocker(combo);combo.clear()
@@ -401,6 +408,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.render_archive_page()
 
     def clear_archive_filters(self):
+        self.archive_joined.clear()
         self.archive_from.clear();self.archive_to.clear()
         self.archive_day.setCurrentIndex(0);self.archive_store.setCurrentIndex(0);self.archive_warehouse.setCurrentIndex(0);self.archive_search.clear();self.refresh_archive()
 
@@ -415,6 +423,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
 
     def filter_archive(self,*_):
         if hasattr(self,'archive_checked'):
+            self.archive_query_pending=True
             self.archive_checked.clear();self.render_archive_page();self.archive_selection_note.setText('查询条件已变化，已清空勾选；请在新结果中选择')
         self.archive_note.setText('等待查询…');self.archive_timer.start()
 

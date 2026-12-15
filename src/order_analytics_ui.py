@@ -104,6 +104,8 @@ class AnalyticsWidget(QWidget):
         self.tables['order'].selectionModel().selectionChanged.connect(self.select_orders)
         from workflow_dashboard_ui import Dashboard
         self.workflow=Dashboard(self);self.tabs.addTab(self.workflow,'全流程与漏斗率趋势')
+        from joined_analytics_ui import Criteria
+        self.criteria=Criteria(self,v)
         self.tabs.currentChanged.connect(self.change_tab);v.addWidget(self.tabs,1)
         self.navigation_row=row=QHBoxLayout();row.addWidget(button('← 返回全部',self.back));row.addWidget(button('◀ 上一页',lambda:self.turn(-1)));row.addWidget(button('下一页 ▶',lambda:self.turn(1)));self.page_note=label('');row.addWidget(self.page_note,1)
         row.addWidget(button('清空订单勾选',self.clear_selected));v.addLayout(row)
@@ -138,7 +140,7 @@ class AnalyticsWidget(QWidget):
             'stores':[s.strip() for s in self.stores.text().replace('，',',').split(',') if s.strip()],
             'warehouse':self.warehouse.currentText() if self.warehouse.currentIndex() else '',
             'group':self.group.currentText() if self.group.currentIndex() else '', 'search':self.search.text().strip(),'category':self.category.text().strip(),'rounds':self.rounds.value(),'coverage_through':self.coverage_through.currentData(),'lifecycle_from':self.lifecycle_range.currentData(),
-            **({'as_of':self.as_of.text().strip()} if self.as_of.text().strip() else {})})
+            **self.criteria.spec(),**({'as_of':self.as_of.text().strip()} if self.as_of.text().strip() else {})})
 
     def choose_plan(self):
         try:
@@ -158,9 +160,12 @@ class AnalyticsWidget(QWidget):
     def controls(self):
         busy=self.worker is not None
         if hasattr(self,'workflow'):self.workflow.setEnabled(not busy)
+        if hasattr(self,'criteria'):self.criteria.controls(busy)
         self.query_btn.setEnabled(not busy);self.export_btn.setEnabled(not busy and self.report is not None and not self.stale)
         self.schedule_btn.setEnabled(self.export_btn.isEnabled())
-        self.selected_btn.setEnabled(not busy and bool(self.selected) and not self.stale);self.cancel_btn.setEnabled(busy)
+        active=self.active_selected()
+        self.selected_btn.setEnabled(not busy and bool(active) and not self.stale);self.cancel_btn.setEnabled(busy)
+        self.selected_btn.setText(f'导出所选订单（{len(active)}）' if self.selected else '导出所选订单')
         if self.key()=='workflow':self.cancel_btn.setVisible(busy)
 
     def start_task(self,fn,args,done,*,route=None,scope=''):
@@ -173,7 +178,9 @@ class AnalyticsWidget(QWidget):
             if self.worker is w and not self.close_pending and (not w.cancel.is_set() or isinstance(value,dict) and 'path' in value):self.task_succeeded=True;done(value)
         w.success.connect(received);w.cancelled.connect(lambda:self.note.setText('已停止，保留上次成功结果。'))
         from readable_ui import failure, failure_message
+        if fn is query_for_display:w.cancelled.connect(lambda:self.criteria.fail('已停止'))
         def failed(message):
+            if fn is query_for_display:self.criteria.fail(message)
             if self.close_pending:return
             if fn in (service.collect_view,exports.export) and '重新查询' in message:
                 self.stale=True;self.note.setText(message);self.controls()
@@ -213,12 +220,19 @@ class AnalyticsWidget(QWidget):
 
     def query(self):
         try:spec=self.spec()
-        except Exception as exc:QMessageBox.warning(self,'核对筛选',str(exc));return
+        except Exception as exc:
+            self.criteria.fail(str(exc))
+            QMessageBox.warning(self,'核对筛选',str(exc))
+            return
         self.start_task(query_for_display,(self.host.work_repository.path,spec),lambda result:self.show_report(*result))
 
     def show_report(self,report,stage_index=None):
         self.stage_index = stages.display_index(report['rows']) if stage_index is None else stage_index
-        self.report=report;self.drill=None;self.details=None;self.selected.clear();self.page=0;self.stale=False
+        def base(r):return {k:v for k,v in r['query'].items() if k!='joined_filter'}
+        same=bool(self.report and base(report)==base(self.report) and report.get('data_stamp')==self.report.get('data_stamp'))
+        if not same:self.selected.clear()
+        self.report=report;self.drill=None;self.details=None;self.page=0;self.stale=False
+        self.criteria.accept(report)
         totals = self.stage_index.get((), {}).get('ALL')
         if hasattr(self.host, 'home_console'):
             snapshot = None
@@ -343,6 +357,7 @@ class AnalyticsWidget(QWidget):
     def render(self):
         from analytics_identifiers import HEADERS as ID_HEADERS,cells
         key=self.key();self.display_items=[]
+        self.criteria.headers()
         flow=key=='workflow'
         self.heading.setVisible(not flow)
         for layout in (self.metric_row,self.navigation_row):
@@ -419,6 +434,12 @@ class AnalyticsWidget(QWidget):
         if (coverage_mode and key!='history') or key=='rounds':
             display=[['待核' if value is None else value for value in row] for row in display]
         model.replace(display)
+        if key=='order' and self.selected:
+            from PySide6.QtCore import QItemSelectionModel
+            flags=QItemSelectionModel.SelectionFlag
+            for i,item in enumerate(self.display_items[self.page*100:self.page*100+100]):
+                if item['order'] in self.selected:
+                    self.tables[key].selectionModel().select(model.index(i,0),flags.Rows|flags.Select)
         del blocker
         if coverage_mode and key in ('store','warehouse','order'):
             for column,width in enumerate([240,110,360,260,260,160,160,160,160,160,160,140,300]):self.tables[key].setColumnWidth(column,width)
@@ -435,7 +456,7 @@ class AnalyticsWidget(QWidget):
                     table.setColumnWidth(col, min(360,max(86,table.columnWidth(col)+12)))
             else:
                 for column,width in enumerate((240,110,360,260,260)):self.tables[key].setColumnWidth(column,width)
-        self.page_note.setText(f'{len(values)}条 · 第{self.page+1}/{max(1,(len(values)+99)//100)}页 · 已选{len(self.selected)}单；双击汇总下钻')
+        self.page_note.setText(f'{len(values)}条 · 第{self.page+1}/{max(1,(len(values)+99)//100)}页 · 已选{len(self.selected)}单，筛选外{len(self.selected-self.active_selected())}单；双击下钻')
         self.controls()
 
     def change_tab(self,*_):self.page=0;self.render()
@@ -463,6 +484,11 @@ class AnalyticsWidget(QWidget):
                 self.selected.add(number) if add else self.selected.discard(number)
         self.controls();self.page_note.setText(f'已选 {len(self.selected)} 单；支持跨页选择')
 
+    def active_selected(self):
+        if not self.selected or not self.report:return set()
+        return self.selected.intersection(r['order'] for r in self.visible_rows()) if self.drill else self.selected.intersection(
+            h['number'] for h in self.report['heads'])
+
     def clear_selected(self):self.selected.clear();self.tables['order'].clearSelection();self.controls()
 
     def schedule_report(self):
@@ -470,7 +496,10 @@ class AnalyticsWidget(QWidget):
             QMessageBox.information(self,'先明确范围','请先查询经营分析范围')
             return
         query = dict(self.report['query'])
-        wanted = set(self.selected or query.get('orders', ()))
+        wanted = self.active_selected() if self.selected else set(query.get('orders', ()))
+        if self.selected and not wanted:
+            self.note.setText('已选订单都在筛选外，未建立定时安排。请调整筛选或清空订单勾选。')
+            return
         if not wanted and self.drill:
             wanted = {row['order'] for row in self.visible_rows()}
         heads = [h for h in self.report['heads'] if h['number'] in wanted]
@@ -488,7 +517,8 @@ class AnalyticsWidget(QWidget):
     def export(self,selected,*,kind=None):
         if not self.report:return
         ordered=[h['number'] for h in self.report['heads']]
-        orders=[n for n in ordered if n in self.selected] if selected else list(dict.fromkeys(r['order'] for r in self.visible_rows())) if self.drill else None
+        active=self.active_selected()
+        orders=[n for n in ordered if n in active] if selected else list(dict.fromkeys(r['order'] for r in self.visible_rows())) if self.drill else None
         if (selected or self.drill) and not orders:QMessageBox.information(self,'暂无订单','当前范围没有可导出的订单。');return
         level=kind or self.export_kind.currentData()
         report=self.workflow.report if level=='workflow' else self.report
@@ -559,7 +589,12 @@ class AnalyticsWidget(QWidget):
     def load_view(self,index):
         view=self.views.itemData(index)
         if not view:return
-        q=view['query'];self.start.setText(q['from']);self.end.setText(q['to'])
+        try:
+            q=service.query_spec(view['query'])
+        except (ValueError,TypeError,KeyError) as exc:
+            self.note.setText('视图含失效条件，保留当前设置。'+str(exc))
+            return
+        self.start.setText(q['from']);self.end.setText(q['to'])
         if view.get('rolling_days'):self.set_dates(view['rolling_days'])
         self.stores.setText(','.join(q.get('stores',[])));self.search.setText(q.get('search',''))
         self.warehouse.setCurrentText(q.get('warehouse') or '全部仓');self.group.setCurrentText(q.get('group') or '全部属性')
@@ -568,6 +603,8 @@ class AnalyticsWidget(QWidget):
         self.as_of.setText(q.get('as_of',''))
         self.coverage_through.setCurrentIndex(service.STAGES.index(q.get('coverage_through','signed')))
         self.lifecycle_range.setCurrentIndex(self.lifecycle_range.findData(q.get('lifecycle_from','')))
+        try:self.criteria.load(q)
+        except ValueError as exc:self.note.setText('常用视图含已失效条件，未发起查询。'+str(exc))
 
 
 def open_analytics(host):

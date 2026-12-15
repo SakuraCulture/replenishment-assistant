@@ -101,6 +101,14 @@ class Board(QFrame):
             group.addButton(control)
             self.filters[name] = control
         box.addWidget(ResponsiveGrid(list(self.filters.values()), 5, 116))
+        from joined_filter_ui import FilterBar, Field
+        self.joined = FilterBar('home.todos',(
+            Field('title','待办'), Field('scope','门店和仓单'), Field('action','下一步'),
+            Field('category','待办分类','enum',choices=tuple(CATEGORIES)),
+            Field('risk','风险阻断','flag'), Field('keys','检索词')),
+            self,compact=True,scope_note='下方按命中统计 · 首页指标按原口径')
+        self.joined.changed.connect(self.filter)
+        box.addWidget(self.joined)
         self.rows = QVBoxLayout()
         self.rows.setSpacing(4)
         box.addLayout(self.rows)
@@ -151,11 +159,15 @@ class Board(QFrame):
         counts = dict.fromkeys(CATEGORIES, 0)
         visible = []
         query = self.search.text().casefold().split()
+        found = []
         for row in self.decisions.values():
             if query:
                 text = ' '.join(str(x) for x in (row.title, row.scope, row.action, *row.search_values)).casefold()
                 if not all(term in text for term in query):
                     continue
+            found.append(row)
+        for row in self.joined.match(found,lambda x:dict(title=x.title,scope=x.scope,action=x.action,
+                category=x.category,risk=bool(x.risk),keys=' '.join(map(str,x.search_values)))):
             counts[row.category] += 1
             if row.risk:
                 counts['风险阻断'] += 1

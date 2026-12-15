@@ -79,7 +79,10 @@ def _write(book,repo,options,include_detail,combinations,cancel,progress):
                 ('状态剔除','禁采按翱象补货状态“停采/禁采”；禁用按所选供货仓商品状态“禁用”；未知状态保留，不剔除备用；与标签剔除合并去重'),
                 ('责任说明','供货商、类目、仓均是门店缺货的切面，不自动归因于仓或供货商'),
                 ('查询范围',__import__('json').dumps(totals['query'],ensure_ascii=False))]:append(meta,row)
-    append(meta,['筛选逻辑','同一维度多选为或，不同维度为且；各切面采用同一日期、剔除视角和筛选。各表是同一批数据的不同汇总，不跨表加总。'])
+    append(meta,['筛选逻辑','原多维筛选同维为或、异维为且。组合条件在此范围内逐店品日判断。各表按相同范围独立汇总，不跨表加总。'])
+    if options.get('joined_filter'):
+        from joined_stockout import as_text
+        append(meta,['组合筛选',as_text(options)])
     append(meta,['地采显示','地采商品的供货仓统一显示地采；历史原始归属记录保持不变。'])
     append(meta,['预计销售天数','商品明细按（可用库存＋在途库存）÷月销×30计算；月销不大于0或必要字段缺失留空并说明，不混加不同商品的库存单位。'])
     coverage=sheet('日报覆盖',['观测日期','日报修订','已完成门店','所选门店','发布时间'])
@@ -118,7 +121,7 @@ def _write(book,repo,options,include_detail,combinations,cancel,progress):
                 if count%1000==0:resource_check(repo.folder);progress(f'{title} 已导出 {count} 组')
         append(meta,['切面行数 '+title,count])
     if include_detail:
-        query=metrics.validate(options);condition,args=metrics.where(query)
+        query=metrics.validate(options)
         # A streaming cursor, not OFFSET pagination, keeps large exports linear.
         fields=['day','store','store_name','sku','name','month_raw','stock_raw','inbound_raw','expected_sales_days','expected_sales_days_reason','source','warehouse',
                 'mandatory','category','supplier','tags','retired','assessment','eligible','zero','bad','excluded','observed','source_sha','revision','rownum','error','product_status','replen_status']
@@ -126,6 +129,7 @@ def _write(book,repo,options,include_detail,combinations,cancel,progress):
                  '类目','仓库上游供货商','虚拟分类原文','淘汰标记','考核标记','有销资格','缺货标记','指标待核','本视角剔除','观测时间','原件哈希','日报修订','原件行号','说明','仓商品状态','翱象补货状态']
         part=1;count=0;ws=sheet('商品明细1',headers)
         with repo.connect() as db:
+            condition,args=metrics.where(query,db)
             if cancel:db.set_progress_handler(lambda:int(cancel.is_set()),1000)
             cursor=db.execute(f'''SELECT s.day,s.store,s.name AS store_name,s.observed,s.source_sha,p.id AS revision,
                 ({metrics.excluded_sql(query)}) AS excluded,f.* FROM {metrics.LINKS} JOIN facts f ON f.snapshot=s.id

@@ -96,6 +96,8 @@ class Page(QWidget):
         self.sku=QLineEdit();self.sku.setPlaceholderText('精确商品编码，可留空')
         dr.addWidget(self.only_zero);dr.addWidget(self.excluded);dr.addWidget(self.sku);dr.addWidget(button('查询商品',self.refresh))
         dv.addLayout(dr);self.details=QTableWidget();self.details.cellDoubleClicked.connect(self.explain);self.detail_rows=[];dv.addWidget(self.details)
+        from joined_stockout_ui import Report
+        self.joined_report=Report(self,layout)
         paging=QHBoxLayout();paging.addWidget(button('上一页',lambda:self.turn(-1)));paging.addWidget(button('下一页',lambda:self.turn(1)))
         self.page_note=label('');paging.addWidget(self.page_note);dv.addLayout(paging);tabs.addTab(detail,'商品与待核')
         tasks=QWidget();tv=QVBoxLayout(tasks);tr=QHBoxLayout()
@@ -138,6 +140,7 @@ class Page(QWidget):
 
     def controls(self):
         active=self.entry.worker is not None
+        self.joined.setEnabled(getattr(self.entry.worker,'operation',None)!='export')
         for widget in (self.adopt,self.collect,self.resume,self.end_run_btn,self.reexport_stores_btn,self.rerun_btn,self.recalculate_btn,self.delete_log_btn,self.delete_data_btn,self.export_btn,self.filter_btn,self.manage_views_btn):widget.setEnabled(not active)
         self.collect.setEnabled(not active and self.settings is not None)
         self.stop.setEnabled(active or self.entry.queued is not None)
@@ -212,7 +215,7 @@ class Page(QWidget):
     def options(self):
         return {'start':self.start.date().toString('yyyy-MM-dd'),'end':self.end.date().toString('yyyy-MM-dd'),
                 'view':self.view.currentData(),'filters':self.filters.copy(),
-                'exclude_stopped':self.exclude_stopped.isChecked(),'exclude_disabled':self.exclude_disabled.isChecked()}
+                'exclude_stopped':self.exclude_stopped.isChecked(),'exclude_disabled':self.exclude_disabled.isChecked(),**self.joined_report.options()}
 
     def ai_analysis(self):
         from stockout_ai_ui import show
@@ -266,8 +269,8 @@ class Page(QWidget):
     def refresh(self):
         self.query_args={'query':self.options(),'dimensions':self.dimensions(),'offset':self.offset,'cut_offset':self.cut_offset,
                          'only_zero':self.only_zero.isChecked(),'excluded':self.excluded.isChecked(),'sku':self.sku.text().strip()}
-        self.total.setText('当前条件正在查询，旧结果已隐藏…');self.details.setRowCount(0);self.cuts.setRowCount(0);self.trend.setRowCount(0);self.detail_rows=[];self.cut_rows=[]
-        self.entry.start('query',self.query_args,self.result)
+        if self.joined_report.last is None:self.total.setText('正在查询当前条件…')
+        self.entry.start('query',self.query_args,self.joined_report.wrap(self.query_args['query'],self.result))
 
     def result(self,value):
         row=value['total'];view=view_label(value['query'])
@@ -325,7 +328,7 @@ class Page(QWidget):
         self.filter_note.setText('当前筛选：'+(text or '全部已选门店、全部商品维度'))
 
     def clear_filters(self):
-        self.filters={};self.reset_pages();self.update_filter_note();self.refresh()
+        self.filters={};self.reset_pages();self.update_filter_note();self.joined_report.clear()
 
     def reset_pages(self,*_):
         self.offset=self.cut_offset=0;self.pages=[];self.cut_pages=[];self.next_page=self.next_cut=None
@@ -411,6 +414,7 @@ class Page(QWidget):
         self.host.timed_workbench.open_schedules()
     def export(self):
         from stockout_views_ui import ExportDialog
+        if not self.joined_report.can_export():return
         if not self.views_config:return
         dialog=ExportDialog(self,self.views_config,self.dimensions())
         accepted=dialog.exec()==QDialog.DialogCode.Accepted

@@ -54,6 +54,8 @@ def rows_dialog(parent, title, description, headers, rows):
     search.setPlaceholderText('按商品编码或关键词筛选')
     layout.addWidget(search)
     table, model = grid(dialog, headers, rows)
+    from joined_filter_ui import business_grid
+    dialog.joined = business_grid('platform.check',dialog,layout,table,'只读导入记录')
     search.textChanged.connect(model.filter)
     layout.addWidget(table, 1)
     layout.addWidget(button('关闭', dialog.accept))

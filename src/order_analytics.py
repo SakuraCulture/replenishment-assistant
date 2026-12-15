@@ -43,7 +43,7 @@ def digest(value):
 
 
 def query_spec(spec):
-    allowed = {'from','to','stores','orders','warehouse','group','search','category','rounds','coverage_through','as_of','lifecycle_from'}
+    allowed = {'from','to','stores','orders','warehouse','group','search','category','rounds','coverage_through','as_of','lifecycle_from','joined_filter'}
     if set(spec)-allowed: raise ValueError('存在未开放的分析筛选字段')
     out = {**spec}
     for k in ('from','to'):
@@ -60,6 +60,9 @@ def query_spec(spec):
     lifecycle_scope.validate(out.get('lifecycle_from', ''))
     if type(out.get('rounds',8)) is not int or not 1<=out.get('rounds',8)<=30:raise ValueError('复盘轮数须在1至30之间')
     if out.get('coverage_through', 'signed') not in STAGES: raise ValueError('未知天数比较环节')
+    if out.get('joined_filter'):
+        from joined_analytics import plans
+        plans(out)
     if out.get('as_of'):
         at=datetime.fromisoformat(out['as_of'].replace('Z','+00:00'))
         if at.tzinfo is None:raise ValueError('历史截至时间须包含时区，例如2026-11-12T12:00:00+08:00')
@@ -431,7 +434,7 @@ def _require_basis(path,db,report,cancel):
     if data_stamp(db,report['query'])!=report['data_stamp']:
         raise ValueError('订单或履约数据已更新，请重新查询；原报告数据未混入本次结果')
     from analytics_identifiers import token
-    if token(path,db,report['heads'],cancel)!=report.get('identifier_token'):
+    if token(path,db,report.get('basis_heads',report['heads']),cancel)!=report.get('identifier_token'):
         raise ValueError('订单关联单号已更新，请重新查询；原报告中的单号未自动替换')
 
 
@@ -592,6 +595,10 @@ def collect(path, spec, progress=lambda _:None, cancel=None, *, _coverage=True, 
     report={'schema':VERSION,'query':spec,'as_of':spec.get('as_of') or datetime.now(timezone(timedelta(hours=8))).isoformat(timespec='seconds'),
             'snapshot_id':snapshot_id,'data_stamp':stamp,'identifier_token':identifier_token,
             'heads':heads,'rows':rows,'payments':payments,'identifiers':identifiers}
+    if spec.get('joined_filter'):
+        from joined_analytics import project
+        project(report,cancel,_anchor)
+        rows=report['rows']
     if _mode!='full':report['_projection']=_mode
     if _mode not in ('overview','full'):return report
     progress('汇总符合条件的仓单和漏斗指标')
