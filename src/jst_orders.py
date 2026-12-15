@@ -147,21 +147,39 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
     with closing(sqlite3.connect(path)) as db:
         db.execute('BEGIN')
         for supplied in heads:
-            checkpoint(cancel); h = lc.full_head(path, supplied); key = (h['oid'], h['warehouse'])
-            if db.execute("SELECT 1 FROM normal_orders WHERE oid=? AND kind IN ('policy','opening')",(h['oid'],)).fetchone():
-                raise ValueError('专项执行包请从原工作台按目标行预览和认领，已生成的包可继续原平台任务')
-            from order_keys import validate_demand_basis
-            validate_demand_basis(db, h)
+            checkpoint(cancel)
+            key = (supplied['oid'], supplied['warehouse'])
             if key in seen:
                 raise ValueError('重复选择同一店仓订单')
-            seen.add(key); old = active(db, h)
+            seen.add(key)
+            # An order without a valid, confirmed demand cannot participate in
+            # the new allocation. Keep it visible without changing other orders.
+            isolate = batch and batch.get('new') and not correction and len(heads)>1
+            try:
+                h = lc.full_head(path, supplied)
+                from order_keys import validate_demand_basis
+                validate_demand_basis(db,h)
+            except wr.Conflict as exc:
+                if not isolate:
+                    raise
+                skipped.append(dict(head=supplied,reason=str(exc)))
+                continue
+            if db.execute("SELECT 1 FROM normal_orders WHERE oid=? AND kind IN ('policy','opening')",(h['oid'],)).fetchone():
+                raise ValueError('专项执行包请从原工作台按目标行预览和认领，已生成的包可继续原平台任务')
+            old = active(db, h)
             if replace_allocations:
                 blocker,previous_payment=replacement_gate(db,h,old)
             else:
                 blocker,previous_payment=allocation_gate(db,h,old,correction)
             if blocker:
                 skipped.append({'head': supplied, 'reason': blocker}); continue
-            basis, rows, saved, signed_products = return_basis(db, h)
+            try:
+                basis, rows, saved, signed_products = return_basis(db, h)
+            except ValueError as exc:
+                if not isolate or not db.execute("SELECT 1 FROM normal_orders WHERE oid=? AND kind='normal_model'",(h['oid'],)).fetchone():
+                    raise
+                skipped.append(dict(head=supplied,reason=str(exc)))
+                continue
             if not replace_allocations and not any(Decimal(r['base_quantity']) > 0 for r in rows) and not (correction and old):
                 skipped.append({'head': supplied, 'reason': '无要货，无需生成'}); continue
             wh = h['warehouse']
@@ -403,7 +421,14 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
     run_raw=wr.dumps(clean);run_digest=hashlib.sha256(run_raw.encode()).hexdigest()
     run_oids={p['head']['oid'] for p in v['plans']}|{p.get('head',{}).get('oid') for p in v.get('skipped',[])}
     run_removed=frozenset()
-    blocked=set()
+    from allocation_dependencies import Holds
+    from allocation_confirmation import already_committed,resolve_ack
+    prior=already_committed(path,v)
+    for item in v['plans']:
+        if item['operation'] in prior:
+            wh=item['head']['warehouse']
+            expected[wh]=(expected[wh][0],expected[wh][1]+1)
+    blocked=Holds()
     from admission import peer_medical_tags
     skus={sku for plan_item in v['plans'] for sku in (plan_item.get('admission') or {}).get('items',{})}
     catalog_check=warehouse_catalog.CatalogRevisionCheck(
@@ -413,8 +438,20 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
         group=initial_group
         if not group:continue
         whs={p['head']['warehouse'] for p in group}
-        if whs & blocked:
-            result['errors'].append({'orders':[p['head']['number'] for p in group],'error':'前序提交失败，该仓剩余任务未提交'});continue
+        if prior and all(p['operation'] in prior for p in group):
+            for p in group:
+                if p['summary']['positive']:
+                    result['generated'].append(p['gid'])
+                else:
+                    result['zero'].append(p['head']['number'])
+                    with closing(wr.read_connection(path)) as db:
+                        reason=jst_batches._review_original_zero(db,v['batch_id'],p['head'])
+                    if reason:
+                        result['zero_review'][p['head']['number']]=reason
+            continue
+        if any(blocked.covers(p) for p in group):
+            for p in group:blocked.add(p)
+            result['errors'].append({'orders':[p['head']['number'] for p in group],'error':'前序提交失败，等待同仓关联商品按原顺序核实，未占用库存'});continue
         before=dict(expected)
         generated_before, zero_before=len(result['generated']), len(result['zero'])
         committed=False
@@ -453,7 +490,10 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
                             reviews[p['head']['number']]=reason
                 if all(existing):
                     if v.get('batch_id'):
-                        for p in group:jst_batches.validate_member(db,p,replay=True)
+                        for p in group:
+                            jst_batches.validate_member(db,p,replay=True)
+                            if not v['correction']:
+                                jst_batches.confirmation.check_saved(db,p,v['runid'])
                     for r in existing:
                         saved=wr.loads(r[0]);result['generated' if saved['gid'] else 'zero'].append(saved['gid'] or saved['number'])
                     result['zero_review'].update(reviews)
@@ -463,7 +503,12 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
                 for w in whs:
                     actual=jst_batches.state(db,v['batch_id'],w) if v.get('batch_id') else state(db,w)
                     if actual!=expected[w]:raise wr.Conflict(w+'库存基准或预留已变化，请重新预览')
-                for p in group:checkpoint(cancel);validate_plan(db,p,catalog_revisions,peer_tags=catalog_check.projection)
+                for p in group:
+                    checkpoint(cancel)
+                    if p.get('batch_id'):
+                        from order_keys import validate_demand_basis
+                        validate_demand_basis(db,p['head'])
+                    validate_plan(db,p,catalog_revisions,peer_tags=catalog_check.projection)
                 for p in group:
                     supersedes=p.get('replace_allocations') or p.get('warehouse_allocation_basis') is not None
                     if supersedes:supersede_allocation(db,p)
@@ -508,6 +553,29 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
             result['cancelled']=True;break
         except Exception as exc:
             busy=not committed and (is_busy(exc) or isinstance(exc,(CommitBusy,FileLockBusy)))
+            # COMMIT can succeed even if the writer or UI loses its reply.
+            # Read the exact operation on an independent connection first.
+            try:
+                saved=resolve_ack(path,v,group)
+            except (sqlite3.Error,wr.Conflict,OSError) as check_error:
+                saved=False
+                if isinstance(check_error,wr.Conflict):
+                    exc=check_error
+                    busy=False
+                elif busy:
+                    # Keep the same durable intent. Do not attempt a write in
+                    # this pass if the ack check itself could not be completed.
+                    may_retry=False
+            if saved:
+                expected=before
+                del result['generated'][generated_before:]
+                del result['zero'][zero_before:]
+                for w in whs:expected[w]=(expected[w][0],expected[w][1]+1)
+                result['zero_review'].update(reviews)
+                for p in group:
+                    (result['generated'] if p['summary']['positive'] else result['zero']).append(p['gid'] if p['summary']['positive'] else p['head']['number'])
+                result.setdefault('recovered_operations',[]).extend(p['operation'] for p in group)
+                continue
             if busy and may_retry:
                 expected=before
                 del result['generated'][generated_before:]
@@ -515,7 +583,9 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
                 waiting.appendleft((initial_group,False))
                 progress('资料库仍在忙，已保留前序结果，正在沿原批继续当前仓单')
                 continue
-            blocked.update(whs)
+            for p in group:blocked.add(p)
+            if busy and v.get('batch_id') and not v['correction']:
+                result['retryable']=True
             reason='资料库写入等待超时，请继续原批未完成任务' if busy else str(exc)
             result['errors'].append({'orders':[p['head']['number'] for p in group],'error':reason})
         finally:

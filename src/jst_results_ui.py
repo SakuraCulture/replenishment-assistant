@@ -164,7 +164,8 @@ class ResultsPage(QWidget):
         paid_correction=self.order_kind!='material' and any(r.get('paid_correction') for r in selected)
         self.continue_btn.setEnabled(ready and not busy and bool(self.batch_id) and bool(self.data.get('batch_pending')))
         self.recovery_btn.setEnabled(ready and not busy and bool(self.batch_id))
-        count=len(correction_rows) if self.order_kind=='material' else chosen
+        count=(len(correction_rows) if self.order_kind=='material' else
+               sum(bool(r.get('paid_correction')) for r in selected) if paid_correction else chosen)
         caption = '按原批更正勾选单' if paid_correction else '重新分配勾选单'
         self.reallocate_btn.setText(f'{caption}（{count}单）')
         self.reallocate_btn.setEnabled(ready and not self.reading and not busy and count>0)
@@ -652,15 +653,18 @@ class ResultsPage(QWidget):
             guided = self.desk_layout is not None
             rows = self.visible_records()
             selected = [r for r in rows if service.key(r['head']) in self.chosen]
-            if any(r.get('paid_correction') for r in selected):
-                self.open_existing(True,selection=selected)
-                return
+            paid = [r for r in selected if r.get('paid_correction')]
+            selected = [r for r in selected if not r.get('paid_correction')]
             if not redo:
                 selected = [r for r in selected if r['state'] in ('pending', 'stale') and not r['locked']]
             blocked = [r for r in selected if r.get('replacement_blocker')]
-            if blocked:
-                QMessageBox.information(self,'请先核对原执行',
-                    '\n'.join(f"{r['head']['number']}：{r['replacement_blocker']}" for r in blocked))
+            selected = [r for r in selected if not r.get('replacement_blocker')]
+            if paid and (redo or not selected):
+                self.open_existing(True,selection=paid)
+                return
+            if blocked and not selected:
+                self.status.setText(f"{len(blocked)} 张待核。"+blocked[0]['head']['number']+' · '+
+                                    blocked[0]['replacement_blocker']+'。点选对应仓单查看依据。')
                 return
             heads = [r['head'] for r in selected]
             if not heads:
@@ -670,6 +674,9 @@ class ResultsPage(QWidget):
                             if (redo or r['state'] == 'stale') and r.get('allocation_stamp')}
             self.reviewing=True;self.controls()
             try:
+                if paid or blocked:
+                    self.status.setText(f'本次仅预览 {len(heads)} 张。旧款更正 {len(paid)} 张请点「按原批更正勾选单」，'
+                                        f'待核 {len(blocked)} 张请查看原依据。其他勾选保留。')
                 if getattr(self.host,'production_tasks',None):
                     jst_ui.generate(self,self.host,heads,fresh=True,guided=guided,on_receipt=self.allocation_saved,
                                     replacements=replacements)
@@ -828,8 +835,19 @@ class ResultsPage(QWidget):
             if not heads:return
             prepared=run(self,operation.preflight,(self.path,heads),'核对所选仓单与历史验证')
             if self.host.closing:return
+            from allocation_visit import shared_preview
+            from functools import partial
+            center=getattr(self.host,'production_tasks',None)
+            view=shared_preview(center,heads) if center and any(e['mode']=='allocate' for e in prepared['ready']) else None
+            shared=operation.use_preview(prepared,view) if view is not None else None
+            if view is None and any(e['mode']=='allocate' for e in prepared['ready']):
+                from allocation_drafts import restore
+                from allocation_visit import PreviewScope
+                draft=run(self,restore,(self.path,heads,PreviewScope()),'核对本批未确认分配')
+                if draft:
+                    shared=operation.use_plan(prepared,draft[0],draft[1])
             ready=prepared['ready']
-            actions={'allocate':'刷新本仓库存后分配并导入','order':'按有效生成单导入','recover':'按已保存原单核对'}
+            actions={'allocate':'按本批已刷新库存分配并导入' if shared else '刷新本仓库存后分配并导入','order':'按有效生成单导入','recover':'按已保存原单核对'}
             headers=('门店','仓','补货单号','聚水潭店铺','本次处理')
             rows=[(e['head'].get('name') or e['head']['store'], e['head']['warehouse'],e['head']['number'],
                    e['shop']['name'],actions[e['mode']]) for e in ready]
@@ -840,13 +858,31 @@ class ResultsPage(QWidget):
                 return
             note=(f'本次处理 {len(ready)} 张仓单。平台预览通过后按实际分配的正数量导入。'
                   '已发起导入的单沿原单号核对。付款资料回读后由业务人员确认实际付款。')
+            if prepared['skipped']:
+                note+=f" 另有 {len(prepared['skipped'])} 张待核，本次不办理，原因见下方列表。"
+            if shared:
+                note+=' 沿用原预览库存，时间 '+shared['payload']['new_batch']['created']+'。'
             if not review_rows(self,'确认一键分配下单',headers,rows,note,'确认本次作业'):return
             if self.host.closing:return
             def adopted(event):
                 if event.get('kind')=='adopted' and event.get('catalog'):
                     self.host.current_warehouse_adopted(event['catalog'])
-            result=run(self,operation.execute,(self.path,ready,manager(self.host).session),'聚水潭一键分配下单',
-                       on_business_event=adopted)
+            execute=partial(operation.execute,shared=shared) if shared else operation.execute
+            def outcome(records):
+                bound=sum(bool(row.get('internal')) for row in records)
+                total=len(records)+len(prepared['skipped'])
+                return ('REVIEW' if not bound else 'PARTIAL' if bound!=total else 'COMPLETE',
+                        f'已回绑 {bound}/{total} 张 · 待核 {total-bound} 张。实际付款须人工核对。')
+            result=run(self,execute,(self.path,ready,manager(self.host).session),'聚水潭一键分配下单',
+                       on_business_event=adopted,outcome=outcome)
+            if shared and view is not None and not self.host.closing:
+                # The hidden automatic preview cannot later replace these
+                # orders. Expose the same immutable receipts when revisited.
+                gids=[r['allocated_gid'] for r in result if r.get('allocated_gid')]
+                if gids or any(row.get('batch_id') for row in result):
+                    view.visit.end(f'本批已由一键作业办理，生成 {len(gids)} 张。待核单请在库存分配核对。',{'generated':gids})
+                    view.generate_btn.setEnabled(False)
+                    view.reject()
             if self.host.closing:return
             runner=getattr(self.host,'jst_fulfillment_runner',None)
             if runner:runner.refresh_pending()

@@ -446,12 +446,21 @@ class AllocationLayout:
         page.reallocate_btn.setVisible(not can_replace)
         page.prepare_btn.setText('按新需求重新分配' if can_replace else '计算库存分配')
         page.prepare_btn.setToolTip('先预览新分配。确认保存时交接旧占用，取消预览保留旧占用。' if can_replace else '')
+        picked=[r for r in page.visible_records() if service.key(r['head']) in chosen] if chosen else []
+        paid=sum(bool(r.get('paid_correction')) for r in picked)
+        fresh=sum(r['state'] in ('pending','stale') and not r.get('paid_correction')
+                  and not r['locked'] and not r.get('replacement_blocker') for r in picked)
+        if not batch and paid:
+            page.prepare_btn.setText(f'计算新分配（{fresh}单）' if fresh else f'按原批更正（{paid}单）')
+            page.reallocate_btn.setVisible(bool(fresh))
         self.release_btn.setVisible(bool(single))
         self.release_btn.setEnabled(bool(single) and not busy and not page.closing)
         if single:
             self.release_btn.setText(f"终止旧分配并释放 {single['held_quantity']} 件占用")
             self.release_btn.setToolTip(single['head']['number']+' · '+single['reason']+' 仅限确认未发送的旧分配。')
         scope = f'本次勾选 {len(chosen)} 张' + (f' · 实际批次 {page.batch_id[:8]}' if batch else '')
+        if paid and not batch:
+            scope+=f' · 新分配 {fresh} 张 · 原批更正 {paid} 张'
         if outside:
             scope += f' · 筛选外 {outside} 张不办理'
         eligible = chosen_exports if page.chosen else all_exports

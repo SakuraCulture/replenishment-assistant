@@ -19,6 +19,7 @@ class PreviewScope:
         self.versions = {(oid, wh): v for oid, wh, v in versions}
         self.replacements = dict(replacements or {})
         self.retired = Event()
+        self.updated = frozenset()
 
     def check(self, db, head):
         from daily_order_rounds import current
@@ -27,6 +28,8 @@ class PreviewScope:
         if self.retired.is_set():
             raise wr.Conflict('此分配预览已结束，请从订单跟踪核对当前仓单。')
         ref = head['oid'], head['warehouse']
+        if ref in self.updated:
+            raise wr.Conflict(head['number']+' 回传或运营签发已更新，请核对新版。')
         validate_visibility(db, head)
         validate_demand_basis(db, head)
         if self.versions:
@@ -61,14 +64,23 @@ class PreviewScope:
     def checked(self, path, plan, skipped=()):
         """Another window can commit while the warehouse export is in flight."""
         import jst_orders
+        from allocation_dependencies import exclude_connected,ref
         from daily_order_rounds import allocation_basis
+        changed={}
         with closing(wr.read_connection(path, timeout=.25)) as db:
             db.execute('BEGIN')
             for p in plan['payload']['plans']:
-                self.check(db, p['head'])
-                jst_orders.validate_replacement(db, p)
-                if allocation_basis(db, p['head']) != p.get('warehouse_allocation_basis'):
-                    raise wr.Conflict('运营签发或回传已更新，请核对当前仓单。')
+                try:
+                    self.check(db, p['head'])
+                    jst_orders.validate_replacement(db, p)
+                    if allocation_basis(db, p['head']) != p.get('warehouse_allocation_basis'):
+                        raise wr.Conflict('运营签发或回传已更新，请核对当前仓单。')
+                except (wr.Conflict,SourceDeleted) as exc:
+                    changed[ref(p)]=str(exc)
+        if changed:
+            exclude_connected(plan,changed)
+            if not plan['payload']['plans']:
+                raise wr.Conflict(next(iter(changed.values())))
         if skipped:
             plan['payload']['skipped'].extend(skipped)
             plan['digest'] = jst_orders.digest(plan['payload'])
@@ -87,29 +99,39 @@ def shared_preview(center, heads, versions=(), replacements=None):
     if len(requested) != len(heads):
         return None
     for key, view in tuple(center.views.items()):
-        if (not isinstance(key, tuple) or len(key) != 5 or key[:3] != ('allocation', None, False)
-                or len(key[3]) != len(requested) or {r[:5] for r in key[3]} != requested.keys()):
+        if not isinstance(key, tuple) or len(key) != 5 or key[:3] != ('allocation', None, False):
             continue
         scope = getattr(view, 'preview_scope', None)
         if (not scope or scope.retired.is_set() or view.batch_id or view.receipt
                 or not view.replace_allocations or view.visit.message):
             continue
-        if versions and {(oid, wh): v for oid, wh, v in versions} != scope.versions:
+        refs=[r for r in key[3] if r[:2] not in scope.updated]
+        if len(refs)!=len(requested) or {r[:5] for r in refs}!=requested.keys():
             continue
-        if scope.versions and any(center.allocation_pending.get(ref) != key for ref in scope.versions):
+        live={r:v for r,v in scope.versions.items() if r not in scope.updated}
+        if versions and {(oid, wh): v for oid, wh, v in versions} != live:
+            continue
+        if live and any(center.allocation_pending.get(ref) != key for ref in live):
             continue
         if scope.replacements != (replacements or {}):
             continue
         # A previously stamped selection must never follow a different demand.
-        for old in key[3]:
+        for old in refs:
             new = execution_reference(requested[old[:5]])
             if len(old) == len(new) and old != new:
                 break
         else:
+            # A change to a single selected order is handled against the
+            # original plan and its stock footprint, never against the full
+            # selection as if every member were still eligible.
+            if view.plan and not view.stock_busy():
+                view.validate_displayed_preview()
+                return view
             with closing(wr.read_connection(view.path, timeout=.25)) as db:
                 db.execute('BEGIN')
                 for h in (*view.heads, *heads):
-                    scope.check(db, h)
+                    if (h['oid'],h['warehouse']) not in scope.updated:
+                        scope.check(db, h)
             return view
     return None
 
@@ -127,7 +149,7 @@ class AllocationVisit:
         if (not self.message and view is not None and getattr(view, 'return_task', None) is self):
             if view.preview_scope and view.plan and not view.batch_id and not view.stock_busy():
                 try:
-                    view.preview_scope.checked(view.path, view.plan)
+                    view.validate_displayed_preview()
                 except (OSError, sqlite3.Error) as exc:
                     self.center.notice('本次未能核对分配', str(exc))
                     return

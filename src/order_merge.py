@@ -26,6 +26,9 @@ MAIN=DIRECT|{'jst_headers','jst_reservations','jst_generation_batches','jst_batc
 WEAK={'normal_work_revisions','jst_baselines','retired_stock','source_files','lifecycle_files','jst_files','purchase_files','snapshot_chunks','material_requests','material_request_versions'}
 GLOBAL={'jobs','stores','presets','stocking_lists','replenishment_plans','replenishment_plan_events','scheduled_arrangements','settings_history','store_admission','admission_events','global_category_mapping','global_category_mapping_events','lifecycle_mappings','purchase_mappings','maintenance_chunk_refs','snapshot_storage_meta','jst_warehouses','catalog_sync_applies','deleted_order_tokens','deletion_generations','deletion_component_outbox','warehouse_deletion_generations','sqlite_sequence','order_merge_receipts'}
 GLOBAL.update(('jst_auto_profiles','material_retired_stock'))
+# Unapproved proposals refer to this machine's current catalog. Never bring
+# them into a different workspace as a side effect of merging order history.
+GLOBAL.add('jst_preview_drafts')
 GLOBAL.update(('host_format','daily_migration_keys','daily_cutover_changes','daily_send_hold',
                'jst_fulfillment_preferences','jst_fulfillment_round'))
 WAREHOUSE_ROUNDS={'warehouse_stage_heads','warehouse_actions','warehouse_action_receipts','warehouse_decisions',

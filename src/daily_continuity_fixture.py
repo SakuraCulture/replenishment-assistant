@@ -13,6 +13,10 @@ from order_redo_platform_fixture import Ax, load
 from platform_import_manual_fixture import JstManual
 
 
+RECOVERY_CASES={'restart','allocate-kill','load-kill','publish-kill','alloc-pause','alloc-change',
+                'alloc-stock','order-restart','ax-restart','alloc-ready','alloc-evidence'}
+
+
 def validate(win, root, phase):
     spec = load(root/'qa-daily-87.json')
     sample = root/'sample'
@@ -34,9 +38,15 @@ def validate(win, root, phase):
     with closing(sqlite3.connect(win.work_repository.path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='normal_orders'").fetchone():
             saved = {r[0] for r in db.execute('SELECT DISTINCT store FROM normal_orders')}
-            if saved and (phase=='exercise' or saved != stores):
+            history=spec.get('prior_sha256') and spec['scenario'] in ('alloc-one','alloc-except')
+            if history:
+                if (file_hash(root/'qa-history/verified.json')!=spec['prior_sha256']
+                        or db.execute("SELECT 1 FROM normal_orders WHERE oid NOT LIKE 'qa-profile-QA87%'").fetchone()
+                        or db.execute("SELECT 1 FROM jst_auto_orders WHERE stage<>'PREVIEWED' OR internal IS NOT NULL").fetchone()):
+                    raise ValueError('历史样本须为只预览的隔离订单')
+            if saved and ((phase=='exercise' and not history) or saved != stores):
                 raise ValueError('已有非本轮数据')
-    if phase=='recover' and (spec['scenario']!='restart' or not (root/'exercise-result.json').exists()):
+    if phase=='recover' and (spec['scenario'] not in RECOVERY_CASES or not (root/'exercise-result.json').exists()):
         raise ValueError('仅可恢复本组断点样本')
     return spec, data
 
@@ -52,7 +62,7 @@ class Jst(JstManual):
         self.blocked = set()
         self.unblock = False
         self.drop_import_response = scenario == 'unknown'
-        if phase == 'recover':
+        if phase == 'recover' and self.snapshot.is_file():
             self.orders = load(self.snapshot)
 
     def acquire_wait(self, warehouses, cancel, progress):

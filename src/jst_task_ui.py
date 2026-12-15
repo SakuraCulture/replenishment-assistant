@@ -59,8 +59,21 @@ class Generator(QObject):
         if not rows:return
         errors=[r['error'] for r in rows if r.get('error')]+[e['error'] for r in rows for e in r.get('errors',[])]
         count=sum(len(r.get('generated',[]))+len(r.get('zero',[])) for r in rows)
-        self.note.setText(f'本轮已保存{count}单；'+('已暂停，请核对：'+'；'.join(errors) if errors else '可在分配结果页导出。'))
-        self.host.followup.query(keep_page=True)
+        retry=sum(1 for r in rows if r.get('retry_at'))
+        details=next((r['recovery_warning'] for r in rows if r.get('recovery_warning')),'')
+        follow=[row for r in rows for row in r.get('prepare_recovered',())]
+        if follow and not self.host.closing:
+            self.host.fulfillment.get_page('jst').queue_platform(follow,True)
+        next_step=f'已交接 {len(follow)} 张制表和预览，尚未确认导入' if follow else '可在分配结果页导出'
+        if retry:next_step=details
+        elif errors:next_step=f'有 {len(errors)} 项待核 · '+errors[0]
+        elif details:next_step=details
+        self.note.setText(f'本轮已核实保存 {count} 单 · '+next_step)
+        if self.host.closing:
+            return
+        self.host.home_tasks.invalidate()
+        if self.host.followup.isVisible():
+            self.host.followup.query(keep_page=True)
     def finished(self):
         if self.active_work:
             self.committed({})  # Include final batch status even after stop or recovery.

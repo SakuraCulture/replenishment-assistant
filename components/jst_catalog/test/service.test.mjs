@@ -487,7 +487,7 @@ test('both allocation routes preserve purpose, original id and one shared recove
   failure[hb]='unknown';
   const unknown=await finish(s,(await s.command({...allocation('direct_2',hb),purpose:direct.purpose})).batch_id);
   assert.equal(unknown.items[0].stage,'SUBMISSION_UNKNOWN');
-  await assert.rejects(s.command(allocation('other_2',hb)),{code:'SUBMISSION_UNKNOWN'});
+  await assert.rejects(s.command(allocation('other_02',hb)),{code:'SUBMISSION_UNKNOWN'});
   assert.deepEqual(counts.exports,[sd,hb]);
 });
 test('no implicit stock resume after an operator stop; explicit original still works',async t=>{

@@ -165,7 +165,8 @@ def refreshed_receipt(owner, path, wh, progress, cancel, trace, *, purpose='defa
             and receipt.get('warehouse')==wh and receipt.get('purpose')==purpose
             and all(receipt.get(key) for key in ('apply_id','revision','source_sha256'))):
         allocation_stock(trace,wh,'adopted','APPLIED')
-        return receipt
+        return dict(receipt,verified_account={k:item['account'].get(k) for k in (
+            'warehouse','expectedCompany','expectedCoid','expectedUid','bindingVersion','mappingVerified')})
     error = item.get('error') or {}
     reason = item.get('adoption_error') or result.get('adoption_errors',{}).get(item.get('id')) or error.get('message')
     if not reason:

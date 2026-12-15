@@ -164,6 +164,11 @@ class Walk:
         if not dialog or dialog is self.last_modal:
             return
         try:
+            if self.scenario in ('alloc-one','alloc-except') and dialog.windowTitle() in (
+                    '确认一键分配下单','所选仓单待核','一键作业结果'):
+                from allocation_scope_smoke import check_dialog
+                self.last_modal=dialog
+                return check_dialog(self,dialog)
             if self.scenario.startswith('receipt-') and dialog.windowTitle().startswith(('逐款入库进度','导出收货进度')):
                 self.last_modal=dialog
                 from receipt_progress_smoke import watch
@@ -172,6 +177,9 @@ class Walk:
             if isinstance(dialog,QMessageBox):
                 self.last_modal = dialog
                 self.shot(dialog,'待处理')
+                if self.scenario=='alloc-unknown' and dialog.windowTitle()=='请核对待核商品':
+                    self.result['unknown_warning']=dialog.text()
+                    return self.press(dialog.button(QMessageBox.Ok))
                 raise AssertionError(dialog.windowTitle()+' '+dialog.text()+' '+dialog.informativeText()+' '+dialog.detailedText())
             if isinstance(dialog,SigningReview) and not dialog.refreshing:
                 self.last_modal = dialog
@@ -396,10 +404,15 @@ class Walk:
         if self.scenario=='zero-rows':
             self.wait(lambda:'运营' in self.result['zero_checks'],'确认运营统计',12)
             return
+        if getattr(self,'on_operations',None):
+            return self.on_operations(self)
         self.next_action('库存分配','库存分配')
         d = self.wait(lambda:self.view(GenerationDialog),'显示库存分配',20)
         self.wait(lambda:d.generate_btn.isEnabled(),'库存预览就绪',240)
         self.shot(d,'库存分配')
+        if self.scenario.startswith('alloc-') or self.scenario in ('allocate-kill','load-kill','publish-kill'):
+            from allocation_recovery_smoke import preview
+            return preview(self,d)
         if self.scenario.startswith('stock-'):
             from allocation_stock_smoke import preview
             return preview(self,d)
@@ -629,6 +642,9 @@ class Walk:
         if self.phase=='exercise':
             self.sign()
         stack.enter_context(patch('catalog_session_ui.manager',lambda *_: SimpleNamespace(session=self.jst)))
+        if self.scenario.startswith('alloc-') or self.scenario in ('allocate-kill','load-kill','publish-kill'):
+            from allocation_recovery_smoke import exercise
+            return exercise(self,stack)
         if self.scenario.startswith('stock-'):
             from allocation_stock_smoke import prepare
             prepare(self,stack)
