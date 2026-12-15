@@ -29,13 +29,13 @@ def clean(value):
     return ' '.join(str(value or '').split())
 
 
-def checking(host,scope):
+def checking(host,scope, *, detail='正在核对范围，尚未提交 · 请勿重复操作'):
     """Synchronous acknowledgement before lookup. Does not claim a queued job."""
     strip=getattr(host,'work_strip',None)
     if strip is None or not strip.isEnabled() or getattr(host,'closing',False):
         return
     strip.title.display(scope)
-    strip.timing.display('正在核对范围，尚未提交 · 请勿重复操作')
+    strip.timing.display(detail)
     strip.original.setEnabled(False)
     strip.show()
     if strip.parentWidget().layout():
@@ -44,6 +44,24 @@ def checking(host,scope):
     # A modal confirmation may open without any worker being dispatched.
     if not strip.later.isActive():
         strip.later.start(1600)
+
+
+def choose_workbooks(parent, title, file_filter, *, host=None):
+    """Acknowledge the click before Windows constructs the picker. No task exists yet."""
+    from PySide6.QtWidgets import QFileDialog
+    if host is None:
+        host=parent.window()
+    strip=getattr(host,'work_strip',None)
+    prompt='正在打开文件选择窗口 · '+title
+    checking(host,prompt,detail='请选择文件，取消将保留原范围 · 尚未导入')
+    try:
+        files,_=QFileDialog.getOpenFileNames(parent,title,'',file_filter)
+        return files
+    finally:
+        # A real job may have progressed during the nested event loop. Render
+        # from current facts instead of restoring the text we saw on entry.
+        if strip is not None and not getattr(host,'closing',False) and strip.title.whole==prompt:
+            strip.render()
 
 
 def paid_retry(item):

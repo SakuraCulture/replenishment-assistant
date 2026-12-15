@@ -63,7 +63,7 @@ class Preparation:
             ('资料与连接维护', self.details),
         ])
         main.addLayout(row(label('门店补货资料', 'consoleHeading'), None, tools))
-        self.add_button = button('添加补货文件', h.sales.choose)
+        self.add_button = button('添加补货文件', lambda:h.sales.choose(host=h))
         self.replace_button = button('替换所选资料', self.replace_selected)
         self.replace_button.setEnabled(False)
         main.addLayout(row(h.aoxiang_fetch_btn, self.add_button, self.filters, None))
@@ -140,7 +140,7 @@ class Preparation:
                    for path in self.records.get(self.grid.key(row), {}).get('paths', ()))
 
     def replace_selected(self):
-        from PySide6.QtWidgets import QFileDialog
+        from work_feedback_ui import choose_workbooks
         paths = self.selected_sources()
         if not paths:
             return
@@ -155,7 +155,7 @@ class Preparation:
             from interaction_ui import confirm
             if not confirm(self.host, '核对共用源文件范围', f'这些原件包含 {len(owners)} 家门店。替换后将核对同一批门店的新版资料。\n{names}'):
                 return
-        chosen, _ = QFileDialog.getOpenFileNames(self.host, '选择替换资料', '', 'Excel (*.xlsx)')
+        chosen = choose_workbooks(self.host, '选择替换资料', 'Excel (*.xlsx)')
         if chosen:
             self.host.production.replace_sources(paths, chosen)
 

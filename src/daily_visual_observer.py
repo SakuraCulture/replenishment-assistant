@@ -26,6 +26,7 @@ class Observer(QObject):
         self.stack=ExitStack()
         self.due=0
         self.finance=Lock()
+        self.access=None
 
     def install(self):
         w=self.w
@@ -42,6 +43,7 @@ class Observer(QObject):
         self.refresh.start()
         w.app.installEventFilter(self)
         w.app.aboutToQuit.connect(self.finish)
+        w.result['window_access']=[]
         w.result['observation']=dict(mode='原生窗口交互，仅模拟外部数据，不自动操作',pid=os.getpid())
         self.persist('visual-in-progress.json')
 
@@ -62,10 +64,38 @@ class Observer(QObject):
             self.w.result['observer_error']=traceback.format_exc()
         return False
 
+    def access_sample(self):
+        """Observe modal work and available actions without clicking or running a worker."""
+        from production_tasks import ACTIVE
+        w=self.w
+        strip=w.win.work_strip
+        modal=w.app.activeModalWidget()
+        at=time()
+        jobs=sorted((str(key),item.title,bool(item.committing))
+                    for key,item in strip.entries.items() if item.state in ACTIVE)
+        dialog=modal.windowTitle() if modal else ''
+        picker=isinstance(modal,QFileDialog)
+        actions=[]
+        if modal and not picker:
+            actions=[btn.text()[:64] for btn in modal.findChildren(QAbstractButton)
+                     if btn.isVisible() and btn.isEnabled() and btn.text().strip()][:15]
+        current=(len(w.ledger),dialog,picker,actions,jobs)
+        spans=w.result['window_access']
+        if self.access!=current:
+            self.access=current
+            spans.append(dict(at=at,until=at,click=len(w.ledger),modal=dialog,picker=picker,
+                              actions=actions,jobs=jobs,samples=1,max_gap_ms=0))
+        else:
+            rec=spans[-1]
+            rec['max_gap_ms']=max(rec['max_gap_ms'],round((at-rec['until'])*1000,2))
+            rec['until']=at
+            rec['samples']+=1
+
     def sample(self):
         w=self.w
         try:
             w.paint_trace.sample()
+            self.access_sample()
             t=monotonic()
             dlg=w.app.activeModalWidget() or w.app.activeWindow()
             if dlg and dlg.isVisible() and not isinstance(dlg,QFileDialog):

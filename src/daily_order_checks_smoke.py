@@ -18,6 +18,10 @@ def after_transport(w,action,key,reply):
         # The platform already processed the second import. The desktop has only
         # its durable intent at the point the isolated harness ends the process.
         atomic_json(w.jst.snapshot,w.jst.orders)
+        # The transport thread may beat the GUI's second click. Keep the
+        # response withheld until the click has actually been observed.
+        if not w.duplicate_observed.wait(10):
+            raise AssertionError('隔离强退前没有记录到重复点击验证')
         rows=read(w)
         assert len(rows['current'])==2 and any(x[0]==key and x[2]=='IMPORT_UNKNOWN' for x in rows['current']),rows
         atomic_json(w.root/'exercise-result.json',{**w.result,'committed':key,'interrupted':True,
@@ -110,6 +114,7 @@ def resume(w):
            and calls(after,'order.lookup')==[key] and not current['history']
            and {v[0]:v[3] for v in current['current']}==prior['external']
            and sorted((r[0],r[2]) for r in current['versions'] if r[1]=='jst_order')==[('山东仓',1),('河北仓',1)]
+           and prior['double_click']['new_triggers']==0
            and not w.stage_count('payment') and not w.ax.state['uploads'],
            before=prior['pre'],external=prior['external'],actual=current,click=prior['double_click'])
     w.shot(w.win,'沿原号查回后等待实付')
@@ -117,6 +122,7 @@ def resume(w):
 
 def duplicate(w,button):
     old=len(w.ledger)
+    w.duplicate_observed=threading.Event()
     w.press(button,decision=True)
     observed={'at':time.time(),'accepted_click':old+1,'second_visible':button.isVisible(),'second_enabled':button.isEnabled()}
     before=len(w.ledger)
@@ -127,6 +133,7 @@ def duplicate(w,button):
     assert not signals and len(w.ledger)==before
     w.result['double_click']=observed
     w.log('同一确认按钮连续点击两次 · 第二次未重复受理')
+    w.duplicate_observed.set()
 
 
 def late(w):

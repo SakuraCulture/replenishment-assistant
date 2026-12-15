@@ -5,7 +5,7 @@ from decimal import Decimal
 
 from PySide6.QtCore import Qt, QSignalBlocker
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
-    QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QSplitter,
+    QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QSplitter,
     QTableWidget, QTableWidgetItem, QVBoxLayout)
 
 import finance_payments as finance
@@ -300,7 +300,7 @@ def _save(page, entries, approval):
 
 
 def intake(page, *, retained=False, requested=None):
-    from jst_fulfillment_ui import review_context
+    from work_feedback_ui import checking, choose_workbooks
     host = page.host
     center = host.production_tasks
     heads = page.action_heads() if requested is None else list(requested)
@@ -308,11 +308,11 @@ def intake(page, *, retained=False, requested=None):
         center.notice('核对财务付款单','请勾选本次需核对的可见仓单。筛选外仓单不会一并办理。')
         return
     if not retained:
-        files,_ = QFileDialog.getOpenFileNames(page,'批量导入财务付款单','','财务付款单 (*.xlsx *.xlsm *.xls)')
+        files = choose_workbooks(page,'批量导入财务付款单','财务付款单 (*.xlsx *.xlsm *.xls)',host=host)
         if not files:
             return
-    from work_feedback_ui import checking
     checking(host,'实付核对 · 正在匹配财务付款单'+(f' · 本次 {len(heads)} 张仓单' if heads else ' · 按文件范围'))
+    from jst_fulfillment_ui import review_context
     before = review_context(host)
     path = host.work_repository.path
     args = (path,heads) if retained else (path,files,heads or None)

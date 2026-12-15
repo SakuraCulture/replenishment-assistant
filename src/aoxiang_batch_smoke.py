@@ -51,7 +51,7 @@ def respond(trigger, inspect, *, allow=False, escape=False):
 
 def exercise(win, root, fixture, report):
     from aoxiang_workflows import Workflows
-    from aoxiang_workflow_ui import QueueDialog
+    from aoxiang_workflow_ui import Manager, QueueDialog
     data = root/'batches/settings'
     store = Workflows(data/'aoxiang', business_path=data/'workbench.sqlite3')
     batch = fixture['batch']
@@ -60,7 +60,13 @@ def exercise(win, root, fixture, report):
     states = fixture['states']
     enqueued = []
     # This manager owns only the isolated scope queue. No dispatcher, account or browser.
-    manager = SimpleNamespace(store=store, host=SimpleNamespace(work_repository=SimpleNamespace(path=store.business_path)),
+    refreshes = []
+    class IsolatedManager(SimpleNamespace):
+        retire_upload = Manager.retire_upload
+
+    manager = IsolatedManager(live_uploads={batch:object(), 'other-qa-batch':object()},
+                              purchase_links_changed=SimpleNamespace(emit=lambda:refreshes.append(batch)),
+                              store=store, host=SimpleNamespace(work_repository=SimpleNamespace(path=store.business_path)),
                               worker=None, queue_reader=None, message='隔离验收', ensure_owner=lambda **kw:None,
                               maintenance=nullcontext, retry_queue=lambda:enqueued.append(True))
     layout = report['batch_windows'] = []
@@ -152,9 +158,12 @@ def exercise(win, root, fixture, report):
             assert not enqueued and store.get(batch)==original and '依据已变化' in dlg.note.text(),dlg.note.text()
             report['late_receipt_guard']=dlg.note.text()
             with db:db.execute('UPDATE purchase_creates SET payload=? WHERE id=?',(old,'QA-LOCAL-000'))
+        assert not refreshes and batch in manager.live_uploads
         select(range(36))
         respond(dlg.rebuild_btn.click,lambda b:inspect(b,range(36),'17-确认12张'),allow=True)
         assert dlg.id!=batch and len(enqueued)==1,dlg.note.text()
+        assert refreshes==[batch] and set(manager.live_uploads)=={'other-qa-batch'}
+        report['retired_display']={'batch':batch,'refreshes':len(refreshes),'other_kept':True}
         new = store.get(dlg.id)
         after = store.get(batch)
         wanted = [k for n,k in enumerate(keys[:36]) if states[n]=='可更新']
