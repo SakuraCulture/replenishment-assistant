@@ -60,11 +60,18 @@ class QueueWorker(QThread):
                 self.outcome = runner.run(self.job['id'])
         except Exception as exc:
             resume = isinstance(exc,Cancelled) and not m.explicit_stop and (m.gate.yielding or
-                     m.close_requested and self.job.get('daily_preview') and self.job['kind']=='prepare')
+                     m.close_requested and (self.job['kind']=='receipt' or
+                     self.job.get('daily_preview') and self.job['kind']=='prepare'))
             state = 'YIELDED' if resume else 'PAUSED'
             try:
-                self.outcome = m.store.update(self.job['id'], execution_token=getattr(runner,'execution_token',None), state=state,
-                               stop_requested=bool(m.explicit_stop),message=str(exc))
+                reconnect=(self.job['kind']=='receipt' and not m.explicit_stop and
+                           getattr(exc,'code',None) in ('DISPATCH_UNKNOWN','RESPONSE_UNKNOWN') and
+                           self.job.get('lost_receipts',0)<2)
+                follow=({'lost_receipts':self.job.get('lost_receipts',0)+1,'next_poll_at':m.store.clock()+3}
+                        if reconnect else {})
+                self.outcome = m.store.update(self.job['id'], execution_token=getattr(runner,'execution_token',None),
+                               state='YIELDED' if reconnect else state,stop_requested=bool(m.explicit_stop),
+                               message='上次回执未收到，先查原采购及已登记结果' if reconnect else str(exc),**follow)
             except Exception as failed:
                 self.progress.emit('队列状态保存失败，请保留原记录：' + str(failed))
         finally:
@@ -95,6 +102,7 @@ class Manager(QObject):
         self.stopping = self.explicit_stop = self.close_requested = False
         self.message = '翱象队列空闲'
         self.check_handoffs = True
+        self.check_receipt_backlog = True
         self.resume_previews.connect(self.resume_payments)
         self.owner = None
         self.maintenance_depth=0
@@ -216,6 +224,14 @@ class Manager(QObject):
                     if not database_busy(exc):
                         self.check_handoffs = False
                         logging.exception('已付款接续待核，采购和实收原队列继续运行')
+            if getattr(self,'check_receipt_backlog',False):
+                try:
+                    self.store.recover_receipt_backlog(timeout=0)
+                    self.check_receipt_backlog=False
+                except Exception as exc:
+                    if not database_busy(exc):
+                        self.check_receipt_backlog=False
+                        logging.exception('历史采购核对暂未排入，保留原单和原队列')
             self.store.enqueue_due(timeout=0)
             return self.store.next_queued(timeout=0), None
         except Exception as exc:
@@ -352,12 +368,16 @@ class Manager(QObject):
         self.explicit_stop = True
         if self.token:
             self.token.set()
+            if self.worker and self.worker.job['kind']=='receipt':
+                try:self.store.request_receipt_stop(self.worker.job['id'])
+                except Exception:logging.exception('停止请求将由当前收货任务在安全退出时确认')
             self.status('已请求停止剩余动作，等待当前动作安全结束；已建单不会撤销')
 
     def prepare_close(self):
         self.stopping = True
         self.close_requested = True
-        if self.token and self.worker and self.worker.job.get('daily_preview') and self.worker.job['kind']=='prepare':
+        if self.token and self.worker and (self.worker.job['kind']=='receipt' or
+                                         self.worker.job.get('daily_preview') and self.worker.job['kind']=='prepare'):
             self.token.set()
         else:
             self.stop()
@@ -932,6 +952,14 @@ class QueueDialog(QDialog):
                                                    or import_failure(i.get('purchase_observation'))):
                     state_text=upload_phase(job,i)
                 note = business_note(item_message(i,job['kind'],auto_retry=auto_retry))
+                if job['kind']=='receipt':
+                    from receipt_continuity import PLATFORM,describe
+                    if i.get('error'):note=describe(i['error'])
+                    if i['state']=='PENDING' and (pending:=i.get('receipt_retry')):
+                        state_text='等待平台原任务' if pending['code'] in PLATFORM else '自动恢复中'
+                        note=f"下次检查 {datetime.fromtimestamp(pending['at']):%H:%M:%S} · "+note
+                    elif i['state']=='OBSERVED':
+                        note='已按原采购核对，等待后续收货'
                 if auto_retry:
                     note = f"第 {retry['attempt']} 次重查 · {datetime.fromtimestamp(retry['at']):%H:%M:%S} 起 · "+note
                 elif is_queued and job['kind']=='upload':
@@ -1407,15 +1435,27 @@ class ReceiptSelection(ComponentDialog):
                     offset+=len(page['items'])
                     if offset>=page['total'] or not page['items']:break
             if self.heads is not None:
-                # Selection order follows the source lifecycle list, never completion time.
-                items=[r for h in self.heads for r in items if all(r['basis'][k]==h[k] for k in ('number','store','warehouse'))]
+                keys={tuple(h.get(k) for k in ('number','store','warehouse')) for h in self.heads}
+                items=[r for r in items if tuple(r['basis'].get(k) for k in ('number','store','warehouse')) in keys]
             from aoxiang_receipt_scope import assess,latest
             eligibility=assess(self.host.work_repository.path,[{'key':r['id'],'basis':r['basis']} for r in items])
+            if self.heads is not None:
+                # Older component bases lack an oid. assess recovers it only from
+                # the hashed host plan. Never substitute a new order of the same name.
+                def belongs(r,h):
+                    basis=r['basis']
+                    verified=eligibility[r['id']].get('head') or {}
+                    return (all(basis.get(k,verified.get(k))==h[k]
+                                for k in ('number','store','warehouse','oid','revision') if k in h)
+                            and (not h.get('digest') or
+                                 h['digest']==(basis.get('signedDigest') or basis.get('digest') or verified.get('digest'))))
+                items=[r for h in self.heads for r in items if belongs(r,h)]
             output=[]
             for r in items:
                 value=latest(r,states.get(r['id']));local=eligibility[r['id']]
                 reason=local['reason'] or ('平台已作废，常规同步已停止' if value['platform_status']=='已作废' else '平台已完成，正式实收在原订单核对' if value['receipt_terminal'] else '')
-                value.update(eligible=local['eligible'] and not value['receipt_terminal'],ineligible_reason=reason)
+                if value['final_only'] and not local['reason']:reason='只恢复原最终实收，不启用周期查询'
+                value.update(eligible=local['eligible'] and (not value['receipt_terminal'] or value['final_only']),ineligible_reason=reason)
                 if history or value['eligible']:output.append(value)
             return output
         self.run(operation,self.loaded)
@@ -1460,12 +1500,15 @@ class ReceiptSelection(ComponentDialog):
                 enqueue_receipts(self.host, self.selected())
                 self.close()
                 return
-            self.created_job=self.host.aoxiang_workflows.store.receipt(self.selected());self.close()
+            self.created_job=self.host.aoxiang_workflows.store.continue_receipts(self.selected());self.close()
         except Exception as exc:QMessageBox.warning(self,'未加入队列',str(exc))
 
     def configure(self,enabled):
         records=self.selected()
         if not records:QMessageBox.information(self,'先选择范围','请先勾选采购单。');return
+        if enabled and any(r.get('final_only') for r in records):
+            self.status.setText('已完成采购仅能点「立即同步勾选采购单」恢复最终实收，不能再开启周期同步。')
+            return
         if enabled and QMessageBox.question(self,'启用周期同步',f'启用勾选的 {len(records)} 单，每 {self.minutes.value()} 分钟查询一次，仅在应用运行时执行。\n完整终态验收后自动保存正式实收；已有人工收货或依据变化时停止待核。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
         try:
             self.host.aoxiang_workflows.ensure_owner()
@@ -1492,7 +1535,7 @@ def enqueue_receipts(host, records):
 
     def enqueue(progress, cancel):
         checkpoint(cancel)
-        return manager.store.receipt(records)
+        return manager.store.continue_receipts(records)
 
     def registered(job):
         ready['id'] = job['id']
@@ -1509,7 +1552,7 @@ def enqueue_receipts(host, records):
     return host.production_tasks.submit(enqueue, (), '登记实收同步',
                                         scope=f'{len(records)} 张采购单', route=show, success=registered,
                                         key=('register-receipts', tuple(sorted(r['id'] for r in records))),
-                                        outcome=lambda _:('COMPLETE','已交给原翱象队列，可收起当前窗口'))
+                                        outcome=lambda j:('COMPLETE',f"已交给原翱象队列，共 {len(j.get('matched_batches') or [j])} 批。已在核对的单据沿原任务继续，可以收起窗口。"))
 
 
 def prepare_selected(parent, host, heads, *, saved=False, guided=False):

@@ -17,11 +17,12 @@ export async function readReceiptSource(file,sourceId,scope,expectedRows,sha256)
 
 // Native snapshots keep blank values as blank; only a complete, unambiguous snapshot
 // is eligible for the host's existing formal receipt service.
-export function receiptObservation(p,binding,runId,sources){
+export function receiptObservation(p,binding,runId,sources,boundRows=[]){
   if(sources.map(s=>s.source).join(',')!=='D16,D17')fail('RECEIPT_FILES','收货观察必须同时保存主单与子单');
   const main=sources[0].rows[0],rows=sources[1].rows,issues=[];
   const add=(code,message,sku=null)=>issues.push({code,message,sku});
   const expected=new Map(p.rows.map(r=>[r.sku,r])),seen=new Set();
+  const units=new Map((boundRows||[]).map(r=>[r.sku,r.unit?.trim()]));
   const voided=main.status==='已作废';
   const terminal=voided||main.status==='已完成'||rows.some(r=>r.status==='已完成');
   const number=(v,field,sku)=>{try{return decimal(v);}catch{add('RECEIPT_NUMBER_UNKNOWN',field+'为空或无效',sku);return null;}};
@@ -36,6 +37,8 @@ export function receiptObservation(p,binding,runId,sources){
     if(number(r.quantity,'采购数量',r.sku)!==decimal(old.quantity)||number(r.amount,'采购金额',r.sku)!==decimal(old.amount))add('RECEIPT_PURCHASE_CHANGED','平台商品采购数量或金额改变',r.sku);
     if(!voided){
       if(!r.unit?.trim())add('RECEIPT_UNIT_UNKNOWN','基础单位为空',r.sku);
+      else if(units.get(r.sku)&&units.get(r.sku)!==r.unit.trim())
+        add('RECEIPT_UNIT_CHANGED','入库单位与已核实的采购单位不一致，不能推测换算',r.sku);
       number(r.receivedQuantity,'实际入库数量',r.sku);number(r.receivedAmount,'单品入库金额',r.sku);
     }
   }

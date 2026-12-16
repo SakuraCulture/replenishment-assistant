@@ -53,8 +53,11 @@ def warning(row, reason, *, stale=False):
 
 
 def sync_failure(row,error):
+    from receipt_continuity import reason,describe
     from aoxiang_purchase_messages import business_note
-    why=business_note(error.get('message') if isinstance(error,dict) else str(error),
+    if isinstance(error,dict):
+        row.update(sync_code=error.get('code',''),sync_filter=reason(error))
+    why=business_note(describe(error) if isinstance(error,dict) else str(error),
                       '平台连接中断，请按原单继续同步')
     return warning(row,'最近同步失败 · '+why+(' · 数据可能滞后' if row.get('observed_at') else ''),stale=True)
 
@@ -366,6 +369,8 @@ def fields(p,stamp):
         return label
     # Put a failed sync first so that even a narrowed column shows the warning.
     prefix=('可能滞后 · ' if p.get('observed_at') else '同步失败 · ') if p['stale'] else ''
+    if p.get('sync_action'):
+        prefix=p['sync_action']+' · '
     note=' · 待核' if not prefix and p['review'] and '待核' not in p['status'] else ''
     missing='尚未同步' if not p['observed_at'] and not p['review'] else '待核'
     pct=number(p.get('percent'))

@@ -224,7 +224,13 @@ def latest(record, receipt=None):
     """Latest verified observation wins; failed queries never replace evidence."""
     receipt=receipt or {};summary=receipt.get('summary') or {}
     status=summary.get('status') or (record.get('binding') or {}).get('status') or '尚未查询'
+    # A completed D16 latches the stop on periodic monitoring. The in-flight
+    # D17 or a verified, not yet posted manifest still belongs to the original PO.
+    final_only=(receipt.get('terminal') and status!='已作废' and receipt.get('terminalKind')!='VOIDED'
+                and (receipt.get('state')=='READY' or
+                     (receipt.get('activeRunId') and receipt.get('state') in ('RUNNING','NEEDS_REVIEW','PAUSED'))))
     return {**record,'receipt_terminal':bool(receipt.get('terminal')) or status in ('已完成','已作废'),
+            'receipt_sequence':receipt.get('sequence'),'final_only':bool(final_only),
             'receipt_state':receipt.get('state','未查询'),'platform_status':status,
             'observed_at':summary.get('observedAt') or (record.get('binding') or {}).get('verifiedAt'),
             'receipt_summary':summary}
@@ -257,7 +263,26 @@ def saved_observations(folder,ids):
     return out
 
 
-def restorable_payment_receipts(folder, schedules):
+def historic_read_failures(folder):
+    """Manual reads on older clients may only have the component ledger."""
+    path=Path(folder)/'component-state/state.sqlite'
+    if not path.is_file():return []
+    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.2)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='purchase_receipts'").fetchone():
+            return []
+        rows=db.execute("""SELECT id,payload FROM purchase_receipts
+                        WHERE json_extract(payload,'$.state') IN ('NEEDS_REVIEW','PAUSED') ORDER BY rowid""")
+        missing=[]
+        for key,data in rows:
+            r=json.loads(data)
+            if r['state']=='PAUSED' and (r.get('error') or {}).get('code')!='PROCESS_INTERRUPTED':continue
+            if not r.get('basis') or not (r.get('scope') or {}).get('orderId'):continue
+            missing.append(dict(id=key,basis=r['basis'],order_id=r['scope']['orderId'],last_error=r.get('error'),
+                                last_state=r['state'],component_only=True))
+        return missing
+
+
+def restorable_payment_receipts(folder, schedules, *, check_retired=True):
     """Confirm old source-retirement projections against the same native PO."""
     path = Path(folder)/'component-state/state.sqlite'
     if not schedules or not path.is_file():
@@ -272,7 +297,7 @@ def restorable_payment_receipts(folder, schedules):
             last_error = schedule.get('last_error') or {}
             retired = (schedule.get('retired_reason') == PAYMENT_CHANGED if schedule.get('retired') else
                        (last_error.get('code'),last_error.get('message')) == ('RECEIPT_SOURCE_RETIRED',PAYMENT_CHANGED))
-            if (not retired or schedule.get('last_state') in ('SYNCED','VOIDED','VOIDED_REVIEW')
+            if ((check_retired and not retired) or schedule.get('last_state') in ('SYNCED','VOIDED','VOIDED_REVIEW')
                     or (schedule.get('summary') or {}).get('status') == '已作废'):
                 continue
             row = db.execute('''SELECT p.payload,r.payload FROM purchase_creates p
@@ -291,6 +316,10 @@ def restorable_payment_receipts(folder, schedules):
                     or receipt.get('state') in ('SYNCED','VOIDED','VOIDED_REVIEW')
                     or receipt.get('terminalKind') == 'VOIDED' or (receipt.get('summary') or {}).get('status') == '已作废'
                     or receipt.get('hostReceipt') or receipt.get('hostConflict')):
+                continue
+            if not check_retired and (original.get('binding',{}).get('status')=='已作废'
+                    or original.get('additionalTaskIds') or (receipt.get('state')=='PAUSED' and
+                       (receipt.get('error') or {}).get('code')!='PROCESS_INTERRUPTED')):
                 continue
             observed[schedule['id']] = receipt
     return observed

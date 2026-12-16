@@ -132,4 +132,3 @@ class BatchStabilityTests(unittest.TestCase):
         self.d.verify_row('upload-test','id-18')
         self.d.verify_row('upload-test','id-18')
         self.assertEqual(self.m.lookups,[('upload-test',['id-18'])])
-

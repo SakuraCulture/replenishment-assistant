@@ -204,7 +204,14 @@ def next_label(row):
 def owner(row):
     """A single current actor per warehouse order. Milestones are not actors."""
     t=row.get('platform_tracking') or {}
-    if attention(row) or row.get('execution_conflict') or t.get('receipt_needs_review'):
+    if attention(row) or row.get('execution_conflict'):
+        return 'human'
+    if row.get('next')=='receipt' and t.get('linked_purchase') and t.get('receipt_owner') in ('system','external'):
+        return t['receipt_owner']
+    if t.get('receipt_needs_review'):
+        return 'human'
+    p=row.get('receipt_progress') or {}
+    if t.get('linked_purchase') and (p.get('short') or p.get('extra') or p.get('quantity_conflict') or p.get('amount_conflict')):
         return 'human'
     if row.get('next') is None:
         return 'complete'

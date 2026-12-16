@@ -239,6 +239,8 @@ class ReceiptBatchTests(unittest.TestCase):
                     if action=='configuration':return f.f.config
                     state={'id':id,'scope':{'orderId':'PO1'},'basis':basis,'terminal':True,'state':'READY','manifest':m}
                     if action=='receipt.status':return state
+                    if action=='receipt.check_reader':
+                        return {'id':id,'reader':p['intent']['identity'],'orderId':'PO1','sha256':m['sha256']}
                     if action=='receipt.synced':
                         if self.lose:self.lose=False;raise ComponentError('RESPONSE_UNKNOWN','ack lost')
                         return {**state,'state':'SYNCED','hostReceipt':kw['receipt']}
@@ -251,6 +253,8 @@ class ReceiptBatchTests(unittest.TestCase):
             self.assertEqual(f.f.f.view()['documents']['receipt']['version'],1)
             self.assertFalse(s.schedule(id)['enabled']);self.assertFalse(s.schedule(id)['final_pending'])
             for stage in ('payment','return'):self.assertEqual(f.f.f.view()['documents'][stage],old[stage])
+            self.assertEqual(calls.count('receipt.check_reader'),1)
+            self.assertEqual(calls.count('receipt.synced'),2)
             self.assertNotIn('receipt.start',calls);self.assertNotIn('purchase.start',calls)
         finally:f.tearDown()
 

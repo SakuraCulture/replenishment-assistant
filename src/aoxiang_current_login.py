@@ -4,7 +4,7 @@ import time
 from aoxiang_client import ComponentError
 from runtime_support import Cancelled, checkpoint
 
-def current_configuration(client,progress=lambda _:None,cancel=None):
+def current_configuration(client,progress=lambda _:None,cancel=None,*,original_read=False):
     checkpoint(cancel)
     config=client.request('configuration')
     # Older embedded transports and metadata-only fixtures do not advertise this
@@ -30,7 +30,7 @@ def current_configuration(client,progress=lambda _:None,cancel=None):
             message+='\n处理入口 · 定时工作台 → 连接检查 / 修复'
         raise ComponentError(code,message,detail)
     config=client.request('configuration')
-    if config.get('needs_store_verification'):
+    if config.get('needs_store_verification') and not (original_read and config.get('history_reader_verified')):
         raise ComponentError('TARGET_UNVERIFIED','当前Edge登录已接通：'+str(config.get('display_name') or '当前商家')+'。请在“翱象连接与门店配置”核验该商家的门店；无需填写平台账号ID。')
     return config
 

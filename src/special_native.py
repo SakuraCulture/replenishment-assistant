@@ -131,7 +131,7 @@ def sync_group(path,package,manifest,configuration,suppliers):
     group=frozen['opening_group']['id']
     rows=[dict(sku=r['sku'],unit=r['unit'],quantity=r['receivedQuantity'],amount=r['receivedAmount']) for r in o['rows']]
     with sp.connection(path,True) as db:
-        validate_original_context(db,frozen,configuration,suppliers)
+        validate_original_context(db,frozen,configuration,suppliers,historical=True)
         for f in [*o['files'],manifest]:
             import hashlib
             raw=Path(f['file']).read_bytes()

@@ -91,11 +91,26 @@ def freeze_payment(path, head, configuration, suppliers, *, expected_payment=Non
     return plan
 
 
-def validate_original_context(db, plan, configuration, suppliers, *, cancel=None):
+def validate_original_context(db, plan, configuration, suppliers, *, cancel=None, historical=False):
     checkpoint(cancel)
     if fingerprint(plan) != plan['fingerprint']:
         raise ValueError('采购预览内容变化，请重新生成')
-    if (not configuration.get('enabled') or configuration['account_binding'] != plan['account_binding']
+    if historical:
+        # The immutable plan identifies the order. The current login is only
+        # the reader. Its global catalogue and today's supplier are not facts
+        # about an order that was already placed.
+        current = configuration.get('account_binding') or {}
+        original = plan.get('account_binding') or {}
+        store = plan['head']['store']
+        if not (configuration.get('enabled') or configuration.get('history_reader_verified')) or not current.get('account_id'):
+            raise ValueError('请切换到有原采购单查询权限的翱象账号，保留原任务')
+        if not original.get('merchant_code') or current.get('merchant_code') != original['merchant_code']:
+            raise ValueError('当前翱象业务主体与原采购单不同，请切换到原商家有权限的账号')
+        if (not store or (plan.get('platform_store') or {}).get('buyerWarehouseCode') != store
+                or not plan.get('supplier_code') or
+                sum(t.get('buyerWarehouseCode') == store for t in configuration.get('targets', ())) > 1):
+            raise ValueError('原采购门店编码或供应商依据缺失、冲突，请核对原单')
+    elif (not configuration.get('enabled') or configuration['account_binding'] != plan['account_binding']
             or configuration['store_mapping_version'] != plan['store_mapping_version']
             or suppliers.get(plan['head']['warehouse']) != plan['supplier_code']):
         raise ValueError('翱象身份、门店绑定或供应商配置已变化，请重新核对')
@@ -105,7 +120,7 @@ def validate_original_context(db, plan, configuration, suppliers, *, cancel=None
 def validate_basis(path, plan, configuration, suppliers, *, cancel=None, _db=None, for_binding=False):
     with (closing(purchases.connect(path)) if _db is None else nullcontext(_db)) as db:
         if _db is None:db.execute('BEGIN')
-        validate_original_context(db, plan, configuration, suppliers, cancel=cancel)
+        validate_original_context(db, plan, configuration, suppliers, cancel=cancel, historical=for_binding)
         if not for_binding:
             from store_consumables import require_document
             require_document(db, plan['head'], (row['sku'] for row in plan['rows']))

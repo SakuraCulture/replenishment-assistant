@@ -421,7 +421,9 @@ class ReceiptDialog(ComponentDialog):
                     raise ValueError('原采购付款依据未找到；保留终态及原件，不能猜测写入实收')
                 package = json.loads(context.read_text(encoding='utf-8'))
                 config = self.client.request('configuration')
-                receipt = synchronize(self.host.work_repository.path, package, manifest, config, Directory(self.folder).suppliers(),
+                from aoxiang_receipts import require_saved_reader
+                require_saved_reader(self.client,record,config)
+                receipt = synchronize(self.host.work_repository.path, package, manifest, config, Directory(self.folder).suppliers(), record=record,
                                       approval=approval, cancel=self.local_cancel, progress=progress)
             from runtime_support import checkpoint
             checkpoint(self.local_cancel)

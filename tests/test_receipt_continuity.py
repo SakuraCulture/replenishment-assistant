@@ -1,0 +1,115 @@
+"""History readers do not replace purchasing authority, or erase a genuine discrepancy."""
+import copy
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
+import receipt_continuity as rc
+import receipt_progress as rp
+from aoxiang_workflows import Workflows
+from aoxiang_receipts import require_saved_reader
+from aoxiang_receipt_scope import latest
+from fulfillment_data import display_group
+from test_aoxiang_workflows import record
+
+
+class ReceiptContinuity(unittest.TestCase):
+    def setUp(self):
+        self.root=tempfile.TemporaryDirectory()
+        self.addCleanup(self.root.cleanup)
+        self.store=Workflows(Path(self.root.name),clock=lambda:1000)
+
+    def test_selected_repeat_reuses_the_original_job_and_does_not_hide_another_store(self):
+        a=self.store.continue_receipts([record(1)])
+        b=self.store.continue_receipts([record(1)])
+        self.assertEqual(a['id'],b['id'])
+        c=self.store.continue_receipts([record(1),record(2)])
+        self.assertEqual(set(c['matched_batches']),{a['id'],c['id']})
+        self.assertEqual([i['purchase_id'] for i in c['items']],['p2'])
+        self.assertEqual(len(self.store.list()),2)
+        with self.assertRaises(ValueError):
+            self.store.continue_receipts([{**record(1),'binding':{'orderId':'DIFFERENT'}}])
+        with self.assertRaises(ValueError):self.store.continue_receipts([record(2),record(2)])
+
+    def test_crash_yields_but_a_human_stop_is_not_undone_by_restart(self):
+        job=self.store.receipt([record(1),record(2)])
+        self.store.claim(job['id'])
+        self.store.update(job['id'],position=0,changes={'state':'RUNNING','receipt_since':10})
+        self.store.recover()
+        recovered=self.store.get(job['id'])
+        self.assertEqual((recovered['state'],recovered['items'][0]['state']),('YIELDED','PENDING'))
+        self.assertEqual(recovered['items'][0]['receipt_since'],10)
+        self.store.claim(job['id'])
+        self.store.request_receipt_stop(job['id'])
+        self.store.recover()
+        self.assertEqual(self.store.get(job['id'])['state'],'PAUSED')
+        self.assertIsNone(self.store.next_queued())
+        resumed=self.store.continue_receipts([record(2)])
+        self.assertEqual(resumed['id'],job['id'])
+        self.assertEqual(resumed['dispatch_keys'],['p2'])
+        self.assertFalse(resumed['stop_requested'])
+
+    def test_a_terminal_main_order_allows_its_pending_detail_but_not_new_periodic_queries(self):
+        r=latest(record(1),{'state':'NEEDS_REVIEW','terminal':True,'activeRunId':'R1','sequence':12})
+        self.assertTrue(r['final_only'])
+        with self.assertRaises(ValueError):self.store.configure_schedules([r],30,True)
+        self.assertEqual(self.store.continue_receipts([r])['items'][0]['receipt_since'],12)
+        for state in ('VOIDED','VOIDED_REVIEW','SYNCED'):
+            closed=latest(record(2),{'state':state,'terminal':True,'sequence':14})
+            with self.assertRaises(ValueError):self.store.continue_receipts([closed])
+
+    def test_retry_budget_and_platform_ticket_safety(self):
+        item={}
+        for secs in (3,12):
+            item['receipt_retry']=rc.retry(item,{'code':'IDENTITY_RESPONSE_TIMEOUT'},100)
+            self.assertEqual(item['receipt_retry']['at'],100+secs)
+        self.assertIsNone(rc.retry(item,{'code':'IDENTITY_RESPONSE_TIMEOUT'},100))
+        for code in ['ACCESS_DENIED','PURCHASE_SUPPLIER_CHANGED','PURCHASE_MERCHANT_CHANGED','SUBMISSION_UNKNOWN','RECEIPT_UNIT_CHANGED']:
+            self.assertIsNone(rc.retry({},dict(code=code),1))
+        for seconds in (3,8,20,45,90,180,300,300):
+            r=rc.retry(item,dict(code='TASK_PENDING',details={'taskId':'T','runId':'R','sourceId':'D16'}),123)
+            self.assertEqual((r['task'],r['run'],r['source'],r['at']),('T','R','D16',123+seconds))
+            item['receipt_retry']=r
+
+    def test_one_stage_per_original_po_problem(self):
+        base={'next':'receipt','health':{'payment':True},'present':{'payment':True},'status':'待收货',
+              'platform_tracking':{'linked_purchase':'PO1','receipt_needs_review':True}}
+        for code,key in [('PURCHASE_CONFIGURATION_CHANGED','po_config'),('TASK_PENDING','po_platform'),
+                         ('IDENTITY_RESPONSE_TIMEOUT','po_sync'),('ACCESS_DENIED','po_access'),
+                         ('PURCHASE_HISTORY_SCOPE','po_scope'),('RECEIPT_NUMBER_UNKNOWN','po_diff')]:
+            row=copy.deepcopy(base)
+            p=row['receipt_progress']=rp.sync_failure({'po':'PO1','reason':'','review':False},{'code':code})
+            self.assertTrue(display_group(row,None,'attention'))
+            self.assertFalse(display_group(row,'payment','attention'))
+            self.assertTrue(display_group(row,'receipt','attention'))
+            self.assertTrue(display_group(row,'receipt',key),code)
+            self.assertNotIn('重新核对采购预览',rc.guidance(row,p))
+        for msg in ('翱象身份、门店绑定或供应商配置已变化，请重新核对','翱象账号或门店配置变化，请重新核对采购预览'):
+            err={'code':'BUSINESS_REVIEW','message':msg}
+            self.assertEqual(rc.reason(err),'po_config')
+            self.assertNotIn('采购预览',rc.describe(err))
+        for code,owner in [('TASK_PENDING','external'),('IDENTITY_RESPONSE_TIMEOUT','system')]:
+            status=rc.mark_activity({},dict(state='PENDING',receipt_retry={'at':500,'code':code}),'QUEUED')
+            self.assertEqual(status['sync_owner'],owner)
+            row['platform_tracking']['receipt_owner']=owner
+            self.assertTrue(display_group(row,'receipt',owner))
+            self.assertFalse(display_group(row,'receipt','human'))
+
+    def test_saved_manifest_recheck_uses_the_active_account_but_not_a_new_po(self):
+        class Client:
+            order='PO1'
+            def request(self,action,**data):
+                if action!='receipt.check_reader':raise AssertionError(action)
+                return {'id':'P','orderId':self.order,'reader':{'accountId':'B','merchantCode':'M'},'sha256':'stable'}
+        c=Client()
+        config={'receipt_reader_check':True,'account_binding':{'account_id':'B','merchant_code':'M'}}
+        rec={'id':'P','scope':{'orderId':'PO1'},'manifest':{'sha256':'stable'}}
+        require_saved_reader(c,rec,config)
+        c.order='foreign'
+        with self.assertRaises(ValueError):require_saved_reader(c,rec,config)
+
+
+if __name__=='__main__':unittest.main()

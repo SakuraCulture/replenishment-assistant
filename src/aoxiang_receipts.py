@@ -213,7 +213,7 @@ def prepare(path, package, manifest, configuration, suppliers, *, approval=None,
         original = {'version': frozen['payment']['version'], 'digest': frozen['payment']['digest']}
         change = amount_review(db, head, original)
         if change:
-            validate_original_context(db, frozen, configuration, suppliers, cancel=cancel)
+            validate_original_context(db, frozen, configuration, suppliers, cancel=cancel, historical=True)
         else:
             validate_basis(path, frozen, configuration, suppliers, cancel=cancel, _db=db, for_binding=True)
         old = lifecycle.current(db, head, 'receipt')
@@ -234,10 +234,36 @@ def prepare(path, package, manifest, configuration, suppliers, *, approval=None,
     return {'plans': [plan], 'files': files}
 
 
-def synchronize(path, package, manifest, configuration, suppliers, *, approval=None, cancel=None, progress=lambda _: None):
+def synchronize(path, package, manifest, configuration, suppliers, *, record=None, approval=None, cancel=None, progress=lambda _: None):
+    if record is not None:
+        verify_manifest_link(package,record,manifest)
     if package.get('intent',{}).get('openingGroup'):
         from special_native import sync_group
         return sync_group(path,package,manifest,configuration,suppliers)
     plan = prepare(path, package, manifest, configuration, suppliers, approval=approval, cancel=cancel, progress=progress)
     # Original service checks version, dependencies, files and cancellation under the write lock.
     return lifecycle.commit(path, plan, progress, cancel)[0]
+
+
+def require_saved_reader(client,record,config):
+    if not config.get('receipt_reader_check'):return
+    actor=config.get('account_binding') or {}
+    expected={'accountId':actor.get('account_id'),'merchantCode':actor.get('merchant_code')}
+    check=client.request('receipt.check_reader',purchase_id=record['id'],timeout=90)
+    if (check.get('reader')!=expected or check.get('id')!=record['id'] or
+            check.get('orderId')!=record['scope']['orderId'] or check.get('sha256')!=record['manifest']['sha256']):
+        raise ValueError('读取账号、采购单或最终收货原件已变化，未登记实收')
+
+
+def verify_manifest_link(package, record, manifest):
+    """Bind the locally posted observation to the confirmed PO, including after restart."""
+    o=checked_json(manifest['file'],manifest['sha256'])
+    scope=record.get('scope') or {}
+    if (record.get('state')!='READY' or not o.get('orderId') or
+            o['orderId']!=scope.get('orderId') or record.get('id')!=package['id'] or
+            o.get('purchaseId')!=record.get('id') or o.get('basis')!=record.get('basis') or
+            (record.get('manifest') or {}).get('sha256')!=manifest['sha256'] or
+            scope.get('identity',o['identity'])!=o['identity'] or
+            scope.get('store',o['basis']['store'])!=o['basis']['store'] or
+            scope.get('supplier',o['supplierCode'])!=o['supplierCode']):
+        raise ValueError('最终实收原件与当前确认的原采购单、门店、供应商或签发修订不一致')

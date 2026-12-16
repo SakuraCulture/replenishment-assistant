@@ -31,6 +31,15 @@ export class PurchaseCreates{
     return new PurchaseCreates(state);
   }
   constructor(state){this.state=state;this.db=state.db;}
+  requireOriginalOwner(record,orderId){
+    // The legacy unique index includes accountId. An operator change must not
+    // let an already linked PO become a second local purchase in this merchant.
+    const other=this.db.prepare(`SELECT id FROM purchase_creates WHERE platform_order=? AND id<>?
+      AND json_extract(payload,'$.intent.identity.merchantCode')=?
+      AND json_extract(payload,'$.intent.identity.accountId') IS NOT ? LIMIT 1`)
+      .get(orderId,record.id,record.intent.identity.merchantCode,record.intent.identity.accountId);
+    if(other)fail('PURCHASE_HISTORY_SCOPE','同一商家的该采购单已有其他关联，保留原记录待核');
+  }
   get(id){const r=this.db.prepare('SELECT payload FROM purchase_creates WHERE id=?').get(id);if(!r){const gone=retiredRecord(this.db,id);if(gone)return gone;fail('PURCHASE_CREATE_NOT_FOUND','未找到采购创建记录');}return JSON.parse(r.payload);}
   list(){return this.db.prepare('SELECT payload FROM purchase_creates ORDER BY rowid').all().map(r=>JSON.parse(r.payload));}
   events(id){return this.db.prepare('SELECT payload FROM purchase_create_events WHERE id=? ORDER BY sequence').all(id).map(r=>JSON.parse(r.payload));}
@@ -137,6 +146,7 @@ export class PurchaseCreates{
       if(old.uploadAttempted&&changes.uploadAttempted===false)fail('PURCHASE_STATE_IMMUTABLE','已进入上传边界，不能清除提交事实');
       if(old.receipt&&changes.receipt?.taskId&&old.receipt.taskId!==changes.receipt.taskId)fail('PURCHASE_RECEIPT_CONFLICT','原导入任务号不能覆盖');
       const r={...old,...structuredClone(changes),state:next,sequence:sequence+1,updatedAt:now()};
+      if(changes.binding)this.requireOriginalOwner(r,changes.binding.orderId);
       this.db.prepare('UPDATE purchase_creates SET state=?,sequence=?,platform_order=?,payload=? WHERE id=?').run(r.state,r.sequence,r.binding?.orderId||null,JSON.stringify(r),id);this.event(r,kind);return r;
     });
   }
@@ -208,6 +218,7 @@ export class PurchaseCreates{
       const r=this.get(id);
       if(r.sequence!==sequence||r.bindingProposal?.id!==proposalId||r.bindingProposal.state!=='READY'||r.bindingProposal.manifest.sha256!==proofHash)fail('BINDING_PREVIEW_STALE','关联核对期间记录已更新，请重新预览');
       const binding={...checkedBinding(r,proof),proposalId,proofSha256:proofHash};
+      this.requireOriginalOwner(r,binding.orderId);
       const next={...r,state:'BOUND',binding,evidence:{manual:true,manifest:r.bindingProposal.manifest},error:null,sequence:r.sequence+1,updatedAt:now(),bindingProposal:{...r.bindingProposal,state:'CONFIRMED'}};
       this.db.prepare('UPDATE purchase_creates SET state=?,sequence=?,platform_order=?,payload=? WHERE id=?').run(next.state,next.sequence,binding.orderId,JSON.stringify(next),id);
       this.event(next,'OPERATOR_CONFIRMED_NATIVE_BINDING');return next;

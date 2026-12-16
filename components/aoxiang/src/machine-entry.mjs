@@ -41,7 +41,11 @@ async function main(){
   template=new MachineTemplate({root,state,browsers});
   const purchases=await PurchaseCreates.open(state);purchases.recover();
   const retirement=new OrderRetirement(state);
-  const purchaseService=new PurchaseCreateService({root,state,ledger:purchases,browsers,progress:stage=>{
+  // A fresh machine login proves a reader, never a new store mapping or write authorisation.
+  const verifiedReader=config=>setup.job?.state==='VERIFIED'&&!setup.job.cleanup_pending&&
+    setup.job.identity?.account_id===config.tenantBinding.accountId&&
+    setup.job.identity?.merchant_code===config.tenantBinding.merchantCode;
+  const purchaseService=new PurchaseCreateService({root,state,ledger:purchases,browsers,verifiedReader,progress:stage=>{
     const active=[bindingCheck,receiptSync,purchase].find(controller=>controller?.busy);active?.progress(stage);
   }});
   purchase=new MachinePurchaseCreate({ledger:purchases,adapter:purchaseService,preflight:p=>purchaseService.preflight(p),onFatal:error=>{void fatal(error);}});
@@ -82,7 +86,7 @@ async function main(){
       const independent=request.action==='reserve'?independentCollection(request.command):
         !!collectionControl&&independentCollection(collectionControl.request);
       if((configurationActions.includes(request.action)||(!independent&&['reserve','resume'].includes(request.action))||
-          ['purchase.start','purchase.submit','purchase.verify','purchase.rebuild','purchase.cancel','purchase.handoff','receipt.start','binding.start','binding.confirm'].includes(request.action))&&
+          ['purchase.start','purchase.submit','purchase.verify','purchase.rebuild','purchase.cancel','purchase.handoff','receipt.start','receipt.check_reader','binding.start','binding.confirm'].includes(request.action))&&
           (purchase.busy||receiptSync.busy||bindingCheck.busy))fail('PURCHASE_CREATE_BUSY','当前采购、关联核对或收货动作正在运行或安全停止，请等待后再执行其他作业');
       if(configurationActions.includes(request.action)&&(runtime.active||commands.list().some(r=>r.state==='QUEUED')))fail('COMPONENT_BUSY','先暂停或完成当前取数任务，再修改连接与目录');
       if(configurationActions.includes(request.action)&&template.busy)fail('TEMPLATE_BUSY','先完成或停止当前采购模板获取');
@@ -145,9 +149,10 @@ async function main(){
         case 'purchase.pause':result=purchase.pause(request.purchase_id);break;
         case 'purchase.cancel':result=purchase.cancelBeforeUpload(request.purchase_id);break;
         case 'purchase.list':{const all=purchases.list();result={total:all.length,items:all.slice(request.offset||0,(request.offset||0)+(request.limit||50)).map(purchasePublic)};break;}
+        case 'receipt.check_reader':
         case 'receipt.start':{
           if(runtime.closing||runtime.active||commands.list().some(r=>r.state==='QUEUED')||setup.busy||template.busy)fail('COMPONENT_BUSY','先完成或停止当前取数、模板或连接任务');
-          result=receiptSync.start(request.purchase_id);break;
+          result=request.action==='receipt.check_reader'?await receiptService.checkReader(request.purchase_id):receiptSync.start(request.purchase_id);break;
         }
         case 'receipt.status':result=receiptSync.status(request.purchase_id);break;
         case 'receipt.host_void_conflict':result=receipts.hostVoidConflict(request.purchase_id,request.reason);break;
@@ -168,7 +173,7 @@ async function main(){
           if(!await exists(path.join(root,'config/portable.config.json'))){result={configured:false};break;}
           const config=await loadConfig(root);
           const {binding}=await readConfiguration(root);
-          result={configured:true,enabled:config.enabled,login_policy:'current_edge',purchase_pipeline:true,purchase_rebuild:true,needs_store_verification:!config.enabled,account_binding:{account_id:config.tenantBinding.accountId,merchant_code:config.tenantBinding.merchantCode},
+          result={configured:true,enabled:config.enabled,login_policy:'current_edge',receipt_reader_check:true,history_reader_verified:!!verifiedReader(config),purchase_pipeline:true,purchase_rebuild:true,needs_store_verification:!config.enabled,account_binding:{account_id:config.tenantBinding.accountId,merchant_code:config.tenantBinding.merchantCode},
             display_name:config.tenantBinding.displayName,store_mapping_version:mappingVersion(config),targets:config.enabled?config.targets:[],
             browser_binding:binding?{edge_executable:binding.edgeExecutable,edge_version:binding.edgeVersion,
               actual_profile_path:binding.actualProfilePath,profile_directory:binding.profileDirectory,output_root:binding.outputRoot}:null};break;

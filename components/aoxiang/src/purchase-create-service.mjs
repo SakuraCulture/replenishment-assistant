@@ -4,6 +4,7 @@ import {readJson,writeJson,fail,now,businessDate,sameIdentity,sha256} from './co
 import {loadConfig,validateConfig} from './config.mjs';
 import {assertHandoff} from './preflight.mjs';
 import {checkPurchaseConfiguration,checkPurchaseInput} from './purchase-create-artifacts.mjs';
+import {historyAccess,ownsRun} from './purchase-history.mjs';
 import {PurchaseCoordinator} from './purchase-coordinator.mjs';
 import {requireHostOrder,requireUnretired,captureOwnedFiles} from './order-retirement.mjs';
 import {purchaseContract,purchaseScopeHash} from './purchase-contract.mjs';
@@ -53,19 +54,28 @@ export async function nativeCreationEvidence(p,task,candidate,coordinator,run){
 }
 
 export class PurchaseCreateService{
-  constructor({root,state,ledger,browsers,progress=()=>{},coordinatorFactory=options=>new PurchaseCoordinator(options)}){Object.assign(this,{root,state,ledger,browsers,progress,coordinatorFactory});this.managesSubmissionBoundary=true;}
-  async context(p,signal){
+  constructor({root,state,ledger,browsers,verifiedReader=()=>false,progress=()=>{},coordinatorFactory=options=>new PurchaseCoordinator(options)}){Object.assign(this,{root,state,ledger,browsers,verifiedReader,progress,coordinatorFactory});this.managesSubmissionBoundary=true;}
+  async context(p,signal,{historical=false}={}){
     requireUnretired(this.state.db,p.id,p.basis.oid,p.basis.warehouse);requireHostOrder(p.basis.oid,p.basis.warehouse);
-    const config=await loadConfig(this.root);checkPurchaseConfiguration(p,config);await assertHandoff(this.root,config.tenantBinding);
+    const config=await loadConfig(this.root);
+    const access=historical?historyAccess(p,config,this.verifiedReader(config)):null;
+    if(!historical)checkPurchaseConfiguration(p,config);
+    await assertHandoff(this.root,config.tenantBinding);
     const binding=await validateConfig('machine.binding',await readJson(path.join(this.root,'config/machine.binding.json')));
     const browser=await this.browsers.acquire({state:this.state,config,binding,signal,onProgress:e=>this.progress(e.stage)});
     browser.adapter.onImportReceipt=r=>this.ledger.accepted(r);
     const download=browser.adapter.retirementDownloadBase||browser.adapter.downloadPurchase;
     browser.adapter.retirementDownloadBase=download;
     browser.adapter.downloadPurchase=async(...args)=>{const result=await download(...args);captureOwnedFiles(this.state,p.basis.oid,result,p.basis.warehouse);return result;};
-    return {config,binding,adapter:browser.adapter,signal,hostOrderId:p.basis.oid,hostPurchaseId:p.id,hostWarehouse:p.basis.warehouse};
+    return {config,binding,adapter:browser.adapter,signal,hostOrderId:p.basis.oid,hostPurchaseId:p.id,hostWarehouse:p.basis.warehouse,access};
   }
-  async preflight(p,{forBinding=false,manual=false}={}){requireUnretired(this.state.db,p.id,p.basis.oid,p.basis.warehouse);requireHostOrder(p.basis.oid,p.basis.warehouse);checkPurchaseConfiguration(p,await loadConfig(this.root));if(!forBinding)checkHostDispatch(p);return checkPurchaseInput(p,{requireRounded:!forBinding,latest:!manual});}
+  async preflight(p,{forBinding=false,manual=false}={}){
+    requireUnretired(this.state.db,p.id,p.basis.oid,p.basis.warehouse);requireHostOrder(p.basis.oid,p.basis.warehouse);
+    const config=await loadConfig(this.root);
+    if(forBinding)historyAccess(p,config,this.verifiedReader(config));
+    else{checkPurchaseConfiguration(p,config);checkHostDispatch(p);}
+    return checkPurchaseInput(p,{requireRounded:!forBinding,latest:!manual&&!forBinding});
+  }
   async prepare(p,{signal}){const {adapter}=await this.context(p,signal);return adapter.preparePurchaseCreate(p);}
   async upload(p,baseline,{signal,beforeRelease}){
     const {adapter}=await this.context(p,signal);checkHostDispatch(p);
@@ -110,7 +120,8 @@ export class PurchaseCreateService{
     return proof;
   }
   async observe(p,receipt,{signal,retryMainRunId=null,verifyOnly=false,originalUnits}){
-    const context=await this.context(p,signal),{adapter}=context;
+    const context=await this.context(p,signal,{historical:true}),{adapter,access}=context;
+    const identity=access?.actor||p.identity;
     let r=this.ledger.get(p.id);
     // Python owns the durable retry queue. One attempt per read, release
     // this browser to the next order rather than sleeping inside the worker.
@@ -120,7 +131,7 @@ export class PurchaseCreateService{
       finally{this.progress(stage+' · 用时 '+(Date.now()-start)+' 毫秒');}
     };
     this.progress('查询原导入任务 '+receipt.taskId);
-    const task=await read('查询原导入任务',()=>adapter.purchaseImportTask({taskId:receipt.taskId,identity:p.identity,reuseExistingPage:true}));
+    const task=await read('查询原导入任务',()=>adapter.purchaseImportTask({taskId:receipt.taskId,identity,reuseExistingPage:true}));
     let summary=importResult(task,receipt.taskId,p.rows.length);
     const saved=r.importResult;
     if(importSettled(saved)){
@@ -137,7 +148,7 @@ export class PurchaseCreateService{
     if(['failed','partial'].includes(summary.kind)&&!summary.failureFile&&task.failureFileAvailable&&adapter.purchaseImportFailureFile){
       let failureFile,failureFileError;
       try{
-        failureFile=await adapter.purchaseImportFailureFile({taskId:receipt.taskId,identity:p.identity,expectedCount:p.rows.length,
+        failureFile=await adapter.purchaseImportFailureFile({taskId:receipt.taskId,identity,expectedCount:p.rows.length,
           directory:path.join(this.state.root,'purchase-import-failures',sha256(p.id))});
         captureOwnedFiles(this.state,p.basis.oid,failureFile,p.basis.warehouse);
       }catch(error){failureFileError=errorInfo(error);}
@@ -149,7 +160,7 @@ export class PurchaseCreateService{
     const savedOrderId=r.binding?.orderId||r.verification?.orderId;
     if(r.verification?.taskId&&r.verification.taskId!==receipt.taskId)
       fail('PURCHASE_SOURCE_CONFLICT','留存采购单号与本次原导入任务不一致，停止关联');
-    const lookup={identity:p.identity,buyerWarehouseCode:p.basis.store,name:p.target.displayName,dateBasis:'created',reuseExistingPage:true};
+    const lookup={identity,buyerWarehouseCode:p.basis.store,name:access?.name||p.target.displayName,dateBasis:'created',reuseExistingPage:true};
     const find=extra=>read('查询原采购单号',()=>adapter.queryCreateOrders({...lookup,...extra}));
     let current;
     if(savedOrderId){
@@ -162,9 +173,17 @@ export class PurchaseCreateService{
     }else{
       current=await find({from:r.baseline.from,to:businessDate()});
     }
+    if(access&&(!sameIdentity(current.query?.identity,identity)||current.query?.warehouseCode!==p.basis.store))
+      fail('PURCHASE_HISTORY_SCOPE','采购列表商家或门店与原单不符');
     const candidates=current.rows.filter(v=>v.buyerMessage===p.note&&!r.baseline.orderIds.includes(v.supplyOrderId));
     if(candidates.length!==1)fail('PURCHASE_NOT_UNIQUE','尚未唯一找到本次新采购单，缺单或意外多单只待核，不重传',{orderIds:candidates.map(v=>v.supplyOrderId)});
     const c=candidates[0];
+    if(c.buyerMerchantCode&&c.buyerMerchantCode!==p.identity.merchantCode)
+      fail('PURCHASE_MERCHANT_CHANGED','原采购单业务主体不符，请核对原单');
+    const platformKey=c.supplyOrderKey||c.supplyOrderUniqueId||r.evidence?.platformKey;
+    if(r.evidence?.platformKey&&platformKey&&platformKey!==r.evidence.platformKey)
+      fail('PURCHASE_HISTORY_SCOPE','原采购单在平台中的标识已变化，停止关联');
+    const audit={...(access?{readBy:identity}:{}),...(platformKey?{platformKey}:{})};
     if(typeof c.supplyOrderId!=='string'||!c.supplyOrderId.trim())fail('PURCHASE_ORDER_ID_MISSING','已找到原来源标记，但平台采购单号为空；停止关联，原任务保留');
     if(savedOrderId&&c.supplyOrderId!==savedOrderId)
       fail('PURCHASE_SOURCE_CONFLICT','查回的采购单号与原核对记录不同，保留两次证据',{saved:savedOrderId,observed:c.supplyOrderId});
@@ -172,20 +191,23 @@ export class PurchaseCreateService{
     if(typeof c.status!=='string'||!c.status)fail('PURCHASE_STATUS_UNSUPPORTED','原采购单查询状态缺失，暂不能核实是否已作废',{status:c.status});
     if(typeof c.gmtCreate!=='string'||!/^\d{13}$/.test(c.gmtCreate))fail('PURCHASE_CREATED_DATE','采购制单时间口径未支持，不按本地时间猜测');
     const day=businessDate(new Date(Number(c.gmtCreate)));
+    if((r.binding?.createdDay||r.verification?.day)&&(r.binding?.createdDay||r.verification.day)!==day)
+      fail('PURCHASE_HISTORY_SCOPE','原采购制单日发生变化，保留原关系待核');
     if(r.state==='VERIFYING'&&r.verification?.orderId!==c.supplyOrderId){
       r=this.ledger.update(p.id,r.sequence,'VERIFYING',{verification:{orderId:c.supplyOrderId,taskId:receipt.taskId,day}},'ORIGINAL_PO_LOCATED');
     }
     const scope={buyerWarehouseCode:p.basis.store,from:day,to:day,dateBasis:'created',orderId:c.supplyOrderId};
-    const prior=this.state.rows('purchase_runs').filter(v=>sameIdentity(v.identity,p.identity)&&v.scopeHash===purchaseScopeHash(scope)).at(-1);
+    const prior=this.state.rows('purchase_runs').filter(v=>v.scopeHash===purchaseScopeHash(scope)&&
+      (access?ownsRun(v,p):sameIdentity(v.identity,p.identity))).at(-1);
     const pendingDraft=!retryMainRunId&&c.status==='0'&&c.orderType==='3';
     // An old detail check may have stopped after locating the PO. Never
     // downgrade that check to list totals when resuming the same receipt.
     const manual=verifyOnly||originalUnits!==undefined||savedOrderId||r.bindingProposal||r.manualHandoff;
     // Recover existing exports, discrepancies and explicit manual checks using detailed evidence.
-    if(pendingDraft&&!prior&&!manual&&!r.requiresDetailedVerification&&!r.uploadWarning&&!r.additionalTaskIds?.length){
+    if(pendingDraft&&sameIdentity(identity,p.identity)&&!prior&&!manual&&!r.requiresDetailedVerification&&!r.uploadWarning&&!r.additionalTaskIds?.length){
       let proof;
       try{
-        proof=this.browserProof(p,receipt,evidenceFromPurchaseList(p,task,c,current.query,day));
+        proof=this.browserProof(p,receipt,{...evidenceFromPurchaseList(p,task,c,current.query,day),...audit});
       }catch(error){
         if(signal?.aborted||!LIST_INCOMPLETE.has(error.code))throw error;
         if(r.state==='VERIFYING')r=this.ledger.update(p.id,r.sequence,'VERIFYING',
@@ -202,8 +224,8 @@ export class PurchaseCreateService{
       let proof;
       try{
         const detail=await read('读取原采购详情',()=>adapter.readPurchaseDetail({
-          identity:p.identity,orderId:c.supplyOrderId,orderType:c.orderType,expectedRows:p.rows.length}));
-        proof=this.browserProof(p,receipt,evidenceFromPurchaseDetail(p,task,c,detail,day));
+          identity,orderId:c.supplyOrderId,orderType:c.orderType,expectedRows:p.rows.length}));
+        proof=this.browserProof(p,receipt,{...evidenceFromPurchaseDetail(p,task,c,detail,day),...audit});
       }catch(error){
         if(signal?.aborted||!USE_NATIVE_FILES.has(error.code))throw error;
         if(r.state==='VERIFYING'){
@@ -225,13 +247,14 @@ export class PurchaseCreateService{
       purchaseTask:(id,source,query)=>read('查询原采购核对任务 '+source,()=>adapter.purchaseTask(id,source,{...query,reuseExistingPage:true})),
       downloadPurchase:input=>read('读取原采购商品明细 '+input.sourceId,()=>adapter.downloadPurchase({...input,query:{...input.query,reuseExistingPage:true}})),
     };
-    const coordinator=this.coordinatorFactory({state:this.state,...context,adapter:checkedAdapter,verification,onProgress:e=>this.progress(e.stage)});
+    const coordinator=this.coordinatorFactory({state:this.state,...context,adapter:checkedAdapter,verification,
+      history:access&&{...access,orderId:c.supplyOrderId,platformKey},onProgress:e=>this.progress(e.stage)});
     // One exact PO. The existing coordinator persists D16/D17 intents, task IDs and files;
     // resuming a failed verification follows those tasks, never submits the import again.
     // A completed export may predate a platform void. For an unfinished
     // verification keep its exact scope and saved tasks, including the D16 history.
     const rerun=(verifyOnly||c.status!=='0')&&prior?.status==='SUCCEEDED';
     const run=await coordinator.run({target:p.target,...scope,rerun});
-    return {...await nativeCreationEvidence(p,task,c,coordinator,run),listingStatus:c.status};
+    return {...await nativeCreationEvidence(p,task,c,coordinator,run),listingStatus:c.status,...audit};
   }
 }

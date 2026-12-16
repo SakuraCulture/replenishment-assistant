@@ -243,6 +243,9 @@ def read(path,cache,request,cancel=None,progress=lambda _:None,*,defer_page=Fals
             return True
         if view=='payment':
             awaiting_receipt=r['next']=='receipt' and r.get('platform_tracking',{}).get('linked_purchase')
+            if awaiting_receipt and request.get('_fulfillment') and (r['health'].get('payment') or r.get('reviewed_payment')):
+                from fulfillment_data import display_group
+                if not display_group(r,'payment','attention'):return False
             pending=r['next'] in ('payment','jst_payment') or purchase_filter and r['next']=='jst_generate' or bool(r.get('cancelled_payment_hold') and not awaiting_receipt)
         else:
             pending=r['next']==view
