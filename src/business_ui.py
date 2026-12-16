@@ -48,7 +48,8 @@ class Task(QDialog):
     def __init__(self,parent,fn,args,title,cancellable=True,*,on_business_event=None):
         super().__init__(parent);self.setWindowTitle(title);self.resize(610,190);self.complete=False;self._completed=False;self.result=None;self.error=None;self.started=time.monotonic();self.cancellable=cancellable
         v=QVBoxLayout(self);self.note=label('准备中…');v.addWidget(self.note);self.bar=QProgressBar();self.bar.setRange(0,0);v.addWidget(self.bar);self.health=label('');v.addWidget(self.health);self.cancel_btn=button('取消当前任务' if cancellable else '正在提交，暂不能取消',self.reject);self.cancel_btn.setEnabled(cancellable);v.addWidget(self.cancel_btn)
-        self.worker=Worker(fn,args,self);self.worker.status.connect(self.note.setText);self.worker.row_progress.connect(self.count);self.worker.success.connect(self.success);self.worker.failed.connect(self.failed);self.worker.cancelled.connect(lambda:self.failed(Cancelled('已取消')));self.worker.finished.connect(self.finish)
+        self.pending_rows=None
+        self.worker=Worker(fn,args,self);self.worker.status.connect(self.display_report);self.worker.row_progress.connect(self.stage_rows);self.worker.success.connect(self.success);self.worker.failed.connect(self.failed);self.worker.cancelled.connect(lambda:self.failed(Cancelled('已取消')));self.worker.finished.connect(self.finish)
         self.worker.commit_state.connect(self.commit_state)
         self.on_business_event=on_business_event
         if on_business_event is not None:self.worker.business_event.connect(self.deliver_business_event)
@@ -71,9 +72,21 @@ class Task(QDialog):
                             self.pulse.timing(time.monotonic(),alive=self.worker.isRunning())))))
     @Slot(object)
     def deliver_business_event(self,event):self.on_business_event(event)
+    @Slot(int,int)
+    def stage_rows(self,n,total):
+        # Worker.report queues row_progress immediately before its status.
+        # Paint the label, footer and bar together when that status arrives.
+        self.pending_rows=(n,total)
+    @Slot(str)
+    def display_report(self,text):
+        self.note.setText(text)
+        rows,self.pending_rows=self.pending_rows,None
+        if rows is not None:self.count(*rows)
     def count(self,n,total):
         from work_feedback import count_local
         count_local(self.pulse,n,total,time.monotonic())
+        if total and not self.pulse.origins.get('typed'):
+            self.refresh_health()
         self.bar.setRange(0,max(total,1) if total else 0);self.bar.setValue(n)
     def commit_state(self,active):
         self.cancellable=not active;self.cancel_btn.setEnabled(not active and not self.worker.cancel.is_set());self.cancel_btn.setText('正在提交，暂不能取消' if active else '取消当前任务')

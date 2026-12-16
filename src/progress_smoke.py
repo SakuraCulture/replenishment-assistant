@@ -14,6 +14,8 @@ class Evidence(QObject):
         self.output=w.result['progress_observations']=[]
         self.errors=w.result['paint_trace_errors']=[]
         self.captured={}
+        self.last_label={}
+        self.frames=w.result['fulfillment_frames']=[]
         self.active=True
         self.screen_capture=False
         w.app.installEventFilter(self)
@@ -48,10 +50,36 @@ class Evidence(QObject):
     def cell_state(view,index):
         return index.row(),index.column(),view.currentIndex()==index,index.data(Qt.CheckStateRole)
 
+    def record_frame(self,widget):
+        # Capture visible captions even between clicks. Do not open a page or
+        # look up a job to infer what the operator must have seen.
+        if widget is self.w.win.work_strip.title:
+            kind='任务栏'
+            lines=(widget.text(),)
+        elif widget.text() in ('查询失败','实付已保存','实付已保存 · 清单待刷新','仓单进度待更新',
+                               '正在更新仓单进度','后台正在更新仓单，稍后自动刷新'):
+            kind='仓单清单'
+            page=self.w.desk.pages.get(self.w.desk.stage)
+            bridge=getattr(page,'layout_bridge',None)
+            lines=(widget.text(),bridge.empty_text.text() if widget is getattr(bridge,'empty_title',None) else '')
+        elif widget.text().startswith('前台办理') and widget.window().windowTitle().startswith('核对运营签发'):
+            dlg=widget.window()
+            kind='运营签发'
+            lines=(dlg.note.text(),widget.text(),dlg.bar.value(),dlg.bar.maximum())
+        else:
+            return
+        if self.last_label.get(kind)!=lines:
+            self.last_label[kind]=lines
+            self.frames.append(dict(at=time(),kind=kind,lines=lines))
+
     def eventFilter(self,widget,e):
-        if self.request is None or self.screen_capture:
+        if self.screen_capture or not self.active:
             return False
         try:
+            if isinstance(widget,QLabel) and e.type()==QEvent.Type.Paint and widget.isVisible():
+                self.record_frame(widget)
+            if self.request is None:
+                return False
             if e.type()==QEvent.Type.Paint:
                 self.observe(widget)
             elif e.type()==QEvent.Type.Hide and isinstance(widget,QDialog):

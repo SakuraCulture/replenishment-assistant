@@ -371,8 +371,12 @@ class AllocationSnapshot:
         return result
 
 
+class TrackingChanged(str):
+    """A read exhausted its snapshot retries. No business operation failed."""
+
+
 def worker_main(conn,cancel,path,cache):
-    from tracking_query import Query
+    from tracking_query import Query, _SnapshotChanged
     tracking = Query(path, cache)
     evidence_cache = EvidenceCache(tracking._version)
     allocations = AllocationSnapshot(tracking._version)
@@ -395,6 +399,7 @@ def worker_main(conn,cancel,path,cache):
                 else:
                     result = execute(path, cache, request, cancel, progress, evidence_cache=evidence_cache)
                 conn.send((token,'done',result))
+            except _SnapshotChanged as exc:conn.send((token,'error',TrackingChanged(str(exc))))
             except Exception as exc:conn.send((token,'error',str(exc)))
             gc.collect()
     except (EOFError,BrokenPipeError):pass

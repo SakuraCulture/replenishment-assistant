@@ -428,8 +428,11 @@ class WorkStrip(QWidget):
         if not item or item.ended:
             facts=ax_facts(job)
             item=Item(ident,facts['title'],f"{facts['total']} 张",partial(manager.open_queue,ident,guided=True),
-                      None,worker,frozenset(),now,started=now,state='RUNNING',message='正在启动',pulse=Pulse(now,job['kind']))
+                      None,worker,frozenset(),now,started=now,state='RUNNING',message='',pulse=Pulse(now,job['kind']))
             accept_job(item.pulse,facts,now)
+        else:
+            # A resumed worker supersedes the previous attempt's wait note.
+            item.message=''
         item.worker=worker
         item.state='RUNNING'
         item.pulse.enter('run',now)
@@ -451,6 +454,10 @@ class WorkStrip(QWidget):
             if data['kind']=='job' and data['facts']['id']!=item.id:
                 return
             event(item.pulse,data,time.monotonic())
+            if data['kind']=='job' and data['facts']['state']=='RUNNING':
+                if item.pulse.mode=='run' and item.pulse.reason==item.message:
+                    item.pulse.reason=''
+                item.message=''
             self.schedule()
 
     def finish_ax(self,ident,outcome):

@@ -59,9 +59,18 @@ class Query:
         # the same database. Discard the mixed projection and only re-read.
         # Keep the exact page, revisions and checks. Never replay a business action.
         delays = (0, .06, .18, .40)
+        changed = False
+        settled = 0
         for attempt, delay in enumerate(delays):
             checkpoint(cancel)
-            if delay:
+            if (changed and attempt == len(delays)-1 and request.get('_fulfillment')
+                    and not request.get('_fulfillment_selection')):
+                # A payment COMMIT can be followed by dozens of preview writes.
+                # Save the last full read for a quiet interval. This runs in the
+                # existing cancellable reader, never a timer on the business page.
+                progress({'tracking_settling': True, 'done': 0, 'total': 0})
+                settled = self._wait_for_quiet(cancel)
+            elif delay:
                 time.sleep(delay)
                 checkpoint(cancel)
             try:
@@ -71,16 +80,35 @@ class Query:
                         (getattr(exc, 'sqlite_errorcode', 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
                     raise
                 self.result = self.projection = None
+                changed = isinstance(exc, _SnapshotChanged)
                 if attempt == len(delays)-1:
                     raise
             else:
                 break
         read = self.counters.process().get('read_bytes')
         result['tracking_metrics'].update(
-            snapshot_retries=attempt, seconds=round(time.perf_counter()-started, 6),
+            snapshot_retries=attempt, quiet_probes=settled, seconds=round(time.perf_counter()-started, 6),
             logical_read_bytes=None if before is None or read is None else read-before,
             page=result['page']+1, visible=len(result['records']), total=result['count'])
         return result
+
+    def _wait_for_quiet(self, cancel):
+        # Two unchanged samples only choose *when* to read. _read_once still
+        # checks all three source versions on either side of the projection.
+        deadline = time.monotonic()+6
+        previous = self._version()
+        same = 0
+        for probe in range(1, 31):
+            checkpoint(cancel)
+            time.sleep(.2)
+            checkpoint(cancel)
+            current = self._version()
+            same = same+1 if current is not None and current == previous else 0
+            previous = current
+            if same >= 2 or time.monotonic() >= deadline:
+                break
+        checkpoint(cancel)
+        return probe
 
     def _read_once(self, request, cancel, progress):
         metrics = {'snapshot_decodes': 0, 'header_orders': 0, 'reused': False}

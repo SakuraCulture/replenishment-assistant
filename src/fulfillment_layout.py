@@ -852,10 +852,23 @@ class OrderLayout:
             self.show_empty('正在查询仓单', '查询完成后会更新清单。')
         self.selection_changed()
 
+    def settling(self):
+        self.page_summary.update_text('后台正在更新仓单，稍后自动刷新')
+        if self.paid_refresh:
+            self.show_empty('实付已保存', '正在更新本批采购进度，清单将自动刷新，无需再次确认付款。')
+        elif self.report is None or not self.page.records:
+            self.show_empty('正在更新仓单进度', '后台正在保存结果，清单将自动刷新。')
+
     def failed(self, message):
+        from history_read import TrackingChanged
         self.report = None
         self.cards.set(dict.fromkeys(CARDS[self.page.view], '—'))
-        self.show_empty('查询失败', '可调整条件或点「查询」重试。')
+        if isinstance(message, TrackingChanged):
+            title = '实付已保存 · 清单待刷新' if self.paid_refresh else '仓单进度待更新'
+            self.show_empty(title, '仓单仍在更新，请稍后点「查询」刷新。已保存的单据无需重做。')
+            self.page.note.setText(title)
+        else:
+            self.show_empty('查询失败', '可调整条件或点「查询」重试。')
         self.show_message(message)
         self.focus()
         self.prev.setEnabled(False)

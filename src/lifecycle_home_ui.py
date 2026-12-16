@@ -506,7 +506,13 @@ class LifecycleWidget(QWidget):
         from joined_orders import complete
         complete(self,data)
         self.ready(data)
-    def progress(self,p):self.bar.setRange(0,max(1,p['total']));self.bar.setValue(p['done']);self.note.setText(f"读取归档 {p['done']} / {p['total']}")
+    def progress(self,p):
+        if p.get('tracking_settling') and self.desk is not None:
+            self.layout_bridge.settling()
+            return
+        self.bar.setRange(0,max(1,p['total']))
+        self.bar.setValue(p['done'])
+        self.note.setText(f"读取归档 {p['done']} / {p['total']}")
     def ready(self,data):
         self.purchase_scope = data.get('purchase_scope')
         self.purchase_count = data['count'] if 'purchase_scope' in data else 0
