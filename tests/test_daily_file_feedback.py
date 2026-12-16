@@ -4,10 +4,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QEvent, QObject
-from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 
 from business_scenes import SigningFooter
 from finance_payments_ui import intake
+from fulfillment_desk import FulfillmentDesk
 from fulfillment_layout import OrderLayout
 from ui_controls import SalesFiles
 from work_feedback_ui import WorkStrip
@@ -44,6 +45,62 @@ class DailyFileFeedback(unittest.TestCase):
         h.work_strip.title.installEventFilter(self.capture)
         h.show()
         self.app.processEvents()
+
+    def navigation(self):
+        guide = QLabel('总览 · 确认前请核对')
+        guide.setAccessibleName('原范围')
+        self.host.layout().addWidget(guide)
+        log = PaintLog(guide)
+        guide.installEventFilter(log)
+        self.app.processEvents()
+        desk = SimpleNamespace(
+            host=self.host, guidance=guide, stage=None, current=object(),
+            pages={}, switch=Mock(), get_page=Mock(),
+        )
+        desk.opening = lambda title: FulfillmentDesk.opening(desk, title)
+        return desk, log
+
+    def test_stage_navigation_paints_before_lazy_page_and_keeps_new_guide(self):
+        desk, log = self.navigation()
+        def resolve(stage):
+            self.assertIn('正在打开付款／采购', log.painted[-1])
+            self.assertEqual(log.painted[-1], desk.guidance.accessibleName())
+            desk.guidance.setText('付款／采购 · 请核对实际付款凭据')
+            desk.guidance.setAccessibleName('新范围')
+        desk.switch.side_effect = resolve
+        FulfillmentDesk.navigate(desk, 'payment')
+        desk.switch.assert_called_once_with('payment')
+        self.assertIn('实际付款凭据', desk.guidance.text())
+        self.assertEqual(desk.guidance.accessibleName(), '新范围')
+        self.host.production_tasks.submit.assert_not_called()
+
+    def test_failed_navigation_and_separate_dialog_restore_original_guide(self):
+        desk, log = self.navigation()
+        desk.switch.side_effect = RuntimeError('读取失败')
+        with self.assertRaisesRegex(RuntimeError, '读取失败'):
+            FulfillmentDesk.navigate(desk, 'receipt')
+        self.assertIn('正在打开收货核对', log.painted[-1])
+        self.assertEqual(desk.guidance.text(), '总览 · 确认前请核对')
+        self.assertEqual(desk.guidance.accessibleName(), '原范围')
+        FulfillmentDesk.open_auto_tasks(desk)
+        self.assertIn('正在打开自动下单任务', log.painted[-1])
+        desk.get_page.return_value.auto_tasks.assert_called_once_with(source=desk.current)
+        self.assertEqual(desk.guidance.text(), '总览 · 确认前请核对')
+        self.assertEqual(desk.guidance.accessibleName(), '原范围')
+
+    def test_no_misleading_open_during_review_or_close_or_same_stage(self):
+        desk, log = self.navigation()
+        log.painted.clear()
+        FulfillmentDesk.navigate(desk, None)
+        desk.current = desk.pages['jst'] = SimpleNamespace(reviewing=True)
+        FulfillmentDesk.navigate(desk, 'payment')
+        desk.current.reviewing = False
+        desk.host.closing = True
+        FulfillmentDesk.navigate(desk, 'receipt')
+        FulfillmentDesk.open_auto_tasks(desk)
+        desk.switch.assert_not_called()
+        desk.get_page.assert_not_called()
+        self.assertFalse(log.painted)
 
     def check_cancel(self, call, label):
         before = []

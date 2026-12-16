@@ -1,4 +1,6 @@
 """One main-window workspace for the existing order and allocation views."""
+from contextlib import contextmanager
+
 from PySide6.QtCore import QDate, QSignalBlocker, QTimer
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QVBoxLayout, QWidget
 
@@ -44,7 +46,7 @@ class FulfillmentDesk(QWidget):
         layout.setSpacing(5)
         self.nav = {}
         for key in STAGES:
-            control = button(TITLES[key], lambda checked=False, s=key: self.switch(s))
+            control = button(TITLES[key], lambda checked=False, s=key: self.navigate(s))
             control.setObjectName('fulfillmentStep')
             self.nav[key] = control
         layout.addWidget(ResponsiveGrid(list(self.nav.values()), 7, 87, spacing=3))
@@ -92,6 +94,34 @@ class FulfillmentDesk(QWidget):
         self.pages[stage] = page
         self.stack.addWidget(page)
         return page
+
+    @contextmanager
+    def opening(self, title):
+        """Acknowledge user navigation before the first lazy page or scope read."""
+        guide = self.guidance
+        previous = guide.text(), guide.accessibleName()
+        prompt = f'正在打开{title} · 正在读取本地记录'
+        guide.setText(prompt)
+        guide.setAccessibleName(prompt)
+        # Repaint just this existing label. Do not yield to other clicks while
+        # building the destination or carrying the source filters across.
+        guide.repaint()
+        try:
+            yield
+        finally:
+            # A successful switch installs its own guide. If entry failed or
+            # the user opened a separate dialog, restore the previous text.
+            if not self.host.closing and guide.text() == prompt:
+                guide.setText(previous[0])
+                guide.setAccessibleName(previous[1])
+
+    def navigate(self, stage):
+        if self.host.closing or stage == self.stage or stage not in STAGES:
+            return
+        if self.current is self.pages.get('jst') and self.current.reviewing:
+            return
+        with self.opening(TITLES[stage]):
+            self.switch(stage)
 
     def mark_stage(self, stage):
         self.stage = stage
@@ -286,7 +316,9 @@ class FulfillmentDesk(QWidget):
         self.task_dialog.raise_()
 
     def open_auto_tasks(self):
-        self.get_page('jst').auto_tasks(source=self.current)
+        if not self.host.closing:
+            with self.opening('自动下单任务'):
+                self.get_page('jst').auto_tasks(source=self.current)
 
     def prepare_close(self):
         allocation = self.pages.get('jst')
