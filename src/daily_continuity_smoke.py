@@ -505,12 +505,19 @@ class Walk:
                 QTest.keyClicks(d.search,'QA87')
             self.pump(80)
             self.shot(d,'前批等待平台后批编辑')
+            def editing_state():
+                return dict(visible=d.isVisible(),focus=d.search.hasFocus(),query=d.search.text(),
+                            active=self.app.activeWindow()==d,checked=sorted(d.chosen),
+                            row=d.grid.currentRow(),scroll=d.grid.verticalScrollBar().value(),
+                            confirmed=d.complete.isChecked())
+            before_edit=editing_state()
             self.ax.proceed.set()
             self.wait(lambda:len(self.ax.state['acknowledged'])==self.n-count,'前批独立完成',60)
             self.pump(600)
             self.mark('前批完成未打断后批或更改实付决定',
                       d.isVisible() and d.search.hasFocus() and d.search.text()=='QA87' and not d.complete.isChecked(),
-                      active=d.windowTitle(),query=d.search.text(),first_done=len(self.ax.state['acknowledged']))
+                      active=d.windowTitle(),query=d.search.text(),first_done=len(self.ax.state['acknowledged']),
+                      before_edit=before_edit,after_edit=editing_state())
             self.shot(d,'前批已完成后批仍编辑')
             QTest.keyClick(d.search,Qt.Key.Key_A,Qt.KeyboardModifier.ControlModifier)
             QTest.keyClick(d.search,Qt.Key.Key_Backspace)

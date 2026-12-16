@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from business_scenes import SigningFooter
 from finance_payments_ui import intake
+from fulfillment_layout import OrderLayout
 from ui_controls import SalesFiles
 from work_feedback_ui import WorkStrip
 
@@ -84,6 +85,49 @@ class DailyFileFeedback(unittest.TestCase):
         page.checked = False
         page.action_heads = lambda: []
         self.check_cancel(lambda: intake(page), '付款')
+
+    def batch(self, action, expected, allowed):
+        page = QWidget(self.host)
+        page.host = self.host
+        self.host.home_console = Mock()
+        def check_scope():
+            # The acknowledgement must already have been painted even if
+            # reading the current cross-page selection now blocks.
+            self.assertTrue(any(expected in text for text in self.capture.painted), self.capture.painted)
+            self.assertFalse(self.host.work_strip.entries)
+            return allowed
+        return SimpleNamespace(page=page, batch_action_matches=check_scope,
+                               next_scope=SimpleNamespace(text=lambda:action),
+                               continuation_refs={('A','SD')}, next_decision=('pay-batch',('K',)),
+                               returns_to_issue=({'oid':'A','warehouse':'SD'},))
+
+    def test_initial_issue_checks_before_review_and_refuses_changed_scope(self):
+        view = self.batch('', '正在核对 1 张回传仓单', False)
+        with patch('operations_ui.adopt') as adopt:
+            OrderLayout.review_returns(view)
+            adopt.assert_not_called()
+            self.assertTrue(self.host.work_strip.isHidden())
+            self.capture.painted.clear()
+            view = self.batch('', '正在核对 1 张回传仓单', True)
+            OrderLayout.review_returns(view)
+            adopt.assert_called_once_with(view.page,self.host,view.returns_to_issue,initial_returns=True)
+        self.assertTrue(self.host.work_strip.isHidden())
+        self.host.production_tasks.submit.assert_not_called()
+
+    def test_payment_handoff_paints_before_resolution_and_native_picker(self):
+        view = self.batch('批量导入财务付款单 1 张', '文件选择前，正在核对仓单', True)
+        route = self.host.home_console.decisions.open
+        route.side_effect = lambda key: intake(view.page, requested=view.returns_to_issue)
+        self.check_cancel(lambda:OrderLayout.follow_handoff(view), '财务付款单')
+        route.assert_called_once_with(view.next_decision)
+
+    def test_retained_payment_never_promises_a_picker_or_reopens_invalid_scope(self):
+        view = self.batch('核对并确认付款 1 张', '正在核对本批范围', False)
+        OrderLayout.follow_handoff(view)
+        self.host.home_console.decisions.open.assert_not_called()
+        self.assertFalse(any('文件选择' in text for text in self.capture.painted))
+        self.assertTrue(self.host.work_strip.isHidden())
+        self.host.production_tasks.submit.assert_not_called()
 
     def test_later_work_feedback_kept_when_picker_returns(self):
         from work_feedback_ui import checking

@@ -733,24 +733,34 @@ class OrderLayout:
             self.page.query(keep_page=True)
 
     def follow_handoff(self):
-        if not self.batch_action_matches():
-            return
-        if self.continuation_refs:
-            if self.next_decision:
-                self.page.host.home_console.decisions.open(self.next_decision)
-            return
-        if self.saved_handoff:
-            stage, heads = self.saved_handoff
-            reopen = self.prepared_allocation()
-            if reopen:
-                reopen()
-            else:
-                self.desk.open_handoff(stage, heads, allocate=stage == 'jst')
+        from work_feedback_ui import foreground_check
+        action = self.next_scope.text()
+        # Checking a cross-page selection or opening the payment page can
+        # already require database reads. Acknowledge before either step.
+        lead = '文件选择前，正在核对仓单' if action.startswith('批量导入财务付款单') else '正在核对本批范围'
+        with foreground_check(self.page.host, f'{lead} · {action}'):
+            if not self.batch_action_matches():
+                return
+            if self.continuation_refs:
+                if self.next_decision:
+                    self.page.host.home_console.decisions.open(self.next_decision)
+                return
+            if self.saved_handoff:
+                stage, heads = self.saved_handoff
+                reopen = self.prepared_allocation()
+                if reopen:
+                    reopen()
+                else:
+                    self.desk.open_handoff(stage, heads, allocate=stage == 'jst')
 
     def review_returns(self):
-        from operations_ui import adopt
-        if self.returns_to_issue and self.batch_action_matches():
-            adopt(self.page, self.page.host, self.returns_to_issue, initial_returns=True)
+        from work_feedback_ui import foreground_check
+        if not self.returns_to_issue:
+            return
+        with foreground_check(self.page.host, f'运营签发 · 正在核对 {len(self.returns_to_issue)} 张回传仓单'):
+            if self.batch_action_matches():
+                from operations_ui import adopt
+                adopt(self.page, self.page.host, self.returns_to_issue, initial_returns=True)
 
     def resume_original(self):
         heads = self.page.action_heads()

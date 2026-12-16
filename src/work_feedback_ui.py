@@ -4,6 +4,7 @@ The single repaint timer has no path to the network, repository or dispatcher.
 Only a deliberate action invokes a pre-existing route.
 """
 from collections import OrderedDict
+from contextlib import contextmanager
 from functools import partial
 import logging
 import time
@@ -46,22 +47,28 @@ def checking(host,scope, *, detail='正在核对范围，尚未提交 · 请勿�
         strip.later.start(1600)
 
 
-def choose_workbooks(parent, title, file_filter, *, host=None):
-    """Acknowledge the click before Windows constructs the picker. No task exists yet."""
-    from PySide6.QtWidgets import QFileDialog
-    if host is None:
-        host=parent.window()
+@contextmanager
+def foreground_check(host,prompt, **kwargs):
+    """Show the pending check before resolving references, without dispatching work."""
     strip=getattr(host,'work_strip',None)
-    prompt='正在打开文件选择窗口 · '+title
-    checking(host,prompt,detail='请选择文件，取消将保留原范围 · 尚未导入')
+    checking(host,prompt,**kwargs)
     try:
-        files,_=QFileDialog.getOpenFileNames(parent,title,'',file_filter)
-        return files
+        yield
     finally:
         # A real job may have progressed during the nested event loop. Render
         # from current facts instead of restoring the text we saw on entry.
         if strip is not None and not getattr(host,'closing',False) and strip.title.whole==prompt:
             strip.render()
+
+
+def choose_workbooks(parent, title, file_filter, *, host=None):
+    """Acknowledge the click before Windows constructs the picker. No task exists yet."""
+    from PySide6.QtWidgets import QFileDialog
+    if host is None:
+        host=parent.window()
+    with foreground_check(host,'正在打开文件选择窗口 · '+title,detail='请选择文件，取消将保留原范围 · 尚未导入'):
+        files,_=QFileDialog.getOpenFileNames(parent,title,'',file_filter)
+        return files
 
 
 def paid_retry(item):
