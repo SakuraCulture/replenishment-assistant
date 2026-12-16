@@ -798,6 +798,13 @@ class Workflows:
         with self.db() as db:
             return [json.loads(r[0]) for r in db.execute('SELECT payload FROM ax_schedules ORDER BY rowid')]
 
+    def _manual_receipt_projection(self, purchase_id, record):
+        # No periodic watch and no user pause timestamp. A later explicit
+        # pause writes updated_at and takes precedence even after enqueue.
+        return dict(id=purchase_id, basis=record['basis'], order_id=record['scope']['orderId'],
+                    terminal=False, final_pending=False, failures=0, active_job=None,
+                    created_at=self.clock(), enabled=False, automation_paused=True, interval_seconds=1800)
+
     def recover_receipt_backlog(self, *, timeout=10):
         """Revisit only failed original reads. Never enable/clear a schedule here."""
         if not self.business_path:return []
@@ -832,6 +839,18 @@ class Workflows:
                 if key in hold or not states[key]['eligible'] or states[key].get('payment_review'):continue
                 row=db.execute('SELECT payload FROM ax_schedules WHERE id=?',(key,)).fetchone()
                 if (json.loads(row[0]) if row else None)!=known.get(key):continue
+                if not row:
+                    # Old manual queries could leave only the native ledger.
+                    # Commit its verified projection with the one-off job so the
+                    # dispatch guard can still reject removal or a later pause.
+                    record=linked[key]
+                    if not eligible({'last_error':record.get('error')}):
+                        continue
+                    monitor=self._manual_receipt_projection(key,record)
+                    monitor.update(last_error=record['error'],last_state=record['state'],needs_review=True,
+                                   summary=record.get('summary'),terminal=bool(record.get('terminal')),
+                                   local_head=states[key]['head'],next_at=self.clock()+monitor['interval_seconds'])
+                    db.execute('INSERT INTO ax_schedules VALUES(?,?)',(key,encoded(monitor)))
                 items.append(item)
             return [self._new(db,'receipt',items[k:k+MAX_ORDERS],backlog_recovery=True,
                               message='正在核对历史采购，仅续查原单和已受理的导出任务')
@@ -921,8 +940,7 @@ class Workflows:
             row = db.execute('SELECT payload FROM ax_schedules WHERE id=?', (purchase_id,)).fetchone()
             if not row:
                 if not local_head or not (record.get('scope') or {}).get('orderId'):return
-                s={'id':purchase_id,'basis':record['basis'],'order_id':record['scope']['orderId'],'terminal':False,'final_pending':False,'failures':0,
-                   'active_job':None,'created_at':self.clock(),'enabled':False,'automation_paused':True,'interval_seconds':1800}
+                s=self._manual_receipt_projection(purchase_id,record)
             else:s = json.loads(row[0])
             if record and ((record.get('basis') and record['basis'] != s['basis'])
                            or ((record.get('scope') or {}).get('orderId') not in (None,s['order_id']))):

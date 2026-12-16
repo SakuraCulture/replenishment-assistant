@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
@@ -21,6 +22,36 @@ class ReceiptContinuity(unittest.TestCase):
         self.root=tempfile.TemporaryDirectory()
         self.addCleanup(self.root.cleanup)
         self.store=Workflows(Path(self.root.name),clock=lambda:1000)
+
+    def test_ledger_only_failure_gets_a_dispatchable_one_off_projection_and_respects_pause(self):
+        self.store.business_path=self.store.folder/'orders.sqlite'
+        self.store.configure_schedules([record(2)],30,False)
+        err={'code':'PURCHASE_CONFIGURATION_CHANGED','message':'翱象账号或门店配置变化，请重新核对采购预览'}
+        records={r['id']:dict(id=r['id'],basis=r['basis'],scope=r['binding'],state='NEEDS_REVIEW',
+                               error=err,sequence=10) for r in map(record,[1,2,3,4])}
+        missing=[dict(id=k,basis=v['basis'],order_id=v['scope']['orderId'],last_error=err,
+                      last_state=v['state'],component_only=True) for k,v in records.items()]
+        states={k:dict(eligible=k!='p3',head=v['basis'],payment_review=k=='p4') for k,v in records.items()}
+        paused=self.store.schedule('p2')
+        with patch('aoxiang_receipt_scope.assess',return_value=states), \
+             patch('aoxiang_receipt_scope.historic_read_failures',return_value=missing), \
+             patch('aoxiang_receipt_scope.restorable_payment_receipts',return_value=records):
+            job,=self.store.recover_receipt_backlog()
+            self.assertEqual([(x['key'],x['receipt_since']) for x in job['items']],[('p1',10)])
+            self.assertEqual(self.store.recover_receipt_backlog(),[])
+            monitor=self.store.schedule('p1')
+            self.assertIsNotNone(monitor)
+            self.assertEqual((monitor['basis'],monitor['order_id'],monitor['last_error']),
+                             (records['p1']['basis'],'PO1',err))
+            self.assertTrue(monitor['needs_review'])
+            self.assertFalse(monitor['enabled'] or monitor.get('updated_at'))
+            self.assertEqual(self.store.schedule('p2'),paused)
+            self.assertIsNone(self.store.schedule('p3'))
+            self.assertIsNone(self.store.schedule('p4'))
+            with patch('aoxiang_order_guard.deleted_orders',return_value={}):
+                self.store.observe_schedule('p1',dict(records['p1'],state='IDLE',error=None))
+            monitor=self.store.schedule('p1')
+            self.assertFalse(monitor['needs_review'] or monitor['last_error'] or monitor['enabled'])
 
     def test_selected_repeat_reuses_the_original_job_and_does_not_hide_another_store(self):
         a=self.store.continue_receipts([record(1)])
