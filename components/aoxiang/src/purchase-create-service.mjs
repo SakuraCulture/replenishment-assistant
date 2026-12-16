@@ -147,6 +147,8 @@ export class PurchaseCreateService{
     requireCompletedImport(summary);
     this.progress('查找原采购单号');
     const savedOrderId=r.binding?.orderId||r.verification?.orderId;
+    if(r.verification?.taskId&&r.verification.taskId!==receipt.taskId)
+      fail('PURCHASE_SOURCE_CONFLICT','留存采购单号与本次原导入任务不一致，停止关联');
     const lookup={identity:p.identity,buyerWarehouseCode:p.basis.store,name:p.target.displayName,dateBasis:'created',reuseExistingPage:true};
     const find=extra=>read('查询原采购单号',()=>adapter.queryCreateOrders({...lookup,...extra}));
     let current;
@@ -176,7 +178,9 @@ export class PurchaseCreateService{
     const scope={buyerWarehouseCode:p.basis.store,from:day,to:day,dateBasis:'created',orderId:c.supplyOrderId};
     const prior=this.state.rows('purchase_runs').filter(v=>sameIdentity(v.identity,p.identity)&&v.scopeHash===purchaseScopeHash(scope)).at(-1);
     const pendingDraft=!retryMainRunId&&c.status==='0'&&c.orderType==='3';
-    const manual=verifyOnly||originalUnits!==undefined||r.binding||r.bindingProposal||r.manualHandoff;
+    // An old detail check may have stopped after locating the PO. Never
+    // downgrade that check to list totals when resuming the same receipt.
+    const manual=verifyOnly||originalUnits!==undefined||savedOrderId||r.bindingProposal||r.manualHandoff;
     // Recover existing exports, discrepancies and explicit manual checks using detailed evidence.
     if(pendingDraft&&!prior&&!manual&&!r.requiresDetailedVerification&&!r.uploadWarning&&!r.additionalTaskIds?.length){
       let proof;
@@ -184,7 +188,7 @@ export class PurchaseCreateService{
         proof=this.browserProof(p,receipt,evidenceFromPurchaseList(p,task,c,current.query,day));
       }catch(error){
         if(signal?.aborted||!LIST_INCOMPLETE.has(error.code))throw error;
-        if(r.state==='VERIFYING')this.ledger.update(p.id,r.sequence,'VERIFYING',
+        if(r.state==='VERIFYING')r=this.ledger.update(p.id,r.sequence,'VERIFYING',
           {requiresDetailedVerification:true},'DETAILED_VERIFICATION_REQUIRED');
         this.progress('采购列表汇总或来源待核，继续读取原采购明细');
       }
@@ -194,7 +198,7 @@ export class PurchaseCreateService{
       }
     }
     this.progress('核对原采购商品明细 '+c.supplyOrderId);
-    if(pendingDraft&&!r.detailFallback&&(!prior||prior.status==='SUCCEEDED')&&adapter.readPurchaseDetail){
+    if(pendingDraft&&!r.verification?.detailFallback&&(!prior||prior.status==='SUCCEEDED')&&adapter.readPurchaseDetail){
       let proof;
       try{
         const detail=await read('读取原采购详情',()=>adapter.readPurchaseDetail({
@@ -203,9 +207,11 @@ export class PurchaseCreateService{
       }catch(error){
         if(signal?.aborted||!USE_NATIVE_FILES.has(error.code))throw error;
         if(r.state==='VERIFYING'){
-          const current=this.ledger.get(p.id);
-          this.ledger.update(p.id,current.sequence,'VERIFYING',{
-            requiresDetailedVerification:true,detailFallback:{orderId:c.supplyOrderId,at:now(),cause:errorInfo(error)}
+          // Save progress inside the original PO checkpoint. The ledger must
+          // still reject arbitrary changes to the frozen purchase intent.
+          this.ledger.update(p.id,r.sequence,'VERIFYING',{
+            requiresDetailedVerification:true,
+            verification:{...r.verification,detailFallback:{at:now(),cause:errorInfo(error)}}
           },'ORIGINAL_PO_NEEDS_NATIVE_PROOF');
         }
         this.progress('原采购详情未取齐或口径待核，继续核对原单主子文件');

@@ -85,6 +85,11 @@ def void_review(item):
 def explain(error, known=None):
     error, known = error or {}, known or {}
     code = error.get('code', '')
+    if (code == 'PURCHASE_STATE_IMMUTABLE' and error.get('message') == '不能修改采购冻结依据'
+            and known.get('taskId') and not known.get('additionalTaskIds')):
+        po = known.get('candidateOrderId')
+        return (f'已找到 {po}，尚未核实明细。' if po else '原任务已受理，采购明细尚待核对。') + (
+            '请继续核对采购结果，或在批次的「更多操作」中点「继续核对未完成采购」。无需重新上传。')
     messages = {
         'PAYMENT_MISSING': '尚无已确认付款单。需要采购时，请先在生命周期导入并核对付款单。',
         'PAYMENT_PENDING': '请核实实际付款明细的商品、数量和金额，再生成采购预览。',

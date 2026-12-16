@@ -79,6 +79,28 @@ class PipelineTests(unittest.TestCase):
             db.execute('CREATE TABLE IF NOT EXISTS purchase_creates(id TEXT PRIMARY KEY,state TEXT,platform_order TEXT,payload TEXT)')
             db.execute('INSERT INTO purchase_creates VALUES(?,?,?,?)',(id,'RESERVED',None,json.dumps(payload)))
 
+    def test_paused_verification_rechecks_accepted_scope_without_dispatch(self):
+        job = self.batch(21)
+        for n in range(21):
+            self.store.update(job['id'], position=n, changes={
+                'state':'REVIEW','error':{'code':'PURCHASE_STATE_IMMUTABLE','message':'不能修改采购冻结依据'},
+                'purchase_observation':{'taskId':'original-'+str(n),'uploadAttempted':True}})
+        job = self.store.update(job['id'], state='COMPLETED_WITH_ERRORS')
+        ids = [i['item_id'] for i in job['items']]
+        self.store.queue_verification(job['id'],ids[7:])
+        paused = self.store.update(job['id'], state='PAUSED', verification_resume_at=1)
+        self.store = Workflows(self.root,clock=lambda:self.now)
+        resumed = self.store.recover_original(job['id'],paused['sequence'],[i['key'] for i in paused['items']])
+        self.assertEqual(resumed['verification_queue'],ids)
+        self.assertTrue(resumed['verification_only'])
+        self.assertNotIn('verification_resume_at',resumed)
+        self.assertEqual(resumed['items'],paused['items'])
+        self.store.update(job['id'],position=0,changes={'purchase_observation':{},'state':'PENDING'})
+        paused = self.store.update(job['id'],state='PAUSED',verification_queue=ids[7:])
+        selected = self.store.recover_original(job['id'],paused['sequence'],[paused['items'][n]['key'] for n in (0,2,10)])
+        self.assertEqual(selected['verification_queue'],[ids[2],ids[10]])
+        self.assertEqual(selected['items'],paused['items'])
+
     def test_original_lookup_queue_survives_claim_finish_and_restart(self):
         job = self.batch(3)
         for index in range(3):
