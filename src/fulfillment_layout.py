@@ -717,7 +717,8 @@ class OrderLayout:
                 self.preview_notice = '采购已授权，按原批次继续，无需重复上传。'
             else:
                 self.preview_notice = ''
-            self.next_scope.setText(f'{decision.action} {len(decision.warehouse_refs)} 张')
+            self.next_scope.setText('查看采购进度（原批次）' if decision.key[0]=='upload-progress'
+                                    else f'{decision.action} {len(decision.warehouse_refs)} 张')
             self.next_scope.setToolTip(decision.title+' · '+decision.scope)
             self.next_scope.setEnabled(True)
         elif previous and previous[0] in ('ax','retry','upload-progress'):

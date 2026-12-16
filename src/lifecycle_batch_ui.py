@@ -18,6 +18,7 @@ class BatchImport(QDialog):
         self.paths=[];self.documents=[];self.issues=[];self.excluded=[];self.heads=[];self.receipt=None;self.review=None;self.busy=False
         self.payment_index=None;self.read_ready=False;self.files=[];self.targets=[]
         self.guided = guided
+        self.checking_sources = False
         self.refresh_demand = False
         self.setObjectName('lifecycleBatchImport');self.setWindowTitle('批量导入单据');self.resize(1240,820);self.setAcceptDrops(True)
         title = io.TITLES.get(stage, '生命周期单据')
@@ -93,6 +94,12 @@ class BatchImport(QDialog):
         for i,w in enumerate([50,240,105,75,340,90,390]):self.table.setColumnWidth(i,w)
 
     def source_count(self,item=None):
+        if self.checking_sources:
+            self.preview_btn.setText('正在核对，完成后显示预览')
+            return
+        if self.refresh_demand:
+            self.preview_btn.setText('刷新原仓单并核对')
+            return
         if item is not None and hasattr(item,'column') and item.column()!=0:return
         if not self.joined_files.plan:
             self.preview_btn.setText('核对并准备保存')
@@ -412,6 +419,9 @@ class BatchImport(QDialog):
         if not self.read_ready:self.problem('尚未进入核对页','文件读取或识别尚未完成，请重新读取后再核对；未保存任何单据。');return
         if self.issues:self.problem('尚未进入核对页','请打开“查看文件识别详情”，处理问题文件，或明确选择本次不纳入。');return
         self.capture();self.busy=True
+        self.checking_sources=True
+        self.preview_btn.setEnabled(False)
+        self.source_count()
         try:
             # Keep the scanned originals intact. A decision belongs only to this
             # preview and must be made again when returning to the file range.
@@ -455,7 +465,11 @@ class BatchImport(QDialog):
             self.pages.addWidget(self.review);self.pages.setCurrentWidget(self.review)
         except Cancelled:self.note.setText('预览已取消，未保存。')
         except Exception as exc:self.problem('尚未进入核对页',str(exc))
-        finally:self.busy=False
+        finally:
+            self.busy=False
+            self.checking_sources=False
+            self.preview_btn.setEnabled(self.read_ready)
+            self.source_count()
     def problem(self,title,reason):
         if self.stage in ('return','operations') and any(s in reason for s in (
                 '单据在预览后被更新','上游单据在预览后变化','回传或运营签发已更新')):

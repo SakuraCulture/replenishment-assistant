@@ -145,6 +145,99 @@ class SnapshotTests(unittest.TestCase):
 
 
 class ProgressTests(unittest.TestCase):
+    def test_current_clean_run_only_offers_signing_review(self):
+        from business_decision_ui import can_review_run
+        import work_repository as wr
+        results = {'SD': {'summary': {}}, 'HB': {'summary': {}}}
+        day = wr.today()
+        host = SimpleNamespace(job_day=day, results=results, readonly=False, worker=None,
+            input_dirty=False, preissue_drafts={}, run_codes=['HB','SD'],
+            states={s:dict(state='已完成') for s in results},
+            production=SimpleNamespace(signed={},reviewed={}))
+        key = ('restock-review',(day,tuple((s,id(r)) for s,r in results.items())))
+        self.assertTrue(can_review_run(host,key))
+        self.assertFalse(can_review_run(host,('restock-sign',key[1])))
+        for attr, value in [('worker',object()),('input_dirty',True),('readonly',True),
+                            ('run_codes',['SD']),('run_codes',['SD','SD']),('job_day','2000-01-01'),
+                            ('preissue_drafts',{'SD':{}}),('states',{'HB':dict(state='待重算')}),
+                            ('results',dict(results,SD={'summary':{}}))]:
+            with self.subTest(attr=attr), patch.object(host,attr,value):
+                self.assertFalse(can_review_run(host,key))
+        for risk in ('issues','unpriced','holding_gaps'):
+            with patch.dict(results['HB']['summary'],{risk:1}):
+                self.assertFalse(can_review_run(host,key))
+        with patch.dict(host.production.signed,{'SD':(results['SD'],{'山东仓'},False)}):
+            self.assertFalse(can_review_run(host,key))
+        with patch.dict(host.production.reviewed,{'HB':results['HB']}):
+            self.assertFalse(can_review_run(host,key))
+
+    def test_notice_preserves_detail_route_and_rechecks_on_click(self):
+        from PySide6.QtWidgets import QApplication, QMainWindow
+        from business_decision_ui import Notice, Decision
+        import work_repository as wr
+        app = QApplication.instance() or QApplication([])
+        host = QMainWindow()
+        host.job_day, host.worker, host.readonly, host.input_dirty = wr.today(),None,False,False
+        host.states = {'S':dict(state='已完成')}
+        host.preissue_drafts = {}
+        host.results = {'S':{'summary':{}}}
+        host.production = SimpleNamespace(signed={},reviewed={})
+        host.run_codes = ['S']
+        host.show_section,host.daily_desk,host.home_console = Mock(),Mock(),Mock()
+        key = ('restock-review',(host.job_day,(('S',id(host.results['S'])),)))
+        decision = Decision(key,'补货结果待审核','已计算','审核补货结果',None)
+        detail = Mock()
+        popup = Notice(host,detail)
+        try:
+            popup.show_decision(decision)
+            app.processEvents()
+            self.assertEqual(popup.action.text(),'审核本轮并签发')
+            self.assertTrue(popup.detail.isVisible())
+            self.assertLess(popup.detail.geometry().right(),popup.action.geometry().left())
+            self.assertGreaterEqual(popup.action.width(),popup.action.minimumSizeHint().width())
+            popup.detail.click()
+            detail.assert_called_once_with(key)
+            host.preissue_drafts['S'] = {'edits':{}}
+            popup.action.click()
+            host.home_console.refresh_decisions.assert_called_once()
+            host.daily_desk.execution.review_run.assert_not_called()
+            popup.show_decision(decision)
+            self.assertTrue(popup.detail.isHidden())
+            self.assertEqual(popup.action.text(),'审核补货结果')
+            host.preissue_drafts.clear()
+            popup.show_decision(decision)
+            popup.action.click()
+            host.show_section.assert_called_once_with(1)
+            host.daily_desk.execution.review_run.assert_called_once()
+            self.assertFalse(popup.isVisible())
+        finally:
+            popup.close()
+            host.close()
+            host.deleteLater()
+
+    def test_import_preview_disables_duplicate_action_and_restores_retry(self):
+        from PySide6.QtWidgets import QApplication,QPushButton
+        from lifecycle_batch_ui import BatchImport
+        app = QApplication.instance() or QApplication([])
+        view = SimpleNamespace(read_ready=True,busy=False,issues=[],capture=Mock(),documents=[],
+            preview_btn=QPushButton(),refresh_demand=False,checking_sources=False,
+            joined_files=SimpleNamespace(plan=None),payment_index=None,note=Mock(),
+            host=Mock(),scope=(),source_company=Mock(),remember_matching=Mock())
+        view.source_count=lambda:BatchImport.source_count(view)
+        seen=[]
+        def cancel(*args):
+            seen.append((view.preview_btn.isEnabled(),view.preview_btn.text()))
+            BatchImport.preview(view)
+            raise Cancelled('用户停止')
+        with patch('lifecycle_batch_ui.run',cancel):
+            BatchImport.preview(view)
+        self.assertEqual(seen,[(False,'正在核对，完成后显示预览')])
+        self.assertTrue(view.preview_btn.isEnabled())
+        self.assertEqual(view.preview_btn.text(),'核对并准备保存')
+        view.refresh_demand=True
+        view.source_count()
+        self.assertEqual(view.preview_btn.text(),'刷新原仓单并核对')
+
     def test_operating_note_footer_and_progress_bar_change_together(self):
         from PySide6.QtWidgets import QApplication
         from business_ui import Task

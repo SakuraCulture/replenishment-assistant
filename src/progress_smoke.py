@@ -319,7 +319,8 @@ def long_wait(w):
            '查看原上传批次' in details and not any('待授权' in x or '核对采购预览' in x for x in
            [*main,*details,*(s for row in cells for s in row)]) and
            [int(g.split()[-1]) for g in groups]==[0,w.n-done,done]
-           and bridge.next_decision==('upload-progress',item.id),
+           and bridge.next_decision==('upload-progress',item.id)
+           and bridge.next_scope.text()=='查看采购进度（原批次）',
            main=main,groups=groups,detail=details,table=cells,batch=item.id)
     w.shot(w.win,'上传已受理待核原单')
     if w.scenario=='ux-drift':

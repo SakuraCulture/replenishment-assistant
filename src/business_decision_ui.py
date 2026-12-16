@@ -9,6 +9,29 @@ from console_layout import ResponsiveGrid
 from ui_controls import button, label
 
 
+def can_review_run(host, key):
+    """The fast entrance must be the exact current, unedited run."""
+    if not key or key[0] != 'restock-review':
+        return False
+    from business_flow import review_state
+    from daily_signing_state import writable
+    from scheduled_snapshots import fields_for, identity_for
+
+    day, versions = key[1]
+    codes = tuple(host.run_codes)
+    if (not codes or host.worker or day != host.job_day or not writable(host)
+            or len(versions) != len(codes) or {s for s, _ in versions} != set(codes)):
+        return False
+    for s, version in versions:
+        result = identity_for(host.results, s)
+        if (result is None or id(result) != version or s in host.preissue_drafts
+                or host.production.reviewed.get(s) is result
+                or host.production.signed.get(s, (None,))[0] is result
+                or review_state(host.states.get(s, {}).get('state'), fields_for(host.results, s)) != 'ready'):
+            return False
+    return True
+
+
 class Notice(QFrame):
     def __init__(self, host, open_item):
         super().__init__(host, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
@@ -18,6 +41,7 @@ class Notice(QFrame):
         self.setAccessibleName('业务待办通知')
         self.host, self.open_item = host, open_item
         self.key = None
+        self.run_scope = ()
         self.setFixedWidth(345)
         box = QVBoxLayout(self)
         box.setContentsMargins(14, 11, 14, 11)
@@ -28,8 +52,10 @@ class Notice(QFrame):
         box.addWidget(self.scope)
         actions = QHBoxLayout()
         later = button('稍后处理', self.dismiss)
-        self.action = button('', lambda: self.open_item(self.key), True)
-        for control in (later, self.action):
+        self.detail = button('逐款审核', lambda: self.open_item(self.key))
+        self.detail.hide()
+        self.action = button('', self.proceed, True)
+        for control in (later, self.detail, self.action):
             control.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             actions.addWidget(control)
         box.addLayout(actions)
@@ -48,13 +74,34 @@ class Notice(QFrame):
         self.key = decision.key
         self.title.setText(decision.title)
         self.scope.setText(decision.scope)
-        self.action.setText(decision.action)
+        quick = can_review_run(self.host, self.key)
+        self.run_scope = tuple(self.host.run_codes) if quick else ()
+        self.detail.setVisible(quick)
+        self.action.setText('审核本轮并签发' if quick else decision.action)
+        self.setFixedWidth(max(345, self.layout().minimumSize().width()))
         self.adjustSize()
         self.place()
         self.show()
 
+    def proceed(self):
+        if not self.key:
+            return
+        if not self.run_scope:
+            self.open_item(self.key)
+            return
+        # A calculation, draft or selection may have changed since the notice.
+        host, key, original = self.host, self.key, self.run_scope
+        self.dismiss()
+        if not can_review_run(host, key) or original != tuple(host.run_codes):
+            host.statusBar().showMessage('本轮范围或待核内容已变化，请按最新待办核对。', 8000)
+            host.home_console.refresh_decisions()
+            return
+        host.show_section(1)
+        host.daily_desk.execution.review_run()
+
     def dismiss(self):
         self.key = None
+        self.run_scope = ()
         self.hide()
 
 
@@ -359,8 +406,12 @@ def project(console):
         if members:
             refs=tuple(by_key(h) for h in members)
             occupied.update(refs)
+            # Matching refs route this screen only. The queue opens the original
+            # batch, so never report a matching subset as the whole upload.
+            scope = (summary(tuple(job.lines.values())) if len(refs) == len(job.lines)
+                     else f'当前匹配 {len(refs)} 张 · 查看原批次的完整进度')
             rows.append(Decision(('upload-progress',job.ident),'翱象采购已授权',
-                                 summary([job.lines[k] for k in refs]),'查看采购进度',
+                                 scope,'查看采购进度',
                                  partial(host.aoxiang_workflows.open_queue,job.ident),working,
                                  warehouse_refs=refs,filter_members=order_members(members),
                                  search_values=search_orders(members)))
