@@ -230,13 +230,13 @@ def owner(row):
     return 'human'
 
 
-def overview(scope):
+def overview(scope, *, human_count=None):
     from collections import Counter
     counter=Counter()
     for row in scope:
         t=row.get('platform_tracking') or {}
         state=status(row)
-        assigned=owner(row)
+        assigned=owner(row) if human_count is None else None
         bound=bool(t.get('jst_numbers'))
         counter.update({'bound':bound, 'intake':bool(bound and state==WAIT),
                         'verify':state==CONFIRM,'paid':state in (PAID,DIFF),
@@ -245,6 +245,8 @@ def overview(scope):
                         'delivery':bool(t.get('linked_purchase') and row.get('next')=='receipt' and
                                         not t.get('receipt_needs_review')),
                         'human':assigned=='human'})
+    if human_count is not None:
+        counter['human']=human_count
     return (f"本批 {len(scope)} 张   ·   已回绑 {counter['bound']}   待导入财务单 {counter['intake']}   待确认付款 {counter['verify']}"
             f"   已确认付款 {counter['paid']}   ·   预览就绪 {counter['ready']}   已关联采购 {counter['po']}"
             f"   待到货 {counter['delivery']}   ·   需我处理 {counter['human']}")

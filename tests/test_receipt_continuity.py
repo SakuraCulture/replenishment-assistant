@@ -98,6 +98,22 @@ class ReceiptContinuity(unittest.TestCase):
             self.assertTrue(display_group(row,'receipt',owner))
             self.assertFalse(display_group(row,'receipt','human'))
 
+    def test_paid_history_with_closed_shortage_belongs_to_receiving_only(self):
+        from fulfillment_data import fulfillment_summary
+        row={'next':None,'store':'S','status':'已结束','health':{'payment':True,'receipt':True},
+             'present':{'payment':True,'receipt':True},'platform_tracking':{'linked_purchase':'PO1'},
+             'receipt_progress':{'po':'PO1','short':True,'extra':True,'review':True}}
+        self.assertTrue(display_group(row,None,'human'))
+        self.assertTrue(display_group(row,'receipt','human'))
+        self.assertFalse(display_group(row,'payment','human'))
+        self.assertTrue(display_group(row,'payment','complete'))
+        summary=fulfillment_summary([row],'payment')
+        self.assertEqual(summary['counts']['human'],0)
+        self.assertIn('需我处理 0',summary['pipeline'])
+        row['execution_conflict']='原执行待核'
+        self.assertTrue(display_group(row,'payment','human'))
+        self.assertTrue(display_group(row,'payment','attention'))
+
     def test_saved_manifest_recheck_uses_the_active_account_but_not_a_new_po(self):
         class Client:
             order='PO1'

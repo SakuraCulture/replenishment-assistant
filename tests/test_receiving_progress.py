@@ -32,6 +32,25 @@ class Observations(unittest.TestCase):
     def project(self,o=None):
         return rp.project(self.i,self.b,self.r,o)
 
+    def test_native_proof_unit_issue_blocks_mixed_quantity_even_if_intent_lacks_units(self):
+        data=self.observe(600,400,True)
+        for line in self.lines:
+            del line['unit']  # Older intents keep the verified units only in PO evidence.
+        data['rows'][0]['unit']='箱'
+        data.update(issues=[dict(code='RECEIPT_UNIT_CHANGED',sku='100',message='入库与采购单位不一致')],eligible=False)
+        p=self.project(data)
+        self.assertTrue(p['review'] and p['quantity_conflict'])
+        self.assertEqual((p['quantity'],p['received'],p['percent'],p['remaining'],p['shortage']),
+                         ('1000',None,None,None,None))
+        self.assertFalse(p['final'] or p['full'])
+        self.assertEqual(p['pending'],1)
+        self.assertIsNone(p['lines'][0]['received'])
+        self.assertIsNone(p['lines'][0]['difference'])
+        self.assertIn('单位',p['lines'][0]['reason'])
+        self.assertEqual(p['lines'][1]['received'],'400')
+        self.assertEqual(rp.fields(p,str)['receipt_rate'],'待核')
+        self.assertEqual(rp.summary([dict(receipt_progress=p)])['known'],0)
+
     def test_pay_change_keeps_quantity_and_all_visible_projections_flag_the_one_po(self):
         from fulfillment_data import display_group
         value=self.project(self.observe(350,250))

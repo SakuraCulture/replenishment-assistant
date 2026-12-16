@@ -301,6 +301,12 @@ def display_group(row, stage, group, today=None):
     tracking = row.get('platform_tracking') or {}
     evidence = facts(row, stage)
     if group in ('human','system','external','complete'):
+        # A posted shortage still needs a receiving review. It does not
+        # reopen a healthy, bound payment in the payment history view.
+        if (stage=='payment' and following in (None,'receipt') and tracking.get('linked_purchase')
+                and ((row.get('health') or {}).get('payment') or row.get('reviewed_payment'))
+                and not display_group(row,'payment','attention')):
+            return group=='complete'
         return paid_facts.owner(row)==group
     if group == 'intake':
         return bool(tracking.get('jst_numbers')) and paid_facts.status(row)==paid_facts.WAIT
@@ -412,7 +418,7 @@ def fulfillment_summary(scope, stage, today=None):
             short=str(sum(number(r['receipt_breakdown']['short']) for r in parts))
     return {'counts': counts, 'orders': len(scope), 'stores': len({row['store'] for row in scope}),
             'pending_uploads':[s for r in scope if (s:=snapshot(r))] if stage in (None,'payment') else [],
-            'pipeline':paid_facts.overview(scope) if stage in (None,'payment') else '',
+            'pipeline':paid_facts.overview(scope,human_count=counts['human']) if stage in (None,'payment') else '',
             'receipt_short':short,'receiving':rp.summary(scope) if stage=='receipt' else None,
             'unfinished': len(pending), 'queue_value': scoped_value(pending, 'signed'),
             'attention': sum(bool(display_group(row, stage, 'attention')) for row in scope),
