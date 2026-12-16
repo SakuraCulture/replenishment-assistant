@@ -95,17 +95,27 @@ class Query:
     def _wait_for_quiet(self, cancel):
         # Two unchanged samples only choose *when* to read. _read_once still
         # checks all three source versions on either side of the projection.
-        deadline = time.monotonic()+6
+        # Sixty preview commits can outlast the normal six-second window.
+        # Only evidence of ongoing local commits extends it. Reduce the probe
+        # rate then; keep cancellation responsive and the full-read cap at four.
+        started = time.monotonic()
         previous = self._version()
         same = 0
-        for probe in range(1, 31):
-            checkpoint(cancel)
-            time.sleep(.2)
-            checkpoint(cancel)
+        moving = False
+        for probe in range(1, 91):
+            for _ in range(1 if probe <= 30 else 2):
+                checkpoint(cancel)
+                time.sleep(.2)
+                checkpoint(cancel)
             current = self._version()
+            if previous is not None and current is not None and current != previous:
+                moving = True
             same = same+1 if current is not None and current == previous else 0
             previous = current
-            if same >= 2 or time.monotonic() >= deadline:
+            elapsed = time.monotonic()-started
+            if same >= 2 or elapsed >= 30:
+                break
+            if (probe >= 30 or elapsed >= 6) and (not moving or current is None):
                 break
         checkpoint(cancel)
         return probe

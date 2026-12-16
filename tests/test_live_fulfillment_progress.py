@@ -45,6 +45,49 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual(seen,[(1, ('HB','SD'),'原仓单')]*4)
                 self.assertEqual([p['tracking_settling'] for p in notices],[True])
 
+    def test_real_commits_past_six_seconds_reserve_last_read_for_quiet(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'workbench.sqlite3'
+            with closing(sqlite3.connect(path, isolation_level=None)) as writer, closing(Query(path,None)) as q:
+                writer.execute('CREATE TABLE lines(i)')
+                seen = []
+                def write():
+                    writer.execute('INSERT INTO lines VALUES(1)')
+                def read(*args):
+                    seen.append(writer.total_changes)
+                    if len(seen) < 4:
+                        write()
+                        raise _SnapshotChanged('写入中')
+                    return dict(tracking_metrics={},count=writer.total_changes,records=[],page=0)
+                def delay(t):
+                    if t == .2 and writer.total_changes < 38:
+                        write()
+                notes = []
+                with patch.object(q, '_read_once', read), patch('tracking_query.time.sleep',delay):
+                    answer = q.read(dict(_fulfillment=True),None,notes.append)
+                self.assertEqual(seen,[0,1,2,38])
+                self.assertEqual(answer['count'],38)
+                self.assertEqual(answer['tracking_metrics']['quiet_probes'],35)
+                self.assertEqual(len(notes),1)
+
+    def test_continuous_commits_remain_bounded_and_cancellable(self):
+        for stop in (False,True):
+            with self.subTest(stop=stop), closing(Query('unused',None)) as q:
+                ticks = []
+                cancel = threading.Event()
+                def sleep(t):
+                    if t == .2:
+                        ticks.append(t)
+                        if stop and len(ticks)==33:
+                            cancel.set()
+                with patch.object(q,'_read_once',side_effect=_SnapshotChanged('写入中')) as read, \
+                     patch.object(q,'_version',side_effect=lambda:(len(ticks),)), \
+                     patch('tracking_query.time.sleep',sleep), \
+                     patch('tracking_query.time.monotonic',return_value=0):
+                    with self.assertRaises(Cancelled if stop else _SnapshotChanged):
+                        q.read(dict(_fulfillment=True),cancel,lambda _:None)
+                self.assertEqual((len(ticks),read.call_count),(33,3) if stop else (150,4))
+
     def test_cancel_during_quiet_does_not_run_fourth_read(self):
         stopped = threading.Event()
         with closing(Query('unused',None)) as q, patch.object(q,'_version',return_value=(1,)), \
