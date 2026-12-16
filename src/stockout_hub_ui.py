@@ -33,7 +33,7 @@ class Page(QWidget):
                 for wh,box in self.warehouses.items():box.setChecked(wh in saved.get('warehouses',WAREHOUSES))
             except (ValueError,OSError,AttributeError,TypeError):self.preference_error='上次范围偏好未读取，请重新选择；分析结果未变。'
         self.collect=button('按所选范围采集',self.start_collect,True);row.addWidget(self.collect)
-        self.stop=button('安全暂停',lambda:entry.pause());row.addWidget(self.stop)
+        self.stop=button('安全暂停',lambda:entry.manual_pause());row.addWidget(self.stop)
         self.background=QCheckBox('离开后继续')
         active = entry.worker and entry.worker.operation == 'hub_collect'
         self.background.setChecked(entry.background if active else entry.manual_background)

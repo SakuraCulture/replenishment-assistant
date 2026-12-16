@@ -99,7 +99,11 @@ class NativeFixture:
                 if self.pause_on_reserve:self.commands[cid]['state']='RUNNING';self.cancel.set()
                 if self.unknown_once:self.unknown_once=False;raise RuntimeError('受理响应中断，结果未知')
             return {'record':copy.deepcopy(self.commands[cid])}
-        if action=='status':return copy.deepcopy(self.commands[v['command_id']])
+        if action=='status':
+            if v['command_id'] not in self.commands:
+                from aoxiang_client import ComponentError
+                raise ComponentError('COMMAND_NOT_FOUND','未找到自动化作业')
+            return copy.deepcopy(self.commands[v['command_id']])
         if action in {'resume','pause'}:
             row=self.commands[v['command_id']];row['sequence']+=1;row['state']='PAUSED' if action=='pause' else 'SUCCEEDED';return copy.deepcopy(row)
         if action=='retry':
@@ -164,6 +168,42 @@ class PipelineTests(unittest.TestCase):
         ids=list(self.native.commands)
         self.assertEqual(self.run_it(rid)['state'],'COMPLETE');self.assertEqual(list(self.native.commands),ids)
         self.assertEqual(len(ids),1)
+        self.assertEqual(sum(p.get('action')=='reserve' for _,p in self.native.calls),1)
+
+    def test_missing_acceptance_and_status_error_keeps_original_without_dispatch(self):
+        from aoxiang_client import ComponentError
+        rid=self.repo.new_run()['id'];self.native.unknown_once=True
+        with self.assertRaises(ValueError):self.run_it(rid)
+        first=self.repo.run(rid)['external']['ax_commands']
+        def unavailable(service,**payload):
+            if service=='ax' and payload.get('action')=='status':
+                raise ComponentError('BROWSER_DISCONNECTED','无法查询原回执')
+            return self.native.rpc(service,**payload)
+        with self.assertRaises(ValueError):execute(self.repo,rid,unavailable,self.cancel)
+        self.assertEqual(self.repo.run(rid)['external']['ax_commands'],first)
+        self.assertEqual(self.run_it(rid)['state'],'COMPLETE')
+        self.assertEqual(sum(p.get('action')=='reserve' for _,p in self.native.calls),1)
+
+    def test_export_deadline_is_not_manual_pause_and_resume_uses_original_receipt(self):
+        from unittest.mock import patch
+        from stockout_acquisition import ExportTimeout
+        rid=self.repo.new_run()['id']
+        def slow(service,**payload):
+            value=self.native.rpc(service,**payload)
+            if payload.get('action')=='reserve':
+                job=self.native.commands[value['record']['id']]
+                job['state']='RUNNING'
+                value['record']=copy.deepcopy(job)
+            return value
+        with patch('stockout_acquisition.EXPORT_WAIT_SECONDS',0),self.assertRaises(ExportTimeout):
+            execute(self.repo,rid,slow,self.cancel)
+        self.assertFalse(self.cancel.is_set())
+        self.assertEqual(self.repo.run(rid)['state'],'REVIEW')
+        original=next(iter(self.native.commands.values()))
+        task=original['items'][0]['task_id']
+        self.assertEqual(self.run_it(rid)['state'],'COMPLETE')
+        self.assertEqual(original['items'][0]['task_id'],task)
+        self.assertEqual([p['action'] for s,p in self.native.calls if s=='ax' and p['action'] not in ('status','configuration')],['reserve','pause','resume'])
 
     def test_cancel_during_projection_preserves_ready_store_and_original_files(self):
         from unittest.mock import patch
@@ -191,6 +231,9 @@ class PipelineTests(unittest.TestCase):
         for code,cid in commands.items():
             self.assertEqual(result['external']['ax_commands'][code],cid)
             self.assertEqual(self.native.commands[cid]['request']['scope']['warehouse_codes'],[code])
+            self.assertEqual([p['action'] for s,p in self.native.calls if s=='ax' and
+                              p.get('values',{}).get('command_id',p.get('values',{}).get('command',{}).get('command_id'))==cid][:2],
+                             ['status','reserve'])
         self.assertEqual(len(self.native.commands),3)
 
     def test_business_pending_stays_untouched_and_does_not_lock_analysis(self):

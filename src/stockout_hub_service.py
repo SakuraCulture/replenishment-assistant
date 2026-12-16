@@ -133,7 +133,7 @@ def children(journal,row):
 
 
 def execute(journal,rid,rpc,cancel,progress=lambda _:None):
-    from stockout_acquisition import collect_catalogs,execute as collect_stores
+    from stockout_acquisition import collect_catalogs,execute as collect_stores,ExportTimeout
     from stockout_acquisition import prepare_catalog
     import warehouse_stockout as warehouse
     row=actual_day_if_unsubmitted(journal,journal.run(rid))
@@ -249,7 +249,7 @@ def execute(journal,rid,rpc,cancel,progress=lambda _:None):
                 try:
                     result=collect_stores(stores,child['id'],rpc,cancel,progress,catalogs_prepared=True,recover_only=recover_only)
                     if result['state']!='COMPLETE':errors['store']='门店已完成部分范围；可继续补未完成项'
-                except Cancelled:raise
+                except (Cancelled,ExportTimeout):raise
                 except Exception as exc:
                     errors['store']=str(exc)
                     if temporary(exc):waits['store']=str(exc)

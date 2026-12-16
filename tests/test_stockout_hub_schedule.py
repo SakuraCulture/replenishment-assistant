@@ -12,6 +12,63 @@ from stockout_schedule_queue import Queue
 
 
 class HubScheduleTests(unittest.TestCase):
+    def scheduled(self,temp,retry=True):
+        queue=Queue(Path(temp));clock=datetime.now(TZ)
+        queue.accept_workbench('run','key',clock.isoformat(),clock.isoformat(),
+                               {'mode':'store'},{'plan':'night','retry':retry})
+        return queue,clock,queue.claim(clock)
+
+    def test_operator_stop_survives_interrupted_close_and_stale_reply(self):
+        with tempfile.TemporaryDirectory() as temp:
+            q,clock,claim=self.scheduled(temp)
+            q.pause_claim('run',claim['epoch'])
+            q=Queue(Path(temp));q.recover()
+            q.finish('run',claim['epoch'],'COMPLETE')
+            self.assertEqual(q.entries()[0]['state'],'PAUSED')
+            self.assertFalse(q.workbench_candidates(clock))
+            self.assertIsNone(q.claim(automatic=True))
+            q.request('run',False)
+            original=q.claim(clock)
+            self.assertEqual(original['id'],claim['id'])
+            self.assertGreater(original['epoch'],claim['epoch'])
+            self.assertFalse(original.get('operator_pause'))
+
+    def test_late_worker_failure_cannot_clear_stop_and_completed_receipt_wins(self):
+        for state,expected in [('REVIEW','PAUSED'),('QUEUED','PAUSED'),('COMPLETE','COMPLETE')]:
+            with self.subTest(state=state),tempfile.TemporaryDirectory() as temp:
+                q,clock,claim=self.scheduled(temp)
+                q.pause_claim('run',claim['epoch'])
+                q.finish('run',claim['epoch'],state)
+                self.assertEqual(q.entries()[0]['state'],expected)
+                self.assertFalse(q.workbench_candidates(clock))
+
+    def test_wait_exhaustion_retries_only_when_enabled_and_only_once(self):
+        for enabled in [False,True]:
+            with self.subTest(enabled=enabled),tempfile.TemporaryDirectory() as temp:
+                q,clock,claim=self.scheduled(temp,enabled)
+                q.finish('run',claim['epoch'],'REVIEW','翱象导出等待超过60分钟')
+                self.assertEqual(bool(q.workbench_candidates(clock)),enabled)
+                self.assertIsNone(q.claim())
+                if not enabled:
+                    self.assertIsNone(q.claim(automatic=True))
+                    continue
+                second=q.claim(automatic=True)
+                self.assertTrue(second['dispatch_retry'])
+                self.assertEqual(second['id'],claim['id'])
+                q.finish('run',second['epoch'],'REVIEW')
+                self.assertFalse(q.workbench_candidates(clock))
+                self.assertIsNone(q.claim(automatic=True))
+
+    def test_operator_can_pause_automatic_retry_before_claim(self):
+        with tempfile.TemporaryDirectory() as temp:
+            q,clock,claim=self.scheduled(temp)
+            q.finish('run',claim['epoch'],'PARTIAL')
+            self.assertTrue(q.workbench_candidates(clock))
+            q.request('run',True)
+            self.assertFalse(q.workbench_candidates(clock))
+            self.assertIsNone(q.claim(automatic=True))
+            self.assertEqual(q.entries()[0]['state'],'PAUSED')
+
     def test_same_time_legacy_plans_form_one_both_request(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);clock=datetime(2026,11,7,7,59,tzinfo=TZ)

@@ -14,9 +14,13 @@ class Bridge:
         self.host,self.cancel,self.progress=host,cancel,progress
         self.ax=self.jst=self.token=None;self.last_ax=None;self.jst_operation=False
         self.catalog_batches=set()
+        self.yielded=False
 
     def yielding(self):
-        return bool(self.token and self.token.is_set())
+        if self.token and self.token.is_set():
+            self.yielded=True
+            return True
+        return False
 
     def request(self,payload):
         service=payload['service']
@@ -35,7 +39,7 @@ class Bridge:
                 self.ax.start()
             if self.yielding():self.cancel.set()
             self.last_ax=payload.get('values',{}).get('command_id') or payload.get('values',{}).get('command',{}).get('command_id') or self.last_ax
-            if self.cancel.is_set() and action in {'reserve','resume','retry'}:
+            if self.cancel.is_set() and action in {'reserve','resume','retry','collection.continue'}:
                 raise ValueError('已请求安全暂停，未启动后续导出；原任务保留')
             return self.ax.request(action,**payload.get('values',{}))
         if service=='jst':
@@ -139,6 +143,7 @@ class Task(QThread):
         self.host,self.operation,self.arguments=host,operation,arguments
         self.ctx=multiprocessing.get_context('spawn');self.cancel=self.ctx.Event()
         self.bridge_factory=bridge_factory;self.worker_target=worker_target;self.pid=None;self.diagnostic=None;self.cancel_reason='';self.retryable=False
+        self.cancel_requested=False
         adopted=getattr(host,'current_warehouse_adopted',None)
         if adopted:self.warehouse_adopted.connect(adopted)
 
@@ -183,6 +188,11 @@ class Task(QThread):
             if not received:error='分析工作进程异常退出；原任务编号和已确认原件保留，请继续原任务核对'
         except Exception as exc:error=str(exc)
         finally:
+            # Quiescing the bridge is unconditional. It must not make every
+            # failure look like an operator pause when the Qt signal arrives.
+            self.cancel_requested=self.cancel.is_set()
+            if self.cancel_requested and not self.cancel_reason and getattr(bridge,'yielded',False):
+                self.cancel_reason='翱象会话安全让行，稍后继续原采集'
             self.cancel.set()
             parent.close();child.close()
             if process.pid is not None and process.is_alive():

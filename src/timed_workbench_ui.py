@@ -708,7 +708,8 @@ class Workbench(QDialog):
             from stockout_hub_service import preview
             entry=host.stockout_hub;claim=getattr(entry,'scheduled_claim',None)
             if pause and claim and claim['id']==rid and entry.worker:
-                entry.worker.cancel.set()
+                if not entry.manual_pause():raise ValueError(entry.message)
+                self.note.setText('已请求暂停，原采集任务保留')
             else:
                 values=row['request'] or {};plan=None
                 if not pause and values.get('input_error'):plan=preview(self.manager.root,values['mode'],values['warehouses'])

@@ -105,11 +105,13 @@ class Entry(BaseEntry):
         else:self.settle_schedule('REVIEW')
         super().success(result)
     def failure(self,message):
-        cancelled=getattr(self.worker,'cancel',None) and self.worker.cancel.is_set()
+        cancelled=getattr(self.worker,'cancel_requested',False)
         reason=getattr(self.worker,'cancel_reason','')
-        self.settle_schedule('PAUSED' if cancelled else 'REVIEW',message,
-                             retry=getattr(self.worker,'retryable',False) or
-                             cancelled and ('安全让行' in reason or '安全结束后退出' in reason))
+        if cancelled:
+            retry='安全让行' in reason or '安全结束后退出' in reason
+        else:
+            retry=getattr(self.worker,'retryable',False)
+        self.settle_schedule('PAUSED' if cancelled else 'REVIEW',message,retry=retry)
         super().failure(message)
     def arm(self):
         manager=getattr(self.host,'scheduled',None)
@@ -117,6 +119,22 @@ class Entry(BaseEntry):
 
     def due(self):
         self.arm()
+
+    def manual_pause(self):
+        claim=getattr(self,'scheduled_claim',None)
+        if self.worker and self.worker.operation=='hub_scheduled' and claim:
+            from stockout_schedule_queue import Queue
+            try:
+                Queue(self.host.repository.folder).pause_claim(claim['id'],claim['epoch'])
+            except Exception as exc:
+                self.status('暂停未登记，请刷新并重试：'+str(exc))
+                return False
+            self.worker.cancel_reason='经办人已请求暂停，保留原采集任务'
+            self.worker.cancel.set()
+            self.status(self.worker.cancel_reason)
+        else:
+            self.pause()
+        return True
 
     def pause(self,message='已请求安全暂停；原任务和原件保留'):
         super().pause(message)

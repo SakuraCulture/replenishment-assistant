@@ -11,15 +11,29 @@ def signature(folder):
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--out',type=Path,required=True);parser.add_argument('--exe',type=Path);parser.add_argument('--case',default='all');args=parser.parse_args()
     out=args.out.resolve();out.mkdir(parents=True,exist_ok=False)
-    # Private LOCALAPPDATA is on C and target is on the output disk (D in acceptance).
+    # The caller selects the private QA volume via TEMP and the target via --out.
     results=[]
-    cases=['confirm','cancel','unsaved_cancel','async','background_fail','shutdown_exception','apply_failure','cleanup_failure','interrupt_before','interrupt_after','busy','viewer_failure','large_file','cwd_in_source','qt_handle','login_pause','hot_journal','corrupt_database','external_journal'] if args.case=='all' else [args.case]
+    cases=['long_paths','confirm','cancel','unsaved_cancel','async','background_fail','shutdown_exception','apply_failure','cleanup_failure','interrupt_before','interrupt_after','busy','viewer_failure','large_file','cwd_in_source','qt_handle','login_pause','hot_journal','corrupt_database','external_journal'] if args.case=='all' else [args.case]
     import data_relocation as move
     for case in cases:
         folder=out/case;folder.mkdir();local=Path(os.environ['TEMP'])/('replenishment-location-'+os.urandom(8).hex())
         local.mkdir();source=local/'YoutuanTools/补货助手';source.mkdir(parents=True)
         import test_archive_orders as fixture
         fixture.seed(source)
+        long_files={}
+        if case=='long_paths':
+            from migration_paths import io_path
+            folder_key=Path('.settings.order-import-'+'1'*32)/'jst_catalog_sync/downloads'
+            filename='validate-01234567-89ab-cdef-0123-456789abcdef.request.json'
+            keys=[folder_key/('a'*36)/('b'*36)/filename,folder_key/('深'*102)/('子'*102)/filename]
+            for size in (259,260,261):
+                keys.append(folder_key/('x'*(size-len(str(source/folder_key/filename))-1))/filename)
+                assert len(str(source/keys[-1]))==size
+            for number,key in enumerate(keys):
+                f=io_path(source/key);f.parent.mkdir(parents=True,exist_ok=True)
+                f.write_text(json.dumps({'synthetic':True,'index':number}),'utf-8')
+                long_files[key.as_posix()]=hashlib.sha256(f.read_bytes()).hexdigest()
+            io_path(source/keys[1].parent/'保留空目录').mkdir()
         with closing(sqlite3.connect(source/'settings/closed-wal.sqlite3')) as db,db:
             db.execute('PRAGMA journal_mode=WAL');db.execute('CREATE TABLE evidence(value)');db.execute("INSERT INTO evidence VALUES('clean-wal-preserved')")
         assert not Path(str(source/'settings/closed-wal.sqlite3')+'-wal').exists()
@@ -70,13 +84,28 @@ def main():
             (folder/'copy-release').touch();code=wait(process,file)
         else:code=run(case)
         value=journal()
-        if case in ('confirm','async','cleanup_failure','busy','large_file','cwd_in_source','qt_handle','login_pause','hot_journal'):
+        if case in ('long_paths','confirm','async','cleanup_failure','busy','large_file','cwd_in_source','qt_handle','login_pause','hot_journal'):
             assert code==0 and value['state']=='COMPLETED',(case,code,value)
             deadline=time.monotonic()+45
             while not (folder/'reopen-exited').exists() and time.monotonic()<deadline:time.sleep(.05)
             assert (folder/'reopen-ready').is_file() and (folder/'reopen-exited').is_file(),'Automatic reopen did not finish'
             assert Path((folder/'reopen-ready').read_text('utf-8')).resolve()==(target/'settings').resolve()
             assert signature(target/'settings')==expected and source.is_junction()
+            if case=='long_paths':
+                import zipfile
+                assert value['phase']=='COMPLETED' and not value['result']['old_copy_remains']
+                with zipfile.ZipFile(value['archive']) as archive:
+                    for key,digest in long_files.items():
+                        assert hashlib.sha256(io_path(target/key).read_bytes()).hexdigest()==digest
+                        assert hashlib.sha256(io_path(source/key).read_bytes()).hexdigest()==digest
+                        assert hashlib.sha256(archive.read('data/'+key)).hexdigest()==digest
+                        assert not io_path(Path(value['backup'])/key).exists()
+                    assert io_path(target/keys[1].parent/'保留空目录').is_dir()
+                (folder/'long-paths.json').write_text(json.dumps({
+                    'lengths':[len(str(source/key)) for key in long_files],'files':long_files,
+                    'source_tables':expected,'target_tables':signature(target/'settings'),
+                    'archive_sha256':value['result']['archive_sha256'],'contents_verified':True,
+                    'old_alias_verified':True,'empty_folder_verified':True},ensure_ascii=False,indent=2),'utf-8')
             if case=='cleanup_failure':
                 assert value['phase']=='CLEANUP_PENDING' and Path(value['backup']).is_dir()
             else:
@@ -134,7 +163,7 @@ def main():
             assert not any(e['event'] in ('harness_exception','watchdog_safe_close','unexpected_auto_connection') for e in events),events
             messages.extend(e for e in events if e['event']=='real_message')
         assert all(e['phase']=='RUNNING' for e in messages),'A cleanup path created a widget'
-        if case in ('confirm','async','cleanup_failure','busy','large_file','cwd_in_source','qt_handle','login_pause','hot_journal'):
+        if case in ('long_paths','confirm','async','cleanup_failure','busy','large_file','cwd_in_source','qt_handle','login_pause','hot_journal'):
             events=[json.loads(line) for line in (folder/(case+'-events.jsonl')).read_text('utf-8').splitlines()]
             assert any(e['event']=='copy_after_qt_destroyed' and e['instance_guard_retained'] for e in events),'No verified Qt-free, guarded copy'
             if case=='qt_handle':assert any(e['event']=='qt_directory_released' for e in events),'Application-owned directory handle was not released'

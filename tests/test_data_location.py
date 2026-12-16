@@ -31,6 +31,59 @@ class DataLocation(unittest.TestCase):
         with closing(sqlite3.connect(root/'settings/workbench.sqlite3')) as db:
             return {name:db.execute('SELECT * FROM '+name+' ORDER BY 1,2').fetchall() for name in ('normal_orders','normal_revisions','normal_work_revisions','source_files')}
     def prepare(self):return move.prepare(self.source,self.target)
+    @unittest.skipUnless(os.name=='nt','Windows legacy path semantics')
+    def test_long_pending_import_is_copied_archived_and_verified_without_system_opt_in(self):
+        from migration_paths import io_path
+        import zipfile
+        relative=Path('.settings.order-import-'+'f'*32)/'jst_catalog_sync/downloads'/('a'*36)/('b'*36)
+        deep=relative/('深'*80)/('级'*90)
+        targets=[relative/('validate-'+'d'*36+'.request.json'),deep/'校验.json']
+        for n,key in enumerate(targets):
+            file=io_path(self.source/key)
+            file.parent.mkdir(parents=True,exist_ok=True)
+            file.write_bytes(bytes([n,7,12]))
+        empty=deep/'空目录'
+        io_path(self.source/empty).mkdir()
+        def legacy(fn):
+            def call(path,*args,**kwargs):
+                if isinstance(path,(str,Path)) and len(str(path))>=260 and not str(path).startswith('\\\\?\\'):
+                    raise FileNotFoundError(2,'legacy API cannot see path',str(path))
+                return fn(path,*args,**kwargs)
+            return call
+        with patch.object(Path,'stat',legacy(Path.stat)),patch.object(os,'scandir',legacy(os.scandir)), \
+                patch.object(Path,'open',legacy(Path.open)),patch.object(Path,'mkdir',legacy(Path.mkdir)), \
+                patch.object(Path,'unlink',legacy(Path.unlink)),patch.object(Path,'rmdir',legacy(Path.rmdir)):
+            self.assertFalse((self.source/targets[0]).is_file())
+            plan,result=self.apply()
+            self.assertEqual(result['phase'],'COMPLETED')
+            self.assertFalse(result['result']['old_copy_remains'])
+            with zipfile.ZipFile(plan['archive']) as saved:
+                for n,key in enumerate(targets):
+                    expected=bytes([n,7,12])
+                    self.assertEqual(io_path(self.target/key).read_bytes(),expected)
+                    self.assertEqual(saved.read('data/'+key.as_posix()),expected)
+                    self.assertFalse(io_path(Path(plan['backup'])/key).exists())
+                self.assertIn('data/'+empty.as_posix()+'/',saved.namelist())
+                self.assertTrue(io_path(self.target/empty).is_dir())
+        self.assertEqual(self.business(self.target),self.before)
+
+    @unittest.skipUnless(os.name=='nt','Windows SQLite VFS')
+    def test_long_active_sqlite_uses_write_guard_and_preserves_all_rows(self):
+        from migration_paths import io_path
+        key=Path('settings')/('深'*100)/('层'*106)/'active.sqlite3'
+        io_path(self.source/key).parent.mkdir(parents=True)
+        uri=(self.source/key).as_uri()+'?vfs=win32-longpath'
+        with closing(sqlite3.connect(uri,uri=True)) as db:
+            db.execute('CREATE TABLE sample(k INTEGER)')
+            db.execute('INSERT INTO sample VALUES(23)')
+            db.commit()
+            db.execute('BEGIN IMMEDIATE')
+            with self.assertRaisesRegex(ValueError,'仍被'):self.apply()
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.apply()[1]['phase'],'COMPLETED')
+        with closing(sqlite3.connect((self.target/key).as_uri()+'?mode=ro&vfs=win32-longpath',uri=True)) as db:
+            self.assertEqual(db.execute('SELECT * FROM sample').fetchall(),[(23,)])
+
     def apply(self):
         plan=self.prepare();return plan,move.apply(plan)
     def test_automatic_paths_use_private_localappdata_and_explicit_defaults_remain_supported(self):
@@ -241,7 +294,7 @@ with patch.object(m,'browser_rows',return_value=[]),patch('application_reset._ch
         def changed(path,progress=None):
             nonlocal added
             result=original(path,progress)
-            if not added and Path(path).is_relative_to(Path(plan['stage'])):
+            if not added and move.io_path(path).is_relative_to(move.io_path(plan['stage'])):
                 added=True;(self.source/'late-added.txt').write_text('keep')
             return result
         with patch.object(move,'digest',changed),self.assertRaisesRegex(ValueError,'新增文件1'):move.apply(plan)

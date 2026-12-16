@@ -34,7 +34,7 @@ def start_smoke(app,win,args):
             import openpyxl
             def forbidden(*a,**kw):raise AssertionError('真实平台调用禁止')
             with patch.object(Bridge,'request',forbidden):
-                require(root.nav.text()=='缺货率' and not win.stockout.nav.isVisible() and not win.warehouse_stockout.nav.isVisible(),'只有一个缺货率导航入口')
+                require(root.nav.text()=='缺货率治理' and not win.stockout.nav.isVisible() and not win.warehouse_stockout.nav.isVisible(),'只有一个缺货率治理导航入口')
                 require(root.page is None and win.stockout.page is None and win.warehouse_stockout.page is None,'未进入时两个分析页面均未创建')
                 win.warehouse_stockout.enter();wait();require(win.stockout.page is None,'直接进入大仓不创建门店页面')
                 for wh in ('山东仓','河北仓'):request(win.warehouse_stockout,'ingest',{'path':str(out/'inputs'/(wh+'.xlsx')),'warehouse':wh})
@@ -64,6 +64,9 @@ def start_smoke(app,win,args):
                     require(book['门店_门店总览']['E2'].value==.5,'门店导出与前端50%一致')
                 finally:book.close()
                 require(all(not d['qt_loaded'] for d in diagnostics),'分析子进程不加载Qt');require(len(beats)>5,'分析期间主界面心跳继续')
+                if '--recovery' in args:
+                    from stockout_recovery_smoke import exercise
+                    exercise(win,out,store,require)
                 if '--durable' in args:
                     from datetime import datetime,timedelta
                     from stockout_common import TZ
