@@ -449,6 +449,25 @@ class Workflows:
             return job
         selected=set(keys) if keys is not None else None
         if selected is not None and (not selected or not selected<={i['key'] for i in job['items']}):raise ValueError('所选原任务范围已变化，请刷新')
+        # A stopped verification pass may hold only the tail of the old queue.
+        # On explicit recovery also recheck earlier failed rows in the requested
+        # scope. Never turn this pass into a submission, even for mixed batches.
+        if (job['kind']=='upload' and job['state']=='PAUSED'
+                and job.get('verification_only') and job.get('verification_queue')):
+            queued=set(job['verification_queue'])
+            scope=[]
+            for item in job['items']:
+                if selected is not None and item['key'] not in selected:continue
+                if item.get('source_deleted') or item.get('rebuild_to'):continue
+                observed=item.get('purchase_observation') or {}
+                if item['item_id'] in queued or (item['state'] in ('FAILED','REVIEW','ACCEPTED')
+                        and _purchase_id(item) and observed.get('taskId') and not observed.get('additionalTaskIds')):
+                    scope.append(item['item_id'])
+            if not scope:raise ValueError('所选范围没有可继续核对的原采购任务，原记录保留')
+            job.pop('verification_resume_at',None)
+            job.update(state='QUEUED',verification_queue=scope,next_poll_at=0,
+                       message='仅核对原采购任务，核实明细后自动关联，不重复上传')
+            return self._save(db,job,'ORIGINAL_VERIFICATION_QUEUED')
         dispatch=[]
         for item in job['items']:
             if selected is not None and item['key'] not in selected:continue

@@ -75,6 +75,51 @@ function reserve(f,p=intent()){f.ledger.reserve(p,sha256(JSON.stringify(p)));ret
 function sent(f,p){let r=f.ledger.get(p.id);for(const next of ['PREPARING','READY','SUBMITTING'])r=f.ledger.update(r.id,r.sequence,next,next==='SUBMITTING'?{uploadAttempted:true}:{});return r;}
 function deferred(){let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};}
 
+test('accepted PO keeps its real ledger checkpoint across missing detail, restart and read-only retry',async t=>{
+  const f=await fixture(t),p=reserve(f),a=receipt(p),orderId='PO-QA-ORIGINAL',day='2026-12-16';
+  const baseline={from:day,orderIds:[]};
+  let r=f.ledger.get(p.id);
+  for(const state of ['PREPARING','READY','SUBMITTING'])
+    r=f.ledger.update(p.id,r.sequence,state,state==='READY'?{baseline}:state==='SUBMITTING'?{uploadAttempted:true}:{});
+  r=f.ledger.accepted(a);
+  const task={taskId:a.taskId,code:a.code,status:'FINISHED',successCount:'2',failCount:'0'};
+  let detail=0,files=0,lookup=0,upload=0;
+  for(const verifyOnly of [false,true]){
+    const service=new PurchaseCreateService({state:f.state,ledger:f.ledger,coordinatorFactory:({verification})=>({
+      run:async scope=>{
+        files++;
+        assert.equal(verification.importTaskId,a.taskId);
+        assert.equal(scope.orderId,orderId);
+        throw Object.assign(new Error('offline export pending'),{code:'PURCHASE_TASK_PENDING'});
+      }
+    })});
+    service.context=async()=>({adapter:{
+      purchaseImportTask:async q=>{assert.equal(q.taskId,a.taskId);return task;},
+      queryCreateOrders:async q=>{
+        if(lookup++)assert.equal(q.orderId,orderId);
+        return {rows:[{supplyOrderId:orderId,buyerWarehouseCode:p.basis.store,sellerMerchantCode:p.supplierCode,
+          buyerMessage:p.note,orderType:'3',status:'0',gmtCreate:String(Date.parse(day+'T11:22:33+08:00'))}]};
+      },
+      readPurchaseDetail:async()=>{detail++;throw Object.assign(new Error('offline detail missing'),{code:'PURCHASE_RESPONSE_LOST'});},
+    }});
+    service.upload=async()=>{upload++;throw Error('must never upload');};
+    const machine=new MachinePurchaseCreate({ledger:f.ledger,adapter:service});
+    machine.start(p.id,{expectedTaskId:a.taskId,verifyOnly});
+    await machine.pending;
+    await f.reopen();
+    r=f.ledger.get(p.id);
+    assert.equal(r.error?.code,'PURCHASE_TASK_PENDING');
+    assert.equal(r.verification.detailFallback.cause.code,'PURCHASE_RESPONSE_LOST');
+    assert.deepEqual([r.verification.orderId,r.verification.taskId,r.verification.day],[orderId,a.taskId,day]);
+    assert.deepEqual(r.intent,p);
+    assert.deepEqual(r.receipt,a);
+    assert.equal(r.binding,null);
+    assert.throws(()=>f.ledger.update(p.id,r.sequence,'VERIFYING',{intent:{}}),{code:'PURCHASE_STATE_IMMUTABLE'});
+  }
+  assert.deepEqual([lookup,detail,files,upload],[2,1,2,0]);
+  assert.equal(f.ledger.events(p.id).filter(e=>e.kind==='ORIGINAL_PO_NEEDS_NATIVE_PROOF').length,1);
+});
+
 test('accepted Excel import resumes with one task read and one list read, and the same PO can be registered for receipt',async t=>{
   const f=await fixture(t),p=reserve(f),accepted=receipt(p);
   const orderId='PO202611291122330001',day='2026-11-29',calls=[];
