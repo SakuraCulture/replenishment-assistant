@@ -8,7 +8,8 @@ from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, Signal, QTimer, Qt, QSignalBlocker
+from PySide6.QtCore import QObject, QThread, Signal, QTimer, Qt, QSignalBlocker, QEvent
+from PySide6.QtWidgets import QApplication, QPlainTextEdit
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QComboBox, QLabel, QProgressBar,
                              QTableWidget, QTableWidgetItem, QMessageBox, QSpinBox, QLineEdit, QPushButton, QCheckBox, QToolButton, QMenu)
 from ui_controls import button, label
@@ -431,6 +432,54 @@ class Manager(QObject):
         if not for_maintenance and self.stopping:raise ValueError('后台队列已停止：'+self.queue_error+'。请在首页点击“重新检查后台”')
 
 
+class _BatchMessage(QPlainTextEdit):
+    """Reserve two lines even for short messages. Long messages scroll locally."""
+    def __init__(self):
+        super().__init__()
+        self.setReadOnly(True)
+        self.setFrameShape(self.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setStyleSheet('QPlainTextEdit {background:transparent; padding:0;}')
+        self.document().setDocumentMargin(1)
+        self.ensurePolished()
+        self.setFixedHeight(2 * self.fontMetrics().lineSpacing() + 6)
+
+    def text(self):
+        return self.toPlainText()
+
+    def setText(self, message):
+        if message != self.text():
+            self.setPlainText(message)
+
+
+class _BatchTable(QTableWidget):
+    """An action can be replaced or filtered out between two native mouse presses."""
+    _last_action = None
+
+    def setCellWidget(self, row, column, widget):
+        if widget is not None and column == 8:
+            widget.installEventFilter(self)
+        super().setCellWidget(row, column, widget)
+
+    def eventFilter(self, watched, event):
+        if (event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
+                and event.button() == Qt.MouseButton.LeftButton):
+            pos = event.globalPosition().toPoint()
+            now = time.monotonic()
+            if self._last_action:
+                last, point = self._last_action
+                delta = pos - point
+                if ((now - last) * 1000 <= QApplication.doubleClickInterval()
+                        and max(abs(delta.x()), abs(delta.y())) <= QApplication.styleHints().mouseDoubleClickDistance()):
+                    event.accept()
+                    return True
+            if isinstance(watched, QPushButton) and watched.isEnabled():
+                self._last_action = (now, pos)
+            else:
+                self._last_action = None
+        return super().eventFilter(watched, event)
+
+
 class QueueDialog(QDialog):
     WAITING_NOTE='已确认更新预览，等后台检查结束后自动继续。更改勾选或关闭窗口会取消等待。'
 
@@ -451,8 +500,7 @@ class QueueDialog(QDialog):
         self.jobs = QComboBox()
         self.jobs.currentIndexChanged.connect(self.selected)
         v.addWidget(self.jobs)
-        self.summary = label('')
-        self.summary.setWordWrap(True)
+        self.summary = _BatchMessage()
         v.addWidget(self.summary)
         self.authorization = label('', 'muted')
         self.authorization.setWordWrap(True)
@@ -471,7 +519,7 @@ class QueueDialog(QDialog):
         selection.addWidget(label('点行查看，勾选办理','muted'))
         selection.addStretch()
         v.addLayout(selection)
-        self.table = QTableWidget(0, 13)
+        self.table = _BatchTable(0, 13)
         self.table.setHorizontalHeaderLabels(['选择', '门店', '仓', '补货单号', '本项状态',
                                                '数量', '平台采购单', '提示', '单项操作',
                                                '采购金额', '金额差额', '款数', '原付款金额'])
@@ -492,9 +540,7 @@ class QueueDialog(QDialog):
                                  mapping={6:Field('po','平台采购单','code')},
                                  scope='按仓单 · 上传仅含可见勾选 · 继续整批仍按原任务')
         v.addWidget(self.table, 1)
-        self.row_hint = label('')
-        self.row_hint.setTextFormat(Qt.TextFormat.PlainText)
-        self.row_hint.setWordWrap(True)
+        self.row_hint = _BatchMessage()
         self.row_hint.setVisible(False)
         v.addWidget(self.row_hint)
         row = QHBoxLayout()
@@ -545,6 +591,8 @@ class QueueDialog(QDialog):
         self.upload_btn = button('确认创建待提交采购单', self.upload, True)
         commands.addWidget(self.upload_btn)
         close_btn = QPushButton('收起')
+        # The stop action appears only while a worker owns this batch.
+        close_btn.setMinimumHeight(max(self.stop_btn.minimumHeight(), self.stop_btn.sizeHint().height()))
         close_btn.setToolTip('收起窗口后，已排队作业仍会继续。')
         close_btn.setShortcut('Alt+H')
         close_btn.setAccessibleName('收起 Alt+H，保持补货助手运行')
@@ -552,7 +600,8 @@ class QueueDialog(QDialog):
         commands.addWidget(close_btn)
         v.addLayout(commands)
         self.bar = QProgressBar();v.addWidget(self.bar)
-        self.note = label('');self.note.setWordWrap(True);v.addWidget(self.note)
+        self.note = _BatchMessage()
+        v.addWidget(self.note)
         from table_readability import fit_window
         fit_window(self,1160,720)
         self.timer = QTimer(self);self.timer.setInterval(1000);self.timer.timeout.connect(self.refresh);self.timer.start()
@@ -564,7 +613,7 @@ class QueueDialog(QDialog):
         for column in (12, 3, 7):
             self.table.setColumnHidden(column, not show)
         bound = self.current and any(self.purchase_number(item) for item in self.current['items'])
-        self.table.setColumnHidden(6, not (show or bound))
+        self.table.setColumnHidden(6, not (show or bound or (self.current and self.current['kind']=='upload')))
 
     @staticmethod
     def purchase_number(item):
@@ -745,7 +794,7 @@ class QueueDialog(QDialog):
             old_authorized = self.authorized_keys
             self.authorized_keys = self.manager.store.authorized_keys(selected) if job and job['kind'] == 'prepare' else set()
             active = bool(self.manager.worker and self.manager.worker.job['id'] == selected)
-            self.note.setText(business_note(self.manager.message) if active or not job else business_note(job.get('message') or ''))
+            note_text = business_note(self.manager.message if active or not job else job.get('message') or '')
             self.stop_btn.setEnabled(active)
             self.stop_btn.setVisible(active)
             self.retry_btn.setText('继续核对未完成采购' if job and job['kind']=='upload' else '重跑全部失败项')
@@ -786,12 +835,12 @@ class QueueDialog(QDialog):
                 return
             stamp=self._observations(job,jobs)
             if getattr(self,'blocked_at',None)==stamp:
-                self.note.setText(self.blocked_reason)
+                note_text = self.blocked_reason
             else:
                 self.blocked_at=None
                 self.note.setToolTip('')
             if self.pending_rebuild:
-                self.note.setText(self.WAITING_NOTE)
+                note_text = self.WAITING_NOTE
             done = sum(i['state'] in DONE_ITEM for i in job['items'])
             self.bar.setRange(0, len(job['items']))
             from work_feedback import ax_facts
@@ -808,11 +857,12 @@ class QueueDialog(QDialog):
             if not self.pending_rebuild and getattr(self,'blocked_at',None)!=stamp:
                 if (active or job['state'] in ('QUEUED','YIELDED')):
                     clock=meter.pulse.timing(time.monotonic(),alive=bool(active and self.manager.worker.isRunning())) if meter else '等待开始'
-                    self.note.setText(clock+' · 可切页或收起，保持补货助手运行。'+self.note.text())
+                    note_text = clock+' · 可切页或收起，保持补货助手运行。'+note_text
                 elif facts['manual'] and job.get('daily_preview') and job['kind']=='prepare':
-                    self.note.setText('实付已保存，采购预览待恢复。请核对未完成项，无需重新确认付款。')
+                    note_text = '实付已保存，采购预览待恢复。请核对未完成项，无需重新确认付款。'
                 elif job['state'] not in ('CANCELLED','PAUSED') and job['kind']=='receipt':
-                    self.note.setText(facts['next'])
+                    note_text = facts['next']
+            self.note.setText(note_text)
             if preview and self.authorized_keys:
                 ready=sum(bool(self.is_upload_ready(i)) for i in job['items'])
                 claimed=sum(i['key'] in self.authorized_keys for i in job['items'])
@@ -841,13 +891,14 @@ class QueueDialog(QDialog):
             previous = self.current['items'] if self.current and self.current['id']==job['id'] else ()
             current_key = previous[cursor]['item_id'] if 0 <= cursor < len(previous) else None
             position = self.table.verticalScrollBar().value()
+            horizontal = self.table.horizontalScrollBar().value()
             self.rendered_id=job['id']
             self.current = job
             self.show_evidence()
             blocker = QSignalBlocker(self.table)
             self.table.setRowCount(len(job['items']))
             for n, i in enumerate(job['items']):
-                self.table.setRowHeight(n,54 if job['kind']=='upload' and i.get('error') else 34)
+                self.table.setRowHeight(n,max(34, self.table.fontMetrics().height()+12))
                 h = i.get('head') or i.get('basis') or {}
                 selectable = (i['state'] in ('PREPARED','PENDING','FAILED','REVIEW','BOUND','ACCEPTED','VOIDED')
                               or i.get('rebuild_to') or local_preparation(i,job['kind']))
@@ -906,10 +957,16 @@ class QueueDialog(QDialog):
                     self.table.setCellWidget(n,8,b)
                 elif job['kind']=='upload' and i['state'] in ('FAILED','REVIEW','ACCEPTED','BOUND') and not i.get('rebuild_to') and not i.get('source_deleted'):
                     action = '刷新原单状态' if i['state']=='BOUND' else '继续核对采购结果'
-                    b=button('已排入原单核对' if is_queued else action,lambda checked=False,item_id=i['item_id']:self.verify([item_id]))
-                    if i['state']=='BOUND':
-                        b.setToolTip('采购单已关联。仅在平台状态变动时刷新原号，无需重传。')
-                    b.setEnabled(job['state']!='CANCELLED' and not is_queued and not auto_retry);self.table.setCellWidget(n,8,b)
+                    target = (job['id'], i['item_id'])
+                    b = self.table.cellWidget(n,8)
+                    if getattr(b,'purchase_target',None) != target:
+                        b = button(action,lambda checked=False,ref=target:self.verify_row(*ref))
+                        b.purchase_target = target
+                        self.table.setCellWidget(n,8,b)
+                    b.setText('已排入原单核对' if is_queued else action)
+                    b.setAccessibleName(b.text())
+                    b.setToolTip('采购单已关联。仅在平台状态变动时刷新原号，无需重传。' if i['state']=='BOUND' else action)
+                    b.setEnabled(job['state']!='CANCELLED' and not is_queued and not auto_retry)
                 elif i['state']=='ACCEPTED' and not active:
                     self.table.setCellWidget(n,8,button('继续核对原受理结果',lambda checked=False,key=i['key']:self.recover_original([key])))
                 elif i['state'] in ('FAILED','REVIEW'):
@@ -918,10 +975,12 @@ class QueueDialog(QDialog):
                 else:self.table.removeCellWidget(n,8)
             if job['items']:
                 row = next((n for n,i in enumerate(job['items']) if i['item_id'] == current_key), 0)
-                self.table.setCurrentCell(row, 1)
-                if current_key:
-                    self.table.verticalScrollBar().setValue(position)
+                if not previous or (current_key and row != cursor):
+                    self.table.setCurrentCell(row, 1)
             self.joined.restrict(list(range(self.table.rowCount())))
+            if previous:
+                self.table.horizontalScrollBar().setValue(horizontal)
+                self.table.verticalScrollBar().setValue(position)
             blocker.unblock()
             self.detail_controls()
             self.check_controls()
@@ -939,7 +998,7 @@ class QueueDialog(QDialog):
             if msg and msg.text():
                 hint=f"当前行 · {item['key']}　{msg.text()}"
         self.row_hint.setText(hint)
-        self.row_hint.setVisible(bool(hint))
+        self.row_hint.setVisible(bool(self.current and self.current['kind']=='upload'))
         self.preview_btn.setEnabled(bool(item and item.get('package')))
         self.reason_btn.setEnabled(bool(item and item.get('error')))
         self.reason_btn.setVisible(self.reason_btn.isEnabled())
@@ -1205,6 +1264,15 @@ class QueueDialog(QDialog):
         try:
             self.manager.ensure_owner();self.manager.store.retry_items(self.id,positions,self.current['sequence']);self.manager.tick();self.refresh()
         except Exception as exc:QMessageBox.warning(self,'未排入重跑',str(exc))
+
+    def verify_row(self, batch, item_id):
+        if not self.current or self.id != batch or self.current['id'] != batch:
+            return
+        for row,item in enumerate(self.current['items']):
+            if item['item_id'] == item_id:
+                if not self.table.isRowHidden(row) and item_id not in self.current.get('verification_queue',()):
+                    self.verify([item_id])
+                return
 
     def verify(self,item_ids):
         try:
