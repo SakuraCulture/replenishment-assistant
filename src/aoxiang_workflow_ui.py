@@ -478,6 +478,9 @@ class _BatchTable(QTableWidget):
 
     def setCellWidget(self, row, column, widget):
         if widget is not None and column == 8:
+            # A mouse press must not focus/auto-scroll to a clipped cell.
+            # Keyboard users can still tab to the action.
+            widget.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             widget.installEventFilter(self)
         super().setCellWidget(row, column, widget)
 
@@ -1299,6 +1302,16 @@ class QueueDialog(QDialog):
         for row,item in enumerate(self.current['items']):
             if item['item_id'] == item_id:
                 if not self.table.isRowHidden(row) and item_id not in self.current.get('verification_queue',()):
+                    # Disabling a focused cell button moves Qt focus to the
+                    # next row. Pin details to the clicked order before enqueue.
+                    table=self.table
+                    scrolls=(table.horizontalScrollBar(),table.verticalScrollBar())
+                    offsets=[bar.value() for bar in scrolls]
+                    if table.cellWidget(row,8) and table.cellWidget(row,8).hasFocus():
+                        table.setFocus(Qt.FocusReason.OtherFocusReason)
+                    table.setCurrentCell(row,1)
+                    for bar,offset in zip(scrolls,offsets):
+                        bar.setValue(offset)
                     self.verify([item_id])
                 return
 

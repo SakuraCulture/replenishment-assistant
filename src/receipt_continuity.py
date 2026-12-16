@@ -106,7 +106,9 @@ def guidance(head,progress):
     if progress.get('sync_action'):
         action=progress['sync_action']
         if progress.get('sync_due'):
-            action+='，下次检查 '+time.strftime('%H:%M:%S',time.localtime(progress['sync_due']))
+            at=progress['sync_due']
+            action+=('，最早复查 '+time.strftime('%H:%M:%S',time.localtime(at))
+                     if at>time.time() else '，按队列接续')
         lines.append('收货核对 · '+action+'。可离开本页，请保持助手运行')
     elif progress.get('sync_filter')=='po_access' or progress.get('sync_code')=='PURCHASE_MERCHANT_CHANGED':
         lines.append('收货核对 · 请切换到原商家有权限的账号，再同步原采购')

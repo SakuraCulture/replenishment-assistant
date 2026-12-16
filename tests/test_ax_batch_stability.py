@@ -123,6 +123,26 @@ class BatchStabilityTests(unittest.TestCase):
         self.press(self.position(18))
         self.assertEqual(self.m.lookups[-1],('upload-test',['id-19']))
 
+    def test_disabling_clicked_button_does_not_target_the_next_order(self):
+        self.d.resize(1160,840)
+        self.settle()
+        self.t.scrollToTop()
+        h=self.t.horizontalScrollBar()
+        h.setValue(max(0,h.maximum()-6))
+        self.t.item(2,0).setCheckState(Qt.Checked)
+        self.settle()
+        for n in (1,6):
+            p=self.position(n)
+            p.setX(min(p.x(), self.t.viewport().width()-12))
+            self.assertIs(self.t.viewport().childAt(p),self.t.cellWidget(n,8))
+            offset=self.t.horizontalScrollBar().value(),self.t.verticalScrollBar().value()
+            self.press(p)
+            self.assertEqual(self.t.currentRow(),n)
+            self.assertEqual((self.t.horizontalScrollBar().value(),self.t.verticalScrollBar().value()),offset)
+            self.assertEqual(self.d.checked_rows(),[2])
+            self.assertEqual(self.m.lookups[-1],('upload-test',[f'id-{n+1}']))
+            self.assertIn(f'BH-{n+1}',self.d.row_hint.text())
+
     def test_stale_button_cannot_verify_another_batch_or_hidden_order(self):
         self.t.setRowHidden(17,True)
         self.d.verify_row('upload-test','id-18')
