@@ -23,6 +23,11 @@ def load(path):
 
 
 class Jst(Component):
+    scheduled_waiting = False
+
+    def acquire_wait(self, warehouses, cancel, progress):
+        return self.acquire()
+
     def __init__(self, root, data, phase):
         super().__init__(root/'jst-fixture')
         self.path = root/'controlled-jst.json'

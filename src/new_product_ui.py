@@ -121,6 +121,11 @@ class NewProductDialog(QDialog):
         self.model=NewProductModel(self.rows,selected,self);self.widgets=[(RowSelection(self.model,i),RowQuantity(self.model,i)) for i in range(len(self.rows))]
         self.table=QTableView();self.table.setModel(self.model);self.table.setEditTriggers(QTableView.EditTrigger.DoubleClicked|QTableView.EditTrigger.EditKeyPressed);self.table.setItemDelegateForColumn(8,QuantityEditor(self));v.addWidget(self.table,1)
         for j,width in enumerate([45,160,130,42,65,72,65,66,95,80,260]):self.table.setColumnWidth(j,width)
+        from joined_filter import Field
+        from joined_filter_ui import bind_cells
+        self.joined=bind_cells('new.selection',self,v,self.table,HEADERS,self.refresh,index=v.indexOf(self.table),
+                mapping={3:Field('must','必卖','flag'),7:Field('pack','最小单位','number'),8:Field('qty','首铺数量','number')},
+                scope='当前门店 · 筛选外已选保留',compact=True)
         self.note=label('','muted');v.addWidget(self.note)
         row=QHBoxLayout();row.addWidget(button('选中当前筛选可选商品',lambda:self.bulk(True)));row.addWidget(button('清空当前筛选选择',lambda:self.bulk(False)));row.addStretch();self.clear_btn=button('清空全店选择',self.clear_all);self.clear_btn.setStyleSheet('color:#A52A2A;');row.addWidget(self.clear_btn);self.undo_selection=None;self.undo_btn=button('撤销上次批量选择',self.undo_bulk);self.undo_btn.setEnabled(False);row.addWidget(self.undo_btn);self.preview_btn=button('预览预算变化',self.review,True);row.addWidget(self.preview_btn);row.addWidget(button('取消',self.reject));v.addLayout(row)
         self.filter_timer=QTimer(self);self.filter_timer.setSingleShot(True);self.filter_timer.setInterval(275);self.filter_timer.timeout.connect(self.refresh)
@@ -132,7 +137,9 @@ class NewProductDialog(QDialog):
         from PySide6.QtCore import QSignalBlocker
         controls=[self.scope,self.warehouse,self.category,self.group,self.selection_filter,self.priority_filter,self.budget_filter,self.search];locks=[QSignalBlocker(c) for c in controls]
         for c in controls[:-1]:c.setCurrentIndex(0)
-        self.scope.setCurrentText('可选');self.search.clear();del locks;self.refresh()
+        self.scope.setCurrentText('可选');self.search.clear();del locks
+        if self.joined.plan:self.joined.clear()
+        else:self.refresh()
 
     def refresh(self,*_):
         if hasattr(self,'table') and self.table.state()==QTableView.State.EditingState:self.filter_timer.start(50);return
@@ -148,6 +155,13 @@ class NewProductDialog(QDialog):
             visible=visible and filters.accepts(self.cur[d['E']],{'budget':self.budget_filter.currentText(),'must':self.priority_filter.currentText()})
             if visible:indices.append(i)
             if chosen:count+=1;hidden+=not visible;total+=self.model.cost(i) or 0
+        def data(i):
+            d=self.rows[i]
+            return (None,d.get('D'),d.get('E'),d.get('_must_sell'),d.get('_category'),d.get('AU'),
+                     d.get('G'),d.get('BD'),self.model.quantities[i],self.model.cost(i),
+                     self.model.static_values(i)[10]+'；'+self.model.quantity_sources[i]+'；'+(self.model.quantity_issue(i) or ''))
+        indices=self.joined.match_cells(indices,data,lambda i:i)
+        hidden=count-sum(self.model.selected[i] for i in indices)
         self.model.filter(indices)
         self.clear_btn.setText(f'清空全店选择（{count}款）')
         pending=sum(bool(self.model.quantity_issue(i)) and not self.model.reasons[i] for i in range(len(self.rows)))

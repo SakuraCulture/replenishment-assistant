@@ -15,7 +15,7 @@ import {checkCreatedPurchase,PURCHASE_LIST_SOURCE} from './purchase-create-contr
 import {evidenceFromPurchaseDetail,evidenceFromPurchaseList} from './purchase-detail-proof.mjs';
 
 const TRANSIENT_READS=new Set(['IDENTITY_RESPONSE_TIMEOUT','PURCHASE_QUERY_TIMEOUT','TASK_LIST_TIMEOUT','TASK_NOT_FOUND','DOWNLOAD_TIMEOUT']);
-const USE_NATIVE_FILES=new Set(['PURCHASE_DETAIL_PAGE_UNAVAILABLE','PURCHASE_VERIFY_TIMEOUT','PURCHASE_CREATED_MISMATCH',
+const USE_NATIVE_FILES=new Set(['PURCHASE_DETAIL_PAGE_UNAVAILABLE','PURCHASE_VERIFY_TIMEOUT','PURCHASE_RESPONSE_LOST','PURCHASE_CREATED_MISMATCH',
   'PURCHASE_DETAIL_MISMATCH','PURCHASE_DECIMAL','INVALID_COUNT','PURCHASE_SKU_COUNT']);
 const LIST_INCOMPLETE=new Set([...USE_NATIVE_FILES,'PURCHASE_LIST_PROOF_INCOMPLETE']);
 
@@ -112,7 +112,13 @@ export class PurchaseCreateService{
   async observe(p,receipt,{signal,retryMainRunId=null,verifyOnly=false,originalUnits}){
     const context=await this.context(p,signal),{adapter}=context;
     let r=this.ledger.get(p.id);
-    const read=(stage,action)=>retryPurchaseRead(stage,action,{signal,progress:this.progress});
+    // Python owns the durable retry queue. One attempt per read, release
+    // this browser to the next order rather than sleeping inside the worker.
+    const read=async(stage,action)=>{
+      const start=Date.now();
+      try{return await retryPurchaseRead(stage,action,{signal,progress:this.progress,backoff:[]});}
+      finally{this.progress(stage+' · 用时 '+(Date.now()-start)+' 毫秒');}
+    };
     this.progress('查询原导入任务 '+receipt.taskId);
     const task=await read('查询原导入任务',()=>adapter.purchaseImportTask({taskId:receipt.taskId,identity:p.identity,reuseExistingPage:true}));
     let summary=importResult(task,receipt.taskId,p.rows.length);
@@ -188,7 +194,7 @@ export class PurchaseCreateService{
       }
     }
     this.progress('核对原采购商品明细 '+c.supplyOrderId);
-    if(pendingDraft&&(!prior||prior.status==='SUCCEEDED')&&adapter.readPurchaseDetail){
+    if(pendingDraft&&!r.detailFallback&&(!prior||prior.status==='SUCCEEDED')&&adapter.readPurchaseDetail){
       let proof;
       try{
         const detail=await read('读取原采购详情',()=>adapter.readPurchaseDetail({
@@ -196,13 +202,18 @@ export class PurchaseCreateService{
         proof=this.browserProof(p,receipt,evidenceFromPurchaseDetail(p,task,c,detail,day));
       }catch(error){
         if(signal?.aborted||!USE_NATIVE_FILES.has(error.code))throw error;
+        if(r.state==='VERIFYING'){
+          const current=this.ledger.get(p.id);
+          this.ledger.update(p.id,current.sequence,'VERIFYING',{
+            requiresDetailedVerification:true,detailFallback:{orderId:c.supplyOrderId,at:now(),cause:errorInfo(error)}
+          },'ORIGINAL_PO_NEEDS_NATIVE_PROOF');
+        }
         this.progress('原采购详情未取齐或口径待核，继续核对原单主子文件');
       }
       if(proof)return this.saveBrowserProof(p,proof,signal);
     }
     const verification={importTaskId:receipt.taskId,orderId:c.supplyOrderId,retryRunId:retryMainRunId};
-    // Retry read operations inside the existing coordinator. Export acceptance
-    // remains fenced by the original intent and can never enter this retry.
+    // The coordinator checkpoints receipt, download and validation separately.
     const checkedAdapter={...adapter,
       queryPurchase:query=>read('查询原采购商品明细范围',()=>adapter.queryPurchase({...query,reuseExistingPage:true})),
       purchaseTask:(id,source,query)=>read('查询原采购核对任务 '+source,()=>adapter.purchaseTask(id,source,{...query,reuseExistingPage:true})),

@@ -67,11 +67,11 @@ class FilterExplanationTests(unittest.TestCase):
         self.assertEqual(explanation['excluded_count'],1)
     def test_13_12_identifies_legacy_order_and_explains_the_actual_stage_filter(self):
         data=self.read();self.assertEqual((data['scope'],data['count'],len(data['records'])),(13,12,12))
-        self.assertTrue(all(r['status']=='待付款' for r in data['records']))
+        self.assertTrue(all(r['status']=='待分配' and r['next']=='jst_generate' for r in data['records']))
         excluded=data['filter_explanation']['excluded'];self.assertEqual(len(excluded),1)
         row=excluded[0]
         self.assertEqual({k:row[k] for k in ('oid','number','store','name','warehouse','status')},
-                         {'oid':'synthetic-012','number':'BH-S012-HB','store':'S012','name':'合成门店S012','warehouse':'河北仓','status':'待付款'})
+                         {'oid':'synthetic-012','number':'BH-S012-HB','store':'S012','name':'合成门店S012','warehouse':'河北仓','status':'待分配'})
         self.assertEqual(row['reason_codes'],['stage'])
         self.assertIn('旧流程未留存运营签发单据',row['reasons'][0])
         self.assertEqual(set(row),{'oid','number','store','name','warehouse','status','reason_codes','reasons'})
@@ -86,7 +86,7 @@ class FilterExplanationTests(unittest.TestCase):
         self.assertEqual(len(row['reasons']),5)
         self.assertIn('所选山东仓，该单为河北仓',row['reasons'][2])
         self.assertIn('所选已锁，该单未锁',row['reasons'][3])
-        self.assertIn('待回传',row['reasons'][4]);self.assertIn('待付款',row['reasons'][4])
+        self.assertIn('待回传',row['reasons'][4]);self.assertIn('待分配',row['reasons'][4])
     def test_fixed_scope_does_not_change_total_scope_or_existing_membership(self):
         data=self.read(scope=[['synthetic-000','河北仓']])
         self.assertEqual((data['scope'],data['count']),(13,1));self.assertEqual(data['records'][0]['oid'],'synthetic-000')
@@ -98,7 +98,7 @@ class FilterExplanationTests(unittest.TestCase):
         data = self.read(_fulfillment=True, fulfillment_view='operations', fulfillment_group='pending')
         self.assertEqual(data['count'], 0)
         self.assertEqual(data['navigation_counts'],
-                         {'return': 0, 'operations': 0, 'payment': 13, 'receipt': 0, 'finished': 0})
+                         {'return': 0, 'operations': 0, 'payment': 0, 'jst': 13, 'receipt': 0, 'finished': 0})
         self.assertEqual(self.read(_fulfillment=True, warehouse='山东仓')['navigation_counts']['payment'], 0)
 
     def test_payment_generation_filter_uses_current_warehouse_order_and_explains_exclusions(self):
@@ -198,7 +198,7 @@ class FilterExplanationUiTests(unittest.TestCase):
         args=details.call_args.args
         self.assertEqual(args[1],'未显示订单与原因')
         self.assertEqual(args[2],['补货单号','门店编码','门店名称','仓','当前进度','全部未显示原因'])
-        self.assertEqual(args[3][0][:5],['BH-S012-HB','S012','合成门店S012','河北仓','待付款'])
+        self.assertEqual(args[3][0][:5],['BH-S012-HB','S012','合成门店S012','河北仓','待分配'])
         self.assertIn('旧流程未留存运营签发单据',args[3][0][5])
     def test_no_exclusions_and_failed_or_pending_query_disable_and_clear_entry(self):
         p=self.panel;p.query_ready(self.data,self.request)
@@ -217,11 +217,12 @@ class FilterExplanationUiTests(unittest.TestCase):
 
         self.assertEqual(self.panel.excluded_btn.text(),'查看未显示订单（13）');self.assertTrue(self.panel.excluded_btn.isEnabled())
 
-    def test_payment_generation_control_queries_and_clears_checked_scope(self):
+    def test_payment_generation_filter_preserves_check_but_executes_only_matching_scope(self):
         from lifecycle_home_ui import LifecycleWidget
         mark_generation(self.work,'synthetic-000')
         panel=LifecycleWidget(self.host,'payment')
         with patch.object(panel.reader,'request') as query:
+            panel.status.setCurrentText('本环节全部')
             panel.generation_filter.setCurrentText('已生成导入单')
             request,ready=query.call_args.args[:2]
             self.assertEqual(request['jst_generation'],'generated')
@@ -232,9 +233,16 @@ class FilterExplanationUiTests(unittest.TestCase):
             panel.generation_filter.setCurrentText('未生成导入单')
             request,ready=query.call_args.args[:2]
             self.assertEqual(request['jst_generation'],'missing')
-            self.assertFalse(panel.checked)
+            self.assertTrue(panel.checked)
+            self.assertFalse(panel.action_heads())
             ready(daily_batch.read(self.work.path,self.root/'cache.sqlite3',request))
             self.assertNotIn('synthetic-000',[r['oid'] for r in panel.records])
+            self.assertEqual(len(panel.checked),1)
+            self.assertEqual(panel.action_heads(),[])
+            panel.generation_filter.setCurrentText('已生成导入单')
+            request,ready=query.call_args.args[:2]
+            ready(daily_batch.read(self.work.path,self.root/'cache.sqlite3',request))
+            self.assertEqual([h['oid'] for h in panel.action_heads()],['synthetic-000'])
             panel.clear_filters()
             self.assertIsNone(query.call_args.args[0]['jst_generation'])
         panel.shutdown()

@@ -113,29 +113,73 @@ def reservations(db, wh, included, exclude=()):
     return values
 
 
+def held_elsewhere(db, wh, batch_id, exclude):
+    """Only untransferred old reservations can cross independent daily batches."""
+    totals={}
+    if not exists(db):
+        return totals
+    ignored=set(exclude)
+    has_batch = db.execute("SELECT 1 FROM sqlite_master WHERE name='jst_generation_batches'").fetchone()
+    sql="""
+        SELECT a.gid,r.sku,r.quantity FROM jst_active a
+        JOIN jst_headers h ON a.gid=h.gid
+        JOIN jst_reservations r ON a.gid=r.gid
+        LEFT JOIN jst_generation_batches b ON b.gid=a.gid
+        WHERE a.warehouse=? AND COALESCE(b.batch_id,'')<>?
+        AND json_extract(h.payload,'$.hold_since') IS NOT NULL
+        ORDER BY a.gid,r.sku"""
+    if not has_batch:
+        sql=sql.replace('LEFT JOIN jst_generation_batches b ON b.gid=a.gid','').replace("COALESCE(b.batch_id,'')","''")
+    for gid,sku,qty in db.execute(sql,(wh,batch_id)):
+        if gid not in ignored:
+            totals[sku]=totals.get(sku,Decimal(0))+Decimal(qty)
+    return {sku:allocation.text(q) for sku,q in totals.items()}
+
+
 def prepare_checked(path,heads,manual_order=False,correction=False,progress=lambda _:None,cancel=None,*,batch=None,current_catalogs=None):
     return prepare(path,heads,manual_order,correction,progress,cancel,enforce_admission=True,batch=batch,current_catalogs=current_catalogs)
 
 def prepare(path, heads, manual_order=False, correction=False, progress=lambda _: None, cancel=None,*,enforce_admission=False,batch=None,current_catalogs=None):
     import jst_batches
+    from jst_auto_order_store import allocation_status
     runid = uuid.uuid4().hex; orders = []; skipped = []; states = {}; bases = {}; seen = set()
     replace_allocations = bool(batch and batch.get('replace_allocations'))
     with closing(sqlite3.connect(path)) as db:
         db.execute('BEGIN')
         for supplied in heads:
-            checkpoint(cancel); h = lc.full_head(path, supplied); key = (h['oid'], h['warehouse'])
-            if db.execute("SELECT 1 FROM normal_orders WHERE oid=? AND kind IN ('policy','opening')",(h['oid'],)).fetchone():
-                raise ValueError('专项执行包请从原工作台按目标行预览和认领，已生成的包可继续原平台任务')
+            checkpoint(cancel)
+            key = (supplied['oid'], supplied['warehouse'])
             if key in seen:
                 raise ValueError('重复选择同一店仓订单')
-            seen.add(key); old = active(db, h)
+            seen.add(key)
+            # An order without a valid, confirmed demand cannot participate in
+            # the new allocation. Keep it visible without changing other orders.
+            isolate = batch and batch.get('new') and not correction and len(heads)>1
+            try:
+                h = lc.full_head(path, supplied)
+                from order_keys import validate_demand_basis
+                validate_demand_basis(db,h)
+            except wr.Conflict as exc:
+                if not isolate:
+                    raise
+                skipped.append(dict(head=supplied,reason=str(exc)))
+                continue
+            if db.execute("SELECT 1 FROM normal_orders WHERE oid=? AND kind IN ('policy','opening')",(h['oid'],)).fetchone():
+                raise ValueError('专项执行包请从原工作台按目标行预览和认领，已生成的包可继续原平台任务')
+            old = active(db, h)
             if replace_allocations:
                 blocker,previous_payment=replacement_gate(db,h,old)
             else:
                 blocker,previous_payment=allocation_gate(db,h,old,correction)
             if blocker:
                 skipped.append({'head': supplied, 'reason': blocker}); continue
-            basis, rows, saved, signed_products = return_basis(db, h)
+            try:
+                basis, rows, saved, signed_products = return_basis(db, h)
+            except ValueError as exc:
+                if not isolate or not db.execute("SELECT 1 FROM normal_orders WHERE oid=? AND kind='normal_model'",(h['oid'],)).fetchone():
+                    raise
+                skipped.append(dict(head=supplied,reason=str(exc)))
+                continue
             if not replace_allocations and not any(Decimal(r['base_quantity']) > 0 for r in rows) and not (correction and old):
                 skipped.append({'head': supplied, 'reason': '无要货，无需生成'}); continue
             wh = h['warehouse']
@@ -153,6 +197,7 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
                 compact['kind'] = 'material'
             round_token = (allocation_round(db,h) or (None,))[0]
             orders.append({'head': compact, 'basis': basis, 'rows': rows, 'saved': saved, 'old': old, 'signed_products':signed_products,'previous_payment':previous_payment,'material':is_material,'old_round':round_token,
+                           'platform_at_preview':allocation_status(db,h) if replace_allocations else None,
                            'warehouse_allocation_basis':allocation_basis(db,h)})
         kinds = {o['material'] for o in orders}
         if len(kinds) > 1:
@@ -167,12 +212,18 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
                     raise ValueError('重新分配须选齐该仓全部未锁已生成订单，避免改变其它订单占用')
         if not manual_order:
             orders.sort(key=lambda o: (o['saved'], o['head']['day'], o['head']['number']))
-        balances = {}; reserved = {}; cross = {}
+        balances = {}; reserved = {}; cross = {}; held = {}
         for wh, b in bases.items():
-            exclude={o['old'] for o in orders if correction and o['old']}
+            exclude={o['old'] for o in orders if (correction or replace_allocations) and o['old']}
             used = jst_batches.reservations(db,batch['batch_id'],wh,exclude) if batch else ({} if material else reservations(db, wh, set(b['included']), exclude))
             wanted = {r['sku'] for o in orders if o['head']['warehouse']==wh for r in o['rows'] if Decimal(r['base_quantity'])>0}
             own_batch = batch['batch_id'] if batch else None
+            if own_batch and not material:
+                ignored = sorted(exclude | set(b.get('included',())))
+                held[wh] = held_elsewhere(db,wh,own_batch,ignored), ignored
+                for sku,qty in held[wh][0].items():
+                    if sku in wanted:
+                        used[sku]=used.get(sku,Decimal(0))+Decimal(qty)
             cross[wh] = material_stock.cross_reservations(db, wh, b, wanted, material=material, batch_id=own_batch, exclude=exclude)
             for sku, qty in cross[wh]['reserved'].items():
                 used[sku] = used.get(sku, Decimal(0))+Decimal(qty)
@@ -204,6 +255,9 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
                 evidence=execution_evidence(path,o['head']['store'],wh,[r['sku'] for r in o['rows']],catalogs=catalogs,db=db)
                 evidence['default_catalog_revisions']=defaults
                 evidence['catalog_sources']=admission_sources
+                if not material:
+                    from admission import VERSION
+                    evidence['peer_medical_basis']=VERSION
                 current=current_catalogs.get(wh,{})
                 if current and current['revision']!=b['catalog']['revision']:
                     for sku, entry in evidence['items'].items():
@@ -228,11 +282,17 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
                      'catalog': warehouse_catalog.metadata(b['catalog']), 'draft_status': '待核对付款单'}
             if batch:
                 value.update(batch_id=batch['batch_id'],batch_epoch=batch['epoch'])
+                if wh in held:
+                    amounts,ignored=held[wh]
+                    value['held_others']={k:q for k,q in amounts.items() if k in wanted}
+                    if ignored:
+                        value['held_exclude']=ignored
                 if not batch.get('new'):
                     member=next((m for m in batch['members'] if (m['head']['oid'],m['head']['warehouse'])==(o['head']['oid'],wh)),None)
                     if not member or member['status']=='cancelled':raise wr.Conflict('订单不在本批有效范围')
                     value['position']=member['position']
-            if replace_allocations:value['replace_allocations']=True
+            if replace_allocations:
+                value.update(replace_allocations=True,platform_at_preview=o['platform_at_preview'])
             if o['warehouse_allocation_basis'] is not None:
                 value['warehouse_allocation_basis']=o['warehouse_allocation_basis']
             if o['old_round'] is not None:value['old_round']=o['old_round']
@@ -253,7 +313,10 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
 
 
 def validate_replacement(db,p):
+    from jst_auto_order_store import allocation_status
     head = p['head']
+    if 'platform_at_preview' in p and p['platform_at_preview'] != allocation_status(db,head):
+        raise wr.Conflict('聚水潭原单状态已变化，请先在订单跟踪核对原单：'+head['number'])
     if active(db,head)!=p['old'] or (allocation_round(db,head) or (None,))[0]!=p.get('old_round'):
         raise wr.Conflict('本仓单的分配已变化，请重新预览：'+head['number'])
 
@@ -270,7 +333,7 @@ def validate_allocation_gate(db, plan, *, correction):
         raise wr.Conflict('付款依据已变化，请重新预览分配：'+head['number'])
 
 
-def validate_plan(db, p, catalog_revisions=None):
+def validate_plan(db, p, catalog_revisions=None, *, peer_tags=None):
     h = p['head']
     require_document(db, h, (r['sku'] for r in p['rows'] if Decimal(r['quantity']) > 0))
     if allocation_basis(db,h) != p.get('warehouse_allocation_basis'):
@@ -281,11 +344,21 @@ def validate_plan(db, p, catalog_revisions=None):
     if p.get('admission'):
         from admission import snapshot
         if snapshot('',h['store'],db=db)!=p['admission']['context']:raise wr.Conflict('门店准入已变化，请重新分配：'+h['number'])
-        folder=Path(db.execute('PRAGMA database_list').fetchone()[2]).parent
-        latest=catalog_revisions if catalog_revisions is not None else {w:c['revision'] for w,c in warehouse_catalog.Repository(folder).catalogs().items()}
-        if latest!=p['admission']['default_catalog_revisions']:raise wr.Conflict('仓资料标签依据已更新，请重新分配：'+h['number'])
+        from admission import allocation_catalog_matches,peer_medical_tags
+        if catalog_revisions is None:
+            folder=Path(db.execute('PRAGMA database_list').fetchone()[2]).parent
+            catalogs=warehouse_catalog.Repository(folder).catalogs()
+            catalog_revisions={w:c['revision'] for w,c in catalogs.items()}
+            peer_tags=peer_medical_tags(catalogs,p['admission']['items'])
+        if not allocation_catalog_matches(p['admission'],h['warehouse'],catalog_revisions,peer_tags):
+            raise wr.Conflict('仓资料标签依据已更新，请重新分配：'+h['number'])
     purchases.validate_head(db, h)
     validate_replacement(db,p)
+    if p.get('batch_id') and h.get('kind')!='material':
+        actual=held_elsewhere(db,h['warehouse'],p['batch_id'],p.get('held_exclude',()))
+        needed={r['sku'] for r in p['rows'] if Decimal(r['demand'])>0}
+        if {sku:q for sku,q in actual.items() if sku in needed} != p.get('held_others',{}):
+            raise wr.Conflict('同仓商品的待交接占用已变化，请按当前库存重新预览：'+h['number'])
     validate_allocation_gate(db,p,correction=True)
     if increases:=(p.get('manual_correction') or {}).get('material_increase'):
         from allocation_amendments import validate_material_claims
@@ -338,7 +411,7 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
     if digest(v) != plan['digest']:raise ValueError('分配预览被修改，请重新预览')
     if any(p['summary']['issues'] for p in v['plans']) and not accept_issues:raise ValueError('请明确核对并排除待核商品后生成')
     storage_chunks.backup_before_write(Path(path),progress); checkpoint(cancel)
-    result={'generated':[], 'skipped':v['skipped'], 'zero':[], 'cancelled':False, 'errors':[]}; expected={w:tuple(s) for w,s in v['states'].items()}
+    result={'generated':[], 'skipped':v['skipped'], 'zero':[], 'zero_review':{}, 'excluded_rows':0, 'cancelled':False, 'errors':[]}; expected={w:tuple(s) for w,s in v['states'].items()}
     groups=[v['plans']] if v['correction'] else [[p] for p in v['plans']]
     waiting=deque((group,True) for group in groups)
     # Canonical run facts are independent of each order's transaction. Reuse
@@ -348,22 +421,48 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
     run_raw=wr.dumps(clean);run_digest=hashlib.sha256(run_raw.encode()).hexdigest()
     run_oids={p['head']['oid'] for p in v['plans']}|{p.get('head',{}).get('oid') for p in v.get('skipped',[])}
     run_removed=frozenset()
-    blocked=set()
-    catalog_check=warehouse_catalog.CatalogRevisionCheck(Path(path).parent)
+    from allocation_dependencies import Holds
+    from allocation_confirmation import already_committed,resolve_ack
+    prior=already_committed(path,v)
+    from work_feedback import allocation_event
+    confirmed=set(prior)
+    allocation_event(v,confirmed)
+    for item in v['plans']:
+        if item['operation'] in prior:
+            wh=item['head']['warehouse']
+            expected[wh]=(expected[wh][0],expected[wh][1]+1)
+    blocked=Holds()
+    from admission import peer_medical_tags
+    skus={sku for plan_item in v['plans'] for sku in (plan_item.get('admission') or {}).get('items',{})}
+    catalog_check=warehouse_catalog.CatalogRevisionCheck(
+        Path(path).parent,project=lambda catalogs:peer_medical_tags(catalogs,skus))
     while waiting:
         initial_group, may_retry=waiting.popleft()
         group=initial_group
         if not group:continue
         whs={p['head']['warehouse'] for p in group}
-        if whs & blocked:
-            result['errors'].append({'orders':[p['head']['number'] for p in group],'error':'前序提交失败，该仓剩余任务未提交'});continue
+        if prior and all(p['operation'] in prior for p in group):
+            for p in group:
+                if p['summary']['positive']:
+                    result['generated'].append(p['gid'])
+                else:
+                    result['zero'].append(p['head']['number'])
+                    with closing(wr.read_connection(path)) as db:
+                        reason=jst_batches._review_original_zero(db,v['batch_id'],p['head'])
+                    if reason:
+                        result['zero_review'][p['head']['number']]=reason
+            continue
+        if any(blocked.covers(p) for p in group):
+            for p in group:blocked.add(p)
+            result['errors'].append({'orders':[p['head']['number'] for p in group],'error':'前序提交失败，等待同仓关联商品按原顺序核实，未占用库存'});continue
         before=dict(expected)
         generated_before, zero_before=len(result['generated']), len(result['zero'])
         committed=False
+        reviews={}
         try:
             checkpoint(cancel)
             # Catalog locks precede the DB lock, matching warehouse maintenance.
-            # Parse/validate at most once, before opening the write transaction.
+            # Parse at most once per catalog version before the write transaction.
             with catalog_check.guard(any(p.get('admission') for p in group),cancel) as catalog_revisions, \
                     transaction(path,cancel,operation='jst.allocation',progress=progress) as db:
                 schema(db)
@@ -386,21 +485,41 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
                 if not group:continue
                 whs={p['head']['warehouse'] for p in group}
                 existing=[db.execute('SELECT result FROM jst_steps WHERE operation=?',(p['operation'],)).fetchone() for p in group]
+                from daily_supply import review_zero
+                for p in group:
+                    if not p['summary']['positive']:
+                        reason=review_zero(db,p['head'],p['rows'],manual=bool(p.get('manual_correction')))
+                        if reason:
+                            reviews[p['head']['number']]=reason
                 if all(existing):
                     if v.get('batch_id'):
-                        for p in group:jst_batches.validate_member(db,p,replay=True)
+                        for p in group:
+                            jst_batches.validate_member(db,p,replay=True)
+                            if not v['correction']:
+                                jst_batches.confirmation.check_saved(db,p,v['runid'])
                     for r in existing:
                         saved=wr.loads(r[0]);result['generated' if saved['gid'] else 'zero'].append(saved['gid'] or saved['number'])
+                    result['zero_review'].update(reviews)
                     for w in whs:expected[w]=(expected[w][0],expected[w][1]+1)
                     continue
                 if any(existing):raise wr.Conflict('更正操作记录不完整，请核对')
                 for w in whs:
                     actual=jst_batches.state(db,v['batch_id'],w) if v.get('batch_id') else state(db,w)
                     if actual!=expected[w]:raise wr.Conflict(w+'库存基准或预留已变化，请重新预览')
-                for p in group:checkpoint(cancel);validate_plan(db,p,catalog_revisions)
+                for p in group:
+                    checkpoint(cancel)
+                    if p.get('batch_id'):
+                        from order_keys import validate_demand_basis
+                        validate_demand_basis(db,p['head'])
+                    validate_plan(db,p,catalog_revisions,peer_tags=catalog_check.projection)
                 for p in group:
                     supersedes=p.get('replace_allocations') or p.get('warehouse_allocation_basis') is not None
                     if supersedes:supersede_allocation(db,p)
+                    from daily_order_rounds import hold
+                    if p.get('old') and hold(db,p['old']):
+                        if any(r['issue'] for r in p['rows']):
+                            raise wr.Conflict('新版分配仍有待核项，原库存占用继续保护，请核对资料')
+                        event(db,p['head'],'原库存已交接',{'old':p['old'],'new':p['gid'] if p['summary']['positive'] else None})
                     if p['summary']['positive']:
                         put_generation(db,p)
                     else:
@@ -422,30 +541,65 @@ def commit(path, plan, accept_issues=False, progress=lambda _: None, cancel=None
                 if catalog_revisions is not None:catalog_check.verify()
                 checkpoint(cancel);progress(CommitProgress(True))
             committed=True
+            result['zero_review'].update(reviews)
             # Advance only our own transaction; never adopt a concurrent refresh after COMMIT.
             for w in whs:expected[w]=(expected[w][0],expected[w][1]+1)
             progress(CommitProgress(False))
             for p in group:
                 (result['generated'] if p['summary']['positive'] else result['zero']).append(p['gid'] if p['summary']['positive'] else p['head']['number'])
-                notice=RowProgress('已保存可导出：'+p['head']['number'],len(result['generated'])+len(result['zero']),len(v['plans']))
-                notice.business_event={'gid':p['gid'],'number':p['head']['number'],'positive':bool(p['summary']['positive'])}
+                label = '已保存可导出' if p['summary']['positive'] else '分配待核' if p['head']['number'] in reviews else '分配为零'
+                notice=RowProgress(label+'：'+p['head']['number'],len(result['generated'])+len(result['zero']),len(v['plans']))
+                notice.business_event={'gid':p['gid'],'number':p['head']['number'],'positive':bool(p['summary']['positive']),
+                                       'oid':p['head']['oid'],'warehouse':p['head']['warehouse'],'day':p['head']['day']}
                 progress(notice)
+            confirmed.update(p['operation'] for p in group)
+            allocation_event(v,confirmed)
         except Cancelled:
             result['cancelled']=True;break
         except Exception as exc:
             busy=not committed and (is_busy(exc) or isinstance(exc,(CommitBusy,FileLockBusy)))
+            # COMMIT can succeed even if the writer or UI loses its reply.
+            # Read the exact operation on an independent connection first.
+            try:
+                saved=resolve_ack(path,v,group)
+            except (sqlite3.Error,wr.Conflict,OSError) as check_error:
+                saved=False
+                if isinstance(check_error,wr.Conflict):
+                    exc=check_error
+                    busy=False
+                elif busy:
+                    # Keep the same durable intent. Do not attempt a write in
+                    # this pass if the ack check itself could not be completed.
+                    may_retry=False
+            if saved:
+                expected=before
+                del result['generated'][generated_before:]
+                del result['zero'][zero_before:]
+                for w in whs:expected[w]=(expected[w][0],expected[w][1]+1)
+                result['zero_review'].update(reviews)
+                for p in group:
+                    (result['generated'] if p['summary']['positive'] else result['zero']).append(p['gid'] if p['summary']['positive'] else p['head']['number'])
+                result.setdefault('recovered_operations',[]).extend(p['operation'] for p in group)
+                confirmed.update(p['operation'] for p in group)
+                allocation_event(v,confirmed)
+                continue
             if busy and may_retry:
                 expected=before
                 del result['generated'][generated_before:]
                 del result['zero'][zero_before:]
                 waiting.appendleft((initial_group,False))
-                progress('资料库仍在忙，已保留前序结果，正在沿原批继续当前仓单')
+                progress('等待写锁 · '+ '、'.join(sorted(whs))+' · 前序结果保留，原批自动恢复第 1 次')
                 continue
-            blocked.update(whs)
+            for p in group:blocked.add(p)
+            if busy and v.get('batch_id') and not v['correction']:
+                result['retryable']=True
             reason='资料库写入等待超时，请继续原批未完成任务' if busy else str(exc)
             result['errors'].append({'orders':[p['head']['number'] for p in group],'error':reason})
         finally:
             progress(CommitProgress(False))
+    # Count deliberately excluded rows of otherwise exportable orders separately.
+    generated = set(result['generated'])
+    result['excluded_rows']=sum(p['summary']['issues'] for p in v['plans'] if p['gid'] in generated)
     if result['cancelled'] or result['errors']:
         # Audit only: cancellation never fabricates an order. Do not wait on someone else's write lock.
         try:
@@ -545,7 +699,41 @@ def payment_plan(path, gid, progress=lambda _:None, cancel=None):
     return {'plans':[plan],'files':[], 'jst_generation':gid}
 
 
-def cancel_generated(path,gids,reason,progress=lambda _:None,cancel=None):
+def _terminate_held(db, path, plan, stamp, reason, cancel):
+    from daily_order_rounds import hold
+    from jst_withdrawal import _release_blocker, _ending, _local
+    from order_tracking_refs import read_purchases
+    from jst_manual_outcome import check_risk
+    import jst_auto_order_store as tasks
+    head, gid = plan['head'], plan['gid']
+    protected = hold(db, gid)
+    if not protected and stamp is None:
+        return
+    if not protected or not stamp or stamp != protected.get('hold_token',protected['hold_since']):
+        raise wr.Conflict('库存交接状态已变化，请在库存分配中逐单核实原占用')
+    check_risk(db, head)
+    blocker = _release_blocker(db,head)
+    links,unknown = read_purchases(path,[head],cancel)
+    if blocker or unknown or links.get(head['number']):
+        raise wr.Conflict(blocker or '关联采购资料待核，请先沿原任务核对')
+    if db.execute("""SELECT 1 FROM jst_events WHERE oid=? AND warehouse=? AND action IN ('导出聚水潭订单','原生下单文件准备导出')
+                     AND json_extract(detail,'$.gid')=? LIMIT 1""",(head['oid'],head['warehouse'],gid)).fetchone():
+        raise wr.Conflict('原文件已经导出，请先核实人工上传结果，沿原任务撤销')
+    if tasks.exists(db,tasks.HISTORY) and db.execute(
+            'SELECT 1 FROM '+tasks.HISTORY+" WHERE gid=? AND stage NOT IN ('PREPARED','PREVIEWED','WITHDRAWN')",
+            (gid,)).fetchone():
+        raise wr.Conflict('原提交记录仍需核对，请先核实原平台回执')
+    if tasks.read_warehouse_order(db,head):
+        order,original = _local(db,head)
+        terminal,why = _ending(order)
+        if not terminal or order['stage'] not in ('PREPARED','PREVIEWED'):
+            raise wr.Conflict(why or '请先核对原执行任务')
+        tasks.archive_withdrawn(db,order,{**(order['proof'] or {}),'withdrawal':{
+            **original,'ending':terminal,'reason':reason,'confirmed_at':wr.now()}})
+    event(db,head,'终止未发送的旧分配',{'gid':gid,'reason':reason,'hold':stamp})
+
+
+def cancel_generated(path,gids,reason,progress=lambda _:None,cancel=None,*,hold_token=None):
     if not reason.strip():raise ValueError('撤销生成单须填写原因')
     orders=[get(path,g,cancel=cancel) for g in gids]
     storage_chunks.backup_before_write(Path(path),progress);checkpoint(cancel)
@@ -557,6 +745,7 @@ def cancel_generated(path,gids,reason,progress=lambda _:None,cancel=None):
             guard=saved_execution_reason(db,h)
             if guard or lc.current(db,h,'payment') or lc.current(db,h,'receipt'):
                 raise ValueError((guard or '已有付款或收货资料')+'，不可作为未下单生成单撤销')
+            _terminate_held(db,path,p,hold_token,reason,cancel)
             from special_plans import exists as has_special
             if has_special(db,'special_packages') and db.execute('SELECT 1 FROM special_packages WHERE oid=?',(h['oid'],)).fetchone():
                 from special_settlement import release_unsubmitted

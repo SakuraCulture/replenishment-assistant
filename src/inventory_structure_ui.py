@@ -60,6 +60,10 @@ class InventoryWidget(QWidget):
             combo=QComboBox();combo.addItem(title,'');[combo.addItem(x,x) for x in values];combo.currentIndexChanged.connect(self.filter_detail);f.addWidget(combo);self.filters[key]=combo
         self.search=QLineEdit();self.search.setPlaceholderText('明细：商品名称或精确编码片段');self.search.textChanged.connect(self.filter_detail);f.addWidget(self.search,1);f.addWidget(button('清除明细筛选',self.clear_filters));v.addLayout(f)
         self.tabs=QTabWidget();self.table,self.model=grid(self,[]);self.dtable,self.dmodel=grid(self,[]);self.tabs.addTab(self.table,'门店逐轮');self.tabs.addTab(self.dtable,'所选轮次商品与变化');v.addWidget(self.tabs,1)
+        from joined_filter_ui import bind_cells
+        self.joined=bind_cells('reports.inventory.detail',self,v,self.dtable,exports.DETAIL_HEADERS,
+                               self.refresh_detail,index=v.indexOf(self.tabs),compact=True,
+                               scope='仅查所选轮次商品 · 导出仍为完整查询范围')
         self.table.doubleClicked.connect(self.open_round);self.dtable.doubleClicked.connect(self.explain)
         f=QHBoxLayout();f.addWidget(button('◀ 商品明细上一页',lambda:self.turn(-1)));f.addWidget(button('商品明细下一页 ▶',lambda:self.turn(1)));self.page_note=label('');f.addWidget(self.page_note,1)
         self.export_btn=button('导出查询范围汇总',lambda:self.export(False));f.addWidget(self.export_btn);self.detail_btn=button('导出查询范围及全部商品明细',lambda:self.export(True));f.addWidget(self.detail_btn);f.addWidget(button('复制 AI 货盘分析指令',self.copy_prompt));v.addLayout(f)
@@ -137,15 +141,22 @@ class InventoryWidget(QWidget):
         if self.report.get('preview'):self.note.setText('本轮预览仅供汇总核对；签发后可查正式轮次及来源明细。');return
         def done(rows):self.details=rows;self.page=0;self.filter_detail();self.tabs.setCurrentIndex(1)
         self.start_task(service.detail,(self.host.work_repository.path,self.report,r['store'],r['day']),done)
+    def refresh_detail(self):
+        self.page=0
+        self.filter_detail()
+        if self.details:self.tabs.setCurrentIndex(1)
     def filter_detail(self,*_):
         terms=self.search.text().casefold().split();self.filtered=[r for r in self.details if all(not c.currentData() or r[k]==c.currentData() for k,c in self.filters.items()) and all(t in (r['sku']+' '+r['name']).casefold() for t in terms)]
+        self.filtered=self.joined.match_cells(self.filtered,lambda r:[*[r.get(k) for k in exports.DETAIL_FIELDS],'；'.join(r['issues'])])
         self.page=min(self.page,max(0,(len(self.filtered)-1)//100));start=self.page*100
         rows=self.filtered[start:start+100]
         set_grid(self.dmodel,exports.DETAIL_HEADERS,[[*[fmt(r.get(k)) for k in exports.DETAIL_FIELDS],'；'.join(r['issues'])] for r in rows])
         self.page_note.setText(f"所选轮次明细：{len(self.filtered)}行，第{self.page+1}页，每页100行；不改变上方全查询汇总。");self.dtable.setColumnWidth(4,230)
     def clear_filters(self):
         for c in self.filters.values():c.setCurrentIndex(0)
-        self.search.clear();self.page=0;self.filter_detail()
+        self.search.clear();self.page=0
+        if self.joined.plan:self.joined.clear()
+        else:self.filter_detail()
     def group_drill(self,index):
         if not self.drill:self.note.setText('先双击门店轮次，再选择状态或必采属性查看商品。');return
         row=self.structure_model.rows[index.row()];group=index.column()>=4;value=row[4] if group else row[0]

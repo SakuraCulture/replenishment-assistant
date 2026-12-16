@@ -71,7 +71,10 @@ def start_smoke(app, win, args):
             click(page.reallocate_btn)
         finally:
             timer.stop()
-        require(len(observed)==1 and reason in observed[0], reason+'的仓单在页面被明确拦截')
+        if not observed:
+            observed.append(page.status.text())
+            screenshot(page, filename)
+        require(len(observed)==1 and reason in observed[0], reason+'的仓单在页面被明确拦截 '+str(observed))
 
     def choose_original_batch(page, batch_id=None):
         observed = []
@@ -105,7 +108,7 @@ def start_smoke(app, win, args):
         timer.timeout.connect(select)
         timer.start(60)
         try:
-            click(page.reallocate_btn)
+            click(page.reallocate_btn if page.reallocate_btn.isVisible() else page.prepare_btn)
         finally:
             timer.stop()
         require(observed==['选择本次要更正的原批'], '跨多个原批时要求明确选择本次更正范围')
@@ -145,6 +148,8 @@ def start_smoke(app, win, args):
         finally:
             timer.stop()
         require(not errors and bool(page.payment_receipt), '经人工确认的新付款核对已保存')
+
+    from catalog_sync_ui import collect_scoped as scoped_sync
 
     def reject_online(*args, **kwargs):
         raise AssertionError('原批更正错误地触发了在线刷新或平台预览')
@@ -195,18 +200,63 @@ def start_smoke(app, win, args):
 
         pending = fixture['pending']
         page = allocation_page([heads[0], pending])
-        expect_block(page, pending['number'], '04-需拆分未分配仓单.png')
-        require(len(page.chosen)==2 and generation_window() is None, '混选未生成仓单时保留两张勾选')
+        require(len(page.chosen)==2 and '新分配' in page.prepare_btn.text() and '原批更正' in page.reallocate_btn.text(),
+                '混选保留两张勾选，明确新单和原批更正各自范围')
+        screenshot(page,'04-新分配与旧款并列.png')
+        from types import SimpleNamespace
+        from daily_continuity_fixture import Jst
+        portal=Jst(out,'clean',2,'exercise')
+        portal.stock['河北仓']=15
+        portal.catalog_items={'河北仓':{'0001':'2.00'}}
+        with (patch('catalog_session_ui.manager',return_value=SimpleNamespace(session=portal)),
+              patch('catalog_sync_ui.collect_scoped',scoped_sync)):
+            for step,button,caption in (
+                    (1,page.prepare_btn,'04a-只预览新单.png'),
+                    (2,page.reallocate_btn,'04b-只预览原批更正.png'),
+                    (3,page.prepare_btn,'04c-原分配与待分配.png')):
+                if step==3:
+                    page=allocation_page([peer,pending])
+                wait_until(lambda:not page.reading and button.isEnabled(),'等待独立入口')
+                click(button)
+                try:
+                    wait_until(lambda:generation_window() and generation_window().plan,'独立预览未完成 '+caption)
+                except TimeoutError:
+                    failed=generation_window()
+                    screenshot(failed or page,'待核现场-'+caption)
+                    raise AssertionError((page.status.text(),str(portal.calls),failed and failed.status.text(),
+                                          [(r['state'],r.get('locked'),r.get('reason'),r.get('replacement_blocker')) for r in page.records])) from None
+                dialog=generation_window()
+                one,=dialog.plan['payload']['plans']
+                require(len(page.chosen)==2 and portal.calls==[('sync.start',('河北仓',))],
+                        '保留两张勾选，只有待分配范围刷新库存 '+str(portal.calls))
+                if step==1:
+                    original=(dialog.plan['digest'],one['gid'],one['summary'])
+                elif step==3:
+                    require(dialog.plan.get('resumed') and original==(dialog.plan['digest'],one['gid'],one['summary']),
+                            '同一待分配范围再次打开，预览摘要、生成号、数量及金额不变，未重新取库存')
+                if step==2:
+                    require(one['head']['number']==heads[0]['number'] and dialog.batch_id==fixture['batch_id']
+                            and one['summary']['quantity']=='30','仅沿旧付款河北仓单原批预览30件 '+str((one['head']['number'],one['summary'])))
+                else:
+                    require(one['head']['number']==pending['number'] and not dialog.batch_id,'仅预览待分配单')
+                with closing(sqlite3.connect(path)) as db:
+                    require(orders.active(db,peer)==fixture['peer_gid'] and not orders.active(db,pending),
+                            '有效分配沿用原生成号，未办只预览，未写占用或导入')
+                screenshot(dialog,caption)
+                dialog.reject()
+            (out/'平台调用.json').write_text(json.dumps(portal.calls,ensure_ascii=False),encoding='utf8')
 
-        other = fixture['other']
+        # Both must have historical payment facts. The already effective
+        # unpaid example belongs to an explicit recalculation selection.
+        other = fixture['zero']
         page = allocation_page([heads[0], other])
         choose_original_batch(page)
         require(len(page.chosen)==2 and generation_window() is None, '取消跨批选择后未开始分配且保留勾选')
         wait_until(lambda: not page.reading and page.reallocate_btn.isEnabled(), '取消后仓单列表未刷新')
-        choose_original_batch(page, fixture['other_batch'])
+        choose_original_batch(page, fixture['zero_batch'])
         wait_until(lambda: generation_window() and generation_window().plan, '选择原批后未生成预览')
         selected = generation_window()
-        require(selected.batch_id==fixture['other_batch'] and len(selected.plan['payload']['plans'])==1
+        require(selected.batch_id==fixture['zero_batch'] and len(selected.plan['payload']['plans'])==1
                 and selected.plan['payload']['plans'][0]['head']['number']==other['number']
                 and len(page.chosen)==2, '跨批仅预览明确选中的原批，并保留其他勾选')
         selected.reject()
@@ -223,12 +273,12 @@ def start_smoke(app, win, args):
         page = allocation_page(heads)
         require(page.batch_id is None and page.data['counts']['stale']==2 and not page.all_btn.isEnabled(),
                 '日期总览准确标记两仓旧分配失效')
-        require(all(r['paid_correction'] for r in page.records) and '按原批更正' in page.reallocate_btn.text(),
+        require(all(r['paid_correction'] for r in page.records) and '按原批更正' in page.prepare_btn.text(),
                 '日期总览直接提供按原批更正入口')
         screenshot(page, '06-两仓旧分配及原批更正入口.png')
         with patch('catalog_sync_ui.collect_scoped', side_effect=reject_online) as online, \
                 patch.object(page, 'queue_platform', side_effect=reject_online) as platform:
-            click(page.reallocate_btn)
+            click(page.prepare_btn)
             wait_until(lambda: generation_window() and generation_window().plan, '实际原批更正预览未生成')
             generation = generation_window()
             require(generation.batch_id==fixture['batch_id'] and generation.correction_mode,

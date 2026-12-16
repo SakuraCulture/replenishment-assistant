@@ -56,6 +56,44 @@ class StoreReviewUI(unittest.TestCase):
         w.replace([],'原预览已失效');self.assertEqual(w.model.rowCount(),0);self.assertEqual(w.store_model.rowCount(),0)
         w.deleteLater();self.app.processEvents()
 
+    def test_scope_note_tracks_intersection_undo_and_clear_without_reducing_orders(self):
+        from jst_review_ui import AllocationReview
+        from joined_fields import column_key
+        from joined_filter import Group, Rule
+        w=AllocationReview()
+        self.addCleanup(w.deleteLater)
+        p=plans()
+        original=copy.deepcopy(p)
+        w.replace(p)
+        w.open_store(w.store_model.index(0,0))
+        title=w.detail_title.text()
+        bar=w.joined_detail.active
+        def check(n,total=4):
+            self.assertEqual(w.model.rowCount(),n)
+            self.assertIn(f'当前查看 {n} / {total} 行',w.detail_note.text())
+            self.assertIn('筛选不改变分配和导出范围',w.detail_note.text())
+            self.assertEqual(p,original)
+        check(4)
+        self.assertTrue(bar.apply(Group((Rule(column_key('仓'),'in',('山东仓',)),))))
+        check(2)
+        w.kind.setCurrentText('有减量')
+        check(1)
+        w.search.setText('没有')
+        check(0)
+        w.search.clear()
+        check(1)
+        bar.clear()
+        check(2)
+        bar.undo_last()
+        check(1)
+        self.assertEqual(w.detail_title.text(),title)
+        w.open_store(w.store_model.index(1,0))
+        check(0,1)
+        bar.clear()
+        check(1,1)
+        w.replace([])
+        check(0,0)
+
     def test_upward_detail_has_no_negative_reduction_and_shows_increment(self):
         from jst_review_ui import AllocationReview
         w=AllocationReview();p=plans()[0]

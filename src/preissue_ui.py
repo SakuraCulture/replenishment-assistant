@@ -28,7 +28,7 @@ import product_stock_limits as stock_limits
 
 HEADERS = (
     '勾选', '门店', '归属仓', '商品编码', '商品名称', '可用库存', '在途', '箱规 / 单位',
-    '自动安排', '拟签发数量', '调整差额', '拟签发货值', '补后持有量', '调整原因', '风险与待核',
+    '自动安排', '拟签发数量', '调整差额', '拟签发货值', '补后持有量', '调整原因', '缺货归因 / 风险与待核',
     '补后深度/天', '清单目标', '清单超目标量', '周销', '月销', '有效日均', '补前深度（天）',
     '目标深度（天）', '基本售价', '现货货值', '在途货值', '补后货值', '调整金额', '条码',
     '必采状态', '商品类目', '库存单位',
@@ -41,8 +41,9 @@ ROW_FIELDS = {2: 'AU', 3: 'E', 4: 'D', 5: 'K', 6: 'L', 18: 'I', 19: 'J', 23: 'V'
 STOCK_LIMIT_START = 32 + len(holding_policy.FINAL_COLUMNS)
 INVENTORY_COLUMN = STOCK_LIMIT_START + len(stock_limits.AUDIT_FIELDS)
 LIVE_COLUMNS = frozenset((9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27, INVENTORY_COLUMN-2,
-                         INVENTORY_COLUMN-1, INVENTORY_COLUMN+1))
-LIVE_GROUPS = frozenset(('review_scope', 'planned', 'out_unplanned', 'stock_shortage', 'under', 'over', 'high_value', 'pack_over', 'must_gap', 'edited', 'risk', 'planned_clear', 'business_review', 'execution_blocked',
+                         INVENTORY_COLUMN-1, INVENTORY_COLUMN+1, INVENTORY_COLUMN+2))
+LIVE_GROUPS = frozenset(('review_scope', 'planned', 'out_unplanned', 'inbound_covered', 'inbound_short',
+                         'out_no_inbound', 'out_pending', 'stock_shortage', 'under', 'over', 'high_value', 'pack_over', 'must_gap', 'edited', 'risk', 'planned_clear', 'business_review', 'execution_blocked',
                          'product_holding_covered', 'product_holding_gap', 'product_limit_manual', 'budget_gap', 'unpriced'))
 
 
@@ -189,8 +190,10 @@ class FinalModel(QAbstractTableModel):
         reason = '请填写调整原因' if edit and not edit.get('reason') else ''
         block = self.basis[i].signing_block
         issue = ('本次签发量 0 · '+block) if block else self.blocks[i]
+        supply = self.decisions[i].supply
         return '；'.join(dict.fromkeys(filter(None, (
-            self.invalid.get(key) or issue, *(v for v in self.decisions[i].risks if v != block), note, reason))))
+            self.invalid.get(key) or issue, *(v for v in self.decisions[i].risks if v != block), note, reason,
+            supply.text if supply.group == 'inbound_covered' else ''))))
 
     def column_value(self, i, column):
         store, row = self.entries[i]
@@ -200,6 +203,8 @@ class FinalModel(QAbstractTableModel):
             return self.basis[i].inventory_target
         if column == INVENTORY_COLUMN + 1:
             return self.decisions[i].stock_shortage
+        if column == INVENTORY_COLUMN + 2:
+            return self.decisions[i].supply.position
         if column >= STOCK_LIMIT_START:
             key = stock_limits.AUDIT_FIELDS[column-STOCK_LIMIT_START][0]
             if key == 'lower' and not row.get('_product_limit'):
@@ -263,6 +268,12 @@ class FinalModel(QAbstractTableModel):
             return choice.amount - automatic_amount if automatic_amount is not None else None
         return None
 
+    def sort_value(self, i, column):
+        value = self.column_value(i, column)
+        if column in (15, 21) and value == insights.NO_SALES:
+            return None
+        return float(value) if isinstance(value, Decimal) else value
+
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
             return None
@@ -297,17 +308,19 @@ class FinalModel(QAbstractTableModel):
             return QColor('#E8F4EF')
         if role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.EditRole, Qt.ItemDataRole.UserRole):
             return None
-        value = self.column_value(i, column)
         if role == Qt.ItemDataRole.UserRole:
-            if column in (15, 21) and value == insights.NO_SALES:
-                return None
-            return float(value) if isinstance(value, Decimal) else value
+            return self.sort_value(i, column)
+        value = self.column_value(i, column)
         if role == Qt.ItemDataRole.EditRole:
             return value
         if column in (10, 27) and value:
             return ('+' if value > 0 else '') + insights.number_text(value)
         if value is None and column in (20, 21, 22, 15):
             return '待核'
+        if value is None and column >= INVENTORY_COLUMN and self.basis[i].center:
+            return '待核'
+        if column == INVENTORY_COLUMN + 1 and value is not None:
+            return insights.gap_text(value)
         return '—' if value is None or value == '' else insights.number_text(value)
 
     def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
@@ -404,10 +417,32 @@ class FinalFilter(QSortFilterProxyModel):
         self.needle = ()
         self.store = self.warehouse = ''
         self.mode, self.quick = '全部', 'all'
+        self.joined_rows = None
         self.facets, self.business = {}, {}
         self.focused, self.focus_known = set(), False
         # Re-evaluate edits after the delegate releases its source identity.
         self.setDynamicSortFilter(False)
+
+    def sort(self,column,order=Qt.SortOrder.AscendingOrder):
+        # Reuse each value only during this synchronous sort. Never keep an
+        # editable quantity cached between filters, draft changes or saves.
+        model=self.sourceModel()
+        self._keys=None
+        if model and self.rowCount()>1000 and column>0:
+            values=[model.sort_value(i,column) for i in range(model.rowCount())]
+            if (all(type(x) in (float,int) for x in values)
+                    or all(isinstance(x,str) for x in values)):
+                self._keys=values
+        try:
+            super().sort(column,order)
+        finally:
+            self._keys=None
+
+    def lessThan(self,left,right):
+        values=getattr(self,'_keys',None)
+        if values is None:
+            return super().lessThan(left,right)
+        return values[left.row()]<values[right.row()]
 
     def quick_groups(self, i):
         model = self.sourceModel()
@@ -432,7 +467,9 @@ class FinalFilter(QSortFilterProxyModel):
             flags.add('high_value')
         return flags
 
-    def filterAcceptsRow(self, i, parent, ignore_facets=False, ignore_quick=False):
+    def filterAcceptsRow(self, i, parent, ignore_facets=False, ignore_quick=False, outer_only=False):
+        if self.joined_rows is not None and not (ignore_facets or ignore_quick):
+            return i in self.joined_rows
         model = self.sourceModel()
         store, row = model.entries[i]
         if ((self.store and store != self.store) or (self.warehouse and row.get('AU') != self.warehouse)
@@ -472,7 +509,7 @@ class FinalFilter(QSortFilterProxyModel):
         if not ignore_facets and self.facets and not filters.accepts(model.money.views[key], self.facets,
                                                                     self.focused, self.focus_known):
             return False
-        if ignore_quick:
+        if ignore_quick or outer_only:
             return True
         if self.quick == 'all':
             return model.basis[i].work or mode in ('不可安排', '全部记录（含排除）')
@@ -522,6 +559,8 @@ class FinalListDialog(AsyncDialog):
                                 {s: host.preissue_drafts.get(s) for s in self.codes})
         self.prepared = self.outcome = None
         self.dirty = False
+        self.signing_continuation = False
+        self.pending_review = any(rules.draft_needs_review(self.results[s], self.expected_drafts.get(s)) for s in self.codes)
         from normal_delivery import job_head
         self.job_head = job if expected is not None else job_head(host.work_repository, host.job_day)
         self.setObjectName('finalListDialog')
@@ -560,6 +599,8 @@ class FinalListDialog(AsyncDialog):
         self.detail_token = None
         from final_list_layout import apply_columns, assemble, field_menu
         assemble(self, PackDelegate)
+        from joined_daily import bind
+        bind(self,HEADERS)
         self.column_view.currentIndexChanged.connect(lambda *_: apply_columns(self))
         self.field_menu.aboutToShow.connect(lambda: field_menu(self))
         apply_columns(self)
@@ -605,7 +646,7 @@ class FinalListDialog(AsyncDialog):
         self.apply_proxy()
         self.update_filter_summary()
         self.update_metrics()
-        if key == 'stock_shortage':
+        if key in ('stock_shortage', 'out_unplanned', 'inbound_covered', 'inbound_short', 'out_no_inbound', 'out_pending'):
             self.column_view.setCurrentText('库存数量')
         elif key == insights.CONSUMABLES:
             self.status(insights.CONSUMABLE_REASON)
@@ -615,6 +656,7 @@ class FinalListDialog(AsyncDialog):
             self.status('')
 
     def filter(self, *_):
+        self._edit_filter_pending = False
         self.timer.stop()
         self.proxy.needle = tuple(self.search.text().lower().split())
         self.proxy.store, self.proxy.warehouse = self.stores.currentData(), self.warehouses.currentData()
@@ -631,12 +673,23 @@ class FinalListDialog(AsyncDialog):
     def apply_proxy(self):
         if self.proxy_dirty and self.table.state() != QTableView.State.EditingState:
             current = self.current_product_index()
+            from joined_daily import evaluate
+            evaluate(self)
             self.proxy.invalidate()
+            index = self.proxy.mapFromSource(current)
+            moved = current.isValid() and not index.isValid() and bool(self.joined.plan)
             if self.display is not self.proxy:
-                index = self.proxy.mapFromSource(current)
-                self.display.show_page(index.row()//self.display.size if index.isValid() else 0)
-                shown = self.display.mapFromSource(index) if index.isValid() else self.display.index(0, NAME)
-                self.table.setCurrentIndex(shown)
+                # Preserve the page for an edited SKU leaving the view. A new
+                # query with no matching current row starts on its first page.
+                fallback = self.display.page if moved and getattr(self, '_edit_filter_pending', False) else 0
+                self.display.show_page(index.row()//self.display.size if index.isValid() else fallback)
+                if not moved:
+                    shown = self.display.mapFromSource(index) if index.isValid() else self.display.index(0, NAME)
+                    self.table.setCurrentIndex(shown)
+            self._edit_filter_pending = False
+            if moved:
+                self.table.setCurrentIndex(QModelIndex())
+                self.joined.note('原定位商品已移出筛选范围 · '+str(self.model.key(current.row())[1]))
             self.visible_keys = None
             self.proxy_dirty = False
             self.refresh_detail()
@@ -664,6 +717,7 @@ class FinalListDialog(AsyncDialog):
             self.facets.reset()
             self.quick_list.select(self.start_group)
             self.proxy.quick = self.start_group
+        if self.joined.plan: self.joined.clear()
         self.set_business_filters({})
 
     def edit_business_filters(self):
@@ -700,11 +754,16 @@ class FinalListDialog(AsyncDialog):
         text = ' 且 '.join(filter(None, parts))
         self.business_summary.setText(text)
         self.business_summary.setToolTip(text)
-        self.condition_button.setText(f'筛选条件（{len(business_filters.conditions(self.business_spec))}）')
+        total=(len(business_filters.conditions(self.business_spec))+self.joined.rule_count()
+               +sum(c.currentIndex()>0 for c in self.facets.fields.values())
+               +int(bool(self.search.text().strip()))+int(self.proxy.mode!='全部'))
+        self.condition_button.setText(f'筛选条件（{total}）')
+        self.condition_button.setToolTip(text+(' · '+self.joined.plan.describe() if self.joined.plan else ''))
 
     def filter_menu(self):
         menu = self.condition_menu
         menu.clear()
+        self.joined.add_to_menu(menu)
         for kind, key, caption in business_filters.conditions(self.business_spec):
             menu.addAction('移除 ' + caption, lambda checked=False, k=kind, v=key: self.remove_condition(k, v))
         for combo in self.facets.fields.values():
@@ -731,6 +790,9 @@ class FinalListDialog(AsyncDialog):
         self.set_business_filters(spec)
 
     def save_filter(self):
+        if self.joined.plan:
+            self.joined.save_view()
+            return
         name, accepted = QInputDialog.getText(self, '保存常用组合', '组合名称')
         if not accepted or not name.strip():
             return
@@ -743,6 +805,24 @@ class FinalListDialog(AsyncDialog):
         save_layout(self)
 
     def load_filter(self, saved):
+        try:
+            if self.joined.session.draft is not None:
+                raise ValueError('请先处理当前筛选草稿')
+            if not isinstance(saved,dict) or set(saved)-{'business','quick','query','mode','facets'}:
+                raise ValueError('视图字段不再可用')
+            spec=saved.get('business',{})
+            if not isinstance(spec,dict) or set(spec)-{'categories','profiles','numbers','groups','high_value_threshold',*business_filters.STATES}:
+                raise ValueError('高级条件已失效')
+            business_filters.validate(spec)
+            if saved.get('quick',self.start_group) not in self.quick_items or self.scope.findText(saved.get('mode','全部'))<0:
+                raise ValueError('原有分组或范围已失效')
+            for key,value in saved.get('facets',{}).items():
+                if key not in self.facets.fields or self.facets.fields[key].findText(value)<0:
+                    raise ValueError('原选项已失效 '+str(value))
+        except (KeyError,TypeError,ValueError,AttributeError) as exc:
+            self.joined.note('视图未应用，原条件保留 · '+str(exc))
+            return
+        if self.joined.plan: self.joined.clear()
         with ExitStack() as locks:
             for widget in (self.quick_list, self.search, self.scope, self.facets):
                 locks.enter_context(QSignalBlocker(widget))
@@ -764,6 +844,7 @@ class FinalListDialog(AsyncDialog):
             self.search.clear()
             self.scope.setCurrentIndex(0)
             self.facets.reset()
+        if self.joined.plan: self.joined.clear()
         self.set_business_filters({})
         self.open_review_group(key)
 
@@ -817,7 +898,9 @@ class FinalListDialog(AsyncDialog):
         path = path if path.lower().endswith('.xlsx') else path + '.xlsx'
         scope = '本次全部结果' if not filtered else ('当前筛选 ' + self.business_summary.text()
                                                     + ' · 搜索 ' + self.search.text() + f' · {len(rows):,} 行')
-        write = partial(export_xlsx, model_version=getattr(self.host, 'saved_job_model_version', None))
+        # Decisions are immutable. Do not let the background export read live widgets or re-plan.
+        review = {row['E']: self.model.decisions[self.model.positions[(store, row['E'])]] for row in rows}
+        write = partial(export_xlsx, review=review, model_version=getattr(self.host, 'saved_job_model_version', None))
         self.run(write, (result, path, rows, scope), lambda saved: self.status(f'内部明细已导出 · {saved}'))
 
     def changed(self, edited=True):
@@ -839,9 +922,10 @@ class FinalListDialog(AsyncDialog):
             self.model.changed_keys.update(key for key in old_risks if key in self.model.positions)
             if old_risks:
                 self.model.notify(RISK, RISK, (self.model.positions[key] for key in old_risks if key in self.model.positions))
+            self._edit_filter_pending = bool(self.joined.plan)
             numeric_conditions = self.proxy.business.get('numbers', {})
             self.proxy_dirty |= (
-                self.proxy.quick in LIVE_GROUPS or self.proxy.mode not in ('全部', '可调整', '资料待核', '不可安排', '已勾选')
+                bool(self.joined.plan) or self.proxy.quick in LIVE_GROUPS or self.proxy.mode not in ('全部', '可调整', '资料待核', '不可安排', '已勾选')
                 or self.proxy.sortColumn() in LIVE_COLUMNS or bool(self.proxy.facets)
                 or bool(self.proxy.business.get('risk'))
                 or any(key in numeric_conditions for key in ('amount', 'held', 'after_depth', 'stock_shortage'))
@@ -849,7 +933,7 @@ class FinalListDialog(AsyncDialog):
             if had_review:
                 self.status('数量或原因已变动，请重新核对。')
             self.update_money()
-        elif self.proxy.quick == 'checked' or self.proxy.mode == '已勾选':
+        elif self.proxy.quick == 'checked' or self.proxy.mode == '已勾选' or 'quick.checked' in self.joined.plan.used:
             self.proxy_dirty = True
         self.update_metrics()
         if self.model.revised:
@@ -889,10 +973,13 @@ class FinalListDialog(AsyncDialog):
         if not self.proxy.business.get('high_value_threshold'):
             group_counts['high_value'] = '未设置'
         self.quick_list.update_counts(group_counts)
+        if self.joined.plan:
+            for k,btn in self.quick_items.items():
+                btn.setToolTip(insights.GROUP_HELP.get(k,'') + ' · 数量按原范围统计，未叠加组合筛选。')
         for key, control in self.review_buttons.items():
             caption = {'all': '全部商品', 'review_scope': '审核范围'}.get(key, insights.GROUPS[key])
             control.setText(f'{caption} {self.quick_counts[key]:,}')
-            control.setToolTip(insights.GROUP_HELP.get(key, caption) + ' · 按当前门店、仓及筛选统计。')
+            control.setToolTip(insights.GROUP_HELP.get(key, caption) + (' · 原范围统计，未叠加组合筛选。' if self.joined.plan else ' · 按当前门店、仓及筛选统计。'))
         self.model.changed_keys.clear()
         self.model.revised.clear()
 
@@ -944,17 +1031,32 @@ class FinalListDialog(AsyncDialog):
             text = '已核对 · 有待处理项'
         elif self.dirty:
             text = '编辑中 · 待核对'
-        elif any(s in getattr(self.host, 'preissue_drafts', {}) for s in self.codes):
-            text = '草稿 · 待核对'
+        elif self.pending_review:
+            text = '草稿 · 待核对修改与预算'
         elif not self.editable:
             text = '只读 · 原作业记录'
         else:
             text = '可编辑'
         self.state_label.setText(text)
-        self.apply_btn.setToolTip('应用本批最终数量，保存后从审核页签发。' if self.apply_btn.isEnabled()
-                                  else '修正非法数量后重新核对。' if self.model.invalid
-                                  else '请先处理核对结果中的阻断和例外。' if self.prepared is not None
-                                  else '请先核对修改与预算。')
+        if self.apply_btn.isEnabled():
+            tip = ('应用最终数量并打开原范围的签发确认。' if self.signing_continuation
+                   else '应用本批最终数量，保存后从审核页签发。')
+        elif self.model.invalid:
+            tip = '修正非法数量后重新核对。'
+        elif self.prepared is not None:
+            tip = '请先处理核对结果中的阻断和例外。'
+        else:
+            tip = '请先核对修改与预算。'
+        self.apply_btn.setToolTip(tip)
+
+    def guide_signing(self):
+        if not self.editable:
+            return
+        self.signing_continuation = True
+        self.apply_btn.setText('应用并继续签发')
+        self.update_state()
+        if not self.task and self.prepared is None:
+            self.preview()
 
     def risk_count(self, stores):
         count = sum(self.model.rollups[s]['risk'] for s in stores)

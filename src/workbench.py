@@ -315,7 +315,13 @@ class Workbench(ParameterUi,BatchWindow):
         for i,r in enumerate(records):
             s=r['summary'];values=[r['day'],r['saved'],f"{len(s['stores'])} / {s['completed']}",s['phase'],engine.fmt(s['amount'])]
             for j,value in enumerate(values):table.setItem(i,j,QTableWidgetItem(str(value)))
-        search.textChanged.connect(lambda t:[table.setRowHidden(i,t.lower() not in (r['day']+json.dumps(r['summary']['stores'],ensure_ascii=False)).lower()) for i,r in enumerate(records)])
+        from joined_filter_ui import table_subset
+        def filter_drafts(*_):
+            t=search.text().lower()
+            dialog.joined.restrict([i for i,r in enumerate(records) if t in (r['day']+json.dumps(r['summary']['stores'],ensure_ascii=False)).lower()])
+        dialog.joined=table_subset('workbench.drafts',dialog,v,table,filter_drafts,skip=(),
+                                   scope='按草稿查找 · 打开完整作业')
+        search.textChanged.connect(filter_drafts)
         if records:table.selectRow(0)
         action={'value':'open'}
         def choose(value):

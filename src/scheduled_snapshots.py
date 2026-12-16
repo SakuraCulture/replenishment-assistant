@@ -112,6 +112,15 @@ def fields_for(results, key):
     return head_for(results, key) or results.get(key)
 
 
+def identity_for(results, key):
+    """Keep pinned results stable across cache evictions. Overrides are new results."""
+    if isinstance(results, Results) and key not in results.overrides:
+        return results.refs.get(key)
+    if isinstance(results, OrderedResults):
+        return identity_for(results.checked if key in results.checked else results.remaining, key)
+    return results.get(key)
+
+
 def subset(results, keys):
     return results.subset(keys) if isinstance(results, Results) else {s: results[s] for s in keys}
 

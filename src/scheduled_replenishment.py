@@ -231,7 +231,7 @@ class Repository:
                 mapping[day]=run['id'];self._save(db,original,'已登记跨日取数步骤 '+run['id'])
             return run
 
-    def list(self,*,offset=0,limit=50,query='',group='all',start=None,end=None):
+    def list(self,*,offset=0,limit=50,query='',group='all',start=None,end=None,projection=None):
         if type(limit) is not int or not 1<=limit<=100 or type(offset) is not int or offset<0:raise ValueError('分页范围无效')
         if not self.exists():return {'items':[],'total':0,'next_offset':None}
         where=[];args=[]
@@ -243,6 +243,18 @@ class Repository:
         elif group!='all':raise ValueError('状态筛选无效')
         condition=' WHERE '+' AND '.join('('+w+')' for w in where) if where else ''
         with self.db() as db:
+            if projection is not None:
+                # One snapshot for the full predicate, count and page. Do not store the full payload history.
+                items=[]
+                total=source_count=0
+                for raw, in db.execute('SELECT payload FROM scheduled_runs'+condition+' ORDER BY rowid DESC',args):
+                    record=wr.loads(raw)
+                    source_count+=1
+                    if not projection(record): continue
+                    if offset<=total<offset+limit: items.append(record)
+                    total+=1
+                return dict(items=items,total=total,source_count=source_count,
+                            next_offset=offset+limit if offset+limit<total else None)
             total=db.execute('SELECT COUNT(*) FROM scheduled_runs'+condition,args).fetchone()[0]
             rows=db.execute('SELECT payload FROM scheduled_runs'+condition+' ORDER BY rowid DESC LIMIT ? OFFSET ?',args+[limit,offset]).fetchall()
         return {'items':[wr.loads(x[0]) for x in rows],'total':total,'next_offset':offset+limit if offset+limit<total else None}
@@ -261,6 +273,18 @@ class Repository:
             if epoch is not None and r['epoch']!=epoch:raise wr.Conflict('原执行轮次已失效')
             if expected is not None and r['revision']!=expected:raise wr.Conflict('任务状态已变化，请刷新')
             r.update(copy.deepcopy(fields));return self._save(db,r,message)
+
+    def link_export(self, rid, epoch, registration):
+        """Save an immutable command ID and its local handoff in the same transaction."""
+        with self.db(True) as db:
+            r = self._get(db,rid)
+            if r['epoch'] != epoch or r['state'] != 'RUNNING' or registration['run_id'] != rid:
+                raise wr.Conflict('本次定时执行已变化，未登记采集')
+            if r['external'].get('ax') or r.get('ax_registration') is not None:
+                raise wr.Conflict('已登记原采集，请按原编号继续')
+            r['external']['ax'] = registration['command']['command_id']
+            r['ax_registration'] = registration
+            self._save(db,r)
 
     def claim(self,rid):
         with self.db(True) as db:

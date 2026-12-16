@@ -33,7 +33,8 @@ class Editor(QDialog):
         fit_window(self, 1310, 790)
         layout = QVBoxLayout(self)
         layout.addWidget(label(f"{head['name']} · {head['warehouse']} · {head['number']} · V{head['revision']:03d}", 'section'))
-        layout.addWidget(label(f"{title} · 数量按库存单位 · 原版本 {snapshot['version']} · {snapshot['saved']}", 'muted'))
+        version='当前分配' if stage=='allocation' else '原版本 '+str(snapshot['version'])
+        layout.addWidget(label(f"{title} · {version} · {snapshot['saved']} · 数量按库存单位。核对并保存后新增更正版，原记录保留。", 'muted'))
         self.model = ProductRows(stage, snapshot, self)
         groups = {'edited': '本次已调整'}
         if stage in ('allocation', 'operations'):
@@ -163,16 +164,10 @@ class Editor(QDialog):
             changes = list(self.model.edits.values())
             plan=run(self,self.prepare,(self.path,self.head,self.stage,self.snapshot['token'],changes,
                                         self.operator.text().strip(),self.reason.text().strip(),self.evidence),'核对更正依据')
-            rows=[]
-            for change in plan['changes']:
-                before, after = change['before'], change['after']
-                def display(row, key):
-                    return '—' if row is None else '空白' if row.get(key) is None else row[key]
-                rows.append([change['sku'], '新增' if before is None else '删除' if after is None else '更正',
-                             display(before,'base_quantity'), display(after,'base_quantity'),
-                             display(before,'amount'), display(after,'amount')])
-            headers=['商品编码','更正操作','更正前数量','更正后数量','更正前金额','更正后金额']
+            rows, headers = change_rows(plan['changes'], self.stage, self.snapshot.get('signed', {}))
             note=self.head['number']+' · '+self.head['warehouse']+f" · 共 {len(rows)} 项更正。已核对数量采用库存单位。"
+            if self.stage == 'operations':
+                note += '\n货值按签发时基本售价 × 数量估算，缺价显示待核，实际付款另行核对。'
             if self.stage == 'allocation':
                 note += '\n确认后由原分配服务校验仓库存及更换本仓占用，后续平台作业从库存分配页办理。'
             if self.snapshot.get('draft_operations'):
@@ -201,6 +196,27 @@ class Editor(QDialog):
             warn(self,exc)
         finally:
             self.working = False
+
+
+def change_rows(changes, stage, signed):
+    from product_decision_table import decimal_value
+    from fulfillment_layout import quantity
+    rows = []
+    for change in changes:
+        before, after = change['before'], change['after']
+        price = decimal_value(signed.get(change['sku'], {}).get('price'))
+        def display(row, key):
+            if row is None:
+                return '—'
+            if key == 'amount' and stage == 'operations':
+                count = decimal_value(row.get('base_quantity'))
+                return f'{price * count:,.2f}' if price is not None and count is not None else '待核'
+            return '空白' if row.get(key) is None else quantity(row[key])
+        rows.append([change['sku'], '新增' if before is None else '删除' if after is None else '更正',
+                     display(before, 'base_quantity'), display(after, 'base_quantity'),
+                     display(before, 'amount'), display(after, 'amount')])
+    metric = '估算货值' if stage == 'operations' else '金额'
+    return rows, ['商品编码','更正操作','更正前数量','更正后数量','更正前'+metric,'更正后'+metric]
 
 
 def open_editor(parent, host, head, stage, *, on_saved=None):
@@ -267,11 +283,50 @@ def close_editors(host):
     return True
 
 
+class CorrectionChooser(QDialog):
+    def __init__(self, parent, head, options):
+        super().__init__(parent)
+        self.setWindowTitle('手动更正')
+        self.setMinimumWidth(490)
+        self.stage = None
+        self.choices = {}
+        layout = QVBoxLayout(self)
+        layout.addWidget(label(head['warehouse']+' · '+head['number'], 'section'))
+        names = {**TITLES,'signed':'本地签发','allocation':'库存分配'}
+        available = [row for row in options if not row['reason']]
+        layout.addWidget(label('选择要更正的环节。核对并保存后新增版本，原件保留。' if available
+                               else '本仓单当前没有可更正的环节。'))
+        for row in available:
+            stage = row['stage']
+            version = row['version'] or (head['revision'] if stage=='signed' else None)
+            title = names[stage]+(f" · 当前第 {version} 版" if version else ' · 当前分配')
+            control = button(title, lambda checked=False, key=stage:self.choose(key))
+            control.setAutoDefault(False)
+            self.choices[stage] = control
+            layout.addWidget(control)
+        unavailable = [names[row['stage']]+'　'+row['reason'] for row in options if row['reason']]
+        if unavailable:
+            layout.addWidget(label('当前只读', 'section'))
+            text = label('\n'.join(unavailable), 'muted')
+            text.setTextFormat(Qt.TextFormat.PlainText)
+            layout.addWidget(text)
+        layout.addWidget(label('查看原件可从「单据与依据」打开相应环节。', 'muted'))
+        layout.addWidget(button('关闭', self.reject))
+
+    def choose(self, stage):
+        self.stage = stage
+        self.accept()
+
+
 def choose_stage(parent, host, head, view):
-    titles={title: stage for stage,title in TITLES.items() if view['documents'].get(stage)
-            and not (head.get('kind')=='material' and stage in ('return','operations'))}
-    if head.get('kind')!='material':titles={'本地签发':'signed',**titles}
-    titles['库存分配']='allocation'
-    title, ok = QInputDialog.getItem(parent,'手动更正','选择本仓单的更正环节',list(titles),0,False)
-    if ok:
-        return open_editor(parent,host,head,titles[title])
+    from order_amendments import correction_options
+    from lifecycle_ui import warn
+    versions={key:doc['version'] for key,doc in view['documents'].items() if doc}
+    try:
+        options=run(parent,correction_options,(host.work_repository.path,head,versions),'核对本仓单可更正环节')
+    except Exception as exc:
+        warn(parent,exc)
+        return
+    dialog=CorrectionChooser(parent,head,options)
+    if dialog.exec()==QDialog.DialogCode.Accepted and dialog.stage:
+        return open_editor(parent,host,head,dialog.stage)

@@ -139,7 +139,29 @@ class StorePicker(QDialog):
         self.setWindowTitle('选择门店')
         self.result_values = ()
         layout = QVBoxLayout(self)
-        self.picker = StoreList('门店', ('门店名称','门店编码','省市区县','店型','经营状态'), self)
+        from joined_filter import Field
+        from joined_fields import cell_value
+        attributes={'province':'省份','city':'城市','district':'区县','primary':'主供仓',
+                    'secondary':'次供仓','frequency':'定时频次','supply_state':'供货关系'}
+        filters_extra=[Field(key,title,'enum',choices=tuple(sorted({str(data[key]) for data in stores.values()
+                                         if data.get(key) and data[key] not in ('未设置','待核','—')})))
+                       for key,title in attributes.items()]
+        plans=tuple(plans)
+        memberships={code:set() for code in stores}
+        for plan in plans:
+            for item in plan['stores']:
+                if item['code'] in memberships:memberships[item['code']].add(plan['name'])
+        if plans:
+            filters_extra.append(Field('membership','补货计划','tags',choices=tuple(sorted({p['name'] for p in plans}))))
+        if configured is not None:
+            configured=frozenset(configured)
+            filters_extra.append(Field('configured','已配置商品策略','flag'))
+        def extra(code):
+            data=stores[code]
+            return {**{f.key:cell_value(f,data.get(f.key)) for f in filters_extra if f.key in attributes},
+                    'membership':memberships[code],'configured':code in (configured or ())}
+        self.picker = StoreList('门店', ('门店名称','门店编码','省市区县','店型','经营状态'), self,
+                                extra_fields=filters_extra,extra_record=extra)
         self.picker.set_rows([(code, (p.get('name', code), code, ' / '.join(filter(None, (
             p.get('province'),p.get('city'),p.get('district')))), p.get('store_type') or '—', p.get('status') or '—'))
             for code,p in stores.items()])

@@ -459,9 +459,10 @@ class BatchWindow(WarehouseUi,SessionWindow):
                 else:
                     self.open_calculation_result()
 
-            center.track(worker, '日常补货计算', scope=f'{self.job_day} · {len(store_codes)} 家门店',
-                         route=show_original, recover=lambda:show_original(retry=True),
-                         resources=('calculation',), outcome=lambda _:self.calculation_outcome(store_codes))
+            item=center.track(worker, '日常补货计算', scope=f'{self.job_day} · {len(store_codes)} 家门店',
+                              route=show_original, recover=lambda:show_original(retry=True),
+                              resources=('calculation',), outcome=lambda _:self.calculation_outcome(store_codes))
+            self._calculation_notice=(scope,store_codes,item)
         else:
             worker.start()
 
@@ -575,8 +576,8 @@ class BatchWindow(WarehouseUi,SessionWindow):
                     money = review_amounts.from_head(head)
                 elif review is None:
                     money = review_amounts.cached(self,r)
-                elif metrics is not None:
-                    money = metrics['money']
+                else:
+                    money = review.saved_money(s, r)
             if money is not None:
                 review_totals.append(money)
                 values += [review_amounts.amount_text(money,'manual')+'\n'+review_amounts.delta_text(money),review_amounts.amount_text(money,'new')]

@@ -26,6 +26,20 @@ class AnalyticsUiTests(unittest.TestCase):
         while self.widget.worker and time.monotonic()<deadline:
             self.app.processEvents(QEventLoop.ProcessEventsFlag.AllEvents,20);time.sleep(.005)
         self.assertIsNone(self.widget.worker)
+    def test_back_anchors_store_by_key_and_never_falls_through_to_first(self):
+        w=self.widget
+        w.query()
+        self.wait()
+        key=w.report['stores'][0]['store']
+        w.drill={'store':key}
+        w.back()
+        self.assertEqual(w.tables['store'].currentIndex().row(),0)
+        w.drill={'store':'not-in-results'}
+        w.back()
+        self.assertFalse(w.tables['store'].currentIndex().isValid())
+        self.assertIn('原门店已不在当前范围',w.page_note.text())
+        self.assertFalse(w.selected)
+
     def test_query_drill_back_and_scope(self):
         w=self.widget;w.query();self.wait();self.assertEqual(len(w.report['rows']),2)
         self.assertEqual(w.report['_projection'],'overview');self.assertIsNone(w.details)

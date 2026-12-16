@@ -12,8 +12,12 @@ def add_bulk_choices(dialog,layout,table,conflicts,combos):
     for path in dict.fromkeys(r['path'] for c in conflicts for r in c['variants']):source.addItem(Path(path).name,path)
     row.addWidget(source);replace=QCheckBox('包含已经选择的组');row.addWidget(replace)
     undo=[];note=label('只对当前可见冲突提出选择；同文件有多条候选时仍需逐条核对。','muted')
-    def filter_rows(text):
-        for i,c in enumerate(conflicts):table.setRowHidden(i,not all(t.casefold() in (table.item(i,0).text()+' '+table.item(i,1).text()).casefold() for t in text.split()))
+    from joined_filter_ui import table_subset
+    def filter_rows(*_):
+        text=search.text()
+        dialog.joined.restrict([i for i in range(len(conflicts)) if all(t.casefold() in (table.item(i,0).text()+' '+table.item(i,1).text()).casefold() for t in text.split())])
+    dialog.joined=table_subset('data.conflicts',dialog,layout,table,filter_rows,skip=(2,),
+                                scope='仅对可见冲突提出选择 · 不自动应用')
     search.textChanged.connect(filter_rows)
     def propose():
         choices=[c.currentData() for c in combos];changes=proposals(conflicts,choices,source.currentData(),{i for i in range(len(conflicts)) if not table.isRowHidden(i)},replace.isChecked())

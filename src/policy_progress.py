@@ -46,6 +46,11 @@ def stages(db,head,links=None):
                     and all(view['health'].get(k) for k in upstream)
                     and plan['basis']['dependencies']==tokens):
                     return title,{r['sku']:r.get('quantity') if not r.get('issue') else None for r in plan['rows']}
+            elif all(view['health'].get(k) for k in upstream):
+                from daily_supply import saved_zero
+                zero = saved_zero(db,head,tokens)
+                if zero:
+                    return '实配',{r['sku']:None if r.get('issue') else r['quantity'] for r in zero['rows']}
         elif view['health'].get(stage):
             return title,{r['sku']:r.get('base_quantity') for r in docs[stage]['payload']['rows']}
         elif stage=='operations' and view['health'].get('return'):

@@ -172,8 +172,10 @@ class SalesFiles(QFrame):
         row=QHBoxLayout();row.addWidget(button('添加补货文件',self.choose));
         from import_ui import download
         row.addWidget(button('下载补货模板',lambda:download(self,'sales')));row.addWidget(button('移出本次文件列表',self.remove));row.addStretch();v.addLayout(row)
-    def choose(self):
-        files,_=QFileDialog.getOpenFileNames(self,'添加补货建议','','Excel (*.xlsx)');self.add_paths(files)
+    def choose(self, *, host=None):
+        from work_feedback_ui import choose_workbooks
+        files=choose_workbooks(self,'添加补货建议','Excel (*.xlsx)',host=host)
+        if files:self.add_paths(files)
     def add_paths(self,files):
         for p in files:
             path=str(Path(p).resolve())

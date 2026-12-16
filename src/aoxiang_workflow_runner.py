@@ -10,8 +10,15 @@ from aoxiang_purchase_tasks import prepare, validate_for_upload
 from aoxiang_purchase import preflight_payment
 from aoxiang_receipts import ReceiptPaymentReview, existing_receipt, synchronize, verify_acknowledgement
 from aoxiang_workflows import DONE_ITEM
+from sqlite_write import CommitBusy, is_busy
 
 RETRYABLE = {'TASK_PENDING', 'PURCHASE_DOWNLOAD_HTTP', 'DOWNLOAD_FAILED', 'DOWNLOAD_TIMEOUT', 'TASK_NOT_FOUND', 'SAVE_BLOCKED'}
+# Only queries of the already bound PO may continue on the existing schedule.
+# Identity conflicts, changed orders and ambiguous uploads still require review.
+RECEIPT_READ_BACKOFF = RETRYABLE | {
+    'CONNECTION_LOST','BROWSER_DISCONNECTED','PURCHASE_QUERY_TIMEOUT',
+    'IDENTITY_RESPONSE_TIMEOUT','TASK_LIST_TIMEOUT','PURCHASE_RESPONSE_TIMEOUT',
+}
 SESSION_ERRORS = {'COMPONENT_EXITED', 'COMPONENT_DISCONNECTED', 'PROTOCOL_FRAME', 'FRAME_TOO_LARGE', 'DISPATCH_UNKNOWN', 'RESPONSE_UNKNOWN', 'WORKER_RESPONSE_UNKNOWN', 'WRONG_IDENTITY', 'CONNECTION_NOT_ESTABLISHED', 'LOGIN_REQUIRED'}
 
 
@@ -20,9 +27,26 @@ def package_ref(p):
 
 
 def item_error(exc):
-    error = {'code': getattr(exc, 'code', 'BUSINESS_REVIEW'), 'message': str(exc)}
+    code = 'LOCAL_DB_BUSY' if isinstance(exc, CommitBusy) or is_busy(exc) else getattr(exc, 'code', 'BUSINESS_REVIEW')
+    error = {'code': code, 'message': str(exc)}
     if getattr(exc, 'details', None):error['details'] = exc.details
     return error
+
+
+def query_note(action,record,active):
+    """One response describes a single platform request, never a batch result."""
+    if active:
+        stage=str(record.get('stage') or '').strip()
+        if stage and not stage.isascii():
+            return stage
+        return {'template.status':'正在获取本批采购模板',
+                'receipt.status':'正在核对本张采购的入库记录',
+                'purchase.status':'正在查回原采购任务，不重复上传'}.get(action,'正在核对原平台任务')
+    # The local transaction may still fail. Only report an outcome through
+    # the batch facts after the corresponding item has been recorded.
+    return {'VOIDED':'本张采购已作废，正在核对本机收货记录',
+            'VOIDED_REVIEW':'本张采购作废依据待核，暂勿重建',
+            'NEEDS_REVIEW':'正在核对本张采购的待核原因'}.get(record.get('state'))
 
 
 class Runner:
@@ -34,11 +58,18 @@ class Runner:
         self.verification_wait, self.verification_interval = verification_wait, verification_interval
 
     def wait_status(self, action, id_field, id, *, cancel_action, notify=lambda _: None):
+        from work_progress import report
         while True:
             r = self.client.request(action, **{id_field: id})
+            active=bool(r.get('active',r.get('state')=='RUNNING'))
+            note=query_note(action,r,active)
+            report('query',wait=active,reason=note or '正在核对原任务',
+                   milestone=(action,id,r['state']) if r.get('state') in ('BOUND','ACCEPTED','SYNCED','OBSERVED','READY') else None,
+                   next_check=time.time()+self.delay if active and self.delay else None)
             notify(r)
-            self.progress(r.get('stage') or r.get('state', '等待平台任务'))
-            if not r.get('active', r.get('state') == 'RUNNING'):
+            if note:
+                self.progress(note)
+            if not active:
                 return r
             if self.cancel.wait(self.delay):
                 self.client.request(cancel_action, **{id_field: id})
@@ -83,9 +114,15 @@ class Runner:
         if rebuild.get('purchase_id'):
             if not configuration.get('purchase_rebuild'):raise ValueError('当前组件不支持采购重建，请使用完整新版程序')
             old=self.client.request('purchase.status',purchase_id=rebuild['purchase_id'])
+            if rebuild.get('unsubmitted_only') and (
+                    old.get('state') not in ('RESERVED','SUPERSEDED') or old.get('uploadAttempted') is not False
+                    or any(old.get(k) for k in ('taskId','binding','candidateOrderId','additionalTaskIds'))):
+                raise ValueError('原采购已进入上传环节或依据不明，请沿原采购任务核对。已保存的实付不受影响。')
             accepted=self.client.request('purchase.rebuild',purchase_id=rebuild['purchase_id'],sequence=old['sequence'],
                 package_file=p['package_file'],package_sha256=p['package_sha256'],operation_id=rebuild['operation_id'],
-                reason='业务确认按已核实的原采购事实重建预览',acknowledge_uncertainty=True)
+                reason=('付款已更正，更新尚未上传的本单预览' if rebuild.get('unsubmitted_only') else
+                        '业务确认按已核实的原采购事实重建预览'),
+                **({'unsubmitted_only': True} if rebuild.get('unsubmitted_only') else {'acknowledge_uncertainty':True}))
         else:
             accepted = self.client.request('purchase.reserve', package_file=p['package_file'], package_sha256=p['package_sha256'])
         if accepted['record']['uploadAttempted']:
@@ -189,6 +226,21 @@ class Runner:
     def run(self, id):
         job = self.store.claim(id)
         self.execution_token=job['execution_token']
+        try:
+            return self._run_claimed(id,job)
+        except Exception as exc:
+            if (job['kind']=='prepare' and job.get('daily_preview')
+                    and (is_busy(exc) or isinstance(exc,CommitBusy) or
+                         getattr(exc,'code',None) in ('COMPONENT_DISCONNECTED','CONNECTION_NOT_ESTABLISHED',
+                                                      'COMPONENT_EXITED','WORKER_RESPONSE_UNKNOWN'))):
+                checkpoint(self.cancel)
+                deferred=self.store.defer_local_preview(id,self.execution_token,
+                    reason='等待翱象连接恢复' if getattr(exc,'code',None) in SESSION_ERRORS else '资料库忙')
+                if deferred:
+                    return deferred
+            raise
+
+    def _run_claimed(self, id, job):
         if job['kind']=='upload' and job.get('verification_only'):
             from aoxiang_upload_pipeline import run_verification
             return run_verification(self,job)
@@ -248,6 +300,8 @@ class Runner:
                         raise
                     except Exception as exc:
                         error=item_error(exc)
+                        if job.get('daily_preview') and error['code']=='LOCAL_DB_BUSY':
+                            raise
                         if error['code'] in SESSION_ERRORS:
                             update(changes={'state':'PENDING','error':error})
                             raise
@@ -281,12 +335,21 @@ class Runner:
                 except Exception as exc:
                     error = item_error(exc)
                     code = error['code']
+                    if job['kind']=='prepare' and job.get('daily_preview') and code=='LOCAL_DB_BUSY':
+                        raise
                     if job['kind'] == 'receipt':
-                        self.store.observe_schedule(item['purchase_id'], None, error=error, review=code not in RETRYABLE)
+                        self.store.observe_schedule(item['purchase_id'], None, error=error, review=code not in RECEIPT_READ_BACKOFF)
                     if code in SESSION_ERRORS:
                         update(changes={'state': 'PENDING', 'error': error})
                         raise
-                    update(changes={'state': 'FAILED' if code in RETRYABLE else 'REVIEW', 'error': error})
+                    if (job['kind']=='prepare' and job.get('daily_preview') and code in RETRYABLE
+                            and item.get('prepare_retries',0)<2 and not item.get('submission_started')
+                            and not item.get('package') and not self.store.get(id)['items'][position].get('package')):
+                        update(changes={'state':'PENDING','error':error,
+                                        'prepare_retries':item.get('prepare_retries',0)+1})
+                        continue
+                    transient=code in (RECEIPT_READ_BACKOFF if job['kind']=='receipt' else RETRYABLE)
+                    update(changes={'state': 'FAILED' if transient else 'REVIEW', 'error': error})
             except SourceDeleted:
                 continue
         try:current = self.store.get(id)
@@ -295,6 +358,9 @@ class Runner:
             scope=current.get('dispatch_keys')
             if scope is not None and not any(i['state']=='PENDING' and i['key'] in scope for i in current['items']):
                 return self.store.update(id,execution_token=self.execution_token,state='PAUSED',message='勾选范围已处理；未勾选项保留，等待另行选择，不自动执行')
+            if job.get('daily_preview'):
+                return self.store.update(id,execution_token=self.execution_token,state='QUEUED',
+                    next_poll_at=self.store.clock()+2,message='实际付款已保存，2 秒后仅重试本批未完成的采购预览')
             return self.store.update(id,execution_token=self.execution_token,state='QUEUED',message='继续处理本批执行范围中新排入的失败重跑项')
         bad = sum(i['state'] in ('FAILED', 'REVIEW') for i in current['items'])
         from aoxiang_workflow_state import summary

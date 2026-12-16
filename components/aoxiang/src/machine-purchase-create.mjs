@@ -14,7 +14,7 @@ function mainVerificationRetry(record){
   const error=record.error;
   const details=error?.details;
   if(record.state!=='NEEDS_REVIEW'||!record.receipt||!['SUBMISSION_UNKNOWN','PURCHASE_VERIFY_EXPORT_UNKNOWN'].includes(error?.code)
-    ||details?.sourceId!=='D16'||details.taskId||details.canRecoverMain===false)return null;
+    ||details?.sourceId!=='D16'||details.taskId||details.canRecoverMain!==true)return null;
   return details.runId||null;
 }
 
@@ -108,7 +108,8 @@ export class MachinePurchaseCreate{
       if(!r.uploadAttempted){if(!['FAILED_PRECHECK','PAUSED'].includes(r.state))this.ledger.update(id,r.sequence,this.job.cancelled?'PAUSED':'FAILED_PRECHECK',{error});}
       else if(r.state==='SUBMITTING')this.ledger.update(id,r.sequence,'NEEDS_REVIEW',{error});
       else if(r.state==='VERIFYING'){
-        const next=this.job.cancelled||['TASK_PENDING','TASK_NOT_FOUND','BROWSER_DISCONNECTED','WORKER_RESPONSE_UNKNOWN'].includes(e.code)?'ACCEPTED':'NEEDS_REVIEW';
+        const next=this.job.cancelled||['TASK_PENDING','TASK_NOT_FOUND','BROWSER_DISCONNECTED','WORKER_RESPONSE_UNKNOWN',
+          'PURCHASE_RESPONSE_LOST','PURCHASE_VERIFY_TIMEOUT'].includes(e.code)?'ACCEPTED':'NEEDS_REVIEW';
         const requiresDetailedVerification=r.requiresDetailedVerification===true||detailedVerificationErrors.has(error.code);
         this.ledger.update(id,r.sequence,next,{error,requiresDetailedVerification});
       }

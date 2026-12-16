@@ -35,18 +35,33 @@ class PreparationFlow:
 
     def record_signatures(self, orders):
         from warehouse_execution import warehouses
+        from scheduled_snapshots import head_for, identity_for
 
         for order in orders:
             store = order['store']
-            result = self.host.results.get(store)
+            result = identity_for(self.host.results, store)
             if result is None:
                 continue
             prior, saved, _ = self.signed.get(store, (None, set(), False))
             saved = (saved if prior is result else set()) | {h['warehouse'] for h in order.get('warehouse_heads', ())}
-            eligible = set(warehouses({'result':result, 'new_focus':self.host.new_focus}))
+            header = head_for(self.host.results, store) or {}
+            if header.get('warehouses') is not None:
+                eligible = {item['warehouse'] for item in header['warehouses']}
+            else:
+                eligible = set(warehouses({'result':self.host.results[store], 'new_focus':self.host.new_focus}))
             self.signed[store] = (result, saved, bool(eligible and eligible <= saved))
             if eligible and not eligible <= saved:
                 self.reviewed[store] = result
+
+    def fully_signed(self, code):
+        from scheduled_snapshots import identity_for
+        result, _, covered = self.signed.get(code, (None, None, False))
+        if not covered or result is None or identity_for(self.host.results, code) is not result:
+            return False
+        if code in self.host.preissue_drafts:
+            from preissue import draft_needs_review
+            return not draft_needs_review(self.host.results[code], self.host.preissue_drafts[code])
+        return True
 
     def record_acquisition(self, manifest):
         for item in manifest['files']:
@@ -200,6 +215,8 @@ class PreparationFlow:
         if not self.has_catalog():
             h.status.setText('请先准备对应仓的商品资料。可在右侧刷新或导入仓资料。')
             return
+        from work_feedback_ui import checking
+        checking(h,'日常补货 · 正在核对本轮门店和计算资料')
         self.fetch_attempted = False
         if not h.sales.paths and (not h.loaded or h.input_dirty):
             self.fetch_attempted = True

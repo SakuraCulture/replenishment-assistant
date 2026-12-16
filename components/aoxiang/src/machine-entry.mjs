@@ -123,7 +123,7 @@ async function main(){
           if(runtime.closing)fail('SHUTTING_DOWN','组件正在安全退出');
           const p=await readPurchasePackage(request.package_file,request.package_sha256);
           const config=await loadConfig(root);checkPurchaseConfiguration(p,config);await assertHandoff(root,config.tenantBinding);await checkPurchaseInput(p);
-          const accepted=purchases.rebuild(request.purchase_id,request.sequence,await freezePurchaseInput(root,p),request.package_sha256,request.operation_id,request.reason);
+          const accepted=purchases.rebuild(request.purchase_id,request.sequence,await freezePurchaseInput(root,p),request.package_sha256,request.operation_id,request.reason,request.unsubmitted_only===true);
           result={created:accepted.created,record:purchasePublic(accepted.record)};break;
         }
         case 'purchase.submit':

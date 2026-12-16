@@ -31,7 +31,7 @@ from version_info import MODEL_VERSION, diagnostic
 SHOP, A, B, C = 'QA01','000001','000002','000003'
 
 
-def calculation(win, day):
+def calculation(win, day, catalog=None):
     items = [('验收饮用水 1.5L', A, 8, 4, 6, WAREHOUSES[0]),
              ('验收柠檬茶 500ml', B, 4, 2, 6, WAREHOUSES[0]),
              ('验收纯净水 550ml', C, 0, 0, 12, WAREHOUSES[1])]
@@ -43,11 +43,17 @@ def calculation(win, day):
                    _source='资料匹配', AT='无有效拒收记录')
         meta = dict(match='商品编码精确匹配',blocking=[],notes=[],category='快销',warehouse_available=120,
                     product_tags='',product_tags_known=True,export_status='正常',export_row=len(normalized)+2)
+        if catalog:
+            meta.update(routing={'assigned':warehouse},product_revision=catalog.meta[warehouse]['revision'])
         normalized.append((row,meta))
     loaded = dict(normalized=normalized,config=config(),stores={SHOP:'义堂店（验收）'},hashes={})
     job = dict(warehouses={w:(8,5) for w in WAREHOUSES},exception=True,budget=None)
     with closing(win.work_repository.connect()) as db:
         attach(db,{SHOP:job},day)
+    if catalog:
+        loaded['import_audit']={'files':[{'verified_stores':{SHOP:{'days':[day]}}}]}
+        win.loaded=loaded
+        win.input_dirty=False
     return calculate_store(loaded,SHOP,job,None)
 
 
@@ -152,64 +158,51 @@ def start_smoke(app, win, args):
             one=next(rule for rule in saved if rule['store']==SHOP and rule['sku']==A)
             open_view(win,'parameters',TAB)
             panel=win.configuration_scenes['parameters'].tabs.views[TAB]
-            scoped=panel.views.views[STORE]
-            wait(lambda:scoped.scope==SHOP and scoped.ready and len(scoped.saved)==3 and panel.manager.data is not None,
-                 '按门店管理读取三类限制')
-            scoped.board.focus(one['id'])
+            from strategy_job import ADJUST,CLEAR,TEMP
+            wait(lambda:panel.ready and panel.manager.data is not None,'策略数据就绪')
+            panel.search.setText(SHOP)
+            panel.dim.setCurrentIndex(1)
+            check(len(panel.lookup)==3,'按门店管理读取三类限制')
             shot('01-按门店管理库存上下限')
-            product=panel.views.show_page(PRODUCT)
-            product.sku_input.setText(A)
-            product.open_code()
-            wait(lambda:product.ready and len(product.saved)==3,'按商品管理联动同一台账')
-            product.board.focus(one['id'])
+            panel.search.setText(A)
+            panel.dim.setCurrentIndex(2)
+            check(len(panel.lookup)==3,'按商品管理联动同一台账')
             shot('02-按商品管理库存上下限')
-            scoped=panel.views.show_page(STORE)
-            wait(lambda:scoped.ready and one['id'] in scoped.in_filter,'返回门店范围')
-            scoped.check((one['id'],))
-
-            def batch(dialog):
-                bounds=dialog.findChild(Bounds)
-                choice,number=bounds.controls['maximum']
-                choice.setCurrentIndex(choice.findData('set'))
-                number.setText('30')
-                shot('03-批量只设置最高持有量',dialog)
-                next(b for b in dialog.findChildren(QPushButton) if b.text()=='应用到待修改清单').click()
-
-            def commit(dialog):
-                dialog.actor.setText('验收人员')
-                assert dialog.save.isEnabled(),dialog.errors
-                dialog.save.click()
-
-            modal(scoped.uniform,'productBoundsBatch',batch)
-            modal(scoped.save,'productStrategyPreview',commit)
-            wait(lambda:scoped.ready and scoped.saved[one['id']].get('maximum')==30,
-                 '只改上限，用原策略编号新增版本')
-            check(active_range(repo.list((SHOP,),sku=A),day)==(12,30),'批量保留原下限 12')
-            scoped.check((one['id'],))
-
-            def clear(dialog):
-                assert dialog.findChild(Bounds).values()=={'maximum':None}
-                shot('04-清除指定上限',dialog)
-                next(b for b in dialog.findChildren(QPushButton) if b.text()=='应用到待修改清单').click()
-
-            modal(lambda:scoped.uniform(clear_upper=True),'productBoundsBatch',clear)
-            modal(scoped.save,'productStrategyPreview',commit)
-            wait(lambda:scoped.ready and scoped.saved[one['id']].get('maximum') is None,'显式清除上限')
+            panel.reset()
+            def change(kind,hi,name):
+                def config(d):
+                    d.who.setText('验收人员')
+                    if kind==CLEAR:
+                        d.upper.click()
+                    else:
+                        if kind==TEMP:
+                            d.reason.setText('验收临时收紧')
+                            d.start.setText(day)
+                            d.end.setText((date.fromisoformat(day)+timedelta(days=2)).isoformat())
+                        d.hi.setFocus()
+                        d.hi.selectAll()
+                        QTest.keyClicks(d.hi,str(hi))
+                    wait(lambda:d.review is not None,'预览完成')
+                    shot(name,d)
+                    if kind==TEMP:
+                        assert not d.save.isEnabled() and any('下限 12 > 上限 6' in x for x in d.issues.values()),d.issues
+                        d.reject()
+                    else:
+                        assert d.save.isEnabled(),d.note.original
+                        modal(d.save.click,'productStrategyPreview',lambda x:x.save.click())
+                        assert d.closed,d.note.original
+                wait(lambda:panel.ready and panel.action_btn[kind].isEnabled(),'等待窗口就绪')
+                panel.reset_checks()
+                model=panel.table.rows
+                model.setData(model.index(model.identities.index((SHOP,A)),0),Qt.CheckState.Checked,Qt.ItemDataRole.CheckStateRole)
+                modal(panel.action_btn[kind].click,'strategyConfiguration',config)
+                wait(lambda:panel.ready,'读取新版本')
+            change(ADJUST,30,'03-只设置最高持有量')
+            check(active_range(repo.list((SHOP,),sku=A),day)==(12,30),'保留原下限 12')
+            change(CLEAR,None,'04-清除指定上限')
             check(active_range(repo.list((SHOP,),sku=A),day)==(12,None),'清除后下限仍为 12')
-
-            def conflict(dialog):
-                assert dialog.errors and not dialog.save.isEnabled()
-                assert any('下限 12 > 上限 6' in error['reason'] for error in dialog.errors)
-                shot('05-上下限冲突预览',dialog)
-                dialog.reject()
-
-            end=(date.fromisoformat(day)+timedelta(days=2)).isoformat()
-            modal(lambda:panel.review([dict(store=SHOP,sku=A,maximum=6,end=end,reason='验收临时收紧')]),
-                  'productStrategyPreview',conflict)
-            current=scoped.saved[one['id']]
-            modal(lambda:panel.review([dict(id=current['id'],expected=current['revision'],maximum=24)]),
-                  'productStrategyPreview',commit)
-
+            change(TEMP,6,'05-上下限冲突预览')
+            change(ADJUST,24,'06-恢复原限量')
             step('开始计算并核对限量')
             result=calculation(win,day)
             step('完成计算，写入验收工作台')
@@ -237,7 +230,7 @@ def start_smoke(app, win, args):
             bar.setValue(0)
             final_view.left_toggle.setChecked(True)
             final_view.right_toggle.setChecked(True)
-            final_view.quick_list.setCurrentItem(final_view.quick_items['product_limit_carton'])
+            QTest.mouseClick(final_view.quick_items['product_limit_carton'],Qt.MouseButton.LeftButton)
             wait(lambda:final_view.proxy.rowCount()==1,'按上限空间不足一箱筛出唯一商品')
             final_view.table.selectRow(0)
             for browser in final_view.right.findChildren(QTextBrowser):
@@ -263,7 +256,7 @@ def start_smoke(app, win, args):
                         (140,124,124,124,124,110,130)),
                   '双仓共享上限 · 隔离验收',lambda dialog:(shot('08-双仓共享上限案例',dialog),dialog.reject()))
 
-            final_view.quick_list.setCurrentItem(final_view.quick_items['all'])
+            QTest.mouseClick(final_view.quick_items['all'],Qt.MouseButton.LeftButton)
             row=final_view.model.positions[SHOP,A]
             final_view.table.setCurrentIndex(final_view.proxy.mapFromSource(final_view.model.index(row,QUANTITY)))
             rewrite_final(final_view,row,QUANTITY,18)

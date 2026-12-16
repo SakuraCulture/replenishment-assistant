@@ -7,7 +7,7 @@ os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
 HAS_QT=importlib.util.find_spec('PySide6') is not None
 if HAS_QT:
-    from PySide6.QtWidgets import QApplication,QWidget,QPushButton,QCheckBox,QTableWidget,QComboBox
+    from PySide6.QtWidgets import QApplication,QWidget,QPushButton,QCheckBox,QComboBox
     from parameter_ui import ParameterDialog
     from batch_app import BatchWindow
     import work_repository as wr,parameter_schema as schema
@@ -25,6 +25,47 @@ class UiContracts(unittest.TestCase):
         shiboken6.delete(self.parent);self.tmp.cleanup()
     def dialog(self,**kw):
         d=ParameterDialog(self.parent,self.config,self.preset,**kw);self.dialogs.append(d);return d
+
+    def test_scheduled_refresh_wait_keeps_rows_and_operator_receipt(self):
+        import sqlite3
+        from contextlib import closing
+        from scheduled_replenishment import Repository
+        from scheduled_ui import Window
+        repo=Repository(self.parent.work_repository.path)
+        repo.ensure()
+        with repo.db(True) as db:
+            run=repo._create(db,{'name':'两店'},'manual:test',repo.clock())
+        win=Window(SimpleNamespace(host=self.parent,repo=repo))
+        self.dialogs.append(win)
+        win.timer.stop()
+        def settle():
+            self.assertTrue(win.worker.wait(6000))
+            self.app.processEvents()
+            self.assertIsNone(win.worker)
+            self.assertEqual(win.current,run['id'])
+        settle()
+        win.note.setText('原操作已登记')
+        with closing(sqlite3.connect(repo.path)) as lock:
+            lock.execute('BEGIN EXCLUSIVE')
+            win.refresh()
+            settle()
+            self.assertIn('自动刷新',win.read_status.text())
+            self.assertEqual(win.runs.item(0,4).text(),run['message'])
+            self.assertEqual(win.note.text(),'原操作已登记')
+        repo.change(run['id'],message='后续状态')
+        win.refresh()
+        settle()
+        self.assertEqual(win.read_status.text(),'')
+        self.assertTrue(win.read_status.isHidden())
+        self.assertEqual(win.runs.item(0,4).text(),'后续状态')
+        self.assertEqual(win.note.text(),'原操作已登记')
+        with patch.object(repo,'list',side_effect=sqlite3.OperationalError('no such table: missing')):
+            win.refresh()
+            settle()
+        self.assertIn('no such table',win.read_status.text())
+        self.assertNotIn('无需重试',win.read_status.text())
+        self.assertEqual(win.note.text(),'原操作已登记')
+
     def test_store_editor_cannot_persist_presets(self):
         d=self.dialog(scope='所选 1 家门店');texts=[b.text() for b in d.findChildren(QPushButton)]
         self.assertNotIn('保存方案新版本',texts);self.assertNotIn('复制另存方案',texts);self.assertTrue(d.retire_btn.isHidden())
@@ -56,8 +97,36 @@ class UiContracts(unittest.TestCase):
         for b in buttons:
             if '应用' in b.text() and b.text()!='放弃未应用编辑':self.assertFalse(b.autoDefault());self.assertFalse(b.isDefault())
     def test_select_visible_vs_all(self):
-        table=QTableWidget(2,1);a,b=QCheckBox(),QCheckBox();table.setRowHidden(1,True);host=SimpleNamespace(store_table=table,store_widgets={'a':{'row':0,'check':a},'b':{'row':1,'check':b}})
-        BatchWindow.select_all(host,True,True);self.assertTrue(a.isChecked());self.assertFalse(b.isChecked());BatchWindow.select_all(host,True);self.assertTrue(b.isChecked());BatchWindow.select_all(host,False);self.assertFalse(a.isChecked());self.assertFalse(b.isChecked())
+        from daily_tables import StoreGrid, STORE_FIELDS
+        host=self.parent
+        a,b=QCheckBox(host),QCheckBox(host)
+        host.store_widgets={'a':{'check':a},'b':{'check':b}}
+        host.worker=None
+        host.initializing=False
+        changes=[]
+        host.store_selection_changed=changes.append
+        host.store_table=StoreGrid(host,host)
+        host.store_table.refresh({k:(k,)*len(STORE_FIELDS) for k in host.store_widgets})
+        host.store_table.proxy.filter_keys({'a'})
+        BatchWindow.select_all(host,True,True)
+        self.assertTrue(a.isChecked())
+        self.assertFalse(b.isChecked())
+        BatchWindow.select_all(host,True)
+        self.assertTrue(b.isChecked())
+        BatchWindow.select_all(host,False)
+        self.assertFalse(a.isChecked())
+        self.assertFalse(b.isChecked())
+        self.assertEqual(changes,[None]*3)
+        self.assertFalse(host.initializing)
+
+    def test_named_confirmation_preserves_escape_and_return_as_cancel(self):
+        from PySide6.QtCore import QTimer,Qt
+        from PySide6.QtTest import QTest
+        from interaction_ui import confirm
+        for key in (Qt.Key.Key_Escape,Qt.Key.Key_Return):
+            with self.subTest(key=key):
+                QTimer.singleShot(0,lambda:QTest.keyClick(self.app.activeModalWidget(),key))
+                self.assertFalse(confirm(self.parent,'重做','仅登记新号',actions=('登记本仓后继号','暂不重做')))
     def test_unedited_form_does_not_ask_to_discard(self):
         d=self.dialog(scope='方案库')
         with patch('interaction_ui.confirm') as ask:d.reject();ask.assert_not_called()

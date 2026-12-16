@@ -18,6 +18,8 @@ class BatchImport(QDialog):
         self.paths=[];self.documents=[];self.issues=[];self.excluded=[];self.heads=[];self.receipt=None;self.review=None;self.busy=False
         self.payment_index=None;self.read_ready=False;self.files=[];self.targets=[]
         self.guided = guided
+        self.checking_sources = False
+        self.refresh_demand = False
         self.setObjectName('lifecycleBatchImport');self.setWindowTitle('批量导入单据');self.resize(1240,820);self.setAcceptDrops(True)
         title = io.TITLES.get(stage, '生命周期单据')
         target = f'所选 {len(scope)} 张仓单' if scope is not None else '按文件关联原仓单'
@@ -62,6 +64,11 @@ class BatchImport(QDialog):
         self.source_company.currentIndexChanged.connect(self.rematch);self.match_mode.currentIndexChanged.connect(self.rematch)
         self.table=QTableWidget(0,7);self.table.setHorizontalHeaderLabels(['纳入','来源文件 / 来源订单','环节','商品行数','补货单号（整单关联）','读取范围','识别状态与下一步']);self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         for i,w in enumerate([50,270,130,85,380,260]):self.table.setColumnWidth(i,w)
+        from joined_filter_ui import readonly_table, table_titles
+        from joined_filter import Field
+        self.joined_files=readonly_table('orders.import.sources',queue,v,self.table,table_titles(self.table),
+                  skip=(0,4),mapping={3:Field('lines','商品行数','number')},
+                  scope='仅定位来源 · 核对全部已纳入的来源（含筛选外）')
         v.addWidget(self.table,1)
         self.selection_note=QPlainTextEdit('选择一行查看完整来源、目标签发单及识别原因。');self.selection_note.setReadOnly(True)
         self.selection_note.setMinimumHeight(76);self.selection_note.setMaximumHeight(130);v.addWidget(self.selection_note)
@@ -74,12 +81,33 @@ class BatchImport(QDialog):
         self.note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         v.addWidget(self.note)
         row=QHBoxLayout();row.addWidget(button('取消',self.reject));row.addWidget(button('恢复上次保存并继续',self.recover_save));self.preview_btn=button('核对并准备保存',self.preview,True);row.addWidget(self.preview_btn);v.addLayout(row)
+        self.source_tick=QTimer(self)
+        self.source_tick.setSingleShot(True)
+        self.source_tick.timeout.connect(self.source_count)
+        self.table.itemChanged.connect(lambda it:self.source_tick.start(0) if self.joined_files.plan and it.column()==0 else None)
+        self.joined_files.changed.connect(self.source_count)
         from table_readability import fit_window,install
         fit_window(self,1240,820)
         for table in (self.table,self.issue_table):install(table)
         self.table.reading_controller.apply()
         # Cell widgets may shrink with columns; never paint over the reason.
         for i,w in enumerate([50,240,105,75,340,90,390]):self.table.setColumnWidth(i,w)
+
+    def source_count(self,item=None):
+        if self.checking_sources:
+            self.preview_btn.setText('正在核对，完成后显示预览')
+            return
+        if self.refresh_demand:
+            self.preview_btn.setText('刷新原仓单并核对')
+            return
+        if item is not None and hasattr(item,'column') and item.column()!=0:return
+        if not self.joined_files.plan:
+            self.preview_btn.setText('核对并准备保存')
+            return
+        chosen=[i for i in range(self.table.rowCount()) if self.table.item(i,0) and
+                self.table.item(i,0).checkState()==Qt.CheckState.Checked]
+        outside=sum(self.table.isRowHidden(i) for i in chosen)
+        self.preview_btn.setText(f'核对全部已纳入 {len(chosen)} 项（含筛选外 {outside} 项）')
 
     def choose(self):
         paths,_=QFileDialog.getOpenFileNames(self,'选择完整单据（可跨订单、跨环节）','','Excel (*.xlsx)')
@@ -129,7 +157,7 @@ class BatchImport(QDialog):
                 QTimer.singleShot(0, self.preview_identified)
 
     def preview_identified(self):
-        if self.isVisible() and self.pages.currentIndex() == 0 and not self.busy:
+        if self.isVisible() and self.pages.currentIndex() == 0 and not self.busy and not self.refresh_demand:
             self.preview()
 
     def numbered_targets(self,documents):
@@ -151,6 +179,7 @@ class BatchImport(QDialog):
             prompt='尚未自动对应订单'
             if explanation.get('name_context'):
                 prompt=f'店仓已识别，请选原单（{len(choices)} 张）' if choices else '店仓已识别，当前范围无可选仓单'
+            combo.setProperty('identifiedStore',bool(explanation.get('name_context')))
             combo.addItem(prompt,None)
             for h in choices:
                 status='已确认付款' if h.get('payment_version') is not None else '尚未确认付款'
@@ -177,6 +206,8 @@ class BatchImport(QDialog):
             self.issue_table.setVisible(bool(self.issues))
         self.table.verticalHeader().setDefaultSectionSize(68);self.issue_table.verticalHeader().setDefaultSectionSize(72)
         if self.documents and self.table.currentRow()<0:self.table.setCurrentCell(0,1)
+        self.joined_files.refresh_rows()
+        self.source_count()
         self.describe_selection()
         self.update_match_summary()
 
@@ -193,6 +224,19 @@ class BatchImport(QDialog):
         matched = sum(states.values())
         problems = {issue.get('path') or issue['info']['path'] for issue in self.issues}
         self.file_note.setText(f'已读 {len(self.files)} 份 · 已关联 {matched} 份 · 待关联 {len(states)-matched} 份 · 文件问题 {len(problems)} 份')
+
+        if self.payment_index and self.targets and not problems:
+            missing = [c for c in self.targets if not self.chosen_target(c)]
+            named = sum(bool(c.property('identifiedStore')) for c in missing)
+            note = f'已对应订单 {len(self.targets)-len(missing)} 份'
+            if missing:
+                note += f' · 待选原单 {len(missing)} 份'
+                if named:
+                    note += f'，其中 {named} 份已识别店仓'
+                note += '。请按业务日期和仓单号选择原单。'
+            else:
+                note += '。请核对金额和商品后再保存。'
+            self.note.setText(note)
 
     def file_details(self):
         if not self.files:
@@ -232,7 +276,9 @@ class BatchImport(QDialog):
 
     def describe_selection(self):
         i=self.table.currentRow()
-        if i<0 or i>=len(self.documents) or i>=len(getattr(self,'targets',[])):return
+        if i<0 or i>=len(self.documents) or i>=len(getattr(self,'targets',[])):
+            self.selection_note.clear()
+            return
         source=self.table.item(i,1);status=self.table.item(i,6);target=self.chosen_target(self.targets[i])
         text=('来源：'+source.text() if source else '')+'\n目标签发：'+(f"{target['day']} · {target.get('name',target['store'])} ({target['store']}) · {target['warehouse']} · {target['number']}" if target else '尚未确认')
         if status:text+='\n'+status.text()
@@ -373,6 +419,9 @@ class BatchImport(QDialog):
         if not self.read_ready:self.problem('尚未进入核对页','文件读取或识别尚未完成，请重新读取后再核对；未保存任何单据。');return
         if self.issues:self.problem('尚未进入核对页','请打开“查看文件识别详情”，处理问题文件，或明确选择本次不纳入。');return
         self.capture();self.busy=True
+        self.checking_sources=True
+        self.preview_btn.setEnabled(False)
+        self.source_count()
         try:
             # Keep the scanned originals intact. A decision belongs only to this
             # preview and must be made again when returning to the file range.
@@ -387,6 +436,9 @@ class BatchImport(QDialog):
                         return
                     documents.append(resolved)
                 else:documents.append(document)
+            if self.refresh_demand:
+                documents=run(self,batch.refresh_selected_demand,(self.host.work_repository.path,documents),
+                              '刷新原仓单的回传与运营依据')
             from lifecycle_import_workflow import prepare, review_scope
             title = ('按完整付款单核对并冻结识别对应' if self.payment_index
                      else '按整单和上下游顺序核对')
@@ -413,8 +465,18 @@ class BatchImport(QDialog):
             self.pages.addWidget(self.review);self.pages.setCurrentWidget(self.review)
         except Cancelled:self.note.setText('预览已取消，未保存。')
         except Exception as exc:self.problem('尚未进入核对页',str(exc))
-        finally:self.busy=False
+        finally:
+            self.busy=False
+            self.checking_sources=False
+            self.preview_btn.setEnabled(self.read_ready)
+            self.source_count()
     def problem(self,title,reason):
+        if self.stage in ('return','operations') and any(s in reason for s in (
+                '单据在预览后被更新','上游单据在预览后变化','回传或运营签发已更新')):
+            self.refresh_demand=True
+            self.preview_btn.setText('刷新原仓单并核对')
+            reason=reason.removesuffix('，请重新核对').removesuffix('，请刷新并重新核对本仓单。')
+            reason+='。已保留原文件。点击「刷新原仓单并核对」比较最新数量，本次不会自动保存。'
         self.pages.setCurrentIndex(0);self.note.setText(title+'：'+(reason if len(reason)<=220 else reason[:220]+'…完整原因见上方说明或弹窗详情。'))
         # The worker reports the actual failing document. The current selection
         # can be another order and is never evidence about the failure source.
@@ -435,7 +497,7 @@ class BatchImport(QDialog):
             self.note.setText(f'核对完成，共处理 {len(self.receipt)} 份单据。')
             self.accept()
         except Cancelled:self.pages.setCurrentIndex(0);self.note.setText('已安全取消，未保存；可重新核对。')
-        except Exception as exc:self.problem('保存未完成',str(exc)+'；请重新核对。')
+        except Exception as exc:self.problem('保存未完成',str(exc))
         finally:self.busy=False
     def recover_save(self):
         if self.busy:return

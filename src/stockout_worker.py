@@ -76,13 +76,16 @@ def execute(repo,operation,args,cancel,progress,rpc):
         value['details']=metrics.detail(repo,options,offset=args.get('offset',0),only_zero=args.get('only_zero',False),
                                        excluded=args.get('excluded',False),sku=args.get('sku',''),cancel=cancel)
         value['trend']=metrics.trend(repo,options,cancel=cancel)
+        if options.get('joined_filter'):
+            from joined_stockout import counts
+            value['joined_counts']=counts(repo,options,cancel=cancel)
         return value
     if operation=='export':
         from stockout_exports import export
         return export(repo,args['query'],args['destination'],include_detail=args.get('include_detail',False),
                       dimensions=args.get('dimensions',['store']),combinations=args.get('combinations'),cancel=cancel,progress=progress)
     if operation=='filter_values':
-        return metrics.filter_values(repo,args['query'],args['dimension'],search=args.get('search',''),offset=args.get('offset',0),cancel=cancel)
+        return metrics.filter_values(repo,args['query'],args['dimension'],search=args.get('search',''),search_mode=args.get('search_mode','phrase'),offset=args.get('offset',0),cancel=cancel)
     if operation=='save_views':
         from stockout_views import save
         return save(repo,args['views'],args['expected'])

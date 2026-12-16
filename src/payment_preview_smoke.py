@@ -36,6 +36,10 @@ def start_smoke(app, win, args):
     win.jst_generator.timer.stop()
     manager = win.aoxiang_workflows
     manager.timer.stop()
+    win.browser_status.paused=True
+    win.browser_status.initial.stop()
+    for task in (win.browser_status,win.scheduled,win.jst_fulfillment_runner):
+        task.timer.stop()
     calls, checks, previews, images = [], [], [], []
     state = {'phase': '', 'error': None, 'confirmation': False}
     window = None
@@ -65,7 +69,11 @@ def start_smoke(app, win, args):
         while not predicate() and state['error'] is None and time.monotonic() < deadline:
             QTest.qWait(20)
         assert state['error'] is None, state['error']
-        assert predicate(), '超时 '+state['phase']
+        if not predicate():
+            active = [(type(v).__name__, getattr(v,'busy',False), getattr(v,'note',None).text()[:190]
+                       if hasattr(getattr(v,'note',None),'text') else '') for v in win.production_tasks.views.values()]
+            raise AssertionError(('超时', state['phase'],active,manager.message,
+                                  [(j['kind'],j['state']) for j in manager.store.list()]))
 
     def check_job(job, numbers):
         assert [item['key'] for item in job['items']] == numbers, job
@@ -92,11 +100,15 @@ def start_smoke(app, win, args):
 
     def confirm_then_cancel(dialog):
         try:
-            QTest.mouseClick(dialog.select_all_btn, Qt.MouseButton.LeftButton)
-            assert dialog.upload_btn.isEnabled()
-            QTest.mouseClick(dialog.upload_btn, Qt.MouseButton.LeftButton)
-            assert state['confirmation']
-            state['confirmation'] = False
+            if not dialog.checked_uploads():
+                QTest.mouseClick(dialog.select_all_btn, Qt.MouseButton.LeftButton)
+            assert dialog.upload_btn.isEnabled() and not dialog.upload_btn.autoDefault()
+            assert dialog.upload_btn.text()=='确认创建待提交采购单'
+            assert 'purchase.upload' not in calls
+            shot(dialog, '仅预览不授权-'+state['phase'])
+            QTest.mouseClick(dialog.clear_checks_btn, Qt.MouseButton.LeftButton)
+            assert not dialog.upload_btn.isEnabled()
+            state['closed_preview']=state['phase']
         except Exception:
             state['error'] = traceback.format_exc()
         finally:
@@ -124,6 +136,10 @@ def start_smoke(app, win, args):
 
     def handle_modal():
         modal = QApplication.activeModalWidget()
+        if not modal:
+            # Background imports and previews now use production-managed non-modal windows.
+            views = [v for v in win.production_tasks.views.values() if v.isVisible()]
+            modal = next((v for v in reversed(views) if isinstance(v,(BatchImport,PreviewScope,QueueDialog))), None)
         if state['error']:
             if modal and not getattr(modal, 'busy', False):
                 modal.reject()
@@ -133,7 +149,7 @@ def start_smoke(app, win, args):
                     and not getattr(modal, '_qa_clicked', False)):
                 modal._qa_clicked = True
                 QTimer.singleShot(0, lambda d=modal: review_correction(d))
-            elif isinstance(modal, BatchImport) and not modal.busy:
+            elif isinstance(modal, BatchImport) and not modal.busy and not getattr(modal,'_qa_saved',False):
                 assert not correction, '重核已保存付款时打开了导入页'
                 if not modal.paths:
                     modal.add_paths([str(out/'payment.xlsx')])
@@ -144,8 +160,14 @@ def start_smoke(app, win, args):
                     modal.review.complete.setChecked(True)
                     modal.review.extra_ack.setChecked(True)
                     assert modal.review.save.isEnabled()
+                    modal._qa_saved=True
                     QTest.mouseClick(modal.review.save, Qt.MouseButton.LeftButton)
-            elif isinstance(modal, PreviewScope) and not modal.busy and not getattr(modal, '_qa_clicked', False):
+            elif isinstance(modal, PreviewScope) and not modal.busy and modal.created_job and not getattr(modal, '_qa_opened', False):
+                modal._qa_opened=True
+                assert modal.continue_btn.isVisible()
+                QTest.mouseClick(modal.continue_btn, Qt.MouseButton.LeftButton)
+                modal.reject()
+            elif isinstance(modal, PreviewScope) and not modal.busy and modal.table.rowCount() and not getattr(modal, '_qa_clicked', False):
                 modal._qa_clicked = True
                 if state['phase'] == 'import':
                     assert modal.saved and len(modal.ready_heads) == 1
@@ -189,6 +211,7 @@ def start_smoke(app, win, args):
                     shot(modal, '预览-'+state['phase'])
                     QTimer.singleShot(0, lambda d=modal: confirm_then_cancel(d))
                     return
+                state['closed_preview']=state['phase']
                 modal.reject()
             elif isinstance(modal, QMessageBox):
                 if state['phase'] == 'cancel-incomplete' and modal.windowTitle() == '聚水潭自动下单':
@@ -196,12 +219,7 @@ def start_smoke(app, win, args):
                     shot(modal, '缺实付数量')
                     modal.accept()
                     return
-                assert modal.windowTitle() == '确认批量上传采购', (modal.windowTitle(),modal.text())
-                assert modal.defaultButton() == modal.button(QMessageBox.StandardButton.No)
-                assert all(n in modal.text() for n in ([fixture['paid']] if state['phase']=='import' else fixture['bulk_selected']))
-                shot(modal, '上传确认-'+state['phase'])
-                state['confirmation'] = True
-                modal.button(QMessageBox.StandardButton.No).click()
+                raise AssertionError(('未预期的确认框',modal.windowTitle(),modal.text()))
         except Exception:
             state['error'] = traceback.format_exc()
             if modal:
@@ -222,7 +240,7 @@ def start_smoke(app, win, args):
             panel.select_page(False)
             panel.search.setText(number)
             panel.query()
-            wait(lambda: len(panel.records) == 1 and panel.records[0]['number'] == number)
+            wait(lambda: panel.table.isEnabled() and len(panel.records) == 1 and panel.records[0]['number'] == number)
             panel.table.item(0,0).setCheckState(Qt.CheckState.Checked)
             state['phase'] = phase
             review = next(b for b in panel.findChildren(QPushButton) if b.text() == '原单取消付款重核')
@@ -245,10 +263,19 @@ def start_smoke(app, win, args):
                 assert saved['execution_online'] == context['case']['successor'] == correction['successor']
                 state['review'] = saved
                 checks.append('后继聚水潭结果未核实，原仓单沿已保存付款 V002 完成人工核对')
+        wait(lambda:panel.table.isEnabled() and len(panel.records)==1 and panel.records[0]['number']==fixture['paid'])
+        assert panel.records[0]['status']=='待建采购', panel.records[0]['status']
+        shot(window,'更正已核准待建采购')
+        if not panel.action_heads():
+            # A saved correction invalidates the old checked version. Select the refreshed row.
+            panel.select_page(False)
+            panel.table.item(0,0).setCheckState(Qt.CheckState.Checked)
+        assert [h['number'] for h in panel.action_heads()]==[fixture['paid']]
         state['phase'] = 'cancel-preview'
         preview = next(b for b in panel.findChildren(QPushButton) if b.text() == '勾选单批量生成翱象采购预览')
         QTest.mouseClick(preview, Qt.MouseButton.LeftButton)
         assert state['error'] is None, state['error']
+        wait(lambda:state.get('closed_preview')=='cancel-preview')
         assert len(previews) == 1 and 'purchase.reserve' in calls
         assert not any(job['kind'] == 'upload' for job in manager.store.list())
         checks.append('同一仓单按已保存的付款版本和实付明细生成翱象采购预览')
@@ -270,7 +297,7 @@ def start_smoke(app, win, args):
                 button, = panel.primary_actions
                 assert button.text() == '导入门店付款单'
                 QTest.mouseClick(button, Qt.MouseButton.LeftButton)
-                wait(lambda: (out/'original-batch.txt').exists())
+                wait(lambda: (out/'original-batch.txt').exists() and state.get('closed_preview')=='import')
                 checks.append('河北仓只确认实际付款，直接生成采购预览；同店山东原付款数量为空，保留待核')
                 state['phase'] = 'bulk'
                 panel.status.setCurrentText(PURCHASE_FILTER)
@@ -292,10 +319,12 @@ def start_smoke(app, win, args):
                 QTest.mouseClick(next(b for b in panel.findChildren(QPushButton)
                     if b.text() == '勾选单批量生成翱象采购预览'), Qt.MouseButton.LeftButton)
                 assert state['error'] is None, state['error']
+                wait(lambda:state.get('closed_preview')=='bulk')
                 assert len(previews) == 3
                 checks.append('同一筛选跨四页勾选190单，可取消个别仓单，按最终跨页勾选生成且顺序一致')
-                checks.append('三个实际采购文件逐单核对SKU、数量、金额、供应商、付款版本和摘要；上传确认默认取消')
+                checks.append('三个实际采购文件逐单核对SKU、数量、金额、供应商、付款版本和摘要。取消勾选并收起，没有授权上传')
             state['phase'] = 'reopen' if mode == 'reopen' else 'original'
+            panel.select_page(False)
             panel.search.setText(fixture['paid'])
             panel.status.setCurrentText('本环节全部')
             panel.query()
@@ -303,6 +332,7 @@ def start_smoke(app, win, args):
             panel.table.item(0,0).setCheckState(Qt.CheckState.Checked)
             before = manager.store.list()
             panel.aoxiang_prepare()
+            wait(lambda:state.get('closed_preview')==state['phase'])
             assert state['error'] is None, state['error']
             assert manager.store.list() == before
             assert not any(j['kind']=='upload' for j in before)

@@ -279,6 +279,7 @@ class Board(QWidget):
         if reading.key not in saved_widths:
             for index, (_, _, width) in enumerate(columns):
                 self.table.setColumnWidth(index, width)
+        self.table.joined_column_toggle = self.toggle_filter_column
         self.visible_fields = set(self.pref.get('fields', self.fields))
         self.set_fields(self.visible_fields, save=False)
 
@@ -307,6 +308,13 @@ class Board(QWidget):
     def group(self):
         index = self.group_list.currentRow() if self.group_panel else -1
         return self.groups[index][0] if index >= 0 else None
+
+    def toggle_filter_column(self, index):
+        if index<=self.first_data_column or index>=len(self.fields):
+            return False
+        field=self.fields[index]
+        self.set_fields(self.visible_fields ^ {field})
+        return True
 
     def set_fields(self, fields, *, save=True):
         self.visible_fields = set(fields) | set(self.fields[:self.first_data_column+1])

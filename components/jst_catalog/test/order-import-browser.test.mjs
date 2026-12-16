@@ -91,12 +91,13 @@ const pages = {
       '<div class="shopname">'+shop+'</div></div><div class="_jt_cell_pay_amount">20.00</div>'+
       '<div class="_jt_cell_items" onclick="if(parent.itemPopoverAvailable)details.hidden=false">明细</div>'+
       '<div class="_jt_cell_checked"><input type="checkbox" id="selected"></div></div>')+':"";'+
+    'if(count&&parent.statusCell)results.firstChild.insertAdjacentHTML("beforeend",parent.statusCell);'+
     '_jt_pagebar.textContent=count?"共 "+count+"条 1/1页":"总共 1 页 0 条记录";details.hidden=true;}'+
     'function audit(){if(document.querySelectorAll("._jt_row input:checked").length===1&&selected.checked){'+
     'parent.auditCount++;parent.statusValue="waitfconfirm";}}</script>',
 };
 
-async function openFixture(t,{large=[],split=false,shortShop=false,listBuyer=contact.buyer,
+async function openFixture(t,{large=[],split=false,shortShop=false,pinned=false,listBuyer=contact.buyer,
   detailBuyer=contact.buyer,displayBuyer=contact.buyer,detailOverrides={},rejectImport=false,nativeReceipt=null}={}){
   const submittedFormats=[];
   const detailReads=[];
@@ -104,7 +105,7 @@ async function openFixture(t,{large=[],split=false,shortShop=false,listBuyer=con
   const nativeItem=(sku,qty)=>({sku_id:sku,qty,price:'2',amount:String(Number(qty)*2)});
   const nativeItems=large.length ? large.map(([sku,qty])=>nativeItem(sku,qty)) : [nativeItem('00001','10')];
   const nativeOrder=state=>({o_id:'9001',so_id:online,shop_name:shop,co_id:'55',shop_id:'102',
-    status:{waitconfirm:'已付款待审核',waitfconfirm:'已客审待财审',delivering:'发货中',sent:'已发货',cancelled:'已取消'}[state],
+    status:{question:'异常',waitconfirm:'已付款待审核',waitfconfirm:'已客审待财审',delivering:'发货中',sent:'已发货',cancelled:'已取消'}[state],
     item_actual_count:nativeItems.length,shop_buyer_id:listBuyer,pay_amount:'20.00',freight:'0'});
   const server=http.createServer(async (req,res)=>{
     if(req.method==='POST' && req.url===listPath) {
@@ -137,6 +138,21 @@ async function openFixture(t,{large=[],split=false,shortShop=false,listBuyer=con
       html=html.replace('parent.epaasDialogFrame.src="/receipt";parent.epaasDialogFrame.style.zIndex=10;',
         'const dialog=parent.epaasDialogFrame,doc=dialog.contentDocument;'+
         'doc.querySelector("#msg_top").hidden=false;dialog.style.zIndex=10;'+update);
+    }
+    if (pinned&&url.pathname===listPath) {
+      // Exact page count, eight reused fixed-column slots and no so_id column.
+      html=html.replace('_jt_pagebar.textContent=count?',`
+        if (count) {
+          const fixed=results.querySelector('._jt_row');
+          for(const element of [...fixed.children]) if(!element.matches('._jt_cell_o_id,._jt_cell_checked')) element.remove();
+          for(let i=1;i<8;i++) {
+            const other=fixed.cloneNode(true);
+            other.querySelector('.o_id').textContent=String(9001+i);
+            results.appendChild(other);
+          }
+          if(parent.ambiguous)results.lastChild.querySelector('.o_id').textContent='9001';
+        }
+        _jt_pagebar.textContent=count?`);
     }
     if (shortShop&&url.pathname===listPath) html=html.replace(shop,'合成简称');
     if (url.pathname===listPath) html=html.replace('<span>'+contact.buyer+'</span>','<span>'+displayBuyer+'</span>');
@@ -332,6 +348,25 @@ test('order account checks use native login identity when the browser cache is i
   status=503;
   assert.deepEqual((await read(true)).scope,verified);
   assert.equal(inventoryReads,1);
+});
+
+test('pinned view matches only one bound internal ID on reads and cannot grant a write permit',
+  {skip:!fs.existsSync(edge),timeout:90000},async t=>{
+  const {page,account,flow}=await openFixture(t,{pinned:true,listBuyer:'00***10',detailBuyer:'00***10'});
+  const preview=await flow.run('preview',{spec},account);
+  await page.evaluate(()=>{statusValue='waitconfirm';});
+  const bound={...spec,binding:preview.binding};
+  const lookup=async value=>flow.run('lookup',{spec:value,identity_only:true,include_payment:true},account);
+  const found=await lookup(bound);
+  assert.equal(found.online,online);
+  assert.equal(found.internal,'9001');
+  assert.equal(found.native_status,'已付款待审核');
+  assert.deepEqual(found.payment_receipt.lines,[['00001','10','2']]);
+  await assert.rejects(lookup({...bound,internal:'9999'}),{code:'ORDER_PAGE_CHANGED'});
+  await assert.rejects(flow.run('stage_audit',{spec:{...bound,internal:'9001'}},account),{code:'ORDER_PAGE_CHANGED'});
+  await page.evaluate(()=>{window.ambiguous=true;});
+  await assert.rejects(lookup(bound),{code:'ORDER_PAGE_CHANGED'});
+  assert.deepEqual(await page.evaluate(()=>[importCount,auditCount,otherAction]),[0,0,0]);
 });
 
 test('a single exact lookup supplies the original and payment facts with a masked buyer',
@@ -542,6 +577,30 @@ test('recover and audit an existing 232-item order without a product popover or 
   assert.equal(audited.status,'audited');
   assert.equal(audited.native_status,'已客审待财审');
   assert.deepEqual(await page.evaluate(()=>[importCount,auditCount,otherAction]),[0,1,0]);
+});
+
+test('waiting for merge is evidence only on the exact abnormal order and visible status cell',
+  {skip:!fs.existsSync(edge),timeout:60000},async t=>{
+  const {page,account,flow}=await openFixture(t,{listBuyer:'***',detailBuyer:'***'});
+  const bound={...spec,phase:'IMPORT_UNKNOWN',binding:{
+    warehouse:wh,shop,coid:account.expectedCoid,uid:account.expectedUid,
+    company:account.expectedCompany,version:account.bindingVersion,shop_id:'102'}};
+  const status='<div class="_jt_cell_status">异常<br>等待订单合并</div>';
+  for (const [state,cell,expected] of [
+    ['question',status,'waiting_merge'],
+    ['question','<div class="_jt_cell_status">异常<span hidden>等待订单合并</span></div>',undefined],
+    ['question','<div class="_jt_cell_note">等待订单合并</div>',undefined],
+    ['question','<div class="_jt_cell_status">异常<br>等待订单合并已处理</div>',undefined],
+    ['waitconfirm',status,undefined],
+  ]) {
+    await page.evaluate(([s,c])=>{window.statusValue=s;window.statusCell=c;},[state,cell]);
+    const result=await flow.run('lookup',{spec:bound,identity_only:true,include_payment:true},account);
+    assert.equal(result.internal,'9001');
+    assert.equal(result.online,online);
+    assert.equal(result.exception_kind,expected);
+    assert.equal(result.native_status,state==='question'?'异常':'已付款待审核');
+  }
+  assert.deepEqual(await page.evaluate(()=>[importCount,auditCount,otherAction]),[0,0,0]);
 });
 
 test('shipping status is recorded for review without importing or auditing',{skip:!fs.existsSync(edge),timeout:60000},async t=>{

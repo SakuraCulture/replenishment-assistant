@@ -59,6 +59,6 @@ export function receiptObservation(p,binding,runId,sources){
 
 export function receiptSummary(o){
   return {runId:o.runId,observedAt:o.observedAt,status:o.main.status,terminal:o.terminal,terminalKind:o.terminalKind||null,disposition:o.disposition||null,eligible:o.eligible,
-    skuCount:o.rows.length,receivedQuantity:o.main.receivedQuantity,receivedAmount:o.main.receivedAmount,
+    skuCount:o.rows.length,receivedSkuCount:o.main.receivedSkuCount,receivedQuantity:o.main.receivedQuantity,receivedAmount:o.main.receivedAmount,
     issueCount:o.issues.length,issues:o.issues.slice(0,30),issuesTruncated:o.issues.length>30};
 }

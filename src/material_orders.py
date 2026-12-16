@@ -21,6 +21,7 @@ import warehouse_catalog
 import warehouse_execution
 import work_repository as wr
 from runtime_support import checkpoint
+from workbench_writer import transaction
 
 
 def schema(db):
@@ -207,14 +208,13 @@ def pending(path):
         return [jst_orders.decode(row) for row in db.execute("SELECT preview,digest FROM material_batches WHERE state='pending' ORDER BY rowid")]
 
 
-def register(path, plan, *, accept_issues=False, cancel=None):
+def register(path, plan, *, accept_issues=False, cancel=None, progress=None):
     value = plan['payload']
     if jst_orders.digest(value) != plan['digest']:
         raise ValueError('物料分配预览内容已变化')
     if not accept_issues and any(row['issue'] for row in value['rows']):
         raise ValueError('请核对待核行后确认仅安排可分配行')
-    with closing(wr.Repository.open_existing(path).writer(timeout=.1)) as db, db:
-        lifecycle.begin(db, cancel)
+    with transaction(path, cancel, operation='material.register', progress=progress) as db:
         schema(db)
         old = db.execute('SELECT state,digest,preview FROM material_batches WHERE id=?', (value['id'],)).fetchone()
         if old and old[:2] == ('done', plan['digest']):
@@ -233,11 +233,11 @@ def register(path, plan, *, accept_issues=False, cancel=None):
     return value['id']
 
 
-def end_pending(path, batch_id):
-    with closing(wr.Repository.open_existing(path).writer()) as db, db:
-        db.execute('BEGIN IMMEDIATE')
+def end_pending(path, batch_id, *, cancel=None, progress=None):
+    with transaction(path, cancel, operation='material.end', progress=progress) as db:
         if db.execute("UPDATE material_batches SET state='ended' WHERE id=? AND state='pending'", (batch_id,)).rowcount != 1:
             raise wr.Conflict('此批已处理，请刷新')
+        checkpoint(cancel)
 
 
 def _number(value):
@@ -320,10 +320,9 @@ def _save_generation(db, batch, head, items, position, saved, *, kind='material'
     return {'head':head, 'gid':gid}
 
 
-def commit(path, batch_id, cancel=None):
+def commit(path, batch_id, cancel=None, *, progress=None):
     """One write transaction for all confirmed warehouse orders and their stock claims."""
-    with closing(wr.Repository.open_existing(path).writer(timeout=.1)) as db, db:
-        lifecycle.begin(db,cancel)
+    with transaction(path, cancel, operation='material.allocate', progress=progress) as db:
         schema(db)
         row = db.execute('SELECT state,digest,preview,result FROM material_batches WHERE id=?',(batch_id,)).fetchone()
         if not row or row[0]=='ended':

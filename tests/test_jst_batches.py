@@ -36,6 +36,39 @@ class Batches(unittest.TestCase):
         self.assertEqual(self.balance(r['batch_id']),0)
         again=b.execute(self.path,p);self.assertEqual(again['generated'],r['generated']);self.assertEqual(self.balance(r['batch_id']),0)
 
+    def test_missing_catalog_is_not_a_confirmed_shortage_even_when_replayed(self):
+        catalog=fixture.catalog()
+        catalog['items']['0002']=dict(catalog['items'].pop('0001'),商品编码='0002')
+        catalog['revision']=wc.revision(catalog['items'])
+        plan=b.preview_new(self.path,[self.h],{'河北仓':catalog})
+        self.assertTrue(plan['payload']['plans'][0]['summary']['issues'])
+        first=b.execute(self.path,plan,accept_issues=True)
+        seen=list(first['zero'])
+        self.assertEqual(seen,[self.h['number']])
+        for receipt in (first,b.execute(self.path,plan,True),b.recover_batch(self.path,first['batch_id'])):
+            self.assertFalse(receipt['generated'] or receipt['errors'])
+            self.assertEqual(list(receipt['zero_review']),seen)
+            self.assertIn('分配待核 1 张',b.receipt_summary(receipt))
+            self.assertNotIn('分配为零',b.receipt_summary(receipt))
+            self.assertIn('重新分配',b.review_instructions(receipt))
+        valid=b.execute(self.path,self.new(stock=100))
+        self.assertEqual(len(valid['generated']),1,valid)
+        self.assertNotIn('待核',b.receipt_summary(valid))
+        self.assertEqual(self.balance(valid['batch_id']),60)
+        recovered=b.recover_batch(self.path,valid['batch_id'])
+        self.assertEqual(recovered['generated'],valid['generated'])
+        self.assertFalse(recovered['zero_review'])
+        self.assertEqual(self.balance(valid['batch_id']),60)
+
+    def test_verified_zero_shows_no_false_work_on_recovery(self):
+        receipt=b.execute(self.path,self.new(stock=0))
+        for r in (receipt,b.recover_batch(self.path,receipt['batch_id'])):
+            self.assertEqual(r['zero'],[self.h['number']])
+            self.assertEqual(r['zero_review'],{})
+            self.assertIn('分配为零 1 张',b.receipt_summary(r))
+            self.assertNotIn('待核',b.receipt_summary(r))
+            self.assertNotIn('可在本批核对和导出',r.get('message',''))
+
     def test_overlapping_confirmations_persist_one_set_of_quantities(self):
         from concurrent.futures import ThreadPoolExecutor
         second=self.f.second_store();plan=self.new([self.h,second]);boundary=threading.Barrier(2)

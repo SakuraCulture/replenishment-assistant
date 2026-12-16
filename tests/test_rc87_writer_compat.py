@@ -51,18 +51,27 @@ class ProtectedWorkflows(unittest.TestCase):
         reply = automatic.process(path,[original],sample.portal,'submit')[0]
         self.assertEqual(reply['stage'], 'IMPORT_UNKNOWN')
         with closing(wr.read_connection(path)) as db:
+            stock = active(db, head)
+            self.assertIsNotNone(stock)
+            self.assertIsNone(rounds.hold(db, stock))
             count = db.execute('SELECT count(*) FROM warehouse_actions').fetchone()[0]
             sibling = rounds.document_basis(db, {**head, 'warehouse': '山东仓'})
         _, result = sample.f.f.save('return', [{'门店确认数量':18}])
         self.assertEqual(result[0]['version'], 2)
         self.assertTrue(sample.read(original)['historical'])
+        with closing(wr.read_connection(path)) as db:
+            held = rounds.hold(db, stock)
+            self.assertTrue(held and held['hold_token'])
         recovered = automatic.process(path,[original],sample.portal,'recover')[0]
         self.assertEqual(recovered['internal'], '6001')
         self.assertEqual([key for action,key in sample.portal.calls if action=='import'], [original])
         with closing(wr.read_connection(path)) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM warehouse_actions').fetchone(), (count,))
             self.assertEqual(db.execute('SELECT historical,status FROM warehouse_actions WHERE external_key=?',(original,)).fetchone(), (1,'IMPORTED'))
-            self.assertIsNone(active(db,head))
+            # V1.1 retains the same stock until an explicit handover. A late
+            # receipt must neither revive the current execution nor release stock.
+            self.assertEqual(active(db, head), stock)
+            self.assertEqual(rounds.hold(db, stock), held)
             self.assertIsNone(rounds.current(db,head,'jst')['ref'])
             self.assertEqual(rounds.document_basis(db, {**head, 'warehouse': '山东仓'}), sibling)
             self.assertEqual(lifecycle.current(db,head,'return')['version'], 2)

@@ -2,6 +2,9 @@
 from contextlib import closing
 from pathlib import Path
 
+from joined_filter import Field
+from joined_filter_ui import FilterBar, business_grid, table_subset
+
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QFileDialog, QFormLayout,
                                QHBoxLayout, QInputDialog, QLineEdit, QListWidget, QListWidgetItem,
@@ -16,7 +19,8 @@ from app_defaults import WAREHOUSES
 from business_ui import grid, run
 from interaction_ui import confirm, review_rows
 from runtime_support import Cancelled, checkpoint
-from sqlite_write import begin, commit
+from sqlite_write import is_busy
+from workbench_writer import transaction
 from ui_controls import button, label
 
 
@@ -26,14 +30,13 @@ def request_edit(path, stores, wh, rows, original, *, progress, cancel):
         raise ValueError('请先勾选门店')
     if original and stores != (original['store'],):
         raise ValueError('请在原门店更正申请')
-    with closing(wr.Repository.open_existing(path).writer(timeout=.1)) as db, db:
-        begin(db,cancel)
+    with transaction(path, cancel, operation='material.edit', progress=progress) as db:
         saved = []
         for store in stores:
             checkpoint(cancel)
             progress('保存 '+store+' 的物料申请')
             saved.append(requests.save(db,store,wh,rows,request_id=original.get('id'),expected=original.get('version')))
-        commit(db,cancel)
+        checkpoint(cancel)
         return saved
 
 
@@ -42,18 +45,33 @@ def preview_task(path, selections, previous, *, progress, cancel):
 
 
 def import_task(path, source, *, progress, cancel):
-    return requests.import_scanned(path,source,cancel)
+    return requests.import_scanned(path,source,cancel,progress=progress)
 
 
 def scan_task(path, *, progress, cancel):
     return requests.scan(path,cancel)
 
 
+def end_task(path, batch, *, progress, cancel):
+    return orders.end_pending(path,batch,cancel=cancel,progress=progress)
+
+
+def material_error(exc):
+    if is_busy(exc):
+        return '资料库暂忙，请稍后在原任务重试。'
+    return str(exc)
+
+
 def confirm_task(path, plan, *, progress, cancel):
     progress('保存本批范围和仓资料版本')
-    batch = orders.register(path,plan,accept_issues=True,cancel=cancel)
+    batch = orders.register(path,plan,accept_issues=True,cancel=cancel,progress=progress)
     progress('核对仓库存并保存物料仓单')
-    return orders.commit(path,batch,cancel)
+    try:
+        return orders.commit(path,batch,cancel,progress=progress)
+    except Cancelled:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f'原批次 {batch[:12]} 已登记。请点「继续原分配」核对，已保存的仓单在「查看物料订单」中查询。\n{material_error(exc)}') from exc
 
 
 def value(table, row, col):
@@ -86,6 +104,11 @@ class RequestChoices(QWidget):
         self.list.setAccessibleName(title)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.joined = FilterBar('material.pick.'+title, (
+            Field('code', title+'编码','code'), Field('name', title+'名称'),
+            Field('detail','资料说明')), self, compact=True, scope_note='保留已勾选')
+        self.joined.changed.connect(self.filter)
+        layout.addWidget(self.joined)
         layout.addWidget(self.list,1)
         self.footer = QHBoxLayout()
         self.status = label('','muted')
@@ -106,6 +129,7 @@ class RequestChoices(QWidget):
             for code, name, detail in choices:
                 item = QListWidgetItem(' · '.join(part for part in (name,code,detail) if part))
                 item.setToolTip(item.text())
+                item.setData(Qt.ItemDataRole.UserRole+1,detail)
                 item.setData(Qt.ItemDataRole.UserRole,code)
                 item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(Qt.CheckState.Unchecked)
@@ -117,21 +141,23 @@ class RequestChoices(QWidget):
 
     def filter(self, *_):
         terms = self.search.text().casefold().split()
-        self.visible = []
-        for code, item in self.items.items():
-            text = code.casefold()+' '+self.names[code].casefold()
-            matches = all(term in text for term in terms)
-            item.setHidden(not matches)
-            if matches:
-                self.visible.append(code)
+        candidates = [c for c in self.items if all(term in (c+' '+self.names[c]).casefold() for term in terms)]
+        self.visible = self.joined.match(candidates, lambda c: {
+            'code':c, 'name':self.names[c], 'detail':self.items[c].data(Qt.ItemDataRole.UserRole+1)})
+        visible = set(self.visible)
+        for code,item in self.items.items():
+            item.setHidden(code not in visible)
         self.show_count()
 
     def show_count(self):
-        self.status.setText(f'已勾选 {len(self.checked)} · 显示 {len(self.visible)} / {len(self.items)}')
+        self.status.setText(f'已勾选 {len(self.checked)} · 显示 {len(self.visible)} / {len(self.items)} · 筛选外已选 {len(self.checked.keys()-set(self.visible))}')
 
     def enter_match(self):
         text = self.search.text().strip()
         if not text:
+            return
+        if text in self.items and text not in self.visible:
+            self.status.setText('该编码在筛选范围外，请核对条件')
             return
         if text in self.items:
             self.match_entered.emit(text)
@@ -352,7 +378,7 @@ class RequestEditor(QDialog):
         except Cancelled:
             return
         except Exception as exc:
-            QMessageBox.warning(self,'物料申请未保存',str(exc))
+            QMessageBox.warning(self,'物料申请未保存',material_error(exc))
             return
         self.accept()
 
@@ -395,6 +421,8 @@ class MaterialDesk(QDialog):
         layout.addWidget(self.catalog_note)
         self.catalog_table, self.catalog_model = grid(page,('商品编码','商品名','产品分类','状态','库存单位','仓可用数'))
         self.catalog_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.joined_catalog = business_grid('material.catalog',page,layout,self.catalog_table,
+                                            '当前仓已准入物料',mapping={5:Field('stock','仓可用数','number')})
         layout.addWidget(self.catalog_table,1)
         self.tabs.addTab(page,'物料目录')
 
@@ -448,8 +476,12 @@ class MaterialDesk(QDialog):
         self.lines.setColumnWidth(0,48)
         self.lines.setColumnWidth(3,195)
         self.lines.setColumnWidth(8,220)
+        self.joined_lines = table_subset('material.demands',page,layout,self.lines,self.filter_requests,
+            scope='预览按全部勾选 · 含筛选外',skip=(0,7),
+            mapping={i:Field(k,t,'number') for i,k,t in ((4,'qty','申请量'),(5,'allocated','已分配'),(6,'remain','未分配'))})
         layout.addWidget(self.lines,1)
         self.note = label('','muted')
+        self.lines.itemChanged.connect(self.request_summary)
         layout.addWidget(self.note)
         actions = QHBoxLayout()
         actions.addWidget(button('勾选有剩余需求',self.select_remaining))
@@ -472,7 +504,7 @@ class MaterialDesk(QDialog):
     def edit_request(self, *, preset_skus=(), preset_warehouse=None, original=None):
         editor = RequestEditor(self,original,preset_skus,preset_warehouse)
         if editor.exec()==QDialog.DialogCode.Accepted:
-            self.read_demands()
+            self.show_saved('门店物料申请已保存')
             self.tabs.setCurrentIndex(1)
         editor.deleteLater()
 
@@ -506,16 +538,27 @@ class MaterialDesk(QDialog):
                                f"{source['source']['name']} · {len(rows)} 行",'确认保存申请'):
                 return
             saved = run(self,import_task,(self.path,source),'保存物料需求原件和申请')
-            self.read_demands()
-            self.note.setText(f'已保存或识别原申请 {len(saved)} 笔')
         except Exception as exc:
-            QMessageBox.warning(self,'物料需求导入未完成',str(exc))
+            QMessageBox.warning(self,'物料需求导入未完成',material_error(exc))
+            return
+        self.show_saved(f'已保存或识别原申请 {len(saved)} 笔')
+
+    def show_saved(self, message):
+        try:
+            self.read_demands()
+        except Exception as exc:
+            self.note.setText(message+'，列表刷新未完成')
+            QMessageBox.warning(self,'已保存，列表刷新未完成',
+                                message+'。请重新打开物料单核对，勿重复办理。\n'+str(exc))
+            return
+        self.note.setText(message)
 
     def read_demands(self, edits=None):
         data = orders.available_requests(self.path)
         found = list(dict.fromkeys(request['store'] for request in data))
         self.store_order = [s for s in self.store_order if s in found]+[s for s in found if s not in self.store_order]
         self.request_rows = [(r,line) for store in self.store_order for r in data if r['store']==store for line in r['lines']]
+        self.filling = True
         self.lines.setRowCount(len(self.request_rows))
         for i, (request,line) in enumerate(self.request_rows):
             checked, amount = (edits or {}).get((request['id'],line['sku']),(False,line['remaining']))
@@ -530,12 +573,29 @@ class MaterialDesk(QDialog):
                 if col!=7:
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.lines.setItem(i,col,item)
-        self.note.setText(f'共 {len(data)} 笔申请 · {len(self.request_rows)} 行 · 门店顺序 '+ ' → '.join(self.store_order))
+        self.filling = False
+        self.request_total = len(data)
+        self.filter_requests()
+
+    def filter_requests(self):
+        self.joined_lines.restrict(range(len(self.request_rows)))
+        self.request_summary()
+
+    def request_summary(self, item=None):
+        if item is not None and item.column()!=0:
+            return
+        if not hasattr(self,'request_total') or getattr(self,'filling',False):
+            return
+        checked = [i for i in range(len(self.request_rows)) if self.lines.item(i,0).checkState()==Qt.CheckState.Checked]
+        outside = sum(self.lines.isRowHidden(i) for i in checked)
+        self.note.setText(f'共 {self.request_total} 笔申请 · {len(self.request_rows)} 行 · 勾选 {len(checked)} 行（筛选外 {outside}） · 门店顺序 '+ ' → '.join(self.store_order))
 
     def select_remaining(self):
-        for i, (_,line) in enumerate(self.request_rows):
-            if orders.allocation.number(line['remaining'],'未分配'):
-                self.lines.item(i,0).setCheckState(Qt.CheckState.Checked)
+        with QSignalBlocker(self.lines):
+            for i, (_,line) in enumerate(self.request_rows):
+                if not self.lines.isRowHidden(i) and orders.allocation.number(line['remaining'],'未分配'):
+                    self.lines.item(i,0).setCheckState(Qt.CheckState.Checked)
+        self.request_summary()
 
     def move_store(self, direction):
         request = self.selected_request()
@@ -548,7 +608,7 @@ class MaterialDesk(QDialog):
                      for row, (r,line) in enumerate(self.request_rows)}
             self.store_order.insert(target,self.store_order.pop(i))
             self.read_demands(edits)
-            self.lines.selectRow(next(j for j,(r,_) in enumerate(self.request_rows) if r['store']==request['store']))
+            self.lines.selectRow(next(j for j,(r,_) in enumerate(self.request_rows) if r['store']==request['store'] and not self.lines.isRowHidden(j)))
 
     def allocate(self):
         selected = [dict(request=r['id'],version=r['version'],sku=line['sku'],quantity=value(self.lines,i,7))
@@ -568,10 +628,10 @@ class MaterialDesk(QDialog):
                                shown,note,'确认分配可安排行' if count else '确认分配'):
                 return
             self.last_result = run(self,confirm_task,(self.path,plan),'确认物料分配')
-            self.read_demands()
-            self.note.setText(f"本批 {self.last_result['batch'][:12]} 已保存 {len(self.last_result['orders'])} 张物料仓单")
         except Exception as exc:
-            QMessageBox.warning(self,'物料分配未完成',str(exc))
+            QMessageBox.warning(self,'物料分配未完成',material_error(exc))
+            return
+        self.show_saved(f"本批 {self.last_result['batch'][:12]} 已保存 {len(self.last_result['orders'])} 张物料仓单")
 
     def choose_pending(self):
         rows = orders.pending(self.path)
@@ -591,10 +651,10 @@ class MaterialDesk(QDialog):
         previous = self.choose_pending()
         if previous and confirm(self,'结束尚未落账的物料分配','结束这一批已登记但尚未保存的物料分配？'):
             try:
-                orders.end_pending(self.path,previous['id'])
+                run(self,end_task,(self.path,previous['id']),'结束尚未落账的物料分配')
                 self.note.setText('已结束所选未分配批次，申请可重新选择')
             except Exception as exc:
-                QMessageBox.warning(self,'批次未结束',str(exc))
+                QMessageBox.warning(self,'批次未结束',material_error(exc))
 
     def tracking(self):
         self.open_tracking = True

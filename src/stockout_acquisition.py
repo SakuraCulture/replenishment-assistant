@@ -7,6 +7,42 @@ from stockout_facts import adopt_catalog, stage_catalog, load_store
 from runtime_support import Cancelled, checkpoint
 
 
+EXPORT_WAIT_SECONDS = 3600
+
+
+class ExportTimeout(TimeoutError):
+    """A retained command exhausted its wait, not a request to stop the schedule."""
+
+
+def _wait_for_export(jobs, client, cid, count, cancel, progress):
+    from aoxiang_acquisition import ACTIVE
+    deadline=time.monotonic()+EXPORT_WAIT_SECONDS
+    stopping=None
+    last_progress=None
+    while True:
+        job=refresh_job(jobs,client,cid)
+        items=(job.get('record') or {}).get('items',[])
+        counts=(sum(bool(i.get('task_id')) for i in items),sum(i['state']=='SUCCEEDED' for i in items),
+                sum(i['state'] in ('FAILED','NEEDS_REVIEW','INTERRUPTED') for i in items))
+        if counts!=last_progress:
+            progress(f'批量导出 {count} 家：平台已受理 {counts[0]} 家，已取得文件 {counts[1]} 家，待处理 {counts[2]} 家')
+            last_progress=counts
+        active=job['state'] in ACTIVE
+        if not active or (stopping is not None and time.monotonic()>=stopping):
+            if cancel.is_set():
+                raise Cancelled('已安全暂停；已受理导出保留原任务，继续时先查询原结果')
+            # A terminal result can race the pause RPC. Use the actual receipt.
+            if stopping is not None and job['state'] not in ('SUCCEEDED','COMPLETED_WITH_ERRORS'):
+                raise ExportTimeout(f'翱象导出等待超过60分钟，已取得文件 {counts[1]}/{count} 家。'
+                                    '已保留原任务，继续时先核对原结果。')
+            return job,items
+        if stopping is None and (cancel.is_set() or time.monotonic()>=deadline):
+            stopping=time.monotonic()+90
+            if job['state']!='PAUSE_REQUESTED':
+                client.request('pause',command_id=cid)
+        time.sleep(.4)
+
+
 class Client:
     def __init__(self, rpc, service):
         self.rpc,self.service=rpc,service
@@ -193,7 +229,9 @@ def collect_stores(repo,rid,configuration,rpc,cancel,progress,*,recover_only=Fal
     Browser actions and local projection remain serial; platform generation overlaps.
     """
     from aoxiang_jobs import Jobs
-    from aoxiang_acquisition import prepare,manifest,ACTIVE
+    from aoxiang_acquisition import prepare,manifest
+    from aoxiang_client import ComponentError
+    from scheduled_wait import Wait
     jobs=Jobs(repo.root/'aoxiang'/'jobs.sqlite3');client=Client(rpc,'ax')
     root=Path(rpc('ax_root'));run=repo.run(rid);basis=repo.settings(run['basis'])
     stores={s['code']:s for s in basis['stores']}
@@ -217,6 +255,7 @@ def collect_stores(repo,rid,configuration,rpc,cancel,progress,*,recover_only=Fal
                 and pending.get('purpose')=='stockout_analysis'):
             for code in command['scope']['warehouse_codes']:blocked[code]=pending['id']
     fresh=[]
+    new_command=None
     for code in stores:
         if states[code]=='READY' or code in commands:continue
         if code in blocked:
@@ -226,6 +265,7 @@ def collect_stores(repo,rid,configuration,rpc,cancel,progress,*,recover_only=Fal
         checkpoint(cancel)
         try:
             job=prepare(jobs,configuration,fresh,'refresh',day=today(),purpose='stockout_analysis',owner=rid,independent=independent)
+            new_command=job['id']
             commands.update({code:job['id'] for code in fresh})
             external['ax_commands']=commands
             # Bind every store before the first external reserve. Replays retain
@@ -249,32 +289,31 @@ def collect_stores(repo,rid,configuration,rpc,cancel,progress,*,recover_only=Fal
                     or command['account_binding']!=configuration['account_binding']
                     or command['basis_versions']['store_mapping']!=configuration['store_mapping_version']):
                 raise ValueError('原命令用途、门店范围或连接身份不符，未重试')
-            progress(f'批量采集 {len(codes)} 家：先提交各店导出，平台同时生成文件')
-            if job['state']=='PREPARED' and not recover_only:
+            progress(f'批量采集 {len(codes)} 家：'+('提交各店导出，平台同时生成文件' if cid==new_command else '先核对原任务，复用已取得的文件'))
+            if cid==new_command:
                 jobs.dispatch(client,cid)
             else:
-                job=refresh_job(jobs,client,cid)
-                if job['state'] in ('PAUSED','INTERRUPTED'):
-                    jobs.observe(cid,client.request('resume',command_id=cid))
-                elif job['state']=='NEEDS_REVIEW':
-                    jobs.observe(cid,client.request('collection.continue',command_id=cid))
-                elif job['state']=='COMPLETED_WITH_ERRORS' and not recover_only:
-                    indices=[i['index'] for i in job['record']['items'] if i['state']=='FAILED' and i['warehouse_code'] in wanted]
-                    if indices:jobs.observe(cid,client.request('retry',command_id=cid,indices=indices,sequence=job['sequence']))
-            stop=False;deadline=time.monotonic()+3600;last_progress=None
-            while True:
-                job=refresh_job(jobs,client,cid)
-                items=(job.get('record') or {}).get('items',[])
-                counts=(sum(bool(i.get('task_id')) for i in items),sum(i['state']=='SUCCEEDED' for i in items),
-                        sum(i['state'] in ('FAILED','NEEDS_REVIEW','INTERRUPTED') for i in items))
-                if counts!=last_progress:
-                    progress(f'批量导出 {len(codes)} 家：平台已受理 {counts[0]} 家，已取得文件 {counts[1]} 家，待处理 {counts[2]} 家')
-                    last_progress=counts
-                if job['state'] not in ACTIVE:break
-                if (cancel.is_set() or time.monotonic()>deadline) and not stop:
-                    client.request('pause',command_id=cid);stop=True
-                time.sleep(.4)
-            if stop or cancel.is_set():raise Cancelled('已安全暂停；已受理导出保留原任务，继续时先查询原结果')
+                # A persisted PREPARED intent may have lost its acceptance reply.
+                # Query it before dispatch, and never replace the original id.
+                try:
+                    job=refresh_job(jobs,client,cid)
+                except (ComponentError,Wait) as exc:
+                    # The worker bridge transports component errors as Wait.
+                    if (recover_only or exc.code!='COMMAND_NOT_FOUND' or job['state']!='PREPARED'
+                            or job.get('record') is not None or job['context'].get('local_ended_codes')):
+                        raise
+                    checkpoint(cancel)
+                    jobs.dispatch(client,cid)
+                else:
+                    checkpoint(cancel)
+                    if job['state'] in ('PAUSED','INTERRUPTED'):
+                        jobs.observe(cid,client.request('resume',command_id=cid))
+                    elif job['state']=='NEEDS_REVIEW':
+                        jobs.observe(cid,client.request('collection.continue',command_id=cid))
+                    elif job['state']=='COMPLETED_WITH_ERRORS' and not recover_only:
+                        indices=[i['index'] for i in job['record']['items'] if i['state']=='FAILED' and i['warehouse_code'] in wanted]
+                        if indices:jobs.observe(cid,client.request('retry',command_id=cid,indices=indices,sequence=job['sequence']))
+            job,items=_wait_for_export(jobs,client,cid,len(codes),cancel,progress)
             if not any(i['state']=='SUCCEEDED' for i in items):
                 reasons=[(i.get('error') or {}).get('message','') for i in items]
                 raise ValueError('原导出尚未取得可用原件：'+('；'.join(x for x in reasons if x) or job['state'])+'。保留原任务编号，继续时先核对原结果。')
@@ -291,8 +330,10 @@ def collect_stores(repo,rid,configuration,rpc,cancel,progress,*,recover_only=Fal
                     load_store(repo,rid,code,file['file'],observed=file['collected_at'],expected=file['sha256'],expected_rows=file['rows'],cancel=cancel,progress=progress)
                 except Cancelled:raise
                 except Exception as exc:failed([code],str(exc))
-        except Cancelled:raise
-        except Exception as exc:failed(wanted,str(exc))
+        except (Cancelled,ExportTimeout):raise
+        except Exception as exc:
+            checkpoint(cancel)
+            failed(wanted,str(exc))
 
 
 def execute(repo,rid,rpc,cancel,progress=lambda _:None,*,catalogs_prepared=False,recover_only=False):

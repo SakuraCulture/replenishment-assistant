@@ -9,7 +9,7 @@ from ui_controls import button, label
 
 
 def show(page):
-    heads = tuple(page.checked.values())
+    heads = tuple(page.action_heads())
     dialog = QDialog(page)
     dialog.setWindowTitle('订单维护')
     dialog.setObjectName('fulfillmentMaintenance')

@@ -79,21 +79,25 @@ def start_smoke(app,win,args):
     def exercise():
         store=manager.store
         p=prepare_queue();q=QueueDialog(win,manager,p['id']);dialogs.append(q);q.show();QTest.qWait(40)
-        q.table.item(0,0).setCheckState(Qt.CheckState.Checked);QTest.mouseClick(q.upload_btn,Qt.MouseButton.LeftButton)
-        upload=store.get(q.id);uid=upload['id'];QTest.mouseClick(q.cancel_btn,Qt.MouseButton.LeftButton)
+        q.table.item(0,0).setCheckState(Qt.CheckState.Checked);require(q.upload_btn.isEnabled(),'已选范围具备授权入口');QTest.mouseClick(q.upload_btn,Qt.MouseButton.LeftButton);wait(lambda:not q.authorizing);require(q.id!=p['id'],'原范围授权已登记 '+q.note.text())
+        upload=store.get(q.id);uid=upload['id'];wait(lambda:q.cancel_btn.isEnabled());q.cancel_btn.trigger()
         require(store.get(uid)['state']=='CANCELLED','真实取消按钮只结束未开始上传')
-        q.id=p['id'];q.current=None;q.refresh();q.table.item(0,0).setCheckState(Qt.CheckState.Checked)
-        QTest.mouseClick(q.upload_btn,Qt.MouseButton.LeftButton)
-        require(q.id==uid and store.get(uid)['state']=='QUEUED','实际重新确认按钮衔接同一原上传任务')
+        q.refresh()
+        require(q.recover_btn.isEnabled() and q.recover_btn.isVisible(),'已取消批次显示原任务恢复入口')
+        shot(q,'cancelled-restore')
+        require(head['number'] in store.authorized_keys(p['id']),'预览仍受原授权保护')
+        QTest.mouseClick(q.recover_btn,Qt.MouseButton.LeftButton)
+        require(q.id==uid and store.get(uid)['state']=='QUEUED','恢复并继续原任务沿用原身份')
+        shot(q,'same-id-queued')
         store.update(uid,position=0,changes={'state':'BOUND'});store.update(uid,state='COMPLETED');q.close()
         p=prepare_queue(2);j=store.upload(p['id'],[0,1],p['sequence']);uid=j['id']
         store.update(uid,position=0,changes={'state':'ACCEPTED','purchase_observation':{'uploadAttempted':True,'taskId':'offline-original-task'}})
         q=QueueDialog(win,manager,uid);dialogs.append(q);q.show();QTest.qWait(30)
-        QTest.mouseClick(q.cancel_btn,Qt.MouseButton.LeftButton)
+        wait(lambda:q.cancel_btn.isEnabled());q.cancel_btn.trigger()
         require(store.get(uid)['state']=='PAUSED' and store.get(uid)['items'][1]['state']=='SKIPPED','真实混合批次取消保留已受理任务入口')
         q.refresh();shot(q,'accepted-after-cancel')
-        row=q.table.cellWidget(0,8);require(row is not None,'已受理行可继续核对原结果')
-        QTest.mouseClick(row,Qt.MouseButton.LeftButton)
+        require(q.resume_btn.isEnabled(),'继续上次勾选范围可用')
+        q.resume_btn.trigger()
         j=store.get(uid);require(j['dispatch_keys']==[head['number']] and j['items'][1]['state']=='SKIPPED','单行恢复不重启另一张已取消任务')
         require(j['items'][0]['purchase_observation']['taskId']=='offline-original-task','恢复保留原平台任务号')
         store.update(uid,state='PAUSED');q.close()
@@ -143,15 +147,16 @@ def start_smoke(app,win,args):
         from jst_ui import GenerationDialog
         d=GenerationDialog(win,win,[head],bid);dialogs.append(d);d.show();QTest.qWait(80)
         d.plan=batches.preview_existing(path,bid);d.accept_issues.setChecked(True);d.generate_btn.setEnabled(True)
-        begin=lc.begin;fired=[]
-        def fail_final(db,cancel,**kw):
-            if sys._getframe(1).f_code.co_name=='_execute' and not fired:
+        transaction=batches.transaction;fired=[]
+        def fail_final(database,*args,**kw):
+            if (sys._getframe(1).f_code is batches._execute.__code__
+                    and kw.get('operation')=='jst.batch_control' and not fired):
                 fired.append(True);raise sqlite3.OperationalError('synthetic finalization error')
-            return begin(db,cancel,**kw)
-        lc.begin=fail_final
+            return transaction(database,*args,**kw)
+        batches.transaction=fail_final
         try:
             QTest.mouseClick(d.generate_btn,Qt.MouseButton.LeftButton);wait(lambda:d.worker is None)
-        finally:lc.begin=begin
+        finally:batches.transaction=transaction
         require(bool(fired) and d.receipt and d.receipt.get('finalization_pending'),'真实生成线程返回已保存及收尾待恢复回执')
         require(len(d.saved)==1 and '批次状态待恢复' in d.status.text(),'生成窗口明确显示已保存清单与恢复入口');shot(d,'allocation-finalization')
         QTest.mouseClick(d.recovery_btn,Qt.MouseButton.LeftButton)

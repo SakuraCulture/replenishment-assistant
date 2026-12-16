@@ -72,7 +72,9 @@ def review_groups(view, row, basis, block, *, invalid=False, formal=False, confi
         groups.add('planned_clear')
     admission = row.get('_meta', {}).get('admission', {})
     needs_admission_review = any('待核' in reason or '待补' in reason for reason in admission.get('reasons', ()))
-    if groups.intersection(('planned', 'execution_blocked', 'business_review')) or needs_admission_review:
+    # Keep the original review selection available for bulk edits. A covered
+    # item on its own is informative and must not inflate risk counters.
+    if groups.intersection(('planned', 'execution_blocked', 'business_review', 'inbound_covered')) or needs_admission_review:
         groups.add('review_scope')
     return frozenset(groups)
 

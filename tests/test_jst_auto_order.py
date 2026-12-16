@@ -140,6 +140,44 @@ class AutoOrders(unittest.TestCase):
     def read(self,key,workbook=False):
         with closing(wr.read_connection(self.path)) as db:return store.read(db,key,workbook=workbook)
 
+    def test_preview_recovers_only_a_transient_failure_in_the_selected_warehouse(self):
+        key,=self.prepared()
+        for messages in (['CONTROL_NOT_READY','ORDER_PAGE_CHANGED'], ['JST_CONNECTION_LOST']):
+            with self.subTest(messages=messages):
+                calls=[]
+                portal=Portal()
+                portal.lease=type('Connection',(),{'reconnect':lambda _self,wh:calls.append(('reconnect',wh))})()
+                def simulate(action,order,**kwargs):
+                    calls.append((action,order['online']))
+                    if messages:
+                        raise service.PlatformCheck('聚水潭页或连接响应待核',code=messages.pop(0))
+                    return Portal.action(portal,action,order,**kwargs)
+                portal.action=simulate
+                if self.read(key)['stage']!='PREPARED':
+                    self.portal.quantity_diff=True
+                    self.assertFalse(service.process(self.path,[key],self.portal,'preview')[0]['ok'])
+                attempts=len(messages)
+                notes=[]
+                ack,=service.process(self.path,[key],portal,'preview',progress=notes.append)
+                self.assertTrue(ack['ok'],ack)
+                self.assertEqual([('preview',key)]*attempts+[('reconnect','河北仓'),('preview',key)],calls)
+                self.assertEqual('PREVIEWED',self.read(key)['stage'])
+                self.assertEqual({},portal.orders)
+
+    def test_preview_never_retries_a_business_mismatch_or_a_changed_order(self):
+        key,=self.prepared()
+        for text,code,count in [('数量与导入清单不一致','ORDER_PAGE_CHANGED',1),
+                               ('聚水潭页或连接响应待核','ORDER_PAGE_CHANGED',3)]:
+            portal=Portal()
+            portal.lease=type('Connection',(),{'reconnect':lambda _self,wh:None})()
+            def fail(action,order,**kwargs):
+                portal.calls.append((action,order['online']))
+                raise service.PlatformCheck(text,code=code)
+            portal.action=fail
+            self.assertFalse(service.process(self.path,[key],portal,'preview')[0]['ok'])
+            self.assertEqual([('preview',key)]*count,portal.calls)
+            self.assertEqual('PREPARED',self.read(key)['stage'])
+
     def test_missing_profile_mentions_exact_warehouse_and_fields(self):
         self.configure(self.head,{**CONTACT,'phone':'','buyer':''})
         receipt=service.prepare(self.path,self.selected)
@@ -610,6 +648,20 @@ class AutoOrders(unittest.TestCase):
         self.assertEqual(self.read(north)['stage'],'IMPORTED')
         self.assertEqual(self.read(north)['sequence'],original['sequence']+1)
         self.assertEqual(self.read(south,workbook=True),untouched)
+
+    def test_task_scope_limits_both_current_and_historical_rows(self):
+        selected = self.dual_selection()
+        hb, sd = service.prepare(self.path, selected)['ready']
+        hb_ref, sd_ref = [(r['head']['oid'],r['head']['warehouse']) for r in selected]
+        self.assertEqual(store.list_orders(self.path, warehouse_scope=set()), [])
+        import sqlite3
+        with closing(sqlite3.connect(self.path)) as db, db:
+            store._archive(db, store.read(db,hb))
+        for ref, online, historical in ((hb_ref,hb,True),(sd_ref,sd,False)):
+            records = store.list_orders(self.path, warehouse_scope={ref})
+            self.assertEqual([(r['online'],r['historical']) for r in records], [(online,historical)])
+            self.assertEqual((records[0]['oid'],records[0]['warehouse']), ref)
+        self.assertEqual({r['online'] for r in store.list_orders(self.path)}, {hb,sd})
 
     def test_one_store_two_warehouses_have_independent_profiles_and_submit_keys(self):
         selected=self.dual_selection()

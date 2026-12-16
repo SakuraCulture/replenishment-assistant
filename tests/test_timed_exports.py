@@ -123,8 +123,8 @@ class TimedExportsTests(unittest.TestCase):
         self.clock = report_time
         backend = Reports(sample.path.parent)
         expected = {
-            'analysis': ('订单经营分析', ['SKU种类', '商品货值', '商品数量'], '商品数量', 'B17'),
-            'analysis_detail': ('订单经营细则分析', ['SKU完整明细'], 'SKU完整明细', 'A8'),
+            'analysis': ('订单经营分析', ['SKU种类', '商品货值', '商品数量','仓库分配与履约'], '商品数量', 'B17'),
+            'analysis_detail': ('订单经营细则分析', ['SKU完整明细','仓库分配与履约'], 'SKU完整明细', 'A8'),
         }
         for kind, (title, tabs, sheet, cell) in expected.items():
             with self.subTest(kind=kind):

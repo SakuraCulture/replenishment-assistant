@@ -54,8 +54,19 @@ def start_smoke(app,win,args):
             dialog.grab().save(str(out/'02-结束后可新建.png'))
             if fixture.get('recovery'):
                 plan=dialog.jobs.maintenance_preview(dialog.client,'blocked','delete')
-                if not plan['blocked']:raise ValueError('Accepted task deletion must remain blocked')
-                checks.append('已受理未完成任务不能通过删除记录丢弃')
+                if plan['blocked']:raise ValueError('Explicitly ended collection still blocked')
+                def retired():
+                    with closing(sqlite3.connect((Path(fixture['state_root'])/'state.sqlite').as_uri()+'?mode=ro',uri=True)) as db:
+                        attempts=[json.loads(raw) for raw, in db.execute('SELECT payload FROM attempts')]
+                    for wh, run_id in fixture['original_runs'].items():
+                        rows=[a for a in attempts if a['runId']==run_id and a['taskId']=='task-'+wh]
+                        if len(rows)!=1 or rows[0]['stage']!='ABANDONED' or rows[0]['previousStage']!='ACCEPTED':
+                            raise ValueError('Original accepted evidence lost: '+wh)
+                retired()
+                confirm(dialog.delete_btn,True)
+                if dialog.history.findData('blocked')>=0:raise ValueError('Retired command still in list')
+                retired()
+                checks.append('明确结束后可删除列表记录，底层仍保留全部已受理原任务号、原阶段和结束凭据')
             else:
                 confirm(dialog.delete_btn,False)
                 if dialog.history.findData('blocked')<0:raise ValueError('Cancel deleted row')
@@ -65,24 +76,33 @@ def start_smoke(app,win,args):
             dialog.history.setCurrentIndex(dialog.history.findData('adopted'));wait(lambda:dialog.worker is None and dialog.current['id']=='adopted')
             confirm(dialog.delete_btn,True)
             checks.append('成功采集记录可删除，原采用文件仍在')
-            dialog.select_visible();dialog.start_btn.click()
-            wait(lambda:dialog.worker is None and dialog.current and dialog.current['id'].startswith('rep-'))
+            # The fixture deliberately has no live Edge identity. Leave local
+            # reserve/dispatch and the bundled transport unchanged.
+            from unittest.mock import patch
+            with patch('aoxiang_fetch_ui.configuration_for_new',
+                       lambda client,progress:client.request('configuration')):
+                dialog.select_visible();dialog.start_btn.click()
+                wait(lambda:dialog.worker is None and dialog.current and dialog.current['id'].startswith('rep-'))
+            checks.append('隔离模拟已核验登录，使用随包组件的原采集调度及受理记录')
             new_id=dialog.current['id']
             wait(lambda:dialog.worker is None and dialog.current['state']=='INTERRUPTED')
             if dialog.current['record']['error']['code']!='SETUP_REQUIRED':raise ValueError('Unexpected new task outcome')
             checks.append('同门店新建成功并进入调度；离线夹具无浏览器绑定，在连接前按预期停止')
             if fixture.get('recovery'):
-                for i in dialog.current['record']['items']:
-                    if i['warehouse_code'] in fixture['original_runs'] and (i['run_id']!=fixture['original_runs'][i['warehouse_code']] or i.get('task_id')!='task-'+i['warehouse_code']):raise ValueError('Original accepted identity lost')
+                run_ids={i['warehouse_code']:i['run_id'] for i in dialog.current['record']['items']}
+                if not run_ids or any(r in fixture['original_runs'].values() for r in run_ids.values()):raise ValueError('Ended run reused')
+                if any(i.get('task_id') for i in dialog.current['record']['items']):raise ValueError('New run inherited old platform task')
                 if not dialog.resume_btn.isEnabled():raise ValueError('Resume disabled')
                 dialog.resume_btn.click();wait(lambda:dialog.worker is None and dialog.current['state']=='INTERRUPTED')
-                checks.append('新批次接续原run及任务号；继续按钮可再次执行且没有重新导出')
+                if run_ids!={i['warehouse_code']:i['run_id'] for i in dialog.current['record']['items']}:raise ValueError('Resume created new run')
+                retired()
+                checks.append('明确结束另开新批后不复用已结束任务号，新批中断续作仍使用该批原编号，未派发导出')
                 dialog.grab().save(str(out/'03-中断后可继续.png'))
             confirm(dialog.end_btn,True)
             dialog.close();wait(lambda:dialog._can_close and dialog.worker is None)
             dialog.deleteLater()
             dialog=FetchDialog(win,win.repository.folder,win.job_day);dialog.show();wait(lambda:dialog.worker is None)
-            if (not fixture.get('recovery') and dialog.history.findData('blocked')>=0) or dialog.jobs.get(new_id)['state']!='ENDED':raise ValueError('State not durable')
+            if dialog.history.findData('blocked')>=0 or dialog.jobs.get(new_id)['state']!='ENDED':raise ValueError('State not durable')
             checks.append('关闭重开，结束和删除持久保存')
             if before!=business():raise ValueError('Draft/signed business rows changed')
             if before_files!={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in files}:raise ValueError('Adopted bytes changed')

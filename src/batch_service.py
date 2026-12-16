@@ -193,7 +193,7 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
     """Submit only available slots: stop never starts queued stores; running stores finish."""
     if not 1<=max_workers<=4:raise ValueError('并发门店数必须为1至4。')
     from application_runtime import current
-    from worker_diagnostics import ensure_stderr
+    from worker_diagnostics import prepare_pool_worker
     from performance_counters import Counters
     from performance_log import begin
     from uuid import uuid4
@@ -222,7 +222,7 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
         nonlocal pool_error
         if pool_error is None:pool_error=pool_failure(exc,prefix)
         return pool_error
-    with ProcessPoolExecutor(max_workers=max_workers,mp_context=multiprocessing.get_context('spawn'),initializer=ensure_stderr,initargs=(prefix,)) as pool:
+    with ProcessPoolExecutor(max_workers=max_workers,mp_context=multiprocessing.get_context('spawn'),initializer=prepare_pool_worker,initargs=(prefix,)) as pool:
         def fill():
             nonlocal waiting
             if pool_error or cancel and cancel.is_set():waiting=None;return

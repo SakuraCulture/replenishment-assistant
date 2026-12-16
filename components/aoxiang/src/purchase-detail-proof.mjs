@@ -1,4 +1,5 @@
-import {SITE,bounded,countValue,fail,now,parseResponse,sameIdentity} from './common.mjs';
+import {SITE,countValue,fail,now,parseResponse,sameIdentity} from './common.mjs';
+import {purchaseBody} from './purchase-response.mjs';
 import {decimal,PURCHASE_DETAIL_SOURCE,PURCHASE_LIST_SOURCE} from './purchase-create-contract.mjs';
 import {purchaseSkuCount} from './purchase-contract.mjs';
 
@@ -18,11 +19,22 @@ export async function readPurchaseDetailPage(ui,{identity,orderId,orderType,expe
   if(!/^PO\d{18}$/.test(orderId)||orderType!=='3'||!Number.isSafeInteger(expectedRows)||expectedRows<1)
     unavailable('原采购单类型或商品条数无法使用页面明细核验');
   await ui.activate();
-  const until=Date.now()+Math.min(150000,Math.max(45000,ui.timeoutMs*4));
+  // One bounded probe for the whole PO. On an incomplete page use the
+  // original PO's native files, never a second navigation to the same page.
+  const until=Date.now()+Math.min(12000,ui.timeoutMs);
+  function remaining(){
+    const ms=until-Date.now();
+    if(ms<=0)unavailable('采购页面明细读取超过核对时限');
+    return Math.min(6000,ms);
+  }
+  async function settled(tasks){
+    const all=await Promise.allSettled(tasks);
+    const error=all.find(v=>v.status==='rejected')?.reason;
+    if(error)throw error;
+    return all.map(v=>v.value);
+  }
   function waitFor(endpoint,pageIndex=null){
-    const remaining=until-Date.now();
-    if(remaining<=0)unavailable('采购页面明细读取超过核对时限');
-    const timeout=Math.min(ui.timeoutMs,remaining);
+    const timeout=remaining();
     const response=ui.page.waitForResponse(r=>{
       const request=r.request(),url=new URL(request.url());
       if(url.origin!==origin||url.pathname!==prefix+endpoint||request.method()!=='POST')return false;
@@ -36,7 +48,7 @@ export async function readPurchaseDetailPage(ui,{identity,orderId,orderType,expe
       }catch{return false;}
     },{timeout}).then(async r=>{
       if(r.status()!==200)unavailable('采购详情未返回成功响应');
-      const body=await bounded(r.text(),timeout,'PURCHASE_DETAIL_PAGE_UNAVAILABLE','采购详情响应读取超时');
+      const body=await purchaseBody(r,'采购详情 '+endpoint,remaining());
       let reply;
       try{reply=parseResponse(body);}catch{unavailable('采购详情回包的结构未支持');}
       if(reply?.success!==true||reply.status!==true)unavailable('采购详情回包没有确认成功');
@@ -49,9 +61,9 @@ export async function readPurchaseDetailPage(ui,{identity,orderId,orderType,expe
   const firstTask=waitFor('pageQuerySubOrder',1);
   const query=new URLSearchParams({pageType:'DETAIL',supplyOrderId:orderId,orderType});
   const route=SITE+'/#/chain/order/purchaseDetail?'+query;
-  const open=ui.page.url()===route?ui.page.reload({waitUntil:'domcontentloaded',timeout:ui.timeoutMs}):
-    ui.page.goto(route,{waitUntil:'domcontentloaded',timeout:ui.timeoutMs});
-  const [header,first]=await Promise.all([mainTask,firstTask,open]);
+  const open=ui.page.url()===route?ui.page.reload({waitUntil:'domcontentloaded',timeout:remaining()}):
+    ui.page.goto(route,{waitUntil:'domcontentloaded',timeout:remaining()});
+  const [header,first]=await settled([mainTask,firstTask,open]);
   if(!header.reply.data||Array.isArray(header.reply.data))unavailable('采购详情主单缺失');
   const pageSize=countValue(first.params.pageSize,'采购明细分页大小');
   if(pageSize<1||pageSize>1000)unavailable('采购明细分页口径未支持');
@@ -68,8 +80,9 @@ export async function readPurchaseDetailPage(ui,{identity,orderId,orderType,expe
   const detail=ui.page.frameLocator('iframe[src*="/order-manage/index.html"][src*="/purchaseDetail"]');
   for(let index=2;rows.length<expectedRows;index++){
     const next=waitFor('pageQuerySubOrder',index);
-    await ui.click(detail.getByRole('button',{name:new RegExp('^下一页，当前第'+(index-1)+'页$')}).filter({visible:true}));
-    includePage(await next,index);
+    const action=ui.click(detail.getByRole('button',{name:new RegExp('^下一页，当前第'+(index-1)+'页$')}).filter({visible:true}),remaining());
+    const [page]=await settled([next,action]);
+    includePage(page,index);
   }
   return {main:pick(header.reply.data,mainKeys),rows};
 }

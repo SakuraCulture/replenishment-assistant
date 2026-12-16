@@ -46,7 +46,11 @@ if(mode==='check'||mode==='consume'){
       const bytes=await fs.readFile(p.file.path),body=Buffer.concat([Buffer.from('multipart-prefix'),bytes,Buffer.from('multipart-suffix')]);
       const guard=new NativeImportGuard({},p,bytes,()=>{},adapter.beforePurchaseImport);
       const request={url:()=>`https://sc-gei-tc-supply-chain-portal.ele.me/gei/import/task/${IMPORT_CODE}`,method:()=> 'PUT',postDataBuffer:()=>body};
-      await guard.route({request:()=>request,abort:async()=>{aborted++;},continue:async()=>{released++;if(mode==='after_boundary')await mutate();if(mode==='unknown_release')throw Error('synthetic network outcome unknown');}});
+      const lock=mode==='host_busy'?new DatabaseSync(input.business_path):null;
+      try{
+        lock?.exec('BEGIN IMMEDIATE');
+        await guard.route({request:()=>request,abort:async()=>{aborted++;},continue:async()=>{released++;if(mode==='after_boundary')await mutate();if(mode==='unknown_release')throw Error('synthetic network outcome unknown');}});
+      }finally{lock?.close();}
       if(guard.error)throw guard.error;
       assert.equal(guard.requests,1);
       return {intentId:p.id,taskId:`GEI@${IMPORT_CODE}@261116000000@7114`,code:IMPORT_CODE,fileSha256:p.file.sha256,requestSha256:guard.matched.get(request).requestSha256,exactSourceBytesPresent:true,importRequests:1};

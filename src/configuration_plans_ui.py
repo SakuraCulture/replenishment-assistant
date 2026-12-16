@@ -71,6 +71,14 @@ class Plans(QWidget):
             ('将旧预案改为逐店选择参数', lambda: self.manage('convert')),
             ('删除选中计划', lambda: self.manage('remove')),
         ]))
+        from joined_filter_ui import FilterBar, Field, columns
+        fields = columns([c[1] for c in cols],mapping={1:Field('version','版本','code'),
+                                                     4:Field('refs','定时引用','number')})
+        self.joined = FilterBar('config.plans', (*fields, Field('stores','门店编码','tags'),
+            Field('names','门店名称','tags')), self, table=self.board.table, compact=True,
+            scope_note='按计划筛选 · 采用时仍为完整计划')
+        self.joined.changed.connect(self.filter)
+        layout.addWidget(self.joined)
         layout.addWidget(self.board, 1)
         footer = QHBoxLayout()
         self.note = Brief('')
@@ -133,6 +141,12 @@ class Plans(QWidget):
             rows.append((pid, (plan['name'], f"V{plan['revision']:03d}", len(plan['stores']),
                                '逐店选择方案' if per_store else '旧版勾选参数', len(self.links.get(pid, ())),
                                '可用', plan['updated'])))
+        def project(row):
+            from joined_fields import fact
+            stores = self.plans[row[0]]['stores']
+            return dict(fact(self.joined.fields,row[1]),stores=tuple(s['code'] for s in stores),
+                        names=tuple(s['name'] for s in stores))
+        rows = self.joined.match(rows,project,lambda r:r[0])
         self.board.replace(rows)
 
     def summary(self):
@@ -196,6 +210,10 @@ def show_plan(parent, plan, configs=None, scheme_names=None):
         rows.append((order, entry['name'], code, origin, names, data.supply(ui) if ui is not None else '—'))
     table, _ = grid(dialog, ('执行顺序','门店名称','门店编码','参数来源','指定方案','默认供货关系'), rows)
     table.setObjectName('replenishmentPlanMembers')
+    from joined_filter_ui import business_grid, Field
+    dialog.members=table
+    dialog.joined_members=business_grid('config.plans.members',dialog,layout,table,
+                         '仅查预案 · 不更改执行顺序和计划门店',mapping={0:Field('sequence','执行顺序','number')})
     layout.addWidget(table, 1)
     fit_dialog(dialog, 1080, 660)
     dialog.exec()

@@ -48,7 +48,7 @@ export async function fullOrder(frame,spec,{coid,shop_id,count,payment=false,qua
   check(signal);
   const [row]=rows;
   if(rows.length!==1||String(row?.o_id)!==spec.internal||row.so_id!==spec.online||row.shop_name!==spec.shop
-      ||coid&&String(row.co_id)!==coid||shop_id&&String(row.shop_id)!==shop_id)
+      ||!spec.originalRead&&coid&&String(row.co_id)!==coid||shop_id&&String(row.shop_id)!==shop_id)
     fail('原生整单明细与本次企业、店铺或原单身份不同');
   if(!Array.isArray(row.items)||!row.items.length||row.overcount===true
       ||Number.isInteger(count)&&count>0&&row.items.length!==count)

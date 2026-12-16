@@ -84,7 +84,7 @@ def _publish(path,value):
     return True
 
 
-def begin(path,plan,cancel=None):
+def _entries(plan,cancel=None):
     from order_lifecycle import staged_document
     entries=[]
     for p in plan['plans']:
@@ -93,6 +93,11 @@ def begin(path,plan,cancel=None):
         entries.append({'head':{k:v for k,v in p['head'].items() if k!='products'},'stage':p['stage'],
                         'expected':p['expected'],'version':target['version'],'digest':p['digest'],'changed':p['changed']})
         if p.get('source_evidence'):entries[-1]['source_evidence']=p['source_evidence']
+    return entries
+
+
+def begin(path,plan,cancel=None):
+    entries=_entries(plan,cancel)
     identity=hashlib.sha256(wr.dumps(entries).encode()).hexdigest()[:32]
     root=directory(path);root.mkdir(exist_ok=True)
     target=root/(identity+'.json.gz')
@@ -165,8 +170,10 @@ def recent(path,heads=None,stage=None,limit=100,progress=lambda _:None,cancel=No
                         'error':{'message':type(exc).__name__+'：'+str(exc)}})
             if len(out)>=limit:break
             continue
-        if stage and not any(p['stage']==stage for p in value['entries']):continue
-        if selected is not None and not any((p['head']['oid'],p['head']['warehouse']) in selected for p in value['entries']):continue
+        if (stage or selected is not None) and not any(
+                (not stage or p['stage']==stage) and
+                (selected is None or (p['head']['oid'],p['head']['warehouse']) in selected)
+                for p in value['entries']):continue
         out.append(value)
         if len(out)>=limit:break
     return out
@@ -180,7 +187,8 @@ def prune_after_delete(path):
 def inspect(path,identity,progress=lambda _:None,cancel=None):
     import order_lifecycle as lc
     import purchases
-    value=_read(path,identity);rows=[];saved=[];untouched=[]
+    from lifecycle_store import no_demand, save_receipt
+    value=_read(path,identity);rows=[];receipts=[];untouched=[]
     with closing(purchases.connect(path)) as db:
         db.execute('BEGIN')
         for p in value['entries']:
@@ -193,7 +201,10 @@ def inspect(path,identity,progress=lambda _:None,cancel=None):
                     evidence=p.get('source_evidence')
                     retained=not evidence or bool(db.execute('SELECT 1 FROM lifecycle_events WHERE oid=? AND revision=? AND warehouse=? AND stage=? AND version=? AND action=? AND detail=?',(*lc.key(h),p['stage'],version,'业务未变化，留存新原件',wr.dumps(evidence))).fetchone())
                     if evidence:retained=retained and all(db.execute('SELECT 1 FROM lifecycle_files WHERE sha=?',(f['sha'],)).fetchone() for f in evidence['files'])
-                    if retained:state='saved';saved.append(p)
+                    if retained:
+                        state='saved'
+                        receipts.append(save_receipt(h,p['stage'],p['version'],p['changed'],p['digest'],
+                                                     zero=no_demand(h,p['stage'],doc['payload'])))
                     else:state='unchanged';untouched.append(p);reason='业务版本未变化，但本次新原件尚未留存；可继续原保存'
                 elif version==p['expected']:
                     state='unchanged';untouched.append(p)
@@ -208,15 +219,20 @@ def inspect(path,identity,progress=lambda _:None,cancel=None):
         action='retry';message='本批修改尚未提交；可恢复原核对内容，完整复核后原子保存'
     else:
         action='review';message='原单、上游或本环节已有变化；保留现有事实，请重新核对，未自动保存任何部分'
-    from lifecycle_store import save_receipt
-    receipt = [save_receipt(p['head'], p['stage'], p['version'], p['changed'], p['digest'])
-               for p in value['entries']] if action == 'completed' else None
+    receipt = receipts if action=='completed' else None
     return {'checkpoint':value,'rows':rows,'action':action,'message':message,'receipt':receipt}
 
 
-def recover(path,identity,progress=lambda _:None,cancel=None,*,order_session=None):
+def recover(path,identity,progress=lambda _:None,cancel=None,*,order_session=None,reviewed=None):
     import order_lifecycle as lc
     status=inspect(path,identity,progress,cancel)
+    if reviewed is not None:
+        # A read of a committed operation may never turn into a new save.
+        planned,actual=reviewed['checkpoint'],status['checkpoint']
+        if (planned['id']!=identity or planned['entries']!=actual['entries']
+                or (status['action']=='retry' and (reviewed['action']!='retry'
+                    or planned.get('preview_sha256')!=actual.get('preview_sha256')))):
+            raise wr.Conflict('恢复范围或原保存内容已变化，请重新核对原任务')
     if status['action']=='completed':return status
     if status['action']!='retry':raise wr.Conflict(status['message'])
     value=status['checkpoint'];file=directory(path)/(_id(identity)+'.json.gz')
@@ -224,6 +240,8 @@ def recover(path,identity,progress=lambda _:None,cancel=None,*,order_session=Non
     if hashlib.sha256(raw).hexdigest()!=value['preview_sha256']:raise ValueError('原恢复预览摘要不符，未执行保存')
     plan=wr.loads(raw)
     del raw
+    if _entries(plan,cancel)!=value['entries']:
+        raise wr.Conflict('原保存内容与核对的仓单明细不一致，请重新核对原任务')
     if plan.get('jst_fulfillment'):
         from jst_fulfillment import native_guards, verify_order_before_commit
         guards=native_guards(path,plan['jst_fulfillment'])

@@ -9,7 +9,10 @@ def capture(dbpath,path,expected,progress=lambda _:None,cancel=None):
     from portable_assets import resolve
     path=Path(path);checkpoint(cancel)
     progress('留存原始文件：'+path.name)
-    with resolve(path).open('rb') as source,transaction(dbpath,cancel,create=True) as db:
+    # Wait on this exact write if a reader delays COMMIT. Never reopen or
+    # re-import the source as a way of obtaining a fresh transaction.
+    with resolve(path).open('rb') as source, transaction(
+            dbpath, cancel, create=True, operation='source_archive.capture', progress=progress) as db:
         db.execute('CREATE TABLE IF NOT EXISTS source_files(sha TEXT PRIMARY KEY,name TEXT NOT NULL,saved TEXT NOT NULL,content BLOB NOT NULL)')
         size=os.fstat(source.fileno()).st_size
         exists=db.execute('SELECT 1 FROM source_files WHERE sha=?',(expected,)).fetchone()

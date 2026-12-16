@@ -59,7 +59,7 @@ class FulfillmentUI(unittest.TestCase):
             ('山东仓','CANCELLED',False,False,''), ('河北仓','CANCELLED',False,False,''),
             ('山东仓','CANCELLED',True,False,''), ('山东仓','IMPORTED',False,False,GENERATION_CHANGED),
             ('河北仓','IMPORTED',False,True,''), ('山东仓','PREVIEWED',False,False,''),
-            ('河北仓','PREVIEWED',False,False,''),
+            ('河北仓','PREVIEWED',False,False,''), ('山东仓','CANCELLED',False,False,''),
         )
         rows = [dict(base, online=f'BH{i:024X}', number=f'BH-TEST-{i}', warehouse=warehouse,
                      internal=None if stage=='PREVIEWED' else str(10000+i), stage=stage,
@@ -71,17 +71,20 @@ class FulfillmentUI(unittest.TestCase):
             self.addCleanup(dialog.deleteLater)
             dialog.status_filter.setCurrentText('原单已取消（当前）')
             dialog.select(True)
-            self.assertEqual(dialog.selected(visible_only=False), rows[:2])
+            cancelled = [rows[0], rows[1], rows[7]]
+            self.assertEqual(dialog.selected(visible_only=False), cancelled)
             dialog.status_filter.setCurrentIndex(0)
             dialog.select(True)
             dialog.status_filter.setCurrentText('原单已取消（当前）')
             dialog.reload()
-            self.assertEqual(dialog.selected(), rows[:2])
+            self.assertEqual(dialog.selected(), cancelled)
             self.assertIn('筛选外 5 张',dialog.selection_hint.text())
+            self.assertTrue(dialog.redo_control.isEnabled())
             with patch('catalog_session_ui.manager'), patch('jst_auto_order_ui.run',return_value=[]) as run, \
                     patch('jst_auto_order_ui.review_rows',return_value=False):
-                dialog.batch_redo_btn.trigger()
-                self.assertEqual(run.call_args.args[2][1], rows[:2])
+                dialog.redo_control.click()
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[2][1], cancelled)
 
             dialog.status_filter.setCurrentText('本机生成版本已变化')
             self.assertEqual(dialog.selected(), rows[3:5])

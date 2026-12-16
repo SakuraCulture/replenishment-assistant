@@ -7,6 +7,7 @@ def main():
     p=argparse.ArgumentParser();p.add_argument('--exe',type=Path);p.add_argument('--out',type=Path,required=True)
     p.add_argument('--scenario',choices=['purchase-recovery','deletion-void'],default='purchase-recovery');a=p.parse_args()
     out=a.out.resolve();out.relative_to(ROOT/'qa');out.mkdir(parents=True,exist_ok=False)
+    (out/'synthetic.json').write_text(json.dumps({'synthetic':True,'live_platform':False}),'utf-8')
     (out/'fixture.json').write_text(json.dumps({'synthetic':True,'live_platform':False}),'utf-8')
     env={**os.environ,'REPLENISHMENT_DATA_DIR':str(out/'settings'),'LOCALAPPDATA':str(out/'localappdata'),'PYTHONUTF8':'1'}
     env.pop('QT_QPA_PLATFORM',None)

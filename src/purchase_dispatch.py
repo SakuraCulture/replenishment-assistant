@@ -10,7 +10,7 @@ from app_defaults import WAREHOUSES
 from jst_auto_order_store import LEGACY_CANCELLATION, legacy_cancellation_history
 from lifecycle_store import version_is_current
 from runtime_support import checkpoint
-from sqlite_write import begin
+from sqlite_write import begin, commit
 import work_repository as wr
 
 
@@ -86,7 +86,7 @@ def authorize(path, intent, validate, *, cancel=None):
     path = canonical(path, create=False)
     repository = Repository(path.parent)
     checkpoint(cancel)
-    with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=0)) as db:
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=.25)) as db:
         db.execute('BEGIN')
         before = {w: repository.source_reference(w) for w in WAREHOUSES}
         evidence = validate(db)
@@ -115,4 +115,4 @@ def authorize(path, intent, validate, *, cancel=None):
         checkpoint(cancel)
         db.execute('INSERT INTO purchase_dispatch_guards VALUES(?,?,?,?,?,?) ON CONFLICT(purchase_id) DO UPDATE SET proof=excluded.proof,state=excluded.state,request_hash=NULL,updated_at=excluded.updated_at',
                    (intent['id'], key, encoded(proof), 'AUTHORIZED', None, wr.now()))
-        db.commit()
+        commit(db, cancel)

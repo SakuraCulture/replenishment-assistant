@@ -133,7 +133,7 @@ test('the original 601-row import stops on a completed all-failed receipt and ne
   await assert.rejects(()=>service.observe(p,{taskId},{}),{code:'IMPORT_TASK_SCOPE'});
 });
 
-for(const scenario of ['missing receipt','late receipt','changed amount','different owner']){
+for(const scenario of ['missing receipt','late receipt','changed amount','different owner','uncertain export']){
   test('D16 verification recovery from a saved import: '+scenario,async t=>{
     const root=await fs.mkdtemp(path.join(os.tmpdir(),'ax-d16-proof-'));
     let state=await StateStore.open(path.join(root,'state'));
@@ -158,13 +158,13 @@ for(const scenario of ['missing receipt','late receipt','changed amount','differ
     record=ledger.accepted(receipt);
     const runId='SYNTHETIC-D16-RUN',oldIntent='SYNTHETIC-D16-OLD';
     ledger.update(id,record.sequence,'NEEDS_REVIEW',{error:{code:'SUBMISSION_UNKNOWN',message:'旧版D16回执未知',
-      details:{runId,sourceId:'D16',taskId:null}}});
+      details:{runId,sourceId:'D16',taskId:null,canRecoverMain:scenario!=='uncertain export'}}});
     await state.enablePurchases();
     const binding={outputRoot:path.join(root,'export')};
     const scope={buyerWarehouseCode:'T',from:day,to:day,dateBasis:'created',orderId};
     const query={identity,total:1,orderIds:[orderId],orderSkuCounts:{[orderId]:rows.length},
       request:{storeCodeList:['T'],orderType:'3',merchantSubBizType:'CONSIGNEE',supplyOrderId:orderId,...dateBounds(day,day)}};
-    const oldMain={sourceId:'D16',stage:'SUBMISSION_UNKNOWN',intentId:oldIntent,query,errorCode:'WORKER_RESPONSE_UNKNOWN'};
+    const oldMain={sourceId:'D16',stage:scenario==='uncertain export'?'SUBMISSION_UNKNOWN':'INTENT_RECORDED',intentId:oldIntent,query,errorCode:'WORKER_RESPONSE_UNKNOWN'};
     const makeReceipt=(source,intentId,num)=>({intentId,code:PURCHASE_CODES[source],scope:exportScope(query.request),
       taskId:'GEI@'+PURCHASE_CODES[source]+'@261118155800@'+num});
     const late=makeReceipt('D16',oldIntent,100);
@@ -236,6 +236,14 @@ for(const scenario of ['missing receipt','late receipt','changed amount','differ
     if(!missingDetail)assert.equal(verified.exports.D17.taskId,detailEvidence.taskId);
     assert.equal(verified.exports.D17.asset.sha256,detailEvidence.asset.sha256);
     assert.equal(ledger.events(id).filter(e=>e.kind==='SUBMITTING').length,1);
+    if(scenario==='uncertain export'){
+      assert.equal(after.state,'NEEDS_REVIEW');
+      assert.equal(after.error.code,'PURCHASE_VERIFY_EXPORT_UNKNOWN');
+      assert.equal(after.error.details.canRecoverMain,false);
+      assert.deepEqual(submitted,[]);
+      assert.deepEqual(verified.exports.D16,oldMain);
+      return;
+    }
     if(scenario==='different owner'){
       assert.equal(after.state,'NEEDS_REVIEW');
       assert.equal(after.error.code,'PURCHASE_VERIFICATION_SCOPE');
@@ -261,7 +269,7 @@ for(const scenario of ['missing receipt','late receipt','changed amount','differ
       assert.notEqual(verified.exports.D16.taskId,late.taskId);
       const [previous]=verified.exports.D16.verificationHistory;
       assert.equal(previous.intentId,oldIntent);
-      assert.equal(previous.stage,'SUBMISSION_UNKNOWN');
+      assert.equal(previous.stage,'INTENT_RECORDED');
       assert.deepEqual(previous.lateReceipts,[{receipt:late,scopeVerified:true}]);
     }
   });

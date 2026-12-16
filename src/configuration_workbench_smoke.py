@@ -178,6 +178,60 @@ def start_smoke(app, win, args):
                   and p.y()+s.height() <= view.height()+2 for p,s in boxes),
               f'{title} 控件在主窗口范围内 · {[ (p.x(),p.y(),s.width(),s.height()) for p,s in boxes ]}')
 
+    def delivery_checks(dialog, code, *, blank=False):
+        press(dialog, '商品经营与准入')
+        admission = dialog.tabs.views['商品经营与准入']
+        check([row[1] for row in admission.model.rows if row[2] == '当日生效商品经营策略'] == ['0 款'] * 5,
+              '门店无生效策略时五项显示零，保留该页再维护履约资料')
+        press(dialog, '履约资料')
+        view = dialog.tabs.views['履约资料']
+        actions = [b for b in view.findChildren(QPushButton) if b.isVisible()]
+        check([b.text() for b in actions] == ['河北仓配送资料', '山东仓配送资料', '店铺名称维护']
+              and all(b.isEnabled() and b.objectName() != 'primary' for b in actions),
+              '三个入口均为可用的普通按钮')
+
+        def expect(title, hb, sd, hb_name='已完善', sd_name='已完善'):
+            app.processEvents()
+            states = view.summary.states
+            actual = [states[wh, field].text() for wh in ('河北仓', '山东仓')
+                      for field in ('配送资料', '店铺名称')]
+            check(actual == [hb, hb_name, sd, sd_name], f'{title} · 河北、山东各自配送与名称 {actual}')
+            geometry(view, [*actions, *states.values()], title)
+            layout_checks(view, title)
+            shot(title, dialog)
+
+        if blank:
+            expect('06-未维护', '待补齐（未填写）', '待补齐（未填写）', '待补齐', '待补齐')
+
+            def edit_names(editor):
+                check(editor.search.text() == code and editor.table.currentRow() == editor.codes.index(code),
+                      '店铺名称维护定位当前门店')
+                editor.table.item(editor.codes.index(code), 3).setText('演示山东店铺')
+                modal(lambda: press(editor, '预览并保存已编辑名称'),
+                      lambda review: press(review, '确认保存名称'), '核对店铺名称变更')
+                press(editor, '关闭')
+
+            modal(lambda: press(view, '店铺名称维护'), edit_names, '聚水潭店铺名称维护')
+            expect('07-只补山东名称', '待补齐（未填写）', '待补齐（未填写）', '待补齐', '已完善')
+        else:
+            def update(warehouse, phone):
+                def edit(editor):
+                    check(editor.key() == (code, warehouse), warehouse+'定位当前门店和本仓')
+                    editor.fields['phone'].setText(phone)
+                    press(editor, '保存本仓收货资料')
+                    press(editor, '关闭')
+                modal(lambda: press(view, warehouse+'配送资料'), edit, '聚水潭买家和收货资料')
+
+            expect('02-两仓齐全', '已完善', '已完善')
+            update('河北仓', '')
+            expect('03-河北缺手机', '待补齐（缺手机）', '已完善')
+            update('山东仓', '123')
+            expect('04-山东手机待核', '待补齐（缺手机）', '待核（手机须为11位数字）')
+            for warehouse in ('河北仓', '山东仓'):
+                update(warehouse, '00000000000')
+            expect('05-修正后刷新', '已完善', '已完善')
+        dialog.reject()
+
     def workflow(codes):
         from configuration_home import open_view
         from store_profile_ui import open_page
@@ -209,6 +263,11 @@ def start_smoke(app, win, args):
         shot('01-门店档案')
         geometry(page,(page.table,page.batch_button,page.export_button),'门店档案')
         layout_checks(page, '门店档案')
+        if mode == 'delivery':
+            for i, code in enumerate(codes[:2]):
+                check(page.board.focus(code), '定位 '+code)
+                modal(page.detail_button.click, lambda d: delivery_checks(d, code, blank=bool(i)), '单店完整档案')
+            return
         clock = page.board.model
         if not layout_only:
             measure('门店搜索', lambda: page.filters['query'].setText(codes[0]))

@@ -1,4 +1,6 @@
 """One main-window workspace for the existing order and allocation views."""
+from contextlib import contextmanager
+
 from PySide6.QtCore import QDate, QSignalBlocker, QTimer
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QVBoxLayout, QWidget
 
@@ -11,6 +13,15 @@ from ui_controls import button
 
 
 STAGES = tuple(TITLES)
+GUIDANCE = {
+    None: '按门店或单号找仓单，查看当前环节。勾选后按下一步办理，筛选外的单不会一起执行。',
+    'return': '收到门店完整回传后导入并核对。空白和缺行按不要货处理，未收到整单继续等待。',
+    'operations': '勾选有回传的仓单，采用回传或调整运营需求。确认签发后准备库存分配。',
+    'jst': '勾选仓单 → 预览并确认分配 → 核对聚水潭下单。已有线上号先核对原单，避免重复导入。',
+    'payment': '先核对实际付款凭据，再确认翱象采购预览。已有采购任务请查原任务，勿重复上传。',
+    'receipt': '按最终关联的翱象采购单核对实收。未到货继续等待，分次到货沿用同一采购单。',
+    'history': '核对结束原因和历史单据。无可供的日常仓单保留缺口，下轮按新资料重新计算。',
+}
 
 
 class FulfillmentDesk(QWidget):
@@ -35,10 +46,15 @@ class FulfillmentDesk(QWidget):
         layout.setSpacing(5)
         self.nav = {}
         for key in STAGES:
-            control = button(TITLES[key], lambda checked=False, s=key: self.switch(s))
+            control = button(TITLES[key], lambda checked=False, s=key: self.navigate(s))
             control.setObjectName('fulfillmentStep')
             self.nav[key] = control
         layout.addWidget(ResponsiveGrid(list(self.nav.values()), 7, 87, spacing=3))
+        from ui_controls import label
+        self.guidance = label('', 'consoleNote')
+        self.guidance.setObjectName('dailyStageGuide')
+        self.guidance.setWordWrap(True)
+        layout.addWidget(self.guidance)
         self.stack = WorkspaceStack()
         layout.addWidget(self.stack, 1)
         self.get_page(None)
@@ -79,15 +95,48 @@ class FulfillmentDesk(QWidget):
         self.stack.addWidget(page)
         return page
 
+    @contextmanager
+    def opening(self, title):
+        """Acknowledge user navigation before the first lazy page or scope read."""
+        guide = self.guidance
+        previous = guide.text(), guide.accessibleName()
+        prompt = f'正在打开{title} · 正在读取本地记录'
+        guide.setText(prompt)
+        guide.setAccessibleName(prompt)
+        # Repaint just this existing label. Do not yield to other clicks while
+        # building the destination or carrying the source filters across.
+        guide.repaint()
+        try:
+            yield
+        finally:
+            # A successful switch installs its own guide. If entry failed or
+            # the user opened a separate dialog, restore the previous text.
+            if not self.host.closing and guide.text() == prompt:
+                guide.setText(previous[0])
+                guide.setAccessibleName(previous[1])
+
+    def navigate(self, stage):
+        if self.host.closing or stage == self.stage or stage not in STAGES:
+            return
+        if self.current is self.pages.get('jst') and self.current.reviewing:
+            return
+        with self.opening(TITLES[stage]):
+            self.switch(stage)
+
     def mark_stage(self, stage):
         self.stage = stage
+        text = TITLES[stage] + '  ·  ' + GUIDANCE[stage]
+        if stage is None and self.current.layout_bridge.signed_batch:
+            text = self.current.layout_bridge.batch_guide()
+        self.guidance.setText(text)
+        self.guidance.setAccessibleName(text)
         for key, control in self.nav.items():
             control.setProperty('current', key == stage)
             control.style().unpolish(control)
             control.style().polish(control)
 
     def update_nav_counts(self, counts):
-        for key in ('return', 'operations', 'payment', 'receipt'):
+        for key in ('return', 'operations', 'jst', 'payment', 'receipt'):
             self.nav[key].setText(f"{TITLES[key]}  {counts.get(key, 0)}")
         self.update_history_count(counts.get('finished',0))
         for key in ('return','operations','payment','receipt'):
@@ -123,7 +172,7 @@ class FulfillmentDesk(QWidget):
             page.search.setText(search)
 
     def switch(self, stage, *, source=None, heads=None, independent=False, batch_id=None,
-               prepare_payment=False, strict=False, allocate=False):
+               prepare_payment=False, strict=False, allocate=False, signed_batch=False, order_gid=None):
         if self.host.closing or stage not in STAGES:
             return
         old = self.current
@@ -158,6 +207,8 @@ class FulfillmentDesk(QWidget):
         changed = scope != self.scope_of(target)
         if changed:
             self.apply_scope(target, scope)
+        if stage is None and (heads is not None or independent):
+            target.layout_bridge.use_signed_batch(signed_batch)
         self.stack.setCurrentWidget(target)
         self.mark_stage(stage)
         if stage == 'jst':
@@ -171,14 +222,14 @@ class FulfillmentDesk(QWidget):
                 if strict:
                     with QSignalBlocker(target.desk_layout.orders):
                         target.desk_layout.orders.setCurrentIndex(0)
-                target.day_changed()
+                target.day_changed(order_gid=order_gid)
                 if heads:
                     from jst_results import key
                     target.chosen = {key(h) for h in heads}
                     if prepare_payment:
                         target.auto_payment_scope = set(target.chosen)
             elif target.query_on_enter or not target.reading:
-                target.refresh()
+                target.refresh_list()
             target.query_on_enter = False
             return
 
@@ -189,18 +240,46 @@ class FulfillmentDesk(QWidget):
                 target.status.setCurrentIndex(target.layout_bridge.query_bar.default_status())
             target.layout_bridge.choose_group('all' if heads or stage is None else 'pending')
             target.checked.clear()
-            target.initial_selection = bool(heads and stage)
+            target.initial_selection = bool(heads and (stage or strict) and not signed_batch)
             if independent and stage is None:
                 target.checked.clear()
             changed = True
+        # A remembered empty subfilter must not hide work behind a positive
+        # badge. Fallback applies only once, on stage entry, never on filtering.
+        if stage == 'payment' and heads is None and source is None and not independent:
+            target.align_payment_entry = True
         # Only use measurements from a request that is still on screen.
-        target.query(keep_page=not changed, reuse=True)
+        target.query(keep_page=not changed, reuse=not getattr(self.host, 'tracking_stale', False))
 
-    def open_handoff(self, stage, heads, *, allocate=False):
+    def platform_changed(self):
+        """Refresh local stage counts after a lookup/import. Never launch a new allocation."""
+        h = self.host
+        h.tracking_stale = True
+        if h.closing:
+            return
+        if hasattr(h, 'home_tasks'):
+            h.home_tasks.invalidate()
+        if not self.isVisible():
+            return
+        page = self.current
+        if self.stage == 'jst':
+            if page.worker or page.reviewing:
+                page.query_on_enter = True
+                return
+            page.refresh_list()
+        else:
+            page.query(keep_page=True)
+        h.tracking_stale = False
+
+    def review_received(self):
+        self.task_dialog.hide()
+        self.host.jst_fulfillment_runner.open_review()
+
+    def open_handoff(self, stage, heads, *, allocate=False, signed_batch=False):
         if not heads:
             return
         self.host.tracking_tabs.setCurrentIndex(0)
-        self.switch(stage, heads=heads, independent=True, strict=True, allocate=allocate)
+        self.switch(stage, heads=heads, independent=True, strict=True, allocate=allocate, signed_batch=signed_batch)
         self.host.show_section(3)
 
     def open_home(self, stage, heads=None, *, batch_id=None, unfinished=False):
@@ -220,8 +299,8 @@ class FulfillmentDesk(QWidget):
         self.host.tracking_stale = False
         shown = self.current
         if self.stage == 'jst':
-            if shown.data is None and not shown.reading:
-                shown.refresh()
+            if stale or shown.data is None and not shown.reading:
+                shown.refresh_list()
         elif shown.needs_query or getattr(shown, 'applied_request', None) is None or stale:
             shown.query(keep_page=True, reuse=not stale)
 
@@ -229,15 +308,17 @@ class FulfillmentDesk(QWidget):
         if not self.task_actions_added:
             self.task_actions_added = True
             self.task_layout.addLayout(row(
-                button('自动下单任务', self.open_auto_tasks),
+                button('全部自动下单任务', lambda: self.get_page('jst').open_tasks_for(None)),
                 button('翱象批次作业', self.host.aoxiang_workflows.open_queue),
-                button('核对回读付款资料', self.host.jst_fulfillment_runner.open_review)))
+                button('核对回读付款资料', self.review_received)))
             self.task_layout.addWidget(button('关闭', self.task_dialog.reject))
         self.task_dialog.show()
         self.task_dialog.raise_()
 
     def open_auto_tasks(self):
-        self.get_page('jst').auto_tasks()
+        if not self.host.closing:
+            with self.opening('自动下单任务'):
+                self.get_page('jst').auto_tasks(source=self.current)
 
     def prepare_close(self):
         allocation = self.pages.get('jst')

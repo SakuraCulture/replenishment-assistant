@@ -238,6 +238,9 @@ class StorePlanEditor(QDialog):
         self.search=QLineEdit();self.search.setPlaceholderText('搜索门店');self.search.textChanged.connect(self.filter);v.addWidget(self.search)
         self.table=QTableWidget(0,3);self.table.setHorizontalHeaderLabels(['选择','门店','本预案采用的参数']);self.table.setColumnWidth(0,60);self.table.setColumnWidth(1,400);self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers);v.addWidget(self.table,1)
+        from joined_filter_ui import table_subset
+        self.joined=table_subset('presets.members',self,v,self.table,self.filter,
+                                 scope='按门店名称和编码查找 · 采用全部勾选',skip=(0,2))
         chosen={i['code']:i for i in (value or {}).get('stores',[])}
         names={s:i['name'] for s,i in chosen.items()};names.update({s:n for s,n in plans.available(host).items() if s not in names})
         self.rows=[{'code':s,'name':n,'selected':s in chosen if value else s in host.selected_codes(),'preset_id':chosen.get(s,{}).get('preset_id')} for s,n in names.items()]
@@ -264,7 +267,7 @@ class StorePlanEditor(QDialog):
         for i,r in enumerate(self.rows):r.update(selected=self.table.item(i,0).checkState()==Qt.CheckState.Checked,preset_id=self.table.cellWidget(i,2).currentData())
     def filter(self):
         text=self.search.text().lower()
-        for i,r in enumerate(self.rows):self.table.setRowHidden(i,text not in (r['name']+' '+r['code']).lower())
+        self.joined.restrict([i for i,r in enumerate(self.rows) if text in (r['name']+' '+r['code']).lower()])
     def check_visible(self,checked):
         for i in range(len(self.rows)):
             if not checked or not self.table.isRowHidden(i):self.table.item(i,0).setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)

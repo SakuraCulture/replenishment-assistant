@@ -36,7 +36,9 @@ class SyntheticPlatforms(Platforms):
                 for item in manifest['files'] if item['warehouse_code'] != bindings.get('missing_store')
             ]}
 
-        def read_catalog_status():
+        def read_catalog_status(*, include_batches):
+            if include_batches:
+                raise AssertionError('读取账号配置不应拉取批次')
             bindings['calls'].append('sync.status')
             return {'accounts': [
                 {'warehouse': warehouse, 'enabled': True, 'mappingVerified': True,
@@ -168,11 +170,13 @@ def start_smoke(app,win,args):
             bindings = {'calls': [], 'missing_store': 'B'}
             m.platform = lambda c: SyntheticPlatforms(m.repo, catalogs, manifest, c, bindings)
             win.job_dirty=True  # Unsaved work must postpone default publication.
-            before=win.snapshot();phase='actual_ui';m.open();dialog=m.dialog;wait(lambda:not dialog.worker);dialog.edit();editor=dialog.editor
+            before=win.snapshot();phase='actual_ui';m.open_history();dialog=m.dialog;wait(lambda:not dialog.worker);dialog.edit();editor=dialog.editor
             editor.name.setText('合成早班');editor.enable.click();wait(lambda:not editor.worker)
             require(not m.repo.schedules() and '测试B（B）' in editor.note.text(),'缺少门店映射时在安排里指明该店')
             bindings.pop('missing_store');bindings['calls'].clear()
-            editor.enable.click();wait(lambda:dialog.editor is None);dialog.refresh();wait(lambda:not dialog.worker)
+            editor.enable.click();wait(lambda:dialog.editor is None or not editor.worker)
+            if dialog.editor is not None:raise AssertionError('安排未启用：'+editor.note.text())
+            dialog.refresh();wait(lambda:not dialog.worker)
             saved, = m.repo.schedules()
             require(saved['enabled'] and saved.get('reuse_verified_bindings') is True,'点保存并启用即可采用已有核验设置')
             require(bindings['calls']==['configuration','sync.status'],'仅读取两个组件的已保存绑定')
@@ -219,7 +223,7 @@ def start_smoke(app,win,args):
             win.work_repository.save_job(r['day'],payload);saved=win.work_repository.get_job(r['day']);require(saved['day']==r['day'],'通过原存储保存并回读每日草稿')
             phase='actual_ui'
             m.repo.request_pause(r['id'],True)
-            m.open();dialog=m.dialog;dialog.tabs.setCurrentIndex(1)
+            m.open_history();dialog=m.dialog;dialog.tabs.setCurrentIndex(1)
             wait(lambda:not dialog.worker and any(item['id']==r['id'] for item in dialog.records))
             dialog.runs.selectRow(next(i for i,item in enumerate(dialog.records) if item['id']==r['id']))
             dialog.select()

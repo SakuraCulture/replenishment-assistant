@@ -357,7 +357,8 @@ class Repository:
         # Export recovery can persist these exact planned identities before the
         # transaction starts. Their existence is still checked against the DB;
         # preparing an identity never constitutes successful signing.
-        if prepared_heads is not None:prepared_heads(heads)
+        if prepared_heads is not None:
+            prepared_heads([dict(h, work_revision=work_revision) for h in heads])
         if changed_job or prepared:chunks.backup_before_write(self.work.path,progress,cancel=cancel)
         checkpoint(cancel)
         with closing(self.work.writer(timeout=.1)) as db,db:

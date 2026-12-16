@@ -2,7 +2,7 @@
 from pathlib import Path
 from PySide6.QtCore import Qt,QUrl,QTimer,QObject,QEvent
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QLineEdit,QMessageBox,
+from PySide6.QtWidgets import (QWidget,QDialog,QVBoxLayout,QHBoxLayout,QLineEdit,QMessageBox,
     QDialogButtonBox,QLayout,QHeaderView,QPlainTextEdit,QCheckBox)
 from business_ui import grid
 from ui_controls import label,button
@@ -47,7 +47,10 @@ def details(parent,title,headers,rows,note=''):
     dialog=QDialog(parent);dialog.setWindowTitle(title);layout=QVBoxLayout(dialog)
     if note:layout.addWidget(label(note,'muted'))
     search=QLineEdit();search.setPlaceholderText('搜索全部已载入内容');search.setClearButtonEnabled(True);layout.addWidget(search)
-    table,model=grid(dialog,headers,rows);layout.addWidget(table,1)
+    from joined_filter_ui import business_grid
+    table,model=grid(dialog,headers,rows)
+    dialog.joined=business_grid('records.readonly',dialog,layout,table,'仅筛选已载入内容')
+    layout.addWidget(table,1)
     body=QPlainTextEdit();body.setReadOnly(True);body.setPlaceholderText('选择一行查看全部字段，可选择和复制完整文本');body.setMaximumHeight(220);layout.addWidget(body)
     def selection(*_):
         from table_readability import row_values
@@ -104,10 +107,19 @@ def review_table(box,headers,rows,*,total=None):
     caption.setParent(box);search.textChanged.connect(model.filter)
     detail=button('查看当前行完整内容（Ctrl+Shift+D）',lambda:__import__('table_readability').full_row(table))
     box.business_table=table;box.business_model=model;box.business_search=search
+    from joined_filter_ui import business_grid
+    bar_area=QWidget(box)
+    form=QVBoxLayout(bar_area)
+    form.setContentsMargins(0,0,0,0)
+    # The filter model keeps the layout's owner alive. Use the child pane
+    # here so closing the dialog releases it even when a layout callback
+    # or an external observer still holds a reference to the filter.
+    box.joined_review=business_grid('records.review',bar_area,form,table,'仅筛选已载入内容 · 原确认范围不变')
     if isinstance(box,ReviewDialog):
-        box.body.addWidget(caption);box.body.addWidget(search);box.body.addWidget(table,1);box.body.addWidget(detail)
+        box.body.addWidget(caption);box.body.addWidget(search);box.body.addWidget(bar_area)
+        box.body.addWidget(table,1);box.body.addWidget(detail)
     else:
-        box.business_layout=ReviewLayout(box,(caption,search,table,detail))
+        box.business_layout=ReviewLayout(box,(caption,search,bar_area,table,detail))
         from table_readability import fit_window
         fit_window(box,1100,720)
     return table,model

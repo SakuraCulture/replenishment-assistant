@@ -2,7 +2,7 @@
 from collections import Counter
 from functools import partial
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QSignalBlocker, QTimer, Qt
 from PySide6.QtWidgets import QDialog, QPlainTextEdit
 
 import export_locations
@@ -20,8 +20,18 @@ PRODUCT_FIELDS_FOR_SIGNING = {'AU', 'BD', 'G', 'V', '_category', '_budget_gap'}
 
 
 class SigningReview(MerchantSelection):
-    def __init__(self, host, session, stores):
+    def __init__(self, host, session, stores, *, warehouse_scope=None, destination=None):
         super().__init__(host, initial_stores=stores or None)
+        if warehouse_scope is not None:
+            with QSignalBlocker(self.table):
+                for store, warehouse, check, enabled in self.items:
+                    selected = enabled and warehouse in warehouse_scope.get(store, ())
+                    check.setCheckState(Qt.CheckState.Checked if selected else Qt.CheckState.Unchecked)
+            self.destination.setText(destination)
+            self.update_count()
+            missing = sum(map(len, warehouse_scope.values())) - sum(map(len, self.warehouses().values()))
+            if missing:
+                self.note.setText(self.note.text()+f' · 原选范围有 {missing} 张仓单当前不可签发')
         self.host = host
         self.execute_request = partial(request, self, session)
         self.preview = None
@@ -53,7 +63,7 @@ class SigningReview(MerchantSelection):
         ll.insertWidget(ll.count()-1, self.differences, 3)
         footer = ll.itemAt(ll.count()-1).widget()
         self.refresh_btn = button('更新差异', self.prepare)
-        self.edit_pending = button('打开待核对清单', self.open_pending)
+        self.edit_pending = button('核对调整并继续', self.open_pending, True)
         self.save_diff = button('导出完整差异', self.export_difference)
         footer.addButton(self.refresh_btn, footer.ButtonRole.ActionRole)
         footer.addButton(self.edit_pending, footer.ButtonRole.ActionRole)
@@ -92,7 +102,7 @@ class SigningReview(MerchantSelection):
         codes = list(self.selection)
         self.pending = pending_stores(self.host, codes)
         if self.pending:
-            self.summary.setText(f'{len(self.pending)} 家最终调整待应用。可打开清单，或调整本轮范围。')
+            self.summary.setText(f'{len(self.pending)} 家调整待核对。应用最终数量后可继续原范围签发。')
             self.breakdown.setPlainText('、'.join(self.host.states[s]['name'] for s in self.pending))
             self.update_buttons()
             return
@@ -179,21 +189,31 @@ class SigningReview(MerchantSelection):
             QDialog.accept(self)
 
 
-def open_review(host, stores):
+def open_review(host, stores, *, warehouse_scope=None, destination=None):
     from application_window import signing_available, signing_feedback
     if not signing_available(host, '签发导出', new_signature=False):
         return
+    board=getattr(getattr(host,'home_console',None),'decisions',None)
+    popup=getattr(board,'notice',None)
+    if popup and popup.key and popup.key[0] in ('restock-review','restock-sign'):
+        key=popup.key[1]
+        if key[0]==host.job_day and all(code in stores for code,_ in key[1]):
+            popup.dismiss()
     pending = ()
     try:
         with Session(host.work_repository.path) as session:
-            dialog = SigningReview(host, session, stores)
+            dialog = SigningReview(host, session, stores, warehouse_scope=warehouse_scope, destination=destination)
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 receipt = request(host, session, 'delivery_execute', dialog.output_folder)
                 host.execution_warehouses = {**host.execution_warehouses, **dialog.selection}
                 host.delivery_done(receipt, inline=True)
             else:
-                pending = dialog.pending if dialog.property('applyAdjustments') else ()
-                signing_feedback(host, '已退出签发核对。')
+                if dialog.property('applyAdjustments'):
+                    pending = tuple(dialog.pending)
+                    warehouse_scope = dialog.selection
+                    destination = dialog.destination.text()
+                else:
+                    signing_feedback(host, '已退出签发核对。')
             dialog.deleteLater()
     except Cancelled:
         signing_feedback(host, '已停止签发核对。')
@@ -207,4 +227,14 @@ def open_review(host, stores):
             from readable_ui import failure
             failure(host, '签发导出未完成', exc)
     if pending:
-        host.open_final_list(codes=pending)
+        from daily_product_decision import open_scope
+        day = host.job_day
+
+        def resume():
+            if host.closing or host.job_day != day:
+                return
+            open_review(host, tuple(warehouse_scope), warehouse_scope=warehouse_scope, destination=destination)
+
+        has_edits = any((host.preissue_drafts.get(s) or {}).get('edits') for s in pending)
+        open_scope(host, pending, group='edited' if has_edits else 'review_scope',
+                   caption='签发前待核对门店', after_apply=resume)

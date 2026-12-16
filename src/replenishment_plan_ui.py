@@ -25,7 +25,9 @@ class Editor(QDialog):
         for s,n in names.items():
             from PySide6.QtWidgets import QListWidgetItem
             item=QListWidgetItem(n+' · '+s);item.setData(Qt.ItemDataRole.UserRole,{'code':s,'name':n});item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable);item.setCheckState(Qt.CheckState.Checked if s in selected else Qt.CheckState.Unchecked);self.stores.addItem(item)
-        search.textChanged.connect(lambda text:[self.stores.item(i).setHidden(text.lower() not in self.stores.item(i).text().lower()) for i in range(self.stores.count())])
+        from joined_filter_ui import list_filter
+        self.joined=list_filter('plan.shops',self,v,self.stores,search,all_words=False,
+            record=lambda item:tuple(item.data(Qt.ItemDataRole.UserRole)[k] for k in ('name','code')))
         row=QHBoxLayout();self.sources=QComboBox();self.sources.addItem('选择已保存或本次参数',None)
         for s in host.selected_codes():self.sources.addItem('本次：'+host.loaded['stores'][s],host.config_for(s))
         for p in host.work_repository.presets():
@@ -66,17 +68,26 @@ class Library(QDialog):
         super().__init__(host);self.host=host;self.select=select;self.repo=plans.Repository(host.work_repository.path);self.setWindowTitle('选择补货计划' if select else '维护补货计划');self.resize(950,600)
         v=QVBoxLayout(self);v.addWidget(label('补货预案保存门店名单及各店的参数选择。采用后冻结本次配置，不自动取数、计算或签发。','section'))
         self.table=QTableWidget(0,4);self.table.setHorizontalHeaderLabels(['计划','门店数','更新时间','周期摘要']);self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows);self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection);self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers);self.table.setColumnWidth(0,210);self.table.setColumnWidth(2,180);self.table.horizontalHeader().setStretchLastSection(True);v.addWidget(self.table,1)
+        from joined_filter_ui import bind_cells,table_titles
+        self.joined=bind_cells('plan.library',self,v,self.table,table_titles(self.table),self.refresh,
+            index=v.indexOf(self.table),scope='只查计划 · 导出为全库预案',compact=True)
         row=QHBoxLayout();row.addWidget(button('新建补货计划',lambda:self.edit(new=True)));row.addWidget(button('编辑选中计划',self.edit));row.addWidget(button('复制选中计划',lambda:self.edit(copying=True)));row.addWidget(button('删除选中计划',self.remove));v.addLayout(row)
         row=QHBoxLayout();row.addWidget(button('批量导入补货计划',self.import_table));row.addWidget(button('导出补货计划表',self.export_table));row.addWidget(button('将旧预案改为逐店选择参数',self.convert));v.addLayout(row)
         row=QHBoxLayout();row.addWidget(button('关闭',self.reject))
         if select:row.addWidget(button('采用到本次作业',self.adopt,True))
         v.addLayout(row);self.refresh()
     def refresh(self):
-        self.values=self.repo.list();self.table.setRowCount(len(self.values))
+        previous=self.current() if hasattr(self,'values') else None
+        self.values=self.joined.match_cells(self.repo.list(),lambda p:(p['name'],len(p['stores']),p['updated'],
+                '逐店选择参数预案' if p.get('parameter_mode')=='per_store_presets' else '旧预案 · 保持原勾选参数'))
+        self.table.setRowCount(len(self.values))
         for i,p in enumerate(self.values):
             for j,x in enumerate([p['name'],len(p['stores']),p['updated'],'；'.join(w+f' {v[0]:g}+{v[1]:g}天' for w,v in p['config']['warehouses'].items())]):self.table.setItem(i,j,QTableWidgetItem(str(x)))
             self.table.item(i,3).setText('逐店选择参数预案' if p.get('parameter_mode')=='per_store_presets' else '旧预案 · 保持原勾选参数')
-        if self.values:self.table.selectRow(0)
+        if previous and self.joined.plan:
+            self.table.setCurrentCell(-1,-1)
+            if previous in self.values:self.table.selectRow(self.values.index(previous))
+        elif self.values:self.table.selectRow(0)
     def current(self):
         r=self.table.currentRow();return self.values[r] if 0<=r<len(self.values) else None
     def import_table(self):

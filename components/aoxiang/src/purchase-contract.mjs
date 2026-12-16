@@ -12,7 +12,7 @@ export const PURCHASE_LABELS={D16:'采购主单',D17:'采购商品明细'};
 
 export function canRecoverVerificationMain(source){
   return source?.sourceId==='D16'&&!!source.intentId&&
-    ['INTENT_RECORDED','SUBMITTING','SUBMISSION_UNKNOWN'].includes(source.stage)&&
+    source.stage==='INTENT_RECORDED'&& // SUBMITTING is persisted before the click, so only this is provably unsent.
     !source.taskId&&!source.receipt&&!source.additionalTaskIds?.length&&!source.asset&&!source.downloaded;
 }
 

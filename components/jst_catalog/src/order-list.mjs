@@ -71,7 +71,7 @@ async function checkBox(control, label, beforeDispatch, visibleLabel) {
   }
 }
 
-export async function queryOrder(page, frame, spec, status, signal) {
+export async function queryOrder(page, frame, spec, status, signal, {readOnly=false}={}) {
   check(signal);
   const filters = frame.frameLocator('#s_filter_frame');
   const online = filters.locator('input#so_id');
@@ -94,51 +94,77 @@ export async function queryOrder(page, frame, spec, status, signal) {
   const received = await readReply(await pending.catch(()=>fail('未收到本次原线上单号的查询响应')));
   const total = received.length;
   if (total > 1) fail('线上单号对应多条订单，待核对');
-  await frame.waitForFunction(({online,total,pagerCountPattern})=>{
-    const text = e => (e?.innerText||'').split('\n')[0].trim();
-    const rows = [...document.querySelectorAll('._jt_row')];
-    const bar = document.querySelector('#_jt_pagebar')?.innerText || '';
-    const count = bar.match(new RegExp(pagerCountPattern));
-    return !!count && Number(count[1]??count[2])===total && rows.length===total
-      && (!total || text(rows[0].querySelector('._jt_cell_so_id'))===online);
-  }, {online:spec.online,total,pagerCountPattern}, {timeout:10000,polling:100}).catch(()=>fail('原订单列表未刷新到唯一精确结果'));
-  check(signal);
-  if (!total) return null;
-  const row = frame.locator('._jt_row');
-  const identity = await row.evaluate(r=>{
-    const text = e => (e?.innerText||'').split('\n')[0].trim();
-    return {
-      internal:text(r.querySelector('._jt_cell_o_id .o_id')),
-      online:text(r.querySelector('._jt_cell_so_id')),
-      shop:(r.querySelector('._jt_cell_shop_buyer_id .shopname')?.textContent||'').trim(),
-      buyer:text(r.querySelector('._jt_cell_shop_buyer_id > span')),
-      amount:text(r.querySelector('._jt_cell_pay_amount')),
-    };
-  });
-  if (!digits.test(identity.internal)) fail('查回的订单缺少可核验的内部单号');
-  if (spec.internal && spec.internal !== identity.internal) fail('查回的内部单号与原单不同');
-  if (identity.online !== spec.online) fail('查回的线上订单号与原单不同');
   const value=received[0];
   const native=value?.o_id&&value?.so_id?{
     internal:String(value.o_id),online:value.so_id,shop:value.shop_name,shop_id:String(value.shop_id),
     coid:String(value.co_id),buyer:value.shop_buyer_id,status:value.status,count:value.item_actual_count,quantity:value.item_actual_qty}:null;
+  // With a narrow window the grid can retain old viewport slots and render
+  // only the pinned columns. A read can use one bound response plus an exact
+  // visible internal ID. This never proves absence or authorizes a UI write.
+  const pinned = readOnly && native && digits.test(native.internal) && native.online===spec.online
+    && native.shop===spec.shop && (spec.originalRead||digits.test(native.coid) && native.coid===spec.binding?.coid)
+    && digits.test(native.shop_id) && native.shop_id===spec.binding?.shop_id
+    && (!spec.internal || spec.internal===native.internal) ? native.internal : null;
+  const rendered = await frame.waitForFunction(({online,total,pagerCountPattern,pinned})=>{
+    const text = e => (e?.innerText||'').split('\n')[0].trim();
+    const rows = [...document.querySelectorAll('._jt_row')];
+    const bar = document.querySelector('#_jt_pagebar')?.innerText || '';
+    const count = bar.match(new RegExp(pagerCountPattern));
+    if (!count || Number(count[1]??count[2])!==total) return false;
+    if (!total) return !rows.length && {empty:true};
+    const r = rows[0];
+    if (!r) return false;
+    const so = r.querySelector('._jt_cell_so_id');
+    const internal = text(r.querySelector('._jt_cell_o_id .o_id'));
+    const fixed = pinned && !so && internal===pinned && r.getClientRects().length>0
+      && !document.querySelector('._jt_cell_so_id')
+      && rows.filter(e=>text(e.querySelector('._jt_cell_o_id .o_id'))===pinned).length===1;
+    if (!fixed && (rows.length!==1 || text(so)!==online)) return false;
+    return {
+      internal,online:fixed?online:text(so),pinned:!!fixed,
+      shop:(r.querySelector('._jt_cell_shop_buyer_id .shopname')?.textContent||'').trim(),
+      buyer:text(r.querySelector('._jt_cell_shop_buyer_id > span')),
+      amount:text(r.querySelector('._jt_cell_pay_amount')),
+      // Only the uniquely matched, visible order row can supply this hint.
+      // Never infer it from status=question, another row, or a page banner.
+      waitingMerge:r.getClientRects().length>0 && [...r.querySelectorAll('._jt_cell_status')].some(cell=>
+        cell.getClientRects().length>0 && /^(?:异常\s*)?等待订单合并$/.test((cell.innerText||'').trim())),
+    };
+  }, {online:spec.online,total,pagerCountPattern,pinned}, {timeout:10000,polling:100})
+    .catch(()=>fail('原订单列表未刷新到唯一精确结果'));
+  let identity;
+  try { identity=await rendered.jsonValue(); } finally { await rendered.dispose(); }
+  check(signal);
+  if (!total) return null;
+  if (!digits.test(identity.internal)) fail('查回的订单缺少可核验的内部单号');
+  if (spec.internal && spec.internal !== identity.internal) fail('查回的内部单号与原单不同');
+  if (identity.online !== spec.online) fail('查回的线上订单号与原单不同');
+  if (identity.pinned) {
+    if (!pinned || identity.internal!==pinned) fail('订单固定列与本次唯一回执不一致');
+    return {...identity,shop:native.shop,buyer:native.buyer,native};
+  }
+  const row = frame.locator('._jt_row');
   // The listing can abbreviate the display label. The matching native row
   // may supply the full name only with the same frozen company and shop IDs.
   const bound=native&&native.internal===identity.internal&&native.online===spec.online&&native.shop===spec.shop
-    &&native.coid===spec.binding?.coid&&native.shop_id===spec.binding?.shop_id;
+    &&(spec.originalRead||native.coid===spec.binding?.coid)&&native.shop_id===spec.binding?.shop_id;
   if (identity.shop!==spec.shop&&!bound) fail('查回的店铺名称与原单不同');
   return {row,...identity,shop:bound?native.shop:identity.shop,native};
 }
 
+// Only the immediately following detail read on this very frame can reuse
+// the list observation. The detail reply still proves the IDs and full rows.
+const justBound = new WeakMap();
 async function locateNativeOrder(page,frame,spec,signal){
-  const found=await queryOrder(page,frame,spec,null,signal);
+  justBound.delete(frame);
+  const found=await queryOrder(page,frame,spec,null,signal,{readOnly:true});
   if(!found)return null;
   const identity=found.native;
   if(!identity||identity.internal!==found.internal||identity.online!==spec.online||identity.shop!==spec.shop
-      ||identity.coid!==spec.binding?.coid||identity.shop_id!==spec.binding?.shop_id)
+      ||!spec.originalRead&&identity.coid!==spec.binding?.coid||identity.shop_id!==spec.binding?.shop_id)
     fail('查询的企业、店铺或原单与已保存的关联不同');
   const status=nativeStatus(identity.status);
-  if(!Object.values(statuses).some(([,label])=>label===status)) fail('原单当前状态尚不能核实');
+  if(!spec.originalRead&&!Object.values(statuses).some(([,label])=>label===status)) fail('原单当前状态尚不能核实');
   return {...found,found:true,native_status:status};
 }
 
@@ -146,8 +172,13 @@ export async function readImportResult(page,frame,spec,signal,{includePayment=fa
   const found=await locateNativeOrder(page,frame,spec,signal);
   if(!found)return {found:false,shop_id:spec.binding.shop_id,online:spec.online,exact_absence:true};
   const {internal,online,shop,native,native_status}=found;
-  const [status]=Object.values(statuses).find(([,label])=>label===native_status);
+  const [status]=Object.values(statuses).find(([,label])=>label===native_status)??['review'];
   const result={found:true,internal,online,shop,shop_id:native.shop_id,status,native_status};
+  if (native_status==='异常' && found.waitingMerge) result.exception_kind='waiting_merge';
+  if(spec.originalRead){
+    if(canReadPayment(native_status))justBound.set(frame,{found,page,warehouse:spec.warehouse,until:Date.now()+3000});
+    return {...result,match_count:1};
+  }
   const buyer=checkBuyer(native.buyer,spec.contact?.buyer);
   const identity={...result,...buyerEvidence(buyer)};
   const needsBuyerDetails=buyer!=='verified'&&buyer!=='mismatch';
@@ -176,12 +207,17 @@ export async function readImportResult(page,frame,spec,signal,{includePayment=fa
 }
 
 export async function readNativeOrder(page,frame,spec,{payment=false}={},signal){
-  const observed=await locateNativeOrder(page,frame,spec,signal);
+  const prior=justBound.get(frame);
+  justBound.delete(frame);
+  const same=payment&&spec.originalRead&&prior&&prior.page===page&&prior.until>Date.now()
+    &&prior.warehouse===spec.warehouse&&prior.found.online===spec.online&&prior.found.internal===spec.internal
+    &&prior.found.native.shop===spec.shop&&prior.found.native.shop_id===spec.binding?.shop_id;
+  const observed=same?prior.found:await locateNativeOrder(page,frame,spec,signal);
   if(!observed)return {found:false};
   const {native:identity,native_status:status}=observed;
   const listBuyer=checkBuyer(identity.buyer,spec.contact?.buyer);
   const result=payment?{...observed,...buyerEvidence(listBuyer)}:observed;
-  if ((payment&&listBuyer==='mismatch')||!(payment?canReadPayment(status):status==='已发货')) return result;
+  if ((payment&&!spec.originalRead&&listBuyer==='mismatch')||!(payment?canReadPayment(status):status==='已发货')) return result;
   try {
     const count=Number(identity.count);
     const facts=await fullOrder(frame,spec,{coid:identity.coid,shop_id:identity.shop_id,count,payment},signal);
@@ -201,12 +237,12 @@ export async function readNativeOrder(page,frame,spec,{payment=false}={},signal)
 
 export async function readOrder(page, frame, spec, {pendingOnly=false,nativeOnly=false}={}, signal) {
   if(nativeOnly) return readNativeOrder(page,frame,spec,{},signal);
-  if (!pendingOnly && !await queryOrder(page,frame,spec,null,signal)) return {found:false};
+  if (!pendingOnly && !await queryOrder(page,frame,spec,null,signal,{readOnly:true})) return {found:false};
   const keys = Object.keys(statuses);
   const auditFollowUp = ['AUDIT_UNKNOWN','AUDITED','REVIEW'].includes(spec.phase);
   const candidates = auditFollowUp ? ['waitfconfirm', ...keys.filter(key => key !== 'waitfconfirm')] : keys;
   for (const key of pendingOnly ? ['waitconfirm'] : candidates) {
-    let order = await queryOrder(page,frame,spec,key,signal);
+    let order = await queryOrder(page,frame,spec,key,signal,{readOnly:!pendingOnly});
     if (!order) continue;
     const details = frame.locator('.full_item_table').filter({visible:true});
     let lines;

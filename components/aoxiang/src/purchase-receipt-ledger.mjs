@@ -3,6 +3,7 @@ import path from 'node:path';
 import {DatabaseSync,backup} from 'node:sqlite';
 import {canonical,fail,now,uid} from './common.mjs';
 import {receiptSummary} from './purchase-receipts.mjs';
+import {priorReceiving,receivingEvidence} from './purchase-receiving-history.mjs';
 import {retired} from './order-retirement.mjs';
 
 export class PurchaseReceipts{
@@ -27,7 +28,8 @@ export class PurchaseReceipts{
     return this.state.write(()=>{
       const old=this.get(created.id),scope={orderId:created.binding.orderId,identity:created.intent.identity,store:created.intent.basis.store,supplier:created.intent.supplierCode,createdDay};
       if(old){if(canonical(old.scope)!==canonical(scope))fail('RECEIPT_BINDING_CHANGED','原收货监控关联不可替换');return old;}
-      return this.save({id:created.id,scope,basis:created.intent.basis,sequence:0,state:'IDLE',terminal:false,terminalEvidence:[],finalSync:'NOT_DUE',activeRunId:null,summary:null,manifest:null,error:null,createdAt:now()},'REGISTERED');
+      return this.save({id:created.id,scope,basis:created.intent.basis,sequence:0,state:'IDLE',terminal:false,terminalEvidence:[],finalSync:'NOT_DUE',activeRunId:null,summary:null,manifest:null,error:null,
+        receiptTrailVersion:1,receivingEvidence:receivingEvidence(created.binding),createdAt:now()},'REGISTERED');
     });
   }
   save(r,kind){
@@ -50,14 +52,23 @@ export class PurchaseReceipts{
     if(o.purchaseId!==id||o.runId!==r.activeRunId||o.orderId!==r.scope.orderId)fail('RECEIPT_RUN_CONFLICT','收货结果不属于当前下载任务');
     if(r.terminal&&!o.terminal)fail('RECEIPT_TERMINAL_CONFLICT','此前已见完成状态，本次状态回退，保留停止监控并待核');
     if(r.terminalKind==='VOIDED'&&o.terminalKind!=='VOIDED')fail('RECEIPT_TERMINAL_CONFLICT','此前已核实作废，现有状态回退；保留原作废证据并待核');
+    const earlier=priorReceiving(this.db,r);
+    const trail={receiptTrailVersion:1,receivingEvidence:earlier??receivingEvidence(o,manifest)};
     if(o.terminalKind==='VOIDED'){
       const priorReceipt=r.finalSync==='SYNCED'||!!r.hostReceipt||r.summary?.status==='已完成'||r.terminal&&r.terminalKind!=='VOIDED';
       const summary=receiptSummary(o);
       if(priorReceipt){summary.disposition='VOIDED_REVIEW';summary.issues=[...summary.issues,{code:'RECEIPT_VOID_AFTER_COMPLETION',message:'原已完成或已保存实收，现观察到作废；原实收保留，需人工处理'}];summary.issueCount++;}
-      return {...r,state:summary.disposition==='VOIDED'?'VOIDED':'VOIDED_REVIEW',terminal:true,terminalKind:'VOIDED',
+      if(earlier||r.hostConflict||r.summary?.disposition==='VOIDED_REVIEW'){
+        summary.disposition='VOIDED_REVIEW';
+        summary.issues.push({code:'RECEIPT_VOID_PRIOR_EVIDENCE',message:earlier?.unresolved?
+          '原采购的历史入库资料不完整，请核实原单，暂不能重建':
+          '原采购曾有入库或作废冲突记录，请核实原单的收货和退货，暂不能重建'});
+        summary.issueCount++;
+      }
+      return {...r,...trail,state:summary.disposition==='VOIDED'?'VOIDED':'VOIDED_REVIEW',terminal:true,terminalKind:'VOIDED',
         finalSync:'NOT_DUE',summary,manifest,activeRunId:null,error:null};
     }
-    return {...r,state:o.eligible?'READY':o.terminal||o.issues.some(i=>i.code!=='RECEIPT_NUMBER_UNKNOWN')?'NEEDS_REVIEW':'IDLE',
+    return {...r,...trail,state:o.eligible?'READY':o.terminal||o.issues.some(i=>i.code!=='RECEIPT_NUMBER_UNKNOWN')?'NEEDS_REVIEW':'IDLE',
       terminal:r.terminal||o.terminal,finalSync:o.terminal?(o.eligible?'READY':'NEEDS_REVIEW'):r.finalSync,
       summary:receiptSummary(o),manifest,activeRunId:null,error:null};
   },'SNAPSHOT_SAVED');}

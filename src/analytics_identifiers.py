@@ -65,7 +65,7 @@ def source_basis(path, id, basis):
     return {**basis,'oid':h['oid'],'revision':h['revision'],'signedDigest':h['digest']}
 
 
-def external(path, heads, cancel=None, *, tracking=False, quantity=False):
+def external(path, heads, cancel=None, *, tracking=False, quantity=False, details=None, progress=None, sku_rows=False):
     file=Path(path).parent/'aoxiang/component-state/state.sqlite'
     result={h['number']:[] for h in heads}
     if not file.is_file() or not heads:return result
@@ -74,8 +74,7 @@ def external(path, heads, cancel=None, *, tracking=False, quantity=False):
         db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
         tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if 'purchase_creates' not in tables:return result
-        # SQLite projects only small identity/binding metadata; product payloads
-        # and native Excel files are never decoded or retained for this view.
+        # Only detail projections need verified native items. Never open Excel or a platform session.
         receipt_columns="json_extract(r.payload,'$.state'),json_extract(r.payload,'$.summary.status'),json_extract(r.payload,'$.summary.observedAt')" if 'purchase_receipts' in tables else 'NULL,NULL,NULL'
         join=' LEFT JOIN purchase_receipts r ON r.id=c.id' if 'purchase_receipts' in tables else ''
         accepted=(" OR COALESCE(json_extract(c.payload,'$.receipt.taskId'),"
@@ -99,12 +98,27 @@ def external(path, heads, cancel=None, *, tracking=False, quantity=False):
             if not number or binding.get('orderId')!=number:raise ValueError('已保存翱象采购单号与关联凭证不符：'+id)
             status=binding.get('status') or '平台状态未提供'
             status=receipt_status or ('已作废' if receipt_state=='VOIDED' else status)
+            if tracking and state=='BOUND' and receipt_state=='VOIDED':
+                from aoxiang_rebuild_guard import receiving_hold, _arrival
+                original=db.execute('SELECT payload FROM purchase_receipts WHERE id=?',(id,)).fetchone()
+                if _arrival(binding) or receiving_hold(db,file,tables,id,json.loads(original[0])):
+                    receipt_state='VOIDED_REVIEW'
             result[head['number']].append({'number':str(number),'purchase_id':id,'state':state,'status':status,
                 'payment_version':basis.get('paymentVersion'),'payment_digest':basis.get('paymentDigest'),
                 'proof':digest(binding)})
+            if details is not None and state == 'BOUND':
+                from purchase_facts import native
+                intent=db.execute("SELECT json_extract(payload,'$.intent') FROM purchase_creates WHERE id=?", (id,)).fetchone()
+                details[id]=native(json.loads(intent[0]),binding)
+            if progress is not None and state == 'BOUND':
+                from receipt_projection import ledger_record
+                progress[id]=ledger_record(db,tables,file.parent,head,id,binding,details=sku_rows)
             if tracking:result[head['number']][-1].update(observed_at=observed_at,receipt_state=receipt_state)
             if quantity and state == 'BOUND' and status != '已作废':
                 result[head['number']][-1].update(quantity=confirmed, amount=amount)
+    if progress:
+        from receipt_projection import observe_failures
+        observe_failures(path,progress)
     return result
 
 
@@ -115,8 +129,8 @@ def token(path,db,heads,cancel=None,*,links=None):
     return digest([locals,external(path,heads,cancel) if links is None else links])
 
 
-def attach(path,db,heads,entries,cancel=None):
-    links=external(path,heads,cancel)
+def attach(path,db,heads,entries,cancel=None,*,details=None):
+    links=external(path,heads,cancel,details=details)
     for entry in entries:
         checkpoint(cancel); refs=entry['references']
         for purchase in links[entry['order']]:

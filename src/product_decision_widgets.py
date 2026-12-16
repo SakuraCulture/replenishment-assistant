@@ -91,9 +91,22 @@ class Groups(QScrollArea):
                 line.addWidget(count)
                 rows.addWidget(choice)
                 self.items[key], self.count_labels[key], self.headings[key] = choice, count, heading
-                choice.clicked.connect(lambda _, value=key: self.select(value))
+                choice.clicked.connect(lambda _, value=key: self.on_click(value))
             heading.toggled.connect(self.remember_expansion)
         outer.addStretch()
+        self.update_visibility()
+
+    def on_click(self, key):
+        handler = getattr(self, 'combine', None)
+        if handler is not None:
+            handler(key)
+        else:
+            self.select(key)
+
+    def mark_combined(self, active):
+        # Keep old programmatic navigation separate from the direct multi-choice gestures.
+        for k,item in self.items.items():
+            item.setChecked(k in active or (not active and k == self.current_key))
         self.update_visibility()
 
     def remember_expansion(self, _):
@@ -129,7 +142,7 @@ class Groups(QScrollArea):
 
     def update_visibility(self):
         for key, item in self.items.items():
-            item.setVisible(bool(self.show_all or self.values.get(key) or key in self.pinned or key == self.current_key))
+            item.setVisible(bool(self.show_all or self.values.get(key) or key in self.pinned or key == self.current_key or item.isChecked()))
         for heading, content, keys in self.sections.values():
             available = any(not self.items[key].isHidden() for key in keys)
             heading.setVisible(available)

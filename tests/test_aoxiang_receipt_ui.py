@@ -78,6 +78,35 @@ class ReceiptUiTests(unittest.TestCase):
         self.d.client.receipt.update(state='READY', sequence=5, active=False, terminal=True, manifest=manifest, summary={'status': '已完成', 'observedAt': '2026-11-02T04:00:00Z'})
         return o
 
+    def test_removed_target_never_selects_first_other_purchase(self):
+        self.d.focus='missing-purchase-id'
+        self.d.client.calls.clear()
+        self.d.reload_btn.click()
+        self.wait(lambda: self.d.worker is None)
+        self.assertEqual(self.d.orders.currentIndex(), -1)
+        self.assertIsNone(self.d.current)
+        self.assertIn('未找到指定',self.d.summary.text())
+        self.assertFalse(self.d.sync_btn.isEnabled() or self.d.save_btn.isEnabled())
+        self.assertNotIn('receipt.status', [k for k,_ in self.d.client.calls])
+        self.d.orders.setCurrentIndex(0)
+        self.wait(lambda: self.d.current and not self.d.worker)
+        self.assertEqual(self.d.focus,'p1')
+        self.d.queue_changed(['p2'])
+        self.assertIsNone(self.d.worker)
+
+    def test_reload_requires_the_same_task_and_po_before_autoselect(self):
+        d=self.d
+        for binding in (dict(purchase_id='p1',orderId='PO-CHANGED'),None):
+            d.head=dict(d.head,platform_tracking={'receipt_binding':binding})
+            d.focus='p1' if binding else None
+            d.client.calls.clear()
+            d.reload_btn.click()
+            self.wait(lambda: d.worker is None)
+            self.assertEqual(d.orders.currentIndex(),-1)
+            self.assertIsNone(d.current)
+            self.assertFalse(d.sync_btn.isEnabled() or d.save_btn.isEnabled())
+            self.assertNotIn('receipt.status',[k for k,_ in d.client.calls])
+
     def test_open_reads_locally_only_and_stop_preserves_original_task(self):
         d = self.d
         self.assertFalse(any(a in ('receipt.start', 'purchase.start', 'template.start') for a, _ in d.client.calls))

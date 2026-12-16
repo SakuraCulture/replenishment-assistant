@@ -102,6 +102,52 @@ class Recovery(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db:self.assertIsNone(lc.current(db,other,'return'))
         recovery.recover(self.path,task['id'])
         with closing(sqlite3.connect(self.path)) as db:self.assertIsNone(lc.current(db,other,'return'))
+    def test_read_only_recovery_never_turns_into_new_save(self):
+        task = self.interrupted(self.f.plan())
+        reviewed = recovery.inspect(self.path, task['id'])
+        reviewed['action'] = 'completed'
+        with self.assertRaises(wr.Conflict):
+            recovery.recover(self.path, task['id'], reviewed=reviewed)
+        self.assertIsNone(self.doc())
+
+    def test_reviewed_recovery_pins_exact_rows_and_original_preview(self):
+        task = self.interrupted(self.f.plan())
+        reviewed = recovery.inspect(self.path, task['id'])
+        for key, new in [('id', '1'*32), ('preview_sha256','0'*64), ('entries',[])]:
+            changed = copy.deepcopy(reviewed)
+            changed['checkpoint'][key] = new
+            with self.subTest(key=key), self.assertRaises(wr.Conflict):
+                recovery.recover(self.path, task['id'], reviewed=changed)
+            self.assertIsNone(self.doc())
+        receipt = recovery.recover(self.path, task['id'], reviewed=reviewed)
+        self.assertEqual(self.doc()['version'], 1)
+        again = recovery.recover(self.path, task['id'], reviewed=reviewed)
+        self.assertEqual(receipt['receipt'], again['receipt'])
+        self.assertEqual(self.doc()['version'], 1)
+
+    def test_recovery_refuses_a_mismatched_checkpoint_before_saving(self):
+        task = self.interrupted(self.f.plan())
+        file = recovery.directory(self.path)/(task['id']+'.json')
+        draft = wr.loads(file.read_text('utf-8'))
+        draft['entries'][0]['digest'] = '0'*64
+        file.write_text(wr.dumps(draft), encoding='utf8')
+        reviewed = recovery.inspect(self.path,task['id'])
+        self.assertEqual(reviewed['action'], 'retry')
+        with self.assertRaises(wr.Conflict):
+            recovery.recover(self.path,task['id'],reviewed=reviewed)
+        self.assertIsNone(self.doc())
+
+    def test_recovery_stage_and_order_must_match_on_the_same_entry(self):
+        task = self.interrupted(self.f.plan())
+        first = task['entries'][0]['head']
+        extra = copy.deepcopy(task['entries'][0])
+        extra['stage'] = 'payment'
+        extra['head']['warehouse'] = '另一仓'
+        task['entries'].append(extra)
+        with patch.object(recovery,'_read',return_value=task):
+            self.assertFalse(recovery.recent(self.path,[first],'payment'))
+            self.assertEqual(recovery.recent(self.path,[first],'return'),[task])
+
     def test_scope_search_never_changes_atomic_batch_scope(self):
         from lifecycle_batch import prepare
         scans=[]

@@ -108,11 +108,53 @@ def token(payload):
     return sha256(wr.dumps(payload).encode('utf-8')).hexdigest()
 
 
+def allocation_status(db, head):
+    """Immutable markers of the current platform action, excluding routine observation times."""
+    if not exists(db):
+        return None
+    row = db.execute('SELECT online,gid,stage,internal FROM jst_auto_orders WHERE oid=? AND warehouse=?',
+                     (head['oid'],head['warehouse'])).fetchone()
+    return list(row) if row else None
+
+
 def state(db, head):
     if not exists(db):
         return None
     return db.execute('SELECT stage,internal FROM jst_auto_orders WHERE oid=? AND warehouse=?',
                       (head['oid'],head['warehouse'])).fetchone()
+
+
+def manual_successors(db, online=None):
+    """Only a *manual cancellation + export* locks the new file to manual import.
+
+    Also recognize r85 files already prepared before this guard was added. The
+    cancellation release, archived operator fact and same retained allocation
+    must all describe the same order. No writes during a read or a preview.
+    """
+    if not exists(db, 'jst_cancellations') or not exists(db,HISTORY):
+        return {}
+    from jst_manual_outcome import CANCEL
+    query = f"""SELECT c.successor, c.online, c.gid, json_extract(h.proof,'$.operator_fact.operator'),
+                        json_extract(h.proof,'$.operator_fact.time'), n.file_sha
+                 FROM jst_cancellations c JOIN {HISTORY} h ON h.online=c.online
+                   AND h.oid=c.oid AND h.warehouse=c.warehouse AND h.gid=c.gid
+                 JOIN jst_auto_orders n ON n.online=c.successor AND n.gid=c.gid
+                   AND n.oid=c.oid AND n.warehouse=c.warehouse
+                 WHERE n.internal IS NULL AND n.stage IN ('PREPARED','PREVIEWED','IMPORT_UNKNOWN')
+                   AND h.stage='CANCELLED' AND json_extract(c.release,'$.source')=?
+                   AND json_extract(h.proof,'$.operator_fact.decision')=?"""
+    params=(CANCEL,CANCEL)
+    if online is not None:
+        query+=' AND c.successor=?'
+        params+=(online,)
+    return {key:dict(id='cancel-'+key, prior=old, online=key, gid=gid, file_sha=digest,
+                     operator=operator, at=at, reason='旧单已由经办人核实取消，后继单限手工导入',
+                     evidence='operator_cancelled_predecessor')
+            for key,old,gid,operator,at,digest in db.execute(query,params)}
+
+
+def cancelled_file(order):
+    return ((order.get('proof') or {}).get('manual_handoff') or {}).get('evidence')=='operator_cancelled_predecessor'
 
 
 def read(db, online, *, workbook=False):
@@ -135,6 +177,12 @@ def read(db, online, *, workbook=False):
     value['payload']=wr.loads(value['payload'])
     need(value['payload'],value['digest'],value['online'],value['gid'])
     value['proof']=wr.loads(value['proof']) if value['proof'] else None
+    from daily_order_rounds import daily
+    value['_daily']=daily(db,value['payload']['head'])
+    if not historical and value['stage'] in ('PREPARED','PREVIEWED') and not value['internal']:
+        handoff=manual_successors(db,online).get(online)
+        if handoff:
+            value['proof']={**(value['proof'] or {}),'manual_handoff':handoff}
     if workbook and sha256(value['workbook']).hexdigest()!=value['file_sha']:
         raise ValueError('原提交 Excel 已变化，需核对原任务')
     return value
@@ -197,7 +245,10 @@ def manual_pending(order):
     return not order['internal'] and bool(proof.get('manual_handoff') or proof.get('manual_proposal'))
 
 
-def display_reason(stage, reason, receipt, not_sent=None):
+def display_reason(stage, reason, receipt, not_sent=None, observed=None):
+    if observed:
+        accepted = (receipt or {}).get('success_count') == 1
+        return ('已受理，原单待核。' if accepted else '已在平台查到原单，暂不重复导入。') + (reason or '')
     if stage=='IMPORT_FAILED' and receipt:
         summary=f"聚水潭导入失败（成功 {receipt['success_count']} 张、失败 {receipt['fail_count']} 张），可重新平台预览"
     elif stage=='IMPORT_UNKNOWN':
@@ -258,7 +309,7 @@ def put_prepared(db, payload, workbook, expected):
         raise wr.Conflict('原下单任务号已变化，请刷新并核对原任务')
     if not old and read(db, online):
         raise wr.Conflict('线上单号已关联其他仓单，请核对原自动下单任务')
-    if old and old['stage'] in RELEASED:
+    if old and (old['stage'] in RELEASED or manual_pending(old)):
         return old
     if (old or {}).get('sequence')!=expected:
         raise wr.Conflict('原下单任务已变化，请重新读取')
@@ -273,6 +324,9 @@ def put_prepared(db, payload, workbook, expected):
         (online,head['oid'],head['warehouse'],payload['gid'],'PREPARED',0 if old is None else old['sequence']+1,
          stamp,stamp,wr.dumps(payload),digest,sha256(workbook).hexdigest(),workbook,None,None,None,'等待核对'))
     prepared=read(db,online)
+    if cancelled_file(prepared):
+        return update(db,prepared,'IMPORT_UNKNOWN',proof=prepared['proof'],
+                      reason='人工确认取消已留档。仅手工导入，按新线上号核对并回绑。')
     from daily_order_rounds import remember_jst
     remember_jst(db,prepared)
     return prepared
@@ -282,6 +336,10 @@ def update(db, order, stage, *, proof=None, internal=None, status=None, reason='
     current=db.execute('SELECT sequence,stage FROM jst_auto_orders WHERE online=?',(order['online'],)).fetchone()
     if current!=(order['sequence'],order['stage']):
         raise wr.Conflict('下单任务状态已变化，请刷新原记录')
+    if internal and db.execute(
+            'SELECT 1 FROM jst_auto_orders WHERE warehouse=? AND internal=? AND online<>?',
+            (order['payload']['head']['warehouse'], internal, order['online'])).fetchone():
+        raise wr.Conflict('聚水潭内部单号已经关联本仓其他订单，请核对原单')
     if (internal and exists(db, HISTORY) and db.execute(
             'SELECT 1 FROM '+HISTORY+' WHERE warehouse=? AND internal=?',
             (order['payload']['head']['warehouse'], internal)).fetchone()):
@@ -308,7 +366,8 @@ def archive_cancelled(db, order):
 def archive_withdrawn(db, order, proof):
     if order.get('historical') or order['internal']:
         raise wr.Conflict('原下单任务已结束或已关联内部单号')
-    saved = update(db, order, 'WITHDRAWN', proof=proof, reason='原分配已撤销，历史原件可核对')
+    reason = '人工确认未成单，原分配保留，原任务已存档' if proof.get('operator_fact') else '原分配已撤销，历史原件可核对'
+    saved = update(db, order, 'WITHDRAWN', proof=proof, reason=reason)
     _archive(db, saved)
     if exists(db, 'jst_cancellations'):
         # The unsubmitted attempt can itself be the successor of a cancelled original.
@@ -341,13 +400,24 @@ def _archive(db, order):
         raise wr.Conflict('原下单任务状态已变化，请重新核对')
 
 
-def list_orders(path):
+def list_orders(path, *, warehouse_scope=None):
     from jst_order_guards import upstream_stamp
+
+    where, params = '', ()
+    if warehouse_scope is not None:
+        if not warehouse_scope:
+            return []
+        # Filter current AND historical rows before decoding large payloads.
+        # One JSON parameter also handles cross-page selections.
+        where = """ WHERE (oid,warehouse) IN
+            (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?))"""
+        params = (wr.dumps(sorted(warehouse_scope)),)
 
     with closing(wr.read_connection(path)) as db:
         db.execute('BEGIN')
         if not exists(db):return []
         rows = []
+        manual_files = manual_successors(db)
         rounds = {(o,w,r):(gid,token) for o,w,r,gid,token in db.execute('''SELECT r.oid,r.warehouse,r.revision,a.gid,r.token
             FROM jst_allocation_rounds r LEFT JOIN jst_active a ON a.oid=r.oid AND a.warehouse=r.warehouse''')
         } if exists(db,'jst_allocation_rounds') else {}
@@ -355,30 +425,44 @@ def list_orders(path):
             if not exists(db, table):
                 continue
             fields = ('online','stage','sequence','store','name','warehouse','number','shop',
-                      'sku_count','quantity','amount','preview_amount','internal','status','reason','import_receipt','import_not_sent','manual_handoff','manual_proposal','oid','gid','revision','upstream_stamp')
+                      'sku_count','quantity','amount','preview_amount','internal','status','reason','import_receipt','import_not_sent','manual_handoff','manual_proposal','oid','gid','revision','upstream_stamp','original_exception','company')
             for row in db.execute('''SELECT online,stage,sequence,json_extract(payload,'$.head.store'),
                    json_extract(payload,'$.head.name'),warehouse,json_extract(payload,'$.head.number'),
                    json_extract(payload,'$.shop.name'),json_extract(payload,'$.stats.sku_count'),
                    json_extract(payload,'$.stats.quantity'),json_extract(payload,'$.stats.amount'),
                    json_extract(proof,'$.amount'),internal,platform_status,reason,
                    json_extract(proof,'$.import_receipt'),json_extract(proof,'$.import_not_sent'),json_extract(proof,'$.manual_handoff.id'),
-                   json_extract(proof,'$.manual_proposal.id'),oid,gid,json_extract(payload,'$.head.revision'),json_extract(payload,'$.generation.stamp')
-                   FROM '''+table+' ORDER BY created DESC,rowid'):
+                   json_extract(proof,'$.manual_proposal.id'),oid,gid,json_extract(payload,'$.head.revision'),json_extract(payload,'$.generation.stamp'),
+                   json_extract(proof,'$.original_exception'),json_extract(proof,'$.binding.company')
+                   FROM '''+table+where+' ORDER BY created DESC,rowid',params):
                 record=dict(zip(fields,row))
                 raw=record.pop('import_receipt')
                 receipt=wr.loads(raw) if raw else None
                 raw=record.pop('import_not_sent')
                 not_sent=wr.loads(raw) if raw else None
-                record['stage']=display_stage(record['stage'],receipt)
+                if record['stage'] in ('CANCELLED','WITHDRAWN'):
+                    record['original_exception'] = None
+                if not record['original_exception']:
+                    record['stage']=display_stage(record['stage'],receipt)
                 record['import_outcome']=('accepted' if receipt and receipt.get('success_count')==1 else
                                           'rejected' if receipt and receipt.get('fail_count')==1 else
                                           'not_sent' if not_sent else None)
                 if (record['stage'] in ('IMPORT_UNKNOWN','IMPORT_FAILED') and
                         not record['internal'] and (record['manual_handoff'] or record['manual_proposal'])):
                     record['stage']='MANUAL_HANDOFF'
-                record['reason']=display_reason(record['stage'],record['reason'],receipt,not_sent)
+                record['reason']=display_reason(record['stage'],record['reason'],receipt,not_sent,record['original_exception'])
                 record['stage_label']=STAGES[record['stage']]
-                if record['stage']=='IMPORT_UNKNOWN':
+                if record.get('original_exception'):
+                    from jst_order_confirmation import exception_title
+                    record['original_exception']=wr.loads(record['original_exception'])
+                    record['stage_label']=exception_title(record['original_exception'])+' · 原单待核'
+                if table != HISTORY and record['online'] in manual_files:
+                    record['stage']='MANUAL_HANDOFF'
+                    record['stage_label']='手工导入待回绑'
+                    record['cancel_export']=not record['manual_proposal']
+                    record['reason']=('按新线上单号核对已有订单，确认关联' if record['manual_proposal'] else
+                                      '更多操作可重导原文件。手工上传一次后，核对并回绑新号。')
+                if record['stage']=='IMPORT_UNKNOWN' and not record['original_exception']:
                     record['stage_label']=('导入已受理，待核原单' if record['import_outcome']=='accepted' else
                                            '未发送，待重新预览' if not_sent else '导入结果待核')
                 scope=(record.pop('oid'),record['warehouse'],record.pop('revision'))
@@ -407,6 +491,11 @@ def list_orders(path):
                         record['reason']='旧分配已失效，可核对聚水潭原单。'+record['reason']
                     else:
                         record.update(stage_label='旧分配已失效',reason='请按本次分配重新制表')
+                if warehouse_scope is not None:
+                    record['oid'] = scope[0]
+                if table != HISTORY and not record.get('allocation_superseded') and record['stage'] in RELEASED:
+                    from daily_jst_reads import description
+                    record['reason']=description(db,record['online']) or record['reason']
                 rows.append({**record, 'historical':table == HISTORY})
         return rows
 

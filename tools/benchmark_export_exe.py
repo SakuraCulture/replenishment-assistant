@@ -30,7 +30,7 @@ class Memory(ctypes.Structure):
                                              'nonpaged', 'pagefile', 'peak_pagefile')]
 
 
-def working_set_tree(pid):
+def windows_children():
     kernel = ctypes.WinDLL('kernel32')
     kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
     kernel.OpenProcess.restype = wintypes.HANDLE
@@ -49,9 +49,21 @@ def working_set_tree(pid):
             more = kernel.Process32NextW(snapshot, ctypes.byref(row))
     finally:
         kernel.CloseHandle(snapshot)
+    return children
+
+
+def working_set_tree(pid):
+    children = windows_children()
+    kernel = ctypes.WinDLL('kernel32')
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     tree = [pid]
+    known = {pid}
     for parent in tree:
-        tree.extend(children.get(parent, ()))
+        for child in children.get(parent, ()):
+            if child not in known:
+                known.add(child)
+                tree.append(child)
     values = {}
     get_memory = ctypes.WinDLL('psapi').GetProcessMemoryInfo
     get_memory.argtypes = [wintypes.HANDLE, ctypes.POINTER(Memory), wintypes.DWORD]

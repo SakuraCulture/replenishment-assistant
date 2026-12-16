@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication, QInputDialog, QPushButton, QMessageBox
+from PySide6.QtWidgets import QApplication, QPushButton, QMessageBox
 
 
 def start_smoke(app, win, args):
@@ -27,9 +27,8 @@ def start_smoke(app, win, args):
 
 def exercise(app,win,root,phase,fixture):
     import order_lifecycle as lifecycle
-    from lifecycle_ui import LifecycleDialog
-    from order_amendments_ui import Editor
-    from lifecycle_io import TITLES
+    from lifecycle_ui import LifecycleDialog,Document
+    from order_amendments_ui import Editor, CorrectionChooser
     import normal_orders
     import purchases
     import warehouse_execution
@@ -47,7 +46,15 @@ def exercise(app,win,root,phase,fixture):
         current=app.activeModalWidget()
         if current is None:return
         try:
-            if isinstance(current,Editor) and 'editor' not in entered:
+            if isinstance(current,CorrectionChooser) and 'chooser' not in entered:
+                entered.add('chooser')
+                (root/'更正选项.json').write_text(json.dumps(list(current.choices)),encoding='utf-8')
+                assert current.grab().save(str(root/'可更正环节.png'))
+                assert stage in current.choices,list(current.choices)
+                if stage in ('payment','receipt'):
+                    assert 'signed' not in current.choices and 'allocation' not in current.choices
+                QTimer.singleShot(0,current.choices[stage].click)
+            elif isinstance(current,Editor) and 'editor' not in entered:
                 entered.add('editor')
                 pasted=f"{fixture['sku']}\t{fixture['quantity']}\t测试产品"+ ('\t22.20' if stage=='payment' else '')
                 with patch.object(QApplication,'clipboard',return_value=SimpleNamespace(text=lambda:pasted)):
@@ -73,12 +80,10 @@ def exercise(app,win,root,phase,fixture):
             dialog=LifecycleDialog(win,win,head);dialog.show();app.processEvents()
             assert dialog.manual_edit.isEnabled()
             timer.timeout.connect(watch);timer.start(30)
-            title=TITLES.get(stage,{'allocation':'库存分配','signed':'本地签发'}.get(stage))
-            with (patch.object(QInputDialog,'getItem',return_value=(title,True)),
-                  patch.object(QMessageBox,'information'),
+            with (patch.object(QMessageBox,'information'),
                   patch.object(QMessageBox,'warning',side_effect=warning)):
                 dialog.manual_edit.click()
-            assert not errors and entered=={'editor','review'},errors
+            assert not errors and entered=={'chooser','editor','review'},errors
         if stage=='allocation':
             with closing(wr.read_connection(path)) as db:
                 gid=active(db,head); sibling=active(db,other); current,digest=read_generation(db,gid)
@@ -103,6 +108,17 @@ def exercise(app,win,root,phase,fixture):
             assert len(docs)==2 and docs[1]['digest']==fixture['prior_id']
             assert lifecycle.history(path,other,stage)[0]['digest']==fixture['other_id']
             assert docs[0]['payload']['manual_correction']['operator']=='隔离经办'
+            if phase=='reopen':
+                history=Document(win,win,head,stage)
+                history.show()
+                app.processEvents()
+                assert history.versions.currentText().startswith('当前') and history.edit_btn.isEnabled()
+                assert history.grab().save(str(root/'当前版可更正.png'))
+                history.versions.setCurrentIndex(1)
+                app.processEvents()
+                assert '只读' in history.versions.currentText() and not history.edit_btn.isEnabled()
+                assert history.grab().save(str(root/'历史版只读.png'))
+                history.reject()
             row=next(r for r in docs[0]['payload']['rows'] if r['sku']==fixture['sku'])
             assert row['base_quantity']==fixture['quantity']
             report.update(previous=fixture['prior_id'],current=docs[0]['version'],sibling=fixture['other_id'],

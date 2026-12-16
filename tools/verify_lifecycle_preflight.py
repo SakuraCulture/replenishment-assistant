@@ -32,11 +32,16 @@ def fixture(out):
     with closing(work.connect()) as db, db:
         for index, pending, changed in ((1,True,False),(2,False,True)):
             head=heads[index]; basis=lc.upstream(db,head,'payment')
-            if changed: basis['dependencies']['return']['version']=0
+            if changed:
+                prior={'schema':lc.SCHEMA,'stage':'payment','pending':False,'basis':basis,'files':[],
+                       'rows':[{'sku':'0001','name':'核对商品','base_quantity':'4','amount':'8','currency':'CNY'}]}
+                db.execute('INSERT INTO lifecycle_versions VALUES(?,?,?,?,?,?,?,?)',
+                           (head['oid'],1,'河北仓','payment',1,wr.now(),lc.fingerprint(prior),wr.dumps(prior)))
+                head['selected_payment']={'version':1,'digest':lc.fingerprint(prior)}
             doc={'schema':lc.SCHEMA,'stage':'payment','pending':pending,'basis':basis,'files':[],
-                 'rows':[{'sku':'0001','name':'核对商品','base_quantity':'5','amount':'10','currency':'CNY'}]}
+                 'rows':[{'sku':'0001','name':'核对商品','base_quantity':None if pending else '5','amount':'10','currency':'CNY'}]}
             db.execute('INSERT INTO lifecycle_versions VALUES(?,?,?,?,?,?,?,?)',
-                       (head['oid'],1,'河北仓','payment',1,wr.now(),lc.fingerprint(doc),wr.dumps(doc)))
+                       (head['oid'],1,'河北仓','payment',2 if changed else 1,wr.now(),lc.fingerprint(doc),wr.dumps(doc)))
     (out/'fixture.json').write_text(json.dumps({'heads':heads,'day':wr.today()},ensure_ascii=False,indent=2),'utf-8',newline='\n')
     (out/'synthetic.json').write_text(json.dumps({'synthetic':True,'live_platform':False,'purpose':'lifecycle-payment-preflight'}),'utf-8',newline='\n')
 

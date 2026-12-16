@@ -183,7 +183,9 @@ class ArchiveDialog(QDialog):
                 self.pending_search = self.sku
             self.sku = ''
         self.set_identity(self.record.get('status') if self.selected['revision']==self.record['revision'] else None)
-        self.badge.setText('签发 '+self.version_text(self.selected)+' · 只读')
+        historical = self.selected['revision'] != self.selected.get('current_revision', self.selected['revision'])
+        self.badge.setText(('历史签发 ' if historical else '签发 ')+self.version_text(self.selected)+' · 只读')
+        self.export_btn.setText('导出历史签发单' if historical else '导出签发单')
         active = not self.selected.get('deleted')
         self.export_btn.setEnabled(active)
         self.audit_btn.setEnabled(True)
@@ -360,6 +362,20 @@ class EventsDialog(QDialog):
         self.table,self.model=grid(self,['时间','补货单号','门店','仓','操作','结果摘要'],shown);self.table.setColumnWidth(5,350)
         for col,width in enumerate((180,245,190,85,110,280)):self.table.setColumnWidth(col,width)
         self.model.tokens=[a+' '+' '.join(str(x) for x in original).lower() for a,original in zip(self.model.tokens,self.rows)]
+        from joined_filter_ui import FilterBar, Field, columns
+        from joined_fields import fact
+        self.joined=FilterBar('trace.events',(*columns(self.model.headers),Field('day','业务日','date'),
+                              Field('revision','签发修订','number')),self,table=self.table,compact=True,
+                              scope_note='原操作记录 · 不重算')
+        def refine(rows, indices):
+            day, action = self.day.currentData(),self.action.currentData()
+            chosen = [i for i in indices if (not day or self.rows[i][0].startswith(day))
+                      and (not action or self.rows[i][4]==action)]
+            return self.joined.match(chosen,lambda i:dict(fact(self.joined.fields,rows[i]),
+                day=self.records[i].get('day'),revision=self.records[i].get('revision')))
+        self.model.refine=refine
+        self.joined.changed.connect(self.filter)
+        v.addWidget(self.joined)
         v.addWidget(self.table,1);self.search.textChanged.connect(self.filter)
         from PySide6.QtWidgets import QCheckBox
         v.addWidget(label('下方是该事件的原记录范围，汇总可能包含同店两仓；逐仓商品数量请打开关联单据。','muted'))
@@ -388,7 +404,8 @@ class EventsDialog(QDialog):
         head=dict(zip(('day','store','number','revision'),row));head['oid']=record['oid'];head['warehouse']=record.get('warehouse');head['number']=record.get('child_number',head['number']);d=ArchiveDialog(host,head);d.rev.setCurrentIndex(max(0,d.rev.findData(record['revision'])));d.exec();d.deleteLater()
     def filter(self,*_):
         from business_presenter import title
-        self.model.filter(' '.join(title(t) for t in self.search.text().split()));self.model.beginResetModel();self.model.indices=[i for i in self.model.indices if (not self.day.currentData() or self.rows[i][0].startswith(self.day.currentData())) and (not self.action.currentData() or self.rows[i][4]==self.action.currentData())];self.model.endResetModel();self.matches=[self.records[i] for i in self.model.indices];self.note.setText(f'匹配 {len(self.matches)} / {len(self.records)} 条；双击回溯当时签发修订，打开当前记录关联单据后，可导出其确切仓单修订。');self.selection_changed()
+        self.model.filter(' '.join(title(t) for t in self.search.text().split()))
+        self.matches=[self.records[i] for i in self.model.indices];self.note.setText(f'匹配 {len(self.matches)} / {len(self.records)} 条；双击回溯当时签发修订，打开当前记录关联单据后，可导出其确切仓单修订。');self.selection_changed()
     def export(self,kind='calculation'):
         i=self.table.currentIndex().row()
         if i<0:

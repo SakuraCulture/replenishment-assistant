@@ -60,7 +60,8 @@ _lookup = automatic.lookup_scoped
 def _ready_for_handoff(order):
     proof=order['proof'] or {}
     receipt=proof.get('import_receipt') or {}
-    return (not order.get('historical') and not order['internal'] and not proof.get('manual_proposal') and (
+    return (not order.get('historical') and not order['internal'] and not proof.get('manual_proposal')
+            and not proof.get('original_exception') and (
         order['stage'] in ('PREPARED','PREVIEWED')
         or order['stage']=='IMPORT_UNKNOWN' and receipt.get('online')==order['online']
         and receipt.get('success_count')==0 and receipt.get('fail_count')==1))
@@ -118,9 +119,13 @@ def export_original(path, online, target, usage, progress=lambda _:None, cancel=
             automatic._require_inputs(db,order['payload'])
             from daily_order_rounds import require_jst_dispatch
             require_jst_dispatch(db,order)
-            if (not handoff or order['stage']!='IMPORT_UNKNOWN' or order['internal'] or order['proof'].get('manual_proposal')
+            legacy_cancel = store.cancelled_file(order) and order['stage'] in ('PREPARED','PREVIEWED')
+            if (not handoff or (order['stage']!='IMPORT_UNKNOWN' and not legacy_cancel) or order['internal'] or order['proof'].get('manual_proposal')
                     or handoff['gid']!=order['gid'] or handoff['file_sha']!=order['file_sha']):
                 raise automatic.Check('请先确认接管，已关联的原件可导出核对')
+            if legacy_cancel:
+                order=store.update(db,order,'IMPORT_UNKNOWN',proof=order['proof'],reason='仅手工导入，待按新线上单号回绑')
+                order=_read(db,online,workbook=True)
         receipt={**write_original(order['workbook'],order['file_sha'],target,'.xls',cancel),
                  'usage':usage,'handoff_id':(handoff or {}).get('id') if usage=='manual' else None}
         head=order['payload']['head']
@@ -152,6 +157,14 @@ def _evidence(browser, order, internal, cancel):
     if (result.get('found') is not True or not isinstance(found,str) or not re.fullmatch(r'[1-9]\d{0,39}',found)
             or (internal and internal!=found) or order['internal'] not in (None,found)):
         raise automatic.Check('按原线上单号未核实唯一内部单号，请核对原单')
+    observed = (order.get('proof') or {}).get('original_exception')
+    if observed and observed['internal'] != found:
+        raise automatic.Check('内部单号与原异常记录不同，请核对合并或拆分去向，原单继续待核')
+    if result.get('native_status') in confirmation.EXCEPTION_STATES:
+        raise automatic.Check(confirmation.exception_note(
+            order, confirmation.observation(result), confirmation.buyer_issue(result)))
+    if result.get('native_status') == '已取消':
+        raise automatic.Check('平台原单已取消，请返回「核对原单」核实取消，再按原仓单处理重做。')
     detail=browser.action('payment_detail',{**row,'internal':found})
     if (detail.get('found') is not True or detail.get('online')!=order['online'] or detail.get('internal')!=found
             or detail.get('binding')!=row['proof']['binding'] or detail.get('native_status') not in confirmation.PAYMENT_STATES
@@ -159,6 +172,8 @@ def _evidence(browser, order, internal, cancel):
         raise automatic.Check('原单身份或状态变化，完整商品明细仍待核')
     rows,totals=payment.manual_items(row,detail,cancel)
     changes=difference_rows(row,rows)
+    if store.cancelled_file(order) and any(r['change']!='一致' for r in changes):
+        raise automatic.Check('新线上单的商品、数量或价格与原分配不符，保留待回绑，请核对平台明细')
     for observed in (result,detail):
         if observed.get('buyer_check') in ('mismatch','masked_conflict'):
             raise automatic.Check(confirmation.buyer_issue(observed))

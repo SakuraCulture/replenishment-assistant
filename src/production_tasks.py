@@ -11,6 +11,7 @@ from business_ui import grid
 from readable_ui import failure_message
 from ui_controls import button, label
 from ui_tasks import Worker
+from work_feedback import setup,process_note,event as progress_event,count_local
 
 
 LABELS = {
@@ -47,6 +48,10 @@ class Item:
     progress: str = ''
     outcome: object = None
     key: object = None
+    order_refs: frozenset = frozenset()
+    jst_online: frozenset = frozenset()
+    advanced: frozenset = frozenset()
+    pulse: object = None
 
     @property
     def can_stop(self):
@@ -67,9 +72,34 @@ class Item:
         return tuple(f'{part:.1f} 秒' for part in self.elapsed())
 
 
+def resolve_review(center, kind, online, message):
+    """Retire just the completed step, and only after its last warehouse moved on."""
+    completed = frozenset(online)
+    if not completed:
+        return
+    changed = False
+    for item in center.items:
+        if (item.state != 'REVIEW' or not item.jst_online or not item.key
+                or item.key[0] != kind or not completed.intersection(item.jst_online)):
+            continue
+        item.advanced |= completed.intersection(item.jst_online)
+        remaining = item.jst_online - item.advanced
+        if remaining:
+            item.message = f'{len(item.advanced)} 张已进入后续环节，另 {len(remaining)} 张仍待处理。'
+        else:
+            item.state, item.message = 'COMPLETE', message
+        changed = True
+    if changed:
+        center.changed.emit()
+        center.decisions_changed.emit()
+
+
 class Center(QObject):
     changed = Signal()
+    activity = Signal(object)
     decisions_changed = Signal()
+    order_activity_changed = Signal()
+    allocation_committed = Signal(object, object)  # committed warehouse, originating page (if known)
 
     def __init__(self, host):
         super().__init__(host)
@@ -97,11 +127,16 @@ class Center(QObject):
                 self.decisions.pop(key, None)
 
     def track(self, worker, title, *, scope='', route=None, recover=None, resources=(),
-              outcome=None, cancellable=True, key=None):
+              outcome=None, cancellable=True, key=None, order_refs=(), jst_online=()):
         item = Item(f'local-{next(self.serial)}', title, scope, route, recover, worker,
-                    frozenset(resources), monotonic(), outcome=outcome, cancellable=cancellable, key=key)
+                    frozenset(resources), monotonic(), outcome=outcome, cancellable=cancellable, key=key,
+                    order_refs=frozenset(order_refs), jst_online=frozenset(jst_online))
+        item.pulse=setup(item)
         self.items.insert(0, item)
-        for signal, slot in (('status', lambda message: self.progress(item, message)),
+        if item.order_refs:
+            self.order_activity_changed.emit()
+        for signal, slot in (('activity',lambda data:self.business_progress(item,data)),
+                             ('status', lambda message: self.progress(item, message)),
                              ('row_progress', lambda n, total: self.count(item, n, total)),
                              ('waiting', lambda value: self.waiting(item, value)),
                              ('commit_state', lambda value: self.commit_state(item, value)),
@@ -111,6 +146,7 @@ class Center(QObject):
             if hasattr(worker, signal):
                 getattr(worker, signal).connect(slot, Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(lambda: self.finished(item), Qt.ConnectionType.QueuedConnection)
+        self.activity.emit(item)
         self.changed.emit()
         self.schedule()
         return item
@@ -122,6 +158,7 @@ class Center(QObject):
         if options.get('key') is not None:
             active = next((item for item in self.items if item.worker and item.key == options['key']), None)
             if active:
+                self.activity.emit(active)
                 return active
         worker = Worker(fn, args, self)
         if success:
@@ -150,37 +187,59 @@ class Center(QObject):
             if not item.worker or item.started:
                 continue
             if not item.worker.cancel.is_set() and busy & item.resources:
-                item.message = '等待同类本地作业完成'
+                other=next((s.title for s in self.items if s.worker and s.started and item.resources & s.resources),None)
+                item.message = '等待'+(other or ('定时补货' if 'calculation' in item.resources else '同类本地作业'))+'完成'
+                item.pulse.enter('queue',monotonic(),item.message)
+                self.activity.emit(item)
                 continue
             item.started = monotonic()
+            item.pulse.enter('run',item.started)
             item.state = 'RUNNING'
             item.message = '准备执行'
             if not item.worker.cancel.is_set():
                 busy.update(item.resources)
             item.worker.start()
+            self.activity.emit(item)
         self.changed.emit()
+
+    def business_progress(self,item,data):
+        if item.pulse and not item.ended:
+            progress_event(item.pulse,data,monotonic())
+            self.activity.emit(item)
 
     def progress(self, item, message):
         item.message = str(message)
+        if item.pulse:
+            process_note(item.pulse,item.message,monotonic())
+        self.activity.emit(item)
         self.changed.emit()
 
     def count(self, item, current, total):
         if total:
             item.progress = f'{current}/{total}'
+            if item.pulse:
+                count_local(item.pulse,current,total,monotonic())
+                self.activity.emit(item)
 
     def commit_state(self, item, value):
         item.committing = value
+        self.activity.emit(item)
         self.changed.emit()
 
     def waiting(self, item, waiting):
         if waiting:
             if not item.waiting_since:
                 item.waiting_since = monotonic()
+                if item.pulse and item.pulse.mode!='stop':
+                    item.pulse.enter('resource',item.waiting_since)
             item.state = 'WAITING'
         elif item.waiting_since:
             item.waited += monotonic() - item.waiting_since
             item.waiting_since = 0
             item.state = 'RUNNING'
+            if item.pulse and item.pulse.mode=='resource':
+                item.pulse.enter('run',monotonic())
+        self.activity.emit(item)
         self.changed.emit()
 
     def success(self, item, result):
@@ -213,6 +272,11 @@ class Center(QObject):
             item.waiting_since = 0
         item.ended = monotonic()
         item.worker = None
+        if item.pulse:
+            item.pulse.finish(item.ended,success=item.state=='COMPLETE')
+            self.activity.emit(item)
+        if item.order_refs and not self.closing:
+            self.order_activity_changed.emit()
         item.outcome = None
         self.items = self.items[:100] + [i for i in self.items[100:] if i.worker]
         self.schedule()
@@ -229,6 +293,9 @@ class Center(QObject):
         if item.can_stop:
             item.worker.cancel.set()
             item.message = '已请求停止剩余动作，等待安全退出'
+            if item.pulse:
+                item.pulse.enter('stop',monotonic(),item.message)
+            self.activity.emit(item)
             self.schedule()
 
     def notice(self, title, message):
@@ -300,6 +367,19 @@ class TaskWindow(QDialog):
         layout.addLayout(controls)
         self.table, self.model = grid(self, ('任务', '范围', '状态', '进度', '排队／等待', '执行用时'),
                                       preferred_widths=(215, 220, 112, 90, 112, 112))
+        from joined_filter import Field
+        from joined_filter_ui import FilterBar
+        fields = (
+            Field('title', '任务', column=0), Field('scope', '范围', column=1, private=True),
+            Field('state', '状态','enum', choices=tuple(LABELS.values()), column=2),
+            Field('progress','进度', column=3), Field('message','处理提示', private=True),
+            Field('wait','排队和等待','number','秒',column=4), Field('duration','执行用时','number','秒',column=5),
+        )
+        self.joined = FilterBar('jobs.center', fields, self, table=self.table, pins=('state','title'),
+                                compact=True, scope_note='在上方状态内查找 · 仅查看，停止或恢复须选中原任务')
+        self.joined.changed.connect(self.refresh)
+        layout.addWidget(self.joined)
+        self._missing_id = None
         self.table.selectionModel().currentChanged.connect(self.update_detail)
         self.table.doubleClicked.connect(lambda _: self.open_selected())
         layout.addWidget(self.table, 1)
@@ -333,7 +413,7 @@ class TaskWindow(QDialog):
 
     def refresh(self, *_):
         item = self.item()
-        identity = item.id if item else None
+        identity = item.id if item else self._missing_id
         bar = self.table.verticalScrollBar()
         scroll = bar.value()
         wanted = self.filter.currentData()
@@ -347,21 +427,37 @@ class TaskWindow(QDialog):
             rows.append(Item(f'{data["target"]}-{data["key"]}', data['title'], data['scope'],
                              lambda r=data: self.center.host.home_console.open_row(r),
                              None, None, frozenset(), 0, state=state, message=context))
-        self.rows = rows
+        # Take a single time sample for displayed seconds and comparisons. History
+        # records have no timer and stay unknown even in a “duration = 0” filter.
+        values = [(i.title, i.scope, i.status(), i.progress,
+                   *(i.times() if i.created else ('—', '—'))) for i in rows]
+        def fact(n):
+            title, scope, state, progress, wait, duration = values[n]
+            return dict(title=title, scope=scope, state=state, progress=progress or None,
+                        message=rows[n].message, wait=wait.removesuffix(' 秒'),
+                        duration=duration.removesuffix(' 秒'))
+        keep = self.joined.match(range(len(rows)), fact)
+        self.rows = rows = [rows[n] for n in keep]
         selection = self.table.selectionModel()
         with QSignalBlocker(selection):
-            self.model.replace([(i.title, i.scope, i.status(), i.progress,
-                                 *(i.times() if i.created else ('—', '—'))) for i in rows])
-            if rows:
-                row = next((n for n, i in enumerate(rows) if i.id == identity), 0)
+            self.model.replace([values[n] for n in keep])
+            row = next((n for n, i in enumerate(rows) if i.id == identity), -1)
+            if row < 0 and identity is None and rows:
+                row = 0
+            self._missing_id = identity if row < 0 else None
+            if row >= 0:
                 self.table.setCurrentIndex(self.model.index(row, 0))
                 self.table.selectRow(row)
+            else:
+                self.table.setCurrentIndex(self.model.index(-1, -1))
+                self.table.clearSelection()
             bar.setValue(scroll)
         self.update_detail()
 
     def update_detail(self, *_):
         item = self.item()
-        self.note.setText(item.message if item else '当前筛选下没有任务。')
+        self.note.setText(item.message if item else
+                          '原任务已移出当前范围，请重新选择。' if self.rows else '当前筛选下没有任务。')
         self.stop_btn.setEnabled(bool(item and item.can_stop))
         self.recover_btn.setEnabled(bool(item and item.recover and item.state in {'FAILED','PARTIAL','CANCELLED','PAUSED','REVIEW'}))
         self.open_btn.setEnabled(bool(item and item.route))

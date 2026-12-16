@@ -141,6 +141,13 @@ class ScopeView(QWidget):
         self.board.model.changed.connect(self.update_actions)
         self.board.grouped.connect(self.queue)
         self.board.focused.connect(self.summary)
+        from joined_filter_ui import bind_cells
+        from joined_filter import Field
+        self.joined=bind_cells('strategy.legacy.'+('shop' if by_store else 'sku'),
+            self,layout,self.board.table,[t for _,t,_ in columns],self.filter_rows,skip=(0,),
+            mapping={i:Field(key,t,'money' if i>12 else 'number')
+                     for i,(key,t,_) in enumerate(columns) if i in (4,6,7,11,13,14)},
+            scope='当前经营策略 · 批量范围以原勾选为准',compact=True)
         layout.addWidget(self.board, 1)
         self.pages = Pager()
         self.pages.moved.connect(self.render)
@@ -367,6 +374,8 @@ class ScopeView(QWidget):
                 continue
             key = entry['id'] if entry else (store, sku)
             matches_rows[key] = (store,sku,entry)
+        order=self.joined.match_cells(list(matches_rows),lambda k:self.strategy_cells(k,matches_rows[k],spec),lambda k:k)
+        matches_rows={key:matches_rows[key] for key in order}
         self.matching = matches_rows
         self.in_filter = list(matches_rows)
         if cat and spec and spec.price_order:
@@ -381,29 +390,30 @@ class ScopeView(QWidget):
         return bool(product and not product.identity_issue
                     and len(unit_names((product.unit, (entry or {}).get('unit')))) <= 1)
 
+    def strategy_cells(self,key,record,spec):
+        store,sku,entry=record
+        data=self.owner.manager.data
+        day=self.owner.day
+        item = data.products.get(sku) if data else None
+        name = (item.name if item else entry['product'] if entry else sku) if self.by_store else (
+            self.owner.stores.get(store, {}).get('name',store))
+        changes = self.drafts[self.scope].get(key, {})
+        target = active_range(self.by_pair.get((store,sku),()), day)
+        saved = entry or {}
+        unit = unit_name(saved.get('unit')) or (item.unit or SKU_UNIT if item else '待核')
+        return ('', name, sku if self.by_store else store, unit,
+                           saved.get('minimum'), range_text(*target), display(changes.get('minimum', '')),
+                           display(changes.get('maximum', '')), period(entry), status(entry,day) if entry else '待新增',
+                           execution_issue(item,entry) or '具备配置资料', saved.get('maximum'), nature(*target),
+                           *warehouse_prices(item),
+                           price_summary(price_sites(item,spec),lack='—') if item and spec and has_price_filter(spec) else '—')
+
     def render(self):
         self.pages.total(len(self.in_filter))
         visible = self.pages.subset(self.in_filter)
         self.board.model.editable = {key for key in visible if self.editable(*self.matching[key])}
-        data = self.owner.manager.data
-        rows = []
-        day = self.owner.day
         spec = self.product_filters.query() if self.by_store else None
-        for key in visible:
-            store, sku, entry = self.matching[key]
-            item = data.products.get(sku) if data else None
-            name = (item.name if item else entry['product'] if entry else sku) if self.by_store else (
-                self.owner.stores.get(store, {}).get('name',store))
-            changes = self.drafts[self.scope].get(key, {})
-            target = active_range(self.by_pair.get((store,sku),()), day)
-            saved = entry or {}
-            unit = unit_name(saved.get('unit')) or (item.unit or SKU_UNIT if item else '待核')
-            rows.append((key, ('', name, sku if self.by_store else store, unit,
-                               saved.get('minimum'), range_text(*target), display(changes.get('minimum', '')),
-                               display(changes.get('maximum', '')), period(entry), status(entry,day) if entry else '待新增',
-                               execution_issue(item,entry) or '具备配置资料', saved.get('maximum'), nature(*target),
-                               *warehouse_prices(item),
-                               price_summary(price_sites(item,spec),lack='—') if item and spec and has_price_filter(spec) else '—')))
+        rows = [(key,self.strategy_cells(key,self.matching[key],spec)) for key in visible]
         self.board.replace(rows)
         if spec and spec.price_order:
             self.board.proxy.sort(-1)

@@ -150,6 +150,7 @@ class Console(QScrollArea):
 
         from business_decision_ui import Board
         self.decisions = Board(host, self.refresh)
+        self.decisions.joined.anchor = self
         layout.addWidget(self.decisions)
         tasks.setParent(self)
         tasks.hide()
@@ -244,6 +245,8 @@ class Console(QScrollArea):
         runner.changed.connect(self.refresh_live)
         host.aoxiang_workflows.changed.connect(self.refresh_live)
         host.production_tasks.decisions_changed.connect(self.refresh_decisions)
+        if runner:=getattr(host,'jst_fulfillment_runner',None):
+            runner.changed.connect(self.refresh_decisions)
         self.render_kpis()
 
     def open_daily(self):
@@ -298,6 +301,11 @@ class Console(QScrollArea):
 
     def metadata_ready(self, result):
         values, self.errors = result
+        # Keep a stale, already-running local read from offering a second authorization.
+        if 'platform' in values:
+            pending = getattr(self.host.aoxiang_workflows, 'authorized_previews', {})
+            for job in values['platform'][1]:
+                pending.pop(job['id'],None)
         self.metadata.update(values)
         self.refresh_live()
 
@@ -324,7 +332,7 @@ class Console(QScrollArea):
         self.decisions.set_decisions(project(self), ready=self.tasks.data is not None and 'platform' in self.metadata)
 
     def read_value(self):
-        day = self.host.job_day
+        day = wr.today()
         if not self.tasks.data or self._retire or self.host.closing:
             return
         key = day, self.tasks.updated
@@ -366,9 +374,9 @@ class Console(QScrollArea):
             num.style().polish(num)
 
     def render_kpis(self):
-        day = self.host.job_day
+        day = wr.today()
         updated = time_text(self.tasks.updated, '%m-%d %H:%M:%S') if self.tasks.updated else '待读取'
-        self.dates.setText(f'当前日期 {wr.today()}  ·  业务日期 {day}  ·  订单刷新 {updated}')
+        self.dates.setText(f'当前日期 {wr.today()}  ·  业务日期 {self.host.job_day}  ·  订单刷新 {updated}')
         data = self.tasks.data
         heads = data['signed'].get(day, []) if data else []
         source = day + ' · 日常补货'
@@ -383,7 +391,7 @@ class Console(QScrollArea):
                      self.last_value_change or '当前有效签发仓单冻结金额。旧归档缺少分仓货值时保留待核。')
         self.set_kpi('unfinished', f"{len(data['unfinished']):,} 单" if data else '待更新', '全部有效业务日期')
         self.set_kpi('attention', f"{len(data['groups']['attention']):,} 单" if data else '待更新',
-                     '订单跟踪 · 需重新核对', '沿用订单跟踪待重新核对口径。异常中心也显示其他来源的记录。')
+                     '订单跟踪 · 异常待核', '与订单跟踪的异常待核范围一致。异常中心也显示其他来源的记录。')
         snapshot = self.metadata.get('stockout')
         if snapshot:
             rate = snapshot['total']['rate']
@@ -577,7 +585,13 @@ class Console(QScrollArea):
         if h.worker:
             daily_title = '返回本轮补货作业'
         elif not h.input_dirty and any(row['state'] == '已完成' for row in h.states.values()):
-            daily_title = '继续审核本轮结果'
+            complete = [s for s, row in h.states.items() if row['state'] == '已完成']
+            if h.readonly or h.job_day != wr.today():
+                daily_title = '查看历史补货结果'
+            elif all(h.production.fully_signed(s) for s in complete):
+                daily_title = '查看本轮已签发结果'
+            else:
+                daily_title = '继续审核本轮结果'
         else:
             daily_title = '开始日常补货'
         self.start_btn.setText(daily_title)
@@ -628,7 +642,8 @@ class Console(QScrollArea):
         orders = self.tasks.data
         if orders and orders['groups']['attention']:
             rows = orders['groups']['attention']
-            exceptions.append(plan_row(None, '订单需重新核对', f'{len(rows)} 张仓单', 'attention', '待处理'))
+            title = '原采购关联依据待核' if all(h.get('purchase_history') for h in rows) else '仓单异常待核'
+            exceptions.append(plan_row(None, title, f'{len(rows)} 张仓单', 'attention', '待处理'))
         if orders and orders['latest_batch']:
             batch = orders['latest_batch']
             pending = sum(batch['counts'].get(s, 0) for s in ('pending', 'failed'))

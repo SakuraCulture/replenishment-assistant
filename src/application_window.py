@@ -78,6 +78,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         av.addWidget(label('数据导出 · 勾选仓单后使用下列独立入口','section'))
         self.setup_archive_exports(av)
         self.archive_table=QTableWidget();self.archive_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers);self.archive_table.cellDoubleClicked.connect(lambda i,c:self.open_archive(self.archive_orders[i]) if c else None);self.archive_table.itemChanged.connect(self.archive_check_changed);av.addWidget(self.archive_table,1)
+        from joined_history import archive as archive_bar
+        self.archive_joined=archive_bar(self,archive,av)
         self.archive_note=label('','muted');av.addWidget(self.archive_note)
         paging=QHBoxLayout();paging.addWidget(button('上一页',lambda:self.archive_turn(-1)));paging.addWidget(button('下一页',lambda:self.archive_turn(1)));av.addLayout(paging)
         row=QHBoxLayout();row.addWidget(label('单据查看请使用每行的“查看单据”；批量操作仅认勾选。','muted'));row.addWidget(button('查看操作记录',self.show_events));row.addWidget(button('刷新',self.refresh_archive));av.addLayout(row);av.addWidget(label('双击查看：签发快照、历史修订、逐商品数量和来源审计。历史页不改今日工作区。','muted'));self.sections.addWidget(archive)
@@ -184,7 +186,14 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
         body.addWidget(self.navigation)
-        body.addWidget(self.sections, 1)
+        from work_feedback_ui import WorkStrip
+        self.work_strip=WorkStrip(self)
+        content=QVBoxLayout()
+        content.setContentsMargins(0,0,0,0)
+        content.setSpacing(0)
+        content.addWidget(self.sections,1)
+        content.addWidget(self.work_strip)
+        body.addLayout(content,1)
         v.setContentsMargins(0, 0, 0, 0)
         v.addLayout(body, 1)
         self.browser_status.bind_console(self.home_console)
@@ -379,6 +388,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         if self.closing:return
         self.archive_stale=False
         self.archive_query_pending=True;self.archive_table.setEnabled(False)
+        self.selection_status()
         for b in self.archive_export_buttons:b.setEnabled(False)
         self.archive_page=0;self.archive_note.setText('正在读取归档摘要 / 商品索引…（可继续使用工作页）')
         self.history_reader.request({'kind':'list','search':self.archive_search.text(),'day':self.archive_day.currentData() or '', 'from':self.archive_from.text().strip(),'to':self.archive_to.text().strip(), 'store':self.archive_store.currentData() or '', 'warehouse':self.archive_warehouse.currentText() if self.archive_warehouse.currentIndex() else '', 'trash':self.sections.currentIndex()==2 and bool(self.archive_trash.currentIndex())},self.archive_ready,self.archive_failed,
@@ -393,6 +403,10 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         from archive_batch import key
         valid={key(h) for h,m in zip(self.archive_all,self.archive_matches) if m}
         self.archive_checked={k:h for k,h in self.archive_checked.items() if k in valid}
+        self.archive_base = self.archive_matches
+        if hasattr(self,'archive_joined'):
+            from joined_history import refine
+            refine(self,render=False)
         self.archive_query_pending=False;self.archive_table.setEnabled(True)
         for combo,choices in [(self.archive_day,[('全部日期','')]+[(day,day) for day in dict.fromkeys(r['day'] for r in self.archive_all)]),(self.archive_store,[('全部门店','')]+list(dict.fromkeys((r['name']+' ('+r['store']+')',r['store']) for r in self.archive_all)))]:
             selected=combo.currentData();blocker=QSignalBlocker(combo);combo.clear()
@@ -401,6 +415,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.render_archive_page()
 
     def clear_archive_filters(self):
+        self.archive_joined.clear()
         self.archive_from.clear();self.archive_to.clear()
         self.archive_day.setCurrentIndex(0);self.archive_store.setCurrentIndex(0);self.archive_warehouse.setCurrentIndex(0);self.archive_search.clear();self.refresh_archive()
 
@@ -415,10 +430,17 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
 
     def filter_archive(self,*_):
         if hasattr(self,'archive_checked'):
+            self.archive_query_pending=True
             self.archive_checked.clear();self.render_archive_page();self.archive_selection_note.setText('查询条件已变化，已清空勾选；请在新结果中选择')
         self.archive_note.setText('等待查询…');self.archive_timer.start()
 
     def closeEvent(self,event):
+        # A user close is distinct from the existing asynchronous close
+        # callbacks. Ask before any worker's cancellation flag is changed.
+        if (event.spontaneous() and not self.closing and getattr(self,'work_strip',None)
+                and not self.work_strip.exit_warning()):
+            event.ignore()
+            return
         from daily_product_decision import close_editors
         from order_amendments_ui import close_editors as close_stage_editors
         if not close_editors(self) or not close_stage_editors(self):
@@ -545,15 +567,32 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         return p
 
     def restore_job(self,record,owned=False):
+        self.signing_footer.clear()
         self.production = PreparationFlow(self)
         clone=(lambda value:value) if owned else copy.deepcopy
         self.execution_warehouses=clone(record['payload'].get('execution_warehouses',{}))
         self.warehouse_deletion_generations=clone(record['payload'].get('warehouse_deletion_generations',{}))
         self.preissue_drafts=clone(record['payload'].get('preissue_drafts',{}))
         self.source_modes=dict(record['payload'].get('new_product_modes',{}))
-        self.new_bases=clone(record['payload'].get('new_product_bases',{}));self.new_focus=clone(record['payload'].get('new_focus'));super().restore_job(record,owned=owned);self.refresh_focus();self.selection_changed()
+        self.new_bases=clone(record['payload'].get('new_product_bases',{}));self.new_focus=clone(record['payload'].get('new_focus'))
+        super().restore_job(record,owned=owned)
+        self._hydrating = True
+        try:
+            self.refresh_focus()
+            self.selection_changed()
+            if not self.readonly:
+                self.production.record_signatures(record.get('verified_signatures', ()))
+                if record.get('verified_export'):
+                    self.signing_footer.update_receipt(record['verified_export'])
+        finally:
+            self._hydrating = False
+        self.refresh_job_label()
+        self.daily_desk.review.invalidate()
+        self.home_console.refresh_decisions()
 
     def reset_job(self):
+        if hasattr(self, 'signing_footer'):
+            self.signing_footer.clear()
         if hasattr(self, 'production'):
             self.production = PreparationFlow(self)
         self._review_amounts_cache={};self._risk_counts={}
@@ -565,9 +604,10 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         except Exception as exc:self.offered_focus=None;self.status.setText("新品关注清单未加载："+str(exc))
         self.refresh_focus()
     def loaded_ok(self,loaded,*,stay_current=False):
+        self.signing_footer.clear()
         existing_drafts = dict(self.preissue_drafts)
         for s,r in self.results.items():
-            if r.get('preissue') and s not in self.preissue_drafts:
+            if r.get('preissue', {}).get('edits') and s not in self.preissue_drafts:
                 self.preissue_drafts[s]={'edits':copy.deepcopy(r['preissue']['edits']),'lists':copy.deepcopy(r['preissue'].get('lists',{})),'day':self.job_day,'status':'输入变化后待复核'}
         flow = self.production
         self.new_bases={};super().loaded_ok(loaded)
@@ -627,7 +667,9 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             if QMessageBox.question(self,'重新计算与最终调整', '重新计算会生成新的自动结果，原人工调整保留为待核对草稿，确认风险需重新核对。已签发历史不变。\n'+'、'.join(originals),QMessageBox.StandardButton.Ok|QMessageBox.StandardButton.Cancel,QMessageBox.StandardButton.Cancel)!=QMessageBox.StandardButton.Ok:return
         super().start_calculation(codes,retry=retry,background=background)
         if self.worker:
-            for s,r in originals.items():self.preissue_drafts[s]={'edits':copy.deepcopy(r['preissue']['edits']),'lists':copy.deepcopy(r['preissue'].get('lists',{})),'day':self.job_day,'status':'重算后待复核'}
+            for s,r in originals.items():
+                if s not in self.preissue_drafts:
+                    self.preissue_drafts[s]={'edits':copy.deepcopy(r['preissue']['edits']),'lists':copy.deepcopy(r['preissue'].get('lists',{})),'day':self.job_day,'status':'重算后待复核'}
 
     def pick_store(self,use_current=False):
         codes=[s for s,x in self.states.items() if x['state']=='已完成']
@@ -716,12 +758,16 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
 
     def refresh_tables(self):
         super().refresh_tables()
-        pending=getattr(self,'preissue_drafts',{})
-        for i,s in enumerate(getattr(self,'overview_codes',[])):
+        from signing_guidance import pending_stores
+        codes=getattr(self,'overview_codes',[])
+        pending=set(pending_stores(self,codes))
+        for i,s in enumerate(codes):
             if s in pending:
                 cell=self.overview.item(i,11)
-                if cell:cell.setText('有签发前调整待核对；请打开最终清单')
-        if pending and hasattr(self,'overview_note'):self.overview_note.setText(self.overview_note.text()+f' · {len(pending)}店有最终调整待核对，不能直接签发。')
+                if cell:
+                    cell.setText('调整待核对，应用最终数量后继续签发')
+                    cell.setToolTip(cell.text())
+        if pending and hasattr(self,'overview_note'):self.overview_note.setText(self.overview_note.text()+f' · {len(pending)} 家调整待核对')
 
         if hasattr(self, 'daily_desk'):
             self.daily_desk.schedule()
@@ -834,9 +880,31 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         if not inline:
             self.signing_footer.show_result()
 
+    def update_signed_calculation(self):
+        calc=getattr(self,'_calculation_notice',None)
+        if calc and calc[0] is self._calculation_scope and calc[2] and calc[2].state=='COMPLETE':
+            _,codes,item=calc
+            covered=sum(self.production.fully_signed(code) for code in codes)
+            if covered:
+                remaining=len(codes)-covered
+                item.message=(f'{covered} 家已签发' + (f' · {remaining} 家待核对或签发' if remaining else ''))
+                if strip:=getattr(self,'work_strip',None):
+                    strip.render()
+
     def delivery_done(self,receipt,*,inline=False):
         self.tracking_stale=True
         self.production.record_signatures(receipt.get('orders', ()))
+        try:
+            self.update_signed_calculation()
+        except Exception:
+            import logging
+            logging.exception('签发已保存，计算任务的显示状态待更新')
+        if getattr(self, 'scheduled_source_run', None) and receipt.get('orders') and hasattr(self, 'scheduled'):
+            try:
+                self.scheduled.mark_signed()
+            except Exception:
+                import logging
+                logging.exception('签发结果已保存，定时首页状态待刷新')
         if receipt['signed']:
             self.saved_time=receipt['saved'];self.job_dirty=False
         message = f"已导出 {len(receipt['paths'])} 份，请查看导出结果。"
@@ -854,7 +922,15 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
 
     def export_order(self,order):
         if self.worker:return
-        from history_read import read_for_export
+        from history_read import read_for_export, signed_export_notice
+        from interaction_ui import confirm
+        try:
+            notice = signed_export_notice(self.work_repository.path, order)
+        except Exception as exc:
+            QMessageBox.warning(self, '签发版本待核', str(exc))
+            return
+        if notice and not confirm(self, '确认导出历史签发单', notice):
+            return
         self.job(read_for_export,(self.orders,order),lambda loaded:self.export_loaded_order({**loaded,'selected_warehouse':order.get('warehouse')}))
 
     def export_loaded_order(self,order):
@@ -888,6 +964,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         else:QMessageBox.information(self,'请选择仓单','先点选一条仓单，再导出。')
 
     def change_archive_visibility(self,deleted=None):
+        if not self.archive_maintenance_allowed():return
         if deleted is not False:
             self.permanent_delete();return
         from archive_orders import change_many, visibility_preview

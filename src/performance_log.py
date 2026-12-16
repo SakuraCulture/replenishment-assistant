@@ -90,6 +90,39 @@ def begin(operation):
     return NULL
 
 
+# The performance export may be shared with support. No file names, contact
+# details, exception text, task numbers or platform payloads belong here.
+_STOCK_ENUMS = {
+    'warehouse': {'SD', 'HB'},
+    'step': {'CONNECTING','QUERYING','WAIT_HOST','VALIDATING','RECOVERING','ACCEPTED',
+             'QUEUED','DOWNLOADED','APPLIED','SUBMITTING','SUBMISSION_UNKNOWN','INTENT_RECORDED'},
+    'action': {'start','reenter','reconnect','unsubmitted','recover','failed','adopted','reuse'},
+    'code': {'OK','CONTROL_NOT_READY','CONTROL_AMBIGUOUS','JST_PAGE_LOCATION','JST_CONNECTION_LOST',
+             'CONNECTION_NOT_ESTABLISHED','BROWSER_SETUP','ECONNRESET','ECONNREFUSED','HOST_TIMEOUT',
+             'QUERY_TIMEOUT','BUSY','RESOURCE_WAIT','CATALOG_STATE_BUSY','DOWNLOAD_FAILED','DOWNLOAD_TIMEOUT',
+             'TASK_PENDING','PENDING_TASK','SUBMISSION_UNKNOWN','WRONG_ACCOUNT','LOGIN_REQUIRED','VALIDATION_FAILED',
+             'CATALOG_FAILED','ADOPTION_FAILED','ACCOUNT_UNVERIFIED','STARTUP_UNKNOWN','REQUEST_UNKNOWN',
+             'NOT_READY','ACCOUNT_DISABLED','REPORT_SCOPE','CONFIG_CHANGED','PLATFORM_FAILED','FILE_IDENTITY',
+             'COMPANY_REQUIRED','CONFLICT','STALE','OTHER'},
+}
+
+
+def stock_record(data):
+    result = {key: data[key] if type(data.get(key)) is str and data[key] in allowed else 'OTHER'
+              for key, allowed in _STOCK_ENUMS.items()}
+    token = data.get('attempt')
+    if type(token) is str and re.fullmatch('[a-f0-9]{12}', token):
+        result['attempt'] = token
+    return result
+
+
+def allocation_stock(attempt, warehouse, action, step, code='OK'):
+    if _current is not None:
+        wh = {'山东仓': 'SD', '河北仓': 'HB'}.get(warehouse)
+        _current.emit('allocation.stock', **stock_record(dict(attempt=attempt, warehouse=wh, action=action,
+                                                              step=step, code=code)))
+
+
 def tracking_query(metrics):
     if _current is not None:
         _current.emit('tracking.query', **metrics)
@@ -128,6 +161,34 @@ def log_files(folder):
     root=Path(folder).resolve()
     if not root.is_dir():return []
     return [p for p in root.iterdir() if FILE_RE.fullmatch(p.name) and not p.is_symlink() and p.is_file()]
+
+
+def restore_rates(folder,session):
+    """Read a bounded tail on the existing diagnostics thread. No business data."""
+    from work_progress import LOCAL_RATES
+    now=time.time()
+    remaining=2*1024*1024
+    samples=[]
+    for p in sorted(log_files(folder),key=lambda f:f.stat().st_mtime,reverse=True)[:16]:
+        if remaining<=0 or p.stat().st_mtime<now-86400:
+            break
+        with p.open('rb') as handle:
+            size=handle.seek(0,2)
+            handle.seek(max(0,size-remaining))
+            data=handle.read(remaining)
+        remaining-=len(data)
+        for line in data.splitlines():
+            if len(line)>512 or b'"work.timing"' not in line:
+                continue
+            try:
+                row=clean_record(json.loads(line))
+                if (row and row['kind']=='work.timing' and row['session']!=session and
+                        now-86400<=row['at']<=now and 'seconds' in row and 'current' not in row):
+                    samples.append((row['at'],row))
+            except (ValueError,KeyError,TypeError,OverflowError):
+                continue
+    for _,r in sorted(samples,key=lambda x:x[0])[-2048:]:
+        LOCAL_RATES.remember(r['stage'],r['pool'],r.get('total'),r.get('rows'),r['seconds'])
 
 
 class Monitor:
@@ -304,6 +365,8 @@ class Monitor:
     def run(self):
         started_cpu=time.thread_time()
         try:
+            try:restore_rates(self.folder,self.session)
+            except Exception:pass  # No ETA is preferable to delaying or stopping monitoring.
             if self.counters is None:
                 from performance_counters import Counters
                 self.counters=Counters()
@@ -384,7 +447,7 @@ def clean_record(raw):
     import math
     if not isinstance(raw,dict) or type(raw.get('at')) not in (int,float) or not math.isfinite(raw['at']):return None
     kind=raw.get('kind');session=raw.get('session')
-    if kind not in ('session','operation_start','operation_end','phase','sample','stopped','tracking.query'):return None
+    if kind not in ('session','operation_start','operation_end','phase','sample','stopped','tracking.query','allocation.stock','work.timing'):return None
     if type(session) is not str or not re.fullmatch('[a-f0-9]{12}',session):return None
     result={'at':raw['at'],'kind':kind,'session':session}
     if kind in ('operation_start','operation_end','phase'):
@@ -399,6 +462,13 @@ def clean_record(raw):
         result['phases']=numbers(raw.get('phases'),PHASES)
         if result['operation'] in ('payment_matching.index','payment_matching.candidate_snapshots') and 'payment_index' in raw:
             result['payment_index']=payment_counts(raw['payment_index'])
+    elif kind=='allocation.stock':
+        result.update(stock_record(raw))
+    elif kind=='work.timing':
+        from work_progress import STAGES,POOLS
+        if raw.get('stage') not in STAGES or raw.get('pool') not in POOLS:return None
+        result.update(stage=raw['stage'],pool=raw['pool'])
+        result.update(numbers(raw,{'total','current','rows','seconds','min_seconds','max_seconds','actual_seconds'}))
     elif kind=='tracking.query':
         result.update(numbers(raw, {'seconds','page','visible','total','snapshot_decodes','header_orders','logical_read_bytes'}))
         result['reused'] = raw.get('reused') is True

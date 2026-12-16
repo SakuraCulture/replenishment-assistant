@@ -1,5 +1,5 @@
 """Independent analysis storage. Construction does no I/O; callers initialize explicitly."""
-from contextlib import contextmanager
+from stockout_common import StockoutDatabase
 from pathlib import Path
 import json
 import sqlite3
@@ -57,32 +57,7 @@ CREATE TABLE cleanup_files(cleanup TEXT NOT NULL REFERENCES cleanups(id), sha TE
 '''
 
 
-class Repository:
-    def __init__(self, folder):
-        self.root = Path(folder).resolve()
-        self.folder = self.root / 'analysis' / 'stockout'
-        self.path = self.folder / 'stockout.sqlite3'
-
-    @contextmanager
-    def connect(self, *, write=False, timeout=5):
-        db = sqlite3.connect(self.path.as_uri() + ('?mode=rw' if write else '?mode=ro'), uri=True, timeout=timeout)
-        db.row_factory = sqlite3.Row
-        db.execute('PRAGMA foreign_keys=ON')
-        db.execute('PRAGMA cache_size=-8192')
-        db.execute('PRAGMA temp_store=FILE')
-        if not write:
-            db.execute('PRAGMA query_only=ON')
-        try:
-            yield db
-            if write:
-                db.commit()
-        except BaseException:
-            if write:
-                db.rollback()
-            raise
-        finally:
-            db.close()
-
+class Repository(StockoutDatabase):
     def initialize(self):
         if self.path.exists():
             try:

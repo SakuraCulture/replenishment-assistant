@@ -69,6 +69,11 @@ class Dashboard(QWidget):
         row.addWidget(self.dimension);v.addLayout(row);row=QHBoxLayout();row.addWidget(button('多维筛选',self.filter_dialog));row.addWidget(button('清空趋势筛选',self.clear))
         row.addWidget(button('节点概览',lambda:self.visual_tabs.setCurrentWidget(self.nodes)));row.addWidget(button('导出本视角',self.export,True));v.addLayout(row)
         self.note=label('先查询订单；缺失周期断线，未导入不算0。','muted');self.note.setWordWrap(True);self.note.setMaximumHeight(46);v.addWidget(self.note)
+        self.supply=label('','muted')
+        self.supply.setWordWrap(True)
+        self.supply.setToolTip('准入待核指门店准入或仓商品依据未齐。分配待核只计有正需求但实配未核的款次，不视为零分配。'
+                               '同一仓单逐商品取较小值，超量不抵缺口。仅在已核定范围计算满足率。缺价或分母为零的比率显示横线。')
+        v.addWidget(self.supply)
         self.nodes=QTableWidget(1,7);self.nodes.setHorizontalHeaderLabels([wf.NAMES[s] for s in wf.STAGES])
         self.nodes.horizontalHeader().setStretchLastSection(True);self.nodes.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.visual_tabs=QTabWidget();upper=QWidget();uv=QVBoxLayout(upper);uv.setContentsMargins(0,0,0,0)
@@ -78,6 +83,8 @@ class Dashboard(QWidget):
         self.visual_tabs.addTab(upper,'趋势数据');lower=QWidget();lv=QVBoxLayout(lower);lv.setContentsMargins(0,0,0,0)
         self.details=QTableWidget();self.details.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers);lv.addWidget(self.details)
         self.page=0;row=QHBoxLayout();row.addWidget(button('上100条',lambda:self.turn(-1)));row.addWidget(button('下100条',lambda:self.turn(1)));self.detail_note=label('');row.addWidget(self.detail_note,1);row.addWidget(button('返回全部周期',self.clear_period));lv.addLayout(row)
+        from joined_analytics_ui import bind_trend
+        self.joined=bind_trend(self,v)
         self.visual_tabs.addTab(lower,'商品明细');self.visual_tabs.addTab(self.nodes,'节点概览');v.addWidget(self.visual_tabs,1)
         row=QHBoxLayout();row.addWidget(button('联看留存缺货率趋势',self.load_stockout));self.stockout_note=label('只读已留存日报；不会采集商品或自动加载分析库。','muted');self.stockout_note.setWordWrap(True);self.stockout_note.setMaximumHeight(40);row.addWidget(self.stockout_note,1);v.addLayout(row)
         for control in (self.grain,self.mode,self.ratio,self.dimension):control.currentIndexChanged.connect(self.render)
@@ -86,10 +93,20 @@ class Dashboard(QWidget):
         if report is None:
             self.periods=[];self.trend_values=[];self.trend_headers=[]
             self.nodes.clearContents();self.table.setRowCount(0);self.details.setRowCount(0);self.chart.set_points([])
-            self.trend_note.clear();self.detail_note.clear();self.note.setText('打开趋势页时读取本次查询范围的明细。')
-    def rows(self):return wf.selected(self.report['rows'],self.filters) if self.report else []
-    def clear(self):self.filters={};self.clear_period()
-    def clear_period(self):self.period_filter=None;self.page=0;self.render()
+            self.supply.clear();self.trend_note.clear();self.detail_note.clear();self.note.setText('打开趋势页时读取本次查询范围的明细。')
+    def rows(self):
+        from joined_analytics_ui import selected
+        return selected(self,wf.selected(self.report['rows'],self.filters)) if self.report else []
+    def clear(self):
+        self.filters={}
+        if self.joined.plan:self.joined.clear()
+        else:self.clear_period()
+    def clear_period(self):
+        self.period_filter=None
+        self.page=self.trend_page=0
+        if self.report and self.report.pop('linked_stockout',None) is not None:
+            self.stockout_note.setText('趋势条件已变，请重新联看独立日报。')
+        self.render()
     def turn(self,step):self.page=max(0,self.page+step);self.render_details()
     def turn_trends(self,step):self.trend_page=max(0,self.trend_page+step);self.render_trends()
     def render_trends(self):
@@ -125,6 +142,8 @@ class Dashboard(QWidget):
         rows=self.rows();mode=self.mode.currentData();grain=('day','week','month')[self.grain.currentIndex()];index=self.ratio.currentIndex()
         self.periods=wf.trends(rows,self.report['query']['from'],self.report['query']['to'],grain,mode)
         m=wf.summary(rows,mode)
+        import supply_statistics
+        self.supply.setText(supply_statistics.caption(supply_statistics.summary(rows),mode,units=m['units']))
         for col,s in enumerate(wf.STAGES):self.nodes.setItem(0,col,QTableWidgetItem(display(m['stages'][s])));self.nodes.setColumnWidth(col,145)
         points=[]
         for r in self.periods:
@@ -138,6 +157,10 @@ class Dashboard(QWidget):
         self.trend_headers=['周期','分组',*wf.RATIOS,'所选比率变化(pp)','可比订单','可比商品','周期范围'];self.trend_values=values;self.render_trends()
         self.note.setText(f"按业务日期归属；{len(rows)}条、{m['orders']}单。比率使用同一批可比明细的分子合计÷分母合计；缺失及分母0留空。货值按签发价。数量单位：{'、'.join(m['units']) or '无'}。图为当前筛选合计；分组见“趋势数据”。")
         self.report['_workflow_options']={'filters':self.filters,'grain':grain,'metric':mode,'dimension':key}
+        if self.joined.plan:
+            from joined_filter import pack
+            self.report['_workflow_options'].update(joined_trend=pack(self.joined.plan.tree),
+                                                    joined_date=self.joined.plan.as_of.isoformat())
         self.render_details()
     @staticmethod
     def fill(table,headers,values):
@@ -162,7 +185,7 @@ class Dashboard(QWidget):
         if not self.report:return
         import workflow_stockout
         def done(data):
-            self.report['linked_stockout']=data;self.stockout_note.setText(f"门店{len(data['store'])}个日报；大仓{len(data['warehouse'])}个仓日。"+'；'.join(data['notes']))
+            self.report['linked_stockout']=data;self.stockout_note.setText(f"独立观测（不套用订单组合条件） · 门店{len(data['store'])}个日报；大仓{len(data['warehouse'])}个仓日。"+'；'.join(data['notes']))
             d=QDialog(self);d.setWindowTitle('留存缺货率趋势（独立观测）');d.resize(1080,640);v=QVBoxLayout(d);v.addWidget(label(data['basis'],'muted'))
             choice=QComboBox();choice.addItem('门店缺货率','store')
             for wh in ('山东仓','河北仓'):choice.addItem(wh+'缺货率',wh)
@@ -179,8 +202,12 @@ class Dashboard(QWidget):
             for kind,series in [('门店',data['store']),('大仓',data['warehouse'])]:
                 for r in series:
                     x=r.get('total',r);values.append([kind,r['day'],r.get('warehouse','所选门店范围'),x['zero'],x['base'],display(x['rate'],True),x.get('bad',x.get('pending',0))])
-            self.fill(table,['观测对象','观测日期','范围','缺货数','统计基数','缺货率','指标待核'],values);v.addWidget(table,1)
+            self.fill(table,['观测对象','观测日期','范围','缺货数','统计基数','缺货率','指标待核'],values)
+            from joined_filter_ui import inspect_grid
+            d.joined=inspect_grid('analytics.stockout',d,v,table,'仅查独立日报 · 不改变趋势导出')
+            v.addWidget(table,1)
             v.addWidget(button('关闭',d.accept))
             try:d.exec()
             finally:d.deleteLater()
+        # An order-line condition cannot be converted to the independent stockout denominator.
         self.owner.start_task(workflow_stockout.read,(self.owner.host.work_repository.path,self.report['query'],self.filters),done)

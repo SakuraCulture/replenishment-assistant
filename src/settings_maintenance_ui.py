@@ -42,7 +42,10 @@ def confirm_plan(parent,host,plan):
     v.addWidget(label(f"影响 {len(plan['values'])} 家门店的后续默认。当前作业和已签发历史均不改变。",'section'))
     if plan['conflicts']:v.addWidget(label('以下门店后来又修改过，本次不撤销：'+'、'.join(plan['conflicts'])))
     search=QLineEdit();search.setPlaceholderText('搜索门店或参数');v.addWidget(search)
-    table,model=grid(d,['门店编码','设置项','现有默认','修改后默认'],diffs(plan));fit_diff_grid(table);search.textChanged.connect(model.filter);v.addWidget(table,1)
+    table,model=grid(d,['门店编码','设置项','现有默认','修改后默认'],diffs(plan));fit_diff_grid(table);search.textChanged.connect(model.filter)
+    from joined_filter_ui import business_grid
+    d.joined=business_grid('config.diff',d,v,table,'仅查找 · 确认保存完整变更')
+    v.addWidget(table,1)
     row=QHBoxLayout();row.addWidget(button('取消',d.reject));go=button('确认保存默认',d.accept,True);go.setEnabled(bool(plan['values']));row.addWidget(go);v.addLayout(row)
     if d.exec()!=QDialog.DialogCode.Accepted:return False
     try:history.apply(host.work_repository,plan)
@@ -61,7 +64,10 @@ def open_history(parent,host, *, code=None):
     v.addWidget(label(('门店编码 '+code+' · 查看此门店留存的默认变更。') if code else
                       '撤销只还原未被后续修改的门店；恢复旧配置会先比较当前值。升级前未留存的旧值不能恢复。'))
     choices=QComboBox();v.addWidget(choices)
-    table,model=grid(d,['门店编码','设置项','变更前','变更后']);fit_diff_grid(table);v.addWidget(table,1)
+    table,model=grid(d,['门店编码','设置项','变更前','变更后']);fit_diff_grid(table)
+    from joined_filter_ui import business_grid
+    d.joined=business_grid('config.change',d,v,table,'只读变更记录')
+    v.addWidget(table,1)
     cursors=[None];state={'next':None,'entry':None}
     navigation=QHBoxLayout();previous=button('上一页',lambda:turn(False));following=button('下一页',lambda:turn(True))
     navigation.addWidget(previous);navigation.addWidget(following);v.addLayout(navigation)

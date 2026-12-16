@@ -56,6 +56,10 @@ class PaidReturnUI(unittest.TestCase):
         self.assertEqual(generate.call_args.args[3:],(self.bid,True))
     def second_batch(self):
         other=self.f.second_store();r=batches.execute(self.path,batches.preview_new(self.path,[other],{'河北仓':fixture.catalog(stock=80)}))
+        # A second *paid correction* really does require the original batch.
+        lifecycle.commit(self.path,orders.payment_plan(self.path,r['generated'][0]))
+        with patch.object(self.f.f,'h',other):
+            self.f.f.save('return',[{'门店编码':other['store'],'门店确认数量':70}])
         self.refresh([self.h,other]);self.select([self.h,other]);return other,r['batch_id']
     def test_multiple_batches_choose_one_and_keep_all_checked(self):
         other,bid=self.second_batch();chosen=set(self.page.chosen)
@@ -69,8 +73,19 @@ class PaidReturnUI(unittest.TestCase):
         generate.assert_not_called();self.assertEqual(self.page.chosen,chosen);self.assertFalse(self.page.reviewing)
     def test_pending_selected_order_is_not_silently_dropped(self):
         other=self.f.second_store();self.refresh([self.h,other]);self.select([self.h,other])
-        with patch('jst_results_ui.QMessageBox.information') as notice,patch('jst_ui.generate') as generate:self.page.reallocate_btn.click()
-        generate.assert_not_called();self.assertIn(other['number'],notice.call_args.args[2]);self.assertEqual(len(self.page.chosen),2)
+        saved=set(self.page.chosen)
+        with patch('jst_ui.generate',return_value=None) as generate:
+            self.assertIn('更正勾选单（1单）',self.page.reallocate_btn.text())
+            self.page.reallocate_btn.click()
+            self.assertEqual([results.key(h) for h in generate.call_args.args[2]],[results.key(self.h)])
+            self.assertEqual(generate.call_args.args[3:],(self.bid,True))
+            self.assertIn(other['number'],self.page.status.text())
+            self.assertEqual(self.page.chosen,saved)
+            self.page.prepare_btn.click()
+            self.assertEqual(generate.call_count,2)
+            self.assertTrue(generate.call_args.kwargs['fresh'])
+            self.assertEqual([results.key(h) for h in generate.call_args.args[2]],[results.key(other)])
+            self.assertEqual(self.page.chosen,saved)
     def test_preview_and_confirmation_explain_old_payment_is_preserved(self):
         from jst_ui import GenerationDialog
         def run(parent,fn,args,*a,**kw):return fn(*args)
@@ -78,8 +93,10 @@ class PaidReturnUI(unittest.TestCase):
             d=GenerationDialog(self.page,self.host,[self.h],self.bid,True);self.dialogs.append(d);self.app.processEvents();d.preview_btn.click()
             self.assertIsNotNone(d.plan);self.assertTrue(d.generate_btn.isEnabled())
             self.assertIn('旧付款事实保留',d.summary.text());self.assertIn('需重新核对付款',d.summary.text())
-            with patch('jst_ui.confirm',return_value=False) as confirm:d.generate_btn.click()
-            self.assertIn('旧付款保留',confirm.call_args.args[2]);self.assertIsNone(d.worker)
+            with patch('jst_ui.review_rows',return_value=False) as confirm:d.generate_btn.click()
+            self.assertIn('旧付款保留',confirm.call_args.args[4])
+            self.assertEqual([r[1] for r in confirm.call_args.args[3]],[self.h['number']])
+            self.assertIsNone(d.worker)
 
 
 if __name__=='__main__':unittest.main()

@@ -21,6 +21,9 @@ def seed(root, stage):
     from test_lifecycle import LifecycleTests
 
     root.mkdir()
+    # Keep both phases in this explicitly offline fixture's process scope.
+    # Never try to activate an operator's running workbench during a reopen.
+    write(root/'synthetic.json',{'synthetic':True,'live_platform':False,'stage':stage})
     sample=LifecycleTests();sample.root=root;sample.count=0
     from test_archive_orders import seed as signed
     sample.work,sample.repo,sample.payload=signed(root)

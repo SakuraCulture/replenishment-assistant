@@ -12,7 +12,7 @@ def notify(host, message):
     host.statusBar().showMessage(message, 8000)
 
 
-def open_scope(host, codes, *, group='review_scope', caption='所选门店', listing=None):
+def open_scope(host, codes, *, group='review_scope', caption='所选门店', listing=None, after_apply=None):
     requested = tuple(dict.fromkeys(codes))
     if not requested or host.closing:
         return
@@ -26,24 +26,29 @@ def open_scope(host, codes, *, group='review_scope', caption='所选门店', lis
     if active is not None:
         if active['codes'] != requested:
             notify(host, '所选范围含正在审核的门店。请先返回已打开的商品决策工作台。')
-        elif active.get('dialog'):
-            dialog = active['dialog']
-            dialog.show()
-            dialog.raise_()
-            dialog.activateWindow()
-            if group != 'review_scope':
-                dialog.show_special_group(group)
-        elif active.get('data'):
-            active['show'](True)
         else:
-            notify(host, '正在准备所选门店商品决策。')
+            if after_apply:
+                active['after_apply'] = after_apply
+            if active.get('dialog'):
+                dialog = active['dialog']
+                dialog.show()
+                dialog.raise_()
+                dialog.activateWindow()
+                if group != 'review_scope':
+                    dialog.show_special_group(group)
+                if after_apply:
+                    dialog.guide_signing()
+            elif active.get('data'):
+                active['show'](True)
+            else:
+                notify(host, '正在准备所选门店商品决策。')
         return
 
     day = host.job_day
     token = {s: result_token(host.results, s) for s in requested}
     drafts = {s: host.preissue_drafts[s] for s in requested if s in host.preissue_drafts}
     head = job_head(host.work_repository, day)
-    request = {'codes': requested, 'data': None, 'dialog': None}
+    request = {'codes': requested, 'data': None, 'dialog': None, 'after_apply': after_apply}
     opened[requested] = request
     anchor = (host.sections.currentIndex(), host.pages.currentIndex())
 
@@ -78,6 +83,8 @@ def open_scope(host, codes, *, group='review_scope', caption='所选门店', lis
         request.update(dialog=dialog, data=None)
         dialog.finished.connect(lambda code: closed(code, dialog))
         dialog.show()
+        if request['after_apply']:
+            QTimer.singleShot(0, dialog, dialog.guide_signing)
 
     def closed(code, dialog):
         opened.pop(requested, None)
@@ -85,6 +92,8 @@ def open_scope(host, codes, *, group='review_scope', caption='所选门店', lis
         try:
             if code == QDialog.DialogCode.Accepted and dialog.outcome:
                 finish(host, requested, dialog.outcome)
+                if dialog.outcome['action'] == 'apply' and request['after_apply']:
+                    QTimer.singleShot(0, host, request['after_apply'])
         finally:
             dialog.deleteLater()
 

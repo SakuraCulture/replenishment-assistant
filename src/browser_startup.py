@@ -27,6 +27,9 @@ def yield_startup(host, kind, *, progress=lambda _: None, cancel=None):
 def error_result(error):
     code = error.get('code', '') if isinstance(error, dict) else getattr(error, 'code', '')
     message = error.get('message', '') if isinstance(error, dict) else str(error)
+    if code == 'WAIT_BROWSER_SETUP':
+        return result('CONFIG_REQUIRED', '请在原来登录翱象的 Edge 打开 edge://inspect/#remote-debugging，'
+                      '允许当前实例连接后点“重新检查”。无需重绑门店。', code)
     if code in {'LOGIN_REQUIRED', 'LOGIN_TIMEOUT', 'NOT_LOGGED_IN', 'WAIT_LOGIN'}:
         return result('LOGIN_REQUIRED', '请在对应浏览器完成登录；程序会自动复核。' + message, code)
     if code == 'WRONG_ACCOUNT':
@@ -36,6 +39,20 @@ def error_result(error):
     if code in {'NOT_CONFIGURED', 'SETUP_REQUIRED', 'MACHINE_REBIND_REQUIRED', 'COMPANY_REQUIRED', REBIND_REQUIRED}:
         return result('CONFIG_REQUIRED', message, code)
     return result('FAILED', message or '连接检查未完成，请查看详情后重试。', code)
+
+
+def ax_health(previous, data, client):
+    """An indeterminate heartbeat cannot mask an actionable login failure."""
+    if data.get('login_error'):
+        value = error_result(data['login_error'])
+    elif data.get('login_state') == 'VERIFIED' and data.get('state') == 'CONNECTED':
+        value = result('READY','当前共享连接的商家身份已核验。')
+    elif (previous and previous.get('client') is client
+          and previous.get('state') in ('FAILED','CONFIG_REQUIRED','LOGIN_REQUIRED','WRONG_ACCOUNT','CHECKING')):
+        return previous
+    else:
+        value = result('WAITING','当前连接尚未完成身份核验，请点“重新检查”核实登录。')
+    return {**value,'client':client}
 
 
 def check_ax(client, cancel, report):
@@ -84,7 +101,9 @@ def check_jst(client, names, cancel, report):
             report(name, result('DISABLED', '本仓自动同步已停用，保留原设置；需要时在仓配置中启用。'))
             continue
         report(name, result('CHECKING', '正在复用本仓专用浏览器并核验账号…' if account else '正在自动准备本仓独立浏览器，登录后自动核验保存…'))
-        ack = client.request('accounts.ensure', warehouse=name, expected_version=account['bindingVersion'] if account else state.get('binding_epochs',{}).get(name,0))
+        expected = account['bindingVersion'] if account else state.get('binding_epochs',{}).get(name,0)
+        ack = client.request('accounts.ensure', warehouse=name, expected_version=expected)
+        retried = False
         ident = ack['operation_id']; stopped = False; deadline = time.monotonic() + 150
         while True:
             state = client.request('sync.status', include_batches=False, operation_id=ident)
@@ -92,6 +111,22 @@ def check_jst(client, names, cancel, report):
             if not op:
                 raise RuntimeError('账号核验记录缺失，请检查原连接；未重新提交。')
             if op['state'] != 'RUNNING' and (state.get('active') or {}).get('id') != ident:
+                # Re-open the read-only identity check only on a known binding and
+                # after the previous check has definitively stopped. Never retry setup.
+                if (not retried and account and not stopped and not cancel.is_set()
+                        and time.monotonic() < deadline and op['state'] == 'FAILED'
+                        and (op.get('error') or {}).get('code') in ('CONTROL_NOT_READY','JST_PAGE_LOCATION')):
+                    retried = True
+                    report(name, result('CHECKING', '登录页控件未就绪，正在重新进入本仓页面核验一次…'))
+                    if cancel.wait(.5):
+                        return
+                    current = client.request('sync.status', include_batches=False)
+                    binding = next((a for a in current.get('accounts', []) if a['warehouse']==name), None)
+                    if (not current.get('running') and binding and binding.get('enabled')
+                            and not current.get('rebind_required',{}).get(name)
+                            and binding.get('bindingVersion') == expected and not cancel.is_set()):
+                        ident = client.request('accounts.ensure', warehouse=name, expected_version=expected)['operation_id']
+                        continue
                 break
             if (cancel.is_set() or time.monotonic() > deadline) and not stopped:
                 # Only cancel the read-only account operation that this check started.

@@ -95,6 +95,8 @@ def _require_inputs(db, p):
 
 
 def _require_plan(db, p):
+    from jst_manual_outcome import check_risk
+    check_risk(db,p['head'])
     _require_inputs(db,p)
     from store_consumables import require_document
     require_document(db, p['head'], (line[0] for line in p['lines']))
@@ -129,7 +131,7 @@ def prepare(path, selected, progress=lambda _:None, cancel=None, *, order_phone=
     for i, row in enumerate(selected,1):
         checkpoint(cancel)
         h=row['head']; stats={}
-        progress(RowProgress('制表 '+show_name(h),i,len(selected)))
+        progress(RowProgress('制表 '+show_name(h),i-1,len(selected)))
         try:
             with closing(wr.read_connection(path)) as db:
                 db.execute('BEGIN')
@@ -140,7 +142,7 @@ def prepare(path, selected, progress=lambda _:None, cancel=None, *, order_phone=
                 old = store.read_warehouse_order(db,h)
                 if expected_setup is not None and any((old or {}).get(k)!=expected_setup[k] for k in ('online','sequence')):
                     raise Check('确认后的原下单任务已变化，请核对原任务')
-                if old and old['stage'] in store.RELEASED:
+                if old and (old['stage'] in store.RELEASED or store.manual_pending(old)):
                     ready.append(old['online'])
                     continue
                 online = old['online'] if old else store.after_withdrawals(db,_successor_online(db,h) or _online(h))
@@ -168,14 +170,20 @@ def prepare(path, selected, progress=lambda _:None, cancel=None, *, order_phone=
                 snapshot['import_format']=import_format
             if order_phone is not None:
                 snapshot['order_phone']=order_phone
-            with closing(store.connection(path)) as db,db:
-                begin(db,cancel)
+            # A simultaneous list refresh may briefly retain a read snapshot.
+            # Keep the same guarded transaction through a busy COMMIT.
+            from workbench_writer import transaction
+            with transaction(path,cancel,operation='jst.prepare',progress=progress) as db:
                 _require_plan(db,snapshot)
                 store.schema(db)
                 store.put_prepared(db,snapshot,workbook,(old or {}).get('sequence'))
             ready.append(online)
         except ValueError as exc:
             failed.append({'order':show_name(h),'warehouse':h['warehouse'],'number':h['number'],'reason':str(exc),'stats':stats})
+        finally:
+            from work_progress import report
+            report('done',current=len(ready),total=len(selected),label='已备表',
+                   text=f'已备表或沿用 {len(ready)}/{len(selected)} 张 · 待核 {len(failed)} 张 · 本步不导入')
     return {'ready':ready,'failed':failed}
 
 
@@ -186,6 +194,11 @@ def export_file(path, online, target, progress=lambda _:None, cancel=None):
         special=row and has_special(db,'special_packages') and db.execute('SELECT 1 FROM special_packages WHERE online=?',(online,)).fetchone()
         if row and not row.get('historical'):
             head=row['payload']['head']
+            from daily_order_rounds import hold
+            from jst_manual_outcome import check_risk
+            check_risk(db,head)
+            if hold(db,row['gid']):
+                raise Check('原分配已暂停，待核对新版分配')
             if allocations.allocation_round(db,head) and allocations.active(db,head)!=row['gid']:
                 raise Check('库存分配已重做，请用本次分配重新制表')
     if not row or row['stage'] in store.RELEASED:
@@ -195,6 +208,18 @@ def export_file(path, online, target, progress=lambda _:None, cancel=None):
         from special_native import jst_file
         return jst_file(path,row,target)
     dest=Path(target)
+    if not row.get('historical'):
+        # Reserve the export before publication. A crash in the filesystem
+        # window must not let a local release assume that no XLS escaped.
+        with closing(store.connection(path)) as db,db:
+            begin(db,cancel)
+            current=store.read(db,online)
+            if (not current or current.get('historical') or current['sequence']!=row['sequence']
+                    or current['file_sha']!=row['file_sha'] or hold(db,row['gid'])):
+                raise Check('原任务或分配已变化，停止导出')
+            check_risk(db,head)
+            allocations.event(db,head,'原生下单文件准备导出',{'gid':row['gid'],'online':online,'sha':row['file_sha']})
+            db.commit()
     with dest.open('xb') as stream:
         stream.write(row['workbook'])
     return str(dest)
@@ -240,16 +265,45 @@ class Browser:
 
     def request(self, action, **values):
         try:
+            if getattr(self,'scoped_daily',False):
+                values['daily_order_session']=True
+            if action in ('lookup','payment_detail') and values.get('daily_original'):
+                return self._read_original(action,values)
             return self.lease.request('order.'+action,timeout=180,**values)
         except ComponentError as exc:
             raise _client_error(exc) from None
+
+    def _read_original(self,action,values):
+        warehouse=values['spec']['warehouse']
+        progress=getattr(self,'progress',lambda _:None)
+        reentered=reconnected=False
+        until=time.monotonic()+35
+        while True:
+            try:
+                return self.lease.request('order.'+action,timeout=max(1,until-time.monotonic()),**values)
+            except ComponentError as exc:
+                if reconnected or time.monotonic()>=until:
+                    raise
+                location=exc.code in ('JST_PAGE_LOCATION','CONTROL_NOT_READY')
+                if location and not reentered:
+                    progress(warehouse+' · 重新进入原单页面，只查原单')
+                    values={**values,'reenter_page':True}
+                    reentered=True
+                    continue
+                if not location and exc.code not in ('JST_CONNECTION_LOST','CONNECTION_NOT_ESTABLISHED'):
+                    raise
+                progress(warehouse+' · 仅重连本仓，沿原号继续')
+                self.lease.reconnect(warehouse)
+                reconnected=True
 
     def action(self, action, order, **extra):
         p=order['payload']
         spec={'warehouse':p['head']['warehouse'],'shop':p['shop']['name'],'online':p['online'],
                'internal':order['internal'],'phase':order['stage'],
               'binding':(order['proof'] or {}).get('binding')}
-        if action=='payment_detail' or action=='lookup' and extra.get('identity_only'):
+        if (action=='payment_detail' or action=='lookup' and extra.get('identity_only')) and confirmation.daily_read(order):
+            extra['daily_original']=True
+        elif action=='payment_detail' or action=='lookup' and extra.get('identity_only'):
             spec['contact']={'buyer':p['profile']['values']['buyer']}
         elif action in ('preview','lookup','stage_import','stage_audit'):
             spec['contact']=p['profile']['values']
@@ -354,6 +408,12 @@ def _save(path, order, stage, cancel, *, check_plan=False, proof=None, reason=''
         elif stage=='AUDIT_UNKNOWN' and order['stage']=='IMPORTED':
             require_jst_dispatch(db,order,reuse=True)
         result=store.update(db,order,stage,proof=proof,reason=reason)
+        if stage=='IMPORT_UNKNOWN' and confirmation.daily_read(result):
+            from daily_jst_reads import begin_read,finish
+            if check_plan:
+                begin_read(db,result,'lookup','已登记导入意图，仅按原线上号查回')
+            if proof and (proof.get('import_not_sent') or (proof.get('import_receipt') or {}).get('fail_count')):
+                finish(db,result,'ENDED','原导入未成功，待核实原预览')
         if stage in store.UNRESOLVED and stage!=order['stage']:
             _event(db,result,'聚水潭自动下单执行意图',{'stage':stage})
         if proof and proof.get('import_receipt') and not (order.get('proof') or {}).get('import_receipt'):
@@ -371,10 +431,46 @@ def _legacy_audit_not_dispatched(order):
             and order['reason']=='原订单商品详情尚未关闭')
 
 
+def _pending_exception(path, order, result, cancel):
+    """Keep a native observation distinct from a verified order/payment binding."""
+    from warehouse_execution import validate_visibility
+    info = confirmation.observation(result)
+    reason = confirmation.exception_note(order, info, '' if confirmation.daily_read(order) else confirmation.buyer_issue(result))
+    proof = {**order['proof'], 'original_exception':info}
+    if order.get('historical') or order['stage'] == 'CANCELLED':
+        raise Check(reason)
+    if order['proof'].get('original_exception') == info and order['reason'] == reason:
+        return {**order, 'lookup_exception':True}
+    head = order['payload']['head']
+    with closing(store.connection(path)) as db, db:
+        begin(db, cancel)
+        validate_visibility(db, head)
+        if allocations.active(db, head) != order['gid']:
+            raise wr.Conflict(GENERATION_CHANGED)
+        # An unverified number must never enter the internal field, a live
+        # mapping, a successor or the payment queue.
+        stage = 'REVIEW' if order['internal'] else 'IMPORT_UNKNOWN'
+        saved = store.update(db, order, stage, proof=proof, status='exception', reason=reason)
+        from daily_jst_reads import finish
+        finish(db,saved,'REVIEW',reason)
+        if order['internal']:
+            from jst_fulfillment_store import current as candidate, observe
+            confirmation.record(db, saved, info['status'])
+            prior = candidate(db, order['online'])
+            if prior:
+                observe(db, order['online'], 'PAYMENT_SOURCE_PENDING', reason, prior.get('digest'))
+        _event(db, saved, '聚水潭原单异常待核', {'observed':info, 'bound':bool(order['internal'])})
+        commit(db, cancel)
+    return {**saved, 'lookup_exception':True}
+
+
 def _record_found(path, order, result, cancel, *, identity_only=False, manual_proof=None):
     from jst_cancellation import CANCELLED, PAYMENT_REVIEW, record as record_cancellation
     not_dispatched=_legacy_audit_not_dispatched(order)
     if result.get('found') is not True:
+        if (order.get('proof') or {}).get('original_exception'):
+            return {**order,'lookup_missing':True,
+                    'reason':'本次未查到原号，保留上次异常记录，请核对合并或拆分去向。'}
         if not_dispatched:
             return {**order,'reason':'尚未查到唯一原单，请继续核对'}
         if order['stage'] in ('IMPORT_UNKNOWN','IMPORT_FAILED'):
@@ -382,19 +478,42 @@ def _record_found(path, order, result, cancel, *, identity_only=False, manual_pr
         saved = _save(path,order,order['stage'],cancel,reason='按原线上单号尚未查到唯一订单，保留原状态，请继续核对')
         return {**saved,'lookup_missing':True}
     proof=manual_proof if manual_proof is not None else order['proof']
-    if result.get('binding')!=proof['binding'] or result.get('online')!=order['online']:
+    daily = identity_only and manual_proof is None and confirmation.daily_read(order)
+    if daily and not confirmation.same_original(order,result):
+        raise Check('原线上单号、仓或店铺标识不符，或查到多张候选，请核对原单')
+    if not daily and (result.get('binding')!=proof['binding'] or result.get('online')!=order['online']):
         raise Check('回查的企业、店铺或线上单号与原任务不同')
     if not identity_only:
         _preview_evidence(order, {**result,'exists':False,'issues':[]})
     internal=result.get('internal')
-    if not isinstance(internal,str) or not re.fullmatch(r'[0-9]{1,40}',internal) or order['internal'] not in (None,internal):
+    if not isinstance(internal,str) or not re.fullmatch(r'[1-9][0-9]{0,39}',internal) or order['internal'] not in (None,internal):
         raise Check('原线上单号尚未对应唯一的聚水潭内部订单号')
+    observed = proof.get('original_exception')
+    if observed and observed.get('internal') != internal:
+        raise Check('本次内部单号与原异常记录不同，请沿原线上单号核对合并或拆分去向，不自动换号')
     reported_state=result.get('status')
     native_status=result.get('native_status')
-    if identity_only and native_status not in confirmation.PAYMENT_STATES | confirmation.REVERSED:
+    if identity_only and not daily and native_status not in confirmation.PAYMENT_STATES | confirmation.REVERSED:
         raise Check('已查到原单，平台状态仍待核')
-    identity_basis = None
-    if identity_only:
+    if native_status in confirmation.EXCEPTION_STATES:
+        if manual_proof is not None:
+            raise Check(confirmation.exception_note(order, confirmation.observation(result)))
+        return _pending_exception(path, order, result, cancel)
+    if observed:
+        if daily and native_status in confirmation.PAYMENT_STATES:
+            pass  # Same original identity, and the split/merge condition has cleared.
+        elif native_status in confirmation.PAYMENT_STATES and identity_only and manual_proof is None:
+            details = result.get('payment_receipt') or result
+            if details.get('native_status') != native_status:
+                raise Check('原异常单状态发生变化，请继续核对原单')
+            order_payment.verify_details({**order, 'internal':internal}, details, cancel)
+            if not proof.get('manual_binding') and not confirmation.buyer_issue(details):
+                order_payment.verify_import_items(order, details, cancel)
+        elif native_status != CANCELLED and manual_proof is None:
+            raise Check('原单异常尚未核清，请按原线上单号继续核对，不重复导入')
+        proof = {k:v for k,v in proof.items() if k != 'original_exception'}
+    identity_basis = 'warehouse_shop_exact_online_unique' if daily else None
+    if identity_only and not daily:
         buyer_problem = confirmation.buyer_issue(result)
         if buyer_problem:
             if result.get('buyer_check') != 'unavailable':
@@ -407,7 +526,8 @@ def _record_found(path, order, result, cancel, *, identity_only=False, manual_pr
                 order_payment.verify_details(order,result,cancel)
                 identity_basis = 'manual_binding_and_native_items'
             elif native_status in confirmation.PAYMENT_STATES or native_status == CANCELLED:
-                order_payment.verify_import_items(order, result, cancel)
+                if not observed or native_status == CANCELLED:
+                    order_payment.verify_import_items(order, result, cancel)
                 identity_basis = 'original_preview_and_item_details'
             else:
                 hint = f'聚水潭原单当前为“{native_status}” · {buyer_problem}'
@@ -416,7 +536,7 @@ def _record_found(path, order, result, cancel, *, identity_only=False, manual_pr
     confirmed=identity_only and native_status in confirmation.PAYMENT_STATES
     if confirmed:
         state='audited' if native_status==confirmation.AUDITED else 'awaiting' if native_status==confirmation.AWAITING else 'ordered'
-    elif native_status in SHIPPING_PLATFORM_STATES:
+    elif daily or native_status in SHIPPING_PLATFORM_STATES:
         state='review'
     elif reported_state in ('audited','review'):
         state='audited' if native_status==ORDINARY_AUDIT_DONE else 'review'
@@ -428,7 +548,7 @@ def _record_found(path, order, result, cancel, *, identity_only=False, manual_pr
         stage='AUDIT_UNKNOWN'
     if order['stage']=='AUDITED' and stage=='IMPORTED' and not confirmed:
         stage='REVIEW'
-    issues=_issues(result)
+    issues='' if daily else _issues(result)
     if issues:
         stage='REVIEW'
     reason={'IMPORTED':'已按线上单号核对原单，导入完成','AUDITED':'普通审核已完成，聚水潭状态为'+ORDINARY_AUDIT_DONE,
@@ -491,6 +611,12 @@ def _record_found(path, order, result, cancel, *, identity_only=False, manual_pr
         # A cancellation from an earlier allocation must never restore its live links.
         if not detached:
             _bind_current_order(db, current, result, stage, native_status)
+        if daily:
+            from daily_jst_reads import begin_read,finish
+            if not detached and stage in ('IMPORTED','AUDITED','AUDIT_UNKNOWN'):
+                begin_read(db,current,'detail','已回绑，正在读取平台明细')
+            else:
+                finish(db,current,'ENDED',reason)
         detail={'internal':internal,'stage':stage}
         if detached:
             detail['retained_allocation']=active_gid
@@ -543,26 +669,31 @@ def lookup_scoped(browser, order, *, allow_unbound=True):
     binding = proof.get('binding')
     if not binding and allow_unbound:
         binding = browser.action('probe', order).get('binding')
+    daily=confirmation.daily_read(order)
     if (not binding or binding.get('warehouse') != order['payload']['head']['warehouse']
             or binding.get('shop') != order['payload']['shop']['name']
-            or not all(binding.get(k) for k in ('company', 'coid', 'uid', 'shop_id'))
-            or binding.get('version') is None):
+            or not binding.get('shop_id')
+            or not daily and (not all(binding.get(k) for k in ('company', 'coid', 'uid'))
+                              or binding.get('version') is None)):
         raise Check('缺少原仓企业和店铺绑定凭据')
     row = {**order, 'proof': {**proof, 'binding': binding, 'file_sha': order['file_sha']}}
     result = browser.action('lookup', row, identity_only=True)
-    if result.get('binding') != binding or result.get('online') != order['online']:
+    if not confirmation.same_original(row,result):
         raise Check('回查的企业、店铺或线上单号与原任务不同')
     return row, result
 
 
 def _review(path, browser, order, cancel, *, identity_only=False, include_payment=False):
     options={'identity_only':True} if identity_only else {}
-    if identity_only and include_payment:
+    daily = identity_only and confirmation.daily_read(order)
+    if identity_only and not daily and (include_payment or (order.get('proof') or {}).get('original_exception')):
         options['include_payment']=True
     result=browser.action('lookup',order,**options)
+    from work_progress import report
+    report('query')
     saved=_record_found(path,order,result,cancel,identity_only=identity_only)
     receipt=result.get('payment_receipt')
-    if include_payment and isinstance(receipt,dict):
+    if include_payment and not daily and isinstance(receipt,dict):
         return {**saved,'payment_receipt':receipt}
     return saved
 
@@ -642,8 +773,10 @@ def _preview_pending(path,browser,order,cancel):
     binding=proof.get('binding')
     if order['internal'] or not binding or proof.get('file_sha')!=order['file_sha']:
         raise Check('原文件或店铺绑定无法核实，请核对原单')
+    if proof.get('original_exception'):
+        raise Check('已查到平台原单，请点「核对原单」继续，不能再次预览导入')
     lookup=browser.action('lookup',order,identity_only=True)
-    if lookup.get('binding')!=binding or lookup.get('online')!=order['online']:
+    if not confirmation.same_original(order,lookup):
         raise Check('本次查询的仓账号、店铺或线上单号与原任务不同')
     if lookup.get('found') is True:
         return _record_found(path,order,lookup,cancel,identity_only=True)
@@ -679,7 +812,50 @@ def _preview_pending(path,browser,order,cancel):
     return fresh
 
 
-def _process(path, browser, order, action, cancel, *, expected_binding=None, include_payment=False):
+def _preview_current(path, browser, order, cancel, progress):
+    """Only retry the non-submitting preview of this unchanged local file."""
+    warehouse = order['payload']['head']['warehouse']
+    reentered = reconnected = False
+    while True:
+        checkpoint(cancel)
+        try:
+            return browser.action('preview',order)
+        except PlatformCheck as exc:
+            location = (exc.code in ('CONTROL_NOT_READY','JST_PAGE_LOCATION') or
+                        (exc.code=='ORDER_PAGE_CHANGED' and str(exc)=='聚水潭页或连接响应待核'))
+            disconnected = exc.code in ('JST_CONNECTION_LOST','CONNECTION_NOT_ESTABLISHED')
+            # A stock, quantity, identity or document error must be handled
+            # by the operator. This function never receives a submit permit.
+            if (not (location or disconnected) or reconnected or order['stage']!='PREPARED'
+                    or order.get('internal') or order.get('historical')):
+                raise
+            reset = disconnected or reentered
+            if reset and not callable(getattr(getattr(browser,'lease',None),'reconnect',None)):
+                raise
+        checkpoint(cancel)
+        if reset:
+            progress(warehouse+'预览连接待恢复，仅重新连接本仓并核对原文件')
+            try:
+                browser.lease.reconnect(warehouse)
+            except ComponentError as exc:
+                raise _client_error(exc) from None
+            reconnected = True
+        else:
+            progress(warehouse+'预览页面未就绪，重新进入本仓页面核对原文件')
+            reentered = True
+        checkpoint(cancel)
+        with closing(wr.read_connection(path)) as db:
+            db.execute('BEGIN')
+            current = store.read(db,order['online'])
+            if (not current or current.get('historical') or current.get('internal')
+                    or store.manual_pending(current) or current['stage']!='PREPARED'
+                    or any(current[k]!=order[k] for k in ('sequence','file_sha','digest','gid'))):
+                raise Check('预览任务或原文件已更新，请刷新原任务。')
+            _require_plan(db,order['payload'])
+
+
+def _process(path, browser, order, action, cancel, *, expected_binding=None, include_payment=False,
+             progress=lambda _:None):
     if order.get('historical'):
         if action=='recover' and (order.get('proof') or {}).get('binding') and order['stage'] in store.UNRESOLVED:
             from daily_order_rounds import managed
@@ -725,7 +901,7 @@ def _process(path, browser, order, action, cancel, *, expected_binding=None, inc
         _require_plan(db,order['payload'])
         order['preview_names']=_preview_names(db,order)
     if action=='preview':
-        evidence=_preview_for_submit(order,browser.action('preview',order))
+        evidence=_preview_for_submit(order,_preview_current(path,browser,order,cancel,progress))
         prior=(order['proof'] or {}).get('binding')
         if prior and evidence['binding']!=prior:
             raise Check('本次预览的仓账号或店铺与原任务不同')
@@ -743,10 +919,12 @@ def _process(path, browser, order, action, cancel, *, expected_binding=None, inc
     if not _same_order(_preview_for_submit(order,fresh),order['proof']) or not fresh.get('permit'):
         raise Check('平台预览或目标店铺已变化，请重新预览')
     intent=_save(path,order,'IMPORT_UNKNOWN',cancel,check_plan=True,reason='已保存导入意图，等待原单回查')
+    progress('正在办理聚水潭导入，已保存原编号，尚未核实平台结果')
     dispatched=_send_intent(path,browser,intent,'import',fresh['permit'])
     intent=_save_import_receipt(path,intent,dispatched,fresh['permit'])
     if intent['proof'].get('import_not_sent') or store.display_stage(intent['stage'],intent['proof'].get('import_receipt'))=='IMPORT_FAILED':
         return intent
+    progress('正在按原线上单号核对平台回执，请勿重复导入')
     return _review(path,browser,intent,cancel,identity_only=True,include_payment=include_payment)
 
 
@@ -759,17 +937,27 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
             heads = [order['payload']['head'] for key in keys if (order := store.read(db,key))]
         require_single(path,heads)
     responses=[]
+    from work_progress import report
+    progress_label='预览就绪' if action=='preview' else '已核回原单' if action in ('submit','recover') else '已检查'
+    def seen(key,ok):
+        report('order-result',key=key,ok=bool(ok),label=progress_label,total=len(keys),
+               only_preview=action=='preview')
     for i,online in enumerate(dict.fromkeys(keys),1):
         checkpoint(cancel)
         with closing(wr.read_connection(path)) as db:
             order=store.read(db,online,workbook=action in ('preview','submit'))
         if not order:
-            raise Check('原下单任务已找不到，请刷新')
+            if len(keys)==1:
+                raise Check('原下单任务已找不到，请刷新')
+            responses.append(dict(online=online,stage='REVIEW',ok=False,reason='原下单任务已找不到，请刷新'))
+            seen(online,False)
+            continue
         if approved is not None and order['sequence']!=approved.get(online):
             responses.append({'online':online,'stage':order['stage'],'ok':False,
                               'reason':'确认范围内的任务已更新，请刷新后重新核对'})
+            seen(online,False)
             continue
-        progress(RowProgress(show_name(order['payload']['head']),i,len(keys)))
+        progress(RowProgress(show_name(order['payload']['head']),i-1,len(keys)))
         ok=True
         error_code=None
         try:
@@ -779,7 +967,9 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
                 order=_save(path,order,'PREPARED',cancel,proof=scope,reason='重新预览通过后可确认导入')
                 order['workbook']=original_file
             result=_process(path,browser,order,action,cancel,expected_binding=expected_binding,
-                            include_payment=bool(prepare_payment))
+                            include_payment=bool(prepare_payment),progress=progress)
+            if result.get('lookup_exception'):
+                ok=False
         except Cancelled:
             raise
         except ValueError as exc:
@@ -791,24 +981,46 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
             if (current and current['sequence']==order['sequence'] and not read_only and not current.get('historical')
                     and not store.manual_pending(current) and not _legacy_audit_not_dispatched(current)
                     and (current['stage']!='CANCELLED' or action in ('recover','recover_delete'))):
-                current=_save(path,current,current['stage'],cancel if action in ('recover','recover_delete') else None,reason=str(exc))
+                try:
+                    current=_save(path,current,current['stage'],cancel if action in ('recover','recover_delete') else None,reason=str(exc))
+                except wr.Conflict:
+                    with closing(wr.read_connection(path)) as db:
+                        current=store.read(db,online)
             result={**(current or order),'reason':str(exc)}
         proof=result.get('proof') or {}
         receipt=proof.get('import_receipt')
-        stage=store.display_stage(result['stage'],receipt)
+        stage=result['stage'] if proof.get('original_exception') else store.display_stage(result['stage'],receipt)
         if ok and (action=='probe' or action=='preview' and stage=='IMPORT_UNKNOWN'):
             reason=result['reason']
         else:
-            reason=store.display_reason(stage,result['reason'],receipt,proof.get('import_not_sent'))
+            reason=store.display_reason(stage,result['reason'],receipt,proof.get('import_not_sent'),
+                                        proof.get('original_exception'))
         response={'online':online,'stage':stage,'reason':reason,
                   'ok':ok and not result.get('lookup_missing') and stage!='IMPORT_FAILED'
                        and not (action=='submit' and proof.get('import_not_sent')),
                   'sequence':result['sequence'],'internal':result.get('internal')}
+        if confirmation.daily_read(result) and result.get('internal') and not proof.get('original_exception'):
+            response['original_bound'] = result['stage'] in ('IMPORTED','AUDITED')
+        if proof.get('original_exception'):
+            response['original_exception'] = proof['original_exception']
         if action=='recover_delete':
             response.update(check_reason=result['reason'],check_code=error_code or
                             ('ORIGINAL_NOT_FOUND' if result.get('lookup_missing') else None))
         if action=='preview':
             response['previewed']=ok and (stage=='PREVIEWED' or bool(result.get('previewed')))
+        if (action in ('submit','recover') and confirmation.daily_read(result)
+                and not result.get('internal') and result['stage']=='IMPORT_UNKNOWN'
+                and not result.get('historical') and not proof.get('original_exception')):
+            from daily_jst_reads import later,finish,description
+            from workbench_writer import transaction
+            with transaction(path,cancel,operation='jst.result.wait') as db:
+                if result.get('lookup_missing') or error_code in ('JST_PAGE_LOCATION','CONTROL_NOT_READY',
+                        'JST_CONNECTION_LOST','ORDER_IMPORT_RECEIPT_UNKNOWN','RESPONSE_UNKNOWN','BUSY',
+                        'COMPONENT_EXITED','CONNECTION_NOT_ESTABLISHED','COMPONENT_DISCONNECTED') or action=='submit' and not error_code:
+                    later(db,result,'lookup',reason)
+                elif not ok:
+                    finish(db,result,'REVIEW',reason,phase='lookup')
+                response['reason']=description(db,online) or reason
         if (prepare_payment and ok and not result.get('historical') and not result.get('lookup_missing') and action in ('submit','recover','preview') and result.get('internal')
                 and result['stage'] in ('IMPORTED','AUDITED','AUDIT_UNKNOWN','REVIEW')):
             receipt=result.get('payment_receipt')
@@ -817,16 +1029,21 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
             response['payment']=payment
             response['stage']=payment.get('order_stage',response['stage'])
         responses.append(response)
+        if action=='preview':
+            seen(online,response.get('previewed'))
+        elif action in ('submit','recover'):
+            seen(online,response.get('original_bound') or
+                 (response['ok'] and response.get('internal') and response.get('stage') in ('IMPORTED','AUDITED')))
+        else:
+            seen(online,response['ok'])
     return responses
 
 
 @contextmanager
-def browser_session(owner, progress, cancel, *, queued=False):
+def browser_session(owner, progress, cancel, *, queued=False,warehouse=None):
     checkpoint(cancel)
     try:
-        # The installed order protocol requires an exclusive lease. Catalog
-        # collection has its own verified per-warehouse capability.
-        lease = (owner.acquire_wait((), cancel, progress)
+        lease = (owner.acquire_wait((warehouse,) if warehouse else (), cancel, progress)
                  if queued and hasattr(owner, 'acquire_wait') else owner.acquire())
     except ComponentError as exc:
         raise _client_error(exc) from None
@@ -835,7 +1052,9 @@ def browser_session(owner, progress, cancel, *, queued=False):
             lease.start()
         except ComponentError as exc:
             raise _client_error(exc) from None
-        yield Browser(lease)
+        browser=Browser(lease)
+        browser.scoped_daily=bool(warehouse and getattr(lease,'scope',None))
+        yield browser
     finally:
         while not lease.close(timeout=.5):
             progress('等待聚水潭当前动作安全结束，保留原任务')
@@ -844,6 +1063,15 @@ def browser_session(owner, progress, cancel, *, queued=False):
 
 def run_browser(path, keys, owner, action, approved=None, progress=lambda _:None, cancel=None, *,
                 prepare_payment=None, queued=False):
+    if action in ('preview','probe','submit','recover'):
+        from jst_order_session import grouped
+        if action=='submit' and len(keys)>1:
+            from platform_order_scope import require_single
+            with closing(wr.read_connection(path)) as db:
+                require_single(path,[o['payload']['head'] for k in keys if (o:=store.read(db,k))])
+        def run(browser,batch):
+            return process(path,batch,browser,action,progress,cancel,approved=approved,prepare_payment=prepare_payment)
+        return grouped(path,keys,owner,run,progress,cancel,queued=queued)
     with browser_session(owner, progress, cancel, queued=queued) as browser:
         return process(path, keys, browser, action, progress, cancel, approved=approved, prepare_payment=prepare_payment)
 

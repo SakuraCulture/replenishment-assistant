@@ -25,11 +25,15 @@ def start_smoke(app,win,args):
             while not predicate() and time.monotonic()<until:app.processEvents();QTest.qWait(15)
             if not predicate():raise TimeoutError('Isolated condition timed out')
         def confirm(action,answer,name):
+            from aoxiang_batch_confirm import BatchConfirmation
             captured=[];answers=QTimer();answers.setInterval(20)
             def respond():
                 box=QApplication.activeModalWidget()
                 if isinstance(box,QMessageBox):
                     answers.stop();captured.append(box.text());box.grab().save(str(out/name));box.button(answer).click()
+                elif isinstance(box,BatchConfirmation):
+                    answers.stop();captured.append(box.note.text());box.grab().save(str(out/name))
+                    (box.action_btn if answer==QMessageBox.StandardButton.Yes else box.cancel_btn).click()
             answers.timeout.connect(respond);answers.start()
             try:action()
             finally:answers.stop()
@@ -42,11 +46,16 @@ def start_smoke(app,win,args):
                 if action=='configuration':return {}
                 id=kw.get('purchase_id');r=records[id]
                 if action=='purchase.status':return copy.deepcopy(r)
-                if action!='purchase.start':raise AssertionError(action)
+                if action!='purchase.verify':raise AssertionError(action)
+                if kw['original_units']!={'0001':'件'}:raise AssertionError('Original units missing')
                 if not r['uploadAttempted'] or not r.get('taskId'):raise AssertionError('Unexpected upload')
                 starts.append(id);r.update(state='BOUND',binding={'orderId':'PO-'+id,'status':'已作废',
                     'method':'known_import_task_and_exact_native_rows'},error=None)
                 return copy.deepcopy(r)
+        from unittest.mock import patch
+        # The fixture has no signed product catalog. Only provide its frozen units.
+        units=patch('aoxiang_upload_pipeline.original_units',return_value={'0001':'件'})
+        units.start()
         try:
             build=Path(getattr(sys,'_MEIPASS',Path(__file__).parent))/'build_info.json'
             report['source_commit']=json.loads(build.read_text('utf-8'))['source_commit'] if build.exists() else 'source'
@@ -58,6 +67,11 @@ def start_smoke(app,win,args):
             heads=[{'oid':'OID-'+str(n),'day':'2026-11-07','store':'QA-'+str(n),'name':'合成门店'+str(n),
                 'warehouse':'河北仓' if n==2 else '山东仓','number':'BH-QA-'+str(n),'revision':'R1','current_revision':'R1',
                 'digest':'0'*64,'visibility_token':None} for n in range(6)]
+            import sqlite3
+            from contextlib import closing
+            with closing(sqlite3.connect(host.work_repository.path)) as db, db:
+                db.execute("CREATE TABLE normal_orders(oid TEXT PRIMARY KEY, day TEXT, store TEXT, kind TEXT)")
+                db.executemany("INSERT INTO normal_orders VALUES(:oid,:day,:store,'normal_model')",heads)
             prepared=manager.store.prepare(heads)
             for n in range(6):
                 id='original-'+str(n)
@@ -81,21 +95,21 @@ def start_smoke(app,win,args):
             assert all(deletion_issue(duplicate,i) is None for i in duplicate['items'])
             dialog.grab().save(str(out/'01-重复预览可结束.png'));checks.append('复现六份重复预览：不再误当平台任务，五份原上传待核仍阻止删除')
             dialog.table.item(0,0).setCheckState(Qt.CheckState.Checked)
-            confirm(dialog.end_local_btn.click,QMessageBox.StandardButton.No,'02-取消结束本地准备.png')
+            confirm(dialog.end_local_btn.trigger,QMessageBox.StandardButton.No,'02-取消结束本地准备.png')
             assert manager.store.get(duplicate['id'])==duplicate;checks.append('取消结束操作时原任务完整保留')
-            confirm(dialog.end_local_btn.click,QMessageBox.StandardButton.Yes,'03-结束所选本地准备.png')
+            confirm(dialog.end_local_btn.trigger,QMessageBox.StandardButton.Yes,'03-结束所选本地准备.png')
             ended=manager.store.get(duplicate['id']);assert ended['items'][0]['ended_locally']
             assert ended['items'][1:]==duplicate['items'][1:] and not starts
             checks.append('只结束勾选的重复预览，未选任务不变，未调用平台')
             dialog.id=original['id'];dialog.current=None;dialog.refresh()
-            assert dialog.retry_btn.isEnabled();dialog.retry_btn.click()
+            assert dialog.retry_btn.isEnabled();dialog.retry_btn.trigger()
             wait(lambda:manager.worker is None and manager.store.get(original['id'])['state']=='COMPLETED')
             dialog.refresh();after=manager.store.get(original['id'])
             assert starts==['original-'+str(n) for n in range(5)] and after['items'][5]==sixth
             assert all(a['package']==b['package'] for a,b in zip(original['items'],after['items']))
             checks.append('仅继续五笔原受理任务，已关联第六单及采购身份不变，没有新上传')
             assert counts(after)['voided']==5 and counts(after)['success']==1
-            assert all(dialog.table.item(n,4).text()=='已关联，平台已作废' for n in range(5))
+            assert all(dialog.table.item(n,4).text()=='平台已作废；常规同步已停止' for n in range(5))
             assert '上次核验' in dialog.table.item(5,7).text()
             dialog.grab().save(str(out/'04-已作废明确显示.png'));checks.append('已核实作废单独计数，旧关联只表示上次核验，不声称实时有效')
             assert all(deletion_issue(after,i) is None for i in after['items'])
@@ -115,6 +129,7 @@ def start_smoke(app,win,args):
             win.job_dirty=False;win._discard_close=True;win.close()
             try:wait(lambda:win.aoxiang_workflows.owner is None)
             except Exception:report['passed']=False;report['close_error']=traceback.format_exc()
+            units.stop()
             timer.stop();report['heartbeat_ticks']=len(beats)
             (out/'exe-report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),'utf-8')
             QTimer.singleShot(100,lambda:app.exit(0 if report['passed'] else 1))

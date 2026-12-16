@@ -95,6 +95,8 @@ class SignedProducts(QWidget):
         self.debounce.timeout.connect(self.apply)
         self.search.textChanged.connect(lambda _:self.debounce.start())
         self.search.returnPressed.connect(self.apply)
+        from joined_history import records
+        self.joined=records('signed',self,main,self.table,SIGN_FIELDS,self.apply)
         main.addWidget(self.table,1)
         self.caption = Brief()
         main.addWidget(self.caption)
@@ -148,8 +150,9 @@ class SignedProducts(QWidget):
                    if (not kind or p['type']==kind) and (not category or p['category']==category)
                    and (not extra or extra in p['flags'])
                    and all(term in self.model.search[i] for term in terms)]
+        matches = self.joined.indices(matches)
         totals = Counter(flag for i in matches for flag in self.model.rows[i]['flags'])
-        self.groups.counts(totals if terms or kind or category or extra else self.totals)
+        self.groups.counts(totals if terms or kind or category or extra or self.joined.plan else self.totals)
         self.model.show_indices(i for i in matches if group in self.model.rows[i]['flags'])
         self.caption.update_text(f'当前 {self.model.rowCount():,} 条 · 本版本 {len(self.model.rows):,} 条')
         found = choose_product(self.table,self.model,sku)

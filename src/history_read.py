@@ -349,10 +349,37 @@ def execute(path,cache,request,cancel,progress,*,evidence_cache=None):
     raise ValueError('未知历史读取任务')
 
 
+class AllocationSnapshot:
+    """Match a probe to the last *accepted* result in this same reader.
+
+    SQLite data_version is connection-local. The tracking reader already owns
+    persistent read-only connections and detects replaced source files. Keep
+    the version from BEFORE the read, so a concurrent commit cannot be lost.
+    """
+    def __init__(self, version):
+        self.version = version
+        self.previous = None
+
+    def read(self, token, request, load):
+        previous = request.get('_if_current')
+        key = {k:v for k,v in request.items() if k != '_if_current'}
+        version = self.version()
+        if previous is not None and version is not None and self.previous == (previous, key, version):
+            return None
+        result = load()
+        self.previous = (token, key, version) if version is not None else None
+        return result
+
+
+class TrackingChanged(str):
+    """A read exhausted its snapshot retries. No business operation failed."""
+
+
 def worker_main(conn,cancel,path,cache):
-    from tracking_query import Query
+    from tracking_query import Query, _SnapshotChanged
     tracking = Query(path, cache)
     evidence_cache = EvidenceCache(tracking._version)
+    allocations = AllocationSnapshot(tracking._version)
     try:
         while True:
             task=conn.recv()
@@ -363,15 +390,45 @@ def worker_main(conn,cancel,path,cache):
                     conn.send((token, 'progress', value))
                 if request['kind'] == 'daily_batch' and not request.get('all_matched'):
                     result = tracking.read(request, cancel, progress)
+                elif request.get('kind') == 'jst_results' and '_if_current' in request:
+                    result = allocations.read(token, request, lambda:
+                        execute(path, cache, request, cancel, progress, evidence_cache=evidence_cache))
+                    if result is None:
+                        conn.send((token,'done',None))
+                        continue
                 else:
                     result = execute(path, cache, request, cancel, progress, evidence_cache=evidence_cache)
                 conn.send((token,'done',result))
+            except _SnapshotChanged as exc:conn.send((token,'error',TrackingChanged(str(exc))))
             except Exception as exc:conn.send((token,'error',str(exc)))
             gc.collect()
     except (EOFError,BrokenPipeError):pass
     finally:
         tracking.close()
         conn.close()
+
+
+def signed_export_notice(path, head):
+    """Check the live warehouse pointer without reading the signed product snapshot."""
+    warehouse = head.get('warehouse')
+    if not warehouse:
+        return ''
+    with closing(wr.read_connection(path)) as db:
+        state = execution.state(db, head['oid'], warehouse)
+        if state is None:
+            parent = db.execute('SELECT current FROM normal_orders WHERE oid=?', (head['oid'],)).fetchone()
+            if parent is None:
+                raise ValueError('找不到原签发单，请返回订单跟踪重新查询。')
+            source = current = parent[0]
+        else:
+            if state['state'] != 'active' or head.get('execution_epoch', state['epoch']) != state['epoch']:
+                raise ValueError('本仓单已移除或重新启用，请返回订单跟踪重新查询。')
+            source, current = state['source_revision'], state['child_revision']
+    if head['revision'] == source:
+        return ''
+    selected = head.get('child_revision') or head['revision']
+    return (f"{head['number']} · {warehouse} 当前为 V{current:03d}，正在查看历史签发 V{selected:03d}。"
+            f"\n需要最新签发单请取消后重新查询。仍要导出历史版 V{selected:03d} 吗？")
 
 
 def read_for_export(repo,head,progress=None,cancel=None):

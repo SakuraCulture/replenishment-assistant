@@ -85,13 +85,14 @@ class Picker(QWidget):
     PAGE_SIZE = 50
     selection_changed = Signal()
 
-    def __init__(self, name, columns, parent=None, *, selected_list=True):
+    def __init__(self, name, columns, parent=None, *, selected_list=True, extra_fields=(), extra_record=None):
         super().__init__(parent)
         self.keys = {}
         self.checked = {}
         self.matches = []
         self.page = 0
         self.predicate = lambda key: True
+        self.extra_record=extra_record
         root = QVBoxLayout(self)
         self.filters = QHBoxLayout()
         root.addLayout(self.filters)
@@ -100,6 +101,11 @@ class Picker(QWidget):
         self.filters.addWidget(self.search, 2)
         body = QHBoxLayout()
         self.table = named(QTableWidget(0, len(columns)+1), name+'候选')
+        from joined_filter_ui import bind_cells
+        from joined_fields import column_key
+        self.joined = bind_cells('selector.'+column_key(name+'|'.join(columns)),self,root,self.table,
+            columns,self.rebuild,offset=1,scope='在可选'+name+'内筛选 · 跨页保留已选',
+            rows=lambda:self.keys.values(),compact=True,extra_fields=extra_fields)
         self.table.setHorizontalHeaderLabels(('勾选', *columns))
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.horizontalHeader().setStretchLastSection(True)
@@ -129,7 +135,14 @@ class Picker(QWidget):
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.rebuild)
-        self.search.textChanged.connect(lambda: self.timer.start(140))
+        self.search.textChanged.connect(self.search_pending)
+
+    def search_pending(self,*_):
+        # A paste followed immediately by “select all” must not mark old rows.
+        self.timer.start(140)
+        for btn in (self.prev,self.next,self.all_page,self.all_matches):
+            btn.setEnabled(False)
+        self.status.setText(f'正在筛选 · 已选 {len(self.checked)} · 请等当前结果就绪')
 
     def set_rows(self, rows):
         self.keys = dict(rows)
@@ -141,9 +154,19 @@ class Picker(QWidget):
         return self.matches[start:start+self.PAGE_SIZE]
 
     def rebuild(self, *_):
+        self.timer.stop()
         term = self.search.text().casefold().split()
         self.matches = [key for key, row in self.keys.items() if self.predicate(key)
                         and all(t in ' '.join(map(str, row)).casefold() for t in term)]
+        if getattr(self,'joined_sites',None):
+            self.matches=self.joined.match(self.matches,self.joined_sites,lambda k:k,related=True)
+        elif self.extra_record is not None:
+            from joined_fields import fact
+            def project(key):
+                return {**fact(self.joined.fields,self.keys[key],offset=1),**self.extra_record(key)}
+            self.matches=self.joined.match(self.matches,project,lambda k:k)
+        else:
+            self.matches = self.joined.match_cells(self.matches,self.keys.__getitem__,lambda k:k,offset=1)
         self.page = 0
         self.draw()
 
@@ -171,8 +194,10 @@ class Picker(QWidget):
                     cell.setToolTip(cell.text())
             if current_key in keys:
                 self.table.setCurrentCell(keys.index(current_key), column)
-            elif keys:
+            elif keys and (not self.joined.plan or current_key is None):
                 self.table.setCurrentCell(0, 0)
+            elif current_key is not None and self.joined.plan:
+                self.table.setCurrentCell(-1, -1)
         self.prev.setEnabled(self.page > 0)
         self.next.setEnabled((self.page+1)*self.PAGE_SIZE < len(self.matches))
         self.all_page.setEnabled(bool(keys))
@@ -180,6 +205,7 @@ class Picker(QWidget):
         self.all_matches.setText(f'勾选全部筛选结果（{len(self.matches)}）')
         self.all_matches.setAccessibleName(self.all_matches.text())
         self.update_selection()
+        if self.timer.isActive():self.search_pending()
 
     def changed(self, item):
         if item.column() == 0:
@@ -216,7 +242,9 @@ class Picker(QWidget):
         if index >= 0 and self.selected.count():
             self.selected.setCurrentRow(min(index, self.selected.count()-1))
         pages = max(1, (len(self.matches)+self.PAGE_SIZE-1)//self.PAGE_SIZE)
-        self.status.setText(f'筛选结果 {len(self.matches)} · 第 {self.page+1}/{pages} 页 · 已选 {len(self.checked)}')
+        outside = len(self.checked.keys() - set(self.matches)) if self.checked else 0
+        self.status.setText(f'筛选结果 {len(self.matches)} · 第 {self.page+1}/{pages} 页 · 已选 {len(self.checked)}'
+                            + (f' · 筛选外已选 {outside}' if outside else ''))
         self.selection_changed.emit()
 
 
@@ -487,6 +515,10 @@ class PolicyEditor(QDialog):
         layout.addWidget(self.review_note)
         self.grid = named(QTableWidget(0, 7), '门店商品目标核对表')
         self.grid.setHorizontalHeaderLabels(('采用', '门店', '商品编码', '供货仓', '商品名称', '目标数量', '核对结果'))
+        from joined_filter_ui import readonly_table
+        self.legacy_query=readonly_table('policy.legacy',self,layout,self.grid,
+            ['采用','门店编码','商品编码','供货仓','说明','目标数量','核对结果'],skip=(0,),
+            scope='仅定位 · 采用按全表复核')
         layout.addWidget(self.grid, 1)
         self.grid.itemChanged.connect(self.change_target)
         readable_table(self.grid)
@@ -724,6 +756,7 @@ class PolicyEditor(QDialog):
             if self.grid.item(i, 0).checkState() == Qt.CheckState.Unchecked:
                 continue
             if problem:
+                if self.grid.isRowHidden(i): self.legacy_query.clear()
                 self.grid.setCurrentCell(i, 6)
                 self.grid.setFocus()
                 raise ValueError(f'{row["store"]}／{row["sku"]}：{problem}')
@@ -798,6 +831,10 @@ class ImportReview(QDialog):
             self.table.setColumnWidth(2,200)
             self.table.setColumnWidth(3,230)
         self.table.horizontalHeader().setStretchLastSection(True)
+        from joined_filter_ui import readonly_table
+        self.import_query=readonly_table('policy.import.'+str(self.table.columnCount())+str(daily),
+            self,root,self.table,[self.table.horizontalHeaderItem(i).text() for i in range(self.table.columnCount())],
+            skip=(0,),scope='仅查原表 · 加入全表勾选，含筛选外')
         root.addWidget(self.table, 1)
         self.message = named(QLabel(), '导入选择问题')
         root.addWidget(self.message)

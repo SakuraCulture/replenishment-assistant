@@ -29,15 +29,15 @@ class BusinessScenes(unittest.TestCase):
     def test_navigation_keeps_workbench_and_tracking_selection(self):
         w=self.win
         self.assertEqual(w.sections.count(),5)
-        self.assertEqual([b.text() for b in w.top_nav],['首页总览','日常补货','决策复查','订单跟踪','参数设置'])
+        self.assertEqual([b.text() for b in w.top_nav],['首页总览','日常补货','决策复查','订单跟踪','补货策略中心'])
         from PySide6.QtWidgets import QPushButton
         home={b.text() for b in w.sections.widget(0).findChildren(QPushButton)}
-        self.assertTrue({'继续已保存草稿','开始日常补货','全部未收齐订单','数据维护','刷新待办'}<=home)
+        self.assertTrue({'继续已保存草稿','开始日常补货','全部有效采购单同步','数据维护','刷新待办'}<=home)
         for name in ('补货出单','决策复查','订单跟踪','参数设置'):
             self.assertNotIn('进入'+name,home)
         for b,target in zip(w.top_nav,(0,1,2,3,4)):
             b.click()
-            self.assertEqual(w.sections.currentIndex(),target)
+            self.assertEqual(w.sections.currentIndex(),target if target!=4 else w.sections.indexOf(w.configuration_scenes['parameters']))
         self.assertTrue(w.sections.widget(3).isAncestorOf(w.followup))
         self.assertIs(w.tracking_tabs.widget(0),w.fulfillment)
         self.assertIs(w.fulfillment.pages[None],w.followup)
@@ -64,7 +64,10 @@ class BusinessScenes(unittest.TestCase):
         import test_lifecycle as fixture
         from lifecycle_batch_ui import BatchImport
         import order_lifecycle as service
-        f=fixture.LifecycleTests();f.setUp();old=self.win.work_repository;self.win.work_repository=f.work
+        f=fixture.LifecycleTests();f.setUp()
+        # Background readers can still own this file until the window has shut down.
+        self.addCleanup(f.tearDown)
+        old=self.win.work_repository;self.win.work_repository=f.work
         try:
             ds=[f.scan(s) for s in ('receipt','payment','return')]
             d=BatchImport(self.win,self.win,scope=[f.h])
@@ -81,7 +84,7 @@ class BusinessScenes(unittest.TestCase):
                 with patch('lifecycle_ui.commit',side_effect=lambda parent,host,plan:service.commit(host.work_repository.path,plan)):d.save()
                 self.assertEqual(len(d.receipt),3);self.assertEqual(f.view()['status'],'已收齐')
             d.deleteLater();self.app.processEvents()
-        finally:self.win.work_repository=old;f.tearDown()
+        finally:self.win.work_repository=old
     def test_default_compare_and_save_rejects_other_window_change(self):
         import work_repository as wr,store_defaults
         repo=self.win.work_repository;p=self.win.preset_for('T')

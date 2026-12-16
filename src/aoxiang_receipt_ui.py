@@ -42,6 +42,13 @@ class ReceiptDialog(ComponentDialog):
         self.host, self.head = host, head
         self.focus = focus
         self.queued = queued
+        self.registration = None
+        if queued:
+            manager = getattr(host,'aoxiang_workflows',None)
+            if hasattr(manager,'receipt_progress'):
+                manager.receipt_progress.connect(self.queue_changed)
+            if hasattr(getattr(host,'production_tasks',None),'changed'):
+                host.production_tasks.changed.connect(self.registration_changed)
         self.folder = Path(host.repository.folder) / 'aoxiang'
         if queued:
             self.init_client(host, client_factory, control_only=True)
@@ -82,6 +89,8 @@ class ReceiptDialog(ComponentDialog):
         for column, width in enumerate((180, 140, 65, 80, 105, 80, 110)):
             self.table.setColumnWidth(column, width)
         self.table.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        from joined_filter_ui import business_grid
+        business_grid('orders.ax.receipt',self,v,self.table,'原采购单商品 · 同步仍按原 PO')
         search.textChanged.connect(self.model.filter)
         v.addWidget(self.table, 1)
         self.note = label('打开本页只读取已保存记录；点击立即同步后才查询平台。空白实收显示“未知”，不当作0。')
@@ -106,8 +115,26 @@ class ReceiptDialog(ComponentDialog):
         self.update_buttons()
         QTimer.singleShot(0, self.load)
 
+    def registration_changed(self):
+        row = self.registration
+        if row is None or row.worker or self._closing:
+            return
+        self.registration = None
+        if row.state != 'COMPLETE':
+            self.status.setText('同步登记未完成 · '+row.message)
+        self.update_buttons()
+
+    def queue_changed(self, keys):
+        # Read the original receipt locally after background processing. Never
+        # start a second download or apply the response to a different PO.
+        key = self.orders.currentData()
+        if not key or key not in keys or self._closing or not self.isVisible():
+            return
+        self.pending_read = key
+        self.on_idle()
+
     def update_buttons(self):
-        idle = not self.worker and not self._closing
+        idle = not self.worker and not self._closing and self.registration is None
         active = bool((self.current or {}).get('active'))
         state = (self.current or {}).get('state')
         self.save_btn.setText('补发原实收确认' if self.posted_receipt else
@@ -142,7 +169,13 @@ class ReceiptDialog(ComponentDialog):
         self.orders.clear()
         for r in self.records:
             self.orders.addItem('采购单 ' + r['binding']['orderId'], r['id'])
-        index = max(0,self.orders.findData(self.focus))
+        tracking = self.head.get('platform_tracking') or {}
+        ambiguous = 'receipt_binding' in tracking and not tracking['receipt_binding']
+        index = self.orders.findData(self.focus) if self.focus else (0 if len(self.records)==1 and not ambiguous else -1)
+        binding = tracking.get('receipt_binding')
+        if (index >= 0 and binding and binding['purchase_id']==self.focus and
+                self.records[index]['binding']['orderId'] != binding['orderId']):
+            index = -1
         self.orders.setCurrentIndex(index)
         self.orders.blockSignals(False)
         self.current = None
@@ -151,15 +184,21 @@ class ReceiptDialog(ComponentDialog):
         self.correction_block = None
         self.basis_note.setText('正在核对原采购依据与当前付款…' if self.records else '尚无已关联采购记录。')
         self.model.replace([])
-        if self.records:
+        self.pending_read = None
+        if index >= 0:
             # load's worker has not finished yet; defer the selected status call to on_idle.
             self.pending_read = self.records[index]['id']
+        elif self.records:
+            self.summary.setText('未找到指定的原采购记录，已停止自动选择。' if self.focus else '本仓单未能确定唯一采购记录。')
+            self.basis_note.setText('请在上方按采购单号选择要核对的原采购。')
+            self.status.setText('未选择采购单，未查询平台。')
         else:
             self.summary.setText('本单尚无已核验关联的翱象采购单。请先在翱象采购中核对原任务。')
             self.status.setText('未连接平台。')
 
     def select_record(self, index):
         if 0 <= index < len(self.records):
+            self.focus = self.records[index]['id']
             self.current = None
             self.payment_review = None
             self.posted_receipt = None
@@ -248,6 +287,15 @@ class ReceiptDialog(ComponentDialog):
             note+='\n待人工核对。可继续查询原采购，取得完整实收后由业务核对差额并保存。'
         if record.get('error'):
             note += '\n' + record['error']['message']
+            if o:note+=' · 保留最近成功的观察，数据可能滞后。'
+        if o and not record.get('terminal'):
+            if o['main'].get('status')=='部分入库':
+                note='部分入库·未最终结算。'+note
+            from receipt_progress import show,number
+            qty=number(o['main'].get('quantity'))
+            observed=number(o['main'].get('receivedQuantity'))
+            if qty and observed is not None and not o.get('issues'):
+                note+=f" 本采购单已入库 {show(observed)}/{show(qty)}，进度 {observed*100/qty:.1f}%。"
         if o and o['issues']:
             note += '\n' + '；'.join(dict.fromkeys(i['message'] for i in o['issues']))
         self.note.setText(note)
@@ -281,13 +329,19 @@ class ReceiptDialog(ComponentDialog):
         self.run(lambda _: self.status_data(id), received)
 
     def start_sync(self):
+        if not self.sync_btn.isEnabled() or not self.current:
+            return
         id = self.current['id']
         if self.queued:
             from aoxiang_workflow_ui import enqueue_receipts
             try:
                 record = next(row for row in self.records if row['id']==id)
-                enqueue_receipts(self.host, [record])
+                self.registration = enqueue_receipts(self.host, [record])
+                if self.registration is None:
+                    self.status.setText('本次尚未登记同步，请等待工作台恢复。')
+                    return
                 self.status.setText('已申请后台同步。可关闭本窗口，从后台作业中心查看原任务。')
+                self.update_buttons()
             except (ValueError, StopIteration) as exc:
                 self.status.setText('排队待处理 · '+str(exc))
             return
@@ -323,6 +377,8 @@ class ReceiptDialog(ComponentDialog):
         layout.addWidget(label('按原采购实收入账。付款差额请按实际凭据说明。','muted'))
         table, model = grid(dialog,['SKU','付款数量','原款（元）','现款（元）','差额（元）'])
         model.replace(change['rows'])
+        from joined_filter_ui import business_grid
+        business_grid('orders.ax.receipt_check',dialog,layout,table)
         layout.addWidget(table,1)
         form = QFormLayout()
         reviewer, basis = QLineEdit(), QLineEdit()
@@ -396,6 +452,10 @@ class ReceiptDialog(ComponentDialog):
 
 
 def open_receipts(parent, host, head, *, focus=None):
+    if focus is None:
+        binding = (head.get('platform_tracking') or {}).get('receipt_binding')
+        if binding:
+            focus = binding['purchase_id']
     if center := getattr(host, 'production_tasks', None):
         key = ('ax-receipt', head['oid'], head['warehouse'], head['revision'], focus)
         return center.show_view(key, lambda: ReceiptDialog(host, host, head, focus=focus, queued=True))

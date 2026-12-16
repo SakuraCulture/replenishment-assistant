@@ -35,18 +35,24 @@ def connect(path):return sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro
 def project(p):
     m=review.metrics([(p['head'],r) for r in p['rows']]);flags={}
     requested, supplied = Decimal(0), Decimal(0)
-    missing_quantity = False
+    missing_quantity = known = 0
+    pending_demand = Decimal(0)
     for r in p['rows']:
         want,q,price,amount=[review.number(r.get(k)) for k in ('demand','quantity','price','amount')]
-        bits=flags.setdefault(r['sku'],[False,False,False])
+        q=review.verified_quantity(r)
+        bits=flags.setdefault(r['sku'],[False,False,False,False])
+        bits[3] |= want is None or q is None
         bits[0] |= q is not None and q>0;bits[1] |= want is not None and q is not None and q<want
         bits[2] |= any(n is None for n in (want,q,price,amount))
         if want is None or q is None:
-            missing_quantity = True
+            missing_quantity += 1
+            pending_demand += want or Decimal(0)
         else:
+            known += 1
             requested += want
             supplied += q
-    return {'quantities': None if missing_quantity else [str(requested), str(supplied)],
+    return {'quantities': None if missing_quantity and not known else [str(requested), str(supplied)],
+            'pending_demand':str(pending_demand), 'pending_rows':missing_quantity,
             'amounts':{k:str(m[k]) for k in ('demand','allocated','reduced','increased')},'priced_rows':m['priced_rows'],'flags':flags,
             'position':p['position'],'saved':p['saved'],'bid':p['bid'],'head':p['head'],
             'return':p['basis']['dependencies'].get(p['basis']['stage']),'demand_stage':p['basis']['stage'],'signed_products':p.get('signed_products'),
@@ -57,29 +63,30 @@ def aggregate(records):
     amounts={k:Decimal(0) for k in ('demand','allocated','reduced','increased')};flags={};priced=0
     requested, supplied = Decimal(0), Decimal(0)
     known_quantity = missing_quantity = 0
+    pending = Decimal(0)
     for r in records:
         p=r.get('projection')
         if not p:continue
         for k in amounts:amounts[k]+=Decimal(p['amounts'][k])
         priced+=p['priced_rows']
         values = p.get('quantities')
-        if values is None:
-            missing_quantity += 1
-        else:
+        pending += Decimal(p.get('pending_demand','0'))
+        missing_quantity += p.get('pending_rows',int(values is None))
+        if values is not None:
             requested += Decimal(values[0])
             supplied += Decimal(values[1])
             known_quantity += 1
         for sku,bits in p['flags'].items():
-            current=flags.setdefault((r['head']['store'],sku),[False,False,False])
+            current=flags.setdefault((r['head']['store'],sku),[False,False,False,False])
             for i,b in enumerate(bits):current[i] |= b
     return {**amounts,'quantities': (requested, supplied) if known_quantity else None,
-            'quantity_missing': missing_quantity, 'rate':amounts['allocated']/amounts['demand'] if amounts['demand'] else None,'priced_rows':priced,
+            'quantity_missing': missing_quantity, 'pending_demand':pending, 'rate':amounts['allocated']/amounts['demand'] if amounts['demand'] else None,'priced_rows':priced,
             'sku':len(flags),'arranged':sum(b[0] for b in flags.values()),'reduced_sku':sum(b[1] for b in flags.values()),
-            'unallocated':sum(not b[0] for b in flags.values()),'unknown':sum(b[2] for b in flags.values())}
+            'unallocated':sum(not b[0] and not b[3] for b in flags.values()),'unknown':sum(b[2] for b in flags.values())}
 
 
 def cached_projection(idx,source_id,gid,digest,loader):
-    k=wr.dumps([5,source_id,gid,digest]);hit=idx.execute('SELECT payload,sha FROM jst_result_projection WHERE k=?',(k,)).fetchone()
+    k=wr.dumps([6,source_id,gid,digest]);hit=idx.execute('SELECT payload,sha FROM jst_result_projection WHERE k=?',(k,)).fetchone()
     if hit and hashlib.sha256(hit[0].encode()).hexdigest()==hit[1]:return wr.loads(hit[0])
     p=loader();value=project(p);raw=wr.dumps(value)
     idx.execute('INSERT OR REPLACE INTO jst_result_projection VALUES(?,?,?)',(k,raw,hashlib.sha256(raw.encode()).hexdigest()));idx.commit()
@@ -117,12 +124,12 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
         batch_members={key(m['head']):m for m in batch_context['members']}
         days=[m['head']['day'] for m in batch_context['members']];day=min(days);date_end=max(days)
     date_end=date_end or day;date.fromisoformat(date_end)
-    base=lifecycle_home.read(path,cache,{'from':day,'to':date_end,'all_records':True,'platform_tracking':platform_tracking,'order_kind':order_kind},cancel,home_progress)
+    base=lifecycle_home.read(path,cache,{'from':day,'to':date_end,'all_records':True,'_with_tokens':batch_details,'platform_tracking':platform_tracking,'order_kind':order_kind},cancel,home_progress)
     selected={tuple(k) for k in scope} if scope is not None else None
-    from order_keys import execution_reference
+    from order_keys import selected_reference
     refs = {tuple(ref) for ref in scope_refs} if scope_refs is not None else None
     heads=[h for h in base['records'] if (selected is None or key(h) in selected)
-           and (batch_members is None or key(h) in batch_members) and (refs is None or execution_reference(h) in refs)]
+           and (batch_members is None or key(h) in batch_members) and selected_reference(h, refs)]
     source_id=identity(path);records=[]
     with closing(connect(path)) as db,closing(sqlite3.connect(cache)) as idx:
         db.execute('BEGIN')
@@ -132,8 +139,8 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
         automatic={}
         if 'jst_auto_orders' in tables:
             for h in heads:
-                row=db.execute('SELECT internal FROM jst_auto_orders WHERE oid=? AND warehouse=? AND internal IS NOT NULL',key(h)).fetchone()
-                if row:automatic[key(h)]=row[0]
+                row=db.execute('SELECT internal,online,gid,stage FROM jst_auto_orders WHERE oid=? AND warehouse=?',key(h)).fetchone()
+                if row:automatic[key(h)]=row
         if 'jst_tasks' in tables:
             for raw,token,status,message in db.execute('SELECT head,token,status,message FROM jst_tasks ORDER BY created,rowid'):
                 h=wr.loads(raw)
@@ -148,11 +155,11 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
             for eid,at,oid,wh,action,raw in db.execute('SELECT id,at,oid,warehouse,action,detail FROM jst_events WHERE day BETWEEN ? AND ? ORDER BY id',(day,date_end)):
                 if action=='导出聚水潭订单':
                     detail=wr.loads(raw);last_export[detail['gid']]=at
-                elif action in ('生成聚水潭订单','库存不足未生成','撤销未下单生成单'):
+                elif action in ('生成聚水潭订单','库存不足未生成','手动确认为零分配','撤销未下单生成单'):
                     if batch_id:
                         member=batch_members.get((oid,wh))
                         if (not member or member['status']!='done' or member['message']!=batches.ZERO_OUTCOME
-                                or action!='库存不足未生成'):
+                                or action not in ('库存不足未生成','手动确认为零分配')):
                             continue
                         detail=wr.loads(raw);owner=detail.get('batch_id')
                         if 'batch_id' not in detail:
@@ -163,17 +170,25 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
                             owner=legacy_runs[runid]
                         if owner!=batch_id:continue
                     events[(oid,wh)]=(eid,action,raw)
+        from allocation_visit import stamp
         for n,h in enumerate(heads):
             checkpoint(cancel);validate_visibility(db,h)
             item={'head':h,'gid':None,'projection':None,'state':'pending','reason':'等待生成','locked':False,'last_export':'—','sequence':None}
-            if key(h) in automatic:item['auto_internal']=automatic[key(h)]
+            item['allocation_stamp'] = stamp(db, h)
+            if key(h) in automatic:
+                internal,online,gid,stage=automatic[key(h)]
+                if internal is not None:item['auto_internal']=internal
+                item['automatic_order']={'online':online,'gid':gid,'stage':stage}
             token=return_token(db,h);task=tasks.get(key(h));hit=active.get(key(h))
             if batch_details:
                 member = batch_members.get(key(h)) if batch_members else None
                 item['assignment_task'] = {'status': member['status'], 'message': member['message']} if member else task
             demand=demand_stage(db,h)
             if not h['present'].get(demand):
-                item.update(state='waiting',reason='尚未确认'+TITLES[demand]+'，请先处理该环节')
+                if not h['present'].get('return') and not h.get('legacy_return'):
+                    item.update(state='waiting', reason='待门店回传，收到完整回传后到「回传处理」确认')
+                else:
+                    item.update(state='waiting',reason='尚未确认'+TITLES[demand]+'，请先处理该环节')
             elif not h['health'].get(demand):
                 item.update(state='stale',reason=TITLES[demand]+'依据已变化，请重新核对')
             elif task and task['token']==token:
@@ -191,14 +206,18 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
                             last_export=last_export.get(gid,'未导出'),return_token=token,current_bid=current[0] if current else None,batch_id=p.get('batch_id'))
                 if item['state']=='stale' and h['health'].get(demand) and h['revision']==p['head']['revision']:
                     item['reason']='旧分配依据已变化，请勾选后重新分配'
-            elif key(h) in events and events[key(h)][1]=='库存不足未生成':
+            elif key(h) in events and events[key(h)][1] in ('库存不足未生成','手动确认为零分配'):
                 eid,_,raw=events[key(h)];event=wr.loads(raw)
                 run=orders.decode(db.execute('SELECT payload,digest FROM jst_runs WHERE runid=?',(event['runid'],)).fetchone())
                 p=next((p for p in run['plans'] if key(p['head'])==key(h)),None) if run else None
                 if p and batch_id and p.get('batch_id')!=batch_id:p=None
                 if p and key(h) in other_batch:
                     pr=cached_projection(idx,source_id,'zero:'+str(eid),orders.digest(p),lambda:p)
-                    item.update(state='zero',reason='原批分配为0，本单已有其他批次生成结果',projection=pr,batch_id=batch_id)
+                    pending=any(r.get('issue') for r in p['rows'])
+                    reason=('原批有待核资料' if pending else '原批分配为0')+'，本单已有其他批次生成结果'
+                    item.update(state='zero',reason=reason,projection=pr,batch_id=batch_id)
+                    if pending and item.get('assignment_task'):
+                        item['assignment_task']['message']=reason
                 elif p and p.get('batch_id') and (not batch_id or p['batch_id']==batch_id) and h['revision']==p['head']['revision']:
                     item.update(batch_id=p['batch_id'],original_zero=True)
                     if h['health'].get(demand) and p['basis']['dependencies'].get(p['basis']['stage'])!=return_token(db,h,p):
@@ -206,11 +225,20 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
                 if p and key(h) not in other_batch and h['health'].get(demand) and p['head']['revision']==h['revision'] and p['basis']['dependencies'].get(p['basis']['stage'])==return_token(db,h,p):
                     pr=cached_projection(idx,source_id,'zero:'+str(eid),orders.digest(p),lambda:p)
                     current=batches.state(db,p['batch_id'],h['warehouse']) if p.get('batch_id') else orders.state(db,h['warehouse']);valid=current and current[0]==p['bid']
-                    item.update(state='zero' if valid else 'stale',reason='分配为0，无下单商品' if valid else '上次分配为0，仓资料已更新，请重新核对',projection=pr,batch_id=p.get('batch_id'))
+                    if order_kind == 'normal_model':
+                        from daily_supply import review_zero,external
+                        reason=review_zero(db,h,p['rows'],manual=events[key(h)][1]=='手动确认为零分配')
+                        item.update(state='stale' if reason and not external(db,h) else 'zero',
+                                    reason=reason or '本轮无可供，缺口已留存',
+                                    projection=pr,batch_id=p.get('batch_id'))
+                        if reason and item.get('assignment_task'):
+                            item['assignment_task']['message']=reason
+                    else:
+                        item.update(state='zero' if valid else 'stale',reason='分配为0，无下单商品' if valid else '上次分配为0，仓资料已更新，请重新核对',projection=pr,batch_id=p.get('batch_id'))
             if not hit and key(h) in events and events[key(h)][1]=='撤销未下单生成单' and item['state'] in ('pending','waiting'):
                 item.update(state='pending',reason='旧分配已撤销，可准备新分配批次',withdrawn=True)
             if not hit and h['present']['return'] and h['next'] is None and not h['present']['payment']:
-                item.update(state='zero',reason='回传无要货，无需生成')
+                item.update(state='zero',reason='运营已确认无要货，无需分配' if demand=='operations' and h['health'].get(demand) else '回传无要货，无需生成')
             if h['present'].get('payment') or h['present'].get('receipt'):
                 try:
                     blocker, previous = allocation_gate(db, h, item['gid'], correction=True)
@@ -228,6 +256,12 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
                     item['replacement_blocker'] = blocker
                     if item['state']=='stale':
                         item['reason'] = blocker
+            if item['gid']:
+                from daily_order_rounds import hold, hold_note
+                if protected:=hold(db,item['gid']):
+                    item.update(state='stale', hold_since=protected['hold_since'],held_quantity=protected['summary']['quantity'],
+                                hold_token=protected.get('hold_token',protected['hold_since']),
+                                reason=hold_note(protected)+' '+(item.get('replacement_blocker') or ''))
             records.append(item);progress(RowProgress('汇总门店结果',n+1,len(heads)))
     # Actual generation insertion order preserves run/position order across grouped stores.
     if batch_id:
@@ -240,6 +274,11 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
     for g in grouped.values():g['metrics']=aggregate([r for r in g['records'] if r['state'] in ('ready','zero')])
     display = {}
     if batch_details:
+        from daily_batch import project_headers
+        projection = {**base, 'records':[dict(h) for h in base['records']]}
+        navigation = project_headers(path, projection, cancel, track_platform=platform_tracking)
+        display['navigation'] = [{k:h[k] for k in ('warehouse','store','name','number','next','platform_tracking')
+                                  if k in h} for h in navigation]
         display['batch_headers'] = batches.listing(path, cancel=cancel)
         if batch_id:
             display['batch_stock_keys'] = {wh: values[0] for wh, values in batch_context['states'].items()}

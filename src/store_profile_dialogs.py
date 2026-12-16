@@ -100,6 +100,9 @@ class DirectoryPicker(QDialog):
         layout.addWidget(self.search)
         self.table, self.model = grid(self, ('门店名称', '门店编码', '地区', '档案状态'),
                                       preferred_widths=(290, 170, 200, 110))
+        from joined_filter_ui import bind_cells
+        self.joined=bind_cells('store.directory', self, layout, self.table, self.model.headers, self.render,
+            scope='仅筛选当前目录 · 选中一店后带入建档', compact=True)
         self.table.doubleClicked.connect(lambda *_: self.choose())
         self.table.selectionModel().currentChanged.connect(self.state)
         layout.addWidget(self.table, 1)
@@ -117,14 +120,22 @@ class DirectoryPicker(QDialog):
     def render(self, *_):
         terms = self.search.text().casefold().split()
         items = self.snapshot['directory_items']
+        index=self.table.currentIndex().row()
+        old=self.rows[index][1] if 0<=index<len(self.rows) else None
         self.rows = []
         for code, item in items.items():
             area = ' / '.join(item[key] for key in ('province', 'city', 'district') if item.get(key))
             if all(word in f"{item['name']} {code} {area}".casefold() for word in terms):
                 self.rows.append((item['name'], code, area or '目录未提供',
                                   '已建档' if code in self.snapshot['profiles'] else '未建档'))
+        self.rows=self.joined.match_cells(self.rows,lambda row:row,lambda row:row[1])
         self.model.replace(self.rows)
-        if self.rows:
+        at=next((i for i,r in enumerate(self.rows) if r[1]==old),None)
+        if at is not None:
+            self.table.selectRow(at)
+        elif old is not None:
+            self.joined.note('原门店不在当前结果内，请重新选择')
+        elif self.rows and not self.joined.plan:
             self.table.selectRow(0)
         self.count.update_text(f'匹配 {len(self.rows)} 家 · 可定位已有档案')
         self.state()

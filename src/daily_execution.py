@@ -79,6 +79,10 @@ class RunPage:
         self.table.setMinimumWidth(285)
         self.table.doubleClicked.connect(self.activate)
         self.table.selectionModel().currentChanged.connect(self.detail)
+        from joined_filter_ui import bind_cells
+        from joined_filter import Field
+        self.joined=bind_cells('daily.execution',middle,tasks,self.table,self.table.source.headers,self.filter,
+            compact=True,scope='当次任务 · 统计全批，筛选不重试',mapping={4:Field('seconds','耗时（秒）','number')})
         tasks.addWidget(self.table, 1)
         side, details = panel('执行详情')
         self.detail_title = label('选择一项任务', 'consoleRowTitle')
@@ -98,9 +102,11 @@ class RunPage:
         tasks.itemAt(0).layout().addWidget(body.controls()[0])
         tasks.itemAt(0).layout().addWidget(desk.column_menu(self.table, 'run', (0,1,2,4,6,7,8), required=(0, 1)))
         page.addWidget(body, 1)
-        self.show_results = button('查看已完成结果', lambda: h.navigate(3), True)
+        self.show_results = button('查看已完成结果', lambda: h.navigate(3))
+        self.audit_run = button('审核本轮并签发', self.review_run, True)
+        self.audit_run.hide()
         self.actions = QWidget()
-        self.actions.setLayout(row(h.stop_btn, h.retry_btn, self.show_results))
+        self.actions.setLayout(row(h.stop_btn, h.retry_btn, self.show_results, self.audit_run))
         self.last_tick = 0
 
     def refresh_clock(self):
@@ -112,6 +118,19 @@ class RunPage:
     def scope(self):
         h = self.h
         return h.run_codes or [code for code, state in h.states.items() if state['state'] in STATES]
+
+    def review_run(self):
+        from signing_review_ui import open_review
+        h = self.h
+        codes = list(self.scope())
+        if not codes or h.worker or h.input_dirty or h.readonly or any(
+                h.states.get(code, {}).get('state') != '已完成' or code not in h.results for code in codes):
+            h.status.setText('本轮范围或资料已变化，请查看已完成结果。')
+            return
+        from work_feedback_ui import checking
+        checking(h,f'日常补货 · 正在核对 {len(codes)} 家门店的签发依据')
+        h.navigate(3)
+        open_review(h, codes)
 
     def refresh(self):
         h = self.h
@@ -126,6 +145,8 @@ class RunPage:
         self.progress.update_text(summary)
         self.segments.setToolTip(summary+'\n'+' · '.join(f'{s} {counts[s]}' for s in STATES))
         self.show_results.setEnabled(any(item['state']=='已完成' for item in h.states.values()))
+        self.audit_run.setVisible(bool(total and done == len(self.scope()) and not h.worker
+                                       and not h.input_dirty and not h.readonly))
         self.refresh_rows()
 
     def refresh_rows(self):
@@ -160,8 +181,12 @@ class RunPage:
 
     def filter(self, *_):
         state = self.filters.currentText()
-        self.table.proxy.filter_keys({s for s,cells in self.table.source.values.items()
-                                     if not self.filters.currentIndex() or state == cells[1].text})
+        rows=self.table.source.values
+        items=[s for s,cells in rows.items() if not self.filters.currentIndex() or state == cells[1].text]
+        def cells_for(key):
+            return tuple((c.sort if i in (4,6) else c.text) if isinstance(c,Cell) else c
+                         for i,c in enumerate(rows[key]))
+        self.table.proxy.filter_keys(set(self.joined.match_cells(items,cells_for,lambda s:s)))
 
     def can_retry(self, key):
         h = self.h

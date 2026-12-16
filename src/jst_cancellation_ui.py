@@ -20,8 +20,20 @@ def _context(path, head, progress=lambda _:None, cancel=None):
         original = lifecycle_store.decode(lifecycle_store.version_row(
             db,{**head,'revision':case['revision']},'payment',case['payment_version'])) if case['payment_version'] else None
         state['original'] = original
-        state['execution'] = orders.read(db,case['successor'] or case['online'])
+        state['execution'] = orders.read(db,case['successor']) if case['successor'] else None
         return state
+
+
+def _successor_label(case, execution):
+    online = case.get('successor')
+    if not online:
+        return '尚未登记后继单。核款不会创建新订单。'
+    if not execution or execution.get('online') != online:
+        return f'已登记后继线上单号 {online}，下单结果待核。'
+    stage = orders.STAGES.get(execution.get('stage'), '状态待核')
+    internal = execution.get('internal')
+    number = f'内部单号 {internal}' if internal else f'线上单号 {online}'
+    return f'后继聚水潭{number} · {stage}'
 
 
 def _payment_label(document):
@@ -64,11 +76,14 @@ def review(parent, host, head):
         if not state:
             return False
         case, execution = state['case'], state['execution']
-        current = (execution or {}).get('internal') or case['successor'] or '沿原取消轮次处理'
+        warning = cancellation.purchase_warning(head.get('platform_tracking') or {})
         text = (f"{head['number']} · {head['warehouse']}\n"
                 f"已取消聚水潭内部单号 {case['internal']} · {case['online']}\n"
-                f"当前执行 {current}\n原正式付款 {_payment_label(state['original'])}\n"
+                f"{_successor_label(case, execution)}\n"
+                f"原正式付款 {_payment_label(state['original'])}\n"
                 f"当前付款 {_payment_label(state['payment'])}")
+        if warning:
+            text += '\n' + warning
         if state['review']:
             last=state['review']
             text+=f"\n最近核对 {last['reviewer']} · {last['checked_at']} · {last['basis']}"

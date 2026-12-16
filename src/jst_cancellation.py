@@ -145,6 +145,16 @@ def review_context(db, head):
                      review['id'] if review else None]}
 
 
+def purchase_warning(tracking):
+    """Describe the receipt risk independently of a pending JST payment review."""
+    voided = tracking.get('void_numbers')
+    if not voided or not tracking.get('receipt_needs_review'):
+        return ''
+    numbers = '、'.join(dict.fromkeys(voided))
+    return (f'原采购 {numbers} 已作废，有入库记录或收货依据待核，暂不能重建。'
+            '请先核实原采购、退货和付款。')
+
+
 def save_review(path, head, expected, decision, reviewer, basis, progress=lambda _:None, cancel=None):
     import purchases
     from runtime_support import CommitProgress
@@ -209,6 +219,8 @@ def _redo_context(db, online, approved):
     purchases.validate_head(db,head)
     if lifecycle_store.has_formal_document(db,head['oid'],head['warehouse'],'receipt'):
         raise ValueError('本仓单已有正式实收，请进入原收货核对处理后续事实')
+    from aoxiang_rebuild_guard import jst_redo_note
+    purchase_note = jst_redo_note(db.execute('PRAGMA database_list').fetchone()[2],head)
     gid = order['gid']
     active = allocations.active(db,head)
     newer_allocation = allocations.allocation_round(db,head)
@@ -227,9 +239,15 @@ def _redo_context(db, online, approved):
     successor = 'BH'+hashlib.sha256(('replenishment-jst-redo:'+online).encode()).hexdigest()[:24].upper()
     if orders.read(db,successor):
         raise wr.Conflict('后继线上单号已关联记录，请核对原任务')
-    return {'order':order,'head':head,'generation':generation,'active':active==gid,
+    return {'order':order,'head':head,'generation':generation,'active':active==gid,'purchase_note':purchase_note,
             'retained_allocation':active if active!=gid else None,
             'reference':reference,'original':original,'successor':successor}
+
+
+def redo_note(path, online, approved, progress=lambda _:None, cancel=None):
+    with closing(wr.read_connection(path)) as db:
+        db.execute('BEGIN')
+        return _redo_context(db,online,approved)['purchase_note']
 
 
 def begin_redo(path, online, progress=lambda _:None, cancel=None, *, approved=None):
@@ -259,7 +277,10 @@ def begin_redo(path, online, progress=lambda _:None, cancel=None, *, approved=No
                    (wr.now(),'聚水潭原单明确取消，业务确认沿原仓单重做',oid,wh,gid))
         if original:
             db.execute("DELETE FROM lifecycle_mappings WHERE stage='payment' AND name=?",(context['reference'],))
-        release = {'head':head,'gid':gid,'batch_id':generation.get('batch_id'),'bid':generation['bid'],
+        from order_keys import current_demand_basis
+        handoff = {**head, 'demand_basis': current_demand_basis(db,head),
+                   '_redo_gid':context['retained_allocation']}
+        release = {'head':head,'handoff':handoff,'gid':gid,'batch_id':generation.get('batch_id'),'bid':generation['bid'],
                    'released':released,'internal':order['internal'],'reference':original,'at':wr.now()}
         orders.archive_cancelled(db,order)
         db.execute('UPDATE jst_cancellations SET successor=?,release=? WHERE online=?',
@@ -297,7 +318,7 @@ def preview_redo_batch(path, selected, owner, progress=lambda _:None, cancel=Non
                 reason = '已核实聚水潭原单取消'
                 if context['retained_allocation']:
                     reason += '，可沿用已保存的新分配'
-                result.update(approved=approved,reason=reason)
+                result.update(approved=approved,reason=reason+(' · '+context['purchase_note'] if context['purchase_note'] else ''))
             except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
                 result['reason'] = str(exc)
             results.append(result)

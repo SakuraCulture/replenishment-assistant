@@ -97,6 +97,9 @@ class PolicyWorkbenchEditor(DailyPlanEditor):
         self.config_grid = table('商品目标配置', ('商品名称', '商品编码', '新组合目标类型', '每店默认数量', '已载入目标'),
                                  (320, 155, 150, 135, 100))
         self.config_grid.setSelectionMode(self.config_grid.SelectionMode.ExtendedSelection)
+        from joined_policy import plan_bar
+        self.config_joined=plan_bar(page,layout,self.config_grid,self.refresh_products,'products',
+            scope='在已选商品中显示 · 全部新选商品仍按原范围设置')
         layout.addWidget(self.config_grid, 1)
         self.default_type = choice(KINDS)
         self.default_qty = QLineEdit()
@@ -111,6 +114,7 @@ class PolicyWorkbenchEditor(DailyPlanEditor):
         self.pages.addWidget(page)
         self.make_plan()
         self.scopes = choice(('高亮组合', '全部组合（含筛选外）', '高亮商品的组合', '高亮门店的组合', '当前筛选内全部组合'))
+        self.scopes.addItems(('筛选内已勾','全部已勾（含筛选外）'))
         self.bulk_warehouse = choice(('保持供货仓', '随日常', *plans.WAREHOUSES))
         tools = self.pages.widget(1).layout().itemAt(1).layout()
         tools.insertWidget(0, self.scopes)
@@ -141,6 +145,8 @@ class PolicyWorkbenchEditor(DailyPlanEditor):
         view.setItemDelegateForColumn(5, WarehouseDelegate(view))
         view.verticalHeader().setDefaultSectionSize(max(40, view.fontMetrics().height()*2+9))
         view.frozen.verticalHeader().setDefaultSectionSize(view.verticalHeader().defaultSectionSize())
+        from joined_policy import Marks
+        self.batch_marks=Marks(self,self.targets,layout)
         layout.addWidget(self.targets, 1)
         return view, area
 
@@ -235,6 +241,9 @@ class PolicyWorkbenchEditor(DailyPlanEditor):
         layout.addLayout(row(self.change_search, self.change_filter))
         self.review_grid = table('发布与修订差异明细', tuple(title for _, title in DIFF),
                                  (160, 195, 104, 104, 85, 85, 155, 100, 100, 95, 95, 100, 125, 180, 180))
+        from joined_policy import plan_bar
+        self.diff_joined=plan_bar(page,layout,self.review_grid,self.draw_diff,'difference',
+            scope='仅查看发布差异 · 发布按全部采用的正量目标核对')
         layout.addWidget(self.review_grid, 1)
         self.selection_note = Brief()
         self.review_grid.selectionModel().currentChanged.connect(self.show_impact)
@@ -351,6 +360,7 @@ class PolicyWorkbenchEditor(DailyPlanEditor):
             kind, qty = self.product_picker.defaults.get(key, (KINDS[0], ''))
             display.append((item.get('商品名称') or key, key, kind if key in new else '逐店配置',
                             qty or '待填' if key in new else '—', counts[key]))
+        display=self.config_joined.match_cells(display,lambda r:r,lambda r:r[1])
         self.config_grid.model().reset(display)
         self.indicators.set({'当前配置商品': f'{len(keys):,} 款', '当前配置门店': f'{len(stores):,} 家',
                              '已有逐店目标': f'{sum(counts.values()):,} 项',
@@ -373,6 +383,8 @@ class PolicyWorkbenchEditor(DailyPlanEditor):
             alert(self.error, str(exc))
 
     def bulk(self, enabled=None):
+        if self.targets.timer.isActive():
+            self.targets.refresh()
         selected = self.targets.selected_rows()
         scope = self.scopes.currentIndex()
         if scope == 1:
@@ -383,6 +395,9 @@ class PolicyWorkbenchEditor(DailyPlanEditor):
             selected = [i for i, (key, _, _) in enumerate(self.review_rows) if key[offset] in keys]
         elif scope == 4:
             selected = sorted(self.targets.proxy.allowed)
+        elif scope in (5,6):
+            self.batch_marks.update()
+            selected=self.batch_marks.indices(scope==5)
         model = self.plan_model()
         try:
             if not selected:
@@ -467,10 +482,11 @@ class PolicyWorkbenchEditor(DailyPlanEditor):
                     or (grouping == 3 and not value['issue'])):
                 continue
             rows.append(value)
-        self.shown_diff = rows
-        self.review_grid.model().reset([
-            [str(a.get('store_name') or a['store']), str(a.get('name') or a['sku']),
-             *(a.get(key, '—') or '—' for key,_ in DIFF[2:])] for a in rows])
+        def display(a):
+            return [str(a.get('store_name') or a['store']), str(a.get('name') or a['sku']),
+                    *(a.get(key, '—') or '—' for key,_ in DIFF[2:])]
+        self.shown_diff = rows = self.diff_joined.match_cells(rows,display)
+        self.review_grid.model().reset([display(a) for a in rows])
         self.selection_note.update_text(f'符合筛选 {len(rows):,} 项 · 点击查看门店编码、SKU 和关联单据')
 
     def show_impact(self, index, _previous):

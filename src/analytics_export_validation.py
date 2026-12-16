@@ -62,7 +62,7 @@ class SnapshotCheck:
         checkpoint(self.cancel);before=self._fence()
         if self.proof is not None and before==self.proof:
             try:
-                current=token(self.path,self.db,self.report['heads'],self.cancel)
+                current=token(self.path,self.db,self.report.get('basis_heads',self.report['heads']),self.cancel)
                 if current==self.report['identifier_token'] and self._fence()==before:
                     checkpoint(self.cancel);return True
             except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):

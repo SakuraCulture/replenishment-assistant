@@ -14,7 +14,7 @@ from catalog_sync_client import ComponentError
 from jst_auto_order_store import read
 from jst_auto_order_ui import Orders
 from jst_order_store import active
-from jst_order_dialogs import ImportConfirmation, JobDetails
+from jst_order_dialogs import JobDetails
 from jst_results import key as scope_key
 from jst_ui import GenerationDialog
 from order_redo_smoke import Exercise, button
@@ -227,20 +227,24 @@ class LayoutExercise(Exercise):
         self.dialog(lambda:self.click(window.details_btn),JobDetails,read_dialog)
         return detail
 
-    def confirmation_grid(self,window,expected,accepted):
-        seen={}
-        def review(d):
-            self.small(d)
-            assert [row[2] for row in d.model.rows]==expected
-            seen['keys']=[row[2] for row in d.model.rows]
-            seen['horizontal_scroll_max']=self.scroll_right(d.table)
-            seen['scroll_max']=self.scroll(d.table,len(expected))
-            seen['buttons']=self.footer(d,(d.cancel_btn,d.confirm_btn))
-            assert d.cancel_btn.isDefault()
-            self.shot(d,'确认导入清单_滚动到底' if accepted else '确认导入清单_取消前')
-            self.click(d.confirm_btn if accepted else d.cancel_btn)
-        self.dialog(lambda:self.click(window.buttons['submit']),ImportConfirmation,review)
-        return seen
+    def submission_scope(self,window,expected,submit):
+        """The checked list itself is the final authorization surface."""
+        assert isinstance(self.portal,Portal)
+        keys=[r['online'] for r in window.eligible(window.selected(),'submit')]
+        assert keys == expected and keys
+        control = window.buttons['submit']
+        assert control.isEnabled() and not control.isDefault()
+        self.shot(window,'确认导入勾选范围' if submit else '更改勾选前')
+        if submit:
+            self.click(control)
+        else:
+            rows = window.selected()
+            window.select(False)
+            assert not control.isEnabled()
+            for n,r in enumerate(window.records):
+                if r in rows:
+                    window.table.item(n,0).setCheckState(Qt.CheckState.Checked)
+        return {'keys':keys,'submitted':submit}
 
     def redo_batch(self,page,imported):
         def snapshot():
@@ -263,7 +267,7 @@ class LayoutExercise(Exercise):
             for index,row in enumerate(w.records):
                 w.table.item(index,0).setCheckState(Qt.CheckState.Checked if row['online'] in selected else Qt.CheckState.Unchecked)
             assert w.batch_redo_btn in w.more_menu.actions() and w.batch_redo_btn.isEnabled()
-            assert not w.redo_btn.isEnabled()
+            assert w.redo_control.isEnabled()
 
             def confirm(accept):
                 def review(d):
@@ -279,7 +283,7 @@ class LayoutExercise(Exercise):
                     self.footer(d,(cancel,go))
                     self.shot(d,'批量登记核对清单' if accept else '批量登记_取消前')
                     self.click(go if accept else cancel)
-                self.dialog(w.batch_redo_btn.trigger,'批量登记重做 · 核对结果',review)
+                self.dialog(lambda:self.click(w.redo_control),'批量登记重做 · 核对结果',review)
 
             confirm(False)
             tasks, stock = snapshot()
@@ -539,9 +543,9 @@ class LayoutExercise(Exercise):
                 w.table.item(row,0).setCheckState(Qt.CheckState.Unchecked)
             eligible=[k for k in ready if k!=excluded]
             result['unselected_ready']=excluded
-            result['confirmation_cancel']=self.confirmation_grid(w,eligible,False)
+            result['selection_cleared']=self.submission_scope(w,eligible,False)
             assert not any(a=='order.import' for a,_,_ in self.portal.calls)
-            result['confirmation_done']=self.confirmation_grid(w,eligible,True)
+            result['confirmation_done']=self.submission_scope(w,eligible,True)
             imports=[key for a,_,key in self.portal.calls if a=='order.import']
             assert imports==eligible,(imports,eligible)
             result['imports']=imports

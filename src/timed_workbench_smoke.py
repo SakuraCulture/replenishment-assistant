@@ -366,11 +366,11 @@ def order_report_exercise(app, win, root, *, reopen=False):
         assert file.name.startswith(ORDER_REPORTS[kind]+'_') and sha256(file)==receipt['sha256']
         with closing(load_workbook(file, read_only=True, data_only=True)) as book:
             if kind=='analysis':
-                assert book.sheetnames==['SKU种类','商品货值','商品数量']
+                assert book.sheetnames==['SKU种类','商品货值','商品数量','仓库分配与履约']
                 sheet = book['商品数量']
                 assert (sheet['B17'].value, sheet['AA17'].value, sheet['AB17'].value, sheet['W17'].value)==(head['number'],5,3,.6)
             else:
-                assert book.sheetnames==['SKU完整明细','淘汰品剔除明细']
+                assert book.sheetnames==['SKU完整明细','淘汰品剔除明细','仓库分配与履约']
                 assert (book['SKU完整明细']['A8'].value, book['SKU完整明细']['T8'].value)==(head['number'],.6)
                 assert [book['淘汰品剔除明细'][cell].value for cell in ('E4','G4','I4')]==['0091','是',7]
         files[kind] = {'run':run['id'],'output':file.name,'sha256':receipt['sha256'],

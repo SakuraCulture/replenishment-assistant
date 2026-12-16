@@ -112,6 +112,8 @@ class Review(QDialog):
         from aoxiang_payment_preflight import payment_row_status
         for p in plan['plans']:
             h=p['head'];payload=p['payload'];basis=payload['basis'];origins=[r['quantity_origin'] for r in payload['rows']]
+            origins = p.get('review_origins', origins)
+            outside = p.get('review_extra', payload['extra'])
             is_payment = p['stage'] == 'payment'
             omitted_payment = {r['sku'] for r in payload['rows'] if is_payment and r['quantity_origin'] == 'missing'}
             blank_payment = {r['sku'] for r in payload['rows'] if is_payment and r['quantity_origin'] == 'blank'}
@@ -125,8 +127,8 @@ class Review(QDialog):
                 payment_problem, explanation = payment_row_status(p)
                 status = explanation if payment_problem else '实付明细可用于采购'
             basis_text='签发建议' if basis['stage']=='signed' else io.TITLES[basis['stage']]
-            summary.append(head_text(h)+' · '+io.TITLES[p['stage']]+(' · 更新已有单据' if p['expected'] else ' · 新增单据')+f"\n依据：{basis_text}；系统自动读取上环节数量；{len(payload['rows'])}款；明确0 {origins.count('zero')}款、{blank} {origins.count('blank')}款、{missing} {origins.count('missing')}款；清单外 {len(payload['extra'])}款；同值重复 {p['duplicates']}行"+(f'；{status}' if payload['pending'] or is_payment else '')+('；本次明确确认整单为0，不生成原始Excel。' if payload['explicit_zero'] else ''))
-            stats.append([h['number'],io.TITLES[p['stage']],len(payload['rows']),origins.count('zero'),origins.count('blank'),origins.count('missing'),len(payload['extra']),p['duplicates'],status])
+            summary.append(head_text(h)+' · '+io.TITLES[p['stage']]+(' · 更新已有单据' if p['expected'] else ' · 新增单据')+f"\n依据：{basis_text}；系统自动读取上环节数量；{len(payload['rows'])}款；明确0 {origins.count('zero')}款、{blank} {origins.count('blank')}款、{missing} {origins.count('missing')}款；清单外 {len(outside)}款；同值重复 {p['duplicates']}行"+(f'；{status}' if payload['pending'] or is_payment else '')+('；本次明确确认整单为0，不生成原始Excel。' if payload['explicit_zero'] else ''))
+            stats.append([h['number'],io.TITLES[p['stage']],len(payload['rows']),origins.count('zero'),origins.count('blank'),origins.count('missing'),len(outside),p['duplicates'],status])
             source=next((r['source_order'] for r in payload['raw_rows'] if r.get('source_order')),None)
             resolved=sum(bool(r.get('duplicate_resolution')) for r in payload['raw_rows'])
             if resolved:summary.append(f'本次明确选择了 {resolved} 款重复商品的原始行；未采用行不累加，保存后可在单据版本中查看采用记录。')
@@ -168,7 +170,7 @@ class Review(QDialog):
         if (has_unknown or has_payment) and any(p['stage']=='return' for p in plan['plans']):
             confirmation += ' 门店回传的空白数量和缺行按0保存。'
         self.complete=QCheckBox(confirmation+(' 此表确为已付款商品明细，商品金额即实付。' if has_payment else ''));v.addWidget(self.complete)
-        self.extra_ack=QCheckBox('清单外商品已逐项核对，确属所选门店和仓单；完全匹配不上时已重新核对订单。');self.extra_ack.setVisible(any(p['payload']['extra'] for p in plan['plans']));self.extra_ack.setChecked(not any(p['payload']['extra'] for p in plan['plans']));v.addWidget(self.extra_ack)
+        self.extra_ack=QCheckBox('清单外商品已逐项核对，确属所选门店和仓单；完全匹配不上时已重新核对订单。');self.extra_ack.setVisible(any(p.get('review_extra', p['payload']['extra']) for p in plan['plans']));self.extra_ack.setChecked(not any(p.get('review_extra', p['payload']['extra']) for p in plan['plans']));v.addWidget(self.extra_ack)
         v.addWidget(label('数量与推荐不同不阻止环节完成。确认后独立留存新版本和原件，不修改签发、计算或其它环节。','muted'))
         row=QHBoxLayout(); cancel=button('取消',self.reject); cancel.setDefault(True); row.addWidget(cancel); self.save=button('确认保存完整单据',self.accept,True); self.save.setEnabled(False); self.save.setAutoDefault(False);self.complete.toggled.connect(self.allow_save);self.extra_ack.toggled.connect(self.allow_save);row.addWidget(self.save);v.addLayout(row)
         from lifecycle_review_layout import arrange
@@ -204,12 +206,24 @@ class Review(QDialog):
         elif kind!='全部':rows=[r for r in rows if kind in r[7]]
         if self.stage_filter.currentIndex():rows=[r for r in rows if r[-1]==self.stage_filter.currentText()]
         self.model.replace(self.display_rows(rows));self.model.filter(self.search.text())
-        if hasattr(self,'view_scope'):self.view_scope.setText(f'当前查看 {self.model.rowCount()} 行；确认保存范围仍为本批全部 {self.review_count} 份。切换门店、环节和筛选不会缩小保存范围。')
+        if hasattr(self,'view_scope'):self.view_scope.setText(f'当前查看 {self.model.rowCount()} / {len(self.all_rows)} 行；确认保存范围仍为本批全部 {self.review_count} 份。切换查看不缩小保存范围。')
 
 def commit(parent,host,plan):
+    stages={p['stage'] for p in plan.get('plans',())}
+    title={frozenset(['return']):'保存门店回传',frozenset(['operations']):'保存运营签发',
+           frozenset(['payment']):'保存实际付款'}.get(frozenset(stages),'保存完整单据')
+    title+=f" · {len(plan.get('plans',()))} 张"
     if getattr(parent,'parallel_workflow',False):
-        return run(parent,service.commit,(host.work_repository.path,plan),'保存完整单据')
-    task=Task(parent,service.commit,(host.work_repository.path,plan),'保存完整单据')
+        if plan.get('plans') and all(p['stage'] == 'payment' for p in plan['plans']):
+            plan = dict(plan, continue_purchase=True)
+        def saved(result):
+            what=('请继续运营签发' if stages=={'return'} else '请继续库存分配' if stages=={'operations'}
+                  else '请在原批查看结果')
+            return 'COMPLETE',f'已核实保存 {len(result)} 张 · '+what
+        return run(parent,service.commit,(host.work_repository.path,plan),title,outcome=saved)
+    from work_feedback_ui import checking
+    checking(host,title+' · 正在核对仓单及版本')
+    task=Task(parent,service.commit,(host.work_repository.path,plan),title)
     def boundary(message):
         if message==service.COMMIT_BOUNDARY:task.cancellable=False;task.cancel_btn.setEnabled(False);task.cancel_btn.setText('正在提交，暂不能取消')
     task.worker.status.connect(boundary); previous=getattr(host,'_large_io_dialog',None);host._large_io_dialog=task
@@ -263,8 +277,11 @@ def export_selected(parent,host,heads,kind='comparison'):
 class Document(QDialog):
     def __init__(self,parent,host,head,stage):
         super().__init__(parent); self.host=host; self.head=head; self.stage=stage; self.setWindowTitle(io.TITLES[stage]+' · '+head['number']); self.resize(1200,730); v=QVBoxLayout(self)
-        v.addWidget(label(head_text(head),'section')); self.versions=QComboBox(); v.addWidget(self.versions); self.table,self.model=grid(self,['商品编码','商品名称','本版数量（库存单位）','源单数量','源单单位','实际金额','币种','外部单号','日期','源表 / 行','备注']); v.addWidget(self.table,1); self.files=QComboBox(); v.addWidget(self.files); row=QHBoxLayout(); row.addWidget(button('下载此版本原文件',self.download)); row.addWidget(button('关闭',self.reject)); v.addLayout(row)
-        self.edit_btn=button('手动更正本环节',self.correct);row.insertWidget(0,self.edit_btn)
+        v.addWidget(label(head_text(head),'section')); self.versions=QComboBox(); v.addWidget(self.versions); self.table,self.model=grid(self,['商品编码','商品名称','本版数量（库存单位）','源单数量','源单单位','实际金额','币种','外部单号','日期','源表 / 行','备注']); v.addWidget(self.table,1)
+        from joined_filter_ui import business_grid
+        business_grid('orders.revision',self,v,self.table)
+        self.files=QComboBox(); v.addWidget(self.files); row=QHBoxLayout(); row.addWidget(button('下载此版本原文件',self.download)); row.addWidget(button('关闭',self.reject)); v.addLayout(row)
+        self.edit_btn=button('新增本环节更正版',self.correct);row.insertWidget(0,self.edit_btn)
         self.correction_note=label('','muted');self.correction_note.setWordWrap(True);v.insertWidget(2,self.correction_note)
         self.changed=False
         self.duplicate_audit=button('查看重复商品采用记录',self.show_duplicate_audit)
@@ -276,7 +293,8 @@ class Document(QDialog):
                       (self.host.work_repository.path,self.head,self.stage),'读取单据版本')
         self.versions.clear()
         for d in self.docs:
-            self.versions.addItem(f"第{d['version']}版 · {d['saved']}"+(' · 手动更正' if d['payload'].get('manual_correction') else ''),d)
+            current=d['effective'] and self.versions.count()==0
+            self.versions.addItem(('当前 · ' if current else '历史只读 · ')+f"第{d['version']}版 · {d['saved']}"+(' · 手动更正' if d['payload'].get('manual_correction') else ''),d)
         self.show_version();self.update_duplicate_audit()
     def correct(self):
         from order_amendments_ui import open_editor
@@ -296,8 +314,11 @@ class Document(QDialog):
                                  and not (self.head.get('kind')=='material' and self.stage in ('return','operations')))
         audit=d['payload'].get('manual_correction') if d else None
         note=f"经办人 {audit['operator']} · 原版本 {audit['prior']['version']} · {audit['reason']}" if audit else ''
-        if d and not d['effective']:
-            note='历史依据 · 只读'+(' · '+note if note else '')
+        if d:
+            access=('当前版。可下载原文件，保存更正会另存新版本。' if self.edit_btn.isEnabled() else
+                    '历史依据 · 只读。可下载此版本原文件。' if not d['effective'] or self.versions.currentIndex()!=0 else
+                    '本环节只读。可下载此版本原文件。')
+            note=access+(' · '+note if note else '')
         self.correction_note.setText(note)
         self.correction_note.setVisible(bool(note))
         self.model.replace([[r['sku'],r['name'],r['base_quantity'],r['quantity'],r['unit'],r['amount'],r['currency'],r['document_number'],r['document_date'],'；'.join(s['file']+'/'+s['sheet']+':'+str(s['row']) for s in r['sources']), '；'.join(str(x) for x in (r.get('processing_note'),r.get('note')) if x)] for r in d['payload']['rows']] if d else [])
@@ -341,6 +362,8 @@ class LifecycleDialog(QDialog):
         product_layout.addLayout(tools)
         self.table, self.model = grid(products, service.HEADERS)
         self.table.setColumnWidth(0, 130)
+        from joined_filter_ui import business_grid
+        self.comparison_filters=business_grid('orders.comparison',self,product_layout,self.table,'查看本单 · 导出整张仓单',refresh=self.filter_products)
         product_layout.addWidget(self.table, 1)
         self.contents.addWidget(products)
         summary = QWidget(self.contents)
@@ -382,13 +405,16 @@ class LifecycleDialog(QDialog):
         if self.workspace:
             from history_trace_lifecycle import LifecycleProducts
             self.trace = LifecycleProducts(self.workspace,self)
+            # Expose the same guarded action on the toolbar; keep legacy menu access.
+            self.manual_edit.setEnabled(False)
+            self.trace.actions.addWidget(self.manual_edit)
             self.trace.set_actions([
                 ('导入', self.imports.findChildren(QPushButton)),
                 ('单据与依据', [b for b in sources.findChildren(QPushButton)
                              if b not in (self.payment_reference_btn,self.jst_manual_btn)]),
                 ('平台处理', [self.payment_reference_btn,self.jst_manual_btn,None,self.ax_purchase,self.ax_receipt]),
                 ('导出', exports.findChildren(QPushButton)),
-                ('更多处理', corrections.findChildren(QPushButton) + [None] +
+                ('更多处理', [self.manual_edit, *self.rechecks.values(), None] +
                  zeros.findChildren(QPushButton) + [None] +
                  [b for b in legacy.findChildren(QPushButton) if b.toolTip()!='关闭' and b.text()!='关闭']),
             ])
@@ -408,6 +434,7 @@ class LifecycleDialog(QDialog):
             group.hide()
     def refresh(self):
         if self.workspace:
+            self.manual_edit.setEnabled(False)
             self.trace.reading()
             self.workspace.read_lifecycle(self)
             return
@@ -427,7 +454,11 @@ class LifecycleDialog(QDialog):
             self.filter_products()
             self.display_view()
         next_stage = self.view['next']
-        status = '已完成' if self.view['status'] == '已收齐' else self.view['status']
+        status = self.view['status']
+        if status=='已收齐':
+            from fulfillment_detail import receipt_explanation
+            comparison=receipt_explanation({'fulfilment_facts':self.view.get('fulfillment_facts',{})})
+            status='单据已齐'+(' · '+comparison if comparison else '')
         self.note.setText(status + ' · ' + (self.view.get('note') or ('下一步：导入'+io.TITLES[next_stage]
                            if next_stage else '资料已留存')) + ('；已有旧版回传资料，原版本继续保留。'
                            if self.view['legacy_return'] else ''))
@@ -527,7 +558,11 @@ class LifecycleDialog(QDialog):
         from order_amendments_ui import choose_stage
         saved=choose_stage(self,self.host,self.head,self.view)
         if isinstance(saved,dict) and saved.get('signed'):
-            QMessageBox.information(self,'签发更正已保存',f"本仓单已保存 V{saved['revision']:03d}，可从订单跟踪打开新版本。")
+            from application_window import invalidate_home
+            self.host.tracking_stale = True
+            invalidate_home(self.host, signed=True)
+            version = saved.get('child_revision') or saved['revision']
+            QMessageBox.information(self,'签发更正已保存',f"本仓单已保存 V{version:03d}，可从订单跟踪打开新版本。")
             if self.workspace:
                 self.workspace.accept()
             else:

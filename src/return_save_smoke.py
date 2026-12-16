@@ -47,7 +47,7 @@ def start_smoke(app,win,args):
             messages.append({'title':box.windowTitle(),'detail':detail,'expected':expected[0]})
             box.grab().save(str(out/(mode+'-message-'+str(len(messages))+'.png')))
             QTest.mouseClick(box.button(QMessageBox.StandardButton.Ok),Qt.MouseButton.LeftButton) if box.button(QMessageBox.StandardButton.Ok) else box.accept()
-    timer=QTimer(win);timer.setInterval(30);timer.timeout.connect(tick)
+    timer=QTimer(win);timer.setInterval(12);timer.timeout.connect(tick)
     def opened(stage,file=None):
         d=BatchImport(win,win,stage,heads);dialogs.append(d);d.show();d.add_paths([str(file or out/'inputs'/(stage+'.xlsx'))])
         require(d.read_ready and len(d.documents)==2,'真实文件读取与整单识别：'+stage)
@@ -75,6 +75,7 @@ def start_smoke(app,win,args):
                     require(again.receipt is not None and not any(r['changed'] for r in again.receipt) and facts()==before,'相同文件不新增版本、事件或原件：'+stage)
                 import openpyxl
                 file=out/'inputs/operations.xlsx';book=openpyxl.load_workbook(file)
+                changed_number=book.active.cell(2,[v.value for v in book.active[1]].index('补货单号')+1).value
                 book.active.cell(2,book.active.max_column,'读锁验收：只改说明，数量保持');book.save(file);book.close()
                 d=opened('operations');ready=threading.Event();release=threading.Event()
                 def reader():
@@ -84,11 +85,15 @@ def start_smoke(app,win,args):
                 unlock=threading.Timer(.45,release.set);unlock.start();before_status=len(statuses);before_states=len(commit_states)
                 try:save(d,'short-reader')
                 finally:release.set();thread.join();unlock.cancel()
-                require(d.receipt is not None and all(r['version']==2 for r in d.receipt),'短暂读锁后整批只保存一次新运营版本')
+                expected_versions={p['head']['number']:2 if p['head']['number']==changed_number else 1 for p in d.plan['plans']}
+                require(sorted(expected_versions.values())==[1,2] and d.receipt is not None
+                        and len(d.receipt)==2 and {r['number']:r['version'] for r in d.receipt}==expected_versions
+                        and [r['number'] for r in d.receipt if r['changed']]==[changed_number],
+                        '短暂读锁后只为改单保存一次新运营版本，另一仓沿用原版')
                 with closing(sqlite3.connect(path)) as db:
-                    require(db.execute("SELECT COUNT(*) FROM lifecycle_versions WHERE stage='operations'").fetchone()[0]==4,'回滚尝试不遗留重复单据版本')
+                    require(db.execute("SELECT COUNT(*) FROM lifecycle_versions WHERE stage='operations'").fetchone()[0]==3,'回滚尝试不遗留重复单据版本')
                     for p in d.plan['plans']:
-                        row=db.execute("SELECT payload FROM lifecycle_versions WHERE oid=? AND revision=? AND warehouse=? AND stage='operations' AND version=2",lc.key(p['head'])).fetchone()
+                        row=db.execute("SELECT payload FROM lifecycle_versions WHERE oid=? AND revision=? AND warehouse=? AND stage='operations' AND version=?",(*lc.key(p['head']),expected_versions[p['head']['number']])).fetchone()
                         require(row[0]==wr.dumps(p['payload']),'读锁重试仍保持完整JSON、数量和顺序：'+p['head']['warehouse'])
                 require(any('已安全回滚' in m for m in statuses[before_status:]),'实际Qt进度显示回滚重核后重试，没有跳过校验')
                 require(False in commit_states[before_states:],'安全回滚后恢复可取消状态，重新提交前仍保护原子边界')
@@ -106,7 +111,7 @@ def start_smoke(app,win,args):
                 require(d.receipt is not None and not any(r['changed'] for r in d.receipt) and facts()==before,'重开后的相同运营文件仍幂等，不依赖旧进程证据')
             require(not any(m['expected'] is None for m in messages),'没有隐藏或忽略非预期错误窗口')
             require(len(beats)>3,'读取、核对与保存期间Qt事件循环持续运行')
-            result={'passed':True,'checks':checks,'frozen_exe':bool(getattr(sys,'frozen',False)),'dialogs_not_stubbed':True,'synthetic':True,'live_platform':False,'timings':timings,'messages':messages,'heartbeat_ticks':len(beats),'statuses':statuses,'commit_states':commit_states}
+            result={'passed':True,'checks':checks,'frozen_exe':bool(getattr(sys,'frozen',False)),'dialogs_not_stubbed':True,'synthetic':True,'live_platform':False,'timings':timings,'messages':messages,'heartbeat_ticks':len(beats),'max_heartbeat_gap_seconds':max(b-a for a,b in zip(beats,beats[1:])),'statuses':statuses,'commit_states':commit_states}
         except Exception as exc:result={'passed':False,'checks':checks,'error':str(exc),'traceback':traceback.format_exc(),'messages':messages,'timings':timings}
         finally:
             timer.stop()

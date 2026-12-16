@@ -17,10 +17,15 @@ def key(store,warehouse):return ITEM+digest([store,warehouse])
 def connect(path):return sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro',uri=True,timeout=3)
 def has(db,table):return bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone())
 
-def records(db, *, store=None):
+def records(db, *, store=None, warehouse=None):
     if not has(db,'lifecycle_mappings'):return {}
     values={}
-    if store is None:
+    if warehouse is not None:
+        if store is None or warehouse not in WAREHOUSES:
+            raise ValueError('请指定门店和有效供货仓')
+        rows = db.execute("SELECT name,payload FROM lifecycle_mappings WHERE stage='payment' AND name=?",
+                          (key(store, warehouse),))
+    elif store is None:
         rows = db.execute("SELECT name,payload FROM lifecycle_mappings WHERE stage='payment' AND substr(name,1,?)=? ORDER BY name",
                           (len(ITEM), ITEM))
     else:

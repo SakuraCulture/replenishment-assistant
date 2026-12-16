@@ -59,14 +59,17 @@ def backup_before_write(path,progress=lambda _:None,*,cancel=None):
     from workbench_writer import connect
     with closing(connect(path,timeout=.1,create=True)) as src,src:
         if complete(src):return
-        from sqlite_write import begin
+        from sqlite_write import begin, commit
         begin(src,cancel)
-        if complete(src):return
+        if complete(src):
+            commit(src,cancel)
+            return
         from schema_backup import backup
         with stage('备份首次写入前的完整数据库',progress):
             dest=backup(Path(src.execute('PRAGMA database_list').fetchone()[2]),'before-chunks-',progress)
         schema(src)
         src.execute("INSERT INTO snapshot_storage_meta VALUES('initial_backup',?)",(str(dest),))
+        commit(src,cancel)
 
 @dataclass
 class Prepared:

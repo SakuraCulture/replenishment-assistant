@@ -18,11 +18,16 @@ class Journal:
     def run(self,rid):return read_json(self.path(rid))
     def change(self,rid,**values):
         row=self.run(rid);row.update(values,updated=now());atomic_json(self.path(rid),row);return row
-    def recent(self):
+    def recent(self,*,limit=100,include=None):
         folder=self.folder/'runs'
         if not folder.exists():return []
         keys=('id','trigger','mode','day','state','created','updated','stores','warehouses','required','errors','store_run','warehouse_run','planned_at','planned_day','waits','layer_status')
-        return [{k:r[k] for k in keys if k in r} for p in sorted(folder.glob('*.json'),key=lambda p:p.stat().st_mtime,reverse=True)[:100] for r in [read_json(p)]]
+        paths=sorted(folder.glob('*.json'),key=lambda p:p.stat().st_mtime,reverse=True)
+        window=paths[:limit]
+        if include and limit is not None:
+            requested=next((p for p in paths[limit:] if p.stem==include),None)
+            if requested: window.append(requested)
+        return [{k:r[k] for k in keys if k in r} for p in window for r in [read_json(p)]]
     def settings(self,basis):return basis
 
 
@@ -128,7 +133,7 @@ def children(journal,row):
 
 
 def execute(journal,rid,rpc,cancel,progress=lambda _:None):
-    from stockout_acquisition import collect_catalogs,execute as collect_stores
+    from stockout_acquisition import collect_catalogs,execute as collect_stores,ExportTimeout
     from stockout_acquisition import prepare_catalog
     import warehouse_stockout as warehouse
     row=actual_day_if_unsubmitted(journal,journal.run(rid))
@@ -244,7 +249,7 @@ def execute(journal,rid,rpc,cancel,progress=lambda _:None):
                 try:
                     result=collect_stores(stores,child['id'],rpc,cancel,progress,catalogs_prepared=True,recover_only=recover_only)
                     if result['state']!='COMPLETE':errors['store']='门店已完成部分范围；可继续补未完成项'
-                except Cancelled:raise
+                except (Cancelled,ExportTimeout):raise
                 except Exception as exc:
                     errors['store']=str(exc)
                     if temporary(exc):waits['store']=str(exc)

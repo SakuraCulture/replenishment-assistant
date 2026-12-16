@@ -72,11 +72,11 @@ class OrderPayment(unittest.TestCase):
         self.portal.combined_lookup = True
         result = self.submit()
         self.assertEqual((result['stage'],result['payment']['state']),('IMPORTED','READY'))
-        self.assertEqual([name for name,_ in self.portal.calls],['preview','stage_import','import','lookup'])
+        self.assertEqual([name for name,_ in self.portal.calls],['preview','stage_import','import','lookup','payment_detail'])
         recovered, = automatic.process(self.path,self.keys,self.portal,'recover',prepare_payment=service.pull_order_payment)
         self.assertEqual(recovered['internal'],result['internal'])
         self.assertEqual(recovered['payment']['digest'],result['payment']['digest'])
-        self.assertEqual([name for name,_ in self.portal.calls],['preview','stage_import','import','lookup','lookup'])
+        self.assertEqual([name for name,_ in self.portal.calls],['preview','stage_import','import','lookup','payment_detail','lookup','payment_detail'])
         with closing(wr.read_connection(self.path)) as db:
             self.assertEqual(len(sources.history(db,self.online)),1)
         self.assertFalse(lifecycle.snapshot(self.path,self.base.head)['present']['payment'])
@@ -90,22 +90,20 @@ class OrderPayment(unittest.TestCase):
         self.portal.detail_error = ''
         recovered, = automatic.process(self.path,self.keys,self.portal,'recover',prepare_payment=service.pull_order_payment)
         self.assertEqual((recovered['internal'],recovered['payment']['state']),(result['internal'],'READY'))
-        self.assertEqual([name for name,_ in self.portal.calls],['preview','stage_import','import','lookup','lookup'])
+        self.assertEqual([name for name,_ in self.portal.calls],['preview','stage_import','import','lookup','payment_detail','lookup','payment_detail'])
 
-    def test_original_lookup_waits_for_buyer_verification_then_writes_and_pulls_once(self):
+    def test_original_lookup_ignores_buyer_and_writes_same_identity_once(self):
         original = self.base.read(self.online)
         automatic._save(self.path, original, 'IMPORT_UNKNOWN', None, reason='合成原任务已发起导入')
         remote = {'internal':'1333805','status':'audited','native_status':confirmation.AUDITED}
         self.portal.orders[self.online] = remote
-        for buyer_check, message in (('unavailable','原单身份待核'),('mismatch','完整买家账号与原任务不同')):
+        for buyer_check in ('unavailable','mismatch'):
             with self.subTest(buyer_check=buyer_check):
                 remote.update(buyer_check=buyer_check,contact_ok=False)
                 result, = automatic.process(self.path,self.keys,self.portal,'recover',prepare_payment=service.pull_order_payment)
-                self.assertEqual(result['stage'],'IMPORT_UNKNOWN')
-                self.assertIn(message,result['reason'])
-                self.assertIsNone(self.base.read(self.online)['internal'])
-                self.assertNotIn('payment',result)
-                self.assertFalse(jobs.waiting_review(self.path))
+                self.assertEqual((result['stage'],result['payment']['state']),('AUDITED','READY'))
+                self.assertEqual(self.base.read(self.online)['internal'],'1333805')
+                self.assertFalse(lifecycle.snapshot(self.path,self.base.head)['present']['payment'])
         remote.update(buyer_check='verified',contact_ok=True)
         first, = automatic.process(self.path,self.keys,self.portal,'recover',prepare_payment=service.pull_order_payment)
         second, = automatic.process(self.path,self.keys,self.portal,'recover',prepare_payment=service.pull_order_payment)
@@ -116,9 +114,9 @@ class OrderPayment(unittest.TestCase):
         with closing(wr.read_connection(self.path)) as db:
             self.assertEqual(len(sources.history(db,self.online)),1)
         self.assertFalse(lifecycle.snapshot(self.path,self.base.head)['present']['payment'])
-        self.assertEqual([a for a,_ in self.portal.calls],['preview','lookup','lookup','lookup','payment_detail','lookup','payment_detail'])
+        self.assertEqual([a for a,_ in self.portal.calls],['preview']+['lookup','payment_detail']*4)
 
-    def test_masked_buyer_recovers_each_warehouse_by_its_frozen_preview_and_full_detail(self):
+    def test_recovers_each_warehouse_by_shop_and_unique_online_number(self):
         _, south_keys = self.prepare_south()
         keys = self.keys + south_keys
         receipts = {}
@@ -146,19 +144,14 @@ class OrderPayment(unittest.TestCase):
         first, second = keys
         valid = receipts[first]
         item, = valid['items']
-        # Same order totals can hide wrong units, price or product.
-        for changes, hint in (
-            ({'binding': receipts[second]['binding']}, '企业、店铺或线上单号'),
-            ({'items': []}, '商品款数'),
-            ({'items': [{**item, 'sku': '0002'}]}, '原仓单外商品'),
-            ({'items': [{**item, 'qty': '20', 'price': '4'}]}, '数量与原生成单不同'),
-            ({'buyer_check': 'mismatch'}, '完整买家账号与原任务不同'),
-            ({'buyer_check': 'masked_conflict'}, '隐号'),
-            ({'native_status': '已取消', 'items': []}, '原单身份待核'),
+        for changes in (
+            {'binding': receipts[second]['binding']}, {'warehouse':receipts[second]['binding']['warehouse']},
+            {'online':second}, {'shop_id':'OTHER'}, {'match_count':2}, {'multiple':True},
+            {'binding':dict(valid['binding'],shop='其他店')}, {'binding':dict(valid['binding'],shop_id='')},
         ):
             with self.subTest(changes=changes), patch.object(self.portal, 'action', side_effect=read):
                 receipts[first] = {**valid, **changes}
-                self.assertIn(hint, recover(first)['reason'])
+                self.assertIn('原线上单号、仓或店铺', recover(first)['reason'])
                 self.assertIsNone(self.base.read(first)['internal'])
                 self.assertEqual(jobs.waiting_review(self.path), [])
 
@@ -176,7 +169,9 @@ class OrderPayment(unittest.TestCase):
             with patch.object(service, 'run_order_payment', side_effect=lambda *_: service.pull_order_payment(self.path, keys, self.portal)):
                 service.verify_order_before_commit(self.path, plan['jst_fulfillment'], None)
                 receipts[first] = {**valid, 'buyer_check': 'mismatch'}
-                with self.assertRaisesRegex(wr.Conflict, '完整买家账号与原任务不同'):
+                service.verify_order_before_commit(self.path, plan['jst_fulfillment'], None)
+                receipts[first] = {**valid, 'internal':'90909'}
+                with self.assertRaises(wr.Conflict):
                     service.verify_order_before_commit(self.path, plan['jst_fulfillment'], None)
         with closing(wr.read_connection(self.path)) as db:
             for online in keys:
@@ -217,8 +212,7 @@ class OrderPayment(unittest.TestCase):
         order = self.base.read(self.online)
         original = self.portal.orders[self.online]
         original.update(native_status='已取消', status='review', buyer_check='unavailable', contact_ok=False)
-        for changes in ({'buyer_check':'mismatch'}, {'buyer_check':'masked_conflict'},
-                        {'internal':'6002'}, {'detail_error':'原生整单明细身份待核'}):
+        for changes in ({'internal':'6002'},{'shop_id':'other'},{'match_count':2}):
             with self.subTest(changes=changes), patch.dict(original, changes):
                 check, = automatic.process(self.path, self.keys, self.portal, 'recover')
                 self.assertFalse(check['ok'])
@@ -256,14 +250,11 @@ class OrderPayment(unittest.TestCase):
             remote = self.portal.orders[online]
             item, = remote['items']
             cases = (
+                ({'match_count':2}, '原线上单号、仓或店铺'),
+                ({'binding': originals[peer]['proof']['binding']}, '原线上单号、仓或店铺'),
+                ({'internal':'0'}, '内部订单号'),
                 ({'native_status':'被合并'}, '被合并'),
-                ({'buyer_check':'masked_conflict'}, '隐号'),
-                ({'buyer_check':'mismatch'}, '完整买家账号与原任务不同'),
-                ({'binding': originals[peer]['proof']['binding']}, '企业、店铺或线上单号'),
-                ({'items': [], 'detail_count':0}, '商品款数'),
-                ({'detail_error':'原生整单明细身份不同'}, '整单明细身份不同'),
-                ({'items':[dict(item, qty='1')]}, '数量与原生成单不同'),
-                ({'items':[dict(item, sku='other')]}, '原仓单外商品'),
+                ({'native_status':'被拆分'}, '被拆分'),
             )
             for changes, hint in cases:
                 with self.subTest(warehouse=head['warehouse'], changes=changes), patch.dict(remote, changes):
@@ -288,24 +279,23 @@ class OrderPayment(unittest.TestCase):
                 self.assertIsNone(locked(db, head))
         self.assertFalse([action for action, _ in self.portal.calls if action in ('import','audit')])
 
-    def test_insufficient_buyer_evidence_or_conflict_blocks_payment_recheck(self):
+    def test_changed_buyer_does_not_change_payment_facts_or_approve_real_payment(self):
         ready = self.submit()['payment']
         plan, _ = service.prepare_review(self.path,self.keys)
         self.portal.orders[self.online]['native_status'] = confirmation.AUDITED
-        for buyer_check, message in (('unavailable','原单身份待核'),('mismatch','完整买家账号与原任务不同')):
+        for buyer_check in ('unavailable','mismatch','masked_conflict'):
             with self.subTest(buyer_check=buyer_check):
                 self.portal.detail_buyer_check = buyer_check
                 result, = service.pull_order_payment(self.path,self.keys,self.portal)
-                self.assertEqual(result['state'],'NEEDS_REVIEW')
-                self.assertIn(message,result['message'])
-                self.assertEqual(self.base.read(self.online)['stage'],'IMPORTED')
-                self.assertFalse(jobs.waiting_review(self.path))
+                self.assertEqual(result['state'],'READY')
+                self.assertEqual(self.base.read(self.online)['stage'],'AUDITED')
+                self.assertEqual(jobs.waiting_review(self.path),self.keys)
                 with patch.object(service,'run_order_payment',side_effect=lambda *args: service.pull_order_payment(self.path,self.keys,self.portal)):
-                    with self.assertRaisesRegex(wr.Conflict,message):
-                        service.verify_order_before_commit(self.path,plan['jst_fulfillment'],None)
+                    service.verify_order_before_commit(self.path,plan['jst_fulfillment'],None)
                 self.assertFalse(lifecycle.snapshot(self.path,self.base.head)['present']['payment'])
                 with closing(wr.read_connection(self.path)) as db:
                     self.assertEqual(sources.current(db,self.online)['digest'],ready['digest'])
+                    self.assertEqual(len(sources.history(db,self.online)),1)
 
     def test_imported_candidate_is_automatic_and_retains_quantity_difference(self):
         self.portal.change_lookup_quantity = True
@@ -360,13 +350,13 @@ class OrderPayment(unittest.TestCase):
 
         self.portal.orders[self.online]['native_status'] = confirmation.DELIVERING
         self.portal.detail_buyer_check = 'mismatch'
-        service.pull_order_payment(self.path,self.keys,self.portal)
-        self.assertEqual(lifecycle.snapshot(self.path,head)['status'],'待付款')
+        # The same saved, manually confirmed facts can now be locked on
+        # shipping evidence regardless of visibility of the buyer's number.
+        self.assertTrue(service.pull_order_payment(self.path,self.keys,self.portal)[0]['payment_locked'])
+        self.assertEqual(lifecycle.snapshot(self.path,head)['status'],'待收货')
         self.portal.detail_buyer_check = 'verified'
         [reply] = automatic.process(self.path,self.keys,self.portal,'recover')
         self.assertTrue(reply['ok'], reply)
-        self.assertEqual(lifecycle.snapshot(self.path,head)['status'],'待付款')
-        self.assertTrue(service.pull_order_payment(self.path,self.keys,self.portal)[0]['payment_locked'])
         self.assertEqual(lifecycle.snapshot(self.path,head)['status'],'待收货')
         self.assertFalse(service.pull_order_payment(self.path,self.keys,self.portal)[0]['payment_locked'])
         self.assertEqual(jobs.due_payment_locks(self.path,now=delay),[])

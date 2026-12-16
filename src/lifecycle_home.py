@@ -107,8 +107,9 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
 
         def document_key(identity):
             oid, _, warehouse, stage = identity
-            prefix='lifecycle-v5' if track_platform and stage=='payment' else 'lifecycle-v2'
-            parts=[('fulfillment-3/'+prefix) if fulfilment else prefix,source,*identity,versions[identity]]
+            prefix=('financial-v2' if track_platform else 'financial-v2-local') if stage=='payment' else 'lifecycle-v2'
+            projection='fulfillment-6/' if stage=='receipt' else 'fulfillment-5/' if stage==JST_ORDER else 'fulfillment-3/'
+            parts=[(projection+prefix) if fulfilment else prefix,source,*identity,versions[identity]]
             if stage==JST_ORDER:
                 parts.append(active_generations.get((oid,warehouse)))
             return wr.dumps(parts)
@@ -169,7 +170,10 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
                     identity=(*warehouse_revision(head),s)
                     doc_key=doc_keys.get(identity) or document_key(identity)
                     cached=cached_documents.get(doc_key)
-                    if cached and hashlib.sha256(cached[0].encode()).hexdigest()==cached[1]:summary=json.loads(cached[0])
+                    # Historical correction depends on proof outside the sealed
+                    # version. Do not cache it past a missing file or audit event.
+                    if (cached and '"payment_projection"' not in cached[0]
+                            and hashlib.sha256(cached[0].encode()).hexdigest()==cached[1]):summary=json.loads(cached[0])
                     else:
                         document=current(db,head,s,version);summary=document_summary(document)
                         if fulfilment and summary:
@@ -206,6 +210,12 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
                 parent_number=h.get('parent_number',h['number'])
                 record = {**h, 'warehouse': wh, 'name': part['name'], 'number': ao.number(parent_number, wh), 'parent_number': parent_number, 'current_revision': h.get('current_revision',h['revision']), 'visibility_token': vis.get('token', 0), 'present': present, 'status': status, 'next': next_stage, 'old_revision': old, 'legacy_return': bool(legacy), 'legacy_incomplete': bool(legacy and not legacy['complete']), 'wait_days': max(0, (date.fromisoformat(wr.today()) - date.fromisoformat(h['saved'][:10])).days)}
                 record.update(note=note,health=health,flow_version=2 if required else 1,shipment=shipment)
+                payment_summary=summaries.get('payment') or {}
+                record['paid_difference']=payment_summary.get('paid_difference',False)
+                if audit:=payment_summary.get('payment_projection'):
+                    record['payment_projection']=audit
+                from order_keys import demand_basis
+                record['demand_basis'] = demand_basis(summaries.get('return'), summaries.get('operations'))
                 if retained:
                     record.update(retained_receipt=reference,note=receipt_history.note(reference))
                 if fulfilment:
@@ -227,8 +237,10 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
                 search = ' '.join(str(record[k]) for k in ('day', 'store', 'name', 'warehouse', 'number')).lower()
                 if track_platform:
                     payment=summaries['payment'] or {}
+                    received={} if retained else (summaries['receipt'] or {})
                     record['platform_tracking']={'jst_numbers':payment.get('jst_numbers',[]),
                         'payment_basis':(payment.get('version'),payment.get('digest')),
+                        'receipt_basis':(received.get('version'),received.get('digest')),
                         'purchase_issue':payment.get('purchase_issue',''),'purchase_issue_code':payment.get('purchase_issue_code',''),
                         'payment_positive':payment.get('positive',0),'receipt_saved':bool(summaries['receipt'])}
                     records.append(record)
@@ -237,8 +249,13 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
         if track_platform:
             order_tracking_refs.attach(path,db,records,cancel)
             if terms:records=[r for r in records if order_tracking_refs.matches(r,terms)]
+        # All rows have now been materialized. Do not retain a SHARED lock
+        # while opening a second reader to verify the latest signed heads:
+        # a pending writer needs this snapshot released before either can run.
+        db.rollback()
         if heads != repo.headers(order_kind=order_kind): raise wr.Conflict('签发修订在查询期间变化，请刷新')
         with closing(wr.read_connection(path, timeout=10)) as fresh:
+            fresh.execute('BEGIN')
             now_managed=execution.managed(fresh,(h['oid'] for h in selected_parents))
             if now_managed != managed:
                 raise wr.Conflict('仓单签发范围在查询期间变化，请刷新')

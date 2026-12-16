@@ -35,7 +35,10 @@ def arrange(d,plan,details,disclosure,filters,footer,correction_table=None):
         leaf=QTreeWidgetItem([text]);leaf.setData(0,Qt.ItemDataRole.UserRole,([h['number']],title));leaf.setToolTip(0,text);store.addChild(leaf);store.setExpanded(True)
     all_item.setExpanded(True)
     d.review_tabs=QTabWidget();splitter.addWidget(d.review_tabs)
-    goods=QWidget();g=QVBoxLayout(goods);g.setContentsMargins(0,0,0,0);g.addLayout(filters);g.addWidget(d.table,1);d.review_tabs.addTab(goods,'商品明细')
+    goods=QWidget();g=QVBoxLayout(goods);g.setContentsMargins(0,0,0,0);g.addLayout(filters)
+    from joined_filter_ui import business_grid
+    d.joined_goods=business_grid('orders.review',goods,g,d.table,'仅查商品 · 确认仍保存本批完整单据',refresh=d.filter_rows)
+    g.addWidget(d.table,1);d.review_tabs.addTab(goods,'商品明细')
     details.setMaximumHeight(16777215);d.review_tabs.addTab(details,'读取依据与说明')
     statistics=QWidget();s=QVBoxLayout(statistics);s.setContentsMargins(0,0,0,0)
     s.addWidget(label('本批全部保存范围；点击单号或统计可筛选商品。','muted'))

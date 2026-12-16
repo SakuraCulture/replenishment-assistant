@@ -1,5 +1,6 @@
 import {DatabaseSync} from 'node:sqlite';
 import {canonical,fail} from './common.mjs';
+import {priorReceiving,receivingEvidence} from './purchase-receiving-history.mjs';
 
 const unsentStates = new Set(['RESERVED','PAUSED','FAILED_PRECHECK','CANCELLED_BEFORE_UPLOAD','SUPERSEDED']);
 const exists=(db, name)=>db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
@@ -26,7 +27,8 @@ export function requireReplaceable(db, original){
        observed.finalSync==='NOT_DUE'&&!observed.hostReceipt&&!observed.hostConflict&&
        observed.scope?.orderId===binding.orderId&&observed.scope.store===intent.basis.store&&
        observed.scope.supplier===intent.supplierCode&&canonical(observed.scope.identity)===canonical(intent.identity)&&
-       canonical(observed.basis)===canonical(intent.basis)&&!hasLocalReceipt(intent.basis))return;
+       canonical(observed.basis)===canonical(intent.basis)&&!hasLocalReceipt(intent.basis)&&
+       observed.id===id&&!receivingEvidence(binding)&&!priorReceiving(db,observed))return;
   }
   fail('PURCHASE_ORIGINAL_UNRESOLVED','原采购已上传、已受理或存在待处理的采购／实收事实，请继续核对原采购',
        {id,taskId:receipt?.taskId??null,orderId:binding?.orderId??null});

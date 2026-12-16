@@ -5,6 +5,7 @@ import {PurchaseUI} from './purchase-ui.mjs';
 import {IMPORT_CODE,taskPattern} from './purchase-create-contract.mjs';
 import {importResult} from './purchase-import-result.mjs';
 import {readPurchaseDetailPage} from './purchase-detail-proof.mjs';
+import {purchaseBody} from './purchase-response.mjs';
 import {fail,sha256,sameIdentity,now,businessDate} from './common.mjs';
 
 const allowed=u=>['saas-retail.ele.me','tc-supply-chain-portal.ele.me','sc-gei-tc-supply-chain-portal.ele.me'].includes(u.hostname);
@@ -55,7 +56,7 @@ export class NativeImportGuard{
     try{
       const proof=this.matched.get(response.request());if(!proof)return;
       if(response.status()<200||response.status()>=300)return;
-      const body=await response.text(),ids=[...new Set(body.match(new RegExp('GEI@'+IMPORT_CODE+'@\\d{12}@\\d+','g'))||[])];
+      const body=await purchaseBody(response,'采购导入回执'),ids=[...new Set(body.match(new RegExp('GEI@'+IMPORT_CODE+'@\\d{12}@\\d+','g'))||[])];
       if(ids.length!==1)return;
       const receipt={intentId:this.p.id,taskId:ids[0],code:IMPORT_CODE,fileSha256:this.p.file.sha256,requestSha256:proof.requestSha256,exactSourceBytesPresent:true,importRequests:this.requests,acceptedAt:now()};
       this.receipts.push(receipt);await this.onReceipt(receipt);

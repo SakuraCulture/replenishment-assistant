@@ -4,7 +4,7 @@ from hashlib import sha256
 
 from jst_allocation import number
 from jst_auto_order_template import decimal_text
-from jst_order_confirmation import PAYMENT_STATES, buyer_issue
+from jst_order_confirmation import PAYMENT_STATES, buyer_issue, daily_read, same_original
 from payment_evidence import HEAD_KEYS
 from runtime_support import checkpoint
 from snapshot_json import dumps
@@ -30,9 +30,16 @@ def verify_details(order, receipt, cancel=None):
     """Check payment facts after independently corroborating a hidden buyer's original order."""
     binding = (order['proof'] or {}).get('binding')
     if (receipt.get('found') is not True or not binding
-            or receipt.get('native_status') not in PAYMENT_STATES or receipt.get('binding') != binding
+            or receipt.get('native_status') not in PAYMENT_STATES or not same_original(order,receipt)
             or receipt.get('online') != order['online'] or receipt.get('internal') != order['internal']):
         raise ValueError('聚水潭原单的企业、仓、店铺或单号尚未核实')
+    if daily_read(order):
+        expected, items = _read_items(order['payload'],receipt,cancel,actual_scope=True)
+        verified, totals = _verified_amounts(items,receipt,cancel)
+        # Preserve the actual set, including additions. Absences are represented
+        # by the explicit difference list, never by a fabricated order line.
+        actual = {sku: expected.get(sku, ('0', None)) for sku in sorted(verified)}
+        return actual, verified, totals
     buyer_problem = buyer_issue(receipt)
     if buyer_problem and receipt.get('buyer_check') != 'unavailable':
         raise ValueError(buyer_problem)
@@ -65,7 +72,7 @@ def verify_import_items(order, receipt, cancel=None):
             if actual != Decimal(quantity):
                 raise ValueError(f'商品 {sku} 的数量与原生成单不同（原单 {quantity}，平台 {decimal_text(actual)}）')
     except (ValueError, TypeError, ArithmeticError) as exc:
-        raise ValueError(f'{buyer_issue(receipt)} · {exc}') from None
+        raise ValueError(' · '.join(filter(None,(buyer_issue(receipt),str(exc))))) from None
     return expected, items
 
 
@@ -171,6 +178,9 @@ def prepare(order, receipt, cancel=None):
         'rows': rows, 'quantity': decimal_text(sum((row[0] for row in verified.values()), Decimal(0))),
         'amount': totals['goods'], 'totals': totals,
     }
+    if daily_read(order):
+        from jst_order_confirmation import order_differences
+        candidate['differences'] = order_differences(order,rows)
     return candidate, raw
 
 

@@ -41,6 +41,9 @@ class ShopNames(QDialog):
         row.addWidget(button('勾选当前筛选',lambda:self.check(True)));row.addWidget(button('清空勾选',lambda:self.check(False)));v.addLayout(row)
         self.table=QTableWidget(0,6);self.table.setObjectName('shopNamesTable');self.table.setHorizontalHeaderLabels(['选择','门店编码','应用门店名称','山东仓聚水潭店铺名称','河北仓聚水潭店铺名称','修改情况'])
         for j,w in enumerate([45,150,220,250,250,180]):self.table.setColumnWidth(j,w)
+        from joined_filter_ui import table_subset
+        self.joined=table_subset('orders.shop_names',self,v,self.table,self.filter,
+                                 scope='保留筛选外勾选 · 名称按全部已修改项核对')
         self.table.cellChanged.connect(self.changed);v.addWidget(self.table,1)
         row=QHBoxLayout();b=button('导出全部名称 / 专用模板',lambda:self.export(False));b.setObjectName('exportAllShopNames');row.addWidget(b);row.addWidget(button('导出勾选门店',lambda:self.export(True)));b=button('导入专用名称表',self.import_file);b.setObjectName('importShopNames');row.addWidget(b);row.addWidget(button('刷新 / 还原未保存编辑',self.refresh));v.addLayout(row)
         row=QHBoxLayout();self.clear_scope=QComboBox();self.clear_scope.addItems(['山东仓','河北仓','两仓']);row.addWidget(label('明确清空所选门店：'));row.addWidget(self.clear_scope);row.addWidget(button('预览清空',self.clear_selected));row.addStretch();v.addLayout(row)
@@ -81,7 +84,8 @@ class ShopNames(QDialog):
         self.table.item(i,5).setText('已编辑，尚未保存');self.note.setText('名称尚未保存，请预览新旧差异后确认。空白不会清空已有名称。')
     def filter(self,*_):
         terms=self.search.text().split()
-        for i in range(len(self.codes)):self.table.setRowHidden(i,not all(t in ' '.join(self.table.item(i,j).text() for j in (1,2,3,4)) for t in terms))
+        self.joined.restrict([i for i in range(len(self.codes)) if all(t in ' '.join(
+            self.table.item(i,j).text() for j in (1,2,3,4)) for t in terms)])
     def check(self,value):
         for i in range(len(self.codes)):
             if not value or not self.table.isRowHidden(i):self.table.item(i,0).setCheckState(Qt.CheckState.Checked if value else Qt.CheckState.Unchecked)

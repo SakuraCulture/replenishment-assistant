@@ -775,7 +775,7 @@ def execute(path,plan,ack_external=False,progress=lambda _:None,cancel=None):
                 for stage,name,raw in db.execute('SELECT stage,name,payload FROM lifecycle_mappings').fetchall():
                     if wr.loads(raw).get('head',{}).get('oid') in oids:db.execute('DELETE FROM lifecycle_mappings WHERE stage=? AND name=?',(stage,name))
             clear_candidate_cache(db,oids)
-            if {'jst_active','jst_tasks'} & available:
+            if {'jst_active','jst_tasks','jst_preview_drafts'} & available:
                 from jst_batches import deleting_orders
                 deleting_orders(db,((oid,None) for oid in oids),cancel,executed=set(map(tuple,latest['executed'])))
             from jst_auto_order_store import delete_orders
@@ -861,7 +861,7 @@ def execute_scoped(path,plan,ack_external=False,progress=lambda _:None,cancel=No
             if 'lifecycle_mappings' in available:
                 for stage,name,raw in db.execute('SELECT stage,name,payload FROM lifecycle_mappings').fetchall():
                     if chosen(wr.loads(raw).get('head',{})):db.execute('DELETE FROM lifecycle_mappings WHERE stage=? AND name=?',(stage,name))
-            if {'jst_active','jst_tasks'} & available:
+            if {'jst_active','jst_tasks','jst_preview_drafts'} & available:
                 from jst_batches import deleting_orders
                 deleting_orders(db,scopes,cancel,executed=set(map(tuple,latest['executed'])))
             from jst_auto_order_store import delete_orders

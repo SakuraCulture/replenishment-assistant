@@ -19,6 +19,7 @@ class Runner(QObject):
         super().__init__(host)
         self.host = host
         self.worker = None
+        self.active_online = ()
         self.legacy_worker = False
         self.stopping = False
         self.blocked = False
@@ -113,6 +114,7 @@ class Runner(QObject):
         keys = [key for key, _ in entries]
         worker = Worker(service.read_background_round, (path, keys, owner, deadline, self.legacy_worker), self)
         self.continue_round = False
+        self.active_online = tuple(keys)
         self.worker = worker
         worker.status.connect(self.status)
         worker.success.connect(self.ready)
@@ -166,16 +168,18 @@ class Runner(QObject):
         self.changed.emit()
 
     def open_review(self):
-        if self.worker or self.stopping or QApplication.activeModalWidget():
+        if self.stopping or QApplication.activeModalWidget():
             return
-        self.refresh_pending()
-        if not self.pending:
+        if not self.refresh_pending() or not self.pending:
+            self.host.status.setText(self.message if self.message.startswith('付款待核对清单暂不可读')
+                                     else '暂无已就绪的未确认付款资料，请在订单跟踪核对原单状态。')
             return
         if getattr(self.host,'production_tasks',None):
             from jst_fulfillment_ui import queue_payment_pull
-            def saved(_):
+            def saved(receipt):
                 self.refresh_pending()
                 self.host.tracking_stale = True
+                self.host.fulfillment.get_page('payment').imported(receipt)
             return queue_payment_pull(self.host,self.host,list(self.pending),on_saved=saved)
         from jst_fulfillment_ui import review
         from lifecycle_ui import warn
@@ -189,6 +193,7 @@ class Runner(QObject):
                 self.host.followup.query()
 
     def finished(self):
+        self.active_online = ()
         worker, self.worker = self.worker, None
         worker.deleteLater()
         self.changed.emit()
@@ -216,6 +221,8 @@ def install(host):
     from ui_controls import button, label
 
     runner = Runner(host)
+    from daily_jst_reads import install as install_original_reads
+    install_original_reads(host,runner)
     panel = QWidget(host)
     row = QHBoxLayout(panel)
     row.setContentsMargins(0, 0, 0, 0)

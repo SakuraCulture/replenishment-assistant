@@ -3,6 +3,7 @@ from contextlib import closing
 import io
 import openpyxl
 import result_semantics as sem
+from supply_review import SUPPLY_HEADERS, assess, supply_values
 from runtime_support import checkpoint
 
 INPUTS=[('库存单位','G'),('日销（原14天日均）','H'),('近7天销量','I'),('近30天销量','J'),
@@ -107,6 +108,7 @@ def projected(order,warehouse,*,repo=None,cancel=None):
                        '资料说明':'；'.join(filter(None,[note,sem.issue_text(d)])),
                        '模型版本':model_version or '未留存',
                        '最终签发执行数':q,'最终签发金额':sem.order_amount(d),'核心决策理由':__import__('normal_exports').decision(d)})
+        record.update(zip(SUPPLY_HEADERS, supply_values(d, assess(d, q)), strict=True))
         return record
     from itertools import chain
     records=(build(d) for d in rows);first=next(records,None)

@@ -219,7 +219,8 @@ class Picker(QDialog):
             checked = self.browser.checked
             resolving_actual = (self.browser.query_pending and
                                 self.browser.filters.price_scope.currentData()==pricing.ACTUAL)
-            self.choose.setEnabled(bool(checked or self.allow_empty) and not self.browser.filters.price_error and not resolving_actual)
+            self.choose.setEnabled(bool(checked or self.allow_empty) and not self.browser.filters.price_error
+                                   and not resolving_actual and not self.browser.joined.session.error)
             self.note.update_text(f'已选 {len(checked):,} 款 · 筛选外 {len(checked - self.browser.in_scope):,} 款')
 
     def change_amount(self, key, value):

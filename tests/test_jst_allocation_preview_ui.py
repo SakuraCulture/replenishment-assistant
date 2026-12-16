@@ -64,9 +64,14 @@ class AllocationPreviewUI(unittest.TestCase):
         return {'batch': {'purpose': purpose, 'items': [item]}, 'stopped': False}
 
     def wait(self, condition):
+        # Match the application event loop. Repeated QTest.qWait calls can keep
+        # the GIL for every sqlite round-trip on the Windows worker.
+        from PySide6.QtCore import QEventLoop, QTimer
         deadline = monotonic() + 8
+        loop = QEventLoop()
         while not condition() and monotonic() < deadline:
-            QTest.qWait(10)
+            QTimer.singleShot(10, loop.quit)
+            loop.exec()
         self.assertTrue(condition())
 
     def preview_task(self):
@@ -116,6 +121,37 @@ class AllocationPreviewUI(unittest.TestCase):
         self.assertEqual(current.current_digest(warehouse), before)
         self.assertEqual(self.requests, [warehouse])
 
+    def test_automatic_list_takeover_keeps_order_scope_versions_and_partial_receipts(self):
+        from allocation_visit import shared_preview
+        from lifecycle_store import latest_version
+        from order_keys import current_demand_basis
+        heads=list(self.case.heads.values())
+        with closing(sqlite3.connect(self.case.path)) as db:
+            versions=tuple((h['oid'],h['warehouse'],latest_version(db,h,'operations',effective=True)[0])
+                           for h in heads)
+            picked=[dict(h,demand_basis=current_demand_basis(db,h)) for h in reversed(heads)]
+        d=generate(self.host,self.host,heads,fresh=True,guided=True,on_receipt=self.saved.append,
+                   automatic_versions=versions)
+        self.wait(lambda: bool(self.center.items) and not d.previewing)
+        self.assertFalse(d.isVisible())
+        self.assertIsNone(shared_preview(self.center,picked[:1]))
+        self.assertIsNone(shared_preview(self.center,[*picked,picked[1]]))
+        self.assertIsNone(shared_preview(self.center,[dict(picked[0],revision=999),picked[1]]))
+        self.assertIsNone(shared_preview(self.center,picked,tuple((*x[:2],99) for x in versions)))
+        self.assertIsNone(shared_preview(self.center,picked,replacements={versions[0][:2]:(1,)}))
+        another=generate(self.host,self.host,picked,fresh=True,guided=True,on_receipt=self.saved.append)
+        self.assertIs(another,d)
+        self.assertTrue(d.isVisible())
+        self.assertEqual(len(self.requests),2)
+        self.assertEqual(d.preview_btn.text(),'仅重试待刷新仓')
+        self.unavailable.clear()
+        d.preview_btn.click()
+        self.assertEqual(self.requests.count('山东仓'),2)
+        self.assertEqual(self.requests.count('河北仓'),1)
+        self.assertEqual(len(d.plan['payload']['plans']),2)
+        self.assertEqual(len(self.center.views),1)
+        self.assertFalse(self.saved)
+
     def test_partial_preview_keeps_ready_warehouse_and_retries_only_failed_one(self):
         heads = [self.case.heads[wh] for wh in ('河北仓', '山东仓')]
         dialog = generate(self.host, self.host, heads, fresh=True, guided=True, on_receipt=self.saved.append)
@@ -133,3 +169,51 @@ class AllocationPreviewUI(unittest.TestCase):
         self.assertEqual(self.requests, ['河北仓', '山东仓', '山东仓'])
         with closing(sqlite3.connect(self.case.path)) as db:
             self.assertTrue(all(active(db, head) is None for head in heads))
+
+    def test_partial_retire_keeps_peer_and_original_scope(self):
+        from lifecycle_store import latest_version
+        from jst_ui import retire_automatic_previews
+        from allocation_visit import shared_preview
+        self.unavailable.clear()
+        heads=list(self.case.heads.values())
+        with closing(sqlite3.connect(self.case.path)) as db:
+            versions=tuple((h['oid'],h['warehouse'],latest_version(db,h,'operations',effective=True)[0])
+                           for h in heads)
+        d=generate(self.host,self.host,heads,fresh=True,guided=True,on_receipt=self.saved.append,
+                   automatic_versions=versions)
+        self.wait(lambda: bool(self.center.items) and not d.previewing)
+        self.assertEqual(len(d.plan['payload']['plans']),2)
+        lost,live=versions[0][:2],versions[1][:2]
+        before=next(p for p in d.plan['payload']['plans'] if p['head']['warehouse']==live[1])
+        self.case.manual(lost[1],'operations',12)
+        retire_automatic_previews(self.center,{lost})
+        self.assertEqual(set(self.center.allocation_pending),{live})
+        self.assertFalse(d.preview_scope.retired.is_set())
+        self.assertTrue(d.generate_btn.isEnabled())
+        self.assertEqual(d.plan['payload']['plans'],[before])
+        self.assertEqual(d.plan['payload']['skipped'][0]['head']['warehouse'],lost[1])
+        self.assertIn('已更新',d.plan['payload']['skipped'][0]['reason'])
+        self.assertIs(shared_preview(self.center,heads[1:]),d)
+        self.assertIsNone(shared_preview(self.center,heads))
+        self.assertIs(generate(self.host,self.host,heads[1:],fresh=True,guided=True,
+                               on_receipt=self.saved.append),d)
+        self.assertEqual(len(self.requests),2)
+        self.assertFalse(self.saved)
+        retire_automatic_previews(self.center,{live})
+        self.assertFalse(self.center.allocation_pending)
+        self.assertTrue(d.preview_scope.retired.is_set())
+        self.assertFalse(d.generate_btn.isEnabled())
+
+    def test_cancel_during_recovery_does_not_claim_or_pause_the_other_warehouse(self):
+        import jst_batches as b
+        heads=self.case.heads
+        plan=b.preview_new(self.case.path,list(heads.values()),self.case.catalogs,True)
+        b.register(self.case.path,plan)
+        with closing(sqlite3.connect(self.case.path)) as db,db:
+            b.cancel_member(db,heads['河北仓'])
+        receipt,=b.drain(self.case.path)
+        with closing(sqlite3.connect(self.case.path)) as db:
+            self.assertIsNone(active(db,heads['河北仓']))
+            self.assertTrue(active(db,heads['山东仓']),receipt)
+            self.assertEqual(receipt['generated'],[active(db,heads['山东仓'])])
+        self.assertFalse(b.drain(self.case.path))

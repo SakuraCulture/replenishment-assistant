@@ -28,7 +28,10 @@ class Review(QDialog):
         v=QVBoxLayout(self);v.addWidget(label('确认后更新本次草稿，历史签发不变。新品关闭会撤销相关正数量安排；预算可能重新分给其他商品。','section'))
         tabs=QTabWidget();v.addWidget(tabs,1)
         for title,headers,rows in [('开关变化',['门店编码','门店名称','设置','原值','新值','来源'],prepared['rows']),('门店金额',['门店','原金额','新金额','处理方式'],trial['amounts']),('商品变化',['门店','编码','名称','原模型量','新模型量','原执行量','新执行量','原金额','新金额'],trial['rows']),('需确认风险',['门店','商品','提示'],[[r.get('store'),r.get('sku'),r['text']] for r in trial['risks']])]:
-            page=QDialog();layout=QVBoxLayout(page);table,model=grid(page,headers,rows);search=QLineEdit();search.setPlaceholderText('搜索全部明细，不截断');search.textChanged.connect(model.filter);layout.addWidget(search);layout.addWidget(table);tabs.addTab(page,title)
+            page=QDialog();layout=QVBoxLayout(page);table,model=grid(page,headers,rows);search=QLineEdit();search.setPlaceholderText('搜索全部明细，不截断');search.textChanged.connect(model.filter);layout.addWidget(search)
+            from joined_filter_ui import business_grid
+            page.joined=business_grid('restock.readonly',page,layout,table,'仅筛选当前明细')
+            layout.addWidget(table);tabs.addTab(page,title)
         self.risk_check=QCheckBox('已核对“需确认风险”页，确认这些商品本次数量');self.risk_check.setVisible(bool(trial['risks']));v.addWidget(self.risk_check)
         v.addWidget(label('；'.join(trial['errors']) if trial['errors'] else f'{len(trial["rows"])} 款数量或金额变化。开启新品不会自动全选。','muted'))
         row=QHBoxLayout();cancel=button('取消，保持原结果',self.reject);cancel.setDefault(True);row.addWidget(cancel);self.go=button('确认应用到草稿',self.accept,True);row.addWidget(self.go);v.addLayout(row)

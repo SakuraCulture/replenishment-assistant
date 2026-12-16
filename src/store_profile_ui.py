@@ -177,6 +177,24 @@ class Page(QWidget):
         ]))
         self.strategy_button = button('查看商品经营策略', lambda: self.call(self.product_strategy))
         self.board.summary.layout().addWidget(self.strategy_button)
+        from joined_filter_ui import bind_cells, Field
+        self.joined = bind_cells('store.profiles',self,layout,self.table,[label for _,label,_ in columns],
+            self.filter,scope='在当前分组及档案范围内筛选 · 勾选跨筛选保留',detail=self.board.summary,
+            rows=lambda:(self.table_row(r) for r in self.directory_rows.values()),
+            mapping={3:Field('store_type','店型','enum'),4:Field('primary','主供仓','enum'),
+                     7:Field('funds','资金目标','money','元'),9:Field('status','档案状态','enum'),
+                     10:Field('city','城市','enum'),15:Field('supply','供货关系','enum')},
+            pins=('city','primary','funds'),
+            extra_fields=(Field('supply_state','供货类型','enum',choices=('单仓供货','双仓供货','供货待核')),
+                          Field('secondary','次供仓','enum',choices=('山东仓','河北仓')),
+                          Field('member_plans','所属补货计划','tags',aliases='门店分组 计划标签'),
+                          Field('strategy','当前生效商品策略','enum',choices=('已配置','未配置')),
+                          Field('goal_state','经营目标设置情况','enum',choices=('全部已设置','部分已设置','全部未设置')),
+                          Field('missing','档案缺失字段','tags',choices=tuple(FIELDS[k] for k in REQUIRED)),
+                          Field('stockout_target','目标缺货率','number','%'),
+                          Field('turnover_target','目标周转天数','number','天')),
+            extra_choices=lambda key:({p['name'] for p in (self.snapshot or {}).get('plan_records',{}).values()}
+                                      if key=='member_plans' else ()))
         layout.addWidget(self.board, 1)
 
         self.feedback = Brief('')
@@ -245,6 +263,7 @@ class Page(QWidget):
         self.advanced.exec()
 
     def clear_filters(self):
+        if self.joined.plan: self.joined.clear()
         for widget in self.filters.values():
             with QSignalBlocker(widget):
                 if isinstance(widget, QLineEdit):
@@ -378,7 +397,7 @@ class Page(QWidget):
         elif group == 'route':
             values['supply_state'] = '供货待核'
         try:
-            if values.get('strategy') and self.active_strategy_codes is None:
+            if (values.get('strategy') or 'strategy' in self.joined.plan.used) and self.active_strategy_codes is None:
                 from product_strategies import Repository as Strategies
                 from work_repository import today
                 self.active_strategy_codes = Strategies(self.repo.path).active_stores(today())
@@ -393,7 +412,10 @@ class Page(QWidget):
             else:
                 all_rows = [self.directory_rows[code] for code in self.snapshot['profiles']]
             matched = query(all_rows, values)
+            matched = self.joined.match(matched,self.joined_record,lambda r:r['code'])
         except (ValueError, OSError, RuntimeError, SQLiteError) as exc:
+            if self.joined.session.pending:
+                self.joined.fail(str(exc))
             self.feedback.update_text(str(exc))
             self.table.setEnabled(False)
             self.active_filters = None
@@ -414,6 +436,18 @@ class Page(QWidget):
         else:
             note = '当前分组及条件无匹配门店 · 可清空筛选。'
         self.feedback.update_text(note)
+
+    def joined_record(self,row):
+        from store_profiles import TARGETS
+        from joined_fields import fact
+        facts=fact(self.joined.fields,self.table_row(row),needed=self.joined.plan.used)
+        count=sum(row.get(k) is not None for k in TARGETS)
+        facts.update(supply_state=row.get('supply_state'),secondary=row.get('secondary') or None,
+                     member_plans=row.get('plan_names'),strategy=row.get('strategy') if self.active_strategy_codes is not None else None,
+                     goal_state='全部已设置' if count==len(TARGETS) else '部分已设置' if count else '全部未设置',
+                     missing=tuple(FIELDS[k] for k in missing(row)),
+                     stockout_target=row.get('stockout_target'),turnover_target=row.get('turnover_target'))
+        return facts
 
     def _pending_row(self, item):
         code = item['code']
@@ -702,4 +736,6 @@ class Page(QWidget):
             widget = self.filters[key]
             shown = widget.itemText(widget.findData(value)) if isinstance(widget, QComboBox) and widget.findData(value) >= 0 else '是' if value is True else value
             filters.append((FILTER_LABELS[key], shown))
+        if self.joined.plan:
+            filters.append(('组合筛选',self.joined.plan.describe()))
         self._export('门店筛选名单.xlsx', list(self.visible), filters)

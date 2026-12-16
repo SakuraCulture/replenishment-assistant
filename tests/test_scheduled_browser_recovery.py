@@ -39,6 +39,55 @@ class ScheduledBrowserTests(unittest.TestCase):
         self.assertTrue(any('让位' in m for m in messages))
         self.assertFalse(owner.scheduled_waiting)
 
+    def test_real_catalog_entry_reserves_next_turn_and_does_not_block_independent_hb(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from scheduled_platforms import Platforms
+        for slots in (1, 2):
+            with self.subTest(slots=slots), patch('catalog_sync_session.SessionLease.start'):
+                sd, hb = '山东仓', '河北仓'
+                owner = SessionOwner('.', resources=SimpleNamespace(warehouse_slots=lambda: slots))
+                owner.capabilities = {'warehouse_slots': True, 'background_payment_slot': True}
+                first = owner.acquire_background(sd)
+                self.assertEqual(first.scope, {sd} if slots == 2 else set())
+                waiting, calls, run = threading.Event(), [], {'external': {}}
+                repo = SimpleNamespace(get=lambda *_: run, value=lambda *_: None,
+                                       change=lambda *a, **kw: run.update(kw))
+                runner = SimpleNamespace(repo=repo, rid='r', epoch=1, update=lambda *_: None)
+                platform = Platforms('.', '.', None, owner, threading.Event())
+
+                def batch(runner, operation_id, items, states, recover_only):
+                    wh = items[0]['warehouse']
+                    platform.jst_client([wh], lambda _: waiting.set())
+                    calls.append(wh)
+                    return {wh: operation_id}
+
+                platform._catalog_batch = batch
+                with ThreadPoolExecutor(1) as pool:
+                    task = pool.submit(platform.catalogs, runner, dict(
+                        warehouses=[sd, hb], catalog_digests={sd: None, hb: None}))
+                    try:
+                        self.assertTrue(waiting.wait(3))
+                        self.assertTrue(owner.scheduled_waiting)
+                        self.assertEqual(calls, [hb] if slots == 2 else [])
+                    finally:
+                        with owner.lock:
+                            first.close()
+                            self.assertIsNone(owner.acquire_background(sd))
+                    self.assertEqual(task.result(timeout=5), run['external']['catalog_operations'])
+                self.assertEqual(calls, [hb, sd] if slots == 2 else [sd, hb])
+                self.assertFalse(owner.scheduled_waiting)
+                self.assertIsNone(owner.lease)
+
+    def test_background_reader_keeps_exclusive_slot_on_older_component(self):
+        owner = SessionOwner('.', resources=SimpleNamespace(warehouse_slots=lambda: 2))
+        owner.capabilities = {'warehouse_slots': True}
+        with patch('catalog_sync_session.SessionLease.start'):
+            lease = owner.acquire_background('山东仓')
+            self.assertFalse(lease.scope)
+            with self.assertRaises(ComponentError):
+                owner.acquire(['河北仓'])
+            lease.close()
+
     def test_cancelled_waiter_releases_priority(self):
         owner, cancel = SessionOwner('.'),threading.Event()
         hold=owner.acquire()

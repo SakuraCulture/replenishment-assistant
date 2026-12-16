@@ -71,7 +71,7 @@ class AdjustmentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '有效日均'):
             adjusted(product, Decimal(0), 'depth_target', Decimal(10), 'nearest')
 
-    def test_uncomputable_rows_keep_their_quantity_and_are_never_written(self):
+    def test_depth_edit_skips_missing_demand_and_zeroes_invalid_pack_for_signing(self):
         products = [dict(row('a', 24, 12, 2), AN=2, AM=1),
                     dict(row('b', 2, 1, 2), AN=0),
                     dict(row('c', 1, 1, 2), BD=0)]
@@ -83,7 +83,8 @@ class AdjustmentTests(unittest.TestCase):
         self.assertIn('有效日均需求', change['rows'][1][17])
         self.assertIn('箱规', change['rows'][2][17])
         self.assertEqual(set(change['edits']['S1']), {'a'})
-        self.assertEqual([model.qty(i) for i in range(3)], [24, 2, 1])
+        self.assertEqual([model.qty(i) for i in range(3)], [24, 2, 0])
+        self.assertEqual(products[2]['AS'], 1)
 
     def test_depth_adjustment_skips_confirmed_no_sales(self):
         r = result([no_sales_row('idle', 3)])

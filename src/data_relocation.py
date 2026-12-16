@@ -3,10 +3,11 @@
 Invoked only after the business window and its owned workers have closed. No
 platform calls, schema upgrades, task replays or business-payload rewrites.
 """
-import base64,hashlib,json,os,re,shutil,sqlite3,subprocess,sys,time,traceback,uuid,zipfile
+import base64,hashlib,json,os,re,shutil,sqlite3,stat,subprocess,sys,time,traceback,uuid,zipfile
 from contextlib import ExitStack,closing,contextmanager
 from pathlib import Path,PurePosixPath
 import data_location as location
+from migration_paths import io_path
 from stockout_common import atomic_json,now
 from runtime_support import checkpoint
 
@@ -100,7 +101,9 @@ def technical(relative):
     return p.name.endswith('-shm') or len(p.parts)==1 and p.name.startswith('.settings.instances.sqlite3')
 
 def files(root,*,marker=False):
-    root=Path(root);result=[]
+    # Use the same extended paths as order import, including in retired copies
+    # whose nonce makes a formerly short path exceed MAX_PATH. Keep all keys relative.
+    root=io_path(root);result=[]
     if root.is_symlink() or root.is_junction():raise ValueError('资料快照目录不能是链接')
     for folder,dirs,names in os.walk(root,followlinks=False,onerror=walk_error):
         for name in dirs:
@@ -110,12 +113,18 @@ def files(root,*,marker=False):
             p=Path(folder)/name;relative=p.relative_to(root).as_posix()
             if p.is_symlink():raise ValueError('资料中有文件链接，未搬迁：'+str(p))
             if technical(relative) or relative==location.MARKER and not marker:continue
-            if not p.is_file():raise ValueError('资料包含不支持的文件类型：'+str(p))
+            try:
+                mode=p.stat(follow_symlinks=False).st_mode
+            except FileNotFoundError as exc:
+                raise ValueError('核对时资料已移走或路径无法访问，请检查原文件后重试：'+relative) from exc
+            except OSError as exc:
+                raise OSError('无法读取资料文件属性，请核对路径及访问权限：'+relative+'；'+str(exc)) from exc
+            if not stat.S_ISREG(mode):raise ValueError('资料包含不支持的文件类型：'+relative)
             result.append((relative,p))
     return sorted(result)
 
 def directories(root):
-    result=[]
+    root=io_path(root);result=[]
     for folder,dirs,names in os.walk(root,followlinks=False,onerror=walk_error):
         for name in dirs:
             path=Path(folder)/name
@@ -203,12 +212,13 @@ def prepare(source,target,progress=lambda _:None,cancel=None):
 def cancel(plan):paths(plan);record(plan,'CANCELLED',message='用户取消，资料位置不变')
 
 def _copy(plan,source,stage,entries):
-    stage.mkdir(exist_ok=False);manifest={};total=sum(p.stat().st_size for _,p in entries)
+    stage_io=io_path(stage)
+    stage_io.mkdir(exist_ok=False);manifest={};total=sum(p.stat().st_size for _,p in entries)
     progress=Progress(plan,'COPYING','复制资料并逐文件核对（包含原件与副本读取）',total*3,len(entries))
     folders=directories(source)
-    for name in folders:(stage/name).mkdir(parents=True,exist_ok=True)
+    for name in folders:(stage_io/name).mkdir(parents=True,exist_ok=True)
     for number,(name,file) in enumerate(entries,1):
-        target=stage/name;target.parent.mkdir(parents=True,exist_ok=True);h=hashlib.sha256()
+        target=stage_io/name;target.parent.mkdir(parents=True,exist_ok=True);h=hashlib.sha256()
         with file.open('rb') as a,target.open('xb') as b:
             while block:=a.read(1024*1024):b.write(block);h.update(block);progress.tick(len(block))
             b.flush();os.fsync(b.fileno())
@@ -226,7 +236,7 @@ def _copy(plan,source,stage,entries):
     progress=Progress(plan,'CHECKING','核对数据库完整性；此步骤无法按字节估算百分比',files=len(entries))
     from relocation_integrity import verify_database
     for number,(name,_) in enumerate(entries,1):
-        file=stage/name
+        file=stage_io/name
         if is_database(file):
             progress.message='核对数据库完整性（独立校验副本）：'+name
             progress.tick(force=True)
@@ -234,10 +244,10 @@ def _copy(plan,source,stage,entries):
         progress.tick(files=number,force=number==len(entries))
     progress=Progress(plan,'CHECKING','数据库检查后再次核对全部副本',total,len(entries))
     for number,(name,meta) in enumerate(manifest.items(),1):
-        if digest(stage/name,progress.tick)!=meta['sha256']:raise ValueError('资料副本校验后发生变化，未切换：'+name)
+        if digest(stage_io/name,progress.tick)!=meta['sha256']:raise ValueError('资料副本校验后发生变化，未切换：'+name)
         progress.tick(files=number,force=number==len(manifest))
     atomic_json(location.control()/'operations'/(plan['nonce']+'.files.json'),{'files':manifest,'directories':folders})
-    atomic_json(stage/location.MARKER,{'schema':1,'dataset_id':plan['dataset_id'],'operation':plan['nonce'],'anchor_base':plan['anchor_base']})
+    atomic_json(stage_io/location.MARKER,{'schema':1,'dataset_id':plan['dataset_id'],'operation':plan['nonce'],'anchor_base':plan['anchor_base']})
 
 def verify_source(plan,source):
     snapshot=read_json(location.control()/'operations'/(plan['nonce']+'.files.json'))
@@ -314,7 +324,7 @@ def archive_backup(plan,progress=lambda _:None,cancel=None):
     # Leave them and any new files in place rather than guessing or deleting.
     if backup.exists():
         for name in sorted(folders,key=lambda n:len(PurePosixPath(n).parts),reverse=True):
-            path=backup/name
+            path=io_path(backup)/name
             if not path.exists():continue
             if not path.is_junction() and not path.is_symlink() and not any(path.iterdir()):path.rmdir()
         if not any(backup.iterdir()):backup.rmdir()
@@ -386,7 +396,12 @@ def apply(plan):
                 for relative,file in entries:
                     if active_database(relative,file):
                         wal=Path(str(file)+'-wal');had_wal=wal.exists()
-                        db=stack.enter_context(closing(sqlite3.connect(file.resolve().as_uri()+'?mode=rw',uri=True,timeout=.3,isolation_level=None)))
+                        # Extended Windows names are I/O-only. As a SQLite URI
+                        # their device prefix would be interpreted as a remote host.
+                        uri=(source/relative).as_uri()+'?mode=rw'
+                        if os.name=='nt' and len(str(source/relative).encode('utf-16-le'))>=500:
+                            uri+='&vfs=win32-longpath'
+                        db=stack.enter_context(closing(sqlite3.connect(uri,uri=True,timeout=.3,isolation_level=None)))
                         # A read guard must not checkpoint away the original WAL
                         # when it closes, before the verified directory rename.
                         db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,True)

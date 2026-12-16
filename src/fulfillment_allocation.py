@@ -50,6 +50,8 @@ class AllocationLayout:
         self.kind.currentIndexChanged.connect(self.change_kind)
         query = QWidget()
         compact_query(query, page.search)
+        page.refresh_btn.setText('刷新中')
+        page.refresh_btn.setMinimumWidth(page.refresh_btn.sizeHint().width())
         page.refresh_btn.setText('刷新')
         query_row = row(self.dates, page.warehouse, self.kind, page.search, page.scope_btn, page.refresh_btn, spacing=5)
         query_row.setStretch(query_row.indexOf(page.search), 1)
@@ -110,6 +112,8 @@ class AllocationLayout:
         more = menus('环节工具', [page.batch_btn, page.payment_all_btn, page.payment_selected_btn,
                                   page.auto_profiles_btn, page.tools_btn])
         main.addLayout(row(self.orders, selection, exports, None, ordering, recovery, more))
+        from joined_allocation import attach
+        attach(page,main)
         self.body = QStackedWidget()
         self.body.addWidget(page.table)
         empty, self.empty_title, self.empty_text = empty_panel()
@@ -119,7 +123,9 @@ class AllocationLayout:
         self.page_number = label('1 / 1', 'consoleNote')
         self.previous = button('上一页', lambda: self.turn(-1))
         self.following = button('下一页', lambda: self.turn(1))
-        pagination = row(self.result_note, self.previous, self.page_number, self.following)
+        self.release_btn = button('终止旧分配并释放占用', lambda:page.terminate_held())
+        self.release_btn.hide()
+        pagination = row(self.result_note, self.release_btn, self.previous, self.page_number, self.following)
         pagination.setStretch(0, 1)
         main.addLayout(pagination)
         root.addWidget(self.sections, 1)
@@ -329,11 +335,22 @@ class AllocationLayout:
         values = [f'{rate:.1%}' if rate is not None else '—', str(projection['unallocated'])]
         if record is None:
             return ['—', *values, '—']
+        if record.get('hold_token'):
+            # A protected allocation is historical. Its rate cannot describe the new demand.
+            values = ['—', '—']
         return [(record.get('batch_id') or '')[:8] or '—', *values,
                 '已关联内部单号' if record.get('auto_internal') else '—']
 
     def refresh(self, _rows):
         data = self.page.data
+        if self.desk.current is self.page and 'navigation' in data:
+            from fulfillment_data import navigation_counts
+            from order_tracking_refs import matches
+            wh = self.page.warehouse.currentText() if self.page.warehouse.currentIndex() else ''
+            terms = self.page.search.text().lower().split()
+            self.desk.update_nav_counts(navigation_counts(
+                h for h in data['navigation'] if (not wh or h['warehouse'] == wh)
+                and (not terms or matches(h, terms, ('name','store','warehouse','number')))))
         metric = data['metrics']
         rate = metric['rate']
         self.records_by_key = {service.key(r['head']): r for r in data['records']}
@@ -344,10 +361,11 @@ class AllocationLayout:
                   f'{rate:.1%}' if rate is not None else '—')
         self.cards.set(dict(zip(CAPTIONS, values)))
         quantities = metric['quantities']
-        if quantities:
-            need, actual = quantities
-            self.cards.setToolTip(f"按日期或实际批次汇总。运营需求 {quantity(need)}，实配 {quantity(actual)}，"
-                                  f"待核 {metric['unknown']} 款。金额满足率按已计价范围计算。")
+        need, actual = quantities or (None, None)
+        pending = (f"待核需求 {quantity(metric['pending_demand'])} 件（{metric['quantity_missing']} 行）。"
+                   if metric.get('quantity_missing') else '')
+        self.cards.setToolTip(f"按日期或实际批次汇总。已核运营需求 {quantity(need)}，实配 {quantity(actual)}。"
+                              f"{pending}金额待核 {metric['unknown']} 款。金额满足率按已计价范围计算。")
         self.remember()
 
     def show_empty(self, title, description=''):
@@ -358,8 +376,10 @@ class AllocationLayout:
 
     def display_results(self, visible_rows):
         page = self.page
+        self.held = {service.key(r['head']):r for r in visible_rows if r.get('hold_token')}
+        cue = f' · {len(self.held)} 张旧分配待交接，单独勾选后可核对占用' if self.held else ' · 点行查看，勾选办理'
         self.result_note.update_text(f"查询 {len(page.records)} 单 · 命中 {len(visible_rows)} 单 / "
-                                     f"{len({r['head']['store'] for r in visible_rows})} 家")
+                                     f"{len({r['head']['store'] for r in visible_rows})} 家"+cue)
         if visible_rows:
             self.body.setCurrentIndex(0)
             self.show_detail(page.table.currentItem())
@@ -395,7 +415,7 @@ class AllocationLayout:
         data = {
             '实际分配批次': found.get('batch_id') or self.page.batch_id or '—',
             '库存快照': basis or '—',
-            '需求版本': ('运营签发' if projection.get('demand_stage') == 'operations' else '门店回传') + f' V{version:03d}' if type(version) is int else '—',
+            '需求版本': ('旧 ' if found.get('hold_token') else '') + ('运营签发' if projection.get('demand_stage') == 'operations' else '门店回传') + f' V{version:03d}' if type(version) is int else '—',
             '分配货值': currency(amounts.get('allocated'), partial) if priced and found['state'] == 'ready' else
                         currency(0) if found['state'] == 'zero' else '—',
             '减量': f'{sum(bits[1] for bits in flag.values())} 款' if projection else '—',
@@ -419,11 +439,34 @@ class AllocationLayout:
         self.dates.setEnabled(not batch and not busy)
         self.select_page.setEnabled(bool(visible) and not busy)
         outside = len(page.chosen - visible)
-        scope = (f'实际批次 {page.batch_id[:8]}' if batch else '日期范围') + f' · 已勾选 {len(page.chosen)} 张'
+        chosen = page.chosen & visible
+        held = getattr(self,'held',{})
+        single = held.get(next(iter(chosen))) if len(chosen)==1 else None
+        can_replace = bool(single and not batch and not single['locked'] and not single.get('replacement_blocker')
+                           and single['state']=='stale' and not single.get('paid_correction'))
+        # Only for this exact single eligible selection do both buttons open the same preview.
+        page.reallocate_btn.setVisible(not can_replace)
+        page.prepare_btn.setText('按新需求重新分配' if can_replace else '计算库存分配')
+        page.prepare_btn.setToolTip('先预览新分配。确认保存时交接旧占用，取消预览保留旧占用。' if can_replace else '')
+        picked=[r for r in page.visible_records() if service.key(r['head']) in chosen] if chosen else []
+        paid=sum(bool(r.get('paid_correction')) for r in picked)
+        fresh=sum(r['state'] in ('pending','stale') and not r.get('paid_correction')
+                  and not r['locked'] and not r.get('replacement_blocker') for r in picked)
+        if not batch and paid:
+            page.prepare_btn.setText(f'计算新分配（{fresh}单）' if fresh else f'按原批更正（{paid}单）')
+            page.reallocate_btn.setVisible(bool(fresh))
+        self.release_btn.setVisible(bool(single))
+        self.release_btn.setEnabled(bool(single) and not busy and not page.closing)
+        if single:
+            self.release_btn.setText(f"终止旧分配并释放 {single['held_quantity']} 件占用")
+            self.release_btn.setToolTip(single['head']['number']+' · '+single['reason']+' 仅限确认未发送的旧分配。')
+        scope = f'本次勾选 {len(chosen)} 张' + (f' · 实际批次 {page.batch_id[:8]}' if batch else '')
+        if paid and not batch:
+            scope+=f' · 新分配 {fresh} 张 · 原批更正 {paid} 张'
         if outside:
-            scope += f' · 筛选外 {outside} 张'
+            scope += f' · 筛选外 {outside} 张不办理'
         eligible = chosen_exports if page.chosen else all_exports
-        self.summary.update_text(scope + f' · 可导出 {eligible} 份')
+        self.summary.update_text(scope + (f' · 可导出 {eligible} 份' if page.chosen else f' · 筛选内可导出 {eligible} 份'))
         self.inspect_btn.setEnabled(page.data is not None and not busy)
 
     def inspect_scope(self):
@@ -443,10 +486,20 @@ class AllocationLayout:
         from business_ui import grid
         table, model = grid(dialog, ['补货单号', '门店', '仓', '导出资格', '处理依据'])
         layout.addWidget(table, 1)
-        layout.addLayout(row(None, button('关闭', dialog.reject)))
+        def use_checked():
+            if not page.chosen or choice.currentIndex() or page.reading or page.worker or page.reviewing:
+                return
+            heads = [dict(r['head']) for r in page.records if service.key(r['head']) in page.chosen]
+            if len(heads) != len(page.chosen):
+                return
+            dialog.accept()
+            self.desk.switch('jst', source=page, heads=heads, independent=True, strict=True)
+        use_all = button('确认使用完整勾选范围', use_checked)
+        layout.addLayout(row(None, use_all, button('关闭', dialog.reject)))
 
         def update():
             index = choice.currentIndex()
+            use_all.setVisible(index == 0 and bool(page.chosen))
             visible = page.visible_records() if index == 1 else [
                 r for r in page.records if index == 2 or service.key(r['head']) in page.chosen]
             entries = [r for r in visible if r.get('gid') and r['state'] == 'ready']

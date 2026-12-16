@@ -12,8 +12,10 @@ from runtime_support import checkpoint
 STAGES=('model','signed','return','operations','allocation','payment','receipt')
 NAMES=dict(model='模型建议',signed='补货签发',**{'return':'门店回传'},operations='运营签发',allocation='聚水潭分配',payment='实际下单',receipt='实际收货')
 PAIRS=(('model','signed'),('signed','return'),('return','payment'),('payment','receipt'),('model','receipt'),
-       ('return','operations'),('operations','allocation'),('allocation','payment'))
-RATIOS=('签发／建议','回传／签发','下单／回传','收货／下单','收货／建议','运营／回传','分配／运营','下单／分配')
+       ('return','operations'),('operations','allocation'),('allocation','payment'),
+       ('signed','operations'),('operations','payment'),('signed','receipt'))
+RATIOS=('签发／建议','回传／签发','下单／回传','收货／下单','收货／建议','运营／回传','分配／运营','下单／分配',
+        '实际确认率（运营／签发）','大仓订单满足率（下单／运营）','补货建议履行率（实收／签发）')
 METRICS={'quantity':'商品数量','skus':'商品款数','value':'签发价货值'}
 
 class AllocationReader:
@@ -21,7 +23,7 @@ class AllocationReader:
     def __init__(self,db,spec,cancel=None):
         self.db=db;self.latest={}
         if db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('jst_events','normal_orders')").fetchone()[0]!=2:return
-        clauses=['o.day>=?','o.day<=?',"e.action IN ('生成聚水潭订单','库存不足未生成','撤销未下单生成单')"];args=[spec['from'],spec['to']]
+        clauses=['o.day>=?','o.day<=?',"e.action IN ('生成聚水潭订单','库存不足未生成','手动确认为零分配','撤销未下单生成单')"];args=[spec['from'],spec['to']]
         if spec.get('as_of'):clauses.append('julianday(e.at)<=julianday(?)');args.append(spec['as_of'])
         if spec.get('stores'):clauses.append('o.store IN ('+','.join('?'*len(spec['stores']))+')');args.extend(spec['stores'])
         if spec.get('warehouse'):clauses.append('e.warehouse=?');args.append(spec['warehouse'])
@@ -65,11 +67,11 @@ def allocation_fact(db,head,view,as_of=None,*,event=None):
     if event is not None:pass
     elif as_of:
         event=db.execute('''SELECT action,detail,at FROM jst_events WHERE oid=? AND warehouse=?
-          AND action IN ('生成聚水潭订单','库存不足未生成','撤销未下单生成单')
+          AND action IN ('生成聚水潭订单','库存不足未生成','手动确认为零分配','撤销未下单生成单')
           AND julianday(at)<=julianday(?) ORDER BY id DESC LIMIT 1''',(head['oid'],head['warehouse'],as_of)).fetchone()
     else:
         event=db.execute('''SELECT action,detail,at FROM jst_events WHERE oid=? AND warehouse=?
-          AND action IN ('生成聚水潭订单','库存不足未生成','撤销未下单生成单') ORDER BY id DESC LIMIT 1''',(head['oid'],head['warehouse'])).fetchone()
+          AND action IN ('生成聚水潭订单','库存不足未生成','手动确认为零分配','撤销未下单生成单') ORDER BY id DESC LIMIT 1''',(head['oid'],head['warehouse'])).fetchone()
     if not event or event[0]=='撤销未下单生成单':return None, False
     detail=json.loads(event[1]);p=None
     if event[0]=='生成聚水潭订单':
@@ -115,6 +117,8 @@ def enrich(rows,head,view,allocation,signed_at,*,needs_reallocation=False):
     docs={s:d for s,d in view['documents'].items() if s!=lc.JST_ORDER}
     if view['health'].get(lc.JST_ORDER):
         docs['payment']=view['documents'][lc.JST_ORDER]
+    elif (docs.get('payment') or {}).get('payload',{}).get('finance_document'):
+        docs['payment']=None
     saved={'model':None,'signed':signed_at,**{s:d['saved'] if d else None for s,d in docs.items()},'allocation':allocation['saved'] if allocation else None}
     versions={s:{'version':d['version'],'digest':d['digest']} for s,d in docs.items() if d}
     allocation_basis={k:allocation[k] for k in ('gid','digest','catalog','bid')} if allocation else None
@@ -122,7 +126,7 @@ def enrich(rows,head,view,allocation,signed_at,*,needs_reallocation=False):
         sku=r['sku'];r['flow_version']=view['flow_version']
         set_operations(r,view,ops.get(sku,{}))
         a=(allocation or {}).get('rows',{}).get(sku)
-        r['quantities']['allocation']=num(a.get('quantity')) if a else Decimal(0) if allocation else None
+        r['quantities']['allocation']=num(a.get('quantity')) if a else Decimal(0) if allocation and r['quantities']['operations']==0 else None
         r['valid']['allocation']=r['quantities']['allocation'] is not None and not (a or {}).get('issue',False)
         if r['valid']['allocation']:
             r['states']['allocation'] = '已分配'

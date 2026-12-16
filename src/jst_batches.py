@@ -7,11 +7,13 @@ import copy
 import hashlib
 import sqlite3
 import uuid
-from contextlib import ExitStack,closing
+import threading
+from contextlib import ExitStack, closing, contextmanager
 from decimal import Decimal
 from pathlib import Path
 
 import jst_orders as orders
+import allocation_confirmation as confirmation
 from jst_batch_store import ZERO_OUTCOME, context, exists, generation_batch, listing, state
 import order_lifecycle as lc
 import work_repository as wr
@@ -19,6 +21,7 @@ import warehouse_catalog as wc
 import storage_chunks
 from runtime_support import checkpoint, Cancelled, CommitProgress
 from workbench_writer import transaction
+from catalog_write_lock import lock_file, FileLockBusy
 
 
 def schema(db):
@@ -187,11 +190,12 @@ def _restore_switch(db, batch_id, operation):
             if db.execute("SELECT 1 FROM jst_batch_members WHERE batch_id=? AND status IN ('pending','failed')",(old['batch_id'],)).fetchone():
                 changed=db.execute("UPDATE jst_batches SET status='active',epoch=epoch+1 WHERE batch_id=? AND status='paused' AND epoch=?",(old['batch_id'],old['epoch'])).rowcount
                 if changed:
-                    orders.event(db,{},'恢复分配前控制状态',{'batch_id':batch_id,'operation':operation,'restored':old['batch_id']})
+                    confirmation.restored_epoch(db,old['batch_id'],old['epoch']-1)
+                    orders.event(db,{},'恢复分配前控制状态',{'batch_id':batch_id,'operation':operation,'restored':old['batch_id'],'epoch':old['epoch']+1})
                     return
 
 
-def register(path, plan, progress=lambda _:None, cancel=None):
+def register(path, plan, progress=lambda _:None, cancel=None, *, accept_issues=False):
     """Persist exact preview and membership atomically before any allocation."""
     v = plan['payload']; spec = v.get('new_batch')
     if orders.digest(v) != plan['digest']: raise ValueError('分配预览已变化，请重新预览')
@@ -202,7 +206,7 @@ def register(path, plan, progress=lambda _:None, cancel=None):
     with closing(sqlite3.connect(path)) as db:
         previous = db.execute('SELECT payload,digest FROM jst_batches WHERE batch_id=?',(spec['batch_id'],)).fetchone() if exists(db) else None
         if previous:
-            if orders.decode(previous) != fixed: raise wr.Conflict('批次内容不一致，请重新核对')
+            if not confirmation.same_header(previous,fixed): raise wr.Conflict('批次内容不一致，请重新核对')
             out=copy.deepcopy(plan);out['payload'].pop('new_batch');out['digest']=orders.digest(out['payload']);return out
     checkpoint(cancel); files = []
     for wh,b in spec['stocks'].items():
@@ -222,7 +226,7 @@ def register(path, plan, progress=lambda _:None, cancel=None):
         schema(db)
         previous = db.execute('SELECT payload,digest FROM jst_batches WHERE batch_id=?', (spec['batch_id'],)).fetchone()
         if previous:
-            if orders.decode(previous) != fixed: raise wr.Conflict('批次内容不一致，请重新核对')
+            if not confirmation.same_header(previous,fixed): raise wr.Conflict('批次内容不一致，请重新核对')
         else:
             for wh,version in versions.items():
                 if catalog_repository.current_digest(wh)!=version:
@@ -251,6 +255,9 @@ def register(path, plan, progress=lambda _:None, cancel=None):
             db.executemany('INSERT INTO jst_files VALUES(?,?,?) ON CONFLICT(sha) DO NOTHING', files)
             for m in spec['members']:
                 h = m['head']; db.execute('INSERT INTO jst_batch_members VALUES(?,?,?,?,?,?,?)', (spec['batch_id'],m['position'],h['oid'],h['warehouse'],wr.dumps(h),'pending','等待本批分配'))
+            confirmation.remember(db,v,accept_issues,header=fixed)
+            from allocation_drafts import forget
+            forget(db,spec['batch_id'])
             orders.event(db,{},'建立独立分配批次',{'batch_id':spec['batch_id'],'label':spec['label']})
         checkpoint(cancel); progress(CommitProgress(True)); db.commit()
     progress(CommitProgress(False))
@@ -264,8 +271,13 @@ def validate_member(db, p, *, replay=False):
     amendment=p.get('manual_correction') and member[0]=='done' and row[0] in ('active','paused','complete')
     if not replay and (row[1]!=p['batch_epoch'] or (row[0]!='active' and not amendment)):
         raise wr.Conflict('本批已暂停或任务状态变化，请继续原批次')
-    if not replay and member[0] in ('pending','failed') and db.execute("SELECT 1 FROM jst_batch_members WHERE batch_id=? AND warehouse=? AND position<? AND status IN ('pending','failed')",(bid,p['head']['warehouse'],p['position'])).fetchone():
-        raise wr.Conflict('该仓前序任务未完成，请按原顺序重试')
+    if not replay and member[0] in ('pending','failed'):
+        from allocation_dependencies import independent
+        earlier=db.execute("""SELECT position,oid,warehouse FROM jst_batch_members
+                WHERE batch_id=? AND warehouse=? AND position<? AND status IN ('pending','failed')
+                ORDER BY position""",(bid,p['head']['warehouse'],p['position'])).fetchall()
+        if earlier and not independent(db,p,earlier):
+            raise wr.Conflict('该仓前序任务未完成，请按原顺序重试')
 
 
 def record(db, p):
@@ -328,6 +340,11 @@ def cancel_unfinished(path,batch_id,reason,progress=lambda _:None,cancel=None):
 
 def deleting_order(db,oid,warehouse=None,executed=()):
     """Called in the existing permanent-delete transaction, before rows vanish."""
+    if orders.exists(db) and db.execute("""
+            SELECT 1 FROM jst_active a JOIN jst_headers h ON a.gid=h.gid
+            WHERE a.oid=? AND (? IS NULL OR a.warehouse=?)
+            AND json_extract(h.payload,'$.hold_since') IS NOT NULL""",(oid,warehouse,warehouse)).fetchone():
+        raise wr.Conflict('原库存仍在保护中，请先完成交接或在库存分配核实终止。')
     if not exists(db):return
     db.execute('CREATE TABLE IF NOT EXISTS jst_batch_retired(batch_id TEXT,warehouse TEXT,sku TEXT,quantity TEXT,PRIMARY KEY(batch_id,warehouse,sku))')
     condition=' AND warehouse=?' if warehouse is not None else ''
@@ -362,6 +379,8 @@ def deleting_orders(db, selection, cancel=None, *, executed=()):
         oid = head.get('oid')
         return (oid, None) in selected or (oid, head.get('warehouse')) in selected
 
+    from allocation_drafts import discard_matching
+    discard_matching(db,matches,cancel)
     tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE name IN ('jst_active','jst_tasks')")}
     if 'jst_active' in tables:
         db.execute('CREATE TABLE IF NOT EXISTS retired_stock(warehouse TEXT,bid TEXT,sku TEXT,quantity TEXT,PRIMARY KEY(warehouse,bid,sku))')
@@ -417,7 +436,7 @@ def deleting_orders(db, selection, cancel=None, *, executed=()):
                 db.execute('DELETE FROM jst_tasks WHERE task=?',(task,))
 
 
-def activate(path, plan, progress=lambda _:None, cancel=None):
+def activate(path, plan, progress=lambda _:None, cancel=None, *, accept_issues=False):
     """Explicit resume only; return a preview bound to the new control epoch."""
     out = copy.deepcopy(plan); v = out['payload']; bid = v['batch_id']
     with transaction(path,cancel,operation='jst.batch_control',progress=progress) as db:
@@ -428,12 +447,56 @@ def activate(path, plan, progress=lambda _:None, cancel=None):
         if not c.get('replace_allocations'):_pause_other(db,bid,v['runid'])
         epoch = c['epoch'] + (c['status'] != 'active')
         db.execute("UPDATE jst_batches SET status='active',epoch=? WHERE batch_id=?",(epoch,bid))
-    v['batch_epoch'] = epoch
-    for p in v['plans']: p['batch_epoch'] = epoch
+        v['batch_epoch'] = epoch
+        for p in v['plans']: p['batch_epoch'] = epoch
+        confirmation.remember(db,v,accept_issues)
     out['digest'] = orders.digest(v); return out
 
 
+_owners = {}
+_owners_lock = threading.Lock()
+
+
+@contextmanager
+def _batch_owner(path, bid, confirmation=None):
+    """Exclude the recovery poll while the original confirmation owns the batch.
+
+    The receipt writer commits between members. An active row alone doesn't
+    mean the original operator disappeared. A process exit releases this lock.
+    """
+    from sqlite_identity import host_folder, identity
+    key = hashlib.sha256(f'{identity(Path(path))[0]}:{bid}'.encode()).hexdigest()
+    with _owners_lock:
+        if key in _owners:
+            # Overlapping identical confirmations already share idempotent
+            # commits. Both callers must still receive the same actual receipt.
+            if not confirmation or _owners[key][0] != confirmation:
+                raise FileLockBusy('原批仍在办理')
+            _owners[key][2] += 1
+        else:
+            lease = ExitStack()
+            lease.enter_context(lock_file(host_folder()/'daily-allocation'/(key+'.lock'), timeout=0))
+            _owners[key] = [confirmation, lease, 1]
+    try:
+        yield
+    finally:
+        with _owners_lock:
+            _owners[key][2] -= 1
+            if not _owners[key][2]:
+                _owners.pop(key)[1].close()
+
+
 def execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=None, *, background=False):
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(_batch_owner(path,plan['payload'].get('batch_id'),
+                                              None if background else plan.get('digest')))
+        except FileLockBusy as exc:
+            raise wr.Conflict('本批正在分配，请查看原任务进度，无需重复提交') from exc
+        return _execute_claimed(path,plan,accept_issues,progress,cancel,background=background)
+
+
+def _execute_claimed(path, plan, accept_issues=False, progress=lambda _:None, cancel=None, *, background=False):
     bid=plan['payload'].get('batch_id')
     try:return _execute(path,plan,accept_issues,progress,cancel,background=background)
     except BaseException:
@@ -454,10 +517,14 @@ def _execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=Non
     checkpoint(cancel)
     if orders.digest(plan['payload']) != plan['digest']: raise ValueError('分配预览被修改')
     if any(p['summary']['issues'] for p in plan['payload']['plans']) and not accept_issues: raise ValueError('请核对待核商品并明确本次不安排')
-    prepared = register(path,plan,progress,cancel); bid = prepared['payload']['batch_id']
+    prepared = confirmation.with_writer_retry(lambda: register(
+        path,plan,progress,cancel,accept_issues=accept_issues),progress,cancel)
+    bid = prepared['payload']['batch_id']
     with closing(sqlite3.connect(path)) as db:
         replay = bool(prepared['payload']['plans']) and all(db.execute('SELECT 1 FROM jst_steps WHERE operation=?',(p['operation'],)).fetchone() for p in prepared['payload']['plans'])
-    if not replay and not background: prepared = activate(path,prepared,progress,cancel)
+    if not replay and not background:
+        prepared = confirmation.with_writer_retry(lambda: activate(
+            path,prepared,progress,cancel,accept_issues=accept_issues),progress,cancel)
     receipt = orders.commit(path,prepared,accept_issues,progress,cancel)
     receipt['batch_id']=bid
     receipt['commit_state']='partial' if receipt['errors'] or receipt['cancelled'] else 'committed'
@@ -467,10 +534,21 @@ def _execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=Non
             c = db.execute('SELECT epoch FROM jst_batches WHERE batch_id=?',(bid,)).fetchone()
             if c and c[0] == prepared['payload']['batch_epoch']:
                 remaining = db.execute("SELECT count(*) FROM jst_batch_members WHERE batch_id=? AND status IN ('pending','failed')",(bid,)).fetchone()[0]
-                if receipt['errors'] or receipt['cancelled']:
+                deferred=None
+                if remaining and receipt.get('retryable') and not receipt['cancelled']:
+                    deferred=confirmation.retry_later(db,bid,prepared['payload']['runid'],receipt['errors'][0]['error'])
+                if deferred:
+                    at,number=deferred
+                    from datetime import datetime
+                    next_time=datetime.fromtimestamp(at).strftime('%H:%M:%S')
+                    receipt.update(retry_at=at,retry_number=number,recovery_warning=(
+                        f'已保存结果保留，{remaining} 张待写锁释放。第 {number} 次自动恢复，下次检查 {next_time}'))
+                elif receipt['errors'] or receipt['cancelled'] or remaining:
                     db.execute("UPDATE jst_batches SET status='paused',epoch=epoch+1 WHERE batch_id=?",(bid,))
                     _restore_switch(db,bid,prepared['payload']['runid'])
                 elif not remaining: db.execute("UPDATE jst_batches SET status='complete' WHERE batch_id=?",(bid,))
+                if remaining and (receipt['errors'] or receipt['cancelled']):
+                    confirmation.record_remaining(db,prepared['payload'],receipt)
     except Exception as exc:
         import logging
         logging.exception('分配业务回执已取得，批次收尾待恢复：%s',bid)
@@ -478,25 +556,77 @@ def _execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=Non
     return receipt
 
 
+def _review_original_zero(db, batch_id, head):
+    # Older versions persisted the same technical member marker for missing SKU
+    # and known zero stock. Only use evidence owned by this exact original batch.
+    from daily_supply import review_zero
+    event = db.execute("""SELECT e.action, e.detail FROM jst_events e
+        WHERE e.day=? AND e.oid=? AND e.warehouse=?
+          AND e.action IN ('库存不足未生成','手动确认为零分配')
+          AND COALESCE(json_extract(e.detail,'$.batch_id'),
+             (SELECT json_extract(payload,'$.batch_id') FROM jst_runs
+              WHERE runid=json_extract(e.detail,'$.runid')))=?
+        ORDER BY id DESC LIMIT 1""", (head['day'],head['oid'],head['warehouse'],batch_id)).fetchone()
+    if not event:
+        return '缺原分配依据，请核对原批次'
+    return review_zero(db,head,wr.loads(event[1]).get('rows') or (),manual=event[0]=='手动确认为零分配')
+
+
+def receipt_summary(receipt):
+    reviews=receipt.get('zero_review') or {}
+    no_file=len(receipt['zero'])-len(reviews)
+    parts=[f"可导出 {len(receipt['generated'])} 张"]
+    if no_file:
+        parts.append(f"分配为零 {no_file} 张")
+    if reviews:
+        parts.append(f"分配待核 {len(reviews)} 张")
+    if receipt.get('excluded_rows'):
+        parts.append(f"可导出单内有 {receipt['excluded_rows']} 行待核未安排")
+    if receipt['errors']:
+        parts.append(f"保存异常 {len(receipt['errors'])} 项")
+    if receipt.get('pending'):
+        parts.append(f"未完成 {len(receipt['pending'])} 张")
+    return ' · '.join(parts)
+
+
+def review_instructions(receipt):
+    return '。'.join(dict.fromkeys((receipt.get('zero_review') or {}).values()))
+
+
 def recover_batch(path,batch_id,progress=lambda _:None,cancel=None):
     """Read committed member facts and repair control metadata, never allocate."""
     with transaction(path,cancel,operation='jst.batch_recover',progress=progress) as db:
         c=context(db,batch_id,load_stock=False)
-        generated=[];zero=[];pending=[];errors=[]
+        generated=[];zero=[];pending=[];errors=[];reviews={};excluded=0
+        # On a restart after the last COMMIT, the control row may still be
+        # active. Verify the same four pieces of evidence as partial recovery.
+        intent,runid=confirmation.latest_intent(db,c) if c['status']=='active' else ({},None)
         for m in c['members']:
             checkpoint(cancel)
             head=m['head']
             if m['status']=='done':
+                if m['position'] in intent:
+                    try:
+                        if not confirmation.check_saved(db,intent[m['position']],runid):
+                            raise wr.Conflict('已办仓单缺少原操作编号，请先核对原批')
+                    except wr.Conflict as exc:
+                        errors.append({'orders':[head['number']],'error':str(exc)})
+                        continue
                 if m['message']==ZERO_OUTCOME:
                     zero.append(head['number'])
+                    if reason:=_review_original_zero(db,batch_id,head):
+                        reviews[head['number']]=reason
                     continue
                 gid=orders.active(db,head)
                 if gid and generation_batch(db,gid)==batch_id:
                     generated.append(gid)
+                    header=db.execute("SELECT payload FROM jst_headers WHERE gid=?",(gid,)).fetchone()
+                    if header:
+                        excluded+=wr.loads(header[0])['summary'].get('issues',0)
                 else:
                     errors.append({'orders':[head['number']],'error':'本批已完成项缺少对应的有效生成记录，请核对原批'})
             elif m['status'] in ('pending','failed'):pending.append(head['number'])
-        if not pending:
+        if not pending and not errors:
             db.execute("UPDATE jst_batches SET status='complete' WHERE batch_id=?",(batch_id,))
         elif c['status']=='active':
             # Explicit recovery stops stale dispatch before a new preview.
@@ -506,11 +636,13 @@ def recover_batch(path,batch_id,progress=lambda _:None,cancel=None):
             if last:_restore_switch(db,batch_id,last[0])
         orders.event(db,{},'核对并恢复分配状态',{'batch_id':batch_id,'generated':generated,'zero':zero,'pending':pending,'errors':errors})
         checkpoint(cancel)
-    followup=f'剩余{len(pending)}单请继续原批，已保存部分不重做' if pending else '已保存结果可在本批核对和导出'
-    if errors:followup+='；原批回执待核：'+'、'.join(e['orders'][0] for e in errors)
-    return {'batch_id':batch_id,'generated':generated,'zero':zero,'pending':pending,'errors':errors,
-            'skipped':[],'cancelled':False,'commit_state':'partial' if pending or errors else 'committed',
-            'message':f'已核实保存{len(generated)}单、零分配{len(zero)}单；'+followup}
+    receipt={'batch_id':batch_id,'generated':generated,'zero':zero,'pending':pending,'errors':errors,
+             'zero_review':reviews,'excluded_rows':excluded,
+             'skipped':[],'cancelled':False,'commit_state':'partial' if pending or errors else 'committed'}
+    followup=f'剩余{len(pending)}单请继续原批，已保存部分不重做' if pending else ''
+    if errors:followup+=' 原批回执待核：'+'、'.join(e['orders'][0] for e in errors)
+    receipt['message']='\n'.join(filter(None,('已核实 · '+receipt_summary(receipt),review_instructions(receipt),followup)))
+    return receipt
 
 
 def continue_batch(path,batch_id,progress=lambda _:None,cancel=None):
@@ -522,23 +654,50 @@ def continue_batch(path,batch_id,progress=lambda _:None,cancel=None):
 
 
 def drain(path,progress=lambda _:None,cancel=None,*,before_work=lambda:None):
-    with closing(sqlite3.connect(path)) as db:
-        if not exists(db):checkpoint(cancel);return []
-        ids = [r[0] for r in db.execute("SELECT batch_id FROM jst_batches WHERE status='active' ORDER BY rowid")]
+    from sqlite_write import is_busy
+    try:
+        with closing(sqlite3.connect(path,timeout=.15)) as db:
+            if not exists(db):checkpoint(cancel);return []
+            import time
+            ids = [r[0] for r in db.execute("""SELECT batch_id FROM jst_batches
+                    WHERE status='active' AND CASE WHEN json_valid(payload)
+                    THEN coalesce(json_extract(payload,'$.authorization.retry_at'),0) ELSE 0 END <= ?
+                    ORDER BY rowid""",(time.time(),))]
+    except sqlite3.OperationalError as exc:
+        if not is_busy(exc):
+            raise
+        # No batch has been claimed. The next idle poll re-reads the same queue.
+        checkpoint(cancel)
+        return []
     out = []
     checkpoint(cancel) if not ids else None
     for bid in ids:
-        try:
-            checkpoint(cancel)
-            before_work()
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(_batch_owner(path,bid))
+            except FileLockBusy:
+                continue
             with closing(sqlite3.connect(path)) as db:
+                # The owner seen by the initial poll may have finished or paused.
+                if not db.execute("SELECT 1 FROM jst_batches WHERE batch_id=? AND status='active'",(bid,)).fetchone():
+                    continue
                 remaining=db.execute("SELECT 1 FROM jst_batch_members WHERE batch_id=? AND status IN ('pending','failed')",(bid,)).fetchone()
-            if not remaining:
-                out.append(recover_batch(path,bid,progress,cancel));continue
-            plan = preview_existing(path,bid,progress=progress,cancel=cancel)
-            out.append(execute(path,plan,progress=progress,cancel=cancel,background=True))
-        except Cancelled:
-            pause(path,bid);raise
-        except Exception as exc:
-            pause(path,bid); out.append({'batch_id':bid,'error':str(exc)})
+            try:
+                checkpoint(cancel)
+                before_work()
+                if not remaining:
+                    receipt=recover_batch(path,bid,progress,cancel)
+                else:
+                    plan,accepted,saved=confirmation.read_authorized(path,bid,cancel)
+                    progress(f"已核回 {len(saved)} 张，按原授权续办剩余 {len(plan['payload']['plans'])-len(saved)} 张")
+                    receipt=_execute_claimed(path,plan,accepted,progress,cancel,background=True)
+                try:
+                    confirmation.follow_up(path,receipt)
+                except (sqlite3.Error,OSError,ValueError) as exc:
+                    receipt['recovery_warning']='分配已保存，聚水潭制表待核：'+str(exc)
+                out.append(receipt)
+            except Cancelled:
+                pause(path,bid);raise
+            except Exception as exc:
+                pause(path,bid); out.append({'batch_id':bid,'error':str(exc)})
     return out

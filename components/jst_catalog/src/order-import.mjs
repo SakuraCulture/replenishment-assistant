@@ -570,23 +570,30 @@ export class OrderFlow {
       return {dispatched:true};
     }
     this.permits.clear();
-    const spec=input.spec;
+    // The relaxed comparison is read-only. Never trust a spec flag on a
+    // preview, an authorization, an audit, or a manual replacement.
+    const originalRead=input.daily_original===true&&
+      (action==='payment_detail'||action==='lookup'&&input.identity_only===true);
+    const spec=input.spec&&{...input.spec,originalRead};
     if (!spec||!/^BH[A-F0-9]{24}$/.test(spec.online||'')||spec.warehouse!==account?.warehouse||
         typeof spec.shop!=='string'||!spec.shop.trim()) fail('ACCOUNT_UNVERIFIED','缺少原订单和已核验仓账号');
-    const page=await this.driver.page(account,signal,{reuseOrderPage:true,
+    const page=await this.driver.page(account,signal,{reuseOrderPage:!(originalRead&&input.reenter_page),
       retainedOnly:action==='payment_detail'&&input.retained_only===true});
     onPage?.(page);
     const lastPreview=this.previews.get(page);
     this.previews.delete(page);
     const {scope,mark}=this.driver.orderScope
-      ? await this.driver.orderScope(page,account,{fresh:action==='stage_import'||action==='stage_audit'})
+      ? await this.driver.orderScope(page,account,{fresh:action==='stage_import'||action==='stage_audit',readOriginal:originalRead})
       : await this.driver.query(page,account);
-    if (scope.coid!==account.expectedCoid||scope.uid!==account.expectedUid||scope.company!==account.expectedCompany)
+    if (scope.uid!==account.expectedUid||!originalRead&&(scope.coid!==account.expectedCoid||scope.company!==account.expectedCompany))
       fail('ACCOUNT_CHANGED','浏览器企业或用户身份与原仓账号不同');
+    if(originalRead&&(spec.binding?.warehouse!==account.warehouse||spec.binding.shop!==spec.shop||
+        !/^[1-9]\d*$/.test(spec.binding.shop_id||'')))
+      fail('ACCOUNT_CHANGED','原仓和店铺标识未核实');
     check(signal);
     await this.pages.dismissImportReceipt?.(page);
     check(signal);
-    const scoped={warehouse:spec.warehouse,shop:spec.shop,company:scope.company,
+    const scoped=originalRead?{warehouse:account.warehouse,shop:spec.shop}:{warehouse:spec.warehouse,shop:spec.shop,company:scope.company,
       coid:scope.coid,uid:scope.uid,version:account.bindingVersion};
     if (action==='probe') {
       const {shop_id}=await this.pages.openImport(page,spec);
@@ -594,8 +601,11 @@ export class OrderFlow {
     }
     if(action==='payment_detail') {
       const binding={...scoped,shop_id:spec.binding?.shop_id};
-      if(!same(binding,spec.binding)) fail('ACCOUNT_CHANGED','核验店铺与原付款资料的绑定不同');
+      if(!originalRead&&!same(binding,spec.binding)) fail('ACCOUNT_CHANGED','核验店铺与原付款资料的绑定不同');
       const {frame,row,native,buyer,lines,...facts}=await this.pages.paymentDetail(page,spec,signal);
+      if(originalRead&&facts.found&&(facts.internal!==spec.internal||facts.online!==spec.online||
+          facts.shop!==spec.shop||String(facts.shop_id??native?.shop_id)!==spec.binding.shop_id))
+        fail('ACCOUNT_CHANGED','订单明细所属仓、店铺或单号与原任务不同');
       return {...facts,binding,online:spec.online,internal:spec.internal};
     }
     let observed;
@@ -611,7 +621,9 @@ export class OrderFlow {
     check(signal);
     const {frame,row,detail,preview,page:previewPage,shop_id,buyer,stamp,reusedPreview,payment_receipt:payment,...facts}=observed;
     const binding={...scoped,shop_id};
-    if (!/^[1-9]\d*$/.test(shop_id||'')||spec.binding&&!same(binding,spec.binding))
+    if (!/^[1-9]\d*$/.test(shop_id||'')||(originalRead?
+       shop_id!==spec.binding.shop_id||facts.found&&(facts.shop!==spec.shop||facts.online!==spec.online):
+       spec.binding&&!same(binding,spec.binding)))
       fail('ACCOUNT_CHANGED','核验店铺与本次目标或原任务不同');
     if (action==='preview'&&mark&&this.driver.orderMark&&stamp&&!facts.issues?.length) {
       this.previews.set(page,{frame,stamp,shop_id,binding,mark,sha:spec.sha,format:spec.import_format??MULTI,

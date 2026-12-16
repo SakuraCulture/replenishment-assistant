@@ -4,6 +4,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import hashlib
 import json
+import sqlite3
 import math
 import os
 import tempfile
@@ -126,3 +127,42 @@ def task_lock(folder):
         finally:
             stream.seek(0)
             msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def exclusion(view, prefix='', *, exclude_stopped=False, exclude_disabled=False):
+    if view not in VIEWS:
+        raise ValueError('未知剔除视角')
+    r=f'coalesce({prefix}retired,0)=1'
+    a=f'coalesce({prefix}assessment,0)=1'
+    terms=[a]
+    if view in ('retired','both'):terms.append(r)
+    if exclude_stopped:terms.append(f"{prefix}replen_status IN ('停采','禁采')")
+    if exclude_disabled:terms.append(f"{prefix}product_status='禁用'")
+    return '('+' OR '.join(terms)+')'
+
+
+class StockoutDatabase:
+    def __init__(self, folder):
+        self.root = Path(folder).resolve()
+        self.folder = self.root / 'analysis' / 'stockout'
+        self.path = self.folder / 'stockout.sqlite3'
+
+    @contextmanager
+    def connect(self, *, write=False, timeout=5):
+        db = sqlite3.connect(self.path.as_uri() + ('?mode=rw' if write else '?mode=ro'), uri=True, timeout=timeout)
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA foreign_keys=ON')
+        db.execute('PRAGMA cache_size=-8192')
+        db.execute('PRAGMA temp_store=FILE')
+        if not write:
+            db.execute('PRAGMA query_only=ON')
+        try:
+            yield db
+            if write:
+                db.commit()
+        except BaseException:
+            if write:
+                db.rollback()
+            raise
+        finally:
+            db.close()

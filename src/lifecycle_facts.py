@@ -35,10 +35,13 @@ def current(db, head, stage, version=None,*,as_of=None,_proofs=None,_verified=No
             if _proofs is not None:_proofs[stage]=_verified[stage]
             return reused
     document=decode(row)
+    if document and stage=='payment' and not as_of:
+        from payment_facts import project
+        document=project(db,head,document)
     if stage==rules.JST_ORDER and document and not as_of:
         if document['payload']['reference']['gid']!=jst_orders.active(db,head):
             return None
-    if _proofs is not None and document:
+    if _proofs is not None and document and not document.get('payment_projection'):
         from lifecycle_read_proofs import make
         proof=make(head,stage,row,document)
         if proof is not None:_proofs[stage]=proof
@@ -49,11 +52,13 @@ def _ready(document, tokens):
     if not document:
         return False
     payload=document['payload']
+    from payment_facts import effective_pending
     return (payload.get('schema')!=SCHEMA
-            or not payload.get('pending') and payload.get('basis',{}).get('dependencies')==tokens)
+            or not effective_pending(document) and payload.get('basis',{}).get('dependencies')==tokens)
 
 
-def upstream(db, head, stage, staged=None,*,receipt_payment_only=False,_proofs=None,_verified=None):
+def upstream(db, head, stage, staged=None,*,receipt_payment_only=False,_proofs=None,_verified=None,
+             confirmed_zeros=None):
     """Freeze every dependency; absence is also a token checked at commit."""
     if stage == 'receipt' and receipt_payment_only:
         from aoxiang_payment_preflight import payment_row_status, provided_rows
@@ -80,6 +85,12 @@ def upstream(db, head, stage, staged=None,*,receipt_payment_only=False,_proofs=N
         valid=valid and _ready(doc,tokens)
         tokens[s]=rules.basis_token(doc)
         previous=doc
+    # A confirmed zero is a member of the return, not a stock request.
+    # Keep products and the persisted dependency token positive-only. Neither
+    # allocation nor an older unmodified document gets a different basis.
+    if stage == 'operations' and previous and valid and confirmed_zeros is not None:
+        confirmed_zeros.update(r['sku'] for r in previous['payload']['rows']
+                               if r.get('base_quantity') is not None and Decimal(str(r['base_quantity'])) == 0)
     products=head['products'] if stage=='return' else rules.positive(previous['payload']['rows']) if previous and valid else {}
     return {'stage':next(reversed(tokens)) if tokens else 'signed', 'dependencies':tokens, 'signed_digest':head['digest'], 'ready':stage=='return' or valid, 'products':products}
 

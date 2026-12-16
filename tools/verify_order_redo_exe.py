@@ -82,7 +82,7 @@ def native_record(package, record):
             'package_file':package['package_file']}
 
 
-def seed(root, name, old_evidence, component):
+def seed(root, name, old_evidence, component, *, mapping_version=None):
     import export_settings
     import jst_auto_order_store as orders
     import jst_order_store as generations
@@ -113,6 +113,8 @@ def seed(root, name, old_evidence, component):
         template = read(origin/'isolated-template.json')
     else:
         case = Dual(root)
+        if mapping_version:
+            case.config['store_mapping_version'] = mapping_version
         gids = case.begin()
         keys = {w:case.order(w,gid) for w,gid in gids.items()}
         for key in keys.values():

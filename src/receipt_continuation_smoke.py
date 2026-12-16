@@ -10,14 +10,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QDialog, QLineEdit, QMessageBox
+from PySide6.QtWidgets import QDialog, QLineEdit, QMessageBox, QComboBox, QToolButton
 
 import aoxiang_directory
 from aoxiang_purchase_ui import PurchaseDialog
 from aoxiang_receipt_ui import ReceiptDialog
 from history_ui import ArchiveDialog
 from lifecycle_batch_ui import BatchImport
-from lifecycle_home_ui import StageDialog
 from order_redo_platform_fixture import Ax, load
 from order_redo_smoke import Exercise, button
 import order_lifecycle as lifecycle
@@ -86,16 +85,49 @@ class Cases(Exercise):
         def opened(dialog):
             self.wait(lambda:1 in dialog.children_views,'仓单生命周期详情')
             action(dialog.children_views[1])
-        self.dialog(page.table.cellWidget(row,1).click,ArchiveDialog,opened)
+        page.table.setCurrentCell(row,1)
+        assert page.layout_bridge.head['number']==self.head['number']
+        self.dialog(page.layout_bridge.full.click,ArchiveDialog,opened)
 
     def enter_stage(self,stage,action):
-        overview=self.win.followup
-        card=overview.cards['待收货' if stage=='receipt' else '待付款']
-        def run(dialog):
-            page=dialog.panel
-            self.wait(lambda:getattr(page,'applied_request',None) is not None,stage)
-            action(page)
-        self.dialog(card.click,StageDialog,run)
+        desk=self.win.fulfillment
+        desk.nav[stage].click()
+        self.wait(lambda:desk.stage==stage,stage)
+        page=desk.current
+        def ready():
+            return page.table.isEnabled() and page.reader.active is None and page.reader.pending is None and hasattr(page,'count')
+        self.wait(ready,stage)
+        page.start.setText(self.head['day'])
+        page.end.setText(self.head['day'])
+        page.search.setText(self.head['number'])
+        page.query()
+        self.wait(ready,stage+'查询')
+        if self.phase=='native' and page.layout_bridge.group_key()=='pending':
+            # The PO is already bound, so this paid order must not be a payment todo.
+            assert not page.records and page.layout_bridge.see_stage.isVisible(), page.note.text()
+            self.shot(desk,'待办为空可查看已处理订单')
+            page.layout_bridge.see_stage.click()
+            self.wait(lambda:ready() and page.layout_bridge.group_key()=='all','查看已处理的原仓单')
+            assert page.search.text()==self.head['number'] and page.start.text()==page.end.text()==self.head['day']
+        if [h['number'] for h in page.records]!=[self.head['number']]:
+            self.shot(desk,'查询条件与结果')
+            raise AssertionError((stage,page.count,page.status.currentText(),page.current_filter(),
+                                  page.start.text(),page.end.text(),page.search.text(),page.note.text(),self.head['number']))
+        page.table.setCurrentCell(0,1)
+        sections=page.layout_bridge.sections
+        if sections.panes['right'].isHidden():
+            sections.buttons['right'].click()
+        self.shot(desk,'本轮'+stage+'仓单')
+        action(page)
+
+    def open_view(self,control,kind):
+        assert control.isEnabled(),control.text()
+        control.click()
+        def visible():
+            return [d for d in self.win.production_tasks.views.values() if isinstance(d,kind) and d.isVisible()]
+        self.wait(visible,kind.__name__)
+        view,=visible()
+        return view
 
     def receipt(self,page):
         assert any(h['warehouse']==self.wh and h['next']=='receipt' for h in page.records)
@@ -114,9 +146,18 @@ class Cases(Exercise):
             else:
                 assert dialog.sync_btn.isEnabled()
                 dialog.sync_btn.click()
+                assert not dialog.sync_btn.isEnabled()
+                dialog.sync_btn.click()   # an immediate duplicate cannot create a second registration
             self.wait(lambda:dialog.current and dialog.current['state']=='SYNCED' and not dialog.worker,'实收入账')
+            assert not dialog.sync_btn.isEnabled() and dialog.current['id']==self.data['purchase_id']
             self.shot(dialog,'同一采购已同步')
-        self.open_details(page,lambda d:self.dialog(d.ax_receipt.click,ReceiptDialog,operation))
+        control=page.layout_bridge.next_btn
+        assert control.text()=='查看原采购与收货' and control.isVisible(),control.text()
+        view=self.open_view(control,ReceiptDialog)
+        try:
+            operation(view)
+        finally:
+            view.close()
         self.verify_receipt()
         actions=[a for a,_ in self.ax.calls]
         assert actions.count('receipt.synced')==1
@@ -127,8 +168,10 @@ class Cases(Exercise):
         self.choose(page,[self.wh])
         def import_receipt(dialog):
             dialog.add_paths([str(self.root/'实际收货.xlsx')])
+            self.wait(lambda:not dialog.busy,'读取收货明细')
             assert dialog.read_ready and not dialog.issues,dialog.issues
             dialog.preview_btn.click()
+            self.wait(lambda:not dialog.busy,'核对实收预览')
             assert dialog.pages.currentIndex()==1,dialog.note.text()
             plan,=dialog.plan['plans']
             assert plan['payload']['aoxiang_manual_receipt']['order_id']==self.data['po']
@@ -137,8 +180,9 @@ class Cases(Exercise):
             dialog.review.extra_ack.setChecked(True)
             self.shot(dialog,'核对原采购手工实收')
             dialog.review.save.click()
+            self.wait(lambda:not dialog.busy,'保存实收')
             assert dialog.receipt and dialog.receipt[0]['version']==1,dialog.receipt
-        self.dialog(button(page,'导入门店实际收货单').click,BatchImport,import_receipt)
+        import_receipt(self.open_view(page.primary_actions[0],BatchImport))
         self.verify_receipt()
 
     def verify_receipt(self):
@@ -201,13 +245,51 @@ class Cases(Exercise):
         self.enter_stage('receipt',check_receipt)
         self.steps.append('确认关联后可直接进入原采购的待收货列表')
 
+    def corrected_cancelled(self,page):
+        # The fixture changes an already reviewed, cancelled JST payment from
+        # v2 to v3. The v2 decision must not release a different version.
+        self.choose(page,[self.wh])
+        row,=page.records
+        assert row.get('cancelled_payment_hold') and row['platform_tracking']['linked_purchase']
+        control=page.layout_bridge.primary[1]
+        assert control.text()=='原单取消付款重核' and control.isEnabled() and control.isVisible()
+        def review(dialog):
+            choice,=dialog.findChildren(QComboBox)
+            reviewer,basis=dialog.findChildren(QLineEdit)
+            choice.setCurrentIndex(choice.findData('correct'))
+            reviewer.setText('隔离验收核对人')
+            basis.setText('核对本轮更正付款 13.25 与原采购 12.25，保留原采购')
+            self.shot(dialog,'更正后须按新付款版本重核')
+            button(dialog,'保存本轮人工核对').click()
+        self.dialog(control.click,'原单取消付款重核',review)
+        from jst_cancellation import review_context
+        with closing(wr.read_connection(self.path)) as db:
+            decision=review_context(db,self.head)['review']
+            assert (decision['payment_version'],decision['payment_digest'],decision['decision'])==(
+                3,self.data['payment_digest'],'correct')
+            assert not lifecycle.current(db,self.head,'receipt')
+        self.steps.append('新付款版本重新核实，旧授权未复用，原采购保留')
+
     def native(self,page):
         self.choose(page,[self.wh])
-        def observe(message):
-            assert 'V002' in message.text() and '一致' in message.text()
-            self.shot(message,'聚水潭识别已有实付')
-            message.accept()
-        self.dialog(button(page,'核对聚水潭付款资料').click,'已核对原单付款',observe)
+        control,=(b for b in page.findChildren(QToolButton) if b.text()=='环节工具' and b.isVisible())
+        menu=control.menu()
+        menu.popup(control.mapToGlobal(control.rect().bottomLeft()))
+        try:
+            self.wait(menu.isVisible,'打开付款环节工具')
+            item,=(a for a in menu.actions() if a.text()=='核对聚水潭付款资料')
+            assert item.isEnabled() and item.isVisible()
+            self.shot(menu,'付款环节工具')
+            item.trigger()
+        finally:
+            menu.close()
+        def completed():
+            return [row for row in self.win.production_tasks.items if '核对聚水潭原单付款资料' in row.title
+                    and row.state in ('COMPLETE','PARTIAL','REVIEW','FAILED')]
+        self.wait(completed,'沿用原单付款')
+        task,=completed()
+        assert task.state=='COMPLETE' and '1 单沿用已确认事实' in task.message,(task.state,task.message)
+        self.shot(page,'聚水潭识别已有实付')
         with closing(wr.read_connection(self.path)) as db:
             from jst_fulfillment_store import current
             state=current(db,self.data['online'])
@@ -241,6 +323,8 @@ def start_smoke(app,win,args):
     from version_info import diagnostic
     case=Cases(app,win,root,data,phase)
     init=ComponentDialog.init_client
+    manager=win.aoxiang_workflows
+    manager.client_factory=lambda *_:case.ax
     class Native:
         def __init__(self,*_): pass
         def action(self,action,order):
@@ -248,23 +332,32 @@ def start_smoke(app,win,args):
             assert action=='payment_detail' and order['online']==data['online']
             return {**data['native'],'binding':order['proof']['binding'],'online':order['online'],'internal':order['internal']}
     lease=SimpleNamespace(acquire=lambda:SimpleNamespace(start=lambda:None,close=lambda **_:True))
+    errors=[]
+    def report_modal():
+        modal=app.activeModalWidget()
+        if isinstance(modal,QMessageBox):
+            errors.append((modal.windowTitle(),modal.text()))
+            modal.reject()
+    guard=QTimer(win)
+    guard.timeout.connect(report_modal)
     def run():
+        guard.start(90)
         error=None
         try:
-            with patch.object(ComponentDialog,'init_client',lambda dialog,host,_:init(dialog,host,lambda *_:case.ax)), \
+            with patch.object(ComponentDialog,'init_client',lambda dialog,host,_,**kw:init(dialog,host,manager.client_factory,**kw)), \
                  patch.object(catalog_session_ui,'manager',lambda _:SimpleNamespace(session=lease)), \
                  patch.object(jst_fulfillment,'Browser',Native):
-                button(win,'订单跟踪').click()
-                win.followup.start.setText(case.head['day'])
-                win.followup.end.setText(case.head['day'])
-                win.followup.query()
+                win.show_section(3)
                 if phase in ('binding','native'):
                     case.enter_stage('payment',getattr(case,phase))
                 else:
+                    if phase=='amount':
+                        case.enter_stage('payment',case.corrected_cancelled)
                     case.enter_stage('receipt',case.manual if phase=='manual' else case.receipt)
+            assert not errors,errors
             assert all(a not in ('purchase.start','purchase.upload','purchase.reserve') for a,_ in case.ax.calls)
         except BaseException:
-            error=traceback.format_exc()
+            error=traceback.format_exc()+str(errors)+str([(t.title,t.state,t.message[:156]) for t in win.production_tasks.items][:3])
         aoxiang_directory.atomic_json(root/(phase+'-report.json'),{
             'passed':error is None,'error':error,'version':diagnostic(),'frozen_exe':bool(getattr(sys,'frozen',False)),
             'shots':case.shots,'steps':case.steps,'actual':case.actual,'ax_calls':case.ax.calls,

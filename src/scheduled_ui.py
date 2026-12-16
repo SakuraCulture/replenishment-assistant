@@ -117,8 +117,12 @@ class Manager(QObject):
 
         def done(value):
             self.schedules,self.recent,job=value
-            self.queued_for_execution=False
-            self.catalog_owner.set_scheduled_queue(False)
+            # A serial workstation may defer start until the retained read
+            # finishes. Reserve the next turn even before the worker exists.
+            self.queued_for_execution=bool(self.owner and not self.closing and job
+                and job[0]=='restock' and not self.timed_active(timed,hub)
+                and getattr(self.catalog_owner.lease,'background_read',False))
+            self.catalog_owner.set_scheduled_queue(self.queued_for_execution)
             if self.closing or not self.owner:return
             if self.timed_active(timed,hub):
                 if retrying and job and not job[-1]:
@@ -219,9 +223,83 @@ class Manager(QObject):
         self.dialog.finished.connect(lambda _:setattr(self,'dialog',None));self.dialog.show()
         if any(r['state'] in ('COMPLETE','REVIEW','PAUSED','RUNNING') for r in self.recent):self.dialog.tabs.setCurrentIndex(1)
 
+    def load_ready(self, rid, epoch):
+        """Load the exact frozen run. No takeover while the operator is elsewhere."""
+        from PySide6.QtWidgets import QApplication
+        from work_repository import today
+        h = self.host
+        center = h.production_tasks
+        if self.busy():
+            center.notice('定时补货', '当前作业仍在运行，请稍后从本批接手。')
+            return
+        if getattr(h,'scheduled_source_run',None) == rid and getattr(self, 'review_epoch', None) == (rid, epoch):
+            h.show_section(1)
+            h.navigate(3)
+            return
+
+        def load(progress, cancel):
+            run = self.repo.get(rid)
+            if (run['epoch'] != epoch or run['day'] != today() or run['state'] != 'COMPLETE'
+                    or run.get('signed_epoch') == epoch):
+                raise ValueError('本次定时作业已变化，请刷新首页后核对。')
+            checkpoint(cancel)
+            record = workbench_record(self.repo, rid)
+            checkpoint(cancel)
+            latest = self.repo.get(rid)
+            if latest['epoch'] != epoch or latest['state'] != 'COMPLETE' or latest.get('signed_epoch') == epoch:
+                raise ValueError('核对期间原任务已变化，请重新打开。')
+            return record
+
+        before = (h.loaded, h.production)
+
+        def ready(value):
+            focus = QApplication.focusWidget()
+            if (self.busy() or h.loaded is not before[0] or h.production is not before[1]
+                    or not h.home_console.decisions.isVisible() or QApplication.activeModalWidget()
+                    or (focus and (focus.inherits('QLineEdit') or focus.inherits('QTextEdit')
+                                   or focus.inherits('QAbstractSpinBox') or focus.window() != h))):
+                center.notice('定时结果仍保留', '未切换当前作业，可从首页接手本批。')
+                return
+            if h.leave_current('审核定时补货'):
+                self.adopt_run(value, rid, epoch)
+
+        center.submit(load, (), '读取本批定时补货结果', key=('scheduled-review', rid, epoch),
+                      success=ready, route=lambda:self.load_ready(rid, epoch), resources=('files',))
+
+    def adopt_run(self, value, rid, epoch):
+        h = self.host
+        record, basis = value
+        h.restore_job(record, owned=True)
+        h._calculation_profile = record['payload']['profile']
+        h._calculation_input = h.loaded
+        h._calculation_settings = copy.deepcopy(basis['jobs'])
+        self.review_epoch = (rid, epoch)
+        h.show_section(1)
+        h.navigate(3)
+        self.repo.change(rid, epoch=epoch, viewed=True)
+
+    def mark_signed(self):
+        from scheduled_snapshots import identity_for
+        h = self.host
+        rid = getattr(h,'scheduled_source_run',None)
+        if not rid or not getattr(self, 'review_epoch', None) or self.review_epoch[0] != rid:
+            return
+        run = next((r for r in self.recent if r['id'] == rid), None)
+        if not run or run['state'] != 'COMPLETE' or run['epoch'] != self.review_epoch[1]:
+            return
+        for shop in run['stores']:
+            code = shop['code']
+            original, _, complete = h.production.signed.get(code, (None, None, False))
+            if not complete or original is not identity_for(h.results,code):
+                return
+        self.repo.change(rid, epoch=run['epoch'], signed_epoch=run['epoch'])
+        run['signed_epoch'] = run['epoch']
+
     def prepare_close(self):
         was_closing=self.closing
         self.closing=True;self.timer.stop()
+        self.queued_for_execution=False
+        self.catalog_owner.set_scheduled_queue(False)
         if self.dialog and self.dialog.editor and self.dialog.editor.worker:
             self.dialog.editor.cancel.set();self.status.setText('等待定时安排保存结束后退出');QTimer.singleShot(500,self.host.close);return False
         if self.worker:
@@ -397,6 +475,8 @@ class Window(QDialog):
         self.detail=label('选择一次任务，查看门店进度。','muted');self.detail.setWordWrap(True);bv.addWidget(self.detail)
         self.bar=QProgressBar();bv.addWidget(self.bar)
         self.stores=table(['勾选','门店','处理状态','金额','说明']);bv.addWidget(self.stores,1)
+        from joined_schedule import bind
+        bind(self,av,bv)
         self.stores.itemChanged.connect(self.store_checked)
         self.stores.itemSelectionChanged.connect(self.retry_controls)
         choices=QHBoxLayout();bv.addLayout(choices)
@@ -409,41 +489,95 @@ class Window(QDialog):
             b=button(text,fn,text=='核对已完成门店');self.run_actions[text]=b;actions.addWidget(b)
         details=QHBoxLayout();details.addWidget(button('查看所选门店当时参数',self.parameters));details.addWidget(button('查看本次采用仓资料',self.catalog_details))
         details.addWidget(button('采用本任务仓资料为默认',self.publish));details.addWidget(button('按新资料另跑',self.repeat_with_current));bv.addLayout(details)
-        self.note=label('','muted');v.addWidget(self.note);bottom=QHBoxLayout();bottom.addWidget(button('刷新',self.refresh));bottom.addWidget(button('关闭',self.close));v.addLayout(bottom)
+        self.note=label('','muted')
+        self.read_status=label('','muted')
+        self.read_status.setWordWrap(True)
+        self.read_status.hide()
+        notices=QHBoxLayout()
+        notices.addWidget(self.note,1)
+        notices.addWidget(self.read_status,1)
+        v.addLayout(notices)
+        bottom=QHBoxLayout();bottom.addWidget(button('刷新',self.refresh));bottom.addWidget(button('关闭',self.close));v.addLayout(bottom)
         self.timer=QTimer(self);self.timer.setInterval(2000);self.timer.timeout.connect(self.refresh);self.timer.start();self.refresh()
 
     def select_run(self,rid):
-        self.current=rid;self.offset=0;self.query.clear()
+        if self.joined.session.draft is not None:
+            self.joined.note('请先处理筛选草稿，再接手原任务')
+            return
+        self.current=rid;self.offset=0
+        # The original run may be older than page one. Keep the identifier visible.
+        self.query.setText(rid)
         self.group.setCurrentIndex(self.group.findData('all'))
-        self.tabs.setCurrentIndex(1);self.refresh()
+        self.tabs.setCurrentIndex(1)
+        from joined_filter import Group
+        self.joined.apply(Group())
 
-    def call(self,fn,success=lambda _:None):
+    def call(self,fn,success=lambda _:None,*,failure=None):
         if self.worker:return
-        task=Call(fn,self);self.worker=task;task.succeeded.connect(success);task.failed.connect(self.note.setText)
-        def done():self.worker=None;task.deleteLater()
+        task=Call(fn,self);self.worker=task;task.succeeded.connect(success);task.failed.connect(failure or self.note.setText)
+        def done():
+            self.worker=None
+            task.deleteLater()
+            if self.joined.session.pending: QTimer.singleShot(0,self.refresh)
         task.finished.connect(done);task.start()
 
     def refresh(self):
         if self.editor:return
         # Capture widget values on GUI thread, never read widgets in a background worker.
         q=self.query.text().strip();g=self.group.currentData();offset=self.offset
-        def read(_):return self.m.repo.schedules(),self.m.repo.list(offset=offset,limit=50,query=q,group=g)
+        plan=self.joined.plan
+        serial=self.joined.session.serial
+        hits=[];pending=[]
+        def current_query():
+            return serial==self.joined.session.serial and offset==self.offset and g==self.group.currentData() and q==self.query.text().strip()
+        def failed(error):
+            if current_query():
+                if self.joined.session.pending:self.joined.fail(error)
+                notice('读取定时记录未完成，'+error)
+        def read(_):
+            from sqlite_write import is_busy
+            try:
+                if plan:
+                    from joined_schedule import predicate
+                    return self.m.repo.schedules(),self.m.repo.list(offset=offset,limit=50,query=q,group=g,
+                                         projection=predicate(plan,sr.STATES,hits,pending))
+                return self.m.repo.schedules(),self.m.repo.list(offset=offset,limit=50,query=q,group=g)
+            except OperationalError as exc:
+                if not is_busy(exc):raise
+                return None
+        def notice(text):
+            # List polling must never replace a receipt for an operator action.
+            self.read_status.setText(text)
+            self.read_status.setVisible(bool(text))
         def show(value):
+            if not current_query(): return
+            if value is None:
+                if self.joined.session.pending:self.joined.fail('资料正被占用，原筛选保留')
+                notice('本地资料正被占用，列表暂未更新。稍后自动刷新，无需重试。')
+                return
+            notice('')
             selected=self.current;ai=self.arrangements.currentRow();store_code=self.focused_store()
+            prior_id=self.ss[ai]['id'] if 0<=ai<len(getattr(self,'ss',())) else None
             self.ss,page=value;self.total=page['total']
+            from joined_filter import Outcome
+            self.joined.accept(Outcome(tuple(hits),tuple(pending),page['source_count']) if plan and 'source_count' in page else None)
+            ai=next((i for i,r in enumerate(self.ss) if r['id']==prior_id),-1)
+            self.arrangements.setCurrentCell(-1,-1)
             current={r['id']:r for r in self.records}
             self.records=[current[r['id']] if r['id'] in current and current[r['id']]['revision']>r['revision'] else r for r in page['items']]
             fill(self.arrangements,[[s['name'],s.get('plan_name') or '预案待核对',('每周 '+''.join('一二三四五六日'[i] for i in s.get('weekdays',[])) if s['kind']=='weekly' else s['date'])+' '+s['time'],(s.get('next_at') or '—')[:16].replace('T',' '),'已启用' if s['enabled'] else '未启用'] for s in self.ss])
-            if ai>=0 and ai<len(self.ss):self.arrangements.selectRow(ai)
+            if self.arrange_filter.plan: self.arrange_filter.refresh_rows()
+            if ai>=0 and ai<len(self.ss) and not self.arrangements.isRowHidden(ai):self.arrangements.selectRow(ai)
             self.runs.blockSignals(True);fill(self.runs,[[r['day']+' / '+r['schedule']['name'],sr.STATES[r['state']],r['stage'],f"{sum(s['state']=='READY' for s in r['stores'])}/{len(r['stores'])}",r['message']] for r in self.records]);self.runs.blockSignals(False)
             self.page_note.setText(f'共{self.total}次 · 每页50次 · 当前第{self.offset//50+1}页')
-            index=next((i for i,r in enumerate(self.records) if r['id']==selected),0 if self.records else -1)
+            index=next((i for i,r in enumerate(self.records) if r['id']==selected),0 if self.records and not (selected and (plan or q==selected)) else -1)
+            if index<0: self.runs.setCurrentCell(-1,-1)
             if index>=0:self.runs.selectRow(index)
             self.select()
             if store_code and index>=0:
                 si=next((i for i,s in enumerate(self.records[index]['stores']) if s['code']==store_code),-1)
-                if si>=0:self.stores.selectRow(si)
-        self.call(read,show)
+                if si>=0 and not self.stores.isRowHidden(si):self.stores.selectRow(si)
+        self.call(read,show,failure=failed)
 
     def search(self):self.offset=0;self.refresh()
     def turn(self,n):self.offset=max(0,min(max(0,(getattr(self,'total',0)-1)//50*50),self.offset+n*50));self.refresh()
@@ -481,7 +615,9 @@ class Window(QDialog):
                 item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(Qt.CheckState.Checked if code in self.checked_stores else Qt.CheckState.Unchecked)
             self.stores.item(i,4).setToolTip(s['message'])
-        self.stores.blockSignals(False);self.retry_controls()
+        self.stores.blockSignals(False)
+        if self.stores_filter.plan:self.stores_filter.refresh_rows()
+        self.retry_controls()
 
     def focused_store(self):
         row=self.stores.currentRow()
@@ -584,10 +720,8 @@ class Window(QDialog):
             if self.m.busy():raise ValueError('工作台有正在执行的操作，请结束后核对')
             if not h.leave_current():return
             def adopt(value):
-                record,basis=value;h.restore_job(record,owned=True)
-                h._calculation_profile=record['payload']['profile'];h._calculation_input=h.loaded;h._calculation_settings=copy.deepcopy(basis['jobs'])
-                h.show_section(1);h.navigate(3)
-                self.m.repo.change(r['id'],viewed=True);self.accept()
+                self.m.adopt_run(value,r['id'],r['epoch'])
+                self.accept()
             self.call(lambda _:workbench_record(self.m.repo,r['id']),adopt)
         self.guard(act)
     def parameters(self):

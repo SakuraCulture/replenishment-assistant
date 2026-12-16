@@ -199,7 +199,8 @@ def save(path, data, prepared, snapshot, progress=lambda _: None, cancel=None):
             raise ValueError(f'{Path(source).name} 在预览后发生变化，请重新导入')
     checkpoint(cancel)
     progress('保存已核对的补货计划')
-    return plans.Repository(path).save_batch(prepared['edits'], expected_snapshot=snapshot)
+    return plans.Repository(path).save_batch(prepared['edits'], expected_snapshot=snapshot,
+                                             progress=progress, cancel=cancel)
 
 
 def export(path, snapshot, progress=lambda _: None, cancel=None):

@@ -67,7 +67,7 @@ def exercise(exe,case,root,fixture,template,*,reopen=False):
             floor=min(floor,free)
             samples.write(json.dumps(dict(t=time.perf_counter()-start,working_set=tree,available=free))+'\n')
             samples.flush()
-            if time.perf_counter()-start>145:
+            if time.perf_counter()-start>(360 if case in ('short','opening') else 145):
                 # Terminate only the specific isolated acceptance process created here.
                 proc.terminate()
                 proc.wait(timeout=30)

@@ -1,6 +1,6 @@
 """Project outstanding human decisions from the existing business evidence."""
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -15,12 +15,28 @@ class Decision:
     scope: str
     action: str
     route: object
-    category: str = '需要我处理'
+    category: str = '需要我办'
     notice: bool = False
     search_values: tuple = ()
+    risk: bool = False
+    warehouse_refs: tuple = ()
+    # Read-only projection. Never substitute a displayed subset for a route's original refs.
+    filter_members: tuple = field(default=(),compare=False,repr=False)
 
 
-CATEGORIES = ('需要我处理', '系统处理中', '等待外部', '已完成')
+CATEGORIES = ('需要我办', '机器执行中', '等外部', '已完成', '风险阻断')
+
+
+def needs_person(head, stage):
+    """A number on its own is no evidence of payment or physical receipt."""
+    track = head.get('platform_tracking') or {}
+    if (head.get('present') or {}).get(stage):
+        return True
+    if stage == 'payment':
+        return bool(track.get('payment_positive') or head.get('cancelled_payment_hold'))
+    if stage == 'receipt':
+        return bool(track.get('receipt_needs_review') or head.get('retained_receipt'))
+    return bool(head.get('received_return') or head.get('legacy_incomplete'))
 
 
 def order_refs(heads):
@@ -29,7 +45,7 @@ def order_refs(heads):
 
 
 def read_platform(path, ax_path):
-    from jst_auto_order_store import exists
+    from jst_auto_order_store import exists, manual_successors
 
     jst = []
     if Path(path).is_file():
@@ -41,6 +57,21 @@ def read_platform(path, ax_path):
                            """SELECT online,oid,warehouse,gid,stage,sequence,internal,reason
                            FROM jst_auto_orders WHERE stage NOT IN ('WITHDRAWN','CANCELLED')
                            ORDER BY updated DESC""")]
+                handoffs = manual_successors(db)
+                if exists(db, 'jst_generation_batches'):
+                    batches = {gid:(batch, pos) for gid, batch, pos in db.execute(
+                        """SELECT b.gid,b.batch_id,b.position FROM jst_auto_orders o
+                           JOIN jst_generation_batches b ON b.gid=o.gid
+                           WHERE o.stage NOT IN ('WITHDRAWN','CANCELLED')""")}
+                    for record in jst:
+                        record['batch'],record['position'] = batches.get(record['gid'], ('',0))
+                for record in jst:
+                    if record['online'] in handoffs:
+                        record['stage']='MANUAL_HANDOFF'
+                if exists(db,'jst_fulfillment_checks'):
+                    states=dict(db.execute('SELECT online,state FROM jst_fulfillment_checks'))
+                    for record in jst:
+                        record['payment_state']=states.get(record['online'])
     ax = []
     if Path(ax_path).is_file():
         with closing(read_connection(ax_path, timeout=.25)) as db:
@@ -51,6 +82,15 @@ def read_platform(path, ax_path):
                     AND json_extract(payload,'$.kind') IN ('prepare','upload','receipt')
                     ORDER BY rowid DESC""")]
     return jst, ax
+
+
+def allocation_groups(records):
+    """Keep current allocation batches separate, preserving their original order."""
+    grouped = {}
+    for record in records:
+        grouped.setdefault(record.get('batch') or '', []).append(record)
+    for batch in grouped.values():
+        yield sorted(batch, key=lambda r:r.get('position', 0))
 
 
 def jst_decisions(records, heads):
@@ -66,6 +106,8 @@ def jst_decisions(records, heads):
         elif record['gid'] != head.get('gid'):
             # Superseded local previews are replaced through the new allocation.
             continue
+        elif stage == 'PREPARED' and not record['internal'] and head.get('generation_current',True):
+            slot = 'preview'
         elif stage == 'PREVIEWED' and not record['internal']:
             if not head.get('generation_current', True):
                 continue
@@ -78,14 +120,36 @@ def jst_decisions(records, heads):
     return replies
 
 
-def ax_decisions(jobs, heads):
+def primary_jst(candidates, occupied):
+    """Keep a single next step. An uncertain import outranks a new local preview."""
+    priority = {'checking': 0, 'original': 1, 'review': 2, 'submit': 3, 'preview': 4}
+    best = {}
+    for slot, record in candidates:
+        ref = record['ref']
+        if ref in occupied:
+            continue
+        if ref not in best or priority[slot] < priority[best[ref][0]]:
+            best[ref] = (slot, record)
+    return list(best.values())
+
+
+def ax_ref(item):
+    source = item.get('head') or item.get('basis') or {}
+    if source.get('oid') and source.get('warehouse'):
+        return source['oid'], source['warehouse']
+    return ('ax', item['key'])
+
+
+def ax_decisions(jobs, heads, occupied=(), *, just_authorized=()):
     from aoxiang_workflow_state import ACTIVE, original_pending
     from aoxiang_purchase_messages import waiting
 
     current = {(row['oid'], row['warehouse']): row for row in heads}
     authorized = {(job['prepared_id'], item['key']) for job in jobs if job.get('prepared_id')
                   for item in job['items']}
-    for job in jobs:
+    authorized.update(just_authorized)
+    claimed = set(occupied)
+    for job in jobs:  # newest first, from read_platform
         if job.get('successor') or job['state'] in ('CANCELLED','COMPLETED'):
             continue
         groups = {'ready': [], 'review': [], 'waiting': [], 'active': []}
@@ -115,6 +179,16 @@ def ax_decisions(jobs, heads):
                 groups['waiting'].append(item)
             elif state in ('FAILED', 'REVIEW') or state == 'PENDING' and job['state'] == 'PAUSED':
                 groups['review'].append(item)
+        # The same PO can appear in several background jobs. Preserve the
+        # original job in the queue, but count only its current work up front.
+        for slot in ('active','review','waiting','ready'):
+            exposed = []
+            for item in groups[slot]:
+                ref = ax_ref(item)
+                if ref not in claimed:
+                    claimed.add(ref)
+                    exposed.append(item)
+            groups[slot] = exposed
         if groups['ready']:
             groups['ready_amount'] = sum((Decimal(str(item.get('summary', {}).get('amount') or 0))
                                           for item in groups['ready']), Decimal(0))

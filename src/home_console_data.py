@@ -55,12 +55,12 @@ def signed_value(path, heads):
 
 
 def stockout_snapshot(folder):
-    from stockout_metrics import LINKS, aggregation, rate
-    from stockout_repository import Repository
+    from stockout_common import StockoutDatabase
 
-    repo = Repository(folder)
+    repo = StockoutDatabase(folder)
     if not repo.path.is_file():
         return None
+    from stockout_metrics import LINKS, aggregation, rate
     with repo.connect(timeout=.35) as db:
         db.execute('BEGIN')
         deadline = time.monotonic() + 1
@@ -231,8 +231,8 @@ def report_runs(folder):
 
 
 def stockout_runs(folder):
-    from stockout_repository import Repository
-    repo = Repository(folder)
+    from stockout_common import StockoutDatabase
+    repo = StockoutDatabase(folder)
     if not repo.path.is_file():
         return []
     with repo.connect(timeout=.35) as db:

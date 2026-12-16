@@ -31,6 +31,24 @@ from lifecycle_store import attachment_files, decode, exists, fingerprint, schem
 from sqlite_write import begin
 COMMIT_BOUNDARY = '正在原子提交单据；提交完成前不可取消'
 
+def _previous_operations(payload, confirmed_zeros):
+    """Compare old annotations against today's preview without rewriting history."""
+    if not confirmed_zeros.intersection(payload.get('extra', ())):
+        return payload
+    rows = []
+    origins = {r['sku']:r.get('quantity_origin') for r in payload.get('raw_rows', ())}
+    for row in payload['rows']:
+        if row.get('outside_basis') and row['sku'] in confirmed_zeros:
+            origin = row['quantity_origin']
+            if origin == 'zero' and origins.get(row['sku']) in ('blank', 'missing'):
+                origin = origins[row['sku']]
+            row = dict(row, outside_basis=False, upstream_quantity='0',
+                       difference=str(Decimal(str(row['base_quantity'])) - Decimal(0)),
+                       quantity_origin=origin, processing_note=rules.LABELS[origin])
+        rows.append(row)
+    return dict(payload, rows=rows, extra=[s for s in payload['extra'] if s not in confirmed_zeros])
+
+
 def business_fingerprint(payload, *, by_sku=False):
     """Equality for a new import only; persisted snapshot hashes stay unchanged."""
     evidence={'source','sources','raw_headers','raw_values'}
@@ -163,14 +181,17 @@ def _allocation_token(db,head,stage,staged):
 
 
 def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=False, *, staged=None,_verified=None,
-              aoxiang_payment_review=None, known_zero_skus=(), receipt_payment_only=False, receipt_purchase=None):
+              aoxiang_payment_review=None, known_zero_skus=(), receipt_payment_only=False, receipt_purchase=None,
+              adopt_return=False, finance=None):
     if stage in ('return','operations'):
         from material_stock import has_material, is_material
         if has_material(db) and is_material(db, head['oid']):
             raise ValueError('物料单按已确认的物料需求和分配留存。请从「物料单」处理原申请')
     proofs={}
     receipt_payment_only = bool(receipt_payment_only or receipt_purchase)
-    basis=upstream(db,head,stage,staged,receipt_payment_only=receipt_payment_only,_proofs=proofs,_verified=_verified)
+    confirmed_zeros = set()
+    basis=upstream(db,head,stage,staged,receipt_payment_only=receipt_payment_only,_proofs=proofs,
+                   _verified=_verified, confirmed_zeros=confirmed_zeros)
     if receipt_purchase:
         from aoxiang_receipt_scope import check_manual_payment
         check_manual_payment(db,head,receipt_purchase,basis)
@@ -180,26 +201,35 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
     restricted = document_codes(db, head, incoming | basis['products'].keys())
     require_allowed(incoming, restricted, head['number'])
     products = {sku: row for sku, row in basis['products'].items() if sku not in restricted}
-    effective=rules.reconcile(raw_rows,products,pending=not basis['ready'])
+    effective=rules.reconcile(raw_rows,products,pending=not basis['ready'],confirmed_zeros=confirmed_zeros)
     payment_basis = None
     pending = not basis['ready']
     if stage == 'payment':
         import payment_writer
         payment_basis = payment_writer.preview_basis(db,head)
-        if payment_basis is not None and not explicit_zero:
+        if (payment_basis is not None or finance) and not explicit_zero:
             blank = {row['sku'] for row in raw_rows if row.get('quantity_origin')=='blank'}
             for row in effective:
                 if row['sku'] in blank:
                     row['quantity_origin'] = 'blank'
-                if row['quantity_origin']=='blank' or row['quantity_origin']=='missing' and row['sku'] not in known_zero_skus:
+                if row['quantity_origin']=='blank' or (row['quantity_origin']=='missing' and not finance and row['sku'] not in known_zero_skus):
                     row.update(base_quantity=None,difference=None,processing_note='数量待核')
                     pending = True
+                elif finance and row['quantity_origin']=='missing':
+                    row['processing_note']='完整财务单缺行，本次未付款'
+                elif finance and Decimal(row['base_quantity'])>0 and row.get('amount') in (None,''):
+                    row['processing_note']='金额待核'
+                    pending=True
     missing=[r['sku'] for r in effective if r['quantity_origin']=='missing'];extra=[r['sku'] for r in effective if r['outside_basis']]
     if receipt_purchase and not explicit_zero:
         if missing or extra or any(r.get('base_quantity') is None for r in raw_rows):
             raise ValueError('请逐款填写本采购单实收数量，未收到的商品明确填 0；请核对清单外商品')
     payload={'schema':SCHEMA,'rule':rules.RULE,'stage':stage,'head':{k:head[k] for k in ('oid','revision','warehouse','number','store','day','digest')},'basis':basis,'pending':pending,'raw_rows':raw_rows,'rows':effective,'files':files,'missing':missing,'extra':extra,'explicit_zero':explicit_zero}
+    if adopt_return:
+        payload['source_kind'] = '采用已确认回传'
     if stage=='payment':
+        if finance:
+            payload['finance_document']=finance
         kinds=list(dict.fromkeys(r.get('adapter','payment_file') for r in raw_rows))
         if 'jst_import_return' in kinds:
             payload['payment_source']={'type':'jst_import_return','external_order_number':None,'amount_basis':'数量×单价'}
@@ -222,7 +252,11 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
             if any(a.get(k)!=b.get(k) for k in ('base_quantity','amount','document_number')):
                 calibration.append([sku,b.get('name') or a.get('name'),a.get('base_quantity'),b.get('base_quantity'),a.get('amount'),b.get('amount'),a.get('document_number'),b.get('document_number')])
     evidence=None
-    if old and old['digest']!=digest and business_fingerprint(old['payload'],by_sku=payment_basis is not None)==business_fingerprint(payload,by_sku=payment_basis is not None):
+    previous = old and _previous_operations(old['payload'], confirmed_zeros)
+    repeated=bool(old and finance and not previous.get('pending')
+                  and previous.get('finance_document',{}).get('signature')==finance['signature']
+                  and previous.get('basis')==basis and previous.get('allocation_round')==payload.get('allocation_round'))
+    if old and old['digest']!=digest and (repeated or business_fingerprint(previous,by_sku=payment_basis is not None)==business_fingerprint(payload,by_sku=payment_basis is not None)):
         evidence={'files':[{k:f[k] for k in ('name','sha')} for f in files],'source_digest':digest}
         # Downstream dependencies must refer to the exact retained version, not
         # a hypothetical digest containing different source cells or filenames.
@@ -232,7 +266,11 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
     if (writer_basis:=document_basis(db,head,receipt_payment_only=receipt_payment_only)) is not None:
         plan['warehouse_writer_basis']=writer_basis
     if payment_basis is not None:plan['payment_warehouse_basis']=payment_basis
-    if evidence:plan['source_evidence']=evidence
+    if evidence:
+        plan['source_evidence']=evidence
+        if previous is not payload:
+            plan['review_extra'] = extra
+            plan['review_origins'] = [r['quantity_origin'] for r in effective]
     if proofs:plan['_read_proofs']=proofs
     return plan
 
@@ -259,6 +297,9 @@ def prepare(path, scanned, bindings, progress=lambda _: None, cancel=None, *, st
             # Always recheck each source when freezing its plan. The immutable
             # binding cache above never replaces this or commit's fresh CAS.
             purchases.validate_head(db,h)
+            if stage in ('return', 'operations'):
+                from order_keys import validate_demand_basis
+                validate_demand_basis(db, h)
             match_payment_rows(path,h,group['rows'])
             if len({(r['document_number'], r['document_date']) for r in group['rows']}) != 1: raise ValueError('一张仓单同一环节须提供一份完整单据；不同单号/日期不能自动拼成整单')
             conflicts = duplicate_rows.find(group['rows'])
@@ -297,7 +338,8 @@ def recheck(path, head, stage, progress=lambda _:None, cancel=None):
             receipt_purchase = manual_purchase(path,head,raw,cancel)
         plan=make_plan(db,head,stage,raw,p['files'],explicit_zero=p.get('explicit_zero',False),
                        receipt_payment_only=paid_only,receipt_purchase=receipt_purchase,
-                       aoxiang_payment_review=p.get('aoxiang_payment_review'))
+                       aoxiang_payment_review=p.get('aoxiang_payment_review'),
+                       adopt_return=stage=='operations' and p.get('source_kind')=='采用已确认回传')
     return {'plans':[plan],'files':p['files'],'archived_sources':True}
 
 def zero_plan(path, head, stage, progress=lambda _:None, cancel=None):
@@ -325,7 +367,16 @@ _SAVE_BUSY_SECONDS=10
 
 def commit(path, plan, progress=lambda _: None, cancel=None):
     import lifecycle_recovery
-    return lifecycle_recovery.execute(path,plan,progress,cancel,_commit)
+    from work_progress import report
+    documents=plan.get('plans',())
+    count=len(documents)
+    label={'return':'门店回传','operations':'运营签发'}.get(documents[0].get('stage')) if count else ''
+    if label:
+        report('done',current=0,total=count,label='已保存',text=f'正在核对 {label} {count} 张，提交完成后登记')
+    result=lifecycle_recovery.execute(path,plan,progress,cancel,_commit)
+    if label and isinstance(result,(list,tuple)):
+        report('done',current=len(result),total=count,label='已保存',text=f'{label}已核实保存 {len(result)}/{count} 张')
+    return result
 
 
 def _commit(path, plan, progress=lambda _: None, cancel=None):
@@ -358,7 +409,7 @@ def _commit(path, plan, progress=lambda _: None, cancel=None):
         count = len(plan['plans'])
         for i, item in enumerate(plan['plans'],1):
             checkpoint(cancel)
-            progress(RowProgress(f'编码单据 {i}/{count}',i,count))
+            progress(RowProgress(f'准备保存单据 {i}/{count}，尚未提交',i-1,count))
             offset = encoded.tell()
             _, digest = encode(item['payload'],retain=item['changed'],write=encoded.write)
             if digest != item['digest']:
@@ -392,6 +443,11 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                 if item['stage']=='payment':
                     payment_writer.check_preview(db,item)
         schema(db)
+        if plan.get('finance_approval') or any(
+                p['stage']=='payment' and p['payload'].get('finance_document') and not p['payload'].get('manual_correction')
+                for p in plan['plans']):
+            from finance_payments import validate_approval
+            validate_approval(db,plan)
         if plan.get('jst_fulfillment') or any(r.get('adapter')=='jst_allocated' for p in plan['plans'] for r in p['payload']['raw_rows']):
             from jst_fulfillment import validate_guard
             validate_guard(db,plan)
@@ -399,12 +455,15 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
             payment_match_commit.validate(
                 path, db, plan['payment_matching'], plan.get('payment_matching_digest'), plan['plans'],
             )
-        staged={};replayed=set()
+        staged={};replayed=set();payment_visibility={}
         from store_consumables import require_document
         for p in plan['plans']:
             verified=p.get('_read_proofs')
-            checkpoint(cancel); purchases.validate_head(db, p['head'])
+            checkpoint(cancel)
+            visibility = purchases.validate_head(db, p['head'])
             identity=(*key(p['head']),p['stage'])
+            if p['stage']=='payment':
+                payment_visibility[identity] = visibility
             if identity in staged:raise ValueError('同一订单同一环节只能保存一份完整单据')
             paid_only = p['stage'] == 'receipt' and p['payload']['basis'].get('payment_only',False)
             if not paid_only and _allocation_token(db,p['head'],p['stage'],staged) != p['payload'].get('allocation_round'):
@@ -438,9 +497,9 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
             if p['stage']=='receipt' and p['payload'].get('aoxiang_payment_review'):
                 from aoxiang_receipt_scope import validate_review
                 validate_review(db,p['head'],p['payload']['aoxiang_payment_review'])
-            if (old['version'] if old else None) != p['expected']: raise wr.Conflict('单据在预览后被更新，请重新核对')
+            if (old['version'] if old else None) != p['expected']: raise wr.Conflict(p['head']['number']+' 的单据在预览后被更新，请重新核对')
             basis = upstream(db,p['head'],p['stage'],staged,receipt_payment_only=paid_only,_verified=verified)
-            if p['payload']['basis'] != basis:raise wr.Conflict('上游单据在预览后变化，请重新核对')
+            if p['payload']['basis'] != basis:raise wr.Conflict(p['head']['number']+' 的上游单据在预览后变化，请重新核对')
             if purchase := p['payload'].get('aoxiang_manual_receipt'):
                 from aoxiang_receipt_scope import check_manual_payment, manual_purchase
                 if manual_purchase(path,p['head'],p['payload']['raw_rows'],cancel) != purchase:
@@ -454,8 +513,13 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
         for p, (offset,length) in zip(plan['plans'], positions):
             v = p['expected'] or 0; h = p['head']
             identity=(*key(h),p['stage'])
+            if p['stage']=='payment':
+                # JST's compact header omits archive state. Carry the exact
+                # validated state to the next step without changing its digest.
+                h = dict(h, visibility_token=payment_visibility[identity])
+            zero = store.no_demand(h,p['stage'],p['payload'])
             if identity in replayed:
-                receipts.append(store.save_receipt(h,p['stage'],staged[identity]['version'],p['changed'],p['digest']))
+                receipts.append(store.save_receipt(h,p['stage'],staged[identity]['version'],p['changed'],p['digest'],zero=zero))
                 continue
             if p['changed']:
                 encoded.seek(offset)
@@ -466,7 +530,10 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                 del data
                 if db.protected_format and (p['stage']=='payment' or p.get('warehouse_writer_basis') is not None):
                     publish_document(db,h,p['stage'],v,p['digest'])
-                if p['stage']==flow.demand_stage(db,h):
+                elif p['stage'] in ('return','operations'):
+                    from daily_order_rounds import protect_stock
+                    protect_stock(db,h,'门店回传已更正' if p['stage']=='return' else '运营需求已更正')
+                if not zero and p['stage']==flow.demand_stage(db,h):
                     enqueue(db,h,{'version':v,'digest':p['digest']})
                 store.insert_event(db, wr.now(), h, p['stage'], v, '确认完整单据', wr.dumps({'number': h['number'], 'rows': len(p['payload']['rows']), 'missing': p['payload']['missing'], 'extra': p['payload']['extra']}))
                 if audit:=p['payload'].get('manual_correction'):
@@ -478,9 +545,23 @@ def _commit_once(path,plan,contents,encoded,positions,progress,cancel,deadline):
                 detail=wr.dumps(evidence);action='业务未变化，留存新原件'
                 if not store.event_exists(db, h, p['stage'], v, action, detail):
                     store.insert_event(db, wr.now(), h, p['stage'], v, action, detail)
-            receipts.append(store.save_receipt(h, p['stage'], v, p['changed'], p['digest']))
+            receipts.append(store.save_receipt(h, p['stage'], v, p['changed'], p['digest'],zero=zero))
+        if plan.get('continue_purchase') and plan.get('jst_fulfillment'):
+            # validate_guard checked each native line against the exact online
+            # number under this write lock. Never follow a replacement order.
+            for receipt, part in zip(receipts, plan['plans']):
+                if 'payment_head' in receipt:
+                    raw = part['payload']['raw_rows']
+                    if raw and raw[0].get('adapter') == 'jst_allocated':
+                        receipt['payment_head']['payment_online'] = raw[0]['source_order']['线上订单号']
         if plan.get('payment_matching'):
             payment_match_commit.apply(db, plan['payment_matching'])
+        if plan.get('finance_approval'):
+            from finance_payments import confirm
+            confirm(db,plan,receipts)
+        if plan.get('continue_purchase'):
+            from daily_purchase_continuity import register
+            register(db, receipts)
         try:db.commit()
         except sqlite3.OperationalError as exc:
             code=getattr(exc,'sqlite_errorcode',None)
@@ -542,7 +623,8 @@ def snapshot(path, head, progress=lambda _: None, cancel=None, db=None, *, order
     legacy = legacy_return(db, head, eligible,as_of=as_of)
     rows = []
     if _comparison:
-        maps = {s: {r['sku']: r for r in doc['payload']['rows']} if doc else {} for s, doc in docs.items()}
+        from payment_facts import effective_rows
+        maps = {s: {r['sku']: r for r in effective_rows(doc)} if doc else {} for s, doc in docs.items()}
         if not docs['return'] and legacy: maps['return'] = {s: {'base_quantity': str(q), 'name': eligible[s]['name']} for s, q in legacy['values'].items()}
         skus = list(eligible); seen = set(skus)
         for stage in STAGES:
@@ -562,6 +644,14 @@ def snapshot(path, head, progress=lambda _: None, cancel=None, db=None, *, order
     view = {'rows':rows,**snapshot_state(head,route,docs,legacy,shipment=shipment)}
     if retained:
         view.update(retained_receipt=reference,note=receipt_history.note(reference))
+    if not as_of and view['next']=='payment' and (fulfillment or not view['present'].get('payment')):
+        import daily_supply
+        # Document consumers still expect the next document ('payment'). Only
+        # the interactive projection adds intermediate non-document actions.
+        routing = view if fulfillment else view.copy()
+        daily_supply.project(db,routing,{k:rules.basis_token(v) for k,v in docs.items()})
+        if routing.get('supply_end') or routing['status']=='分配待核':
+            view.update(routing)
     if fulfillment and order is not None:
         from fulfillment_data import allocation_detail, detail_facts
         view['fulfillment_facts'] = detail_facts(view, order['payload']['result']['rows'], eligible, cancel)
@@ -652,8 +742,9 @@ def export(path, heads, folder, kind='comparison', mode='separate', progress=lam
                     rows.extend([*prefix, *refs, *r] for r in (flow_rows(v) if full_flow else v['rows']))
                 else:
                     doc = v['documents'][kind]
-                    for r in doc['payload']['rows']:
-                        values=[*prefix, doc['version'], r['document_number']]+([] if modern and kind=='payment' else [r['document_date']])+[r['sku'], r['name'], float(Decimal(r['base_quantity'])), '库存单位', float(Decimal(r['amount'])) if r['amount'] is not None else None, r['currency'], r['quantity'], r['unit'], r['factor'], r['conversion_basis'], r['note']]
+                    from payment_facts import effective_rows
+                    for r in effective_rows(doc):
+                        values=[*prefix, doc['version'], r['document_number']]+([] if modern and kind=='payment' else [r['document_date']])+[r['sku'], r['name'], float(Decimal(r['base_quantity'])) if r.get('base_quantity') is not None else None, '库存单位', float(Decimal(r['amount'])) if r['amount'] is not None else None, r['currency'], r['quantity'], r['unit'], r['factor'], r['conversion_basis'], r['note']]
                         if modern:values.extend([r.get('upstream_quantity'),r.get('difference'),r.get('processing_note','历史旧口径'),v.get('note','')])
                         rows.append(values)
             body=['单据版本',DOCNUM.get(kind)]+([] if modern and kind=='payment' else [DOCDATE.get(kind)])+['商品编码','商品名称',QUANTITIES.get(kind),'数量单位','实际金额','币种','源单数量','源单单位','换算系数','换算依据','备注']

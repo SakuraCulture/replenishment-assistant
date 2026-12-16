@@ -126,6 +126,22 @@ class ProductTable(QWidget):
         split.addWidget(self.details)
         split.setStretchFactor(1, 1)
         split.setSizes([190, 750, 240])
+        from joined_filter import Field
+        from joined_fields import columns
+        from joined_filter_ui import FilterBar
+        num={c:Field(k,t,'money' if '金额' in t or '货值' in t else 'number')
+             for k,(t,c) in numeric.items()}
+        spec=columns(model.headers,mapping=num)
+        self.quick_keys={k:'quick.'+str(k) for k in groups}
+        spec=(*spec,*(Field(self.quick_keys[k],title,'flag') for k,title in groups.items()),
+              Field('scope.store','当前门店编码','code'),Field('scope.wh','当前供货仓','enum'))
+        self.joined=FilterBar('decision.'+scene,spec,self,table=self.view,detail=self.details,
+            scope_note='在当前业务范围查找 · 分组可多选，原单核对范围不变',
+            choices=self.joined_options,compact=True,pins=tuple(self.numeric_fields)[:2])
+        self.joined.attach(self.view.frozen,{f.column:f.key for f in spec if f.column in pinned})
+        self.joined.changed.connect(self.refresh)
+        self.groups.combine=self.toggle_group
+        root.addWidget(self.joined)
         root.addWidget(split, 1)
 
         def panes(*_):
@@ -150,6 +166,22 @@ class ProductTable(QWidget):
         model.dataChanged.connect(self.changed)
         self.view.selectionModel().currentChanged.connect(self.refresh_detail)
         self.reindex()
+
+    def joined_options(self,key):
+        f=self.joined.by_key[key]
+        if key=='scope.wh':return {x[2] for x in self.scopes}
+        if f.column is None:return ()
+        return {str(r[f.column]) for r in self.source.rows if r[f.column] is not None}
+
+    def toggle_group(self,key):
+        from joined_filter import Rule
+        with QSignalBlocker(self.groups):
+            self.groups.select('all')
+        if key=='all':
+            if self.joined.plan: self.joined.clear()
+            else: self.refresh()
+        else:
+            self.joined.toggle(Rule(self.quick_keys[key],'yes'))
 
     def field_actions(self):
         self.field_menu.clear()
@@ -179,6 +211,7 @@ class ProductTable(QWidget):
     def filter_actions(self):
         menu = self.combo_menu
         menu.clear()
+        self.joined.add_to_menu(menu)
         for _, key, title in filters.conditions(self.spec, self.numeric_fields):
             menu.addAction('移除 '+title, lambda checked=False, k=key:
                            self.set_spec({'numbers': {code: value for code, value in self.spec['numbers'].items() if code != k}}))
@@ -188,15 +221,29 @@ class ProductTable(QWidget):
             menu.addAction('采用 '+name, lambda checked=False, saved=value: self.load_combo(saved))
 
     def save_combo(self):
+        if self.joined.plan:
+            self.joined.save_view()
+            return
         name, ok = QInputDialog.getText(self, '保存常用组合', '组合名称')
         if ok and name.strip():
             self.preferences.setdefault('filters', {})[name.strip()] = {
                 'search': self.search.text(), 'spec': self.spec, 'group': self.group_key()}
 
     def load_combo(self, saved):
+        try:
+            if self.joined.session.draft is not None:
+                raise ValueError('请先处理当前筛选草稿')
+            if (not isinstance(saved,dict) or set(saved)!={'search','spec','group'}
+                    or saved['group'] not in self.groups.items or set(saved['spec'])-{'numbers'}):
+                raise ValueError('原有字段或分组不可用')
+            filters.validate_numbers(saved['spec'].get('numbers',{}), self.numeric_fields)
+        except (ValueError,TypeError,KeyError,AttributeError) as exc:
+            self.joined.note('视图未应用，保留原条件 · '+str(exc))
+            return
         with QSignalBlocker(self.search), QSignalBlocker(self.groups):
             self.search.setText(saved['search'])
             self.groups.select(saved['group'] if saved['group'] in self.groups.items else 'all')
+        if self.joined.plan: self.joined.clear()
         self.set_spec(saved['spec'])
 
     def group_key(self):
@@ -209,7 +256,8 @@ class ProductTable(QWidget):
             self.stores.setCurrentIndex(0)
             self.warehouses.setCurrentIndex(0)
         self.spec, self.rules = {}, {}
-        self.refresh()
+        if self.joined.plan: self.joined.clear()
+        else: self.refresh()
 
     def token(self, index):
         extra = self.search_for(index) if self.search_for else ()
@@ -260,7 +308,12 @@ class ProductTable(QWidget):
         terms = tuple(self.search.text().casefold().split())
         group = self.group_key()
         store, warehouse = self.stores.currentData(), self.warehouses.currentData()
+        from joined_fields import fact
+        from joined_filter import Outcome
         counts, visible = Counter(), set()
+        pending=[]
+        total=0
+        plan=self.joined.plan
         for i, (code, _, wh) in enumerate(self.scopes):
             if (store and store != code or warehouse and warehouse != wh
                     or any(term not in self.tokens[i] for term in terms)):
@@ -272,13 +325,27 @@ class ProductTable(QWidget):
             flags = ('all', *self.quick_for(i))
             counts.update(flags)
             if group in flags:
+                total+=1
+                if plan:
+                    value=fact(self.joined.fields,values,needed=plan.used)
+                    value.update({'scope.store':code or None,'scope.wh':wh or None})
+                    value.update((k,flag in flags) for flag,k in self.quick_keys.items() if k in plan.used)
+                    result=plan.test(value)
+                    if result is None: pending.append(i)
+                    if result is not True: continue
                 visible.add(i)
+        self.joined.accept(Outcome(tuple(sorted(visible)),tuple(pending),total) if plan else None)
+        self.groups.mark_combined({k for k,v in self.quick_keys.items() if v in plan.used})
         if visible != self.proxy.allowed:
             self.proxy.allowed = visible
             self.proxy.invalidate()
         self.groups.update_counts(counts)
         spec = filters.description(self.spec, self.numeric_fields)
-        self.combo_filters.setText(f'筛选条件（{len(self.rules)}）')
+        self.combo_filters.setText(f'筛选条件（{len(self.rules)+self.joined.rule_count()}）')
+        if plan:
+            self.combo_filters.setToolTip(plan.describe())
+        else:
+            self.combo_filters.setToolTip(spec)
         note = f'当前筛选 {len(visible):,} / {len(self.source.rows):,} 条 · {self.groups.captions.get(group, "全部商品")}'
         if spec:
             note += ' · ' + spec

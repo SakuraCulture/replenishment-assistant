@@ -47,7 +47,7 @@ def start_smoke(app,win,args):
             with patch.object(Bridge,'request',forbidden):
                 require(all(lc.snapshot(win.work_repository.path,h)['next']=='operations' for h in heads),'回传之后进入运营签发；尚未提前生成分配')
                 d=StageDialog(win.followup,'operations',heads);dialogs.append(d);d.show();p=d.panel;wait(lambda:len(p.records)==2)
-                p.checked={str(i):h for i,h in enumerate(heads)}
+                p.select_page(True);require(len(p.action_heads())==2,'本页实际勾选范围恰为两仓')
                 adopt=next(b for b in p.findChildren(QPushButton) if b.text()=='采用回传并运营签发');adopt.click()
                 wait(lambda:all(lc.snapshot(win.work_repository.path,h)['health'].get('operations') for h in heads))
                 p.status.setCurrentText('本环节全部');p.query();wait(lambda:len(p.records)==2 and p.reader.active is None and p.reader.pending is None)
@@ -70,7 +70,7 @@ def start_smoke(app,win,args):
                     try:quantities.append(list(book.active.values)[1][2])
                     finally:book.close()
                 require(sorted(quantities)==[816,1079],'实际Excel数量与分配预览一致，未二次整箱取整');g.close()
-                d=StageDialog(win.followup,'operations',heads);dialogs.append(d);d.show();p=d.panel;p.status.setCurrentText('本环节全部');wait(lambda:len(p.records)==2);p.checked={str(i):h for i,h in enumerate(heads)}
+                d=StageDialog(win.followup,'operations',heads);dialogs.append(d);d.show();p=d.panel;p.status.setCurrentText('本环节全部');wait(lambda:len(p.records)==2);p.select_page(True);require(len(p.action_heads())==2,'本页实际勾选范围恰为两仓')
                 forward[0]=True
                 next(b for b in p.findChildren(QPushButton) if b.text()=='分配并准备付款').click()
                 forward[0]=False
@@ -87,7 +87,8 @@ def start_smoke(app,win,args):
                 require(a.workflow.chart.height()>=140 and not a.funnel.isVisible(),'趋势页收起旧汇总，核心图表获得足够高度')
                 require(a.workflow.chart.visibleRegion().boundingRect().height()>=a.workflow.chart.height()-2,'趋势图整个坐标区域可见，没有被底部控件裁切')
                 a.workflow.grain.setCurrentIndex(1);a.workflow.mode.setCurrentIndex(0);a.workflow.ratio.setCurrentIndex(5);a.workflow.chart.grab().save(str(out/'ratio-chart.png'))
-                require(a.workflow.table.columnCount()==14 and a.workflow.details.columnCount()==19,'趋势表与明细包含运营、分配和后置三种单号')
+                wait(lambda:a.workflow.report is not None and a.workflow.table.columnCount()>0 and a.workflow.details.columnCount()>0)
+                require(a.workflow.table.columnCount()==17 and a.workflow.details.columnCount()==19 and [a.workflow.details.horizontalHeaderItem(i).text() for i in (16,17,18)]==['签发单号','聚水潭内部订单号','翱象采购单号'],'趋势表与明细包含运营、分配和后置三种单号')
                 from order_analytics_exports import export
                 report=export(win.work_repository.path,a.report,out/'exports'/'全流程经营分析.xlsx')
                 book=openpyxl.load_workbook(report['path'])

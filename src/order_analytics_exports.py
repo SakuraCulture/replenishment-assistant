@@ -6,6 +6,7 @@ import os
 import tempfile
 
 import order_analytics as service
+import purchase_facts
 from coverage_metrics import VERSION as COVERAGE_VERSION
 from runtime_support import checkpoint
 from xlsx_exports import stream_book, write_table
@@ -15,7 +16,7 @@ from funnel_dimension_export import OMITTED_HEADERS
 
 IDENTITY=['业务日期','门店编码','门店名称','供货仓','补货单号']
 DIMENSION_HEADERS=['大仓上游供应商','商品类目','供应商资料状态','类目资料状态','维度资料提示','维度资料依据']
-DETAIL_HEADERS=IDENTITY+['商品编码','商品名称','库存单位','计算分类组','必采属性','签发时单价']+[service.NAMES[s]+'数量' for s in service.STAGES]+[service.NAMES[s]+'资料状态' for s in service.STAGES]+['付款实际行金额','付款币种','付款依据','预算说明','人工调整原因','资料提示','源行号']+DIMENSION_HEADERS+ID_HEADERS
+DETAIL_HEADERS=IDENTITY+['商品编码','商品名称','库存单位','计算分类组','必采属性','签发时单价']+[service.NAMES[s]+'数量' for s in service.STAGES]+[service.NAMES[s]+'资料状态' for s in service.STAGES]+['付款实际行金额','付款币种','付款依据','预算说明','人工调整原因','资料提示','源行号']+DIMENSION_HEADERS+purchase_facts.HEADERS+ID_HEADERS
 # Keep the existing read-only on-screen detail contract. Only Excel omits the
 # four fields requested by the business; quantities and identities stay aligned.
 EXPORT_DETAIL_INDEXES=tuple(i for i,h in enumerate(DETAIL_HEADERS) if h not in OMITTED_HEADERS)
@@ -28,10 +29,10 @@ def detail_rows(rows):
         yield [r['day'],r['store'],r['store_name'],r['warehouse'],r['order'],r['sku'],r['name'],r['unit'],r['category'],r['group'],r['price'],
                *[r['quantities'][s] if r['valid'][s] else None for s in service.STAGES],
                *[r['states'][s] if r['valid'][s] else r['states'][s]+' / 数量不可比' for s in service.STAGES],
-               r['payment_amount'] if r['valid']['payment'] else None,r['payment_currency'],r['payment_source'],
+               r['payment_amount'] if r.get('payment_valid',r['valid']['payment']) else None,r['payment_currency'],r['payment_source'],
                r['decision'].get('budget'),r['decision'].get('manual'),'；'.join(r['reasons']+[v for v in (*r['notes'].values(),r.get('policy_note')) if v]),r['source_row'],
                r.get('upstream_supplier') or '供应商待核',r.get('product_category') or '类目待核',r.get('supplier_state','供应商待核'),r.get('category_state','类目待核'),
-               '；'.join(r.get('dimension_notes',[])),r.get('dimension_sources'),*cells([r])]
+               '；'.join(r.get('dimension_notes',[])),r.get('dimension_sources'),*purchase_facts.cells(r),*cells([r])]
 
 
 def export(path,report,target,level='store',orders=None,progress=lambda _:None,cancel=None):
@@ -62,13 +63,16 @@ def _export_verified(path,report,target,level,orders,progress,cancel,check):
     selected=set(orders or [])
     if selected-set(h['number'] for h in report['heads']):raise ValueError('勾选订单不在当前查询范围')
     rows=[r for r in report['rows'] if not selected or r['order'] in selected]
+    if level=='workflow' and report.get('_workflow_options',{}).get('joined_trend'):
+        from joined_analytics import trend_rows
+        rows=trend_rows(rows,report['_workflow_options'])
     if level in ('analysis','analysis_detail','sku_completion'):
         return export_template(path,report,target,level,rows,progress,cancel,_check=check)
     included=[r for r in rows if r['scope']=='纳入'];pending=[r for r in rows if r['scope']=='待核']
     tabs=[]
     if level=='detail':
         tabs=[('全量商品五段',EXPORT_DETAIL_HEADERS,list(export_detail_rows(included))),
-              ('资料待核',EXPORT_DETAIL_HEADERS,list(export_detail_rows(pending)))]
+              ('准入待核',EXPORT_DETAIL_HEADERS,list(export_detail_rows(pending)))]
     fd,tmp=tempfile.mkstemp(dir=target.parent,prefix='.analytics-',suffix='.xlsx');os.close(fd)
     try:
         with stream_book() as book:
@@ -121,6 +125,9 @@ def export_template(path,report,target,level,rows,progress,cancel,*,_check=None)
             with stream_book() as book:
                 book._analytics_formula_cache=cache.add
                 sheets=writer(book,report,rows,progress,cancel)
+                if level in ('analysis','analysis_detail'):
+                    from workflow_exports import append_supply
+                    sheets.append(append_supply(book,rows,cancel,query=report['query']))
                 progress('写出 Excel 与公式缓存…')
                 cache.save(book,tmp)
         if _check is None:service.validate_snapshot(path,report,progress,cancel,temp_folder=target.parent)

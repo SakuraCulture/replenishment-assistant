@@ -1,5 +1,6 @@
 """Qt selection, confirmation and task results for 聚水潭 automatic orders."""
 from decimal import Decimal
+import sqlite3
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Qt
@@ -214,11 +215,12 @@ def profiles(parent,host,heads=(), *, focus=None):
 
 
 class Orders(QDialog):
-    def __init__(self,parent,host,focus=(),failures=(),*,guided=False):
+    def __init__(self,parent,host,focus=(),failures=(),*,guided=False,warehouse_scope=None):
         super().__init__(parent)
         self.path=host.work_repository.path
         self.host=host
         self.focus=list(focus)
+        self.warehouse_scope = None if warehouse_scope is None else frozenset(warehouse_scope)
         self.guided = guided
         self.records=[]
         self.visible_count=0
@@ -236,6 +238,10 @@ class Orders(QDialog):
         instruction.setWordWrap(False)
         instruction.setSizePolicy(policy.Ignored,policy.Fixed)
         pane.addWidget(instruction)
+        self.scope_hint = label('', 'muted')
+        self.scope_hint.setWordWrap(True)
+        self.scope_hint.setVisible(self.warehouse_scope is not None)
+        pane.addWidget(self.scope_hint)
 
         filters=QHBoxLayout()
         self.search=QLineEdit()
@@ -297,6 +303,9 @@ class Orders(QDialog):
         for column in evidence_columns:
             self.table.setColumnHidden(column, True)
         self.table.itemChanged.connect(self.controls)
+        from joined_filter_ui import table_subset
+        self.joined=table_subset('orders.jst.submit',self,pane,self.table,self.filter_rows,
+                                 scope='仅办理可见勾选 · 预览和导入须单独确认')
         pane.addWidget(self.table,1)
 
         summary=QHBoxLayout()
@@ -314,17 +323,22 @@ class Orders(QDialog):
         evidence.toggled.connect(toggle_evidence)
         summary.addWidget(evidence)
         pane.addLayout(summary)
+        self.exception_hint = label('', 'muted')
+        self.exception_hint.setWordWrap(True)
+        self.exception_hint.hide()
+        pane.addWidget(self.exception_hint)
 
         self.buttons={'probe':self.more_action('核对平台账号和店铺',lambda:self.perform('probe'))}
         self.export=self.more_action('保存核对用 XLS',self.save_file)
         self.redo_btn=self.more_action('核对取消并重做',self.redo)
-        redo = QToolButton(self)
-        redo.setDefaultAction(self.redo_btn)
-        redo.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        redo.setToolTip('勾选一张原仓单，核实平台已取消后才能登记重做。')
-        summary.addWidget(redo)
+        self.redo_btn.setToolTip('勾选一张或多张当前仓单，核实原单已取消后可确认登记重做。')
+        self.redo_control = QToolButton(self)
+        self.redo_control.setDefaultAction(self.redo_btn)
+        self.redo_control.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        summary.addWidget(self.redo_control)
         self.batch_redo_btn=self.more_action('批量登记重做',self.batch_redo)
         self.manual_btn=self.more_action('人工处理',self.open_manual)
+        self.fact_btn=self.more_action('人工确认取消或未成单',self.resolve_original)
         self.more_menu.addSeparator()
         self.allocation=self.more_action('补取付款资料并核对',self.pull_allocation)
         self.payment_history=self.more_action('历次付款资料',self.show_payment_history)
@@ -407,12 +421,29 @@ class Orders(QDialog):
         else:
             linked=sum(bool(r['ok'] and r.get('internal')) for r in result)
             what='导入结果' if action=='submit' else '原单'
-            summary=f'已核对{what} {count} 张 · 查回 {linked} 张 · {count-linked} 张待处理'
+            held=sum(bool(r.get('original_exception')) for r in result)
+            if held:
+                summary=(f'已核对{what} {count} 张 · 已关联 {linked} 张 · 平台原单异常待核 {held} 张'
+                         f' · 其余待处理 {count-linked-held} 张。请核对原单，勿重复导入。')
+            else:
+                summary=f'已核对{what} {count} 张 · 查回 {linked} 张 · {count-linked} 张待处理'
         self.set_job(summary,details)
 
     def reload(self):
         chosen={r['online'] for r in self.selected(visible_only=False)}
-        all_rows=list_orders(self.path)
+        all_rows = list_orders(self.path, warehouse_scope=self.warehouse_scope)
+        if self.warehouse_scope is not None:
+            # Browsing the selected warehouse history is distinct from a guided
+            # list of online numbers. Never promote an empty subset to "all".
+            matched = len({(r['oid'],r['warehouse']) for r in all_rows})
+            n = len(self.warehouse_scope)
+            self.setWindowTitle(f'聚水潭自动下单 · 限定 {n} 张仓单')
+            hint = f'仅查看所选 {n} 张仓单的任务及历史，已有记录 {matched} 张。'
+            if not n:
+                hint = '当前筛选内没有可用的勾选仓单。请返回列表重新选择。'
+            elif matched < n:
+                hint += f'另 {n-matched} 张暂无下单任务，请到「库存分配」查看制表原因或准备平台预览。'
+            self.scope_hint.setText(hint)
         keyed={r['online']:r for r in all_rows}
         self.records=[keyed[key] for key in self.focus if key in keyed] if self.focus else all_rows
         from contextlib import closing
@@ -420,6 +451,8 @@ class Orders(QDialog):
         import work_repository as wr
         with closing(wr.read_connection(self.path)) as db:
             allocation={r['online']:fulfillment.current(db,r['online']) for r in self.records}
+        self.payment_ready = {r['online'] for r in self.records if r['stage'] in ('IMPORTED', 'AUDITED')
+                              and (allocation[r['online']] or {}).get('state') == 'READY'}
         self.table.blockSignals(True)
         self.table.setRowCount(len(self.records))
         for i,r in enumerate(self.records):
@@ -436,6 +469,8 @@ class Orders(QDialog):
             reason = r['reason']
             if r.get('retained_allocation'):
                 payment_label = '旧单付款资料'
+            elif r.get('original_exception'):
+                payment_label = '原单待核，暂不付款'
             elif r['stage'] not in ('IMPORT_UNKNOWN','IMPORT_FAILED'):
                 reason = (state or {}).get('message') or reason
             values=(r['name'] or r['store'],r['warehouse'],r['number'],r['shop'],r['sku_count'],r['quantity'],
@@ -455,14 +490,14 @@ class Orders(QDialog):
         status=self.status_filter.currentData()
         tokens=self.search.text().casefold().split()
         keys=('name','store','shop','number','online','internal')
-        self.visible_count=0
+        eligible=[]
         for i,record in enumerate(self.records):
             visible=(not warehouse or record['warehouse']==warehouse) and self.matches_status(record,status)
             if visible and tokens:
                 text=' '.join(str(record.get(key) or '') for key in keys).casefold()
                 visible=all(token in text for token in tokens)
-            self.table.setRowHidden(i,not visible)
-            self.visible_count+=int(visible)
+            if visible: eligible.append(i)
+        self.visible_count=self.joined.restrict(eligible)
         self.controls()
 
     @staticmethod
@@ -492,12 +527,14 @@ class Orders(QDialog):
     def eligible(self,rows,action):
         if action=='preview':
             return [r for r in rows if r['stage'] in ('PREPARED','PREVIEWED','IMPORT_UNKNOWN','IMPORT_FAILED')
-                    and not (r['historical'] or r['internal'] or r.get('allocation_superseded') or r['import_outcome']=='accepted')]
+                    and not (r['historical'] or r['internal'] or r.get('allocation_superseded') or r.get('original_exception') or r['import_outcome']=='accepted')]
         if action=='submit':
             return [r for r in rows if r['stage']=='PREVIEWED'
                     and not (r['historical'] or r['internal'] or r.get('allocation_superseded'))]
         if action=='recover':
             return [r for r in rows if r['stage'] in RELEASED and r['stage']!='MANUAL_HANDOFF']
+        if action=='redo':
+            return [r for r in rows if not r.get('historical') and r['stage']!='MANUAL_HANDOFF']
         return rows
 
     def controls(self,*_):
@@ -528,26 +565,58 @@ class Orders(QDialog):
         partial = '（部分待核）' if len(known) < len(submit) else ''
         execution = (f' · 数量 {qty:,f} · 平台金额 ¥{amount:,.2f} · 较分配差额 ¥{delta:+,.2f}{partial}'
                      if submit else '')
-        self.authorization.setText(f'可提交 {len(submit)} 张 · 有原单 {originals} 张 · 其余待处理 {pending} 张' + execution)
+        held = [r for r in rows if r.get('original_exception')]
+        if held:
+            linked = sum(bool(r['internal']) and not r.get('original_exception') for r in rows)
+            remaining = len(rows) - len(submit) - linked - len(held)
+            self.authorization.setText(f'可提交 {len(submit)} 张 · 已关联 {linked} 张 · 平台原单异常待核 {len(held)} 张'
+                                       f' · 其余待处理 {remaining} 张' + execution)
+        else:
+            self.authorization.setText(f'可提交 {len(submit)} 张 · 有原单 {originals} 张 · 其余待处理 {pending} 张' + execution)
         self.buttons['submit'].setToolTip('确认后提交勾选范围中的就绪仓单。' if submit else
                                            '请勾选有效预览。已有原单可直接核对，依据更新时需重做分配。')
         self.buttons['recover'].setToolTip('沿原平台单号核对。请勾选已有原单或结果待核的仓单。')
+        self.show_exceptions(rows)
         self.more_btn.setEnabled(not self.busy)
         hidden_checked=len(self.selected(visible_only=False))-len(rows)
         hint=f'显示 {self.visible_count}/{len(self.records)} 张 · 已勾选 {len(rows)} 张'
         self.selection_hint.setText(hint+(f' · 筛选外 {hidden_checked} 张' if hidden_checked else ''))
         self.selection_hint.setToolTip(f"{hint} · 筛选外已勾选 {hidden_checked} 张\n"
                                        f"可平台预览 {counts['preview']} 张 · 可确认导入 {counts['submit']} 张 · 可核对原单 {counts['recover']} 张")
-        self.export.setEnabled(free and len(rows)==1 and not stages&RELEASED and not rows[0].get('allocation_superseded'))
-        self.export.setText('保存历史原文件' if stages=={'WITHDRAWN'} else '保存核对用 XLS')
+        manual_file = len(rows)==1 and bool(rows[0].get('cancel_export'))
+        self.export.setEnabled(free and len(rows)==1 and (manual_file or not stages&RELEASED)
+                               and not rows[0].get('allocation_superseded'))
+        self.export.setText('重导手工 XLS（沿用新号）' if manual_file else
+                            '保存历史原文件' if stages=={'WITHDRAWN'} else '保存核对用 XLS')
+        self.manual_btn.setText('核对并回绑新号' if len(rows)==1 and 'cancel_export' in rows[0] else '人工处理')
+        if len(rows)==1 and 'cancel_export' in rows[0]:
+            self.authorization.setText('手工导入待回绑 · 仅上传一次。更多操作可重导原件、核对并回绑新号。')
         self.allocation.setEnabled(free and all(r['internal'] and r['stage']!='CANCELLED'
                                                and not r.get('allocation_superseded') for r in rows))
         self.payment_history.setEnabled(free and len(rows)==1 and bool(rows[0]['internal']))
-        self.redo_btn.setEnabled(free and len(rows)==1 and 'MANUAL_HANDOFF' not in stages
-                                  and not rows[0].get('historical'))
-        self.batch_redo_btn.setEnabled(free and len(rows)>1 and any(
-            not r.get('historical') and r['stage']!='MANUAL_HANDOFF' for r in rows))
+        redo_available = free and bool(self.eligible(rows, 'redo'))
+        self.redo_btn.setEnabled(redo_available)
+        self.batch_redo_btn.setEnabled(redo_available and len(rows)>1)
         self.manual_btn.setEnabled(free and len(rows)==1 and 'WITHDRAWN' not in stages)
+        self.fact_btn.setEnabled(free and len(rows)==1 and not rows[0].get('historical')
+                                 and not rows[0].get('allocation_superseded'))
+
+    def show_exceptions(self, rows):
+        from jst_order_confirmation import exception_title
+        pending = [r for r in rows if r.get('original_exception') and not r.get('historical')]
+        self.exception_hint.setVisible(bool(pending))
+        if pending:
+            first = pending[0]
+            info = first['original_exception']
+            location = ' · '.join(filter(None, (first['warehouse'], first.get('company'), first['shop'])))
+            accepted = '已受理' if first.get('import_outcome') == 'accepted' else '已查到平台原单'
+            hint = (f"{location} · {accepted} · {exception_title(info)} · "
+                    f"聚水潭「订单 → 订单」查 {first['online']}，页面内部号 {info['internal']}。"
+                    "先核实平台原单，处理后点「核对原平台订单」，暂不付款，勿重复导入。")
+            if len(pending) > 1:
+                hint += f" 共 {len(pending)} 张待核，逐单查看平台标识及依据。"
+            self.exception_hint.setText(hint)
+            self.exception_hint.setToolTip(first['reason'])
 
     @staticmethod
     def amount_delta(row):
@@ -558,6 +627,48 @@ class Orders(QDialog):
         except (InvalidOperation, TypeError):
             return None
 
+    def resolve_original(self):
+        rows = self.selected()
+        if self.busy or len(rows)!=1 or rows[0].get('historical'):
+            return
+        from jst_outcome_ui import choose
+        from jst_manual_outcome import resolve, CANCEL
+        row=rows[0]
+        choice=choose(self,row)
+        if choice=='link':
+            return self.open_manual()
+        if not choice:
+            return
+        self.busy=True
+        self.controls()
+        try:
+            saved=run(self,resolve,(self.path,row['online'],row['sequence'],*choice),'保存原单核实记录')
+            if not saved:
+                return
+            successor=saved['online']
+            self.set_job(f"已保留原分配。下次制表沿用 {successor}，未向平台提交。")
+            if saved['decision']==CANCEL:
+                receipt=run(self,service.prepare,(self.path,[saved]),'按原分配准备后继单')
+                if not receipt or receipt['failed'] or receipt['ready']!=[successor]:
+                    raise service.Check('原处置已保存，后继号已保留。请回库存分配核对制表资料。')
+                if self.focus and successor not in self.focus:
+                    self.focus.append(successor)
+                dest,_=QFileDialog.getSaveFileName(self,'保存后继单（未向平台提交）',successor+'.xls','Excel 97-2003 (*.xls)')
+                if dest:
+                    from jst_manual_order import export_original
+                    target=Path(dest)
+                    if target.suffix.lower()!='.xls':
+                        target=target.with_suffix('.xls')
+                    run(self,export_original,(self.path,successor,target,'manual'),'保存手工 XLS')
+                self.set_job(f"手工导入待回绑 · {successor}。更多操作可重导原件，手工上传一次后核对并回绑新号。")
+            else:
+                QMessageBox.information(self,'已恢复本仓办理资格','原记录已存档，未提交。请从库存分配继续准备本仓下单。')
+        except (ValueError,RuntimeError,OSError) as exc:
+            QMessageBox.warning(self,'请核对原任务',str(exc))
+        finally:
+            self.busy=False
+            self.reload()
+
     def open_manual(self):
         rows=self.selected()
         if not self.busy and len(rows)==1:
@@ -567,8 +678,10 @@ class Orders(QDialog):
 
     def redo(self):
         rows = self.selected()
-        if self.busy or len(rows) != 1 or rows[0].get('historical'):
+        if self.busy or not self.eligible(rows, 'redo'):
             return
+        if len(rows) > 1:
+            return self.batch_redo()
         row = rows[0]
         order_label = f"{row['number']} · {row['warehouse']}"
         from catalog_session_ui import manager
@@ -586,18 +699,25 @@ class Orders(QDialog):
             if not checked['ok'] or checked['stage'] != 'CANCELLED':
                 raise service.Check('尚未核实原单已取消。\n'+checked['reason'])
             self.set_job('已核实平台原单取消',[(row['warehouse'],row['number'],row['online'],'原单已取消',checked['reason'])])
+            from jst_cancellation import redo_note
+            approved=(checked['sequence'],checked['internal'])
+            purchase_note=run(self,redo_note,(self.path,row['online'],approved),'核对本仓原付款与收货记录')
             if not confirm(self,'确认沿原仓单重做',
                            f"{order_label} · 聚水潭 {checked['internal']} 已核实取消。\n"
-                           '确认后保留原执行记录并返回本仓单。已有有效的新分配可直接用于下单。'):
+                           '只登记本仓的后继号，返回库存分配。未提交新单，旧付款需另行核对。'
+                           + ('\n'+purchase_note if purchase_note else ''),
+                           actions=('登记本仓后继号','暂不重做')):
                 return
-            redo = run(self,begin_redo,(self.path,row['online']),'登记后继执行并核销原占用')
+            from functools import partial
+            redo = run(self,partial(begin_redo,approved=approved),
+                       (self.path,row['online']),'登记后继执行并核销原占用')
             if not redo:
                 raise service.Check('未收到重做结果，请刷新任务并核对原记录。')
-            self.redo_target = redo['head']
+            self.redo_target = redo.get('handoff',redo['head'])
             self.accept()
         except Cancelled:
             self.set_job('本次操作已取消。')
-        except (ValueError, RuntimeError, OSError) as exc:
+        except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
             detail = f"{order_label}\n聚水潭线上单号 {row['online']}\n{exc}"
             self.set_job('取消重做未完成 · 1 张待处理',[(row['warehouse'],row['number'],row['online'],'待处理',str(exc))])
             QMessageBox.warning(self,'取消重做未完成',detail)
@@ -608,7 +728,7 @@ class Orders(QDialog):
 
     def batch_redo(self):
         rows = self.selected()
-        if self.busy or len(rows)<2:
+        if self.busy or len(rows)<2 or not self.eligible(rows, 'redo'):
             return
         from catalog_session_ui import manager
         from jst_cancellation import preview_redo_batch, register_redo_batch
@@ -632,7 +752,7 @@ class Orders(QDialog):
             if not confirmed or not ready:
                 return
             results = run(self,register_redo_batch,(self.path,reviewed),'批量登记重做')
-            heads = [r['release']['head'] for r in results if r['release']]
+            heads = [r['release'].get('handoff',r['release']['head']) for r in results if r['release']]
             pending = len(results)-len(heads)
             self.set_job(f'已登记 {len(heads)} 张 · 待处理 {pending} 张',[
                 (r['warehouse'],r['number'],r['online'],'已登记' if r['release'] else '待处理',r['reason'])
@@ -644,7 +764,7 @@ class Orders(QDialog):
                 self.accept()
         except Cancelled:
             self.set_job('本次原单核对已停止。')
-        except (ValueError, RuntimeError, OSError) as exc:
+        except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
             self.set_job(f'批量登记重做未完成 · {len(rows)} 张待处理',[
                 (r['warehouse'],r['number'],r['online'],'待处理',str(exc)) for r in rows])
         finally:
@@ -701,7 +821,11 @@ class Orders(QDialog):
         if dest:
             target=Path(dest)
             if target.suffix.lower()!='.xls':target=target.with_suffix('.xls')
-            notify(self,lambda:run(self,service.export_file,(self.path,r['online'],target),'保存核对文件'))
+            if r.get('cancel_export'):
+                from jst_manual_order import export_original
+                notify(self,lambda:run(self,export_original,(self.path,r['online'],target,'manual'),'重导手工 XLS'))
+            else:
+                notify(self,lambda:run(self,service.export_file,(self.path,r['online'],target),'保存核对文件'))
 
     def recover_unknown(self, keys):
         if self.busy or self.host.closing or not (self.isVisible() or getattr(self, 'parallel', False)):
@@ -736,7 +860,7 @@ class Orders(QDialog):
             self.busy=False
             self.reload()
         if self.guided and action=='submit' and result:
-            keys = {item['online'] for item in result if item['stage'] in ('IMPORT_UNKNOWN', 'AUDIT_UNKNOWN')}
+            keys = {item['online'] for item in result if item['stage'] in ('IMPORT_UNKNOWN', 'AUDIT_UNKNOWN') and not item.get('original_exception')}
             if keys:
                 from PySide6.QtCore import QTimer
                 QTimer.singleShot(0, self, lambda: self.recover_unknown(keys))
@@ -749,13 +873,23 @@ class Orders(QDialog):
         keys = tuple(r['online'] for r in rows)
         title = self.buttons[action].text()
         unknown = set()
+        saved = set()
 
         def ready(result):
             changes = {r['replaces']: r['online'] for r in result if r.get('replaces')}
             self.focus = [changes.get(key, key) for key in self.focus]
             self.remember_job(action, result, rows)
+            if action in ('submit', 'recover'):
+                from production_tasks import resolve_review
+                advanced = [r['online'] for r in result if r['stage'] in (
+                    'IMPORTED', 'AUDITED', 'IMPORT_UNKNOWN', 'AUDIT_UNKNOWN', 'CANCELLED', 'REVIEW')]
+                resolve_review(center, 'jst-order-preview', advanced,
+                               '本批已进入原单核对。请按原线上单号查看下单结果，不重复提交。')
             if self.guided and action == 'submit':
-                unknown.update(r['online'] for r in result if r['stage'] in ('IMPORT_UNKNOWN','AUDIT_UNKNOWN'))
+                unknown.update(r['online'] for r in result if r['stage'] in ('IMPORT_UNKNOWN','AUDIT_UNKNOWN') and not r.get('original_exception'))
+            if self.guided and action in ('submit', 'recover'):
+                saved.update(r['online'] for r in result if r.get('ok') and r['stage'] in ('IMPORTED','AUDITED')
+                             and (r.get('original_bound') or (r.get('payment') or {}).get('state')=='READY'))
 
         def failed(message):
             self.set_job('作业遇到异常 · 可从原任务继续核对',
@@ -767,7 +901,20 @@ class Orders(QDialog):
                 console.read_metadata()
             if self.host.closing or center.closing:
                 return
+            if action in ('submit', 'recover', 'redo') and hasattr(self.host, 'fulfillment'):
+                self.host.fulfillment.platform_changed()
+            if saved == set(keys) == set(self.focus) and not self.batch_redo_targets and not self.redo_target:
+                self.host.home_tasks.invalidate()
+                self.accept()
+                return
             self.reload()
+            if (action == 'recover' and saved and self.focus and self.payment_ready == set(self.focus)
+                    and not self.batch_redo_targets and not self.redo_target):
+                # A recovery reads only the unresolved keys. Recheck the
+                # entire original selection, including the earlier successes.
+                self.host.home_tasks.invalidate()
+                self.accept()
+                return
             if unknown:
                 QTimer.singleShot(0, self, lambda: self.recover_unknown(unknown))
                 return
@@ -780,6 +927,12 @@ class Orders(QDialog):
                 self.reject()
 
         def state(result):
+            if action in ('submit','recover') and any(r.get('original_bound') for r in result):
+                bound=sum(bool(r.get('original_bound')) for r in result)
+                details=sum(bool(r.get('original_bound')) and (r.get('payment') or {}).get('state')=='READY' for r in result)
+                return ('COMPLETE' if bound==len(keys)==details else 'PARTIAL'), (
+                    f'已回绑 {bound}/{len(keys)} 张 · 已读回原单明细 {details} 张 · '
+                    f'{bound-details} 张明细待核，可独立导入财务付款单 · {len(keys)-bound} 张核对原单')
             good = sum(bool(r.get('ok')) for r in result)
             remaining = len(keys) - good
             followup = sum(bool(r.get('payment')) and r['payment'].get('state') == 'READY' for r in result)
@@ -788,6 +941,7 @@ class Orders(QDialog):
 
         item = center.submit(partial(run_order_actions, queued=True), (self.path, keys, owner, action, approved),
                              title, scope=f'{len(keys)} 张仓单 · '+ '、'.join(dict.fromkeys(r['warehouse'] for r in rows)),
+                             jst_online=keys,
                              route=lambda:open_background_orders(self.host, self.host, keys), success=ready,
                              failed=failed, finished=finished, outcome=state)
         if item is None:
@@ -808,29 +962,53 @@ class Orders(QDialog):
             super().closeEvent(event)
 
 
-def open_background_orders(parent, host, focus=(), failures=(), *, guided=False, on_redo=None, confirmation=False):
+def open_background_orders(parent, host, focus=(), failures=(), *, guided=False, on_redo=None, confirmation=False,
+                           warehouse_scope=None):
     center = getattr(host, 'production_tasks', None)
-    if center is None:
-        targets = open_orders(parent, host, focus, failures, guided=guided)
-        if on_redo:
+    def handoff(targets):
+        if not targets or getattr(host,'closing',False):
+            return
+        desk = getattr(host,'fulfillment',None)
+        if desk and all(h.get('kind','normal_model')=='normal_model' for h in targets):
+            page=desk.get_page('jst')
+            if page.worker or page.reviewing:
+                QMessageBox.information(host,'重做已登记','当前库存分配仍在作业。原仓单已登记重做，待当前作业结束后，在库存分配按原仓单号继续。')
+                return
+            host.tracking_tabs.setCurrentIndex(0)
+            if desk.current is not page:
+                desk.switch('jst',independent=True)
+            host.show_section(3)
+            page.focus_redo(targets)
+        elif on_redo:
             on_redo(targets)
+    if center is None:
+        targets = open_orders(parent, host, focus, failures, guided=guided, warehouse_scope=warehouse_scope)
+        handoff(targets)
         return
 
     def build():
-        dialog = Orders(host, host, focus, failures, guided=guided)
+        dialog = Orders(host, host, focus, failures, guided=guided, warehouse_scope=warehouse_scope)
         dialog.parallel = True
+        dialog.parallel_workflow = True
+        dialog.protect_editor_while_waiting = True
         if confirmation:
             dialog.setWindowTitle('聚水潭订单提交核对')
-        if on_redo:
-            dialog.finished.connect(lambda _:
-                on_redo(dialog.batch_redo_targets or ([dialog.redo_target] if dialog.redo_target else [])))
+            dialog.guided = True
+        dialog.finished.connect(lambda _:
+            handoff(dialog.batch_redo_targets or ([dialog.redo_target] if dialog.redo_target else [])))
         return dialog
 
+    if warehouse_scope is not None:
+        key = ('jst-warehouse-tasks', frozenset(warehouse_scope))
+        existing = center.views.get(key)
+        if existing is not None and not existing.busy:
+            existing.reload()
+        return center.show_view(key, build)
     return center.show_view(('jst-orders', tuple(focus)), build)
 
 
-def open_orders(parent,host,focus=(),failures=(),*,guided=False):
-    dialog=Orders(parent,host,focus,failures,guided=guided)
+def open_orders(parent,host,focus=(),failures=(),*,guided=False,warehouse_scope=None):
+    dialog=Orders(parent,host,focus,failures,guided=guided,warehouse_scope=warehouse_scope)
     try:
         dialog.exec()
         return dialog.batch_redo_targets or ([dialog.redo_target] if dialog.redo_target else [])

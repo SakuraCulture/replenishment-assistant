@@ -97,6 +97,31 @@ def import_targets(path,documents,progress=lambda _:None,cancel=None):
     return service.current_targets(path,progress,cancel,numbers=numbers)
 
 
+def refresh_selected_demand(path,documents,progress=lambda _:None,cancel=None):
+    """Explicit re-preview, retaining store, signing, visibility, file and selection.
+    Change only the return/operations stamp of each selected target, never its identity.
+    """
+    from contextlib import closing
+    from order_keys import current_demand_basis
+    from purchases import validate_head
+    result=[]
+    with closing(wr.read_connection(path)) as db:
+        db.execute('BEGIN')
+        for doc in documents:
+            checkpoint(cancel)
+            h=doc.get('target')
+            if doc.get('selected',True):
+                if doc['scan']['stage'] not in ('return','operations'):
+                    raise ValueError('仅可重新核对回传或运营签发。请返回原环节选单。')
+                if h:
+                    validate_head(db,h)
+                    if h['revision']!=h.get('current_revision',h['revision']):
+                        raise wr.Conflict(h['number']+' 的签发版本已变化，请返回原环节重新选单。')
+                    doc={**doc,'target':{**h,'demand_basis':current_demand_basis(db,h)}}
+            result.append(doc)
+    return result
+
+
 def prepare(path, documents, scope=None, progress=lambda _:None, cancel=None):
     selected=[copy.deepcopy(d) for d in documents if d.get('selected',True)]
     if not selected:raise ValueError('尚未选择要保存的完整单据')

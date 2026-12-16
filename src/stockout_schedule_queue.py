@@ -165,13 +165,26 @@ class Queue:
     def recover(self):
         if not self.path.is_file():return
         with self.connect(True) as db:
-            db.execute("UPDATE runs SET state='QUEUED',epoch=epoch+1 WHERE state='CLAIMED'")
+            db.execute("""UPDATE runs SET state=CASE WHEN json_extract(payload,'$.operator_pause')=1
+                       THEN 'PAUSED' ELSE 'QUEUED' END,epoch=epoch+1 WHERE state='CLAIMED'""")
+
+    def pause_claim(self,rid,epoch):
+        """Keep the stop decision even if the process exits before the worker settles."""
+        with self.connect(True) as db:
+            row=db.execute("SELECT payload FROM runs WHERE id=? AND epoch=? AND state='CLAIMED'",(rid,epoch)).fetchone()
+            if not row:raise ValueError('该次采集状态已更新，请刷新查看原任务')
+            value=json.loads(row[0])
+            value.update(operator_pause=True,message='经办人已请求暂停，保留原任务')
+            db.execute('UPDATE runs SET payload=? WHERE id=?',(encoded(value),rid))
 
     def finish(self,rid,epoch,state,message='',*,next_check=None):
         with self.connect(True) as db:
             row=db.execute("SELECT payload FROM runs WHERE id=? AND epoch=? AND state='CLAIMED'",(rid,epoch)).fetchone()
             if row:
                 value=json.loads(row[0]);value.update(message=str(message),finished_at=datetime.now(TZ).isoformat())
+                if value.pop('operator_pause',False) and state not in ('COMPLETE','ENDED'):
+                    state='PAUSED';next_check=None
+                    value['message']='经办人已暂停，保留原任务。'+str(message)
                 if next_check:value['next_check']=next_check
                 else:value.pop('next_check',None)
                 db.execute('UPDATE runs SET state=?,payload=? WHERE id=?',(state,encoded(value),rid))
@@ -179,10 +192,13 @@ class Queue:
     def request(self,rid,pause,*,prepared=None):
         with self.connect(True) as db:
             row=db.execute('SELECT state,payload FROM runs WHERE id=?',(rid,)).fetchone()
-            allowed=('QUEUED',) if pause else ('PAUSED','REVIEW','PARTIAL')
+            allowed=('QUEUED','REVIEW','PARTIAL') if pause else ('PAUSED','REVIEW','PARTIAL')
             if not row or row[0] not in allowed:
                 raise ValueError('原缺货登记已变化，请刷新运行记录')
             state,payload=row;value=json.loads(payload)
+            if pause and state!='QUEUED' and (not value.get('dispatch',{}).get('retry') or value.get('dispatch_retry')):
+                raise ValueError('该项不在自动补跑队列，请刷新查看原任务')
+            value.pop('operator_pause',None)
             if prepared is not None:
                 if not value['request'].get('input_error') or prepared['day']!=value['day']:
                     raise ValueError('只能为原日期补齐尚未固定的分析资料')

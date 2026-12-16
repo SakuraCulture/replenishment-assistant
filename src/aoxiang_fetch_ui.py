@@ -136,6 +136,9 @@ class FetchDialog(ComponentDialog):
         self.stores.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.stores.setColumnWidth(0, 55)
         self.stores.setColumnWidth(2, 210)
+        from joined_filter_ui import table_subset
+        self.joined = table_subset('ax.fetch',self,layout,self.stores,self.filter_stores,
+                                    scope='已核验门店 · 采集按全部勾选')
         layout.addWidget(self.stores, 1)
         options = QHBoxLayout()
         self.policy = QComboBox()
@@ -245,8 +248,9 @@ class FetchDialog(ComponentDialog):
 
     def filter_stores(self):
         text = self.search.text().strip().casefold()
-        for row in range(self.stores.rowCount()):
-            self.stores.setRowHidden(row, text not in ' '.join(self.stores.item(row, c).text() for c in [1, 2]).casefold())
+        self.joined.restrict([row for row in range(self.stores.rowCount())
+            if text in ' '.join(self.stores.item(row, c).text() for c in [1, 2]).casefold()])
+        self.update_buttons()
 
     def select_visible(self):
         for row, check in enumerate(self.checks):
@@ -655,7 +659,8 @@ class FetchDialog(ComponentDialog):
         state = self.current['state'] if self.current else None
         active = state in ACTIVE
         count = len(self.selected_codes())
-        self.count.setText(f'已选 {count} 家')
+        outside=sum(c.isChecked() and self.stores.isRowHidden(i) for i,c in enumerate(self.checks))
+        self.count.setText(f'已选 {count} 家'+(f' · 筛选外 {outside}' if outside else ''))
         for widget in [self.stores, self.policy, self.all_btn, self.none_btn]:
             widget.setEnabled(available)
         self.start_btn.setEnabled(available and bool(count) and bool((self.configuration or {}).get('enabled')))

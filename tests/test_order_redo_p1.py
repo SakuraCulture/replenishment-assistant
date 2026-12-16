@@ -624,7 +624,7 @@ class OrderRedoTests(unittest.TestCase):
                     self.assertEqual(case.ax.uploads,[pid])
                     if void:
                         p = package['intent']
-                        receipt = {'state':'VOIDED','terminalKind':'VOIDED','terminal':True,'finalSync':'NOT_DUE',
+                        receipt = {'id':pid,'receiptTrailVersion':1,'state':'VOIDED','terminalKind':'VOIDED','terminal':True,'finalSync':'NOT_DUE',
                                    'scope':{'orderId':binding['orderId'],'store':head['store'],
                                             'supplier':p['supplierCode'],'identity':p['identity']},
                                    'basis':p['basis'],'summary':{'status':'已作废','issueCount':0}}

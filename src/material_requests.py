@@ -2,7 +2,6 @@
 import hashlib
 import io
 import uuid
-from contextlib import closing
 from pathlib import Path
 
 import openpyxl
@@ -164,9 +163,9 @@ def scan(path, cancel=None):
         book.close()
 
 
-def import_scanned(path, scanned, cancel=None):
+def import_scanned(path, scanned, cancel=None, *, progress=None):
     """The review reports structural issues before any accepted group is saved."""
-    from order_lifecycle import begin
+    from workbench_writer import transaction
 
     if scanned['issues']:
         raise ValueError('\n'.join(scanned['issues']))
@@ -175,8 +174,9 @@ def import_scanned(path, scanned, cancel=None):
     source = scanned['source']
     if hashlib.sha256(scanned['raw']).hexdigest() != source['sha']:
         raise ValueError('物料申请原件与预读摘要不同')
-    with closing(wr.Repository.open_existing(path).writer(timeout=.1)) as db, db:
-        begin(db, cancel)
+    # A short-lived reader may block COMMIT even after BEGIN IMMEDIATE succeeded.
+    # Keep the original transaction open, never replay the inserts on a busy commit.
+    with transaction(path, cancel, operation='material.import', progress=progress) as db:
         db.execute('''CREATE TABLE IF NOT EXISTS source_files(
             sha TEXT PRIMARY KEY,name TEXT NOT NULL,saved TEXT NOT NULL,content BLOB NOT NULL)''')
         db.execute('INSERT OR IGNORE INTO source_files VALUES(?,?,?,?)',
@@ -185,6 +185,7 @@ def import_scanned(path, scanned, cancel=None):
         for group in scanned['groups']:
             checkpoint(cancel)
             results.append(save(db, **group, source=source))
+        checkpoint(cancel)
         return results
 
 

@@ -22,6 +22,39 @@ def _purchase_id(item):
     return reserved or item.get('purchase_id') or (item.get('package') or {}).get('id')
 
 
+def _scope(item):
+    basis = item.get('head') or item.get('basis') or {}
+    return basis.get('oid'), basis.get('warehouse')
+
+
+def rebuild_references(db, batch_id, selected):
+    """Index related jobs once per selection, including scheduled original POs."""
+    ids = {_scope(i): set() for i in selected}
+    running, related = set(), []
+    for item in selected:
+        if pid := _purchase_id(item):
+            ids[_scope(item)].add(pid)
+    for row in db.execute('SELECT payload FROM ax_schedules'):
+        schedule = json.loads(row[0])
+        if (key := _scope(schedule)) in ids:
+            ids[key].add(schedule['id'])
+    for row in db.execute("SELECT payload FROM ax_workflows WHERE id<>?", (batch_id,)):
+        job = json.loads(row[0])
+        if job['kind'] not in ('prepare', 'upload'):
+            continue
+        matching = [i for i in job['items'] if _scope(i) in ids and not i.get('rebuild_to')]
+        if not matching:
+            continue
+        related.append((job, matching))
+        for item in matching:
+            key = _scope(item)
+            if job['state'] == 'RUNNING':
+                running.add(key)
+            if pid := _purchase_id(item):
+                ids[key].add(pid)
+    return ids, running, related
+
+
 class Workflows:
     def __init__(self, folder, *, clock=time.time, business_path=None):
         self.folder = Path(folder)
@@ -96,6 +129,19 @@ class Workflows:
             FROM ax_workflows, json_each(payload,'$.items') AS item
             WHERE json_extract(payload,'$.prepared_id')=?""", (prepared_id,))}
 
+    def original_upload(self, prepared_id, key):
+        """Resolve a single historical authorization, including batches outside the UI page."""
+        if not prepared_id or not key:
+            raise ValueError('缺少原预览或仓单号，请按原单核对。')
+        with self.db() as db:
+            rows = db.execute("""SELECT DISTINCT w.id FROM ax_workflows w, json_each(w.payload,'$.items') AS i
+                WHERE json_extract(w.payload,'$.kind')='upload'
+                  AND json_extract(w.payload,'$.prepared_id')=?
+                  AND json_extract(i.value,'$.key')=? LIMIT 2""", (prepared_id,key)).fetchall()
+        if len(rows)!=1:
+            raise ValueError('没有唯一对应的上传批次，请按仓单号核实原记录。未另建采购。')
+        return rows[0][0]
+
     def next_queued(self, *, timeout=10):
         with self.db(timeout=timeout) as db:
             for row in db.execute("SELECT payload FROM ax_workflows WHERE state IN ('QUEUED','YIELDED') ORDER BY rowid"):
@@ -108,10 +154,32 @@ class Workflows:
             if 'item_id' not in item:
                 basis=item.get('head') or item.get('basis') or {}
                 item['item_id']=uuid.uuid5(uuid.NAMESPACE_URL,job['id']+'|'+item['key']+'|'+str(basis.get('oid'))).hex
+            if (job['kind']=='upload' and item_id == item['item_id'] and item['state']=='BOUND'
+                    and job.get('follow_receipts') and not item.get('receipt_watch')):
+                self._watch_bound(db, item)
         job = {**job, 'sequence': job.get('sequence', 0) + 1, 'updated_at': self.clock()}
         db.execute('INSERT INTO ax_workflows VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,payload=excluded.payload', (job['id'], job['state'], encoded(job)))
         db.execute('INSERT INTO ax_workflow_events VALUES(?,?,?)', (job['id'], job['sequence'], encoded({'at': job['updated_at'], 'event': event, 'state': job['state'], 'message': job.get('message'),'item_id':item_id})))
         return job
+
+    def _watch_bound(self, db, item):
+        """Register the exact verified PO in the same transaction as its binding."""
+        basis = item.get('receipt_basis')
+        binding = (item.get('result') or {}).get('binding') or {}
+        po = binding.get('orderId')
+        purchase = (item.get('package') or {}).get('id')
+        if not basis or not po or not purchase or binding.get('status') == '已作废' or item.get('error'):
+            return
+        now = self.clock()
+        schedule = dict(id=purchase, basis=basis, order_id=po, enabled=True, automation_paused=False,
+                        terminal=False, final_pending=False, failures=0, active_job=None, created_at=now,
+                        updated_at=now, interval_seconds=3600, next_at=now,
+                        display_name=item['head'].get('name'), source='daily-bound')
+        # A later verification must never override a pause, retirement or
+        # terminal acknowledgement, nor transfer an existing watch to a new PO.
+        created = db.execute('INSERT OR IGNORE INTO ax_schedules VALUES(?,?)',
+                             (purchase,encoded(schedule))).rowcount
+        item['receipt_watch'] = 'created' if created else 'retained'
 
     def _new(self, db, kind, items, **kw):
         if not items or len(items) > MAX_ORDERS:
@@ -149,9 +217,13 @@ class Workflows:
                 require_orders(self.business_path,items)
                 if payments is not None and existing_tasks(self.business_path, self.folder, heads, db=db):
                     raise ValueError('所选仓单已有原采购任务，请刷新并继续原批次。')
-            return self._new(db, 'prepare', items)
+            daily = False
+            if self.business_path and payments:
+                from platform_order_scope import groups
+                daily = set(groups(self.business_path, heads)) == {'normal_model'}
+            return self._new(db, 'prepare', items, daily_preview=daily)
 
-    def upload(self, prepared_id, positions, expected_sequence, *, max_inflight=None):
+    def upload(self, prepared_id, positions, expected_sequence, *, max_inflight=None, follow_receipts=False):
         # Keep the old keyword callable by existing integrations, but a positive
         # legacy value no longer limits how many accepted jobs may wait online.
         if max_inflight is not None and (type(max_inflight) is not int or max_inflight<1):
@@ -186,8 +258,14 @@ class Workflows:
                     if item.get('expected_payment'):
                         preflight_payment(self.business_path, item['head'], expected=item['expected_payment'],
                                           require_quantity=True)
+            if follow_receipts:
+                if not original.get('daily_preview') or not self.business_path:
+                    raise ValueError('只可对本次已核对的日常采购启用自动同步')
+                from daily_purchase_continuity import monitor_basis
+                for item in items:
+                    item['receipt_basis'] = monitor_basis(item)
             return self._new(db, 'upload', items, prepared_id=prepared_id, confirmed_sequence=expected_sequence,
-                             upload_policy='submit_all_then_observe',max_inflight=None)
+                             upload_policy='submit_all_then_observe',max_inflight=None, follow_receipts=bool(follow_receipts))
 
     def rebuild_selected(self,id,keys,expected_sequence,heads,*,unsubmitted=False):
         """Durable explicit replacement plan; never silently repeats an upload."""
@@ -200,7 +278,9 @@ class Workflows:
             selected=[i for i in old['items'] if i['key'] in keys]
             if not keys or len(set(keys))!=len(keys) or len(selected)!=len(keys):raise ValueError('所选任务范围已变化')
             if unsubmitted and (old['kind'] != 'prepare' or set(keys) & self._authorized_keys(db,id)
-                                or any(i['state'] != 'PREPARED' or i.get('submission_started') for i in selected)):
+                                or old['state'] in ('CANCELLED','PAUSED')
+                                or any(i['state'] not in ('PREPARED','FAILED','REVIEW','PENDING')
+                                       or i.get('submission_started') or i.get('ended_locally') for i in selected)):
                 raise ValueError('原预览已有授权或状态已变化，请核对原任务。')
             successors={i.get('rebuild_to') for i in selected}
             if len(successors)==1 and None not in successors:
@@ -208,7 +288,7 @@ class Workflows:
                 return self._get(db,next(iter(successors)))
             if any(successors):raise ValueError('部分所选任务已有后继预览，请分别打开后继批次；未改变任何任务')
             if old['sequence']!=expected_sequence:raise ValueError('原任务状态已变化，请刷新后确认')
-            fresh={(h['oid'],h['warehouse']):h for h in heads};items=[];prior_ids=set()
+            fresh={(h['oid'],h['warehouse']):h for h in heads};items=[]
             for item in selected:
                 basis=item.get('head') or item.get('basis') or {}
                 h=fresh.get((basis.get('oid'),basis.get('warehouse')))
@@ -217,9 +297,10 @@ class Workflows:
                 if not purchase_id and (item.get('submission_started') or item['state'] in ('ACCEPTED','BOUND')
                                         or (item.get('error') or {}).get('code')=='SUBMISSION_UNKNOWN'):
                     raise ValueError(MESSAGE)
-                if purchase_id:prior_ids.add(purchase_id)
                 items.append({'key':h['number'],'head':{k:copy.deepcopy(h[k]) for k in HEAD_FIELDS},
                               'rebuild':{'operation_id':uuid.uuid4().hex,'purchase_id':purchase_id,'batch_id':id,'item_id':item['item_id']}})
+                if unsubmitted:
+                    items[-1]['rebuild']['unsubmitted_only']=True
                 if h.get('preview_payment'):
                     items[-1]['expected_payment'] = copy.deepcopy(h['preview_payment'])
                     if h.get('execution_epoch'):
@@ -227,29 +308,24 @@ class Workflows:
             if self.business_path:
                 from aoxiang_order_guard import require_orders
                 require_orders(self.business_path,items)
-            others=[json.loads(r[0]) for r in db.execute('SELECT payload FROM ax_workflows').fetchall()]
             scopes={(i['head']['oid'],i['head']['warehouse']) for i in items};related=[]
-            for row in db.execute('SELECT payload FROM ax_schedules'):
-                s=json.loads(row[0]);b=s.get('basis') or {}
-                if (b.get('oid'),b.get('warehouse')) in scopes:prior_ids.add(s['id'])
-            for job in others:
-                if job['id']!=id and job['kind'] in ('prepare','upload'):
-                    matching=[i for i in job['items'] if ((i.get('head') or i.get('basis') or {}).get('oid'),(i.get('head') or i.get('basis') or {}).get('warehouse')) in scopes and not i.get('rebuild_to')]
-                    if matching and job['state']=='RUNNING':raise ValueError('所选仓单仍有原动作运行，请等待安全退出')
-                    if matching:
-                        for i in matching:
-                            pid=_purchase_id(i)
-                            if pid:prior_ids.add(pid)
-                            i.update(state='SKIPPED',rebuild_pending=True)
-                        job['execution_token']=uuid.uuid4().hex
-                        if not any(i['state'] in ('PENDING','ACCEPTED') for i in job['items']):job=reconcile({**job,'state':'COMPLETED'})
-                        self._save(db,job,'REBUILD_ENDED_RELATED_ITEMS');related.append(job['id'])
-            require_rebuildable(self.folder,self.business_path,prior_ids,scopes)
+            refs, running, jobs = rebuild_references(db, id, selected)
+            if running:
+                raise ValueError('所选仓单仍有原动作运行，请等待安全退出')
+            prior_ids = set().union(*refs.values())
+            require_rebuildable(self.folder,self.business_path,prior_ids,scopes,current_heads=fresh,references=refs)
+            for job, matching in jobs:
+                for i in matching:
+                    i.update(state='SKIPPED',rebuild_pending=True)
+                job['execution_token']=uuid.uuid4().hex
+                if not any(i['state'] in ('PENDING','ACCEPTED') for i in job['items']):job=reconcile({**job,'state':'COMPLETED'})
+                self._save(db,job,'REBUILD_ENDED_RELATED_ITEMS');related.append(job['id'])
             for item in selected:item.update(state='SKIPPED',rebuild_pending=True)
             old['execution_token']=uuid.uuid4().hex
             if not any(i['state'] in ('PENDING','RUNNING','ACCEPTED') for i in old['items']):old=reconcile({**old,'state':'COMPLETED'})
             self._save(db,old,'REBUILD_REQUESTED')
-            new=self._new(db,'prepare',items,rebuild_from=id)
+            new=self._new(db,'prepare',items,rebuild_from=id,
+                          daily_preview=bool(old.get('daily_preview') and unsubmitted))
             old=self._get(db,id)
             for item in old['items']:
                 if item['key'] in keys:item['rebuild_to']=new['id']
@@ -324,7 +400,33 @@ class Workflows:
             if position is not None and item_id is None:
                 job['items'][position].update(copy.deepcopy(changes or {}))
             job.update(copy.deepcopy(job_changes))
-            return self._save(db, job, 'UPDATED',item_id=item_id)
+            saved=self._save(db, job, 'UPDATED',item_id=item_id)
+        # The transaction context has committed. Never show an optimistic PO
+        # binding or a formal receipt while its transaction might roll back.
+        from work_progress import committed_job
+        committed_job(saved)
+        return saved
+
+    def defer_local_preview(self, id, token, *, reason='资料库忙'):
+        """Resume only unreserved daily work. A prior upload is never replayed."""
+        with self.db(True) as db:
+            job = self._get(db,id)
+            if (not token or token != job.get('execution_token') or job['kind'] != 'prepare'
+                    or job['state'] != 'RUNNING' or not job.get('daily_preview')):
+                return None
+            attempts = job.get('local_waits',0)
+            if attempts >= 2:
+                return None
+            for item in job['items']:
+                if item['state'] in DONE_ITEM:
+                    continue
+                if (item['state'] not in ('PENDING','RUNNING') or item.get('package')
+                        or item.get('purchase_id') or item.get('submission_started')):
+                    return None
+                item.update(state='PENDING',error=None)
+            job.update(state='QUEUED',local_waits=attempts+1,next_poll_at=self.clock()+1+attempts,
+                       message=f'实际付款已保存，{reason}，原批采购预览将在 {1+attempts} 秒后自动继续')
+            return self._save(db,job,'WAIT_LOCAL_PREVIEW')
 
     def resume(self, id):
         with self.db(True) as db:
@@ -474,10 +576,24 @@ class Workflows:
             return self._save(db,job,'ENDED_SELECTED_LOCAL_PREPARATION')
 
     def recover(self, *, timeout=10):
+        # An empty recovery still needs an exclusive lock at COMMIT in SQLite's
+        # rollback-journal mode. Don't race a read of the just-saved preview.
+        # Only the scheduler owner runs recovery. Recheck all candidates under
+        # the writer lock before changing a task, as for enqueue_due().
+        if self.path.is_file() and self.path.stat().st_size:
+            with self.db(timeout=timeout) as db:
+                if not db.execute("SELECT 1 FROM ax_workflows WHERE state='RUNNING' LIMIT 1").fetchone():
+                    return
         with self.db(True,timeout=timeout) as db:
             for row in db.execute("SELECT payload FROM ax_workflows WHERE state='RUNNING'").fetchall():
                 job = json.loads(row[0])
                 job.update(state='YIELDED' if job.get('automatic') else 'PAUSED', message='上次中断；保留确切采购及下载任务，继续前读取原状态')
+                if (job.get('daily_preview') and job['kind']=='prepare' and not job.get('stop_requested')
+                        and all(i.get('expected_payment') and not i.get('submission_started') for i in job['items'])):
+                    for i in job['items']:
+                        if i['state']=='RUNNING':
+                            i['state']='PENDING'
+                    job.update(state='QUEUED',message='实际付款已保存，重启后核验原付款版本并继续未完成预览')
                 if job.get('verification_queue'):
                     job.update(state='QUEUED', verification_only=True, next_poll_at=0)
                 self._save(db, job, 'RECOVERED_WITHOUT_REPLAY')
@@ -501,7 +617,7 @@ class Workflows:
             job['message'] = f'已排入原单核对 {len(queue)} 单'
             return self._save(db, job, 'ORIGINAL_VERIFICATION_QUEUED')
 
-    def settle_verification(self, id, item_id, execution_token, changes):
+    def settle_verification(self, id, item_id, execution_token, changes, *, retry=None):
         with self.db(True) as db:
             job = self._get(db, id)
             if job.get('execution_token') != execution_token:
@@ -510,9 +626,32 @@ class Workflows:
             for item in job['items']:
                 if item['item_id'] == item_id:
                     item.update(changes)
+                    if retry:
+                        item['verification_retry'] = retry
+                    else:
+                        item.pop('verification_retry', None)
                     break
-            job['verification_queue'] = [k for k in job.get('verification_queue', []) if k != item_id]
+            else:
+                retry = None
+            if not retry:
+                job['verification_queue'] = [k for k in job.get('verification_queue', []) if k != item_id]
             return self._save(db, job, 'ORIGINAL_VERIFICATION_RESULT', item_id=item_id)
+
+    def record_purchase_wait(self, id, item_id, execution_token, error, retry):
+        """Save local retry metadata even while the source database is busy."""
+        from deletion_barrier import SourceDeleted
+        with self.db(True) as db:
+            job = self._get(db, id)
+            if job['kind'] != 'upload' or job.get('execution_token') != execution_token:
+                raise SourceDeleted('原采购执行已变化')
+            item = next((i for i in job['items'] if i['item_id'] == item_id), None)
+            if item is None or item['state'] not in ('PENDING', 'ACCEPTED'):
+                raise SourceDeleted('原采购任务已变化；不添加自动核对')
+            item.update(error=error, purchase_retry=retry)
+            if retry is None:
+                item['state'] = 'REVIEW'
+            event = 'PURCHASE_RETRY_SCHEDULED' if retry else 'PURCHASE_REVIEW_REQUIRED'
+            return self._save(db, job, event, item_id=item_id)
 
     def finish_upload(self, id, execution_token, state, *, next_poll_at=0, message=None, verification=False):
         from aoxiang_workflow_state import reconcile, summary
@@ -524,8 +663,11 @@ class Workflows:
             if job.get('verification_queue'):
                 if not verification and state == 'QUEUED':
                     job['verification_resume_at'] = next_poll_at
-                job.update(state='QUEUED', verification_only=True, next_poll_at=0,
-                           message=f'已排入原单核对 {len(job["verification_queue"])} 单')
+                queued = set(job['verification_queue'])
+                due = min(((i.get('verification_retry') or {}).get('at', 0)
+                           for i in job['items'] if i['item_id'] in queued), default=0)
+                job.update(state='QUEUED', verification_only=True, next_poll_at=due,
+                           message=f'原单核对 {len(queued)} 单' + (' · 等待自动重试' if due > self.clock() else ' · 已排队'))
             elif verification:
                 job.pop('verification_only', None)
                 resume_at = job.pop('verification_resume_at', None)

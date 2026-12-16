@@ -9,6 +9,10 @@ from runtime_support import checkpoint
 import work_repository as wr
 
 
+class _SnapshotChanged(wr.Conflict):
+    """The tracking reader saw different committed versions in one projection."""
+
+
 class Query:
     def __init__(self, path, cache):
         self.path, self.cache = Path(path), cache
@@ -51,6 +55,72 @@ class Query:
     def read(self, request, cancel, progress):
         started = time.perf_counter()
         before = self.counters.process().get('read_bytes')
+        # A large signature can finish while the next allocation job updates
+        # the same database. Discard the mixed projection and only re-read.
+        # Keep the exact page, revisions and checks. Never replay a business action.
+        delays = (0, .06, .18, .40)
+        changed = False
+        settled = 0
+        for attempt, delay in enumerate(delays):
+            checkpoint(cancel)
+            if (changed and attempt == len(delays)-1 and request.get('_fulfillment')
+                    and not request.get('_fulfillment_selection')):
+                # A payment COMMIT can be followed by dozens of preview writes.
+                # Save the last full read for a quiet interval. This runs in the
+                # existing cancellable reader, never a timer on the business page.
+                progress({'tracking_settling': True, 'done': 0, 'total': 0})
+                settled = self._wait_for_quiet(cancel)
+            elif delay:
+                time.sleep(delay)
+                checkpoint(cancel)
+            try:
+                result = self._read_once(request, cancel, progress)
+            except (_SnapshotChanged, sqlite3.OperationalError) as exc:
+                if (isinstance(exc, sqlite3.OperationalError) and
+                        (getattr(exc, 'sqlite_errorcode', 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+                    raise
+                self.result = self.projection = None
+                changed = isinstance(exc, _SnapshotChanged)
+                if attempt == len(delays)-1:
+                    raise
+            else:
+                break
+        read = self.counters.process().get('read_bytes')
+        result['tracking_metrics'].update(
+            snapshot_retries=attempt, quiet_probes=settled, seconds=round(time.perf_counter()-started, 6),
+            logical_read_bytes=None if before is None or read is None else read-before,
+            page=result['page']+1, visible=len(result['records']), total=result['count'])
+        return result
+
+    def _wait_for_quiet(self, cancel):
+        # Two unchanged samples only choose *when* to read. _read_once still
+        # checks all three source versions on either side of the projection.
+        # Sixty preview commits can outlast the normal six-second window.
+        # Only evidence of ongoing local commits extends it. Reduce the probe
+        # rate then; keep cancellation responsive and the full-read cap at four.
+        started = time.monotonic()
+        previous = self._version()
+        same = 0
+        moving = False
+        for probe in range(1, 91):
+            for _ in range(1 if probe <= 30 else 2):
+                checkpoint(cancel)
+                time.sleep(.2)
+                checkpoint(cancel)
+            current = self._version()
+            if previous is not None and current is not None and current != previous:
+                moving = True
+            same = same+1 if current is not None and current == previous else 0
+            previous = current
+            elapsed = time.monotonic()-started
+            if same >= 2 or elapsed >= 30:
+                break
+            if (probe >= 30 or elapsed >= 6) and (not moving or current is None):
+                break
+        checkpoint(cancel)
+        return probe
+
+    def _read_once(self, request, cancel, progress):
         metrics = {'snapshot_decodes': 0, 'header_orders': 0, 'reused': False}
         select_all = request.get('_fulfillment_selection', False)
         key = {k: v for k, v in request.items()
@@ -82,27 +152,32 @@ class Query:
             after = self._version()
             if version is not None and after is not None:
                 if version != after:
-                    raise wr.Conflict('仓单作业状态在查询期间变化，请刷新')
+                    raise _SnapshotChanged('仓单作业状态持续变化，原办理范围已保留，请稍后点「查询」。')
                 self.result = (key, version, matched)
                 if projection is not None:
                     self.projection = (scope, version, projection)
         checkpoint(cancel)
         chosen = request.get('_fulfillment_chosen')
-        if chosen and not metrics['reused'] and result.get('purchase_scope') is None:
-            from contextlib import closing
+        if chosen:
             from order_keys import warehouse_revision
-            from warehouse_execution import validate
+            keys = {warehouse_revision(h) for h in chosen}
+            # Match against the full projection, including selections beyond
+            # the currently rendered page. Never select an additional order.
+            source = self.result[2] if metrics['reused'] else matched
+            result = {**result, 'selected_rows': [
+                h for h in source['records'] if warehouse_revision(h) in keys]}
+        if chosen and not metrics['reused']:
+            from contextlib import closing
+            from order_keys import validate_demand_basis
+            from warehouse_execution import validate_visibility
             invalid = []
             with closing(wr.read_connection(self.path)) as db:
                 for head in chosen:
                     checkpoint(cancel)
                     try:
-                        validate(db, head)
+                        validate_visibility(db, head)
+                        validate_demand_basis(db, head)
                     except ValueError:
                         invalid.append(warehouse_revision(head))
             result = {**result, 'invalid_selection': invalid}
-        read = self.counters.process().get('read_bytes')
-        metrics.update(seconds=round(time.perf_counter()-started, 6),
-                       logical_read_bytes=None if before is None or read is None else read-before,
-                       page=result['page']+1, visible=len(result['records']), total=result['count'])
         return {**result, 'tracking_metrics': metrics}

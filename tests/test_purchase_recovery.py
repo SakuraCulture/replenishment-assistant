@@ -107,7 +107,13 @@ console.log(JSON.stringify(new MachinePurchaseCreate({ledger:{get:()=>r}}).statu
         after=self.runner(c).run(job['id']);item=after['items'][0]
         self.assertEqual(item['state'],'BOUND');self.assertEqual(counts(after)['voided'],1)
         self.assertEqual(counts(after)['success'],0);self.assertIn('已核实作废1单',summary(after))
-        self.assertIn('返回删除页',item_message(item,'upload'))
+        self.assertIn('本批收货同步',item_message(item,'upload'))
+        self.assertNotIn('删除页',item_message(item,'upload'))
+        item['platform_observation']={'status':'已作废','receipt_state':'VOIDED'}
+        self.assertIn('更新所选采购预览',item_message(item,'upload'))
+        item['platform_observation']['receipt_state']='VOIDED_REVIEW'
+        self.assertIn('暂不能重建',item_message(item,'upload'))
+        self.assertNotIn('更新所选采购预览',item_message(item,'upload'))
         self.assertEqual([a for a,_ in c.calls if a.startswith('purchase.')],['purchase.status'])
 
     def test_bound_message_does_not_claim_live_platform_state(self):
@@ -149,7 +155,7 @@ console.log(JSON.stringify(new MachinePurchaseCreate({ledger:{get:()=>r}}).statu
         after=self.runner(c,verification_wait=0).run(job['id'])
         self.assertEqual(c.checks['0'],1);self.assertEqual(c.uploads,0)
         self.assertEqual(counts(after)['waiting'],0);self.assertEqual(counts(after)['review'],1)
-        self.assertIn('待处理1单',summary(after));self.assertNotIn('失败',summary(after))
+        self.assertIn('需要人工处理1单',summary(after));self.assertNotIn('失败',summary(after))
         self.assertIn('自动核对窗口已结束',item_message(after['items'][0],'upload'))
         self.store.retry_items(job['id'],[0],after['sequence']);c.pending=0
         self.assertEqual(self.runner(c).run(job['id'])['state'],'COMPLETED');self.assertEqual(c.uploads,0)
@@ -162,14 +168,14 @@ console.log(JSON.stringify(new MachinePurchaseCreate({ledger:{get:()=>r}}).statu
 
     def test_d16_export_unknown_has_its_own_recovery_message(self):
         known = {'uploadAttempted':True, 'taskId':'IMPORT-ACCEPTED'}
-        details = {'runId':'saved-run', 'sourceId':'D16', 'taskId':None}
+        details = {'runId':'saved-run', 'sourceId':'D16', 'taskId':None, 'canRecoverMain':True}
         for code in ('SUBMISSION_UNKNOWN', 'PURCHASE_VERIFY_EXPORT_UNKNOWN'):
             text = explain({'code':code, 'details':details}, known)
             self.assertIn('原采购导入已受理', text)
             self.assertIn('重新导出核对主单', text)
             self.assertIn('采购单不会重复上传', text)
         for blocked in ({**details, 'taskId':'EXPORT-ACCEPTED'}, {**details, 'canRecoverMain':False},
-                        {**details, 'sourceId':'D17'}):
+                        {**details, 'sourceId':'D17'}, {'runId':'saved-run', 'sourceId':'D16', 'taskId':None}):
             text = explain({'code':'PURCHASE_VERIFY_EXPORT_UNKNOWN', 'details':blocked}, known)
             self.assertIn('受理情况待核', text)
             self.assertNotIn('重新导出', text)

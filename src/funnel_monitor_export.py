@@ -167,7 +167,7 @@ def write_dashboard(book, name, rows, report, group, progress, cancel):
     sheet.band('01｜统计范围')
     metric('补货订单数（店 × 仓 × 轮次）', [len({r['order'] for r in rs}) for rs in scope_rows], '包含本筛选范围内的订单；两仓为两张单。')
     metric('纳入漏斗订单数', [m['included_orders'] for m in metrics], '至少有一个纳入商品的订单。')
-    for key, label in [('included','纳入商品条目'),('excluded','已排除商品条目'),('pending','资料待核商品条目')]:
+    for key, label in [('included','纳入商品条目'),('excluded','已排除商品条目'),('pending','准入待核商品条目')]:
         metric(label, [m[key] for m in metrics], '条目按订单+商品计数；同一商品跨订单重复出现。排除与待核不计入五段。')
     sheet.band('02｜数量漏斗（按库存单位分别合计）')
     us = units(rows)

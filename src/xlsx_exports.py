@@ -8,6 +8,7 @@ from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Font,PatternFill,Alignment
 from openpyxl.utils import get_column_letter
 from result_semantics import *
+from supply_review import review_values
 from display_fields import COLUMNS,IMPORT_HEADERS,import_audit_rows,single_headers,single_values,batch_headers
 from runtime_support import checkpoint
 from warehouse_routing import demand_routing_note
@@ -85,7 +86,7 @@ def route_note(result):
     return demand_routing_note((result.get('version') or {}).get('routing_version'))
 
 
-def export_xlsx(result,path,rows=None,scope='本次全部结果',cancel=None,progress=lambda s:None,*,model_version=None):
+def export_xlsx(result,path,rows=None,scope='本次全部结果',cancel=None,progress=lambda s:None,*,model_version=None,review=None):
     """Application's native offline exporter. Text identifiers/formula-looking input stay text."""
     path=Path(path).resolve();raw_rows=result['rows'] if rows is None else rows;rows=working_rows(raw_rows)
     result=export_projection(result)
@@ -117,12 +118,16 @@ def export_xlsx(result,path,rows=None,scope='本次全部结果',cancel=None,pro
         if result.get('effective_settings'):info.append(['本店实际生效完整参数',json.dumps(result['effective_settings'],ensure_ascii=False)])
         if result.get('catalogs'):
             info.extend([['主从仓配置',json.dumps(result['supply_route'],ensure_ascii=False)],['仓资料快照',json.dumps(result['catalogs'],ensure_ascii=False)],['选仓口径',route_note(result)]])
+        info.extend([['缺货归因口径','补后净持有量＝可用库存（保留负数）＋全部在途＋拟签发数量。补后缺口量为库存目标量减补后净持有量，最低为 0。在途衔接风险单列。'],
+                     ['拟签发口径','拟签发数量、拟签发货值、缺货归因及本轮缺货提示按导出时审核界面。执行补货和执行金额按已保存结果。'
+                      if review is not None else '拟签发数量、拟签发货值和缺货归因按已保存结果。']])
         sheet('运行概览',['项目','内容'],info,{1:30,2:100})
         if result.get('import_audit'):sheet('导入记录',IMPORT_HEADERS,import_audit_rows(result),{4:70})
         headers=single_headers()
+        widths={1:55,2:26,14:85,16:45,27:50,headers.index('缺货归因')+1:52,headers.index('在途衔接风险')+1:74}
         progress('正在写入商品明细…')
         for name,subset in [('补货清单',[d for d in rows if orderable(d)]),('全部明细' if scope=='本次全部结果' else '筛选明细',rows),('预算未满足',[d for d in rows if d.get('_budget_gap',0)>0]),('已排除',[d for d in rows if exclusion_reason(d)]),('地采商品',[d for d in rows if d['_source']=='地采商品']),('待处理',[d for d in rows if issue_text(d)]),('一箱例外',[d for d in rows if d.get('_audit',{}).get('applied')])]:
-            sheet(name,headers,(single_values(d,result) for d in subset),{1:55,2:26,14:85,27:50},row_count=len(subset),formats={'泊松分位概率 p':'0.0%'})
+            sheet(name,headers,(single_values(d,result,review[d['E']] if review is not None else None) for d in subset),widths,row_count=len(subset),formats={'泊松分位概率 p':'0.0%'})
         if ml:
             scoped='warehouses' in ml
             header=['商品编码','清单商品名称','本店匹配状态']+(['供货仓'] if scoped else [])
@@ -187,7 +192,7 @@ def export_batch(results,statuses,path,per_store=False,progress=lambda s:None,ca
                 for store,r in ready.items():
                     for d in r['rows']:
                         checkpoint(cancel)
-                        if predicate(d):yield [store,r['store_name']]+[f(d) for h,f in COLUMNS]+[d['_meta'].get('export_file'),d['_meta'].get('export_sheet'),d['_meta']['export_row']]
+                        if predicate(d):yield [store,r['store_name']]+[f(d) for h,f in COLUMNS]+[d['_meta'].get('export_file'),d['_meta'].get('export_sheet'),d['_meta']['export_row']]+review_values(d)
             write_sheet(book,name,headers,rows(),cancel=cancel,progress=progress,row_count=sum(1 for r in ready.values() for d in r['rows'] if predicate(d)))
         scoped=any('warehouses' in (r.get('must_list') or {}) for r in ready.values())
         header=['门店编码','门店名称','商品编码','商品名称','匹配状态']+(['供货仓'] if scoped else [])

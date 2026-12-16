@@ -119,8 +119,17 @@ class LifecycleScopeTests(unittest.TestCase):
                 exports.export(self.f.path, report, target, level=kind)
                 book = openpyxl.load_workbook(target, read_only=True, data_only=True)
                 try:
+                    from supply_statistics import summary
+                    supply = book['仓库分配与履约']
+                    self.assertIn('待付款及以后', supply['A1'].value)
+                    exported = {row[0]:row[1] for row in supply.values if len(row)>1}
+                    expected = summary(report['rows'])['quantity']['demand']
+                    self.assertEqual(exported['全部有效运营需求'], '待核' if expected is None else expected)
                     if kind == 'analysis':
+                        self.assertGreater(len(book.sheetnames), 1)
                         for sheet in book:
+                            if sheet.title == supply.title:
+                                continue
                             self.assertIn('待付款及以后', sheet['A14'].value)
                             rows = list(sheet.iter_rows(min_row=17, values_only=True))
                             self.assertEqual(len(rows), 3)

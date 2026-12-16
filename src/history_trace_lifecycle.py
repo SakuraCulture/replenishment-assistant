@@ -90,6 +90,8 @@ class LifecycleProducts(QWidget):
         self.difference.currentIndexChanged.connect(self.filter)
         self.sort = dropdown((('','表头排序'),('amount','按差异货值'),('quantity','按差异数量')))
         self.sort.currentIndexChanged.connect(self.sort_by_change)
+        from joined_history import records
+        self.joined=records('process',self,layout,self.table,FIELDS,self.filter)
         layout.addWidget(self.table,1)
         self.caption = Brief()
         layout.addWidget(self.caption)
@@ -211,9 +213,9 @@ class LifecycleProducts(QWidget):
         terms = self.search.text().casefold().split()
         counts = dict.fromkeys(self.groups.items,0)
         matches = []
-        for idx, item in enumerate(self.model.rows):
-            if not all(term in self.model.search[idx] for term in terms):
-                continue
+        candidates = [i for i,txt in enumerate(self.model.search) if all(t in txt for t in terms)]
+        for idx in self.joined.indices(candidates):
+            item = self.model.rows[idx]
             values = [item.get('delta_'+key) for key in PAIRS] if group not in PAIRS else [item.get('delta_'+group)]
             numeric = [n for n in values if n is not None]
             current = {

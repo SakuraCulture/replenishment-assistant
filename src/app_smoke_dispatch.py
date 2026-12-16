@@ -3,6 +3,11 @@ from importlib import import_module
 
 
 WINDOW_SMOKES = {
+    '--joined-filters-smoke': 'joined_filters_smoke',
+    '--daily-continuity-smoke': 'daily_continuity_smoke',
+    '--daily-validation-smoke': 'daily_validation_smoke',
+    '--daily-flow-smoke': 'daily_flow_smoke',
+    '--dual-redo-smoke': 'dual_redo_smoke',
     '--policy-deletion-smoke': 'policy_deletion_smoke',
     '--store-profile-smoke': 'store_profile_smoke',
     '--configuration-workbench-smoke': 'configuration_workbench_smoke',
@@ -51,6 +56,7 @@ WINDOW_SMOKES = {
     '--payment-preview-smoke': 'payment_preview_smoke',
     '--receipt-continuation-smoke': 'receipt_continuation_smoke',
     '--purchase-pipeline-smoke': 'purchase_pipeline_smoke',
+    '--purchase-retry-smoke': 'purchase_retry_smoke',
     '--catalog-lifetime-smoke': 'catalog_lifetime_smoke',
     '--admission-overview-smoke': 'admission_overview_smoke',
     '--parameter-quick-smoke': 'parameter_quick_smoke',
@@ -95,6 +101,7 @@ WINDOW_SMOKES = {
     '--jst-results-smoke': 'jst_results_smoke',
     '--preissue-smoke': 'preissue_smoke',
     '--final-filters-smoke': 'final_filters_smoke',
+    '--draft-signing-smoke': 'draft_signing_smoke',
     '--layout-smoke': 'layout_smoke',
     '--home-console-smoke': 'home_console_smoke',
     '--fulfillment-smoke': 'fulfillment_smoke',

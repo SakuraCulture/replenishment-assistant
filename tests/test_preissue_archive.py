@@ -39,6 +39,24 @@ class ArchiveAdjustmentTests(unittest.TestCase):
         for fn in [lambda:delivery.prepare_batch(self.repo,payload,['S1']),lambda:self.repo.confirm(payload,['S1'],None,{'S1':None})]:
             with self.assertRaisesRegex(ValueError,'待核对'):fn()
         self.assertEqual(self.repo.headers(),[])
+    def test_saved_draft_with_only_blocked_goods_can_sign_other_goods(self):
+        r = result([row(), dict(row('bad',1,1,0), BV=None)])
+        payload = self.payload(r)
+        payload['preissue_drafts'] = {'S1':{'edits':{'bad':edit(24)}}}
+        batch = delivery.prepare_batch(self.repo,payload,['S1'])
+        self.assertEqual(batch['plans'][0]['blocked_products'],1)
+        saved = delivery.execute_batch(self.repo,batch,self.root/'signed.xlsx')
+        frozen = self.repo.get(wr.today(),'S1',saved['orders'][0]['revision'])['payload']['result']
+        self.assertEqual([sem.order_quantity(d) for d in frozen['rows']],[24,0])
+
+    def test_empty_draft_can_mean_restore_previously_applied_changes(self):
+        r = self.adjusted(result(),{'a':edit(48)})
+        payload = self.payload(r)
+        payload['preissue_drafts'] = {'S1':{'edits':{}}}
+        with self.assertRaisesRegex(ValueError,'待核对'):
+            delivery.prepare_batch(self.repo,payload,['S1'])
+        payload['preissue_drafts']['S1']['edits'] = p.requests(r)
+        self.assertFalse(p.draft_needs_review(r,payload['preissue_drafts']['S1']))
     def test_product_blocks_freeze_zero_without_holding_up_the_order(self):
         from openpyxl import load_workbook
 

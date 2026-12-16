@@ -302,7 +302,10 @@ def validate(db,head):
 def validate_visibility(db, h):
     """Validate the source signing identity and selected archive visibility."""
     validate(db, h)
-    if archive_states(db,oid=h['oid'],warehouse=h['warehouse']).get((h['oid'],h['warehouse']),{}).get('token',0)!=h.get('visibility_token',0):raise wr.Conflict('归档可见性已变化，请重新核对')
+    token = archive_states(db, oid=h['oid'], warehouse=h['warehouse']).get((h['oid'],h['warehouse']),{}).get('token',0)
+    if token != h.get('visibility_token', 0):
+        raise wr.Conflict('归档可见性已变化，请重新核对')
+    return token
 
 
 def active_snapshot_source(db, head):

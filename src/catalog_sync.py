@@ -136,13 +136,114 @@ class Adoptions:
         return ack
 
 
+class _ReceiptChanged(ValueError):
+    """A different or indeterminate scope must never be patched using an old item."""
+
+
+def _receipt_present(client,batch,item,ack):
+    """Only the live, unchanged collection can receive the original local receipt."""
+    rows=client.request('sync.status',batch_id=batch['id'],timeout=2)['batches']
+    found=[b for b in rows if b['id']==batch['id'] and b.get('purpose')==batch['purpose']]
+    if (len(found)!=1 or any(found[0].get(k)!=batch.get(k)
+                              for k in ('operation_id','fingerprint','allocationPreview'))):
+        raise _ReceiptChanged('库存采集范围已变化，请核对原批次。')
+    current=found[0]
+    items=[v for v in current['items'] if v['id']==item['id']]
+    if len(items)!=1:
+        raise _ReceiptChanged('原仓资料采集记录已变化，请核对。')
+    now=items[0]
+    if (now.get('retirement') or now.get('account')!=item['account']
+            or now.get('receipt')!=item['receipt']
+            or now.get('native')!=item.get('native')
+            or now.get('expected_catalog_digest')!=item.get('expected_catalog_digest')
+            or ack['warehouse']!=item['account']['warehouse'] or ack['source_sha256']!=item['receipt']['source_sha256']
+            or ack['purpose']!=batch['purpose']):
+        raise _ReceiptChanged('仓、账号、原任务或库存原件已变化，请核对采集记录。')
+    if current.get('state')=='STOPPED' or now.get('stopped'):
+        raise Cancelled('已停止，库存记录保留')
+    if now.get('adoption') is not None:
+        if now['adoption']!=ack:
+            raise _ReceiptChanged('仓资料已有不同的采用回执，请核对原采集。')
+        return True
+    if now.get('stage')!='READY_TO_ADOPT':
+        raise _ReceiptChanged('原任务采用状态不明，请核对原回执。')
+    return False
+
+
+def adopt_allocation_stock(adoptions,batch,item,progress,cancel,*,client):
+    """One local retry window for publication and its separate, idempotent receipt."""
+    from sqlite_write import CommitBusy, is_busy
+    from catalog_binding_guard import BindingBusy
+    from catalog_write_lock import FileLockBusy
+    from catalog_sync_client import ComponentError
+    from work_progress import report
+    delay = .15
+    deadline = time.monotonic() + 10
+    warehouse = item['account']['warehouse']
+    ack = None
+    turn = 0
+    while True:
+        checkpoint(cancel)
+        try:
+            if ack is not None:
+                if _receipt_present(client,batch,item,ack):
+                    return ack
+                checkpoint(cancel)
+                if time.monotonic() >= deadline:
+                    raise _ReceiptChanged('本地库存已采用，原采集回执仍待核对。请在仓资料采集记录继续。')
+            else:
+                ack = adoptions.apply(batch,item,progress,cancel)
+            # The component checks the live binding under its own write gate.
+            # A conflicting warehouse can hold that gate just after apply().
+            client.request('sync.acknowledge_adoption',batch_id=batch['id'],item_id=item['id'],receipt=ack,
+                           timeout=3)
+            return ack
+        except (sqlite3.OperationalError, CommitBusy, ValueError, FileLockBusy, ComponentError) as exc:
+            if isinstance(exc,ComponentError):
+                if ack is None or exc.code not in ('ADOPTION_BUSY','RESPONSE_UNKNOWN'):
+                    raise
+            elif ack is not None or not (isinstance(exc,(CommitBusy,BindingBusy,FileLockBusy))
+                    or isinstance(exc.__cause__,FileLockBusy)
+                    or isinstance(exc,sqlite3.OperationalError) and is_busy(exc)):
+                raise
+            if time.monotonic()+delay>deadline:
+                if isinstance(exc,ComponentError) and exc.code=='RESPONSE_UNKNOWN':
+                    # One final read is safe. Never turn a lost reply into a failed record.
+                    if _receipt_present(client,batch,item,ack):
+                        return ack
+                    raise _ReceiptChanged('本地库存已采用，原回执待核对。请在仓资料采集记录继续。') from exc
+                raise
+            turn+=1
+            reason=('库存已下载，等待资料库空闲后核对原文件，不重复导出' if ack is None else
+                    '本地库存已采用，等待核对原回执，不重复采用')
+            message=f'{reason} · 恢复第 {turn} 次，{delay:g} 秒后核对'
+            report('stock',warehouse=warehouse,state='retry',text=message,next_check=time.time()+delay)
+            progress(warehouse+message)
+            if cancel is None:
+                time.sleep(delay)
+            else:
+                cancel.wait(delay)
+            delay = min(.8,delay*2)
+
+
 def run_sync(client,folder,dbpath,warehouses,purpose='default_catalog',resume=None,progress=lambda _:None,cancel=None,*,allocation_preview=False):
     """One worker coordinates Node, pre-query observation and local adoption."""
     scope=warehouses if allocation_preview else getattr(client,'scope',None)
     adoptions=Adoptions(folder,dbpath,client.folder,state_reader=lambda bid:client.request('sync.status',batch_id=bid));adoptions.recover(progress,cancel,warehouses=scope)
     if not client.running:client.start()
     if resume:
-        result=client.request('sync.resume',batch_id=resume['batch_id'],item_ids=resume['item_ids']);bid=result['batch_id']
+        recovery = {'recover_only':True} if resume.get('recover_only') else {}
+        if allocation_preview:
+            recovery['allocation_preview']=True
+            recovery['purpose']=purpose
+            for key in ('native_task_ref','recovery_remaining','recovery_until'):
+                if key in resume:
+                    recovery[key]=resume[key]
+        action='sync.retry_unsubmitted' if allocation_preview and resume.get('unsubmitted') else 'sync.resume'
+        result=client.request(action,batch_id=resume['batch_id'],item_ids=resume['item_ids'],**recovery)
+        bid=result['batch_id']
+        if recovery and bid != resume['batch_id']:
+            raise ValueError('原报表批次已变化，请核对原任务。')
     else:
         items=[{'warehouse':wh,'expected_catalog_digest':adoptions.catalogs.current_digest(wh)} for wh in warehouses]
         observation={'independent_observation':True} if purpose=='default_catalog' else {}
@@ -156,6 +257,14 @@ def run_sync(client,folder,dbpath,warehouses,purpose='default_catalog',resume=No
         if cancel is not None and cancel.is_set() and not sent_stop:
             client.request('sync.stop',batch_id=bid);sent_stop=True
         state=client.request('sync.status',batch_id=bid);batch=state['batches'][0]
+        if allocation_preview:
+            matching=[i for i in batch['items'] if i['account']['warehouse'] in scope]
+            if (batch.get('purpose')!=purpose or len(matching)!=1 or
+                    resume and (matching[0]['id'] not in resume['item_ids'] or
+                        resume.get('native_task_ref') and resume['native_task_ref']!=(matching[0].get('native') or {}).get('nativeTaskRef'))):
+                raise ValueError('仓库存采集依据与原任务不一致，未采用。请核对仓资料采集记录')
+            if batch.get('state')=='STOPPED' or matching[0].get('stopped'):
+                sent_stop=True
         for item in batch['items']:
             if item.get('retirement') or scope and item['account']['warehouse'] not in scope:continue
             if item['stage']=='WAIT_HOST' and not item.get('observation') and not sent_stop:
@@ -163,19 +272,32 @@ def run_sync(client,folder,dbpath,warehouses,purpose='default_catalog',resume=No
                 if token not in observations:
                     obs=stock_observation(dbpath,item['account']['warehouse']);client.request('sync.provide_observation',batch_id=bid,item_id=item['id'],token=token,observation=obs);observations.add(token)
             if item.get('receipt') and not item.get('adoption') and item['id'] not in adoption_errors and not sent_stop:
+                ack=None
                 try:
-                    ack=adoptions.apply(batch,item,progress,cancel)
-                    client.request('sync.acknowledge_adoption',batch_id=bid,item_id=item['id'],receipt=ack)
+                    if allocation_preview:
+                        ack=adopt_allocation_stock(adoptions,batch,item,progress,cancel,client=client)
+                    else:
+                        ack=adoptions.apply(batch,item,progress,cancel)
+                        client.request('sync.acknowledge_adoption',batch_id=bid,item_id=item['id'],receipt=ack)
                     catalog=adoptions.catalogs.snapshots((ack['warehouse'],))[0].get(ack['warehouse'])
                     progress(SyncProgress(ack['warehouse']+'资料已采用',{'kind':'adopted','ack':ack,'catalog':catalog}))
                 except Cancelled:
                     sent_stop=True;client.request('sync.stop',batch_id=bid)
                 except Exception as exc:
+                    if allocation_preview:
+                        from catalog_sync_client import ComponentError
+                        # Do not write an error over another binding or a possibly saved receipt.
+                        if (ack is not None or isinstance(exc,_ReceiptChanged)
+                                or isinstance(exc,ComponentError) and exc.code!='ADOPTION_BUSY'):
+                            raise
                     adoption_errors[item['id']]=str(exc)
                     client.request('sync.record_adoption_error',batch_id=bid,item_id=item['id'],message=str(exc))
         signature=json.dumps({'batch':batch,'active':state['active'],'errors':adoption_errors},ensure_ascii=False,sort_keys=True)
         if signature!=last:
-            progress(SyncProgress('正在处理仓商品资料' if state['running'] else '本轮采集结束',{'kind':'status','state':state,'adoption_errors':dict(adoption_errors)}));last=signature
+            active=state['active'] if isinstance(state['active'],dict) else {}
+            description=(active.get('phase') or {}) if isinstance(active.get('phase'),dict) else active
+            text=description.get('message') or '正在处理仓商品资料'
+            progress(SyncProgress(text if state['running'] else '本轮采集结束',{'kind':'status','state':state,'adoption_errors':dict(adoption_errors)}));last=signature
         if not state['running']:
             final=client.request('sync.status',batch_id=bid)['batches'][0]
             return {'batch':final,'adoption_errors':adoption_errors,'stopped':sent_stop,'adopted':sum(bool(i.get('adoption')) for i in final['items'])}

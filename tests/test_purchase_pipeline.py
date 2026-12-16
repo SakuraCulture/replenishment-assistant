@@ -15,6 +15,7 @@ from test_aoxiang_workflows import head
 from aoxiang_workflows import Workflows
 from aoxiang_workflow_runner import Runner
 from runtime_support import Cancelled
+from aoxiang_upload_pipeline import RETRY_DELAYS
 
 
 class Platform:
@@ -56,8 +57,18 @@ class PipelineTests(unittest.TestCase):
             self.store.update(prep['id'],position=n,changes={'state':'PREPARED','package':{'id':'p'+str(n),'package_file':'unused','package_sha256':'a'*64,'plan_file':'unused','plan_sha256':'b'*64},'summary':{'amount':'1'}})
         ready=self.store.update(prep['id'],state='READY')
         return self.store.upload(prep['id'],list(range(count)),ready['sequence'],max_inflight=limit)
-    def run_batch(self,job,client,*,cancel=None,wait=2):
-        return Runner(self.store,client,self.root,self.root/'unused-isolated.sqlite3',cancel=cancel or threading.Event(),delay=.001,verification_interval=.001,verification_wait=wait).run(job['id'])
+    def run_batch(self,job,client,*,cancel=None):
+        return Runner(self.store,client,self.root,self.root/'unused-isolated.sqlite3',cancel=cancel or threading.Event(),delay=.001).run(job['id'])
+
+    def run_due_passes(self, job, client):
+        out = self.run_batch(job, client)
+        for _ in range(1 + sum(map(len, RETRY_DELAYS.values()))):
+            if out['state'] != 'QUEUED':
+                return out
+            self.assertGreater(out['next_poll_at'], self.now)
+            self.now = out['next_poll_at']
+            out = self.run_batch(out, client)
+        self.fail('Automatic retry did not terminate')
 
     def unsent_component_record(self, n):
         folder = self.root/'component-state'
@@ -111,9 +122,41 @@ class PipelineTests(unittest.TestCase):
         result=self.run_batch(job,platform)
         self.assertEqual(platform.events,[])
         self.assertEqual(result['items'][0]['error']['code'],'SUBMISSION_UNKNOWN')
+    def test_verify_stale_template_precheck_preserves_action_without_upload(self):
+        from aoxiang_purchase_messages import template_refresh_needed, item_message
+        job=self.batch(1)
+        job=self.store.update(job['id'],state='COMPLETED_WITH_ERRORS',position=0,
+                              changes={'state':'REVIEW','error':{'code':'SUBMISSION_UNKNOWN'}})
+        self.store.queue_verification(job['id'],[job['items'][0]['item_id']])
+        platform=Platform(['p0'])
+        platform.records['p0'].update(state='FAILED_PRECHECK',error={'code':'PURCHASE_TEMPLATE_STALE'})
+        item=self.run_batch(job,platform)['items'][0]
+        self.assertEqual(platform.events,[])
+        self.assertTrue(template_refresh_needed(item))
+        self.assertIn('更新本单预览',item_message(item,'upload'))
+        self.assertFalse(template_refresh_needed({**item,'submission_unresolved':True}))
+        for evidence in ({'taskId':'TASK-1'},{'orderId':'PO1'},{'uploadAttempted':True},
+                         {'additionalTaskIds':['old']},{'candidateOrderId':'maybe'},{'confirmedImportRequests':1}):
+            self.assertFalse(template_refresh_needed({**item,'purchase_observation':{
+                **item['purchase_observation'],**evidence}}),evidence)
+
+    def test_final_rebuild_rejects_wrong_scope_or_late_evidence_despite_unsent_flag(self):
+        job=self.batch(1)
+        original=self.store.update(job['id'],state='COMPLETED_WITH_ERRORS')
+        before=self.store.list()
+        self.unsent_component_record(0)
+        for extra in ({'intent':{'basis':head(1)}},{'taskId':'TASK'},{'candidateOrderId':'PO'},
+                      {'verification':{'orderId':'PO'}},{'confirmedImportRequests':1}):
+            record={'id':'p0','state':'RESERVED','uploadAttempted':False,'intent':{'basis':head(0)},**extra}
+            with closing(sqlite3.connect(self.root/'component-state/state.sqlite')) as db,db:
+                db.execute('UPDATE purchase_creates SET payload=? WHERE id=?',(json.dumps(record),'p0'))
+            with self.assertRaisesRegex(ValueError,'继续核对原采购'):
+                self.store.rebuild_selected(job['id'],[head(0)['number']],original['sequence'],[head(0)])
+            self.assertEqual(self.store.list(),before)
+
     def test_all_uploads_precede_first_observation_without_pending_cap(self):
         job=self.batch(9);client=Platform(['p'+str(n) for n in range(9)],pending=1)
-        out=self.run_batch(job,client)
+        out=self.run_due_passes(job,client)
         self.assertEqual(out['state'],'COMPLETED');self.assertEqual(client.uploads,['p'+str(n) for n in range(9)]);self.assertEqual(client.maximum,9)
         self.assertEqual(client.events[:9],[('upload','p'+str(n)) for n in range(9)])
         self.assertEqual([i['result']['binding']['orderId'] for i in out['items']],['PO-p'+str(n) for n in range(9)])
@@ -122,33 +165,136 @@ class PipelineTests(unittest.TestCase):
         out=self.run_batch(job,client)
         self.assertEqual(out['state'],'COMPLETED_WITH_ERRORS');self.assertEqual([i['state'] for i in out['items']],['REVIEW','REVIEW','BOUND'])
         self.assertEqual(client.uploads,['p1','p2']);self.assertEqual(out['items'][0]['error']['code'],'SUBMISSION_UNKNOWN')
+
+    def test_busy_verification_checks_same_receipt_after_other_orders_finish(self):
+        job = self.batch()
+        client = Platform(['p0','p1','p2'], fail=['p2'])
+        request = client.request
+        observed = []
+
+        def one_busy_read(action, **values):
+            if action == 'purchase.start' and values['purchase_id'] == 'p0':
+                self.assertEqual(values['expected_task_id'], 'TASK-p0')
+                observed.append('p0')
+                if len(observed) == 1:
+                    client.records['p0'].update(state='NEEDS_REVIEW', error={
+                        'code':'ERR_SQLITE_ERROR', 'message':'database is locked'})
+                    return {}
+            return request(action, **values)
+
+        client.request = one_busy_read
+        deferred = self.run_batch(job, client)
+        self.assertEqual([i['state'] for i in deferred['items']], ['ACCEPTED','BOUND','REVIEW'])
+        self.assertEqual(client.uploads, ['p0','p1','p2'])
+        self.assertEqual(deferred['items'][0]['purchase_observation']['taskId'], 'TASK-p0')
+        self.now = deferred['next_poll_at']
+        settled = self.run_batch(self.store.next_queued(), client)
+        self.assertEqual([i['state'] for i in settled['items']], ['BOUND','BOUND','REVIEW'])
+        self.assertEqual(settled['items'][1:], deferred['items'][1:])
+        self.assertEqual(client.uploads, ['p0','p1','p2'])
+        self.assertEqual(observed, ['p0','p0'])
+
+    def test_local_database_read_retry_is_saved_even_while_source_is_locked(self):
+        job = self.batch(1)
+        source = self.root/'busy.sqlite3'
+        client = Platform(['p0'])
+        with closing(sqlite3.connect(source)) as db, db:
+            db.execute('CREATE TABLE normal_orders(oid TEXT,day TEXT,store TEXT)')
+            db.execute('INSERT INTO normal_orders VALUES(?,?,?)', (head(0)['oid'],head(0)['day'],head(0)['store']))
+        self.store.business_path = source
+        from aoxiang_order_guard import require_orders
+        with patch('aoxiang_upload_pipeline.require_orders', side_effect=lambda path, items: require_orders(source, items)):
+            with closing(sqlite3.connect(source)) as lock:
+                lock.execute('BEGIN EXCLUSIVE')
+                waiting = self.run_batch(job, client)
+                self.assertEqual(waiting['items'][0]['purchase_retry']['mode'], 'prepare')
+                self.assertEqual(waiting['items'][0]['error']['code'], 'LOCAL_DB_BUSY')
+                self.assertEqual(client.uploads, [])
+            self.now = waiting['next_poll_at']
+            settled = self.run_batch(self.store.next_queued(), client)
+        self.assertEqual(settled['state'], 'COMPLETED')
+        self.assertEqual(client.uploads, ['p0'])
+
+    def test_retry_of_proven_precheck_refusal_does_not_replay_an_unknown_upload(self):
+        job = self.batch(2)
+        client = Platform(['p0','p1'])
+        request = client.request
+        calls = []
+        lock = {'code':'ERR_SQLITE_ERROR','message':'database is locked'}
+
+        def one_lock(action, **values):
+            pid = values.get('purchase_id')
+            if action == 'purchase.submit':
+                calls.append(pid)
+                if calls.count(pid) == 1:
+                    client.records[pid].update(error=lock)
+                    if pid == 'p0':
+                        client.records[pid]['state'] = 'FAILED_PRECHECK'
+                    else:
+                        client.records[pid].update(state='NEEDS_REVIEW', uploadAttempted=True)
+                    return {}
+            return request(action, **values)
+
+        client.request = one_lock
+        result = self.run_due_passes(job, client)
+        self.assertEqual(calls, ['p0','p1','p0'])
+        self.assertEqual(client.uploads, ['p0'])
+        self.assertEqual([i['state'] for i in result['items']], ['BOUND','REVIEW'])
+        self.assertEqual(result['items'][1]['error']['code'], 'SUBMISSION_UNKNOWN')
+
+    def test_manual_verification_of_legacy_batch_also_retries_without_upload(self):
+        job = self.batch(1)
+        client = Platform(['p0'])
+        client.records['p0'].update(state='ACCEPTED', uploadAttempted=True, taskId='TASK-p0')
+        job = self.store.update(job['id'], state='COMPLETED_WITH_ERRORS', position=0, changes={'state':'REVIEW'})
+        self.store.queue_verification(job['id'], [job['items'][0]['item_id']])
+        request = client.request
+        checks = []
+
+        def verify(action, **values):
+            if action == 'purchase.verify':
+                checks.append(values['purchase_id'])
+                if len(checks) == 1:
+                    client.records['p0'].update(error={'code':'PURCHASE_NOT_UNIQUE','details':{'orderIds':[]}})
+                    return {}
+            return request(action, **values)
+
+        client.request = verify
+        with patch('aoxiang_upload_pipeline.original_units', return_value={}):
+            result = self.run_due_passes(job, client)
+        self.assertEqual(result['state'], 'COMPLETED')
+        self.assertEqual(client.uploads, [])
+        self.assertEqual(checks, ['p0','p0'])
+
     def test_expired_wait_releases_session_and_can_finish_on_manual_read(self):
         job=self.batch(2);client=Platform(['p0','p1'],pending=999)
-        out=self.run_batch(job,client,wait=0)
+        deferred=self.run_batch(job,client)
+        self.assertEqual(deferred['state'],'QUEUED')
+        self.assertIsNone(self.store.next_queued())
+        other=self.store.prepare([head(9)])
+        self.assertEqual(self.store.next_queued()['id'],other['id'])
+        self.store.update(other['id'],state='COMPLETED')
+        self.now=deferred['next_poll_at']
+        out=self.run_due_passes(job,client)
         self.assertEqual(out['state'],'COMPLETED_WITH_ERRORS')
         self.assertEqual([i['error']['code'] for i in out['items']],['IMPORT_TASK_WAIT_EXPIRED']*2)
         self.assertIsNone(self.store.next_queued())
-        other=self.store.prepare([head(9)]);self.assertEqual(self.store.next_queued()['id'],other['id'])
         client.pending=0;self.now+=1
         self.store.queue_verification(job['id'],[i['item_id'] for i in out['items']])
         with patch('aoxiang_upload_pipeline.original_units',return_value={}):
             out=self.run_batch(job,client)
         self.assertEqual(out['state'],'COMPLETED');self.assertEqual(client.uploads,['p0','p1'])
-    def test_acceptance_poll_window_does_not_restart_when_the_app_reopens(self):
-        job=self.batch(1);client=Platform(['p0'],pending=999);cancel=threading.Event()
-        request=client.request
-        def stop_after_first_lookup(action,**values):
-            result=request(action,**values)
-            if action=='purchase.start':cancel.set()
-            return result
-        client.request=stop_after_first_lookup
-        with self.assertRaises(Cancelled):self.run_batch(job,client,cancel=cancel,wait=30)
+    def test_delayed_retry_survives_restart_with_the_original_deadline_and_receipt(self):
+        job=self.batch(1);client=Platform(['p0'],pending=1)
+        before=self.run_batch(job,client)
+        self.assertEqual(before['items'][0]['purchase_retry']['attempt'],1)
         self.store=Workflows(self.root,clock=lambda:self.now);self.store.recover()
-        client.request=request;self.now+=31
-        out=self.run_batch(job,client,wait=0)
-        self.assertEqual(out['state'],'COMPLETED_WITH_ERRORS')
-        self.assertEqual(out['items'][0]['error']['code'],'IMPORT_TASK_WAIT_EXPIRED')
-        self.assertEqual(client.uploads,['p0']);self.assertEqual(client.checks,{'p0':1})
+        self.assertEqual(self.store.get(job['id']),before)
+        self.assertIsNone(self.store.next_queued())
+        self.now=before['next_poll_at']
+        out=self.run_batch(self.store.next_queued(),client)
+        self.assertEqual(out['state'],'COMPLETED')
+        self.assertEqual(client.uploads,['p0']);self.assertEqual(client.checks,{'p0':2})
     def test_pause_and_restart_keep_exact_accepted_task_without_upload_replay(self):
         job=self.batch(2);cancel=threading.Event();client=Platform(['p0','p1'],cancel=cancel)
         with self.assertRaises(Cancelled):self.run_batch(job,client,cancel=cancel)
@@ -168,13 +314,13 @@ class PipelineTests(unittest.TestCase):
             self.store.update(job['id'],max_inflight=limit,upload_policy=None)
             self.store.claim(job['id']);self.store.recover()
             client=Platform(['p'+str(i) for i in range(7)],pending=999)
-            out=self.run_batch(job,client,wait=0)
+            out=self.run_due_passes(job,client)
             self.assertEqual(client.maximum,7);self.assertEqual(out['state'],'COMPLETED_WITH_ERRORS')
             self.assertEqual([i['error']['code'] for i in out['items']],['IMPORT_TASK_WAIT_EXPIRED']*7)
             self.store.update(job['id'],state='COMPLETED')
     def test_first_long_pending_import_does_not_stop_remaining_submissions_or_binding(self):
         job=self.batch(8);client=Platform(['p'+str(n) for n in range(8)],pending={'p0':999})
-        out=self.run_batch(job,client,wait=0)
+        out=self.run_due_passes(job,client)
         self.assertEqual(client.uploads,['p'+str(n) for n in range(8)])
         self.assertEqual(out['state'],'COMPLETED_WITH_ERRORS')
         self.assertEqual(out['items'][0]['error']['code'],'IMPORT_TASK_WAIT_EXPIRED')

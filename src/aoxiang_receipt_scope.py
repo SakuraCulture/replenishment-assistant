@@ -244,12 +244,16 @@ def saved_observations(folder,ids):
     path=Path(folder)/'component-state/state.sqlite';out={}
     if not path.is_file() or not ids:return out
     with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.2)) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='purchase_receipts'").fetchone():return out
-        for id in set(ids):
-            row=db.execute('SELECT payload FROM purchase_receipts WHERE id=?',(id,)).fetchone()
-            if row:
-                record=json.loads(row[0])
-                if record.get('summary'):out[id]={**record['summary'],'receipt_state':record['state'],'hostConflict':record.get('hostConflict')}
+        tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'purchase_receipts' not in tables:return out
+        for id,raw in db.execute('SELECT id,payload FROM purchase_receipts WHERE id IN (SELECT value FROM json_each(?))',
+                                 (json.dumps(list(set(ids))),)):
+            record=json.loads(raw)
+            if record.get('summary'):
+                from aoxiang_rebuild_guard import receiving_hold
+                conflict=record['state']=='VOIDED' and receiving_hold(db,path,tables,id,record)
+                out[id]={**record['summary'],'receipt_state':record['state'],'hostConflict':record.get('hostConflict'),
+                         'hasReceivingEvidence':bool(conflict or record.get('receivingEvidence') or record.get('hostReceipt'))}
     return out
 
 
@@ -303,6 +307,10 @@ def tracking_observations(path,heads):
         for row in db.execute('SELECT payload FROM ax_schedules'):
             value=json.loads(row[0]);h=value.get('local_head') or {};key=(h.get('oid'),h.get('revision'),h.get('warehouse'))
             if key not in by_key or value.get('retired') or not (value.get('summary') or value.get('payment_review')):continue
+            tracking=by_key[key].get('platform_tracking') or {}
+            if 'receipt_binding' in tracking and tracking['receipt_binding'] != {
+                    'purchase_id':value['id'], 'orderId':value['order_id']}:
+                continue
             summary=value.get('summary') or {};old=out.get(key)
             rank = lambda r: (bool(r.get('payment_review')),r.get('observedAt') or '')
             if not old or rank({**summary,'payment_review':value.get('payment_review')}) > rank(old):

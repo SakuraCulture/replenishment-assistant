@@ -93,3 +93,53 @@ test('an active native order action makes the shared browser busy',async()=>{
   await assert.rejects(running,{code:'CANCELLED'});
   assert.equal((await service.command({action:'session.release'})).idle,true);
 });
+
+test('daily original has no enterprise or buyer requirement but keeps account permissions, shop and preflight',async()=>{
+  const {service,driver,orderPages,calls}=setup();
+  const {binding}=await service.command({action:'order.preview',spec});
+  const lookup={action:'order.lookup',spec:{...spec,binding},daily_original:true,identity_only:true};
+  driver.query=async()=>({scope:{uid:account.expectedUid}});
+  orderPages.importResult=async(page,input)=>{
+    assert.equal(input.originalRead,true);
+    return {online,internal:'802',shop,shop_id:'100',found:true,native_status:'已付款待审核'};
+  };
+  const found=await service.command(lookup);
+  assert.equal(found.internal,'802');
+  assert.deepEqual(found.binding,{warehouse,shop,shop_id:'100'});
+  orderPages.paymentDetail=async()=>({...found,shop_id:found.binding.shop_id,buyer_check:'mismatch',items:[{sku:'extra'}]});
+  assert.equal((await service.command({...lookup,action:'order.payment_detail'})).items[0].sku,'extra');
+  await assert.rejects(service.command({...lookup,action:'order.stage_import'}),{code:'ACCOUNT_CHANGED'});
+  for(const change of [{shop_id:'101'},{shop:'不同店'},{online:online+'0'}]){
+    orderPages.importResult=async()=>({...found,shop,shop_id:'100',...change});
+    await assert.rejects(service.command(lookup),{code:'ACCOUNT_CHANGED'});
+  }
+  driver.query=async()=>({scope:{uid:'987'}});
+  await assert.rejects(service.command(lookup),{code:'ACCOUNT_CHANGED'});
+  assert.equal(calls.filter(([name])=>name==='submit').length,0);
+});
+
+test('daily leases permit other warehouse during a slow original but cannot share a submit permit',async()=>{
+  const {service,data,orderPages,calls}=setup();
+  const sd='山东仓';
+  data.accounts[sd]={...account,id:'sd',warehouse:sd,expectedCoid:'124',binding:{userDataRoot:'/sd'}};
+  data.accounts[warehouse].binding={userDataRoot:'/hb'};
+  service.store.accounts=()=>Object.values(data.accounts);
+  service.driver.query=async(page,a)=>({scope:{company:a.expectedCompany,coid:a.expectedCoid,uid:a.expectedUid}});
+  const command=(wh,action,key=wh)=>({action:'order.'+action,daily_order_session:true,
+    scoped:true,scope:[wh],lease_id:key,spec:{...spec,warehouse:wh}});
+  let release,entered;
+  const slow=new Promise(r=>{release=r;});
+  const started=new Promise(r=>{entered=r;});
+  orderPages.importResult=async()=>{entered();await slow;return {online,internal:'802',shop,shop_id:'100',found:true};};
+  const job=service.command({...command(sd,'lookup'),identity_only:true});
+  await started;
+  try {
+    await assert.rejects(service.command(command(sd,'preview','other')),{code:'BUSY'});
+    const preview=await service.command(command(warehouse,'stage_import'));
+    const send={...command(warehouse,'import'),online,warehouse,permit:preview.permit};
+    await service.command(send);
+    await assert.rejects(service.command(send),{code:'PREVIEW_CHANGED'});
+    await assert.rejects(service.command({...command(sd,'preview'),scope:[warehouse]}),{code:'SESSION_CONFLICT'});
+    assert.equal(calls.filter(([a])=>a==='submit').length,1);
+  }finally{release();await job;}
+});

@@ -190,17 +190,16 @@ class ReportStorePicker(QDialog):
         self.apply = button('采用所选门店', self.use_checked, True)
         actions.addWidget(self.apply)
         layout.addLayout(actions)
-        self.search.textChanged.connect(self.filter)
+        from joined_filter_ui import list_filter
+        self.joined=list_filter('timed.report.shops',self,layout,self.listing,self.search,callback=self.update_count,
+            record=lambda item:(names.get(item.data(Qt.ItemDataRole.UserRole)),item.data(Qt.ItemDataRole.UserRole)))
         self.listing.itemChanged.connect(self.update_count)
         self.update_count()
         self.search.setFocus()
 
     def filter(self, text):
-        terms = normalize('NFKC', text).casefold().split()
-        for item in self.items:
-            text = normalize('NFKC', item.text()).casefold()
-            item.setHidden(not all(term in text for term in terms))
-        self.update_count()
+        if self.search.text()!=text: self.search.setText(text)
+        else: self.joined.refresh_rows()
 
     def checked(self):
         return [item.data(Qt.ItemDataRole.UserRole) for item in self.items
@@ -512,6 +511,11 @@ class Workbench(QDialog):
         self.runs = table(['原定时点', '业务日', '安排', '报表', '状态', '当前阶段 / 缺项'])
         from timed_task_plan_ui import PlansPanel
         self.plan_panel=PlansPanel(manager,plan_page)
+        from joined_filter_ui import bind_cells,table_titles
+        from joined_filter import Field
+        self.joined=bind_cells('timed.report.runs',self,run_layout,self.runs,table_titles(self.runs),
+            self.search_runs,compact=True,mapping={0:Field('time','原定日期','date'),1:Field('business','业务日范围')},
+            scope='仅查看 · 执行仍按原运行号')
         run_layout.addWidget(self.runs, 1)
         plan_layout.addWidget(self.plan_panel, 1)
         self.runs.itemSelectionChanged.connect(self.select)
@@ -537,8 +541,23 @@ class Workbench(QDialog):
         run_layout.addLayout(paging)
         collect_layout=QVBoxLayout(collect_page)
         self.collect_runs=table(['类别','业务日 / 原时点','状态','阶段 / 下一步','原运行号'])
+        self.collect_filter=bind_cells('timed.collect',self,collect_layout,self.collect_runs,
+              table_titles(self.collect_runs),self.search_collections,compact=True,deferred=True,
+              cancellable=True, mapping={4:Field('run_id','原运行号','code')},
+              scope='默认展示近期运行 · 组合筛选查完整记录 · 按原运行号办理')
+        from product_catalog_tasks import LatestRead
+        self.collect_loader=LatestRead(self)
+        self.collect_loader.ready.connect(self.collections_loaded)
+        self.collect_loading=None
+        self.collection_data,self.collect_rows=[],[]
+        self.collection_offset=0
         collect_layout.addWidget(self.collect_runs,1)
         collect_actions=QHBoxLayout()
+        self.collection_page=label('','muted')
+        self.collection_prev=button('上一页',lambda:self.collection_turn(-100))
+        self.collection_next=button('下一页',lambda:self.collection_turn(100))
+        for w in (self.collection_page,self.collection_prev,self.collection_next):collect_actions.addWidget(w)
+        collect_actions.addStretch()
         collect_actions.addWidget(button('打开原工作页',lambda:self.guard(self.open_collection)))
         collect_actions.addWidget(button('暂停本次',lambda:self.guard(lambda:self.control_collection(True))))
         collect_actions.addWidget(button('继续原运行',lambda:self.guard(lambda:self.control_collection(False))))
@@ -565,10 +584,19 @@ class Workbench(QDialog):
                           '新作业恢复串行。已领取的作业继续安全完成。')
 
     def refresh(self):
-        self.run_rows = self.manager.repo.runs(offset=self.offset)
+        if self.joined.plan:
+            matches=self.joined.match_cells(self.manager.repo.runs(limit=-1),
+                        lambda r:(r['scheduled_at'][:10],' 至 '.join(dict.fromkeys(r['dates'])),r['plan']['name'],
+                                 KINDS[r['plan']['type']],STATES[r['state']],r['message'].split('\n')[0]),lambda r:r['id'])
+            self.offset=min(self.offset,max(0,(len(matches)-1)//50*50))
+            self.run_rows=matches[self.offset:self.offset+50]
+        else:
+            self.joined.accept(None)
+            self.run_rows = self.manager.repo.runs(offset=self.offset)
         self.plan_panel.refresh()
         existing = self.manager.selected_run
         self.runs.blockSignals(True)
+        self.runs.setCurrentCell(-1,-1)
         fill(self.runs, [[r['scheduled_at'][:16].replace('T', ' '), ' 至 '.join(dict.fromkeys(r['dates'])),
                           r['plan']['name'], KINDS[r['plan']['type']], STATES[r['state']], r['message'].split('\n')[0]]
                          for r in self.run_rows])
@@ -581,51 +609,67 @@ class Workbench(QDialog):
         if self.tabs.currentIndex()==2:self.guard(self.refresh_collections)
 
     def refresh_collections(self):
-        from scheduled_replenishment import STATES as schedule_states
-        from stockout_schedule_queue import Queue
-        from stockout_hub_service import Journal
-        root=self.manager.root
-        schedule=self.manager.host.scheduled
-        scheduled=schedule.repo.list(limit=50)['items'] if schedule.repo.exists() else []
-        journal={r['id']:r for r in Journal(root).recent()}
-        status={'QUEUED':'已排队','CLAIMED':'执行中','PAUSED':'已暂停','PARTIAL':'部分完成',
-                'REVIEW':'待核','COMPLETE':'已完成','MISSED':'错过','ENDED':'已结束','RUNNING':'执行中','PREPARED':'待开始'}
-        rows=[]
-        for r in scheduled:
-            summary=str(sum(s['state']=='READY' for s in r['stores']))+'/'+str(len(r['stores']))+' 店 · '
-            planned=(r.get('planned_at') or r['day'])[:16].replace('T',' ')
-            detail=summary+'业务日 '+r['day']+' · '+r['message']
-            pending_retry=r['state']=='REVIEW' and r['schedule'].get('_dispatch',{}).get('retry') and not r.get('dispatch_retry')
-            rows.append(('补货',planned,'待自动补跑' if pending_retry else schedule_states[r['state']],detail,r['id'],r))
-        known={r['id'] for r in scheduled}
-        for _,when,rid,_,_ in schedule.repo.triggers.pending():
-            if rid not in known:
-                rows.append(('补货登记',when[:16].replace('T',' '),'已排队','等待业务库写入名额',rid,{}))
-        for r in Queue(root).entries():
-            orig=journal.pop(r['id'],None)
-            detail=r.get('message') or ('等待执行槽或同仓浏览器' if r['state']=='QUEUED' else '查看原运行')
-            if r['state']=='CLAIMED' and getattr(self.manager.host.stockout_hub,'scheduled_claim',None):
-                detail=self.manager.host.stockout_hub.message
-            if orig and orig.get('errors') and r['state'] not in ('QUEUED','CLAIMED'):detail='；'.join(orig['errors'].values())
-            if orig:detail='业务日 '+orig['day']+' · '+detail
-            pending_retry=r['state'] in ('PARTIAL','REVIEW') and r.get('dispatch',{}).get('retry') and not r.get('dispatch_retry')
-            rows.append(('缺货定时',r['slot'][:16].replace('T',' '),'待自动补跑' if pending_retry else
-                         status.get(r['state'],r['state']),detail,r['id'],r))
-        for r in self.manager.repo.runs():
-            pending_retry=r['state']=='REVIEW' and r['plan'].get('_dispatch',{}).get('retry') and not r.get('dispatch_retry')
-            rows.append(('报表',r['scheduled_at'][:16].replace('T',' '),'待自动补跑' if pending_retry else STATES[r['state']],
-                         r['plan']['name']+' · '+r['message'],r['id'],r))
-        for r in journal.values():
-            rows.append(('缺货手动',r['day'],status.get(r['state'],r['state']),'；'.join(r.get('errors',{}).values()),r['id'],r))
+        from joined_schedule import collections
+        b=self.collect_filter
+        if self.collect_loading==b.session.serial:return
+        if b.session.error and not b.session.pending:return
+        host=self.manager.host
+        claimed=host.stockout_hub.message if getattr(host.stockout_hub,'scheduled_claim',None) else ''
+        args=(self.manager.root,host.scheduled.repo,self.manager.repo,claimed,b.plan)
+        self.collect_loader.stop()
+        self.collect_loading=b.session.serial
+        if b.plan:
+            self.collect_loader.submit(lambda cancel:collections(*args,cancel))
+        else:
+            try:self.collections_loaded(collections(*args),'')
+            except Exception as exc:self.collections_loaded(None,str(exc))
+
+    def collections_loaded(self,value,error):
+        self.collect_loading=None
+        if error:
+            self.collect_filter.fail(error)
+            self.note.setText('未更新运行记录，原列表保留，请重试。'+str(error))
+            return
+        rows,result=value
+        self.collect_filter.accept(result)
+        self.collection_data=rows
+        self.show_collection_page()
+
+    def search_collections(self):
+        self.collection_offset=0
+        self.refresh_collections()
+
+    def collection_turn(self,delta):
+        if self.collect_filter.session.pending or self.collect_filter.session.error:
+            self.note.setText('请等待查询完成或重试。')
+            return
+        self.collection_offset+=delta
+        self.show_collection_page()
+
+    def show_collection_page(self):
+        count=len(self.collection_data)
+        size=100 if self.collect_filter.plan else max(1,count)
+        self.collection_offset=min(max(0,self.collection_offset),max(0,(count-1)//size*size))
+        first=self.collection_offset
+        self.collection_page.setText(f'共 {count} 条 · 当前 {first+1 if count else 0}–{min(first+size,count)}')
+        self.collection_prev.setEnabled(first>0)
+        self.collection_next.setEnabled(first+size<count)
         current=self.collect_runs.currentRow()
-        previous=self.collect_rows[current][4] if hasattr(self,'collect_rows') and 0<=current<len(self.collect_rows) else None
-        self.collect_rows=sorted(rows,key=lambda row:row[1],reverse=True)
-        fill(self.collect_runs,[list(row[:5]) for row in self.collect_rows])
+        previous=self.collect_rows[current] if 0<=current<len(self.collect_rows) else None
+        rows=self.collection_data[first:first+size]
+        if self.collect_rows==rows:return
+        self.collect_rows=rows
+        self.collect_runs.setCurrentCell(-1,-1)
+        fill(self.collect_runs,[list(row[:5]) for row in rows])
         if previous:
-            for i,row in enumerate(self.collect_rows):
-                if row[4]==previous:self.collect_runs.selectRow(i);break
+            for i,row in enumerate(rows):
+                if (row[0],row[4])==(previous[0],previous[4]):
+                    self.collect_runs.selectRow(i)
+                    break
 
     def collection_row(self):
+        if self.collect_filter.session.pending or self.collect_filter.session.error:
+            raise ValueError('记录未更新，请等待查询完成或重试。')
         idx=self.collect_runs.currentRow()
         if not 0<=idx<len(getattr(self,'collect_rows',[])):raise ValueError('请先选择一条采集或补货运行')
         return self.collect_rows[idx]
@@ -636,9 +680,17 @@ class Workbench(QDialog):
             schedule=self.manager.host.scheduled;schedule.open_history()
             if schedule.dialog:schedule.dialog.select_run(rid)
         elif kind=='报表':
+            if self.joined.session.draft is not None:
+                self.note.setText('请先处理报表页的筛选草稿，再定位原运行。')
+                return
             self.manager.selected_run=rid
+            if self.joined.plan:
+                self.joined.clear()
+            self.offset=next((i//50*50 for i,r in enumerate(self.manager.repo.runs(limit=-1)) if r['id']==rid),0)
             self.tabs.setCurrentIndex(0)
             self.refresh()
+            if self.runs.currentRow()<0:
+                self.note.setText('未找到对应的报表原运行，请刷新后核对。')
         elif kind=='补货登记':
             self.note.setText('已登记原时点，业务库可写后自动建立原运行')
         else:
@@ -656,7 +708,8 @@ class Workbench(QDialog):
             from stockout_hub_service import preview
             entry=host.stockout_hub;claim=getattr(entry,'scheduled_claim',None)
             if pause and claim and claim['id']==rid and entry.worker:
-                entry.worker.cancel.set()
+                if not entry.manual_pause():raise ValueError(entry.message)
+                self.note.setText('已请求暂停，原采集任务保留')
             else:
                 values=row['request'] or {};plan=None
                 if not pause and values.get('input_error'):plan=preview(self.manager.root,values['mode'],values['warehouses'])
@@ -748,6 +801,10 @@ class Workbench(QDialog):
     def open_folder(self):
         run, artifact = self.run()
         _open(Path(artifact['path']).parent if artifact else run['plan']['directory'])
+
+    def search_runs(self):
+        self.offset=0
+        self.refresh()
 
     def turn(self, delta):
         self.offset = max(0, self.offset + delta)

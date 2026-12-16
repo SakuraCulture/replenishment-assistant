@@ -16,10 +16,10 @@ from fulfillment_widgets import Metrics
 from product_catalog_tasks import LatestRead, manager
 from product_catalog_ui import Pager, summary_row
 from product_catalog_price import BASIC_SALE_FIELD, Price, money, short_warehouse, valuation
-from product_strategy_all import AllStrategies
-from product_strategy_editor import SpecialEditor, time_text
+
+from product_strategy_editor import time_text
 from product_strategy_identity import SKU_UNIT, unit_label, unit_name, unit_names
-from product_strategy_scope import ALL, PRODUCT, STORE, ScopeView
+
 from runtime_support import Cancelled, checkpoint
 from store_profiles import Repository as StoreRepository
 from ui_controls import button, label
@@ -92,13 +92,8 @@ def open_for_store(host, code=None, *, new_scope=None):
     from configuration_home import open_view
     open_view(host,'parameters',TAB)
     page = host.configuration_scenes['parameters'].tabs.views[TAB]
-    current = page.views.show_page(STORE)
-    chosen = code or ((new_scope or (None,))[0])
-    if chosen:
-        current.preferred_scope = chosen
-        current.roster()
-    if new_scope and len(new_scope)>1:
-        page.perform(lambda:page.special(new_scope))
+    targets = tuple(new_scope or ([code] if code else []))
+    page.preselect(targets)
 
 
 PREVIEW_HEADERS = ('门店','商品','操作','单位','原指定下限／上限','新指定下限／上限',
@@ -346,7 +341,7 @@ def prepare_data(repo, cache, day, requests, stores, progress, cancel, *, contex
     return (*baseline,catalog,preview_counts(proposal,catalog,context,cancel))
 
 
-def save_checked(repo,cache,proposal,stores,products,signatures,operator,source,progress,cancel):
+def save_checked(repo,cache,proposal,stores,products,signatures,operator,source,progress,cancel, *, finalize=None, preflight=None):
     from app_defaults import WAREHOUSES
     from catalog_write_lock import acquire
     with ExitStack() as stack:
@@ -355,34 +350,11 @@ def save_checked(repo,cache,proposal,stores,products,signatures,operator,source,
                 stack.enter_context(acquire(cache.repository.folder,warehouse,cancel))
             if cache.signatures() != signatures:
                 raise Conflict('仓商品资料在预览后已变化，请重新核对。')
-        return repo.save(proposal,stores,products,operator,source,progress,cancel)
+        checks={'preflight':preflight} if preflight is not None else {}
+        return repo.save(proposal,stores,products,operator,source,progress,cancel,finalize=finalize,**checks)
 
 
-class ProductStrategies(QWidget):
-    def __init__(self, host):
-        super().__init__(host)
-        self.host, self.manager = host, manager(host)
-        self.repo = policies.Repository(host.work_repository.path)
-        self.day = today()
-        self.stores = {}
-        self.configured_stores = set()
-        self.loader = LatestRead(self)
-        self.loader.ready.connect(self.accept_roster)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0,0,0,0)
-        layout.setSpacing(5)
-        io = menu_button('导入／导出', [
-            ('导入 Excel',lambda:self.perform(self.import_book)), ('下载维护模板',lambda:self.perform(lambda:self.export('template',()))),
-            ('导出全部策略',lambda:self.perform(self.export_all)), ('导出当前范围',lambda:self.perform(self.export_scope)),
-        ])
-        heading(layout, '指定商品库存上下限', (button('批量专项配置',lambda:self.perform(self.special)),io))
-        self.views = Tabs(self, ((STORE,lambda:ScopeView(self,by_store=True)), (PRODUCT,lambda:ScopeView(self,by_store=False)),
-                                 (ALL,lambda:AllStrategies(self))))
-        layout.addWidget(self.views,1)
-        self.note = Brief()
-        layout.addWidget(self.note)
-        self.manager.loaded.connect(self.adopt_catalog)
-
+class StrategyServices(QWidget):
     def perform(self, action):
         try:
             return action()
@@ -392,77 +364,11 @@ class ProductStrategies(QWidget):
             QMessageBox.warning(self,'商品经营策略',str(exc))
             return None
 
-    def entered(self):
-        self.day = today()
-        self.read_stores()
-        self.views.entered()
-        if self.manager.data:
-            self.adopt_catalog(self.manager.data)
-
-    def read_stores(self):
-        repo = self.repo
-        self.loader.submit(lambda _: (roster(repo.path), repo.scoped_keys('store')))
-
-    def accept_roster(self,data,error):
-        if error:
-            self.note.update_text('门店档案读取待核 · '+error)
-            return
-        self.stores,self.configured_stores = data
-        for view in self.views.views.values():
-            view.roster()
-
-    def adopt_catalog(self,catalog):
-        for view in self.views.views.values():
-            view.catalog(catalog)
-
-    def special(self, preselected=(), products=(), initial='uniform'):
-        SpecialEditor(self,preselected,products,initial).exec()
-
-    def review(self, requests, *, source=None, errors=(), parent=None, context=None):
-        stores = self.stores
-        parent = parent or self
-        args = (self.repo,self.manager.cache,self.day,requests,stores)
-        proposal,products,signatures,catalog,counts = run(
-            parent,partial(prepare_data,context=context or {}),args,'核对指定商品库存上下限')
-        actor = QSettings().value('productHoldingOperator','',str)
-        dialog = Preview(self,proposal,errors,actor,imported=bool(source),parent=parent,
-                         context=context,catalog=catalog,counts=counts)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return False
-        operator = dialog.actor.text().strip()
-        saved = run(parent,save_checked,(self.repo,self.manager.cache,proposal,stores,products,signatures,operator,source),
-                    '保存商品经营策略')
-        if not saved:
-            return False
-        QSettings().setValue('productHoldingOperator',operator)
-        self.read_stores()
-        for view in self.views.views.values():
-            if view.isVisible():
-                view.refresh()
-        self.note.update_text(f'已保存 {len(saved):,} 条策略版本。后续作业按业务日期采用。')
-        self.host.__dict__.pop('_product_holding_scope_cache',None)
-        self.host.daily_desk.schedule()
-        return True
-
-    def import_book(self):
-        path,_ = QFileDialog.getOpenFileName(self,'批量导入商品经营策略','','Excel (*.xlsx)')
-        if path:
-            requests, errors, source = run(self,spreadsheets.scan,(path,),'读取策略 Excel')
-            if not requests and not errors:
-                raise ValueError('维护表没有记录。')
-            self.review(requests,source=source,errors=errors)
-
     def export_all(self):
         def fetch(progress,cancel):
             checkpoint(cancel)
             return self.repo.list()
         return self.export('all',run(self,fetch,(),'读取全部商品经营策略'))
-
-    def export_scope(self):
-        view = self.views.views.get(self.views.key)
-        current = (view.rows() if self.views.key==ALL else
-                   [view.matching[key][2] for key in view.in_filter if view.matching[key][2]]) if view else ()
-        self.export('filtered',current)
 
     def export(self, mode, rows):
         filenames = {'template':'指定商品库存上下限维护模板','all':'全部商品经营策略','filtered':'筛选商品经营策略',
@@ -496,3 +402,8 @@ class ProductStrategies(QWidget):
         layout.addLayout(row(None,button('导出所选版本的原件',lambda:self.perform(original)),button('关闭',dlg.reject)))
         fit_dialog(dlg,1320,550)
         dlg.exec()
+
+
+def ProductStrategies(host):
+    from strategy_management import Management
+    return Management(host)

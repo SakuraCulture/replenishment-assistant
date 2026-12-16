@@ -322,14 +322,15 @@ class Desk(QDialog):
             button(options,'查看关联政策',self.related_policy)
             button(options,'核对仓库存占用',self.stock_inclusion)
             p.addLayout(options)
+        from joined_filter_ui import Surfaces
+        self.preview_filters=Surfaces(page,p,'special.'+kind,lambda:self.render_preview_rows(self.preview_rows))
         p.addWidget(self.rows,1)
-        if kind=='policy':
-            paging=QHBoxLayout()
-            self.preview_prev=button(paging,'上一页',lambda:self.move_preview_page(-1))
-            self.preview_next=button(paging,'下一页',lambda:self.move_preview_page(1))
-            self.preview_count=QLabel()
-            paging.addWidget(self.preview_count)
-            p.addLayout(paging)
+        paging=QHBoxLayout()
+        self.preview_prev=button(paging,'上一页',lambda:self.move_preview_page(-1))
+        self.preview_next=button(paging,'下一页',lambda:self.move_preview_page(1))
+        self.preview_count=QLabel()
+        paging.addWidget(self.preview_count)
+        p.addLayout(paging)
         self.tabs.addTab(page,'目标与差额' if kind=='policy' else '目标与本轮分配')
         packet=self.packet_page=QWidget()
         p=QVBoxLayout(packet)
@@ -352,6 +353,14 @@ class Desk(QDialog):
                           +(['采用版本'] if embedded else [])+(['下一步'] if kind=='policy' else []))
         self.orders.setAccessibleName('本政策轮次和执行仓单')
         if kind=='policy':self.orders.cellDoubleClicked.connect(self.continue_package)
+        self.package_filter=None
+        if not embedded:
+            from joined_filter_ui import inspect_grid,Field
+            self.package_filter=inspect_grid('special.packages.'+kind,packet,p,self.orders,
+                 '按原包查找 · 办理前选中可见仓单', mapping={
+                    0:Field('wave','轮次','number'),1:Field('packet','包序','number'),
+                    4:Field('count','不同SKU','number'),6:Field('amount','商品额','money'),
+                    7:Field('online','线上号','code'),8:Field('internal','平台原号','code')})
         p.addWidget(self.orders)
         self.tabs.addTab(packet,'轮次与单据' if kind=='policy' else '子单与付款')
         group=self.purchase_page=QWidget()
@@ -456,6 +465,11 @@ class Desk(QDialog):
                     continue
                 row=(f'{title} · {version}',*overview.cells(stats),status,n,mode,window.replace('T',' '))
             self.pending_rows.append((keys,row))
+        if hasattr(self,'overview_filters'):
+            from joined_fields import columns
+            current=self.overview_filters.show('stores' if stores else 'policies',columns(headings),
+                self.policy_list,'在当前政策列表进一步筛选 · 概览按全部政策统计')
+            self.pending_rows=current.match_cells(self.pending_rows,lambda entry:entry[1])
         fill(self.policy_list,[row for _,row in self.pending_rows])
         decorate(self,stores)
         active=self.plans.currentData()
@@ -572,11 +586,17 @@ class Desk(QDialog):
 
     def render_preview_rows(self,rows):
         self.preview_rows=rows
-        if self.kind=='policy':
-            self.preview_page=0
-            self.reset_preview_page()
-        else:
-            fill(self.rows,[self.preview_values(r) for r in rows[:200]])
+        self.reset_preview_page()
+
+    def preview_subset(self,rows):
+        from joined_fields import columns,column_key
+        from joined_filter import Field
+        headers=[self.rows.horizontalHeaderItem(i).text() for i in range(self.rows.columnCount())]
+        data=columns(headers,mapping={i:Field(column_key(t),t,'number') for i,t in enumerate(headers)
+                     if t in ('原行','原目标／本版','目标','当前持有','可新下','本轮','确认量','已占或已收','分配前','分配后','超目标','门店持有',
+                              '目标量','本轮需覆盖','已覆盖','还差多少','阶段数量','可用＋在途','日常基准','签发量','政策净增')})
+        bar=self.preview_filters.show(column_key('|'.join(headers)),data,self.rows,'查看目标明细 · 分配仍按原范围')
+        return bar.match_cells(rows,self.preview_values)
 
     def preview_values(self,row):
         if row.get('_policy_round'):
@@ -598,13 +618,16 @@ class Desk(QDialog):
         self.draw_preview_page()
 
     def draw_preview_page(self):
-        term=self.preview_search.text().casefold().strip()
+        term=self.preview_search.text().casefold().strip() if self.kind=='policy' else ''
         filtered=[row for row in self.preview_rows if term in ' '.join(str(row.get(k) or '') for k in ('store_name','store','warehouse','sku','name','goal_type','reason','number','po','round_state','status')).casefold()]
-        offset=self.preview_page*100
-        self.page_rows=filtered[offset:offset+100]
+        filtered=self.preview_subset(filtered)
+        size=100 if self.kind=='policy' else 200
+        self.preview_page=max(0,min(self.preview_page,(len(filtered)-1)//size))
+        offset=self.preview_page*size
+        self.page_rows=filtered[offset:offset+size]
         fill(self.rows,[self.preview_values(row) for row in self.page_rows])
         self.preview_prev.setEnabled(offset>0)
-        self.preview_next.setEnabled(offset+100<len(filtered))
+        self.preview_next.setEnabled(offset+size<len(filtered))
         self.preview_count.setText(f'第 {self.preview_page+1} 页 · 筛选 {len(filtered)} / {len(self.preview_rows)} 行')
 
     def choose_policy_scope(self):
@@ -660,7 +683,7 @@ class Desk(QDialog):
     def continue_package(self,*_):
         if not self.packages or self.orders.currentRow()<0:
             return
-        hint=self.orders.item(self.orders.currentRow(),11).text()
+        hint=self.orders.item(self.orders.currentRow(),self.orders.columnCount()-1).text()
         action={'打开聚水潭原任务':self.native_jst,'核对原单':self.native_jst,
                 '人工确认付款':self.pay,'打开翱象采购':self.native_purchase,
                 '沿原采购查实收':self.native_receipt}.get(hint)
@@ -782,6 +805,11 @@ class Desk(QDialog):
         self.rows.setRowCount(0)
         self.preview_rows=[]
         self.page_rows=[]
+        self.preview_count.clear()
+        self.preview_prev.setEnabled(False)
+        self.preview_next.setEnabled(False)
+        if self.preview_filters.active is not None:
+            self.preview_filters.active.accept(None)
         self.detail.clear()
         if self.workspace:
             self.workspace.bind(None)
@@ -865,8 +893,8 @@ class Desk(QDialog):
                     self.rows.reading_controller.schedule()
                 self.render_preview_rows(lines)
             else:
-                fill(self.rows,[[r['source_row'],r['store'],r['warehouse'],r['sku'],r['target']] for r in body['lines'][:200]])
-            suffix='目标明细可筛选和翻页。' if self.kind=='policy' else '列表显示前 200 个目标行，逐行导出含全量。'
+                self.render_preview_rows(body['lines'])
+            suffix='目标明细可筛选和翻页，逐行导出含全量。'
             self.status.setText(f"主单 {key} · V{body['version']} · {len(body['lines'])} 个目标行 · {len(data)} 张仓单。"+suffix)
             if self.kind=='policy':
                 daily=body.get('execution')=='daily'
@@ -889,7 +917,10 @@ class Desk(QDialog):
                     self.status.setText('已删除 · '+body['title']+f" · V{body['version']} · 可查阅原单据")
                 if self.workspace:
                     self.workspace.bind(body)
-            if data:self.orders.selectRow(0)
+            if self.package_filter and self.package_filter.plan:
+                self.package_filter.refresh_rows()
+                self.orders.setCurrentCell(-1,-1)
+            elif data:self.orders.selectRow(0)
 
     def toggle(self,checked):
         message='新政策随日常作业执行，旧独立政策仍沿原任务处理。确认启用？' if self.kind=='policy' else '允许本类专项认领库存？'
@@ -1241,6 +1272,8 @@ class Desk(QDialog):
             fill(listing,[(wave,f"V{doc['view']['version']:03d}",f'V{adopted[wave]:03d}' if state=='已处理' and wave in adopted else '—',
                            doc.get('due','政策起始时间')[:19].replace('T',' '),state,message)
                           for wave,doc,state,message in records])
+            from joined_filter_ui import inspect_grid
+            dialog.joined=inspect_grid('special.timing',dialog,layout,listing,'仅查找 · 复核仍按原轮次')
             layout.addWidget(listing,1)
             note=QLabel('选择待复核项，可按原范围读取最新资料并确认差额。' if records else '当前政策没有定时分配记录。')
             note.setWordWrap(True)
@@ -1278,7 +1311,7 @@ class Desk(QDialog):
 
     def selected(self):
         pos=self.orders.currentRow()
-        if pos<0 or pos>=len(self.packages):raise ValueError('请先在子单列表选择原包')
+        if pos<0 or pos>=len(self.packages) or self.orders.isRowHidden(pos):raise ValueError('请先在子单列表选择原包')
         return self.packages[pos]
 
     def original(self):

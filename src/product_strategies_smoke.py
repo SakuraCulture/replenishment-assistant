@@ -20,11 +20,13 @@ from version_info import diagnostic
 from warehouse_catalog import revision
 
 
-def stores(win):
+def stores(win, total=3, *, prefixes=()):
     from aoxiang_directory import atomic_json, directory_version
     from store_profiles import Repository, prepare
     rows = [{'code':code,'name':name,'source_rows':[i]} for i,(code,name) in enumerate(
-        [('QA01','义堂店（验收）'),('QA02','琅琊古城店（验收）'),('QA03','五莲店（验收）')],2)]
+        [('QA01','义堂店（验收）'),('QA02','琅琊古城店（验收）'),('QA03','五莲店（验收）')]+[(f'QA{i:02d}',f'第{i}店（验收）') for i in range(4,total+1)],2)]
+    for row,prefix in zip(rows,prefixes):
+        row['name']=prefix+row['name']
     target = win.work_repository.path.parent/'aoxiang/store-directory.json'
     atomic_json(target,{'schema':1,'items':rows,'version':directory_version(rows)})
     repo = Repository(win.work_repository.path)
@@ -35,10 +37,10 @@ def stores(win):
         for i,x in enumerate(rows)]),'验收人员')
 
 
-def example(wh, day):
+def example(wh, day, total=225):
     is_hb = wh == WAREHOUSES[0]
     items = {}
-    for i in range(1,226):
+    for i in range(1,total+1):
         sku = f'{i:06}'
         name = {1:'验收饮用水 1.5L',2:'验收柠檬茶 500ml',3:'验收纯净水 550ml',4:'验收待核商品'}.get(i,f'验收商品 {i:03}')
         items[sku] = {'商品编码':sku,'商品名称':name,'分类':'饮品' if i<5 else '休闲食品',
@@ -80,7 +82,10 @@ def start_smoke(app, win, args):
     def wait(condition, message, seconds=24):
         until = time.monotonic()+seconds
         while time.monotonic()<until and not condition() and not faults:
-            QTest.qWait(20)
+            from PySide6.QtCore import QEventLoop
+            loop=QEventLoop()
+            QTimer.singleShot(18,loop.quit)
+            loop.exec()
         check(condition() and not faults, message if not faults else message+' '+str(faults))
 
     def shot(name, widget=win):
@@ -104,7 +109,7 @@ def start_smoke(app, win, args):
                     handle(dialog)
                 except Exception:
                     faults.append(traceback.format_exc())
-                    dialog.reject()
+                    dialog.done(0)
             elif time.monotonic()-started>30:
                 faults.append('意外窗口 '+dialog.windowTitle())
                 dialog.reject()
@@ -116,12 +121,8 @@ def start_smoke(app, win, args):
             timer.stop()
         assert taken and not faults, (match,faults)
 
-    def edit(view, key, amount):
-        model = view.board.model
-        assert key in model.keys, (key, model.keys)
-        assert model.setData(model.index(model.keys.index(key), NEW_AMOUNT), str(amount), Qt.ItemDataRole.EditRole)
-
     def exercise():
+        app.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs,True)
         import catalog_sync_ui
         from catalog_sync import SyncProgress
         from product_catalog import Query
@@ -132,12 +133,22 @@ def start_smoke(app, win, args):
         day = win.job_day
         try:
             app.setQuitOnLastWindowClosed(False)
-            stores(win)
+            if mode in ('cycle','pilot','paging'):
+                from strategy_cycle_smoke import start
+                start(win,repo,day,root,modal,check,wait,shot,report,mode)
+                report['passed']=True
+                return
+            if mode in ('boundary','reopen','crash','recovery','guardrails','switch','legacy'):
+                from strategy_cycle_smoke import boundaries
+                boundaries(win,repo,day,root,modal,check,wait,shot,report,mode)
+                report['passed']=True
+                return
+            stores(win,180 if mode.startswith("scale") else 3)
             win.showMaximized()
             report['dpi'] = win.devicePixelRatioF()
             if not source:
                 for wh in WAREHOUSES:
-                    value = example(wh,day)
+                    value = example(wh,day,501 if mode.startswith("scale") else 225)
                     win.catalog_repository.save(value)
                     win.current_warehouse_adopted(value)
             open_view(win,'product-catalog')
@@ -196,7 +207,7 @@ def start_smoke(app, win, args):
             filters.reset()
 
             if not source:
-                after = example(WAREHOUSES[0],day)
+                after = example(WAREHOUSES[0],day,501 if mode.startswith("scale") else 225)
                 after['items'][a]['商品标签'] = '必卖清单,重点,新增核对标签'
                 after['revision'] = revision(after['items'])
                 invoked = []
@@ -222,79 +233,8 @@ def start_smoke(app, win, args):
 
             open_view(win,'parameters',TAB)
             workspace = win.configuration_scenes['parameters'].tabs.views[TAB]
-            scope = workspace.views.views[STORE]
-            wait(lambda: scope.ready and scope.scope=='QA01','按门店查看现有配置')
-            scope.reason.setText('门店货架常备保障')
-            def select(dlg):
-                wait(lambda: not dlg.browser.query_pending and bool(dlg.browser.keys),'统一选择器可用')
-                dlg.browser.check((a,b))
-                dlg.browser.filters.search.setText(a)
-                wait(lambda: not dlg.browser.query_pending and a in dlg.browser.in_scope,'筛选后已选仍保留')
-                check(b in dlg.browser.checked and b not in dlg.browser.in_scope,'跨筛选保留稳定选择')
-                for sku,amount in ((a,24),(b,18)):
-                    model = dlg.selection
-                    assert model.setData(model.index(model.keys.index(sku),4),str(amount),Qt.ItemDataRole.EditRole)
-                header = dlg.selected_table.horizontalHeader()
-                quantity_right = header.sectionViewportPosition(4) + header.sectionSize(4)
-                check(quantity_right <= dlg.selected_table.viewport().width(),
-                      '可见选品栏内完整显示可编辑的新下限列')
-                shot('11-统一选择器逐商品直接设量',dlg)
-                dlg.apply()
-            modal(scope.add_entries,'sharedProductPicker',select)
-            wait(lambda: len(scope.in_filter)==2,'当前门店承接选择结果和数量')
-            shot('04-普通长期策略直接配置')
-
-            def save(name):
-                def handler(dlg):
-                    check(not dlg.errors,'差异预览无校验错误')
-                    if name:
-                        shot(name,dlg)
-                    dlg.actor.setText('验收人员')
-                    dlg.save.click()
-                return handler
-
-            modal(scope.save,'productStrategyPreview',save('12-配置差异预览'))
-            wait(lambda:scope.ready and len(scope.saved)==2,'按门店保存两个策略')
-            original_a = next(p for p in scope.saved.values() if p['sku']==a)
-            shot('01-按门店管理生效策略')
-
-            other = workspace.views.show_page(PRODUCT)
-            other.set_scope(a)
-            wait(lambda:other.ready and original_a['id'] in other.saved,'按商品读取相同台账和版本')
-            other.board.group_list.setCurrentRow(2)
-            wait(lambda:('QA02',a) in other.matching and ('QA03',a) in other.matching,'仅为当前商品查询未配置门店')
-            edit(other,('QA02',a),36)
-            edit(other,('QA03',a),48)
-            other.reason.setText('按门店客群设不同库存目标')
-            modal(other.save,'productStrategyPreview',save(None))
-            wait(lambda:other.ready and len(other.saved)==3,'同商品按店分别维护 24、36、48')
-            other.board.group_list.setCurrentRow(0)
-            wait(lambda: original_a['id'] in other.in_filter,'按商品展示已配置门店')
-            shot('02-按商品管理生效策略')
-            edit(other, original_a['id'],12)
-            modal(other.save,'productStrategyPreview',save(None))
-            wait(lambda:other.ready and next(p['minimum'] for p in other.saved.values() if p['id']==original_a['id'])==12,
-                 '长期下限以原策略 V002 取代24')
-            check([p['minimum'] for p in repo.history(original_a['id'])]==[12,24],'原版本仍可追溯')
-
-            other.board.focus(original_a['id'])
-            other.board.model.checked.clear()
-            other.reason.setText('短期活动库存保障')
-            other.period.advanced.click()
-            other.period.overlay.setChecked(True)
-            end = (date.fromisoformat(day)+timedelta(days=2)).isoformat()
-            other.period.end.setDate(QDate.fromString(end,'yyyy-MM-dd'))
-            edit(other,original_a['id'],30)
-            shot('05-高级生效设置临时覆盖')
-            modal(other.save,'productStrategyPreview',save(None))
-            wait(lambda:other.ready and len(other.saved)==4,'临时策略与长期策略并存')
-            current = repo.list(('QA01',),sku=a)
-            check(active_max(current,end)==30 and active_max(current,(date.fromisoformat(end)+timedelta(days=1)).isoformat())==12,
-                  '失效日包含当日，次日恢复长期目标')
-            all_view = workspace.views.show_page(ALL)
-            wait(lambda:all_view.ready and len(all_view.visible)==5,'全部策略读取同一份版本台账')
-            shot('03-全部策略与重叠检查')
-            check(not win.results and not win.run_codes and not win.orders.head(day,'QA01'),'策略保存未启动计算或签发')
+            from strategy_acceptance import exercise_v2
+            exercise_v2(win,workspace,repo,day,root,modal,check,wait,shot,report,(a,b,c),mode)
             report['passed'] = True
         except Exception:
             report['error'] = traceback.format_exc()

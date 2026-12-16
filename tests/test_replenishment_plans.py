@@ -51,6 +51,50 @@ class Plans(unittest.TestCase):
         self.assertEqual(self.repo.list(),[original])
         self.assertEqual(self.events(),['保存'])
 
+    def test_busy_commit_waits_on_same_plan_and_audit_without_replaying(self):
+        from parameter_presets import snapshot
+        self.protect()
+        original = self.repo.save(value())
+        audit = p.Repository.event
+        with closing(sqlite3.connect(self.work.path)) as reader, patch.object(
+                p.Repository, 'event', side_effect=audit) as events:
+            def delayed(action):
+                reader.execute('BEGIN')
+                visible = reader.execute('SELECT id FROM replenishment_plans ORDER BY id').fetchall()
+                waits = []
+                def progress(message):
+                    if '等待提交' in message:
+                        # Release a real SQLite read transaction on the first blocked commit.
+                        self.assertEqual(reader.execute('SELECT id FROM replenishment_plans ORDER BY id').fetchall(), visible)
+                        waits.append(message)
+                        reader.rollback()
+                result = action(progress)
+                self.assertEqual(len(waits), 1)
+                return result
+            second = delayed(lambda notify: p.persist(
+                self.work.path, {**value(), 'name':'周二预案'}, progress=notify))
+            updated, added = delayed(lambda notify: self.repo.save_batch([
+                ({**second, 'note':'仅改一次'}, second), ({**value(), 'name':'新预案'}, None)],
+                expected_snapshot=snapshot(self.work), progress=notify))
+            delayed(lambda notify: p.remove(self.work.path, added, progress=notify))
+            self.assertEqual(events.call_count, 4)
+        self.assertEqual(updated['id'], second['id'])
+        self.assertEqual(updated['revision'], 2)
+        self.assertEqual({v['id']:v for v in self.repo.list()}, {v['id']:v for v in (original, updated)})
+        self.assertEqual(self.events(), ['保存','保存','批量导入','批量导入','删除'])
+
+    def test_commit_timeout_rolls_back_both_plans_and_audit(self):
+        import sqlite_write
+        self.protect()
+        original = self.repo.save(value())
+        with closing(sqlite3.connect(self.work.path)) as reader, patch.object(sqlite_write,'BUSY_WAIT',0):
+            reader.execute('BEGIN')
+            reader.execute('SELECT id FROM replenishment_plans').fetchall()
+            with self.assertRaises(sqlite_write.CommitBusy):
+                self.repo.save_batch([({**original, 'note':'未保存'}, original), (value(), None)])
+        self.assertEqual(self.repo.list(), [original])
+        self.assertEqual(self.events(), ['保存'])
+
     def test_incompatible_host_format_rejects_plan_save(self):
         self.protect(version=77)
         with self.assertRaisesRegex(wr.Conflict,'资料格式超出'):

@@ -72,6 +72,9 @@ class ParameterScene(QWidget):
         self.table.cellDoubleClicked.connect(lambda row,col:self.edit_one(row))
         for i, width in enumerate([48, 235, 100, 100, 250, 135, 170]):
             self.table.setColumnWidth(i, width)
+        from joined_filter_ui import table_subset
+        self.joined=table_subset('config.parameters',self,v,self.table,self.filter,
+                                 scope='当前来源 · 维护按全部勾选')
         v.addWidget(self.table, 1)
         self.note = label('', 'muted')
         v.addWidget(self.note)
@@ -152,9 +155,11 @@ class ParameterScene(QWidget):
 
     def filter(self, *_):
         words = self.search.text().lower().split()
+        eligible=[]
         for i in range(self.table.rowCount()):
             text = ' '.join(self.table.item(i, j).text() for j in range(1, 7)).lower()
-            self.table.setRowHidden(i, any(word not in text for word in words))
+            if all(word in text for word in words):eligible.append(i)
+        self.joined.restrict(eligible)
 
     def require(self):
         codes = self.selected()

@@ -73,6 +73,9 @@ class SetupDialog(ComponentDialog):
         self.table.setColumnWidth(0, 55)
         self.table.setColumnWidth(2, 190)
         self.table.setColumnWidth(3, 300)
+        from joined_filter_ui import table_subset
+        self.joined = table_subset('ax.directory',self,layout,self.table,self.filter_rows,
+                                    scope='已载入门店 · 核验按全部勾选')
         layout.addWidget(self.table, 1)
         form = QFormLayout()
         self.edge = QComboBox()
@@ -204,8 +207,9 @@ class SetupDialog(ComponentDialog):
 
     def filter_rows(self, *_):
         search = self.search.text().casefold().strip()
-        for row, item in enumerate((self.data or {}).get('items', [])):
-            self.table.setRowHidden(row, search not in (item['name'] + ' ' + item['code']).casefold())
+        self.joined.restrict([row for row, item in enumerate((self.data or {}).get('items', []))
+                            if search in (item['name'] + ' ' + item['code']).casefold()])
+        self.update_buttons()
 
     def select_visible(self, value):
         for row, check in enumerate(self.checks):
@@ -360,7 +364,8 @@ class SetupDialog(ComponentDialog):
     def update_buttons(self, *_):
         available = self.worker is None and not self._closing and not self.reconnecting
         setting = self.setup_state in ('RUNNING', 'READY', 'COMMITTING') or bool((self.last_status or {}).get('cleanup_pending'))
-        self.selection_count.setText(f'已选 {len(self.selected())} 家')
+        outside=sum(c.isChecked() and self.table.isRowHidden(i) for i,c in enumerate(self.checks))
+        self.selection_count.setText(f'已选 {len(self.selected())} 家'+(f' · 筛选外 {outside}' if outside else ''))
         for widget in [self.import_btn, self.template_btn, self.detect_btn, self.edge, self.profile, self.output, self.supplier_btn, self.table, self.all_btn, self.none_btn, *self.supplier_edits.values()]:
             widget.setEnabled(available and not setting)
         self.verify_btn.setEnabled(available and not setting and bool(self.selected()) and bool(self.edge.currentData()) and bool(self.profile.currentData()))

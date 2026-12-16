@@ -63,13 +63,22 @@ class Preparation:
             ('资料与连接维护', self.details),
         ])
         main.addLayout(row(label('门店补货资料', 'consoleHeading'), None, tools))
-        self.add_button = button('添加补货文件', h.sales.choose)
+        self.add_button = button('添加补货文件', lambda:h.sales.choose(host=h))
         self.replace_button = button('替换所选资料', self.replace_selected)
         self.replace_button.setEnabled(False)
         main.addLayout(row(h.aoxiang_fetch_btn, self.add_button, self.filters, None))
         search = row(self.search, self.replace_button)
         search.setStretch(0, 1)
         main.addLayout(search)
+        from joined_filter_ui import FilterBar, Field
+        self.joined=FilterBar('daily.sources',(
+            Field('name','门店或文件',column=0), Field('code','门店编码','code'),
+            Field('source','数据来源','enum',column=1), Field('day','资料日期','date',column=2),
+            Field('rows','商品行','number',column=3), Field('status','状态','enum',column=4),
+            Field('note','待处理原因',column=5)),middle,table=self.grid,compact=True,
+            scope_note='仅定位资料 · 顶部指标及计算按本批',choices=lambda k:{r[k] for r in self.records.values() if r.get(k)})
+        self.joined.changed.connect(self.filter)
+        main.addWidget(self.joined)
         main.addWidget(self.grid, 1)
         main.addWidget(self.range)
         self.guidance = Brief()
@@ -110,6 +119,13 @@ class Preparation:
         phases = (None, {'已就绪'}, {'待获取'}, {'待检查', '待识别'}, {'重复资料待核', '读取失败', '资料待核', '配置待核'})
         keys = {key for key, item in self.records.items()
                 if text in (item['name']+' '+key).casefold() and (not stage or item['status'] in phases[stage])}
+        if hasattr(self,'joined'):
+            from joined_fields import cell_value
+            def project(key):
+                item=self.records[key]
+                return {f.key:cell_value(f,item.get(f.key)) for f in self.joined.fields} | {
+                       'code':None if key.startswith('file:') else key}
+            keys=set(self.joined.match(list(keys),project,lambda k:k))
         self.grid.proxy.filter_keys(keys)
         self.refresh_range()
 
@@ -124,7 +140,7 @@ class Preparation:
                    for path in self.records.get(self.grid.key(row), {}).get('paths', ()))
 
     def replace_selected(self):
-        from PySide6.QtWidgets import QFileDialog
+        from work_feedback_ui import choose_workbooks
         paths = self.selected_sources()
         if not paths:
             return
@@ -139,7 +155,7 @@ class Preparation:
             from interaction_ui import confirm
             if not confirm(self.host, '核对共用源文件范围', f'这些原件包含 {len(owners)} 家门店。替换后将核对同一批门店的新版资料。\n{names}'):
                 return
-        chosen, _ = QFileDialog.getOpenFileNames(self.host, '选择替换资料', '', 'Excel (*.xlsx)')
+        chosen = choose_workbooks(self.host, '选择替换资料', 'Excel (*.xlsx)')
         if chosen:
             self.host.production.replace_sources(paths, chosen)
 

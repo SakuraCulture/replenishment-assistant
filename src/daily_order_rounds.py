@@ -150,6 +150,13 @@ def remember_jst(db,order,*,historical=False):
 
 def require_jst_dispatch(db,order,*,reuse=False):
     head=order['payload']['head'];oid,wh=head['oid'],head['warehouse']
+    from jst_manual_outcome import check_risk
+    check_risk(db,head)
+    if exists(db,'jst_cancellations') and db.execute(
+            'SELECT 1 FROM jst_cancellations WHERE oid=? AND warehouse=? AND successor=?',
+            (oid,wh,order['online'])).fetchone():
+        from aoxiang_rebuild_guard import jst_redo_note
+        jst_redo_note(db.execute('PRAGMA database_list').fetchone()[2],head)
     if not managed(db,head):
         return
     if exists(db,'daily_send_hold') and db.execute('SELECT 1 FROM daily_send_hold LIMIT 1').fetchone():
@@ -191,6 +198,9 @@ def bind_jst(db,order,facts):
 
 def retain_jst_reply(db,order,*,proof=None,internal=None,status=None,stage=None):
     from jst_auto_order_store import HISTORY, read
+    from jst_manual_outcome import late
+    if late(db,order,proof,stage,internal):
+        return order
     head=order['payload']['head']
     ident=remember_jst(db,order,historical=True)
     if not ident:
@@ -299,11 +309,54 @@ def publish_payment(db,head,version,ref):
     return _publish(db,head,'payment',version,ref,ref)
 
 
-def _release_allocation(db,head,reason):
-    from jst_batches import supersede_members
+def protect_stock(db,head,reason):
+    from jst_order_store import active, event
+    if not (gid:=active(db,head)) or not daily(db,head):
+        return
+    if not db.in_transaction:
+        raise RuntimeError('待交接库存须随新版需求一起保存')
+    # jst_headers is a local projection. The sealed generations and detail
+    # reservations are never edited. jst_active owns one slot per warehouse.
+    changed = db.execute("""UPDATE jst_headers SET payload=json_set(payload,
+        '$.hold_since',coalesce(json_extract(payload,'$.hold_since'),?),'$.hold_reason',?, '$.hold_token',lower(hex(randomblob(16))))
+        WHERE gid=?""",(wr.now(),reason,gid)).rowcount
+    if changed != 1:
+        raise wr.Conflict('原分配摘要缺失，请核对原任务')
+    event(db,head,'旧执行停止，原库存待交接',{'gid':gid,'reason':reason})
+
+
+def hold(db,gid):
+    if gid:
+        row=db.execute('SELECT payload FROM jst_headers WHERE gid=?',(gid,)).fetchone()
+        if row:
+            header=wr.loads(row[0])
+            if header.get('hold_since'):
+                return header
+
+
+def hold_note(header):
+    from datetime import datetime
+    start=header['hold_since']
+    duration = ''
+    try:
+        minutes=max(0,int((datetime.fromisoformat(wr.now())-datetime.fromisoformat(start)).total_seconds()//60))
+        duration=f'，已保护 {minutes//60} 小时 {minutes%60} 分'
+    except (ValueError,TypeError):
+        pass
+    return (f"{header['hold_reason']}，原分配 {header['summary']['quantity']} 件待交接{duration}。"
+            '核实新版需求后重新分配，确认前不释放。终止旧分配请核对原执行。')
+
+
+def _suspend_allocation(db,head,reason):
     from jst_order_store import active, event, exists as has_allocations
 
-    supersede_members(db,head,'',reason=reason)
+    # A version change stops the right to submit, not the stock reservation.
+    # Only discard unfinished work. The original batch membership is needed
+    # for paid corrections and its reservations remain part of its stock.
+    if exists(db,'jst_batch_members'):
+        db.execute("""UPDATE jst_batch_members SET status='cancelled',message=?
+                    WHERE oid=? AND warehouse=? AND status IN ('pending','failed')""",
+                   (reason,head['oid'],head['warehouse']))
     if exists(db,'jst_tasks'):
         db.execute("""UPDATE jst_tasks SET status='cancelled',message=? WHERE status IN ('pending','prepared')
                       AND json_extract(head,'$.oid')=? AND json_extract(head,'$.warehouse')=?""",
@@ -311,7 +364,7 @@ def _release_allocation(db,head,reason):
     if gid:=active(db,head):
         db.execute("""UPDATE jst_locks SET locked=0,at=?,reason=? WHERE oid=? AND warehouse=? AND gid=? AND locked=1""",
                    (wr.now(),reason,head['oid'],head['warehouse'],gid))
-        db.execute('DELETE FROM jst_active WHERE oid=? AND warehouse=? AND gid=?',(head['oid'],head['warehouse'],gid))
+        protect_stock(db,head,reason)
         db.execute('UPDATE jst_warehouses SET serial=serial+1 WHERE warehouse=?',(head['warehouse'],))
     if gid or has_allocations(db):
         event(db,head,reason,{'previous_generation':gid})
@@ -327,7 +380,7 @@ def publish_document(db,head,stage,version,ref,*,previous_head=None):
     reasons={'signed':'本仓签发已更新','return':'本仓门店回传已更新','operations':'本仓运营签发已更新'}
     if reason:=reasons.get(stage):
         _archive_jst(db,previous_head or head)
-        _release_allocation(db,previous_head or head,reason)
+        _suspend_allocation(db,previous_head or head,reason)
         if previous_head or (stage in ('return','operations') and version>1):
             db.execute('INSERT OR IGNORE INTO daily_warehouse_routes VALUES(?,?,?)',
                        (head['oid'],head['warehouse'],head['revision']))

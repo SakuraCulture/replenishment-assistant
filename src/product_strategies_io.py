@@ -24,7 +24,38 @@ REQUIRED = {'门店编码', '商品编码'}
 LONG = '长期有效'
 
 
-def scan(path, progress=lambda _: None, cancel=None):
+def maintenance(values, number):
+    # Shared parser for the legacy scanner and corrected draft rows.
+    values = dict(values)
+    ident = text(values.pop('id', ''))
+    operation = text(values.pop('operation', ''))
+    revision = values.pop('revision', None)
+    if operation not in ('', '新增', '修改', '启用', '停用'):
+        raise ValueError('操作列仅接受新增、修改、启用、停用或留空')
+    if not ident and (revision is not None or operation in ('启用','停用')):
+        raise ValueError('启用或停用已有策略须填写原策略编号及版本')
+    if ident and operation == '新增':
+        raise ValueError('明确新增时请将策略编号和版本留空')
+    if ident:
+        version = decimal(revision, '版本')
+        if version <= 0 or version != int(version):
+            raise ValueError('版本须为有效正整数')
+        values.update(id=ident, expected=int(version))
+    elif operation != '新增':
+        values['import_match'] = operation or '自动'
+    for side in ('minimum','maximum'):
+        if values.get(side) == '清除':
+            values[side] = None
+    if 'start' in values:
+        values['start'] = end_date(values['start'])
+    if 'end' in values:
+        values['end'] = None if values['end'] == LONG else end_date(values['end'])
+    if operation in ('启用', '停用'):
+        values['enabled'] = operation == '启用'
+    return {'line': number, **values}
+
+
+def scan(path, progress=lambda _: None, cancel=None, *, capture=False):
     path = Path(path)
     if path.suffix.lower() != '.xlsx':
         raise ValueError('请选择 .xlsx 维护文件')
@@ -51,35 +82,14 @@ def scan(path, progress=lambda _: None, cancel=None):
             if not any(cell.value == 0 or text(cell.value) for cell in row):
                 continue
             values = {recognized[title]: cell.value for title, cell in cells.items()}
+            if capture:
+                faults = [recognized[title] for title, c in cells.items() if c.data_type in ('f', 'e')]
+                requests.append((number, values, faults))
+                continue
             try:
                 if any(c.data_type in ('f', 'e') for c in cells.values()):
                     raise ValueError('维护字段请填写实际值')
-                ident = text(values.pop('id', ''))
-                operation = text(values.pop('operation', ''))
-                revision = values.pop('revision', None)
-                if operation not in ('', '新增', '修改', '启用', '停用'):
-                    raise ValueError('操作列仅接受新增、修改、启用、停用或留空')
-                if not ident and (revision is not None or operation in ('启用','停用')):
-                    raise ValueError('启用或停用已有策略须填写原策略编号及版本')
-                if ident and operation == '新增':
-                    raise ValueError('明确新增时请将策略编号和版本留空')
-                if ident:
-                    version = decimal(revision, '版本')
-                    if version <= 0 or version != int(version):
-                        raise ValueError('版本须为有效正整数')
-                    values.update(id=ident, expected=int(version))
-                elif operation != '新增':
-                    values['import_match'] = operation or '自动'
-                for side in ('minimum','maximum'):
-                    if values.get(side) == '清除':
-                        values[side] = None
-                if 'start' in values:
-                    values['start'] = end_date(values['start'])
-                if 'end' in values:
-                    values['end'] = None if values['end'] == LONG else end_date(values['end'])
-                if operation in ('启用', '停用'):
-                    values['enabled'] = operation == '启用'
-                requests.append({'line': number, **values})
+                requests.append(maintenance(values, number))
             except (ValueError, OverflowError) as exc:
                 notices.append({'line': number, 'store': text(values.get('store')), 'sku': text(values.get('sku')),
                                 'reason': str(exc)})

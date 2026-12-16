@@ -22,6 +22,9 @@ def require_generation(db, generation, digest, *, historical=False):
         raise Conflict('生成记录已变化，请刷新后重试：'+number)
     if historical:
         return
+    from daily_order_rounds import hold
+    if hold(db,gid):
+        raise Conflict('生成记录或仓资料已更新，门店回传或运营签发依据已更新，原占用待交接：'+number)
     wh=h['warehouse']
     stock=batch_state(db,generation['batch_id'],wh) if generation.get('batch_id') else warehouse_state(db,wh)
     if (active(db,h)!=gid or not stock or (stock[0]!=generation['bid'] and locked(db,h)!=gid)):
@@ -67,7 +70,8 @@ def guard_operations(db, head):
 
 def guard_payment(db, p):
     gid=p['payload'].get('jst_generation')
-    if gid and active(db,p['head'])!=gid:raise Conflict('付款草稿对应生成单已变化，请重新核对')
+    from daily_order_rounds import hold
+    if gid and (active(db,p['head'])!=gid or hold(db,gid)):raise Conflict('付款草稿对应生成单已变化，请重新核对')
 
 
 def saved_execution_reason(db, head, *, allow_redo=False, check_automatic=True):
