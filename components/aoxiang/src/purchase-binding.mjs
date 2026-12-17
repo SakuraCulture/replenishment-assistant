@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import {portablePath} from './portable-assets.mjs';
 import path from 'node:path';
 import {canonical,sha256,fail,now,uid,businessDate,sameIdentity} from './common.mjs';
+import {ownsRun} from './purchase-history.mjs';
 import {PurchaseCoordinator} from './purchase-coordinator.mjs';
 import {nativeCreationEvidence} from './purchase-create-service.mjs';
 import {bindingRequest,canBind,bindingEligible,checkedBinding} from './purchase-create-contract.mjs';
@@ -24,25 +25,26 @@ export class PurchaseBindingService{
   constructor({state,creates,creationService,progress=()=>{},coordinatorFactory=o=>new PurchaseCoordinator(o)}){Object.assign(this,{state,creates,creationService,progress,coordinatorFactory});}
   async readProof(r,proposal,{signal,confirming=false}={}){
     const id=r.id;
-    const p=r.intent,request=bindingRequest(proposal.request),context=await this.creationService.context(p,signal);
+    const p=r.intent,request=bindingRequest(proposal.request),context=await this.creationService.context(p,signal,{historical:true});
+    const access=context.access,identity=access?.actor||p.identity;
     const manual=Boolean(request.operator),requireNote=manual||r.uploadAttempted;
     await this.creationService.preflight(p,{forBinding:true,...(manual?{manual}: {})});
     const stop=()=>{if(signal?.aborted)fail('PAUSED','已停止核对；原采购任务和已受理导出保留');};stop();
     let marked=[];
     if(manual){
-      const result=await markedOrders(context.adapter,r);
+      const result=await markedOrders(context.adapter,r,access);
       marked=result.marked.filter(c=>!(r.baseline?.orderIds||[]).includes(c.supplyOrderId)).map(c=>c.supplyOrderId);
     }else if(r.uploadAttempted){
       if(!r.baseline?.from||!Array.isArray(r.baseline.orderIds))fail('BINDING_BASELINE_MISSING','缺少原上传前范围，无法排除旧单和意外多单');
-      const current=await context.adapter.queryCreateOrders({identity:p.identity,buyerWarehouseCode:p.basis.store,name:p.target.displayName,from:r.baseline.from,to:businessDate(),dateBasis:'created'});
+      const current=await context.adapter.queryCreateOrders({identity,buyerWarehouseCode:p.basis.store,name:access?.name||p.target.displayName,from:r.baseline.from,to:businessDate(),dateBasis:'created'});
       stop();
-      if(!sameIdentity(current.query?.identity,p.identity))fail('WRONG_IDENTITY','采购候选查询身份变化');
+      if(!sameIdentity(current.query?.identity,identity))fail('WRONG_IDENTITY','采购候选查询身份变化');
       marked=current.rows.filter(c=>c.buyerMessage===p.note&&!r.baseline.orderIds.includes(c.supplyOrderId)).map(c=>c.supplyOrderId);
     }
     stop();
     if(requireNote&&(marked.length!==1||marked[0]!==request.order_id))
       fail('PURCHASE_NOT_UNIQUE','本次导入标记下不是恰好这一张采购单，保留原任务待核',{orders:marked.slice(0,30)});
-    const engine=this.coordinatorFactory({state:this.state,...context,onProgress:e=>{
+    const engine=this.coordinatorFactory({state:this.state,...context,history:access&&{...access,orderId:request.order_id},onProgress:e=>{
       if(!confirming&&e.stage==='PURCHASE_RUNNING'){
         const current=this.creates.get(id);this.creates.putBindingProposal(id,current.sequence,{...current.bindingProposal,runId:e.runId},'BINDING_DOWNLOAD_BOUND');
       }
@@ -51,9 +53,10 @@ export class PurchaseBindingService{
     const run=request.created_day?await engine.run(proposal.runId?{runId:proposal.runId}:{target:p.target,from:request.created_day,to:request.created_day,dateBasis:'created',orderId:request.order_id,rerun:true}):
       await runKnownPurchase(engine,this.state,{target:p.target,orderId:request.order_id,rerun:true,...(proposal.runId?{runId:proposal.runId}:{})});
     stop();
-    if(!sameIdentity(run.identity,p.identity)||(request.created_day?(run.from!==request.created_day||run.to!==request.created_day):run.queryMode!=='order_id'))fail('BINDING_PROOF','采购查询日期、单号精查口径或身份不符');
+    if(!(access?ownsRun(run,p):sameIdentity(run.identity,p.identity))||(request.created_day?(run.from!==request.created_day||run.to!==request.created_day):run.queryMode!=='order_id'))fail('BINDING_PROOF','采购查询日期、单号精查口径或身份不符');
     const candidate={supplyOrderId:request.order_id,buyerMessage:requireNote?p.note:''};
     const evidence=await nativeCreationEvidence(p,null,candidate,engine,run);
+    if(access)evidence.readBy=identity;
     stop();
     return {schema:1,operation:'purchase.binding.proof',purchaseId:id,basis:p.basis,request,requireNote,uniqueMarkedOrders:marked,runId:run.id,evidence,...(!request.created_day?{nativeCreatedDay:run.pairValidation?.createdDay||null}:{})};
   }

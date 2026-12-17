@@ -12,15 +12,16 @@ export function manualAuthor(operator,reason){
     fail('MANUAL_IMPORT_INPUT','请填写经办人及核对依据');
 }
 
-export async function markedOrders(adapter,record){
+export async function markedOrders(adapter,record,access=null){
   const p=record.intent;
   const from=record.baseline?.from||(record.uploadAttempted?null:businessDate(new Date(record.createdAt)));
   if(!from||record.uploadAttempted&&!Array.isArray(record.baseline?.orderIds))
     fail('BINDING_BASELINE_MISSING','缺少原提交范围，请核对原任务');
   const to=businessDate();
-  const current=await adapter.queryCreateOrders({identity:p.identity,buyerWarehouseCode:p.basis.store,name:p.target.displayName,
+  const identity=access?.actor||p.identity;
+  const current=await adapter.queryCreateOrders({identity,buyerWarehouseCode:p.basis.store,name:access?.name||p.target.displayName,
     from,to,dateBasis:'created',reuseExistingPage:true});
-  if(!sameIdentity(current.query?.identity,p.identity))fail('WRONG_IDENTITY','采购候选查询身份变化');
+  if(!sameIdentity(current.query?.identity,identity))fail('WRONG_IDENTITY','采购候选查询身份变化');
   if(current.query.warehouseCode!==p.basis.store||current.query.total!==current.rows.length||
       canonical(current.query.orderIds)!==canonical(current.rows.map(row=>row.supplyOrderId)))
     fail('PURCHASE_QUERY_CHANGED','未核实原商家和门店的完整采购范围');

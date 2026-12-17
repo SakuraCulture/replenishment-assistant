@@ -87,6 +87,8 @@ def validate_for_upload(path, package, configuration, suppliers, *, cancel=None,
         raise ValueError('采购上传文件已变化')
     def validate(db=None):
         validate_basis(path, plan, configuration, suppliers, cancel=cancel, _db=db, for_binding=for_binding)
+        if for_binding:
+            return None  # Admission protects new dispatch, not looking up an existing order.
         current_admission=check_admission(path,plan,db=db)
         if plan.get('admission') is not None and current_admission!=plan['admission']:
             raise ValueError('采购准入依据已变化，请重新核对采购预览；未重新上传')
@@ -98,7 +100,7 @@ def validate_for_upload(path, package, configuration, suppliers, *, cancel=None,
             db.execute('BEGIN')
             if for_binding:
                 from aoxiang_purchase import validate_original_context
-                validate_original_context(db, plan, configuration, suppliers, cancel=cancel)
+                validate_original_context(db, plan, configuration, suppliers, cancel=cancel, historical=True)
             else:
                 validate(db)
             return _hash(encoded(facts(db,intent['basis'],payment_only=True)))

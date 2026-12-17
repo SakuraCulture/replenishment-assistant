@@ -7,6 +7,7 @@ def needs_attention(row):
     from payment_facts import attention
     task = row.get('generation_task') or {}
     tracking = row.get('platform_tracking') or {}
+    progress = row.get('receipt_progress') or {}
     changed = any(row.get('present', {}).get(s) and not row.get('health', {}).get(s, True)
                   and not (s=='payment' and row.get('reviewed_payment'))
                   for s in ('return', 'operations', 'payment', 'receipt'))
@@ -14,6 +15,8 @@ def needs_attention(row):
                 or row.get('warehouse') == '旧版未标仓'
                 or row.get('execution_conflict') or row.get('purchase_history')
                 or tracking.get('receipt_needs_review')
+                or tracking.get('linked_purchase') and (progress.get('short') or progress.get('extra')
+                    or progress.get('quantity_conflict') or progress.get('amount_conflict'))
                 or (row.get('stock_hold') and row.get('next') == 'jst_generate')
                 or row.get('status') in ('分配待核', '原执行待核', '占用待处理')
                 or (row.get('status')=='采购待核对' and not row.get('purchase_preview_ready') and not row.get('automatic_handoff'))

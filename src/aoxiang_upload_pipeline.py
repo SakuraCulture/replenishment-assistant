@@ -111,6 +111,8 @@ def run_verification(runner, job):
                 # query failure independently. A failed query proves no void.
                 error = item_error(exc)
                 observed = changes.get('purchase_observation') or item.get('purchase_observation') or {}
+                if known_receipt(observed) and error['code'] in ('WRONG_IDENTITY','PURCHASE_ACCESS_REQUIRED') and runner.refresh_reader(error):
+                    retry = retry_plan(item.get('verification_retry'), 'verify', store.clock())
                 if (database_busy_error(error) or (known_receipt(observed) and verification_retryable(error))) and not import_failure(observed):
                     retry = retry_plan(item.get('verification_retry'), 'verify', store.clock())
                 changes.update(error=error)
@@ -303,6 +305,8 @@ def run_upload(runner, job):
         except Exception as exc:
             error = item_error(exc)
             observed = item.get('purchase_observation') or {}
+            if known_receipt(observed) and error['code'] in ('WRONG_IDENTITY','PURCHASE_ACCESS_REQUIRED') and runner.refresh_reader(error):
+                error={'code':'BROWSER_DISCONNECTED','message':'已重新核验登录，仅查原受理任务'}
             retry = database_busy_error(error) or (known_receipt(observed) and verification_retryable(error))
             fail(item, error, 'verify' if retry else None)
 

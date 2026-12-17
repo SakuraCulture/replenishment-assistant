@@ -53,8 +53,11 @@ def warning(row, reason, *, stale=False):
 
 
 def sync_failure(row,error):
+    from receipt_continuity import reason,describe
     from aoxiang_purchase_messages import business_note
-    why=business_note(error.get('message') if isinstance(error,dict) else str(error),
+    if isinstance(error,dict):
+        row.update(sync_code=error.get('code',''),sync_filter=reason(error))
+    why=business_note(describe(error) if isinstance(error,dict) else str(error),
                       '平台连接中断，请按原单继续同步')
     return warning(row,'最近同步失败 · '+why+(' · 数据可能滞后' if row.get('observed_at') else ''),stale=True)
 
@@ -178,7 +181,12 @@ def calculate(intent,binding,o,verified):
     if q_base is not None and q_main is not None and q_main!=q_base:
         bad_total=True
     q=q_base if q_base is not None else q_lines if not mismatch and q_main==q_lines else None
-    unit_failure=False
+    # The original native PO may be the only place with a verified unit.
+    # Its conflicts survive in the manifest even if the legacy intent has no unit field.
+    issues=o.get('issues') or []
+    unit_issues={t.get('sku') for t in issues
+                 if t.get('code') in ('RECEIPT_UNIT_CHANGED','RECEIPT_UNIT_UNKNOWN')}
+    unit_failure=bool(unit_issues)
     if not rows:
         notes.append('缺少平台商品明细')
     for sku in codes:
@@ -196,9 +204,11 @@ def calculate(intent,binding,o,verified):
         reason=''
         if sku in missing:
             reason='未见该款，不能按零入库'
-        elif actual and (not unit or (ref.get('unit') and ref['unit']!=unit)):
+        elif actual and (sku in unit_issues or None in unit_issues or not unit
+                         or (ref.get('unit') and ref['unit']!=unit)):
             unit_failure=True
             raw=None
+            unit=ref.get('unit') or '待核'
             reason='平台基础单位待核'
         elif sku in additional:
             reason='非原采购商品'
@@ -233,11 +243,11 @@ def calculate(intent,binding,o,verified):
         notes.append(f'{pending} 款入库数量待核')
     if missing_amount:
         notes.append(f'{missing_amount} 款入库金额待核')
-    issues=o.get('issues') or []
     for issue in issues:
         if issue.get('code')!='RECEIPT_NUMBER_UNKNOWN':
             notes.append(issue.get('message') or '原始资料待核')
-    basis_issue=any(t.get('code') in ('RECEIPT_PURCHASE_CHANGED','RECEIPT_SKU_CONFLICT','RECEIPT_UNIT_UNKNOWN')
+    basis_issue=any(t.get('code') in ('RECEIPT_PURCHASE_CHANGED','RECEIPT_SKU_CONFLICT','RECEIPT_UNIT_UNKNOWN',
+                                      'RECEIPT_UNIT_CHANGED')
                     for t in issues)
     if basis_issue:
         rq=None
@@ -250,7 +260,7 @@ def calculate(intent,binding,o,verified):
             effective={**intent,**{k:v for k,v in (binding.get('manualRevision') or {}).items()
                                    if k in ('rows','totalQuantity','totalAmount')}}
             validate_observation(o,effective)
-            final=not (bad_total or bad_receipt or bad_amount or unit_failure or mismatch)
+            final=not (bad_total or bad_receipt or bad_amount or unit_failure or mismatch or basis_issue)
         except (KeyError,TypeError,ValueError,InvalidOperation):
             notes.append('平台已完成，最终收货依据待核')
     gaps=[Decimal(v['difference']) if v['difference'] is not None else None for v in item]
@@ -366,6 +376,8 @@ def fields(p,stamp):
         return label
     # Put a failed sync first so that even a narrowed column shows the warning.
     prefix=('可能滞后 · ' if p.get('observed_at') else '同步失败 · ') if p['stale'] else ''
+    if p.get('sync_action'):
+        prefix=p['sync_action']+' · '
     note=' · 待核' if not prefix and p['review'] and '待核' not in p['status'] else ''
     missing='尚未同步' if not p['observed_at'] and not p['review'] else '待核'
     pct=number(p.get('percent'))

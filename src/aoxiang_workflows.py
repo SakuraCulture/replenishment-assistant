@@ -348,6 +348,53 @@ class Workflows:
                 require(self.business_path,items)
             return self._new(db, 'receipt', items)
 
+    def continue_receipts(self, records):
+        """Reuse the active read, resume only selected paused items, queue new ones once."""
+        if not records or len(records)>MAX_ORDERS:
+            raise ValueError('每批请选择1至256张明确采购单')
+        requested={}
+        for r in records:
+            if (r.get('receipt_terminal') and not r.get('final_only') or
+                    (r.get('receipt_summary') or {}).get('status')=='已作废' or
+                    r.get('receipt_state') in ('SYNCED','VOIDED','VOIDED_REVIEW') or
+                    (r.get('binding') or {}).get('status')=='已作废'):
+                raise ValueError('已作废或已登记的原采购不重复同步，请刷新列表')
+            key=r['id']
+            if key in requested:raise ValueError('同批次采购重复，请核对原单')
+            requested[key]=dict(key=key,purchase_id=key,basis=copy.deepcopy(r['basis']),
+                                display_name=(r.get('target') or {}).get('displayName'),
+                                order_id=r['binding']['orderId'],receipt_since=r.get('receipt_sequence'))
+        with self.db(True) as db:
+            if self.business_path:
+                from aoxiang_receipt_scope import require
+                require(self.business_path,list(requested.values()))
+            hits=[]
+            for row in db.execute('SELECT payload FROM ax_workflows WHERE state IN (?,?,?,?)',ACTIVE).fetchall():
+                j=json.loads(row[0])
+                if j['kind']!='receipt':continue
+                matching=[]
+                for i in j['items']:
+                    v=requested.get(i['key'])
+                    if not v or i['state'] in DONE_ITEM:continue
+                    if any(i.get(k)!=v[k] for k in ('purchase_id','order_id','basis')):
+                        raise ValueError('原同步绑定已变化，请刷新并核对原采购')
+                    matching.append(i['key'])
+                if not matching:continue
+                if j['state']=='PAUSED':
+                    j=self._recover_original(db,j,keys=matching)
+                hits.append(j)
+                for key in matching:requested.pop(key)
+            if requested:hits.append(self._new(db,'receipt',list(requested.values())))
+            return {**hits[-1],'matched_batches':[j['id'] for j in hits]}
+
+    def request_receipt_stop(self,id):
+        with self.db(True,timeout=.2) as db:
+            j=self._get(db,id)
+            if j['kind']=='receipt' and j['state'] in ('QUEUED','YIELDED','RUNNING'):
+                j['stop_requested']=True
+                if j['state']!='RUNNING':j['state']='PAUSED'
+                self._save(db,j,'STOP_REQUESTED')
+
     def claim(self,id):
         with self.db(True) as db:
             job=self._get(db,id);job.update(state='RUNNING',execution_token=uuid.uuid4().hex)
@@ -437,6 +484,7 @@ class Workflows:
             if not job.get('verification_queue') and scope is not None and not any(i['key'] in scope and i['state'] not in DONE_ITEM for i in job['items']):
                 raise ValueError('上次勾选范围已经完成；请勾选其他未处理订单，再点“仅执行勾选项”')
             job['state'] = 'QUEUED'
+            if job['kind']=='receipt':job['stop_requested']=False
             return self._save(db, job, 'RESUMED_ORIGINAL')
 
     def _recover_original(self, db, job, *, include_cancelled=False, keys=None):
@@ -476,6 +524,9 @@ class Workflows:
             if cancelled and not include_cancelled:continue
             if item['state'] in ('PENDING','RUNNING','FAILED','REVIEW','ACCEPTED') or cancelled:
                 item['previous_error']=item.get('error')
+                if job['kind']=='receipt':
+                    item.pop('receipt_retry',None)
+                    job['stop_requested']=False
                 item['error']=None
                 item['state']='ACCEPTED' if job['kind']=='upload' and (item.get('purchase_observation') or {}).get('taskId') and original_pending(item) else 'PENDING'
                 if cancelled:item.pop('cancelled_unstarted',None)
@@ -607,6 +658,13 @@ class Workflows:
             for row in db.execute("SELECT payload FROM ax_workflows WHERE state='RUNNING'").fetchall():
                 job = json.loads(row[0])
                 job.update(state='YIELDED' if job.get('automatic') else 'PAUSED', message='上次中断；保留确切采购及下载任务，继续前读取原状态')
+                if job['kind']=='receipt':
+                    if job.get('stop_requested'):
+                        job['state']='PAUSED'
+                    else:
+                        for i in job['items']:
+                            if i['state']=='RUNNING':i['state']='PENDING'
+                        job.update(state='YIELDED',message='收货同步中断，自动续查原采购及已受理任务')
                 if (job.get('daily_preview') and job['kind']=='prepare' and not job.get('stop_requested')
                         and all(i.get('expected_payment') and not i.get('submission_started') for i in job['items'])):
                     for i in job['items']:
@@ -709,6 +767,9 @@ class Workflows:
                 if n<0 or n>=len(job['items']) or job['items'][n]['state'] not in ('FAILED','REVIEW'):raise ValueError('仅可重跑失败或核对待核项')
             for n in positions:
                 item=job['items'][n];item['attempts']=item.get('attempts',0)+1
+                if job['kind']=='receipt':
+                    item.pop('receipt_retry',None)
+                    job.update(stop_requested=False,next_poll_at=0)
                 item['previous_error']=item.get('error');item['state']='PENDING';item['error']=None
             if job['state']!='RUNNING':job['state']='QUEUED'
             if job['state']=='QUEUED':job['dispatch_keys']=[job['items'][n]['key'] for n in positions]
@@ -736,6 +797,64 @@ class Workflows:
     def schedules(self):
         with self.db() as db:
             return [json.loads(r[0]) for r in db.execute('SELECT payload FROM ax_schedules ORDER BY rowid')]
+
+    def _manual_receipt_projection(self, purchase_id, record):
+        # No periodic watch and no user pause timestamp. A later explicit
+        # pause writes updated_at and takes precedence even after enqueue.
+        return dict(id=purchase_id, basis=record['basis'], order_id=record['scope']['orderId'],
+                    terminal=False, final_pending=False, failures=0, active_job=None,
+                    created_at=self.clock(), enabled=False, automation_paused=True, interval_seconds=1800)
+
+    def recover_receipt_backlog(self, *, timeout=10):
+        """Revisit only failed original reads. Never enable/clear a schedule here."""
+        if not self.business_path:return []
+        from aoxiang_receipt_scope import assess, historic_read_failures, restorable_payment_receipts
+        from receipt_continuity import configuration_change, PLATFORM
+        def eligible(s):
+            err=s.get('last_error') or {}
+            return (not s.get('retired') and not s.get('payment_review')
+                    and not (s.get('automation_paused') and s.get('updated_at'))
+                    and not s.get('read_recovery_exhausted') and
+                    (err.get('code') in PLATFORM|{'IDENTITY_RESPONSE_TIMEOUT','PROCESS_INTERRUPTED'}
+                     or configuration_change(err)))
+        with self.db(timeout=timeout) as db:
+            known={row[0]:json.loads(row[1]) for row in db.execute('SELECT id,payload FROM ax_schedules ORDER BY rowid')}
+        candidates=[v for v in known.values() if eligible(v)]
+        candidates.extend(v for v in historic_read_failures(self.folder) if v['id'] not in known and eligible(v))
+        if not candidates:return []
+        linked=restorable_payment_receipts(self.folder,candidates,check_retired=False)
+        proposed=[dict(key=s['id'],purchase_id=s['id'],basis=s['basis'],order_id=s['order_id'],
+                       display_name=s.get('display_name'),receipt_since=linked[s['id']].get('sequence'))
+                  for s in candidates if s['id'] in linked]
+        if not proposed:return []
+        states=assess(self.business_path,proposed)
+        with self.db(True,timeout=timeout) as db:
+            hold=set()
+            for row in db.execute("SELECT payload FROM ax_workflows WHERE state IN (?,?,?,?)",ACTIVE):
+                j=json.loads(row[0])
+                if j['kind']=='receipt':hold.update(i['key'] for i in j['items'])
+            items=[]
+            for item in proposed:
+                key=item['key']
+                if key in hold or not states[key]['eligible'] or states[key].get('payment_review'):continue
+                row=db.execute('SELECT payload FROM ax_schedules WHERE id=?',(key,)).fetchone()
+                if (json.loads(row[0]) if row else None)!=known.get(key):continue
+                if not row:
+                    # Old manual queries could leave only the native ledger.
+                    # Commit its verified projection with the one-off job so the
+                    # dispatch guard can still reject removal or a later pause.
+                    record=linked[key]
+                    if not eligible({'last_error':record.get('error')}):
+                        continue
+                    monitor=self._manual_receipt_projection(key,record)
+                    monitor.update(last_error=record['error'],last_state=record['state'],needs_review=True,
+                                   summary=record.get('summary'),terminal=bool(record.get('terminal')),
+                                   local_head=states[key]['head'],next_at=self.clock()+monitor['interval_seconds'])
+                    db.execute('INSERT INTO ax_schedules VALUES(?,?)',(key,encoded(monitor)))
+                items.append(item)
+            return [self._new(db,'receipt',items[k:k+MAX_ORDERS],backlog_recovery=True,
+                              message='正在核对历史采购，仅续查原单和已受理的导出任务')
+                    for k in range(0,len(items),MAX_ORDERS)]
 
     def schedule(self, purchase_id):
         with self.db() as db:
@@ -809,7 +928,8 @@ class Workflows:
                     db.execute('UPDATE ax_schedules SET payload=? WHERE id=?', (encoded(s), s['id']))
             return job
 
-    def observe_schedule(self, purchase_id, record, *, error=None, review=False, acknowledgement_verified=False):
+    def observe_schedule(self, purchase_id, record, *, error=None, review=False, acknowledgement_verified=False,
+                         exhausted=False):
         local_head=None
         local=None
         if record and self.business_path and record.get('basis'):
@@ -820,8 +940,7 @@ class Workflows:
             row = db.execute('SELECT payload FROM ax_schedules WHERE id=?', (purchase_id,)).fetchone()
             if not row:
                 if not local_head or not (record.get('scope') or {}).get('orderId'):return
-                s={'id':purchase_id,'basis':record['basis'],'order_id':record['scope']['orderId'],'terminal':False,'final_pending':False,'failures':0,
-                   'active_job':None,'created_at':self.clock(),'enabled':False,'automation_paused':True,'interval_seconds':1800}
+                s=self._manual_receipt_projection(purchase_id,record)
             else:s = json.loads(row[0])
             if record and ((record.get('basis') and record['basis'] != s['basis'])
                            or ((record.get('scope') or {}).get('orderId') not in (None,s['order_id']))):
@@ -833,12 +952,19 @@ class Workflows:
             if record:
                 s['last_state'] = record['state']
                 s['summary'] = record.get('summary')
+                if record.get('state') in ('IDLE','SYNCED','VOIDED') and not error:
+                    s.pop('read_recovery_exhausted',None)
                 if local_head:s['local_head']=local_head
             if record and record['state']=='SYNCED' and record.get('hostReceipt'):
                 self._finish_reviewed_receipt(db,purchase_id,s,record,acknowledgement_verified)
             payment_review=s.get('payment_review',False) if local is None else bool(local.get('payment_review'))
             if (record or {}).get('state') in ('SYNCED','VOIDED','VOIDED_REVIEW'):
                 payment_review=False
+            if exhausted:s['read_recovery_exhausted']=True
+            if record and record['state']=='RUNNING' and not error:
+                # Started is not proof of recovery. Preserve the last error until a fresh result.
+                error=s.get('last_error')
+                review=s.get('needs_review',False)
             s.update(terminal=terminal, enabled=s['enabled'] and not terminal, needs_review=bool(review or payment_review), last_error=error,
                      last_observed_at=self.clock(), failures=s['failures'] + 1 if error else 0)
             if payment_review or 'payment_review' in s:s['payment_review']=payment_review

@@ -144,6 +144,19 @@ def observe_failures(path,observed):
                     observed[key]=schedule_warning(observed[key],json.loads(raw))
                 except BAD:
                     observed[key]=rp.warning(dict(observed[key]),'同步记录异常，最近查询结果待核',stale=True)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='ax_workflows'").fetchone():
+                from receipt_continuity import mark_activity
+                for raw, in db.execute("""SELECT payload FROM ax_workflows
+                        WHERE state IN ('QUEUED','RUNNING','YIELDED') AND json_extract(payload,'$.kind')='receipt'"""):
+                    job=json.loads(raw)
+                    scope=job.get('dispatch_keys')
+                    for item in job['items']:
+                        k=item.get('purchase_id')
+                        if k not in observed or scope is not None and k not in scope:continue
+                        value=observed[k]
+                        if (value.get('purchase_id')==k and item.get('order_id')==value.get('po')
+                                and value.get('basis_token')==_token(item.get('basis'))):
+                            observed[k]=mark_activity(value,item,job['state'])
     except (OSError,sqlite3.Error):
         for key,item in observed.items():
             if not item.get('final'):

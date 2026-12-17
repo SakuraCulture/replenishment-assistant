@@ -10,15 +10,13 @@ from aoxiang_purchase_tasks import prepare, validate_for_upload
 from aoxiang_purchase import preflight_payment
 from aoxiang_receipts import ReceiptPaymentReview, existing_receipt, synchronize, verify_acknowledgement
 from aoxiang_workflows import DONE_ITEM
+import receipt_continuity as continuity
 from sqlite_write import CommitBusy, is_busy
 
 RETRYABLE = {'TASK_PENDING', 'PURCHASE_DOWNLOAD_HTTP', 'DOWNLOAD_FAILED', 'DOWNLOAD_TIMEOUT', 'TASK_NOT_FOUND', 'SAVE_BLOCKED'}
 # Only queries of the already bound PO may continue on the existing schedule.
 # Identity conflicts, changed orders and ambiguous uploads still require review.
-RECEIPT_READ_BACKOFF = RETRYABLE | {
-    'CONNECTION_LOST','BROWSER_DISCONNECTED','PURCHASE_QUERY_TIMEOUT',
-    'IDENTITY_RESPONSE_TIMEOUT','TASK_LIST_TIMEOUT','PURCHASE_RESPONSE_TIMEOUT',
-}
+RECEIPT_READ_BACKOFF = continuity.PLATFORM | continuity.TECHNICAL
 SESSION_ERRORS = {'COMPONENT_EXITED', 'COMPONENT_DISCONNECTED', 'PROTOCOL_FRAME', 'FRAME_TOO_LARGE', 'DISPATCH_UNKNOWN', 'RESPONSE_UNKNOWN', 'WORKER_RESPONSE_UNKNOWN', 'WRONG_IDENTITY', 'CONNECTION_NOT_ESTABLISHED', 'LOGIN_REQUIRED'}
 
 
@@ -56,6 +54,22 @@ class Runner:
         self.component_root, self.business_path = Path(component_root), Path(business_path)
         self.cancel, self.progress, self.delay = cancel, progress, delay
         self.verification_wait, self.verification_interval = verification_wait, verification_interval
+        self.login_checked = False
+
+    def refresh_reader(self, error):
+        """A changed Edge login may be adopted for an existing read only."""
+        if error.get('code') not in ('WRONG_IDENTITY','PURCHASE_ACCESS_REQUIRED') or self.login_checked:
+            return False
+        self.login_checked = True
+        from aoxiang_current_login import current_configuration
+        try:
+            config=current_configuration(self.client,self.progress,self.cancel,original_read=True)
+            return config.get('login_policy')=='current_edge' and (config.get('enabled') or config.get('history_reader_verified'))
+        except Cancelled:
+            raise
+        except Exception as exc:
+            error.update(item_error(exc))
+            return False
 
     def wait_status(self, action, id_field, id, *, cancel_action, notify=lambda _: None):
         from work_progress import report
@@ -155,6 +169,8 @@ class Runner:
             # Only poll a known accepted task. start() then takes the component's
             # observe-only branch; the durable upload flag is never reset.
             remaining = deadline - time.monotonic()
+            if original and record.get('uploadAttempted') and not record.get('additionalTaskIds') and self.refresh_reader(error):
+                continue
             if (record.get('taskId') and record.get('uploadAttempted') and not record.get('additionalTaskIds')
                     and error.get('code') == 'TASK_PENDING' and remaining > 0):
                 self.progress('翱象已受理，等待原采购任务完成；正在继续核对…')
@@ -171,10 +187,15 @@ class Runner:
         guard_item={**item,'basis':{**item['basis'],**initial['head']}}
         id = item['purchase_id']
         current = initial
+        last = None
         def observe(r, *, acknowledged=False):
-            nonlocal current
+            nonlocal current,last
             if r['scope']['orderId'] != item['order_id'] or r['basis'] != item['basis']:
                 raise ValueError('收货任务关联变化，停止采用')
+            stamp=(r.get('sequence'),r['state'],acknowledged)
+            if r.get('sequence') and last==stamp:
+                return
+            last=stamp
             from aoxiang_receipt_scope import assess
             current=assess(self.business_path,[guard_item])[item['key']]
             if not current['eligible']:
@@ -182,13 +203,26 @@ class Runner:
                 code = 'RECEIPT_PAYMENT_REVIEW' if current.get('retain_receipt') else 'RECEIPT_SOURCE_RETIRED'
                 raise ComponentError(code,current['reason']+'；已请求安全停止，原受理任务及文件保留')
             if r['state'] != 'SYNCED' or acknowledged:
-                self.store.observe_schedule(id, r, acknowledgement_verified=acknowledged)
+                self.store.observe_schedule(id, r, acknowledgement_verified=acknowledged,
+                                            error=r.get('error'), review=r['state'] in ('NEEDS_REVIEW','VOIDED_REVIEW'))
         record = self.client.request('receipt.status', purchase_id=id)
+        saved_ready=record.get('state')=='READY'
         observe(record)
+        # A prior pass may have ended after the component persisted a partial
+        # observation but before the queue received it. Consume that result.
+        if (record['state']=='IDLE' and record.get('summary') and item.get('receipt_since') is not None
+                and record.get('sequence',0)>item['receipt_since'] and not record.get('active')):
+            if current.get('payment_review'):
+                raise ReceiptPaymentReview(PAYMENT_REVIEW)
+            return 'OBSERVED',{'summary':record['summary']}
         if record['state'] not in ('READY', 'SYNCED', 'VOIDED', 'VOIDED_REVIEW'):
             checkpoint(self.cancel)
             require(self.business_path,[item])
-            self.client.request('receipt.start', purchase_id=id)
+            if not record.get('active'):
+                if record.get('sequence') and item.get('item_id') and getattr(self,'receipt_job',None):
+                    self.store.update(self.receipt_job,item_id=item['item_id'],oid=item['basis'].get('oid'),
+                                      execution_token=self.execution_token,changes={'receipt_since':record['sequence']})
+                self.client.request('receipt.start', purchase_id=id)
             record = self.wait_status('receipt.status', 'purchase_id', id, cancel_action='receipt.pause', notify=observe)
         if record['state']=='VOIDED' and formal_receipt_exists(self.business_path,item['basis']):
             record=self.client.request('receipt.host_void_conflict',purchase_id=id,reason='本机已有正式收货记录，平台现已作废；保留原实收，需人工核对后续处理')
@@ -206,7 +240,10 @@ class Runner:
                     if not index.is_file():
                         raise ValueError('原采购付款依据未找到，最终实收保留待核')
                     package = json.loads(index.read_text(encoding='utf-8'))
-                    receipt = synchronize(self.business_path, package, record['manifest'], configuration, suppliers,
+                    if saved_ready:
+                        from aoxiang_receipts import require_saved_reader
+                        require_saved_reader(self.client,record,configuration)
+                    receipt = synchronize(self.business_path, package, record['manifest'], configuration, suppliers, record=record,
                                           cancel=self.cancel, progress=self.progress)
                 checkpoint(self.cancel)
                 record = self.client.request('receipt.synced', purchase_id=id,
@@ -221,11 +258,15 @@ class Runner:
                 raise ReceiptPaymentReview(PAYMENT_REVIEW)
             return 'OBSERVED', {'summary': record.get('summary')}
         error = record.get('error') or {}
-        raise ComponentError(error.get('code', 'RECEIPT_NEEDS_REVIEW'), error.get('message', '实收字段或主子状态未通过；保留原件待核'))
+        issues=(record.get('summary') or {}).get('issues') or [{}]
+        raise ComponentError(error.get('code') or issues[0].get('code') or 'RECEIPT_NEEDS_REVIEW',
+                             error.get('message') or issues[0].get('message') or '实收字段或主子状态未通过，保留原件待核',
+                             error.get('details'))
 
     def run(self, id):
         job = self.store.claim(id)
         self.execution_token=job['execution_token']
+        self.receipt_job=id if job['kind']=='receipt' else None
         try:
             return self._run_claimed(id,job)
         except Exception as exc:
@@ -258,10 +299,18 @@ class Runner:
             try:
                 if item['state'] in DONE_ITEM:
                     continue
-                scope=self.store.get(id).get('dispatch_keys')
+                scope=current.get('dispatch_keys')
                 if scope is not None and item['key'] not in scope:continue
+                if job['kind']=='receipt' and (item.get('receipt_retry') or {}).get('at',0)>self.store.clock():
+                    continue
                 checkpoint(self.cancel)
                 position = item['position']
+                if job.get('backlog_recovery'):
+                    schedule=self.store.schedule(item['purchase_id'])
+                    if (not schedule or schedule.get('retired') or
+                            (schedule.get('automation_paused') and schedule.get('updated_at'))):
+                        update(changes={'state':'SKIPPED','error':None})
+                        continue
                 if job.get('automatic'):
                     schedule = self.store.schedule(item['purchase_id'])
                     if not schedule or schedule.get('automation_paused'):
@@ -311,11 +360,21 @@ class Runner:
                 from aoxiang_current_login import current_configuration
                 configuration = (current_configuration(self.client,self.progress,self.cancel)
                                  if job['kind']=='prepare' and not item.get('package') else self.client.request('configuration'))
+                if (job['kind']=='receipt' and configuration.get('needs_store_verification')
+                        and configuration.get('receipt_reader_check') and not self.login_checked):
+                    self.login_checked=True
+                    configuration=current_configuration(self.client,self.progress,self.cancel,original_read=True)
                 suppliers = Directory(self.store.folder).suppliers()
                 basis = item.get('head') or item.get('basis') or {}
                 text = f"{position+1}/{len(job['items'])} · {item.get('display_name') or basis.get('name') or basis.get('number')} · {basis.get('warehouse', '')}"
                 self.progress(text)
                 update(changes={'state': 'RUNNING', 'error': None}, message=text)
+                began=time.monotonic()
+                def receipt_metrics():
+                    if job['kind']!='receipt':return {}
+                    return {'receipt_passes':item.get('receipt_passes',0)+1,
+                            'receipt_ms':item.get('receipt_ms',0)+round((time.monotonic()-began)*1000),
+                            'receipt_retry':None}
                 try:
                     if job['kind'] == 'prepare':
                         state, result = self.prepare_item(job, item, configuration, suppliers)
@@ -326,7 +385,7 @@ class Runner:
                             notify=lambda r,update_item=update: update_item(changes={'purchase_observation': observation(r)}))
                     else:
                         state, result = self.receipt_item(item, configuration, suppliers)
-                    update(changes={'state': state, 'result': result, 'error': None})
+                    update(changes={'state': state, 'result': result, 'error': None,**receipt_metrics()})
                 except SourceDeleted:
                     continue
                 except Cancelled:
@@ -338,7 +397,23 @@ class Runner:
                     if job['kind']=='prepare' and job.get('daily_preview') and code=='LOCAL_DB_BUSY':
                         raise
                     if job['kind'] == 'receipt':
-                        self.store.observe_schedule(item['purchase_id'], None, error=error, review=code not in RECEIPT_READ_BACKOFF)
+                        if code in ('DISPATCH_UNKNOWN','RESPONSE_UNKNOWN'):
+                            # Invalidate this session. The next pass must read
+                            # the durable receipt before deciding what remains.
+                            update(changes={**receipt_metrics(),'state':'PENDING','error':error})
+                            raise
+                        if self.refresh_reader(error):
+                            error={'code':'CONNECTION_LOST','message':'已重新核验登录，沿原采购核对'}
+                        code=error['code']
+                        retry=continuity.retry(item,error,self.store.clock())
+                        self.store.observe_schedule(item['purchase_id'],None,error=error,review=not retry,
+                                                    exhausted=not retry and code in continuity.TECHNICAL)
+                        update(changes={**receipt_metrics(),'state':'PENDING' if retry else 'REVIEW',
+                                        'error':error,'receipt_retry':retry})
+                        if retry and code in SESSION_ERRORS:
+                            return self.store.update(id,execution_token=self.execution_token,state='QUEUED',
+                                                     next_poll_at=retry['at'],message='连接恢复中，保留原采购及已受理任务')
+                        continue
                     if code in SESSION_ERRORS:
                         update(changes={'state': 'PENDING', 'error': error})
                         raise
@@ -361,6 +436,11 @@ class Runner:
             if job.get('daily_preview'):
                 return self.store.update(id,execution_token=self.execution_token,state='QUEUED',
                     next_poll_at=self.store.clock()+2,message='实际付款已保存，2 秒后仅重试本批未完成的采购预览')
+            if job['kind']=='receipt':
+                items=[i for i in current['items'] if scope is None or i['key'] in scope]
+                at=min((i.get('receipt_retry') or {}).get('at',0) for i in items if i['state']=='PENDING')
+                return self.store.update(id,execution_token=self.execution_token,state='QUEUED',
+                                         next_poll_at=at,message=continuity.due_message(items,at))
             return self.store.update(id,execution_token=self.execution_token,state='QUEUED',message='继续处理本批执行范围中新排入的失败重跑项')
         bad = sum(i['state'] in ('FAILED', 'REVIEW') for i in current['items'])
         from aoxiang_workflow_state import summary

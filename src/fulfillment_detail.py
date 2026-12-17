@@ -293,8 +293,9 @@ class OrderDetails(QWidget):
                       '运营修正差额': self.delta('return', 'operations')}
         elif stage == 'payment':
             pay = facts(head,'payment')
+            paid=pay.get('payable',pay.get('value'))
             values = {'留存分配货值': money('allocation'), '聚水潭原单金额': money('jst_order') if facts(head,'jst_order').get('value') is not None else '未留存',
-                      '实付金额': value(pay['payable'],money=True) if pay.get('payable') else money('payment'), '付款状态': node_state(head, 'payment'),
+                      '实付金额': value(paid,money=True) if finite_number(paid) is not None else '实付待核', '付款状态': node_state(head, 'payment'),
                       '采购状态': node_state(head, 'purchase')}
         elif stage == 'receipt':
             gap, rate = receipt_comparison(head)
@@ -329,6 +330,11 @@ class OrderDetails(QWidget):
             reason='\n'.join(filter(None,(obs.get('reason'),
                 '合并采购已归档' if obs.get('group_posted') else '实收已归档'
                 if head.get('health',{}).get('receipt') else '仅为进度观察，未登记正式实收。')))
+        if stage in (None,'receipt','payment') and tracking.get('linked_purchase'):
+            from receipt_continuity import guidance
+            detail=guidance(head,obs or rp.view(head))
+            if detail:
+                reason=detail+('\n实收已归档' if head.get('health',{}).get('receipt') else '\n尚未登记正式实收')
         from order_tracking_refs import lookup_note
         lookup = lookup_note(tracking, self.owner.page.search.text())
         if lookup:

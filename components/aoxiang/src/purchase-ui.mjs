@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {AoxiangUI,identityFrom} from './aoxiang-ui.mjs';
-import {SITE,parseResponse,fail,bounded,countValue,idValue,canonical,sameIdentity,now,uid} from './common.mjs';
+import {SITE,parseResponse,fail,bounded,countValue,idValue,canonical,sameIdentity,now,uid,businessDate} from './common.mjs';
 import {PURCHASE_CODES,checkPurchaseQuery,checkPurchaseReceipt,exportScope,dateBounds} from './purchase-contract.mjs';
 import {fileHash} from './workbook-validator.mjs';
 import {downloadNativePurchaseTemplate} from './purchase-template-download.mjs';
@@ -33,7 +33,13 @@ export class PurchaseUI extends AoxiangUI{
     await this.activate();
     const url=SITE+'/#/chain/order/purchase';
     if(reuseExistingPage&&this.identity&&this.loginReadUrl&&this.page.url()===url&&await this.page.locator('#storeCodeList').isVisible()){
-      const response=await this.page.context().request.get(this.loginReadUrl,{maxRedirects:0,timeout:this.timeoutMs});
+      let response;
+      try{response=await this.page.context().request.get(this.loginReadUrl,{maxRedirects:0,timeout:this.timeoutMs});}
+      catch(error){
+        if(error.name==='TimeoutError'||error.code==='ETIMEDOUT'||/timed? ?out/i.test(error.message))
+          fail('IDENTITY_RESPONSE_TIMEOUT','采购页核验当前登录身份超时，原任务保留');
+        throw error;
+      }
       try{
         if(response.ok()){
           const identity=identityFrom(parseResponse(await bounded(response.text(),this.timeoutMs,'IDENTITY_RESPONSE_TIMEOUT','采购页身份读取超时')));
@@ -111,15 +117,15 @@ export class PurchaseUI extends AoxiangUI{
     if(input.orderId&&(!reuse||input.orderId!==previous.request.supplyOrderId))await this.page.locator('#supplyOrderId').fill(input.orderId);
     const first=await this.queryAction(()=>this.click(this.page.getByRole('button',{name:'查询',exact:true})));checkPurchaseQuery(first.request,input);
     if(first.total>3000)fail('PURCHASE_SLICE_TOO_LARGE','单日主单超过3000张工程保护值，请指定采购单号进一步缩小；此值不是平台上限');
-    const orderIds=[],orderSkuCounts={};let current=first,pages=0;const seenPages=new Set();
+    const orderIds=[],orderSkuCounts={},orderFacts=Object.create(null);let current=first,pages=0;const seenPages=new Set();
     for(;;){
       checkPurchaseQuery(current.request,input);if(current.total!==first.total)fail('PURCHASE_QUERY_CHANGED','翻页期间采购单计数变化，请重新查询后再导出');
       const pageIndex=String(current.request.pageIndex);if(seenPages.has(pageIndex))fail('PURCHASE_PAGINATION','采购列表未推进到下一页');seenPages.add(pageIndex);pages++;
-      for(const row of current.rows){const orderId=idValue(row.supplyOrderId,'采购单号');if(row.buyerWarehouseCode!==input.buyerWarehouseCode||orderIds.includes(orderId)||(input.orderId&&orderId!==input.orderId))fail('PURCHASE_QUERY_CHANGED','采购分页存在跨仓、重复或非指定主单');orderIds.push(orderId);orderSkuCounts[orderId]=countValue(row.totalSku,'主单商品种数');}
+      for(const row of current.rows){const orderId=idValue(row.supplyOrderId,'采购单号');if(row.buyerWarehouseCode!==input.buyerWarehouseCode||orderIds.includes(orderId)||(input.orderId&&orderId!==input.orderId))fail('PURCHASE_QUERY_CHANGED','采购分页存在跨仓、重复或非指定主单');if(input.orderId)orderFacts[orderId]={merchant:row.buyerMerchantCode,supplier:row.sellerMerchantCode,key:row.supplyOrderKey||row.supplyOrderUniqueId,createdDay:/^\d{13}$/.test(String(row.gmtCreate))?businessDate(new Date(Number(row.gmtCreate))):undefined};orderIds.push(orderId);orderSkuCounts[orderId]=countValue(row.totalSku,'主单商品种数');}
       if(orderIds.length===first.total)break;if(!current.rows.length||orderIds.length>first.total||pages>=1000)fail('PURCHASE_PAGINATION','采购列表分页覆盖不完整');
       current=await this.queryAction(()=>this.click(this.page.getByRole('button',{name:/^下一页/}).filter({visible:true})));
     }
-    this.lastQuery={warehouseCode:input.buyerWarehouseCode,name:input.name,total:first.total,pages,request:first.request,orderIds,orderSkuCounts,filterState:await this.readFilterState(),observedAt:now(),identity:{...this.identity},...(first.emptyProof?{emptyProof:first.emptyProof}:{})};return this.lastQuery;
+    this.lastQuery={warehouseCode:input.buyerWarehouseCode,name:input.name,total:first.total,pages,request:first.request,orderIds,orderSkuCounts,...(input.orderId?{orderFacts}:{}),filterState:await this.readFilterState(),observedAt:now(),identity:{...this.identity},...(first.emptyProof?{emptyProof:first.emptyProof}:{})};return this.lastQuery;
   }
   async preflightScope(query){
     if(!sameIdentity(query.identity,this.identity)||!this.lastQuery||canonical(this.lastQuery.orderIds)!==canonical(query.orderIds)||canonical(exportScope(this.lastQuery.request))!==canonical(exportScope(query.request)))fail('PURCHASE_QUERY_REQUIRED','采购导出必须使用当前页面已核对的查询');

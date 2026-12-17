@@ -1,6 +1,7 @@
 """Read-only presentation of warehouse fulfilment facts and their coverage."""
 from collections import Counter
 import receipt_progress as rp
+import receipt_continuity as continuity
 from decimal import Decimal
 
 from analytics_stage_totals import finite_number, number
@@ -12,7 +13,7 @@ from runtime_support import checkpoint
 OWNERS = (('human','需要我处理'), ('system','系统处理中'), ('external','等待外部条件'), ('complete','已完成'))
 GROUPS = {
     None: (('all', '全部订单'), *OWNERS, ('unfinished', '全部未完成'), ('today', '今日新增'),
-           ('backlog', '跨日积压'), ('attention', '异常待核'), ('recheck', '需重新核对')),
+           ('backlog', '跨日积压'), ('attention', '全流程异常'), ('recheck', '需重新核对')),
     'return': (('pending', '全部待办'), ('missing', '尚未回传'), ('recheck', '回传待核'),
                ('done', '已回传'), ('revised', '存在修订'), ('changes', '存在回传差异'), ('all', '本环节全部')),
     'operations': (('pending', '待运营签发'), ('done', '已运营签发'),
@@ -22,7 +23,8 @@ GROUPS = {
                 ('original_hold', '原单与付款重核'), ('purchase', '待采购生成'),
                 ('purchase_review', '采购待授权或复核'), ('unbound', '平台结果待确认'),
                 ('preview', '可生成采购预览'), ('generation', '待生成导入单'), ('all', '本环节全部')),
-    'receipt': (('pending', '全部待办'), *rp.GROUPS,
+    'receipt': (('pending', '全部待办'), *rp.GROUPS, ('attention','收货环节异常'),
+                *continuity.FILTERS, *OWNERS[:3],
                 ('changes', '收货差异待核'), ('done', '实收已归档'), ('recheck', '待重新核对'), ('all', '本环节全部')),
     'history': (('finished', '已结束'), ('all', '全部历史订单'),
                 ('revised', '存在历史修订'), ('recheck', '待重新核对')),
@@ -299,11 +301,32 @@ def display_group(row, stage, group, today=None):
     tracking = row.get('platform_tracking') or {}
     evidence = facts(row, stage)
     if group in ('human','system','external','complete'):
+        # A posted shortage still needs a receiving review. It does not
+        # reopen a healthy, bound payment in the payment history view.
+        if (stage=='payment' and following in (None,'receipt') and tracking.get('linked_purchase')
+                and ((row.get('health') or {}).get('payment') or row.get('reviewed_payment'))
+                and not display_group(row,'payment','attention')):
+            return group=='complete'
         return paid_facts.owner(row)==group
     if group == 'intake':
         return bool(tracking.get('jst_numbers')) and paid_facts.status(row)==paid_facts.WAIT
     if group == 'attention':
+        if stage=='payment':
+            return bool(needs_recheck(row,'payment') or row.get('execution_conflict') or row.get('purchase_history')
+                        or row.get('status')=='原执行待核' or
+                        row.get('status')=='采购待核对' and not row.get('purchase_preview_ready') and not row.get('automatic_handoff'))
+        if stage=='receipt':
+            p=row.get('receipt_progress') or {}
+            return bool(needs_recheck(row,'receipt') or p.get('review') or p.get('extra') or p.get('short'))
         return needs_attention(row)
+    if stage=='receipt' and group.startswith('po_'):
+        p=row.get('receipt_progress') or {}
+        if group=='po_diff':
+            return bool(p.get('short') or p.get('extra') or p.get('quantity_conflict') or
+                        p.get('amount_conflict') or p.get('pending') or p.get('amount_pending') or p.get('status')=='单位待核' or
+                        p.get('sync_code') in ('RECEIPT_UNIT_UNKNOWN','RECEIPT_UNIT_CHANGED','RECEIPT_PURCHASE_CHANGED',
+                                               'RECEIPT_TOTAL_CONFLICT','RECEIPT_NUMBER_UNKNOWN','RECEIPT_SKU_CONFLICT','RECEIPT_COVERAGE'))
+        return group==p.get('sync_filter') or group==continuity.reason({'code':p.get('sync_code')})
     if group == 'recheck':
         return needs_recheck(row, stage)
     if group == 'unfinished':
@@ -395,7 +418,7 @@ def fulfillment_summary(scope, stage, today=None):
             short=str(sum(number(r['receipt_breakdown']['short']) for r in parts))
     return {'counts': counts, 'orders': len(scope), 'stores': len({row['store'] for row in scope}),
             'pending_uploads':[s for r in scope if (s:=snapshot(r))] if stage in (None,'payment') else [],
-            'pipeline':paid_facts.overview(scope) if stage in (None,'payment') else '',
+            'pipeline':paid_facts.overview(scope,human_count=counts['human']) if stage in (None,'payment') else '',
             'receipt_short':short,'receiving':rp.summary(scope) if stage=='receipt' else None,
             'unfinished': len(pending), 'queue_value': scoped_value(pending, 'signed'),
             'attention': sum(bool(display_group(row, stage, 'attention')) for row in scope),

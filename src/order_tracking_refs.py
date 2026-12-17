@@ -168,6 +168,10 @@ def attach(path,db,records,cancel=None):
                                            tracking['receipt_saved'] and not head['health'].get('receipt'))
         tracking['receipt_observed_at'] = receipt_observed_at
         if progress:=head.get('receipt_progress'):
+            if linked and progress.get('po')==linked:
+                tracking['receipt_owner']=progress.get('sync_owner')
+                if progress.get('stale') and not tracking['receipt_saved']:
+                    tracking['receipt_needs_review']=True
             if progress.get('group') and progress.get('po') and not tracking['ax_numbers']:
                 tracking['ax_numbers']=[progress['po']]
             if progress['reason']:

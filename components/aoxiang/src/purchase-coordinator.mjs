@@ -7,6 +7,7 @@ import {purchaseScopeHash,purchaseScope,checkPurchaseReceipt,purchaseContract,da
 import {validateWorkbook,fileHash} from './workbook-validator.mjs';
 import {outputPath} from './publisher.mjs';
 import {checkOutput,assertHandoff} from './preflight.mjs';
+import {sameMerchant,verifyHistoryRun,verifyHistoryQuery} from './purchase-history.mjs';
 
 const BAD=new Set(['INTENT_RECORDED','SUBMITTING','SUBMISSION_UNKNOWN','WRONG_SCOPE_ACCEPTED']);
 function unconfirmedExport(run,sourceId,verification,cause){
@@ -47,27 +48,36 @@ export function validatePurchasePair(run,main,detail){
   return {status:'VALIDATED',queryParents:expected.size,mainRows:main.rows,detailRows:detail.rows,linkedParents:childSku.size,orphanRows:0,parentCoverage:'EXACT_SET',skuCoverage:'DISTINCT_SKU_PER_ORDER',duplicatesPreserved:true,dateBasis:run.dateBasis,...(run.queryMode==='order_id'?{queryMode:'order_id',createdDay:createdDays.size===1?[...createdDays][0]:null}:{})};
 }
 export class PurchaseCoordinator{
-  constructor({state,config,binding,adapter,onProgress=()=>{},onSourceValidated=null,signal,hostOrderId=null,hostPurchaseId=null,hostWarehouse=null,verification=null}){Object.assign(this,{state,config,binding,adapter,onProgress,onSourceValidated,signal,hostOrderId,hostPurchaseId,hostWarehouse,verification});}
+  constructor({state,config,binding,adapter,onProgress=()=>{},onSourceValidated=null,signal,hostOrderId=null,hostPurchaseId=null,hostWarehouse=null,verification=null,history=null}){Object.assign(this,{state,config,binding,adapter,onProgress,onSourceValidated,signal,hostOrderId,hostPurchaseId,hostWarehouse,verification,history});}
   stopped(){if(this.signal?.aborted)fail('PAUSED','采购作业已暂停；继续时恢复原任务');}
   async progress(stage,body={}){await this.onProgress({stage,...body});}
-  save(run){if(this.hostOrderId)run={...run,hostOrderId:this.hostOrderId,hostPurchaseId:this.hostPurchaseId,hostWarehouse:this.hostWarehouse};this.state.putPurchase(run);return run;}
+  save(run){if(this.hostOrderId)run={...run,hostOrderId:this.hostOrderId,hostPurchaseId:this.hostPurchaseId,hostWarehouse:this.hostWarehouse};
+    if(this.history?.receipt)run={...run,receiptId:this.hostPurchaseId};
+    this.state.putPurchase(run);return run;}
   async sourceFile(run,sourceId){
     const e=run.exports[sourceId],file=await portablePath(await outputPath(this.binding.outputRoot,e.asset.relativePath),{sha256:e.asset.sha256});if(!await exists(file)||await fileHash(file)!==e.asset.sha256)fail('PURCHASE_ASSET_CHANGED','已验收采购文件缺失或已修改，保留文件并等待恢复',{sourceId,file});return file;
   }
   async run({target,from,to,dateBasis='created',orderId=null,queryMode,runId,rerun=false}={}){
-    if(!this.config?.enabled||!this.binding?.outputRoot)fail('SETUP_REQUIRED','请先完成Edge与业务配置');await assertHandoff(this.state.root,this.config.tenantBinding);await checkOutput(this.binding.outputRoot);await this.state.enablePurchases();
+    if((!this.config?.enabled&&!this.history?.loginVerified)||!this.binding?.outputRoot)fail('SETUP_REQUIRED','请先完成Edge与业务配置');await assertHandoff(this.state.root,this.config.tenantBinding);await checkOutput(this.binding.outputRoot);await this.state.enablePurchases();
     let run=runId?this.state.getPurchase(runId):null;if(runId&&!run)fail('PURCHASE_RUN_NOT_FOUND','未找到采购作业');
+    const h=this.history,actor=this.config.tenantBinding;
+    if(h&&(!sameIdentity(h.actor,actor)||h.purchase!==this.hostPurchaseId||h.oid!==this.hostOrderId||
+        h.warehouse!==this.hostWarehouse||(!run&&(h.orderId!==orderId||target.buyerWarehouseCode!==h.store))))
+      fail('PURCHASE_HISTORY_SCOPE','当前读取范围与原采购任务不符');
     if(!run){
       if(queryMode==='order_id'){if(!orderId||from!=null||to!=null)fail('PURCHASE_EXACT_SCOPE','单号精查必须有准确单号，且不能混入日期范围');from=null;to=null;}
       else{if(from!==to)fail('PURCHASE_DAILY_SLICE','执行器按一个仓店一个自然日创建一组主单及明细');dateBounds(from,to);}
       if(!['created','updated'].includes(dateBasis))fail('PURCHASE_DATE_BASIS','时间口径无效');
       const input={buyerWarehouseCode:target.buyerWarehouseCode,from,to,dateBasis,orderId,...(queryMode==='order_id'?{queryMode}:{})},hash=purchaseScopeHash(input);
-      const prior=this.state.rows('purchase_runs').filter(r=>sameIdentity(r.identity,this.config.tenantBinding)&&r.scopeHash===hash).at(-1);
+      const matches=r=>h?sameMerchant(r.identity,actor)&&r.orderId===h.orderId:sameIdentity(r.identity,actor);
+      const runs=this.state.rows('purchase_runs').filter(matches);
+      const prior=runs.filter(r=>r.scopeHash===hash&&r.status!=='SUPERSEDED').at(-1);
       if(prior&&!rerun)run=prior;
       else{
-        const priorUnfinished=this.state.rows('purchase_runs').filter(r=>sameIdentity(r.identity,this.config.tenantBinding)&&r.target.buyerWarehouseCode===target.buyerWarehouseCode&&
+        const priorUnfinished=runs.filter(r=>r.target.buyerWarehouseCode===target.buyerWarehouseCode&&
           (!this.hostOrderId||(r.hostOrderId?r.hostOrderId===this.hostOrderId:r.scopeHash===hash))&&
           (Object.values(r.exports).some(e=>BAD.has(e.stage))||!['SUCCEEDED','EMPTY','SUPERSEDED'].includes(r.status)));
+        for(const old of priorUnfinished)verifyHistoryRun(old,h);
         const safeSupersede=r=>rerun&&r.scopeHash===hash&&Object.values(r.exports).every(e=>!BAD.has(e.stage)&&(e.asset||['PLANNED','FAILED_CONFIRMED','SUCCEEDED'].includes(e.stage)))&&Object.values(r.exports).some(e=>e.asset||e.stage==='FAILED_CONFIRMED');
         const unresolved=priorUnfinished.filter(r=>!safeSupersede(r));
         if(unresolved.length)fail('PURCHASE_UNRESOLVED','该仓店存在未完成采购作业，请先继续原作业',{runIds:unresolved.map(r=>r.id)});
@@ -75,7 +85,8 @@ export class PurchaseCoordinator{
         run=this.save({id,identity:{...this.config.tenantBinding},target:{buyerWarehouseCode:target.buyerWarehouseCode,displayName:target.displayName},from:from??null,to:to??null,dateBasis,orderId,...(queryMode==='order_id'?{queryMode}:{}),scopeHash:hash,createdAt:now(),status:'PLANNED',exports:{D16:{sourceId:'D16',stage:'PLANNED'},D17:{sourceId:'D17',stage:'PLANNED'}}});
       }
     }
-    if(!sameIdentity(run.identity,this.config.tenantBinding))fail('WRONG_IDENTITY','采购作业与当前商家隔离域不同');
+    if(h)verifyHistoryRun(run,h);
+    else if(!sameIdentity(run.identity,actor))fail('WRONG_IDENTITY','采购作业与当前商家隔离域不同');
     const verification=!!(this.verification?.importTaskId&&this.verification.orderId===run.orderId&&this.hostPurchaseId&&
       run.hostPurchaseId===this.hostPurchaseId&&run.hostOrderId===this.hostOrderId&&run.hostWarehouse===this.hostWarehouse);
     if(this.verification?.importTaskId&&!verification&&
@@ -87,23 +98,49 @@ export class PurchaseCoordinator{
     const update=(sourceId,changes)=>{run=this.state.getPurchase(run.id);run.exports[sourceId]={...run.exports[sourceId],...changes};this.save(run);};
     try{
       this.stopped();
+      // A resumed export keeps its persisted request, identity and task IDs.
+      // A new reader must first see exactly this PO in their own session.
+      const lookup=async()=>{
+        const q=await this.adapter.queryPurchase({...purchaseScope({...run,buyerWarehouseCode:run.target.buyerWarehouseCode}),
+          name:h?.name||run.target.displayName,identity:h?.actor||run.identity,...(h?{reuseExistingPage:true}:{})});
+        if(!sameIdentity(q.identity,h?.actor||run.identity))fail('WRONG_IDENTITY','采购查询身份不同');
+        if(h){
+          if(!q.total)fail('PURCHASE_NOT_VISIBLE','当前账号查不到原采购单，请核对门店权限或切换到有权限的账号，原任务保留');
+          verifyHistoryQuery(q,h);
+          const previousKey=run.query?.orderFacts?.[run.orderId]?.key,currentKey=q.orderFacts?.[run.orderId]?.key;
+          if(previousKey&&currentKey&&previousKey!==currentKey)
+            fail('PURCHASE_HISTORY_SCOPE','前后两次查询的平台采购标识不一致，保留原任务');
+        }
+        return q;
+      };
+      const activeQuery=q=>h?{...q,identity:h.actor,name:h.name,reuseExistingPage:true}:q;
+      let fresh=null;
       if(!run.query){
-        const q=await this.adapter.queryPurchase({...purchaseScope({...run,buyerWarehouseCode:run.target.buyerWarehouseCode}),name:run.target.displayName,identity:run.identity});
-        if(!sameIdentity(q.identity,run.identity))fail('WRONG_IDENTITY','采购查询身份不同');run=this.save({...run,query:q,status:q.total?'RUNNING':'EMPTY',errorCode:undefined});
+        const q=await lookup();
+        if(h)fresh=q;
+        run=this.save({...run,query:q,status:q.total?'RUNNING':'EMPTY',errorCode:undefined});
         if(!q.total){const file=await outputPath(this.binding.outputRoot,`采购单/${safeName(run.identity.merchantCode)}/${safeName(run.target.buyerWarehouseCode)}/${scopeLabel}_${run.dateBasis}/${run.id}/验收记录.json`);await writeJson(file,{...run,note:'本次权限及筛选下无可见采购主单；未提交导出，未生成空Excel'});await this.progress('PURCHASE_EMPTY',{runId:run.id,warehouseCode:run.target.buyerWarehouseCode,day:run.from});return run;}
+      }else if(h&&(!sameIdentity(run.query.identity,h.actor)||h.requireVisibility)){
+        fresh=await lookup();
+        if(canonical(fresh.orderSkuCounts)!==canonical(run.query.orderSkuCounts))
+          fail('PURCHASE_QUERY_CHANGED','原采购单商品款数变化，请核对原单');
       }
       for(const sourceId of ['D16','D17']){
         this.stopped();let e=this.state.getPurchase(run.id).exports[sourceId];
         if(e.stage==='SUCCEEDED'){
           try{const file=await this.sourceFile(this.state.getPurchase(run.id),sourceId);if(this.onSourceValidated)await this.onSourceValidated({run:this.state.getPurchase(run.id),sourceId,file});continue;}catch(error){if(!e.taskId)throw error;const file=await outputPath(this.binding.outputRoot,e.asset.relativePath);if(await exists(file))throw error;update(sourceId,{stage:'ACCEPTED',downloaded:null});e=this.state.getPurchase(run.id).exports[sourceId];}
         }
-        if(verification&&!this.onSourceValidated&&await retainedVerification(run,sourceId,e))continue;
+        if((verification||h)&&await retainedVerification(run,sourceId,e)){
+          if(this.onSourceValidated)await this.onSourceValidated({run,sourceId,file:e.downloaded.file});
+          fresh=null;
+          continue;
+        }
         const resumeMain=verification&&this.verification.retryRunId===run.id&&sourceId==='D16'&&canRecoverVerificationMain(e);
         if(BAD.has(e.stage)&&!resumeMain)unconfirmedExport(run,sourceId,verification);
         if(e.stage==='FAILED_CONFIRMED')fail('PURCHASE_TASK_FAILED','采购原任务包含失败；请核对平台错误后再显式重跑');
         if(!e.taskId){
           // Re-establish the same exact native scope before each distinct export.
-          const q=await this.adapter.queryPurchase({...purchaseScope({...run,buyerWarehouseCode:run.target.buyerWarehouseCode}),name:run.target.displayName,identity:run.identity});
+          const q=fresh||await lookup();
           if(canonical([...q.orderIds].sort())!==canonical([...run.query.orderIds].sort())||canonical(q.orderSkuCounts)!==canonical(run.query.orderSkuCounts)||canonical(q.request)!==canonical(run.query.request))fail('PURCHASE_QUERY_CHANGED','导出前采购单集合或筛选已变化，原文件与任务保留');
           const baseline=await this.adapter.preparePurchase(q,sourceId),intentId=uid();
           this.stopped();
@@ -132,19 +169,20 @@ export class PurchaseCoordinator{
           }
           e=this.state.getPurchase(run.id).exports[sourceId];
         }
+        fresh=null;
         const until=Date.now()+this.config.resourceLimits.taskWaitBudgetMs;let task;
         do{
-          this.stopped();task=await this.adapter.purchaseTask(e.taskId,sourceId,e.query||run.query);
+          this.stopped();task=await this.adapter.purchaseTask(e.taskId,sourceId,activeQuery(e.query||run.query));
           if(task.taskStatus==='FINISHED')break;if(['FAILED','FAILURE','CANCELLED'].includes(task.taskStatus)){update(sourceId,{stage:'FAILED_CONFIRMED'});fail('PURCHASE_TASK_FAILED','采购原任务未成功');}
           update(sourceId,{stage:'RUNNING'});
-          if(verification||Date.now()>=until)fail('TASK_PENDING','采购任务仍在处理；继续时跟踪原任务',{runId:run.id,sourceId,taskId:e.taskId});
+          if(verification||h?.receipt||Date.now()>=until)fail('TASK_PENDING','采购任务仍在处理；继续时跟踪原任务',{runId:run.id,sourceId,taskId:e.taskId});
           await this.pause(this.config.resourceLimits.pollIntervalMs);
         }while(true);
         const taskSummary={taskId:e.taskId,code:task.taskCode||task.code,successCount:countValue(task.successCount),failCount:countValue(task.failCount)};
         if(taskSummary.failCount){update(sourceId,{stage:'FAILED_CONFIRMED',taskSummary});fail('PURCHASE_TASK_FAILED','采购原任务包含失败行');}if(taskSummary.code!==PURCHASE_CODES[sourceId])fail('PURCHASE_TASK_TYPE','原采购任务类型不匹配');
         update(sourceId,{stage:'FINISHED',taskSummary});let downloaded=e.downloaded;
         if(!downloaded||!await exists(downloaded.file)||await fileHash(downloaded.file)!==downloaded.sha256){
-          this.stopped();await checkOutput(this.binding.outputRoot,{minimumFreeBytes:150994944});const directory=path.dirname(await outputPath(this.binding.outputRoot,`.staging/purchase/${run.id}/${sourceId}/placeholder`));downloaded=await this.adapter.downloadPurchase({taskId:e.taskId,sourceId,query:e.query||run.query,directory,maxBytes:67108864,timeoutMs:this.config.resourceLimits.downloadTimeoutMs});update(sourceId,{stage:'DOWNLOADED',downloaded});
+          this.stopped();await checkOutput(this.binding.outputRoot,{minimumFreeBytes:150994944});const directory=path.dirname(await outputPath(this.binding.outputRoot,`.staging/purchase/${run.id}/${sourceId}/placeholder`));downloaded=await this.adapter.downloadPurchase({taskId:e.taskId,sourceId,query:activeQuery(e.query||run.query),directory,maxBytes:67108864,timeoutMs:this.config.resourceLimits.downloadTimeoutMs});update(sourceId,{stage:'DOWNLOADED',downloaded});
         }
         this.stopped();const validation=await validateWorkbook(downloaded.file,{warehouseCode:run.target.buyerWarehouseCode,expectedRows:taskSummary.successCount,contract:purchaseContract(sourceId),maxCompressedBytes:67108864});
         if(sourceId==='D16'&&validation.rows!==run.query.total)fail('PURCHASE_PARENT_COVERAGE','采购主单查询计数与导出物理行数不符');
@@ -155,10 +193,12 @@ export class PurchaseCoordinator{
       for(const sourceId of ['D16','D17']){
         const e=run.exports[sourceId],file=e.stage==='SUCCEEDED'?await this.sourceFile(run,sourceId):e.downloaded.file;
         const result=await validateWorkbook(file,{warehouseCode:run.target.buyerWarehouseCode,expectedRows:e.taskSummary.successCount,contract:purchaseContract(sourceId),maxCompressedBytes:67108864});
-        if(verification&&result.sha256!==(e.asset?.sha256||e.validation?.sha256))fail('PURCHASE_PROOF_CHANGED','原采购核对导出已改变，请核对原件',{sourceId});
+        if((verification||h)&&result.sha256!==(e.asset?.sha256||e.validation?.sha256))fail('PURCHASE_PROOF_CHANGED','原采购核对导出已改变，请核对原件',{sourceId});
         validations[sourceId]=result;
       }
       const pair=validatePurchasePair(run,validations.D16,validations.D17),folder=`采购单/${safeName(run.identity.merchantCode)}/${safeName(run.target.buyerWarehouseCode)}/${scopeLabel}_${run.dateBasis}/${run.id}`;
+      if(h?.createdDay&&h.createdDay!==(run.queryMode==='order_id'?pair.createdDay:run.from))
+        fail('PURCHASE_HISTORY_SCOPE','原采购单制单日与平台明细不符，请核对原单');
       run=this.save({...run,pairValidation:pair,status:'PUBLISHING'});
       for(const sourceId of ['D16','D17']){
         this.stopped();const e=run.exports[sourceId],v=validations[sourceId],relativePath=e.asset?.relativePath||`${folder}/${safeName(run.target.displayName)}_${scopeLabel}_${PURCHASE_LABELS[sourceId]}.xlsx`,destination=await outputPath(this.binding.outputRoot,relativePath);

@@ -58,10 +58,10 @@ LEGACY_COLUMNS = {
     'allocation': ('store', 'state', 'demand', 'allocated', 'reduced', 'reduced_sku', 'last_export', 'batch', 'rate', 'unallocated', 'jst'),
 }
 CARDS = {
-    None: ('查询仓单', '未完成', '涉及门店', '异常待核'),
+    None: ('查询仓单', '未完成', '涉及门店', '全流程异常'),
     'return': ('待回传', '已回传', '正式签发货值', '回传差额'),
     'operations': ('待运营签发', '门店回传货值', '运营签发货值', '运营修正差额'),
-    'payment': ('付款采购待办', '待付款资料核对', '待采购生成', '异常待核'),
+    'payment': ('付款采购待办', '待付款资料核对', '待采购生成', '付款采购异常'),
     'receipt': ('收货待办', '部分入库', '最终少收数量', '收货进度'),
     'history': ('查询仓单', '已结束', '存在历史修订', '待重新核对'),
 }
@@ -234,6 +234,7 @@ def display_values(head,view,signed_batch=False,next_decision=None,decision_refs
     """Business captions shared by row rendering and the read-only query."""
     tracking = head.get('platform_tracking') or {}
     r, ops, pay, receipt = (facts(head, s) for s in ('return', 'operations', 'payment', 'receipt'))
+    paid=pay.get('payable',pay.get('value'))
     signed = facts(head, 'signed')
     _, current = current_value(head)
     finished = head.get('next') is None
@@ -278,7 +279,7 @@ def display_values(head,view,signed_batch=False,next_decision=None,decision_refs
             'ops_rate': f'{adjusted[1]/adjusted[0]:.1%}' if compare_ops and adjusted[0] else '—',
             'generated': '已生成' if head.get('gid') else '未生成', 'payment_state': stage_state(head, 'payment'),
             'trade': amount(facts(head, 'jst_order').get('value')) if facts(head, 'jst_order').get('value') is not None else '未留存',
-            'paid': amount(pay.get('payable') or pay.get('value')),
+            'paid': amount(paid) if finite_number(paid) is not None else '实付待核',
             'purchase_state': node_state(head,'purchase') if ready or head.get('purchase_history') else purchase.get('status') or ('已关联' if tracking.get('linked_purchase') else
                 '受理待核' if tracking.get('await_binding') else head['status'] if head['status'] in ('待建采购', '采购待核对') else '—'),
             'receipt_state': ' · '.join(filter(None,(tracking.get('receipt_status'),receipt_explanation(head)))),
@@ -290,6 +291,8 @@ def display_values(head,view,signed_batch=False,next_decision=None,decision_refs
     observation=rp.view(head)
     if observation:
         result.update(rp.fields(observation,stamp))
+        if head.get('next')=='receipt' and tracking.get('linked_purchase'):
+            result['next']=observation.get('sync_action') or ('核对原采购收货' if observation.get('review') else '等待收货')
         result['note']=' · '.join(filter(None,(observation['reason'],result['note'])))
         if observation['po']:
             result['purchase']=observation['po']
@@ -787,7 +790,7 @@ class OrderLayout:
             self.desk.update_nav_counts(navigation)
         if stage is None:
             nums = (f"{stats['orders']} 单", f"{stats['unfinished']} 单", f"{stats['stores']} 家", count('attention'))
-            alerts = ('异常待核',) if stats['attention'] else ()
+            alerts = ('全流程异常',) if stats['attention'] else ()
         elif stage == 'history':
             nums = (f"{stats['orders']} 单", count('finished'), count('revised'), count('recheck'))
             self.desk.update_history_count(counts['finished'])
@@ -796,7 +799,7 @@ class OrderLayout:
                 '待建采购', '采购待核对', '可生成采购预览')
             self.primary[0].setVisible(buying)
             nums = (count('pending'), count('payment_check'), count('purchase'), f"{stats['attention']} 单")
-            alerts = ('异常待核',) if stats['attention'] else ()
+            alerts = ('付款采购异常',) if stats['attention'] else ()
         elif stage == 'receipt':
             obs=stats.get('receiving') or {}
             rate=finite_number(obs.get('rate'))
@@ -1091,7 +1094,8 @@ class OrderLayout:
                 ready and bool(checked) and not cancelled and len(relevant)<len(checked))
         elif page.stage == 'receipt':
             self.primary[0].setEnabled(ready and bool(checked))
-            self.primary[0].setToolTip('按所选仓单关联的原采购同步实收；无法关联的仓单可点详情核对。')
+            self.primary[0].setText('批量同步／恢复原采购')
+            self.primary[0].setToolTip('按所选仓单关联的原采购同步实收。已受理的导出沿原任务核对。')
         elif page.stage == 'return':
             self.primary[0].setEnabled(ready)
             name = '' if self.saved_handoff else 'primary'
