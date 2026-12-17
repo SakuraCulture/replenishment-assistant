@@ -17,10 +17,10 @@ class NoReadableSales(ValueError):
         self.files = files
 
 
-def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None):
+def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None,frozen_master=None):
     paths=list(dict.fromkeys(str(Path(p).resolve()) for p in paths))
     catalogs=(products if checked is not None else copy.deepcopy(products)) if isinstance(products,dict) else None
-    if catalogs and checked is None:
+    if catalogs:
         for wh,catalog in catalogs.items():
             warehouse_catalog.validate(catalog)
             if wh!=catalog['warehouse']:raise ValueError('仓资料标签不一致')
@@ -28,9 +28,9 @@ def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None):
     products=str(Path(products).resolve()) if catalogs is None else None
     if not paths:raise ValueError('请至少添加一个补货建议文件。')
     if products in paths:raise ValueError('商品资料不能同时作为补货建议。')
-    product_hash=engine.adapter.digest(Path(products)) if products else None
-    product_snapshot=None
-    if products:
+    product_hash=frozen_master['hashes'][products] if frozen_master else engine.adapter.digest(Path(products)) if products else None
+    product_snapshot=frozen_master.get('products_snapshot') if frozen_master else None
+    if products and not frozen_master:
         product_sheet,_=engine.sheet_name(products,'products')
         product_snapshot,_=engine.adapter.read_table(products,product_sheet,['商品编码','基本售价','分类','出库箱规'])
     groups=defaultdict(list);files=[];stores={};headers=[];hashes={products:product_hash} if products else {}
@@ -54,7 +54,7 @@ def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None):
             seen.add(fingerprint);variants.append(rec)
         if len(variants)==1:selected.append(variants[0])
         else:conflicts.append({'id':len(conflicts),'store':store,'sku':sku,'variants':variants,'choice':None})
-    if products and engine.adapter.digest(Path(products))!=product_hash:raise ValueError('商品资料读取期间发生变化，请重试。')
+    if products and not frozen_master and engine.adapter.digest(Path(products))!=product_hash:raise ValueError('商品资料读取期间发生变化，请重试。')
     return {'files':files,'stores':stores,'headers':headers,'hashes':hashes,'products':products,'products_snapshot':product_snapshot,'catalogs':catalogs,'selected':selected,'conflicts':conflicts,'duplicates':duplicates}
 
 def prepare(data,progress=lambda s:None,cancel=None,*,catalog_tables=None):

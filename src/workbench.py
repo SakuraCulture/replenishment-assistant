@@ -284,7 +284,10 @@ class Workbench(ParameterUi,BatchWindow):
                 for s,ui in p['store_ui'].items():self.set_store_ui(s,ui)
             else:self.store_widgets={};self.store_table.setRowCount(0)
             self.set_rows([],False)
-            self.file_report.setRowCount(0);self.import_note.setText('已恢复当时数据快照；不会自动换成当前资料。若输入尚未检查，原文件仍需可访问。');self.refresh_tables();self.navigate(3 if self.states else 0)
+            from store_apply import show_reports
+            show_reports(self)
+            self.import_note.setText('已恢复当时数据快照。下表为原件读取记录，可单独补充门店资料。')
+            self.refresh_tables();self.navigate(3 if self.states else 0)
         finally:self.initializing=False;self._restoring=False;self.selection_changed();self._hydrating=False;self.job_dirty=False;self.update_controls()
         __import__('replenishment_plans').refresh(self)
         self.status.setText('已打开 '+record['day']+(' 历史只读记录。' if self.readonly else '；可继续今日作业，保存更新前仍需确认覆盖。'))
@@ -360,7 +363,7 @@ class Workbench(ParameterUi,BatchWindow):
         changes=[wh+'：'+str(self.catalogs.get(wh,{}).get('revision','未导入'))+' → '+str(catalogs.get(wh,{}).get('revision','未导入')) for wh in dict.fromkeys([*self.catalogs,*catalogs])]
         changes.append('必卖清单：'+str((self.profile or {}).get('revision','未导入'))+' → '+str((profile or {}).get('revision','未导入')))
         if not confirm(self,'换用最新资料并重新检查','\n'.join(changes)+'\n本次门店需重新检查/计算；已归档签发快照不变。'):return
-        self.catalogs=catalogs;self.profile=profile;self.refresh_catalog_labels();self.refresh_profile_label();self.start_load()
+        self.catalogs=catalogs;self.profile=profile;self.refresh_catalog_labels();self.refresh_profile_label();self.file_changed();self.start_load()
     def export_ok(self,path):
         if not self.readonly:self.export_log.append({'path':str(path),'time':wr.now()});self.touch()
         super().export_ok(path)

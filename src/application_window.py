@@ -218,16 +218,33 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
 
     def file_changed(self, *args):
         if not self.initializing and hasattr(self, 'production'):
+            if self.sender() is self.sales and self.loaded and not self.input_dirty:
+                self.production.updates.files_changed()
+                return
+            self.production.updates.epoch += 1
             self.production.capture()
         super().file_changed(*args)
 
     def start_load(self):
         if hasattr(self, 'production'):
+            self.auto_check.stop()
+            if self.worker or self.readonly or self.closing:
+                return
+            if self.loaded and not self.input_dirty:
+                self.production.updates.check_pending()
+                return
+            if self.loaded and self.input_dirty:
+                remaining = set(self.loaded.get('sales', ())) - set(self.sales.paths)
+                if remaining:
+                    self.status.setText('原有门店不在文件选择列表中。为保留原结果，请恢复已检查的快照或补齐共享资料。')
+                    return
             self.production.capture()
         super().start_load()
 
     def job_finished(self):
         worker = self.worker
+        if self.sender() is not None and self.sender() is not worker:
+            return
         super().job_finished()
         if worker is not None and hasattr(self, 'production'):
             self.production.auto_check = False
@@ -558,6 +575,18 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
     def snapshot(self):
         p=super().snapshot()
         p['lifecycle_flow']=2
+        updates = self.production.updates
+        from store_update_log import save_pending
+        save_pending(updates, p)
+        reviewed = updates.reviewed_codes()
+        if reviewed:
+            p['reviewed_store_results'] = dict.fromkeys(reviewed, True)
+        if updates.comparisons:
+            p['store_recalculations'] = dict(updates.comparisons)
+        if updates.before:
+            p['store_recalc_prior'] = dict(updates.before)
+        if updates.changed:
+            p['updated_store_inputs'] = dict.fromkeys(sorted(updates.changed), True)
         p['new_product_modes']=dict(self.source_modes)
         if self.new_focus is not None:p["new_focus"]=copy.deepcopy(self.new_focus)
         if self.new_bases:p['new_product_bases']=dict(self.new_bases)
@@ -567,6 +596,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         return p
 
     def restore_job(self,record,owned=False):
+        self.auto_check.stop()
         self.signing_footer.clear()
         self.production = PreparationFlow(self)
         clone=(lambda value:value) if owned else copy.deepcopy
@@ -576,6 +606,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         self.source_modes=dict(record['payload'].get('new_product_modes',{}))
         self.new_bases=clone(record['payload'].get('new_product_bases',{}));self.new_focus=clone(record['payload'].get('new_focus'))
         super().restore_job(record,owned=owned)
+        self.production.updates.restore(record['payload'])
         self._hydrating = True
         try:
             self.refresh_focus()
@@ -594,6 +625,7 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         if hasattr(self, 'signing_footer'):
             self.signing_footer.clear()
         if hasattr(self, 'production'):
+            self.auto_check.stop()
             self.production = PreparationFlow(self)
         self._review_amounts_cache={};self._risk_counts={}
         self.new_focus=None;self.new_bases={};self.preissue_drafts={};self.execution_warehouses={};self.warehouse_deletion_generations={}
@@ -612,6 +644,9 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         flow = self.production
         self.new_bases={};super().loaded_ok(loaded)
         flow.restore_unchanged()
+        if not flow.updates.busy:
+            flow.updates.reset_for_batch()
+        flow.updates.versions()
         self.preissue_drafts.update(existing_drafts)
         self.refresh_focus();self.selection_changed()
         if not self.closing and not stay_current:
@@ -619,6 +654,8 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
     def task_changed(self,store,state,result,error):
         if store not in self.states:return
         worker=self.sender()
+        if worker is not None and (self.worker is not worker or getattr(worker,'production_flow',self.production) is not self.production):
+            return
         from workbench_actions import current_calculation_result
         if not current_calculation_result(
             self.work_repository.path, self.job_day, store,
@@ -626,13 +663,16 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         ):return
         if result:self.new_bases.pop(store,None)
         super().task_changed(store,state,result,error)
+        if result and state == '已完成':
+            self.production.updates.calculated(store)
 
     def start_calculation(self,codes=None,*,retry=False,background=False):
         if not retry and not self.worker and any(w.currentData()==product_sources.STATIC for w in self.source_selectors.values()):
             try:self.offered_focus=self.focus_repository.load()
             except (OSError,ValueError) as exc:self.failed('无法核对运营静态清单：'+str(exc));return
             self.refresh_focus()
-        targets=codes if isinstance(codes,list) else self.selected_codes()
+        targets=list(codes) if codes is not None and not isinstance(codes, bool) else self.selected_codes()
+        codes=targets
         if not retry and not self.worker and self.loaded and not self.input_dirty:
             changes=[]
             for store in targets:
@@ -665,8 +705,11 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
         originals=impact['manual']
         if originals and not self.worker:
             if QMessageBox.question(self,'重新计算与最终调整', '重新计算会生成新的自动结果，原人工调整保留为待核对草稿，确认风险需重新核对。已签发历史不变。\n'+'、'.join(originals),QMessageBox.StandardButton.Ok|QMessageBox.StandardButton.Cancel,QMessageBox.StandardButton.Cancel)!=QMessageBox.StandardButton.Ok:return
+        if self.worker:
+            return
         super().start_calculation(codes,retry=retry,background=background)
         if self.worker:
+            self.worker.production_flow = self.production
             for s,r in originals.items():
                 if s not in self.preissue_drafts:
                     self.preissue_drafts[s]={'edits':copy.deepcopy(r['preissue']['edits']),'lists':copy.deepcopy(r['preissue'].get('lists',{})),'day':self.job_day,'status':'重算后待复核'}

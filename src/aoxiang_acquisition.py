@@ -146,6 +146,8 @@ def verify_loaded(value, loaded, *, extra_paths=()):
     if [r['path'] for r in reports] != expected + list(extra_paths):
         raise ValueError('检查后的文件顺序变化，原工作区保留')
     for item, report in zip(value['files'], reports):
+        if ('verified_stores' in report and set(report['verified_stores']) != {item['warehouse_code']}):
+            raise ValueError('采集文件门店编码与原任务不一致，原工作区保留：'+item['warehouse_code'])
         if report['error'] or hashes.get(item['file']) != item['sha256']:
             raise ValueError('已下载文件未通过原检查或校验值变化，原工作区保留：' + (report['error'] or item['warehouse_code']))
     return loaded

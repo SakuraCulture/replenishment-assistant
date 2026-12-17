@@ -280,8 +280,10 @@ def _remove(parent,host,heads):
                 elif key=='export_log':host.export_log=maintenance.strip_current({'export_log':host.export_log},codes)['export_log']
                 else:
                     value=getattr(host,key,None)
-                    if isinstance(value,dict):
-                        for code in codes:value.pop(code,None)
+                    from collections.abc import MutableMapping
+                    if isinstance(value, MutableMapping):
+                        for code in codes:
+                            if code in value: del value[code]
             for code in codes:host.new_bases.pop(code,None)
             for code in codes:getattr(host,'deletion_generations',{}).pop(code,None)
             for code in codes:getattr(host,'warehouse_deletion_generations',{}).pop(code,None)
@@ -301,6 +303,16 @@ def _remove(parent,host,heads):
             finally:host.initializing=previous
             if host.current_store in codes:host.current_store=None;host.result=None;host.dirty=True;host.navigate(3)
             host.saved_time='';host.touch();host.refresh_tables();host.selection_changed();host.update_controls()
+        updates = getattr(getattr(host, 'production', None), 'updates', None)
+        if updates and (codes or partial):
+            for s in codes | {item['store'] for item in partial}:
+                updates.comparisons.pop(s, None)
+                updates.before.pop(s, None)
+                updates.changed.discard(s)
+            updates.epoch += 1
+            updates.versions()
+            from replenishment_plans import refresh
+            refresh(host)
         deleted=set(plan.get('full_oids',plan['oids']));deleted_scopes={(h['oid'],h['warehouse']) for h in plan.get('scopes',[])}
         for widget in [host,*host.findChildren(__import__('PySide6.QtWidgets',fromlist=['QWidget']).QWidget)]:
             for attr in ('checked','archive_checked'):

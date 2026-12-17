@@ -159,6 +159,12 @@ def ordered(keys, checked, remaining):
     return OrderedResults(keys, checked, remaining)
 
 
+@dataclass(frozen=True)
+class AdoptedRows:
+    """Only the replacement store is in memory. Other stores stay pinned to their run."""
+    values: list
+
+
 class Rows(Sequence):
     """Sequence with the same original per-store rows and a bounded iterator."""
     def __init__(self, path, parts):
@@ -174,6 +180,9 @@ class Rows(Sequence):
     def for_stores(self, stores):
         for key, (ref, _) in self.parts.items():
             if key in stores:
+                if isinstance(ref, AdoptedRows):
+                    yield from ref.values
+                    continue
                 data = ref.read()
                 for segment in self.path:
                     data = data[segment]

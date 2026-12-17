@@ -18,6 +18,24 @@ def adopt(host, value, *, guided=False, merge=False, background=False, on_adopte
         else:
             QMessageBox.information(host, '先准备商品资料', text)
         return False
+    flow = getattr(host, 'production', None)
+    if merge and flow is not None and hasattr(flow, 'updates') and (host.loaded or not host.sales.paths):
+        if value.get('context', {}).get('day', host.job_day) != host.job_day:
+            host.status.setText('原任务业务日与当前草稿不一致，请回到原日作业。')
+            return False
+        proof = {str(Path(i['file']).resolve()): {'code': i['warehouse_code'], 'sha256': i['sha256'],
+                                                  'command_id': value.get('command_id', '')}
+                 for i in value['files']}
+        if len(proof) != len(value['files']) or not proof:
+            host.status.setText('原任务文件与门店无法一一对应，请核对原件。')
+            return False
+        def accepted():
+            flow.record_acquisition(value)
+            if on_adopted:
+                on_adopted()
+        return flow.updates.start(list(proof), [v['code'] for v in proof.values()],
+                                  replace=True, proof=proof, command_id=value.get('command_id', ''),
+                                  calculate=guided, on_adopted=accepted)
     if not merge and (host.results or host.sales.paths or host.loaded and not guided):
         if background and (confirm_parent is None or not confirm_parent.isActiveWindow()):
             host.production_tasks.notice('门店资料已验收','当前已有待审草稿，可返回日常补货核对采用范围。')
@@ -46,7 +64,7 @@ def adopt(host, value, *, guided=False, merge=False, background=False, on_adopte
                 host.production_tasks.notice('采集文件待核', str(exc))
             else:
                 host.failed(str(exc))
-            return
+            return 'REVIEW', str(exc)
         accepted = {str(Path(path).resolve()) for path in incoming}
         prior_source = {f['path']: f['source'] for f in (host.loaded or {}).get('intake', {}).get('files', ())
                         if f.get('source')}

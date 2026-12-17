@@ -162,24 +162,27 @@ class BatchWindow(WarehouseUi,SessionWindow):
         else:
             counts=Counter(d['B'] for d,m in self.loaded['normalized']);local=Counter(d['B'] for d,m in self.loaded['normalized'] if d['_source']=='地采商品')
         for i, (code, name) in enumerate(self.loaded['stores'].items()):
-            blocked = self.loaded['blocked'].get(code, 0)
-            check = CheckValue(not blocked, not blocked)
-            mode = ChoiceValue(tuple((title, j) for j, title in enumerate(('未设置', '不限预算', '限额补货'))))
-            amount = TextValue()
-            saved = budgets.get(code)
-            if saved:
-                mode.setCurrentIndex(2 if saved['enabled'] else 1)
-                amount.setText(f"{saved['amount']:.2f}")
-            amount.setEnabled(mode.currentIndex() == 2)
-            self.store_widgets[code] = {'row': i, 'check': check, 'mode': mode, 'amount': amount,
-                'params': TextValue(), 'param_status': TextValue(), 'saved': bool(saved), 'name': name,
-                'rows': counts.get(code, 0), 'local': local.get(code, 0), 'blocked': blocked}
-            self.install_route_widgets(code, routes)
-            check.toggled.connect(lambda _, c=code: self.store_selection_changed(c))
-            mode.currentIndexChanged.connect(lambda _, c=code: self.budget_changed(c))
-            amount.textChanged.connect(lambda _, c=code: self.budget_changed(c))
+            self.add_store_controls(code, name, i, counts.get(code, 0), local.get(code, 0), budgets, routes)
         self.initializing = False
         self.selection_changed()
+
+    def add_store_controls(self, code, name, i, count, local_count, budgets, routes):
+        blocked = self.loaded['blocked'].get(code, 0)
+        check = CheckValue(not blocked, not blocked)
+        mode = ChoiceValue(tuple((title, j) for j, title in enumerate(('未设置', '不限预算', '限额补货'))))
+        amount = TextValue()
+        saved = budgets.get(code)
+        if saved:
+            mode.setCurrentIndex(2 if saved['enabled'] else 1)
+            amount.setText(f"{saved['amount']:.2f}")
+        amount.setEnabled(mode.currentIndex() == 2)
+        self.store_widgets[code] = {'row': i, 'check': check, 'mode': mode, 'amount': amount,
+            'params': TextValue(), 'param_status': TextValue(), 'saved': bool(saved), 'name': name,
+            'rows': count, 'local': local_count, 'blocked': blocked}
+        self.install_route_widgets(code, routes)
+        check.toggled.connect(lambda _, c=code: self.store_selection_changed(c))
+        mode.currentIndexChanged.connect(lambda _, c=code: self.budget_changed(c))
+        amount.textChanged.connect(lambda _, c=code: self.budget_changed(c))
 
     def open_store_cell(self, index):
         if index.column() in (1, 7):
@@ -401,8 +404,10 @@ class BatchWindow(WarehouseUi,SessionWindow):
         if not reuse:
             try:
                 versions=self.loaded.get('warehouse_catalog_versions',{})
-                if any(self.catalog_repository.current_digest(wh)!=version for wh,version in versions.items()):
-                    self.file_changed();self.status.setText('当前仓资料已刷新，请重新检查后再计算。');return
+                updates = getattr(getattr(self, 'production', None), 'updates', None)
+                if versions and not (updates and updates.frozen_catalogs()):
+                    if any(self.catalog_repository.current_digest(wh)!=version for wh,version in versions.items()):
+                        self.file_changed();self.status.setText('当前仓资料已刷新，请重新检查后再计算。');return
             except Exception as exc:self.failed('当前仓资料核对失败：'+str(exc));return
         try:jobs={s:copy.deepcopy(self._calculation_settings[s]) if reuse and s in getattr(self,'_calculation_settings',{}) else self.selected_settings(s) for s in codes}
         except ValueError as exc:self.failed(str(exc));return
@@ -413,8 +418,10 @@ class BatchWindow(WarehouseUi,SessionWindow):
         if not reuse:
             same_input=self.loaded is getattr(self,'_calculation_input',None)
             previous_settings=self._calculation_settings if same_input else {}
+            previous_prepared=self._calculation_prepared - jobs.keys() if same_input else set()
             self.reset_calculation_snapshot()
             self._calculation_settings.update(previous_settings)
+            self._calculation_prepared.update(previous_prepared)
             self._calculation_input=self.loaded;self._calculation_profile=copy.deepcopy(self.profile)
         self._calculation_settings.update(copy.deepcopy(jobs))
         if hasattr(self,'work_repository') and not reuse:
@@ -424,6 +431,9 @@ class BatchWindow(WarehouseUi,SessionWindow):
             from deletion_barrier import read_warehouse_epochs
             from app_defaults import WAREHOUSES
             self.__dict__.setdefault('warehouse_deletion_generations',{}).update(read_warehouse_epochs(self.work_repository.path,self.job_day,{s:WAREHOUSES for s in jobs}))
+        updates = getattr(getattr(self, 'production', None), 'updates', None)
+        if updates:
+            updates.remember(tuple(jobs))
         for s,settings in jobs.items():
             self.states[s].update(state='排队中',error='')
             self.states[s].pop('started_at', None)

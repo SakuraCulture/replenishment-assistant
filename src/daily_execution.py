@@ -105,8 +105,10 @@ class RunPage:
         self.show_results = button('查看已完成结果', lambda: h.navigate(3))
         self.audit_run = button('审核本轮并签发', self.review_run, True)
         self.audit_run.hide()
+        self.difference = button('重算差异与原单', self.show_difference)
+        self.difference.hide()
         self.actions = QWidget()
-        self.actions.setLayout(row(h.stop_btn, h.retry_btn, self.show_results, self.audit_run))
+        self.actions.setLayout(row(h.stop_btn, h.retry_btn, self.show_results, self.difference, self.audit_run))
         self.last_tick = 0
 
     def refresh_clock(self):
@@ -118,6 +120,12 @@ class RunPage:
     def scope(self):
         h = self.h
         return h.run_codes or [code for code, state in h.states.items() if state['state'] in STATES]
+
+    def show_difference(self):
+        from store_recalc import show
+        codes = list(self.scope())
+        if len(codes) == 1 and not self.h.worker and codes[0] in self.h.states:
+            show(self.h, codes[0])
 
     def review_run(self):
         from signing_review_ui import open_review
@@ -145,6 +153,8 @@ class RunPage:
         self.progress.update_text(summary)
         self.segments.setToolTip(summary+'\n'+' · '.join(f'{s} {counts[s]}' for s in STATES))
         self.show_results.setEnabled(any(item['state']=='已完成' for item in h.states.values()))
+        self.difference.setVisible(bool(done and len(self.scope()) == 1 and not h.worker
+                                        and self.scope()[0] in h.production.updates.comparisons))
         self.audit_run.setVisible(bool(total and done == len(self.scope()) and not h.worker
                                        and not h.input_dirty and not h.readonly))
         self.refresh_rows()

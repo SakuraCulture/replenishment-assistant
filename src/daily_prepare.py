@@ -1,5 +1,6 @@
 """Data readiness view. Source identities come from the existing file check."""
 from pathlib import Path
+from store_actions import StoreActions
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
@@ -16,7 +17,7 @@ class InputGrid(Grid):
         self.host = host
         self.setAcceptDrops(True)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        for index, width in enumerate((172, 104, 105, 83, 92, 148, 101)):
+        for index, width in enumerate((172, 104, 105, 83, 92, 148, 166)):
             self.setColumnWidth(index, width)
 
     def dragEnterEvent(self, event):
@@ -31,7 +32,7 @@ class InputGrid(Grid):
         event.acceptProposedAction()
 
 
-class Preparation:
+class Preparation(StoreActions):
     def __init__(self, desk):
         self.desk, self.host = desk, desk.host
         h = self.host
@@ -39,6 +40,7 @@ class Preparation:
         self.counts, self.summary, self.records = {}, '', {}
         self.has_issues = False
         self.check_errors = {}
+        self.originals = {}
         self.kpis = Indicators(('本批门店', '已获取', '资料就绪', '待获取', '异常待核'))
         content.addWidget(self.kpis)
         middle, main = panel()
@@ -81,6 +83,7 @@ class Preparation:
         main.addWidget(self.joined)
         main.addWidget(self.grid, 1)
         main.addWidget(self.range)
+        main.addLayout(self.action_buttons())
         self.guidance = Brief()
         main.addWidget(self.guidance)
         from daily_prepare_controls import DataControls
@@ -129,36 +132,6 @@ class Preparation:
         self.grid.proxy.filter_keys(keys)
         self.refresh_range()
 
-    def refresh_range(self, *_):
-        selected = self.grid.selectionModel().selectedRows()
-        self.range.update_text(f'显示 {self.grid.proxy.rowCount()} 项 · 已选 {len(selected)} 项')
-        self.replace_button.setEnabled(bool(self.selected_sources()) and not self.host.worker
-                                       and not self.host.input_dirty and not self.host.readonly)
-
-    def selected_sources(self):
-        return set(path for row in self.grid.selectionModel().selectedRows()
-                   for path in self.records.get(self.grid.key(row), {}).get('paths', ()))
-
-    def replace_selected(self):
-        from work_feedback_ui import choose_workbooks
-        paths = self.selected_sources()
-        if not paths:
-            return
-        prior = self.host.loaded['intake']['files']
-        owners = {code for f in prior if f['path'] in paths for code in f.get('verified_stores', ())}
-        if not owners:
-            self.host.status.setText('请在清单中选择门店资料已识别的记录。')
-            return
-        names = '、'.join(self.host.loaded['stores'][code] for code in sorted(owners))
-        shared = set(self.grid.key(index) for index in self.grid.selectionModel().selectedRows()) != owners
-        if shared:
-            from interaction_ui import confirm
-            if not confirm(self.host, '核对共用源文件范围', f'这些原件包含 {len(owners)} 家门店。替换后将核对同一批门店的新版资料。\n{names}'):
-                return
-        chosen = choose_workbooks(self.host, '选择替换资料', 'Excel (*.xlsx)')
-        if chosen:
-            self.host.production.replace_sources(paths, chosen)
-
     def selected_details(self):
         from interaction_ui import show_rows
         keys = [self.grid.key(i) for i in self.grid.selectionModel().selectedRows()]
@@ -177,14 +150,8 @@ class Preparation:
         if not key or key not in self.records:
             return
         item = self.records[key]
-        if index.column() == 6 and item['status'] == '重复资料待核':
-            self.host.conflict_btn.click()
-        elif index.column() == 6 and item['status'] == '待获取':
-            from aoxiang_fetch_ui import open_fetch
-            open_fetch(self.host, codes=[key], merge=True)
-        elif index.column() == 6 and item['status'] == '配置待核':
-            self.host.navigate(1)
-            self.host.store_table.focus_key(key)
+        if index.column() == 6:
+            self.act(key)
         elif item['paths']:
             from interaction_ui import show_rows
             show_rows(self.host, item['name']+' · 资料明细', ['项目','值'],
@@ -197,12 +164,16 @@ class Preparation:
         h = self.host
         loaded = h.loaded or {}
         plan = h.active_plan or {}
+        self.originals = self.updates.sources() if plan and not h.readonly else {}
         input_facts = {}
         checked_filepaths = set()
         sources = set(h.sales.paths)
         if not sources:
             sources = set(loaded.get('sales',[]))
         errors = {p:message for p,message in self.check_errors.items() if h.input_dirty and p in sources}
+        for path in self.updates.pending:
+            if path in self.updates.errors:
+                errors[path] = self.updates.errors[path]
         for report in loaded.get('intake', {}).get('files', []):
             path = report['path']
             if h.input_dirty and path not in sources:
@@ -211,6 +182,8 @@ class Preparation:
             if report.get('error'):
                 errors[path] = report['error']
             for code, fields in report.get('verified_stores', {}).items():
+                if code not in loaded.get('stores', {}):
+                    continue
                 facts = input_facts.setdefault(code, {'paths': [], 'rows': 0, 'days': set(), 'sources': set()})
                 facts['paths'].append(path)
                 facts['rows'] += fields.get('rows', 0)
@@ -226,11 +199,14 @@ class Preparation:
             facts = input_facts.get(code) or {}
             w = h.store_widgets.get(code, {})
             confirmed = code in loaded.get('stores', {})
-            present = bool(facts) or confirmed
+            present = confirmed
             acquired += present
             blocked = loaded.get('blocked', {}).get(code, 0)
             if not present:
                 status, note = '待获取', h.production.acquisition_issues.get(code, '计划范围内尚无已识别资料')
+                if code in self.originals:
+                    info = self.originals[code]
+                    note = ('原件已验收，可直接采用' if info['accepted'] else '沿原任务接续，不新建导出') + ' · '+info['command_id']
                 waiting += 1
             elif blocked:
                 status, note = '重复资料待核', f'{blocked} 组冲突待选择原件'
@@ -243,6 +219,10 @@ class Preparation:
             else:
                 status, note = '已就绪', ''
                 ready += 1
+            if code in self.updates.revisions:
+                note = (note+' · ' if note else '')+f"已签发 V{self.updates.revisions[code]:03}，原单保留"
+            if code in self.updates.changed:
+                note = '已更新，等待本店计算' + (' · '+note if note else '')
             days = sorted(facts.get('days', ()))
             records[code] = {'name': name, 'rows': facts.get('rows', w.get('rows')),
                              'day': '—' if not days else days[0] if len(days) == 1 else days[0]+' 至 '+days[-1],
@@ -252,16 +232,20 @@ class Preparation:
             checked_filepaths.add(path)
             records['file:'+path] = {'name': Path(path).name, 'rows': None, 'day': '—', 'status': '读取失败',
                                      'note': error, 'paths': [path], 'source': '补货文件'}
-        for path in h.sales.paths:
-            if path not in checked_filepaths:
+        for path in dict.fromkeys([*h.sales.paths, *self.updates.pending]):
+            if path not in checked_filepaths or (path in self.updates.pending and path not in errors):
                 records['file:'+path] = {'name': Path(path).name, 'rows': None, 'day': '—', 'status': '待识别',
                                          'note': '检查后确定门店归属', 'paths': [path], 'source': '补货文件'}
+        for key, value in records.items():
+            value['action'] = self.operation(key, value)
         if records != self.records:
+            from PySide6.QtCore import QItemSelectionModel
+            prior = self.selection()
             self.records = records
             grid_rows = {}
             for key, value in records.items():
                 qty, status = value['rows'], value['status']
-                operation = {'待获取': '获取本店', '重复资料待核': '处理冲突', '配置待核': '核对门店配置'}.get(status, '查看详情')
+                operation = value['action']
                 tone = 'ready' if status == '已就绪' else 'blocked' if status == '读取失败' else 'review'
                 grid_rows[key] = (Cell(value['name'], tip=(key if not key.startswith('file:') else key[5:])),
                     value['source'], value['day'], Cell(f'{qty:,}' if qty is not None else '—', qty),
@@ -270,6 +254,13 @@ class Preparation:
             self.grid.source.replace(grid_rows)
             self.filter()
             self.grid.focus_key(selected)
+            if len(prior) > 1:
+                flags = QItemSelectionModel.SelectionFlag
+                for code in prior:
+                    if code in self.grid.source.indices:
+                        idx = self.grid.proxy.mapFromSource(self.grid.source.index(self.grid.source.indices[code], 0))
+                        if idx.isValid():
+                            self.grid.selectionModel().select(idx, flags.Select | flags.Rows)
         self.counts = {'本批门店': len(names), '已获取': acquired, '资料就绪': ready,
                        '待获取': waiting, '异常待核': exceptions}
         self.kpis.set({key: f'{count} 家' for key, count in self.counts.items()})

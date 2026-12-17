@@ -51,7 +51,7 @@ def read_epochs(path,day,codes):
 def basis(payload):
     codes=set()
     results=result_source(payload.get('results') or {})
-    for k in ('states','results','store_presets','store_ui','overrides','default_by_store','preissue_drafts','new_product_bases','_calculation_settings'):
+    for k in ('states','results','store_presets','store_ui','overrides','default_by_store','preissue_drafts','new_product_bases','_calculation_settings','store_recalculations','store_recalc_prior','updated_store_inputs','reviewed_store_results'):
         value=results if k=='results' else payload.get(k)
         if isinstance(value,Mapping):codes.update(value)
     for k in ('stores','blocked'):codes.update((payload.get('loaded') or {}).get(k,{}) or {})
