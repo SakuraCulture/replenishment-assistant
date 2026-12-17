@@ -134,7 +134,11 @@ def start_smoke(app, win, args):
         try:
             app.setQuitOnLastWindowClosed(False)
             if mode.startswith('impact'):
-                if mode in ('impactisolate','impactpressure'):
+                if mode in ('impactsources','impactfetch','impactfetchresume'):
+                    from strategy_sources_smoke import start
+                elif mode=='impactdependencies':
+                    from strategy_dependency_smoke import start
+                elif mode in ('impactisolate','impactpressure'):
                     from strategy_admission_smoke import start
                 else:
                     from strategy_impact_smoke import start

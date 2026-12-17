@@ -248,6 +248,7 @@ class Updates:
         except Exception as exc:
             self.indicate('未开始检查，原作业保留 · '+str(exc))
             return False
+        self.in_progress_codes = tuple(codes)
         self.busy = True
         self.resume = None
         def valid():

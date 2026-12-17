@@ -8,7 +8,7 @@ from decimal import Decimal
 from hashlib import sha256
 
 from runtime_support import checkpoint
-from strategy_trial_store import MODEL, folder, location, MAX, read, save, record, signature
+from strategy_trial_store import MODEL, folder, read, save, record, signature, verified_bytes
 from strategy_trial_inputs import input_stamp
 
 
@@ -64,13 +64,7 @@ def artifacts(home,audit,guards,cancel):
         checkpoint(cancel)
         a=audit[s]
         for kind,key in (('inventory',guards[s]),('scenario',a['scope']),('auto',a['original']),('auto',a['proposed'])):
-            file=location(home,kind,key)
-            if file.stat().st_size>MAX:
-                raise ValueError('测算文件异常')
-            raw=file.read_bytes()
-            if len(raw)<33 or sha256(memoryview(raw)[32:]).digest()!=raw[:32]:
-                raise ValueError('单店回执校验失败')
-            h.update(raw[:32])
+            h.update(verified_bytes(home,kind,key))
     return h.hexdigest()
 
 

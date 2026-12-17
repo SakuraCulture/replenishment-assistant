@@ -1,5 +1,5 @@
 """Read-only strategy navigation. Only explicit actions open a configuration job."""
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import closing
 from functools import partial
 
@@ -39,11 +39,31 @@ def read_view(repo,day,history,catalog,results,cancel):
             rows.sort(key=lambda x:(x['saved'],x['revision']),reverse=True)
     else:
         rows=records
-        known={s for s,k in by_pair}
-        for s in known.intersection(results):
+        from scheduled_snapshots import Reference,identity_for
+        from strategy_analysis import stock_guard
+        from strategy_trial_store import read,folder,restore_facts
+        needed=defaultdict(set)
+        for s,k in by_pair:
+            needed[s].add(k)
+        for s in needed.keys() & results.keys():
             checkpoint(cancel)
-            skus={k for shop,k in by_pair if shop==s}
-            facts.update({(s,k):v for k,v in evidence(results[s],s,skus,catalog,day,cancel).items()})
+            skus=needed[s]
+            pinned=isinstance(identity_for(results,s),Reference)
+            if pinned:
+                try:
+                    key=stock_guard(results,s,skus,day,catalog,cancel)
+                    retained=read(folder(repo),'inventory',key)
+                except (ValueError,OSError):
+                    # A missing/corrupt task cannot invalidate the policy ledger.
+                    continue
+                if retained and retained['store']==s and retained['basis']==key:
+                    facts.update({(s,k):v for k,v in restore_facts(retained['facts']).items()})
+                    continue
+            try:
+                src=results[s]
+            except (ValueError,KeyError,OSError):
+                continue
+            facts.update({(s,k):v for k,v in evidence(src,s,skus,catalog,day,cancel).items()})
         for i,(pair,entries) in enumerate(by_pair.items()):
             if not i%256:
                 checkpoint(cancel)
@@ -175,6 +195,9 @@ class Management(StrategyServices):
         layout.addWidget(self.note)
 
     def entered(self):
+        if not self.host.readonly:
+            from strategy_trial_store import idle_maintenance
+            idle_maintenance(self.repo)
         self.reload()
         self.manager.schedule()
 

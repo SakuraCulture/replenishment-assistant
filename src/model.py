@@ -208,7 +208,17 @@ def diagnostics(d: dict) -> dict:
     return {"CV": v, "诊断销售状态": d["BL"], "三段日均极差率": v}
 
 
-def calculate(inputs: dict, rules: Rules | None = None, *, extreme_restore: bool = True, neutral_trend: bool = False) -> dict:
+def trial_statistics():
+    """One store and one call only. Keep full precision and use exactly the daily functions."""
+    from functools import lru_cache
+    @lru_cache(maxsize=2048,typed=True)
+    def sigma(*values):
+        return stdev(values)
+    return sigma, lru_cache(maxsize=16384,typed=True)(poisson_cdf)
+
+
+def calculate(inputs: dict, rules: Rules | None = None, *, extreme_restore: bool = True, neutral_trend: bool = False,
+              _trial_statistics=None) -> dict:
     """Calculate one normalized SKU. Inputs use Excel column keys A:V/AB:AJ.
 
     AB/AC/AD are supplied constants; AE is automatically 1-AC-AD. Row AG/AH,
@@ -296,7 +306,8 @@ def calculate(inputs: dict, rules: Rules | None = None, *, extreme_restore: bool
         w, z, a = d["W"], d["Z"], d["AA"]
         d["X"] = (w*7+z*7)/14
         d["Y"] = (w*7+z*7+a*16)/30
-        d["AK"] = stdev([w,z,a] if ax > 0 else [z,a])
+        observations = [w,z,a] if ax > 0 else [z,a]
+        d["AK"] = stdev(observations) if _trial_statistics is None else _trial_statistics[0](*observations)
         d["BL"] = sales_state(d)
         if neutral_trend or bb in CONFLICTS or ax <= 0 or d["AN"] == 0:
             d["AM"] = 1
@@ -311,13 +322,14 @@ def calculate(inputs: dict, rules: Rules | None = None, *, extreme_restore: bool
         base_demand = d["AO"]
         normal_q = NormalDist().inv_cdf(p.probability)
         d["BE"] = max(0, floor(base_demand + normal_q*sqrt(base_demand) + (normal_q**2-1)/6) - 3)
+        cdf = poisson_cdf if _trial_statistics is None else _trial_statistics[1]
         d["BF"] = 0 if base_demand == 0 else d["BE"] + sum(
-            poisson_cdf(d["BE"]+t, base_demand) < p.probability for t in range(10)
+            cdf(d["BE"]+t, base_demand) < p.probability for t in range(10)
         )
         q = d["BF"]
         quantile_valid = base_demand == 0 or (
-            poisson_cdf(q, base_demand) >= p.probability
-            and (q == 0 or poisson_cdf(q-1, base_demand) < p.probability)
+            cdf(q, base_demand) >= p.probability
+            and (q == 0 or cdf(q-1, base_demand) < p.probability)
         )
         d["BG"] = "通过" if quantile_valid else "分位计算待复核"
         d["AL"] = max(q - d["AP"], 0) if quantile_valid else PENDING

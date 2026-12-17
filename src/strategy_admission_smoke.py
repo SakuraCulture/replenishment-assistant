@@ -21,14 +21,21 @@ from work_admission import shared, MIB, GIB
 from workbench_writer import transaction
 
 
-def prepare(win,repo,day,ui,n):
+def prepare(win,repo,day,ui,n,*,restored=False):
     goods=[dict(wh=WAREHOUSES[i%2],unit='个',price='2',sale='3',step=6,box=12,
                 sales=[[0,0,1,1,0]]*6) for i in range(4)]
     catalogs={w:catalog_sample(w,day,goods) for w in WAREHOUSES}
-    stores(win,n)
-    for wh,c in catalogs.items():
-        win.catalog_repository.save(c)
-        win.current_warehouse_adopted(c)
+    if n==7:
+        from warehouse_catalog import revision
+        for cat in catalogs.values():
+            for i,v in enumerate(cat['items'].values(),2):
+                v['_row']=i
+            cat['revision']=revision(cat['items'])
+    if not restored:
+        stores(win,n)
+        for wh,c in catalogs.items():
+            win.catalog_repository.save(c)
+            win.current_warehouse_adopted(c)
     names={f'QA{i:02}':f'门店 {i:02}（验收）' for i in range(1,n+1)}
     loaded,settings=prepare_inputs(goods,names,catalogs,day)
     profile=catalog_profile(catalogs)
@@ -40,7 +47,8 @@ def prepare(win,repo,day,ui,n):
     assert not repo.list()
     j=Job(ADD,day,operator='QA',reason='隔离验证',name='按店精算')
     j.seed([((s,k),None) for s in names for k in ('000001','000002')],{})
-    save_job(repo,j)
+    if not restored:
+        save_job(repo,j)
     win.showMaximized()
     ui.click(win.navigation.buttons['parameters'],'补货策略中心')
     ui.click(win.configuration_scenes['parameters'].tabs.controls[TAB],'商品经营策略')

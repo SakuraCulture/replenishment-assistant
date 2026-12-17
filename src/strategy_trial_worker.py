@@ -5,13 +5,17 @@ from hashlib import sha256
 from time import perf_counter
 import os
 
-from batch_service import calculate_store
+import batch_service
 from result_semantics import exclusion_reason, numeric, order_quantity, order_amount
 from scheduled_snapshots import Reference
 from strategy_stock import fixed, money
 from strategy_trial_inputs import expand, pinned_settings, proof, source_shape
-from strategy_trial_store import read, save, packed
+from strategy_trial_store import read, save, packed, verified_bytes
 from work_memory import snapshot
+
+
+def calculate_store(part,store,options,profile):
+    return batch_service.calculate_store(part,store,options,profile,_trial_rows_only=True)
 
 
 def serial_line(row):
@@ -103,6 +107,8 @@ def execute(request):
                 settings = request['settings']
                 if isinstance(settings,Reference):
                     settings = pinned_settings(settings)
+                elif hasattr(settings,'settings'):
+                    settings = settings.settings()
                 if proof(settings)!=head['settings']:
                     raise ValueError('原作业计算参数已更新')
                 if not part['normalized']:
@@ -122,6 +128,7 @@ def execute(request):
         answers.append(data)
     stamp=perf_counter()
     outcome = compare(store,request,*answers)
+    outcome['dependencies']=[verified_bytes(home,'auto',request[s]).hex() for s in ('base','future')]
     save(home,'scenario',request['key'],outcome)
     spans['comparison']=round(perf_counter()-stamp,5)
     return dict(result=outcome, spans=spans, calls=calls, pid=os.getpid(), seconds=round(perf_counter()-started,5),

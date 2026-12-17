@@ -425,7 +425,8 @@ def summary(review):
     scope=(f"完整 {done}/{n} 店 · 采购估值 {amount(a['purchase_before'])} → {amount(a['purchase_after'])} · "
            if a.get('purchase_before') is not None else f'已精算 {done}/{n} 店 · ')
     note='已知部分 ' if done<n else ''
-    return (scope+note+f"增 {amount(a['cost'])} · 减 {amount(a['saving'])} · 净额 {amount(a['net'])} · 未完整 {n-done} 店")
+    linked=f"含 {a['indirect']:,} 组联动 · " if a['indirect'] else ''
+    return (linked+scope+note+f"增 {amount(a['cost'])} · 减 {amount(a['saving'])} · 净额 {amount(a['net'])} · 未完整 {n-done} 店")
 
 
 def breakdown(review):
@@ -470,6 +471,9 @@ class Confirmation(QDialog):
             f"  ·  实写 {len(changes):,} 条版本  ·  本次不变 {len(review['keys'])-len(changes):,} 条  ·  回执 {review['token'][:10]}"))
         v.addWidget(Brief(summary(review)))
         v.addWidget(Brief(disclosure(review)))
+        if review.get('coverage'):
+            from strategy_sources_ui import brief
+            v.addWidget(Brief(brief(review)+' · 历史参考不计入今日'))
         if breakdown(review):
             v.addWidget(Brief(breakdown(review)))
         future_count=sum(1 for c in changes if c['values']['start']>job.day)

@@ -178,14 +178,18 @@ def prepare_records(sr,sinfo,pr,pinfo,config):
                        'duplicate_sales_keys':[list(k) for k,n in keycounts.items() if n>1]}
 
 
-def execute_one(inp,meta,rules,*,extreme_restore=True):
+def execute_one(inp,meta,rules,*,extreme_restore=True,_trial_statistics=None):
     if meta['blocking']:
         # Report all SKU rows; the interface does not manufacture data to force zero.
         d=calculate(inp,rules,extreme_restore=extreme_restore)
         d.update(AS='待补商品资料' if '待补商品资料' in meta['blocking'] else '输入待核',
                  BM='；'.join(meta['blocking']),BV='数量未定',BW='；'.join(meta['blocking']))
     else:
-        try:d=calculate(inp,rules,extreme_restore=extreme_restore)
+        try:
+            if _trial_statistics is None:
+                d=calculate(inp,rules,extreme_restore=extreme_restore)
+            else:
+                d=calculate(inp,rules,extreme_restore=extreme_restore,_trial_statistics=_trial_statistics)
         except (ArithmeticError,ValueError,OverflowError) as exc:
             # Unexpected arithmetic cannot become a healthy 0 or disappear.
             from diagnostics import failure

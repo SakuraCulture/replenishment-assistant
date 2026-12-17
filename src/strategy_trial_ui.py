@@ -1,11 +1,7 @@
 """Strategy decisions. Rule checking, stock estimate, and explicit store comparison have different lifetimes."""
 from time import monotonic
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QDialog,QVBoxLayout,QTabWidget
-
-from configuration_ui import fit_dialog
-from daily_desk import row,Brief
-from strategy_tables import Table,PageBar,title,summary,analysis_table,fmt,breakdown
+from strategy_tables import summary
 from ui_controls import button
 
 
@@ -201,55 +197,16 @@ class TrialView:
         r=self.subset_trial or self.review or self.validated
         if not r:
             return self.problem('选定门店和商品，核对后在这里查看资料和精算进度。')
-        view=QDialog(self)
-        view.setWindowTitle('资料与进度 · 只读核对')
-        view.setObjectName('strategyTrialSources')
-        v=QVBoxLayout(view)
-        v.addWidget(Brief(('仅勾选范围' if r is self.subset_trial else '全局待改')+f" {len(r['keys'])} 行 · "+summary(r)))
-        if breakdown(r):
-            v.addWidget(Brief(breakdown(r)))
-        tabs=QTabWidget()
-        v.addWidget(tabs,1)
-        table=Table(view)
-        tabs.addTab(table,'门店依据')
-        def values(s):
-            c=r['coverage'].get(s,{})
-            return (title(self.owner.stores,s),s,c.get('source'),c.get('date'),len(r['pairs'][s]),
-                    c.get('known'),c.get('missing'),'已完成' if s in r['complete'] else r['model_errors'].get(s) or
-                    ('先修正本店配置' if s in r['blocked'] else c.get('reason') or '尚未精算'))
-        def present(s):
-            a=values(s)
-            item=r.get('audit',{}).get(s,{})
-            txt={'double':'原拟各算一次','proposal':'复用原基准','revalue':'重估金额','reused':'复用已核结果'}.get(item.get('mode'),'')
-            if self.trial_active:
-                live=self.trial.stats
-                state=live.get('states',{}).get(s)
-                a=(*a[:-1],{'queued':'等待派发','running':'正在测算','computed':'新算完成','reused':'复用完成'
-                          }.get(state,live.get('reasons',{}).get(s,a[-1])))
-            return (*a,txt,item.get('rows'))
-        table.show_rows(('门店','门店编码','来源','业务日','涉及组数','有库存','库存待核','精算状态与下一步','计算依据','整店行数'),r['pairs'],present)
-        if self.trial_active:
-            status=Brief(self.fin.original)
-            v.insertWidget(0,status)
-            timer=QTimer(view)
-            def update_progress():
-                nonlocal r
-                if not self.trial_active:
-                    timer.stop()
-                    r=self.subset_trial or self.review or r
-                    status.update_text('本轮已结束，返回配置查看汇总或继续剩余门店')
-                else:
-                    status.update_text(self.fin.original)
-                if table.rows.rowCount():
-                    table.rows.dataChanged.emit(table.rows.index(0,7),table.rows.index(table.rows.rowCount()-1,9))
-            timer.timeout.connect(update_progress)
-            timer.start(450)
-        for mode,name in enumerate(('按门店','按商品','店品明细')):
-            t=Table(view)
-            tabs.addTab(t,name)
-            analysis_table(t,r,mode,self.owner.stores,self.catalog)
-        v.addWidget(PageBar(tabs))
-        v.addLayout(row(None,button('返回配置',view.accept)))
-        fit_dialog(view,1250,680)
-        view.exec()
-        view.deleteLater()
+        if not r.get('coverage'):
+            return self.problem('规则已核对，正在准备库存资料。可继续编辑或只保存规则。')
+        from strategy_sources_ui import SourcesDialog
+        view=SourcesDialog(self,r)
+        try:
+            view.exec()
+            if view.changed:
+                self.previous={}
+                self.last=self.reference=None
+                self.invalidate(persist=False)
+                self.fin.update_text('本次资料已更新，正在核对原范围与价格条件。未更换日常作业。')
+        finally:
+            view.deleteLater()

@@ -201,8 +201,15 @@ def rollup(details,axis):
 
 
 def summarize(report, details):
-    report.update(details=details, stores=rollup(details,0), skus=rollup(details,1),
-                  summary=total(details.values()))
+    stores=rollup(details,0)
+    if not stores:
+        aggregate=total([])
+    else:
+        aggregate={}
+        for name in next(iter(stores.values())):
+            known=[row[name] for row in stores.values() if row[name] is not None]
+            aggregate[name]=sum(known) if known else None
+    report.update(details=details, stores=stores, skus=rollup(details,1),summary=aggregate)
     return report
 
 
@@ -287,6 +294,8 @@ def stock_guard(inventory,s,skus,day,catalog,cancel):
         return signature(MODEL,ref_guard(source,s,'result'),day,sorted(skus),valuation.version(catalog))
     if not source:
         return None
+    if hasattr(source,'guard'):
+        return signature(MODEL,source.guard(s),day,sorted(skus),valuation.version(catalog))
     if hasattr(inventory,'guard'):
         return inventory.guard(s,skus,day,catalog,cancel)
     from strategy_stock import group_rows
@@ -302,6 +311,8 @@ def stock_guard(inventory,s,skus,day,catalog,cancel):
 
 
 def verify_stock(report,inventory,catalog,day,cancel):
+    from strategy_sources import prepare
+    prepare(inventory,cancel)
     for s,guard in report['inputs'].items():
         if stock_guard(inventory,s,report['pairs'][s],day,catalog,cancel)!=guard:
             raise ValueError(f'{s} 库存、销量或测算依据已变化，请重新核对。')
@@ -325,7 +336,7 @@ def quick_review(job,report,catalog,inventory,loaded,cache,cancel,progress=None,
                 head=cached.get('head',{})
             else:
                 source=identity_for(inventory,store) if store in inventory else None
-                pinned=isinstance(source,Reference)
+                pinned=isinstance(source,Reference) or hasattr(source,'guard')
                 saved=read(home,'inventory',guard) if pinned else None
                 if saved and saved.get('store')==store and saved.get('basis')==guard:
                     head=saved['head']
@@ -353,6 +364,8 @@ def quick_review(job,report,catalog,inventory,loaded,cache,cancel,progress=None,
         except Exception as exc:
             stock,check={},None
             info=dict(source='读取失败',date=None,full=False,reason=str(exc)[:140])
+        if hasattr(inventory,'describe'):
+            info=inventory.describe(store,info)
         known=sum(v.get('position') is not None for v in stock.values())
         coverage[store]=dict(info,known=known,count=len(entries),missing=len(entries)-known)
         previous=cached.get('rows',{}) if check is not None and cached.get('basis')==check else {}
@@ -366,12 +379,16 @@ def quick_review(job,report,catalog,inventory,loaded,cache,cancel,progress=None,
             if not row or row['old']!=before or row['new']!=after or row['changed']!=(sku in modified):
                 row=analyze((before,after),stock.get(sku,{}))
                 row.update(changed=sku in modified,indirect=False,source=info['source'])
+                if info.get('history') and not stock:
+                    row.update(historical=True,pending='仅有历史记录，未计入今日')
                 if row.get('stock_issue') or row.get('sale_issue') or (row.get('gap') and row.get('required') is None):
                     row['pending']='、'.join(dict.fromkeys(filter(None,(row.get('stock_issue'),row.get('sale_issue'),
                             row['risk'] if row.get('required') is None else '',row.get('pending')))))
             block[sku]=row
             details[store,sku]=row
         reuse[store]=dict(basis=check,facts=stock,info=info,head=head,rows=block,failed=check is None)
+        if previous and cached.get('comparison'):
+            reuse[store]['comparison']=cached['comparison']
         if progress:
             progress(index,len(pairs))
     checkpoint(cancel)
@@ -381,6 +398,9 @@ def quick_review(job,report,catalog,inventory,loaded,cache,cancel,progress=None,
 def run_review(job,keys,repo,stores,catalog,inventory,loaded,profile,context,cache,cancel,progress=None,
                *, publish=None, exact=False, status=None, ready=None):
     from strategy_measure import assess
+    from strategy_sources import prepare
+    if job.specs or ready:
+        prepare(inventory,cancel)
     if ready:
         if (ready.get('view_only') or ready['key']!=(job.uid,job.rev) or ready['keys']!=keys or
                 ledger_versions(repo,ready['pairs'])!=ready['store_versions'] or
@@ -394,5 +414,6 @@ def run_review(job,keys,repo,stores,catalog,inventory,loaded,profile,context,cac
     report=ready or check_rules(job,keys,repo,stores,catalog,inventory,context,cancel)
     if publish is not None:
         publish(report)
+    prepare(inventory,cancel)
     quick=report if ready else quick_review(job,report,catalog,inventory,loaded,cache,cancel,progress,home=folder(repo))
     return assess(job,quick,repo,catalog,inventory,loaded,profile,cancel,progress,status,exact)

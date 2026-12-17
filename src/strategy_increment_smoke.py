@@ -10,13 +10,30 @@ from strategy_tables import Table
 
 
 def more(ui,d,prefix):
+    # Let the previous popup finish its hide/release before clicking the same button again.
+    QTest.qWait(160)
+    picked=[]
     def choose():
         menu=d.actions.menu()
+        if picked or not menu.isVisible():
+            return
+        picked.append(True)
         action=next(x for x in menu.actions() if x.text().startswith(prefix) and x.isVisible())
         ui.event(action.text())
         QTest.mouseClick(menu,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,menu.actionGeometry(action).center())
-    QTimer.singleShot(85,d,choose)
-    ui.click(d.actions)
+    menu=d.actions.menu()
+    def opened():
+        QTimer.singleShot(80,menu,choose)
+    menu.aboutToShow.connect(opened)
+    try:
+        ui.click(d.actions)
+        if not picked:
+            if not menu.isVisible():
+                ui.event('键盘展开更多操作')
+                QTest.keyClick(d.actions,Qt.Key.Key_Space)
+            ui.wait(lambda:bool(picked),'已展开操作清单',4)
+    finally:
+        menu.aboutToShow.disconnect(opened)
 
 
 def screen(ui,d,s):

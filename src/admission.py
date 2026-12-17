@@ -76,9 +76,12 @@ def check(context,sku,meta):
     return {'version':VERSION,'store':context['store'],'checked_day':day,'settings_revision':context['revision'],
             'requires_medical':requires,'tags_raw':raw,'tags':tags(raw),'tag_field_known':bool(meta.get('product_tags_known',False)),
             'medical_sources':copy.deepcopy(medical_sources),'qualification':copy.deepcopy(q),'refusal':copy.deepcopy(refusal),'reasons':reasons}
-def apply(loaded,store,context):
+def apply(loaded,store,context,*,_trial_rows_only=False):
     if context['store']!=store:raise ValueError('准入快照门店不一致')
-    out={**loaded,'normalized':copy.deepcopy(loaded['normalized'])}
+    # This pass only assigns top-level fields. Engine deep-copies each pair
+    # before any nested edits. Preserve full isolation for all daily callers.
+    rows=loaded['normalized']
+    out={**loaded,'normalized':[(dict(d),dict(m)) for d,m in rows] if _trial_rows_only else copy.deepcopy(rows)}
     for d,m in out['normalized']:
         if d['B']==store and d['_source']=='资料匹配':
             m['admission']=check(context,d['E'],m)

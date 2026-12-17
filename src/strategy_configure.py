@@ -20,7 +20,7 @@ from replenishment_plans import Repository
 from strategy_job import (ADD,ADJUST,TEMP,STOP,RESUME,CLEAR,MODES,SIDES,Job,abandon,
                           pair_of,describe,commit)
 from strategy_analysis import run_review,stamp,verify_stock,check_scope
-from strategy_stock import take
+from strategy_sources import capture_editor
 from strategy_trial_ui import TrialView
 from strategy_projection import Projection
 from strategy_autosave import Autosave
@@ -146,7 +146,8 @@ class Editor(TrialView,Projection,QDialog):
         self.adjust=button('调整所选门店',self.adjust_current)
         self.return_summary=button('返回门店资金汇总',self.return_summary_view)
         self.return_all=button('返回全部配置',self.return_full)
-        self.body.addLayout(row(self.view,self.adjust,self.return_summary,self.return_all,None))
+        self.coverage_note=Brief('库存保障按售价 · 采购影响按采购价')
+        self.body.addLayout(row(self.view,self.adjust,self.return_summary,self.return_all,self.coverage_note))
         self.scale=choice(MODES)
         self.scale.setCurrentIndex(job.scale)
         self.scale.currentIndexChanged.connect(self.change_scale)
@@ -316,7 +317,7 @@ class Editor(TrialView,Projection,QDialog):
             amounts={self.j.row(n)['sku']:str(self.j.edits[n]['minimum']) for n in self.j.active
                      if self.j.edits.get(n,{}).get('minimum') is not None}
         p=Picker(self,self.owner.host,preselected=self.j.skus,allow_empty=True,current=current,quantities=amounts,
-                 actual_prices=bool(self.inventory()),choice_specs=self.j.specs)
+                 actual_prices=True,choice_specs=self.j.specs)
         if p.exec():
             changes={}
             if single:
@@ -336,7 +337,7 @@ class Editor(TrialView,Projection,QDialog):
         if self.j.source:
             return
         self.pending_amounts=amounts or {}
-        current=take(self.inventory(),stores) if specs else {}
+        current=capture_editor(self,self.j,stores) if specs else {}
         catalog=self.catalog
         repo=self.owner.repo
         job=self.j.snapshot()
@@ -347,6 +348,8 @@ class Editor(TrialView,Projection,QDialog):
         self.problem('正在核对已选门店、商品和原策略…')
         self.new_specs=specs or {}
         def prepare(cancel):
+            if specs:
+                current.collect(cancel)
             scope,previous,_=read_scope(repo,stores,skus,specs or {},catalog,current,job.day,cancel)
             return scope,previous
         self.resolver.submit(prepare)
@@ -788,6 +791,7 @@ class Editor(TrialView,Projection,QDialog):
 
     def invalidate(self,*,persist=True):
         self.clear_trial()
+        self.coverage_note.update_text('库存保障按售价 · 采购影响按采购价')
         self.worker.stop()
         self.impact_state()
         self.delay.stop()
@@ -884,8 +888,8 @@ class Editor(TrialView,Projection,QDialog):
 
     def build_args(self,j,keys):
         h=self.owner.host
-        return (j,keys,self.owner.repo,self.owner.stores,self.catalog,take(self.inventory(),{self.index[n][0] for n in keys}),
-                h.loaded if h.job_day==j.day and not h.input_dirty else None,
+        sources=capture_editor(self,j,{self.index[n][0] for n in keys})
+        return (j,keys,self.owner.repo,self.owner.stores,self.catalog,sources,sources,
                 h.profile,stamp(h,self.catalog,j.day),self.previous)
 
     def refresh(self):
@@ -936,6 +940,8 @@ class Editor(TrialView,Projection,QDialog):
             return
         self.remember()
         self.review=self.last=self.validated=r
+        from strategy_sources_ui import brief
+        self.coverage_note.update_text(brief(r))
         self.previous=r['cache']
         self.issues=r['issues']
         self.issue_sets=r['groups']
@@ -1021,8 +1027,8 @@ class Editor(TrialView,Projection,QDialog):
                 stamp(self.owner.host,self.catalog,self.j.day)!=frozen['stamp']):
                 raise ValueError('核对依据已变化，请重新核对。')
             h=self.owner.host
-            saved,kept=run(self,self.commit_frozen,(snapshot,frozen,take(self.inventory(),frozen['pairs']),
-                    h.loaded if not h.input_dirty and h.job_day==snapshot.day else None,h.profile),
+            final_sources=capture_editor(self,snapshot,frozen['pairs'])
+            saved,kept=run(self,self.commit_frozen,(snapshot,frozen,final_sources,final_sources,h.profile),
                     '保存商品经营策略',cancellable=False)
             counts=Counter(p['action'] for p in saved)
             self.owner.operator=snapshot.operator

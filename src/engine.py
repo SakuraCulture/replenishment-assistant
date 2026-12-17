@@ -149,11 +149,30 @@ def preview(loaded,store):
         rows.append(x)
     return rows
 
+_SCALARS={str,int,float,bool,bytes,type(None)}
+
+
+def _trial_pair(pair):
+    """Copy mutable data including nested evidence. The two row dictionaries use scalar keys."""
+    a,b=pair
+    if (type(a) is not dict or type(b) is not dict or a is b):
+        return copy.deepcopy(pair)
+    own_a,own_b=a.copy(),b.copy()
+    seen={id(a):own_a,id(b):own_b}
+    for items,owned in ((a,own_a),(b,own_b)):
+        for k,value in items.items():
+            if type(value) not in _SCALARS:
+                owned[k]=copy.deepcopy(value,seen)
+    return own_a,own_b
+
+
 def run_calculation(loaded:InputBatch,store:str,warehouses:WarehouseCycles,enabled:bool,budget=None,profile=None,progress=lambda s:None,cancel=None,*,monthly_first_fill=None,warehouse_new_day=None,holiday_scenes=None,
-                    holding_policies=None) -> CalculationResult:
+                    holding_policies=None, _trial_rows_only=False) -> CalculationResult:
     from restock_policy import values
     extreme_restore=values(loaded['config'])['extreme_restore']
-    rows=[copy.deepcopy(x) for x in loaded['normalized'] if x[0]['B']==store]
+    clone=_trial_pair if _trial_rows_only else copy.deepcopy
+    rows=[clone(x) for x in loaded['normalized'] if x[0]['B']==store]
+    statistics=model.trial_statistics() if _trial_rows_only else None
     if not rows:raise ValueError('所选门店没有商品。')
     p=model.Rules(**loaded['config']['parameters']);result=[];baseline=[]
     profile_parameters=loaded['config'].get('profile_parameters',{})
@@ -187,18 +206,24 @@ def run_calculation(loaded:InputBatch,store:str,warehouses:WarehouseCycles,enabl
         if exclusions:m['execution_exclusions']=exclusions
         else:m.pop('execution_exclusions',None)
         if d['_source']=='资料匹配' and 'probability' in profile_parameters.get(name,{}):d['_effective_probability']=row_rules.probability
-        try:b=adapter.execute_one(d,m,row_rules,extreme_restore=extreme_restore)
+        try:
+            if _trial_rows_only:
+                b=adapter.execute_one(d,m,row_rules,extreme_restore=extreme_restore,_trial_statistics=statistics)
+            else:
+                b=adapter.execute_one(d,m,row_rules,extreme_restore=extreme_restore)
         except Exception as exc:
             raise RuntimeError(f"商品 {d.get('E')} / {d.get('D')}；来源 {m.get('export_file','')} / {m.get('export_sheet','')} / 行 {m.get('export_row','')}：{exc}") from exc
         x,a=apply_one_box_exception(b,m,enabled=enabled)
-        baseline.append(b)
+        if not _trial_rows_only:baseline.append(b)
         if not a['applied'] and b!=x:raise RuntimeError('隔离检查失败：非例外商品发生变化')
         if a['applied']:
             if not (b['AS']==0 and x['AS']==b['BD'] and all(b.get(k)==x.get(k) for k in set(b)|set(x) if k not in {'AS','BV','BM','BW'})):
                 raise RuntimeError('隔离检查失败：一箱例外改动超出允许范围')
         # Applied exception owns a deep copy already; otherwise copy once to
         # keep baseline and mutable execution/budget results independent.
-        if x is b:x=copy.deepcopy(x)
+        # The trial already owns a deep copy of this input row. It never retains a
+        # second, interactive copy for manual baseline restoration or signing.
+        if x is b and not _trial_rows_only:x=copy.deepcopy(x)
         x.update(_audit=a,_base_qty=b['AS'],_base_amount=b['BV'],_preview=False)
         result.append(x)
     checkpoint(cancel);progress('正在核对数量、金额与例外隔离…')
@@ -207,11 +232,11 @@ def run_calculation(loaded:InputBatch,store:str,warehouses:WarehouseCycles,enabl
     if not any(numeric(d['AS']) for d in result) and not loaded.get('catalogs'):raise ValueError('没有可计算商品，请检查商品资料与仓参数。')
     report={'rows':result,'baseline':baseline,'store':store,'store_name':loaded['stores'][store],
         'warehouses':warehouses,'enabled':enabled,'config':loaded['config'],'sources':loaded['hashes'],
-        'created':datetime.now().isoformat(timespec='seconds'),'checks':checks,'summary':summarize(result)}
+        'created':datetime.now().isoformat(timespec='seconds'),'checks':checks,'summary':None if _trial_rows_only else summarize(result)}
     if loaded.get('supply_route'):
         report['supply_route']=loaded['supply_route']
     return apply_budget(report,budget,profile,progress,cancel,monthly_first_fill=monthly_first_fill,
-                        holiday_scenes=holiday_scenes,holding_policies=holding_policies)
+                        holiday_scenes=holiday_scenes,holding_policies=holding_policies,_trial_rows_only=_trial_rows_only)
 
 def catalog_membership(row, item_key, warehouses, members):
     if row.get('_source') == '地采商品':
@@ -232,7 +257,7 @@ def catalog_membership(row, item_key, warehouses, members):
 
 
 def apply_budget(result,budget=None,profile=None,progress=lambda s:None,cancel=None,*,monthly_first_fill=None,
-                 holiday_scenes=None,holding_policies=None):
+                 holiday_scenes=None,holding_policies=None,_trial_rows_only=False):
     import priority_list
     if profile is not None:priority_list.validate_calculation_profile(profile)
     if budget is not None and profile is None:raise ValueError('启用预算前请先同步供货仓商品资料')
@@ -287,5 +312,5 @@ def apply_budget(result,budget=None,profile=None,progress=lambda s:None,cancel=N
         'matched':sum(d['_must_sell'] is True for d in result['rows']),'missing':sum(x['state']=='未出现在本次门店导出' for x in audit)} if profile else None
     if by_warehouse:result['must_list'].update(source=profile['source'],warehouses=warehouses)
     result['must_list_audit']=audit
-    result['summary']=summarize(result['rows'])
+    if not _trial_rows_only:result['summary']=summarize(result['rows'])
     return result

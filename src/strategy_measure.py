@@ -8,7 +8,7 @@ from runtime_support import checkpoint, Cancelled
 from scheduled_snapshots import Reference, identity_for
 from strategy_analysis import analyze, freeze, summarize, terms
 from strategy_trial_inputs import capture, head_for, input_stamp, model_settings, proof
-from strategy_trial_store import MODEL, folder, signature, read, record
+from strategy_trial_store import MODEL, folder, signature, verified_comparison, record
 from strategy_stock import fixed, money
 from work_admission import shared
 
@@ -62,7 +62,7 @@ def attach_inputs(request, report, inventory, repo, prices, profile, day, home):
         key = old['id'] if old else 'trial-'+str(r['line'])
         planned[key] = dict(r['values'],id=key,revision=old['revision']+1 if old else 1)
     result = identity_for(inventory,store)
-    settings = result if isinstance(result,Reference) else model_settings(result)
+    settings = result if isinstance(result,Reference) or hasattr(result,'settings') else model_settings(result)
     return dict(request,home=home,profile=profile,prices=(prices,request['versions']),settings=settings,
                 original=freeze(store,original.values(),day),proposed=freeze(store,planned.values(),day))
 
@@ -119,7 +119,7 @@ def add_comparison(store, source, report, details, catalog):
         for row in block.values():
             row['settled']=True
     details.update(block)
-    return reason
+    return reason,block
 
 
 def audit_line(req, action, doc):
@@ -141,7 +141,7 @@ def verify_model(job, report, inventory, loaded, profile, cancel):
         raw,_,_ = input_stamp(parts.get(s),s,cancel)
         obj = identity_for(inventory,s)
         if (row['input_sha']!=raw or row['profile_sha']!=profiles[s][1] or
-            not isinstance(obj,Reference) and head_for(obj,s,job.day)!=report['cache'][s]['head']):
+            not isinstance(obj,Reference) and not hasattr(obj,'settings') and head_for(obj,s,job.day)!=report['cache'][s]['head']):
             raise ValueError(s+' 的整店输入、预算或参数已变化，请重新核对。')
 
 
@@ -161,10 +161,12 @@ def assess(job,report,repo,catalog,inventory,loaded,profile,cancel,progress,stat
     if not explicit and not historic and not any(report['coverage'][s]['full'] for s in stores):
         return report
     tracker=TrialProgress(job,home,status,stores,report['keys']) if explicit else None
-    valid={s for s in stores if report['coverage'][s]['full'] and s not in report['blocked']}
+    valid={s for s in stores if report['coverage'][s]['full'] and not report['coverage'][s].get('missing')
+           and s not in report['blocked']}
     parts,profiles=store_inputs(loaded,profile,valid,cancel)
     price_sig=price_identity(catalog)
     details={(s,k):v for s,b in report['cache'].items() for k,v in b['rows'].items()}
+    cache={s:dict(v) for s,v in report['cache'].items()}
     requests, errors, audit, complete, coverage = {},{},{},set(),{s:dict(v) for s,v in report['coverage'].items()}
     started=monotonic()
 
@@ -179,7 +181,16 @@ def assess(job,report,repo,catalog,inventory,loaded,profile,cancel,progress,stat
         if ((outcome['store'],outcome['base'],outcome['future'],outcome['scope'])!=
                 (s,req['base'],req['future'],req['key'])):
             raise ValueError('测算回执与门店或方案不一致')
-        reason=add_comparison(s,outcome,report,details,catalog)
+        # Never alter the GUI's last accepted result. Reuse compared, immutable
+        # store rows only when the input and both compact model files still agree.
+        previous=cache[s].get('comparison')
+        marker=signature(outcome,coverage[s].get('source'))
+        if previous and previous[0]==marker and mode=='reused':
+            reason,block=previous[1:]
+            details.update(block)
+        else:
+            reason,block=add_comparison(s,outcome,report,details,catalog)
+            cache[s]['comparison']=(marker,reason,block)
         audit[s]=audit_line(req,mode,doc)
         if reason:
             fail(s,reason,'incomplete')
@@ -196,11 +207,13 @@ def assess(job,report,repo,catalog,inventory,loaded,profile,cancel,progress,stat
                      coverage[s]['reason'] or '完整依据待核','missing')
             continue
         try:
+            if s not in parts or s not in profiles:
+                raise ValueError(getattr(inventory,'problems',{}).get(s) or '缺可核对的整店源行及原参数')
             req=basis(job,report,s,parts.get(s),profiles[s][1],price_sig,cancel)
             req['versions']=accepted(home,catalog,req['head'].get('editions',{}))
             if tracker:
                 tracker.pin(req,report['inputs'].get(s))
-            cached=read(home,'scenario',req['key'])
+            cached=verified_comparison(home,req['key'])
             if cached is not None:
                 done(req,dict(result=cached,calls=[],seconds=0),'reused')
             elif explicit:
@@ -230,7 +243,7 @@ def assess(job,report,repo,catalog,inventory,loaded,profile,cancel,progress,stat
             return attach_inputs(req,report,inventory,repo,prices,profiles[req['store']][0],job.day,home)
         dispatch(requests,tracker,cancel,prepare,done,fail)
     checkpoint(cancel)
-    final = summarize(dict(report,phase='exact' if explicit or len(audit)==len(stores) else 'quick',
+    final = summarize(dict(report,cache=cache,phase='exact' if explicit or len(audit)==len(stores) else 'quick',
                   complete=complete,coverage=coverage,audit=audit,model_errors=errors,
                   exact_keys=report['keys'] if explicit or len(audit)==len(stores) else (),
                   prior=tracker.snapshot() if tracker else historic,seconds=monotonic()-started),details)

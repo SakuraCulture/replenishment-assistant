@@ -52,6 +52,58 @@ class MeasureTests(TestCase):
     def calls(self,r):
         return {s:[c['side'] for c in v['calls']] for s,v in r.get('audit',{}).items() if v['calls']}
 
+    def test_trial_measures_all_rows_without_altering_inputs_or_daily_diagnostics(self):
+        from random import Random
+        rng=Random(101)
+        goods=[]
+        for i in range(512):
+            week=rng.randrange(0,29)
+            monthly=week+rng.randrange(1,88)
+            h=round((week+rng.randrange(0,15))/14,4)
+            goods.append(dict(wh=WAREHOUSES[i%2],unit='个',price='2',sale='3',step=(1,3,6,12)[i%4],box=12,
+                              sales=[[h,week,monthly,rng.randrange(-5,13),rng.randrange(0,9)]]))
+        data={w:catalog_sample(w,self.day,goods) for w in WAREHOUSES}
+        loaded,opts=prepare_inputs(goods,{'A':'甲'},data,self.day)
+        opts.update(warehouse_new_day=self.day,
+                    admission=dict(store='A',day=self.day,revision=2,record=dict(
+                        qualification={'state':'已核验'},refusals={'000002':dict(active=True,reason='门店停采')})))
+        profile=catalog_profile(data)
+        common=['保留证据']
+        loaded['normalized'][0][1].update(notes=common,duplicate=common)
+        loaded['normalized'][13][0]['O']=None
+        frozen=deepcopy(loaded)
+        for amount in (None,0,200,9800):
+            opts['budget']=amount
+            baseline=batch_service.calculate_store(loaded,'A',opts,profile)
+            actual=batch_service.calculate_store(loaded,'A',opts,profile,_trial_rows_only=True)
+            self.assertEqual(actual['rows'],baseline['rows'])
+            self.assertEqual(set(actual),{'rows'})
+            self.assertTrue(baseline['summary'])
+            actual['rows'][0]['_meta']['notes'].append('仅试算')
+            self.assertEqual(loaded,frozen)
+            self.assertNotIn('仅试算',baseline['rows'][0]['_meta']['notes'])
+
+    def test_damaged_or_absent_selected_source_never_claims_full(self):
+        self.daily['C']['rows']=self.daily['C']['rows'][:1]
+        r=self.review()
+        self.assertEqual(r['complete'],{'A','B'})
+        self.assertNotIn('C',self.calls(r))
+        self.assertEqual(r['coverage']['C']['missing'],1)
+        self.assertIn('C',r['model_errors'])
+
+    def test_multiple_editions_and_prior_choice(self):
+        from strategy_sources import pick,choose,preferences
+        a=dict(kind='current',full=False,sha='a')
+        b=dict(kind='schedule',full=True,sha='b')
+        c=dict(kind='schedule',full=True,sha='c')
+        self.assertIs(pick([a,b]),b)
+        self.assertIsNone(pick([a,b,c]))
+        self.assertIs(pick([a,b,b.copy()]),b)
+        choice=dict(id='schedule:B',sha='b')
+        choose(self.home,self.j.uid,self.day,{'A':choice})
+        self.assertEqual(preferences(self.home,self.j.uid,self.day),{'A':choice})
+        self.assertEqual(preferences(self.home,self.j.uid,'1999-01-01'),{})
+
     def test_quick_never_calculates_then_reuse_by_content(self):
         snapshot=deepcopy(self.daily)
         with patch('strategy_trial_worker.calculate_store',side_effect=AssertionError('模型触发')) as calc:

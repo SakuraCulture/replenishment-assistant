@@ -82,7 +82,10 @@ def material(win,repo,day,ui,n, *,already=False):
     page=win.configuration_scenes['parameters']
     ui.click(page.tabs.controls[TAB],'商品经营策略')
     m=page.tabs.views[TAB]
-    ui.wait(lambda:m.ready and m.manager.data and len(m.manager.data.products)==20000 and len(m.stores)==max(3,n) and set(names)<=m.stores.keys(),
+    expected_stores={f'QA{i:02d}' for i in range(1,max(3,n)+1)}
+    if 'history' in ui.report['mode']:
+        expected_stores.update(load(ui.root/'history-archive.json'))
+    ui.wait(lambda:m.ready and m.manager.data and len(m.manager.data.products)==20000 and set(m.stores)==expected_stores,
             '门店和双仓档案就绪',90)
     return m,batch['stores']
 
@@ -151,17 +154,132 @@ def check_ledger(ui,r,expect,n):
     ui.check(len(out)==4*n and all(x[-1]=='一致' for x in out),'逐仓核对全部源行、身份、单位、路由、步长、数量、两类金额及状态')
 
 
+def formal_compare(ui,win,repo,day,expect,stage):
+    import preissue
+    from product_strategies import attach
+    from strategy_trial_worker import serial_line
+    from strategy_trial_store import packed
+    from contextlib import closing
+    from batch_service import calculate_store
+    from result_semantics import order_quantity
+    from copy import deepcopy
+    evidence=ui.report.setdefault('daily_formal',{})
+    if stage=='manual':
+        manual=preissue.preview(win.results['QA01'],{'000001':dict(kind='manual',quantity=6,reason='隔离签前核对')},day)
+        win.results['QA01']=preissue.finalize(manual,[v['id'] for v in manual['risks']])
+    out={}
+    for s in ('QA01','QA02'):
+        daily=win.results[s]
+        scheduled=win.results.refs[s].read()
+        raw=win.loaded['normalized'].for_stores([s])
+        def prove(result,kind,label):
+            rows=result['rows']
+            ledger={w:sha256(packed([serial_line(r) for r in rows if r['AU']==w])).hexdigest() for w in WAREHOUSES}
+            for w,h in ledger.items():
+                assert h==expect[s]['warehouses'][kind][w]['signature'],(s,label,w)
+            return dict(sha=ledger,first=order_quantity(rows[0]),budget=result['budget'],qty=sum(order_quantity(r) for r in rows))
+        original=prove(scheduled,'base','原始自动量')
+        store=out[s]=dict(base=original,manual=preissue.digest(daily),first=order_quantity(daily['rows'][0]))
+        assert store['first']==(6 if s=='QA01' else original['first'])
+        if stage=='manual':continue
+        assert store==evidence['manual'][s],s
+        if stage!='saved':continue
+        loaded=dict(win.loaded,normalized=list(raw))
+        basis=scheduled['effective_settings']
+        for action in ('新作业','冻结原作业','明确更新重算'):
+            settings=deepcopy(basis)
+            if action!='冻结原作业':
+                with closing(win.work_repository.connect()) as db:
+                    with db:
+                        db.execute('BEGIN')
+                        attach(db,{s:settings},day)
+            result=calculate_store(loaded,s,settings,win.profile)
+            store[action]=prove(result,'base' if action=='冻结原作业' else 'new',action)
+            if action=='冻结原作业':
+                p=preissue.preview(result,{'000001':dict(kind='manual',quantity=6,reason='隔离签前核对')} if s=='QA01' else {},day)
+                restored=preissue.finalize(p,[item['id'] for item in p['risks']])
+                fields=lambda r:sha256(packed([serial_line(row) for row in r['rows']])).hexdigest()
+                assert fields(restored)==fields(daily)
+                store['签前终稿']=fields(daily)
+    evidence[stage]=out
+    write(ui.root/'formal-check.json',evidence)
+    ui.check(True,'日常整店核对、门店双仓及人工量保持 · '+stage)
+
+
+def history(ui,win,repo):
+    from contextlib import closing
+    from normal_orders import Repository
+    from result_semantics import order_quantity
+    book=Repository.from_existing_work(win.work_repository)
+    with closing(win.work_repository.connect()) as db:
+        orders=list(db.execute('SELECT day,store,current,oid FROM normal_orders ORDER BY store'))
+    assert len(orders) in (2,40)
+    report={}
+    for day,s,rev,oid in orders:
+        row=book.get(day,s,rev)
+        assert row['oid']==oid
+        data=row['payload']['result']
+        values=[(r['AU'],r['E'],order_quantity(r),r['V']) for r in data['rows']]
+        report[s]=dict(oid=oid,rev=rev,sha=row['digest'],warehouse_sku_qty_price=values)
+    return report
+
+
+def orphan(ui,repo):
+    import os,time
+    from strategy_trial_store import save,signature,location,prune,read,record
+    home=folder(repo)
+    assert home.resolve().is_relative_to(ui.root.resolve())
+    uid=ui.report['job']
+    before=record(home,uid)
+    assert before['job']==uid and uid in {v[0] for v in drafts(repo)}
+    pins=set(before['pins'])
+    pinned=[p for p in home.glob('*/*.trial') if p.stem in pins and p.parent.name in ('inventory','auto','scenario','view')]
+    assert pinned
+    key=signature('qa-orphan-test',uid)
+    sample=location(home,'inventory',key)
+    assert not sample.exists()
+    save(home,'inventory',key,{'qa':'isolated unreferenced trial'})
+    earlier=time.time()-86400*35
+    for x in [sample,*pinned]:
+        os.utime(x,(earlier,earlier))
+    check={p:sha256(p.read_bytes()).hexdigest() for p in pinned}
+    result=prune(home,{v[0] for v in drafts(repo)},limit=0)
+    ui.report['prune']=dict(result=result,pinned=len(pinned),job=uid,orphan=key)
+    ui.check(result['removed']==1 and not sample.exists() and
+             all(p.is_file() and sha256(p.read_bytes()).hexdigest()==h for p,h in check.items()) and
+             record(home,uid)==before and uid in {v[0] for v in drafts(repo)},'仅回收35天前无引用的隔离测算，未提交草稿与在用缓存不变')
+
+
 def start(win,repo,day,root,modal,check,wait,shot,report,mode):
     ui=Driver(root,report,modal,check,wait,shot)
+    historic='history' in mode
+    if historic:
+        previous=history(ui,win,repo)
+        marker=root/'history-archive.json'
+        if marker.exists():
+            ui.check(load(marker)==json.loads(json.dumps(previous,default=str)),'重启后全量读取原签发单并重新校验原稿摘要')
+        else:
+            write(marker,previous)
+        if mode=='impacthistoryread':
+            ui.wait(lambda:clock()-ui.started>3,'启动任务已检查',12)
+            ui.check(not repo.list() and not drafts(repo),'升级后读取历史原稿，尚未进入经营策略')
+            return
+        if mode=='impacthistorycheck':
+            ui.check(len(repo.list())==1169 and not drafts(repo),'已保存策略重启后可读取')
+            return
     n=2 if 'pilot' in mode else 120
     continued='reopen' in mode or 'resume' in mode
     m,expected=material(win,repo,day,ui,n,already=continued or 'seeded' in mode)
+    manual=mode=='impactpilotformal'
+    if manual:
+        formal_compare(ui,win,repo,day,expected,'manual')
     initial=repo.list()
     assert len(initial)==1 and initial[0]['minimum']==6
     if mode=='impactseed':
         ui.shot('impactseed-工作台')
         ui.finish()
         return
+    from strategy_scale_smoke import submit,saved,details,interaction
     def visit(d):
         report['open']=clock()-report['open_start']
         report['job']=d.j.uid
@@ -194,6 +312,14 @@ def start(win,repo,day,root,modal,check,wait,shot,report,mode):
             report['witness']=plain(qa)
             fields=('old_gap','gap','old_cover','cover','cover_value','gap_cost')
             ui.check(tuple(qa[k] for k in fields)==(1,13,6,18,60,39),'A 店原始缺口 1→13，保障 6→18，售价增 60，原始缺口采购成本 39')
+            details(ui,r,'quick')
+            if 'edit' in mode:
+                interaction(ui,d)
+                ui.all_written(d)
+                ui.click(d.quit_btn)
+                return
+            if 'save' in mode:
+                return submit(ui,d,r)
             r=measure(ui,d,'full')
         assert len(r['complete'])==n,(list(r['model_errors'].items())[:3],d.note.original)
         check_ledger(ui,r,expected,n)
@@ -203,6 +329,12 @@ def start(win,repo,day,root,modal,check,wait,shot,report,mode):
         assert r['summary']['purchase_after']-r['summary']['purchase_before']==r['summary']['net']
         assert r['summary']['net']==r['summary']['direct_net']+r['summary']['linked_net']
         ui.shot(mode+'-02-整店建议采购',d)
+        details(ui,r,'exact')
+        if manual:
+            assert r['audit']['QA01']['manual_input']
+            formal_compare(ui,win,repo,day,expected,'trial')
+        if 'save' in mode or manual:
+            return submit(ui,d,r)
         if 'increment' in mode:
             from strategy_increment_smoke import increments
             increments(ui,d,r,'short' in mode)
@@ -210,6 +342,15 @@ def start(win,repo,day,root,modal,check,wait,shot,report,mode):
         ui.click(d.quit_btn)
     try:
         reopen(ui,m,visit)
+        if historic:
+            ui.check(previous==history(ui,win,repo),'逐单原签发修订、商品、仓、数量与售价保持一致')
+            if 'save' not in mode:
+                orphan(ui,repo)
+        if 'save' in mode or manual:
+            saved(ui,m,repo)
+            if manual:
+                formal_compare(ui,win,repo,day,expected,'saved')
+            return
         report['formal_check']=dict(rules=len(repo.list()),drafts=len(drafts(repo)),overrides=list(win.results.overrides),cached=win.results.cached_key)
         ui.check(repo.list()==initial and len(drafts(repo))==1 and not win.results.overrides and not win.results.cached_key,
                  '试算未写正式策略与日常结果，仅保留一份草稿')

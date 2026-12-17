@@ -2,7 +2,7 @@
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
-from threading import RLock
+from threading import RLock, Lock
 from time import time
 from uuid import uuid4
 import json
@@ -12,11 +12,11 @@ import zlib
 
 from version_info import MODEL_VERSION, BUILD
 
-FORMAT = 'strategy-trial-4'
+FORMAT = 'strategy-trial-5'
 MODEL = (FORMAT, MODEL_VERSION, BUILD.get('source_commit'), BUILD.get('build_id'))
 LOCK = RLock()
 ACTIVE = set()
-KINDS = ('inventory', 'auto', 'scenario', 'job', 'view', 'edition')
+KINDS = ('inventory', 'auto', 'scenario', 'job', 'view', 'edition', 'choice', 'blocks', 'fetch')
 MAX = 128 * 1024**2
 RESERVE = 1024**3
 
@@ -62,6 +62,29 @@ def read(home, kind, key):
         return unpack(path.read_bytes(), kind, key)
     except (OSError, ValueError, TypeError, zlib.error, RecursionError):
         return None
+
+
+def verified_bytes(home,kind,key):
+    """Hash the actual compressed body before accepting a dependent result."""
+    path = location(home,kind,key)
+    if path.stat().st_size>MAX:
+        raise ValueError('测算文件异常')
+    raw=path.read_bytes()
+    if len(raw)<33 or sha256(memoryview(raw)[32:]).digest()!=raw[:32]:
+        raise ValueError('单店回执校验失败')
+    return raw[:32]
+
+
+def verified_comparison(home, key):
+    doc=read(home,'scenario',key)
+    if doc:
+        try:
+            proof=[verified_bytes(home,'auto',doc[s]).hex() for s in ('base','future')]
+            if proof==doc['dependencies'] and doc['scope']==key:
+                return doc
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return None
 
 
 def save(home, kind, key, value):
@@ -126,7 +149,7 @@ def prune(home, drafts, *, now=None, limit=None):
                 return result
         candidates = []
         total = 0
-        for kind in ('auto','inventory','scenario','view'):
+        for kind in ('auto','inventory','scenario','view','blocks'):
             for path in (home/kind).glob('*.trial'):
                 if path.is_symlink() or path.resolve() != path.absolute():
                     return result
@@ -147,6 +170,34 @@ def prune(home, drafts, *, now=None, limit=None):
             result['removed'] += 1
             result['bytes'] += size
     return result
+
+
+CLEANING = Lock()
+NEXT_CHECK = {}
+
+
+def idle_maintenance(repo):
+    """Consider only this workbench's simulation files. One nonblocking check per day."""
+    from PySide6.QtCore import QThreadPool
+    from strategy_job import drafts
+    home=folder(repo)
+    if not home.is_dir() or NEXT_CHECK.get(home,0)>time() or not CLEANING.acquire(blocking=False):
+        return
+    def run():
+        try:
+            # A detached calculation and an unsaved draft outrank maintenance.
+            if ACTIVE:
+                return
+            protected={r[0] for r in drafts(repo)}
+            prune(home,protected)
+            NEXT_CHECK[home]=time()+86400
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception('策略试算缓存保持，等待下次核对')
+        finally:
+            CLEANING.release()
+    if not QThreadPool.globalInstance().tryStart(run):
+        CLEANING.release()
 
 
 DECIMAL_FIELDS = ('available','transit','month','position','price','sale','step','box')

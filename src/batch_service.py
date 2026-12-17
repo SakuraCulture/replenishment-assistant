@@ -116,7 +116,9 @@ def load(paths,products,progress=lambda s:None,cancel=None):
         loaded['warehouse_catalog_versions']=versions
     return loaded
 
-def calculate_store(loaded:InputBatch,store:str,settings:StoreSettings,profile,progress=lambda _:None,cancel=None) -> CalculationResult:
+def calculate_store(loaded:InputBatch,store:str,settings:StoreSettings,profile,progress=lambda _:None,cancel=None,*,_trial_rows_only=False) -> CalculationResult:
+    # A trial consumes only the verified final rows. Never make a signable daily result from this view.
+    trial={'_trial_rows_only':True} if _trial_rows_only else {}
     engine.checkpoint(cancel)
     started=time.time()
     if loaded.get('catalogs'):loaded=warehouse_catalog.route_store(loaded,store,settings.get('supply_route'))
@@ -125,20 +127,22 @@ def calculate_store(loaded:InputBatch,store:str,settings:StoreSettings,profile,p
         loaded=parameter_schema.apply(loaded,settings['parameter_config'])
     if settings.get('admission'):
         import admission
-        loaded=admission.apply(loaded,store,settings['admission'])
+        loaded=admission.apply(loaded,store,settings['admission'],**trial)
     day=settings.get('warehouse_new_day') or (settings.get('admission') or {}).get('day')
     result=engine.run_calculation(loaded,store,settings['warehouses'],settings['exception'],settings['budget'],profile,
         progress,cancel,monthly_first_fill=settings.get('monthly_first_fill'),warehouse_new_day=day,
-        holiday_scenes=settings.get('holiday_scenes'),holding_policies=settings.get('product_holding'))
+        holiday_scenes=settings.get('holiday_scenes'),holding_policies=settings.get('product_holding'),**trial)
     if loaded.get('catalogs'):result.update(catalogs=loaded['catalogs'],supply_route=loaded['supply_route'])
     result['version']=diagnostic();result['task']={'pid':os.getpid(),'started':started,'finished':time.time()}
     result['effective_settings']=copy.deepcopy(settings)
     if settings.get('daily_policies'):
         from daily_policy import apply
-        apply(result,cancel)
+        apply(result,cancel,**trial)
     if settings.get('product_holding'):
         from product_holding import apply as apply_holding
-        apply_holding(result, cancel)
+        apply_holding(result, cancel,**trial)
+    if _trial_rows_only:
+        return {'rows':result['rows']}
     result['import_audit']=loaded.get('import_audit',{})
     return result
 

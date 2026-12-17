@@ -29,6 +29,8 @@ def proof(value):
 
 
 def ref_guard(ref, store, prefix):
+    if prefix=='input' and hasattr(ref,'guard'):
+        return ref.guard(store)
     # Older in-memory adapters use the store key itself for a pinned result.
     allowed = {prefix+':'+store} | ({store} if prefix=='result' else set())
     if not isinstance(ref, Reference) or ref.name not in allowed:
