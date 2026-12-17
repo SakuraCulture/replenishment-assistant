@@ -8,7 +8,7 @@ import pickle
 from time import monotonic, sleep
 
 from product_strategy_impact import source_day
-from strategy_stock import fixed, money, evidence, live_key, estimate, digest
+from strategy_stock import fixed, money, evidence, live_key, estimate, digest, inbound_text
 from scheduled_snapshots import Reference, identity_for
 from result_semantics import numeric, order_quantity
 from runtime_support import checkpoint, Cancelled
@@ -318,7 +318,33 @@ def verify_stock(report,inventory,catalog,day,cancel):
             raise ValueError(f'{s} 库存、销量或测算依据已变化，请重新核对。')
 
 
+def quick_formula():
+    """Memoize only pure arithmetic during one review. No store data in its values."""
+    from functools import lru_cache
+
+    @lru_cache(maxsize=8192, typed=True)
+    def amounts(before, after, position, step, sale, price):
+        inputs = dict(wh=True, position=position, step=step, sale=sale, price=price)
+        # Inbound wording also uses available quantity. It is added per line.
+        result = analyze((before,after),inputs)
+        return {k:v for k,v in result.items() if k not in inputs}
+
+    def apply(bounds, facts):
+        if (not facts.get('wh') or facts.get('stock_issue') or facts.get('denied')
+                or facts.get('position') is None or facts.get('step') is None
+                or facts.get('sale') is None or facts.get('price') is None):
+            return analyze(bounds, facts)
+        before, after = bounds
+        derived = amounts(before, after, facts['position'], facts['step'], facts['sale'], facts['price'])
+        row = {**facts, **derived}
+        inbound_text(after, row)
+        return row
+
+    return apply
+
+
 def quick_review(job,report,catalog,inventory,loaded,cache,cancel,progress=None,*,home=None):
+    formula=quick_formula()
     valuation.retain(catalog,home)
     details,inputs,coverage,reuse={},{},{},{}
     changes,pairs=report['changes'],report['pairs']
@@ -377,7 +403,7 @@ def quick_review(job,report,catalog,inventory,loaded,cache,cancel,progress=None,
             before,after=terms(p)
             row=previous.get(sku)
             if not row or row['old']!=before or row['new']!=after or row['changed']!=(sku in modified):
-                row=analyze((before,after),stock.get(sku,{}))
+                row=formula((before,after),stock.get(sku,{}))
                 row.update(changed=sku in modified,indirect=False,source=info['source'])
                 if info.get('history') and not stock:
                     row.update(historical=True,pending='仅有历史记录，未计入今日')

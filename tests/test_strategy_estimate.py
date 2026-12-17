@@ -63,6 +63,50 @@ class StockTests(TestCase):
         self.assertIsNone(total([dict(line(),historical=True)])['gap_cost'])
 
 
+    def test_arithmetic_reuse_is_local_and_keeps_store_evidence(self):
+        from strategy_analysis import quick_formula
+        f=quick_formula()
+        terms=((6,24),(18,20))
+        fact=dict(available=D(3),transit=D(2),position=D(5),step=D(6),sale=D(5),price=D(3),
+                  wh='山东仓',unit='件',revision='S')
+        first=f(terms,fact)
+        self.assertEqual(first,analyze(terms,fact))
+        first['cover']=999
+        for update in ({},dict(available=D(5),transit=D(0),wh='河北仓',unit='包',revision='H'),
+                       dict(available=D(-3),position=D(-1)),dict(denied='门店停采'),
+                       dict(wh=''),dict(sale=None),dict(price=None),dict(step=None),
+                       dict(price=D('2.015')),dict(step=D(1)),dict(stock_issue='多条来源'),
+                       dict(available=None,position=None),dict(month=30,sale=D(0))):
+            row={**fact,**update}
+            for bounds in [terms,((6,24),(18,18)),((None,None),(0,0)),((0,0),(None,24)),
+                           ((6,20),(18,12)),((4,5),(D('9.75'),None))]:
+                with self.subTest(bounds=bounds,changes=update):
+                    self.assertEqual(f(bounds,row),analyze(bounds,row))
+        self.assertEqual(f(terms,fact)['cover'],12)
+
+    def test_new_ranges_match_independent_calendars_and_never_share_lists(self):
+        day='2026-12-17'
+        stores={'A':{},'B':{}}
+        products={'001':dict(name='例',unit='件')}
+        def change(s,a,b,n):
+            return dict(line=n,store=s,sku='001',reason='验收',start='2026-12-19',
+                        end='2026-12-22',minimum=a,maximum=b)
+        for a,b in ((18,24),(18,18),(None,12),(0,0),(18,12)):
+            requests=[change(s,a,b,n) for n,s in enumerate(stores,1)]
+            result=rules.prepare([],requests,stores,products,day)
+            one=[rules.prepare([],[r],stores,products,day) for r in requests]
+            for key in ('pairs','changes','notices'):
+                self.assertEqual(result[key],one[0][key]+one[1][key])
+            x,y=result['pairs']
+            for name in ['conflicts','existing','overlap','range_changes','effective_changes']:
+                self.assertIsNot(x[name],y[name])
+        req=[change('A',18,None,1),change('B',18,None,2),change('B',None,12,3)]
+        d=rules.prepare([],req,stores,products,day)
+        self.assertEqual([v['store'] for v in d['notices']],['B'])
+        self.assertIn('2026-12-19',d['notices'][0]['reason'])
+        self.assertFalse(d['pairs'][0]['conflicts'])
+
+
 class ApprovalTests(TestCase):
     def setUp(self):
         root=TemporaryDirectory()

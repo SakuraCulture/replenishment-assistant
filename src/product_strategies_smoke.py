@@ -133,6 +133,12 @@ def start_smoke(app, win, args):
         day = win.job_day
         try:
             app.setQuitOnLastWindowClosed(False)
+            if mode in ('reviewblank','reviewlimits','reviewviews','reviewrunning',
+                         'reviewlate','reviewfuture','reviewhistory','reviewexpired'):
+                from strategy_review_smoke import start
+                start(win,repo,day,root,modal,check,wait,shot,report,mode)
+                report['passed']=True
+                return
             if mode.startswith('impact'):
                 if mode in ('impactsources','impactfetch','impactfetchresume'):
                     from strategy_sources_smoke import start

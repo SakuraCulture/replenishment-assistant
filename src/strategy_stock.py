@@ -148,6 +148,16 @@ def coverage(bounds, fact):
     return gap, need, cap, qty, missed, '上限与出库步长限制' if missed else '按步长保障'
 
 
+def inbound_text(after, f):
+    gap = f['gap']
+    if gap is None:
+        f['inbound'] = '未设下限' if after[0] is None else '待核'
+    elif f.get('available') is not None:
+        raw = max(ZERO, fixed(after[0]) - f['available'])
+        f['inbound'] = ('可用已满足' if not raw and not gap else '在途覆盖' if not gap else
+                        '在途部分抵扣' if raw > gap else '仍有缺口')
+
+
 def estimate(before, after, f):
     a, b = coverage(before, f), coverage(after, f)
     f.update(old_gap=a[0], old_required=a[1], old_capacity=a[2], old_cover=a[3],
@@ -160,12 +170,7 @@ def estimate(before, after, f):
                  cover_cut=money(max(-delta,ZERO),sale))
     if f.get('position') is not None and b[3] is not None:
         f['projected'] = f['position'] + b[3]
-    if b[0] is None:
-        f['inbound'] = '未设下限' if after[0] is None else '待核'
-    elif f.get('available') is not None:
-        raw = max(ZERO, fixed(after[0]) - f['available'])
-        f['inbound'] = ('可用已满足' if not raw and not b[0] else '在途覆盖' if not b[0] else
-                        '在途部分抵扣' if raw > b[0] else '仍有缺口')
+    inbound_text(after, f)
     f['pack_risk'] = bool(b[4] and b[4] > 0)
     if f.get('position') is None and after[0] and after[1] is not None:
         f['risk'] = '缺库存，暂无法判断步长限制'
