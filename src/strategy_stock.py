@@ -59,10 +59,11 @@ def group_rows(rows, store, skus, cancel):
     return groups
 
 
-def facts_for(groups, identities, store, catalog, day, cancel):
+def facts_for(groups, identities, store, catalog, day, cancel, *, valid=None):
     if not groups:
         return {}
-    slim = {'rows': [r for group in groups.values() for r in group]}
+    from strategy_valuation import valuation_rows
+    slim = {'rows':valuation_rows(groups,valid or {},catalog)}
     routes = warehouse_evidence(store, slim, groups, catalog, cancel) if catalog else {}
     facts = {}
     for n, (sku, rows) in enumerate(groups.items()):
@@ -106,11 +107,11 @@ def facts_for(groups, identities, store, catalog, day, cancel):
     return facts
 
 
-def evidence(result, store, skus, catalog, day, cancel):
+def evidence(result, store, skus, catalog, day, cancel, *, valid=None):
     if not result or source_day(result, store) != day:
         return {}
     groups = group_rows(result.get('rows', ()), store, skus, cancel)
-    return facts_for(groups, result.get('product_holding_identity', {}), store, catalog, day, cancel)
+    return facts_for(groups, result.get('product_holding_identity', {}), store, catalog, day, cancel, valid=valid)
 
 
 def coverage(bounds, fact):

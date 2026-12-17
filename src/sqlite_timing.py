@@ -7,6 +7,7 @@ import threading
 import time
 
 from sqlite_identity import host_folder, identity
+from work_admission import shared
 
 _lock = threading.Lock()
 _writer = threading.local()
@@ -60,6 +61,9 @@ class Connection(sqlite3.Connection):
         if request and pending and pending[0] == request:
             _writer.pending = (request, self._identity, finished)
         if self._file:
+            if changed and state == 'commit':
+                entered = getattr(self, '_workbench_timing', {}).get('writer_queued_ns', submitted)
+                shared.observe(max(0, queue-entered)/1e9, max(0, locked-queue)/1e9, max(0, finished-locked)/1e9)
             record(dict(file=str(self._file), file_id=self._identity, pid=os.getpid(),
                         request=request, submitted_ns=submitted, queue_ns=queue, locked_ns=locked,
                         commit_started_ns=commit_started, finished_ns=finished, outcome=state, changed=changed,

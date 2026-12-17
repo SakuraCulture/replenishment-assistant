@@ -372,18 +372,18 @@ class PageBar(QWidget):
 SUMMARY=('预计增购金额','预计减少金额','预计净变动','涉及数','实际变更','未达下限','待核数',
          '理论缺口','缺口成本估值','已达下限','预计增加量','预计减少量','已核价缺口数','已核增购数',
          '下限目标货值','下限已估组数','上限目标货值','上限已估组数','联动未改组数',
-         '原保障货值','拟保障货值','保障增值','保障减少','净保障变动','保障量变化','仍有缺口','步长或准入受限','售价待核','库存待核','精算已核')
+         '原保障货值','拟保障货值','保障增值','保障减少','净保障变动','保障量变化','仍有缺口','步长或准入受限','售价待核','库存待核','精算已核','改动商品净额','联动商品净额','计价尾差')
 METRICS=('cost','saving','net','count','changed','unmet','waiting','gap','gap_cost','met','increase','decrease','gap_cost_known','cost_known',
          'target','target_known','ceiling','ceiling_known','indirect','cover_before','cover_after','cover_add','cover_cut',
-         'cover_value','cover_delta','missed','pack_risk','sale_unknown','stock_unknown','simulated')
+         'cover_value','cover_delta','missed','pack_risk','sale_unknown','stock_unknown','simulated','direct_net','linked_net','rounding')
 DETAIL=('门店','商品','商品编码','原有效区间','新有效区间','可用','有效在途','库存位置','月销','理论缺口','超上限',
         '供货仓','采购价','缺口成本估值','下限售价估值','上限售价估值','原建议','新建议','增加量','减少量','增购金额',
         '减少金额','预计深度/天','箱规','出库步长','资料日期','仓资料版本','采购价依据','原始旧缺口','原保障量','下限所需量','上限可容纳','拟保障量',
-        '保障量变化','保障后位置','仍差下限','基本售价','保障货值变化','在途抵扣','保障说明','资料来源','步长依据','测算依据','待核原因')
+        '保障量变化','保障后位置','仍差下限','基本售价','保障货值变化','在途抵扣','保障说明','资料来源','步长依据','原采购估值','拟采购估值','计价尾差','测算依据','待核原因')
 FACTS=('available','transit','position','month','gap','over','wh','price','gap_cost','target','ceiling','original',
        'proposed','increase','decrease','cost','saving','depth','box','step','date','revision','why_price',
        'old_gap','old_cover','required','capacity','cover','cover_delta','projected','missed','sale','cover_value',
-       'inbound','risk','source','step_basis')
+       'inbound','risk','source','step_basis','original_cost','proposed_cost','rounding')
 
 
 def analysis_table(table,review,mode,stores,catalog,*,visible=None,editor=None):
@@ -422,9 +422,19 @@ def summary(review):
         return (f"保障货值 {amount(a['cover_before'])} → {amount(a['cover_after'])} · 增 {amount(a['cover_add'])} "
                 f"减 {amount(a['cover_cut'])} · 净额 {amount(a['cover_value'])} · 受限 {a['pack_risk']:,} 组"
                 f" · 库存待核 {a['stock_unknown']:,} · 售价待核 {a['sale_unknown']:,} · 未精算 {n} 店")
-    linked=f"含 {a['indirect']} 组联动 · " if a.get('indirect') else ''
-    return (linked+f"建议采购增 {amount(a['cost'])} · 减 {amount(a['saving'])} · 净额 {amount(a['net'])} · "
-            f"已精算 {done}/{n} 店 · 已核价 {a['cost_known']}/{a['count']} 组 · 未完整 {n-done} 店")
+    scope=(f"完整 {done}/{n} 店 · 采购估值 {amount(a['purchase_before'])} → {amount(a['purchase_after'])} · "
+           if a.get('purchase_before') is not None else f'已精算 {done}/{n} 店 · ')
+    note='已知部分 ' if done<n else ''
+    return (scope+note+f"增 {amount(a['cost'])} · 减 {amount(a['saving'])} · 净额 {amount(a['net'])} · 未完整 {n-done} 店")
+
+
+def breakdown(review):
+    a=review['summary']
+    if not a.get('increase_known'):
+        return ''
+    tail=f" · 逐行两侧先取分，尾差 {amount(a['rounding'])}" if a.get('rounding') else ''
+    return (f"改动商品净额 {amount(a['direct_net'])} · 其他商品联动 {amount(a['linked_net'])} · "
+            f"已核采购价 {a['cost_known']:,}/{a['count']:,} 组"+tail)
 
 
 def disclosure(review):
@@ -460,6 +470,8 @@ class Confirmation(QDialog):
             f"  ·  实写 {len(changes):,} 条版本  ·  本次不变 {len(review['keys'])-len(changes):,} 条  ·  回执 {review['token'][:10]}"))
         v.addWidget(Brief(summary(review)))
         v.addWidget(Brief(disclosure(review)))
+        if breakdown(review):
+            v.addWidget(Brief(breakdown(review)))
         future_count=sum(1 for c in changes if c['values']['start']>job.day)
         if future_count:
             v.addWidget(Brief(f'{future_count} 条尚未到生效日。今日数值无法代表未来采购影响。'))

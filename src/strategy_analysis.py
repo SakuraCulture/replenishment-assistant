@@ -13,6 +13,9 @@ from scheduled_snapshots import Reference, identity_for
 from result_semantics import numeric, order_quantity
 from runtime_support import checkpoint, Cancelled
 from strategy_job import examine, classify
+from strategy_trial_store import MODEL, signature, read, save, folder, restore_facts
+from strategy_trial_inputs import head_for, ref_guard, proof
+import strategy_valuation as valuation
 from version_info import MODEL_VERSION
 import product_strategies as rules
 
@@ -83,7 +86,10 @@ def analyze(terms,facts,models=None):
         f.update(original=old,proposed=new,increase=inc,decrease=dec,
                  cost=money(inc,f.get('price')),saving=money(dec,f.get('price')))
         if f['cost'] is not None:
-            f['net']=f['cost']-f['saving']
+            f.update(original_cost=money(old,f['price']),proposed_cost=money(new,f['price']))
+            f['net']=f['proposed_cost']-f['original_cost']
+            f['rounding']=f['net']-(f['cost']-f['saving'])
+            f.update(cost=max(Decimal(0),f['net']),saving=max(Decimal(0),-f['net']))
         if f.get('month') and f['month']>0:
             f['depth']=round((position+new)*30/f['month'],2)
     else:
@@ -180,6 +186,10 @@ def total(rows):
                and (not r.get('indirect') or k in ('increase','decrease','cost','saving','net'))]
         out[k]=sum(known) if known else None
         out[k+'_known']=len(known)
+    net=[v for v in items if v.get('net') is not None and not v.get('historical')]
+    out.update(direct_net=sum(v['net'] for v in net if v.get('changed')) if net else None,
+               linked_net=sum(v['net'] for v in net if not v.get('changed')) if net else None,
+               rounding=sum(v.get('rounding',0) for v in net) if net else None)
     return out
 
 
@@ -274,14 +284,7 @@ def terms(p):
 def stock_guard(inventory,s,skus,day,catalog,cancel):
     source=identity_for(inventory,s) if s in inventory else None
     if isinstance(source,Reference):
-        from contextlib import closing
-        from work_repository import read_connection
-        with closing(read_connection(source.path)) as db:
-            row=db.execute('SELECT digest FROM scheduled_values WHERE run_id=? AND name=?',
-                           (source.run,source.name)).fetchone()
-        if not row or row[0]!=source.digest:
-            raise ValueError(f'{s} 定时结果依据已变化，请从原记录重新核对')
-        return digest((source.run,source.name,source.digest,day,tuple(skus),catalog.signatures if catalog else None))
+        return signature(MODEL,ref_guard(source,s,'result'),day,sorted(skus),valuation.version(catalog))
     if not source:
         return None
     if hasattr(inventory,'guard'):
@@ -293,6 +296,8 @@ def stock_guard(inventory,s,skus,day,catalog,cancel):
     for key in ('import_audit','effective_settings','product_holding_identity','version','preissue','new_products'):
         h.update(pickle.dumps(source.get(key),protocol=5))
     h.update(pickle.dumps(groups,protocol=5))
+    h.update(proof(head_for(source,s,day)).encode())
+    h.update(valuation.version(catalog).encode())
     return h.hexdigest()
 
 
@@ -302,26 +307,46 @@ def verify_stock(report,inventory,catalog,day,cancel):
             raise ValueError(f'{s} 库存、销量或测算依据已变化，请重新核对。')
 
 
-def quick_review(job,report,catalog,inventory,loaded,cache,cancel,progress=None):
+def quick_review(job,report,catalog,inventory,loaded,cache,cancel,progress=None,*,home=None):
+    valuation.retain(catalog,home)
     details,inputs,coverage,reuse={},{},{},{}
     changes,pairs=report['changes'],report['pairs']
     for index,(store,entries) in enumerate(pairs.items(),1):
         checkpoint(cancel)
         cached=cache.get(store,{})
         guard=None
+        head={}
         try:
             guard=stock_guard(inventory,store,entries,job.day,catalog,cancel)
-            check=(guard,job.day,tuple(entries),catalog.signatures if catalog else None)
+            check=(guard,job.day,tuple(entries),valuation.version(catalog))
             if cached.get('basis')==check and not cached.get('failed'):
                 stock=cached['facts']
                 info=cached['info']
+                head=cached.get('head',{})
             else:
-                result=inventory.get(store)
-                stock=evidence(result,store,entries,catalog,job.day,cancel)
-                enough=bool(loaded and result and result.get('effective_settings',{}).get('warehouses') and
-                            result.get('version',{}).get('model_version')==MODEL_VERSION)
-                info=dict(source='当前日常' if result else '无资料',date=source_day(result,store) if result else None,
-                          full=enough,reason='' if enough else '缺完整整店输入或参数' if stock else '缺本店当日库存')
+                source=identity_for(inventory,store) if store in inventory else None
+                pinned=isinstance(source,Reference)
+                saved=read(home,'inventory',guard) if pinned else None
+                if saved and saved.get('store')==store and saved.get('basis')==guard:
+                    head=saved['head']
+                    info=saved['info']
+                    stock=restore_facts(saved['facts'])
+                else:
+                    result=inventory.get(store)
+                    head=head_for(result,store,job.day)
+                    valid=valuation.accepted(home,catalog,head.get('editions',{}))
+                    stock=evidence(result,store,entries,catalog,job.day,cancel,valid=valid)
+                    enough=bool(result and not head.get('issue'))
+                    info=dict(source='定时作业' if pinned else '当前日常' if result else '无资料',
+                              date=head.get('business_day'),full=enough,
+                              reason='' if enough else head.get('issue') or ('缺完整整店输入或参数' if stock else '缺本店当日库存'))
+                    if home and pinned and head:
+                        try:
+                            save(home,'inventory',guard,dict(store=store,basis=guard,head=head,info=info,facts=stock))
+                        except (OSError,ValueError,TypeError):
+                            pass
+            if not loaded:
+                info=dict(info,full=False,reason=info.get('reason') or '缺本店整店输入')
             inputs[store]=guard
         except Cancelled:
             raise
@@ -346,7 +371,7 @@ def quick_review(job,report,catalog,inventory,loaded,cache,cancel,progress=None)
                             row['risk'] if row.get('required') is None else '',row.get('pending')))))
             block[sku]=row
             details[store,sku]=row
-        reuse[store]=dict(basis=check,facts=stock,info=info,rows=block,failed=check is None)
+        reuse[store]=dict(basis=check,facts=stock,info=info,head=head,rows=block,failed=check is None)
         if progress:
             progress(index,len(pairs))
     checkpoint(cancel)
@@ -354,63 +379,20 @@ def quick_review(job,report,catalog,inventory,loaded,cache,cancel,progress=None)
 
 
 def run_review(job,keys,repo,stores,catalog,inventory,loaded,profile,context,cache,cancel,progress=None,
-               *, publish=None, exact=False):
-    report=check_rules(job,keys,repo,stores,catalog,inventory,context,cancel)
+               *, publish=None, exact=False, status=None, ready=None):
+    from strategy_measure import assess
+    if ready:
+        if (ready.get('view_only') or ready['key']!=(job.uid,job.rev) or ready['keys']!=keys or
+                ledger_versions(repo,ready['pairs'])!=ready['store_versions'] or
+                roster_proof(stores,ready['pairs'])!=ready['roster']):
+            ready=None
+        else:
+            try:
+                verify_stock(ready,inventory,catalog,job.day,cancel)
+            except ValueError:
+                ready=None
+    report=ready or check_rules(job,keys,repo,stores,catalog,inventory,context,cancel)
     if publish is not None:
         publish(report)
-    quick=quick_review(job,report,catalog,inventory,loaded,cache,cancel,progress)
-    if not exact:
-        return quick
-    return exact_review(job,quick,repo,catalog,inventory,loaded,profile,cancel,progress)
-
-
-def exact_review(job,report,repo,catalog,inventory,loaded,profile,cancel,progress=None):
-    """Explicit only. A failed store never authorizes a partial model for the same store."""
-    details=dict(report['details'])
-    complete,errors,versions=set(),{},dict(report['store_versions'])
-    pairs=report['pairs']
-    for index,(s,entries) in enumerate(pairs.items(),1):
-        checkpoint(cancel)
-        if progress:
-            progress(index,len(pairs))
-        if s in report['blocked']:
-            errors[s]='本店有配置问题，请先修正'
-            continue
-        try:
-            result=inventory.get(s)
-            if not loaded or not result:
-                errors[s]='缺完整整店输入或参数'
-                continue
-            original=repo.list([s])
-            base=rules.grouped(original)
-            if not all(rules.pair_version(base.get((s,k),()))==rules.pair_version(report['current'].get((s,k),()))
-                       for k in entries):
-                raise ValueError('原策略发生变化，请重新核对')
-            comparison=simulate(loaded,profile,result,s,original,report['changes'].get(s,()),job.day,cancel)
-            if not comparison:
-                errors[s]='原始依据不完整或与当前作业不一致'
-                continue
-            versions[s]=rules.pair_version(original)
-            affected={k for k,v in comparison.items() if v[0]!=v[1]}-entries.keys()
-            stock=evidence(result,s,entries.keys()|affected,catalog,job.day,cancel)
-            block={}
-            for k in entries.keys()|affected:
-                a=rules.active_range(base.get((s,k),()),job.day)
-                row=analyze(terms(entries[k]) if k in entries else (a,a),stock.get(k,{}),comparison.get(k))
-                row.update(changed=details.get((s,k),{}).get('changed',False),indirect=k in affected,
-                           source=report['coverage'][s]['source'])
-                block[s,k]=row
-            if len(comparison)!=len(result['rows']) or any(r['pending'] for r in block.values()):
-                errors[s]='精算不完整，显示已核部分'
-            else:
-                complete.add(s)
-                for row in block.values():
-                    row['settled']=True
-            details.update(block)
-        except Cancelled:
-            raise
-        except Exception as exc:
-            errors[s]=str(exc)[:140]
-    model_inputs=input_signatures(versions,inventory,loaded,profile,cancel)
-    return summarize(dict(report,phase='exact',model_errors=errors,store_versions=versions,model_inputs=model_inputs,
-                          complete=complete,exact_keys=report['keys']),details)
+    quick=report if ready else quick_review(job,report,catalog,inventory,loaded,cache,cancel,progress,home=folder(repo))
+    return assess(job,quick,repo,catalog,inventory,loaded,profile,cancel,progress,status,exact)

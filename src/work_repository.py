@@ -1,5 +1,6 @@
 """Local transactional daily records and immutable full parameter presets."""
 import copy,sqlite3,uuid
+from work_admission import shared
 from contextlib import closing
 from datetime import datetime,date,timedelta,timezone
 from pathlib import Path
@@ -132,7 +133,7 @@ class Repository:
         # Internal session-only immutable encoded snapshot; never reused across calls.
         info,raw,digest=prepared;stamp=now()
         chunks.backup_before_write(self.path,progress)
-        with stage('提交每日作业（提交期间不可取消）',progress),closing(self.writer()) as db,db:
+        with shared.payload(raw.size),stage('提交每日作业（提交期间不可取消）',progress),closing(self.writer()) as db,db:
             db.execute('BEGIN IMMEDIATE');old=db.execute('SELECT revision,digest,saved FROM jobs WHERE day=?',(day,)).fetchone()
             import deletion_barrier
             info=dict(info);guard=info.pop('_deletion_guard',None)

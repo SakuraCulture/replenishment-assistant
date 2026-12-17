@@ -1,5 +1,6 @@
 """Durable schedules and isolated calculation results. No Qt or platform actions."""
 import copy, hashlib, json, sqlite3, uuid
+from work_admission import shared
 from time import monotonic
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone, date, time
@@ -364,7 +365,7 @@ class Repository:
         # Encode outside the write transaction; immutable blocks deduplicate shared data.
         with self.db() as db:known=chunks.known(db)
         p=chunks.prepare(value,known)
-        with (fence() if fence else nullcontext()), self.db(True,immediate=bool(fence)) as db:
+        with shared.payload(p.size), (fence() if fence else nullcontext()), self.db(True,immediate=bool(fence)) as db:
             r=self._get(db,rid)
             if r['epoch']!=epoch or r['state'] not in ('RUNNING','PAUSING'):raise wr.Conflict('本次执行已退出，未采用迟到结果')
             if name.startswith('catalog:'):

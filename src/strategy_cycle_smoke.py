@@ -203,7 +203,10 @@ class Driver:
         gaps=sorted(round((b-a)*1000,2) for a,b in zip(self.ticks,self.ticks[1:]))
         self.report['heartbeat']={'samples':len(gaps),'interval_ms':50,'maximum_ms':max(gaps,default=None),
                                     'p95_ms':gaps[int(.95*len(gaps))] if gaps else None}
-        with (self.root/'heartbeat.csv').open('w',encoding='utf-8-sig',newline='') as file:
+        trace_path=self.root/'heartbeat.csv'
+        if trace_path.exists():
+            trace_path=self.root/(self.report['mode']+'-heartbeat.csv')
+        with trace_path.open('x',encoding='utf-8-sig',newline='') as file:
             out=csv.writer(file)
             out.writerow(('相对秒','前台定时器间隔毫秒'))
             out.writerows((round(b-self.started,4),round((b-a)*1000,3)) for a,b in zip(self.ticks,self.ticks[1:]))

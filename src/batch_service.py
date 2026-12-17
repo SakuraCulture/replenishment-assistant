@@ -6,6 +6,7 @@ from concurrent.futures import ProcessPoolExecutor,wait,FIRST_COMPLETED
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 import engine
+from work_admission import formal, shared
 import warehouse_catalog
 from version_info import diagnostic
 from xlsx_exports import write_sheet,export_batch
@@ -188,6 +189,7 @@ def estimated_worker_bytes(store):
     return 128*1024**2+rows*96*1024
 
 
+@formal
 def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:None,cancel=None,*,
         borrow_input=False,input_for=None,retain_results=True,system=None):
     """Submit only available slots: stop never starts queued stores; running stores finish."""
@@ -209,7 +211,7 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
     reserve=256*1024**2
     def room_bytes():
         sample=system()
-        return sample['commit_limit_bytes']-sample['commit_total_bytes'] if 'commit_limit_bytes' in sample else None
+        return sample['commit_limit_bytes']-sample['commit_total_bytes']-shared.reserved() if 'commit_limit_bytes' in sample else None
     def wait_for_memory(store,room,required):
         nonlocal waiting
         unit=64*1024**2

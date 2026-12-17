@@ -55,7 +55,6 @@ def verify_fields(job,lo,hi):
 
 class Editor(TrialView,Projection,QDialog):
     rules_available=Signal(int,object)
-    trial_updates=Signal(int,object)
     model_progress=Signal(int,int,int)
     def __init__(self,owner,job):
         super().__init__(owner)
@@ -245,6 +244,9 @@ class Editor(TrialView,Projection,QDialog):
         self.restore_view()
         self.update_range()
         self.invalidate(persist=not job.disk)
+        if job.disk and self.delay.isActive():
+            self.delay.stop()
+            QTimer.singleShot(0,self,lambda: self.refresh() if not self.delay.isActive() else None)
         QApplication.instance().aboutToQuit.connect(self.quitting)
         fit_dialog(self,1470,863)
 
@@ -734,7 +736,17 @@ class Editor(TrialView,Projection,QDialog):
             lambda n:(*self.index[n][:2],*(self.j.row(n).get(k,'未改') for k in SIDES)),marked)
         v.addWidget(t)
         v.addWidget(PageBar(t,'  ·  可跨页勾选'))
-        v.addLayout(row(button('返回',d.reject),button('重新纳入勾选组合',d.accept,True)))
+        count=label('已勾选 0 / '+f'{len(outside):,} 组')
+        def update_count():
+            count.setText(f'已勾选 {len(marked):,} / {len(outside):,} 组')
+        def select_all():
+            marked.update(outside)
+            t.rows.cache.clear()
+            t.viewport().update()
+            update_count()
+        t.rows.checkedChanged.connect(update_count)
+        v.addLayout(row(button('勾选全部移出项',select_all),count,None,
+                        button('返回',d.reject),button('重新纳入勾选组合',d.accept,True)))
         fit_dialog(d,830,470)
         if d.exec() and marked:
             self.j.active.update(marked)
@@ -769,7 +781,7 @@ class Editor(TrialView,Projection,QDialog):
             self.reset_range()
 
     def export_errors(self):
-        if self.review and self.review['proposal']['notices']:
+        if self.review and self.review.get('proposal',{}).get('notices'):
             self.owner.perform(lambda:self.owner.export('errors',self.review['proposal']['notices']))
         else:
             self.problem('当前没有已核对的问题清单。')
@@ -824,7 +836,10 @@ class Editor(TrialView,Projection,QDialog):
             # the 90k-row map on every tab change, operator keystroke or scroll.
             count=report['summary']['changed']
             if eligible:
-                picked=len({pair_of(c['values']) for c in report['proposal']['changes'] if c['line'] in eligible})
+                if report.get('view_only'):
+                    picked=len({self.index[n][:2] for n in eligible & report['modified']})
+                else:
+                    picked=len({pair_of(c['values']) for c in report['proposal']['changes'] if c['line'] in eligible})
         if self.resolving:
             reason='正在读取配置范围'
         elif j.day!=today():
@@ -888,6 +903,10 @@ class Editor(TrialView,Projection,QDialog):
             def advance(i,total):
                 if not cancel.is_set():
                     signal.emit(args[0].rev,i,total)
+            from strategy_trial_summary import restore
+            cached=restore(*args,cancel)
+            if cached:
+                return cached
             return run_review(*args,cancel,progress=advance,publish=lambda r:early.emit(serial,r))
         self.worker.submit(work)
 
@@ -935,6 +954,7 @@ class Editor(TrialView,Projection,QDialog):
         if not self.trial_active:
             self.fin.update_text(state+'  |  '+summary(r))
         self.change_filter(restore=True,save=False)
+        self.reconnect_trial()
 
     def freeze_marked(self,snapshot,keys):
         if self.subset_trial and self.subset_trial['keys']==keys:
@@ -946,10 +966,9 @@ class Editor(TrialView,Projection,QDialog):
 
     def commit_frozen(self,snapshot,frozen,inventory,loaded,profile,progress,cancel):
         verify_stock(frozen,inventory,self.catalog,snapshot.day,cancel)
-        if frozen.get('model_inputs'):
-            from strategy_analysis import input_signatures
-            if input_signatures(frozen['store_versions'],inventory,loaded,profile,cancel)!=frozen['model_inputs']:
-                raise ValueError('精算输入依据已变化，请重新核对。')
+        if frozen.get('audit'):
+            from strategy_measure import verify_model
+            verify_model(snapshot,frozen,inventory,loaded,profile,cancel)
         if snapshot.specs:
             probe=dict(requests=frozen['proposal']['requests'],notices=[])
             check_scope(snapshot,probe,inventory,self.catalog,cancel)
@@ -978,7 +997,11 @@ class Editor(TrialView,Projection,QDialog):
         message=''
         try:
             snapshot=self.capture()
-            frozen=self.freeze_marked(snapshot,keys) if keys!=full['keys'] else dict(full)
+            frozen=self.freeze_marked(snapshot,keys) if keys!=full['keys'] or full.get('view_only') else dict(full)
+            if full.get('view_only') and keys==full['keys'] and (full['roster']!=frozen['roster'] or
+                    full['store_versions']!=frozen['store_versions'] or full['summary']!=frozen['summary'] or
+                    full['inputs']!=frozen['inputs'] or full['complete']!=frozen['complete']):
+                raise ValueError('本次重验发现策略或测算依据变化，请重新核对。')
             if ((self.review or self.validated) is not full or snapshot.rev!=self.j.rev or frozen['keys']!=keys or
                     frozen['stamp']!=stamp(self.owner.host,self.catalog,self.j.day)):
                 raise ValueError('作业或输入依据已变化，请重新核对。')
@@ -1053,8 +1076,7 @@ class Editor(TrialView,Projection,QDialog):
         if self.closed:
             return
         if self.ensure_written():
-            # Short, in-session hand-off only. The reader compares the full model inputs,
-            # store versions, constraints, catalog and edits before it reuses each store.
+            self.leaving=True
             if self.previous and self.review and self.review['inputs'] and len(self.review['details'])<=25000:
                 owner=self.owner
                 key=self.j.uid,self.j.disk
@@ -1072,13 +1094,15 @@ class Editor(TrialView,Projection,QDialog):
                 self.done(QDialog.DialogCode.Rejected)
 
     def quitting(self):
+        for task in self.running.values():
+            task.pause.set()
         if not self.closed and not self.busy:
             self.worker.stop()
             self.ensure_written()
 
     def done(self,result):
         self.closed=True
-        self.clear_trial()
+        self.clear_trial(detach=getattr(self,'leaving',False))
         for work in (self.delay,self.worker,self.filter_wait,self.resolver,self.hint_wait):
             work.stop()
         self.autosave.close()

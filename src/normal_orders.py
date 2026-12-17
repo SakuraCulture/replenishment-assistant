@@ -1,5 +1,6 @@
 """One current normal order per day/store, immutable revisions and atomic draft save."""
 import copy,hashlib,json,sqlite3,uuid,time
+from work_admission import formal, shared
 from runtime_support import checkpoint,CommitProgress
 from contextlib import closing
 from datetime import date
@@ -188,6 +189,7 @@ class Repository:
             db.execute('BEGIN IMMEDIATE');deletion_barrier.require(db,order['oid'],order.get('warehouse') or detail.get('warehouse'))
             db.execute('INSERT INTO normal_events(at,oid,revision,action,detail) VALUES(?,?,?,?,?)',(wr.now(),order['oid'],order['revision'],action,wr.dumps(detail)))
 
+    @formal
     def confirm(self,payload,codes,expected_job,expected_orders,*,progress=lambda _:None,headers_only=False,cancel=None,prepared_heads=None,warehouses=None):
         from encoding_store import Store
         with Store(self.work.path,progress) as store:
@@ -361,7 +363,9 @@ class Repository:
             prepared_heads([dict(h, work_revision=work_revision) for h in heads])
         if changed_job or prepared:chunks.backup_before_write(self.work.path,progress,cancel=cancel)
         checkpoint(cancel)
-        with closing(self.work.writer(timeout=.1)) as db,db:
+        pending = (work_pack.size if changed_job or prepared else 0) + sum(p[5].size for p in prepared)
+        pending += sum(c.size for items in publications.values() for c in items.values())
+        with shared.payload(pending),closing(self.work.writer(timeout=.1)) as db,db:
             lock_wait = time.perf_counter()
             progress('等待归档写锁（可取消）…')
             db.execute('PRAGMA busy_timeout=100');deadline=time.monotonic()+10
