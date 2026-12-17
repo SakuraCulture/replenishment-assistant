@@ -167,6 +167,13 @@ class Driver:
             raise AssertionError(d.note.original)
         return d.review
 
+    def exact(self,d,label):
+        r=self.ready(d,label+' · 库存')
+        if r['phase']!='exact':
+            self.click(d.measure)
+            self.wait(lambda:d.review and d.review['phase']=='exact' and not d.trial_active,label,480)
+        return d.review
+
     def enter(self,w,caption):
         button=next((b for b in w.findChildren(QPushButton) if b.isVisible() and b.text()==caption),None)
         assert button is not None, (caption, [b.text() for b in w.findChildren(QPushButton) if b.isVisible()][:30])
@@ -273,7 +280,7 @@ def cycle(ui,win,m,repo,day,products,full):
         ui.typed(d.lo,str(qty),'输入降低后的下限')
         ui.wait(lambda:'覆盖已有设置' in d.guide.original,'局部批量范围、字段和覆盖提示已展示')
         ui.click(d.apply)
-        r=ui.ready(d,'门店局部重算' if not axis else '跨店局部重算')
+        r=ui.exact(d,'门店局部重算' if not axis else '跨店局部重算')
         ui.check(len(d.j.active)==total and set(d.j.edits)==d.j.active,'局部观察没有缩减完整提交清单')
         ui.shot('03-单店降低部分商品' if not axis else '05-单品跨店差异化',d)
         ui.click(d.cancel_marks)
@@ -293,7 +300,7 @@ def cycle(ui,win,m,repo,day,products,full):
         ui.shot('01-按商品设置完整范围',d)
         ui.click(d.apply)
         ui.tab(d,1)
-        initial=ui.ready(d,'初始全量测算')
+        initial=ui.exact(d,'初始全量测算')
         compare(d,initial,'初始')
         ui.header(d.matrix,'预计增购金额')
         best=d.matrix.rows.identities[0]
@@ -339,7 +346,7 @@ def cycle(ui,win,m,repo,day,products,full):
         rev=d.j.rev
         ui.direct(d.matrix,0,2,0)
         ui.wait(lambda:d.j.rev>rev,'回车提交到同一草稿')
-        third=ui.ready(d,'店品明细重算')
+        third=ui.exact(d,'店品明细重算')
         compare(d,third,'明细调整')
         assert third['summary']['cost']<second['summary']['cost']
         ui.shot('06-明细直接改量',d)
@@ -362,7 +369,7 @@ def cycle(ui,win,m,repo,day,products,full):
     def resume(d):
         ui.times['草稿恢复至可编辑']=round(clock()-t,4)
         assert d.j.uid in jobs and d.who.text()=='QA93' and d.reason.text()=='PLAN-40'
-        r=ui.ready(d,'恢复后重新核对')
+        r=ui.exact(d,'恢复后重新核对')
         compare(d,r,'恢复')
         assert series[-1]['summary']==series[-2]['summary']
         assert series[-1]['skus']==series[-2]['skus'] and series[-1]['stores']==series[-2]['stores']
@@ -580,7 +587,7 @@ def boundary_inputs(win,day,mode,ui):
     goods=[dict(wh=WAREHOUSES[0],unit='个',price='2',sale='3',step=6,box=6,
                 sales=[[0,0,1,1,0]]*3) for _ in range(2)]
     catalogs={w:catalog_sample(w,day,goods) for w in WAREHOUSES}
-    if mode in ('boundary','guardrails','switch','legacy'):
+    if mode in ('boundary','guardrails','switch','legacy','lazy'):
         stores(win,3,prefixes=('G1-','G1-','G2-'))
         for data in catalogs.values():
             win.catalog_repository.save(data)
@@ -637,11 +644,12 @@ def boundary_checks(ui,win,m,repo,day):
             strategy_configure.run_review=original
         def pair_quantities(report):
             return [int(report['details']['QA01',k]['proposed']) for k in ('000001','000002')]
+        r=ui.exact(d,'明确比较整店预算')
         q1=pair_quantities(r)
         assert q1==[6,6],(q1,r['model_errors'])
         ui.direct(d.table,0,6,12)
         ui.wait(lambda:d.j.rev!=r['key'][1],'同店原值恢复')
-        r2=ui.ready(d,'完整门店重算')
+        r2=ui.exact(d,'完整门店重算')
         q2=pair_quantities(r2)
         ui.check(q2==[12,0],'A09 36元预算、步长6，下限2→12，同店6+6变12+0')
         ui.report['budget']={'budget':36,'price':3,'step':6,'prior':q1,'current':q2,'old_revision':r['key'][1],
@@ -661,6 +669,10 @@ def boundary_checks(ui,win,m,repo,day):
         ui.shot('B-02-全局六组勾选四组',d)
         ui.report['selection']={'all':len(d.changes()),'visible':len(d.filtered),'checked':len(d.marked),
                                 'visible_checked':len(d.visible_marks()),'targets':sorted(targets)}
+        d.actions.menu().actions()[-1].trigger()
+        ui.event('更多操作 · 仅精算勾选待改行')
+        ui.wait(lambda:bool(d.subset_trial) and not d.trial_active,'勾选四组已独立精算',60)
+        assert set(d.subset_trial['keys'])==d.marked and d.subset_trial['summary']['cost']==72
         def submit(x):
             grid=x.tabs.widget(0)
             assert grid.rows.rowCount()==4
@@ -724,6 +736,8 @@ def boundaries(win,repo,day,root,modal,check,wait,shot,report,mode):
     m=boundary_inputs(win,day,mode,ui)
     if mode=='boundary':
         boundary_checks(ui,win,m,repo,day)
+    elif mode=='lazy':
+        verify_scheduled_cursor(ui,win,m,repo,day)
     elif mode=='guardrails':
         guardrails(ui,win,m,repo)
     elif mode=='switch':
@@ -879,7 +893,7 @@ def continuation(ui,win,m,repo,day,mode):
         assert d.simple and not d.apply.isVisible()
         ui.typed(d.who,'QA94','本会话首次填写经办人')
         ui.typed(d.lo,'2','修改拟定下限')
-        r=ui.ready(d,'单行编辑自动预览')
+        r=ui.exact(d,'单行编辑自动预览')
         assert '含 1 组联动' in d.fin.original and r['summary']['indirect']==1
         ui.check(r['details'][key]['proposed']==6 and r['details']['QA02','000002']['indirect']
                  and r['details']['QA02','000002']['proposed']==6,'A09 同店间接受影响的非选中款也重新计算')
@@ -1134,3 +1148,66 @@ def switch_while_running(ui,win,m,repo):
     assert repo.list()==first and len(left.pending())==len(left.pending(outside=True))==1
     ui.report['result']=dict(written=[pair_of(v) for v in first],retained=sorted(left.pending()),
                              outside=sorted(left.pending(outside=True)),disk=left.disk)
+
+
+def verify_scheduled_cursor(ui, win, m, repo, day):
+    """The same lazy result and digest reader used after adopting a scheduled calculation."""
+    from scheduled_replenishment import Repository as Scheduled
+    from scheduled_snapshots import Reference,Results
+    import storage_chunks
+    scheduled=Scheduled(repo.path)
+    scheduled.ensure()
+    run='qa-scheduled-'+day
+    with scheduled.db(True) as db:
+        for s, result in win.results.items():
+            p=storage_chunks.prepare(result)
+            db.execute('INSERT INTO scheduled_values VALUES(?,?,?,?)',
+                       (run,'result:'+s,p.digest,storage_chunks.put(db,p)))
+    digests=scheduled.digests(run)
+    refs={s:Reference(repo.path,run,'result:'+s,digests['result:'+s]) for s in win.results}
+    win.results=lazy=Results(refs,{})
+    def configure(d):
+        ui.typed(d.who,'QA-101','填写经办人')
+        ui.typed(d.reason,'FLOOR','填写经营原因')
+        ui.choose_all(d,3,2)
+        ui.typed(d.lo,'12','下限12')
+        ui.click(d.apply)
+        quick=ui.ready(d,'读取定时结果')
+        assert quick['phase']=='quick' and not quick['summary']['increase_known']
+        assert quick['summary']['gap']==66 and quick['summary']['cover_delta']==72
+        assert quick['summary']['cover_value']==216 and quick['summary']['gap_cost']==132
+        ui.check(lazy.cached_key is None and not lazy.overrides,'未改变日常作业的当前门店或人工层')
+        ui.report['quick']=plain(quick['summary'])
+        ui.shot('定时接手续算',d)
+        ui.click(d.recalc)
+        assert ui.ready(d,'定时资料重验')['summary']==quick['summary']
+        ui.tick(d.table,0)
+        ui.tick(d.table,2)
+        ui.click(d.save_draft)
+        ui.all_written(d)
+        ui.report['uid']=d.j.uid
+        ui.click(d.quit_btn)
+    ui.modal(lambda:ui.click(m.action_btn[ADD]),'strategyConfiguration',configure)
+    assert not repo.list()
+    def resume(d):
+        assert d.j.uid==ui.report['uid'] and len(d.marked)==2
+        r=ui.ready(d,'重开原作业核对')
+        assert d.save_marked.isEnabled() and r['summary']['count']==6
+        def confirm(x):
+            assert x.tabs.widget(0).rows.rowCount()==2
+            ui.shot('定时资料仅保存勾选',x)
+            ui.click(x.save)
+        ui.modal(lambda:ui.click(d.save_marked),'productStrategyPreview',confirm)
+        assert d.closed,d.note.original
+    ui.modal(lambda:ui.modal(lambda:ui.click(m.reopen),'strategyResume',lambda x:ui.click(x.resume)),
+             'strategyConfiguration',resume)
+    ui.wait(lambda:m.ready and len(m.records)==2,'两组已提交')
+    rest=load_job(repo,ui.report['uid'])
+    ui.check(len(rest.pending())==4,'四组未选待改仍可接续')
+    with closing(read_connection(repo.path)) as db:
+        audit=unpack(db.execute(f'SELECT details FROM {ARCHIVE} WHERE job=?',(rest.uid,)).fetchone()[0])
+    assert not audit['measured'] and len(audit['saved'])==2
+    assert audit['impact']['net'] is None and Decimal(audit['impact']['cover_value'])==72
+    ui.check(scheduled.digests(run)==digests and win.results is lazy and not lazy.overrides,
+             '原运行摘要和日常资料保持不变')
+    ui.report.update(original=digests,after=scheduled.digests(run),receipt=audit)

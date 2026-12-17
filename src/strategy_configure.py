@@ -19,7 +19,9 @@ from product_strategies_io import COLUMNS
 from replenishment_plans import Repository
 from strategy_job import (ADD,ADJUST,TEMP,STOP,RESUME,CLEAR,MODES,SIDES,Job,abandon,
                           pair_of,describe,commit)
-from strategy_analysis import run_review,stamp,input_signatures
+from strategy_analysis import run_review,stamp,verify_stock,check_scope
+from strategy_stock import take
+from strategy_trial_ui import TrialView
 from strategy_projection import Projection
 from strategy_autosave import Autosave
 from strategy_tables import (edit,choice,Table,PageBar,Confirmation,analysis_table,title,product,summary,fmt)
@@ -51,7 +53,9 @@ def verify_fields(job,lo,hi):
     return out
 
 
-class Editor(Projection,QDialog):
+class Editor(TrialView,Projection,QDialog):
+    rules_available=Signal(int,object)
+    trial_updates=Signal(int,object)
     model_progress=Signal(int,int,int)
     def __init__(self,owner,job):
         super().__init__(owner)
@@ -78,7 +82,7 @@ class Editor(Projection,QDialog):
         self.hint_wait=when(self,120,self.batch_hint)
         self.worker=LatestRead(self)
         self.worker.ready.connect(self.on_review)
-        self.delay=when(self,340,self.refresh)
+        self.delay=when(self,550,self.refresh)
         self.filter_wait=when(self,160,self.change_filter)
         self.resolving=False
         self.resolver=LatestRead(self)
@@ -128,6 +132,7 @@ class Editor(Projection,QDialog):
             btn.setVisible(not job.source)
         self.scope_bar=row(self.store_btn,self.product_btn)
         self.scope_bar.addWidget(self.scope_note,1)
+        self.init_trial()
         self.body.addLayout(self.scope_bar)
         self.auto_note=Brief('已恢复最近自动保存的草稿' if job.disk else '编辑后自动保存草稿 · 未生效')
         self.retry_auto=button('重试自动保存',lambda:self.autosave.launch())
@@ -154,7 +159,7 @@ class Editor(Projection,QDialog):
         self.issue=choice(['全部问题'])
         self.issue.currentIndexChanged.connect(self.change_issue)
         self.issue.hide()
-        self.focus_filter=choice(['全部影响','只看预计增购','只看未达下限','只看资料待核'])
+        self.focus_filter=choice(['全部影响','只看预计增购','只看未达下限','只看资料待核','步长或准入限制','保障增加','保障减少','仅有库存依据','精算已完成','库存待核','仅历史参考','基本售价待核','采购价待核'])
         self.focus_filter.currentIndexChanged.connect(self.change_filter)
         self.metric_filter=choice(['数值筛选','增购金额','月销','库存位置'])
         self.metric_filter.currentIndexChanged.connect(self.change_filter)
@@ -167,7 +172,8 @@ class Editor(Projection,QDialog):
         self.actions=menu_button('更多操作',[
             ('撤销筛选内勾选行',self.undo_checked),('撤销本行',self.undo_current),('撤销所有待改',self.undo_all),
             ('移出筛选内勾选范围',self.remove),('查看范围外草稿',self.show_outside),
-            ('重新核对原策略',self.bind),('导出待修正记录',self.export_errors)])
+            ('重新核对原策略',self.bind),('导出待修正记录',self.export_errors),
+            ('仅精算勾选待改行',lambda:self.calculate_trial(True))])
         self.range_actions=tuple(self.actions.menu().actions()[2:5])
         self.batch_dialog=None
         self.check_results=button('勾选全部筛选结果',self.select_all)
@@ -227,7 +233,7 @@ class Editor(Projection,QDialog):
         self.save=button('核对并保存全部',lambda:self.confirm(False),True)
         self.save_marked=button('仅核对并保存勾选',lambda:self.confirm(True))
         self.quit_btn=button('返回管理',self.back)
-        self.recalc=button('重新测算',self.recheck)
+        self.recalc=button('重新核对',self.recheck)
         self.bind_btn=button('核对原记录',self.bind)
         self.discard_btn=button('放弃草稿',self.discard)
         foot=row(self.quit_btn,self.discard_btn)
@@ -328,7 +334,7 @@ class Editor(Projection,QDialog):
         if self.j.source:
             return
         self.pending_amounts=amounts or {}
-        current=self.inventory().copy()
+        current=take(self.inventory(),stores) if specs else {}
         catalog=self.catalog
         repo=self.owner.repo
         job=self.j.snapshot()
@@ -409,7 +415,9 @@ class Editor(Projection,QDialog):
                 *(info.get(t) for t in ('position','transit','gap','cost')),
                 describe(j.original(ids[0])) if one else '切到逐组合查看',row.get('reason',j.reason) if one else j.reason,
                 row.get('start',j.start) if one else j.start,row.get('end',j.end) if one else j.end,
-                op,ids[0] if one else '—',s if one or mode==2 else '多店',info.get('month'),info.get('available'))
+                op,ids[0] if one else '—',s if one or mode==2 else '多店',info.get('month'),info.get('available'),
+                *(info.get(t) for t in ('step','old_cover','cover','cover_delta','cover_value','risk','missed','source')),
+                info['proposed']-info['original'] if 'proposed' in info else None)
 
     def changes(self):
         if getattr(self,'pending_revision',None)!=self.j.rev:
@@ -460,6 +468,8 @@ class Editor(Projection,QDialog):
                 text+='  ·  原因 '+str(base.get('reason') or '—')
         else:
             text=f'全局 {len(j.stores):,} 店 / {len(j.skus):,} 款 · 配置 {total:,} 组'
+            if j.specs:
+                text+=' · 候选 '+format(total+j.excluded+j.unresolved,',')+' 组'
             if self.drill:
                 text+=f' · 局部 {len(self.local_seed):,} 组'
             text+=f' · 筛选内 {len(self.filtered) if grid else len(self.matrix.rows.identities):,} {"组" if grid else "行"} · 勾选 {len(self.marked):,}'
@@ -765,6 +775,7 @@ class Editor(Projection,QDialog):
             self.problem('当前没有已核对的问题清单。')
 
     def invalidate(self,*,persist=True):
+        self.clear_trial()
         self.worker.stop()
         self.impact_state()
         self.delay.stop()
@@ -801,7 +812,7 @@ class Editor(Projection,QDialog):
     def buttons(self):
         j=self.j
         keys=self.changes()
-        report=self.review
+        report=self.review or self.validated
         eligible=keys & self.marked
         outside=len(j.pending(outside=True)) if len(j.rows)!=len(j.active) else 0
         hidden=len(keys-set(self.filtered)) if not self._view and len(self.filtered)<len(j.active) else 0
@@ -817,7 +828,7 @@ class Editor(Projection,QDialog):
         if self.resolving:
             reason='正在读取配置范围'
         elif j.day!=today():
-            reason='原作业日期已变化，点重新测算按今天核对'
+            reason='原作业日期已变化，点重新核对采用今天'
         elif not j.active:
             reason='选择门店和商品，或从「更多操作」重新纳入范围外草稿'
         elif not keys:
@@ -838,6 +849,7 @@ class Editor(Projection,QDialog):
             blocked='与已有策略一致，无需生成版本'
         else:
             blocked=''
+        self.measure.setEnabled(bool(report and keys) and not (self.busy or self.trial_active or self.resolving))
         self.save.setEnabled(not self.busy and not reason and not blocked)
         self.save_marked.setEnabled(not self.busy and not reason and not j.source and bool(picked)
                                     and not (report and set(report['issues'])&eligible))
@@ -857,7 +869,7 @@ class Editor(Projection,QDialog):
 
     def build_args(self,j,keys):
         h=self.owner.host
-        return (j,keys,self.owner.repo,self.owner.stores,self.catalog,self.inventory().copy(),
+        return (j,keys,self.owner.repo,self.owner.stores,self.catalog,take(self.inventory(),{self.index[n][0] for n in keys}),
                 h.loaded if h.job_day==j.day and not h.input_dirty else None,
                 h.profile,stamp(h,self.catalog,j.day),self.previous)
 
@@ -868,26 +880,32 @@ class Editor(Projection,QDialog):
         if not keys:
             return self.buttons()
         args=self.build_args(self.j.snapshot(),keys)
-        self.fin.update_text('正在更新 · 后台核对策略和同源模型，可继续编辑'+(' · 所示金额为上轮参考' if self.last else ''))
+        self.fin.update_text('后台核对配置和库存保障，可继续编辑'+(' · 所示金额为上轮参考' if self.last else ''))
         signal=self.model_progress
+        early=self.rules_available
+        serial=self.worker.serial+1
         def work(cancel):
             def advance(i,total):
                 if not cancel.is_set():
                     signal.emit(args[0].rev,i,total)
-            return run_review(*args,cancel,progress=advance)
+            return run_review(*args,cancel,progress=advance,publish=lambda r:early.emit(serial,r))
         self.worker.submit(work)
 
     def show_progress(self,rev,i,total):
-        if not self.closed and not self.review and self.j.rev==rev and not self.busy:
+        if not self.closed and not self.review and self.j.rev==rev and not self.busy and not self.trial_active:
             self.fin.update_text(f'正在更新 · 核对第 {i} / {total} 家门店，可继续编辑或返回管理'+
                                  (' · 所示金额为上轮参考' if self.last else ''))
 
     def on_review(self,r,error):
-        if self.closed or self.busy:
+        if self.closed:
+            return
+        if self.busy:
+            serial=self.worker.serial
+            QTimer.singleShot(120,self,lambda:self.on_review(r,error) if serial==self.worker.serial else None)
             return
         if error:
             self.impact_state('failed')
-            self.fin.update_text('计算失败 · '+('所示为上轮参考 · ' if self.last else '')+'请重新测算')
+            self.fin.update_text('计算失败 · '+('仅可保存已核规则' if self.validated else '请重新核对'))
             return self.problem(error)
         if r['key']!=(self.j.uid,self.j.rev):
             return
@@ -898,7 +916,7 @@ class Editor(Projection,QDialog):
             QTimer.singleShot(90,self,lambda:self.on_review(r,'') if self.worker.serial==serial else None)
             return
         self.remember()
-        self.review=self.last=r
+        self.review=self.last=self.validated=r
         self.previous=r['cache']
         self.issues=r['issues']
         self.issue_sets=r['groups']
@@ -911,31 +929,41 @@ class Editor(Projection,QDialog):
             self.issue.setCurrentIndex(max(0,self.issue.findData(key)))
             self.issue_key=self.issue.currentData()
         a=r['summary']
-        state=('部分模型计算失败' if r['model_errors'] else '配置待修正' if self.issues else
-               '缺同源模型 · 仅理论测算' if not a['increase_known'] else '部分待核' if a['waiting'] else '结果有效')
-        self.impact_state('failed' if r['model_errors'] or self.issues else 'ready' if state=='结果有效' else 'partial')
-        self.fin.update_text(state+'  |  '+summary(r))
+        state=('配置待修正' if self.issues else '精算部分待核' if r['model_errors'] else
+               '仅理论测算' if not a['increase_known'] else '部分待核' if a['waiting'] else '精算完成')
+        self.impact_state('failed' if self.issues else 'ready' if state=='精算完成' else 'partial')
+        if not self.trial_active:
+            self.fin.update_text(state+'  |  '+summary(r))
         self.change_filter(restore=True,save=False)
 
     def freeze_marked(self,snapshot,keys):
+        if self.subset_trial and self.subset_trial['keys']==keys:
+            return dict(self.subset_trial)
         args=self.build_args(snapshot,keys)
         def work(progress,cancel):
             return run_review(*args,cancel)
-        return run(self,work,(),'核对勾选范围 · 按同店完整模型重算')
+        return run(self,work,(),'核对勾选范围 · 只引用同一范围的测算')
 
     def commit_frozen(self,snapshot,frozen,inventory,loaded,profile,progress,cancel):
-        # Fingerprint again before starting the writer, including in-place edits between previews.
-        if input_signatures(frozen['stores'],inventory,loaded,profile,cancel)!=frozen['inputs']:
-            raise ValueError('库存、销量或测算依据已变化，请重新核对。')
+        verify_stock(frozen,inventory,self.catalog,snapshot.day,cancel)
+        if frozen.get('model_inputs'):
+            from strategy_analysis import input_signatures
+            if input_signatures(frozen['store_versions'],inventory,loaded,profile,cancel)!=frozen['model_inputs']:
+                raise ValueError('精算输入依据已变化，请重新核对。')
+        if snapshot.specs:
+            probe=dict(requests=frozen['proposal']['requests'],notices=[])
+            check_scope(snapshot,probe,inventory,self.catalog,cancel)
+            if probe['notices']:
+                raise ValueError(probe['notices'][0]['reason'])
         return commit(snapshot,frozen,self.owner.repo,self.owner.manager.cache,self.owner.stores,
                       snapshot.operator,progress,cancel)
 
     def confirm(self,marked=False):
-        if self.busy or not self.review or not (self.save_marked if marked else self.save).isEnabled():
+        if self.busy or not (self.review or self.validated) or not (self.save_marked if marked else self.save).isEnabled():
             return
         if self.filter_wait.isActive():
             self.change_filter()
-        full=self.review
+        full=self.review or self.validated
         pending=self.changes()
         keys=tuple(sorted(pending & self.marked if marked else pending))
         if not keys or tuple(sorted(pending))!=full['keys'] or stamp(self.owner.host,self.catalog,self.j.day)!=full['stamp']:
@@ -943,6 +971,7 @@ class Editor(Projection,QDialog):
         if not self.autosave.drain():
             return
         self.busy=True
+        self.measure.setEnabled(False)
         self.save.setEnabled(False)
         self.save_marked.setEnabled(False)
         done=False
@@ -950,24 +979,26 @@ class Editor(Projection,QDialog):
         try:
             snapshot=self.capture()
             frozen=self.freeze_marked(snapshot,keys) if keys!=full['keys'] else dict(full)
-            if (self.review is not full or snapshot.rev!=self.j.rev or frozen['keys']!=keys or
+            if ((self.review or self.validated) is not full or snapshot.rev!=self.j.rev or frozen['keys']!=keys or
                     frozen['stamp']!=stamp(self.owner.host,self.catalog,self.j.day)):
                 raise ValueError('作业或输入依据已变化，请重新核对。')
             if frozen['issues'] or not frozen['proposal']['changes']:
                 raise ValueError(next(iter(frozen['issues'].values()),'所选范围未发生实际变化。'))
             remain=len(pending)-len(keys)+len(snapshot.pending(outside=True))
             frozen['scope_note']=('仅保存勾选' if marked else '全部配置范围')+f' · 核对 {len(keys):,} 行 · 另保留 {remain:,} 行草稿'
+            hidden=len(set(keys)-set(self.filtered)) if not self._view else None
+            frozen['scope_note']+=f' · 含隐藏 {hidden:,} 行' if hidden is not None else ' · 汇总筛选不改变提交范围'
             d=Confirmation(self,snapshot,frozen)
             try:
                 if not d.exec():
                     return
             finally:
                 d.deleteLater()
-            if (self.review is not full or self.j.rev!=snapshot.rev or self.j.operator!=snapshot.operator or
+            if ((self.review or self.validated) is not full or self.j.rev!=snapshot.rev or self.j.operator!=snapshot.operator or
                 stamp(self.owner.host,self.catalog,self.j.day)!=frozen['stamp']):
                 raise ValueError('核对依据已变化，请重新核对。')
             h=self.owner.host
-            saved,kept=run(self,self.commit_frozen,(snapshot,frozen,self.inventory().copy(),
+            saved,kept=run(self,self.commit_frozen,(snapshot,frozen,take(self.inventory(),frozen['pairs']),
                     h.loaded if not h.input_dirty and h.job_day==snapshot.day else None,h.profile),
                     '保存商品经营策略',cancellable=False)
             counts=Counter(p['action'] for p in saved)
@@ -975,7 +1006,7 @@ class Editor(Projection,QDialog):
             self.owner.receipt='已保存 '+str(len(saved))+' 条 · '+'  '.join(f'{k} {v}' for k,v in counts.items())
             if kept:
                 self.owner.receipt+=f' · 另保留 {remain:,} 行，点「未完成作业」继续'
-            self.owner.receipt+=' · 回执 '+frozen['token'][:10]
+            self.owner.receipt+=' · 回执 '+frozen['token'][:10]+' · 已冻结作业保持原样，新作业按生效日期采用'
             self.owner.host.__dict__.pop('_product_holding_scope_cache',None)
             done=True
             self.accept()
@@ -1047,6 +1078,7 @@ class Editor(Projection,QDialog):
 
     def done(self,result):
         self.closed=True
+        self.clear_trial()
         for work in (self.delay,self.worker,self.filter_wait,self.resolver,self.hint_wait):
             work.stop()
         self.autosave.close()

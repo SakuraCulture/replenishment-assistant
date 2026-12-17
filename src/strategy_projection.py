@@ -9,10 +9,11 @@ from strategy_tables import title, product, analysis_table, amount
 
 
 HEADERS=('店品','商品编码','涉及组数','原下限','原上限','新下限','新上限','待核或修正','拟有效区间','库存位置',
-         '有效在途','理论缺口','预计增购金额','原记录','经营原因','生效日','截止日','操作','源行','门店编码','月销','可用')
+         '有效在途','理论缺口','预计增购金额','原记录','经营原因','生效日','截止日','操作','源行','门店编码','月销','可用',
+         '出库步长','原保障量','拟保障量','保障量变化','保障货值变化','保障说明','仍差下限','资料来源','建议量变化')
 
 
-LOCAL=(0,1,20,3,4,5,6,12,9,21,10,11,7,8,2,13,14,15,16,17,18,19)
+LOCAL=(0,1,20,3,4,5,6,12,9,21,10,11,7,8,2,13,14,15,16,17,18,19,*range(22,len(HEADERS)))
 
 
 def reorder(values,columns):
@@ -26,6 +27,17 @@ def applies(row,criterion,metric,lo,hi,*,summary=False):
         return False
     if criterion==3 and not row.get('waiting' if summary else 'pending'):
         return False
+    if criterion>=4:
+        if summary:
+            metric_name=('pack_risk','more','less','quick_count','simulated','stock_unknown','historical',
+                         'sale_unknown','cost_unknown')[criterion-4]
+            if not row.get(metric_name):
+                return False
+        elif not (row and (row.get('pack_risk'),(row.get('cover_delta') or 0)>0,(row.get('cover_delta') or 0)<0,
+                    row.get('position') is not None and not row.get('historical') and not row.get('settled'),
+                    row.get('settled'),row.get('position') is None,row.get('historical'),
+                    row.get('sale') is None,row.get('price') is None)[criterion-4]):
+            return False
     if metric and (lo is not None or hi is not None):
         value=row.get(('','cost','month','position')[metric])
         if value is None or lo is not None and value<lo or hi is not None and value>hi:
@@ -402,6 +414,15 @@ class Projection:
             heading[:2]=('门店','门店编码') if self.drill[0] else ('商品','商品编码')
         self.table.show_rows(heading,self.members,
                              lambda key:reorder(self.values(key),columns),self.ticked,editable,self.patch)
+        # Keep logical column IDs and editable fields stable, including persisted filter definitions.
+        header=self.table.horizontalHeader()
+        if not self.drill and getattr(self,'_columns_for',None)!=tuple(heading):
+            for target,i in enumerate((0,1,2,4,5,6,7,8,22,11,23,26,31,28)):
+                header.moveSection(header.visualIndex(i),target)
+        elif self.drill and getattr(self,'_columns_for',None)!=tuple(heading):
+            for i in range(header.count()):
+                header.moveSection(header.visualIndex(i),i)
+        self._columns_for=tuple(heading)
         self.table.setColumnHidden(0,self.simple)
         if not self.drill:
             self.table.setColumnHidden(3,self.simple)

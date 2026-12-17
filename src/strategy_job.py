@@ -527,6 +527,35 @@ def examine(j, keys, repo, catalog, stores, cancel=None):
     return proposal,products,current
 
 
+def recovered_submission(repo, j, review, actor):
+    """Resolve an ambiguous commit by the original receipt, never by matching similar amounts."""
+    from work_repository import loads
+    with closing(read_connection(repo.path)) as db:
+        db.execute('BEGIN')
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name=?",(ARCHIVE,)).fetchone():
+            return None
+        found=db.execute(f'SELECT job,operator,details FROM {ARCHIVE} WHERE token=?',(review['token'],)).fetchone()
+        if not found:
+            return None
+        audit=unpack(found[2])
+        if (found[:2]!=(j.uid,actor) or audit['revision']!=j.rev or audit['submitted']!=sorted(review['keys']) or
+                audit.get('operation')!=j.kind or audit.get('day')!=j.day):
+            raise Conflict('原作业回执与当前范围不符，请查看保存历史。')
+        saved=[]
+        changes=review['proposal']['changes']
+        if len(audit['saved'])!=len(changes):
+            raise Conflict('原策略保存记录不完整，请核对回执。')
+        for (line,ident,revision,action),change in zip(audit['saved'],changes):
+            rec=db.execute('SELECT payload FROM product_holding_versions WHERE id=? AND revision=?',
+                           (ident,revision)).fetchone()
+            entry=loads(rec[0]) if rec else {}
+            if (change['line']!=line or entry.get('action')!=action or
+                    any(entry.get(k)!=v for k,v in change['values'].items())):
+                raise Conflict('回执或策略版本不一致，请核对保存历史。')
+            saved.append(entry)
+        return saved,bool(audit.get('retained'))
+
+
 def commit(j,review,repo,cache,stores,actor,progress,cancel):
     from product_strategy_ui import save_checked,roster
     if not actor.strip() or actor!=j.operator:
@@ -557,6 +586,12 @@ def commit(j,review,repo,cache,stores,actor,progress,cancel):
             raise Conflict('原策略依据已变化，请重新核对。')
     proposal=review['proposal']
     snapshot=roster(repo.path)
+    if 'roster' in review:
+        from strategy_analysis import roster_proof
+        proof=roster_proof(snapshot,review['roster'])
+        changed=[s for s,signature in proof.items() if signature!=review['roster'][s]]
+        if changed:
+            raise Conflict('门店清单或供货关系已变化，请重新核对 · '+'、'.join(changed[:5]))
     def finalize(db, saved, stamp):
         if j.day!=today():
             raise Conflict('核对日已变更，请按最新业务日期重新核对。')
@@ -565,11 +600,21 @@ def commit(j,review,repo,cache,stores,actor,progress,cancel):
             token TEXT PRIMARY KEY,job TEXT,stamp TEXT,operator TEXT,details BLOB)''')
         trail=dict(job=j.uid,revision=j.rev,operation=j.kind,corrections=j.trail,
                    day=j.day,model=review['model'],catalog_sha256=sha256(pack(review['signatures'])).hexdigest(),
-                   impact=review['summary'],basis_sha256=sha256(pack(basis)).hexdigest(),
+                   impact=review['summary'],retained=pending,stage=review.get('phase'),
+                   scope_note=review.get('scope_note'),coverage=review.get('coverage',{}),
+                   measured=sorted(review.get('complete',())), model_errors=review.get('model_errors',{}),
+                   input_evidence=review.get('inputs',{}),trials=review.get('audit',{}),
+                   basis_sha256=sha256(pack(basis)).hexdigest(),
                    saved_lines=[c['line'] for c in proposal['changes']],
                    file=j.source['file'] if j.source else None,submitted=sorted(keys),
                    saved=[(c['line'],p['id'],p['revision'],p['action']) for c,p in zip(proposal['changes'],saved)])
         db.execute(f'INSERT INTO {ARCHIVE} VALUES(?,?,?,?,?)',
                    (review['token'],j.uid,stamp,actor,pack(trail)))
-    return save_checked(repo,cache,proposal,snapshot,review['products'],review['signatures'],
-                        actor,j.source,progress,cancel,finalize=finalize,preflight=verify_basis),pending
+    try:
+        return save_checked(repo,cache,proposal,snapshot,review['products'],review['signatures'],
+                            actor,j.source,progress,cancel,finalize=finalize,preflight=verify_basis),pending
+    except Exception:
+        recovered=recovered_submission(repo,j,review,actor)
+        if recovered is not None:
+            return recovered
+        raise

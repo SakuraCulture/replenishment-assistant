@@ -15,7 +15,7 @@ def strategy_fields(name,local_axis=0):
         store=name=='1'
         return (Field('name','门店名称' if store else '商品名称',column=0),
                 Field('code','门店编码' if store else '商品编码','code',column=1),
-                *(Field(k,label,'money' if k in ('cost','saving','net','gap_cost','target','ceiling')
+                *(Field(k,label,'money' if k in ('cost','saving','net','gap_cost','target','ceiling','cover_before','cover_after','cover_add','cover_cut','cover_value')
                         else 'number',column=i) for i,(label,k) in enumerate(zip(SUMMARY,METRICS),2)))
     if name=='3':
         original=('shop_name','product','sku','old','new',*FACTS,'context','pending')
@@ -24,8 +24,8 @@ def strategy_fields(name,local_axis=0):
         fields=[Field('store','门店编码','code')]
         for i,k in enumerate(order):
             dtype=('code' if k in ('sku','revision') else 'date' if k=='date' else
-                   'enum' if k=='wh' else 'text' if k in ('shop_name','product','old','new','why_price','context','pending')
-                   else 'money' if k in ('price','cost','saving','target','ceiling','gap_cost') else 'number')
+                   'enum' if k=='wh' else 'text' if k in ('shop_name','product','old','new','why_price','context','pending','inbound','risk','source','step_basis')
+                   else 'money' if k in ('price','cost','saving','target','ceiling','gap_cost','sale','cover_value') else 'number')
             fields.append(Field(k,labels[k],dtype,column=i))
         return tuple(fields)
     local=name.startswith('local')
@@ -38,7 +38,11 @@ def strategy_fields(name,local_axis=0):
           ('cost','预计增购金额','money',12),('reason','经营原因','text',14),
           ('start','生效日','date',15), ('end','截止日','date',16),('operation','操作','enum',17),
           ('source','源行','number',18),('month','月销','number',20),('available','可用库存','number',21),
-          ('wh','供货仓','enum',None),('changed','待改','flag',None)]
+          ('wh','供货仓','enum',None),('changed','待改','flag',None),
+          ('step','出库步长','number',22),('old_cover','原保障量','number',23),('cover','拟保障量','number',24),
+          ('cover_delta','保障量变化','number',25),('cover_value','保障货值变化','money',26),
+          ('risk','保障说明','text',27),('missed','仍差下限','number',28),('fact_source','资料来源','enum',29),
+          ('proposal_change','建议量变化','number',30)]
     if local and local_axis: spec.append(('local_store','局部门店编码','code',1))
     return tuple(Field(k,label,kind,column=by_col.get(pos)) for k,label,kind,pos in spec)
 
@@ -85,6 +89,8 @@ def edit_facts(editor,n,details):
     sku_name=product(editor.catalog,k)
     result=dict(detail,store=s,sku=k,shop_name=store_name,product=sku_name,local_store=s,
                 title=store_name+' / '+sku_name,source=n,minimum=row.get('minimum'),maximum=row.get('maximum'),
+                fact_source=detail.get('source'),
+                proposal_change=detail['proposed']-detail['original'] if 'proposed' in detail else None,
                 issue=editor.issues.get(n),operation=row.get('operation',j.kind),start=row.get('start',j.start),
                 end=row.get('end',j.end),reason=row.get('reason',j.reason),changed=j.dirty(n))
     if editor.joined.active.plan.used.intersection(('old_low','old_high')):

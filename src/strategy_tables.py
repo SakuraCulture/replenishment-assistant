@@ -371,14 +371,19 @@ class PageBar(QWidget):
 
 SUMMARY=('预计增购金额','预计减少金额','预计净变动','涉及数','实际变更','未达下限','待核数',
          '理论缺口','缺口成本估值','已达下限','预计增加量','预计减少量','已核价缺口数','已核增购数',
-         '下限目标货值','下限已估组数','上限目标货值','上限已估组数','联动未改组数')
+         '下限目标货值','下限已估组数','上限目标货值','上限已估组数','联动未改组数',
+         '原保障货值','拟保障货值','保障增值','保障减少','净保障变动','保障量变化','仍有缺口','步长或准入受限','售价待核','库存待核','精算已核')
 METRICS=('cost','saving','net','count','changed','unmet','waiting','gap','gap_cost','met','increase','decrease','gap_cost_known','cost_known',
-         'target','target_known','ceiling','ceiling_known','indirect')
+         'target','target_known','ceiling','ceiling_known','indirect','cover_before','cover_after','cover_add','cover_cut',
+         'cover_value','cover_delta','missed','pack_risk','sale_unknown','stock_unknown','simulated')
 DETAIL=('门店','商品','商品编码','原有效区间','新有效区间','可用','有效在途','库存位置','月销','理论缺口','超上限',
         '供货仓','采购价','缺口成本估值','下限售价估值','上限售价估值','原建议','新建议','增加量','减少量','增购金额',
-        '减少金额','预计深度/天','箱规','出库步长','资料日期','仓资料版本','采购价依据','测算依据','待核原因')
+        '减少金额','预计深度/天','箱规','出库步长','资料日期','仓资料版本','采购价依据','原始旧缺口','原保障量','下限所需量','上限可容纳','拟保障量',
+        '保障量变化','保障后位置','仍差下限','基本售价','保障货值变化','在途抵扣','保障说明','资料来源','步长依据','测算依据','待核原因')
 FACTS=('available','transit','position','month','gap','over','wh','price','gap_cost','target','ceiling','original',
-       'proposed','increase','decrease','cost','saving','depth','box','step','date','revision','why_price')
+       'proposed','increase','decrease','cost','saving','depth','box','step','date','revision','why_price',
+       'old_gap','old_cover','required','capacity','cover','cover_delta','projected','missed','sale','cover_value',
+       'inbound','risk','source','step_basis')
 
 
 def analysis_table(table,review,mode,stores,catalog,*,visible=None,editor=None):
@@ -409,13 +414,26 @@ def analysis_table(table,review,mode,stores,catalog,*,visible=None,editor=None):
 
 def summary(review):
     a=review['summary']
-    linked=f"含 {a['indirect']} 组联动，未改其策略   " if a.get('indirect') else ''
+    n=len(review.get('pairs',review['stores']))
+    done=len(review.get('complete',()))
+    if review.get('phase')=='rules':
+        return f'仅核对规则 · {n} 店尚未精算 · 库存和金额待核'
     if not a['increase_known']:
-        return (f"理论缺口 {fmt(a['gap'])}   缺口成本估值 {amount(a['gap_cost'])}   已核价缺口 {a['gap_cost_known']}/{a['count']}  "
-                f"待核 {a['waiting']}  ·  暂无可比的采购金额")
-    top=max((t['cost'] for t in review['stores'].values() if t['cost'] is not None),default=None)
-    return (linked+f"预计增购 {amount(a['cost'])}   减少 {amount(a['saving'])}   净变动 {amount(a['net'])}   "
-            f"缺口成本估值 {amount(a['gap_cost'])}   单店最高 {amount(top)}   已核增购 {a['cost_known']}/{a['count']}   待核 {a['waiting']}")
+        return (f"保障货值 {amount(a['cover_before'])} → {amount(a['cover_after'])} · 增 {amount(a['cover_add'])} "
+                f"减 {amount(a['cover_cut'])} · 净额 {amount(a['cover_value'])} · 受限 {a['pack_risk']:,} 组"
+                f" · 库存待核 {a['stock_unknown']:,} · 售价待核 {a['sale_unknown']:,} · 未精算 {n} 店")
+    linked=f"含 {a['indirect']} 组联动 · " if a.get('indirect') else ''
+    return (linked+f"建议采购增 {amount(a['cost'])} · 减 {amount(a['saving'])} · 净额 {amount(a['net'])} · "
+            f"已精算 {done}/{n} 店 · 已核价 {a['cost_known']}/{a['count']} 组 · 未完整 {n-done} 店")
+
+
+def disclosure(review):
+    a=review['summary']
+    if review.get('phase')=='rules':
+        return '尚未完成库存测算，仅保存经营目标。后续测算不补写这次回执。'
+    return (f"今日保障按基本售价，已估 {a['cover_value_known']} 组 · 原始缺口按采购价 {amount(a['gap_cost'])} · "
+            f"受限 {a['pack_risk']} 组 · 缺库存 {a['stock_unknown']} 组 · 缺售价 {a['sale_unknown']} 组 · "
+            f"缺采购价 {a['cost_unknown']} 组。未知不计 0，未校验实际仓可供。")
 
 
 class Confirmation(QDialog):
@@ -441,7 +459,12 @@ class Confirmation(QDialog):
         v.addWidget(Brief(review.get('scope_note','全部待改')+
             f"  ·  实写 {len(changes):,} 条版本  ·  本次不变 {len(review['keys'])-len(changes):,} 条  ·  回执 {review['token'][:10]}"))
         v.addWidget(Brief(summary(review)))
-        v.addWidget(Brief('汇总只计已核值，未知项不计作 0。理论缺口按采购成本估值，目标货值按基本售价估值。'))
+        v.addWidget(Brief(disclosure(review)))
+        future_count=sum(1 for c in changes if c['values']['start']>job.day)
+        if future_count:
+            v.addWidget(Brief(f'{future_count} 条尚未到生效日。今日数值无法代表未来采购影响。'))
+        if review.get('model_errors'):
+            v.addWidget(Brief(f"本次 {len(review['model_errors'])} 家精算待核，仅列已知值。可返回补算或只保存规则。"))
         tabs=QTabWidget()
         self.tabs=tabs
         v.addWidget(tabs,1)
@@ -521,9 +544,9 @@ class Confirmation(QDialog):
             if 1<=i<=3:
                 analysis_table(tabs.widget(i),review,i-1,parent.owner.stores,parent.catalog)
             if i==5:
-                rows={k:d for k,d in review['details'].items() if d['pending']}
+                rows={k:d for k,d in review['details'].items() if d['pending'] or d.get('pack_risk')}
                 tabs.widget(i).show_rows(('门店','商品','待核原因','测算说明'),rows,
-                    lambda k:(title(parent.owner.stores,k[0]),product(parent.catalog,k[1]),rows[k]['pending'],
+                    lambda k:(title(parent.owner.stores,k[0]),product(parent.catalog,k[1]),rows[k]['pending'] or rows[k].get('risk'),
                               review['model_errors'].get(k[0],'待核项不计入已知金额')))
             locate(self.find.text())
         tabs.currentChanged.connect(tab)

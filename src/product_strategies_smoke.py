@@ -138,7 +138,7 @@ def start_smoke(app, win, args):
                 start(win,repo,day,root,modal,check,wait,shot,report,mode)
                 report['passed']=True
                 return
-            if mode in ('boundary','reopen','crash','recovery','guardrails','switch','legacy'):
+            if mode in ('boundary','reopen','crash','recovery','guardrails','switch','legacy','lazy'):
                 from strategy_cycle_smoke import boundaries
                 boundaries(win,repo,day,root,modal,check,wait,shot,report,mode)
                 report['passed']=True
