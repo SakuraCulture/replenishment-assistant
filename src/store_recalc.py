@@ -73,10 +73,10 @@ def compare(before, after):
     for w,s in sorted(set(old) | set(new)):
         name, q, a = old.get((w,s), ('',0,0))
         current, n, b = new.get((w,s), ('',0,0))
-        if q == n and a == b:
+        if q == n and a == b and None not in (q, a):
             continue
         kind = ('待核' if None in (q,n) else '新增' if not q and n else '取消' if q and not n
-                else '增加' if n > q else '减少' if n < q else '金额变化')
+                else '增加' if n > q else '减少' if n < q else '待核' if None in (a,b) else '金额变化')
         rows.append([kind,w,s,current or name,q,n,a,b])
     return dict(before={k:v for k,v in before.items() if k!='lines'},
                 after={k:v for k,v in after.items() if k!='lines'},
@@ -133,6 +133,25 @@ def _summary(title, data):
     return f'{title} · 计算 {when} · 资料 {days} · 建议 {q} 件 · {a}'
 
 
+def delta_summary(info):
+    """Independent units: a count of price-only lines is never a change in yuan."""
+    a, b = info['before'], info['after']
+    qty, amount = '数量待核', '金额待核'
+    if not (a['unknown_qty'] or b['unknown_qty']):
+        delta = _number(b['quantity']) - _number(a['quantity'])
+        qty = f'{_value(delta):+,} 件' if delta else '0 件'
+    if not (a['unknown_amount'] or b['unknown_amount']):
+        delta = _number(b['amount']).quantize(Decimal('0.01')) - _number(a['amount']).quantize(Decimal('0.01'))
+        amount = f'{delta:+,.2f} 元' if delta else '0.00 元'
+    return f'自动建议净变化  {qty} · {amount}'
+
+
+def change_summary(info):
+    counts = info['counts']
+    return ' · '.join(f"{'仅金额变化' if k=='金额变化' else k} {counts.get(k, 0)} 款"
+                      for k in ('新增', '增加', '减少', '取消', '金额变化', '待核'))
+
+
 def show(host, code):
     import logging
     from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QTabWidget
@@ -159,8 +178,8 @@ def show(host, code):
     if info:
         layout.addWidget(label(_summary('原建议', info['before'])))
         layout.addWidget(label(_summary('新建议', info['after'])))
-        total = ' · '.join(f"{k} {info['counts'].get(k, 0)}" for k in ('新增','增加','减少','取消','金额变化','待核'))
-        layout.addWidget(label(total+' · 按供货仓和商品编码比较自动建议，原人工调整另列。','muted'))
+        layout.addWidget(label(delta_summary(info), 'storeNetChange'))
+        layout.addWidget(label(change_summary(info)+' · 按供货仓和商品编码核对，原人工调整另列。', 'muted'))
     elif code in session.before:
         layout.addWidget(label(_summary('更新前', session.before[code])))
     elif code in host.results:
@@ -168,12 +187,15 @@ def show(host, code):
     if info:
         tabs = QTabWidget()
         rows = [['待核' if v is None else v for v in line] for line in info['changes']]
+        for row in rows:
+            if row[0] == '金额变化':
+                row[0] = '仅金额变化'
         table, _ = grid(dialog, ['变化','供货仓','商品编码','商品','原建议','新建议','原金额','新金额'], rows,
-                        preferred_widths=(78,85,150,225,88,88,102,102))
+                        preferred_widths=(105,85,150,198,88,88,102,102))
         tabs.addTab(table, f'商品变化 {len(rows)}')
         manual = info['before']['manual']
         table, _ = grid(dialog, ['商品编码','供货仓','原调整数量','调整原因','调整时间'], manual)
-        tabs.addTab(table, f'原人工调整 {len(manual)} · 请重新核对')
+        tabs.addTab(table, f'原人工调整 {len(manual)} · 请重新核对' if manual else '无原人工调整')
         layout.addWidget(tabs, 1)
     else:
         layout.addWidget(label('计算完成后可在此查看新旧数量与金额、商品变化及原人工调整。'))

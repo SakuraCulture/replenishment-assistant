@@ -37,7 +37,7 @@ class Receipt:
             return None
         record = json.loads(self.path.read_text(encoding='utf-8'))
         if (record['basis'] != self.key or record['schema'] != 1
-                or record['phase'] in ('已取消', '已过期')):
+                or record['phase'] in ('已取消', '已过期', '已核对，沿用原快照')):
             return None
         self.record = record
         return record

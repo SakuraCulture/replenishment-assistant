@@ -97,7 +97,7 @@ class StoreActions:
         updates = self.updates
         paths = choose_workbooks(self.host, '选择所选门店的补货建议原件', 'Excel (*.xlsx)')
         if paths:
-            updates.start(paths, codes, replace=True, calculate=calculate)
+            updates.start(paths, codes, replace=True, calculate=calculate, recalculate_reused=calculate)
 
     def acquire_selected(self):
         codes = self.selected_stores()

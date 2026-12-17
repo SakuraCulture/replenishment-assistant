@@ -196,7 +196,7 @@ class Updates:
                           command_id=group['command_id'], pinned=group['pinned'], calculate=calculate)
 
     def start(self, paths, codes=(), *, replace=False, proof=None, command_id='', calculate=False,
-              on_adopted=None, pinned=None, previous=None):
+              on_adopted=None, pinned=None, previous=None, recalculate_reused=False):
         h = self.h
         if h.production is not self.flow or h.closing or h.readonly:
             return False
@@ -276,11 +276,13 @@ class Updates:
             self.busy = False
             if result['codes'] or result['reused']:
                 if calculate:
+                    # Reusing a verified workbook avoids replacing the snapshot. Only the
+                    # explicit "更新并重算" action also recalculates already completed stores.
                     targets = list(result['codes'])
-                    targets.extend(c for c in codes if c not in targets and c in h.states
-                                   and h.states[c]['state'] != '已完成' and
-                                   any(c in store_inputs.owners(f) and f['path'] in result['reused']
-                                       for f in result['files']))
+                    reusable = {c for f in result['files'] if f['path'] in result['reused']
+                                for c in store_inputs.owners(f)}
+                    targets.extend(c for c in codes if c in reusable and c not in targets and c in h.states
+                                   and (recalculate_reused or h.states[c]['state'] != '已完成'))
                     if targets:
                         self.flow.calc_after_load = tuple(targets)
                 if on_adopted and not result['errors'] and not result['missing']:
@@ -366,7 +368,8 @@ class Updates:
             self.flow.replacement_pending = True
             h.daily_desk.review.invalidate()
         else:
-            receipt.write('原件待核' if result['errors'] else '已取消')
+            receipt.write('原件待核' if result['errors'] or result['missing'] else
+                          '已核对，沿用原快照' if result['reused'] else '已取消')
         self.pending = pending
         if not codes and handled - set(paths) and h.loaded:
             with QSignalBlocker(h.sales):
@@ -385,7 +388,7 @@ class Updates:
         self.choices.update(result['choices'])
         note = (f'资料已采用 · {len(codes)} 家' if codes else '本次未替换资料')
         if result['reused']:
-            note += f" · {len(result['reused'])} 份已采用，未重复办理"
+            note += f" · {len(result['reused'])} 份已核对，沿用原快照"
         if result['errors']:
             note += ' · 检查未通过 · '+self._error_text(next(iter(result['errors'])), request)
         if result['missing']:

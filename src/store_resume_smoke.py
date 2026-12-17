@@ -141,6 +141,13 @@ class Driver:
                 self.shot('选定一份同店原件',dialog)
                 return self.click(next(b for b in dialog.findChildren(QAbstractButton) if b.text()=='采用选中原件'))
             if dialog.objectName()=='storeRecalculation':
+                from PySide6.QtWidgets import QLabel
+                delta=dialog.findChild(QLabel,'storeNetChange')
+                if TT in self.u.comparisons:
+                    self.require(delta is not None,'重算后显示净变化')
+                    text=' '.join(v.text() for v in dialog.findChildren(QLabel))
+                    self.require(delta.isVisible() and '+13 件 · +37.00 元' in delta.text() and
+                                 '仅金额变化 0 款' in text, '差异弹窗将净变化与仅金额变化款数分开', net=delta.text())
                 target=self.next_modal or '返回'
                 self.next_modal=None
                 return self.click(visible[labels.index(target)])

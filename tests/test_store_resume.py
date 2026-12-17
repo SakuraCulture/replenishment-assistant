@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from scheduled_snapshots import Rows
 from store_inputs import check, merge
-from store_recalc import compare, capture
+from store_recalc import compare, capture, delta_summary, change_summary
 from store_update_log import Receipt
 from store_update_session import scope_message
 
@@ -131,6 +131,8 @@ class StoreSnapshots(unittest.TestCase):
             host.job_day = '2026-12-17'
             second.write('已取消')
             self.assertIsNone(Receipt(host).read())
+            second.write('已核对，沿用原快照')
+            self.assertIsNone(Receipt(host).read())
 
     def test_number_and_amount_compare_by_warehouse_and_sku(self):
         a = {'lines':[['甲','001','水',3,6],['乙','001','水',None,None],['乙','002','茶',3,10]]}
@@ -149,6 +151,26 @@ class StoreSnapshots(unittest.TestCase):
         self.assertEqual((data['quantity'],data['amount'],data['unknown_amount']), (10,24,1))
         self.assertEqual(data['manual'][0][2:4], [10,'陈列'])
         self.assertIsNone(data['lines'][1][4])
+
+    def test_net_change_separates_units_from_sku_count(self):
+        original = dict(quantity=192, amount=595.75, unknown_qty=0, unknown_amount=0)
+        current = dict(original, quantity=205, amount=632.75)
+        item = dict(before=original, after=current, counts={'增加': 1})
+        self.assertEqual(delta_summary(item), '自动建议净变化  +13 件 · +37.00 元')
+        self.assertIn('仅金额变化 0 款', change_summary(item))
+        self.assertIn('增加 1 款', change_summary(item))
+        self.assertIn('-13 件 · -37.00 元', delta_summary(dict(item, before=current, after=original)))
+        self.assertIn('0 件 · 0.00 元', delta_summary(dict(item, after=original)))
+
+    def test_net_difference_does_not_price_unknown_at_zero(self):
+        a = dict(quantity=5, amount=27, unknown_qty=0, unknown_amount=0, lines=[['鲁','水','饮料',5,27]])
+        b = dict(a, amount=0, unknown_amount=1, lines=[['鲁','水','饮料',5,None]])
+        diff = compare(a,b)
+        self.assertEqual(diff['counts'], {'待核':1})
+        self.assertIn('0 件 · 金额待核', delta_summary(diff))
+        self.assertIn('数量待核 · 金额待核', delta_summary(compare(b,dict(a,unknown_qty=1))))
+        self.assertIn('0 件 · -27.00 元', delta_summary(compare(a,dict(a,amount=0))))
+        self.assertEqual(compare(b,b)['counts'], {'待核':1})
 
     def test_explicit_scope_deduplicates_only_identical_store_codes(self):
         message = scope_message(['甲','乙'], ['乙','乙','丙'])

@@ -130,6 +130,16 @@ def exercise(d):
         d.require(not d.report['reads'] and not d.u.comparisons[TT]['changes'],
                   '同一冻结资料直接重算，无重读、无商品差异')
         d.shot('03-同一原资料定向重算')
+    elif case=='sameclick':
+        d.files(NEW)
+        ready(d,before)
+        prev=d.observe('first')
+        d.click(h.nav[0])
+        d.pump(320)
+        d.select(TT)
+        update_and_calculate(d,same=True)
+        d.require(d.observe('second')[TT]['automatic']==prev[TT]['automatic']
+                  and not d.u.comparisons[TT]['changes'],'同一原件重算未叠加，自动量与金额不变')
     elif case=='oneclick':
         update_and_calculate(d)
     elif case in ('missing','forty','signed','paid','bound','multi','partial','issue','scheduled','two'):
@@ -234,7 +244,7 @@ def sign_store(d):
         wb.close()
     save(d.out/'signed-local.json',dict(before=prior,after=current,documents=documents(h.work_repository.path)))
 
-def update_and_calculate(d):
+def update_and_calculate(d,same=False):
     from PySide6.QtCore import QTimer,Qt
     from PySide6.QtTest import QTest
     from unittest.mock import patch
@@ -251,6 +261,12 @@ def update_and_calculate(d):
     with patch('work_feedback_ui.choose_workbooks',return_value=[str(d.source/NEW)]):
         d.click(d.v.row_menu)
         d.settled()
-    check_run(d,[TT])
-    d.require(len(d.report['reads'])==1 and not d.u.pending,'菜单更新后自动只算目标店')
+    if same:
+        d.shot('05-同一文件明确重算')
+        d.require([b['codes'] for b in d.report['batches']]==[[TT],[TT]] and
+                  len(d.report['reads'])==2 and not d.u.pending and d.h.states[TT]['state']=='已完成',
+                  '再次明确更新并重算，同一已采用文件只追加一次目标店计算',batches=d.report['batches'])
+    else:
+        check_run(d,[TT])
+        d.require(len(d.report['reads'])==1 and not d.u.pending,'菜单更新后自动只算目标店')
     d.shot('04-更新并重算完成')
