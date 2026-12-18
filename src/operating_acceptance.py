@@ -63,3 +63,36 @@ def update(driver,before,old):
     afterdocs=documents(h.work_repository.path)
     save(d.out/'documents-after.json',afterdocs)
     d.require(old==afterdocs,'原单、付款、采购及履约版本保持原值')
+
+
+def scheduled_inputs(walk,catalogs):
+    from aoxiang_jobs import Jobs
+    from aoxiang_acquisition import manifest
+    cfg=walk.spec['odc']
+    folder=walk.path.parent/'aoxiang'
+    job=Jobs(folder/'jobs.sqlite3').get(cfg.get('command','qa-frozen-ax'))
+    value=manifest(job,folder/'component-state',use='scheduled')
+    refs=[f['operating']['ref'] for f in value['files']]
+    expected=[r for k,r in cfg['versions'].items() if k.startswith('sales/')]
+    walk.mark('定时本轮采用原采集号和逐店版本',refs==expected and len(refs)>0,
+              ids=[v['dataset'] for v in refs])
+    return {k:(dict(v,operating=dict(v['operating'],use='scheduled'))
+               if v.get('operating') else v) for k,v in catalogs.items()},value
+
+
+def scheduled_result(walk,run):
+    from operating_data.schedules import check
+    check(walk.win.scheduled.repo,run)
+    plan=walk.spec['odc']
+    actual=run.get('operating',{})
+    if plan['mode']=='active':
+        expected={'sales'}
+        for key,ref in plan['versions'].items():
+            code=ref['access']['scope']
+            if key.startswith('sales/'):
+                expected.update(['input:'+code,'result:'+code])
+            elif key.startswith('catalogs/'):
+                expected.add('catalog:'+code)
+        walk.mark('定时逐店验收、输入、结果的采用回执完整',set(actual)==expected,receipts=actual)
+    else:
+        walk.mark('对照侧无定时采用回执',not actual)

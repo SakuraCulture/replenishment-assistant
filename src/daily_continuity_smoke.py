@@ -278,7 +278,11 @@ class Walk:
         self.wait(lambda:not mm.reader,'定时准备')
         import warehouse_catalog as wc
         catalogs = wc.Repository(self.path.parent).catalogs()
-        manifest = {'files':[{'file':str(p),'warehouse_code':p.stem,'sha256':file_hash(p)} for p in files]}
+        if self.spec.get('odc'):
+            from operating_acceptance import scheduled_inputs
+            catalogs,manifest=scheduled_inputs(self,catalogs)
+        else:
+            manifest = {'files':[{'file':str(p),'warehouse_code':p.stem,'sha256':file_hash(p)} for p in files]}
         calls = self.result['schedule_reads'] = {'calls':[]}
         mm.platform = lambda cancel:SyntheticPlatforms(mm.repo,catalogs,manifest,cancel,calls)
         if previous:
@@ -297,6 +301,9 @@ class Walk:
             return r if r['state'] not in ('REGISTERED','QUEUED','RUNNING') else None
         run = self.wait(finished,'定时计算完成',500)
         self.mark('定时任务计算完成',run['state']=='COMPLETE',state=run['state'],message=run.get('message'))
+        if self.spec.get('odc'):
+            from operating_acceptance import scheduled_result
+            scheduled_result(self,run)
         if previous:
             return run
         mm.timer.start()

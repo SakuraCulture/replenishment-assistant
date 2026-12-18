@@ -29,7 +29,7 @@ STATE={'READY':'已核验','REVIEW':'待核','WAITING':'待续写','WRITING':'�
        'DAMAGED':'待恢复','PARTIAL':'部分快照','CONFLICT':'冲突待核','MISSING':'缺原件',
        'RESERVED':'保留引用','APPLIED':'已采用'}
 # Expose only the accepted rollout steps. Never opt a store or warehouse in by default.
-AVAILABLE={'capture','backfill','history','shadow','stockout','strategy','daily'}
+AVAILABLE={'capture','backfill','history','shadow','stockout','strategy','daily','update'}
 
 
 def guarded(fn):

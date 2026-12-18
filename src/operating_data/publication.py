@@ -217,4 +217,8 @@ def verify_receipt(path,key,*,deep=False):
         op=bindings.receipt(db,intent)
     if not op:
         raise ReviewRequired('业务采用回执缺失，不能补做原操作')
+    with center.reader() as db:
+        row=db.execute('SELECT state,main_op FROM binding WHERE id=?',(key,)).fetchone()
+    if not row or row[0]=='REVIEW' or row[0]=='APPLIED' and row[1]!=op:
+        raise ReviewRequired('业务提交标识与原采用清单不符，不能补做原操作')
     return intent

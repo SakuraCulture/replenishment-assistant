@@ -184,7 +184,8 @@ class Platforms:
             time.sleep(.5)
         self.active_ax=None
         if sent_stop or self.stopped():raise Cancelled('取数已安全暂停；继续原任务')
-        value=manifest(job,self.ax_manager.store.folder/'component-state',allow_empty=True)
+        value=manifest(job,self.ax_manager.store.folder/'component-state',allow_empty=True,
+                       use='scheduled',progress=runner.progress,cancel=self.cancel)
         self.release_ax(runner.progress)
         return value
 

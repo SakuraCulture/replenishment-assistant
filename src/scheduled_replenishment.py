@@ -365,6 +365,8 @@ class Repository:
         # Encode outside the write transaction; immutable blocks deduplicate shared data.
         with self.db() as db:known=chunks.known(db)
         p=chunks.prepare(value,known)
+        from operating_data.schedules import plan,attach
+        mark=plan(self,rid,name,value,p.digest)
         with shared.payload(p.size), (fence() if fence else nullcontext()), self.db(True,immediate=bool(fence)) as db:
             r=self._get(db,rid)
             if r['epoch']!=epoch or r['state'] not in ('RUNNING','PAUSING'):raise wr.Conflict('本次执行已退出，未采用迟到结果')
@@ -393,6 +395,7 @@ class Repository:
                 deletion_barrier.validate(db,deletion_barrier.basis({'day':r['day'],'results':{store:value},
                     'deletion_generations':basis.get('deletion_generations',{}),
                     'warehouse_deletion_generations':basis.get('warehouse_deletion_generations',{})}))
+            pinned=attach(mark,db,r,name,p.digest)
             blob=chunks.put(db,p)
             db.execute('INSERT INTO scheduled_values VALUES(?,?,?,?) ON CONFLICT(run_id,name) DO UPDATE SET digest=excluded.digest,payload=excluded.payload',(rid,name,p.digest,blob))
             if initial_stores is not None:
@@ -408,6 +411,10 @@ class Repository:
                 item.update(state='READY',message='已计算并保存，尚未签发',amount=value['summary']['amount'])
                 if review is not None:item['review']=review
                 self._save(db,r, item['name']+'计算结果已保存')
+            if pinned and not store and input_head is None:
+                self._save(db,r,'已固定本轮经营版本 · '+name)
+        if mark:
+            mark.acknowledge()
 
     def digests(self,rid):
         with self.db() as db:

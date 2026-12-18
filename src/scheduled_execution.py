@@ -151,6 +151,10 @@ class PendingInputs:
         from warehouse_catalog import product_table
         self.runner, self.catalogs = runner, catalogs
         self.files, self.scopes, self.hashes = {}, {}, {}
+        self.choices={}
+        if any(f.get('operating') for f in manifest['files']):
+            from operating_data.readers import paths_for
+            self.choices=paths_for(manifest,use='scheduled').choices
         for item in manifest['files']:
             code, path, digest = item['warehouse_code'], item['file'], item['sha256']
             if code not in allowed or self.hashes.setdefault(path, digest)!=digest:
@@ -163,7 +167,7 @@ class PendingInputs:
 
     def __call__(self, code):
         from file_intake import check_file
-        from source_archive import capture
+        from operating_data.readers import checked as check_version,retain
         from performance_log import begin
         r=self.runner
         name='input:'+code
@@ -174,14 +178,24 @@ class PendingInputs:
             checked=[]
             for index,(path,digest) in enumerate(paths.items()):
                 checkpoint(r.cancel)
-                value=check_file(index,path,store=code,allowed=self.scopes[path],expected=digest,cancel=r.cancel)
+                options=dict(store=code,allowed=self.scopes[path],expected=digest,cancel=r.cancel)
+                choice=self.choices.get(path)
+                if choice:
+                    value=check_version(index,path,sources=self.choices,root=r.repo.path.parent,**options)
+                    if value.get('_shadow_error'):
+                        from operating_data.bridge import warn
+                        warn(ValueError(value['_shadow_error']),r.progress)
+                    if choice['mode']=='active' and value['report'].get('operating')!=choice:
+                        raise ValueError(code+' · 定时门店原经营版本核对失败，请恢复原资料')
+                else:
+                    value=check_file(index,path,**options)
                 if value['report']['error']:
                     raise ValueError(f'{code} · {Path(path).name}：{value["report"]["error"]}')
                 checked.append(value)
                 if (path,digest) not in self.archived:
-                    capture(r.repo.path,path,digest,r.progress,r.cancel)
+                    retain(r.repo.path,path,digest,value['report'],r.progress,r.cancel)
                     self.archived.add((path,digest))
-            intake=batch_service.intake(paths,self.catalogs,checked=checked)
+            intake=batch_service.intake(paths,self.catalogs,progress=r.progress,cancel=r.cancel,checked=checked)
             # Source identity has been checked around the read and archived by hash.
             intake['frozen']=True
             if not intake['selected'] and intake['conflicts']:
@@ -235,7 +249,11 @@ class Runner:
         catalogs,digests=Repository(self.folder).snapshots(warehouses)
         for wh,catalog in catalogs.items():
             checkpoint(self.cancel)
-            if Path(catalog['source_path']).is_file():
+            if catalog.get('operating'):
+                from operating_data.warehouses import retain
+                catalog=catalogs[wh]=dict(catalog,operating=dict(catalog['operating'],use='scheduled'))
+                retain(self.repo.path,catalog,self.progress,self.cancel)
+            elif Path(catalog['source_path']).is_file():
                 capture(self.repo.path,catalog['source_path'],catalog['source_sha256'],self.progress,self.cancel)
             self.repo.save_value(self.rid,'catalog:'+wh,catalog,self.epoch,
                                  adoption={'source':'default','default_digest':digests[wh]})
@@ -259,6 +277,8 @@ class Runner:
                 self.repo.save_value(rid,'basis',frozen,self.epoch,initial_stores=initial_stores)
             wanted=run.get('retry_codes')
             current=self.repo.get(rid)
+            from operating_data.schedules import check,extend
+            check(self.repo,current)
             stores=current['stores']
             pending_ack=getattr(self.backend,'needs_catalog_ack',lambda _:False)(current)
             if run.get('recovering_process') and stores and all(s['state']=='READY' for s in stores) and not pending_ack:
@@ -282,7 +302,7 @@ class Runner:
                 self.update('已登记实际业务日续作','原任务未发起导出，已沿原计划登记 '+following['id'],state='ENDED')
                 return
             if not manifest or not set(selected)<={f['warehouse_code'] for f in manifest['files']}:
-                manifest=self.backend.sales(self, frozen)
+                manifest=extend(manifest,self.backend.sales(self, frozen))
                 self.repo.save_value(rid,'sales',manifest,self.epoch)
             checkpoint(self.cancel)
             available={f['warehouse_code'] for f in manifest['files']}
@@ -413,6 +433,8 @@ def workbench_record(repo,rid):
     """Use the existing restore/save/sign path. Opening is explicit and never saves a draft."""
     from version_info import VERSION
     run=repo.get(rid);basis=repo.value(rid,'basis')
+    from operating_data.schedules import check
+    check(repo,run)
     if not basis:raise ValueError('尚无通过检查的数据，请先处理失败原因')
     catalogs=adopted_catalogs(repo,rid,basis['warehouses'])
     digests=repo.digests(rid)
