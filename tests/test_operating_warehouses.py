@@ -80,6 +80,32 @@ class WarehouseRead(unittest.TestCase):
                 if db.execute('SELECT 1 FROM sqlite_schema WHERE name=?',(name,)).fetchone():
                     self.assertEqual(0,db.execute('SELECT count(*) FROM '+name).fetchone()[0])
 
+    def test_analytics_and_reference_keep_signed_fields_without_binary_copies(self):
+        from order_analytics import Evidence
+        import source_archive
+        self.enable(capture=True,history=True,allocation=True)
+        self.c.capture(self.v,self.p)
+        self.p.rename(self.p.with_suffix('.held'))
+        self.ad.apply(self.b,self.i)
+        self.p.with_suffix('.json').rename(self.p.with_suffix('.validated'))
+        catalog=self.ad.catalogs.catalogs()['山东仓']
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertIsNone(source_archive.read(db,catalog['source_sha256']))
+            evidence=Evidence(db)
+            facts=evidence.source(catalog)
+            self.assertTrue(facts['present'])
+            self.assertEqual(facts['items']['00123']['可用数'],10)
+            self.assertEqual(facts['items']['00123']['source_row'],2)
+            # A cache hit by byte digest alone must not admit a different binding.
+            forged=copy.deepcopy(catalog)
+            forged['operating']['ref']['dataset']='0'*64
+            with self.assertRaises(ReviewRequired):
+                evidence.source(forged)
+            with self.assertRaises(ReviewRequired):
+                Evidence(db).source({**catalog,'warehouse':'河北仓'})
+            self.enable(history=False)
+            self.assertFalse(Evidence(db).source(catalog)['present'])
+
     def test_old_layout_keeps_exact_revision_and_unchanged_raw_details(self):
         current=validation.candidate(self.i['receipt'])
         old=copy.deepcopy(current)

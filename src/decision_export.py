@@ -1,7 +1,6 @@
 """Business-only historical calculation projection; no recursive technical tree."""
 from contextlib import closing
-import io
-import openpyxl
+from pathlib import Path
 import result_semantics as sem
 from supply_review import SUPPLY_HEADERS, assess, supply_values
 from runtime_support import checkpoint
@@ -32,10 +31,10 @@ def master_snapshot(repo,order,warehouse,skus,cancel=None):
     catalog=parts.get(('catalogs',),{}).get(warehouse)
     if not catalog:return {},'历史未留存可独立识别的本仓原文件；缺失字段未补填'
     with closing(repo.work.connect()) as db:stored=source_archive.read(db,catalog.get('source_sha256'))
-    if not stored:return {},'历史原文件未留存；缺失字段未用当前资料补填'
-    book=openpyxl.load_workbook(io.BytesIO(stored[1]),read_only=True,data_only=True,keep_links=False)
-    try:
-        ws=book[catalog['sheet']];ws.reset_dimensions();it=iter(ws.values);heads=[str(v or '').strip() for v in next(it,())]
+    from operating_data.frozen_catalog import fields
+    with fields(Path(repo.work.path).parent,catalog,warehouse,stored,cancel) as it:
+        if it is None:return {},'历史原文件未留存；缺失字段未用当前资料补填'
+        heads=[str(v or '').strip() for v in next(it,())]
         if heads.count('商品编码')!=1:return {},'历史原表商品编码列不唯一；未猜测对应关系'
         used={h:heads.index(h) for h in SOURCE_FIELDS if heads.count(h)==1}
         from input_adapter import identifier
@@ -48,11 +47,10 @@ def master_snapshot(repo,order,warehouse,skus,cancel=None):
             if sku in result:raise ValueError('历史仓原表商品编码重复，未猜测资料：'+sku)
             result[sku]={h:values[i] if i<len(values) else None for h,i in used.items()}
         duplicate=sorted(h for h in SOURCE_FIELDS if heads.count(h)>1)
-        notes=[]
+        notes=[] if stored else ['按当时经营资料版本读取已核验原行']
         if duplicate:notes.append('历史原表部分业务列重复，未取第一列：'+'、'.join(duplicate))
         if invalid:notes.append('历史原表有编码无效行，未猜测对应关系')
         return result,'；'.join(notes)
-    finally:book.close()
 
 
 def projected(order,warehouse,*,repo=None,cancel=None):

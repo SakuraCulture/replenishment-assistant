@@ -1,7 +1,6 @@
 """Business-labelled projections of exact historical snapshots. No live config lookup."""
 from contextlib import closing, nullcontext
-import io
-import openpyxl
+from pathlib import Path
 import storage_chunks as chunks
 import source_archive
 import parameter_schema
@@ -103,16 +102,19 @@ def form(repo,order,scope,sku,cancel=None):
             row=c.get('items',{}).get(sku)
             data[wh_key]={'当时资料版本':c.get('revision'),'原文件':c.get('source_path'),'工作表':c.get('sheet'),'当时选取字段':row or '本仓未匹配该商品'}
             with closing(repo.work.connect()) as db:stored=source_archive.read(db,c.get('source_sha256'))
-            if stored and row:
-                book=openpyxl.load_workbook(io.BytesIO(stored[1]),read_only=True,data_only=True)
-                try:
-                    ws=book[c['sheet']];ws.reset_dimensions();it=ws.values;headers=next(it,())
+            verified=False
+            if row and (stored or c.get('operating')):
+                from operating_data.frozen_catalog import fields as frozen
+                with frozen(Path(repo.work.path).parent,c,wh_key,stored,cancel) as it:
+                    if it is None:it=iter(())
+                    headers=next(it,())
                     for line,values in enumerate(it,2):
                         checkpoint(cancel)
                         if line==row['_row']:
+                            verified=True
                             data[wh_key]['原表全部列']={f'{i+1}列 · {h}':values[i] if i<len(values) else None for i,h in enumerate(headers)};break
-                finally:book.close()
-            data[wh_key]['原文件留存']='完整原文件已留存，可下载' if stored else '历史原文件未留存；已有字段快照可查'
+            data[wh_key]['原文件留存']=('完整原文件已留存，可下载' if stored else
+                                   '原件未留存，已按当时经营版本核验原行' if verified else '历史原文件未留存；已有字段快照可查')
         if not catalogs:
             raw=parts.get(('loaded','intake','products_snapshot'),[]) or []
             data={'旧版混合资料':next((x for x in raw if str(x.get('商品编码'))==sku),None),'提示':'仅展示签发时保存的字段；不使用当前商品资料补填'}
