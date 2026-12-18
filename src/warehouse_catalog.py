@@ -88,11 +88,16 @@ def archive_evidence(path,warehouse,source_rows,evidence):
     return observation
 
 
-def import_catalog(path,warehouse,progress=lambda s:None,cancel=None,*,evidence=None):
+def import_catalog(path,warehouse,progress=lambda s:None,cancel=None,*,evidence=None,operating=None,root=None):
     if warehouse not in WAREHOUSES:raise ValueError('请明确选择河北仓或山东仓')
-    path=Path(path).resolve();before=engine.adapter.digest(path)
+    path=Path(path).resolve()
     progress('读取'+warehouse+'商品资料…')
-    sheet,heads,rows,info=engine.read_identified(path,'products',REQUIRED,alternate=ARCHIVE_REQUIRED)
+    if operating:
+        from operating_data.warehouses import table
+        before,(sheet,heads,rows,info)=table(root,path,warehouse,operating,REQUIRED,ARCHIVE_REQUIRED,cancel)
+    else:
+        before=engine.adapter.digest(path)
+        sheet,heads,rows,info=engine.read_identified(path,'products',REQUIRED,alternate=ARCHIVE_REQUIRED)
     archive=info['alternate']
     if evidence is not None and (not archive or newness.FIRST_INBOUND not in heads):
         raise ValueError('本次自动同步需要包含首次入库时间的全商品档案')
@@ -140,7 +145,7 @@ def import_catalog(path,warehouse,progress=lambda s:None,cancel=None,*,evidence=
             row['_first_fill_issue']='“'+'／'.join(first_fill_fields)+'”表头重复或存在多个同义列，未自动择一'
         elif first_fill_fields:
             source=first_fill_fields[0];row[FIRST_FILL_FIELD]=raw.get(source);row['_first_fill_source_field']=source
-    if before!=engine.adapter.digest(path):raise ValueError('读取期间文件发生变化，请重新导入')
+    if not operating and before!=engine.adapter.digest(path):raise ValueError('读取期间文件发生变化，请重新导入')
     data={'schema':1,'warehouse':warehouse,'source_path':str(path),'source_sha256':before,'sheet':sheet,'imported_at':datetime.now().isoformat(timespec='seconds'),'items':items,'revision':revision(items)}
     data['catalog_details'] = detail_fields
     data['purchase_price_fields'] = True

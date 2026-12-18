@@ -7,8 +7,6 @@ stored business layer uses no workbook bytes or serialized Python objects.
 from __future__ import annotations
 
 from collections import deque
-from contextlib import contextmanager
-from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 import posixpath
 import re
@@ -284,25 +282,35 @@ class Workbook:
                 yield ready.popleft()
 
 
+@lru_cache(maxsize=4096)
+def _date_style(nf,custom):
+    from openpyxl.styles.numbers import BUILTIN_FORMATS,is_date_format,is_timedelta_format
+    mask=custom or BUILTIN_FORMATS.get(nf,'')
+    return is_date_format(mask),is_timedelta_format(mask)
+
+
 def business_cell(c, formats, epoch):
     """Apply the legacy openpyxl conversion only at the model boundary."""
-    from openpyxl.styles.numbers import BUILTIN_FORMATS, is_date_format, is_timedelta_format
-    from openpyxl.utils.datetime import from_excel, from_ISO8601, MAC_EPOCH, WINDOWS_EPOCH
     _,kind,raw,index,_ = c
     if raw is None:
         return None
     if kind=='n':
         val = float(raw) if '.' in raw or 'e' in raw.lower() else int(raw)
-        nf,custom = formats[index]
-        mask = custom or BUILTIN_FORMATS.get(nf,'')
-        if is_date_format(mask):
-            return from_excel(val,MAC_EPOCH if epoch=='1904' else WINDOWS_EPOCH,
-                              timedelta=is_timedelta_format(mask))
+        date_style,duration=_date_style(*formats[index])
+        if date_style:
+            from openpyxl.utils.datetime import from_excel,MAC_EPOCH,WINDOWS_EPOCH
+            try:
+                return from_excel(val,MAC_EPOCH if epoch=='1904' else WINDOWS_EPOCH,timedelta=duration)
+            except (ValueError,OverflowError):
+                return '#VALUE!'
         return val
     if kind=='b':
         return bool(int(raw))
     if kind=='d':
+        from openpyxl.utils.datetime import from_ISO8601
         return from_ISO8601(raw)
+    if kind=='s':
+        return raw.replace('x005F_','')
     return raw
 
 

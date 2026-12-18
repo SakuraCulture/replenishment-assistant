@@ -221,11 +221,16 @@ class Center(Storage):
             p=next(m for m in book.structure['maps'] if m['active'])
             n=p['sheet']
             sheet=book.sheets[n-1]['name']
-            it=values(book.rows(n,cancel=cancel),book.formats,book.epoch)
+            for sheet_info in book.sheets:
+                if sheet_info['index']!=n:
+                    for _ in book.rows(sheet_info['index'],verify_projection=True,cancel=cancel):
+                        pass
+            it=values(book.rows(n,verify_projection=True,cancel=cancel),book.formats,book.epoch)
             header=next(it)
             heads={str(x).strip() for x in header if x is not None}
             fields=alternate if alternate and set(alternate)<=heads else required
             rows,info=input_adapter.read_table(None,sheet,fields,_cells=(header,it),include=include)
+            book.check_count()
             if alternate is not None:
                 info['alternate']=fields is alternate
             return sheet,heads,rows,info

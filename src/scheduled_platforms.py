@@ -348,10 +348,9 @@ class Platforms:
                 if receipt['source_sha256']!=catalog.get('source_sha256'):
                     raise ValueError(wh+'留存资料和原仓项回执不一致')
         else:
-            catalog=validation.candidate(receipt)
-            from operating_data.bridge import observe_jst
-            observe_jst(Path(repo.path).parent,batch,item,runner.progress,day=repo.get(rid)['day'])
-            capture(repo.path,catalog['source_path'],catalog['source_sha256'],runner.progress,self.cancel)
+            from operating_data.warehouses import candidate,retain
+            catalog=candidate(Path(repo.path).parent,batch,item,runner.progress,self.cancel,day=repo.get(rid)['day'])
+            retain(repo.path,catalog,runner.progress,self.cancel,capture_fn=capture)
             from scheduled_replenishment import signature
             repo.save_value(rid,name,catalog,runner.epoch,adoption={
                 'source':'refresh','operation_id':operation_id,'batch_id':bid,'item_id':item['id'],

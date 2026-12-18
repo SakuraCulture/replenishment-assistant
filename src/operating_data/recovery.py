@@ -348,6 +348,8 @@ def restore(path, target, progress=lambda _:None, cancel=None):
                     checks['schema'] != row['database']['schema'] or
                     {k:v['count'] for k,v in checks['tables'].items()} != row['database']['counts']):
                 raise ReviewRequired('恢复后数据库结构或控制数不符')
+    if (dest/'settings'/MARKER).exists():
+        (dest/'settings/operating_data/months').mkdir(exist_ok=True)
     _verify_links(dest/'settings',_inventory(dest/'settings'))
     report = dict(id=data['id'],files=len(data['files']),seconds=round(time.perf_counter()-t0,4),
                   activated=False, origins=data['origins'],external=data['external'])

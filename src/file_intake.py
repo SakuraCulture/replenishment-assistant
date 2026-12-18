@@ -8,12 +8,13 @@ import engine
 from runtime_support import checkpoint,Cancelled
 
 
-def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None):
+def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None,operating=None,root=None):
     """Top-level spawn target. Only original sequence number and resolved path cross in."""
     report={'path':path,'rows':0,'stores':0,'error':''}
     try:
-        before=engine.adapter.digest(Path(path))
-        if expected is not None and before!=expected:raise ValueError('已验收文件校验值变化')
+        if operating is None:
+            before=engine.adapter.digest(Path(path))
+            if expected is not None and before!=expected:raise ValueError('已验收文件校验值变化')
         cfg=engine.config();sf=cfg['sales_fields']
         counts={}
         def code_for(raw):
@@ -26,9 +27,14 @@ def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None):
             if code not in allowed:raise ValueError('下载文件包含未获验收的门店：'+code)
             counts[code]=counts.get(code,0)+1
             return code==store
-        sheet,heads,rows,info=engine.read_identified(path,'sales',[sf[k] for k in ['store_code','sku','daily14','sales7','sales30','stock','inbound','stockout_days']],
-                                                  include=include if store is not None else None)
-        if before!=engine.adapter.digest(Path(path)):raise ValueError('读取期间文件变化，请保存后重试。')
+        required=[sf[k] for k in ['store_code','sku','daily14','sales7','sales30','stock','inbound','stockout_days']]
+        selected=include if store is not None else None
+        if operating is None:
+            sheet,heads,rows,info=engine.read_identified(path,'sales',required,include=selected)
+            if before!=engine.adapter.digest(Path(path)):raise ValueError('读取期间文件变化，请保存后重试。')
+        else:
+            from operating_data.readers import sales
+            before,(sheet,heads,rows,info)=sales(operating,root,required,selected,cancel,expected,path)
         ambiguous=set(sf.values()) & set(info['duplicate_unused_headers'])
         if ambiguous:raise ValueError('已映射表头重复：'+ '、'.join(sorted(ambiguous)))
         staged=[];names={};verified={}
@@ -56,6 +62,11 @@ def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None):
                     except ValueError:
                         pass
         if not staged:raise ValueError('文件没有商品记录。')
+        if operating:
+            if set(verified)!={operating['ref']['access']['scope']}:
+                raise ValueError('明细归属与冻结版本范围不符')
+            if operating['mode']=='active':
+                report['operating']=operating
         report.update(rows=sum(counts.values()) if store is not None else len(staged),
                       stores=len(counts) if store is not None else len(names))
         report['verified_stores'] = {code: {'rows': proof['rows'], 'days': sorted(proof['days'])}

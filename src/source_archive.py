@@ -56,4 +56,10 @@ def retained_import(fn,args,result,dbpath,progress,cancel):
     elif fn is priority_list.import_profile:
         # JSON backup carries the old Excel hash, so verify against its own bytes.
         p=Path(args[0]);files={str(p):hashlib.sha256(p.read_bytes()).hexdigest() if p.suffix.lower()=='.json' else result['source_sha256']}
-    for path,digest in files.items():capture(dbpath,path,digest,progress,cancel)
+    reports={f['path']:f for f in (result.get('intake') or {}).get('files',[])} if fn is batch_service.load else {}
+    for path,digest in files.items():
+        if reports.get(path,{}).get('operating'):
+            from operating_data.readers import retain
+            retain(dbpath,path,digest,reports[path],progress,cancel)
+        else:
+            capture(dbpath,path,digest,progress,cancel)

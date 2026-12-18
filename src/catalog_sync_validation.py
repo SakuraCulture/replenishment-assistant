@@ -49,7 +49,7 @@ def validate(request, progress=lambda _: None, cancel=None):
             'candidate_sha256': digest(candidate), 'source': str(source)}
 
 
-def candidate(receipt):
+def candidate(receipt,*,recovered=None):
     if receipt.get('status') != 'VALIDATED' or receipt.get('validator') != 'catalog.v1':
         raise ValueError('商品资料尚未通过当前校验')
     from portable_assets import resolve
@@ -64,7 +64,10 @@ def candidate(receipt):
         raise ValueError('校验候选的平台原始条数已变化')
     if Path(data['source_path']).resolve() != Path(receipt['source']).resolve():
         raise ValueError('校验候选原件路径不一致')
-    if digest(data['source_path']) != receipt['source_sha256']:
+    if recovered is not None:
+        from operating_data.warehouses import compare_catalog
+        compare_catalog(data,recovered)
+    if (recovered is None or resolve(data['source_path']).exists()) and digest(data['source_path']) != receipt['source_sha256']:
         raise ValueError('原商品资料在校验后发生变化')
     return data
 

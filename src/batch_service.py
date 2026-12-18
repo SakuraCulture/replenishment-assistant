@@ -19,6 +19,7 @@ class NoReadableSales(ValueError):
 
 
 def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None,frozen_master=None):
+    choices=getattr(paths,'choices',{})
     paths=list(dict.fromkeys(str(Path(p).resolve()) for p in paths))
     catalogs=(products if checked is not None else copy.deepcopy(products)) if isinstance(products,dict) else None
     if catalogs:
@@ -36,6 +37,13 @@ def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None,froz
         product_snapshot,_=engine.adapter.read_table(products,product_sheet,['商品编码','基本售价','分类','出库箱规'])
     groups=defaultdict(list);files=[];stores={};headers=[];hashes={products:product_hash} if products else {}
     from file_intake import checked_files
+    if checked is None and choices:
+        from operating_data.readers import files as version_files
+        checked=version_files(paths,progress,cancel,choices)
+    pair=any(x.get('mode')=='shadow' for x in choices.values()) or (
+        isinstance(checked,(list,tuple)) and any(r.get('_shadow') for r in checked))
+    if pair:
+        checked=list(checked)
     for item in checked_files(paths,progress,cancel) if checked is None else checked:
         report=item['report'];files.append(report)
         if report['error']:continue
@@ -47,21 +55,38 @@ def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None,froz
         hashes[path]=item['hash']
     if not groups:raise NoReadableSales('没有可读取的补货建议：\n'+'\n'.join(Path(f['path']).name+'：'+f['error'] for f in files),files)
     duplicates=0;conflicts=[];selected=[]
+    trace={r['path']:r for r in files if r.get('operating')}
+    if trace:
+        from operating_data.compare import MergeLog
+        log=MergeLog(trace)
     for (store,sku),records in groups.items():
-        variants=[];seen=set()
+        variants=[];seen={}
         for rec in records:
             fingerprint=json.dumps({k:v for k,v in rec['values'].items() if v is not None},sort_keys=True,ensure_ascii=False,default=str)
-            if fingerprint in seen:duplicates+=1;continue
-            seen.add(fingerprint);variants.append(rec)
+            if fingerprint in seen:
+                if trace:
+                    log.merged(rec,seen[fingerprint])
+                duplicates+=1;continue
+            seen[fingerprint]=rec;variants.append(rec)
         if len(variants)==1:selected.append(variants[0])
         else:conflicts.append({'id':len(conflicts),'store':store,'sku':sku,'variants':variants,'choice':None})
     if products and not frozen_master and engine.adapter.digest(Path(products))!=product_hash:raise ValueError('商品资料读取期间发生变化，请重试。')
-    return {'files':files,'stores':stores,'headers':headers,'hashes':hashes,'products':products,'products_snapshot':product_snapshot,'catalogs':catalogs,'selected':selected,'conflicts':conflicts,'duplicates':duplicates}
+    value={'files':files,'stores':stores,'headers':headers,'hashes':hashes,'products':products,'products_snapshot':product_snapshot,'catalogs':catalogs,'selected':selected,'conflicts':conflicts,'duplicates':duplicates}
+    if trace:
+        log.check(selected,conflicts)
+    if pair:
+        from operating_data.parallel import pair_intake
+        return pair_intake(value,checked,catalogs or products,progress,cancel,frozen_master)
+    return value
 
 def prepare(data,progress=lambda s:None,cancel=None,*,catalog_tables=None):
     """Project deduplicated records through the exact historical XLSX cell boundary."""
+    versions={}
+    if any(r.get('operating') for r in data.get('files',())):
+        from operating_data.readers import version_files
+        versions=version_files(data)
     for p,h in data['hashes'].items():
-        if not data.get('frozen') and engine.adapter.digest(Path(p))!=h:raise ValueError('源文件已变化，请重新检查：'+Path(p).name)
+        if not data.get('frozen') and p not in versions and engine.adapter.digest(Path(p))!=h:raise ValueError('源文件已变化，请重新检查：'+Path(p).name)
     records=list(data['selected']);blocked=defaultdict(int)
     for c in data['conflicts']:
         if c['choice'] is None:blocked[c['store']]+=1
@@ -99,7 +124,10 @@ def prepare(data,progress=lambda s:None,cancel=None,*,catalog_tables=None):
     loaded.update(hashes=dict(data['hashes']),sales=[f['path'] for f in data['files'] if not f['error']],stores=dict(data['stores']),blocked=dict(blocked),intake=data)
     for wh,c in loaded.get('catalogs',{}).items():loaded['hashes'][wh+'资料快照 '+c['source_path']+' #'+c['revision']]=c['source_sha256']
     for p,h in data['hashes'].items():
-        if not data.get('frozen') and engine.adapter.digest(Path(p))!=h:raise ValueError('读取期间源文件变化，请重新检查：'+Path(p).name)
+        if not data.get('frozen') and p not in versions and engine.adapter.digest(Path(p))!=h:raise ValueError('读取期间源文件变化，请重新检查：'+Path(p).name)
+    if hasattr(data,'secondary'):
+        from operating_data.parallel import pair_prepared
+        return pair_prepared(data,loaded,progress,cancel,catalog_tables)
     return loaded
 
 def load(paths,products,progress=lambda s:None,cancel=None):
@@ -118,6 +146,9 @@ def load(paths,products,progress=lambda s:None,cancel=None):
 
 def calculate_store(loaded:InputBatch,store:str,settings:StoreSettings,profile,progress=lambda _:None,cancel=None,*,_trial_rows_only=False) -> CalculationResult:
     # A trial consumes only the verified final rows. Never make a signable daily result from this view.
+    if '_operating_shadow' in loaded and not _trial_rows_only:
+        from operating_data.parallel import calculate
+        return calculate(loaded,store,settings,profile,progress,cancel)
     trial={'_trial_rows_only':True} if _trial_rows_only else {}
     engine.checkpoint(cancel)
     started=time.time()
@@ -184,13 +215,16 @@ def calculation_inputs(loaded,jobs,borrow_input):
                 if store is not None:store['warehouse_rows'][warehouse].append(pair)
     # The workbench holds its adopted input for the whole batch and replaces it
     # when new input is adopted. Borrow rows until spawn serializes each store.
+    if hasattr(loaded,'secondary'):
+        from operating_data.parallel import pair_stores
+        pair_stores(loaded,jobs,stores)
     return common,stores if borrow_input else copy.deepcopy(stores)
 
 
 def estimated_worker_bytes(store):
     rows=max(len(store['normalized']),max((len(r) for r in store.get('warehouse_rows',{}).values()),default=0))
     # Includes the spawned interpreter and private normalized/model/result rows.
-    return 128*1024**2+rows*96*1024
+    return (128*1024**2+rows*96*1024)*(2 if '_operating_shadow' in store else 1)
 
 
 @formal

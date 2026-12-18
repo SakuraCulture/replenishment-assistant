@@ -87,17 +87,16 @@ class Adoptions:
             from catalog_binding_guard import adoption_guard
             with adoption_guard(self.state_root,batch,item,cancel,state_reader=self.state_reader):
                 return json.loads(prior['payload'])['ack']
-        data=validation.candidate(receipt)
-        from operating_data.bridge import observe_jst
-        observe_jst(self.path.parent,batch,item,progress)
+        from operating_data.warehouses import candidate
+        data=candidate(self.path.parent,batch,item,progress,cancel)
         warning=wc.stock_publication_warning(data,cancel)
         if purpose=='stockout_analysis':
             warning=warning or wc.execution_warning(data)
             if warning:return {'warehouse':warehouse,'skipped_reason':warning}
         if warning:raise ValueError(f"{warehouse} · {Path(receipt['source']).name}：{warning}")
         self.ensure(progress);checkpoint(cancel)
-        from source_archive import capture
-        capture(self.path,data['source_path'],data['source_sha256'],progress,cancel)
+        from operating_data.warehouses import retain
+        retain(self.path,data,progress,cancel)
         expected=item['expected_catalog_digest']
         old,old_digest,_=self.catalogs._current(warehouse)
         ack={'apply_id':ident,'warehouse':warehouse,'source_sha256':data['source_sha256'],'revision':data['revision'],'purpose':purpose,'adopted_at':wr.now()}
@@ -113,7 +112,7 @@ class Adoptions:
                 same_evidence=old and old.get('source_observation')==data.get('source_observation')
                 new_digest=staged_digest
                 if (old and not str(current).startswith('legacy:') and old.get('source_sha256')==data['source_sha256']
-                        and old['revision']==data['revision'] and same_evidence):
+                        and old['revision']==data['revision'] and same_evidence and old.get('operating')==data.get('operating')):
                     ack.update(revision=old['revision'],unchanged=True);new_digest=current
                 if prior and prior['new_digest'] is not None and (prior['new_digest']!=new_digest or prior['old_digest']!=expected):
                     raise wr.Conflict('原采用意图与当前校验候选不一致，请核对原记录')

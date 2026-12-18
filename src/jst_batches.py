@@ -144,7 +144,13 @@ def preview_new(path, heads, catalogs=None, manual_order=False, progress=lambda 
     if replace_allocations:spec['replace_allocations']=True
     if versions:spec['current_versions']=versions
     if stock_receipts is not None:spec['keep_other_batches']=True
-    plan = orders.prepare_checked(path, heads, manual_order, progress=progress, cancel=cancel, batch=spec,current_catalogs=current_catalogs)
+    kwargs={}
+    if stock_receipts:
+        from operating_data.warehouses import preview
+        parallel=preview(path,stocks,stock_receipts,progress,cancel)
+        if parallel:
+            kwargs['parallel']=parallel
+    plan = orders.prepare_checked(path, heads, manual_order, progress=progress, cancel=cancel, batch=spec,current_catalogs=current_catalogs,**kwargs)
     spec['members'] = [dict(position=p['position'], head=p['head']) for p in plan['payload']['plans']]
     if not spec['members']:
         reasons = '\n'.join(f"{item['head']['number']}：{item['reason']}" for item in plan['payload']['skipped'])

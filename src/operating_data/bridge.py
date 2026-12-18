@@ -194,8 +194,11 @@ def selected(center,event,path,use,*,cancel=None,progress=lambda _:None,allow_ne
     try:
         event.access.authorize(use)
         with center.reader() as db:
-            row=db.execute('''SELECT d.state FROM dataset d JOIN intake_event i ON i.id=d.event_id
+            row=db.execute('''SELECT d.state,i.identity_sha FROM dataset d JOIN intake_event i ON i.id=d.event_id
                 WHERE i.id=? AND d.codec=? AND d.parser=?''',(event.id,*_versions())).fetchone()
+        if row and row[1]!=event.fingerprint:
+            center.incident(event.id,'CONFLICT',event.fingerprint)
+            raise ReviewRequired('原任务项收到矛盾回执，原版本保留，冲突已隔离')
         if row and row[0] in ('READY','REVIEW','DAMAGED'):
             ref=center.reference(event,use)
         elif allow_new and 'capture' in flags:

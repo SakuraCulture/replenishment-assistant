@@ -566,7 +566,8 @@ class FetchDialog(ComponentDialog):
 
     def adopt_original(self, command_id, *, partial=False, intentional=False, only=None):
         def operation(progress):
-            value = manifest(self.jobs.get(command_id), self.folder / 'component-state', allow_active=partial, only=only)
+            value = manifest(self.jobs.get(command_id), self.folder / 'component-state', allow_active=partial, only=only,
+                             use='update' if getattr(self,'adopt_scope',None) else 'daily', progress=progress)
             freeze_manifest(value, self.folder)
             return value
         def success(value):

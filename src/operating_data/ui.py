@@ -29,7 +29,7 @@ STATE={'READY':'已核验','REVIEW':'待核','WAITING':'待续写','WRITING':'�
        'DAMAGED':'待恢复','PARTIAL':'部分快照','CONFLICT':'冲突待核','MISSING':'缺原件',
        'RESERVED':'保留引用','APPLIED':'已采用'}
 # Expose only the accepted rollout steps. Never opt a store or warehouse in by default.
-AVAILABLE={'capture','backfill','history'}
+AVAILABLE={'capture','backfill','history','shadow'}
 
 
 def guarded(fn):
@@ -86,7 +86,8 @@ class Detail(QDialog):
         row=_line(v)
         self.sheet=QComboBox()
         for s in sheets:
-            self.sheet.addItem(f"{s['index']}  {s['name']} · {s['state']} · {s['max_row']} × {s['max_col']}",s['index'])
+            state={'visible':'可见','hidden':'隐藏','veryHidden':'深度隐藏'}[s['state']]
+            self.sheet.addItem(f"{s['index']}  {s['name']} · {state} · {s['max_row']} × {s['max_col']}",s['index'])
         row.addWidget(self.sheet,1)
         row.addWidget(label('原行号'))
         self.number=QSpinBox()
@@ -129,8 +130,11 @@ class Detail(QDialog):
                     values.append([col,name or '',occurrence,mapping or '','缺列','—','',''])
                 else:
                     text='空单元格' if c[2] is None else '空文本' if c[2]=='' else c[2]
-                    values.append([col,name or '',occurrence,mapping or '',c[1],text,
-                                   str(book.formats[c[3]]),str(c[4] or '')])
+                    kind={'inlineStr':'内联文本','s':'共享文本','str':'文本','n':'数值','e':'错误',
+                          'd':'日期','b':'布尔'}[c[1]]
+                    number,mask=book.formats[c[3]]
+                    values.append([col,name or '',occurrence,mapping or '',kind+' · '+c[1],text,
+                                   mask or ('常规' if not number else f'内置格式 {number}'),str(c[4] or '')])
             self.model.replace(values)
 
 
@@ -289,6 +293,7 @@ class Desk(QDialog):
             failed=[dict(x) for x in db.execute('SELECT * FROM operation WHERE reason IS NOT NULL ORDER BY updated DESC LIMIT 100')]
             incidents=[dict(x) for x in db.execute('SELECT * FROM incident ORDER BY id DESC LIMIT 100')]
             settings=[dict(x) for x in db.execute('SELECT * FROM policy_log ORDER BY id DESC LIMIT 100')]
+            recognized=db.execute('SELECT count(*) FROM backfill').fetchone()[0]
         self.log.setPlainText('\n'.join([f"{x['updated']}  {x['id'][:16]}  {x['reason']}" for x in failed]+
               [f"{x['created_at']}  {x['event_id'][:16]}  {x['code']}" for x in incidents]+
               [f"{x['changed_at']}  {x['actor']}  {_scope(Access.from_row(x))}  {MODE[x['feature']]} "
@@ -296,9 +301,9 @@ class Desk(QDialog):
         self.hold_model.replace([(r['job'],r['revision'],MODE.get(r['purpose'],r['purpose']),r['scope'],
                               STATE[r['state']],r['main_op'] or '尚未核实',r['id']) for r in self.bindings])
         ready=sum(r['state']=='READY' for r in self.versions)
-        self.summary.setText(f'已核验 {ready} 份    待核或未完成 {len(self.versions)-ready} 份    '
-                           f'月份分区 {len(self.center.partitions())} 个    采用清单 {len(self.bindings)} 份    '
-                           '原件保护开启。已核验资料仍须按作业、账号和用途采用。')
+        self.summary.setText(f'历史回补已处理 {recognized} 条回执    已登记 {len(self.versions)} 个版本'
+                           f'（已核验 {ready}，待核或未完成 {len(self.versions)-ready}）    '
+                           f'月份分区 {len(self.center.partitions())} 个    采用清单 {len(self.bindings)} 份    原件保护开启')
         self.render()
         self.render_sources()
 
@@ -361,7 +366,6 @@ class Desk(QDialog):
         ref,a=self.selected(True)
         with self.center.reader() as db:
             keys=[r[0] for r in db.execute('SELECT binding_id FROM ref WHERE dataset_id=?',(ref['dataset'],))]
-        self.hold_model.indices=list(range(len(self.bindings)))
         self.hold_model.filter('')
         if keys:
             self.tabs.setCurrentIndex(2)
