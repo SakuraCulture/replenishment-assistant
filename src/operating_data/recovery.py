@@ -16,6 +16,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import sqlite3
 import time
 import uuid
 import zipfile
@@ -128,11 +129,33 @@ def _verify_links(root, files):
                     meta = db.execute("SELECT owner,kind,version FROM odc_meta").fetchall()
                     if meta != [(marker['owner'], part_id, 1)]:
                         raise ReviewRequired('经营分区身份不符：'+month)
-                    for dataset, content, business in index.execute(
-                            "SELECT id,content_id,business_sha FROM dataset WHERE month=? AND state='READY'",(month,)):
-                        row = db.execute("SELECT business_sha,complete FROM content WHERE id=?",(content,)).fetchone()
-                        if row != (business,1):
-                            raise ReviewRequired('经营版本缺少已核验的内容：'+dataset[:12])
+                    from .blocks import Reader
+                    from .store import event_record,proof,content_id
+                    from .workbook import CODEC,PARSER
+                    if db.execute('PRAGMA foreign_key_check').fetchone():
+                        raise ReviewRequired('分区明细引用不完整')
+                    db.row_factory=sqlite3.Row
+                    index.row_factory=sqlite3.Row
+                    verified=set()
+                    for d in index.execute("""SELECT * FROM dataset WHERE month=? AND state IN
+                                             ('READY','REVIEW')""",(month,)):
+                        event=index.execute('SELECT * FROM intake_event WHERE id=?',(d['event_id'],)).fetchone()
+                        op=index.execute("SELECT * FROM operation WHERE id=?",(d['id'],)).fetchone()
+                        if not event or not op:
+                            raise ReviewRequired('分区关联的采集记录缺失')
+                        e=event_record(event)
+                        if (d['id']!=e.dataset_id(CODEC,PARSER) or month!=e.month or
+                                d['content_id']!=content_id(e) or proof(e,d)!=d['proof_sha']
+                                or op['step']!=d['state'] or op['proof']!=d['proof_sha']):
+                            raise ReviewRequired('核验凭据或版本关系不完整')
+                        reader=Reader(db,e.access,d['content_id'],e.source_sha,d)
+                        if d['content_id'] not in verified:
+                            reader.verify()
+                            verified.add(d['content_id'])
+                    for cid, in db.execute('SELECT id FROM content'):
+                        if not index.execute('SELECT 1 FROM dataset WHERE month=? AND content_id=?',(month,cid)).fetchone():
+                            raise ReviewRequired('分区含没有采集登记的孤立内容')
+                    index.row_factory=None
             if index.execute("PRAGMA foreign_key_check").fetchone():
                 raise ReviewRequired('版本或引用关系不完整')
     with closing(cold(root/MAIN)) as db:
@@ -143,11 +166,10 @@ def _verify_links(root, files):
         if db.execute("SELECT 1 FROM sqlite_schema WHERE name='odc_receipts'").fetchone():
             if INDEX not in files and db.execute('SELECT 1 FROM odc_receipts LIMIT 1').fetchone():
                 raise ReviewRequired("原业务采用清单缺少经营资料索引")
-            if INDEX in files:
-                with closing(cold(root/INDEX)) as index:
-                    for key,h in db.execute("SELECT binding_id,digest FROM odc_receipts"):
-                        if not index.execute("SELECT 1 FROM binding WHERE id=? AND digest=?",(key,h)).fetchone():
-                            raise ReviewRequired("业务采用清单缺失或发生变化")
+        if INDEX in files:
+            from .bindings import check_all
+            with closing(cold(root/INDEX)) as index:
+                check_all(index,db,marker['owner'])
 
 
 def _new_folder(source, target, required):
@@ -200,7 +222,7 @@ def backup(root, target, progress=lambda _:None, cancel=None, *, external=(), ex
     info = diagnostic()
     manifest = dict(format=FORMAT, id=batch, created=datetime.now().astimezone().isoformat(),
                     build=info.get('build_id'), commit=info.get('source_commit'), files={},
-                    external={}, scope='业务资料、已登记原件及指定外部文件；不含浏览器登录和未指定的目录外文件')
+                    external={}, scope='业务资料、已登记原件及指定外部文件。不含浏览器登录和未指定的目录外文件')
     items = {}
     for p in external:
         file = checked_file(Path(p).absolute())

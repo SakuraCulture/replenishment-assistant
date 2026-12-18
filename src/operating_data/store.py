@@ -106,7 +106,7 @@ class Center(Storage):
     def _publish(self,event,ds,content,structure,issues):
         stamp=now()
         state='REVIEW' if issues else 'READY'
-        detail=json_text(dict(issues=issues,protected=structure['protected'],sheets=len(structure['sheets']),
+        detail=json_text(dict(template=event.template,issues=issues,protected=structure['protected'],sheets=len(structure['sheets']),
                               independent=True,source_rows=sum(p['rows'] for p in structure['maps'])))
         data={k:content[k] for k in ('structure_sha','business_sha','nrows','ncells')}
         with self.writer('publish') as db:
@@ -174,6 +174,8 @@ class Center(Storage):
             if not src or not op:
                 raise ReviewRequired('找不到原始采集或核验记录')
             event=event_record(src)
+            if event.template=='legacy_catalog' and use not in ('history','shadow','stockout'):
+                raise ReviewRequired('历史普通档案仅供追溯及原分析，不可替代本轮刷新')
             if (access!=event.access or ds!=event.dataset_id(CODEC,PARSER) or d['codec']!=CODEC or d['parser']!=PARSER
                     or d['month']!=event.month or d['content_id']!=content_id(event)
                     or proof(event,d)!=d['proof_sha'] or op['proof']!=d['proof_sha']

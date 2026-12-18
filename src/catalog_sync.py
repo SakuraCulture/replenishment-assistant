@@ -88,6 +88,8 @@ class Adoptions:
             with adoption_guard(self.state_root,batch,item,cancel,state_reader=self.state_reader):
                 return json.loads(prior['payload'])['ack']
         data=validation.candidate(receipt)
+        from operating_data.bridge import observe_jst
+        observe_jst(self.path.parent,batch,item,progress)
         warning=wc.stock_publication_warning(data,cancel)
         if purpose=='stockout_analysis':
             warning=warning or wc.execution_warning(data)

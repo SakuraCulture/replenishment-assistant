@@ -349,6 +349,8 @@ class Platforms:
                     raise ValueError(wh+'留存资料和原仓项回执不一致')
         else:
             catalog=validation.candidate(receipt)
+            from operating_data.bridge import observe_jst
+            observe_jst(Path(repo.path).parent,batch,item,runner.progress,day=repo.get(rid)['day'])
             capture(repo.path,catalog['source_path'],catalog['source_sha256'],runner.progress,self.cancel)
             from scheduled_replenishment import signature
             repo.save_value(rid,name,catalog,runner.epoch,adoption={

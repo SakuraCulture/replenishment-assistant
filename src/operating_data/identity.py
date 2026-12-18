@@ -68,9 +68,12 @@ class Event:
     origin: str = 'auto'
     binding_version: str = ''
     expected_cols: int | None = None
+    template: str = 'current'
 
     def __post_init__(self):
-        if (any(not isinstance(v,str) or not v.strip() or len(v)>512 for v in
+        if (self.template not in ('current','legacy_catalog')
+                or self.template=='legacy_catalog' and (self.access.platform!='jst' or self.origin!='history')
+                or any(not isinstance(v,str) or not v.strip() or len(v)>512 for v in
                 (self.operation,self.item,self.task,self.observed,self.collected,self.day))
                 or not SHA.fullmatch(self.source_sha) or not SHA.fullmatch(self.scope_sha)
                 or type(self.size) is not int or self.size<1 or self.origin not in ('auto','history')
@@ -91,7 +94,7 @@ class Event:
     @property
     def fingerprint(self):
         # A later scan of an original automatic event does not create another event.
-        return token({k:v for k,v in asdict(self).items() if k!='origin'})
+        return token({k:v for k,v in asdict(self).items() if k!='origin' and not (k=='template' and v=='current')})
 
     @property
     def month(self):

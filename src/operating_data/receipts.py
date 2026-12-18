@@ -11,8 +11,9 @@ SHANGHAI=timezone(timedelta(hours=8))
 
 
 def _required(obj,*names):
-    if any(not str(obj.get(k) or '').strip() for k in names):
-        raise ReviewRequired('缺少原始回执必要字段，须沿原任务核实')
+    missing=[k for k in names if not str(obj.get(k) or '').strip()]
+    if missing:
+        raise ReviewRequired('原始回执缺少'+ '、'.join(missing)+'，须沿原任务核实')
 
 
 def ax_access(command,context,code):
@@ -74,4 +75,5 @@ def jst_event(batch,item,*,origin='auto',day=None):
     return Event(access,batch['id'],item['id'],str(native['nativeTaskRef']),
                  day or t.astimezone(SHANGHAI).date().isoformat(),observed,native['completedAt'],
                  native['sha256'],native['bytes'],token(s,native.get('nativeExportScope'),a.get('binding'),
-                 batch.get('operation_id')),native['expectedRows'],origin,str(a.get('bindingVersion','')))
+                 batch.get('operation_id')),native['expectedRows'],origin,str(a.get('bindingVersion','')),
+                 template='legacy_catalog' if origin=='history' and not r.get('source_format') else 'current')

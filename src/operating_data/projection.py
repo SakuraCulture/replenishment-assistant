@@ -136,6 +136,6 @@ def validate(event,structure):
             issues.append('原表有效记录数与回执不符')
         if event.expected_cols is not None and event.expected_cols!=sheet['max_col']:
             issues.append('原表宽度与回执不符')
-        if event.access.platform=='jst' and not p['archive']:
+        if event.access.platform=='jst' and not p['archive'] and event.template!='legacy_catalog':
             issues.append('自动同步未取得全商品档案')
     return issues
