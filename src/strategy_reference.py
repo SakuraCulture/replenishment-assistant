@@ -29,7 +29,7 @@ class Advice:
         job=next(_records(root,self.day,self.command),None)
         if not job or job['state'] in ('ENDED','CANCELLED') or self.store in job['context'].get('local_ended_codes',()):
             raise ValueError('原采集记录已发生变化')
-        value=manifest(job,root/'component-state',allow_active=True,only={self.store})
+        value=manifest(job,root/'component-state',allow_active=True,only={self.store},use='strategy')
         if len(value['files'])!=1 or value['files'][0]['sha256']!=self.digest:
             raise ValueError('原件摘要或数量待核')
         return value
@@ -42,13 +42,16 @@ class Advice:
         if self.store!=store:
             raise ValueError('补货建议归属变化')
         value=self.receipt()
-        return (self.day,self.store,self.command,self.digest,value['request']['account_binding'],
-                Repository(self.path.parent).routes().get(self.store),self.context()['revision'])
+        fixed=(self.day,self.store,self.command,self.digest,value['request']['account_binding'],
+               Repository(self.path.parent).routes().get(self.store),self.context()['revision'])
+        choice=value['files'][0].get('operating',{})
+        return (*fixed,choice['ref']) if choice.get('mode')=='active' else fixed
 
     def read(self):
         value=self.receipt()
         repo=Repository(self.path.parent)
-        raw=load([value['files'][0]['file']],repo)
+        from operating_data.readers import paths_for
+        raw=load(paths_for(value,use='strategy'),repo)
         verify_loaded(value,raw)
         if raw.get('blocked') or set(raw['stores'])!={self.store} or not raw['normalized']:
             raise ValueError('本店建议缺明细、归属不一致或存在冲突')

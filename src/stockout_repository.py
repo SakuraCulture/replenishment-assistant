@@ -161,6 +161,10 @@ class Repository(StockoutDatabase):
                     if prior and (retain_ready or prior['state']=='READY'):
                         db.execute("UPDATE run_stores SET snapshot=?,state=?,error=? WHERE run=? AND store=?",
                                    (prior['snapshot'],prior['state'],prior['error'],rid,store['code']))
+            if old and not fresh_source:
+                from operating_data.analysis import copy_pins
+                stores={row[0] for row in db.execute("SELECT store FROM run_stores WHERE run=? AND state='READY'",(rid,))}
+                copy_pins(db,old['id'],rid,stores,old['catalogs'])
         return self.run(rid)
 
     def run(self, rid):

@@ -158,6 +158,15 @@ def _verify_links(root, files):
                     index.row_factory=None
             if index.execute("PRAGMA foreign_key_check").fetchone():
                 raise ReviewRequired('版本或引用关系不完整')
+    for path in ('analysis/stockout/stockout.sqlite3','analysis/warehouse_stockout/warehouse_stockout.sqlite3'):
+        if path in files:
+            from .analysis import check_all as check_analysis
+            with closing(cold(root/path)) as analysis_db:
+                if INDEX in files:
+                    with closing(cold(root/INDEX)) as index:
+                        check_analysis(analysis_db,index,marker['owner'])
+                else:
+                    check_analysis(analysis_db,None,None)
     with closing(cold(root/MAIN)) as db:
         from workbench_writer import validate_format
         from order_migration import verify_originals
