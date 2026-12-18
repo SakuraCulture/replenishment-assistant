@@ -281,13 +281,17 @@ class Walk:
         self.wait(lambda:not mm.reader,'定时准备')
         import warehouse_catalog as wc
         catalogs = wc.Repository(self.path.parent).catalogs()
-        if self.spec.get('odc'):
-            from operating_acceptance import scheduled_inputs
-            catalogs,manifest=scheduled_inputs(self,catalogs)
-        else:
-            manifest = {'files':[{'file':str(p),'warehouse_code':p.stem,'sha256':file_hash(p)} for p in files]}
         calls = self.result['schedule_reads'] = {'calls':[]}
-        mm.platform = lambda cancel:SyntheticPlatforms(mm.repo,catalogs,manifest,cancel,calls)
+        if self.spec.get('odc',{}).get('first_intake'):
+            from operating_acceptance import fresh_schedule
+            mm.platform=fresh_schedule(self,mm,catalogs,files,calls)
+        else:
+            if self.spec.get('odc'):
+                from operating_acceptance import scheduled_inputs
+                catalogs,manifest=scheduled_inputs(self,catalogs)
+            else:
+                manifest = {'files':[{'file':str(p),'warehouse_code':p.stem,'sha256':file_hash(p)} for p in files]}
+            mm.platform = lambda cancel:SyntheticPlatforms(mm.repo,catalogs,manifest,cancel,calls)
         if previous:
             from datetime import timedelta
             clock = mm.repo.clock
@@ -311,12 +315,27 @@ class Walk:
             return run
         mm.timer.start()
         mm.poll()
+        route = self.result['review_trace'] = []
+        def sample(message=''):
+            h = self.win
+            route.append(dict(at=stamp(), message=message, busy=mm.busy(),
+                              publisher=bool(mm.publisher), reader=bool(mm.reader),
+                              lease=bool(h.catalog_sessions.session.lease),
+                              scheduled=bool(mm.worker), timed=bool(h.timed_workbench.worker),
+                              pending=bool(getattr(h,'_large_io_dialog',None)),
+                              tasks=[(item.title,item.state) for item in self.center.items[:3]]))
+        self.win.statusBar().messageChanged.connect(sample)
+        sample('等待审阅入口')
         self.wait(lambda:visible(self.board,'审核本批'),'首页审核本批',25)
+        sample('审阅入口可见')
         self.shot(self.win,'定时首页')
         self.result['route_started'] = stamp()
         self.press(visible(self.board,'审核本批'))
+        sample('接手已点击')
         self.wait(lambda:getattr(self.win,'scheduled_source_run',None)==task['id'] and self.win.daily_desk.review.sign.isVisible()
                   and self.win.daily_desk.review.sign.isEnabled(), '接手原批次',90)
+        self.win.statusBar().messageChanged.disconnect(sample)
+        sample('签发可操作')
         self.shot(self.win, '定时接手')
         self.press(self.win.daily_desk.review.sign)
 

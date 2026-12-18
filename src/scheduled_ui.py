@@ -223,13 +223,18 @@ class Manager(QObject):
         self.dialog.finished.connect(lambda _:setattr(self,'dialog',None));self.dialog.show()
         if any(r['state'] in ('COMPLETE','REVIEW','PAUSED','RUNNING') for r in self.recent):self.dialog.tabs.setCurrentIndex(1)
 
+    def review_blocked(self):
+        # A complete run may become visible while its catalogs are still
+        # being handed to the workbench. Keep the original epoch in view.
+        return bool(self.publisher or self.busy())
+
     def load_ready(self, rid, epoch):
         """Load the exact frozen run. No takeover while the operator is elsewhere."""
         from PySide6.QtWidgets import QApplication
         from work_repository import today
         h = self.host
         center = h.production_tasks
-        if self.busy():
+        if self.review_blocked():
             center.notice('定时补货', '当前作业仍在运行，请稍后从本批接手。')
             return
         if getattr(h,'scheduled_source_run',None) == rid and getattr(self, 'review_epoch', None) == (rid, epoch):
@@ -254,7 +259,7 @@ class Manager(QObject):
 
         def ready(value):
             focus = QApplication.focusWidget()
-            if (self.busy() or h.loaded is not before[0] or h.production is not before[1]
+            if (self.review_blocked() or h.loaded is not before[0] or h.production is not before[1]
                     or not h.home_console.decisions.isVisible() or QApplication.activeModalWidget()
                     or (focus and (focus.inherits('QLineEdit') or focus.inherits('QTextEdit')
                                    or focus.inherits('QAbstractSpinBox') or focus.window() != h))):

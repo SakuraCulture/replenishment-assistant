@@ -65,6 +65,38 @@ def update(driver,before,old):
     d.require(old==afterdocs,'原单、付款、采购及履约版本保持原值')
 
 
+def fresh_schedule(walk,manager,catalogs,files,calls):
+    """Leave first-time verification inside the worker's ordinary sales step."""
+    from scheduled_smoke import SyntheticPlatforms
+    from aoxiang_acquisition import manifest
+    from aoxiang_jobs import Jobs
+    from time import perf_counter
+    cfg=walk.spec['odc']
+    specs=[r for k,r in cfg['versions'].items() if k.startswith('sales/')]
+    provisional={'files':[dict(file=str(p),warehouse_code=p.stem) for p in files]}
+    folder=walk.path.parent/'aoxiang'
+    converted={k:(dict(v,operating=dict(v['operating'],use='scheduled'))
+                  if v.get('operating') else v) for k,v in catalogs.items()}
+
+    class LocalReceipts(SyntheticPlatforms):
+        def sales(self,runner,basis):
+            start=perf_counter()
+            job=Jobs(folder/'jobs.sqlite3').get(cfg.get('command','qa-frozen-ax'))
+            trace=[]
+            def progress(text):
+                trace.append([round(perf_counter()-start,4),str(text)])
+                runner.progress(text)
+            result=manifest(job,folder/'component-state',use='scheduled',cancel=self.cancel,progress=progress)
+            refs=[item['operating']['ref'] for item in result['files']]
+            if len(refs)!=len(specs) or not specs or any(
+                    ref.get(key)!=value for ref,spec in zip(refs,specs) for key,value in spec.items()):
+                raise ValueError('定时任务未沿同一冻结样本完整入库')
+            calls['first_intake']=dict(seconds=perf_counter()-start,steps=trace,refs=refs)
+            return result
+
+    return lambda cancel:LocalReceipts(manager.repo,converted,provisional,cancel,calls)
+
+
 def scheduled_inputs(walk,catalogs):
     from aoxiang_jobs import Jobs
     from aoxiang_acquisition import manifest

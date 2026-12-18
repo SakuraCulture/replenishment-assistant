@@ -72,6 +72,26 @@ class Callbacks(unittest.TestCase):
             if m.reader:m.reader.wait();self.app.processEvents()
             shiboken6.delete(m.status);shiboken6.delete(m)
         self.addCleanup(cleanup);return m,path
+    def test_scheduled_review_waits_for_publication_and_never_replays(self):
+        m,_=self.manager()
+        center=unittest.mock.Mock()
+        m.host.production_tasks=center
+        m.publisher=object()
+        self.assertTrue(m.review_blocked())
+        m.load_ready('only-this-run',7)
+        center.submit.assert_not_called()
+        center.notice.assert_called_once()
+        m.publisher=None
+        m.host.aoxiang_workflows.maintenance_depth=1
+        self.assertTrue(m.review_blocked())
+        m.host.aoxiang_workflows.maintenance_depth=0
+        self.assertFalse(m.review_blocked())
+        center.submit.assert_not_called()
+        m.host.production=object()
+        m.load_ready('only-this-run',7)
+        center.submit.assert_called_once()
+        self.assertEqual(center.submit.call_args.kwargs['key'],('scheduled-review','only-this-run',7))
+
     def test_maintenance_poll_performs_no_database_access(self):
         m,path=self.manager();c=sqlite3.connect(path);c.execute('BEGIN EXCLUSIVE')
         try:
