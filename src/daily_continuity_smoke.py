@@ -204,6 +204,9 @@ class Walk:
             if isinstance(dialog,QMessageBox):
                 self.last_modal = dialog
                 self.shot(dialog,'待处理')
+                if self.scenario=='draft-race' and self.phase in ('left','right'):
+                    from confirmation_race_smoke import conflict
+                    return conflict(self,dialog)
                 if self.scenario in ('ux-long','ux-short') and dialog.windowTitle()=='有作业尚未结束':
                     self.mark('退出前提示仍在工作，默认保持运行',
                               dialog.defaultButton().text()=='保持运行' and '已发送的只查原编号' in dialog.informativeText(),
@@ -217,6 +220,9 @@ class Walk:
             if isinstance(dialog,SigningReview) and not dialog.refreshing:
                 self.last_modal = dialog
                 require(self.stage=='准备与签发', self.stage)
+                if self.scenario=='draft-race':
+                    from confirmation_race_smoke import confirm
+                    return confirm(self,dialog)
                 self.shot(dialog,'签发核对')
                 require(Path(dialog.destination.text()).resolve()==self.export,dialog.destination.text())
                 require(sum(map(len,dialog.warehouses().values())) == self.n, dialog.warehouses())
@@ -361,6 +367,11 @@ class Walk:
             self.press(visible(w,'获取资料并计算'))
             run = self.wait(lambda:not w.worker and visible(w,'审核本轮并签发'),'整批计算',500)
             self.shot(w,'计算完成')
+            if self.scenario=='draft-race':
+                self.press(w.save_job_btn)
+                self.wait(lambda:not w.job_dirty and w.saved_time,'多窗核对原稿保存')
+                self.shot(w,'已保存待签发草稿')
+                return
             self.press(run)
         self.wait(lambda:w.signing_footer.import_returns.isVisible(),'签发落盘')
         if self.spec['mode']!='scheduled' and self.scenario in ('clean','ux-short'):
@@ -732,6 +743,9 @@ class Walk:
                       actual=len(self.ledger))
 
     def walk(self, stack):
+        if self.scenario=='draft-race':
+            from confirmation_race_smoke import exercise
+            return exercise(self)
         if self.scenario in ('strategy-parallel','strategy-serial') and self.phase=='exercise':
             from strategy_daily_smoke import exercise
             return exercise(self,stack)

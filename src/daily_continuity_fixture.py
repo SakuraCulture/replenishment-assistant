@@ -20,7 +20,9 @@ RECOVERY_CASES={'restart','allocate-kill','load-kill','publish-kill','alloc-paus
 def validate(win, root, phase):
     spec = load(root/'qa-daily-87.json')
     sample = root/'sample'
-    if (phase not in ('exercise','recover') or spec['case']!='daily-continuity'
+    paired=(spec.get('scenario')=='draft-race' and phase in ('left','right','reader')
+            and (root/'exercise-result.json').is_file() and load(root/'exercise-result.json').get('passed') is True)
+    if ((phase not in ('exercise','recover') and not paired) or spec['case']!='daily-continuity'
             or spec.get('live_platform') is not False or spec.get('synthetic') is not True
             or any(Path(os.environ[k]).resolve() != root/v for k,v in (
                 ('LOCALAPPDATA','local'),('APPDATA','roaming'),('REPLENISHMENT_DATA_DIR','settings')))
@@ -48,7 +50,7 @@ def validate(win, root, phase):
                         or db.execute("SELECT 1 FROM normal_orders WHERE oid NOT LIKE 'qa-profile-QA87%'").fetchone()
                         or db.execute("SELECT 1 FROM jst_auto_orders WHERE stage<>'PREVIEWED' OR internal IS NOT NULL").fetchone()):
                     raise ValueError('历史样本须为只预览的隔离订单')
-            if saved and ((phase=='exercise' and not history) or saved != stores):
+            if saved and ((phase=='exercise' and not history) or paired or saved != stores):
                 raise ValueError('已有非本轮数据')
     if phase=='recover' and (spec['scenario'] not in RECOVERY_CASES or not (root/'exercise-result.json').exists()):
         raise ValueError('仅可恢复本组断点样本')
