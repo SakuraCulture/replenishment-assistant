@@ -14,7 +14,7 @@ from platform_import_manual_fixture import JstManual
 
 
 RECOVERY_CASES={'restart','allocate-kill','load-kill','publish-kill','alloc-pause','alloc-change',
-                'alloc-stock','order-restart','ax-restart','alloc-ready','alloc-evidence'}
+                'alloc-stock','order-restart','receipt-rollback','ax-restart','alloc-ready','alloc-evidence'}
 
 
 def validate(win, root, phase):
@@ -110,7 +110,7 @@ class Aoxiang(Ax):
                       targets=[dict(buyerWarehouseCode=k,displayName=v) for k,v in stores.items()])
         super().__init__(root, dict(ax_config=config,template=template), component, phase)
         self.scenario = spec['scenario']
-        self.hold = self.scenario == 'receipt-wait'
+        self.hold = self.scenario in ('receipt-wait','receipt-rollback')
         self.interrupted = False
         self.delayed = threading.Event()
         self.proceed = threading.Event()

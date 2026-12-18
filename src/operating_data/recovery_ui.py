@@ -117,9 +117,19 @@ class Recovery(QDialog):
 
 def launch(app,fixture=None):
     import data_location
+    from application_runtime import Runtime
+    # This path intentionally bypasses the live workbench, including its
+    # repositories and leases. Still own Qt workers and deferred deletions
+    # until main() releases the runtime on the GUI thread.
+    folder=data_location.control()/'diagnostics'/'offline-recovery'
+    runtime=Runtime(folder,folder=folder)
+    runtime.bind_qt(app)
     view=Recovery(data_location.hint())
+    runtime.window=view
     view.show()
     if fixture is not None:
         from operating_center_smoke import start_smoke
         start_smoke(app,view,fixture,offline=True)
-    return app.exec()
+    code=app.exec()
+    runtime.transition('EVENT_LOOP_EXIT')
+    return code

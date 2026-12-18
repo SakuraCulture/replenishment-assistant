@@ -389,7 +389,9 @@ class Driver:
             self.report['finished']=datetime.now().astimezone()
             save(self.out,self.report)
             if offline:
-                self.app.exit(0 if self.report['passed'] else 3)
+                self.win.close()
+                code=0 if self.report['passed'] else 3
+                QTimer.singleShot(0,self.app,lambda:self.app.exit(code))
             else:
                 # A window close drains the normal queues and owned sessions.
                 # Never stop the application loop while a helper is active.

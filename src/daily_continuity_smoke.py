@@ -617,10 +617,10 @@ class Walk:
 
     def receipts(self, total):
         self.stage = '收货同步'
-        if self.scenario.startswith('receipt-') and self.scenario!='receipt-wait':
+        if self.scenario.startswith('receipt-') and self.scenario not in ('receipt-wait','receipt-rollback'):
             from receipt_progress_smoke import inspect
             inspect(self)
-        if self.scenario == 'receipt-wait':
+        if self.scenario in ('receipt-wait','receipt-rollback'):
             def held():
                 if not self.idle():
                     return
@@ -632,6 +632,18 @@ class Walk:
             self.mark('未到货不写入实收',not self.ax.state['acknowledged'] and not self.stage_count('receipt'),
                       waiting=[dict(id=x['id'],po=x['order_id'],next_at=x['next_at']) for x in rows])
             self.shot(self.win,'待平台实际收货')
+            if self.scenario=='receipt-rollback':
+                proof={x['id']:x['order_id'] for x in rows}
+                self.result['pending_po']=proof
+                if self.phase=='exercise':
+                    self.mark('保留已关联采购单，关闭时没有实收',len(proof)==self.n and len(set(proof.values()))==self.n)
+                    return
+                from daily_continuity_fixture import load
+                start=load(self.root/'exercise-result.json')
+                self.mark('沿原采购单核实，未重做实付或提交',
+                          proof==start['pending_po'] and start['exe_sha256']==self.result['exe_sha256']
+                          and self.stage_count('payment')==self.n and not self.jst.calls
+                          and not any(c[0] in ('purchase.start','purchase.submit') for c in self.ax.calls))
             self.ax.hold = False
             self.advanced = 3605
             self.log('隔离时钟前移 3605 秒，模拟平台出现终态凭据')
@@ -770,6 +782,11 @@ class Walk:
         if self.phase=='exercise':
             self.sign()
         stack.enter_context(patch('catalog_session_ui.manager',lambda *_: SimpleNamespace(session=self.jst)))
+        if self.scenario=='receipt-rollback' and self.phase=='recover':
+            self.press(self.win.navigation.buttons['tracking'])
+            self.receipts(self.n)
+            self.verify()
+            return
         if self.scenario=='order-restart' and self.phase=='recover':
             from daily_order_checks_smoke import resume
             return resume(self)
@@ -854,6 +871,8 @@ class Walk:
         if self.scenario=='no-id':
             self.late_reply()
         self.receipts(first)
+        if self.scenario=='receipt-rollback':
+            return
         if self.scenario in ('finance-split','finance-scope'):
             self.mark('仅确认范围产生付款采购和实收',
                       self.stage_count('payment')==self.stage_count('receipt')==len(set(self.ax.state['uploads']))==
