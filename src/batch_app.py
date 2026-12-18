@@ -129,7 +129,13 @@ class BatchWindow(WarehouseUi,SessionWindow):
         products=self.products.path if self.master_legacy.isChecked() else self.catalog_repository
         if self.sales.paths and products:
             self.input_dirty=True;self.mark_dirty()
-            self.job(batch_service.load,(self.sales.paths,products),self.loaded_ok)
+            paths=self.sales.paths
+            frozen={r['path']:r['operating'] for r in (self.loaded or {}).get('intake',{}).get('files',())
+                    if r.get('operating') and r['path'] in paths}
+            if frozen:
+                from operating_data.readers import Selection
+                paths=Selection(paths,frozen)
+            self.job(batch_service.load,(paths,products),self.loaded_ok)
     def loaded_ok(self,loaded):
         self.reset_calculation_snapshot()
         if loaded['intake'].get('catalogs') is not None:

@@ -172,6 +172,12 @@ class Walk:
         if not dialog or dialog is self.last_modal:
             return
         try:
+            if dialog.objectName()=='operatingSelection' and self.spec.get('odc'):
+                self.last_modal=dialog
+                self.press(visible(dialog,'选中筛选结果'))
+                self.shot(dialog,'采用清单')
+                self.press(visible(dialog,'采用所选资料'),decision=True)
+                return
             if (self.scenario=='alloc-pause' and self.phase=='recover'
                     and dialog.windowTitle()=='确认生成聚水潭订单'):
                 from PySide6.QtWidgets import QTableView
@@ -314,8 +320,14 @@ class Walk:
         else:
             self.result['route_started'] = stamp()
             self.press(self.wait(lambda:visible(w,'开始日常补货'),'开始补货'))
-            self.press(self.wait(lambda:visible(w,'添加补货文件'),'选择建议'))
+            if self.spec.get('odc'):
+                self.press(self.wait(lambda:visible(w,'选择经营版本'),'原采集版本'))
+            else:
+                self.press(self.wait(lambda:visible(w,'添加补货文件'),'选择建议'))
             self.wait(lambda:not w.worker and w.loaded and visible(w,'获取资料并计算'),'导入建议')
+            if self.spec.get('odc'):
+                from operating_acceptance import verify_adoption
+                verify_adoption(self)
             self.shot(w,'准备数据')
             self.press(visible(w,'获取资料并计算'))
             run = self.wait(lambda:not w.worker and visible(w,'审核本轮并签发'),'整批计算',500)
@@ -684,8 +696,10 @@ class Walk:
         if self.scenario in ('clean','receipt-wait','restart'):
             self.mark('后台无失败任务',not errors,failed=errors)
         if self.scenario in ('clean','receipt-wait'):
-            self.mark('保留七项人工决定',sum(c['business'] for c in self.ledger)==7)
-            self.mark('正常路径点击',len(self.ledger)<=(20 if self.spec['mode']=='manual' else 18),
+            extra=int(bool(self.spec.get('odc')) and self.spec['mode']=='manual')
+            self.mark('保留七项人工决定'+('及版本选择' if extra else ''),
+                      sum(c['business'] for c in self.ledger)==7+extra)
+            self.mark('正常路径点击',len(self.ledger)<=(20 if self.spec['mode']=='manual' else 18)+2*extra,
                       actual=len(self.ledger))
 
     def walk(self, stack):

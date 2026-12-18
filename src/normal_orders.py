@@ -258,7 +258,7 @@ class Repository:
         # The optional helper receives one store at a time and cannot write SQLite.
         from signing_encoding import Lane, encode_store, encoded_size
         with stage('完整草稿锁前编码'):
-            _,work_pack,digest=wr.prepare_job(day,payload,progress,store=store)
+            prepared_info,work_pack,digest=wr.prepare_job(day,payload,progress,store=store)
         stamp=wr.now()
         changed_job=not planned_job or planned_job[1]!=digest
         work_revision=uuid.uuid4().hex if changed_job else planned_job[0]
@@ -356,6 +356,10 @@ class Repository:
                 del job
             present=signing_row_blocks.existing(db,reused,day)
         trace('签发归档锁前编码路数', stores=len(codes), helper_stores=parallel, lanes=2 if parallel else 1)
+        from operating_data.publication import signing
+        adoption=signing(self.work.path,day,prepared_info.get('_operating'),payload,heads,
+                         publications,changed_job,planned_job,digest,progress,cancel)
+        adoption.remember(info)
         # Export recovery can persist these exact planned identities before the
         # transaction starts. Their existence is still checked against the DB;
         # preparing an identity never constitutes successful signing.
@@ -449,6 +453,7 @@ class Repository:
                     from policy_progress import publish
                     publish(db,result,head['warehouse_heads'],day)
             result=record=None
+            adoption.attach(db)
             progress('事务内容准备完成，检查最终取消请求…')
             checkpoint(cancel)
             # Linearization boundary: after this check, commit must finish or fail.
@@ -461,6 +466,7 @@ class Repository:
         trace('归档等待写锁', seconds=lock_acquired-lock_wait)
         trace('归档持锁到提交前', seconds=commit_start-lock_acquired)
         trace('归档实际提交', seconds=committed-commit_start)
+        adoption.acknowledge()
         self.verify_issued(heads,progress=notify)
         if headers_only:return heads
         with stage('读取并验证签发快照',notify):return [{**self.get(day,h['store'],h['revision'],progress=notify),**({'warehouse_heads':h['warehouse_heads']} if choice is not None else {})} for h in heads]

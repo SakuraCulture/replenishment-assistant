@@ -64,7 +64,10 @@ class Preparation(StoreActions):
             ('核对所选资料依据', self.selected_details),
             ('资料与连接维护', self.details),
         ])
-        main.addLayout(row(label('门店补货资料', 'consoleHeading'), None, tools))
+        from operating_data.picker import open_picker
+        self.version_button=button('选择经营版本',lambda:open_picker(h))
+        self.version_button.setToolTip('按本日原采集号和门店使用已核验的建议，不重新下载')
+        main.addLayout(row(label('门店补货资料', 'consoleHeading'), None, self.version_button,tools))
         self.add_button = button('添加补货文件', lambda:h.sales.choose(host=h))
         self.replace_button = button('替换所选资料', self.replace_selected)
         self.replace_button.setEnabled(False)

@@ -33,6 +33,10 @@ def validate(win, root, phase):
     if stores != {f'QA87{n+1:03d}' for n in range(data['stores'])} or not 1 <= len(stores) <= 40:
         raise ValueError('非隔离门店')
     for name, digest in data['hashes'].items():
+        if spec.get('odc',{}).get('absent') and name.startswith(('sales/','catalogs/')):
+            from operating_acceptance import verify_absent
+            verify_absent(root,spec,sample,name,digest)
+            continue
         if not (sample/name).resolve().is_relative_to(sample) or file_hash(sample/name) != digest:
             raise ValueError('原样本变化')
     with closing(sqlite3.connect(win.work_repository.path.resolve().as_uri()+'?mode=ro',uri=True)) as db:

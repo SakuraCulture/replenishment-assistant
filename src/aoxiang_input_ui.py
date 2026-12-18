@@ -7,7 +7,7 @@ import batch_service
 from aoxiang_acquisition import verify_loaded
 
 
-def adopt(host, value, *, guided=False, merge=False, background=False, on_adopted=None, confirm_parent=None):
+def adopt(host, value, *, guided=False, merge=False, background=False, on_adopted=None, confirm_parent=None, stay_current=False):
     if host.worker or host.readonly or host.closing:
         return False
     products = host.products.path if host.master_legacy.isChecked() else host.catalog_repository if host.catalogs else None
@@ -82,7 +82,7 @@ def adopt(host, value, *, guided=False, merge=False, background=False, on_adopte
         if flow is not None:
             flow.calculate_after_check = guided and not background
             flow.record_acquisition(value)
-        if background:
+        if background or stay_current:
             host.loaded_ok(loaded, stay_current=True)
             if guided and flow is not None:
                 flow.calc_after_load = tuple(item['warehouse_code'] for item in value['files'])
