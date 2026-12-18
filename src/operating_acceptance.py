@@ -26,3 +26,40 @@ def verify_adoption(walk):
             and len(set(v['dataset'] for v in actual))==len(actual))
     walk.mark('采用清单逐店核对原采集版本',ok,expected=len(expected),
               mode=cfg['mode'],actual=[v['dataset'] if v else None for v in actual])
+
+
+def update(driver,before,old):
+    import json
+    from unittest.mock import patch
+    from aoxiang_jobs import Jobs
+    from store_resume_smoke import TT
+    from store_resume_cases import ready,no_change,verify_difference,save_draft
+    from store_resume_evidence import documents,save
+    d=driver
+    h=d.h
+    cfg=json.loads((d.root/'odc.json').read_text('utf-8'))
+    missing=d.case=='odcMissing'
+    if missing:
+        d.require(len(before)==25 and TT not in before and d.v.counts['资料就绪']==25,
+                  '25 家已有结果，只有目标门店待补',counts=d.v.counts)
+    if d.case=='odcForty':
+        d.require(len(before)==40 and any(set(x.get('verified_stores',{}))=={TT,'D03'}
+                  for x in h.loaded['intake']['files']),'40 家中两店原来共用一份资料')
+    with patch.object(Jobs,'dispatch',side_effect=AssertionError('禁止额外派发导出')) as send:
+        d.click(d.v.version_button)
+        d.settled()
+        reports=h.loaded['intake']['files']
+        refs=[x['operating'] for x in reports if x.get('operating')]
+        d.require(len(refs)==1 and refs[0]==dict(mode='active',use='update',ref=cfg['ref'])
+                  and len(d.report['reads'])==1 and len(d.report['reads'][0])==1,
+                  '只读取并采用所选原采集版本',actual=refs)
+        ready(d,before)
+        after=d.observe('after')
+        no_change(d,before,after,[TT])
+        if not missing:
+            verify_difference(d,before,after)
+        d.require(send.call_count==0,'本地采用没有派发新导出',dispatches=send.call_count)
+        save_draft(d)
+    afterdocs=documents(h.work_repository.path)
+    save(d.out/'documents-after.json',afterdocs)
+    d.require(old==afterdocs,'原单、付款、采购及履约版本保持原值')

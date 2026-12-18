@@ -112,6 +112,10 @@ def exercise(d):
     d.select(TT)
     d.shot('02-仅选目标店')
     updates={TT}
+    if case in ('odcMissing','odcForty','odcPaid','odcOnly'):
+        from operating_acceptance import update
+        update(d,before,old)
+        return
     if case in ('reopen','reopenpaid'):
         d.require(len(before)==26 and not d.u.resume and all(s['state']['state']=='已完成' for s in before.values()),
                   '重启读取已保存的26家完成状态，无重复待办理')
