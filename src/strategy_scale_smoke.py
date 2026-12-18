@@ -34,6 +34,39 @@ class Repaint(QObject):
         return False
 
 
+def foreground(ui,d):
+    """Timestamp first paint and verified response while the real trial is running."""
+    from strategy_increment_smoke import screen
+    report=ui.report['foreground']=[]
+    watch=Repaint(d)
+    def act(title,control,dispatch,ok):
+        QTest.qWait(70)
+        assert d.trial_active and d.isVisible() and control.isVisible()
+        control.installEventFilter(watch)
+        try:
+            watch.elapsed=None
+            watch.start=clock()
+            dispatch()
+            sent=clock()-watch.start
+            ui.wait(lambda:ok() and watch.elapsed is not None,'测算中 · '+title,10)
+            report.append(dict(action=title,returned=sent,paint=watch.elapsed,confirmed=clock()-watch.start,
+                               page=d.pages.number.value(),running=d.trial_active))
+        finally:
+            watch.start=None
+            control.removeEventFilter(watch)
+    ui.wait(lambda:d.pages.forward.isEnabled() and d.pages.isVisible(),'测算中分页就绪',15)
+    rev=d.j.rev
+    for store in ('QA41','QA42','QA43'):
+        first=d.pages.number.value()
+        table=d.pages.current()
+        act('下一页',table.viewport(),lambda:ui.click(d.pages.forward),lambda:table.rows.page==first+1)
+        act('上一页',table.viewport(),lambda:ui.click(d.pages.back),lambda:table.rows.page==first)
+        act('键入门店',d.search,lambda:screen(ui,d,store),lambda:d.search.text()==store)
+        act('清空筛选',d.search,lambda:screen(ui,d,''),lambda:not d.search.text())
+    ui.check(all(r['running'] for r in report) and d.j.rev==rev,'精算时切页和筛选不改变作业修订')
+    ui.shot('精算中-表格可操作',d)
+
+
 def interaction(ui,d):
     from strategy_job import pair_of
     replies=ui.report['paint']=[]

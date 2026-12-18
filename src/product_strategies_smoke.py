@@ -131,8 +131,17 @@ def start_smoke(app, win, args):
         original = catalog_sync_ui.collect_scoped
         repo = Repository(win.work_repository.path)
         day = win.job_day
+        recorder = None
         try:
             app.setQuitOnLastWindowClosed(False)
+            if '--record-steps' in args[2:]:
+                if mode not in ('impactresume','impactseededpause','impactedit','impactseedededit'):
+                    raise ValueError('此场景未声明录制范围')
+                from confirmation_race_smoke import Recording
+                from types import SimpleNamespace
+                recorder=Recording(SimpleNamespace(phase=mode,root=root,win=win,app=app))
+                recorder.timer.setInterval(750)
+                report['recording']=str(recorder.folder.name)
             if mode in ('reviewblank','reviewlimits','reviewviews','reviewrunning',
                          'reviewlate','reviewfuture','reviewhistory','reviewexpired'):
                 from strategy_review_smoke import start
@@ -259,6 +268,8 @@ def start_smoke(app, win, args):
             shot('未通过-'+mode)
         finally:
             catalog_sync_ui.collect_scoped = original
+            if recorder:
+                recorder.finish()
             (root/(mode+'.json')).write_text(json.dumps(report,ensure_ascii=False,indent=2),'utf-8')
             win.job_dirty = False
             win._discard_close = True
