@@ -69,7 +69,9 @@ def execute(repo,operation,args,cancel,progress,rpc):
     try:
         repo.change(rid,state='RUNNING')
         if operation=='ingest':
-            service.load_master(repo,args['path'],args['warehouse'],run=rid,cancel=cancel,progress=progress)
+            service.load_master(repo,args['path'],args['warehouse'],run=rid,cancel=cancel,progress=progress,
+                                expected=args.get('sha256'),expected_rows=args.get('rows'),
+                                observed=args.get('observed'),operating=args.get('operating'))
         elif operation=='recalculate':
             with repo.connect() as db:
                 snapshots=[dict(r) for r in db.execute('SELECT s.*,o.path FROM run_snapshots r JOIN snapshots s ON s.id=r.snapshot JOIN originals o ON o.sha=s.source_sha WHERE r.run=?',(source['id'],))]

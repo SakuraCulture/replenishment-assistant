@@ -137,9 +137,13 @@ def execute(repo,operation,args,cancel,progress,rpc):
         rid=repo.new_run(day=args.get('day'))['id'];catalogs={}
         for warehouse,item in args.get('catalogs',{}).items():
             checkpoint(cancel)
-            catalogs[warehouse]=load_catalog(repo,item['file'],warehouse,expected=item['sha256'],expected_rows=item['rows'],cancel=cancel,progress=progress)
+            catalogs[warehouse]=load_catalog(repo,item['file'],warehouse,expected=item['sha256'],
+                                              expected_rows=item['rows'],cancel=cancel,progress=progress,
+                                              source_run=rid,observed=item.get('observed'),
+                                              operating=item.get('operating'))
         repo.change(rid,catalogs=catalogs)
         for item in args['files']:
-            load_store(repo,rid,item['store'],item['file'],observed=item['observed'],expected=item['sha256'],expected_rows=item['rows'],cancel=cancel,progress=progress)
+            load_store(repo,rid,item['store'],item['file'],observed=item['observed'],expected=item['sha256'],
+                       expected_rows=item['rows'],cancel=cancel,progress=progress,operating=item.get('operating'))
         return repo.publish(rid)
     raise ValueError('未知分析操作')
