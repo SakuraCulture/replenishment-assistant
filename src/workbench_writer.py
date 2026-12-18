@@ -36,13 +36,16 @@ class Writer(Connection):
         return result
 
 
-def connect(path, *, timeout=.1, create=False, workflow=False, legacy_workflow=False):
+def connect(path, *, timeout=.1, create=False, workflow=False, legacy_workflow=False, strict_refs=False):
     file = canonical(path, create=create)
     db = sqlite3.connect(file.as_uri()+'?mode=rw', uri=True, timeout=timeout, factory=Writer)
     try:
         db.workflow = workflow
         db.legacy_workflow = legacy_workflow
         db.execute('PRAGMA synchronous=FULL')
+        if strict_refs:
+            db.execute('PRAGMA foreign_keys=ON')
+            db.execute('PRAGMA trusted_schema=OFF')
         attach(db)
         return db
     except BaseException:
@@ -95,7 +98,7 @@ def activate(db, *, workflow=False, schema='main', legacy_workflow=False):
 
 @contextmanager
 def transaction(path, cancel=None, *, timeout=.1, create=False, workflow=False, legacy_workflow=False,
-                operation=None, progress=None, deadline=None):
+                operation=None, progress=None, deadline=None, strict_refs=False):
     def sqlite_wait(phase, exc):
         timing.setdefault('sqlite_busy', {}).setdefault(phase, getattr(exc, 'sqlite_errorcode', None))
         if progress is not None:
@@ -108,7 +111,7 @@ def transaction(path, cancel=None, *, timeout=.1, create=False, workflow=False, 
             checkpoint(cancel)
             try:
                 return connect(path, timeout=timeout, create=create, workflow=workflow,
-                               legacy_workflow=legacy_workflow)
+                               legacy_workflow=legacy_workflow, **({'strict_refs': True} if strict_refs else {}))
             except sqlite3.OperationalError as exc:
                 if not operation or not is_busy(exc) or time.monotonic() >= until:
                     raise

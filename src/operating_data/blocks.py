@@ -1,0 +1,193 @@
+"""Immutable, restartable month writes and transactional, bounded reads."""
+from __future__ import annotations
+
+from hashlib import sha256
+import json
+import zlib
+
+from runtime_support import checkpoint
+from .audit import digest,stable_bytes,token,ReviewRequired
+from .projection import Projection
+from .storage import json_text,now,require_room
+from .workbook import Workbook,CODEC
+
+
+BLOCK_ROWS=256
+MAX_BLOCK=64*1024**2
+FACTS='row_no,block,row_sha,disposition,sku,stock,sales,inbound'
+BLOCK='sheet,block,first_row,last_row,nrows,ncells,business_sha,bytes'
+SUMMARY='structure,structure_sha,business_sha,nrows,ncells'
+
+
+def begin(center,loc,event,cid,cancel):
+    with center.month_writer(loc,'month.start',cancel) as db:
+        key=(cid,event.source_sha,CODEC,event.access.sha)
+        db.execute('''INSERT OR IGNORE INTO content(id,source_sha,codec,access_sha,complete,created_at)
+                      VALUES(?,?,?,?,0,?)''',(*key,now()))
+        row=db.execute('SELECT * FROM content WHERE id=?',(cid,)).fetchone()
+        if tuple(row[k] for k in ('id','source_sha','codec','access_sha'))!=key:
+            raise ReviewRequired('分区内容的来源、权限或编码不一致')
+        return dict(row)
+
+
+def batches(rows,cancel):
+    data=[]
+    size=0
+    for row in rows:
+        checkpoint(cancel)
+        raw=stable_bytes(row)
+        if len(raw)>MAX_BLOCK-2:
+            raise ReviewRequired('源行过长，请保留原件')
+        if data and (size+len(raw)>8*1024**2 or len(data)>=BLOCK_ROWS):
+            yield data
+            data=[]
+            size=0
+        data.append((row,raw))
+        size+=len(raw)+1
+    if data:
+        yield data
+
+
+def prepare(part,sheet,block,projection):
+    data=b'['+b','.join(raw for row,raw in part)+b']'
+    compressed=zlib.compress(data,5)
+    meta=(sheet,block,part[0][0][0],part[-1][0][0],len(part),sum(len(r[2]) for r,x in part),
+          digest(data),len(data))
+    facts=[(row[0],block,sha256(raw).digest(),*projection.record(row)) for row,raw in part]
+    return meta,compressed,facts
+
+
+def append(center,loc,seq,meta,compressed,facts,cancel):
+    with center.month_writer(loc,'month.block',cancel) as db:
+        row=db.execute(f"SELECT {BLOCK} FROM source_block WHERE content=? AND sheet=? AND block=?",
+                       (seq,*meta[:2])).fetchone()
+        if row:
+            if tuple(row)!=meta:
+                raise ReviewRequired('中断片段与原内容不一致，请隔离核实')
+            return False
+        db.execute('INSERT INTO source_block VALUES(?,?,?,?,?,?,?,?,?,?)',(seq,*meta,compressed))
+        db.executemany('INSERT INTO source_row VALUES(?,?,?,?,?,?,?,?,?,?)',
+                       ((seq,meta[0],*f) for f in facts))
+    return True
+
+
+def sheet_values(info,fields):
+    return (info['index'],info['name'],info['state'],info['max_row'],info['max_col'],
+            1 if fields['fields'] else None,json_text(info['merges']),json_text(info['columns']))
+
+
+def write(center,loc,event,cid,path,probe,cancel):
+    row=begin(center,loc,event,cid,cancel)
+    if row['complete']:
+        return row
+    seq=row['seq']
+    maps=[]
+    chunks=[]
+    with Workbook(path) as book:
+        for s in book.sheets:
+            n=s['index']
+            proj=Projection(event.access,n,book.formats,book.epoch)
+            for b,part in enumerate(batches(book.rows(n),cancel)):
+                meta,data,facts=prepare(part,n,b,proj)
+                require_room(loc[0],len(data)*3+len(facts)*512)
+                added=append(center,loc,seq,meta,data,facts,cancel)
+                chunks.append(meta)
+                probe('after_block' if added else 'resume_block',len(chunks))
+            maps.append(proj.summary(s))
+        structure=dict(epoch=book.epoch,sheets=book.sheets,formats=book.formats,
+                       issues=book.issues,protected=sorted(book.evidence),maps=maps,blocks=chunks)
+    text=json_text(structure)
+    h=digest(text.encode('utf-8'))
+    values=(text,h,token(CODEC,h,[v[6] for v in chunks]),sum(m[4] for m in chunks),sum(m[5] for m in chunks))
+    sheets=[sheet_values(s,p) for s,p in zip(book.sheets,maps)]
+    with center.month_writer(loc,'month.complete',cancel) as db:
+        db.executemany('INSERT INTO sheet VALUES(?,?,?,?,?,?,?,?,?)',((seq,*s) for s in sheets))
+        db.executemany('INSERT INTO field VALUES(?,?,?,?,?,?)',
+                       ((seq,p['sheet'],*f) for p in maps for f in p['fields']))
+        if db.execute('''UPDATE content SET structure=?,structure_sha=?,business_sha=?,nrows=?,ncells=?,
+                         complete=1 WHERE seq=? AND complete=0''',(*values,seq)).rowcount!=1:
+            raise ReviewRequired('分区内容已变化，停止发布')
+        row=db.execute('SELECT * FROM content WHERE seq=?',(seq,)).fetchone()
+    probe('after_month',len(chunks))
+    return dict(row)
+
+
+def decode(block):
+    size=block['bytes']
+    if not 2<=size<=MAX_BLOCK:
+        raise ReviewRequired('分段长度无效')
+    try:
+        codec=zlib.decompressobj()
+        raw=codec.decompress(block['data'],size+1)
+        if (not codec.eof or codec.unused_data or len(raw)!=size or digest(raw)!=block['business_sha']):
+            raise ReviewRequired('分段摘要核对失败')
+        return json.loads(raw)
+    except (zlib.error,UnicodeError,json.JSONDecodeError) as exc:
+        raise ReviewRequired('分区数据损坏，请恢复原版') from exc
+
+
+class Reader:
+    """Opened only inside a consistent month read transaction."""
+    def __init__(self,db,access,cid,source_sha,expected):
+        row=db.execute('SELECT * FROM content WHERE id=? AND complete=1',(cid,)).fetchone()
+        if (not row or row['source_sha']!=source_sha or row['access_sha']!=access.sha or row['codec']!=CODEC
+                or any(row[k]!=expected[k] for k in ('business_sha','structure_sha','nrows','ncells'))
+                or digest(row['structure'].encode('utf-8'))!=row['structure_sha']):
+            raise ReviewRequired("月库内容与版本的身份、结构或业务摘要不一致")
+        self.db=db
+        self.seq=row['seq']
+        self.access=access
+        s=self.structure=json.loads(row['structure'])
+        self.epoch=s['epoch']
+        self.formats=s['formats']
+        self.sheets=s['sheets']
+        actual=db.execute(f'SELECT {BLOCK} FROM source_block WHERE content=? ORDER BY sheet,block',(self.seq,))
+        if ([list(m) for m in actual]!=s['blocks'] or len(s['maps'])!=len(s['sheets'])
+                or token(CODEC,row['structure_sha'],[b[6] for b in s['blocks']])!=row['business_sha']
+                or sum(b[4] for b in s['blocks'])!=row['nrows'] or sum(b[5] for b in s['blocks'])!=row['ncells']):
+            raise ReviewRequired('分段计数或版本摘要不一致')
+        self._check_index()
+
+    def _check_index(self):
+        query='SELECT * FROM sheet WHERE content=? ORDER BY n'
+        if ([tuple(r)[1:] for r in self.db.execute(query,(self.seq,))]
+                !=[sheet_values(s,p) for s,p in zip(self.sheets,self.structure['maps'])]):
+            raise ReviewRequired('表结构索引待恢复')
+        query='SELECT * FROM field WHERE content=? ORDER BY sheet,col'
+        if ([list(r)[1:] for r in self.db.execute(query,(self.seq,))]
+                !=[[p['sheet'],*f] for p in self.structure['maps'] for f in p['fields']]):
+            raise ReviewRequired('列索引待恢复')
+
+    def rows(self,n,*,verify_projection=False,cancel=None):
+        if not 1<=n<=len(self.sheets):
+            raise ReviewRequired('所选工作表不属于本版本')
+        sql='SELECT * FROM source_block WHERE content=? AND sheet=? ORDER BY block'
+        if verify_projection:
+            proj=Projection(self.access,n,self.formats,self.epoch)
+            facts=iter(self.db.execute(f'SELECT {FACTS} FROM source_row WHERE content=? AND sheet=? ORDER BY row_no',
+                                       (self.seq,n)))
+        for b in self.db.execute(sql,(self.seq,n)):
+            checkpoint(cancel)
+            rows=decode(b)
+            if (len(rows)!=b['nrows'] or sum(len(r[2]) for r in rows)!=b['ncells']
+                    or rows[0][0]!=b['first_row'] or rows[-1][0]!=b['last_row']):
+                raise ReviewRequired('分段边界或坐标不一致')
+            for row in rows:
+                if verify_projection:
+                    expected=(row[0],b['block'],sha256(stable_bytes(row)).digest(),*proj.record(row))
+                    if tuple(next(facts,()))!=expected:
+                        raise ReviewRequired(f'表 {n} 第 {row[0]} 行索引与内容不一致')
+                yield row
+        if verify_projection and (next(facts,None) or proj.summary(self.sheets[n-1])!=self.structure['maps'][n-1]):
+            raise ReviewRequired('源行与去向索引不一致')
+
+    def verify(self,cancel=None):
+        for s in self.sheets:
+            for _ in self.rows(s['index'],verify_projection=True,cancel=cancel):
+                pass
+        self.check_count()
+
+    def check_count(self):
+        n=self.db.execute('SELECT count(*) FROM source_row WHERE content=?',(self.seq,)).fetchone()[0]
+        if n!=sum(b[4] for b in self.structure['blocks']):
+            raise ReviewRequired('月库源行数不符')
