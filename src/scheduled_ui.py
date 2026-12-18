@@ -72,7 +72,7 @@ class Manager(QObject):
 
     def platform(self,cancel):return Platforms(self.folder,self.repo.path,self.host.aoxiang_workflows,self.catalog_owner,cancel)
 
-    def busy(self):
+    def busy(self, *, review=False):
         h=self.host
         pending=getattr(h,'_large_io_dialog',None)
         maintenance=getattr(getattr(h,'aoxiang_workflows',None),'maintenance_depth',0)
@@ -83,7 +83,18 @@ class Manager(QObject):
                     getattr(getattr(h,'browser_startup',None),'workers',None) or
                     not parallel and (h.catalog_sessions.session.lease or getattr(getattr(h,'stockout',None),'worker',None)
                                       or getattr(getattr(h,'timed_workbench',None),'worker',None)) or
-                    not parallel and h.jst_generator.worker or getattr(h,'closing',False))
+                    not parallel and self._allocation_busy(h.jst_generator,review) or getattr(h,'closing',False))
+
+    @staticmethod
+    def _allocation_busy(generator,review):
+        if not generator.worker:
+            return False
+        # A 3s empty queue poll can finish before its Qt finished signal is handled.
+        # Generator marks active_work before recovery, authorization or allocation.
+        # Only review of a frozen run may overlap that idle poll. The load callback
+        # rechecks before adoption. Preserve the stricter scheduler admission rule.
+        return (not review or getattr(generator,'active_work',None) is not False or
+                bool(getattr(generator,'committing',False)))
 
     def timed_active(self,timed,hub):
         return bool(self.worker or self.publisher or timed.worker or
@@ -226,7 +237,7 @@ class Manager(QObject):
     def review_blocked(self):
         # A complete run may become visible while its catalogs are still
         # being handed to the workbench. Keep the original epoch in view.
-        return bool(self.publisher or self.busy())
+        return bool(self.publisher or self.busy(review=True))
 
     def load_ready(self, rid, epoch):
         """Load the exact frozen run. No takeover while the operator is elsewhere."""

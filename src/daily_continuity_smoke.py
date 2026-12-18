@@ -334,6 +334,10 @@ class Walk:
         def sample(message=''):
             h = self.win
             route.append(dict(at=stamp(), message=message, busy=mm.busy(),
+                              review_blocked=mm.review_blocked(),
+                              allocation_worker=bool(h.jst_generator.worker),
+                              allocating=h.jst_generator.active_work, committing=h.jst_generator.committing,
+                              foreground=bool(h.worker),maintenance=h.aoxiang_workflows.maintenance_depth,
                               publisher=bool(mm.publisher), reader=bool(mm.reader),
                               lease=bool(h.catalog_sessions.session.lease),
                               scheduled=bool(mm.worker), timed=bool(h.timed_workbench.worker),
