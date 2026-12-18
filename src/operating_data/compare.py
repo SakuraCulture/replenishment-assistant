@@ -126,6 +126,75 @@ def source_map(staged,selected,conflicts):
     return result
 
 
+def _ranges_digest(count,origins,ranges):
+    payload=json.dumps([count,origins,ranges],ensure_ascii=False,separators=(',',':'))
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def _expand_links(value):
+    if 'format' not in value:
+        for n,i in value['rows']:
+            if type(i) is not int or i<0:
+                raise ValueError
+            sheet,path,target,first=value['sources'][i]
+            yield (sheet,n),(path,target,first)
+        return
+    count,origins,ranges=value['count'],value['origins'],value['ranges']
+    if (value['format']!='ranges-v1' or type(count) is not int or count<1 or
+            value['sha256']!=_ranges_digest(count,origins,ranges)):
+        raise ValueError
+    remaining=count
+    for index,n,first,size,step in ranges:
+        if (any(type(x) is not int for x in (index,n,first,size,step)) or index<0 or
+                not 1<=size<=min(1048576,remaining) or step not in (0,1)):
+            raise ValueError
+        sheet,path,target=origins[index]
+        for i in range(size):
+            yield (sheet,n+i),(path,target,first+step*i)
+        remaining-=size
+    if remaining:
+        raise ValueError
+
+
+def merge_links(value):
+    """Expand either receipt to (source sheet, row) -> (retained path, sheet, row)."""
+    seen=set()
+    try:
+        for key,target in _expand_links(value):
+            if (key in seen or any(not isinstance(x,str) or not x for x in (key[0],*target[:2])) or
+                    any(type(n) is not int or not 1<=n<=1048576 for n in (key[1],target[2]))):
+                raise ValueError
+            seen.add(key)
+            yield key,target
+    except (ValueError,KeyError,IndexError,TypeError,OverflowError) as exc:
+        raise ReviewRequired('重复行坐标或合并依据损坏，请核对原资料') from exc
+
+
+def _compact(links):
+    """Describe full runs only. Never coalesce across a gap, sheet or retained source."""
+    keys={}
+    ranges=[]
+    for (sheet,n),(path,target,first) in sorted(links.items()):
+        index=keys.setdefault((sheet,path,target),len(keys))
+        if ranges:
+            last=ranges[-1]
+            k,start,to,size,step=last
+            if index==k and n==start+size:
+                if size==1 and first-to in (0,1):
+                    last[4]=step=first-to
+                if first==to+size*step:
+                    last[3]+=1
+                    continue
+        ranges.append([index,n,first,1,0])
+    origins=[list(k) for k in keys]
+    count=len(links)
+    receipt=dict(format='ranges-v1',count=count,origins=origins,ranges=ranges,
+                 sha256=_ranges_digest(count,origins,ranges))
+    if dict(merge_links(receipt))!=links:
+        raise ReviewRequired('重复行归属复核不符')
+    return receipt
+
+
 class MergeLog:
     """Ordinary and conflicting rows already carry their coordinates.
     Only the otherwise invisible equal duplicates need additional links.
@@ -151,5 +220,11 @@ class MergeLog:
         counts.update(r['path'] for c in conflicts for r in c['variants'])
         for path,r in self.reports.items():
             total=sum(v['rows'] for v in r['verified_stores'].values())
-            if counts[path]+len(r.get('merged',{}).get('rows',()))!=total:
+            value=r.get('merged')
+            links=dict(merge_links(value)) if value else {}
+            if counts[path]+len(links)!=total:
                 raise ReviewRequired('发现去向不明的明细，须先核对')
+            if len(links)>=64 and 'format' not in value:
+                packed=_compact(links)
+                if len(packed['ranges'])<len(links)//2 or len(value['sources'])>len(links)//8:
+                    r['merged']=packed

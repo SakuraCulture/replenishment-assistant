@@ -118,3 +118,43 @@ class Reading(Fixture):
             parallel.calculate(rec,'001',{'x':2},None,lambda t:None,None)
         self.assertEqual([('001',{'x':2})]*2,calls)
         self.assertIn('_operating_shadow',rec)
+
+    def test_duplicate_coordinates_are_exact_across_sheets_and_repeated_save(self):
+        import json
+        raw={'verified_stores':{'s':{'rows':15000}}}
+        log=compare.MergeLog({'a':raw})
+        selected=[dict(sheet='旧',path='a',row=n) for n in range(2,1877)]
+        expected={}
+        for n,source in enumerate(selected):
+            for j in range(1,8):
+                target=dict(source,row=n+2+1875*j)
+                log.merged(target,source)
+                expected['旧',target['row']]=('a','旧',source['row'])
+        log.check(selected,[])
+        packed=json.dumps(raw['merged'],ensure_ascii=False)
+        self.assertLess(len(packed),512)
+        self.assertEqual(dict(compare.merge_links(json.loads(packed))),expected)
+        log.check(selected,[])
+        self.assertEqual(packed,json.dumps(raw['merged'],ensure_ascii=False))
+        damaged=deepcopy(raw['merged'])
+        damaged['ranges'][0][2]+=1
+        with self.assertRaises(ReviewRequired):
+            list(compare.merge_links(damaged))
+
+    def test_unaligned_duplicates_keep_distinct_sources_and_detect_bad_coordinates(self):
+        raw={'verified_stores':{'s':{'rows':500}}}
+        log=compare.MergeLog({'a':raw})
+        expected={}
+        for i in reversed(range(500)):
+            source=dict(path='b' if i%3==0 else 'c',sheet='跨表'+str(i%5),row=i%13+2)
+            rec=dict(path='a',sheet='表'+str(i%2),row=i//2+2)
+            log.merged(rec,source)
+            expected[rec['sheet'],rec['row']]=(source['path'],source['sheet'],source['row'])
+        log.check([],[])
+        self.assertEqual(dict(compare.merge_links(raw['merged'])),expected)
+        self.assertEqual(dict(compare.merge_links({'rows':[[4,0]],'sources':[['X','old','Y',2]]})),
+                         {('X',4):('old','Y',2)})
+        with self.assertRaises(ReviewRequired):
+            list(compare.merge_links({'rows':[[4,-1]],'sources':[['X','old','Y',2]]}))
+        with self.assertRaises(ReviewRequired):
+            list(compare.merge_links({'rows':[[2,0],[2,0]],'sources':[['X','old','Y',2]]}))
