@@ -233,7 +233,11 @@ def warehouse_wait_case(win,out,report):
             item['adoption']=values['receipt'];acks.append(item['id'])
             return {}
         raise AssertionError(action)
-    with patch.object(Bridge,'request',replay):
+    def saved_accounts(*,include_batches):
+        assert not include_batches
+        return {'accounts':[dict(batch['items'][0]['account'],enabled=True,mappingVerified=True,
+                                 expectedCompany='隔离公司'+wh) for wh,batch in files.items()]}
+    with patch.object(Bridge,'request',replay),patch.object(win.scheduled.catalog_owner,'read_status',saved_accounts):
         queue.save(SOURCES[-1][0],{'enabled':True,'at':when.strftime('%H:%M'),'next_at':when.isoformat(),
                                    'mode':'warehouse','warehouses':['山东仓','河北仓']})
         win.stockout_hub.arm()
