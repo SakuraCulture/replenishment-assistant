@@ -97,6 +97,16 @@ class Reading(Fixture):
             with self.assertRaises(ReviewRequired):
                 compare.result({'rows':[r]},{'rows':[record(2,x)]})
 
+    def test_sequential_workers_keep_production_timestamp_and_check_all_business_dates(self):
+        a=dict(rows=[dict(created='2026-06-01',qty=1)],created='2026-06-15T11:34:59',day='2026-06-15')
+        b={**a,'created':'2026-06-15T11:35:01'}
+        self.assertEqual(0,compare.result(a,b)['differences'])
+        self.assertEqual('2026-06-15T11:34:59',a['created'])
+        for altered in [{**b,'day':'2026-06-14'},{**b,'rows':[dict(created='2026-06-02',qty=1)]},
+                        {**b,'created':None},{**b,'created':'待核'},dict(rows=a['rows'],day=a['day'])]:
+            with self.assertRaises(ReviewRequired):
+                compare.result(a,altered)
+
     def test_twin_has_no_publish_capability(self):
         calls=[]
         def pure(loaded,store,settings,*a,**kw):
@@ -107,3 +117,4 @@ class Reading(Fixture):
         with patch('batch_service.calculate_store',pure),self.assertRaises(ReviewRequired):
             parallel.calculate(rec,'001',{'x':2},None,lambda t:None,None)
         self.assertEqual([('001',{'x':2})]*2,calls)
+        self.assertIn('_operating_shadow',rec)

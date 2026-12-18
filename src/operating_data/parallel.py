@@ -57,6 +57,7 @@ def pair_stores(loaded,jobs,stores):
 
 def calculate(loaded,store,settings,profile,progress,cancel):
     import batch_service as batch
+    loaded=dict(loaded)  # a rejected attempt must not consume the caller's shadow
     pair=loaded.pop('_operating_shadow')
     # Independent normalized rows, exactly the same settings, frozen audit
     # and route. This function has no repository, client, or export handle.

@@ -71,7 +71,19 @@ def rows_sha(rows):
 
 def result(old,new):
     def business(r):
-        return {k:v for k,v in r.items() if k not in ('task','version')}
+        # engine.run_calculation stamps each completed pass. A sequential
+        # pair may finish in different seconds. Preserve presence and verify
+        # the exact format, ignoring only that top-level diagnostic value.
+        use={k:v for k,v in r.items() if k not in ('task','version')}
+        if 'created' in use:
+            try:
+                stamp=datetime.fromisoformat(use['created'])
+                if stamp.tzinfo is not None or stamp.isoformat(timespec='seconds')!=use['created']:
+                    raise ValueError
+            except (ValueError,TypeError):
+                raise ReviewRequired('无法核验结果生成时间') from None
+            use['created']=True
+        return use
     equal(business(old),business(new),'逐商品计算')
     return {'rows':len(new['rows']),'sha256':rows_sha(new['rows']),'differences':0}
 
