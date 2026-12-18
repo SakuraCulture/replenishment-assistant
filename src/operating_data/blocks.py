@@ -78,6 +78,32 @@ def sheet_values(info,fields):
             1 if fields['fields'] else None,json_text(info['merges']),json_text(info['columns']))
 
 
+def payload_digest(db,seq,cancel):
+    """Cover all compressed bytes AND the entire typed row index in key order.
+
+    This digest is part of the structure sealed by the independent two-reader
+    intake check. It is always recomputed in the current read transaction.
+    File timestamps, cache hits and previously opened handles are not proof.
+    """
+    h=sha256(b'odc-payload-v1')
+    blocks=db.execute('SELECT sheet,block,data FROM source_block WHERE content=? ORDER BY sheet,block',(seq,))
+    for sheet,block,data in blocks:
+        checkpoint(cancel)
+        if not isinstance(data,bytes) or len(data)>MAX_BLOCK+1024**2:
+            raise ReviewRequired('原分段类型或长度错误，请恢复原月库')
+        h.update(stable_bytes([sheet,block,len(data)]))
+        h.update(data)
+    rows=db.execute("""SELECT sheet,row_no,block,typeof(row_sha),hex(row_sha),disposition,sku,stock,sales,inbound
+                       FROM source_row WHERE content=? ORDER BY sheet,row_no""",(seq,))
+    while part:=rows.fetchmany(256):
+        checkpoint(cancel)
+        try:
+            h.update(stable_bytes([tuple(r) for r in part]))
+        except (TypeError,ValueError) as exc:
+            raise ReviewRequired('行投影类型有误，请核对原月库') from exc
+    return h.hexdigest()
+
+
 def write(center,loc,event,cid,path,probe,cancel):
     row=begin(center,loc,event,cid,cancel)
     if row['complete']:
@@ -98,6 +124,8 @@ def write(center,loc,event,cid,path,probe,cancel):
             maps.append(proj.summary(s))
         structure=dict(epoch=book.epoch,sheets=book.sheets,formats=book.formats,
                        issues=book.issues,protected=sorted(book.evidence),maps=maps,blocks=chunks)
+    with center.month_reader(loc) as db:
+        structure['payload_sha256_v1']=payload_digest(db,seq,cancel)
     text=json_text(structure)
     h=digest(text.encode('utf-8'))
     values=(text,h,token(CODEC,h,[v[6] for v in chunks]),sum(m[4] for m in chunks),sum(m[5] for m in chunks))
@@ -183,7 +211,22 @@ class Reader:
         if verify_projection and (next(facts,None) or proj.summary(self.sheets[n-1])!=self.structure['maps'][n-1]):
             raise ReviewRequired('源行与去向索引不一致')
 
+    def sealed(self,cancel=None):
+        expected=self.structure.get('payload_sha256_v1')
+        if expected is None:
+            return False
+        if payload_digest(self.db,self.seq,cancel)!=expected:
+            # Keep precise diagnostics for a damaged row or block. Even if
+            # decoding still succeeds, a changed encoded stream is rejected.
+            self._deep(cancel)
+            raise ReviewRequired('月库分段内容摘要已改变，请按原业务编号复核')
+        return True
+
     def verify(self,cancel=None):
+        if not self.sealed(cancel):
+            self._deep(cancel)
+
+    def _deep(self,cancel):
         for s in self.sheets:
             for _ in self.rows(s['index'],verify_projection=True,cancel=cancel):
                 pass

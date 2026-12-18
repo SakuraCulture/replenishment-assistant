@@ -58,6 +58,7 @@ def _independent(reader,path,cancel):
             if s!=reader.sheets[n-1]:
                 raise ReviewRequired(f'独立核对发现表 {n} 结构不一致')
         reader.check_count()
+        reader.sealed(cancel)
 
 
 class Center(Storage):
@@ -225,11 +226,13 @@ class Center(Storage):
             p=next(m for m in book.structure['maps'] if m['active'])
             n=p['sheet']
             sheet=book.sheets[n-1]['name']
-            for sheet_info in book.sheets:
-                if sheet_info['index']!=n:
-                    for _ in book.rows(sheet_info['index'],verify_projection=True,cancel=cancel):
-                        pass
-            it=values(book.rows(n,verify_projection=True,cancel=cancel),book.formats,book.epoch)
+            sealed=book.sealed(cancel)
+            if not sealed:
+                for sheet_info in book.sheets:
+                    if sheet_info['index']!=n:
+                        for _ in book.rows(sheet_info['index'],verify_projection=True,cancel=cancel):
+                            pass
+            it=values(book.rows(n,verify_projection=not sealed,cancel=cancel),book.formats,book.epoch)
             header=next(it)
             heads={str(x).strip() for x in header if x is not None}
             fields=alternate if alternate and set(alternate)<=heads else required

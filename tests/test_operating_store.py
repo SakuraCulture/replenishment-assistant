@@ -132,6 +132,33 @@ class Intake(Fixture):
         self.assertRaises(ReviewRequired,self.c.capture,self.v,self.p)
         self.assertFalse(loc[0].exists())
 
+    def test_bound_payload_check_includes_hidden_sheet_and_legacy_fallback(self):
+        from operating_data.blocks import Reader
+        ref=self.c.capture(self.v,self.p)
+        with self.c.open(ref,self.a) as book:
+            with patch.object(Reader,'_deep',side_effect=AssertionError('不得重复展开已核验内容')):
+                book.verify()
+            book.structure.pop('payload_sha256_v1')
+            with patch.object(Reader,'_deep',wraps=book._deep) as original:
+                book.verify()
+                original.assert_called_once()
+        loc=self.c.locate(self.v.month)
+        with self.c.month_writer(loc,'fixture') as db:
+            db.execute("UPDATE source_row SET inbound='0' WHERE sheet=2 AND row_no=4")
+        self.assertRaisesRegex(ReviewRequired,'第 4 行',self.c.read_table,ref,self.a,'daily',FIELDS)
+        self.assertRaisesRegex(ReviewRequired,'第 4 行',self.c.verify,ref,self.a)
+
+    def test_same_semantics_changed_compressed_bytes_cannot_replace_sealed_content(self):
+        import zlib
+        ref=self.c.capture(self.v,self.p)
+        loc=self.c.locate(self.v.month)
+        with self.c.month_writer(loc,'fixture') as db:
+            raw=db.execute("SELECT data FROM source_block WHERE sheet=1").fetchone()[0]
+            changed=zlib.compress(zlib.decompress(raw),0)
+            self.assertNotEqual(changed,raw)
+            db.execute("UPDATE source_block SET data=? WHERE sheet=1",(changed,))
+        self.assertRaisesRegex(ReviewRequired,'摘要已改变',self.c.verify,ref,self.a)
+
     def test_no_room_then_retry_unchanged(self):
         with patch('operating_data.blocks.require_room',side_effect=ReviewRequired('空间不足')):
             self.assertRaisesRegex(ReviewRequired,'空间',self.c.capture,self.v,self.p)
