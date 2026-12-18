@@ -381,7 +381,14 @@ class Driver:
             self.timer.stop()
             self.report['finished']=datetime.now().astimezone()
             save(self.out,self.report)
-            self.app.exit(0 if self.report['passed'] else 3)
+            if offline:
+                self.app.exit(0 if self.report['passed'] else 3)
+            else:
+                # A window close drains the normal queues and owned sessions.
+                # Never stop the application loop while a helper is active.
+                self.app.setQuitOnLastWindowClosed(True)
+                self.win.close()
+                QTimer.singleShot(20000,self.app,lambda:self.app.exit(3))
 
 
 def start_smoke(app,win,args,*,offline=False):
