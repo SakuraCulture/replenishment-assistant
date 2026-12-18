@@ -161,11 +161,8 @@ def replay(repo,run,platform,scope,sha,path,observed,*,db=None):
     """Recalculate a published observation using only its original identity."""
     from stockout_common import file_hash
     info=lookup(repo,run,platform,scope,sha,db=db)
-    if info:
-        from .catalog import mapped
-        target=mapped(repo.root,path)
-    else:
-        target=Path(path).resolve()
+    from .catalog import mapped
+    target=mapped(repo.root,path)
     if (target.parent!=(repo.folder/'originals').resolve() or target.stem!=sha
             or target.resolve()!=target):
         raise ReviewRequired('留存资料位置不属于本板块')

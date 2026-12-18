@@ -241,9 +241,24 @@ def backup(root, target, progress=lambda _:None, cancel=None, *, external=(), ex
     manifest = dict(format=FORMAT, id=batch, created=datetime.now().astimezone().isoformat(),
                     build=info.get('build_id'), commit=info.get('source_commit'), files={},
                     external={}, scope='业务资料、已登记原件及指定外部文件。不含浏览器登录和未指定的目录外文件')
+    from .locations import metadata,external_copy
+    prior=metadata(source)
     items = {}
+    if prior:
+        for name,key in prior['external'].items():
+            _safe(key)
+            file=external_copy(source,prior,name)
+            if file.suffix.lower() not in DOCUMENTS:
+                raise ReviewRequired('原恢复副本含未登记的目录外文件类型')
+            items[key]=(file,_file_identity(file))
+            manifest['external'][name]=key
     for p in external:
-        file = checked_file(Path(p).absolute())
+        file = Path(p).absolute()
+        if prior and any(file==Path(k) for k in prior['external']):
+            raise ReviewRequired('原目录外凭据已从恢复批次继承，请勿从旧位置重新指定')
+        if any(file==item[0] for item in items.values()):
+            continue
+        file = checked_file(file)
         if (file.suffix.lower() not in DOCUMENTS or str(file).startswith('\\\\')
                 or file.is_relative_to(source)):
             raise ReviewRequired('外部依赖须为手动选定的本机目录外业务文件')
@@ -251,6 +266,8 @@ def backup(root, target, progress=lambda _:None, cancel=None, *, external=(), ex
         items[key] = (file,_file_identity(file))
         manifest['external'][str(file)] = key
     with _exclusive(source):
+        if metadata(source)!=prior:
+            raise ReviewRequired('恢复位置清单有变化，请重新核实')
         before = _inventory(source)
         items.update({'settings/'+name:(source/name,sig) for name,sig in before.items()})
         key = source.parent/'.data-location.json'
@@ -270,8 +287,11 @@ def backup(root, target, progress=lambda _:None, cancel=None, *, external=(), ex
             checkpoint(cancel)
             if file_digest(p) != manifest['files'][name]['sha256']:
                 raise ReviewRequired('备份期间资料已改变，保留副本，未发布')
-        if before != _inventory(source):
+        if before != _inventory(source) or metadata(source)!=prior:
             raise ReviewRequired('备份结束时发现新增写入，未发布')
+        if prior:
+            for old,key in prior['external'].items():
+                external_copy(source,prior,old)
     # No application or database writer lock is held while checking the clone.
     files = manifest['files']
     from .catalog import origins
@@ -323,10 +343,15 @@ def preflight(path, progress=lambda _:None, cancel=None):
         if (data['format'] != FORMAT or done['id'] != data['id'] or 'settings/'+MAIN not in names
                 or len(names)!=len(set(k.casefold() for k in names))):
             raise ReviewRequired('备份范围、编号或格式无效')
+        from .locations import valid_absolute
+        if (not isinstance(data['origins'],list) or not data['origins']
+                or not all(valid_absolute(p) for p in data['origins'])
+                or len({Path(k) for k in data['external']})!=len(data['external'])):
+            raise ReviewRequired("恢复路径重复或原目录身份缺失")
         if set(data['external'].values()) != {k for k in names if k.startswith('external/')}:
             raise ReviewRequired("目录外依赖清单不匹配")
         for key,v in data['external'].items():
-            if (not Path(key).is_absolute() or v!='external/'+token(key)+'/'+Path(key).name
+            if (not valid_absolute(key) or v!='external/'+token(key)+'/'+Path(key).name
                     or Path(key).suffix.lower() not in DOCUMENTS):
                 raise ReviewRequired('目录外文件位置不匹配')
         for i,(name,row) in enumerate(names.items()):
@@ -372,5 +397,10 @@ def restore(path, target, progress=lambda _:None, cancel=None):
     _verify_links(dest/'settings',_inventory(dest/'settings'))
     report = dict(id=data['id'],files=len(data['files']),seconds=round(time.perf_counter()-t0,4),
                   activated=False, origins=data['origins'],external=data['external'])
-    _save_new(dest/'.restore-verified.json',report)
+    from .locations import seal,metadata,MARKER as RESTORED
+    report['external_sha']={k:data['files'][rel]['sha256'] for k,rel in data['external'].items()}
+    report['location_sha']=seal(report)
+    _save_new(dest/RESTORED,report)
+    if metadata(dest/'settings')!=report:
+        raise ReviewRequired('恢复后位置清单不符，严禁启用此副本')
     return report

@@ -226,7 +226,8 @@ def _holds(center,event,ds):
 def _restored(center,base):
     from .recovery import _folder
     folder=_folder(base)
-    marker=json.loads(checked_file(folder/'.restore-verified.json').read_text('utf8'))
+    from .locations import metadata
+    marker=metadata(folder/'settings') or {}
     other=Center(folder/'settings')
     if (other.owner!=center.owner or other.root==center.root or other.root.is_relative_to(center.root)
             or center.root.is_relative_to(other.root) or marker.get('activated') is not False

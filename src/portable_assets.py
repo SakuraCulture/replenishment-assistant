@@ -1,14 +1,23 @@
 """Read fallback for immutable paths retained by migrated snapshots.
 
-Existing user-selected files always win. This never rewrites a signed payload,
+A verified restore takes precedence over its previous paths. Other existing
+user-selected files still win. This never rewrites a signed payload,
 changes a hash, moves a file, or redirects a write.
 """
 import json,os
 from pathlib import Path
 _cache={}
 
-def resolve(value,*,mapping=None):
+def resolve(value,*,mapping=None,root=None):
     path=Path(value)
+    if path.is_absolute():
+        if root is None:
+            import data_location
+            root=Path(mapping).parent if mapping else data_location.hint()
+        from operating_data.locations import restored_path
+        local=restored_path(Path(root).absolute(),path)
+        if local is not None and (local!=path or local.is_file()):
+            return local
     if path.is_file():return path
     configured=mapping or os.environ.get('REPLENISHMENT_PORTABLE_PATHS')
     if not configured:return path

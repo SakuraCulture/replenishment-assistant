@@ -50,6 +50,67 @@ class Recovery(unittest.TestCase):
             restore(self.target,self.new)
         self.assertEqual(self.h,file_digest(self.old))
 
+    def test_recover_twice_without_consulting_still_present_originals(self):
+        from portable_assets import resolve
+        from unittest.mock import patch
+        p=self.root/'archive_export_ui.json'
+        original=file_digest(self.external)
+        backup(self.root,self.target,external=[self.external])
+        restore(self.target,self.new)
+        # Simulate both drives being online with different business histories.
+        self.external.write_bytes(b'new invoice, wrong revision')
+        p.write_text('changed')
+        with patch.dict('os.environ',{'REPLENISHMENT_DATA_DIR':str(self.new/'settings')}):
+            self.assertEqual(b'document',resolve(self.external).read_bytes())
+            self.assertEqual('{}',resolve(p).read_text())
+            self.assertNotEqual(p,resolve(p))
+        second=self.base/'next'
+        pack=self.base/'repeated'
+        data=backup(self.new/'settings',pack,expected=[(self.external,original)])
+        self.assertEqual(1,len(data['external']))
+        restore(pack,second)
+        with patch.dict('os.environ',{'REPLENISHMENT_DATA_DIR':str(second/'settings')}):
+            self.assertEqual(second/'settings'/p.name,resolve(p))
+            self.assertEqual(b'document',resolve(self.external).read_bytes())
+            self.assertTrue(resolve(self.external).is_relative_to(second))
+            resolve(self.external).write_bytes(b'wrong contents')
+            with self.assertRaises(ReviewRequired):
+                backup(second/'settings',self.base/'invalid')
+        self.assertEqual(b'new invoice, wrong revision',self.external.read_bytes())
+
+    def test_restore_refuses_cross_tree_and_ambiguous_keys(self):
+        from portable_assets import resolve
+        from unittest.mock import patch
+        backup(self.root,self.target,external=[self.external])
+        restore(self.target,self.new)
+        path=self.new/'.restore-verified.json'
+        data=json.loads(path.read_text('utf8'))
+        data['external'][str(self.external)]='../invoice.xlsx'
+        path.write_text(json.dumps(data),'utf8')
+        with patch.dict('os.environ',{'REPLENISHMENT_DATA_DIR':str(self.new/'settings')}):
+            with self.assertRaises(ReviewRequired):resolve(self.external)
+        with self.assertRaises(ReviewRequired):backup(self.new/'settings',self.base/'badmap')
+
+    def test_old_analysis_original_uses_restored_path_and_never_substitutes(self):
+        from operating_data.analysis import replay
+        from stockout_repository import Repository
+        orig=self.root/'analysis/stockout/originals'
+        orig.mkdir()
+        src=orig/(file_digest(self.external)+'.xlsx')
+        src.write_bytes(b'document')
+        backup(self.root,self.target)
+        restore(self.target,self.new)
+        store=Repository(self.new/'settings')
+        src.write_bytes(b'wrong')
+        path,info=replay(store,'historical-run','ax','0001',src.stem,str(src),'yesterday')
+        self.assertFalse(info)
+        self.assertTrue(Path(path).is_relative_to(self.new))
+        self.assertEqual(b'document',Path(path).read_bytes())
+        Path(path).rename(Path(path).with_suffix('.held'))
+        src.write_bytes(b'document')
+        with self.assertRaises(ReviewRequired):
+            replay(store,'historical-run','ax','0001',src.stem,str(src),'yesterday')
+
     def test_busy_and_incomplete(self):
         lease = InstanceLease(self.root)
         try:

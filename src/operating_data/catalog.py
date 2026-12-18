@@ -37,9 +37,9 @@ def origins(root):
     locations=[root,identity_path(root)]
     for alias in aliases_for(root):
         locations.append(Path(alias['from'])/'settings')
-    marker=root.parent/'.restore-verified.json'
-    if marker.is_file():
-        data=json.loads(checked_file(marker).read_text('utf8'))
+    from .locations import metadata
+    data=metadata(root)
+    if data:
         locations.extend(Path(k) for k in data['origins'])
     return list(dict.fromkeys(locations))
 

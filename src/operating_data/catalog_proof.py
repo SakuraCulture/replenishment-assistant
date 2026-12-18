@@ -27,8 +27,8 @@ def validated(center,ref,receipt,current):
     expected=token({k:v for k,v in receipt.items() if k not in ('source','candidate')},
                    Path(receipt['source']).name,Path(receipt['candidate']).name)
     data=ref['dataset']
-    path=resolve(receipt['candidate'])
-    source=resolve(receipt['source'])
+    path=resolve(receipt['candidate'],root=center.root)
+    source=resolve(receipt['source'],root=center.root)
     if path.is_file():
         original=candidate(receipt,recovered=current)
         current=projection(original,current)
