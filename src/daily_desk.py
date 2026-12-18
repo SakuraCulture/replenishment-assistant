@@ -470,12 +470,17 @@ class DailyDesk(QObject):
         manual_state = '计算执行中' if counts['计算中'] or counts['排队中'] else (
             f'{counts["已完成"]} 家计算完成' if counts['已完成'] else '待计算')
         self.batch.update_text(f'{h.job_label.text()} · {batch} · {name_note} · {manual_state}')
+        updates = h.production.updates
         status_for = (
-            '检查中' if h.worker and index == 0 and h.input_dirty else '需重新检查' if h.loaded and h.input_dirty
+            '检查中' if updates.busy or h.worker and h.input_dirty else
+            '有待核' if updates.errors else '待检查' if updates.pending or updates.resume else
+            '需重新检查' if h.loaded and h.input_dirty
             else '有待核' if self.prepare.has_issues else '已检查' if h.loaded else
             '待检查' if h.sales.paths else '尚未开始',
             '已配置' if getattr(h, 'ready', False) else '待核' if h.loaded else '尚未开始',
             '正在处理' if counts['计算中'] or counts['排队中'] else '有失败' if counts['计算失败'] else
+            '待重算' if counts['待重算'] else
+            '部分完成' if counts['已完成'] and counts['已完成'] < scope else
             '已完成' if counts['已完成'] and not counts['已停止'] else '已停止' if counts['已停止'] else '尚未开始',
             '有待核' if self.review.problem_count else '可核对' if counts['已完成'] else '尚未开始',
         )

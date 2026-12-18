@@ -313,6 +313,10 @@ def test_impact(win,m,repo,day,root,check,wait,shot,report,start,choose,fill,upd
         change(c,6,96)
         change('000008',6,5)
         r=updated(d)
+        assert r['phase']=='quick' and not r['summary']['cost_known']
+        d.measure.click()
+        wait(lambda:d.review and d.review['phase']=='exact','主动运行精算')
+        r=d.review
         lines=r['details']
         report['impact']={'details':{k:row for (_,k),row in lines.items()},'summary':r['summary'],'stores':r['stores'],'skus':r['skus'],
                           'errors':r['model_errors'],'version':frozen.get('version')}

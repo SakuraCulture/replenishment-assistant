@@ -689,6 +689,9 @@ class Walk:
                       actual=len(self.ledger))
 
     def walk(self, stack):
+        if self.scenario in ('strategy-parallel','strategy-serial') and self.phase=='exercise':
+            from strategy_daily_smoke import exercise
+            return exercise(self,stack)
         if self.scenario in ('allocation-refresh', 'warehouse-tasks', 'allocation-version'):
             from allocation_refresh_smoke import exercise
             return exercise(self, stack)

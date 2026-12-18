@@ -165,7 +165,8 @@ def refresh(host):
     if not hasattr(host,'plan_note'):return
     plan=getattr(host,'active_plan',None)
     if not plan:host.plan_note.setText('未采用补货计划；可直接导入本次文件。');return
-    missing=[i['name'] for i in plan['stores'] if i['code'] not in host.store_widgets]
+    confirmed = (getattr(host, 'loaded', None) or {}).get('stores', {})
+    missing=[i['name'] for i in plan['stores'] if i['code'] not in confirmed]
     saved=host.work_repository.stores();unset=[i['name'] for i in plan['stores'] if not (host.store_ui(i['code']) if i['code'] in host.store_widgets else saved.get(i['code'],{}).get('ui',{})).get('primary')]
     cycle='；'.join(w+f' 备货{v[0]:g}天/到货{v[1]:g}天' for w,v in plan['config']['warehouses'].items())
     if 'parameter_fields' in plan:cycle=f"采用 {len(plan['parameter_fields'])} 项勾选参数；其他保留各店原值"
@@ -173,7 +174,7 @@ def refresh(host):
     names='、'.join(i['name'] for i in plan['stores'][:6])+(' 等'+str(len(plan['stores']))+'店（悬停看完整顺序）' if len(plan['stores'])>6 else '')
     host.plan_note.setToolTip('\n'.join(f"{n+1}. {i['name']} · {i['code']}" for n,i in enumerate(plan['stores'])))
     host.plan_note.setText(f"计划：{plan['name']} · {len(plan['stores'])} 店 · {cycle}\n"+names+'\n'+
-        ('缺少补货文件：'+'、'.join(missing) if missing else '计划门店文件齐全')+('；供货关系待设：'+'、'.join(unset) if unset else ''))
+        ('缺少补货文件：'+'、'.join(missing) if missing else '原作业快照齐全，当前输入待检查' if host.input_dirty else '计划门店资料齐全')+('；供货关系待设：'+'、'.join(unset) if unset else ''))
 
 def persist(path,value,expected=None,progress=lambda _:None,cancel=None):
     from runtime_support import checkpoint

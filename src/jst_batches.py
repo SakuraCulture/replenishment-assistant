@@ -8,6 +8,7 @@ import hashlib
 import sqlite3
 import uuid
 import threading
+from work_admission import formal
 from contextlib import ExitStack, closing, contextmanager
 from decimal import Decimal
 from pathlib import Path
@@ -97,6 +98,7 @@ def release_unfinished(path, groups, progress=lambda _:None, cancel=None):
     return count
 
 
+@formal
 def preview_new(path, heads, catalogs=None, manual_order=False, progress=lambda _: None, cancel=None, *,
                 stock_receipts=None, stock_overrides=None, replace_allocations=False):
     """No writes/reservations; selecting the same file explicitly is allowed."""
@@ -152,6 +154,7 @@ def preview_new(path, heads, catalogs=None, manual_order=False, progress=lambda 
     return plan
 
 
+@formal
 def preview_existing(path, batch_id, heads=None, correction=False, progress=lambda _: None, cancel=None):
     with closing(sqlite3.connect(path)) as db: spec = context(db, batch_id)
     allowed = {(m['head']['oid'], m['head']['warehouse']): m for m in spec['members']}
@@ -513,6 +516,7 @@ def _execute_claimed(path, plan, accept_issues=False, progress=lambda _:None, ca
         raise
 
 
+@formal
 def _execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=None, *, background=False):
     checkpoint(cancel)
     if orders.digest(plan['payload']) != plan['digest']: raise ValueError('分配预览被修改')

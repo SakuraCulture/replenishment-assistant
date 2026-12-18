@@ -133,12 +133,30 @@ def start_smoke(app, win, args):
         day = win.job_day
         try:
             app.setQuitOnLastWindowClosed(False)
+            if mode in ('reviewblank','reviewlimits','reviewviews','reviewrunning',
+                         'reviewlate','reviewfuture','reviewhistory','reviewexpired'):
+                from strategy_review_smoke import start
+                start(win,repo,day,root,modal,check,wait,shot,report,mode)
+                report['passed']=True
+                return
+            if mode.startswith('impact'):
+                if mode in ('impactsources','impactfetch','impactfetchresume'):
+                    from strategy_sources_smoke import start
+                elif mode=='impactdependencies':
+                    from strategy_dependency_smoke import start
+                elif mode in ('impactisolate','impactpressure'):
+                    from strategy_admission_smoke import start
+                else:
+                    from strategy_impact_smoke import start
+                start(win,repo,day,root,modal,check,wait,shot,report,mode)
+                report['passed']=True
+                return
             if mode in ('cycle','pilot','paging'):
                 from strategy_cycle_smoke import start
                 start(win,repo,day,root,modal,check,wait,shot,report,mode)
                 report['passed']=True
                 return
-            if mode in ('boundary','reopen','crash','recovery','guardrails','switch','legacy'):
+            if mode in ('boundary','reopen','crash','recovery','guardrails','switch','legacy','lazy'):
                 from strategy_cycle_smoke import boundaries
                 boundaries(win,repo,day,root,modal,check,wait,shot,report,mode)
                 report['passed']=True

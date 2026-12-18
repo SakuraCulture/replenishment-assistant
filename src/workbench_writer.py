@@ -11,6 +11,7 @@ from sqlite_identity import canonical, host_folder, identity
 from sqlite_timing import Connection, attach
 from sqlite_write import BUSY_WAIT, CommitBusy, begin, commit, is_busy
 from work_repository import Conflict
+from work_admission import shared
 
 
 WORKFLOW_TABLES = {'ax_workflows', 'ax_workflow_events', 'ax_schedules', 'ax_workflow_meta'}
@@ -126,7 +127,7 @@ def transaction(path, cancel=None, *, timeout=.1, create=False, workflow=False, 
         turn = lock_file(lock, cancel, timeout=BUSY_WAIT,
                          on_wait=(lambda: progress('正在等待同一资料库的前序写入')) if progress is not None else None)
     try:
-        with turn:
+        with shared.writing(), turn:
             phase = 'connect'
             if operation:
                 timing['writer_turn_ns'] = time.time_ns()

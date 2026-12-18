@@ -395,11 +395,15 @@ def prepare_scoped_rewrites(db,plan,scratch,progress,cancel):
             tree,_=_prune_result(editor,tree,(),scope);binding=None
         else:
             stores,full_codes=scope
+            if stores or full_codes:
+                tree=editor.drop_keys(tree,{'store_input_checks'})
             if full_codes:
                 pack=editor.rewrite(blob,full_codes,expected if table=='jobs' else None);tree=pack.tree
             for store,warehouses in stores.items():
                 if store in full_codes:continue
                 tree,removed=_prune_result(editor,tree,('results',store),warehouses)
+                for field in ('store_recalculations', 'store_recalc_prior', 'updated_store_inputs','reviewed_store_results'):
+                    tree=editor.update(tree,(field,),lambda n:editor.drop_keys(n,{store}))
                 for field in ('overrides','new_product_bases'):
                     tree=editor.update(tree,(field,store),lambda n:editor.drop_keys(n,removed))
                 tree=editor.update(tree,('preissue_drafts',store,'edits'),lambda n:editor.drop_keys(n,removed))
@@ -479,8 +483,13 @@ def _prune_legacy_feedback(db,oid,selected,progress,cancel):
 def strip_work(value,codes,*,owned=False,progress=lambda _:None,cancel=None):
     checkpoint(cancel)
     p=dict(value) if owned else copy.deepcopy(value)
-    for k in ('deletion_generations','warehouse_deletion_generations','execution_warehouses','states','results','store_presets','store_ui','overrides','default_by_store','preissue_drafts','new_product_bases','_calculation_settings'):
+    if codes:
+        p.pop('store_input_checks',None)
+    for k in ('deletion_generations','warehouse_deletion_generations','execution_warehouses','states','results','store_presets','store_ui','overrides','default_by_store','preissue_drafts','new_product_bases','_calculation_settings','store_recalculations','store_recalc_prior','updated_store_inputs','reviewed_store_results'):
         if isinstance(p.get(k),dict):p[k]={s:v for s,v in p[k].items() if s not in codes}
+    from scheduled_snapshots import Results, subset
+    if isinstance(p.get('results'), Results):
+        p['results'] = subset(p['results'], [s for s in p['results'] if s not in codes])
     loaded=p.get('loaded')
     if loaded and owned:
         loaded=dict(loaded);p['loaded']=loaded

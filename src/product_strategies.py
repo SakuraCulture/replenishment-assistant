@@ -359,11 +359,24 @@ def prepare(policies, requests, stores, products, day, *, cancel=None):
     for change in changes:
         value = change['values']
         change_by_pair[value['store'],value['sku']].append(change)
+    # Only the calendar of a new, stand-alone rule can be shared. Identity,
+    # permissions, duplicates and prior versions have been checked for each row.
+    fresh_ranges = {}
     for idx, (store, sku) in enumerate(sorted(touched)):
         if not idx%512:
             checkpoint(cancel)
         pair = store, sku
         old, new = by_pair[pair], after[pair]
+        fresh_key = None
+        if not old and len(new) == 1:
+            rule = new[0]
+            fresh_key = (rule['enabled'], rule['start'], rule['end'], rule['minimum'], rule['maximum'])
+            if fresh_key in fresh_ranges:
+                lo, hi, span, effective = fresh_ranges[fresh_key]
+                rows.append({'store':store, 'sku':sku, 'existing':old, 'overlap':[],
+                             'before':None, 'after':lo, 'upper_before':None, 'upper_after':hi,
+                             'conflicts':[], 'range_changes':list(span), 'effective_changes':list(effective)})
+                continue
         modified = [change['values'] for change in change_by_pair[pair]]
         conflicts = []
         for value in modified:
@@ -385,6 +398,8 @@ def prepare(policies, requests, stores, products, day, *, cancel=None):
                      'before':low_before, 'after':low_after, 'upper_before':high_before,'upper_after':high_after,
                      'conflicts':problems, 'range_changes':timeline,
                      'effective_changes':[(d,a[0],b[0]) for d,a,b in timeline if a[0]!=b[0]]})
+        if fresh_key is not None and not problems and len(fresh_ranges) < 2048:
+            fresh_ranges[fresh_key] = (low_after, high_after, tuple(timeline), tuple(rows[-1]['effective_changes']))
     return {'day': day, 'requests': requests, 'notices': notices, 'changes': changes, 'pairs': rows}
 
 

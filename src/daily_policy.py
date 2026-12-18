@@ -105,7 +105,7 @@ def _target(line, d):
             'goal':float(goal),'remaining':float(remaining)}
 
 
-def apply(result, cancel=None):
+def apply(result, cancel=None, *, _trial_rows_only=False):
     lines=result.get('effective_settings',{}).get('daily_policies')
     if not lines:return result
     if 'daily_policy' in result:raise ValueError('请从日常原始结果重新计算政策')
@@ -191,5 +191,6 @@ def apply(result, cancel=None):
                       must_spent=float(dec(budget['must_spent'])+must),
                       other_spent=float(spent+added-dec(budget['must_spent'])-must),
                       deferred=sum(d.get('_budget_gap',0)>0 for d in result['rows']))
-    result['summary']=sem.summarize(result['rows'])
+    if not _trial_rows_only:
+        result['summary']=sem.summarize(result['rows'])
     return result

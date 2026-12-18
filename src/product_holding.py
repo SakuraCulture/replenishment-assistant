@@ -157,7 +157,7 @@ def applies(row, key, final=None):
     return gap == 0 if key == 'product_holding_covered' else gap is None or gap > 0
 
 
-def apply(result, cancel=None):
+def apply(result, cancel=None, *, _trial_rows_only=False):
     frozen = result.get('effective_settings', {}).get('product_holding')
     if not frozen:
         return result
@@ -252,7 +252,8 @@ def apply(result, cancel=None):
         if not audit['reason'] and sem.numeric(d.get('_budget_gap')) and d['_budget_gap'] and gap_info(d)[0]:
             audit['reason'] = '剩余预算不足'
     stock_limits.validate(result,cancel=cancel)
-    result['summary'] = sem.summarize(result['rows'])
+    if not _trial_rows_only:
+        result['summary'] = sem.summarize(result['rows'])
     return result
 
 

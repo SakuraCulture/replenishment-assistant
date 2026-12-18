@@ -6,6 +6,7 @@ from concurrent.futures import ProcessPoolExecutor,wait,FIRST_COMPLETED
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 import engine
+from work_admission import formal, shared
 import warehouse_catalog
 from version_info import diagnostic
 from xlsx_exports import write_sheet,export_batch
@@ -17,10 +18,10 @@ class NoReadableSales(ValueError):
         self.files = files
 
 
-def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None):
+def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None,frozen_master=None):
     paths=list(dict.fromkeys(str(Path(p).resolve()) for p in paths))
     catalogs=(products if checked is not None else copy.deepcopy(products)) if isinstance(products,dict) else None
-    if catalogs and checked is None:
+    if catalogs:
         for wh,catalog in catalogs.items():
             warehouse_catalog.validate(catalog)
             if wh!=catalog['warehouse']:raise ValueError('仓资料标签不一致')
@@ -28,9 +29,9 @@ def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None):
     products=str(Path(products).resolve()) if catalogs is None else None
     if not paths:raise ValueError('请至少添加一个补货建议文件。')
     if products in paths:raise ValueError('商品资料不能同时作为补货建议。')
-    product_hash=engine.adapter.digest(Path(products)) if products else None
-    product_snapshot=None
-    if products:
+    product_hash=frozen_master['hashes'][products] if frozen_master else engine.adapter.digest(Path(products)) if products else None
+    product_snapshot=frozen_master.get('products_snapshot') if frozen_master else None
+    if products and not frozen_master:
         product_sheet,_=engine.sheet_name(products,'products')
         product_snapshot,_=engine.adapter.read_table(products,product_sheet,['商品编码','基本售价','分类','出库箱规'])
     groups=defaultdict(list);files=[];stores={};headers=[];hashes={products:product_hash} if products else {}
@@ -54,7 +55,7 @@ def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None):
             seen.add(fingerprint);variants.append(rec)
         if len(variants)==1:selected.append(variants[0])
         else:conflicts.append({'id':len(conflicts),'store':store,'sku':sku,'variants':variants,'choice':None})
-    if products and engine.adapter.digest(Path(products))!=product_hash:raise ValueError('商品资料读取期间发生变化，请重试。')
+    if products and not frozen_master and engine.adapter.digest(Path(products))!=product_hash:raise ValueError('商品资料读取期间发生变化，请重试。')
     return {'files':files,'stores':stores,'headers':headers,'hashes':hashes,'products':products,'products_snapshot':product_snapshot,'catalogs':catalogs,'selected':selected,'conflicts':conflicts,'duplicates':duplicates}
 
 def prepare(data,progress=lambda s:None,cancel=None,*,catalog_tables=None):
@@ -115,7 +116,9 @@ def load(paths,products,progress=lambda s:None,cancel=None):
         loaded['warehouse_catalog_versions']=versions
     return loaded
 
-def calculate_store(loaded:InputBatch,store:str,settings:StoreSettings,profile,progress=lambda _:None,cancel=None) -> CalculationResult:
+def calculate_store(loaded:InputBatch,store:str,settings:StoreSettings,profile,progress=lambda _:None,cancel=None,*,_trial_rows_only=False) -> CalculationResult:
+    # A trial consumes only the verified final rows. Never make a signable daily result from this view.
+    trial={'_trial_rows_only':True} if _trial_rows_only else {}
     engine.checkpoint(cancel)
     started=time.time()
     if loaded.get('catalogs'):loaded=warehouse_catalog.route_store(loaded,store,settings.get('supply_route'))
@@ -124,20 +127,22 @@ def calculate_store(loaded:InputBatch,store:str,settings:StoreSettings,profile,p
         loaded=parameter_schema.apply(loaded,settings['parameter_config'])
     if settings.get('admission'):
         import admission
-        loaded=admission.apply(loaded,store,settings['admission'])
+        loaded=admission.apply(loaded,store,settings['admission'],**trial)
     day=settings.get('warehouse_new_day') or (settings.get('admission') or {}).get('day')
     result=engine.run_calculation(loaded,store,settings['warehouses'],settings['exception'],settings['budget'],profile,
         progress,cancel,monthly_first_fill=settings.get('monthly_first_fill'),warehouse_new_day=day,
-        holiday_scenes=settings.get('holiday_scenes'),holding_policies=settings.get('product_holding'))
+        holiday_scenes=settings.get('holiday_scenes'),holding_policies=settings.get('product_holding'),**trial)
     if loaded.get('catalogs'):result.update(catalogs=loaded['catalogs'],supply_route=loaded['supply_route'])
     result['version']=diagnostic();result['task']={'pid':os.getpid(),'started':started,'finished':time.time()}
     result['effective_settings']=copy.deepcopy(settings)
     if settings.get('daily_policies'):
         from daily_policy import apply
-        apply(result,cancel)
+        apply(result,cancel,**trial)
     if settings.get('product_holding'):
         from product_holding import apply as apply_holding
-        apply_holding(result, cancel)
+        apply_holding(result, cancel,**trial)
+    if _trial_rows_only:
+        return {'rows':result['rows']}
     result['import_audit']=loaded.get('import_audit',{})
     return result
 
@@ -188,6 +193,7 @@ def estimated_worker_bytes(store):
     return 128*1024**2+rows*96*1024
 
 
+@formal
 def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:None,cancel=None,*,
         borrow_input=False,input_for=None,retain_results=True,system=None):
     """Submit only available slots: stop never starts queued stores; running stores finish."""
@@ -209,7 +215,7 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
     reserve=256*1024**2
     def room_bytes():
         sample=system()
-        return sample['commit_limit_bytes']-sample['commit_total_bytes'] if 'commit_limit_bytes' in sample else None
+        return sample['commit_limit_bytes']-sample['commit_total_bytes']-shared.reserved() if 'commit_limit_bytes' in sample else None
     def wait_for_memory(store,room,required):
         nonlocal waiting
         unit=64*1024**2

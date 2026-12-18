@@ -85,6 +85,7 @@ class FetchDialog(ComponentDialog):
         self.folder = Path(folder) / 'aoxiang'
         self.day = day
         self.original = original
+        self.adopt_scope = set(codes) if codes is not None else None
         self.init_client(parent, client_factory, control_only=True)
         self.started = False
         self.worker = None
@@ -492,6 +493,8 @@ class FetchDialog(ComponentDialog):
             return
         codes = {i['warehouse_code'] for i in (job.get('record') or {}).get('items', ())
                  if i['state'] == 'SUCCEEDED'} - self.guided_offers
+        if self.adopt_scope is not None:
+            codes.intersection_update(self.adopt_scope)
         if not codes:
             return
         if managed:
@@ -552,13 +555,14 @@ class FetchDialog(ComponentDialog):
         if not self.current:
             return
         items = (self.current.get('record') or {}).get('items', [])
-        missing = sum(i['state'] != 'SUCCEEDED' for i in items)
+        missing = sum(i['state'] != 'SUCCEEDED' for i in items
+                      if self.adopt_scope is None or i['warehouse_code'] in self.adopt_scope)
         partial = bool(getattr(self, 'managed_background', False) and self.current['state'] in ACTIVE)
         if missing and not partial and QMessageBox.question(self, '仅采用已完成门店',
                 f'仍有 {missing} 家未取得合格文件，本次不会进入检查计算。是否仅采用已验收门店？',
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
-        self.adopt_original(self.current['id'], partial=partial, intentional=True)
+        self.adopt_original(self.current['id'], partial=partial, intentional=True, only=self.adopt_scope)
 
     def adopt_original(self, command_id, *, partial=False, intentional=False, only=None):
         def operation(progress):
@@ -700,6 +704,9 @@ def open_fetch(host, *, guided=False, codes=None, merge=False, original=None):
             view = next((view for view in center.views.values()
                          if isinstance(view, FetchDialog) and (view.current or {}).get('id')==original),None)
             if view is not None:
+                if codes is not None:
+                    view.adopt_scope = set(codes)
+                    view.status.setText(f'继续原任务 · 本次仅采用所选 {len(view.adopt_scope)} 家的合格资料。')
                 view.show()
                 view.raise_()
                 return view
@@ -718,22 +725,31 @@ def open_fetch(host, *, guided=False, codes=None, merge=False, original=None):
                     return
                 same_context = context == current_context()
                 changed_day = value['context']['day'] != host.job_day
-                if host.worker or host.readonly or changed_day or not (same_context or intentional):
+                scoped = merge or view.adopt_scope is not None
+                if (host.worker or host.readonly or changed_day
+                        or not same_context and (not intentional or scoped)):
                     if changed_day:
                         message = '原采集的业务日期与当前草稿不同。可打开原日期草稿后再采用。'
                     elif host.worker:
                         message = '本批资料正被检查或计算，结束后可继续采用。'
+                    elif scoped:
+                        message = '当前草稿已切换。请在准备数据重新选择门店，采用原任务合格文件。'
                     else:
                         message = '当前草稿已切换。进入原采集记录后，可核对文件并明确采用。'
                     view.status.setText(message)
                     center.notice('门店资料已验收', message)
                     return
                 incoming = {item['file'] for item in value['files']}
-                if incoming <= set(host.sales.paths):
+                checked = (host.loaded or {}).get('intake', {})
+                if not host.input_dirty and all(
+                        checked.get('hashes', {}).get(i['file']) == i['sha256']
+                        and i['warehouse_code'] in checked.get('stores', {})
+                        and any(r['path'] == i['file'] and i['warehouse_code'] in r.get('verified_stores', {})
+                                for r in checked.get('files', ())) for i in value['files']):
                     view.status.setText('这些已验收文件已用于当前草稿。')
                     return
                 partial = (view.current or {}).get('state') in ACTIVE
-                append = same_context and (merge or partial or bool(adopted))
+                append = same_context and (scoped or partial or bool(adopted) or bool(host.loaded and host.active_plan))
                 start_next = guided and same_context
 
                 def checked():

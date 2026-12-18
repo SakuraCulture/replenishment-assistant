@@ -5,6 +5,7 @@ import threading
 import time
 
 from adaptive_resources import Budget
+from work_admission import shared
 from performance_counters import Counters
 from stockout_common import atomic_json, read_json
 
@@ -82,8 +83,11 @@ class Resources:
             mode=self.check()
             if self.heavy_owner is not None or mode in ('tight','protected') or not self.disk_available(folder):return False
             if mode=='normal' and self.budget.headroom<2*GIB:return False
+            shared.enter(id(self))
             self.heavy_owner=owner;return True
 
     def release_heavy(self,owner):
         with self.lock:
-            if self.heavy_owner is owner:self.heavy_owner=None
+            if self.heavy_owner is owner:
+                self.heavy_owner=None
+                shared.leave(id(self))

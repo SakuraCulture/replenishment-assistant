@@ -486,7 +486,9 @@ class Window(QDialog):
         actions=QHBoxLayout();bv.addLayout(actions)
         self.run_actions={}
         for text,fn in [('核对已完成门店',self.open_result),('继续原任务',self.resume),('重试所选失败门店',self.retry),('暂停本次',lambda:self.pause(False)),('结束本次',lambda:self.pause(True)),('删除已结束记录',self.delete)]:
-            b=button(text,fn,text=='核对已完成门店');self.run_actions[text]=b;actions.addWidget(b)
+            b=button(text,fn,text=='核对已完成门店')
+            b.setEnabled(False)  # The original run is resolved asynchronously by select().
+            self.run_actions[text]=b;actions.addWidget(b)
         details=QHBoxLayout();details.addWidget(button('查看所选门店当时参数',self.parameters));details.addWidget(button('查看本次采用仓资料',self.catalog_details))
         details.addWidget(button('采用本任务仓资料为默认',self.publish));details.addWidget(button('按新资料另跑',self.repeat_with_current));bv.addLayout(details)
         self.note=label('','muted')

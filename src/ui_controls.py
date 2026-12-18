@@ -177,10 +177,14 @@ class SalesFiles(QFrame):
         files=choose_workbooks(self,'添加补货建议','Excel (*.xlsx)',host=host)
         if files:self.add_paths(files)
     def add_paths(self,files):
+        self.added = []
         for p in files:
             path=str(Path(p).resolve())
-            if path.lower().endswith('.xlsx') and path not in self.paths:self.paths.append(path)
+            if path.lower().endswith('.xlsx'):
+                self.added.append(path)
+                if path not in self.paths:self.paths.append(path)
         self.refresh();self.changed.emit()
+        self.added = []
     def refresh(self):
         self.list.clear()
         for p in self.paths:self.list.addItem(Path(p).name);self.list.item(self.list.count()-1).setToolTip(p)

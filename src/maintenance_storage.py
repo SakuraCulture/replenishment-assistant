@@ -12,7 +12,7 @@ from runtime_support import checkpoint
 from export_progress import RowProgress
 
 STORE_MAPS=('deletion_generations','warehouse_deletion_generations','execution_warehouses','states','results','store_presets','store_ui','overrides','default_by_store',
-            'preissue_drafts','new_product_bases','_calculation_settings')
+            'preissue_drafts','new_product_bases','_calculation_settings','store_recalculations','store_recalc_prior','updated_store_inputs','reviewed_store_results')
 HEX_RUN=re.compile(rb'[0-9a-f]{64,}')
 
 class EvidenceDigest:
@@ -318,6 +318,7 @@ class Editor:
         if self.checksum(original)!=(manifest['digest'],manifest['size']):raise ValueError('完整快照校验失败')
         self.original_digest=manifest['digest']
         tree=original
+        if codes:tree=self.drop_keys(tree,{'store_input_checks'})
         for key in STORE_MAPS:tree=self.update(tree,(key,),lambda n:self.drop_keys(n,codes))
         for path in (('loaded','stores'),('loaded','blocked')):
             tree=self.update(tree,path,lambda n:self.drop_keys(n,codes))
