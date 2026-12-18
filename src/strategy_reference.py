@@ -51,7 +51,7 @@ class Advice:
         value=self.receipt()
         repo=Repository(self.path.parent)
         from operating_data.readers import paths_for
-        raw=load(paths_for(value,use='strategy'),repo)
+        raw=load(paths_for(value,use='strategy'),repo,use='strategy')
         verify_loaded(value,raw)
         if raw.get('blocked') or set(raw['stores'])!={self.store} or not raw['normalized']:
             raise ValueError('本店建议缺明细、归属不一致或存在冲突')

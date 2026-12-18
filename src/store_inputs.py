@@ -239,6 +239,9 @@ def check(paths, old, request, progress=lambda _: None, cancel=None):
     repo = master if isinstance(master, batch_service.warehouse_catalog.Repository) else None
     if repo is not None:
         master, versions = repo.snapshots()
+        if any(c.get('operating') for c in master.values()):
+            from operating_data.warehouses import published
+            master = published(repo.folder, master, 'update', progress, cancel)
     if not master:
         raise ValueError('原作业缺少可校验的商品资料，请先核对仓快照')
     def intake():

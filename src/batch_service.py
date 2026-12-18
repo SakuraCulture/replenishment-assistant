@@ -130,9 +130,13 @@ def prepare(data,progress=lambda s:None,cancel=None,*,catalog_tables=None):
         return pair_prepared(data,loaded,progress,cancel,catalog_tables)
     return loaded
 
-def load(paths,products,progress=lambda s:None,cancel=None):
+def load(paths,products,progress=lambda s:None,cancel=None,*,use='daily'):
     repository=products if isinstance(products,warehouse_catalog.Repository) else None
-    if repository is not None:products,versions=repository.snapshots()
+    if repository is not None:
+        products,versions=repository.snapshots()
+        if any(c.get('operating') for c in products.values()):
+            from operating_data.warehouses import published
+            products=published(repository.folder,products,use,progress,cancel)
     data=intake(paths,products,progress,cancel)
     # UI must be able to resolve a dataset consisting entirely of conflicts.
     if not data['selected'] and data['conflicts']:

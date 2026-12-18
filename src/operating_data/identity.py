@@ -15,7 +15,10 @@ READERS = {
     'replenishment':{'daily','update','scheduled','strategy','stockout','history','shadow'},
     'stockout_analysis':{'stockout','history','shadow'},
     'default_catalog':{'daily','scheduled','update','stockout','strategy','history','shadow'},
-    'allocation_baseline':{'allocation','history','shadow'},
+    # Full archive fields can feed a *product* projection only by explicit
+    # opt-in. The other direction is forbidden. A normal catalog cannot
+    # replace the refresh required by the allocation protocol.
+    'allocation_baseline':{'allocation','history','shadow','daily','update','scheduled','strategy','stockout'},
     'scheduled_replenishment':{'scheduled','daily','update','strategy','history','shadow','stockout'},
 }
 ISO_MONTH = re.compile(r'[0-9]{4}-(?:0[1-9]|1[0-2])$')

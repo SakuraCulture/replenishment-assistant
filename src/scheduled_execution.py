@@ -131,6 +131,9 @@ def adopted_catalogs(repo,rid,warehouses):
                 catalog[key]!=receipts[wh].get(key) for key in ('revision','source_sha256')):
             raise wr.Conflict(wh+'仓资料与原采用回执不符，请核对原任务')
         catalogs[wh]=catalog
+    if any(c.get('operating') for c in catalogs.values()):
+        from operating_data.warehouses import published
+        catalogs=published(repo.path.parent,catalogs,'scheduled',lambda _:None,None,continuing=True)
     return catalogs
 
 
@@ -247,11 +250,13 @@ class Runner:
         if self.repo.clock().astimezone(sr.TZ).date().isoformat()!=day:
             raise ValueError('原任务未采用'+ '、'.join(warehouses)+'资料且已跨日，请建立当天任务')
         catalogs,digests=Repository(self.folder).snapshots(warehouses)
+        if any(c.get('operating') for c in catalogs.values()):
+            from operating_data.warehouses import published
+            catalogs=published(self.folder,catalogs,'scheduled',self.progress,self.cancel)
         for wh,catalog in catalogs.items():
             checkpoint(self.cancel)
             if catalog.get('operating'):
                 from operating_data.warehouses import retain
-                catalog=catalogs[wh]=dict(catalog,operating=dict(catalog['operating'],use='scheduled'))
                 retain(self.repo.path,catalog,self.progress,self.cancel)
             elif Path(catalog['source_path']).is_file():
                 capture(self.repo.path,catalog['source_path'],catalog['source_sha256'],self.progress,self.cancel)

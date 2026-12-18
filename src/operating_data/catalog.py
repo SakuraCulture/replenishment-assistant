@@ -15,7 +15,7 @@ from runtime_support import Cancelled,checkpoint
 from .audit import token,checked_file,ReviewRequired
 from .bridge import background,message
 from .identity import Access,Event
-from .receipts import ax_access,ax_event,jst_access,jst_event
+from .receipts import ax_access,ax_event,jst_access,jst_event,jst_purpose
 from .storage import now
 from .workbook import CODEC,PARSER
 
@@ -129,7 +129,7 @@ def _jst(root,aliases):
             try:
                 if bid!=b['id'] or item.get('retirement'):
                     raise ReviewRequired('原仓任务已结束或标识不一致')
-                access=jst_access(item['account'],b['purpose'])
+                access=jst_access(item['account'],jst_purpose(b))
                 day=days.get((bid,item['id']))
                 if b['purpose']=='scheduled_replenishment' and not day:
                     raise ReviewRequired('待核原定时任务业务日')

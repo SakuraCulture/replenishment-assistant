@@ -45,9 +45,13 @@ class Adoptions:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='catalog_sync_applies'").fetchone():return None
             db.row_factory=sqlite3.Row;r=db.execute('SELECT * FROM catalog_sync_applies WHERE id=?',(ident,)).fetchone()
             return dict(r) if r else None
-    def mark(self,ident,state,*,deadline=None):
+    def mark(self,ident,state,*,deadline=None,publication=None):
         with transaction(self.path,timeout=.05 if deadline is not None else .1,deadline=deadline) as db:
-            db.execute('UPDATE catalog_sync_applies SET state=?,updated=? WHERE id=?',(state,wr.now(),ident))
+            if state=='APPLIED':
+                from operating_data.inventory import apply
+                apply(db,ident,publication)
+            db.execute("UPDATE catalog_sync_applies SET state=?,updated=? WHERE id=? AND state<>'APPLIED'",
+                       (state,wr.now(),ident))
     def recover(self,progress=lambda _:None,cancel=None,*,warehouses=None):
         with closing(self.connect()) as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='catalog_sync_applies'").fetchone():return []
@@ -55,10 +59,15 @@ class Adoptions:
         results=[]
         for row in rows:
             if warehouses and row['warehouse'] not in warehouses:continue
+            from operating_data.inventory import recover
+            publication=recover(self.path,row)
             with acquire(self.folder,row['warehouse'],cancel):
                 current=self.catalogs.current_digest(row['warehouse'])
                 state='APPLIED' if current==row['new_digest'] else 'READY' if current==row['old_digest'] else 'CONFLICT'
-                self.mark(row['id'],state);results.append({'id':row['id'],'state':state,'warehouse':row['warehouse']})
+                self.mark(row['id'],state,publication=publication)
+                results.append({'id':row['id'],'state':state,'warehouse':row['warehouse']})
+            if publication and state=='APPLIED':
+                publication.acknowledge()
         return results
     def apply(self,batch,item,progress=lambda _:None,cancel=None,*,publish_analysis=False):
         checkpoint(cancel)
@@ -85,8 +94,10 @@ class Adoptions:
         prior=self.get(ident)
         if prior and prior['state']=='APPLIED':
             from catalog_binding_guard import adoption_guard
+            from operating_data.inventory import check_applied
+            ack=check_applied(self.path,prior)
             with adoption_guard(self.state_root,batch,item,cancel,state_reader=self.state_reader):
-                return json.loads(prior['payload'])['ack']
+                return ack
         from operating_data.warehouses import candidate
         data=candidate(self.path.parent,batch,item,progress,cancel)
         warning=wc.stock_publication_warning(data,cancel)
@@ -101,12 +112,16 @@ class Adoptions:
         old,old_digest,_=self.catalogs._current(warehouse)
         ack={'apply_id':ident,'warehouse':warehouse,'source_sha256':data['source_sha256'],'revision':data['revision'],'purpose':purpose,'adopted_at':wr.now()}
         from catalog_binding_guard import adoption_guard
-        with self.catalogs.prepare_publication(data,old,cancel) as (staged_digest,publish):
+        from operating_data.inventory import adopting,manifest
+        with (adopting(self.path,ident,data,progress,cancel) as publication,
+              self.catalogs.prepare_publication(data,old,cancel) as (staged_digest,publish)):
             with adoption_guard(self.state_root,batch,item,cancel,state_reader=self.state_reader), acquire(self.folder,warehouse,cancel,timeout=0):
                 prior=self.get(ident,timeout=.05);current=self.catalogs.current_digest(warehouse)
+                if prior and json.loads(prior['payload']).get('operating',[])!=manifest(publication):
+                    raise wr.Conflict('原仓发布的版本采用依据变化，请恢复原记录')
                 if prior and prior['state']=='APPLIED':return json.loads(prior['payload'])['ack']
                 if prior and prior['new_digest'] is not None and current==prior['new_digest']:
-                    self.mark(ident,'APPLIED',deadline=time.monotonic()+.1);return json.loads(prior['payload'])['ack']
+                    self.mark(ident,'APPLIED',deadline=time.monotonic()+.1,publication=publication);return json.loads(prior['payload'])['ack']
                 if current!=expected or current!=old_digest:
                     raise wr.Conflict('采集期间'+warehouse+'资料已被其他窗口更新，文件已留存但未采用')
                 same_evidence=old and old.get('source_observation')==data.get('source_observation')
@@ -117,6 +132,10 @@ class Adoptions:
                 if prior and prior['new_digest'] is not None and (prior['new_digest']!=new_digest or prior['old_digest']!=expected):
                     raise wr.Conflict('原采用意图与当前校验候选不一致，请核对原记录')
                 payload={'ack':ack,'receipt':receipt,'account':account,'native_task_id':native.get('nativeTaskRef')}
+                if batch.get('allocationPreview') is True:
+                    payload['allocation_preview']=True
+                if publication:
+                    payload['operating']=manifest(publication)
                 with transaction(self.path,cancel,timeout=.05,deadline=time.monotonic()+.1) as db:
                     if purpose=='allocation_baseline':
                         observed=item.get('observation')
@@ -133,7 +152,7 @@ class Adoptions:
                     progress(CommitProgress(True))
                     try:publish()
                     finally:progress(CommitProgress(False))
-                self.mark(ident,'APPLIED',deadline=time.monotonic()+.1)
+                self.mark(ident,'APPLIED',deadline=time.monotonic()+.1,publication=publication)
         return ack
 
 

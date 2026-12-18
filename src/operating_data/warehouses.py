@@ -12,7 +12,7 @@ from .bridge import jst_source,observe_jst,selected,warn
 from .catalog import mapped
 from .compare import equal
 from .readers import _scope
-from .receipts import jst_access
+from .receipts import jst_access,jst_purpose
 from .store import Center,event_record
 
 USES={'default_catalog':'daily','stockout_analysis':'stockout',
@@ -78,8 +78,8 @@ def candidate(root,batch,item,progress,cancel,*,day=None):
     center=Center.optional(root)
     if center is None:
         return validation.candidate(receipt)
-    use=USES[batch['purpose']]
-    access=jst_access(item['account'],batch['purpose'])
+    use=USES[jst_purpose(batch)]
+    access=jst_access(item['account'],jst_purpose(batch))
     flags=center.features(access)
     if use not in flags and 'shadow' not in flags:
         old=validation.candidate(receipt)
@@ -100,9 +100,9 @@ def candidate(root,batch,item,progress,cancel,*,day=None):
             compare_catalog(old,data)
             progress(f"{access.scope}双路核对通过，含待核共 {data['source_rows']} 行")
             return old
-        original=validation.candidate(receipt,recovered=data)
-        data=projection(original,data)
-        data.update(imported_at=original['imported_at'],operating=choice)
+        from .catalog_proof import validated
+        data=validated(center,choice['ref'],receipt,data)
+        data.update(operating=choice)
         return data
     except Cancelled:
         raise
@@ -111,6 +111,56 @@ def candidate(root,batch,item,progress,cancel,*,day=None):
             raise
         warn(exc,progress)
         return old
+
+
+def published(root,catalogs,use,progress,cancel,*,continuing=False):
+    """Read only the current *product* snapshot chosen by the host.
+
+    A newly opened, disabled consumer can use the ordinary validated
+    projection on disk. It is not issued a database receipt. Previously
+    adopted database references have no fallback. An allocation itself
+    must always pass preview() and the fresh host receipt.
+    """
+    from .identity import Access,READERS
+    from .catalog_proof import check_projection
+    import warehouse_catalog as wc
+    if use not in ('daily','strategy','update','scheduled','stockout'):
+        raise ReviewRequired('商品资料不能代替本轮库存刷新')
+    result={}
+    for wh,c in catalogs.items():
+        choice=c.get('operating')
+        if not choice:
+            result[wh]=c
+            continue
+        ref=choice['ref']
+        access=Access(**ref['access'])
+        if (access.platform!='jst' or access.scope!=wh or wh!=c['warehouse']
+                or choice['mode']!='active' or ref['source_sha']!=c['source_sha256']):
+            raise ReviewRequired('当前仓资料的来源、摘要或仓别不一致')
+        if continuing and choice['use']!=use:
+            raise ReviewRequired('原任务所选仓资料用途变化，未替换版本')
+        center=Center(root)
+        if not continuing and (use not in READERS[access.purpose] or use not in center.features(access)):
+            # This is the validated business master, never a different
+            # spreadsheet, a history lookup or a new inventory observation.
+            check_projection(center,ref,c)
+            result[wh]={k:v for k,v in c.items() if k!='operating'}
+            progress(wh+' 本入口未启用库内读取，沿用已发布的同版商品资料')
+            continue
+        current=dict(choice,use=use)
+        _,_,_,_,event=_scope(current,root,'jst',c['source_sha256'])
+        evidence=dict(c['source_observation'],kind='jst_full_archive')
+        if (str(evidence.get('taskId'))!=event.task or evidence.get('queriedAt')!=event.observed
+                or evidence.get('expectedRows')!=event.expected_rows):
+            raise ReviewRequired('已发布仓资料的时点、任务或总行数不符')
+        restored=wc.import_catalog(c['source_path'],wh,progress,cancel,evidence=evidence,
+                                   operating=current,root=root)
+        compare_catalog(c,restored)
+        data=projection(c,restored)
+        data.update(imported_at=c['imported_at'],operating=current)
+        check_projection(center,ref,data)
+        result[wh]=data
+    return result
 
 
 def retain(dbpath,catalog,progress,cancel,*,capture_fn=None):
@@ -164,6 +214,8 @@ def preview(path,stocks,receipts,progress,cancel):
     root=Path(path).parent
     center=Center.optional(root)
     if not center:
+        if any(b['catalog'].get('operating') for b in stocks.values()):
+            raise ReviewRequired('库存刷新回执对应的经营资料目录缺失，请恢复原数据')
         return None
     versions={}
     for wh,b in stocks.items():
@@ -191,7 +243,8 @@ def preview(path,stocks,receipts,progress,cancel):
             continue
         try:
             if (access.scope!=wh or row[3]!=wh or row[4]!=c['source_sha256'] or row[5]!='APPLIED'
-                    or row[6]!='allocation_baseline' or
+                    or not (row[6]=='allocation_baseline' or
+                            row[6]=='default_catalog' and payload.get('allocation_preview') is True) or
                     any(ack.get(k)!=payload['ack'].get(k) for k in ('apply_id','source_sha256','revision','warehouse','purpose'))):
                 raise ReviewRequired('本仓资料与最新刷新回执不一致')
             with center.reader() as db:
@@ -203,6 +256,13 @@ def preview(path,stocks,receipts,progress,cancel):
                 raise ReviewRequired('本次库存、账号或原生导出标识不同')
             ref=center.reference(event,'allocation')
             choice=dict(ref=ref,use='allocation',mode='active' if active else 'shadow')
+            if active:
+                from .inventory import check_applied
+                if not payload.get('operating'):
+                    raise ReviewRequired('本批采用库存缺少经营资料回执')
+                check_applied(path,dict(id=ack['apply_id'],batch_id=row[0],item_id=row[1],
+                    payload=row[2],warehouse=row[3],source_sha=row[4]))
+                b['stock_apply_id']=ack['apply_id']
             if active and registered!=choice:
                 raise ReviewRequired('仅可采用本次重新刷新的仓库存，不能替换原快照')
             if not active and registered:

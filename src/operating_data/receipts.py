@@ -51,6 +51,15 @@ def jst_access(account,purpose):
     return Access('jst',token(account['expectedCoid'],account['expectedUid']),account['warehouse'],purpose)
 
 
+def jst_purpose(batch):
+    # The manual allocation preview uses default_catalog on the wire.
+    # Keep the original wire purpose in the receipt and classify only an
+    # explicitly identified, single-purpose allocation refresh as stock.
+    if batch.get('allocationPreview') is True and batch['purpose']=='default_catalog':
+        return 'allocation_baseline'
+    return batch['purpose']
+
+
 def jst_event(batch,item,*,origin='auto',day=None):
     r=item['receipt']
     a=item['account']
@@ -58,7 +67,7 @@ def jst_event(batch,item,*,origin='auto',day=None):
     s=native['scope']
     _required(native,'file','sha256','nativeTaskRef','bytes','completedAt','expectedRows')
     _required(s,'coid','uid','queriedAt','company')
-    access=jst_access(a,batch['purpose'])
+    access=jst_access(a,jst_purpose(batch))
     if (r['warehouse']!=access.scope or r['source_sha256']!=native['sha256']
             or r.get('status')!='VALIDATED' or r.get('validator')!='catalog.v1'
             or (s['coid'],s['uid'])!=(a['expectedCoid'],a['expectedUid'])
@@ -75,5 +84,5 @@ def jst_event(batch,item,*,origin='auto',day=None):
     return Event(access,batch['id'],item['id'],str(native['nativeTaskRef']),
                  day or t.astimezone(SHANGHAI).date().isoformat(),observed,native['completedAt'],
                  native['sha256'],native['bytes'],token(s,native.get('nativeExportScope'),a.get('binding'),
-                 batch.get('operation_id')),native['expectedRows'],origin,str(a.get('bindingVersion','')),
+                 batch.get('operation_id'),batch['purpose'],batch.get('allocationPreview') is True),native['expectedRows'],origin,str(a.get('bindingVersion','')),
                  template='legacy_catalog' if origin=='history' and not r.get('source_format') else 'current')

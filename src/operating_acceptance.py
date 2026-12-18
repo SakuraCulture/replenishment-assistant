@@ -96,3 +96,85 @@ def scheduled_result(walk,run):
         walk.mark('定时逐店验收、输入、结果的采用回执完整',set(actual)==expected,receipts=actual)
     else:
         walk.mark('对照侧无定时采用回执',not actual)
+
+
+def archive_sample(path,warehouse,products,stock,carton=1):
+    """Closed synthetic data only. Catalog rows as returned by the native full report."""
+    import openpyxl
+    import warehouse_catalog as wc
+    workbook=openpyxl.Workbook()
+    sheet=workbook.active
+    sheet.title='商品主题分析'
+    fields=list(dict.fromkeys([*wc.ARCHIVE_REQUIRED,'首次入库时间','采购在途','标准装箱数量',
+                                '商品条码','库存单位','订单占有数','补充观察']))
+    sheet.append(fields)
+    for sku,price in products.items():
+        values={'商品编码':sku,'产品分类':'测试','基本售价':float(price),'出库箱规':carton,
+                '启用':'启用','可用数':stock,'商品名':'合成商品'+warehouse,'商品创建日期':'2024-12-01',
+                '商品标签':'','主仓实际库存':stock,'首次入库时间':'2024-12-02','采购在途':0,
+                '标准装箱数量':carton,'商品条码':'00690'+sku,'库存单位':'件','订单占有数':0,
+                '补充观察':'离线合成'}
+        sheet.append([values[k] for k in fields])
+    workbook.save(path)
+    workbook.close()
+
+
+def native_item(source,batch,item,at,number,count):
+    import catalog_sync_validation as validation
+    wh=item['account']['warehouse']
+    account=item['account']
+    scope=dict(kind='jst_full_archive',coid=account['expectedCoid'],uid=account['expectedUid'],
+               warehouse=wh,company=account['expectedCompany'],queriedAt=at,exportedAt=at,
+               taskId=str(number),reportScope='account_default',expectedRows=count,
+               query=dict(sales='unlimited',enabled='all',excludeZero=False,excludeCancelledBeforeShipment=True))
+    sha=validation.digest(source)
+    item['receipt']=validation.validate(dict(schema=1,file=str(source),warehouse=wh,sha256=sha,
+            expected_rows=count,candidate=str(source.with_suffix('.json')),evidence=scope))
+    item.update(stage='READY_TO_ADOPT',native=dict(file=str(source),sha256=sha,scope=scope,
+            nativeTaskRef=str(number),completedAt=at,expectedRows=count,bytes=source.stat().st_size))
+
+
+def stock_fixture(client,batch,item,observation):
+    """Simulated platform side only. Production code still checks and publishes this result."""
+    import time
+    from datetime import datetime
+    from jst_one_click_fixture import SKUS
+    from aoxiang_directory import atomic_json
+    cfg=client.operating_test
+    dest=client.folder/'downloads'/batch['id']/item['id']
+    if dest.resolve()!=dest or dest.parent.parent!=client.folder/'downloads':
+        raise ValueError('隔离采集目录错误')
+    dest.mkdir(parents=True)
+    wh=item['warehouse']
+    path=dest/'库存.xlsx'
+    products=getattr(client,'catalog_items',{}).get(wh) or {SKUS[wh]:2}
+    archive_sample(path,wh,products,client.stock[wh],getattr(client,'carton',1))
+    batch.update(operation_id=batch['id'],allocationPreview=True)
+    item.update(observation=observation)
+    at=datetime.now().astimezone().isoformat()
+    number=100000+int(batch['id'][:8],16)
+    native_item(path,batch,item,at,number,len(products))
+    gate=client.folder.parent.parent/'qa-stock-gates'
+    gate.mkdir(exist_ok=True)
+    if cfg.get('absent'):
+        from operating_data.receipts import jst_event
+        from operating_data.warehouses import candidate
+        center=Center(client.folder.parent)
+        event=jst_event(batch,item)
+        center.capture(event,path)
+        # Freeze exactly the typed projection and verify it against the
+        # validator before the external fault test removes all raw copies.
+        catalog=candidate(center.root,batch,item,lambda _:None,None)
+        if catalog.get('operating',{}).get('mode')!='active':
+            raise ValueError('无原件实验未取得活动版本')
+    atomic_json(gate/(batch['id']+'.json'),dict(batch=batch,sha=item['native']['sha256'],
+                when=at,path=str(path),absent=cfg.get('absent',False)))
+    if cfg.get('absent'):
+        end=time.monotonic()+55
+        while not (gate/(batch['id']+'.ready')).exists():
+            if time.monotonic()>end:
+                raise TimeoutError('未完成隔离原件步骤')
+            time.sleep(.04)
+        if path.exists():
+            raise ValueError('源表仍在，不能验证缺件办理')
+    return {}

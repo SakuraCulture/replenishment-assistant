@@ -102,6 +102,13 @@ class WarehouseUi:
             # Checks and retries of the accepted calculation still own the old inputs.
             return
         self.refresh_current_priority()
+        # A background publication updates the default catalog. Never create
+        # an unsaved work item on an empty, untouched workbench.
+        if (catalog.get('operating') and not self.loaded and not self.sales.paths
+                and not self.results and not self.active_plan and not self.job_dirty
+                and not self.saved_time and not self.worker):
+            self.update_controls()
+            return
         self.file_changed()
     def show_catalog(self,warehouse,*,catalogs=None):
         catalog=(self.catalogs if catalogs is None else catalogs).get(warehouse)

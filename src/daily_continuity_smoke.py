@@ -52,6 +52,9 @@ class Walk:
         self.images = root/(phase+'-screens')
         self.images.mkdir()
         self.jst = Jst(root,self.scenario,self.sample['stores'],phase)
+        if self.spec.get('odc',{}).get('stock'):
+            self.jst.folder=root/'settings/jst_catalog_sync'
+            self.jst.operating_test=self.spec['odc']
         self.ax = Aoxiang(root,self.spec,self.orders,phase)
         if 'catalog_items' in self.sample:
             self.jst.catalog_items = self.sample['catalog_items']
