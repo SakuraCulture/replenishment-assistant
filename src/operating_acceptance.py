@@ -237,7 +237,7 @@ def verified_stock(ui,wh,bid,item,native,sample,progress,cancel):
     archive_sample(p,wh,products,10)
     native_item(p,b,item,datetime.now().astimezone().isoformat(),native,len(products))
     a=jst_event(b,item).access
-    if 'allocation' not in c.features(a):
+    if ('shadow' if ui.spec.get('allocation_shadow') else 'allocation') not in c.features(a):
         raise ValueError('隔离场景未预先授权本仓分配读取')
     import copy
     state=copy.deepcopy(dict(batches=[b],accounts=client.accounts))
@@ -250,3 +250,43 @@ def verified_stock(ui,wh,bid,item,native,sample,progress,cancel):
         client.close(timeout=3)
     item.update(adoption=ack,stage='APPLIED')
     return dict(batch=b,stopped=False)
+
+
+def shadow_preview(session):
+    """Observe the ordinary comparison once for each warehouse order."""
+    from unittest.mock import patch
+    from operating_data.warehouses import Balances
+    previous=Balances.check
+    pairs=[]
+    session.report['balances']=pairs
+    def observed(self,warehouse,first,second,remainder):
+        previous(self,warehouse,first,second,remainder)
+        if second is not None:
+            pairs.append(dict(warehouse=warehouse,quantity=second[0]['quantity'],remaining=dict(remainder)))
+    with patch.object(Balances,'check',observed):
+        session.stock()
+
+
+def check_preview(session,plans):
+    from contextlib import closing
+    from work_repository import read_connection
+    sequence=session.spec['order']
+    shadow=session.spec.get('allocation_shadow')
+    expected=[8,2] if sequence==['T','U'] else [6,4]
+    for wh in ('河北仓','山东仓'):
+        observed=[p['head']['store'] for p in plans if p['head']['warehouse']==wh]
+        if observed!=sequence:
+            raise AssertionError(('分配顺序',observed,sequence))
+        if shadow:
+            actual=[int(float(p['quantity'])) for p in session.report['balances'] if p['warehouse']==wh]
+            if actual!=expected:
+                raise AssertionError(('影子分配',actual,expected))
+    with closing(read_connection(session.path)) as db:
+        tables={r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        counts={name:db.execute('SELECT count(*) FROM '+name).fetchone()[0] if name in tables else 0
+                for name in ('jst_reservations','jst_locks','jst_batches','jst_generations','jst_active',
+                             'jst_runs','jst_steps','jst_auto_orders','odc_receipts')}
+    session.log('预览尚未确认，核对正式占用与引用',counts=counts,order=sequence,shadow=shadow)
+    for name,n in counts.items():
+        if n and (shadow or name!='odc_receipts'):
+            raise AssertionError(('预览产生额外业务效果',name,n))

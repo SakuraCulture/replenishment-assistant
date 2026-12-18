@@ -482,7 +482,11 @@ class Session:
             assert not dlg.stock_failures and not any(read().values())
             assert len(attempts)==1 and [r for w,r in calls if w==failed]==[None,*attempts]
             assert [r for w,r in calls if w=='河北仓']==[None]
-            assert all([(int(float(a)),int(float(b))) for a,b in v]==[(8,8),(6,2)] for v in found.values())
+            expected=[(6,6),(8,4)] if self.spec.get('order')==['U','T'] else [(8,8),(6,2)]
+            assert all([(int(float(a)),int(float(b))) for a,b in v]==expected for v in found.values())
+            if 'order' in self.spec:
+                from operating_acceptance import check_preview
+                check_preview(self,plans)
             commit(dlg)
             assert all(read().values()) and len(calls)==3
             self.shot('02-两仓已保存')
@@ -1762,6 +1766,9 @@ class Session:
             if self.case in ('dual_direct','dual_takeover','dual_retry','dual_busy','dual_unknown','dual_strategy'):
                 from allocation_handoff_smoke import exercise
                 exercise(self)
+            elif self.spec.get('allocation_shadow'):
+                from operating_acceptance import shadow_preview
+                shadow_preview(self)
             elif self.case in ["fresh_self","after_self","fresh_sales","after_sales","fresh_transit","after_transit","after_policy_zero","after_policy_partial"]:
                 self.following_day()
             else:
