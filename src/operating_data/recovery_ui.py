@@ -100,8 +100,11 @@ class Recovery(QDialog):
             self.output.setPlainText('未通过，原位置不变。\n'+str(exc))
 
 
-def launch(app):
+def launch(app,fixture=None):
     import data_location
     view=Recovery(data_location.hint())
     view.show()
+    if fixture is not None:
+        from operating_center_smoke import start_smoke
+        start_smoke(app,view,fixture,offline=True)
     return app.exec()

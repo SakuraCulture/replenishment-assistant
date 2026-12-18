@@ -14,9 +14,9 @@ def _main():
     app.setPalette(palette);app.setStyleSheet(STYLE)
     icon=Path(__file__).parent/'app.ico'
     if icon.exists():app.setWindowIcon(QIcon(str(icon)))
-    if sys.argv[1:]==['--operating-recovery']:
+    if sys.argv[1:]==['--operating-recovery'] or sys.argv[1:2]==['--operating-recovery-smoke']:
         from operating_data.recovery_ui import launch
-        return launch(app)
+        return launch(app,sys.argv[2:] if sys.argv[1]=='--operating-recovery-smoke' else None)
     from application_runtime import Runtime,settings_root
     from application_recovery import Session,TICKET_ENV
     import data_location
