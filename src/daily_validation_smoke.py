@@ -355,20 +355,47 @@ class Session:
         import work_repository as wr
         import warehouse_catalog
         import jst_results_ui
-        unavailable={'山东仓'}
+        failed='河北仓' if self.case=='restored' and self.spec.get('failed_warehouse')=='河北仓' else '山东仓'
+        good='山东仓' if failed=='河北仓' else '河北仓'
+        prefix='hb' if failed=='河北仓' else 'sd'
+        unavailable={failed}
         samples=warehouse_catalog.Repository(self.path.parent).catalogs()
         calls=[]
-        locked=dict(batch_id='sd-batch', item_ids=['sd-frozen'], recover_only=True)
+        locked=dict(batch_id=prefix+'-batch', item_ids=[prefix+'-frozen'], recover_only=True)
+        attempts=[]
+        real=self.spec.get('operating_stock') is True and self.case in ('restored','auto_fetch')
+        native=('410002' if failed=='河北仓' else '410001') if real else prefix+'-native'
+        def accepted(resume):
+            assert set(resume)==set(locked)|{'native_task_ref','recovery_remaining','recovery_until'}
+            assert all(resume[k]==v for k,v in locked.items())
+            assert resume['native_task_ref']==native
+            assert resume['recovery_remaining']==3-len(attempts)
+            if attempts:
+                assert resume['recovery_until']==attempts[0]['recovery_until']
+            assert 0<resume['recovery_until']-time()*1000<=120001
+            attempts.append(resume)
 
         def collect(owner, folder, path, whs, purpose, resume, scope, progress, cancel, **kwargs):
             wh,=whs
             calls.append((wh,resume))
-            if self.case in ('restored','auto_fetch') and wh=='山东仓':
+            if self.case in ('restored','auto_fetch') and wh==failed:
                 assert scope==[wh] and purpose=='default_catalog'
-                assert resume==(None if sum(w==wh for w,_ in calls)==1 else locked)
+                if sum(w==wh for w,_ in calls)==1:
+                    assert resume is None
+                elif wh in unavailable:
+                    accepted(resume)
+                else:
+                    assert resume==locked
                 self.report['simulated_reads'].append(wh)
-                item=dict(account={'warehouse':wh},id='sd-frozen',native={'nativeTaskRef':'sd-native'})
+                account={'warehouse':wh}
+                if real:
+                    from jst_one_click_fixture import Component
+                    account=next(a for a in Component(self.path.parent/'jst_catalog_sync').accounts if a['warehouse']==wh)
+                item=dict(account=account,id=prefix+'-frozen',native={'nativeTaskRef':native})
                 if resume and (wh not in unavailable or self.case=='auto_fetch'):
+                    if real:
+                        from operating_acceptance import verified_stock
+                        return verified_stock(self,wh,locked['batch_id'],item,native,samples[wh],progress,cancel)
                     data=samples[wh]
                     item.update(stage='APPLIED',adoption=dict(warehouse=wh,purpose=purpose,apply_id='isolated-'+wh,
                                 revision=data['revision'],source_sha256=data['source_sha256']))
@@ -378,6 +405,9 @@ class Session:
             if wh in unavailable:
                 return self.offline(owner,folder,path,whs,purpose,resume,scope,progress,cancel,**kwargs)
             self.report['simulated_reads'].append(wh)
+            if real:
+                from operating_acceptance import verified_stock
+                return verified_stock(self,wh,'other-batch',dict(id='other-item'),'410003',samples[wh],progress,cancel)
             data=samples[wh]
             return {'batch':{'purpose':purpose,'items':[{'account':{'warehouse':wh},
                     'adoption':dict(warehouse=wh,purpose=purpose,apply_id='isolated-'+wh,
@@ -385,7 +415,7 @@ class Session:
         catalog_sync_ui.collect_scoped=collect
         if self.case=='restored':
             def reopen(host, whs, purpose, owner):
-                assert whs==['山东仓']
+                assert whs==[failed]
                 r=collect(host,None,self.path,whs,purpose,locked,whs,None,None)
                 return [r['batch']['items'][0]['adoption']]
             catalog_sync_ui.open_sync=reopen
@@ -411,7 +441,7 @@ class Session:
             def visible():
                 return next((v for v in self.win.production_tasks.views.values() if isinstance(v,GenerationDialog)
                              and v.isVisible() and not v.previewing),None)
-            self.until(visible,'分配界面')
+            self.until(visible,'分配界面',140 if self.case=='restored' else 40)
             dialog=visible()
             self.until(lambda:dialog.plan or not dialog.previewing,'分配预览')
             assert dialog.plan,(dialog.status.text(),dialog.stock_failures)
@@ -450,7 +480,7 @@ class Session:
             self.log('原任务续取后两仓预览',calls=calls,found=found,failures=dlg.stock_failures)
             self.shot('01-同任务续取成功',dlg)
             assert not dlg.stock_failures and not any(read().values())
-            assert [r for w,r in calls if w=='山东仓']==[None,locked]
+            assert len(attempts)==1 and [r for w,r in calls if w==failed]==[None,*attempts]
             assert [r for w,r in calls if w=='河北仓']==[None]
             assert all([(int(float(a)),int(float(b))) for a,b in v]==[(8,8),(6,2)] for v in found.values())
             commit(dlg)
@@ -489,28 +519,28 @@ class Session:
             validate(dlg,[(6,6),(6,4)],'03-重新预览6和4')
             commit(dlg)
         else:
-            assert list(dlg.stock_failures)==['山东仓']
+            assert list(dlg.stock_failures)==[failed]
             commit(dlg)
             before=read()
             assert len([v for v in before.values() if v])==2
-            assert all(bool(before[h['number']])==(h['warehouse']=='河北仓') for h in heads)
+            assert all(bool(before[h['number']])==(h['warehouse']==good) for h in heads)
             unavailable.clear()
             if self.case=='restored':
                 prior=dlg
                 assert prior.stock_records_btn.isVisible() and prior.stock_records_btn.isEnabled()
-                self.shot('02-仅河北已保存',prior)
+                self.shot('02-仅'+good+'已保存',prior)
                 self.click(prior.stock_records_btn)
                 def recovered():
                     return next((v for v in self.win.production_tasks.views.values() if isinstance(v,GenerationDialog)
                         and v is not prior and v.isVisible() and not v.previewing and v.plan),None)
                 self.until(recovered,'已保存另仓后续办原库存任务')
                 dlg=recovered()
-                self.log('只接续原山东任务',calls=calls,title=dlg.windowTitle(),remaining=dlg.task_scope,
+                self.log('只接续原'+failed+'任务',calls=calls,title=dlg.windowTitle(),remaining=dlg.task_scope,
                          old_receipt=prior.receipt['generated'])
                 assert dlg.task_scope=='2 张仓单' and read()==before and not dlg.stock_failures
-                assert all(p['head']['warehouse']=='山东仓' for p in dlg.plan['payload']['plans'])
-                assert [r for w,r in calls if w=='山东仓']==[None,locked,locked]
-                assert [r for w,r in calls if w=='河北仓']==[None]
+                assert all(p['head']['warehouse']==failed for p in dlg.plan['payload']['plans'])
+                assert len(attempts)==4 and [r for w,r in calls if w==failed]==[None,*attempts,locked]
+                assert [r for w,r in calls if w==good]==[None]
                 prior.close()
             else:
                 dlg=prepare('山东仓')
@@ -549,11 +579,11 @@ class Session:
                 assert read()==before
                 assert set(status.values())=={'分配待核'},status
                 return
-            validate(dlg,[(8,8),(6,2)],'02-只恢复山东')
+            validate(dlg,[(8,8),(6,2)],'02-只恢复'+failed)
             commit(dlg)
             after=read()
             assert all(after.values()) and all(not v or after[k]==v for k,v in before.items())
-            expected=['河北仓']+['山东仓']*(3 if self.case=='restored' else 2)
+            expected=[good]+[failed]*(6 if self.case=='restored' else 2)
             assert sorted(self.report['simulated_reads'])==sorted(expected)
         self.shot('04-分配后')
 

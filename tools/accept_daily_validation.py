@@ -327,7 +327,8 @@ def prepare(folder, case, base=None):
 
 def main():
     entry, folder = (Path(p).resolve() for p in sys.argv[1:3])
-    case = sys.argv[3]
+    selected = sys.argv[3]
+    case = dict(restored_hb='restored',restored_sd='restored',odc_auto='auto_fetch').get(selected,selected)
     folder.mkdir(parents=True, exist_ok=False)
     for k,d in dict(REPLENISHMENT_DATA_DIR='settings',LOCALAPPDATA='local',APPDATA='roaming',
                     TEMP='temp',TMP='temp').items():
@@ -335,6 +336,17 @@ def main():
         os.environ[k]=str(folder/d)
     os.environ.update(PYTHONUTF8='1',PYTHONDONTWRITEBYTECODE='1')
     info, callbacks = prepare(folder,case,Path(sys.argv[4]).resolve() if len(sys.argv)>4 else None)
+    if selected!=case:
+        assert info['synthetic'] and not info['live_platform'] and len(sys.argv)==4
+        from operating_data.store import Center
+        from operating_data.receipts import jst_access
+        from jst_one_click_fixture import Component
+        root=folder/'settings'
+        c=Center.create(root)
+        for account in Component(root/'jst_catalog_sync').accounts:
+            c.configure(jst_access(account,'allocation_baseline'),{'capture':True,'allocation':True},
+                        actor='QA',reason='隔离双仓接续')
+        info.update(operating_stock=True,failed_warehouse='河北仓' if selected=='restored_hb' else '山东仓')
     write(folder/'validation.json',info)
     if info['synthetic']:
         write(folder/'synthetic.json',dict(synthetic=True,live_platform=False))

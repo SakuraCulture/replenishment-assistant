@@ -163,7 +163,13 @@ def retain(dbpath,path,expected,report,progress,cancel):
     choice=(report or {}).get('operating')
     if choice and choice['mode']=='active':
         center,ref,a,use,event=_scope(choice,Path(dbpath).parent,'ax',expected)
-        if not check_ax_path(center,event,path).exists():
+        source=check_ax_path(center,event,path)
+        from .retention import skip_duplicate
+        if source.exists() and skip_duplicate(center,event,ref,source):
+            center.verify(ref,a,use,cancel=cancel)
+            progress('新自动建议已按批准范围核验，保留受管暂存原件，未追加二进制副本')
+            return
+        if not source.exists():
             center.verify(ref,a,use,cancel=cancel)
             progress('原件缺席，沿用本次核验的完整经营版本。复原表不可替代原始凭据。')
             return

@@ -173,6 +173,11 @@ def retain(dbpath,catalog,progress,cancel,*,capture_fn=None):
         if a.scope!=catalog['warehouse']:
             raise ReviewRequired('档案仓别与版本不符')
         path=check_path(center,event,path)
+        from .retention import skip_duplicate
+        if path.exists() and skip_duplicate(center,event,ref,path):
+            center.verify(ref,a,use,cancel=cancel)
+            progress('新仓档案已核验，保留受管暂存原件，未追加二进制副本')
+            return
         if not path.exists():
             center.verify(ref,a,use,cancel=cancel)
             progress('原件缺席，沿用已核验的仓资料版本及原采集回执')

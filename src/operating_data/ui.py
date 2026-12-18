@@ -24,12 +24,12 @@ PURPOSE={'default_catalog':'仓商品档案','stockout_analysis':'缺货分析',
          'allocation_baseline':'分配库存','replenishment':'门店建议'}
 MODE={'capture':'自动入库','backfill':'历史回补','shadow':'双路核对','history':'历史追溯',
       'strategy':'策略测算','stockout':'缺货分析','daily':'日常补货','update':'单店更新',
-      'scheduled':'定时补货','allocation':'库存分配','retire':'原件退出'}
+      'scheduled':'定时补货','allocation':'库存分配','retire':'允许登记新件退出范围'}
 STATE={'READY':'已核验','REVIEW':'待核','WAITING':'待续写','WRITING':'写入中','CHECKING':'复核中',
        'DAMAGED':'待恢复','PARTIAL':'部分快照','CONFLICT':'冲突待核','MISSING':'缺原件',
        'RESERVED':'保留引用','APPLIED':'已采用'}
 # Expose only the accepted rollout steps. Never opt a store or warehouse in by default.
-AVAILABLE={'capture','backfill','history','shadow','stockout','strategy','daily','update','scheduled','allocation'}
+AVAILABLE={'capture','backfill','history','shadow','stockout','strategy','daily','update','scheduled','allocation','retire'}
 
 
 def guarded(fn):
@@ -146,7 +146,7 @@ class Policy(QDialog):
         v=QVBoxLayout(self)
         v.addWidget(label(f'本次只修改所选的 {len(accesses)} 个账号、店仓与用途组合','section'))
         v.addWidget(label('半选项维持各自设置，清空勾选会关闭。关闭新读入口会保留历史版本、采用清单和业务结果。'
-                          '原件退出独立控制，当前继续保护原件。','muted'))
+                          '退出开关仅允许登记下一步范围。历史文件不处理。','muted'))
         self.boxes={}
         for key,title in MODE.items():
             if not all(key in READERS[a.purpose] or key in ('capture','backfill','retire') for a in accesses):
@@ -252,6 +252,13 @@ class Desk(QDialog):
         row.addWidget(button('查看已冻结版本',self.view_binding))
         row.addWidget(button('查原主库回执并核对',self.reconcile,True))
         self.log=_plain(tab('核验与变更记录'))
+        protection=tab('原件保护')
+        protection.addWidget(label('默认保留所有原件。先在采集与版本页选择标准格式样本，再核对其来源和退出资格。\n'
+            '已核实的来源须单独批准，且只对未来新件生效。退出需在离线备份与恢复入口逐件核对。','muted'))
+        self.protection=_plain(protection)
+        row=_line(protection)
+        row.addWidget(button('检查所选版本的保留依据',self.protected))
+        row.addWidget(button('登记同类新件的批准范围',self.plan_retention))
         archive=tab('月库与容量')
         archive.addWidget(label('按作业业务月分区。封存会核验旧版本并锁定已有内容。补录仍归原月，保留新旧版本。','muted'))
         self.months,self.sizes=grid(self,['业务月','状态','版本数','物理行（含重复版本）','封存后补录','文件字节数','封存时刻或说明','分区编号'],
@@ -265,6 +272,46 @@ class Desk(QDialog):
         v.addWidget(self.note)
         v.addWidget(button('关闭',self.reject))
         self.refresh()
+
+    @guarded
+    def protected(self):
+        from .retention import _enabled
+        ref,a=self.selected(True)
+        event,data=self.center.inspect_ref(ref,a,'history',review=True)
+        with self.center.reader() as db:
+            one=db.execute('SELECT id,status,relpath,approvals FROM retention WHERE dataset_id=?',
+                            (ref['dataset'],)).fetchone()
+            count=db.execute('SELECT count(*) FROM ref WHERE dataset_id=?',(ref['dataset'],)).fetchone()[0]
+            log=list(db.execute('SELECT action,reason,at FROM retention_log WHERE id=? ORDER BY seq',
+                                (one[0],))) if one else []
+        lines=[_scope(a),event.day+'    '+ref['dataset'],'原件 SHA-256    '+ref['source_sha'],
+               f'业务冻结引用    {count} 项']
+        if event.origin!='auto':
+            lines.append('历史回补或手工资料，永久排除。')
+        if data['state']!='READY':
+            lines.append('核验尚未通过，保留原件。')
+        try:
+            _enabled(self.center,a)
+            lines.append('来源开关已开。只处理通过完整核验的未来新件。')
+        except ReviewRequired as exc:
+            lines.append(str(exc))
+        if not one:
+            lines.append('本版未在采集时进入经批准的暂存范围，继续保护原件。')
+        else:
+            lines.extend(['清单号    '+one[0],one[2],'最早复核时刻    '+json.loads(one[3])['after']])
+            state={'HELD':'保留','SKIP':'跳过','PREVIEW':'预览','RELEASING':'处置中，待核实',
+                   'RELEASED':'已退出','REVIEW':'待核对'}
+            lines.extend(f'{at}    {state.get(action,action)}    {reason}' for action,reason,at in log)
+        self.protection.setPlainText('\n'.join(lines))
+
+    @guarded
+    def plan_retention(self):
+        from .retention_ui import review_future
+        ref,a=self.selected()
+        key=review_future(self,self.center,ref,a)
+        if key:
+            self.note.setText('已登记该来源和格式的未来新件范围，未清理任何文件。编号 '+key[:16])
+            self.protected()
 
     @guarded
     def toggle_compatibility(self):
@@ -347,6 +394,7 @@ class Desk(QDialog):
         self.model.replace([])
         self.hold_model.replace([])
         self.sizes.replace([])
+        self.protection.clear()
         self.center=Center.optional(self.root)
         if not self.center:
             self.create_btn.setVisible(True)
@@ -375,7 +423,7 @@ class Desk(QDialog):
         prefix='兼容模式 · ' if self.fallback[0] else ''
         self.summary.setText(prefix+f'历史回补已处理 {recognized} 条回执    已登记 {len(self.versions)} 个版本'
                            f'（已核验 {ready}，待核或未完成 {len(self.versions)-ready}）    '
-                           f'月份分区 {len(self.center.partitions())} 个    采用清单 {len(self.bindings)} 份    原件保护开启')
+                           f'月份分区 {len(self.center.partitions())} 个    采用清单 {len(self.bindings)} 份    原件按范围保护')
         self.render()
         self.render_sources()
 

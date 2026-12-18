@@ -178,3 +178,43 @@ def stock_fixture(client,batch,item,observation):
         if path.exists():
             raise ValueError('源表仍在，不能验证缺件办理')
     return {}
+
+
+def verified_stock(ui,wh,bid,item,native,sample,progress,cancel):
+    """Closed platform fixture. Exercise the actual receipt validator, adoption,
+    stock lock and version reader instead of injecting a pre-approved balance.
+    """
+    from datetime import datetime
+    from catalog_sync import Adoptions,adopt_allocation_stock
+    from jst_one_click_fixture import Component
+    from warehouse_catalog import Repository
+    from operating_data.receipts import jst_event
+    if not ui.spec.get('synthetic') or ui.spec.get('live_platform') is not False:
+        raise ValueError('仅限离线合成回执')
+    root=ui.path.parent
+    c=Center(root)
+    client=Component(root/'jst_catalog_sync')
+    account=next(a for a in client.accounts if a['warehouse']==wh)
+    item.update(account=account,expected_catalog_digest=Repository(root).current_digest(wh))
+    b=dict(id=bid,operation_id=bid,purpose='default_catalog',items=[item],allocationPreview=True)
+    p=client.folder/'downloads'/bid/item['id']/'库存.xlsx'
+    if p.resolve()!=p or p.exists() or not p.is_relative_to(client.folder/'downloads'):
+        raise ValueError('重复获取或隔离样本路径异常')
+    p.parent.mkdir(parents=True,exist_ok=True)
+    products={s:2 for s in sample['items']}
+    archive_sample(p,wh,products,10)
+    native_item(p,b,item,datetime.now().astimezone().isoformat(),native,len(products))
+    a=jst_event(b,item).access
+    if 'allocation' not in c.features(a):
+        raise ValueError('隔离场景未预先授权本仓分配读取')
+    import copy
+    state=copy.deepcopy(dict(batches=[b],accounts=client.accounts))
+    service=Adoptions(root,ui.path,client.folder,state_reader=lambda _:state)
+    client.batches[bid]=b
+    client.start()
+    try:
+        ack=adopt_allocation_stock(service,b,item,progress or (lambda _:None),cancel,client=client)
+    finally:
+        client.close(timeout=3)
+    item.update(adoption=ack,stage='APPLIED')
+    return dict(batch=b,stopped=False)

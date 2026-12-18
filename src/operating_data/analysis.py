@@ -134,7 +134,8 @@ def retained(repo,source,sha,cancel,*,run,platform,scope,observed,choice=None,
             raise ReviewRequired('原件资料标识不一致')
     else:
         target=(check_ax_path if platform=='ax' else check_path)(version.center,event,target)
-    if target.exists():
+    from .retention import skip_duplicate
+    if target.exists() and not skip_duplicate(version.center,event,ref,target):
         repo.retain(target,sha,cancel)
     info={'operating':choice,'observed':observed,'expected_rows':event.expected_rows,
           'quarantine':quarantine or {}}

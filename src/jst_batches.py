@@ -236,6 +236,12 @@ def register(path, plan, progress=lambda _:None, cancel=None, *, accept_issues=F
     for wh,b in spec['stocks'].items():
         c = b['catalog']; source = Path(c.get('source_path',''))
         if source.is_file():
+            if c.get('operating'):
+                from operating_data.readers import _scope
+                from operating_data.retention import skip_duplicate
+                center,ref,_,_,event=_scope(c['operating'],Path(path).parent,'jst',c['source_sha256'])
+                if skip_duplicate(center,event,ref,source):
+                    continue
             raw = source.read_bytes(); checkpoint(cancel)
             if hashlib.sha256(raw).hexdigest() != c['source_sha256']: raise ValueError(wh+'资料在准备后变化，请重新预览')
             files.append((c['source_sha256'], source.name, raw))

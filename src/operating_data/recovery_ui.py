@@ -56,7 +56,18 @@ class Recovery(QDialog):
         self.output.setPlainText('新建备份请填写尚不存在的目录。核验或恢复时请选择已有的备份目录。\n'
                                  '收到“核验通过”后仍需核对门店、任务、单据、库存和平台状态，再确定接手版本。')
         v.addWidget(self.output,1)
-        v.addWidget(button('关闭',self.reject))
+        bar=QHBoxLayout()
+        bar.addWidget(button('受管新暂存件预览',self.temporary))
+        bar.addWidget(button('关闭',self.reject))
+        v.addLayout(bar)
+
+    def temporary(self):
+        from .retention_ui import Review
+        src,copy=(Path(f.text().strip()) for f in (self.source,self.target))
+        if not (src.is_absolute() and copy.is_absolute() and (copy/'.restore-verified.json').is_file()):
+            QMessageBox.warning(self,'请先恢复','请在“恢复到新位置”中填写已通过核验的独立恢复副本目录。')
+            return
+        Review(self,src,copy).exec()
 
     def choose_external(self):
         paths,_=QFileDialog.getOpenFileNames(self,'选择需随备份带走的本机业务凭据')

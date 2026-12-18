@@ -161,7 +161,11 @@ class Center(Storage):
                     pass
                 raise
             probe('after_publish',content['nrows'])
-            return self.reference(event)
+            ref=self.reference(event)
+            if event.origin=='auto':
+                from .retention import enroll
+                enroll(self,event,path,ref)
+            return ref
 
     def _resolve(self,ds,access,use,*,review=False):
         access.authorize(use)
