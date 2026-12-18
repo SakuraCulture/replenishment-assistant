@@ -44,7 +44,7 @@ def _check_source(path,event):
     return path
 
 
-def _independent(reader,path,cancel):
+def _independent(reader,path,cancel,*,check_seal=True):
     from .reference import Reference,compare_rows
     with Reference(path) as ref:
         if ref.epoch!=reader.epoch or ref.formats!=reader.formats or len(ref.sheets)!=len(reader.sheets):
@@ -57,8 +57,9 @@ def _independent(reader,path,cancel):
                 raise ReviewRequired(f"独立核对发现表 {n} 行 {d['row']} 列 {d['column']} {d['reason']}")
             if s!=reader.sheets[n-1]:
                 raise ReviewRequired(f'独立核对发现表 {n} 结构不一致')
-        reader.check_count()
-        reader.sealed(cancel)
+        if check_seal:
+            reader.check_count()
+            reader.sealed(cancel)
 
 
 class Center(Storage):
@@ -129,7 +130,7 @@ class Center(Storage):
 
     def capture(self,event,path,*,cancel=None,probe=lambda stage,n:None,supersedes=None):
         ds,loc,cid=self.register(event,supersedes=supersedes)
-        with lock_file(self.folder/('intake-'+cid[:2]+'.lock'),cancel,timeout=30):
+        with lock_file(self.folder/('intake-'+cid[:4]+'.lock'),cancel,timeout=30):
             with self.reader() as db:
                 current=db.execute('SELECT state,detail FROM dataset WHERE id=?',(ds,)).fetchone()
             if current['state']=='READY':
@@ -148,8 +149,17 @@ class Center(Storage):
                 self._step(ds,'CHECKING',len(json.loads(content['structure'])['blocks']))
                 with self.month_reader(loc) as db:
                     reader=blocks.Reader(db,event.access,cid,event.source_sha,content)
-                    _independent(reader,path,cancel)
-                    structure=reader.structure
+                    # Reading OOXML may take seconds. Do not leave a read lock
+                    # on the month across parsing. Each block is checked against
+                    # the frozen digest. Reopen and cover every byte, row and
+                    # index together in a new read transaction before publication.
+                    db.rollback()
+                    _independent(reader,path,cancel,check_seal=False)
+                    db.execute('BEGIN')
+                    verified=blocks.Reader(db,event.access,cid,event.source_sha,content)
+                    verified.check_count()
+                    verified.verify(cancel)
+                    structure=verified.structure
                 _check_source(path,event)
                 self._publish(event,ds,content,structure,validate(event,structure))
             except Exception as exc:

@@ -24,6 +24,14 @@ ADDRESS = re.compile(r"([A-Z]{1,3})([1-9]\d{0,6})$")
 NUMERIC = re.compile(r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?$")
 
 
+def _leading_columns():
+    alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+    return ('',*alphabet,*(p+q for p in alphabet for q in alphabet))
+
+
+_LABELS=_leading_columns()
+
+
 def _yes(v):
     return v in ('true','1','True')
 
@@ -46,11 +54,11 @@ def _stream(z, name, start, end=None, chars=None):
         depth += 1
         if depth>128:
             _blocked()
-        start(tag.split(':')[-1],attrs)
+        start(tag if ':' not in tag else tag.rsplit(':',1)[-1],attrs)
     def leave(tag):
         nonlocal depth
         if end:
-            end(tag.split(':')[-1])
+            end(tag if ':' not in tag else tag.rsplit(':',1)[-1])
         depth -= 1
     parser.StartElementHandler = enter
     parser.EndElementHandler = leave
@@ -185,18 +193,21 @@ class Workbook:
         info = self.sheets[n-1]
         ready = deque()
         number = last = hidden = 0
+        row_suffix = ''
         cells = None
         cell = None
         key = None
         fragments = []
         inline = []
         def start(tag,a):
-            nonlocal number,last,hidden,cells,cell,key
+            nonlocal number,row_suffix,last,hidden,cells,cell,key
             if tag=='c':
                 if cells is None or cell is not None:
                     raise ReviewRequired("工作表行结构不完整")
                 addr = a.get('r')
-                if addr:
+                if addr and last+1<len(_LABELS) and addr==_LABELS[last+1]+row_suffix:
+                    pos = last+1
+                elif addr:
                     m = ADDRESS.fullmatch(addr)
                     if not m or int(m[2])!=number:
                         raise ReviewRequired(f'工作表 {n} 第 {number} 行单元格地址异常')
@@ -204,7 +215,7 @@ class Workbook:
                 else:
                     pos = last+1
                 kind = a.get('t','n')
-                index = int(a.get('s','0'))
+                index = int(a['s']) if 's' in a else 0
                 if not last<pos<=16384 or not 0<=index<len(self.formats) or kind not in TYPES:
                     raise ReviewRequired(f'工作表 {n} 行 {number} 列 {pos} 重复、越界或类型异常')
                 last = pos
@@ -212,6 +223,7 @@ class Workbook:
                 inline.clear()
             elif tag=='row':
                 number = int(a.get('r',number+1))
+                row_suffix = str(number)
                 if cells is not None or not info['max_row']<number<=1048576:
                     raise ReviewRequired(f'工作表 {n} 物理行号不递增或越界')
                 hidden = int(_yes(a.get('hidden')))

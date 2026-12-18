@@ -59,18 +59,38 @@ def prepare(part,sheet,block,projection):
     return meta,compressed,facts
 
 
-def append(center,loc,seq,meta,compressed,facts,cancel):
+def append(center,loc,seq,prepared,cancel):
+    """Commit only already encoded blocks. The first block is its own restart point."""
+    added=[]
+    require_room(loc[0],sum(len(data)*3+len(facts)*512 for _,data,facts in prepared))
     with center.month_writer(loc,'month.block',cancel) as db:
-        row=db.execute(f"SELECT {BLOCK} FROM source_block WHERE content=? AND sheet=? AND block=?",
-                       (seq,*meta[:2])).fetchone()
-        if row:
-            if tuple(row)!=meta:
+        for meta,compressed,facts in prepared:
+            checkpoint(cancel)
+            row=db.execute(f"SELECT {BLOCK} FROM source_block WHERE content=? AND sheet=? AND block=?",
+                           (seq,*meta[:2])).fetchone()
+            if row and tuple(row)!=meta:
                 raise ReviewRequired('中断片段与原内容不一致，请隔离核实')
-            return False
-        db.execute('INSERT INTO source_block VALUES(?,?,?,?,?,?,?,?,?,?)',(seq,*meta,compressed))
-        db.executemany('INSERT INTO source_row VALUES(?,?,?,?,?,?,?,?,?,?)',
-                       ((seq,meta[0],*f) for f in facts))
-    return True
+            if not row:
+                db.execute('INSERT INTO source_block VALUES(?,?,?,?,?,?,?,?,?,?)',(seq,*meta,compressed))
+                db.executemany('INSERT INTO source_row VALUES(?,?,?,?,?,?,?,?,?,?)',
+                               ((seq,meta[0],*f) for f in facts))
+            added.append((meta,not row))
+    return added
+
+
+def groups(items):
+    group=[]
+    size=0
+    for item in items:
+        group.append(item)
+        meta=item[0]
+        size+=meta[-1]
+        if meta[1]==0 or len(group)==4 or size>=4*1024**2:
+            yield group
+            group=[]
+            size=0
+    if group:
+        yield group
 
 
 def sheet_values(info,fields):
@@ -115,12 +135,11 @@ def write(center,loc,event,cid,path,probe,cancel):
         for s in book.sheets:
             n=s['index']
             proj=Projection(event.access,n,book.formats,book.epoch)
-            for b,part in enumerate(batches(book.rows(n),cancel)):
-                meta,data,facts=prepare(part,n,b,proj)
-                require_room(loc[0],len(data)*3+len(facts)*512)
-                added=append(center,loc,seq,meta,data,facts,cancel)
-                chunks.append(meta)
-                probe('after_block' if added else 'resume_block',len(chunks))
+            parts=enumerate(batches(book.rows(n),cancel))
+            for group in groups(prepare(part,n,b,proj) for b,part in parts):
+                for meta,added in append(center,loc,seq,group,cancel):
+                    chunks.append(meta)
+                    probe('after_block' if added else 'resume_block',len(chunks))
             maps.append(proj.summary(s))
         structure=dict(epoch=book.epoch,sheets=book.sheets,formats=book.formats,
                        issues=book.issues,protected=sorted(book.evidence),maps=maps,blocks=chunks)
@@ -188,16 +207,30 @@ class Reader:
                 !=[[p['sheet'],*f] for p in self.structure['maps'] for f in p['fields']]):
             raise ReviewRequired('列索引待恢复')
 
+    def _parts(self,n,verify_projection,cancel):
+        # One bounded, fully fetched block before any parsing or workbook I/O.
+        # The captured manifest fixes every coordinate, digest and length.
+        for meta in self.structure['blocks']:
+            if meta[0]!=n:
+                continue
+            checkpoint(cancel)
+            b=self.db.execute(f'SELECT {BLOCK},data FROM source_block WHERE content=? AND sheet=? AND block=?',
+                              (self.seq,n,meta[1])).fetchone()
+            if not b or list(b)[:-1]!=meta:
+                raise ReviewRequired('原分段缺失或与已核实清单不同')
+            facts=None
+            if verify_projection:
+                facts=iter(self.db.execute(f'''SELECT {FACTS} FROM source_row
+                    WHERE content=? AND sheet=? AND row_no BETWEEN ? AND ? ORDER BY row_no''',
+                    (self.seq,n,b['first_row'],b['last_row'])).fetchall())
+            yield b,facts
+
     def rows(self,n,*,verify_projection=False,cancel=None):
         if not 1<=n<=len(self.sheets):
             raise ReviewRequired('所选工作表不属于本版本')
-        sql='SELECT * FROM source_block WHERE content=? AND sheet=? ORDER BY block'
         if verify_projection:
             proj=Projection(self.access,n,self.formats,self.epoch)
-            facts=iter(self.db.execute(f'SELECT {FACTS} FROM source_row WHERE content=? AND sheet=? ORDER BY row_no',
-                                       (self.seq,n)))
-        for b in self.db.execute(sql,(self.seq,n)):
-            checkpoint(cancel)
+        for b,facts in self._parts(n,verify_projection,cancel):
             rows=decode(b)
             if (len(rows)!=b['nrows'] or sum(len(r[2]) for r in rows)!=b['ncells']
                     or rows[0][0]!=b['first_row'] or rows[-1][0]!=b['last_row']):
@@ -208,7 +241,9 @@ class Reader:
                     if tuple(next(facts,()))!=expected:
                         raise ReviewRequired(f'表 {n} 第 {row[0]} 行索引与内容不一致')
                 yield row
-        if verify_projection and (next(facts,None) or proj.summary(self.sheets[n-1])!=self.structure['maps'][n-1]):
+            if verify_projection and next(facts,None):
+                raise ReviewRequired('原分段有多余的源行索引')
+        if verify_projection and proj.summary(self.sheets[n-1])!=self.structure['maps'][n-1]:
             raise ReviewRequired('源行与去向索引不一致')
 
     def sealed(self,cancel=None):

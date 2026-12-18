@@ -83,6 +83,26 @@ class Intake(Fixture):
         self.assertEqual(expected,self.c.read_table(ref,self.a,'daily',FIELDS))
         self.assertEqual(6,self.c.verify(ref,self.a)['rows'])
 
+    def test_independent_readback_releases_writer_and_detects_late_corruption(self):
+        from operating_data.reference import Reference
+        read=Reference.rows
+        changed=[]
+        def concurrent(book,n):
+            if n==2:
+                # The first sheet has been fully compared. A second connection
+                # can commit now. Tampering must prevent index publication.
+                path=self.c.locate(self.v.month)[0]
+                with closing(sqlite3.connect(path,timeout=.01)) as db,db:
+                    changed.append(db.execute("UPDATE source_row SET row_sha=zeroblob(32) WHERE sheet=1 AND row_no=2").rowcount)
+            yield from read(book,n)
+        with patch.object(Reference,'rows',concurrent):
+            with self.assertRaisesRegex(ReviewRequired,'索引|摘要'):
+                self.c.capture(self.v,self.p)
+        self.assertEqual([1],changed)
+        self.assertFalse(self.c.history(self.a))
+        with self.c.reader() as db:
+            self.assertEqual('WAITING',db.execute('SELECT state FROM dataset').fetchone()[0])
+
     def test_revision_receipt_and_scope(self):
         ref=self.c.capture(self.v,self.p)
         self.assertEqual(ref,self.c.capture(self.v,self.p))

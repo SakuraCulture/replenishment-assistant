@@ -119,7 +119,6 @@ def manifest(job, state_root, *, allow_empty=False, allow_active=False, only=Non
         if expected.parent.parent!=Path(state_root).resolve()/'command-files' or expected.resolve()!=expected:
             raise ValueError('原件任务目录不符')
         actual = Path(result['file']).resolve()
-        choice=None
         if actual != expected.resolve() and use:
             from operating_data.catalog import mapped
             actual=mapped(Path(state_root).resolve().parent.parent,result['file'])
@@ -128,18 +127,26 @@ def manifest(job, state_root, *, allow_empty=False, allow_active=False, only=Non
         present=actual.is_file()
         if present and (actual.stat().st_size != result['bytes'] or file_hash(actual) != digest):
             raise ValueError('已验收文件变化，未采用')
-        if use:
-            from operating_data.readers import choose_ax
-            choice=choose_ax(Path(state_root).resolve().parent.parent,job,index,actual,use,
-                             progress=progress,cancel=cancel)
-        if not present and (not choice or choice['mode']!='active'):
-            raise ValueError('命令原件位置不符或缺失，不能猜测同日文件')
         entry=dict(result,index=index)
+        # Only this application can add a local authority reference.
+        entry.pop('operating',None)
         if actual!=Path(result['file']).resolve():
             entry['file']=str(actual)
+        files.append(entry)
+    if use and files:
+        from operating_data.intake_pool import prepare
+        prepare(Path(state_root).resolve().parent.parent,job,files,use,cancel,progress)
+    for entry in files:
+        actual=Path(entry['file']).resolve()
+        choice=None
+        if use:
+            from operating_data.readers import choose_ax
+            choice=choose_ax(Path(state_root).resolve().parent.parent,job,entry['index'],actual,use,
+                             progress=progress,cancel=cancel)
+        if not actual.is_file() and (not choice or choice['mode']!='active'):
+            raise ValueError('命令原件位置不符或缺失，不能猜测同日文件')
         if choice:
             entry['operating']=choice
-        files.append(entry)
     if not files and not allow_empty:
         raise ValueError('本次没有可采用的已验收文件')
     return {'schema': 1, 'command_id': job['id'], 'request': command,

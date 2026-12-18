@@ -128,6 +128,7 @@ def transaction(path, cancel=None, *, timeout=.1, create=False, workflow=False, 
         timing.update(operation=operation, thread_id=threading.get_ident(), writer_queued_ns=time.time_ns())
         lock = host_folder()/'workbench-write-locks'/(key+'.lock')
         turn = lock_file(lock, cancel, timeout=BUSY_WAIT,
+                         **({'interval': .004} if operation=='odc.month.block' else {}),
                          on_wait=(lambda: progress('正在等待同一资料库的前序写入')) if progress is not None else None)
     try:
         with shared.writing(), turn:

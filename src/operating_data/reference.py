@@ -35,11 +35,14 @@ def _columns():
 
 
 COLS = _columns()
+INLINE = S+'is'
 
 
 def _text(el):
     if el is None:
         return None
+    if len(el)==1 and el[0].tag==T and not len(el[0]):
+        return el[0].text or ''
     return ''.join(t.text or '' for t in el.iter(T))
 
 
@@ -127,7 +130,9 @@ class Reference:
                     raise ReviewRequired(f'原表行号无效，表 {sheet} 行 {number}')
                 cells = []
                 last = 0
-                for cell in row.iterfind(C):
+                for cell in row:
+                    if cell.tag!=C:
+                        continue
                     addr = cell.get('r')
                     if addr:
                         m = ADDR.fullmatch(addr)
@@ -143,7 +148,7 @@ class Reference:
                     raw = cell.find(V)
                     v = None if raw is None else raw.text
                     if t == 'inlineStr':
-                        v = _text(cell.find(S+'is'))
+                        v = _text(cell.find(INLINE))
                     elif t == 's' and v is not None:
                         idx = int(v)
                         if idx < 0 or idx >= len(shared):
@@ -153,7 +158,8 @@ class Reference:
                         v = ''
                     fx = cell.find(F)
                     formula = [fx.text or '',dict(fx.attrib)] if fx is not None else None
-                    cells.append([col,t,v,int(cell.get('s','0')),formula])
+                    style=cell.get('s')
+                    cells.append([col,t,v,int(style) if style is not None else 0,formula])
                 info['max_col'] = max(info['max_col'],last)
                 info['max_row'] = number
                 yield [number,int(_truth(row.get('hidden'))),cells]
