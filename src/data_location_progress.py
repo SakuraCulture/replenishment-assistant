@@ -12,6 +12,20 @@ PHASES={
  'COMPLETED':('搬迁完成',6),'CLEANUP_PENDING':('新位置已启用，旧副本尚待处理',5),'ROLLED_BACK':('未完成，继续使用原位置',0),'RECOVERY_REQUIRED':('需要核对恢复',0),'CANCELLED':('已取消，原位置保持',0)}
 STEPS=['安全退出','复制资料','完整性校验','切换位置','恢复副本归档','清理旧副本','完成']
 
+def writer_exited(value):
+    """A viewer can advise a restart only if Windows proves the writer exited."""
+    pid=value.get('owner_pid')
+    if os.name!='nt' or not isinstance(pid,int) or pid<=0 or pid==os.getpid():return False
+    import ctypes
+    from ctypes import wintypes as w
+    kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+    kernel.OpenProcess.argtypes=[w.DWORD,w.BOOL,w.DWORD];kernel.OpenProcess.restype=w.HANDLE
+    kernel.WaitForSingleObject.argtypes=[w.HANDLE,w.DWORD];kernel.CloseHandle.argtypes=[w.HANDLE]
+    handle=kernel.OpenProcess(0x100000,False,pid)
+    if not handle:return ctypes.get_last_error()==87
+    try:return kernel.WaitForSingleObject(handle,0)==0
+    finally:kernel.CloseHandle(handle)
+
 def read_status(control,nonce):
     if not re.fullmatch('[a-f0-9]{32}',nonce):raise ValueError('搬迁操作身份无效')
     path=Path(control)/'operations'/(nonce+'.status.json')
@@ -25,10 +39,15 @@ def read_status(control,nonce):
 def presentation(value):
     state=value.get('state','');phase=value.get('phase',state);title,index=PHASES.get(phase,('等待下一步进度',0))
     terminal=state in ('COMPLETED','FAILED','CANCELLED')
-    success=state=='COMPLETED' and phase=='COMPLETED'
-    if state=='FAILED':title='搬迁未完成：'+('需要核对恢复' if phase=='RECOVERY_REQUIRED' else '继续使用原位置')
+    success=state=='COMPLETED' and phase=='COMPLETED' and value.get('archive_verified',True)
+    verified=bool(value.get('archive_verified',success))
+    if state=='FAILED':
+        title='搬迁未完成：'+('需要核对恢复' if phase=='RECOVERY_REQUIRED' else '继续使用原位置')
+        index=PHASES.get(value.get('failed_phase'),('',0))[1]
     elif state=='CANCELLED':title='已取消，资料位置不变'
-    elif state=='COMPLETED' and not success:title='新位置已启用；恢复副本或旧副本清理尚未完成'
+    elif state=='COMPLETED' and not success:
+        title='新位置已启用 · '+('恢复归档已核验，旧副本清理尚未完成' if verified else '恢复归档尚未完成')
+        index=5 if verified else 4
     done=value.get('bytes_done');total=value.get('bytes_total');files=value.get('files');total_files=value.get('total_files')
     # Also display an in-flight 0.52.1 job without changing its producer.
     if not isinstance(total,(int,float)) or total<=0:
@@ -42,8 +61,38 @@ def presentation(value):
     elif total is None and isinstance(files,int) and isinstance(total_files,int) and total_files>0:
         percent=max(0,min(100,files/total_files*100))
     if isinstance(files,int) and isinstance(total_files,int):counts.append(f'文件 {files} / {total_files}')
+    stats=value.get('copy_stats') or {}
+    if stats.get('resumed'):
+        counts.append(f"已复用 {stats['reused_files']} 份文件，接续片段 {stats['prefix_bytes']/1024**2:.2f} MiB")
+    if stats.get('retained'):
+        counts.append(f"另行保留 {stats['retained']} 份变化材料")
+    waits=[v for v in (value.get('preflight'),value.get('access')) if v]
+    recovered=sum(v.get('recovered',0) for v in waits)
+    if recovered:counts.append(f'已自动恢复 {recovered} 处访问受限')
     error=value.get('error') or {};details='\n'.join(str(x) for x in (error.get('message'),value.get('rollback_error'),value.get('reopen_error')) if x)
-    return {'state':state,'phase':phase,'title':title,'index':index,'terminal':terminal,'success':success,'percent':percent,'counts':'；'.join(counts),'details':details}
+    if stats.get('last_retained'):details+='\n最近一份差异材料保留在 '+stats['last_retained']
+    return {'state':state,'phase':phase,'title':title,'index':index,'terminal':terminal,'success':success,'percent':percent,'counts':'；'.join(counts),'details':details,'verified':verified}
+
+
+def archive_text(value):
+    view=presentation(value)
+    if view['verified']:return '已核验 · '+value['archive']
+    if value['state']=='COMPLETED':return '尚未核验 · 请保留旧位置副本并继续归档'
+    if view['terminal']:return '尚未启用新位置，未完成归档'
+    return '尚未核验 · 计划保存到 '+value['archive']
+
+
+def result_text(value):
+    view=presentation(value)
+    if value['state']=='COMPLETED':
+        text='新位置已启用，当前使用 '+value['target']+'\n恢复归档'+archive_text(value)
+        if not view['success']:
+            text+='\n无需重新搬迁。请在“显示与帮助 → 数据保存位置”'+('继续清理已归档的旧副本。' if view['verified'] else '继续归档并核验旧副本。')
+    else:
+        text=view['title']+'。'
+        if value.get('resumable'):text+='在“显示与帮助 → 数据保存位置”点击“继续上次搬迁”，确认后再接续。'
+    if view['details']:text+='\n'+view['details'].strip()
+    return text
 
 def launch(plan,qa=None,progress=lambda _:None,cancel=None):
     """Confirm an independent window is painted before the writer exits Qt."""
@@ -112,12 +161,23 @@ def dialog(parent,nonce,*,control=None,qa=None):
                     elapsed=f'（{age}秒前）'
                 except (ValueError,TypeError):pass
                 self.updated.setText('最近更新：'+at.replace('T',' ')+(elapsed if not view['terminal'] else '')+'\n各阶段工作量不同；本阶段百分比不代表整体已经完成。')
-                for key,field in self.paths.items():field.setText(value.get(key,''));field.setCursorPosition(0);field.setToolTip(value.get(key,''))
+                for key,field in self.paths.items():
+                    detail=archive_text(value) if key=='archive' else value.get(key,'')
+                    field.setText(detail);field.setCursorPosition(0);field.setToolTip(detail)
                 self.details.setPlainText(view['details']);self.details.setVisible(bool(view['details']));self.layout().activate()
-                if view['state']=='COMPLETED' and not view['success']:self.note.setText('新位置已经启用；完整恢复副本或原位置副本保留。请在“数据保存位置”继续归档、核验并清理。')
+                if view['state']=='COMPLETED' and not view['success']:self.note.setText('请在“显示与帮助 → 数据保存位置”补办归档或清理，无需重新搬迁。')
+                elif value.get('resumable'):self.note.setText('重新打开补货助手，在“显示与帮助 → 数据保存位置”继续上次搬迁。')
+                elif not view['terminal'] and writer_exited(value):
+                    self.title.setText('搬迁进程已退出，等待重开核对')
+                    self.bar.setRange(0,1000);self.bar.setValue(0);self.bar.setFormat('未确认完成')
+                    self.message.setText('请重新打开补货助手自动核对启用位置，再到“显示与帮助 → 数据保存位置”继续。请保留两边的资料。')
+                    if 'interrupted' not in self.events:
+                        self.events.add('interrupted');self.emit('interrupted',title=self.title.text(),text=self.message.text())
+                        if self.qa:self.grab().save(str(Path(self.qa[0])/(self.qa[1]+'-interrupted.png')))
+                elif not view['terminal']:self.note.setText('本窗口只查看状态，关闭窗口不会停止搬迁。')
                 key=(view['state'],view['phase'])
                 if key not in self.events:
-                    self.events.add(key);self.emit('displayed',state=view['state'],phase=view['phase'],title=view['title'],percent=view['percent'],counts=view['counts'])
+                    self.events.add(key);self.emit('displayed',state=view['state'],phase=view['phase'],title=view['title'],percent=view['percent'],counts=view['counts'],archive=self.paths['archive'].text(),steps=self.steps.text())
                     if self.qa:
                         name=self.qa[1]+'-progress-'+view['phase']+'.png'
                         QTimer.singleShot(100,self,lambda:self.grab().save(str(Path(self.qa[0])/name)))
