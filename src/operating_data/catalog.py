@@ -5,14 +5,14 @@ observation from mtime. The catalog is also useful before enabling intake.
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing,contextmanager
 from dataclasses import dataclass
 import json
 from pathlib import Path
 import sqlite3
 
 from runtime_support import Cancelled,checkpoint
-from .audit import token,checked_file,ReviewRequired
+from .audit import token,checked_file,file_digest,ReviewRequired
 from .bridge import background,message
 from .identity import Access,Event
 from .receipts import ax_access,ax_event,jst_access,jst_event,jst_purpose
@@ -174,6 +174,50 @@ def _record(center,item,state,ds,reason):
                    reason=excluded.reason,updated=excluded.updated''',(item.key,item.sha,state,ds,reason,now()))
 
 
+@contextmanager
+def archived_file(center,event,cancel=None):
+    """Materialize only a matching original, never worksheet data rebuilt from a snapshot.
+
+    Ownership comes from the verified job, not the old file name or file store.
+    The transient extracted copy remains under this installation's staging area.
+    """
+    from tempfile import TemporaryDirectory
+    from .storage import _regular,require_room
+    tables=('source_files','jst_files') if event.access.platform=='jst' else ('source_files',)
+    base=_regular(center.folder/'staging')
+    original=event.source_sha
+    with closing(_reader(center.root/'workbench.sqlite3')) as db:
+        for table in tables:
+            if not db.execute("SELECT 1 FROM sqlite_schema WHERE name=? AND type='table'",(table,)).fetchone():
+                continue
+            r=db.execute('SELECT rowid,length(content) FROM '+table+' WHERE sha=?',(original,)).fetchone()
+            if not r:
+                continue
+            if r[1]!=event.size:
+                raise ReviewRequired('原单保存的文件长度与原采集回执不符，请恢复')
+            require_room(center.index,event.size)
+            base.mkdir(exist_ok=True)
+            with TemporaryDirectory(prefix='read-',dir=base) as area:
+                p=Path(area)/'原表.xlsx'
+                with p.open('xb') as out,db.blobopen(table,'content',r[0],readonly=True) as source:
+                    while data:=source.read(512*1024):
+                        checkpoint(cancel)
+                        out.write(data)
+                db.close()  # do not hold even a read connection during full verification
+                if file_digest(p)!=original:
+                    raise ReviewRequired('订单库原始字节与原回执不符，请恢复')
+                yield p,table
+            return
+    for name in ('stockout','warehouse_stockout'):
+        path=center.root/'analysis'/name/'originals'/(original+'.xlsx')
+        if path.exists():
+            if checked_file(path).stat().st_size!=event.size or file_digest(path)!=original:
+                raise ReviewRequired('分析库留存原件与回执不符，未替代')
+            yield path,name
+            return
+    yield None,None
+
+
 def resume(center,items,progress=lambda _:None,cancel=None,*,manual=False):
     """Original journal + exact item only. No new download, job, adoption or order."""
     result=[]
@@ -195,7 +239,15 @@ def resume(center,items,progress=lambda _:None,cancel=None,*,manual=False):
                     center.verify(ref,v.access,cancel=cancel)
                     state,ds='READY',ref['dataset']
                 elif not item.path or not item.path.is_file():
-                    state,reason='MISSING','原路径缺失，请核对原任务或已留存凭据'
+                    if item.path and (item.path.exists() or item.path.is_symlink()):
+                        raise ReviewRequired('原件位置有变，请核实路径')
+                    with archived_file(center,v,cancel) as (path,area):
+                        if not path:
+                            state,reason='MISSING','原路径及已登记原件均缺失，请核对原任务'
+                        else:
+                            with background(v.size,cancel,progress):
+                                ref=center.capture(v,path,cancel=cancel)
+                            state,ds,reason='READY',ref['dataset'],'经原回执核实的留存原件 · '+area
                 else:
                     with background(v.size,cancel,progress):
                         ref=center.capture(v,item.path,cancel=cancel)

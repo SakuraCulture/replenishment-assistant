@@ -75,7 +75,9 @@ def _scope(choice,root,platform,expected=None):
     if access.platform!=platform or expected and expected!=event.source_sha:
         raise ReviewRequired('来源、用途或摘要与预计不符')
     mode=choice['mode']
-    if mode not in ('active','shadow') or (use if mode=='active' else 'shadow') not in center.features(access):
+    from .compatibility import permits
+    if (mode not in ('active','shadow') or mode=='active' and not permits(center,access,use,ref)
+            or mode=='shadow' and 'shadow' not in center.features(access)):
         raise ReviewRequired('所选入口已关闭，保留原作业。请先核实兼容办理条件')
     return center,ref,access,use,event
 

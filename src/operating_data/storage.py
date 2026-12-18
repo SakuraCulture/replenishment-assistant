@@ -177,7 +177,12 @@ class Storage:
                     row=lookup()
         if not row or row['state'] not in ('OPEN','SEALED') or row['path']!=target:
             raise ReviewRequired('未找到已核实的原分区，不能换用其他月份')
-        return checked_file(path),row['partition_id']
+        loc=checked_file(path),row['partition_id']
+        if row['state']=='SEALED':
+            from .partitions import check
+            with self.reader() as index,self.month_reader(loc) as detail:
+                check(index,month,loc[1],'SEALED',self.owner,detail=detail)
+        return loc
 
     def month_reader(self,location):
         return _read(location[0],self.owner,location[1])
@@ -186,14 +191,21 @@ class Storage:
         return _write(location[0],self.owner,location[1],operation,cancel)
 
     def features(self,access):
+        from .compatibility import read
         with self.reader() as db:
-            return {r[0] for r in db.execute("""SELECT feature FROM policy WHERE
+            flags={r[0] for r in db.execute("""SELECT feature FROM policy WHERE
                     platform=? AND account=? AND scope=? AND purpose=? AND enabled=1""",access.key)}
+            if read(db,self.owner)[0]:
+                return (flags & {'history'}) | {'compatibility'}
+            return flags
 
     def configure(self,access,features,*,actor,reason):
         if not actor.strip() or not reason.strip() or not features or not features.keys()<=FEATURES:
             raise ReviewRequired("须明确开关、经办人及变更依据")
+        from .compatibility import read
         with self.writer('configure') as db:
+            if read(db,self.owner)[0]:
+                raise ReviewRequired('兼容模式已停用新入口。原设置保留，退出后再修改。')
             for feature,enabled in features.items():
                 if type(enabled) is not bool:
                     raise ReviewRequired('开关值无效')

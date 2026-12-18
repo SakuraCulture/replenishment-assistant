@@ -22,9 +22,11 @@ SUMMARY='structure,structure_sha,business_sha,nrows,ncells'
 def begin(center,loc,event,cid,cancel):
     with center.month_writer(loc,'month.start',cancel) as db:
         key=(cid,event.source_sha,CODEC,event.access.sha)
-        db.execute('''INSERT OR IGNORE INTO content(id,source_sha,codec,access_sha,complete,created_at)
-                      VALUES(?,?,?,?,0,?)''',(*key,now()))
         row=db.execute('SELECT * FROM content WHERE id=?',(cid,)).fetchone()
+        if not row:
+            db.execute('''INSERT INTO content(id,source_sha,codec,access_sha,complete,created_at)
+                          VALUES(?,?,?,?,0,?)''',(*key,now()))
+            row=db.execute('SELECT * FROM content WHERE id=?',(cid,)).fetchone()
         if tuple(row[k] for k in ('id','source_sha','codec','access_sha'))!=key:
             raise ReviewRequired('分区内容的来源、权限或编码不一致')
         return dict(row)

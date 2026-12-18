@@ -118,7 +118,14 @@ def publish(center,ref,access,folder,progress=lambda _:None,cancel=None,*,origin
     if original:
         progress('核对原始回执及文件摘要')
         from .recovery import _copy
-        _copy(_check_source(original,event),temp,cancel)
+        if not Path(original).exists() and not Path(original).is_symlink():
+            from .catalog import archived_file
+            with archived_file(center,event,cancel) as (saved,_):
+                if not saved:
+                    raise ReviewRequired('原件缺失，不能以业务复原表替代凭据')
+                _copy(_check_source(saved,event),temp,cancel)
+        else:
+            _copy(_check_source(original,event),temp,cancel)
         if file_digest(temp)!=event.source_sha:
             raise ReviewRequired('原件已变化，不发布副本')
     else:

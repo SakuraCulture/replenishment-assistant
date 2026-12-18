@@ -120,6 +120,10 @@ def _verify_links(root, files):
             identity = index.execute("SELECT owner,kind,version FROM odc_meta").fetchall()
             if (marker.get('version')!=1 or identity != [(marker.get('owner'), 'index', 1)]):
                 raise ReviewRequired("经营资料身份或格式不相符")
+            from .compatibility import read
+            read(index,marker['owner'])
+            if index.execute('PRAGMA user_version').fetchone()[0]!=1:
+                raise ReviewRequired('经营索引版本不支持')
             partitions = dict(index.execute("SELECT month,partition_id FROM partition"))
             actual = {Path(p).stem for p in files if p.startswith('operating_data/months/')}
             if actual != set(partitions):
@@ -129,6 +133,11 @@ def _verify_links(root, files):
                     meta = db.execute("SELECT owner,kind,version FROM odc_meta").fetchall()
                     if meta != [(marker['owner'], part_id, 1)]:
                         raise ReviewRequired('经营分区身份不符：'+month)
+                    from .partitions import check
+                    rel,state=index.execute('SELECT path,state FROM partition WHERE month=?',(month,)).fetchone()
+                    if (rel!='months/'+month+'.sqlite3' or db.execute('PRAGMA user_version').fetchone()[0]!=1):
+                        raise ReviewRequired('经营分区路径或格式有误')
+                    check(index,month,part_id,state,marker['owner'],detail=db)
                     from .blocks import Reader
                     from .store import event_record,proof,content_id
                     from .workbook import CODEC,PARSER
@@ -146,7 +155,7 @@ def _verify_links(root, files):
                         e=event_record(event)
                         if (d['id']!=e.dataset_id(CODEC,PARSER) or month!=e.month or
                                 d['content_id']!=content_id(e) or proof(e,d)!=d['proof_sha']
-                                or op['step']!=d['state'] or op['proof']!=d['proof_sha']):
+                                or op['dataset_id']!=d['id'] or op['step']!=d['state'] or op['proof']!=d['proof_sha']):
                             raise ReviewRequired('核验凭据或版本关系不完整')
                         reader=Reader(db,e.access,d['content_id'],e.source_sha,d)
                         if d['content_id'] not in verified:
@@ -265,7 +274,8 @@ def backup(root, target, progress=lambda _:None, cancel=None, *, external=(), ex
             raise ReviewRequired('备份结束时发现新增写入，未发布')
     # No application or database writer lock is held while checking the clone.
     files = manifest['files']
-    manifest['origins'] = list(dict.fromkeys([str(source),*map(str,aliases)]))
+    from .catalog import origins
+    manifest['origins'] = list(dict.fromkeys([*map(str,origins(source)),*map(str,aliases)]))
     for ref,h in expected:
         ref = Path(ref).absolute()
         name = manifest['external'].get(str(ref))

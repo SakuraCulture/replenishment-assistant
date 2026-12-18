@@ -195,6 +195,8 @@ class Desk(QDialog):
         head.addStretch()
         self.create_btn=button('在当前资料目录建立索引',self.initialize,True)
         head.addWidget(self.create_btn)
+        self.rescue=button('进入兼容模式',self.toggle_compatibility)
+        head.addWidget(self.rescue)
         head.addWidget(button('刷新本地记录',self.refresh))
         head.addWidget(button('备份与恢复说明',self.help))
         self.summary=label('','muted')
@@ -250,10 +252,73 @@ class Desk(QDialog):
         row.addWidget(button('查看已冻结版本',self.view_binding))
         row.addWidget(button('查原主库回执并核对',self.reconcile,True))
         self.log=_plain(tab('核验与变更记录'))
+        archive=tab('月库与容量')
+        archive.addWidget(label('按作业业务月分区。封存会核验旧版本并锁定已有内容。补录仍归原月，保留新旧版本。','muted'))
+        self.months,self.sizes=grid(self,['业务月','状态','版本数','物理行（含重复版本）','封存后补录','文件字节数','封存时刻或说明','分区编号'],
+                                   preferred_widths=(96,93,76,170,105,135,228,235))
+        self.months.setSelectionMode(self.months.SelectionMode.SingleSelection)
+        archive.addWidget(self.months,1)
+        row=_line(archive)
+        row.addWidget(button('检查月份与占用',self.inspect_months))
+        row.addWidget(button('核验并封存所选月份',self.seal_month))
         self.note=label('','muted')
         v.addWidget(self.note)
         v.addWidget(button('关闭',self.reject))
         self.refresh()
+
+    @guarded
+    def toggle_compatibility(self):
+        from .compatibility import switch
+        active,_=self.fallback
+        view=QDialog(self)
+        title='退出兼容模式' if active else '进入兼容模式'
+        view.setWindowTitle(title)
+        v=QVBoxLayout(view)
+        v.addWidget(label('退出后恢复切换前的范围设置。仅在确认经营库和全部采用记录可用后操作。'
+                 if active else '暂停新入库、双路核对、版本选择和原件退出。新作业沿原业务路径。\n'
+                 '已冻结作业只沿已确认的主库回执继续。缺少版本时须先恢复。\n'
+                 '请先结束新取数和待保存工作。不会回滚单据、补发平台请求或改写付款。'))
+        form=QFormLayout()
+        actor,reason=QLineEdit(),QLineEdit()
+        form.addRow('经办人',actor)
+        form.addRow('切换依据',reason)
+        v.addLayout(form)
+        row=_line(v)
+        row.addWidget(button('取消',view.reject))
+        row.addWidget(button('确认'+title,view.accept,True))
+        if view.exec()==QDialog.DialogCode.Accepted:
+            switch(self.center,self.fallback,not active,actor.text(),reason.text())
+            self.refresh()
+            self.note.setText('已'+title+'。请核对原作业状态再继续。')
+
+    @guarded
+    def inspect_months(self):
+        from .partitions import inventory
+        if not self.center:
+            raise ReviewRequired('请先核实索引位置')
+        def check(progress,cancel):
+            progress('核实经营分区及归档状态')
+            return inventory(self.center)
+        self.month_data=run(self,check,(),'核实月份与占用')
+        self.sizes.replace(self.month_data)
+        size=sum(r[5] or 0 for r in self.month_data)
+        self.note.setText(f'已登记 {len(self.month_data)} 个月份。可读月库 {size:,} 字节，索引与临时文件另计。')
+
+    @guarded
+    def seal_month(self):
+        from .partitions import seal
+        i=self.months.currentIndex().row()
+        if i<0 or not self.center:
+            raise ReviewRequired('请先检查月份与占用并选择已结束的业务月')
+        month=self.month_data[self.sizes.indices[i]][0]
+        if QMessageBox.question(self,'封存所选月份',
+            f'将核验并锁定 {month} 已保存的内容。允许按原日期补录新版本。不会删除原件或改变订单。是否继续？',
+            QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:
+            return
+        data=run(self,seal,(self.center,month),'核验并封存')
+        self.inspect_months()
+        self.note.setText(f"{month} 已封存 {data['sealed']} 个版本，补录 {data['late']} 个，摘要 {data['seal'][:16]}")
 
     def help(self):
         QMessageBox.information(self,'备份与恢复',
@@ -276,15 +341,21 @@ class Desk(QDialog):
     @guarded
     def refresh(self):
         self.create_btn.setVisible(False)
+        self.rescue.setVisible(False)
         self.center=None
         self.versions=[]
         self.model.replace([])
         self.hold_model.replace([])
+        self.sizes.replace([])
         self.center=Center.optional(self.root)
         if not self.center:
             self.create_btn.setVisible(True)
             self.summary.setText('尚未建立索引。当前继续使用原业务流程，保留全部原件。')
             return
+        from .compatibility import status
+        self.fallback=status(self.center)
+        self.rescue.setVisible(True)
+        self.rescue.setText('退出兼容模式' if self.fallback[0] else '进入兼容模式')
         with self.center.reader() as db:
             self.versions=[dict(r) for r in db.execute('''SELECT d.*,i.platform,i.account,i.scope,i.purpose,i.day,
                 i.observed,i.task,i.operation_id FROM dataset d JOIN intake_event i ON d.event_id=i.id
@@ -301,7 +372,8 @@ class Desk(QDialog):
         self.hold_model.replace([(r['job'],r['revision'],MODE.get(r['purpose'],r['purpose']),r['scope'],
                               STATE[r['state']],r['main_op'] or '尚未核实',r['id']) for r in self.bindings])
         ready=sum(r['state']=='READY' for r in self.versions)
-        self.summary.setText(f'历史回补已处理 {recognized} 条回执    已登记 {len(self.versions)} 个版本'
+        prefix='兼容模式 · ' if self.fallback[0] else ''
+        self.summary.setText(prefix+f'历史回补已处理 {recognized} 条回执    已登记 {len(self.versions)} 个版本'
                            f'（已核验 {ready}，待核或未完成 {len(self.versions)-ready}）    '
                            f'月份分区 {len(self.center.partitions())} 个    采用清单 {len(self.bindings)} 份    原件保护开启')
         self.render()
@@ -441,6 +513,8 @@ class Desk(QDialog):
         if not scopes:
             raise ReviewRequired('暂无已核实的账号及店仓范围')
         values=[self.center.features(a) for a in scopes]
+        if any('compatibility' in flags for flags in values):
+            raise ReviewRequired('兼容模式下保持原设置，暂不接受新的开关变更')
         policy=Policy(self,scopes,values)
         if policy.exec()!=QDialog.DialogCode.Accepted:
             return

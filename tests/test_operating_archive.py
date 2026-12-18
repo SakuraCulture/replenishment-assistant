@@ -53,6 +53,29 @@ class Archive(Fixture):
             backup(self.root,folder/'b2')
         self.assertFalse((folder/'b2/complete.json').exists())
 
+    def test_legacy_blob_only_with_matching_receipt_and_no_recreated_path(self):
+        from dataclasses import replace
+        from source_archive import capture
+        path=self.root/'workbench.sqlite3'
+        capture(path,self.p,self.v.source_sha,lambda _:None,None)
+        self.p.unlink()
+        a=replace(self.v,origin='history')
+        s=Source(a.id,self.a,a,self.p,a.source_sha)
+        result=resume(self.c,[s],manual=True)[0]
+        self.assertEqual('READY',result['state'])
+        self.assertFalse(self.p.exists())
+        original=publish(self.c,self.c.reference(a),self.a,self.root.parent,original=self.p)
+        self.assertEqual(self.v.source_sha,file_digest(self.root.parent/original['name']))
+        self.assertEqual([],list((self.c.folder/'staging').iterdir()))
+        self.assertEqual(1,self.counts()['dataset'])
+        with closing(sqlite3.connect(path)) as db,db:
+            db.execute("UPDATE source_files SET content=zeroblob(length(content))")
+        other=replace(a,operation='new')
+        bad=Source(other.id,self.a,other,self.p,a.source_sha)
+        self.assertEqual('CONFLICT',resume(self.c,[bad],manual=True)[0]['state'])
+        self.assertFalse(self.p.exists())
+        self.assertEqual(1,self.counts()['dataset'])
+
     def test_backfill_error_and_complete(self):
         items=[Source(self.v.id,self.a,self.v,self.p,self.v.source_sha),
                Source('p',self.a,None,None,'','PARTIAL','只有存量摘要'),

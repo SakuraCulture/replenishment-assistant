@@ -116,7 +116,8 @@ class Publication:
             ref=c['ref']
             a=Access(**ref['access'])
             use=c['use']
-            if use not in self.center.features(a):
+            from .compatibility import permits
+            if not permits(self.center,a,use,ref):
                 raise ReviewRequired(a.scope+' 采用入口已关闭。请先核对原依据及兼容办理方式')
             self.progress('核对当时的经营版本 · '+a.scope)
             self.center.verify(ref,a,use,cancel=self.cancel)
