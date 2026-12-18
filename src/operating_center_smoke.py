@@ -299,6 +299,13 @@ class Driver:
         d.pack.setText(str(self.root/'cold'))
         d.target.setText(str(self.root/'recovered'))
         self.shot(d,'备份与恢复入口')
+        if self.mode in ('qualify','no-handoff','stale-handoff'):
+            self.press(d,'旧版接手核查')
+            text=d.output.toPlainText()
+            self.report['handoff']=text
+            self.shot(d,'旧版接手核查结果')
+            require(text.startswith('仅可在隔离副本' if self.mode=='qualify' else '暂停旧版接手 · 备份批次'),text)
+            return
         if self.mode=='preview':
             def preview(v):
                 self.press(v,'生成暂存清单预览')
@@ -391,7 +398,18 @@ class Driver:
                 QTimer.singleShot(20000,self.app,lambda:self.app.exit(3))
 
 
+def freeze_background(win):
+    # Inspect the hand-off point before timers can service a pending mock task.
+    win.jst_generator.stopped=True
+    win.aoxiang_workflows.stopping=True
+    for owner in (win.jst_generator,win.aoxiang_workflows,win.scheduled,win.jst_fulfillment_runner):
+        owner.timer.stop()
+    win.jst_fulfillment_runner.immediate_timer.stop()
+
+
 def start_smoke(app,win,args,*,offline=False):
     root,mode=validate(args)
+    if not offline:
+        freeze_background(win)
     driver=Driver(app,win,root,mode)
     QTimer.singleShot(550,lambda:driver.run(offline))

@@ -57,9 +57,24 @@ class Recovery(QDialog):
                                  '收到“核验通过”后仍需核对门店、任务、单据、库存和平台状态，再确定接手版本。')
         v.addWidget(self.output,1)
         bar=QHBoxLayout()
+        bar.addWidget(button('旧版接手核查',self.handoff))
         bar.addWidget(button('受管新暂存件预览',self.temporary))
         bar.addWidget(button('关闭',self.reject))
         v.addLayout(bar)
+
+    def handoff(self):
+        from .handoff import assess,explain
+        src,pack=(Path(f.text().strip()) for f in (self.source,self.pack))
+        if not (src.is_absolute() and pack.is_absolute()):
+            self.output.setPlainText('暂停旧版接手。请选择已停写的资料位置和完整备份。')
+            return
+        try:
+            report=run(self,assess,(src,pack),'核对旧版接手条件')
+            self.output.setPlainText(explain(report))
+        except Cancelled:
+            self.output.setPlainText('暂停旧版接手。核查已停止，原资料位置保持。')
+        except Exception as exc:
+            self.output.setPlainText('暂停旧版接手。核查未完成，请先恢复可核验的资料。\n'+str(exc))
 
     def temporary(self):
         from .retention_ui import Review
