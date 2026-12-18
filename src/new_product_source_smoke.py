@@ -24,7 +24,7 @@ STORES = ('NS01','NS02','NS03')
 def start_smoke(app, win, args):
     root = Path(args[0]).resolve()
     phase = args[1]
-    if (phase not in ('prepare','resume','policy','policy-resume','policy-templates','policy-po','policy-home','turnover','turnover-cache') or Path(app.data_root).resolve() != root/'settings'
+    if (phase not in ('prepare','resume','policy','policy-paired','policy-resume','policy-templates','policy-po','policy-home','turnover','turnover-cache') or Path(app.data_root).resolve() != root/'settings'
             or win.work_repository.path.resolve() != root/'settings/workbench.sqlite3'
             or json.loads((root/'synthetic.json').read_text('utf8')) != {'synthetic':True,'live_platform':False}
             or os.environ.get('REPLENISHMENT_TEST_RESOURCE_TOKEN') != 'only-local-newsource-r30'):
@@ -62,7 +62,29 @@ def start_smoke(app, win, args):
             if time.monotonic()>stop:raise TimeoutError(label+' · '+win.status.text())
             app.processEvents();time.sleep(.014)
         if modal['error']:raise RuntimeError(modal['error'])
+    def menu_click(title,item):
+        from PySide6.QtWidgets import QToolButton
+        control=next(b for b in win.findChildren(QToolButton)
+                     if b.isVisible() and title in (b.text(),b.accessibleName()) and b.menu() and
+                     any(a.text()==item for a in b.menu().actions()))
+        menu=control.menu()
+        done=[]
+        def choose():
+            action=next((a for a in menu.actions() if a.text()==item),None)
+            if not action or not action.isEnabled():
+                menu.close()
+                return
+            done.append(True)
+            QTest.mouseClick(menu,Qt.MouseButton.LeftButton,pos=menu.actionGeometry(action).center())
+        QTimer.singleShot(100,choose)
+        control.showMenu()
+        check(done,title+' · '+item+' '+str([(a.text(),a.isEnabled()) for a in menu.actions()]))
+
+    options=json.loads((root/'operating.json').read_text('utf8')) if (root/'operating.json').is_file() else {}
     def drop(widget, path):
+        if widget is win.sales and path=='三店补货建议.xlsx' and options.get('mode') in ('absent','active','shadow'):
+            click(win.daily_desk.prepare.version_button)
+            return
         file=inputs/path
         if not file.is_file():raise FileNotFoundError(file)
         mime=QMimeData();mime.setUrls([QUrl.fromLocalFile(str(file))])
@@ -80,7 +102,22 @@ def start_smoke(app, win, args):
         from history_ui import ArchiveDialog
         title=dialog.windowTitle()
         try:
-            if isinstance(dialog,ImportDialog) and modal['file']:
+            from signing_review_ui import SigningReview
+            if dialog.objectName()=='operatingSelection' and options:
+                handled.append(dialog)
+                click(button(dialog,'选中筛选结果'))
+                shot(dialog,'本日自动采集')
+                click(button(dialog,'取消' if options['mode']=='manual' else '采用所选资料'))
+            elif isinstance(dialog,SigningReview):
+                if dialog.refreshing:return
+                handled.append(dialog)
+                out=evidence/'签发'
+                out.mkdir(exist_ok=True)
+                dialog.destination.setText(str(out))
+                check(sum(map(len,dialog.warehouses().values()))==4,'三店四仓的签发范围')
+                shot(dialog,'核对四张仓单')
+                click(dialog.ok)
+            elif isinstance(dialog,ImportDialog) and modal['file']:
                 handled.append(dialog);drop(dialog,modal['file']);click(dialog.go)
             elif dialog.objectName()=='focusMapping':
                 handled.append(dialog);click(button(dialog,'读取并预览'))
@@ -119,7 +156,10 @@ def start_smoke(app, win, args):
             if isinstance(dialog,QDialog):dialog.reject()
     def import_file(widget, filename, condition):
         modal['file']=filename
-        click(widget)
+        if widget is win.catalog_buttons[HB] and not widget.isVisible():
+            menu_click(HB+'更多操作','导入仓商品原始资料')
+        else:
+            click(widget)
         wait(lambda:condition() and win.worker is None,'导入 '+filename)
         modal['file']=None
     def modes(sd,hb):
@@ -130,6 +170,23 @@ def start_smoke(app, win, args):
     def shown_modes():
         return {w:win.source_selectors[w].currentData() for w in (SD,HB)}
     def run_calculation():
+        if options:
+            if options['mode']=='manual' and 'manual' not in report:
+                click(win.nav[0])
+                click(win.daily_desk.prepare.version_button)
+                report['manual']=True
+                shot(win,'未采用自动版本')
+            files=win.loaded['intake']['files']
+            selected=[r['operating']['ref'] for r in files if r.get('operating')]
+            if options['mode']=='manual':
+                check(not selected and len(files)==1 and Path(files[0]['path']).name=='三店补货建议.xlsx',
+                      '手工原件仍为唯一输入，未使用未确认的自动版本')
+            elif options['mode']=='shadow':
+                check(not selected and getattr(win.loaded,'secondary',None),'影子路径有同版对照且不接管输入')
+            else:
+                expected=list(options['refs'].values())
+                check(len(selected)==len(expected)==3 and all(expected.count(r)==1 for r in selected),'逐店采用预期版本')
+            report['selection']=selected
         click(win.nav[1]);click(win.calculate_btn)
         wait(lambda:win.worker is None,'等待门店计算')
         check(all(win.states[s]['state']=='已完成' for s in STORES),'三店计算完成 '+str(win.states))
@@ -154,7 +211,7 @@ def start_smoke(app, win, args):
               '分仓选择立即保存，无需保存草稿')
         click(win.top_nav[0]);click(win.top_nav[1]);click(win.nav[0])
         check(shown_modes()==expected,'返回首页再进入准备数据，山东静态、河北动态')
-        click(win.new_job_btn)
+        menu_click('更多操作','新建今日草稿')
         check(shown_modes()==expected,'新建今日草稿仍采用手工默认')
         shot(win,'新建后分仓默认')
         import_file(win.focus_import_btn,'运营清单V1.xlsx',lambda:win.offered_focus and win.offered_focus['name']=='运营清单V1')
@@ -176,7 +233,7 @@ def start_smoke(app, win, args):
             check((same['warehouse'],same['source']['mode'],same['quantity'])==(SD,STATIC,12)
                   and (edge['warehouse'],edge['source']['mode'],edge['quantity'])==(HB,DYNAMIC,30),
                   '同店同次计算中，山东静态12件、河北动态30件')
-        click(win.nav[3]);click(win.issue_btn)
+        click(win.nav[3]);menu_click('更多','仅确认归档')
         check(win.orders.head(win.job_day,'NS02') is not None,'混合模式归档成功')
         real_run=batch_service.run
         def hold(*args,**kwargs):
@@ -207,7 +264,7 @@ def start_smoke(app, win, args):
         check(shown_modes()==defaults,'退出软件重开后，仍采用各仓上次选择')
         shot(win,'退出重开后的默认')
         click(win.top_nav[0])
-        click(button(win,'继续已保存的今日草稿'))
+        click(win.home_console.resume_btn)
         wait(lambda:win.loaded and win.worker is None,'重开保存草稿')
         click(win.nav[0])
         check(shown_modes()=={SD:STATIC,HB:DYNAMIC} and load_manual_defaults(win.repository.folder)==defaults,
@@ -229,8 +286,15 @@ def start_smoke(app, win, args):
         check(restored==json.loads((evidence/'prepare-混合.json').read_text('utf8')),
               '恢复结果与原版逐店逐商品相同')
         shot(win,'原草稿续作完成')
-        click(win.nav[0]);modes(STATIC,DYNAMIC);click(win.load_btn)
-        wait(lambda:win.worker is None and win.catalogs[HB]['revision']!=original['hb'],'重新检查当前仓资料')
+        click(win.nav[0])
+        click(win.save_job_btn)
+        wait(lambda:win.worker is None and not win.job_dirty,'保留原批续作结果')
+        menu_click('更多操作','新建今日草稿')
+        check(win.loaded is None and win.catalogs[HB]['revision']!=original['hb'],
+              '明确新建后检查当前仓资料，原批未切换版本')
+        modes(STATIC,DYNAMIC)
+        drop(win.sales,'三店补货建议.xlsx')
+        wait(lambda:win.loaded and win.worker is None,'重新检查当前仓资料')
         run_calculation();updated=capture('明确重算')
         check(updated['NS01']['rows']['SAME']['quantity']==0 and updated['NS01']['rows']['V2ONLY']['quantity']==12,'明确重算采用运营清单V2')
         check(updated['NS02']['rows']['DAY45']['quantity']==0 and updated['NS02']['rows']['DAY46']['quantity']==42,'明确重算采用河北新档和新首铺数')
@@ -259,6 +323,7 @@ def start_smoke(app, win, args):
     def run():
         QTimer.singleShot(30,handle)
         try:
+            modal['menu_click']=menu_click
             if phase.startswith('turnover'):
                 import turnover_smoke
                 turnover_smoke.exercise(win,modal,report,click,wait,drop,shot,check,button,run_calculation)
