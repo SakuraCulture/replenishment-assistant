@@ -518,6 +518,14 @@ def _batch_owner(path, bid, confirmation=None):
                 _owners.pop(key)[1].close()
 
 
+def execute_guided(path, payload, shown_digest, accept_issues, progress=lambda _:None, cancel=None):
+    """Check the immutable digest from the click before granting the existing local preview."""
+    checkpoint(cancel)
+    plan=confirmation.with_preview(dict(payload=payload,digest=shown_digest))
+    checkpoint(cancel)
+    return execute(path,plan,accept_issues,progress,cancel)
+
+
 def execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=None, *, background=False):
     with ExitStack() as stack:
         try:
