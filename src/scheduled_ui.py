@@ -610,11 +610,11 @@ class Window(QDialog):
         self.bar.setRange(0,(len(r['stores']) or 1) if counted or not active else 0);self.bar.setValue(done)
         elapsed=max(0,int((sr.stamp()-datetime.fromisoformat(r['created'])).total_seconds()))
         self.detail.setText(f"{r['stage']} · {'本次已用 '+str(elapsed//60)+'分'+str(elapsed%60)+'秒 · ' if active else ''}最后业务更新 {r['updated'][11:19]} · {r['message']}\n关闭窗口不会停止任务；停止需等运行中的门店安全完成。")
-        allowed={'核对已完成门店':bool(done) and r['state'] not in sr.ACTIVE,'继续原任务':r['state'] in ('REVIEW','PAUSED'),'重试所选失败门店':False,'暂停本次':r['state'] in ('RUNNING','QUEUED'),'结束本次':r['state'] not in ('ENDED','MISSED'),'删除已结束记录':r['state'] in ('ENDED','MISSED')}
+        allowed={'核对已完成门店':bool(done) and r['state'] not in sr.ACTIVE,'继续原任务':r['state'] in ('REVIEW','PAUSED') and not sr.transferred_only(r),'重试所选失败门店':False,'暂停本次':r['state'] in ('RUNNING','QUEUED'),'结束本次':r['state'] not in ('ENDED','MISSED'),'删除已结束记录':r['state'] in ('ENDED','MISSED')}
         for name,b in self.run_actions.items():b.setEnabled(allowed[name])
-        labels={'PENDING':'等待','READY':'可核对','RUNNING':'计算中','FAILED':'需处理','WAITING_MEMORY':'等待内存'}
+        labels={'PENDING':'等待','READY':'可核对','RUNNING':'计算中','FAILED':'需处理','WAITING_MEMORY':'等待内存','TRANSFERRED':'已转次日'}
         failures=self.retryable_stores(r)
-        self.checked_stores.intersection_update(s['code'] for s in r['stores'] if s['state']!='READY')
+        self.checked_stores.intersection_update(failures)
         self.stores.blockSignals(True)
         fill(self.stores,[['',s['name'],labels.get(s['state'],s['state']),f"{s['amount']:,.2f}" if 'amount'in s else '—',s['message']] for s in r['stores']])
         for i,s in enumerate(r['stores']):
@@ -635,7 +635,7 @@ class Window(QDialog):
 
     def retryable_stores(self,run):
         if run['state'] not in ('REVIEW','PAUSED','ENDED'):return []
-        return [s['code'] for s in run['stores'] if s['state']!='READY']
+        return sr.retryable_codes(run)
 
     def store_checked(self,item):
         if item.column()!=0:return

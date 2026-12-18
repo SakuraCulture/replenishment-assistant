@@ -17,6 +17,14 @@ def stamp():return datetime.now(TZ)
 def signature(value):return hashlib.sha256(wr.dumps(value).encode()).hexdigest()
 
 
+def retryable_codes(run):
+    return [s['code'] for s in run['stores'] if s['state'] not in ('READY', 'TRANSFERRED')]
+
+
+def transferred_only(run):
+    return any(s['state']=='TRANSFERRED' for s in run['stores']) and not retryable_codes(run)
+
+
 def has_verified_bindings(schedule):
     return schedule.get('reuse_verified_bindings') is True or bool(schedule.get('check_signature'))
 
@@ -197,7 +205,8 @@ class Repository:
                             "AND coalesce(json_extract(payload,'$.dispatch_retry'),0)=0 "
                             "AND coalesce(json_extract(payload,'$.next_check'),'')<=?) ORDER BY day,rowid",
                             (moment,moment))
-            return [wr.loads(row[0]) for row in rows]
+            candidates=(wr.loads(row[0]) for row in rows)
+            return [run for run in candidates if run['state']!='REVIEW' or not transferred_only(run)]
 
     def wait_workbench(self, run, reason, next_check):
         return self.change(run['id'], expected=run['revision'], message=reason, stage='等待前置条件',
@@ -317,7 +326,9 @@ class Repository:
     def resume(self,rid,expected,codes=None,*,automatic=False):
         with self.db(True) as db:
             r=self._get(db,rid)
-            failures=[s['code'] for s in r['stores'] if s['state']!='READY']
+            failures=retryable_codes(r)
+            if transferred_only(r):
+                raise ValueError('本轮未取数的门店已转入次日任务，请沿关联任务继续')
             if codes is not None:
                 if not codes or len(set(codes))!=len(codes) or set(codes)-set(failures):
                     raise ValueError('请选择本任务尚未完成的门店')
@@ -336,6 +347,10 @@ class Repository:
                 retry_id=uuid.uuid4().hex
             elif retry_id:
                 codes=r['retry_codes']
+            elif any(s['state']=='TRANSFERRED' for s in r['stores']):
+                # Preserve continue/recovery semantics. This is a read scope,
+                # not permission to issue a new retry-selected command.
+                codes=failures
             check_unsigned(db,r['day'],[code for code in failures if codes is None or code in codes])
             r.update(state='QUEUED',control=None,retry_codes=codes,retry_id=retry_id,viewed=False,recovering_process=False)
             r['dispatch_retry']=automatic or r.get('dispatch_retry') is True

@@ -151,6 +151,13 @@ def start_smoke(app,win,args):
     out=Path(args[0]).resolve()
     if not (out/'synthetic.json').is_file() or Path(os.environ.get('REPLENISHMENT_DATA_DIR','')).resolve()!=out/'user':raise ValueError('需要专用合成验收目录')
     app.setQuitOnLastWindowClosed(False)
+    if '--year-end' in args or '--year-start' in args:
+        marker=json.loads((out/'synthetic.json').read_text('utf-8'))
+        if (marker.get('mode')!='overnight' or marker.get('live_platform') is not False or
+                marker.get('synthetic') is not True or Path(os.environ['LOCALAPPDATA']).resolve()!=out/'local'):
+            raise ValueError('仅限离线跨日验收')
+        from schedule_rollover_smoke import run as rollover
+        return rollover(app,win,out,'--year-start' in args)
     if '--component' in args:
         marker=json.loads((out/'synthetic.json').read_text('utf-8'))
         if marker.get('live_platform') is not False or marker.get('synthetic') is not True:

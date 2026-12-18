@@ -290,7 +290,7 @@ class Runner:
                 self.update('等待人工核对',f'{len(stores)}/{len(stores)} 家已计算并保存，等待核对',
                             state='COMPLETE',retry_codes=None,retry_id=None,recovering_process=False)
                 return
-            selected=[s['code'] for s in stores if s['state']!='READY' and (wanted is None or s['code'] in wanted)]
+            selected=[s for s in sr.retryable_codes(current) if wanted is None or s in wanted]
             with self.repo.db() as db:
                 sr.check_unsigned(db,run['day'],selected)
             from version_info import MODEL_VERSION
@@ -317,7 +317,7 @@ class Runner:
                         and not omitted[s].get('task_id')]
                 if proven:
                     following=self.repo.followup(rid,proven,self.epoch)
-                    for s in proven:self.repo.store_state(rid,s,'TRANSFERRED','已在实际业务日续作 '+following['id'],self.epoch)
+                    for s in proven:self.repo.store_state(rid,s,'TRANSFERRED','本轮未取数 · 已转入实际业务日任务 '+following['id'],self.epoch)
                     selected=[s for s in selected if s not in proven]
             from scheduled_wait import temporary
             waiting={}
@@ -327,6 +327,8 @@ class Runner:
                 failure=omitted.get(s,{})
                 error=failure.get('error') or {}
                 reason=error.get('message') or '补货建议未取得，请核对原采集任务'
+                if failure.get('state')=='PENDING' and not failure.get('task_id') and error.get('code') in (None,'PAUSED','NEW_DAY_REQUIRED'):
+                    reason='本轮未取数 · '+reason
                 if failure.get('task_id'):
                     reason+=f"（原任务 {failure['task_id']}）"
                 if temporary(error.get('code') or '',reason):

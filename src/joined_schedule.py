@@ -18,7 +18,7 @@ def bind(w,arrangements,runs):
     w.stores_filter=inspect_grid('scheduled.shops',w,runs,w.stores,'本轮明细 · 重试按所勾选门店，含筛选外',skip=(0,))
 
 
-LABELS={'PENDING':'等待','READY':'可核对','RUNNING':'计算中','FAILED':'需处理','WAITING_MEMORY':'等待内存'}
+LABELS={'PENDING':'等待','READY':'可核对','RUNNING':'计算中','FAILED':'需处理','WAITING_MEMORY':'等待内存','TRANSFERRED':'已转次日'}
 
 
 def predicate(plan,states,hits,pending):
@@ -37,7 +37,7 @@ def predicate(plan,states,hits,pending):
 
 def collections(root,schedule,reports,claimed,plan,cancel=None):
     # Worker receives repositories and plain values only.
-    from scheduled_replenishment import STATES as schedule_states
+    from scheduled_replenishment import STATES as schedule_states, transferred_only
     from stockout_schedule_queue import Queue
     from stockout_hub_service import Journal
     from runtime_support import Cancelled
@@ -60,7 +60,7 @@ def collections(root,schedule,reports,claimed,plan,cancel=None):
         summary=str(sum(s['state']=='READY' for s in r['stores']))+'/'+str(len(r['stores']))+' 店 · '
         planned=(r.get('planned_at') or r['day'])[:16].replace('T',' ')
         detail=summary+'业务日 '+r['day']+' · '+r['message']
-        pending_retry=r['state']=='REVIEW' and r['schedule'].get('_dispatch',{}).get('retry') and not r.get('dispatch_retry')
+        pending_retry=r['state']=='REVIEW' and not transferred_only(r) and r['schedule'].get('_dispatch',{}).get('retry') and not r.get('dispatch_retry')
         rows.append(('补货',planned,'待自动补跑' if pending_retry else schedule_states[r['state']],detail,r['id'],r))
     known={r['id'] for r in scheduled}
     from timed_task_plan import Plans
