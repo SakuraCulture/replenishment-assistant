@@ -201,6 +201,12 @@ class Walk:
                 from receipt_progress_smoke import watch
                 watch(self,dialog)
                 return
+            if self.scenario=='work-overlap' and self.phase.startswith('heavy-'):
+                from history_ui import ArchiveDialog
+                if isinstance(dialog,ArchiveDialog):
+                    from overlap_smoke import send
+                    self.last_modal=dialog
+                    return send(self,dialog)
             if isinstance(dialog,QMessageBox):
                 self.last_modal = dialog
                 self.shot(dialog,'待处理')
@@ -387,6 +393,8 @@ class Walk:
             self.mark('经正式签发才移出定时审核待办',run.get('signed_epoch')==run['epoch'],epoch=run['epoch'],
                       source=getattr(w,'scheduled_source_run',None),review=w.scheduled.review_epoch,
                       signed=[(k,x is identity_for(w.results,k),list(y),z) for k,(x,y,z) in w.production.signed.items()])
+        if self.scenario=='work-overlap':
+            return
         self.stage='模拟门店填单'
         self.result['store_started'] = stamp()
         if self.scenario=='combined':
@@ -743,6 +751,10 @@ class Walk:
                       actual=len(self.ledger))
 
     def walk(self, stack):
+        if self.scenario=='work-overlap':
+            if self.phase=='exercise':return self.sign()
+            from overlap_smoke import exercise
+            return exercise(self,stack)
         if self.scenario=='draft-race':
             from confirmation_race_smoke import exercise
             return exercise(self)

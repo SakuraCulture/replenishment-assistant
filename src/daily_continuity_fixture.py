@@ -22,7 +22,9 @@ def validate(win, root, phase):
     sample = root/'sample'
     paired=(spec.get('scenario')=='draft-race' and phase in ('left','right','reader')
             and (root/'exercise-result.json').is_file() and load(root/'exercise-result.json').get('passed') is True)
-    if ((phase not in ('exercise','recover') and not paired) or spec['case']!='daily-continuity'
+    overlap=(spec.get('scenario')=='work-overlap' and phase in ('heavy-sd','heavy-hb','compute')
+             and (root/'exercise-result.json').is_file() and load(root/'exercise-result.json').get('passed') is True)
+    if ((phase not in ('exercise','recover') and not paired and not overlap) or spec['case']!='daily-continuity'
             or spec.get('live_platform') is not False or spec.get('synthetic') is not True
             or any(Path(os.environ[k]).resolve() != root/v for k,v in (
                 ('LOCALAPPDATA','local'),('APPDATA','roaming'),('REPLENISHMENT_DATA_DIR','settings')))
@@ -44,6 +46,8 @@ def validate(win, root, phase):
     with closing(sqlite3.connect(win.work_repository.path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='normal_orders'").fetchone():
             saved = {r[0] for r in db.execute('SELECT DISTINCT store FROM normal_orders')}
+            if overlap and (stores!={'QA87001'} or saved!=stores):
+                raise ValueError('须为隔离多窗任务的原签发记录')
             history=spec.get('prior_sha256') and spec['scenario'] in ('alloc-one','alloc-except')
             if history:
                 if (file_hash(root/'qa-history/verified.json')!=spec['prior_sha256']
