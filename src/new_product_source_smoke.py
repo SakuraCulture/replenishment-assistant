@@ -199,6 +199,17 @@ def start_smoke(app, win, args):
                           'available':r['K'],'transit':r['L'],'carton':r['BD'],'explanation':sem.explanation(r)}
                   for r in result['rows']}
             stores[store]={'context':context,'rows':rows}
+        if (root/'refresh.json').is_file() and phase=='resume':
+            state=win.results['NS03']['effective_settings']
+            write(phase+'-'+name+'-NS03参数.json',state)
+            if name=='草稿重开重跑':
+                check(state['budget']==0 and not state.get('holiday_scenes'),
+                      '三店原稿保留 NS03 的零预算，不引用后来发布的活动')
+            elif name in ('明确重算','失败后按原清单重试'):
+                scene=json.loads((root/'refresh.json').read_text('utf8'))['scene']
+                active=state.get('holiday_scenes',{}).get('items',{}).get('DAY46',[])
+                check(state['budget']==450.5 and len(active)==1 and active[0]['id']==scene['id'],
+                      '新作业与其重试采用新预算和新活动 '+name)
         report['calculations'][name]=stores
         write(phase+'-'+name+'.json',stores)
         return stores

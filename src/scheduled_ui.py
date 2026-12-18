@@ -278,6 +278,8 @@ class Manager(QObject):
         h._calculation_profile = record['payload']['profile']
         h._calculation_input = h.loaded
         h._calculation_settings = copy.deepcopy(basis['jobs'])
+        h._calculation_prepared = set(h._calculation_settings)
+        h._calculation_uncertain = set()
         self.review_epoch = (rid, epoch)
         h.show_section(1)
         h.navigate(3)

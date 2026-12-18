@@ -402,6 +402,7 @@ class BatchWindow(WarehouseUi,SessionWindow):
         self._calculation_settings={};self._calculation_input=None;self._queued_retries=[]
         self._calculation_scope = object()
         self._calculation_prepared = set()
+        self._calculation_uncertain = set()
         self.__dict__.pop('_calculation_profile',None)
     def start_calculation(self,codes=None,*,retry=False,background=False):
         if self.worker or self.input_dirty or not self.loaded:return
@@ -425,7 +426,9 @@ class BatchWindow(WarehouseUi,SessionWindow):
             same_input=self.loaded is getattr(self,'_calculation_input',None)
             previous_settings=self._calculation_settings if same_input else {}
             previous_prepared=self._calculation_prepared - jobs.keys() if same_input else set()
+            uncertain=getattr(self,'_calculation_uncertain',set()) - jobs.keys() if same_input else set()
             self.reset_calculation_snapshot()
+            self._calculation_uncertain=uncertain
             self._calculation_settings.update(previous_settings)
             self._calculation_prepared.update(previous_prepared)
             self._calculation_input=self.loaded;self._calculation_profile=copy.deepcopy(self.profile)
@@ -453,9 +456,10 @@ class BatchWindow(WarehouseUi,SessionWindow):
             except Exception as exc:self.states[s]['error']='本次设置未能保存：'+str(exc)
         worker=BatchWorker(self._calculation_input,jobs,self._calculation_profile,self.concurrency.value(),self);self.worker=worker
         if fresh and hasattr(self,'work_repository'):
-            from policy_progress import attach
+            from resume_rules import prepare
             path, day = self.work_repository.path, self.job_day
-            worker.prepare_jobs = lambda batch: attach(path, {s:batch[s] for s in fresh}, day)
+            legacy=frozenset(getattr(self,'_calculation_uncertain',()))
+            worker.prepare_jobs = lambda batch: prepare(path,batch,fresh,legacy,day)
             worker.prepared.connect(self.calculation_prepared)
         worker.deletion_generations={s:getattr(self,'deletion_generations',{}).get(s,0) for s in jobs}
         worker.warehouse_deletion_generations={s:getattr(self,'warehouse_deletion_generations',{}).get(s,{}) for s in jobs}
@@ -486,6 +490,7 @@ class BatchWindow(WarehouseUi,SessionWindow):
         if self.sender() is self.worker:
             self._calculation_settings.update(copy.deepcopy(jobs))
             self._calculation_prepared.update(jobs)
+            self._calculation_uncertain.difference_update(jobs)
 
     def open_calculation_result(self):
         self.show_section(1)
