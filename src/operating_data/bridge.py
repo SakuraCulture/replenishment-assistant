@@ -38,6 +38,13 @@ def notices():
 
 
 def message(exc):
+    from catalog_write_lock import FileLockBusy
+    from sqlite_write import CommitBusy, is_busy
+    import sqlite3
+    if isinstance(exc,(FileLockBusy,CommitBusy)) or isinstance(exc,sqlite3.OperationalError) and is_busy(exc):
+        return '本机资料库忙，请待当前写入结束后沿原号核实。'
+    if getattr(exc,'sqlite_errorcode',None)==sqlite3.SQLITE_FULL or getattr(exc,'winerror',None) in (39,112):
+        return '资料盘空间不足，请保留原件，恢复可用空间后按原号核实。'
     return str(exc)[:240] if isinstance(exc,ReviewRequired) else type(exc).__name__
 
 

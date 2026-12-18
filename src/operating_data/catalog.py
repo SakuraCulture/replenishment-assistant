@@ -162,14 +162,34 @@ def discover(root,progress=lambda _:None,cancel=None):
     return rows
 
 
+CHANGED='同一历史回执原始摘要变化，保留此前依据'
+
+
+def receipt_status(item,saved,claim):
+    """Keep a previously verified dataset readable without clearing a disputed reply."""
+    if saved.get('original_sha') and saved['original_sha']!=item.sha:
+        return 'CONFLICT',CHANGED
+    if item.event and claim and claim!=item.event.fingerprint:
+        return 'CONFLICT','同一采集号的身份信息不符，保留此前依据'
+    return item.state or saved.get('state',''),item.reason or saved.get('reason','')
+
+
 def _record(center,item,state,ds,reason):
     with center.writer('history') as db:
         row=db.execute('SELECT original_sha,state,dataset_id,reason FROM backfill WHERE key=?',(item.key,)).fetchone()
         if row and tuple(row)==(item.sha,state,ds,reason):
             return
         if row and row[0] and row[0]!=item.sha:
-            raise ReviewRequired('同一历史回执原始摘要变化，保留此前依据')
+            if state!='CONFLICT':
+                raise ReviewRequired(CHANGED)
+            db.execute("""INSERT OR IGNORE INTO incident(event_id,code,fingerprint,created_at)
+                        VALUES(?,?,?,?)""",(item.key,'HISTORY_CONFLICT',token(item.sha,CHANGED),now()))
+            if row[1]!='CONFLICT' or row[3]!=CHANGED:
+                db.execute("UPDATE backfill SET state='CONFLICT',reason=?,updated=? WHERE key=?",
+                           (CHANGED,now(),item.key))
+            return
         db.execute('''INSERT INTO backfill VALUES(?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET
+                   original_sha=coalesce(nullif(backfill.original_sha,''),excluded.original_sha),
                    state=excluded.state,dataset_id=coalesce(excluded.dataset_id,backfill.dataset_id),
                    reason=excluded.reason,updated=excluded.updated''',(item.key,item.sha,state,ds,reason,now()))
 
@@ -233,6 +253,9 @@ def resume(center,items,progress=lambda _:None,cancel=None,*,manual=False):
             if v and not state:
                 k=v.dataset_id(CODEC,PARSER)
                 with center.reader() as db:
+                    saved=db.execute("SELECT original_sha FROM backfill WHERE key=?",(item.key,)).fetchone()
+                    if saved and saved[0] and saved[0]!=item.sha:
+                        raise ReviewRequired(CHANGED)
                     known=db.execute("SELECT state FROM dataset WHERE id=?",(k,)).fetchone()
                 if known and known[0]=='READY':
                     ref=center.reference(v)

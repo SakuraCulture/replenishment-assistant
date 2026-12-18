@@ -167,6 +167,15 @@ class Driver:
         self.tab(d,1)
         self.press(d,'读取本机采集账本')
         require(d.sources,'无本机回执')
+        if self.mode=='check-replay':
+            i=next(i for i,k in enumerate(d.source_model.indices) if d.sources[k].event
+                   and d.sources[k].event.operation=='QA-JST-2')
+            cells=d.source_model.rows[d.source_model.indices[i]]
+            require(cells[2]=='冲突待核' and '摘要变化' in cells[5],'不能显示为上次成功')
+            self.select(d.source_view,i)
+            self.report['replayed']=cells
+            self.shot(d,'重开冲突')
+            return
         self.shot(d,'回补前')
         self.press(d,'选中筛选结果')
         if self.mode.startswith('create'):

@@ -522,18 +522,20 @@ class Desk(QDialog):
 
     def render_sources(self):
         states={}
+        claims={}
         flags={}
         if self.center:
             with self.center.reader() as db:
                 states={r['key']:dict(r) for r in db.execute('SELECT * FROM backfill')}
+                claims=dict(db.execute('SELECT id,identity_sha FROM intake_event'))
                 for x in db.execute('SELECT * FROM policy WHERE enabled=1'):
                     flags.setdefault(Access.from_row(x),[]).append(MODE[x['feature']])
         rows=[]
         for s in self.sources:
             saved=states.get(s.key,{})
-            stage=s.state or saved.get('state','')
+            stage,reason=catalog.receipt_status(s,saved,claims.get(s.key))
             rows.append([_scope(s.access) if s.access else '归属待核',s.event.day if s.event else '待核',
-                STATE.get(stage,'未回补'),s.sha,'、'.join(flags.get(s.access,[])) or '关闭',s.reason or saved.get('reason','')])
+                STATE.get(stage,'未回补'),s.sha,'、'.join(flags.get(s.access,[])) or '关闭',reason])
         self.source_model.replace(rows)
         self.source_model.filter(self.search.text())
 

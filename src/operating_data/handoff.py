@@ -89,6 +89,8 @@ def _guards(root, files, cancel):
                 if n:holds['已退出或正在释放原件']+=n
             n=db.execute("SELECT count(*) FROM binding WHERE state NOT IN ('APPLIED','CANCELLED')").fetchone()[0]
             if n:holds['采用回执未核清']+=n
+            n=db.execute("SELECT count(*) FROM backfill WHERE state='CONFLICT'").fetchone()[0]
+            if n:holds['历史回执冲突']+=n
     return dict(counts),dict(holds)
 
 

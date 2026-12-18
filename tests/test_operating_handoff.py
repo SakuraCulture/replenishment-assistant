@@ -74,6 +74,7 @@ class Handoff(TestCase):
               create table dataset(id,event_id);
               create table ref(binding_id,dataset_id);
               create table binding(id,state);
+              create table backfill(state);
               insert into intake_event values(1,'ax','target','0','123');
               insert into dataset values('d',1);
               insert into ref values('b','d');
@@ -83,6 +84,9 @@ class Handoff(TestCase):
         self.assertIn('未在原任务目录验证到原件',_guards(self.root,files,None)[1])
         files['settings/aoxiang/component-state/command-files/target/file.xlsx']=dict(sha256='123')
         self.assertFalse(_guards(self.root,files,None)[1])
+        with closing(sqlite3.connect(index)) as db,db:
+            db.execute("INSERT INTO backfill VALUES('CONFLICT')")
+        self.assertEqual({'历史回执冲突':1},_guards(self.root,files,None)[1])
 
     def test_cannot_cross_two_identical_data_directories(self):
         backup(self.root,self.pack)

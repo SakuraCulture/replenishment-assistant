@@ -301,6 +301,9 @@ class Walk:
             if self.spec.get('odc'):
                 from operating_acceptance import scheduled_inputs
                 catalogs,manifest=scheduled_inputs(self,catalogs)
+            elif self.spec.get('observer_failure'):
+                from side_capture_smoke import observe
+                manifest=observe(self)
             else:
                 manifest = {'files':[{'file':str(p),'warehouse_code':p.stem,'sha256':file_hash(p)} for p in files]}
             mm.platform = lambda cancel:SyntheticPlatforms(mm.repo,catalogs,manifest,cancel,calls)

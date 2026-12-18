@@ -88,3 +88,29 @@ class Archive(Fixture):
         self.p.unlink()
         self.assertEqual('READY',resume(self.c,items[:1])[0]['state'])
         self.assertEqual(1,self.counts()['dataset'])
+
+    def test_replayed_history_conflict_does_not_display_an_old_success_or_destroy_it(self):
+        from dataclasses import replace
+        a=Source(self.v.id,self.a,self.v,self.p,self.v.source_sha)
+        first=resume(self.c,[a],manual=True)[0]
+        previous=self.c.reference(self.v)
+        altered=replace(self.v,source_sha='1'*64)
+        wrong=replace(a,event=altered,sha=altered.source_sha)
+        def record():
+            with self.c.reader() as db:
+                return tuple(db.execute('SELECT original_sha,state,dataset_id FROM backfill WHERE key=?',(a.key,)).fetchone())
+        for _ in range(2):
+            self.assertEqual('CONFLICT',resume(self.c,[wrong],manual=True)[0]['state'])
+            self.assertEqual((a.sha,'CONFLICT',first['dataset']),record())
+            self.assertEqual(previous,self.c.reference(self.v))
+        with self.c.reader() as db:
+            self.assertEqual(1,db.execute("SELECT count(*) FROM incident WHERE code='HISTORY_CONFLICT'").fetchone()[0])
+        self.assertEqual('READY',resume(self.c,[a],manual=True)[0]['state'])
+        self.assertEqual((a.sha,'READY',first['dataset']),record())
+
+    def test_empty_old_summary_pins_first_actual_digest(self):
+        a=Source(self.v.id,self.a,self.v,self.p,self.v.source_sha)
+        resume(self.c,[Source(a.key,self.a,None,None,'','PARTIAL','待查原单')],manual=True)
+        self.assertEqual('READY',resume(self.c,[a],manual=True)[0]['state'])
+        with self.c.reader() as db:
+            self.assertEqual(a.sha,db.execute('SELECT original_sha FROM backfill').fetchone()[0])
