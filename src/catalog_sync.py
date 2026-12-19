@@ -35,10 +35,11 @@ class Adoptions:
         self.state_reader=state_reader
     def connect(self,timeout=5):
         return sqlite3.connect(self.path,timeout=timeout)
-    def ensure(self,progress=lambda _:None):
+    def ensure(self,progress=lambda _:None,*,cancel=None):
         import storage_chunks
-        storage_chunks.backup_before_write(self.path,progress)
-        with transaction(self.path) as db:
+        storage_chunks.backup_before_write(self.path,progress,cancel=cancel)
+        with transaction(self.path,cancel,operation='catalog_sync.ensure',
+                         progress=lambda _: progress('正在准备仓资料采用记录，等待资料库空闲，不重复导出')) as db:
             db.execute('CREATE TABLE IF NOT EXISTS catalog_sync_applies(id TEXT PRIMARY KEY,batch_id TEXT NOT NULL,item_id TEXT NOT NULL,warehouse TEXT NOT NULL,purpose TEXT NOT NULL,state TEXT NOT NULL,old_digest TEXT,new_digest TEXT,source_sha TEXT NOT NULL,payload TEXT NOT NULL,updated TEXT NOT NULL)')
     def get(self,ident,timeout=5):
         with closing(self.connect(timeout)) as db:
@@ -105,7 +106,7 @@ class Adoptions:
             warning=warning or wc.execution_warning(data)
             if warning:return {'warehouse':warehouse,'skipped_reason':warning}
         if warning:raise ValueError(f"{warehouse} · {Path(receipt['source']).name}：{warning}")
-        self.ensure(progress);checkpoint(cancel)
+        self.ensure(progress,cancel=cancel);checkpoint(cancel)
         from operating_data.warehouses import retain
         retain(self.path,data,progress,cancel)
         expected=item['expected_catalog_digest']
