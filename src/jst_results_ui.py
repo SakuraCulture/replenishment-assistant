@@ -86,7 +86,7 @@ class ResultsPage(QWidget):
         row=QHBoxLayout()
         self.one_click_btn=button('一键分配下单',self.one_click)
         self.one_click_btn.setObjectName('jstOneClick')
-        self.one_click_btn.setToolTip('核对所勾选仓单的历史配置；获取对应仓最新库存，分配后按平台预览导入并查回原单。')
+        self.one_click_btn.setToolTip('首次或资料变更先预览，逐单核对后下单。已有分配沿用原任务，已发起的只查原单。')
         self.auto_prepare_btn=button('准备自动下单',self.auto_prepare)
         self.auto_tasks_btn=button('自动下单任务',self.auto_tasks)
         self.auto_profiles_btn=button('买家和收货资料',self.auto_profiles)
@@ -388,6 +388,8 @@ class ResultsPage(QWidget):
                 selected = top
             for r in rs:
                 m=service.aggregate([r]);reason=r['reason']+(' · 已关联自动下单' if r.get('auto_internal') else ' · 有历史下单标记' if r['locked'] else '')
+                if r.get('one_click_pending'):
+                    reason='待核对下单 · 点「一键分配下单」继续原预览'
                 child=QTreeWidgetItem([r['head']['warehouse']+' · '+r['head']['number'],reason,*[review.amount_text(m,k) if r['projection'] else '待处理' for k in ('demand','allocated','reduced')],str(m['reduced_sku']) if r['projection'] else '—',r['last_export']])
                 if r.get('hold_token') and r['projection']:
                     for col in (2,3,4,5):
@@ -843,7 +845,7 @@ class ResultsPage(QWidget):
     def one_click(self):
         import jst_one_click as operation
         from catalog_session_ui import manager
-        from interaction_ui import review_rows,show_rows
+        from jst_one_click_ui import prepare_scope, review_pending, show_outcome
         from lifecycle_ui import warn
         from runtime_support import Cancelled
         if self.worker or self.reading or self.reviewing or self.closing or self.host.closing:return
@@ -854,36 +856,11 @@ class ResultsPage(QWidget):
             from platform_order_scope import choose
             heads = choose(self,self.path,heads)
             if not heads:return
-            prepared=run(self,operation.preflight,(self.path,heads),'核对所选仓单与历史验证')
-            if self.host.closing:return
-            from allocation_visit import shared_preview
             from functools import partial
-            center=getattr(self.host,'production_tasks',None)
-            view=shared_preview(center,heads) if center and any(e['mode']=='allocate' for e in prepared['ready']) else None
-            shared=operation.use_preview(prepared,view) if view is not None else None
-            if view is None and any(e['mode']=='allocate' for e in prepared['ready']):
-                from allocation_drafts import restore
-                from allocation_visit import PreviewScope
-                draft=run(self,restore,(self.path,heads,PreviewScope()),'核对本批未确认分配')
-                if draft:
-                    shared=operation.use_plan(prepared,draft[0],draft[1])
+            scope=prepare_scope(self,heads)
+            if not scope:return
+            prepared,shared,view=scope
             ready=prepared['ready']
-            actions={'allocate':'按本批已刷新库存分配并导入' if shared else '刷新本仓库存后分配并导入','order':'按有效生成单导入','recover':'按已保存原单核对'}
-            headers=('门店','仓','补货单号','聚水潭店铺','本次处理')
-            rows=[(e['head'].get('name') or e['head']['store'], e['head']['warehouse'],e['head']['number'],
-                   e['shop']['name'],actions[e['mode']]) for e in ready]
-            rows.extend((e['head'].get('name') or e['head']['store'],e['head']['warehouse'],e['head']['number'],
-                         '—',e['message']) for e in prepared['skipped'])
-            if not ready:
-                show_rows(self,'所选仓单待核',headers,rows)
-                return
-            note=(f'本次处理 {len(ready)} 张仓单。平台预览通过后按实际分配的正数量导入。'
-                  '已发起导入的单沿原单号核对。付款资料回读后由业务人员确认实际付款。')
-            if prepared['skipped']:
-                note+=f" 另有 {len(prepared['skipped'])} 张待核，本次不办理，原因见下方列表。"
-            if shared:
-                note+=' 沿用原预览库存，时间 '+shared['payload']['new_batch']['created']+'。'
-            if not review_rows(self,'确认一键分配下单',headers,rows,note,'确认本次作业'):return
             if self.host.closing:return
             def adopted(event):
                 if event.get('kind')=='adopted' and event.get('catalog'):
@@ -892,10 +869,16 @@ class ResultsPage(QWidget):
             def outcome(records):
                 bound=sum(bool(row.get('internal')) for row in records)
                 total=len(records)+len(prepared['skipped'])
+                waiting=sum(bool(row.get('review')) for row in records)
+                message=(f'待确认下单 {waiting} 张，勾选原仓单点「一键分配下单」继续。' if waiting else '实际付款须人工核对。')
                 return ('REVIEW' if not bound else 'PARTIAL' if bound!=total else 'COMPLETE',
-                        f'已回绑 {bound}/{total} 张 · 待核 {total-bound} 张。实际付款须人工核对。')
-            result=run(self,execute,(self.path,ready,manager(self.host).session),'聚水潭一键分配下单',
+                        f'已回绑 {bound}/{total} 张 · 其他待核 {total-bound-waiting} 张。'+message)
+            owner=manager(self.host).session
+            result=run(self,execute,(self.path,ready,owner),'聚水潭一键分配下单',
                        on_business_event=adopted,outcome=outcome)
+            for row in result:
+                if row.get('allocated_gid') and service.key(row['head']) in self.chosen:
+                    self.own_generations[service.key(row['head'])]=row['allocated_gid']
             if shared and view is not None and not self.host.closing:
                 # The hidden automatic preview cannot later replace these
                 # orders. Expose the same immutable receipts when revisited.
@@ -905,11 +888,12 @@ class ResultsPage(QWidget):
                     view.generate_btn.setEnabled(False)
                     view.reject()
             if self.host.closing:return
+            result=review_pending(self,result,prepared['skipped'],owner)
+            if self.host.closing:return
             runner=getattr(self.host,'jst_fulfillment_runner',None)
             if runner:runner.refresh_pending()
-            show_rows(self,'一键作业结果',('门店','仓','补货单号','聚水潭内部单号','状态','处理提示'),[
-                (r['head'].get('name') or r['head']['store'],r['head']['warehouse'],r['head']['number'],
-                 r.get('internal') or '—',r['status'],r['message']) for r in [*result,*prepared['skipped']]])
+            if self.desk is not None and not self.isVisible():return
+            show_outcome(self,[*result,*prepared['skipped']])
         except Cancelled:
             self.status.setText('已停止后续作业；已保存分配和原下单任务可继续核对。')
         except Exception as exc:

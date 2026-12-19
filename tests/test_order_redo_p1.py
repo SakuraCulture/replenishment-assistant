@@ -305,7 +305,7 @@ class Dual:
             'observedAt':'2026-11-22T02:00:00Z','terminal':True,'eligible':True,'main':main,
             'rows':rows,'issues':[],'files':files,'quantityBasis':'native_actual_inventory_quantity_no_conversion'})
         proof = {'file':str(manifest),'sha256':file_hash(manifest)}
-        self.ax.observations[p['id']] = {'state':'READY','scope':{'orderId':order_id},'basis':p['basis'],
+        self.ax.observations[p['id']] = {'id':p['id'],'state':'READY','scope':{'orderId':order_id},'basis':p['basis'],
             'terminal':True,'terminalKind':'COMPLETED','summary':{'status':'已完成'},'manifest':proof}
         original = {**record,'basis':p['basis']}
         return original, proof

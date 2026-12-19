@@ -139,7 +139,9 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
         automatic={}
         if 'jst_auto_orders' in tables:
             for h in heads:
-                row=db.execute('SELECT internal,online,gid,stage FROM jst_auto_orders WHERE oid=? AND warehouse=?',key(h)).fetchone()
+                row=db.execute("""SELECT internal,online,gid,stage,
+                    CASE WHEN stage='PREVIEWED' THEN json_extract(proof,'$.one_click_review')=sequence END
+                    FROM jst_auto_orders WHERE oid=? AND warehouse=?""",key(h)).fetchone()
                 if row:automatic[key(h)]=row
         if 'jst_tasks' in tables:
             for raw,token,status,message in db.execute('SELECT head,token,status,message FROM jst_tasks ORDER BY created,rowid'):
@@ -176,7 +178,7 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
             item={'head':h,'gid':None,'projection':None,'state':'pending','reason':'等待生成','locked':False,'last_export':'—','sequence':None}
             item['allocation_stamp'] = stamp(db, h)
             if key(h) in automatic:
-                internal,online,gid,stage=automatic[key(h)]
+                internal,online,gid,stage,pending_review=automatic[key(h)]
                 if internal is not None:item['auto_internal']=internal
                 item['automatic_order']={'online':online,'gid':gid,'stage':stage}
             token=return_token(db,h);task=tasks.get(key(h));hit=active.get(key(h))
@@ -262,6 +264,9 @@ def read(path,cache,day,scope=None,progress=lambda _:None,cancel=None,batch_id=N
                     item.update(state='stale', hold_since=protected['hold_since'],held_quantity=protected['summary']['quantity'],
                                 hold_token=protected.get('hold_token',protected['hold_since']),
                                 reason=hold_note(protected)+' '+(item.get('replacement_blocker') or ''))
+            if (item.get('automatic_order') and pending_review and not item.get('auto_internal')
+                    and item['state']=='ready' and item['automatic_order']['gid']==item['gid']):
+                item['one_click_pending']=True
             records.append(item);progress(RowProgress('汇总门店结果',n+1,len(heads)))
     # Actual generation insertion order preserves run/position order across grouped stores.
     if batch_id:

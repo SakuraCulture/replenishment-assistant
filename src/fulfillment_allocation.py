@@ -339,7 +339,8 @@ class AllocationLayout:
             # A protected allocation is historical. Its rate cannot describe the new demand.
             values = ['—', '—']
         return [(record.get('batch_id') or '')[:8] or '—', *values,
-                '已关联内部单号' if record.get('auto_internal') else '—']
+                '已关联内部单号' if record.get('auto_internal') else
+                '待人工核对下单' if record.get('one_click_pending') else '—']
 
     def refresh(self, _rows):
         data = self.page.data
