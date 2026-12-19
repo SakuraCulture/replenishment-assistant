@@ -201,18 +201,58 @@ def _new_folder(source, target, required):
     return _folder(dest)
 
 
+def _set_compression(stream, enabled):
+    # Only called on the handle of a newly created output in a compressed
+    # directory. Never change an existing file or the directory defaults.
+    import ctypes
+    from ctypes import wintypes as w
+    import msvcrt
+    control=ctypes.WinDLL('kernel32',use_last_error=True).DeviceIoControl
+    control.argtypes=(w.HANDLE,w.DWORD,w.LPVOID,w.DWORD,w.LPVOID,w.DWORD,ctypes.POINTER(w.DWORD),w.LPVOID)
+    control.restype=w.BOOL
+    value=w.WORD(1 if enabled else 0)  # COMPRESSION_FORMAT_DEFAULT / NONE
+    count=w.DWORD()
+    handle=msvcrt.get_osfhandle(stream.fileno())
+    if not control(handle,0x9C040,ctypes.byref(value),ctypes.sizeof(value),None,0,ctypes.byref(count),None):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def _copy(source, target, cancel):
     source = checked_file(source)
     target.parent.mkdir(exist_ok=True,parents=True)
     _folder(target.parent)
     h = hashlib.sha256()
-    with source.open('rb') as src, target.open('xb') as dst:
-        while data := src.read(1024*1024):
-            checkpoint(cancel)
-            dst.write(data)
-            h.update(data)
-        dst.flush()
-        os.fsync(dst.fileno())
+    import errno
+    import stat
+    try:
+        # NTFS can retain both the uncompressed write reservation and the
+        # compressed data after streaming straight into an inherited file.
+        # Stage on this same new handle, then restore its inherited attribute.
+        if shutil.disk_usage(target.parent).free < source.stat().st_size + 64*1024**2:
+            raise ReviewRequired('可用空间已减少，备份或恢复已停止，未完成的目录不能用于接手')
+        with source.open('rb') as src, target.open('x+b') as dst:
+            attrs=getattr(os.fstat(dst.fileno()), 'st_file_attributes', 0)
+            compress=os.name=='nt' and bool(attrs & stat.FILE_ATTRIBUTE_COMPRESSED)
+            if compress:
+                _set_compression(dst, False)
+            while data := src.read(1024*1024):
+                checkpoint(cancel)
+                if dst.tell() % (64*1024**2)==0 and shutil.disk_usage(target.parent).free < len(data)+64*1024**2:
+                    raise ReviewRequired('可用空间不足，已停止复制，原资料位置不变')
+                dst.write(data)
+                h.update(data)
+            dst.flush()
+            os.fsync(dst.fileno())
+            if compress:
+                checkpoint(cancel)
+                _set_compression(dst, True)
+                os.fsync(dst.fileno())
+                if not os.fstat(dst.fileno()).st_file_attributes & stat.FILE_ATTRIBUTE_COMPRESSED:
+                    raise ReviewRequired('未能恢复目标文件的压缩属性，本次副本未通过核验')
+    except OSError as exc:
+        if exc.errno==errno.ENOSPC or getattr(exc,'winerror',None) in (39,112):
+            raise ReviewRequired('磁盘空间不足，备份或恢复未完成。请保留现场，先释放空间再选择新目录。') from exc
+        raise
     if file_digest(checked_file(target)) != h.hexdigest():
         raise ReviewRequired('复制后摘要不一致：'+source.name)
     return h.hexdigest()
