@@ -489,6 +489,9 @@ class Walk:
         self.wait(lambda:not d.busy and d.pages.currentIndex()==1,'读取回传文件',300)
         self.mark('回传核对覆盖整批',len(d.plan['plans'])==count,files=len(d.plan['plans']))
         self.shot(d,'门店回传')
+        if self.spec.get('review_pages') and not second:
+            from daily_safety_smoke import verify_review_pages
+            verify_review_pages(self, d)
         if self.scenario in ('zero-rows','no-demand'):
             from daily_safety_smoke import verify_zeros
             verify_zeros(self,d.review,'回传')

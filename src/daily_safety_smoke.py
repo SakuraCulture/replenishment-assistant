@@ -582,3 +582,51 @@ def adjust(a):
     a.shot(a.win,'仅制表不提交')
     a.mark('两仓各制表一次，未提交订单', counts(a)=={'sync.start':2,'order.preview':2},
            calls=counts(a))
+
+
+def verify_review_pages(a, batch):
+    """A separate offline exercise. Use the real pager and leave a narrow view selected."""
+    from order_lifecycle import fingerprint
+    from PySide6.QtGui import QAccessible
+    review = batch.review
+    model, pages = review.model, review.goods_pages
+    complete = len(review.all_rows)
+    before = fingerprint(batch.plan)
+    require(complete > 400 and model.pages > 2 and model.page == 1, '分页样本应超过两页')
+    require(len(model.indices) == complete and not review.save.isEnabled(), '核对开始时完整范围未确认')
+    start = time.perf_counter()
+    surface = QAccessible.queryAccessibleInterface(review.table)
+    nodes = surface.childCount()
+    require(0 < nodes <= (model.rowCount()+1)*(model.columnCount()+1), '明细辅助功能范围异常')
+    for i in range(nodes):
+        child = surface.child(i)
+        if child is not None:
+            child.text(QAccessible.Text.Name)
+    access_ms = round((time.perf_counter()-start)*1000, 2)
+    a.press(pages.next)
+    require(model.page == 2 and model.index(0, 2).data() == str(review.all_rows[200][2]),
+            '翻页后首行错位')
+    a.shot(batch, '回传核对第二页')
+    pages.jump.setFocus()
+    QTest.keyClick(pages.jump, Qt.Key.Key_End, Qt.KeyboardModifier.ControlModifier)
+    if model.page != model.pages:
+        pages.jump.selectAll()
+        QTest.keyClicks(pages.jump, str(model.pages))
+        QTest.keyClick(pages.jump, Qt.Key.Key_Tab)
+    a.pump(30)
+    sku = str(review.all_rows[-1][2])
+    require(model.page == model.pages and not pages.next.isEnabled()
+            and model.index(model.rowCount()-1, 2).data() == sku, '最后一行错位')
+    a.shot(batch, '回传核对末页')
+    require(sku.isascii() and sku.isalnum(), '离线键盘样本编码')
+    review.search.setFocus()
+    QTest.keyClicks(review.search, sku)
+    a.pump(35)
+    a.shot(batch, '末页商品全局搜索')
+    selected = len(model.indices)
+    require(0 < selected < complete and model.page == 1 and any(
+        str(model.rows[i][2]) == sku for i in model.indices), '全批搜索漏行')
+    require(not review.save.isEnabled() and before == fingerprint(batch.plan),
+            '翻页或搜索改变确认或保存范围')
+    a.mark('翻页与筛选不改变回传保存范围', True, total=complete, matched=selected,
+           documents=len(batch.plan['plans']), accessible=nodes, query_ms=access_ms)
