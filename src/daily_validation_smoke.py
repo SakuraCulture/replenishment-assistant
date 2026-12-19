@@ -802,8 +802,29 @@ class Session:
             actual=order_amendments.read(self.path,e.head,'operations')
             self.log('阻断旧窗口保存',messages=msgs,after=actual['version'],unsaved=e.model.edits,calls=calls)
             assert msgs and e.isVisible() and e.model.edits==changes and actual['version']==persisted['version']+1
-            e.hide()
-            e.deleteLater()
+            # WA_DeleteOnClose and the editor registry both rely on finished.
+            # Use the same discard confirmation as an operator, including when
+            # a stale edit was refused by the service.
+            self.shot('11-未提交的调整',e)
+            discard=[]
+            def leave_editor():
+                dlg=self.app.activeModalWidget()
+                if isinstance(dlg,QMessageBox):
+                    yes=dlg.button(QMessageBox.StandardButton.Yes)
+                    if yes and dlg.windowTitle()=='返回原业务' and '放弃本次调整' in dlg.text():
+                        discard.append(dlg.text())
+                        yes.click()
+                    else:
+                        dlg.reject()
+            head=e.head
+            QTimer.singleShot(0,self.win,leave_editor)
+            e.reject()
+            self.until(lambda: not self.win.stage_product_editors,'关闭冲突编辑器',5)
+            assert len(discard)==1
+            self.tick()
+            after=order_amendments.read(self.path,head,'operations')
+            assert after['version']==actual['version']
+            self.log('放弃未提交的调整，已保存版本不变',version=after['version'],prompt=discard[0])
         finally:
             for signal in released.values():
                 signal.set()
@@ -1781,7 +1802,12 @@ class Session:
             self.save()
             self.win.job_dirty=False
             self.win._discard_close=True
-            self.app.exit(0 if self.report['passed'] else 1)
+            if self.case=='parallel' and self.report['passed']:
+                # Leave the event loop running for the normal close guards and
+                # deferred child destruction. A forced exit is not a valid pass.
+                QTimer.singleShot(0,self.win,self.win.close)
+            else:
+                self.app.exit(0 if self.report['passed'] else 1)
 
 
 def start_smoke(app, win, args):

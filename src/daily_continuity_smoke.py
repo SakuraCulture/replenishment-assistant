@@ -97,10 +97,18 @@ class Walk:
         with (self.root/(self.phase+'.log')).open('a',encoding='utf8') as f:
             f.write(f'{stamp()} {self.stage} {text}\n')
 
+    def check_running(self):
+        from application_runtime import ui_allowed
+        if self.win.closing or not ui_allowed():
+            self.result['interrupted'] = True
+            raise InterruptedError('工作台已关闭，停止隔离回放')
+
     def pump(self, ms=20):
+        self.check_running()
         loop = QEventLoop()
         QTimer.singleShot(ms,loop.quit)
         loop.exec()
+        self.check_running()
         if self.modal_error:
             raise AssertionError(self.modal_error)
 
@@ -119,6 +127,7 @@ class Walk:
         self.log('等待 '+label)
         try:
             while True:
+                self.check_running()
                 if self.modal_error:
                     raise AssertionError(self.modal_error)
                 value = fn()
@@ -131,6 +140,7 @@ class Walk:
             self.waits.append(dict(stage=self.stage,what=label,seconds=round(time.perf_counter()-begin,3)))
 
     def press(self, control, *, decision=False, name=None):
+        self.check_running()
         text = name or control.text().strip() or control.toolTip()
         point = QPoint(9,control.height()//2) if isinstance(control,QCheckBox) else control.rect().center()
         require(control.isVisible() and control.isEnabled() and control.rect().contains(point),text+' 不可操作')
@@ -911,6 +921,8 @@ class Walk:
         except BaseException:
             self.result['error'] = traceback.format_exc()
             self.log(self.result['error'])
+            if self.result.get('interrupted'):
+                return
             for w in self.app.topLevelWidgets():
                 if w.isVisible():
                     try:
@@ -929,8 +941,9 @@ class Walk:
             atomic_json(self.root/(self.phase+'-result.json'),self.result)
             self.win.job_dirty = False
             self.win._discard_close = True
-            self.win.close()
-            QTimer.singleShot(15000, self.app, lambda:self.app.exit(1))
+            if not self.result.get('interrupted'):
+                self.win.close()
+                QTimer.singleShot(15000, self.app, lambda:self.app.exit(1))
 
 
 def start_smoke(app, win, args):
