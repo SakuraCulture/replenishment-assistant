@@ -83,6 +83,9 @@ class ControlledCollection:
         path.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(original,path)
         item.update(state='SUCCEEDED',error=None,result={**source,'file':str(path),'run_id':item['run_id'],
                     'account_binding':self.config['account_binding'],'bytes':path.stat().st_size,'task_id':item['task_id']})
+        if getattr(self,'collected',None):
+            item['result'].update(collected_at=self.collected,acquisition_date=self.collected[:10],
+                                  columns=11,rows=1,semantic_version='1',reused=False)
 
     def request(self,action,**values):
         from aoxiang_jobs import fingerprint
@@ -148,6 +151,19 @@ def start_smoke(app,win,args):
     out=Path(args[0]).resolve()
     if not (out/'synthetic.json').is_file() or Path(os.environ.get('REPLENISHMENT_DATA_DIR','')).resolve()!=out/'user':raise ValueError('需要专用合成验收目录')
     app.setQuitOnLastWindowClosed(False)
+    if '--year-end' in args or '--year-start' in args:
+        marker=json.loads((out/'synthetic.json').read_text('utf-8'))
+        if (marker.get('mode')!='overnight' or marker.get('live_platform') is not False or
+                marker.get('synthetic') is not True or Path(os.environ['LOCALAPPDATA']).resolve()!=out/'local'):
+            raise ValueError('仅限离线跨日验收')
+        from schedule_rollover_smoke import run as rollover
+        return rollover(app,win,out,'--year-start' in args)
+    if '--component' in args:
+        marker=json.loads((out/'synthetic.json').read_text('utf-8'))
+        if marker.get('live_platform') is not False or marker.get('synthetic') is not True:
+            raise ValueError('必须是专用离线回执夹具')
+        from operating_schedule_smoke import component
+        return component(app,win,out)
     def run():
         report={'passed':False,'frozen':bool(getattr(sys,'frozen',False)),'version':diagnostic(),'window_title':win.windowTitle(),'checks':[]};checks=report['checks'];beats=[];dialog=None;phase='test_setup'
         m=win.scheduled;original=m.platform;originalask=ui.ask
@@ -263,7 +279,12 @@ def start_smoke(app,win,args):
             retry_plan,retry_catalogs,retry_manifest=fixture(out/'user',codes,'合成29店重试',{'河北仓':175} if isolation else None)
             selection={**m.repo.schedules()[0],'name':'合成29店重试','plan_id':retry_plan['id'],
                        'plan_name':retry_plan['name'],'stores':retry_plan['stores']}
-            collection=ControlledCollection(out/'user'/'controlled-aoxiang',retry_manifest)
+            pinned='--operating' in args
+            collection=ControlledCollection(out/'user'/('aoxiang' if pinned else 'controlled-aoxiang'),retry_manifest)
+            if pinned:
+                from operating_schedule_smoke import configure,hold_sources,final_check
+                configure(out/'user',collection)
+                collection.collected=sr.stamp().isoformat()
             bindings['warehouse_reads']=[];win.job_dirty=True;phase='actual_ui'
             m.platform=lambda c:RetryPlatforms(m.repo,retry_catalogs,retry_manifest,c,bindings,collection)
             if isolation:execution.batch_service.run=observed_compute
@@ -276,6 +297,8 @@ def start_smoke(app,win,args):
                 dialog.runs.selectRow(next(i for i,r in enumerate(dialog.records) if r['id']==run_id));dialog.select()
             require(run_count()==25,'同批首次 25/29，另外四店保留不同原回执')
             saved_results={c:m.repo.value(run_id,'result:'+c) for c in codes[:25]}
+            if pinned:
+                original_versions=hold_sources(m.repo,run_id,out,wait,require)
             if isolation:
                 from scheduled_catalog_smoke import refresh_in_fixture,finish_scenario
                 evidence=refresh_in_fixture(app,win,dialog,out,retry_catalogs,next(iter(saved_results.values())),wait,require)
@@ -297,6 +320,8 @@ def start_smoke(app,win,args):
             require(bindings['warehouse_reads']==[1] and len(collection.submits)==30 and len(collection.queries)==2,
                     '沿用原两仓资料，新增两个受控导出动作，已受理店均按原号查询')
             require(len(m.repo.value(run_id,'sales')['files'])==29,'原采集编号下的29份已验收文件保持计划顺序')
+            if pinned:
+                report['operating']=final_check(m.repo,run_id,original_versions,require)
             report['retry']={'run_id':run_id,'command_id':collection.receipt['id'],'completed':[25,28,29],
                              'scopes':collection.scopes,'submits':collection.submits,'original_queries':collection.queries,
                              'warehouse_reads':bindings['warehouse_reads']}

@@ -21,7 +21,9 @@ def table(path, required, cancel=None, *, used=(), warehouse_master=False):
     import openpyxl
     from table_records import table_records
     from openpyxl.utils import get_column_letter
-    book = openpyxl.load_workbook(path, read_only=True, data_only=False, keep_links=False)
+    from operating_data.analysis import Version,Workbook
+    book = (Workbook(path,cancel) if isinstance(path,Version) else
+            openpyxl.load_workbook(path, read_only=True, data_only=False, keep_links=False))
     try:
         choices=[]
         for sheet in book:
@@ -80,11 +82,13 @@ def verified_rows(rows, quarantine):
 
 
 def stage_catalog(repo, source, warehouse, *, expected=None, expected_rows=None, observed=None,
-                  cancel=None, progress=lambda _:None, quarantine=None):
+                  cancel=None, progress=lambda _:None, quarantine=None,operating=None,source_run=None):
     if warehouse not in WAREHOUSES:
         raise ValueError('请明确选择山东仓或河北仓')
     sha=expected or file_hash(source)
-    path=repo.retain(source,sha,cancel)
+    from operating_data.analysis import retained,original_hash
+    path=retained(repo,source,sha,cancel,run=source_run,platform='jst',scope=warehouse,
+                  observed=observed,choice=operating,quarantine=quarantine,expected_rows=expected_rows)
     with repo.connect() as db:
         prior=db.execute('SELECT rows FROM catalogs WHERE sha=? LIMIT 1',(sha,)).fetchone()
     if prior:
@@ -110,7 +114,7 @@ def stage_catalog(repo, source, warehouse, *, expected=None, expected_rows=None,
                 _catalog_batch(repo,batch);batch=[];batch_bytes=0;progress(f'{warehouse}已读取{count}款资料')
         if batch:
             _catalog_batch(repo,batch)
-    if count<1 or (expected_rows is not None and count!=expected_rows) or file_hash(path)!=sha:
+    if count<1 or (expected_rows is not None and count!=expected_rows) or original_hash(path)!=sha:
         raise ValueError('仓原件为空、条数不符或读取期间变化')
     return sha,warehouse,count-len(quarantine or {}),observed or now()
 
@@ -162,7 +166,7 @@ def classify(db,sku,route,catalogs):
     return 'center',target,row,f'按已采用供货设置归属{target}；主仓{state}'
 
 
-def load_store(repo,rid,store,source,*,observed,expected=None,expected_rows=None,cancel=None,progress=lambda _:None):
+def load_store(repo,rid,store,source,*,observed,expected=None,expected_rows=None,cancel=None,progress=lambda _:None,operating=None):
     run=repo.run(rid)
     if run['state'] in {'COMPLETE','PARTIAL','ENDED'}:
         raise ValueError('已发布任务不可重新装载，请创建修订')
@@ -172,8 +176,12 @@ def load_store(repo,rid,store,source,*,observed,expected=None,expected_rows=None
         raise ValueError('原件门店不在本次明确选择范围')
     day=date_of(observed)
     sha=expected or file_hash(source)
-    path=repo.retain(source,sha,cancel)
+    from operating_data.analysis import retained,original_hash
+    path=retained(repo,source,sha,cancel,run=rid,platform='ax',scope=store,
+                  observed=observed,choice=operating,expected_rows=expected_rows)
     identity=[store,day,observed,sha,run['basis'],run['catalogs'],VERSION,TAG_VERSION]
+    if operating and operating.get('mode')=='active':
+        identity.append(operating['ref']['event'])
     if run['external'].get('recalculate'):identity.append(rid)
     sid=digest(identity)
     with repo.connect() as db:
@@ -242,7 +250,7 @@ def load_store(repo,rid,store,source,*,observed,expected=None,expected_rows=None
                 _facts_batch(repo,batch);batch=[];batch_bytes=0;progress(f'{names[store]}已处理{count}款')
         if batch:_facts_batch(repo,batch)
     checkpoint(cancel)
-    if count<1 or expected_rows is not None and count!=expected_rows or file_hash(path)!=sha:
+    if count<1 or expected_rows is not None and count!=expected_rows or original_hash(path)!=sha:
         raise ValueError('门店原件为空、条数与平台不符或读取期间变化，未发布')
     with repo.connect(write=True) as db:
         db.execute('''INSERT INTO dimension_summaries SELECT snapshot,dimension,replen_status,

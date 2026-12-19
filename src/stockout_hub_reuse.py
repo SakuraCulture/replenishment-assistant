@@ -20,12 +20,14 @@ def reuse(journal,rid,cancel,progress):
         if wh in repo.run(run)['external'].get('deleted_warehouses',[]):raise ValueError('补算结果已删除，旧操作不会恢复它')
         with store.connect() as db:original=db.execute('SELECT c.*,o.path FROM catalogs c JOIN originals o ON o.sha=c.sha WHERE c.sha=? AND c.warehouse=?',(sha,wh)).fetchone()
         if not original:raise ValueError('原仓资料已删除，不能恢复或借用其他日期资料')
-        target=Path(original['path']).resolve()
-        if not target.is_relative_to((store.folder/'originals').resolve()) or file_hash(target)!=sha:raise ValueError('原件位置或完整性核验失败')
+        from operating_data.analysis import replay,options
+        target,info=replay(store,row['store_run'],'jst',wh,sha,original['path'],original['observed'])
         with repo.connect() as db:existing=db.execute('SELECT snapshot FROM run_snapshots WHERE run=? AND warehouse=?',(run,wh)).fetchone()
         if not existing:
             if repo.run(run)['state']=='COMPLETE':raise ValueError('已补算结果被删除，旧操作不会恢复它')
-            load_master(repo,target,wh,run=run,expected=sha,expected_rows=original['rows'],observed=original['observed'],cancel=cancel,progress=progress)
+            load_master(repo,target,wh,run=run,expected=sha,expected_rows=info.get('expected_rows',original['rows']),
+                        observed=info.get('observed',original['observed']),cancel=cancel,progress=progress,
+                        **options(info,catalog=True,run=run))
         repo.publish(run,wh,once=True)
     repo.change(run,state='COMPLETE',message='由原仓资料离线补算；保持原观测日期')
     return {'run':run,'state':'COMPLETE'}

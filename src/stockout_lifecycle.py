@@ -63,7 +63,10 @@ def preview(repo,rid,action,mode='current'):
                 if not current or current['run']!=rid:
                     raise ValueError('该作业已不是此日期的当前日报，请选择当前已发布作业重算，避免覆盖后来采集的门店结果')
                 publications[item['day']]=current['publication']
-                item['path']=original(repo,item['source_sha'],item['path'])
+                from operating_data.analysis import replay
+                item['path'],info=replay(repo,rid,'ax',item['store'],item['source_sha'],item['path'],item['observed'],db=db)
+                if info:
+                    item['version_evidence']=info
                 catalogs=json.loads(item['catalog_set'])
                 route=basis.get('routes',{}).get(item['store'],{})
                 required={route.get('primary'),route.get('secondary')}-{None,''}
@@ -74,10 +77,13 @@ def preview(repo,rid,action,mode='current'):
                     if key in catalog_files:continue
                     row=db.execute('SELECT c.*,o.path FROM catalogs c JOIN originals o ON o.sha=c.sha WHERE c.sha=? AND c.warehouse=?',(sha,warehouse)).fetchone()
                     if not row:raise ValueError('历史仓资料依据不完整，请恢复分析备份')
-                    catalog_files[key]={**dict(row),'path':original(repo,sha,row['path'])}
+                    path,info=replay(repo,rid,'jst',warehouse,sha,row['path'],row['observed'],db=db)
+                    file=catalog_files[key]={**dict(row),'path':path}
+                    if info:
+                        file.update(version_evidence=info,observed=info['observed'])
             plan.update(mode=mode,basis=basis['version'],snapshots=snapshots,catalog_files=list(catalog_files.values()),
                         publications=publications,missing=len(run['stores'])-len(snapshots),
-                        scope='仅用本作业留存的门店和仓原件重算，保留原观测日期；全部完成后发布新修订，旧修订保留；不会连接平台或改补货资料')
+                        scope='仅用本作业留存的原件或已核验经营版本重算，保留原观测日期；全部完成后发布新修订，旧修订保留；不会连接平台或改补货资料')
     plan['token']=digest(plan)
     return plan
 
@@ -138,18 +144,27 @@ def recalculate(repo,plan=None,*,resume=None,cancel=None,progress=lambda _:None)
                            (rid,store['code'],store['name'],'FAILED','原作业未留存完整快照，未编造或补采数据'))
         run=repo.run(rid)
     rid=run['id']
-    repo.change(rid,state='RUNNING',message='正在用留存原件重算；旧日报仍可查询')
+    repo.change(rid,state='RUNNING',message='正在用留存的原始资料重算；旧日报仍可查询')
     try:
         for item in plan['catalog_files']:
             checkpoint(cancel)
-            load_catalog(repo,original(repo,item['sha'],item['path']),item['warehouse'],expected=item['sha'],
-                         expected_rows=item['rows'],observed=item['observed'],cancel=cancel,progress=progress)
+            from operating_data.analysis import options
+            info=item.get('version_evidence')
+            path=item['path'] if info else original(repo,item['sha'],item['path'])
+            load_catalog(repo,path,item['warehouse'],expected=item['sha'],
+                         expected_rows=info['expected_rows'] if info else item['rows'],
+                         observed=item['observed'],cancel=cancel,progress=progress,
+                         **options(info,catalog=True,run=rid))
         for item in plan['snapshots']:
             checkpoint(cancel)
             progress('重算 '+item['name']+'（'+item['store']+'）；观测日期 '+item['day'])
             repo.change(rid,catalogs=json.loads(item['catalog_set']))
-            load_store(repo,rid,item['store'],original(repo,item['source_sha'],item['path']),observed=item['observed'],
-                       expected=item['source_sha'],expected_rows=item['rows'],cancel=cancel,progress=progress)
+            from operating_data.analysis import options
+            info=item.get('version_evidence')
+            path=item['path'] if info else original(repo,item['source_sha'],item['path'])
+            load_store(repo,rid,item['store'],path,observed=item['observed'],
+                       expected=item['source_sha'],expected_rows=item['rows'],cancel=cancel,progress=progress,
+                       **options(info))
         checkpoint(cancel)
         progress('正在提交重算日报；提交完成后才可退出')
         return repo.publish(rid)

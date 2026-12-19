@@ -109,7 +109,7 @@ class ArchiveDialog(QDialog):
         self.export_btn.setToolTip('导出所查看仓单及版本的完整签发单')
         self.audit_btn = button('查看决策依据',self.audit)
         self.export_menu = menus('资料与导出',[*self.archive_export_buttons,None,self.audit_btn,
-                                               ('原始附件',self.show_attachments),('此单操作日志',self.events)])
+                                               ('当时经营资料',self.operating_history),('原始附件',self.show_attachments),('此单操作日志',self.events)])
         layout.addWidget(self.export_menu)
         layout.addWidget(self.export_btn)
         layout.addWidget(button('关闭',self.reject))
@@ -118,6 +118,11 @@ class ArchiveDialog(QDialog):
         self.rev.currentIndexChanged.connect(self.load)
         self.tabs.setCurrentIndex(self.TAB_NAMES.get(initial_tab,0))
         self.load()
+
+    def operating_history(self):
+        if self.selected:
+            from operating_data.history import show
+            show(self,self.host.work_repository.path,self.selected)
 
     def copy_number(self):
         from PySide6.QtWidgets import QApplication

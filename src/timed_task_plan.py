@@ -198,6 +198,15 @@ class Plans:
                 for plan in self.specs(db):
                     self._register(db, plan, now)
 
+    def pending_restock(self):
+        """Return only already registered slots. Viewing the queue must never register a task."""
+        if not self.initialized():
+            return []
+        with self.queue.connect() as db:
+            return [(rid, at) for rid, at, raw in db.execute(
+                'SELECT id,at,payload FROM workbench_outbox WHERE handed=0 ORDER BY at,rowid')
+                if json.loads(raw)['task']['kind'] == 'restock']
+
     def handoff(self, restock, reports):
         if not self.initialized():
             return

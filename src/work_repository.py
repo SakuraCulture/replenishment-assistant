@@ -132,6 +132,10 @@ class Repository:
     def _save_prepared(self,day,prepared,expected_revision=None,progress=lambda _:None):
         # Internal session-only immutable encoded snapshot; never reused across calls.
         info,raw,digest=prepared;stamp=now()
+        info=dict(info)
+        from operating_data.publication import draft
+        adoption=draft(self.path,day,info.pop('_operating',None),digest,expected_revision,progress)
+        adoption.remember(info)
         chunks.backup_before_write(self.path,progress)
         with shared.payload(raw.size),stage('提交每日作业（提交期间不可取消）',progress),closing(self.writer()) as db,db:
             db.execute('BEGIN IMMEDIATE');old=db.execute('SELECT revision,digest,saved FROM jobs WHERE day=?',(day,)).fetchone()
@@ -145,6 +149,8 @@ class Repository:
             blob=chunks.put(db,raw)
             revision=uuid.uuid4().hex
             db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?) ON CONFLICT(day) DO UPDATE SET revision=excluded.revision,digest=excluded.digest,saved=excluded.saved,summary=excluded.summary,payload=excluded.payload',(day,revision,digest,stamp,dumps(info),blob))
+            adoption.attach(db)
+        adoption.acknowledge()
         return {'revision':revision,'saved':stamp,'digest':digest}
 
 
@@ -154,5 +160,9 @@ def prepare_job(day,payload,progress=lambda _:None,*,known=(),store=None):
         info=summary(payload)
         import deletion_barrier
         info['_deletion_guard']=deletion_barrier.basis(payload)
+        from operating_data.publication import evidence
+        proof=evidence(payload.get('loaded'))
+        if proof:
+            info['_operating']=proof
         prepared=chunks.prepare(payload,known,progress,store=store)
         return info,prepared,prepared.digest

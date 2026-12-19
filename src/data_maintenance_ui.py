@@ -20,6 +20,8 @@ def hub(host):
     v.addWidget(button('查看或删除每日草稿',lambda:go(host.history)))
     v.addWidget(button('查询并彻底删除订单',lambda:go(lambda:host.show_section(2))))
     v.addWidget(button('查看 / 重试组件本地清理（不连接平台）',lambda:go(lambda:retirements(host))))
+    from operating_data.ui import open_desk
+    v.addWidget(button('统一经营数据中心',lambda:go(lambda:open_desk(host))))
     v.addWidget(button('备份与存储维护',lambda:go(host.storage_copy)))
     v.addWidget(button('关闭',d.reject));d.exec()
 

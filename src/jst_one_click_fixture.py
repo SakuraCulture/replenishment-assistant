@@ -72,6 +72,9 @@ class Component:
         batch = self.batches[batch_id]
         item, = batch['items']
         if action == 'sync.provide_observation':
+            if getattr(self,'operating_test',None):
+                from operating_acceptance import stock_fixture
+                return stock_fixture(self,batch,item,args['observation'])
             wh = item['warehouse']
             dest = self.folder/'downloads'/batch_id/item['id']
             dest.mkdir(parents=True)

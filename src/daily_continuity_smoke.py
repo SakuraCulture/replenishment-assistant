@@ -52,6 +52,9 @@ class Walk:
         self.images = root/(phase+'-screens')
         self.images.mkdir()
         self.jst = Jst(root,self.scenario,self.sample['stores'],phase)
+        if self.spec.get('odc',{}).get('stock'):
+            self.jst.folder=root/'settings/jst_catalog_sync'
+            self.jst.operating_test=self.spec['odc']
         self.ax = Aoxiang(root,self.spec,self.orders,phase)
         if 'catalog_items' in self.sample:
             self.jst.catalog_items = self.sample['catalog_items']
@@ -172,6 +175,12 @@ class Walk:
         if not dialog or dialog is self.last_modal:
             return
         try:
+            if dialog.objectName()=='operatingSelection' and self.spec.get('odc'):
+                self.last_modal=dialog
+                self.press(visible(dialog,'选中筛选结果'))
+                self.shot(dialog,'采用清单')
+                self.press(visible(dialog,'采用所选资料'),decision=True)
+                return
             if (self.scenario=='alloc-pause' and self.phase=='recover'
                     and dialog.windowTitle()=='确认生成聚水潭订单'):
                 from PySide6.QtWidgets import QTableView
@@ -192,9 +201,18 @@ class Walk:
                 from receipt_progress_smoke import watch
                 watch(self,dialog)
                 return
+            if self.scenario=='work-overlap' and self.phase.startswith('heavy-'):
+                from history_ui import ArchiveDialog
+                if isinstance(dialog,ArchiveDialog):
+                    from overlap_smoke import send
+                    self.last_modal=dialog
+                    return send(self,dialog)
             if isinstance(dialog,QMessageBox):
                 self.last_modal = dialog
                 self.shot(dialog,'待处理')
+                if self.scenario=='draft-race' and self.phase in ('left','right'):
+                    from confirmation_race_smoke import conflict
+                    return conflict(self,dialog)
                 if self.scenario in ('ux-long','ux-short') and dialog.windowTitle()=='有作业尚未结束':
                     self.mark('退出前提示仍在工作，默认保持运行',
                               dialog.defaultButton().text()=='保持运行' and '已发送的只查原编号' in dialog.informativeText(),
@@ -208,6 +226,9 @@ class Walk:
             if isinstance(dialog,SigningReview) and not dialog.refreshing:
                 self.last_modal = dialog
                 require(self.stage=='准备与签发', self.stage)
+                if self.scenario=='draft-race':
+                    from confirmation_race_smoke import confirm
+                    return confirm(self,dialog)
                 self.shot(dialog,'签发核对')
                 require(Path(dialog.destination.text()).resolve()==self.export,dialog.destination.text())
                 require(sum(map(len,dialog.warehouses().values())) == self.n, dialog.warehouses())
@@ -272,9 +293,20 @@ class Walk:
         self.wait(lambda:not mm.reader,'定时准备')
         import warehouse_catalog as wc
         catalogs = wc.Repository(self.path.parent).catalogs()
-        manifest = {'files':[{'file':str(p),'warehouse_code':p.stem,'sha256':file_hash(p)} for p in files]}
         calls = self.result['schedule_reads'] = {'calls':[]}
-        mm.platform = lambda cancel:SyntheticPlatforms(mm.repo,catalogs,manifest,cancel,calls)
+        if self.spec.get('odc',{}).get('first_intake'):
+            from operating_acceptance import fresh_schedule
+            mm.platform=fresh_schedule(self,mm,catalogs,files,calls)
+        else:
+            if self.spec.get('odc'):
+                from operating_acceptance import scheduled_inputs
+                catalogs,manifest=scheduled_inputs(self,catalogs)
+            elif self.spec.get('observer_failure'):
+                from side_capture_smoke import observe
+                manifest=observe(self)
+            else:
+                manifest = {'files':[{'file':str(p),'warehouse_code':p.stem,'sha256':file_hash(p)} for p in files]}
+            mm.platform = lambda cancel:SyntheticPlatforms(mm.repo,catalogs,manifest,cancel,calls)
         if previous:
             from datetime import timedelta
             clock = mm.repo.clock
@@ -291,16 +323,38 @@ class Walk:
             return r if r['state'] not in ('REGISTERED','QUEUED','RUNNING') else None
         run = self.wait(finished,'定时计算完成',500)
         self.mark('定时任务计算完成',run['state']=='COMPLETE',state=run['state'],message=run.get('message'))
+        if self.spec.get('odc'):
+            from operating_acceptance import scheduled_result
+            scheduled_result(self,run)
         if previous:
             return run
         mm.timer.start()
         mm.poll()
+        route = self.result['review_trace'] = []
+        def sample(message=''):
+            h = self.win
+            route.append(dict(at=stamp(), message=message, busy=mm.busy(),
+                              review_blocked=mm.review_blocked(),
+                              allocation_worker=bool(h.jst_generator.worker),
+                              allocating=h.jst_generator.active_work, committing=h.jst_generator.committing,
+                              foreground=bool(h.worker),maintenance=h.aoxiang_workflows.maintenance_depth,
+                              publisher=bool(mm.publisher), reader=bool(mm.reader),
+                              lease=bool(h.catalog_sessions.session.lease),
+                              scheduled=bool(mm.worker), timed=bool(h.timed_workbench.worker),
+                              pending=bool(getattr(h,'_large_io_dialog',None)),
+                              tasks=[(item.title,item.state) for item in self.center.items[:3]]))
+        self.win.statusBar().messageChanged.connect(sample)
+        sample('等待审阅入口')
         self.wait(lambda:visible(self.board,'审核本批'),'首页审核本批',25)
+        sample('审阅入口可见')
         self.shot(self.win,'定时首页')
         self.result['route_started'] = stamp()
         self.press(visible(self.board,'审核本批'))
+        sample('接手已点击')
         self.wait(lambda:getattr(self.win,'scheduled_source_run',None)==task['id'] and self.win.daily_desk.review.sign.isVisible()
                   and self.win.daily_desk.review.sign.isEnabled(), '接手原批次',90)
+        self.win.statusBar().messageChanged.disconnect(sample)
+        sample('签发可操作')
         self.shot(self.win, '定时接手')
         self.press(self.win.daily_desk.review.sign)
 
@@ -314,12 +368,23 @@ class Walk:
         else:
             self.result['route_started'] = stamp()
             self.press(self.wait(lambda:visible(w,'开始日常补货'),'开始补货'))
-            self.press(self.wait(lambda:visible(w,'添加补货文件'),'选择建议'))
+            if self.spec.get('odc'):
+                self.press(self.wait(lambda:visible(w,'选择经营版本'),'原采集版本'))
+            else:
+                self.press(self.wait(lambda:visible(w,'添加补货文件'),'选择建议'))
             self.wait(lambda:not w.worker and w.loaded and visible(w,'获取资料并计算'),'导入建议')
+            if self.spec.get('odc'):
+                from operating_acceptance import verify_adoption
+                verify_adoption(self)
             self.shot(w,'准备数据')
             self.press(visible(w,'获取资料并计算'))
             run = self.wait(lambda:not w.worker and visible(w,'审核本轮并签发'),'整批计算',500)
             self.shot(w,'计算完成')
+            if self.scenario=='draft-race':
+                self.press(w.save_job_btn)
+                self.wait(lambda:not w.job_dirty and w.saved_time,'多窗核对原稿保存')
+                self.shot(w,'已保存待签发草稿')
+                return
             self.press(run)
         self.wait(lambda:w.signing_footer.import_returns.isVisible(),'签发落盘')
         if self.spec['mode']!='scheduled' and self.scenario in ('clean','ux-short'):
@@ -335,6 +400,8 @@ class Walk:
             self.mark('经正式签发才移出定时审核待办',run.get('signed_epoch')==run['epoch'],epoch=run['epoch'],
                       source=getattr(w,'scheduled_source_run',None),review=w.scheduled.review_epoch,
                       signed=[(k,x is identity_for(w.results,k),list(y),z) for k,(x,y,z) in w.production.signed.items()])
+        if self.scenario=='work-overlap':
+            return
         self.stage='模拟门店填单'
         self.result['store_started'] = stamp()
         if self.scenario=='combined':
@@ -557,10 +624,10 @@ class Walk:
 
     def receipts(self, total):
         self.stage = '收货同步'
-        if self.scenario.startswith('receipt-') and self.scenario!='receipt-wait':
+        if self.scenario.startswith('receipt-') and self.scenario not in ('receipt-wait','receipt-rollback'):
             from receipt_progress_smoke import inspect
             inspect(self)
-        if self.scenario == 'receipt-wait':
+        if self.scenario in ('receipt-wait','receipt-rollback'):
             def held():
                 if not self.idle():
                     return
@@ -572,6 +639,18 @@ class Walk:
             self.mark('未到货不写入实收',not self.ax.state['acknowledged'] and not self.stage_count('receipt'),
                       waiting=[dict(id=x['id'],po=x['order_id'],next_at=x['next_at']) for x in rows])
             self.shot(self.win,'待平台实际收货')
+            if self.scenario=='receipt-rollback':
+                proof={x['id']:x['order_id'] for x in rows}
+                self.result['pending_po']=proof
+                if self.phase=='exercise':
+                    self.mark('保留已关联采购单，关闭时没有实收',len(proof)==self.n and len(set(proof.values()))==self.n)
+                    return
+                from daily_continuity_fixture import load
+                start=load(self.root/'exercise-result.json')
+                self.mark('沿原采购单核实，未重做实付或提交',
+                          proof==start['pending_po'] and start['exe_sha256']==self.result['exe_sha256']
+                          and self.stage_count('payment')==self.n and not self.jst.calls
+                          and not any(c[0] in ('purchase.start','purchase.submit') for c in self.ax.calls))
             self.ax.hold = False
             self.advanced = 3605
             self.log('隔离时钟前移 3605 秒，模拟平台出现终态凭据')
@@ -684,11 +763,20 @@ class Walk:
         if self.scenario in ('clean','receipt-wait','restart'):
             self.mark('后台无失败任务',not errors,failed=errors)
         if self.scenario in ('clean','receipt-wait'):
-            self.mark('保留七项人工决定',sum(c['business'] for c in self.ledger)==7)
-            self.mark('正常路径点击',len(self.ledger)<=(20 if self.spec['mode']=='manual' else 18),
+            extra=int(bool(self.spec.get('odc')) and self.spec['mode']=='manual')
+            self.mark('保留七项人工决定'+('及版本选择' if extra else ''),
+                      sum(c['business'] for c in self.ledger)==7+extra)
+            self.mark('正常路径点击',len(self.ledger)<=(20 if self.spec['mode']=='manual' else 18)+2*extra,
                       actual=len(self.ledger))
 
     def walk(self, stack):
+        if self.scenario=='work-overlap':
+            if self.phase=='exercise':return self.sign()
+            from overlap_smoke import exercise
+            return exercise(self,stack)
+        if self.scenario=='draft-race':
+            from confirmation_race_smoke import exercise
+            return exercise(self)
         if self.scenario in ('strategy-parallel','strategy-serial') and self.phase=='exercise':
             from strategy_daily_smoke import exercise
             return exercise(self,stack)
@@ -701,6 +789,11 @@ class Walk:
         if self.phase=='exercise':
             self.sign()
         stack.enter_context(patch('catalog_session_ui.manager',lambda *_: SimpleNamespace(session=self.jst)))
+        if self.scenario=='receipt-rollback' and self.phase=='recover':
+            self.press(self.win.navigation.buttons['tracking'])
+            self.receipts(self.n)
+            self.verify()
+            return
         if self.scenario=='order-restart' and self.phase=='recover':
             from daily_order_checks_smoke import resume
             return resume(self)
@@ -785,6 +878,8 @@ class Walk:
         if self.scenario=='no-id':
             self.late_reply()
         self.receipts(first)
+        if self.scenario=='receipt-rollback':
+            return
         if self.scenario in ('finance-split','finance-scope'):
             self.mark('仅确认范围产生付款采购和实收',
                       self.stage_count('payment')==self.stage_count('receipt')==len(set(self.ax.state['uploads']))==

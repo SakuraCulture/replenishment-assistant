@@ -58,40 +58,44 @@ def writer_case(win, out, report):
     win.job_dirty=True
     now=stamp()
     due=now.replace(second=0,microsecond=0)-timedelta(minutes=1)
-    seed=Repository(manager.repo.path,lambda:due-timedelta(minutes=1))
-    seed.ensure()
+    manager.repo.ensure()
+    plans=manager.dispatch.plans
+    plans.clock=lambda:due-timedelta(minutes=1)
+    task=dict(id='restock',kind='restock',enabled=True,retry=False,name=plan['name'],
+              presets={str(due.weekday()):plan},
+              template={'workers':1,'reuse_verified_bindings':True})
+    plans.save(dict(name='写锁续作验收',kind='once',date=due.date().isoformat(),
+                    time=due.strftime('%H:%M'),enabled=True,tasks=[task],start='restock'))
     competitor=SchedulerLock(manager.folder)
     assert manager.owner and not competitor.acquire()
     with closing(sqlite3.connect(manager.repo.path,timeout=1)) as lock:
         lock.execute('BEGIN IMMEDIATE')
         blocked_since=time.monotonic()
-        seed.save_schedule({'plan_id':plan['id'],'stores':plan['stores'],'name':'写锁续作验收','kind':'once',
-                            'date':due.date().isoformat(),'time':due.strftime('%H:%M'),'enabled':True,
-                            'reuse_verified_bindings':True,'workers':1})
-        wait(lambda:bool(manager.repo.triggers.pending()))
-        row,=manager.repo.triggers.pending()
-        assert row[1]==due.isoformat() and not manager.repo.list()['items']
+        plans.clock=stamp
+        wait(lambda:bool(plans.pending_restock()))
+        (rid, planned),=plans.pending_restock()
+        assert planned==due.isoformat() and not manager.repo.list()['items']
         ui=win.timed_workbench.open();ui.tabs.setCurrentIndex(2);ui.refresh_collections()
-        assert any(r[4]==row[2] and r[0]=='补货登记' for r in ui.collect_rows)
+        assert any(r[4]==rid and r[0]=='补货登记' for r in ui.collect_rows)
         ui.grab().save(str(out/'01-持锁原时点排队.png'));ui.close()
-        atomic_json(out/'queue-during-lock.json',{'run_id':row[2],'planned_at':row[1],'registered':row[4]})
+        atomic_json(out/'queue-during-lock.json',{'run_id':rid,'planned_at':planned,'observed':stamp().isoformat()})
         wait(lambda:time.monotonic()-blocked_since>=125,seconds=135)
         held=round(time.monotonic()-blocked_since,3)
-        assert manager.repo.triggers.pending()==[row] and not manager.repo.list()['items']
+        assert plans.pending_restock()==[(rid,planned)] and not manager.repo.list()['items']
         lock.rollback()
     def ready():
         rows=manager.repo.list()['items']
         return bool(rows) and rows[0]['state']=='COMPLETE' and not manager.worker
     wait(ready)
     result,=manager.repo.list()['items']
-    assert result['id']==row[2] and len(result['stores'])==28 and not manager.repo.triggers.pending()
+    assert result['id']==rid and len(result['stores'])==28 and not plans.pending_restock()
     records=[]
     for store in codes:
         value=manager.repo.value(result['id'],'result:'+store)
         assert value['rows'] and result['day']==stamp().date().isoformat()
         records.append({'store':store,'sha256':signature(value),
                         'sku_count':len(value['rows']),'amount':value['summary']['amount']})
-    manager.open();dialog=manager.dialog;dialog.tabs.setCurrentIndex(1)
+    manager.open_history();dialog=manager.dialog;dialog.tabs.setCurrentIndex(1)
     wait(lambda:not dialog.worker)
     dialog.grab().save(str(out/'02-原号自动完成.png'));dialog.close()
     from warehouse_catalog import Repository as Catalogs, revision
@@ -101,11 +105,11 @@ def writer_case(win, out, report):
     sd['revision']=revision(sd['items']);masters.save(sd)
     changed=masters.current_digest('山东仓')
     win.job_dirty=False;manager.poll()
-    wait(lambda:manager.repo.get(row[2]).get('publication',{}).get('state')=='NEEDS_REVIEW')
-    final=manager.repo.get(row[2])
+    wait(lambda:manager.repo.get(rid).get('publication',{}).get('state')=='NEEDS_REVIEW')
+    final=manager.repo.get(rid)
     assert final['state']=='COMPLETE' and masters.current_digest('山东仓')==changed
-    assert all(signature(manager.repo.value(row[2],'result:'+item['store']))==item['sha256'] for item in records)
-    report.update(lock_held_seconds=held,original_run_id=row[2],planned_at=row[1],started_at=result['started_at'],
+    assert all(signature(manager.repo.value(rid,'result:'+item['store']))==item['sha256'] for item in records)
+    report.update(lock_held_seconds=held,original_run_id=rid,planned_at=planned,started_at=result['started_at'],
                   day=result['day'],completed=records,simultaneous_owner_count=1,production_platform_requests=0,
                   publication=final['publication'],changed_shandong_digest=changed,results_unchanged=True)
 
@@ -233,7 +237,11 @@ def warehouse_wait_case(win,out,report):
             item['adoption']=values['receipt'];acks.append(item['id'])
             return {}
         raise AssertionError(action)
-    with patch.object(Bridge,'request',replay):
+    def saved_accounts(*,include_batches):
+        assert not include_batches
+        return {'accounts':[dict(batch['items'][0]['account'],enabled=True,mappingVerified=True,
+                                 expectedCompany='隔离公司'+wh) for wh,batch in files.items()]}
+    with patch.object(Bridge,'request',replay),patch.object(win.scheduled.catalog_owner,'read_status',saved_accounts):
         queue.save(SOURCES[-1][0],{'enabled':True,'at':when.strftime('%H:%M'),'next_at':when.isoformat(),
                                    'mode':'warehouse','warehouses':['山东仓','河北仓']})
         win.stockout_hub.arm()

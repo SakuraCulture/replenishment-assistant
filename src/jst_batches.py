@@ -144,7 +144,15 @@ def preview_new(path, heads, catalogs=None, manual_order=False, progress=lambda 
     if replace_allocations:spec['replace_allocations']=True
     if versions:spec['current_versions']=versions
     if stock_receipts is not None:spec['keep_other_batches']=True
-    plan = orders.prepare_checked(path, heads, manual_order, progress=progress, cancel=cancel, batch=spec,current_catalogs=current_catalogs)
+    kwargs={}
+    if stock_receipts:
+        from operating_data.warehouses import preview
+        parallel=preview(path,stocks,stock_receipts,progress,cancel)
+        if parallel:
+            kwargs['parallel']=parallel
+    elif any(b['catalog'].get('operating') for b in stocks.values()):
+        raise ValueError('本批没有取得对应仓的本次库存刷新回执，请先刷新库存')
+    plan = orders.prepare_checked(path, heads, manual_order, progress=progress, cancel=cancel, batch=spec,current_catalogs=current_catalogs,**kwargs)
     spec['members'] = [dict(position=p['position'], head=p['head']) for p in plan['payload']['plans']]
     if not spec['members']:
         reasons = '\n'.join(f"{item['head']['number']}：{item['reason']}" for item in plan['payload']['skipped'])
@@ -157,6 +165,8 @@ def preview_new(path, heads, catalogs=None, manual_order=False, progress=lambda 
 @formal
 def preview_existing(path, batch_id, heads=None, correction=False, progress=lambda _: None, cancel=None):
     with closing(sqlite3.connect(path)) as db: spec = context(db, batch_id)
+    from operating_data.inventory import verify_batch
+    verify_batch(path,spec)
     allowed = {(m['head']['oid'], m['head']['warehouse']): m for m in spec['members']}
     chosen = {(h['oid'], h['warehouse']) for h in heads} if heads is not None else None
     if chosen is not None and not chosen <= allowed.keys(): raise ValueError('不能把其他批次订单加入本批')
@@ -202,10 +212,21 @@ def register(path, plan, progress=lambda _:None, cancel=None, *, accept_issues=F
     """Persist exact preview and membership atomically before any allocation."""
     v = plan['payload']; spec = v.get('new_batch')
     if orders.digest(v) != plan['digest']: raise ValueError('分配预览已变化，请重新预览')
-    if not spec: return plan
+    if not spec:
+        if v.get('batch_id'):
+            with closing(sqlite3.connect(path)) as db:
+                existing=context(db,v['batch_id'],load_stock=False)
+            if existing.get('operating'):
+                with closing(sqlite3.connect(path)) as db:
+                    existing=context(db,v['batch_id'])
+                from operating_data.inventory import verify_batch
+                verify_batch(path,existing)
+        return plan
     fixed = {k:spec[k] for k in ('batch_id','created','label')}; fixed['preview_digest'] = plan['digest']
     replace_allocations = spec.get('replace_allocations',False)
     if replace_allocations:fixed['replace_allocations']=True
+    from operating_data.inventory import batch as reserve_stock
+    mark=reserve_stock(path,fixed,spec['stocks'],progress,cancel)
     with closing(sqlite3.connect(path)) as db:
         previous = db.execute('SELECT payload,digest FROM jst_batches WHERE batch_id=?',(spec['batch_id'],)).fetchone() if exists(db) else None
         if previous:
@@ -215,6 +236,12 @@ def register(path, plan, progress=lambda _:None, cancel=None, *, accept_issues=F
     for wh,b in spec['stocks'].items():
         c = b['catalog']; source = Path(c.get('source_path',''))
         if source.is_file():
+            if c.get('operating'):
+                from operating_data.readers import _scope
+                from operating_data.retention import skip_duplicate
+                center,ref,_,_,event=_scope(c['operating'],Path(path).parent,'jst',c['source_sha256'])
+                if skip_duplicate(center,event,ref,source):
+                    continue
             raw = source.read_bytes(); checkpoint(cancel)
             if hashlib.sha256(raw).hexdigest() != c['source_sha256']: raise ValueError(wh+'资料在准备后变化，请重新预览')
             files.append((c['source_sha256'], source.name, raw))
@@ -258,12 +285,14 @@ def register(path, plan, progress=lambda _:None, cancel=None, *, accept_issues=F
             db.executemany('INSERT INTO jst_files VALUES(?,?,?) ON CONFLICT(sha) DO NOTHING', files)
             for m in spec['members']:
                 h = m['head']; db.execute('INSERT INTO jst_batch_members VALUES(?,?,?,?,?,?,?)', (spec['batch_id'],m['position'],h['oid'],h['warehouse'],wr.dumps(h),'pending','等待本批分配'))
+            mark.attach(db)
             confirmation.remember(db,v,accept_issues,header=fixed)
             from allocation_drafts import forget
             forget(db,spec['batch_id'])
             orders.event(db,{},'建立独立分配批次',{'batch_id':spec['batch_id'],'label':spec['label']})
         checkpoint(cancel); progress(CommitProgress(True)); db.commit()
     progress(CommitProgress(False))
+    mark.acknowledge()
     out = copy.deepcopy(plan); out['payload'].pop('new_batch'); out['digest'] = orders.digest(out['payload']); return out
 
 
@@ -487,6 +516,14 @@ def _batch_owner(path, bid, confirmation=None):
             _owners[key][2] -= 1
             if not _owners[key][2]:
                 _owners.pop(key)[1].close()
+
+
+def execute_guided(path, payload, shown_digest, accept_issues, progress=lambda _:None, cancel=None):
+    """Check the immutable digest from the click before granting the existing local preview."""
+    checkpoint(cancel)
+    plan=confirmation.with_preview(dict(payload=payload,digest=shown_digest))
+    checkpoint(cancel)
+    return execute(path,plan,accept_issues,progress,cancel)
 
 
 def execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=None, *, background=False):

@@ -272,7 +272,8 @@ class Updates:
             with closing(h.work_repository.connect()) as db:
                 deletion_barrier.validate(db, guard)
             request['pinned'] = {**result['pinned'], **request['pinned']}
-            receipt.write('正在合并原作业', pinned=request['pinned'], identified=result['codes'])
+            request['proof']=result.get('proof',request['proof'])
+            receipt.write('正在合并原作业', pinned=request['pinned'],identified=result['codes'],proof=request['proof'])
             self._apply(result, paths, request, receipt, current)
             self.busy = False
             if result['codes'] or result['reused']:

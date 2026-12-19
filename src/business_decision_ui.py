@@ -320,15 +320,20 @@ def project(console):
 
     ready, signing = [], []
     when = host.job_day
+    review_blocked = None
     for run in getattr(getattr(host, 'scheduled', None), 'recent', ()):
         if (run['state'] != 'COMPLETE' or run['day'] != today() or not run.get('stores')
                 or run.get('signed_epoch') == run.get('epoch') or not all(s['state']=='READY' for s in run['stores'])):
             continue
         count = len(run['stores'])
         name = run.get('name') or (run.get('schedule') or {}).get('name') or '定时补货'
-        rows.append(Decision(('scheduled-review', run['id'], run['epoch']), '本批补货计算已完成，等待审核签发',
-                             f"{name} · {run['day']} · {count} 家门店", '审核本批',
-                             partial(host.scheduled.load_ready, run['id'], run['epoch']), notice=True,
+        if review_blocked is None:
+            review_blocked = host.scheduled.review_blocked()
+        rows.append(Decision(('scheduled-wait' if review_blocked else 'scheduled-review', run['id'], run['epoch']),
+                             '本批已算完，当前作业结束后可审核' if review_blocked else '本批补货计算已完成，等待审核签发',
+                             f"{name} · {run['day']} · {count} 家门店", '' if review_blocked else '审核本批',
+                             None if review_blocked else partial(host.scheduled.load_ready, run['id'], run['epoch']),
+                             notice=not review_blocked,
                              filter_members=tuple((run['day'],s['code'],s.get('name'),None,None) for s in run['stores']),
                              search_values=tuple(s['code'] for s in run['stores'])))
     if not host.input_dirty and not host.readonly:

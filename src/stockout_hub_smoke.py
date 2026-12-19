@@ -24,6 +24,17 @@ def start_smoke(app,win,args):
             if task and task.diagnostic:diagnostics.append(task.diagnostic)
             require(bool(results),'实际子进程完成 '+op+'：'+entry.message)
             return results[0]
+        def complete():
+            timer.stop()
+            result=dict(passed=True,checks=checks,workers=diagnostics,
+                        frozen_exe=bool(getattr(sys,'frozen',False)),live_platform=False)
+            from version_info import diagnostic
+            result.update(diagnostic())
+            name='missing-report.json' if '--missing-version' in args else 'report.json'
+            (out/name).write_text(json.dumps(result,ensure_ascii=False,indent=2),'utf-8')
+            app.setQuitOnLastWindowClosed(True)
+            win.close()
+            QTimer.singleShot(20000,app,lambda:app.exit(3))
         try:
             from unittest.mock import patch
             from stockout_task import Bridge
@@ -37,17 +48,26 @@ def start_smoke(app,win,args):
                 require(root.nav.text()=='缺货率治理' and not win.stockout.nav.isVisible() and not win.warehouse_stockout.nav.isVisible(),'只有一个缺货率治理导航入口')
                 require(root.page is None and win.stockout.page is None and win.warehouse_stockout.page is None,'未进入时两个分析页面均未创建')
                 win.warehouse_stockout.enter();wait();require(win.stockout.page is None,'直接进入大仓不创建门店页面')
-                for wh in ('山东仓','河北仓'):request(win.warehouse_stockout,'ingest',{'path':str(out/'inputs'/(wh+'.xlsx')),'warehouse':wh})
+                if '--missing-version' in args:
+                    from operating_stockout_smoke import unavailable
+                    unavailable(win,out,request,wait,require)
+                    return complete()
+                fixture=json.loads((out/'fixture.json').read_text('utf-8'))
+                for wh in ('山东仓','河北仓'):
+                    item=fixture['catalogs'][wh]
+                    request(win.warehouse_stockout,'ingest',dict(item,path=item['file'],warehouse=wh))
                 page=win.warehouse_stockout.page;day=QDate.fromString(today(),'yyyy-MM-dd');page.start.setDate(day);page.end.setDate(day);page.query();wait()
                 require('50.00%' in page.total.text(),'大仓固定排除考核品后缺货率50%');win.grab().save(str(out/'warehouse-hub.png'))
                 root.page.tabs.setCurrentIndex(0);wait();require(win.warehouse_stockout.page is None,'切换到门店释放大仓页面')
-                fixture=json.loads((out/'fixture.json').read_text('utf-8'))
+                for previous in fixture.pop('previous',[]):
+                    prior=request(win.stockout,'ingest',previous)
+                    require(prior['state'] in ('COMPLETE','PARTIAL'),'同日较早观测已发布')
                 store=request(win.stockout,'ingest',fixture)
                 page=win.stockout.page;page.start.setDate(day);page.end.setDate(day);page.refresh();wait()
                 require('50.00%' in page.total.text(),'门店默认范围固定排除考核品后缺货率50%');require(page.view.count()==2,'考核品不再是可取消的排除开关')
                 require(len(root.page.entry.children)==2 and root.page.mode.count()==3,'保留两个子页及三种运行范围');win.grab().save(str(out/'store-hub.png'))
                 journal=Journal(settings);row=create(journal,preview(settings,'store',[]));journal.change(row['id'],state='COMPLETE',store_run=store['id'],catalogs=store['catalogs'])
-                request(root,'hub_reuse',{'run':row['id']});require(True,'使用原仓资料离线补算大仓')
+                reused=request(root,'hub_reuse',{'run':row['id']});require(True,'使用原仓资料离线补算大仓')
                 from PySide6.QtWidgets import QFileDialog,QDialog,QApplication
                 target=out/'exports'/'combined.xlsx'
                 def accept():
@@ -64,6 +84,9 @@ def start_smoke(app,win,args):
                     require(book['门店_门店总览']['E2'].value==.5,'门店导出与前端50%一致')
                 finally:book.close()
                 require(all(not d['qt_loaded'] for d in diagnostics),'分析子进程不加载Qt');require(len(beats)>5,'分析期间主界面心跳继续')
+                if '--observations' in args:
+                    from operating_stockout_smoke import observations
+                    observations(win,out,store,reused['run'],request,wait,require)
                 if '--recovery' in args:
                     from stockout_recovery_smoke import exercise
                     exercise(win,out,store,require)
@@ -73,6 +96,12 @@ def start_smoke(app,win,args):
                     from stockout_schedule_queue import Queue,SOURCES
                     from stockout_hub_schedule import due
                     from stockout_trigger import next_time
+                    owner=win.scheduled
+                    owner.timer.stop()
+                    deadline=time.monotonic()+10
+                    while owner.reader and time.monotonic()<deadline:
+                        QTest.qWait(10)
+                    require(owner.owner and not owner.reader and not owner.worker,'隔离工作台为定时任务唯一调度者')
                     queue=Queue(settings);clock=datetime.now(TZ);when=clock.replace(second=0,microsecond=0)
                     for source,mode in SOURCES:
                         queue.save(source,{'enabled':True,'at':when.strftime('%H:%M'),'next_at':when.isoformat(),
@@ -90,17 +119,28 @@ def start_smoke(app,win,args):
                         require(interrupted['id']==rid,'业务运行使用登记时分配的原号')
                         # Lost acknowledgement after the domain write. Reopening the
                         # store and letting the normal hub drain reconcile the same ID.
-                        root.scheduled_recovered=False
-                    root.tick();wait()
+                        owner.recovered=False
+                    owner.poll()
+                    owner.timer.start()
+                    trace=[]
+                    deadline=time.monotonic()+24
+                    while time.monotonic()<deadline:
+                        QTest.qWait(20)
+                        step=[bool(owner.reader),owner.recovered,owner.status.text(),
+                              owner.timed_active(win.timed_workbench,root),owner.busy(),queue.entries()[0]['state']]
+                        if not trace or step!=trace[-1]:
+                            trace.append(step)
+                        if not owner.reader and idle() and step[-1] not in ('QUEUED','CLAIMED'):
+                            break
+                    wait()
+                    (out/'schedule-checks.json').write_text(json.dumps(trace,ensure_ascii=False,indent=2),'utf-8')
                     settled=queue.entries()[0]
                     require(settled['id']==rid and settled['state']=='COMPLETE' and settled['epoch']>pending['epoch'],
                             '领取中断后查询原业务运行，只补同一原号回执')
                     require(sum(r['trigger']==pending['request']['trigger'] for r in journal.recent())==1,'原父批只有一条，补回执实际平台提交0次')
                     (out/'durable-queue.json').write_text(json.dumps({'before':queued,'after':settled,'platform_submissions':0},ensure_ascii=False,indent=2),'utf-8')
                 win.show_section(0);wait();require(root.page is None and all(c.page is None for c in root.children.values()),'离开缺货率释放两个页面')
-            timer.stop();result={'passed':True,'checks':checks,'workers':diagnostics,'frozen_exe':bool(getattr(sys,'frozen',False)),'live_platform':False}
-            from version_info import diagnostic
-            result.update(diagnostic());(out/'report.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),'utf-8');app.exit(0)
+            complete()
         except Exception as exc:
-            timer.stop();(out/'report.json').write_text(json.dumps({'passed':False,'checks':checks,'error':str(exc),'traceback':traceback.format_exc()},ensure_ascii=False,indent=2),'utf-8');app.exit(1)
+            timer.stop();(out/('missing-report.json' if '--missing-version' in args else 'report.json')).write_text(json.dumps({'passed':False,'checks':checks,'error':str(exc),'traceback':traceback.format_exc()},ensure_ascii=False,indent=2),'utf-8');app.exit(1)
     QTimer.singleShot(100,run)

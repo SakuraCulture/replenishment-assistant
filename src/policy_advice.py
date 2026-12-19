@@ -30,7 +30,7 @@ def stock_value(value, *, nonnegative=False):
     return format(result, 'f')
 
 
-def read_stock(filename, store, skus, *, cancel=None):
+def read_stock(filename, store, skus, *, cancel=None, operating=None, expected=None, root=None):
     config = load_default_config()
     fields = config['sales_fields']
     codes = [fields[name] for name in ('store_code', 'sku', 'stock', 'inbound')]
@@ -42,7 +42,15 @@ def read_stock(filename, store, skus, *, cancel=None):
         sku, problem = identifier(row.get(codes[1]))
         return not problem and sku in skus
 
-    records, info = read_table(filename, config['interface']['sales_sheet'], codes, include=wanted)
+    if operating:
+        from operating_data.readers import sales
+        if operating['use']!='strategy' or operating['ref']['access']['scope']!=store:
+            raise ValueError('策略建议与本次资料范围不一致')
+        _, (sheet, _, records, info)=sales(operating,root,codes,wanted,cancel,expected,filename)
+        if sheet!=config['interface']['sales_sheet']:
+            raise ValueError('策略建议的工作表与原设置不一致')
+    else:
+        records, info = read_table(filename, config['interface']['sales_sheet'], codes, include=wanted)
     if set(codes).intersection(info['duplicate_unused_headers']):
         raise ValueError('补货建议库存表头重复，请核对原文件')
     found = {}
@@ -181,7 +189,7 @@ def collect(path, manager, body, wave, lines, *, progress=lambda _: None, cancel
             checkpoint(cancel)
             try:
                 job = _job(client, jobs, command, progress, cancel, retry=set(stores).intersection(retry))
-                accepted = manifest(job, state_root, allow_empty=True)
+                accepted = manifest(job, state_root, allow_empty=True, use='strategy',progress=progress,cancel=cancel)
                 files = {item['warehouse_code']:item for item in accepted['files']}
                 omitted = {item['warehouse_code']:item for item in accepted['omitted']}
                 requested_at = job['context']['created']
@@ -203,10 +211,17 @@ def collect(path, manager, body, wave, lines, *, progress=lambda _: None, cancel
                     merchant = file['account_binding']['merchant_code']
                     if scope[code] != {merchant} or file.get('acquisition_date', day) != day:
                         raise ValueError('补货建议商家或业务日期与本轮不符')
-                    stock = read_stock(file['file'], code, wanted[code], cancel=cancel)
+                    choice=file.get('operating')
+                    if choice and choice['mode']=='active':
+                        stock=read_stock(file['file'],code,wanted[code],cancel=cancel,operating=choice,
+                                         expected=file['sha256'],root=Path(state_root).parent.parent)
+                    else:
+                        stock = read_stock(file['file'], code, wanted[code], cancel=cancel)
                     results[code] = {'stock':stock, 'sha256':file['sha256'], 'file':file['file'], 'merchant':merchant,
                                      'at': file.get('exported_at') or file.get('collected_at') or requested_at,
                                      'command':command, 'task':file.get('task_id') or file.get('run_id')}
+                    if choice and choice['mode']=='active':
+                        results[code]['operating']=choice
                 except (ValueError, OSError) as exc:
                     results[code] = {'error':str(exc),'command':command}
     except (ValueError, OSError, ComponentError) as exc:

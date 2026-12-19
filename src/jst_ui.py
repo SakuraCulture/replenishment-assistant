@@ -689,14 +689,19 @@ class GenerationDialog(QDialog):
                                '确认生成',widths=(86,238,138)):return
         self.status.setText(f"正在核对本次 {len(v['plans'])} 张仓单，尚未保存分配。")
         self.folder=export_locations.initial_directory(self);self.saved=[];self.completed.clear();self.completed.show();self.receipt=None;self.stop_requested=False
-        approved=self.plan
-        if self.guided and self.fresh and not self.batch_id and not self.plan['payload']['correction']:
-            approved=batches.confirmation.with_preview(self.plan)
-        w=Worker(batches.execute,(self.path,approved,self.accept_issues.isChecked()),self);self.worker=w
+        accept=self.accept_issues.isChecked()
+        if self.guided and self.fresh and not self.batch_id and not v['correction']:
+            # A large order's two checksum passes must not run on the GUI thread.
+            # Capture exactly the preview the operator saw, before dispatch.
+            w=Worker(batches.execute_guided,(self.path,v,self.plan['digest'],accept),self)
+        else:
+            w=Worker(batches.execute,(self.path,self.plan,accept),self)
+        self.worker=w
         w.status.connect(self.status.setText);w.row_progress.connect(self.progress);w.commit_state.connect(self.boundary);w.business_event.connect(self.saved_order);w.success.connect(self.generation_done);w.cancelled.connect(lambda:self.status.setText('已停止，已保存订单保留'));w.finished.connect(self.worker_finished)
         for b in (self.generate_btn,self.preview_btn,self.update_btn,self.default_btn,self.order_mode,self.restore_order_btn,self.correction,self.order_list,self.auto_export,self.sync_btn,self.evidence_btn):b.setEnabled(False)
         self.apply_mode()
         self.completed_selection();self.stop_btn.setEnabled(True)
+        self.status.repaint()
         if getattr(self,'parallel_workflow',False):
             w.failed.connect(self.status.setText)
             item=self.host.production_tasks.track(w,'保存库存分配',scope=f"{len(v['plans'])} 张仓单",route=self.visit.saved_result,

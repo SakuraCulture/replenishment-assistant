@@ -84,10 +84,22 @@ def verify_originals(request, paths, progress, cancel):
         if (not job or job['state'] in ('CANCELLED','ENDED')
                 or scope.intersection(job['context'].get('local_ended_codes', ()))):
             raise ValueError('原任务已结束或本日无对应记录，请核对原任务')
-        value = manifest(job, root / 'component-state', allow_active=True, only=scope)
+        value = manifest(job, root / 'component-state', allow_active=True, only=scope,
+                         use='update',progress=progress,cancel=cancel)
         freeze_manifest(value, root)
         for f in value['files']:
-            verified[str(Path(f['file']).resolve())] = dict(
-                code=f['warehouse_code'], sha256=f['sha256'], command_id=command)
-    if verified != request['proof'] or set(paths) != set(verified):
+            path=str(Path(f['file']).resolve())
+            if path in verified:
+                raise ValueError('原任务项与路径不唯一，请重新核对已验收文件')
+            item=dict(code=f['warehouse_code'],sha256=f['sha256'],command_id=command)
+            original=request['proof'].get(path,{})
+            if 'operating' in original:
+                item['operating']=f.get('operating')
+            if item!=original:
+                raise ValueError('原任务回执、门店、版本或原件已变化，请重新核对已验收文件')
+            if f.get('operating'):
+                item['operating']=f['operating']
+            verified[path]=item
+    if set(verified) != set(request['proof']) or set(paths) != set(verified):
         raise ValueError('原任务回执、门店或原件已变化，请重新核对已验收文件')
+    return verified

@@ -1,9 +1,8 @@
 """Read-only, revision-bound archive exports. No model execution or source mutation."""
-import hashlib, io, os, re, tempfile, uuid
+import hashlib, os, re, tempfile, uuid
 from pathlib import Path
 from contextlib import closing
 from collections import Counter
-import openpyxl
 import archive_exports as legacy
 import archive_orders as ao
 import normal_exports as ne
@@ -38,12 +37,12 @@ def load(repo,head,cancel=None):
     if head['warehouse'] not in ao.scopes(order['payload']['result']['rows']):raise ValueError('此修订没有该仓数据')
     return order
 
-def source(repo,order,wh):
+def source(repo,order,wh,*,original=True):
     parts=forms.work_parts(repo,order,[('catalogs',)])
     catalog=parts.get(('catalogs',),{}).get(wh)
     if not catalog:raise ValueError('历史未留存可识别的本仓原文件；不能以当前资料替代')
     with closing(repo.work.connect()) as db:stored=source_archive.read(db,catalog.get('source_sha256'))
-    if not stored:raise ValueError('历史原文件未留存；不能以字段说明或当前资料替代')
+    if not stored and (original or not catalog.get('operating')):raise ValueError('历史原文件未留存；不能以字段说明或当前资料替代')
     return catalog,stored
 
 def signed(order,wh):
@@ -52,7 +51,7 @@ def signed(order,wh):
 
 
 def reference(repo,order,wh,cancel):
-    catalog,stored=source(repo,order,wh)
+    catalog,stored=source(repo,order,wh,original=False)
     needed=[d for d in order['payload']['result']['rows'] if ao.warehouse(d)==wh]
     positions={}
     for d in needed:
@@ -61,14 +60,14 @@ def reference(repo,order,wh,cancel):
         if not item or not isinstance(item.get('_row'),int):raise ValueError('缺少商品原行绑定：'+d['E'])
         if meta.get('product_row') is not None and meta['product_row']!=item['_row']:raise ValueError('商品原行绑定冲突：'+d['E'])
         positions[item['_row']]=None
-    book=openpyxl.load_workbook(io.BytesIO(stored[1]),read_only=True,data_only=False,keep_links=False)
-    try:
-        ws=book[catalog['sheet']];ws.reset_dimensions();it=ws.values;headers=list(next(it,()))
+    from operating_data.frozen_catalog import fields
+    with fields(Path(repo.work.path).parent,catalog,wh,stored,cancel,formulas=True) as it:
+        if it is None:raise ValueError('历史原件未留存，本仓版本读取尚未启用')
+        headers=list(next(it,()))
         for line,values in enumerate(it,2):
             checkpoint(cancel)
             if line in positions:positions[line]=list(values)
         if any(v is None for v in positions.values()):raise ValueError('原文件缺少绑定的商品行')
-    finally:book.close()
     width=max([len(headers)]+[len(v) for v in positions.values()]);headers+=['']*(width-len(headers))
     hs=['商品编码','商品名称','资料版本','原工作表','原行号']+[f'原表第{i+1}列 / {h or "空表头"}' for i,h in enumerate(headers)]
     def values():

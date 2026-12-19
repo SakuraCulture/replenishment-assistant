@@ -136,10 +136,10 @@ def held_elsewhere(db, wh, batch_id, exclude):
     return {sku:allocation.text(q) for sku,q in totals.items()}
 
 
-def prepare_checked(path,heads,manual_order=False,correction=False,progress=lambda _:None,cancel=None,*,batch=None,current_catalogs=None):
-    return prepare(path,heads,manual_order,correction,progress,cancel,enforce_admission=True,batch=batch,current_catalogs=current_catalogs)
+def prepare_checked(path,heads,manual_order=False,correction=False,progress=lambda _:None,cancel=None,*,batch=None,current_catalogs=None,parallel=None):
+    return prepare(path,heads,manual_order,correction,progress,cancel,enforce_admission=True,batch=batch,current_catalogs=current_catalogs,parallel=parallel)
 
-def prepare(path, heads, manual_order=False, correction=False, progress=lambda _: None, cancel=None,*,enforce_admission=False,batch=None,current_catalogs=None):
+def prepare(path, heads, manual_order=False, correction=False, progress=lambda _: None, cancel=None,*,enforce_admission=False,batch=None,current_catalogs=None,parallel=None):
     import jst_batches
     from jst_auto_order_store import allocation_status
     runid = uuid.uuid4().hex; orders = []; skipped = []; states = {}; bases = {}; seen = set()
@@ -275,7 +275,11 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
                 for row in o['rows']:
                     if row['sku'] in overlap['uncertain']:
                         row['_admission_error'] = '旧执行是否已反映在仓可用数中待核 '+', '.join(overlap['uncertain'][row['sku']])
+            if parallel:
+                shadow=parallel.apply(wh,o['rows'],balances[wh],material)
             rows = allocation.allocate(o['rows'], b['catalog']['items'], balances[wh], material=material)
+            if parallel:
+                parallel.check(wh,rows,shadow,balances[wh])
             value = {'gid': uuid.uuid4().hex, 'operation': runid+':'+str(i), 'rule': allocation.MATERIAL_RULE if material else allocation.RULE,
                      'head': o['head'], 'basis': o['basis'], 'bid': b['bid'], 'old': o['old'],
                      'rows': rows, 'summary': allocation.totals(rows), 'saved': wr.now(), 'position': i+1,

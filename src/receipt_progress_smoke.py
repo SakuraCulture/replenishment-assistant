@@ -25,7 +25,7 @@ def configure(w,key):
     if not target.exists():
         atomic_json(target,raw)
     receipt['manifest']=dict(file=str(target),sha256=file_hash(target))
-    if not w.scenario.startswith('receipt-') or w.scenario=='receipt-wait':
+    if not w.scenario.startswith('receipt-') or w.scenario in ('receipt-wait','receipt-rollback'):
         return
     if not hasattr(ax,'variants'):
         ax.variants={}

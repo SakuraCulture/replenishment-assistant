@@ -14,13 +14,17 @@ from platform_import_manual_fixture import JstManual
 
 
 RECOVERY_CASES={'restart','allocate-kill','load-kill','publish-kill','alloc-pause','alloc-change',
-                'alloc-stock','order-restart','ax-restart','alloc-ready','alloc-evidence'}
+                'alloc-stock','order-restart','receipt-rollback','ax-restart','alloc-ready','alloc-evidence'}
 
 
 def validate(win, root, phase):
     spec = load(root/'qa-daily-87.json')
     sample = root/'sample'
-    if (phase not in ('exercise','recover') or spec['case']!='daily-continuity'
+    paired=(spec.get('scenario')=='draft-race' and phase in ('left','right','reader')
+            and (root/'exercise-result.json').is_file() and load(root/'exercise-result.json').get('passed') is True)
+    overlap=(spec.get('scenario')=='work-overlap' and phase in ('heavy-sd','heavy-hb','compute')
+             and (root/'exercise-result.json').is_file() and load(root/'exercise-result.json').get('passed') is True)
+    if ((phase not in ('exercise','recover') and not paired and not overlap) or spec['case']!='daily-continuity'
             or spec.get('live_platform') is not False or spec.get('synthetic') is not True
             or any(Path(os.environ[k]).resolve() != root/v for k,v in (
                 ('LOCALAPPDATA','local'),('APPDATA','roaming'),('REPLENISHMENT_DATA_DIR','settings')))
@@ -33,18 +37,24 @@ def validate(win, root, phase):
     if stores != {f'QA87{n+1:03d}' for n in range(data['stores'])} or not 1 <= len(stores) <= 40:
         raise ValueError('非隔离门店')
     for name, digest in data['hashes'].items():
+        if spec.get('odc',{}).get('absent') and name.startswith(('sales/','catalogs/')):
+            from operating_acceptance import verify_absent
+            verify_absent(root,spec,sample,name,digest)
+            continue
         if not (sample/name).resolve().is_relative_to(sample) or file_hash(sample/name) != digest:
             raise ValueError('原样本变化')
     with closing(sqlite3.connect(win.work_repository.path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='normal_orders'").fetchone():
             saved = {r[0] for r in db.execute('SELECT DISTINCT store FROM normal_orders')}
+            if overlap and (stores!={'QA87001'} or saved!=stores):
+                raise ValueError('须为隔离多窗任务的原签发记录')
             history=spec.get('prior_sha256') and spec['scenario'] in ('alloc-one','alloc-except')
             if history:
                 if (file_hash(root/'qa-history/verified.json')!=spec['prior_sha256']
                         or db.execute("SELECT 1 FROM normal_orders WHERE oid NOT LIKE 'qa-profile-QA87%'").fetchone()
                         or db.execute("SELECT 1 FROM jst_auto_orders WHERE stage<>'PREVIEWED' OR internal IS NOT NULL").fetchone()):
                     raise ValueError('历史样本须为只预览的隔离订单')
-            if saved and ((phase=='exercise' and not history) or saved != stores):
+            if saved and ((phase=='exercise' and not history) or paired or saved != stores):
                 raise ValueError('已有非本轮数据')
     if phase=='recover' and (spec['scenario'] not in RECOVERY_CASES or not (root/'exercise-result.json').exists()):
         raise ValueError('仅可恢复本组断点样本')
@@ -100,7 +110,7 @@ class Aoxiang(Ax):
                       targets=[dict(buyerWarehouseCode=k,displayName=v) for k,v in stores.items()])
         super().__init__(root, dict(ax_config=config,template=template), component, phase)
         self.scenario = spec['scenario']
-        self.hold = self.scenario == 'receipt-wait'
+        self.hold = self.scenario in ('receipt-wait','receipt-rollback')
         self.interrupted = False
         self.delayed = threading.Event()
         self.proceed = threading.Event()

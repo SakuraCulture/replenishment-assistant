@@ -63,10 +63,10 @@ def prepare_catalog(repo, source, wh, **values):
     return lambda: adopt_catalog(repo, staged)
 
 
-def verified_catalog(item):
+def verified_catalog(item,*,catalog=None):
     from catalog_sync_validation import candidate
     receipt = item['receipt']
-    data = candidate(receipt)
+    data = catalog if catalog is not None else candidate(receipt)
     raw_rows = data.get('source_rows', len(data['items']))
     quarantine = {row['商品编码']: {'_row': row['_row'], 'reason': row['reason']}
                   for row in data.get('quarantined', ())}
@@ -177,7 +177,11 @@ def _collect_catalog_batch(repo,rid,rpc,cancel,progress,operation,items,warehous
             expected_root=root/'downloads'/bid/item['id']
             if any(not Path(receipt[key]).resolve().is_relative_to(expected_root) for key in ('source','candidate')):
                 raise ValueError('仓资料不在原任务目录，未采用')
-            raw_rows,quarantine=verified_catalog(item)
+            from operating_data.warehouses import candidate as read_catalog
+            projection=read_catalog(repo.root,batch,item,progress,cancel)
+            raw_rows,quarantine=verified_catalog(item,catalog=projection)
+            use=projection.get('operating')
+            source_options={'operating':use,'source_run':rid} if use else {}
             observations[wh]={'raw_rows':raw_rows,'rows':receipt['rows'],'quarantined':quarantine,
                               'source_sha256':receipt['source_sha256']}
             if catalogs.get(wh) not in (None,receipt['source_sha256']):
@@ -189,7 +193,7 @@ def _collect_catalog_batch(repo,rid,rpc,cancel,progress,operation,items,warehous
             if wh not in catalogs:
                 prepared=loader(repo,receipt['source'],wh,expected=receipt['source_sha256'],
                                 expected_rows=raw_rows,observed=observed,cancel=cancel,
-                                progress=progress,quarantine=quarantine)
+                                progress=progress,quarantine=quarantine,**source_options)
             if prepared:
                 with adoption_guard(root,batch,item,cancel,state_reader=lambda bid:client.request('sync.status',batch_id=bid)):
                     sha=prepared()
@@ -317,7 +321,7 @@ def collect_stores(repo,rid,configuration,rpc,cancel,progress,*,recover_only=Fal
             if not any(i['state']=='SUCCEEDED' for i in items):
                 reasons=[(i.get('error') or {}).get('message','') for i in items]
                 raise ValueError('原导出尚未取得可用原件：'+('；'.join(x for x in reasons if x) or job['state'])+'。保留原任务编号，继续时先核对原结果。')
-            value=manifest(job,root)
+            value=manifest(job,root,use='stockout',progress=progress,cancel=cancel)
             files={item['warehouse_code']:item for item in value['files']}
             omitted={item['warehouse_code']:item for item in value['omitted']}
             for code in wanted:
@@ -327,7 +331,10 @@ def collect_stores(repo,rid,configuration,rpc,cancel,progress,*,recover_only=Fal
                         item=omitted[code];reason=(item.get('error') or {}).get('message') or item['state']
                         raise ValueError('原导出尚未取得可用原件：'+reason+'。保留原任务编号，继续时先核对原结果。')
                     file=files[code];progress('校验并解析 '+stores[code]['name']+'；其余原件保留在磁盘')
-                    load_store(repo,rid,code,file['file'],observed=file['collected_at'],expected=file['sha256'],expected_rows=file['rows'],cancel=cancel,progress=progress)
+                    choice=file.get('operating')
+                    load_store(repo,rid,code,file['file'],observed=file['collected_at'],expected=file['sha256'],
+                               expected_rows=file['rows'],cancel=cancel,progress=progress,
+                               **({'operating':choice} if choice and choice['mode']=='active' else {}))
                 except Cancelled:raise
                 except Exception as exc:failed([code],str(exc))
         except (Cancelled,ExportTimeout):raise
