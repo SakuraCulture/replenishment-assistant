@@ -158,12 +158,44 @@ class RunEncoding(unittest.TestCase):
         self.assertEqual(jo.commit(self.path,plan)['generated'],receipt['generated'])
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(before,{n:db.execute('SELECT * FROM '+n+' ORDER BY rowid').fetchall() for n in before})
+    def same_warehouse_removal(self, parent):
+        import data_maintenance as dm
+        other=self.f.f.second_store()
+        plan=jb.register(self.path,self.f.new([self.f.h,other]))
+        self.assertEqual([p['summary']['quantity'] for p in plan['payload']['plans']],['40','60'])
+        heads=[h for h in purchases.targets(self.path) if h['oid']==self.f.h['oid']] if parent else [self.f.h]
+        dm.execute(self.path,dm.prepare(self.path,heads),True)
+        receipt=jo.commit(self.path,plan,True)
+        self.assertEqual(receipt['generated'],[])
+        self.assertEqual([e['error'] for e in receipt['errors']],['河北仓库存基准或预留已变化，请重新预览'])
+        with closing(sqlite3.connect(self.path)) as db:
+            for name in ('jst_generations','jst_reservations','jst_steps'):
+                self.assertEqual(db.execute('SELECT count(*) FROM '+name).fetchone(),(0,),name)
+            # Registration saved one authorization. It cannot authorize a stale stock serial.
+            [(raw,digest)]=db.execute('SELECT payload,digest FROM jst_runs').fetchall()
+            clean={**plan['payload'],'plans':[plan['payload']['plans'][1]]}
+            self.assertEqual(raw,wr.dumps(clean))
+            self.assertEqual(digest,jo.digest(clean))
+        bid=plan['payload']['batch_id']
+        revised=jb.preview_existing(self.path,bid)
+        self.assertEqual([p['head']['oid'] for p in revised['payload']['plans']],[other['oid']])
+        fresh=jb.execute(self.path,revised,True)
+        self.assertEqual(fresh['errors'],[])
+        self.assertEqual([jo.get(self.path,g)['summary']['quantity'] for g in fresh['generated']],['80'])
+        self.assertEqual(self.f.balance(bid),20)
+        self.assertEqual(jo.commit(self.path,revised,True)['generated'],fresh['generated'])
+        self.assertEqual(self.f.balance(bid),20)
+    def test_parent_removal_requires_new_preview_for_same_stock(self):
+        self.same_warehouse_removal(True)
+    def test_child_removal_requires_new_preview_for_same_stock(self):
+        self.same_warehouse_removal(False)
     def test_latest_deletion_scope_reencodes_without_reviving_removed_member(self):
         import data_maintenance as dm
-        other=self.f.f.second_store();plan=jb.register(self.path,self.f.new([self.f.h,other]))
+        plan=jb.register(self.path,self.f.two_warehouse_preview())
         parent=[h for h in purchases.targets(self.path) if h['oid']==self.f.h['oid']]
         dm.execute(self.path,dm.prepare(self.path,parent),True)
         receipt=jo.commit(self.path,plan,True);self.assertFalse(receipt['errors']);self.assertEqual(len(receipt['generated']),1)
+        self.assertEqual(jo.get(self.path,receipt['generated'][0])['summary']['quantity'],'70')
         clean={**plan['payload'],'plans':[p for p in plan['payload']['plans'] if p['head']['oid']!=self.f.h['oid']],
                'skipped':[p for p in plan['payload'].get('skipped',[]) if p.get('head',{}).get('oid')!=self.f.h['oid']]}
         with closing(sqlite3.connect(self.path)) as db:raw,digest=db.execute('SELECT payload,digest FROM jst_runs').fetchone()
@@ -174,14 +206,20 @@ class RunEncoding(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM jst_generations').fetchone()[0],0)
     def test_child_only_deletion_keeps_existing_run_filter_and_other_warehouse(self):
         import data_maintenance as dm
-        other=self.f.f.second_store();plan=jb.register(self.path,self.f.new([self.f.h,other]))
+        plan=jb.register(self.path,self.f.two_warehouse_preview())
         dm.execute(self.path,dm.prepare(self.path,[self.f.h]),True)
         receipt=jo.commit(self.path,plan,True);self.assertFalse(receipt['errors']);self.assertEqual(len(receipt['generated']),1)
+        self.assertEqual(jo.get(self.path,receipt['generated'][0])['summary']['quantity'],'70')
         with closing(sqlite3.connect(self.path)) as db:
-            removed={r[0] for r in db.execute('SELECT oid FROM deleted_order_tokens')}
+            removed=set(db.execute('SELECT oid,warehouse FROM deleted_warehouse_tokens'))
+            self.assertEqual(removed,{(self.f.h['oid'],self.f.h['warehouse'])})
+            self.assertEqual(db.execute('SELECT count(*) FROM deleted_order_tokens').fetchone(),(0,))
             self.assertIsNone(jo.active(db,self.f.h));raw,digest=db.execute('SELECT payload,digest FROM jst_runs').fetchone()
-        clean={**plan['payload'],'plans':[p for p in plan['payload']['plans'] if p['head']['oid'] not in removed],
-               'skipped':[p for p in plan['payload'].get('skipped',[]) if p.get('head',{}).get('oid') not in removed]}
+        def keep(p):
+            head=p.get('head',{})
+            return (head.get('oid'),head.get('warehouse')) not in removed
+        clean={**plan['payload'],'plans':[p for p in plan['payload']['plans'] if keep(p)],
+               'skipped':[p for p in plan['payload'].get('skipped',[]) if keep(p)]}
         self.assertEqual(raw,wr.dumps(clean));self.assertEqual(digest,jo.digest(clean))
         self.assertTrue(any(h['oid']==self.f.h['oid'] and h['warehouse']=='山东仓' for h in purchases.targets(self.path)))
 
