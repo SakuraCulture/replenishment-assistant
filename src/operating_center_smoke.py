@@ -302,6 +302,30 @@ class Driver:
             b='数据维护'
         self.modal(w,b,maintenance)
 
+    def rehearse(self):
+        # This is a distinct, non-synthetic exercise of an already restored
+        # copy. The application always chooses the backup contents itself.
+        d=self.win
+        for edit,path in zip((d.source,d.pack,d.target),self.rehearsal):
+            require(edit.isVisible() and edit.isEnabled(),'离线窗口位置不可用')
+            QTest.mouseClick(edit,Qt.MouseButton.LeftButton,pos=edit.rect().center())
+            edit.selectAll()
+            edit.insert(str(path))
+            require(edit.text()==str(path),'演练位置不匹配')
+        self.shot(d,'已核对副本和目标')
+        names=('新建完整备份','核验已有备份','恢复到独立目录','旧版接手核查')
+        responses=(('备份完成 · ',),('核验通过 · ',),('恢复完成，尚未切换 · ',),
+                   ('暂停旧版接手 · 备份批次 ','仅可在隔离副本试开旧版 · 备份批次 '))
+        for name,prefix in zip(names,responses):
+            start=time.perf_counter()
+            self.press(d,name)
+            duration=time.perf_counter()-start
+            result=d.output.toPlainText()
+            self.shot(d,name)
+            self.log('离线演练回执',stage=name,seconds=duration,text=result)
+            require(result.startswith(prefix),result)
+        self.report['handoff']=result
+
     def recovering(self):
         d=self.win
         d.source.setText(str(self.root/'settings'))
@@ -383,7 +407,9 @@ class Driver:
         self.app.setQuitOnLastWindowClosed(False)
         try:
             with ExitStack() as stack:
-                if offline:
+                if offline and self.mode=='verified-copy':
+                    self.rehearse()
+                elif offline:
                     self.recovering()
                 else:
                     self.inject(stack)
@@ -419,8 +445,16 @@ def freeze_background(win):
 
 
 def start_smoke(app,win,args,*,offline=False):
-    root,mode=validate(args)
-    if not offline:
-        freeze_background(win)
-    driver=Driver(app,win,root,mode)
+    if offline and len(args)==5 and args[1]=='verified-copy':
+        from operating_data.rehearsal import validate as validate_rehearsal
+        root,mode,paths=validate_rehearsal(args)
+        driver=Driver(app,win,root,mode)
+        driver.rehearsal=paths
+        driver.report.update(synthetic=False,verified_copy=True)
+    else:
+        root,mode=validate(args)
+        require(mode!='verified-copy','恢复演练不能使用合成夹具入口')
+        if not offline:
+            freeze_background(win)
+        driver=Driver(app,win,root,mode)
     QTimer.singleShot(550,lambda:driver.run(offline))
