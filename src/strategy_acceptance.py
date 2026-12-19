@@ -300,8 +300,11 @@ def test_impact(win,m,repo,day,root,check,wait,shot,report,start,choose,fill,upd
     frozen=calculation(win,day,m.manager.data)
     win.results={s:frozen}
     baseline=deepcopy(frozen['effective_settings'])
-    def review(d):
-        choose(d,[s],[a,b,c,'000008'])
+    def review(d, *, missing):
+        # Keep the original four-item negative case. An unknown item prevents
+        # a whole-store exact result. Exercise numeric deltas on a second
+        # fully covered proposal with the original three known items.
+        choose(d,[s],[a,b,c,'000008'] if missing else [a,b,c])
         d.reason.setText('联合经营测算')
         d.name.setText('专项保障')
         keys={d.j.row(n)['sku']:n for n in d.j.active}
@@ -311,40 +314,55 @@ def test_impact(win,m,repo,day,root,check,wait,shot,report,start,choose,fill,upd
         change(a,6,12)
         change(b,7,0)
         change(c,6,96)
-        change('000008',6,5)
+        if missing:
+            change('000008',6,5)
         r=updated(d)
         assert r['phase']=='quick' and not r['summary']['cost_known']
         d.measure.click()
         wait(lambda:d.review and d.review['phase']=='exact','主动运行精算')
         r=d.review
         lines=r['details']
-        report['impact']={'details':{k:row for (_,k),row in lines.items()},'summary':r['summary'],'stores':r['stores'],'skus':r['skus'],
+        output='impact' if missing else 'covered_impact'
+        report[output]={'details':{k:row for (_,k),row in lines.items()},'summary':r['summary'],'stores':r['stores'],'skus':r['skus'],
                           'errors':r['model_errors'],'version':frozen.get('version')}
-        report['impact']=json.loads(json.dumps(report['impact'],default=str,ensure_ascii=False))
+        report[output]=json.loads(json.dumps(report[output],default=str,ensure_ascii=False))
         for i,name in ((1,'18-按门店汇总'),(2,'19-按商品汇总'),(3,'20-店品明细')):
             d.view.setCurrentIndex(i)
-            shot(name,d)
+            shot(name if missing else name+'-完整输入',d)
         d.view.setCurrentIndex(0)
         check(lines[s,a]['gap']==0 and lines[s,a]['position']==12,'C01 C02 可用8+在途4抵扣下限12，缺口0')
+        if missing:
+            check(lines[s,'000008']['gap'] is None and lines[s,'000008'].get('cost') is None,'C06 缺失库存待核')
+            check(all(lines[s,key].get('increase') is None for key in (a,b,c,'000008'))
+                  and not r['summary'].get('increase_known'),'整店缺依据，增量不可当作零')
+            d.reject()
+            return
         check(lines[s,a].get('increase')==0,'C03 原建议覆盖，不重复加量')
         check(lines[s,a].get('price')==Decimal('2.1') and lines[s,c].get('price')==Decimal('2.3'),'C04 河北2.10 山东2.30')
-        check(lines[s,'000008']['gap'] is None and lines[s,'000008'].get('cost') is None,'C06 缺失库存待核')
         check(lines[s,b]['decrease']>0 and lines[s,b]['saving']==lines[s,b]['decrease']*Decimal('2.1'),'C07 减量及资金单列')
         inc=lines[s,c]['increase']
         check(inc>0 and inc*Decimal('2.3')==r['stores'][s]['cost']==r['skus'][c]['cost']==r['summary']['cost'],'C08 店、品、明细相符')
-        site=m.manager.data.products[c].sites[WAREHOUSES[1]]
-        backup=site.purchase
-        try:
-            site.purchase=Price()
-            change(c,6,108)
-            check(d.review is None and not d.save.isEnabled(),'C09 编辑即失效')
-            new=updated(d)['details'][s,c]
-            check(new['gap']==108 and new.get('cost') is None and new.get('gap_cost') is None and d.save.isEnabled(),'C05 缺采购价待核，不阻断可保存的策略')
-            shot('21-采购成本待核',d)
-        finally:
-            site.purchase=backup
+        # Published catalogs are immutable. Exercise a new publication through
+        # the catalog-change handler, keeping the old price available for audit.
+        prior=d.catalog
+        refreshed=deepcopy(prior)
+        refreshed.products[c].sites[WAREHOUSES[1]].purchase=Price()
+        change(c,6,108)
+        check(d.review is None and not d.save.isEnabled(),'C09 编辑即失效')
+        d.catalog_change(refreshed)
+        new=updated(d)['details'][s,c]
+        report['missing_price_observation']=dict(row=json.loads(json.dumps(new,default=str)),
+                                                 save=d.save.isEnabled(),note=d.note.text())
+        check(new['gap']==108 and new.get('cost') is None and new.get('gap_cost') is None
+              and d.save.isEnabled(),'C05 缺采购价待核，不阻断可保存的策略')
+        check(new.get('price') is None and prior.products[c].sites[WAREHOUSES[1]].purchase.amount==Decimal('2.3'),
+              '新档案缺采购价，原档案价格保留')
+        shot('21-采购成本待核',d)
         d.reject()
-    start(ADD,review)
+    start(ADD,lambda d:review(d,missing=True))
+    check(before==counts() and frozen['effective_settings']==baseline and not win.orders.head(day,s)
+          and len(repo.list())==1,'整店缺依据未生成单据或改写有效策略')
+    start(ADD,lambda d:review(d,missing=False))
     report['effect_counts']={'before':before,'after':counts()}
     check(before==counts() and frozen['effective_settings']==baseline and not win.orders.head(day,s) and len(repo.list())==1,
           'C10 模型对照未生成正式单，原作业与正式策略未改变')

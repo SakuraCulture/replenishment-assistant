@@ -1,7 +1,8 @@
 """Offline acceptance at the actual maintenance, history and recovery widgets.
 
 Opt-in only. Do not connect a transport. Fixtures and process interruption
-are owned by an external controller. No automatic disposal or restore switch.
+are normally owned by an external controller. The separate retention exercise
+only handles files it creates inside its own fresh fixture. No restore switch.
 """
 from __future__ import annotations
 
@@ -409,6 +410,9 @@ class Driver:
             with ExitStack() as stack:
                 if offline and self.mode=='verified-copy':
                     self.rehearse()
+                elif offline and self.mode=='trial-release':
+                    from operating_retention_smoke import exercise
+                    exercise(self)
                 elif offline:
                     self.recovering()
                 else:
