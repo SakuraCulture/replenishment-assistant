@@ -148,6 +148,55 @@ class FilterExplanationTests(unittest.TestCase):
         self.assertNotIn('page',all_matched)
         self.assertEqual(len(all_matched['records']),62)
         self.assertEqual(all_matched['filter_explanation'],data['filter_explanation'])
+    def test_cold_tracking_releases_reader_and_rejects_mixed_warehouse_heads(self):
+        from tracking_query import Query
+        from test_signing_row_blocks import signing_fixture
+        from lifecycle_facts import current
+        import lifecycle_store
+        root=self.root/'managed'
+        repo=normal.Repository(wr.Repository(root))
+        stores=['S'+str(i) for i in range(5)]
+        fixture=signing_fixture([(store,('河北仓','山东仓'),12) for store in stores],count=3)
+        signed=repo.confirm(fixture,stores,None,{},headers_only=True)
+        with closing(repo.work.writer()) as db,db:
+            lifecycle_store.schema(db)
+            for head in signed:
+                for warehouse in ('河北仓','山东仓'):
+                    for stage in ('return','operations'):
+                        data={'schema':1,'files':[],'rows':[{'sku':'00001','name':'合成商品','base_quantity':'12'}]}
+                        db.execute('INSERT INTO lifecycle_versions VALUES(?,?,?,?,?,?,?,?)',
+                                   (head['oid'],1,warehouse,stage,1,wr.now(),lifecycle_store.fingerprint(data),wr.dumps(data)))
+        original=repo.work.path
+        cache=root/'tracking-test.sqlite3'
+        request={'platform_tracking':True,'page':0}
+        writes=[]
+        def overlap(db,head,stage,version):
+            document=current(db,head,stage,version)
+            if not writes:
+                with closing(repo.work.writer()) as writer,writer:
+                    writer.execute('PRAGMA busy_timeout=0')
+                    writer.execute("UPDATE warehouse_execution_heads SET state='not_participating' WHERE oid=? AND warehouse=?",
+                                   (head['oid'],head['warehouse']))
+                    try:
+                        writer.commit()
+                    except sqlite3.OperationalError as exc:
+                        self.fail(f'冷读仍阻塞独立提交 {exc}')
+                writes.append((head['oid'],head['warehouse']))
+            return document
+        with closing(Query(original,cache)) as reader,patch.object(lifecycle_home,'current',overlap), \
+                patch.object(reader,'_version',return_value=None):
+            result=reader.read(request,None,lambda _:None)
+            self.assertEqual(len(writes),1)
+            self.assertEqual(result['tracking_metrics']['snapshot_retries'],1)
+            self.assertEqual(result['count'],9)
+            self.assertNotIn(writes[0],[(h['oid'],h['warehouse']) for h in result['records']])
+            warmed=reader.read(request,None,lambda _:None)
+        plain=daily_batch.read(original,root/'plain.db',request)
+        self.assertEqual(result['records'],plain['records'])
+        self.assertEqual(warmed['records'],plain['records'])
+        with closing(sqlite3.connect(cache)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM lifecycle_projection').fetchone(),(18,))
+
     def test_warm_cache_never_exposes_recycle_bin_or_source_removed_records(self):
         data=self.read();self.assertEqual(data['filter_explanation']['excluded_count'],1)
         with closing(sqlite3.connect(self.cache)) as db:cached=db.execute('SELECT COUNT(*) FROM lifecycle_projection').fetchone()[0]

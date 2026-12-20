@@ -357,12 +357,52 @@ def payment(a):
     a.press(bridge.select_all)
     a.wait(lambda:len(p.checked)==2,'勾选两仓',10)
     a.shot(a.win,'重进后实付')
-    a.press(bridge.buttons['核对聚水潭付款资料'])
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QToolButton
+    control, = (button for button in p.findChildren(QToolButton)
+                if button.text() == '环节工具' and button.isVisible())
+    menu = control.menu()
+    def choose_payment():
+        try:
+            action, = (item for item in menu.actions() if item.text() == '核对聚水潭付款资料')
+            require(action.isVisible() and action.isEnabled(), '原单核对不可用')
+            a.shot(menu, '付款环节工具')
+            click_at(a, menu, menu.actionGeometry(action).center(), action.text())
+        except BaseException:
+            import traceback
+            a.modal_error = traceback.format_exc()
+            menu.close()
+    QTimer.singleShot(150, control, choose_payment)
+    click_at(a, control, control.rect().center(), control.text())
     d = a.wait(lambda:a.view(Review), '实付资料就绪后自动打开', 15)
     a.shot(d,'实付必须人工确认')
     a.mark('两仓原单已带入，未勾选且不能保存', not d.complete.isChecked() and
            not d.save.isEnabled() and len(d.model.rows)==2 and not d.payment_differences,
            total=d.payment_total.text(), count=len(d.model.rows), save=d.save.isEnabled())
+    from decimal import Decimal
+    expected = sorted([[r['warehouse'], str(r['allocated']), str(r['allocated']), '0',
+                        f"{Decimal(r['amount']):.2f}", '0.00', r['sku'], f"{Decimal(r['amount']):.2f}"]
+                       for r in a.orders.values()])
+
+    def compare(label):
+        actual = sorted([[d.model.data(d.model.index(i, column)) for column in (1, 3, 4, 5, 6, 7, 8, 9)]
+                         for i in range(d.model.rowCount())])
+        a.mark(label, d.model.columnCount() == 16 and all(len(row) == 16 for row in d.model.rows)
+               and actual == expected and not d.save.isEnabled() and not d.complete.isChecked(),
+               expected=expected, actual=actual, columns=d.model.headers)
+    compare('初次打开逐仓核对实配与付款')
+    require(d.category.isVisible() and d.category.isEnabled(), '付款差异筛选不可操作')
+    d.category.setFocus()
+    QTest.keyClick(d.category, Qt.Key.Key_End)
+    a.pump()
+    a.mark('两仓均相符时差异为空', d.category.currentText() == '实配与付款差异'
+           and d.model.rowCount() == 0, group=d.category.currentText())
+    a.shot(d,'实配与付款差异')
+    QTest.keyClick(d.category, Qt.Key.Key_Home)
+    a.pump()
+    require(d.category.currentText() == '全部', '未回到付款全范围')
+    compare('从差异返回全部两仓金额未变')
+    a.shot(d,'返回全部仍需确认')
     a.press(visible(d,'取消'))
     a.pump(250)
     a.mark('关闭核对没有实际付款或外部采购', a.stage_count('payment')==0 and

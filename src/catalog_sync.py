@@ -70,15 +70,15 @@ class Adoptions:
             if publication and state=='APPLIED':
                 publication.acknowledge()
         return results
-    def apply(self,batch,item,progress=lambda _:None,cancel=None,*,publish_analysis=False):
+    def apply(self,batch,item,progress=lambda _:None,cancel=None,*,publish_analysis=False,on_prepared=None):
         checkpoint(cancel)
         if batch.get('purpose')=='stockout_analysis' and not publish_analysis:
             raise ValueError('分析资料须从本次采集入口发布')
         from catalog_binding_guard import adoption_guard
         with adoption_guard(self.state_root,batch,item,cancel,state_reader=self.state_reader):
             pass
-        return self._apply(batch,item,progress,cancel)
-    def _apply(self,batch,item,progress=lambda _:None,cancel=None):
+        return self._apply(batch,item,progress,cancel,on_prepared=on_prepared)
+    def _apply(self,batch,item,progress=lambda _:None,cancel=None,*,on_prepared=None):
         checkpoint(cancel)
         purpose=batch.get('purpose')
         if purpose not in ('default_catalog','allocation_baseline','stockout_analysis'):
@@ -116,6 +116,8 @@ class Adoptions:
         from operating_data.inventory import adopting,manifest
         with (adopting(self.path,ident,data,progress,cancel) as publication,
               self.catalogs.prepare_publication(data,old,cancel) as (staged_digest,publish)):
+            if on_prepared is not None:
+                on_prepared()
             with adoption_guard(self.state_root,batch,item,cancel,state_reader=self.state_reader), acquire(self.folder,warehouse,cancel,timeout=0):
                 prior=self.get(ident,timeout=.05);current=self.catalogs.current_digest(warehouse)
                 if prior and json.loads(prior['payload']).get('operating',[])!=manifest(publication):
@@ -203,6 +205,15 @@ def adopt_allocation_stock(adoptions,batch,item,progress,cancel,*,client):
     warehouse = item['account']['warehouse']
     ack = None
     turn = 0
+
+    def prepared():
+        # Validation, archive and staging can each wait for a reader. Do not
+        # charge the initial preparation to publication. Once a busy retry has
+        # begun (even before staging), never renew the shared receipt deadline.
+        nonlocal deadline
+        if not turn:
+            deadline = time.monotonic() + 10
+
     while True:
         checkpoint(cancel)
         try:
@@ -213,7 +224,7 @@ def adopt_allocation_stock(adoptions,batch,item,progress,cancel,*,client):
                 if time.monotonic() >= deadline:
                     raise _ReceiptChanged('本地库存已采用，原采集回执仍待核对。请在仓资料采集记录继续。')
             else:
-                ack = adoptions.apply(batch,item,progress,cancel)
+                ack = adoptions.apply(batch,item,progress,cancel,on_prepared=prepared)
             # The component checks the live binding under its own write gate.
             # A conflicting warehouse can hold that gate just after apply().
             client.request('sync.acknowledge_adoption',batch_id=batch['id'],item_id=item['id'],receipt=ack,
