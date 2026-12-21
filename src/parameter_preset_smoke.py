@@ -44,7 +44,9 @@ def start_smoke(app,win,args):
                     elif d.windowTitle()=='选择门店默认参数预案':
                         from PySide6.QtWidgets import QComboBox
                         box=d.findChild(QComboBox);box.setCurrentIndex(box.findData(p['id']));click(d,'核对差异')
-                    elif d.objectName()=='interactionReview':d.accept()
+                    elif d.windowTitle()=='管理门店与执行顺序':
+                        d.mark(Qt.CheckState.Checked);d.list.setCurrentRow(1);d.move(-1);d.accept()
+                    elif d.objectName() in ('interactionReview','planReview'):d.accept()
                     elif d.windowTitle().startswith('删除参数预案'):
                         d.grab().save(str(out/'04-删除引用核对.png'));d.accept()
                 except Exception:errors.append(traceback.format_exc());d.reject()
@@ -69,9 +71,9 @@ def start_smoke(app,win,args):
             require(win.work_repository.stores()['A']['preset']['id']==p['id'],'批量选择门店默认预案成功')
             scene.grab().save(str(out/'02-门店默认.png'))
             ordinary=pp.save(win.work_repository,'测试常规参数',schema.standard())
-            editor=StorePlanEditor(win);editor.show();editor.name.setText('测试逐店预案');editor.check_visible(True)
-            index=next(i for i,r in enumerate(editor.rows) if r['code']=='B');box=editor.table.cellWidget(index,2);box.setCurrentIndex(box.findData(ordinary['id']))
-            editor.table.setCurrentCell(index,1);editor.move(-1);app.processEvents();editor.grab().save(str(out/'03-逐店补货预案.png'));editor.save()
+            editor=StorePlanEditor(win);editor.show();editor.name.setText('测试逐店预案');drive(editor.members,'members')
+            editor.table.item(0,0).setCheckState(Qt.CheckState.Checked);editor.batch.setCurrentIndex(editor.batch.findData(ordinary['id']));drive(editor.choose,'choose')
+            app.processEvents();editor.grab().save(str(out/'03-逐店补货预案.png'));drive(editor.save,'plan')
             plan=editor.saved;require([r['code'] for r in plan['stores']]==['B','A'],'补货预案保存门店顺序')
             plans.apply(win,plan);require(win.config_for('A')['warehouses']['山东仓']==[3.0,2.0],'跟随门店默认正确应用')
             require(pp.signature(win.config_for('B'))==pp.signature(schema.standard()),'同预案另一店使用指定常规参数，未串店')

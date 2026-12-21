@@ -24,6 +24,12 @@ def validate(value):
         if item['code'] in seen:raise ValueError('计划门店重复：'+item['code'])
         if not isinstance(item.get('name'),str) or not item['name'].strip():raise ValueError('计划门店名称不能为空')
         seen.add(item['code'])
+        if 'plan_override' in item:
+            from plan_parameters import paths
+            if value.get('parameter_mode')!='per_store_presets':
+                raise ValueError('旧模式须先核对并转为逐店计划')
+            try:paths(item)
+            except ValueError as exc:raise ValueError(item['code']+' · '+str(exc)) from exc
         if value.get('parameter_mode')=='per_store_presets' and item.get('preset_id') is not None and (not isinstance(item['preset_id'],str) or not item['preset_id']):raise ValueError('参数预案选择无效')
     if value.get('parameter_mode') not in (None,'per_store_presets'):raise ValueError('不支持的预案参数模式')
     schema.validate(value['config'])
@@ -42,10 +48,16 @@ class Repository:
             return [validate(json.loads(row[0])) for row in db.execute('SELECT payload FROM replenishment_plans ORDER BY created,id')]
     def save(self,value,expected=None,*,progress=None,cancel=None):
         return self.save_batch([(value, expected)], progress=progress, cancel=cancel)[0]
-    def save_batch(self, edits, *, expected_snapshot=None, progress=None, cancel=None):
+    def save_batch(self, edits, *, expected_snapshot=None, progress=None, cancel=None, review=None):
         """Save reviewed plans and their audit events together."""
         from storage_chunks import backup_before_write
         from parameter_presets import MODE, check, read, resolve
+        import plan_parameters as local
+        from parameter_presets import write_stores
+        if review:
+            import hashlib
+            if len(edits)!=1:raise ValueError('一份核对依据只能保存一份计划')
+            fingerprint=hashlib.sha256(dumps([edits,{c:local.set_fields({},v) for c,v in review['updates'].items()}]).encode()).hexdigest()
         stamp = now()
         prepared = []
         for value, expected in edits:
@@ -53,6 +65,11 @@ class Repository:
             value['config'] = complete(value['config'])
             validate(value)
             value.pop('_resolved_presets', None)
+            value.pop('_plan_mapping', None)
+            for item in value['stores']:
+                if local.KEY in item:
+                    item.update(local.set_fields(item,{}))
+                    if not local.paths(item):item.pop(local.KEY,None)
             value = json.loads(dumps(value))  # Same JSON containers as subsequent reloads.
             value.update(id=expected['id'] if expected else uuid.uuid4().hex,
                          revision=expected['revision']+1 if expected else 1,
@@ -66,19 +83,46 @@ class Repository:
         # so a new plan ID and its audit entry can never be replayed separately.
         with transaction(self.path,cancel,operation='replenishment_plan.save',progress=progress) as db:
             self.schema(db)
-            data = read(db) if expected_snapshot is not None or any(v.get('parameter_mode') == MODE for v, _ in prepared) else None
+            if review:
+                receipt=local.receipt(db,review['operation'])
+                if receipt:
+                    if fingerprint!=receipt['fingerprint']:raise Conflict('操作号已使用，请核对原保存记录')
+                    return [receipt['result']]
+            data = read(db) if review or expected_snapshot is not None or any(v.get('parameter_mode') == MODE for v, _ in prepared) else None
             check(data, expected_snapshot)
+            if review:
+                value,expected=prepared[0]
+                local.check_inputs(review['snapshot'],data,value,expected)
+                if review['links']!=local.schedules(self.path,(expected or {}).get('id')):
+                    raise Conflict('定时引用已变化，请重新核对')
+                if any(p['name']==value['name'] and p['id']!=value['id'] for p in data['plans']):
+                    raise Conflict('计划名称已使用，请检查上次保存结果或更换名称')
+                merged,before,after=local.preview(data,value,review['updates'])
+                if after:
+                    for record in after.values():record['saved']=stamp
+                    write_stores(db,before,after,'补货计划联写已确认字段 · '+review['operation'])
+                    local.verify_references(db,after,exclude=value['id'])
+                    data=merged
             for value, expected in prepared:
                 if value.get('parameter_mode') == MODE:
+                    if any(local.KEY in item for item in value['stores']):
+                        local.validate_sources(data,value,data['mapping'])
                     for item in value['stores']:
                         if item.get('preset_id'):
                             resolve(data, item['preset_id'])
                 if expected is not None:
                     self.check(db, expected)
-            for value, expected in prepared:
+            for idx,(value,expected) in enumerate(prepared):
+                if review and expected and all(value.get(k)==expected.get(k) for k in set(value)|set(expected)
+                                              if k not in ('revision','updated','standard_version')):
+                    prepared[idx]=(expected,expected)
+                    local.register(db,review['operation'],expected,before,after,fingerprint)
+                    continue
                 db.execute('INSERT INTO replenishment_plans VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload',
                            (value['id'], value['created'], dumps(value)))
                 self.event(db, '保存' if expected_snapshot is None else '批量导入', expected, value)
+                if review:
+                    local.register(db,review['operation'],value,before,after,fingerprint)
         return [value for value, _ in prepared]
     def delete(self,expected,*,progress=None,cancel=None):
         from storage_chunks import backup_before_write
@@ -119,7 +163,7 @@ def apply(host,plan):
     from parameter_presets import freeze
     plan=freeze(plan,host.work_repository)
     import parameter_maintenance as pm
-    mapping=pm.mapping_snapshot(host.work_repository.path)
+    mapping=plan.get('_plan_mapping') or pm.mapping_snapshot(host.work_repository.path)
     if mapping['conflict']:raise ValueError('请先核对并保存全局分类映射，再采用预案')
     for s in host.store_widgets:
         if s in {i['code'] for i in plan['stores']}:
@@ -143,7 +187,7 @@ def install(host,previous,replace=False):
     plan=getattr(host,'active_plan',None)
     if not plan:return
     import parameter_maintenance as pm
-    mapping=pm.mapping_snapshot(host.work_repository.path)
+    mapping=plan.get('_plan_mapping') or pm.mapping_snapshot(host.work_repository.path)
     if mapping['conflict']:host._mapping_error='请先在全局分类映射核对旧门店差异';return
     codes={i['code'] for i in plan['stores']}
     prepared={}

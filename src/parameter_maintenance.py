@@ -72,6 +72,10 @@ def mapping_snapshot(path):
         exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='global_category_mapping'").fetchone()
         row = db.execute('SELECT payload FROM global_category_mapping WHERE id=1').fetchone() if exists else None
         stores = {c:store_defaults.decode(json.loads(raw)) for c,raw in db.execute('SELECT code,data FROM stores')}
+    return mapping_for(row, stores)
+
+
+def mapping_for(row, stores):
     variants = {}
     for code, store in stores.items():
         if not store_defaults.has_parameters(store):continue

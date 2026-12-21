@@ -15,8 +15,9 @@ from parameter_guidance import help_text
 
 
 class PatchDialog(QDialog):
-    def __init__(self,parent,configs,section='store',selected=None,allow_empty=False):
+    def __init__(self,parent,configs,section='store',selected=None,allow_empty=False,*,plan=False):
         super().__init__(parent);self.setWindowTitle('门店通用参数' if section=='common' else '门店补货参数');self.resize(1060,720)
+        self.plan=plan
         self.configs=configs;self.section=section;self.changes={};self.allow_empty=allow_empty
         v=QVBoxLayout(self)
         v.addWidget(label('仅修改勾选字段；未勾选项保留各店原值。分类参数两仓共用；主从仓、预算和策略在各自入口维护。','muted'))
@@ -27,7 +28,9 @@ class PatchDialog(QDialog):
         self.table.setColumnWidth(0,55);self.table.setColumnWidth(1,285);self.table.setColumnWidth(2,220);self.table.setColumnWidth(3,180)
         self.table.horizontalHeader().setSectionResizeMode(4,QHeaderView.ResizeMode.Stretch)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers);v.addWidget(self.table,1)
-        self.fields=pm.fields(configs.values(),section);self.controls={};self.table.setRowCount(len(self.fields))
+        self.fields=pm.fields(configs.values(),section)
+        if plan:self.fields+=pm.fields(configs.values(),'common')
+        self.controls={};self.table.setRowCount(len(self.fields))
         for i,f in enumerate(self.fields):
             check=QCheckBox();check.setChecked(f in set(map(tuple,selected or [])));self.table.setCellWidget(i,0,check)
             self.table.setItem(i,1,QTableWidgetItem(pm.title(f)))
@@ -52,9 +55,14 @@ class PatchDialog(QDialog):
             text=displays[0] if len(displays)==1 else '多种值（各店保留）'
             item=QTableWidgetItem(text);item.setToolTip('\n'.join(displays));self.table.setItem(i,2,item)
             mode=QComboBox();mode.addItem('指定值','set');mode.addItem('恢复系统默认' if f[0]!='profile_parameters' else '沿用门店通用值','default')
-            if len(vals)==1 and vals[0]=='沿用门店':mode.setCurrentIndex(1)
+            if plan:
+                mode.removeItem(1)
+                if f[0]=='profile_parameters':mode.addItem('沿用门店通用值','common')
+                mode.addItem('恢复跟随来源','follow')
+                if f[0]=='parameters':self.table.item(i,1).setText('通用 / '+pm.title(f))
+            elif len(vals)==1 and vals[0]=='沿用门店':mode.setCurrentIndex(1)
             edit=QLineEdit();edit.setPlaceholderText('填写百分比或小数' if percent else '填写非负数字')
-            if len(vals)==1 and isinstance(vals[0],(int,float)):edit.setText(fmt(vals[0]))
+            if not plan and len(vals)==1 and isinstance(vals[0],(int,float)):edit.setText(fmt(vals[0]))
             mode.currentIndexChanged.connect(lambda _,m=mode,e=edit,ch=check:e.setEnabled(ch.isChecked() and m.currentData()=='set'))
             check.toggled.connect(lambda on,m=mode,e=edit:(m.setEnabled(on),e.setEnabled(on and m.currentData()=='set')))
             mode.setEnabled(check.isChecked());edit.setEnabled(check.isChecked());self.table.setCellWidget(i,3,mode);self.table.setCellWidget(i,4,edit)
@@ -64,13 +72,28 @@ class PatchDialog(QDialog):
         from joined_filter_ui import table_subset
         def match(*_):
             t=self.search.text().lower()
-            self.joined.restrict([i for i,f in enumerate(self.fields) if t in pm.title(f).lower()])
+            group=self.group.currentData() if plan and hasattr(self,'group') else ''
+            def section_of(f):
+                return f[1] if f[0]=='warehouses' else 'common' if f[0]=='parameters' else 'category'
+            self.joined.restrict([i for i,f in enumerate(self.fields) if t in pm.title(f).lower()
+                                  and (not group or section_of(f)==group)])
         self.joined=table_subset('parameter.patch.'+section,self,v,self.table,match,
                                  scope='仅查找 · 保存全部已勾选参数',skip=(0,3,4))
         self.search.textChanged.connect(match)
         row=QHBoxLayout();row.addWidget(button('清空勾选',self.clear))
+        if self.plan:
+            self.also=QCheckBox('同时更新门店长期默认')
+            row.addWidget(self.also)
+            self.group=QComboBox()
+            self.group.addItem('全部参数','')
+            for wh in dict.fromkeys(f[1] for f in self.fields if f[0]=='warehouses'):
+                self.group.addItem(wh+'周期',wh)
+            self.group.addItem('分类参数 · 两仓共用','category')
+            self.group.addItem('通用参数','common')
+            v.insertWidget(1,self.group)
+            self.group.currentIndexChanged.connect(match)
         if section=='common':row.addWidget(button('全部采用默认通用方案',self.defaults))
-        row.addStretch();row.addWidget(button('取消',self.reject));row.addWidget(button('核对修改',self.finish,True));v.addLayout(row)
+        row.addStretch();row.addWidget(button('取消',self.reject));row.addWidget(button('核对调整' if plan else '核对修改',self.finish,True));v.addLayout(row)
 
     def clear(self):
         for check,_,_ in self.controls.values():check.setChecked(False)
@@ -82,15 +105,26 @@ class PatchDialog(QDialog):
             changes={}
             for f,(check,mode,edit) in self.controls.items():
                 if not check.isChecked():continue
-                if mode.currentData()=='default':changes[f]=pm.default_value(f)
+                if self.plan and mode.currentData()=='follow':changes[f]=None
+                elif self.plan and mode.currentData()=='common':changes[f]='沿用门店'
+                elif mode.currentData()=='default':changes[f]=pm.default_value(f)
                 else:
                     raw=edit.text().strip()
                     if not raw:raise ValueError(pm.title(f)+'：请填写设置值，或选择恢复默认')
                     changes[f]=numeric(raw,f[-1])
             if not changes and not self.allow_empty:raise ValueError('请勾选需要修改的参数')
-            for c in self.configs.values():pm.patch(c,changes)
+            if self.plan:
+                if self.also.isChecked() and None in changes.values():raise ValueError('恢复跟随只属于本计划，请取消长期联写')
+                if not self.on_review(changes,self.also.isChecked()):return
+            else:
+                for c in self.configs.values():pm.patch(c,changes)
             self.changes=changes;self.accept()
-        except (ValueError,KeyError) as exc:QMessageBox.warning(self,'参数未应用',str(exc))
+        except (ValueError,KeyError) as exc:
+            if self.plan:
+                box=QMessageBox(QMessageBox.Icon.Warning,'请核对参数',str(exc).splitlines()[0][:200],QMessageBox.StandardButton.Ok,self)
+                if '\n' in str(exc):box.setDetailedText(str(exc))
+                box.exec()
+            else:QMessageBox.warning(self,'参数未应用',str(exc))
 
 
 def edit_stores(parent,host,codes,section='store',scope='defaults',*,available_only=False):

@@ -40,7 +40,11 @@ def read(db):
     stores={s:decode(loads(raw)) for s,raw in db.execute('SELECT code,data FROM stores')}
     exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='replenishment_plans'").fetchone()
     plans=[loads(r[0]) for r in db.execute('SELECT payload FROM replenishment_plans ORDER BY created,id')] if exists else []
-    data={'presets':presets,'stores':stores,'plans':plans}
+    from parameter_maintenance import mapping_for
+    has_mapping=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='global_category_mapping'").fetchone()
+    row=db.execute('SELECT payload FROM global_category_mapping WHERE id=1').fetchone() if has_mapping else None
+    mapping=mapping_for(row,stores)
+    data={'presets':presets,'stores':stores,'plans':plans,'mapping':{k:mapping[k] for k in ('mapping','conflict','current')}}
     data['token']=hashlib.sha256(dumps(data).encode()).hexdigest()
     return data
 
@@ -137,13 +141,15 @@ def preserve_mapping(db,data):
     db.execute('INSERT INTO global_category_mapping_events(at,before_value,after_value) VALUES(?,?,?)',(now(),dumps(None),dumps(payload)))
 
 
-def save(repo,name,config,pid=None,expected=None):
+def save(repo,name,config,pid=None,expected=None,*,unique_name=False):
     schema.validate(config);name=name.strip()
     if not name or len(name)>60:raise ValueError('方案名称须为1～60字')
     if pid=='standard':raise ValueError('系统默认参数不可修改，请复制另存')
     pid=pid or uuid.uuid4().hex
     with closing(repo.writer()) as db,db:
         db.execute('BEGIN IMMEDIATE');data=read(db);check_scope(data,expected,presets=[pid],references_of=[pid])
+        if unique_name and any(p['name']==name for p in visible(data).values()):
+            raise ValueError('已有同名公共方案，请另取名称')
         version=db.execute('SELECT COALESCE(MAX(version),0)+1 FROM presets WHERE id=?',(pid,)).fetchone()[0]
         p={'id':pid,'version':version,'name':name,'config':copy.deepcopy(config),'builtin':False}
         db.execute('INSERT INTO presets(id,version,name,config) VALUES(?,?,?,?)',(pid,version,name,dumps(config)))
@@ -152,6 +158,8 @@ def save(repo,name,config,pid=None,expected=None):
             old_mapping=r['preset']['config']['category_profiles']
             r['preset']=bound(p);r['preset']['config']['category_profiles']=old_mapping;r['saved']=now()
         write_stores(db,before,after,'更新参数预案：'+name)
+        from plan_parameters import verify_references
+        verify_references(db,codes,[pid])
     return p
 
 
@@ -164,6 +172,8 @@ def assign(repo,codes,pid,expected):
             r=copy.deepcopy(before[s] or base());mapping=r['preset']['config']['category_profiles']
             r['preset']=bound(p);r['preset']['config']['category_profiles']=mapping;r['saved']=now();after[s]=r
         write_stores(db,before,after,'选择门店默认参数预案：'+p['name'])
+        from plan_parameters import verify_references
+        verify_references(db,codes)
     return after
 
 
@@ -196,6 +206,12 @@ def delete(repo,pid,replacement,expected):
             new['revision']+=1;new['updated']=now()
             db.execute('UPDATE replenishment_plans SET payload=? WHERE id=?',(dumps(new),new['id']))
             Repository.event(db,'替换已删除参数预案',old,new)
+        from plan_parameters import verify_references,validate_sources
+        verify_references(db,codes)
+        changed=read(db)
+        for revised in changed['plans']:
+            if any(plan['id']==revised['id'] for plan,_ in refs) and any(i.get('plan_override') for i in revised['stores']):
+                validate_sources(changed,revised,changed['mapping'])
         # Versions remain available to old snapshots/history, absent from choices.
         db.execute('UPDATE presets SET archived=1 WHERE id=?',(pid,))
 
@@ -204,12 +220,15 @@ def freeze(plan,repo,*,data=None):
     if plan.get('parameter_mode')!=MODE:return copy.deepcopy(plan)
     if '_resolved_presets' in plan:return copy.deepcopy(plan)
     data=snapshot(repo) if data is None else data;p=copy.deepcopy(plan);resolved={}
-    from store_parameter_import import base
+    from plan_parameters import effective,KEY
     for item in p['stores']:
         s=item['code'];pid=item.get('preset_id')
-        value=resolve(data,pid) if pid else copy.deepcopy((data['stores'].get(s) or base())['preset'])
+        value=effective(data,item)
         value['parameter_source']={'kind':'补货预案指定' if pid else '自动填写' if value.get('implicit_default') or s not in data['stores'] else '门店默认','plan_name':plan['name'],'store':s,
                                    'preset_id':value['id'],'preset_name':value['name'],'preset_version':value['version']}
+        if item.get(KEY):
+            value['parameter_source'][KEY]=copy.deepcopy(item[KEY])
+            p['_plan_mapping']=copy.deepcopy(data['mapping'])
         resolved[s]=value
     p['_resolved_presets']=resolved
     return p

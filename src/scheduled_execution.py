@@ -33,7 +33,7 @@ def freeze(folder, schedule, day):
         require_arranged_stores({'plan':plan},{k:v for k,v in schedule.items() if k!='observation_scope'})
         selected=set(schedule['observation_scope'])
         plan={**plan,'stores':[item for item in plan['stores'] if item['code'] in selected]}
-    mapping=pm.mapping_snapshot(path)
+    mapping=plan.get('_plan_mapping') or pm.mapping_snapshot(path)
     if mapping['conflict']:raise ValueError('全局分类映射待核对，请在参数设置保存后再试')
     priority=priority_list.Repository(folder);master=warehouse_catalog.Repository(folder)
     defaults=parameter_data['stores'];routes=master.routes();profile=priority_list.catalog_profile({});budgets=priority.budgets()

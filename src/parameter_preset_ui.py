@@ -61,7 +61,7 @@ class PresetLibrary(QDialog):
         try:
             codes,refs=pp.references(self.data,p['id']) if not copying else ([],[])
             if not confirm(self,'保存参数预案',f'保存“{name.text()}”。后续采用时影响 {len(codes)} 家门店默认、{len(refs)} 条补货预案指定；当前作业与历史保持不变。'):return
-            pp.save(self.repo,name.text(),d.config,None if copying else p['id'],self.data);self.refresh()
+            pp.save(self.repo,name.text(),d.config,None if copying else p['id'],self.data,unique_name=copying);self.refresh()
         except Exception as exc:QMessageBox.warning(self,'预案未保存',str(exc))
     def remove(self):
         p=self.current()
@@ -225,65 +225,4 @@ def copy_store_default(scene):
     finally:library.deleteLater();scene.refresh()
 
 
-class StorePlanEditor(QDialog):
-    def __init__(self,host,value=None,copying=False):
-        super().__init__(host);self.host=host;self.expected=None if copying else value
-        self.setWindowTitle('补货预案 · 每店选择参数');self.resize(1050,700)
-        self.data=pp.snapshot(host.work_repository);self.options=pp.visible(self.data)
-        v=QVBoxLayout(self);self.name=QLineEdit(value['name']+(' 副本' if copying else '') if value else '')
-        self.name.setPlaceholderText('补货预案名称，例如青岛线');v.addWidget(self.name)
-        self.note=QLineEdit(value.get('note','') if value else '');self.note.setPlaceholderText('备注（可选）');v.addWidget(self.note)
-        v.addWidget(label('勾选门店，按顺序执行。各店默认跟随门店默认，也可指定完整参数预案。预算与主从仓不在这里设置。','muted'))
-        if value and value.get('parameter_mode')!=pp.MODE:v.addWidget(label('正在转换旧预案：保存后不再使用旧勾选字段；请逐店核对参数选择。','section'))
-        self.search=QLineEdit();self.search.setPlaceholderText('搜索门店');self.search.textChanged.connect(self.filter);v.addWidget(self.search)
-        self.table=QTableWidget(0,3);self.table.setHorizontalHeaderLabels(['选择','门店','本预案采用的参数']);self.table.setColumnWidth(0,60);self.table.setColumnWidth(1,400);self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers);v.addWidget(self.table,1)
-        from joined_filter_ui import table_subset
-        self.joined=table_subset('presets.members',self,v,self.table,self.filter,
-                                 scope='按门店名称和编码查找 · 采用全部勾选',skip=(0,2))
-        chosen={i['code']:i for i in (value or {}).get('stores',[])}
-        names={s:i['name'] for s,i in chosen.items()};names.update({s:n for s,n in plans.available(host).items() if s not in names})
-        self.rows=[{'code':s,'name':n,'selected':s in chosen if value else s in host.selected_codes(),'preset_id':chosen.get(s,{}).get('preset_id')} for s,n in names.items()]
-        self.fill()
-        row=QHBoxLayout();row.addWidget(button('勾选当前筛选',lambda:self.check_visible(True)));row.addWidget(button('清空全部勾选',lambda:self.check_visible(False)));row.addWidget(button('↑ 上移',lambda:self.move(-1)));row.addWidget(button('↓ 下移',lambda:self.move(1)));v.addLayout(row)
-        row=QHBoxLayout();self.batch=QComboBox();self.batch.addItem('跟随门店默认',None)
-        for p in self.options.values():self.batch.addItem(title(p),p['id'])
-        row.addWidget(self.batch,1);row.addWidget(button('设置所有勾选门店的参数选择',self.set_selected));v.addLayout(row)
-        row=QHBoxLayout();row.addWidget(button('取消',self.reject));row.addWidget(button('保存补货预案',self.save,True));v.addLayout(row)
-    def fill(self):
-        self.table.setRowCount(len(self.rows))
-        for i,r in enumerate(self.rows):
-            check=QTableWidgetItem();check.setFlags(Qt.ItemFlag.ItemIsEnabled|Qt.ItemFlag.ItemIsUserCheckable);check.setCheckState(Qt.CheckState.Checked if r['selected'] else Qt.CheckState.Unchecked);self.table.setItem(i,0,check)
-            self.table.setItem(i,1,QTableWidgetItem(r['name']+' · '+r['code']))
-            from store_defaults import has_parameters
-            saved=self.data['stores'].get(r['code']);default=saved['preset']['name'] if has_parameters(saved) else '未保存参数，准备时自动填写'
-            box=QComboBox();box.addItem('跟随门店默认 · '+default,None)
-            for p in self.options.values():box.addItem(title(p),p['id'])
-            index=box.findData(r['preset_id'])
-            if index<0:box.addItem('原有固定配置（兼容保留）' if r['preset_id']=='standard' else '原预案已不可用，请重新选择',r['preset_id']);index=box.count()-1
-            box.setCurrentIndex(index);self.table.setCellWidget(i,2,box)
-        self.filter()
-    def collect(self):
-        for i,r in enumerate(self.rows):r.update(selected=self.table.item(i,0).checkState()==Qt.CheckState.Checked,preset_id=self.table.cellWidget(i,2).currentData())
-    def filter(self):
-        text=self.search.text().lower()
-        self.joined.restrict([i for i,r in enumerate(self.rows) if text in (r['name']+' '+r['code']).lower()])
-    def check_visible(self,checked):
-        for i in range(len(self.rows)):
-            if not checked or not self.table.isRowHidden(i):self.table.item(i,0).setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
-    def set_selected(self):
-        for i in range(len(self.rows)):
-            if self.table.item(i,0).checkState()==Qt.CheckState.Checked:
-                box=self.table.cellWidget(i,2);box.setCurrentIndex(box.findData(self.batch.currentData()))
-    def move(self,delta):
-        i=self.table.currentRow();j=i+delta
-        if 0<=i<len(self.rows) and 0<=j<len(self.rows):
-            self.collect();self.rows[i],self.rows[j]=self.rows[j],self.rows[i];self.fill();self.table.setCurrentCell(j,1)
-    def save(self):
-        try:
-            self.collect();value={'name':self.name.text().strip(),'note':self.note.text().strip(),'parameter_mode':pp.MODE,
-                'stores':[{k:r[k] for k in ('code','name','preset_id')} for r in self.rows if r['selected']], 'config':__import__('parameter_schema').standard()}
-            plans.validate(value)
-            from business_ui import run
-            self.saved=run(self,plans.persist,(self.host.work_repository.path,value,self.expected),'保存补货预案',cancellable=False);self.accept()
-        except Exception as exc:QMessageBox.warning(self,'预案未保存',str(exc))
+from plan_editor import StorePlanEditor
