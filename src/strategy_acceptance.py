@@ -370,6 +370,17 @@ def test_impact(win,m,repo,day,root,check,wait,shot,report,start,choose,fill,upd
     win.loaded=None
 
 
+def legacy_sheet(m,repo,day):
+    # Exercise the saved pre-wizard editor with its original assertions.
+    # The guided import button has its own Windows suite in strategy_import_smoke.
+    from PySide6.QtWidgets import QFileDialog
+    from strategy_job import sheet_job,save_job,load_job
+    path,_=QFileDialog.getOpenFileName(m,'批量导入商品经营策略','','Excel (*.xlsx)')
+    job=sheet_job(path,repo,day)
+    save_job(repo,job)
+    m.open_job(load_job(repo,job.uid))
+
+
 def excel_case(m,repo,day,root,modal,check,wait,shot,report,updated,save,count):
     import openpyxl
     from hashlib import sha256
@@ -409,7 +420,7 @@ def excel_case(m,repo,day,root,modal,check,wait,shot,report,updated,save,count):
         check(len(review['proposal']['changes'])==count and not review['issues'],'D04 E06 明确改为新增，重新校验成功')
         save(d,'23-修正后核对')
     def launch():
-        modal(m.import_btn.click,'批量导入商品经营策略',file)
+        modal(lambda:legacy_sheet(m,repo,day),'批量导入商品经营策略',file)
     modal(launch,'strategyConfiguration',form)
     wait(lambda:m.ready,'导入自动刷新',180)
     with closing(read_connection(repo.path)) as db:
@@ -622,7 +633,7 @@ def extra_imports(m,repo,day,root,modal,check,wait,shot,updated,save):
             x.setDirectory(str(root))
             x.findChild(QLineEdit,'fileNameEdit').setText(name)
             x.accept()
-        modal(lambda:modal(m.import_btn.click,'批量导入商品经营策略',file),'strategyConfiguration',handler)
+        modal(lambda:modal(lambda:legacy_sheet(m,repo,day),'批量导入商品经营策略',file),'strategyConfiguration',handler)
         wait(lambda:m.ready,'完成该表校验')
     def stale(d):
         r=updated(d)

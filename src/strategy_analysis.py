@@ -257,7 +257,12 @@ def ledger_versions(repo,shops):
 
 
 def check_rules(job, keys, repo, stores, catalog, inventory, context, cancel):
-    proposal,products,current=examine(job,keys,repo,catalog,stores,cancel)
+    if job.form:
+        from strategy_import import evaluate,bind
+        detail={}
+        proposal,products,current=evaluate(job,keys,repo,catalog,stores,cancel,detail)
+    else:
+        proposal,products,current=examine(job,keys,repo,catalog,stores,cancel)
     if job.specs:
         check_scope(job,proposal,inventory,catalog,cancel)
     groups=defaultdict(set)
@@ -277,11 +282,15 @@ def check_rules(job, keys, repo, stores, catalog, inventory, context, cancel):
     pending=total([])
     pending.update(count=len(proposal['pairs']),changed=len({(c['values']['store'],c['values']['sku'])
                                                           for c in proposal['changes']}),waiting=len(proposal['pairs']))
-    return dict(model=MODEL_VERSION,key=(job.uid,job.rev),token=uuid4().hex,keys=tuple(keys),stamp=context,
+    selected=job.stores if job.form else pairs
+    result=dict(model=MODEL_VERSION,key=(job.uid,job.rev),token=uuid4().hex,keys=tuple(keys),stamp=context,
                 proposal=proposal,products=products,signatures=catalog.signatures if must_check and catalog else None,
                 issues=issues,groups=dict(groups),current=current,details={},stores={},skus={},summary=pending,cache={},
-                model_errors={},store_versions=ledger_versions(repo,pairs),inputs={},pairs=pairs,changes=changes,phase='rules',
-                roster=roster_proof(stores,pairs),blocked={issue['store'] for issue in proposal['notices']},coverage={},complete=set(),exact_keys=())
+                model_errors={},store_versions=ledger_versions(repo,selected),inputs={},pairs=pairs,changes=changes,phase='rules',
+                roster=roster_proof(stores,selected),blocked={issue['store'] for issue in proposal['notices']},coverage={},complete=set(),exact_keys=())
+    if job.form:
+        bind(job,result,detail)
+    return result
 
 
 def terms(p):

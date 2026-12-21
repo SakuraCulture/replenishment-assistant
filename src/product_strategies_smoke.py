@@ -134,6 +134,11 @@ def start_smoke(app, win, args):
         recorder = None
         try:
             app.setQuitOnLastWindowClosed(False)
+            if mode.startswith('import') and mode.isalnum():
+                from strategy_import_smoke import exercise_import
+                exercise_import(app,win,root,mode[6:],report,modal,wait,shot)
+                report['passed']=True
+                return
             if '--record-steps' in args[2:]:
                 if mode not in ('impactresume','impactseededpause','impactedit','impactseedededit'):
                     raise ValueError('此场景未声明录制范围')

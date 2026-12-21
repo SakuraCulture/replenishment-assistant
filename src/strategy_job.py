@@ -103,10 +103,13 @@ class Job:
     query: str = ''
     drill: tuple | None = None
     context: dict = field(default_factory=dict)
+    form: dict | None = None
 
     def snapshot(self):
         # Published edit records are replaced, never edited in place.
         other = copy(self)
+        if self.form:
+            other.form = self.form.copy()
         for k in ('rows','basis','edits','active','withdrawn','trail','routes','specs','context'):
             setattr(other,k,getattr(self,k).copy())
         return other
@@ -325,6 +328,8 @@ class Job:
                       basis=[(p,v) for p,v in self.basis.items() if p in pairs and v],
                       active=sorted(self.active-skip),trail=self.trail,
                       routes=[(p,v) for p,v in self.routes.items() if p in pairs],file=self.source['file'] if self.source else None)
+        if self.form:
+            common['form']=self.form
         if skip:
             available={pair_of(self.row(n)) for n in common['active']}
             common['stores']=sorted({s for s,k in available})
@@ -562,10 +567,17 @@ def commit(j,review,repo,cache,stores,actor,progress,cancel):
         raise Conflict('经办人已变化，请重新核对。')
     if review['key']!=(j.uid,j.rev) or review['proposal']['notices'] or j.day!=today():
         raise Conflict('日期、草稿或核对结果已变化，请重新核对。')
-    if not review['proposal']['changes']:
+    if not review['proposal']['changes'] and not j.form:
         raise ValueError('没有实际变更。')
     keys=frozenset(review['keys'])
-    if not keys<=j.active or {req['line'] for req in review['proposal']['requests']}!=keys:
+    expected=keys
+    if j.form:
+        ledger=review['ledger']
+        if (set(ledger)!=keys or keys!=set(j.rows) or not j.source or
+                any(row['state']=='待处理' for row in ledger.values())):
+            raise Conflict('请先核对原表全部待处理行。')
+        expected={n for n,r in ledger.items() if r['state']!='跳过' and not r.get('unchanged_state')}
+    if not keys<=j.active or {req['line'] for req in review['proposal']['requests']}!=expected:
         raise Conflict('提交清单与核对范围不一致。')
     if j.source and keys!=j.active:
         raise Conflict('Excel 需完整核对所有导入行。')
@@ -574,6 +586,9 @@ def commit(j,review,repo,cache,stores,actor,progress,cancel):
     title=draft_title(j,keys) if pending else None
     basis=review.get('store_versions',{})
     def verify_basis(db):
+        if j.form:
+            from strategy_import import verify
+            verify(db,j,review)
         # Also check unedited SKUs: store budget coupling may have changed the comparison.
         if basis and rules.exists(db):
             current=defaultdict(list)
@@ -608,11 +623,15 @@ def commit(j,review,repo,cache,stores,actor,progress,cancel):
                    saved_lines=[c['line'] for c in proposal['changes']],
                    file=j.source['file'] if j.source else None,submitted=sorted(keys),
                    saved=[(c['line'],p['id'],p['revision'],p['action']) for c,p in zip(proposal['changes'],saved)])
+        if j.form:
+            from strategy_import import record
+            record(db,j,review,saved,trail)
         db.execute(f'INSERT INTO {ARCHIVE} VALUES(?,?,?,?,?)',
                    (review['token'],j.uid,stamp,actor,pack(trail)))
     try:
         return save_checked(repo,cache,proposal,snapshot,review['products'],review['signatures'],
-                            actor,j.source,progress,cancel,finalize=finalize,preflight=verify_basis),pending
+                            actor,j.source,progress,cancel,finalize=finalize,preflight=verify_basis,
+                            **({'record_unchanged':True} if j.form else {})),pending
     except Exception:
         recovered=recovered_submission(repo,j,review,actor)
         if recovered is not None:

@@ -454,13 +454,13 @@ class Repository:
     def preview(self, requests, stores, products, day=None):
         return prepare(self.list(requests=requests), requests, stores, products, day or today())
 
-    def save(self, proposal, stores, products, operator, source=None, progress=lambda _: None, cancel=None, *, finalize=None, preflight=None):
+    def save(self, proposal, stores, products, operator, source=None, progress=lambda _: None, cancel=None, *, finalize=None, preflight=None, record_unchanged=False):
         operator = text(operator)
         if not operator or len(operator) > 60:
             raise ValueError('请填写维护人员（1～60 字）')
         if proposal['notices']:
             raise ValueError('存在待修正的导入或维护记录，请先核对')
-        if not proposal['changes']:
+        if not proposal['changes'] and not (record_unchanged and source and finalize and preflight):
             return []
         stamp = now()
         with transaction(self.path, cancel, operation='product_holding.save', progress=progress) as db:

@@ -16,7 +16,7 @@ from product_strategy_ui import StrategyServices,roster,filing,effective_table
 from replenishment_plans import Repository
 from runtime_support import checkpoint
 from work_repository import today,read_connection,loads
-from strategy_job import (ACTIONS,ADD,TEMP,RESUME,STOP,Job,describe,sheet_job,load_job,drafts,
+from strategy_job import (ACTIONS,ADD,TEMP,RESUME,STOP,Job,describe,load_job,drafts,
                           pair_of,ARCHIVE,unpack,abandon)
 from product_strategy_batch import Scope
 from strategy_analysis import evidence,analyze
@@ -130,13 +130,16 @@ class Management(StrategyServices):
         self.date.setDisplayFormat('yyyy-MM-dd')
         self.date.setDate(QDate.fromString(self.day,'yyyy-MM-dd'))
         self.date.dateChanged.connect(self.reload)
+        import strategy_import_ui as guided
         self.export_btn=menu_button('导出',[
-            ('下载维护模板',lambda:self.perform(lambda:self.export('template',()))),
+            ('下载七列模板',lambda:self.perform(lambda:guided.download(self))),
+            ('下载原维护模板（13 列）',lambda:self.perform(lambda:self.export('template',()))),
             ('导出当前范围',lambda:self.perform(lambda:self.export('filtered',self.visible_policies()))),
             ('导出全部策略',lambda:self.perform(self.export_all)),
             ('当前有效库存上下限',lambda:self.perform(lambda:self.export('effective',self.effective_export())))])
         self.reopen=button('未完成作业',lambda:self.perform(self.restore))
-        layout.addLayout(row(*tabs,None,label('业务日期'),self.date,self.reopen,self.export_btn))
+        self.last_import=button('导入回执',lambda:self.perform(lambda:guided.receipt(self)))
+        layout.addLayout(row(*tabs,None,label('业务日期'),self.date,self.last_import,self.reopen,self.export_btn))
         self.metrics=label('正在读取本地策略','consoleHeading')
         layout.addWidget(self.metrics)
         self.dim=choice(('店品明细','按门店查看','按商品查看'))
@@ -190,7 +193,9 @@ class Management(StrategyServices):
         layout.addWidget(self.pages)
         self.count=Brief()
         self.note=Brief()
-        layout.addLayout(row(self.count,None,button('所选记录历史',lambda:self.perform(self.line_history)),
+        self.transfer=button('导出可应用策略清单',lambda:self.perform(lambda:guided.transfer(self)))
+        self.transfer.hide()
+        layout.addLayout(row(self.count,None,self.transfer,button('所选记录历史',lambda:self.perform(self.line_history)),
                              button('详情',lambda:self.side.setVisible(not self.side.isVisible()))))
         layout.addWidget(self.note)
 
@@ -240,6 +245,7 @@ class Management(StrategyServices):
             x.setChecked(n==i)
         self.ticked.clear()
         self.toolbar.setVisible(i!=2)
+        self.transfer.setVisible(i==1)
         self.history_bar.setVisible(i==2)
         self.group.setVisible(i!=2)
         self.export_btn.setVisible(i!=2)
@@ -467,7 +473,8 @@ class Management(StrategyServices):
 
     def open_job(self,job):
         self.receipt=''
-        dialog=Editor(self,job)
+        from strategy_import_ui import Guided
+        dialog=Guided(self,job) if job is None or job.form else Editor(self,job)
         try:
             done=dialog.exec()
         finally:
@@ -540,9 +547,7 @@ class Management(StrategyServices):
         self.open_job(run(self,read,(),'恢复原配置与核对依据'))
 
     def import_xls(self):
-        path,_=QFileDialog.getOpenFileName(self,'批量导入商品经营策略','','Excel (*.xlsx)')
-        if path:
-            self.open_job(run(self,sheet_job,(path,self.repo,today()),'读取维护表及原策略版本'))
+        self.open_job(None)
 
     def focus_record(self):
         entries=self.lookup.get(self.table.current())
