@@ -157,10 +157,15 @@ class BrowserStatus(QWidget):
 
     def refresh(self):
         if not shiboken6.isValid(self) or self.paused:return
+        startup=getattr(self.host,'browser_startup',None)
+        if hasattr(startup,'restore_if_due'):startup.restore_if_due()
         for kind in NAMES:
             owner=self.owner(kind);client=getattr(owner,'client',None)
-            if client is None:self.set_group(kind,'NOT_CONNECTED');continue
-            if not client.running:self.set_group(kind,'DISCONNECTED');continue
+            if client is None or not client.running or kind=='ax' and getattr(client,'_failure',None):
+                if kind=='ax' and hasattr(startup,'observe_ax') and startup.recovery.armed:
+                    startup.observe_ax({'state':'DISCONNECTED','reason':'COMPONENT_EXITED'},client)
+                self.set_group(kind,'NOT_CONNECTED' if client is None else 'DISCONNECTED')
+                continue
             if not getattr(owner,'started' if kind=='ax' else 'ready',False):
                 self.set_group(kind,'UNKNOWN');continue
             if kind in self.workers:
@@ -176,11 +181,10 @@ class BrowserStatus(QWidget):
                 try:states=states_for(k,data)
                 except (TypeError,AttributeError):self.set_group(k,'UNKNOWN');return
                 startup=getattr(self.host,'browser_startup',None)
-                if (k=='ax' and startup and data.get('login_state')
+                if (k=='ax' and startup and (data.get('login_state') or data.get('state')=='DISCONNECTED')
                         and startup.records.get('翱象') is at_request
                         and 'ax' not in getattr(startup, 'workers', {})):
-                    from browser_startup import ax_health
-                    startup.records['翱象'] = ax_health(at_request, data, c)
+                    startup.observe_ax(data,c)
                 for name,state in states.items():self.set_state(name,state)
             def failed(_text,k=kind,c=client):
                 if not self.paused and getattr(self.owner(k),'client',None) is c:self.set_group(k,'UNKNOWN' if c.running else 'DISCONNECTED')

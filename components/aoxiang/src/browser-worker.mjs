@@ -29,11 +29,15 @@ process.on('message',async message=>{
   try{
     let result;
     if(method==='connect'){
-      if(modules){ui=await modules.open(params.source==='purchase'?'purchase':'D13',params.expectedIdentity,{force:true});result={facts:bridge.facts,identity:modules.identity};loginResult();send({id,result});return;}
+      if(modules&&bridge.page?.isClosed()&&bridge.browser?.isConnected()){
+        unwatch?.();await modules.dispose().catch(()=>{});modules=null;
+        send({event:'connection',state:'CONNECTING'});
+        await bridge.restoreBackground();
+      }else if(modules){ui=await modules.open(params.source==='purchase'?'purchase':'D13',params.expectedIdentity,{force:true});result={facts:bridge.facts,identity:modules.identity};loginResult();send({id,result});return;}
       send({event:'connection',state:'CONNECTING'});
       if(!lock)lock=await ExclusiveLock.acquire(path.join(params.stateRoot,'runner.lock.sqlite'));
-      const facts=await bridge.bind(params.candidate,{timeout:params.timeout||60000,mode:params.mode||'background_tab',onPhase:phase=>send({event:'phase',phase})});
-      unwatch=watchBrowserConnection(bridge,state=>send({event:'connection',state}));
+      const facts=bridge.page&&!bridge.page.isClosed()&&bridge.facts?bridge.facts:await bridge.bind(params.candidate,{timeout:params.timeout||60000,mode:params.mode||'background_tab',onPhase:phase=>send({event:'phase',phase})});
+      unwatch=watchBrowserConnection(bridge,state=>send({event:'connection',state,reason:state==='DISCONNECTED'?(bridge.browser?.isConnected()?'JOB_PAGE_CLOSED':'EDGE_DISCONNECTED'):undefined}));
       await installPurchaseWriteFence(bridge.page);
       modules=new ModuleSession({page:bridge.page,adapters:{D13:AoxiangUI,purchase:PurchaseUI,purchase_create:PurchaseCreateUI},
         timeoutMs:params.pageTimeoutMs||30000,focusSession:bridge.takeFocusSession(),

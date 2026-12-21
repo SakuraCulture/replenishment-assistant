@@ -163,7 +163,7 @@ class StartupUi(unittest.TestCase):
         self.host.jst_generator=NS(worker=None)
         self.ax.gate=threading.Event();self.ui.start();self.wait(lambda:'jst' not in self.ui.workers)
         self.assertIn('ax',self.ui.workers)
-        manager = NS(host=self.host, folder=Path(self.temp.name))
+        manager = NS(host=self.host, folder=Path(self.temp.name), _allocation_busy=Manager._allocation_busy)
         self.assertTrue(Manager.busy(manager))
         self.ax.gate.set();self.wait(lambda:not self.ui.workers)
         self.assertFalse(Manager.busy(manager))

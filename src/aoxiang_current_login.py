@@ -13,7 +13,9 @@ def current_configuration(client,progress=lambda _:None,cancel=None,*,original_r
     progress('正在读取当前Edge登录；不要求配置账号ID，也不创建平台任务…')
     began=time.monotonic();job=client.request('setup.check_login');deadline=began+180;stopped=False
     while job['state']=='RUNNING' or job.get('cleanup_pending'):
-        if ((cancel is not None and cancel.is_set()) or time.monotonic()>deadline) and not stopped:
+        # A foreground takeover drains the read, then returns the same live page.
+        handoff=cancel is not None and cancel.is_set() and getattr(cancel,'handoff',False)
+        if ((cancel is not None and cancel.is_set() and not handoff) or time.monotonic()>deadline) and not stopped:
             client.request('setup.cancel',setup_id=job['id']);stopped=True
         progress((job.get('stage') or '核验当前Edge登录')+f' · 已用 {int(time.monotonic()-began)} 秒 · 尚未开始本次取数')
         time.sleep(.15);job=client.request('setup.status',setup_id=job['id'])
@@ -43,7 +45,9 @@ def current_template(client,receipt,config,progress=lambda _:None,cancel=None):
     checkpoint(cancel);progress('登录已变化，正在获取当前登录的采购模板；尚未创建采购单…')
     job=client.request('template.start');deadline=time.monotonic()+180;stopped=False
     while job.get('state')=='RUNNING' or job.get('cleanup_pending'):
-        if ((cancel is not None and cancel.is_set()) or time.monotonic()>deadline) and not stopped:
+        # A foreground takeover drains the read, then returns the same live page.
+        handoff=cancel is not None and cancel.is_set() and getattr(cancel,'handoff',False)
+        if ((cancel is not None and cancel.is_set() and not handoff) or time.monotonic()>deadline) and not stopped:
             client.request('template.cancel',template_id=job['id']);stopped=True
         time.sleep(.15);job=client.request('template.status',template_id=job['id'])
         progress(job.get('stage') or '核验当前采购模板')

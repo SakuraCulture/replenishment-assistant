@@ -104,6 +104,30 @@ test('scheduled preflight reads saved binding and cancels preview without modify
   await c.setup.cancel(job.id);assert.deepEqual(await readConfiguration(c.root),before);
   await assert.rejects(c.setup.verifySaved(['missing']),/预案门店尚未核验/);
 });
+test('borrowed login cancelled in flight is drained without closing, and strictly verified again',async t=>{
+  const c=await context(t);c.setup.browsers=new BoundBrowserPool();c.setup.state={root:c.root,recordReceipt:()=>true};
+  t.after(()=>c.setup.browsers.close());
+  const job=c.setup.begin(params(c.root));await c.setup.promise;await c.setup.commit(job.id);
+  const worker=c.setup.browsers.browser.client;
+  let ready,finish;const pending=new Promise(r=>ready=r),drain=new Promise(r=>finish=r);
+  worker.observeLogin=async()=>{ready();return drain;};worker.drain=async()=>drain;
+  const check=await c.setup.verifySaved([]);await pending;
+  await c.setup.cancel(check.id);assert.equal(c.setup.busy,true);
+  finish({identity});await c.setup.promise;
+  assert.equal(c.setup.job.state,'CANCELLED');assert.equal(c.setup.browsers.browser.connected,null);
+  assert.equal(worker.closed,undefined);
+  await c.setup.verifySaved([],true);await c.setup.promise;
+  assert.equal(c.setup.job.state,'VERIFIED');assert.equal(c.setup.browsers.browser.client,worker);
+});
+test('automatic restore refuses a changed identity and keeps the saved configuration',async t=>{
+  const c=await context(t);c.setup.browsers=new BoundBrowserPool();c.setup.state={root:c.root,recordReceipt:()=>true};
+  t.after(()=>c.setup.browsers.close());
+  const job=c.setup.begin(params(c.root));await c.setup.promise;await c.setup.commit(job.id);
+  const before=await readConfiguration(c.root);
+  c.setup.browsers.browser.client.recheckLogin=async()=>({identity:{...identity,accountId:'changed'}});
+  await c.setup.verifySaved([],true);await c.setup.promise;
+  assert.equal(c.setup.job.error.code,'WRONG_IDENTITY');assert.deepEqual(await readConfiguration(c.root),before);
+});
 async function context(t,behavior={}){
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'ax-setup-')),calls=[];
   class Client{

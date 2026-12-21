@@ -15,7 +15,7 @@ const fields={ping:[],'session.release':[],'session.status':[],'session.health':
   'collection.retry_selected':['command_id','indices','sequence','retry_id'],
   'collection.review_retry':['command_id','index','sequence','retry_id'],
   events:['command_id','after','limit'],pause:['command_id'],resume:['command_id'],retry:['command_id','indices','sequence'],shutdown:[],
-  discover:[],'setup.check_login':[],'setup.verify_saved':['codes'],'setup.start':['candidate','output_root','targets'],'setup.status':['setup_id'],
+  discover:[],'setup.check_login':[],'setup.restore_login':[],'setup.verify_saved':['codes'],'setup.start':['candidate','output_root','targets'],'setup.status':['setup_id'],
   'setup.cancel':['setup_id'],'setup.commit':['setup_id'],
   'template.start':[],'template.status':['template_id'],'template.cancel':['template_id'],
   'purchase.reserve':['package_file','package_sha256'],'purchase.start':['purchase_id','expected_task_id'],'purchase.submit':['purchase_id'],'purchase.verify':['purchase_id','original_units'],

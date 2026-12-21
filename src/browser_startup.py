@@ -30,6 +30,8 @@ def error_result(error):
     if code == 'WAIT_BROWSER_SETUP':
         return result('CONFIG_REQUIRED', '请在原来登录翱象的 Edge 打开 edge://inspect/#remote-debugging，'
                       '允许当前实例连接后点“重新检查”。无需重绑门店。', code)
+    if code in {'CONNECTION_NOT_ESTABLISHED','EDGE_PERMISSION_REQUIRED'}:
+        return result('CONFIG_REQUIRED','请在原 Edge 浏览器核对连接许可，再点“重新检查”。原业务任务保留。'+message, code)
     if code in {'LOGIN_REQUIRED', 'LOGIN_TIMEOUT', 'NOT_LOGGED_IN', 'WAIT_LOGIN'}:
         return result('LOGIN_REQUIRED', '请在对应浏览器完成登录；程序会自动复核。' + message, code)
     if code == 'WRONG_ACCOUNT':
@@ -43,7 +45,13 @@ def error_result(error):
 
 def ax_health(previous, data, client):
     """An indeterminate heartbeat cannot mask an actionable login failure."""
-    if data.get('login_error'):
+    if data.get('state')=='DISCONNECTED':
+        from ax_connection import REASONS
+        if previous and previous.get('client') is client and previous.get('state') in ('WRONG_ACCOUNT','CONFIG_REQUIRED','LOGIN_REQUIRED'):
+            return previous
+        code=data.get('reason') or 'BROWSER_DISCONNECTED'
+        value=result('DISCONNECTED',REASONS.get(code,'原连接已断开')+'，请核对原任务。',code)
+    elif data.get('login_error'):
         value = error_result(data['login_error'])
     elif data.get('login_state') == 'VERIFIED' and data.get('state') == 'CONNECTED':
         value = result('READY','当前共享连接的商家身份已核验。')
@@ -55,7 +63,7 @@ def ax_health(previous, data, client):
     return {**value,'client':client}
 
 
-def check_ax(client, cancel, report):
+def check_ax(client, cancel, report, *, restore=False):
     name = '翱象'
     report(name, result('CHECKING', '正在复用原浏览器配置，连接并核验商家登录…'))
     client.start()
@@ -65,7 +73,7 @@ def check_ax(client, cancel, report):
     if not config.get('configured') or (not config.get('enabled', True) and config.get('login_policy')!='current_edge'):
         report(name, result('CONFIG_REQUIRED', '尚未保存翱象商家与门店绑定。请在“翱象配置”完成首次业务绑定；已保存后每次启动自动连接。', 'NOT_CONFIGURED'))
         return
-    job = client.request('setup.check_login')
+    job = client.request('setup.restore_login' if restore else 'setup.check_login')
     ident = job['id']; stopped = False; deadline = time.monotonic() + 180
     while job['state'] == 'RUNNING' or job.get('cleanup_pending'):
         if ((cancel.is_set() and not getattr(cancel, 'handoff', False)) or time.monotonic() > deadline) and not stopped:

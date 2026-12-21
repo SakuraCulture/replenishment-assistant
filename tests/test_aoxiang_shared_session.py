@@ -62,6 +62,14 @@ class SharedSessionTests(unittest.TestCase):
         self.assertFalse(lease.reset());self.assertIs(self.owner.client,old)
         old.can_close=True;self.assertTrue(lease.reset());lease.start()
         self.assertEqual(len(self.created),2);self.assertFalse(old.running);lease.close()
+    def test_single_timeout_waits_for_same_owner_ack(self):
+        lease=self.lease();lease.start();c=self.owner.client
+        from unittest.mock import Mock
+        c.request=Mock(side_effect=[TimeoutError(),{'idle':True}])
+        self.assertFalse(lease.close());self.assertTrue(self.gate.yielding)
+        self.assertTrue(lease.close());self.assertFalse(self.gate.yielding)
+        self.assertEqual(c.closes,0);self.assertIs(self.owner.client,c)
+        self.assertEqual([v.args[0] for v in c.request.call_args_list],['session.release']*2)
     def test_unknown_handoff_never_grants_operation_before_exit(self):
         lease = self.lease();lease.start();c=self.owner.client;c.can_close=False
         def unknown(*a,**kw):raise TimeoutError('unknown')

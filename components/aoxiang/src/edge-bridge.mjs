@@ -75,6 +75,14 @@ export class EdgeBridge {
       throw new AppError('CONNECTION_NOT_ESTABLISHED','Edge连接未建立；请检查浏览器是否弹出允许连接提示后再继续',{cause:redact(String(error.message)).slice(0,1500)});
     } finally {if(this.marker){this.marker.closeAllConnections();await new Promise(r=>this.marker.close(r));this.marker=null;}}
   }
+  async restoreBackground(){
+    if(!this.page?.isClosed()||!this.browser?.isConnected()||!this.verifiedJob)
+      fail('BROWSER_DISCONNECTED','原浏览器连接已失效，需重新核验');
+    const {target,expected}=this.verifiedJob;
+    // A unique local marker on a new background page. Reuse only the verified profile.
+    const targetId=await this.backgroundJob('about:blank#ax-'+crypto.randomUUID(),target,expected);
+    this.facts={...this.facts,ownedTargetId:targetId};
+  }
   async backgroundJob(jobUrl,verifiedTarget,expected){
     const markerPage=this.page,context=markerPage.context(),session=await this.browser.newBrowserCDPSession();
     try{
@@ -95,7 +103,8 @@ export class EdgeBridge {
       this.page=job;
       // Closing only our short-lived binding page lets Edge return to the
       // user's previous tab. Never bring the background job to the foreground.
-      await markerPage.close({runBeforeUnload:false});this.ownedPages.delete(markerPage);
+      if(!markerPage.isClosed())await markerPage.close({runBeforeUnload:false});
+      this.ownedPages.delete(markerPage);this.verifiedJob={target:verifiedTarget,expected};
       return targetId;
     }finally{await session.detach();}
   }
