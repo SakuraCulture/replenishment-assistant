@@ -187,6 +187,8 @@ def _transfer(book,sheet,lines,scope,cancel):
 def load(content, applying, scope, progress, cancel):
     with closing(_book(content)) as book:
         names=set(book.sheetnames)
+        if '店品达成' in names or '范围与汇总' in names:
+            raise ValueError('这是库存达成核查的只读结果，请下载七列模板或导出可应用策略清单。')
         if '失败记录' in names:
             raise ValueError('这是失败记录，只有原表行、编码和待处理原因，缺少可执行的数量或操作。请找回原维护表，或在此下载简化模板重新填写。')
         if '有效上下限' in names:

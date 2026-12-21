@@ -26,17 +26,29 @@ from ui_controls import button,label
 import product_strategies as rules
 
 
-def read_view(repo,day,history,catalog,results,cancel):
+def read_view(repo,day,history,catalog,results,cancel,*,review=False):
     shops=roster(repo.path)
     records=repo.list()
     by_pair=rules.grouped(records)
     stats={}
     enabled={}
     facts={}
+    report=None
     if history:
         with closing(read_connection(repo.path)) as db:
             rows=[loads(v) for v, in db.execute('SELECT payload FROM product_holding_versions')] if rules.exists(db) else []
             rows.sort(key=lambda x:(x['saved'],x['revision']),reverse=True)
+    elif review:
+        from strategy_attainment import bounds,load,row_key
+        rows=records
+        targets=bounds(rows,day)
+        report=load(repo,day,catalog,results,lambda _:None,cancel,frozen_rules=targets)
+        for pair,entries in by_pair.items():
+            if pair in targets:
+                enabled[pair]=[p for p in entries if rules.status(p,day)=='生效中' and rules.has_bounds(p)]
+        for v in report['rows']:
+            pair=row_key(v)
+            stats[pair]=dict(v,new=(v['low'],v['high']))
     else:
         rows=records
         from scheduled_snapshots import Reference,identity_for
@@ -72,7 +84,7 @@ def read_view(repo,day,history,catalog,results,cancel):
                 enabled[pair]=active
             terms=rules.range_for(active)
             stats[pair]=analyze((terms,terms),facts.get(pair,{}))
-    return shops,rows,by_pair,enabled,stats,day,history
+    return shops,rows,by_pair,enabled,stats,day,history,report
 
 
 def audit_rows(path,ident,version,progress,cancel):
@@ -142,6 +154,9 @@ class Management(StrategyServices):
         layout.addLayout(row(*tabs,None,label('业务日期'),self.date,self.last_import,self.reopen,self.export_btn))
         self.metrics=label('正在读取本地策略','consoleHeading')
         layout.addWidget(self.metrics)
+        from strategy_attainment_ui import Bar
+        self.stock_bar=Bar(self)
+        layout.addWidget(self.stock_bar)
         self.dim=choice(('店品明细','按门店查看','按商品查看'))
         self.dim.currentIndexChanged.connect(self.render)
         self.store_btn=button('门店范围',lambda:self.perform(self.select_stores))
@@ -149,7 +164,7 @@ class Management(StrategyServices):
         self.search=edit('门店、商品、标签、编号、原因、经办人')
         self.search.textChanged.connect(lambda *_:self.search_wait.start())
         self.group=choice(('全部','长期策略','临时策略','即将到期','未达下限','超出上限','策略冲突','重叠策略',
-                           '资料待核','已停用','待生效','已到期','生效中'))
+                           '资料待核','已停用','待生效','已到期','生效中','已达成','未达成明细'))
         self.group.currentIndexChanged.connect(self.render)
         self.fields=menu_button('字段',[])
         layout.addLayout(row(self.dim,self.store_btn,self.sku_btn,self.group,self.search,self.fields,button('重置',self.reset)))
@@ -218,12 +233,15 @@ class Management(StrategyServices):
         from final_list_preparation import captured_results
         items=captured_results(h.results, tuple(h.results)) if self.day==h.job_day and not h.input_dirty else {}
         args=self.repo,self.day,self.mode==2,self.manager.data,items
-        self.loader.submit(lambda cancel:read_view(*args,cancel))
+        self.stock_bar.setEnabled(False)
+        review=self.mode==0
+        self.loader.submit(lambda cancel:read_view(*args,cancel,review=review))
 
     def adopt(self,reply,error):
         if error:
             return self.message(error)
-        self.stores,self.records,self.ledger,self.effective,self.data,self.day,self.history_view=reply
+        self.stores,self.records,self.ledger,self.effective,self.data,self.day,self.history_view,self.stock=reply
+        self.stock_bar.setEnabled(self.mode==0)
         self.configured_stores={s for s,k in self.ledger}
         self.ready=True
         self.toolbar.setEnabled(True)
@@ -245,12 +263,15 @@ class Management(StrategyServices):
             x.setChecked(n==i)
         self.ticked.clear()
         self.toolbar.setVisible(i!=2)
+        self.stock_bar.setVisible(i==0)
+        if i!=0 and self.group.currentText() in ('已达成','未达成明细'):
+            with QSignalBlocker(self.group):self.group.setCurrentIndex(0)
         self.transfer.setVisible(i==1)
         self.history_bar.setVisible(i==2)
         self.group.setVisible(i!=2)
         self.export_btn.setVisible(i!=2)
         self.reopen.setVisible(i!=2)
-        if not self.ready or self.history_view!=(i==2):
+        if not self.ready or self.history_view!=(i==2) or (self.stock is not None)!=(i==0):
             self.reload()
         else:
             self.render()
@@ -313,7 +334,13 @@ class Management(StrategyServices):
         if self.mode!=2:
             d=self.data[pair]
             lines+=['有效下限 / 上限   '+rules.range_text(*d['new']),'库存位置   '+fmt(d.get('position')),
-                    '供货仓   '+fmt(d.get('wh')),'资料日期   '+fmt(d.get('date')),'']
+                    '供货仓   '+fmt(d.get('wh')),'资料日期   '+fmt(d.get('date',self.day)),'']
+        if self.mode==0:
+            v=self.data[pair]
+            lines=[v['state'],v['issue'] or v['flags'],v['source']+'  '+v['at'],
+                   '原任务 '+(v['task'] or v['command'] or '—'),
+                   ('核对策略上下限与商品单位' if v['rule_issue'] or '单位' in v['issue'] else
+                    '仅补取缺失资料，或在「依据与记录」核对来源' if v['issue'] else '库存核查不含采购精算'),*lines]
         for r in (listed if self.mode==2 else self.ledger[pair]):
             lines.extend([rules.status(r,self.day)+'  '+describe(r),'经营原因   '+r['reason'],
                        r['operator']+'  '+r['saved'],r['id'],''])
@@ -355,6 +382,8 @@ class Management(StrategyServices):
             if group=='全部':
                 return True
             d=self.data[s,k]
+            if self.mode==0 and group in ('资料待核','已达成','未达成明细','未达下限','超出上限'):
+                return (d['state'] in ('未达下限','超出上限')) if group=='未达成明细' else d['state']==group
             return {'长期策略':not p['end'],'临时策略':bool(p['end']),'即将到期':rules.expiring(p,self.day),
                 '策略冲突':rules.conflicted(*d['new']),'重叠策略':len(self.effective.get((s,k),()))>1,
                 '资料待核':d.get('position') is None or d.get('price') is None,
@@ -376,15 +405,16 @@ class Management(StrategyServices):
                                             ((p['id'],p['revision']) for p in self.records))
         if self.mode==0:
             heads=('门店','商品','商品编码','有效下限','有效上限','可用库存','有效在途','库存位置','保障缺口','超上限',
-                   '临时规则','冲突','生效规则','门店编码')
+                   '临时规则','冲突','生效规则','门店编码','库存达成','原因与提示','资料时点','来源','上次位置（参考）')
             def vals(pair):
                 r=lookup[pair]
                 s,k=pair
                 d=self.data[pair]
                 return (title(self.stores,s),r[0]['product'],k,*('未设置' if x is None else x for x in d['new']),
-                        *(d.get(t) for t in ('available','transit','position','gap','over')),
+                        d.get('available'),d.get('transit'),d.get('position'),
+                        '未设置' if d['low'] is None else d.get('gap'),'未设置' if d['high'] is None else d.get('over'),
                         '有' if any(p['end'] for p in r) else '无','有' if rules.conflicted(*d['new']) else '无',
-                        '、'.join(describe(p) for p in r),s)
+                        '、'.join(describe(p) for p in r),s,d['state'],d['issue'] or d['flags'] or '—',d['at'] or '待核',d['source'] or '—',d['prior'] if d['prior'] is not None else '—')
         else:
             heads=('门店','商品','商品编码','状态','原定区间','生效日','截止日','经营原因','操作','维护人员','版本','策略身份',
                    '策略名称','创建时间','更新时间','门店编码','导入原件')
@@ -424,6 +454,7 @@ class Management(StrategyServices):
                 f'冲突 {sum(rules.conflicted(*self.data[p]["new"]) for p in pairs):,}')
         else:
             self.metrics.setText(f'历史变更  {len(lookup):,} 条 · 只读')
+        if self.mode==0:self.stock_bar.render()
         self.counts()
         self.detail()
         empty='本范围尚无匹配策略，日常补货按其他有效规则执行。可点「新增策略」。'

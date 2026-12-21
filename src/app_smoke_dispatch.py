@@ -45,6 +45,7 @@ WINDOW_SMOKES = {
     '--deletion-lifecycle-smoke': 'deletion_lifecycle_smoke',
     '--maintenance-issued-smoke': 'maintenance_issued_smoke',
     '--reset-selected-smoke': 'reset_selected_smoke',
+    '--attainment-smoke': 'attainment_smoke',
     '--plan-fields-smoke': 'plan_fields_smoke',
     '--ax-continuity-smoke': 'ax_continuity_smoke',
     '--startup-connections-smoke': 'browser_startup_smoke',

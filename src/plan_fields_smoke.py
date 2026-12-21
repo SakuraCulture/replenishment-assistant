@@ -99,7 +99,10 @@ class Replay:
         while not cond():
             if self.errors:raise AssertionError(self.errors)
             if time.monotonic()-start>limit:raise TimeoutError('等待超时 '+str(self.events[-5:]))
-            QTest.qWait(35)
+            from PySide6.QtCore import QEventLoop
+            loop=QEventLoop()
+            QTimer.singleShot(30,loop.quit)
+            loop.exec()
 
     def click(self,d,text):
         b=next((x for x in d.findChildren(QPushButton) if x.text().startswith(text) and x.isVisible()),None)
@@ -667,7 +670,7 @@ class Replay:
         for s in routing:assert win.selected_settings(s)['parameter_config']==basis['jobs'][s]['parameter_config']
         self.snap('P25-loaded',win)
         automated=copy.deepcopy(win.results)
-        dump(self.out/'automatic.json',automated)
+        dump(self.out/'automatic.json',{s:automated[s] for s in automated})
         self.work.save_job(r['day'],win.snapshot())
         old_job=self.work.get_job(r['day'])
         def adopt(p,action):
@@ -684,7 +687,7 @@ class Replay:
         win.start_calculation(routing)
         self.wait(lambda:not win.worker,90)
         assert sorted(win.results)==routing and all(win.states[s]['state']=='已完成' for s in routing),str(win.states)
-        dump(self.out/'manual.json',win.results)
+        dump(self.out/'manual.json',{s:win.results[s] for s in win.results})
         compared=[]
         for s in routing:
             current=win.selected_settings(s)
