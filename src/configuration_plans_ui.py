@@ -110,6 +110,16 @@ class Plans(QWidget):
             self.note.update_text('计划待核 · ' + str(exc))
             return
         self.filter()
+        notice=getattr(self.host,'plan_saved_notice',None)
+        if notice:
+            self.board.focus(notice[0])
+            self.note.update_text(notice[1])
+            self.host.plan_saved_notice=None
+        import plan_parameters as local
+        for op,text in local.pending(self.host.work_repository):
+            self.note.update_text(text+' · 原操作 '+op[:8])
+            try:local.marker(self.path,op).unlink(missing_ok=True)
+            except OSError:pass
 
     def current(self):
         return self.plans.get(self.board.current())
@@ -165,6 +175,7 @@ class Plans(QWidget):
         self.board.summary.set_details(plan['name'], [
             ('计划版本', f"V{plan['revision']:03d}"), ('计划门店', len(plan['stores'])),
             ('参数来源', '逐店选择方案' if plan.get('parameter_mode') == 'per_store_presets' else '旧版勾选参数'),
+            ('本计划调整', f"{sum(len(s.get('plan_override',{}).get('changes',[])) for s in plan['stores'])} 项"),
             ('指定参数方案', f'{specified} 家'), ('定时引用', '、'.join(sorted(self.links.get(plan['id'], ()))) or '未引用'),
             ('本次采用版本', f"V{selected['revision']:03d}" if selected.get('id') == plan['id'] else '未采用'),
             ('最近变更', plan['updated']), ('备注', plan.get('note'))])
@@ -207,8 +218,9 @@ def show_plan(parent, plan, configs=None, scheme_names=None):
         names = scheme_names.get(pid, pid) if pid else '—'
         origin = ('指定参数方案' if pid else '门店默认') if plan.get('parameter_mode') == 'per_store_presets' else '旧版勾选参数'
         ui = configs.get(code, {}).get('ui')
-        rows.append((order, entry['name'], code, origin, names, data.supply(ui) if ui is not None else '—'))
-    table, _ = grid(dialog, ('执行顺序','门店名称','门店编码','参数来源','指定方案','默认供货关系'), rows)
+        from plan_parameters import describe
+        rows.append((order, entry['name'], code, origin, names, data.supply(ui) if ui is not None else '—',describe(entry) or '随来源'))
+    table, _ = grid(dialog, ('执行顺序','门店名称','门店编码','参数来源','指定方案','默认供货关系','本计划指定'), rows)
     table.setObjectName('replenishmentPlanMembers')
     from joined_filter_ui import business_grid, Field
     dialog.members=table

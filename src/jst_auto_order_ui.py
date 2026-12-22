@@ -840,6 +840,12 @@ class Orders(QDialog):
         if self.busy or not rows or not self.buttons[action].isEnabled():
             return
         approved={r['online']:r['sequence'] for r in rows}
+        if action=='submit' and any(r.get('one_click_review') for r in rows):
+            from jst_one_click_ui import confirm_from_orders
+            approved = notify(self,lambda:confirm_from_orders(self,rows))
+            if not approved:
+                return
+            rows = [r for r in rows if r['online'] in approved]
         from catalog_session_ui import manager
         owner=manager(self.host).session
         self.busy=True

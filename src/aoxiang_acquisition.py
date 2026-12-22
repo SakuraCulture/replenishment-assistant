@@ -84,7 +84,8 @@ def configuration_for_new(client, progress, cancel=None):
     return client.request('configuration')
 
 
-def manifest(job, state_root, *, allow_empty=False, allow_active=False, only=None):
+def manifest(job, state_root, *, allow_empty=False, allow_active=False, only=None, use=None,
+             progress=lambda _:None, cancel=None):
     """Accept only complete validated files in the command's original order, even after interruption."""
     record, command = job.get('record'), job['command']
     if not record or record['state'] in ACTIVE and not allow_active:
@@ -115,12 +116,37 @@ def manifest(job, state_root, *, allow_empty=False, allow_active=False, only=Non
         if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
             raise ValueError('文件校验值无效')
         expected = Path(state_root).resolve() / 'command-files' / job['id'] / f'{index}-{digest}.xlsx'
+        if expected.parent.parent!=Path(state_root).resolve()/'command-files' or expected.resolve()!=expected:
+            raise ValueError('原件任务目录不符')
         actual = Path(result['file']).resolve()
-        if actual != expected.resolve() or not actual.is_file():
+        if actual != expected.resolve() and use:
+            from operating_data.catalog import mapped
+            actual=mapped(Path(state_root).resolve().parent.parent,result['file'])
+        if actual != expected.resolve():
             raise ValueError('命令原件位置不符或缺失，不能猜测同日文件')
-        if actual.stat().st_size != result['bytes'] or file_hash(actual) != digest:
+        present=actual.is_file()
+        if present and (actual.stat().st_size != result['bytes'] or file_hash(actual) != digest):
             raise ValueError('已验收文件变化，未采用')
-        files.append(dict(result, index=index))
+        entry=dict(result,index=index)
+        # Only this application can add a local authority reference.
+        entry.pop('operating',None)
+        if actual!=Path(result['file']).resolve():
+            entry['file']=str(actual)
+        files.append(entry)
+    if use and files:
+        from operating_data.intake_pool import prepare
+        prepare(Path(state_root).resolve().parent.parent,job,files,use,cancel,progress)
+    for entry in files:
+        actual=Path(entry['file']).resolve()
+        choice=None
+        if use:
+            from operating_data.readers import choose_ax
+            choice=choose_ax(Path(state_root).resolve().parent.parent,job,entry['index'],actual,use,
+                             progress=progress,cancel=cancel)
+        if not actual.is_file() and (not choice or choice['mode']!='active'):
+            raise ValueError('命令原件位置不符或缺失，不能猜测同日文件')
+        if choice:
+            entry['operating']=choice
     if not files and not allow_empty:
         raise ValueError('本次没有可采用的已验收文件')
     return {'schema': 1, 'command_id': job['id'], 'request': command,
@@ -146,6 +172,9 @@ def verify_loaded(value, loaded, *, extra_paths=()):
     if [r['path'] for r in reports] != expected + list(extra_paths):
         raise ValueError('检查后的文件顺序变化，原工作区保留')
     for item, report in zip(value['files'], reports):
+        choice=item.get('operating')
+        if report.get('operating')!=(choice if choice and choice.get('mode')=='active' else None):
+            raise ValueError('原任务采用版本与实际读取不一致，原工作区保留')
         if ('verified_stores' in report and set(report['verified_stores']) != {item['warehouse_code']}):
             raise ValueError('采集文件门店编码与原任务不一致，原工作区保留：'+item['warehouse_code'])
         if report['error'] or hashes.get(item['file']) != item['sha256']:

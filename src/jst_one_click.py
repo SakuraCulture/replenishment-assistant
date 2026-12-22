@@ -32,7 +32,8 @@ def _result(head, status, message, **details):
 
 
 def _verified_binding(db, head, shop, profile, cancel):
-    """A prior successful native preview is evidence for the same saved inputs."""
+    """Keep legacy verified setups. A new unattended preview is never consent."""
+    seen = False
     if tasks.exists(db):
         sources = 'SELECT online,oid,warehouse,proof,updated,rowid FROM jst_auto_orders'
         if tasks.exists(db,tasks.HISTORY):
@@ -45,6 +46,18 @@ def _verified_binding(db, head, shop, profile, cancel):
             saved = tasks.read(db, online)
             payload, proof = saved['payload'], saved['proof'] or {}
             binding = proof.get('binding') or {}
+            if (saved['stage'] == 'PREPARED' or proof.get('manual_handoff')
+                    or proof.get('original_exception') or proof.get('manual_binding')):
+                continue
+            if (proof.get('one_click_review') and
+                    (not saved['internal'] or saved['stage'] not in ('IMPORTED', 'AUDITED'))):
+                continue
+            # A daily order prepared elsewhere may have been previewed
+            # automatically. Material orders retain their separate reviewed flow.
+            if (saved['stage']=='PREVIEWED' and payload['head']['oid']==head['oid']
+                    and head.get('kind')!='material'):
+                continue
+            seen = True
             if ('order_phone' not in payload and payload['head']['store'] == head['store']
                     and payload['head']['warehouse'] == head['warehouse']
                     and payload['shop']['name'] == shop['name']
@@ -53,20 +66,23 @@ def _verified_binding(db, head, shop, profile, cancel):
                     and binding.get('warehouse') == head['warehouse'] and binding.get('shop') == shop['name']
                     and all(binding.get(k) for k in ('company', 'coid', 'uid', 'shop_id'))
                     and binding.get('version') is not None):
-                return binding
-    raise automatic.Check('当前配送资料和店铺映射尚未通过平台预览，请先用原入口核验一次')
+                return binding, ''
+    return None, '配送资料或店铺已变更' if seen else '首次核对配送与店铺'
 
 
-def _configuration(db, head, cancel):
+class MissingSetup(automatic.Check):
+    """Editable local setup failures, separate from order or platform holds."""
+
+
+def _configuration(db, head):
     shop = automatic._shop(db, head)
     profile = tasks.profile(db, head['store'], head['warehouse'])
     values = (profile or {}).get('values', {})
-    missing = [label for field, (_, label) in template.CONTACT.items() if not values.get(field)]
+    missing = [label for field, (_, label) in template.CONTACT.items() if not str(values.get(field) or '').strip()]
     if missing:
         raise automatic.Check('配送资料缺少' + '、'.join(missing))
     template.validate_phone(values)
-    binding = _verified_binding(db, head, shop, profile, cancel)
-    return {'shop': shop, 'profile_version': profile['version'], 'binding': binding}
+    return shop, profile
 
 
 def _prepare_entry(path, db, head, pending, cancel):
@@ -74,6 +90,8 @@ def _prepare_entry(path, db, head, pending, cancel):
     from order_keys import validate_demand_basis
     validate_demand_basis(db, head)
     original = tasks.read_warehouse_order(db, head)
+    if original and tasks.manual_pending(original):
+        raise automatic.Check('本单已转人工办理，请先核对原平台订单')
     if original and original['stage'] == 'CANCELLED':
         raise automatic.Check('原单已取消，请先使用「核对取消并重做」')
     if original and original['stage'] in tasks.RELEASED:
@@ -110,7 +128,23 @@ def _prepare_entry(path, db, head, pending, cancel):
                      AND json_extract(head,'$.revision')=? LIMIT 1""",
                 (*_key(head), batches.ZERO_OUTCOME, head['revision'])).fetchone():
             raise automatic.Check('原批未生成订单，请到「库存分配」核对原仓单的缺口或待核原因')
-    config = _configuration(db, head, cancel)
+    try:
+        shop, profile = _configuration(db, head)
+    except ValueError as exc:
+        raise MissingSetup(str(exc)) from exc
+    binding, reason = _verified_binding(db, head, shop, profile, cancel)
+    resume = False
+    if original and original['gid']==gid:
+        p, proof = original['payload'], original['proof'] or {}
+        if p['profile']!=profile or p['shop']!=shop or 'order_phone' in p:
+            # An edited in-flight task must be seen again even if the new
+            # address also appears on a different, earlier order.
+            binding, reason = None, '配送资料或店铺已变更'
+        elif proof.get('one_click_review'):
+            binding, reason = None, '原预览待人工核对'
+            resume = (original['stage']=='PREVIEWED' and proof['one_click_review']==original['sequence'])
+    config = dict(shop=shop, profile_version=profile['version'], binding=binding,
+                  review_reason=reason, resume_review=resume)
     return {'head': head, 'mode': 'order' if gid else 'allocate', 'gid': gid, 'basis': generations.digest(basis),
             'online': (original or {}).get('online'), 'sequence': (original or {}).get('sequence'), **config}
 
@@ -128,11 +162,18 @@ def preflight(path, heads, progress=lambda _: None, cancel=None):
                    for m in group['selected']}
         for i, head in enumerate(heads, 1):
             checkpoint(cancel)
-            progress(RowProgress('读取已验证配送与店铺关系', i, len(heads)))
+            progress(RowProgress('核对配送、店铺和原下单任务', i, len(heads)))
             try:
                 ready.append(_prepare_entry(path, db, head, pending, cancel))
             except ValueError as exc:
-                skipped.append(_result(head, '待核', str(exc)))
+                editable = isinstance(exc,MissingSetup)
+                shop = None
+                if editable:
+                    try:
+                        shop = automatic._shop(db,head)['name']
+                    except automatic.Check:
+                        pass
+                skipped.append(_result(head, '待核', str(exc), edit_setup=editable, shop=shop))
     return {'ready': ready, 'skipped': skipped}
 
 
@@ -147,15 +188,26 @@ def _unchanged(path, selected, results, progress, cancel):
         if current.get(key) == entry:
             unchanged.append(entry)
         elif key not in results:
-            results[key] = _result(head, '待核', '确认后仓单、回传、原任务或配送与店铺资料已变化，请重新检查')
+            now = current.get(key) or {}
+            message = '确认后仓单、回传、原任务或配送与店铺资料已变化，请重新检查'
+            if now.get('review_reason') and not now.get('resume_review'):
+                message = '确认后资料或任务已变化，当前资料尚未通过平台预览，请重新检查'
+            results[key] = _result(head, '待核', message)
     return unchanged
 
 
-def _same_account(account, binding):
-    return account.get('mappingVerified') is True and all(
-        account.get(k) == binding[v] for k, v in (
-            ('warehouse', 'warehouse'), ('expectedCompany', 'company'),
-            ('expectedCoid', 'coid'), ('expectedUid', 'uid'), ('bindingVersion', 'version')))
+def _account_scope(account, warehouse):
+    if (account.get('mappingVerified') is True and account.get('warehouse')==warehouse
+            and all(account.get(k) for k in ('expectedCompany','expectedCoid','expectedUid'))
+            and account.get('bindingVersion') is not None):
+        return dict(warehouse=warehouse, company=account['expectedCompany'], coid=account['expectedCoid'],
+                    uid=account['expectedUid'], version=account['bindingVersion'])
+
+
+def _matches(scope, entry):
+    binding = entry['binding']
+    return bool(scope) and (bool(entry.get('review_reason')) if binding is None
+                            else all(binding.get(k)==v for k,v in scope.items()))
 
 
 def _refresh(path, owner, warehouse, entries, progress, cancel, trace, shared=None):
@@ -165,18 +217,19 @@ def _refresh(path, owner, warehouse, entries, progress, cancel, trace, shared=No
     with automatic.browser_session(owner,progress,cancel,queued=True,warehouse=warehouse) as browser:
         accounts = browser.lease.request('sync.status',include_batches=False)['accounts']
     account = next((a for a in accounts if a['warehouse']==warehouse),{})
-    if not all(_same_account(account,e['binding']) for e in entries):
+    scope = _account_scope(account, warehouse)
+    if not any(_matches(scope,e) for e in entries):
         return None, '仓账号或绑定版本已变化，请核验本仓及店铺'
     if not account.get('enabled'):
         raise automatic.Check('该仓自动同步尚未启用')
     if shared:
         receipt=shared['payload']['new_batch']['stock_proof'][warehouse]
-        if not all(_same_account(receipt['verified_account'],e['binding']) for e in entries):
+        if _account_scope(receipt['verified_account'], warehouse)!=scope:
             return None,'本轮库存账号与本次下单账号不符，请核对原预览'
         progress(warehouse+'沿用本批已刷新的库存及原分配顺序')
         return receipt,None
     receipt = refreshed_receipt(owner,path,warehouse,progress,cancel,trace,purpose='allocation_baseline',
-                                check=lambda current:_same_account(current,entries[0]['binding']))
+                                check=lambda current:_account_scope(current, warehouse)==scope)
     return receipt, None
 
 
@@ -211,7 +264,7 @@ def shared_scope(plan,entries):
         elif (not same_head(p['head'],e['head']) or generations.digest(p['basis'])!=e['basis']):
             reasons[key]='回传或签发已变化，请重新核对本仓单'
         elif (proof.get('warehouse')!=wh or proof.get('purpose')!='default_catalog' or not proof.get('apply_id')
-              or not _same_account(proof.get('verified_account',{}),e['binding'])
+              or not _matches(_account_scope(proof.get('verified_account',{}),wh), e)
               or p['bid']!=base['bid'] or any(proof.get(k)!=base['catalog'].get(k)
                                               for k in ('source_sha256','revision'))):
             reasons[key]='本轮库存与账号或预览依据不符，请核对本仓采集记录'
@@ -299,7 +352,58 @@ def _allocate(path, selected, receipts, results, progress, cancel, shared=None):
     return by_key
 
 
-def _order(path, entry, gid, browser, progress, cancel):
+def _review_row(path, head, online, gid, sequence, reason, *, lines=False):
+    """Re-read the durable task, never a UI row number or a previous selection."""
+    with closing(wr.read_connection(path)) as db:
+        db.execute('BEGIN')
+        order = tasks.read(db, online, workbook=True)
+        if (not order or order.get('historical') or order['internal'] or tasks.manual_pending(order)
+                or order['gid']!=gid or order['sequence']!=sequence or order['stage']!='PREVIEWED'):
+            raise automatic.Check('原下单任务已变化，请核对原订单，未重复提交')
+        p, proof = order['payload'], order['proof'] or {}
+        binding = proof.get('binding') or {}
+        if (not same_head(p['head'], head) or 'order_phone' in p
+                or proof.get('one_click_review')!=sequence or proof.get('file_sha')!=order['file_sha']
+                or binding.get('warehouse')!=head['warehouse'] or binding.get('shop')!=p['shop']['name']
+                or not all(binding.get(k) for k in ('company','coid','uid','shop_id'))
+                or binding.get('version') is None):
+            raise automatic.Check('原预览依据已变化，请重新预览')
+        automatic._require_plan(db,p)
+    if lines:
+        return [(sku,qty,price,template.decimal_text(Decimal(qty)*Decimal(price)))
+                for sku,qty,price in p['lines']]
+    review = dict(gid=gid, sequence=sequence, digest=order['digest'], file_sha=order['file_sha'],
+                  binding=binding, stats=p['stats'], contact=p['profile']['values'],
+                  amount=proof.get('amount'), reason=reason)
+    return _result(head, '待人工核对下单', '已保存分配和预览，尚未下单。勾选原仓单再点「一键分配下单」继续。',
+                   online=online, review=review)
+
+
+def review_lines(path, row, progress=lambda _:None, cancel=None):
+    checkpoint(cancel)
+    r = row['review']
+    return _review_row(path,row['head'],row['online'],r['gid'],r['sequence'],r['reason'],lines=True)
+
+
+def saved_reviews(path, rows, progress=lambda _:None, cancel=None):
+    """Resolve selected original tasks when they were opened from the orders window."""
+    pending = []
+    for row in rows:
+        checkpoint(cancel)
+        with closing(wr.read_connection(path)) as db:
+            order = tasks.read(db,row['online'])
+        if not order or order['payload']['head']['number']!=row['number']:
+            raise automatic.Check('请刷新后重新核对原预览')
+        pending.append(_review_row(path,order['payload']['head'],row['online'],
+                                   order['gid'],row['sequence'],'原预览待人工核对'))
+    return pending
+
+
+def reviewed_scope(rows):
+    return {r['online']:(r['review']['sequence'],r['review']['file_sha']) for r in rows}
+
+
+def _order(path, entry, gid, browser, scope, progress, cancel):
     head = entry['head']
     if entry['mode'] == 'recover':
         online = entry['online']
@@ -319,12 +423,19 @@ def _order(path, entry, gid, browser, progress, cancel):
                 or order['payload']['profile']['version'] != entry['profile_version']):
             raise automatic.Check('原任务或配送与店铺资料已变化，请核对原任务')
         preview, = automatic.process(path, [online], browser, 'preview', progress, cancel,
-                                     approved={online: order['sequence']}, expected_binding=entry['binding'])
+                                     approved={online: order['sequence']}, expected_binding=entry['binding'],
+                                     review_account=scope if entry['review_reason'] else None)
         if not preview['ok'] or preview['stage'] != 'PREVIEWED':
             return _result(head, '预览待核', preview['reason'], online=online)
         checkpoint(cancel)
+        if entry['review_reason']:
+            return _review_row(path,head,online,gid,preview['sequence'],entry['review_reason'])
         status, = automatic.process(path, [online], browser, 'submit', progress, cancel,
                                     approved={online: preview['sequence']}, prepare_payment=jst_fulfillment.pull_order_payment)
+    return _outcome(path,head,online,status)
+
+
+def _outcome(path,head,online,status):
     payment = status.get('payment') or {}
     if status.get('internal') and status['ok'] and status['stage'] in ('IMPORTED','AUDITED'):
         with closing(wr.read_connection(path)) as db:
@@ -343,6 +454,42 @@ def _order(path, entry, gid, browser, progress, cancel):
                    online=online, internal=status.get('internal'))
 
 
+def submit_reviews(path, approved, owner, progress=lambda _: None, cancel=None):
+    """Second, explicitly checked scope. Never refresh stock, generate or allocate here."""
+    from platform_order_scope import require_single
+    require_single(path,approved,lambda row:row['head'])
+    if (not approved or len({r.get('online') for r in approved})!=len(approved)
+            or len({_key(r['head']) for r in approved})!=len(approved)
+            or any(not r.get('review') for r in approved)):
+        raise automatic.Check('请逐单核对并只勾选本次要下单的原预览')
+    results = {}
+    try:
+        with automatic.browser_session(owner,progress,cancel,queued=True) as browser:
+            accounts = {a['warehouse']:a for a in browser.lease.request('sync.status',include_batches=False)['accounts']}
+            for r in approved:
+                checkpoint(cancel)
+                h, online, review = r['head'], r['online'], r['review']
+                try:
+                    current = _review_row(path,h,online,review['gid'],review['sequence'],review['reason'])
+                    if current['review']!=review:
+                        raise automatic.Check('核对内容已变化，未提交。请重新打开原预览')
+                    wh = h['warehouse']
+                    scope = _account_scope(accounts.get(wh,{}),wh)
+                    if not _matches(scope,review):
+                        raise automatic.Check('仓账号或绑定版本已变化，未提交。请核对本仓及店铺')
+                    status, = automatic.process(path,[online],browser,'submit',progress,cancel,
+                                                approved=reviewed_scope([r]),
+                                                prepare_payment=jst_fulfillment.pull_order_payment)
+                    results[online] = _outcome(path,h,online,status)
+                except ValueError as exc:
+                    results[online] = _result(h,'原任务待核',str(exc),online=online)
+    except (ComponentError,automatic.PlatformCheck) as exc:
+        message = str(automatic._client_error(exc)) if isinstance(exc,ComponentError) else str(exc)
+        for r in approved:
+            results.setdefault(r['online'], _result(r['head'],'原任务待核',message+'，请核对原单',online=r['online']))
+    return [results[r['online']] for r in approved]
+
+
 def execute(path, approved, owner, progress=lambda _: None, cancel=None, *, shared=None):
     """Use existing durable receipts. A released task always follows the original order."""
     results = {}
@@ -354,6 +501,13 @@ def execute(path, approved, owner, progress=lambda _: None, cancel=None, *, shar
     trace = uuid4().hex[:12]
     new_by_warehouse = {}
     for entry in selected:
+        if entry.get('resume_review'):
+            head = entry['head']
+            try:
+                results[_key(head)] = _review_row(path,head,entry['online'],entry['gid'],
+                                                  entry['sequence'],entry['review_reason'])
+            except ValueError as exc:
+                results[_key(head)] = _result(head,'原任务待核',str(exc))
         if entry['mode']=='allocate':
             new_by_warehouse.setdefault(entry['head']['warehouse'],[]).append(entry)
     def refresh(wh,report):
@@ -364,12 +518,17 @@ def execute(path, approved, owner, progress=lambda _: None, cancel=None, *, shar
         receipt,issue = response or (None, None)
         if receipt:
             receipts[wh] = receipt
+            scope = _account_scope(receipt['verified_account'], wh)
+            for entry in new_by_warehouse[wh]:
+                if not _matches(scope, entry):
+                    head = entry['head']
+                    results[_key(head)] = _result(head,'待核','仓账号或绑定版本已变化，请核验本仓及店铺')
         else:
             for entry in new_by_warehouse[wh]:
                 head = entry['head']
                 results[_key(head)] = _result(head,'待核' if issue else '库存刷新待核',issue or error)
     pending = [r for r in selected if _key(r['head']) not in results]
-    if receipts:
+    if receipts and pending:
         pending = _unchanged(path, pending, results, progress, cancel)
     new = [r for r in pending if r['mode'] == 'allocate']
     needed = {r['head']['warehouse'] for r in new}
@@ -383,20 +542,24 @@ def execute(path, approved, owner, progress=lambda _: None, cancel=None, *, shar
                     checkpoint(cancel)
                     head = entry['head']
                     key = _key(head)
-                    if entry['mode']!='recover' and not _same_account(accounts.get(head['warehouse'],{}),entry['binding']):
+                    wh = head['warehouse']
+                    scope = _account_scope(accounts.get(wh,{}),wh)
+                    if entry['mode']!='recover' and (not _matches(scope,entry)
+                            or key in gids and scope!=_account_scope(receipts[wh]['verified_account'],wh)):
                         results[key] = _result(head,'待核','仓账号或绑定版本已变化，请核验本仓及店铺')
                         continue
                     try:
-                        results[key] = _order(path, entry, gids.get(key, entry.get('gid')), browser, progress, cancel)
+                        results[key] = _order(path, entry, gids.get(key, entry.get('gid')), browser, scope, progress, cancel)
                     except ValueError as exc:
                         results[key] = _result(head, '原任务待核', str(exc))
-        except ComponentError as exc:
+        except (ComponentError,automatic.PlatformCheck) as exc:
+            message = str(automatic._client_error(exc)) if isinstance(exc,ComponentError) else str(exc)
             for entry in pending:
                 head=entry['head']
                 key=_key(head)
                 if key not in results:
                     results[key]=_result(head,'原任务待核',('分配已保存，' if key in gids else '')+
-                                         str(automatic._client_error(exc))+'，请从原单核对')
+                                         message+'，请从原单核对')
     for key,gid in gids.items():
         results[key]['allocated_gid']=gid
     return [results[_key(r['head'])] for r in approved]

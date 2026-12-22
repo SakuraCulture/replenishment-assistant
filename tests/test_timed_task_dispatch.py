@@ -98,6 +98,22 @@ class UnifiedDispatchTests(TestCase):
         self.assertFalse(ready[-1])
         self.assertEqual(ready[1]['plan']['name'],'等待前置')
 
+    def test_pending_unified_handoff_is_visible_without_creating_a_run(self):
+        from joined_schedule import collections
+        task=self.task('restock','restock',presets={'0':{'id':'monday','stores':[{'code':'T','name':'测试店'}]}})
+        self.dispatch.plans.save(self.schedule([task,self.report('after')],task['id']))
+        self.now+=timedelta(minutes=1)
+        self.dispatch.plans.due()
+        def rows():
+            return collections(self.folder,self.restock,self.reports,None,None)[0]
+        pending,=rows()
+        self.assertEqual(pending[:3],('补货登记','2026-11-30 06:30','已排队'))
+        self.assertEqual(rows(),[pending])
+        self.assertFalse(self.restock.workbench_candidates())
+        self.due()
+        live,=[row for row in rows() if row[0].startswith('补货')]
+        self.assertEqual((live[0],live[4]),('补货',pending[4]))
+
     def test_existing_daily_registration_keeps_its_original_number(self):
         spec={'name':'旧安排','kind':'weekly','weekdays':[0,1],'time':'06:30','enabled':True,
               'plan_id':'old','reuse_verified_bindings':True,'workers':2}

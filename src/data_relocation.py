@@ -7,6 +7,8 @@ import base64,hashlib,json,os,re,shutil,sqlite3,stat,subprocess,sys,time,traceba
 from contextlib import ExitStack,closing,contextmanager
 from pathlib import Path,PurePosixPath
 import data_location as location
+import relocation_access as access
+import relocation_checkpoint as copies
 from migration_paths import io_path
 from stockout_common import atomic_json,now
 from runtime_support import checkpoint
@@ -16,8 +18,8 @@ SKIP_DIRS={'browsers','recovery','backups','backup','binding_backups','downloads
 
 def digest(path,progress=None):
     h=hashlib.sha256()
-    with Path(path).open('rb') as file:
-        while block:=file.read(1024*1024):
+    with access.reading(path) as file:
+        while block:=access.block(file,1024*1024):
             h.update(block)
             if progress:progress(len(block))
     return h.hexdigest()
@@ -29,7 +31,20 @@ def plan_file(nonce):return location.control()/'operations'/(nonce+'.plan.json')
 def status():
     path=location.journal_file()
     from data_location_status import read
-    return read(path) if path.is_file() else None
+    value=read(path) if path.is_file() else None
+    if value and value.get('phase')=='CLEANUP_PENDING' and value.get('archive_verified') and not _same_archive(value):
+        value.update(archive_verified=False,message='新位置已启用。归档已变化或无法读取，需重新核验，未继续清理。')
+    return value
+
+def _archive_stamp(path):
+    data=path.stat()
+    return [copies.identity(path),data.st_size,data.st_mtime_ns]
+
+def _same_archive(value):
+    # A fast invalidation check for pending UI only. Actual cleanup must
+    # independently read and verify every archived file against the manifest.
+    try:return value.get('archive_stamp')==_archive_stamp(Path(value['archive']))
+    except (OSError,ValueError,KeyError):return False
 
 def record(plan,state,phase=None,message='',**extra):
     previous=status();previous=previous if previous and previous.get('nonce')==plan['nonce'] else {}
@@ -37,6 +52,16 @@ def record(plan,state,phase=None,message='',**extra):
            'source':plan['source'],'target':plan['target'],'backup':plan['backup'],'archive':plan['archive'],
            'plan_file':str(plan_file(plan['nonce'])),'at':now(),'owner_pid':os.getpid(),'message':message,
            'working_directory':str(Path.cwd()),'executable':sys.executable,**extra}
+    for key in ('copy_stats','preflight','archive_verified','resuming','archive_sha256','archive_stamp'):
+        if key in previous and key not in value:value[key]=previous[key]
+    if state=='PREPARED':
+        value.pop('copy_stats',None)
+        value['archive_verified']=False
+    elif state=='FAILED':
+        value['failed_phase']=previous.get('phase')
+        value['resumable']=phase=='ROLLED_BACK' and copies.available(plan)
+    if state=='CANCELLED':value['resumable']=copies.available(plan)
+    if state!='PREPARED' and access.counters():value['access']=access.counters()
     value['history']=[*previous.get('history',[]),{k:value[k] for k in ('state','phase','at')}][-64:]
     # The viewer is pinned to this operation, even after a later move is prepared.
     from data_location_status import save
@@ -52,7 +77,8 @@ class Progress:
         self.done+=amount
         if files is not None:self.files=files
         if not force and time.monotonic()-self.last<1:return
-        record(self.plan,'APPLYING',self.phase,self.message,bytes_done=self.done,bytes_total=self.total,files=self.files,total_files=self.total_files)
+        extra={'copy_stats':self.copy_stats} if hasattr(self,'copy_stats') else {}
+        record(self.plan,'APPLYING',self.phase,self.message,bytes_done=self.done,bytes_total=self.total,files=self.files,total_files=self.total_files,**extra)
         self.last=time.monotonic()
 
 def changed_scope(message,old,new,old_dirs,new_dirs):
@@ -153,30 +179,39 @@ def require_browsers_closed(source):
     if busy:raise ValueError('资料目录中的专用浏览器仍打开，或无法核实浏览器占用。请正常关闭相关采集浏览器后重试；未强制关闭。进程号：'+','.join(map(str,sorted(set(busy)))))
 
 def is_database(path):
-    with Path(path).open('rb') as f:return f.read(16)==b'SQLite format 3\0'
+    with access.reading(path) as f:return access.block(f,16)==b'SQLite format 3\0'
 
 def active_database(relative,path):
     parts=PurePosixPath(relative).parts
     return parts[0]=='settings' and not any(p.casefold() in SKIP_DIRS or '备份' in p for p in parts[1:-1]) and is_database(path)
 
-def require_space(parent,needed):
-    if shutil.disk_usage(parent).free<needed:raise ValueError(f'新位置空间不足；复制和完整恢复副本至少需约{needed/1024**3:.2f} GiB，原资料未切换')
+def require_space(parent,needed,*,activated=False):
+    free=shutil.disk_usage(parent).free
+    if free<needed:
+        note='新位置已启用，归档所需空间不足。请保留旧副本并腾出空间后继续归档。' if activated else '原资料未切换，请选择空间充足的磁盘。'
+        raise ValueError(f'新位置空间不足，剩余 {free/1024**3:.2f} GiB，至少需约 {needed/1024**3:.2f} GiB。'+note)
 
 def require_directory_release(source):
     """Ask Windows for rename permission without renaming or deleting anything."""
     if os.name!='nt':return
-    import ctypes
-    from ctypes import wintypes
-    kernel=ctypes.WinDLL('kernel32',use_last_error=True)
-    kernel.CreateFileW.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,ctypes.c_void_p,wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
-    kernel.CreateFileW.restype=wintypes.HANDLE;kernel.CloseHandle.argtypes=[wintypes.HANDLE]
-    handle=kernel.CreateFileW(str(source),0x10000,7,None,3,0x02000000,None)
-    if handle==ctypes.c_void_p(-1).value:
-        error=ctypes.get_last_error()
-        raise ValueError(f'Windows尚未允许移动资料目录（错误{error}）；可能有目录占用或权限限制，尚未确认占用者。未切换，原位置保持。')
-    kernel.CloseHandle(handle)
+    try:access.rename_permission(source,'核对原资料目录占用')
+    except ValueError as exc:raise ValueError('Windows尚未允许移动资料目录。'+str(exc)) from exc
+
+def resume_plan(value=None):
+    value=value or status()
+    if not value or value['state'] not in ('FAILED','CANCELLED') or not value.get('resumable'):return None
+    if not re.fullmatch('[a-f0-9]{32}',value.get('nonce','')):raise ValueError('上次搬迁身份无效')
+    plan=read_json(plan_file(value['nonce']))
+    paths(plan)
+    if any(value.get(k)!=plan[k] for k in ('source','target','dataset_id','nonce')) or not copies.available(plan):
+        raise ValueError('上次搬迁记录发生变化，未继续')
+    return plan
 
 def prepare(source,target,progress=lambda _:None,cancel=None):
+    with access.session(progress,cancel):
+        return _prepare(source,target,progress,cancel)
+
+def _prepare(source,target,progress,cancel):
     checkpoint(cancel);progress('核对新旧资料位置')
     source=validate_base(source);target=validate_base(target)
     if getattr(sys,'frozen',False) and (Path(sys.executable).resolve().is_relative_to(source) or Path(__file__).resolve().is_relative_to(source)):
@@ -185,26 +220,45 @@ def prepare(source,target,progress=lambda _:None,cancel=None):
     if not (source/'settings/workbench.sqlite3').is_file():raise ValueError('所选旧位置不包含当前订单库，未准备搬迁')
     if source==target or source.is_relative_to(target) or target.is_relative_to(source):raise ValueError('请选择与当前资料目录独立的新文件夹')
     if not target.parent.is_dir():raise ValueError('请先选择已存在的上级文件夹，新资料目录可以不存在')
-    if target.exists() and (not target.is_dir() or any(target.iterdir())):raise ValueError('新资料文件夹必须为空，不会覆盖或混合已有资料')
-    require_browsers_closed(source);checkpoint(cancel)
     with control_gate():
         prior=status()
         if prior and prior['state'] in ACTIVE:raise ValueError('已有未完成的数据位置操作，请先查看原操作结果')
+        if prior and prior['state']=='COMPLETED' and prior['phase']=='CLEANUP_PENDING':
+            raise ValueError('新位置已经启用，请先继续上次归档和旧副本清理，无需重新搬迁')
+        previous=resume_plan(prior) if prior and Path(prior['target'])==target else None
+        seen={}
+        if previous:
+            if source!=Path(previous['source']) or config_hash()!=previous['before_config_sha256']:
+                raise ValueError('当前资料位置与上次搬迁不一致，未继续')
+            progress('核对上次搬迁身份和临时副本')
+            _,seen=copies.inspect(previous,cancel)
+        elif target.exists() and (not target.is_dir() or any(target.iterdir())):
+            raise ValueError('新资料文件夹必须为空，不会覆盖或混合已有资料')
+        require_browsers_closed(source);checkpoint(cancel)
+        progress('检查新位置建目录、写入、改名和归档权限')
+        access.probe_destination(target)
+        progress('逐个打开原资料检查读取权限和文件占用')
         count=0;size=0
-        for _,file in files(source):
-            checkpoint(cancel);count+=1;size+=file.stat().st_size
+        entries=files(source)
+        for _,file in entries:
+            checkpoint(cancel);access.preflight_read(file);count+=1;size+=file.stat().st_size
             if count%100==0:progress(f'已核对{count}份资料，约{size/1024**3:.2f} GiB')
-        require_space(target.parent,size*2+128*1024**2)
+        require_space(target.parent,copies.required(entries,seen))
+        preflight={'files':count,'bytes':size,'existing':len(seen),**access.counters()}
+        if previous:
+            checkpoint(cancel)
+            record(previous,'PREPARED',message='上次副本已定位，确认后逐文件复核再续搬',preflight=preflight,resuming=True)
+            return previous
         config=location.config();nonce=uuid.uuid4().hex
         plan={'schema':1,'nonce':nonce,'dataset_id':config['dataset_id'] if config else uuid.uuid4().hex,
               'source':str(source),'target':str(target),'backup':str(source.with_name(source.name+'.旧位置副本-'+nonce)),
               'stage':str(target.with_name('.'+target.name+'.搬迁中-'+nonce)),
               'archive':str(target.with_name(target.name+'.恢复副本-'+nonce+'.zip')),
               'anchor_base':config['anchor_base'] if config else str(source),'before_config':config,'before_config_sha256':config_hash(),
-              'created':now(),'estimated_files':count,'estimated_bytes':size}
+              'created':now(),'estimated_files':count,'estimated_bytes':size,'binding':copies.bind(source,target)}
         plan_file(nonce).parent.mkdir(parents=True,exist_ok=True)
         with plan_file(nonce).open('x',encoding='utf-8') as f:json.dump(plan,f,ensure_ascii=False,indent=2);f.flush();os.fsync(f.fileno())
-        record(plan,'PREPARED',message='已核对位置，尚未切换')
+        record(plan,'PREPARED',message='已核对位置、读取与写入权限，尚未切换',preflight=preflight,resuming=False)
         try:checkpoint(cancel)
         except BaseException:record(plan,'CANCELLED',message='已取消位置准备，原资料保持');raise
         return plan
@@ -213,19 +267,10 @@ def cancel(plan):paths(plan);record(plan,'CANCELLED',message='用户取消，资
 
 def _copy(plan,source,stage,entries):
     stage_io=io_path(stage)
-    stage_io.mkdir(exist_ok=False);manifest={};total=sum(p.stat().st_size for _,p in entries)
+    total=sum(p.stat().st_size for _,p in entries)
     progress=Progress(plan,'COPYING','复制资料并逐文件核对（包含原件与副本读取）',total*3,len(entries))
     folders=directories(source)
-    for name in folders:(stage_io/name).mkdir(parents=True,exist_ok=True)
-    for number,(name,file) in enumerate(entries,1):
-        target=stage_io/name;target.parent.mkdir(parents=True,exist_ok=True);h=hashlib.sha256()
-        with file.open('rb') as a,target.open('xb') as b:
-            while block:=a.read(1024*1024):b.write(block);h.update(block);progress.tick(len(block))
-            b.flush();os.fsync(b.fileno())
-        value=h.hexdigest()
-        if digest(file,progress.tick)!=value or digest(target,progress.tick)!=value:raise ValueError('资料在复制期间发生变化，未切换：'+name)
-        manifest[name]={'sha256':value,'bytes':target.stat().st_size}
-        progress.tick(files=number,force=number==len(entries))
+    manifest=copies.copy_files(plan,stage,entries,folders,progress,digest,require_space)
     fresh=files(source)
     fresh_names={n for n,_ in fresh};fresh_dirs=directories(source)
     if fresh_names!=set(manifest) or fresh_dirs!=folders:raise changed_scope('资料文件范围在复制期间变化，未切换',manifest,fresh_names,folders,fresh_dirs)
@@ -247,7 +292,10 @@ def _copy(plan,source,stage,entries):
         if digest(stage_io/name,progress.tick)!=meta['sha256']:raise ValueError('资料副本校验后发生变化，未切换：'+name)
         progress.tick(files=number,force=number==len(manifest))
     atomic_json(location.control()/'operations'/(plan['nonce']+'.files.json'),{'files':manifest,'directories':folders})
-    atomic_json(stage_io/location.MARKER,{'schema':1,'dataset_id':plan['dataset_id'],'operation':plan['nonce'],'anchor_base':plan['anchor_base']})
+    marker={'schema':1,'dataset_id':plan['dataset_id'],'operation':plan['nonce'],'anchor_base':plan['anchor_base']}
+    if (stage_io/location.MARKER).exists():
+        if read_json(stage_io/location.MARKER)!=marker:raise ValueError('临时副本身份已变化，未切换')
+    else:atomic_json(stage_io/location.MARKER,marker)
 
 def verify_source(plan,source):
     snapshot=read_json(location.control()/'operations'/(plan['nonce']+'.files.json'))
@@ -266,11 +314,26 @@ def _config(plan):
     return {'schema':1,'dataset_id':plan['dataset_id'],'active_base':plan['target'],'anchor_base':plan['anchor_base'],
             'aliases':aliases,'operation':plan['nonce'],'changed':now()}
 
+def verify_target(plan,target):
+    # Recheck after the rename, including the time between the last source
+    # guard and publication. Do not trust a stale marker or a ledger alone.
+    frozen=read_json(location.control()/'operations'/(plan['nonce']+'.files.json'))
+    archived=read_json(backup_manifest(plan))
+    facts={k:v for k,v in archived['files'].items() if k!=location.MARKER}
+    if facts!=frozen['files'] or archived['directories']!=frozen['directories']:
+        raise ValueError('原资料在记录恢复依据期间变化，未切换')
+    root=io_path(target)
+    copies.check_tree(plan,root,frozen)
+    progress=Progress(plan,'SWITCH_RECHECK','核对即将启用的完整副本',sum(r['bytes'] for r in facts.values()),len(facts))
+    for i,(name,meta) in enumerate(facts.items(),1):
+        if digest(root/name,progress.tick)!=meta['sha256']:raise ValueError('切换前新位置内容发生变化，未启用 '+name)
+        progress.tick(files=i,force=i==len(facts))
+
 def backup_manifest(plan):return location.control()/'operations'/(plan['nonce']+'.backup.json')
 
 def pin_backup(plan):
     _,_,p=paths(plan);entries=files(p['backup'],marker=True)
-    progress=Progress(plan,'ARCHIVE_PRECHECK','记录完整恢复副本依据',sum(f.stat().st_size for _,f in entries),len(entries))
+    progress=Progress(plan,'SWITCH_RECHECK','记录切换时的原资料清单',sum(f.stat().st_size for _,f in entries),len(entries))
     saved={}
     for number,(name,file) in enumerate(entries,1):
         saved[name]={'sha256':digest(file,progress.tick),'bytes':file.stat().st_size};progress.tick(files=number,force=number==len(entries))
@@ -283,32 +346,45 @@ def archive_backup(plan,progress=lambda _:None,cancel=None):
     _,target,p=paths(plan);backup=p['backup'];archive=p['archive'];manifest_file=location.control()/'operations'/(plan['nonce']+'.backup.json')
     pinned=read_json(manifest_file);checkpoint(cancel)
     if archive.is_file():
+        approved=_archive_stamp(archive)
         metadata=verify_archive(archive,plan,True);manifest=metadata['files'];folders=metadata['directories']
     else:
         if not backup.is_dir():raise ValueError('旧位置副本不存在，未执行清理')
         entries=files(backup,marker=True);folders=pinned['directories'];manifest=pinned['files']
         telemetry=Progress(plan,'ARCHIVE_PRECHECK','归档前复核完整恢复副本',sum(v['bytes'] for v in manifest.values()),len(entries))
         if {n for n,_ in entries}!=set(manifest) or directories(backup)!=folders or any(digest(file,telemetry.tick)!=manifest[name]['sha256'] for name,file in entries):raise ValueError('旧副本已变化，未归档或清理；请先核对旧副本')
-        require_space(archive.parent,sum(v['bytes'] for v in manifest.values())+64*1024**2)
+        require_space(archive.parent,sum(v['bytes'] for v in manifest.values())+64*1024**2,activated=True)
         temporary=archive.with_name(archive.name+'.partial')
-        if temporary.exists():
-            if temporary.is_symlink() or temporary.is_junction() or not temporary.is_file():raise ValueError('未完成恢复副本路径已变化，未操作')
-            # Its full, pinned source is still intact; only this exact owned
-            # incomplete archive can be discarded before a fresh archive attempt.
-            temporary.unlink()
+        receipt=manifest_file.with_suffix('.partial.json')
+        if temporary.exists() or temporary.is_symlink():
+            if receipt.is_file() and copies.identity(temporary)==read_json(receipt)['fid']:
+                access.attempt('移除本次未完成的临时归档',temporary,temporary.unlink)
+            else:
+                # Older versions did not bind a file ID. Keep that file.
+                temporary=temporary.with_name(temporary.name+'-'+uuid.uuid4().hex)
         telemetry=Progress(plan,'ARCHIVING','正在把完整恢复副本保存到新盘',sum(v['bytes'] for v in manifest.values()),len(entries))
-        with zipfile.ZipFile(temporary,'x',zipfile.ZIP_DEFLATED,compresslevel=3,allowZip64=True) as z:
+        with access.attempt('写入恢复归档',temporary,lambda:zipfile.ZipFile(temporary,'x',zipfile.ZIP_DEFLATED,compresslevel=3,allowZip64=True)) as z:
+            fid=copies.identity(temporary)
+            if temporary.name==archive.name+'.partial':atomic_json(receipt,{'fid':fid})
             z.writestr('manifest.json',json.dumps(pinned,ensure_ascii=False))
             for name in folders:z.writestr('data/'+name+'/',b'')
             for index,(name,file) in enumerate(entries,1):
-                with file.open('rb') as source,z.open('data/'+name,'w',force_zip64=True) as destination:
-                    while block:=source.read(1024*1024):checkpoint(cancel);destination.write(block);telemetry.tick(len(block))
+                with access.reading(file,'读取旧位置副本') as source,z.open('data/'+name,'w',force_zip64=True) as destination:
+                    while block:=access.block(source,1024*1024):checkpoint(cancel);destination.write(block);telemetry.tick(len(block))
                 telemetry.tick(files=index,force=index==len(entries))
                 progress(f'正在归档恢复副本 {index}/{len(entries)}份')
         with temporary.open('r+b') as saved:saved.flush();os.fsync(saved.fileno())
+        approved=_archive_stamp(temporary)
         verify_archive(temporary,plan,True)
         if archive.exists():raise ValueError('恢复副本目标已存在，未覆盖')
-        temporary.rename(archive)
+        if copies.identity(temporary)!=fid:raise ValueError('恢复归档在校验期间被替换，未清理旧副本')
+        access.attempt('保存已核验的恢复归档',temporary,lambda:temporary.rename(archive))
+    archive_id=copies.identity(archive)
+    archive_stamp=archive.stat()
+    telemetry=Progress(plan,'ARCHIVE_VERIFY','核对恢复归档的最终摘要',archive.stat().st_size,1)
+    archive_hash=digest(archive,telemetry.tick);telemetry.tick(files=1,force=True)
+    if _archive_stamp(archive)!=approved:raise ValueError('恢复归档在核验期间发生变化，未清理旧副本')
+    record(plan,'APPLYING','CLEANUP_CHECK','恢复归档已核验，准备检查旧副本',archive_verified=True,archive_sha256=archive_hash,archive_stamp=approved)
     # Destruction is limited to the recorded retired sibling after a full archive.
     # No rmtree: unknown, changed or newly added files are never recursively deleted.
     current=files(backup,marker=True) if backup.exists() else []
@@ -317,8 +393,13 @@ def archive_backup(plan,progress=lambda _:None,cancel=None):
     telemetry=Progress(plan,'CLEANING_OLD','恢复副本已校验，正在释放旧位置副本占用',sum(f.stat().st_size for _,f in current),len(current))
     for number,(name,file) in enumerate(current,1):
         checkpoint(cancel)
-        if file.is_symlink() or digest(file,telemetry.tick)!=manifest[name]['sha256']:raise ValueError('旧副本在清理期间变化，已停止；完整恢复副本保留')
-        file.unlink()
+        def unlink():
+            if file.is_symlink() or digest(file,telemetry.tick)!=manifest[name]['sha256']:raise ValueError('旧副本在清理期间变化，已停止；完整恢复副本保留')
+            stamp=archive.stat()
+            if copies.identity(archive)!=archive_id or stamp.st_size!=archive_stamp.st_size or stamp.st_mtime_ns!=archive_stamp.st_mtime_ns:
+                raise ValueError('恢复归档已被替换或更改，已停止清理')
+            file.unlink()
+        access.attempt('清理已核验的旧副本',file,unlink)
         telemetry.tick(files=number,force=number==len(current))
     # Instance-lease databases and SHM are technical files, not transferred facts.
     # Leave them and any new files in place rather than guessing or deleting.
@@ -331,13 +412,12 @@ def archive_backup(plan,progress=lambda _:None,cancel=None):
     # Known directories containing only excluded SHM/instance-lease files are
     # retained technical residue, not an unarchived business recovery copy.
     remains=backup.exists() and bool(files(backup,marker=True) or set(directories(backup))-set(folders))
-    telemetry=Progress(plan,'CLEANUP_CHECK','记录已验证恢复归档的最终摘要',archive.stat().st_size,1)
-    archive_hash=digest(archive,telemetry.tick);telemetry.tick(files=1,force=True)
+    if digest(archive)!=archive_hash:raise ValueError('恢复归档在清理期间发生变化，请核对新位置资料')
     return {'archive':str(archive),'archive_sha256':archive_hash,'old_copy_remains':remains,
             'retained_technical_directory':str(backup) if backup.exists() and not remains else None}
 
 def verify_archive(archive,plan,report=False):
-    with zipfile.ZipFile(archive) as z:
+    with access.attempt('读取恢复归档',archive,lambda:zipfile.ZipFile(archive)) as z:
         raw=z.read('manifest.json');value=json.loads(raw)
         if value.get('format')!='replenishment-data-location/1' or value.get('nonce')!=plan['nonce']:raise ValueError('恢复副本身份不一致，未清理旧资料')
         if value!=read_json(backup_manifest(plan)):raise ValueError('恢复副本与搬迁时保留的清单不一致，未清理')
@@ -362,7 +442,8 @@ def verify_archive(archive,plan,report=False):
 
 def _committed(plan):
     value=location.config()
-    return bool(value and value.get('operation')==plan['nonce'] and value.get('active_base')==plan['target'])
+    return bool(value and value.get('operation')==plan['nonce'] and value.get('active_base')==plan['target']
+                and value.get('dataset_id')==plan['dataset_id'])
 
 def _rollback(plan):
     source,target,p=paths(plan)
@@ -372,10 +453,24 @@ def _rollback(plan):
         remove(source,target)
     if p['backup'].exists():
         if source.exists():raise ValueError('原资料位置出现其他内容，未覆盖；旧副本与新副本均保留')
+        if plan.get('binding') and copies.identity(p['backup'],folder=True)!=plan['binding']['source_id']:
+            raise ValueError('旧副本身份不符，未更改原位置')
         p['backup'].rename(source)
     if not source.is_dir():raise ValueError('原资料位置未能恢复，请保留全部副本并查看搬迁记录')
 
 def apply(plan):
+    with control_gate():
+        current=status()
+        if not current or current.get('nonce')!=plan['nonce'] or current['state'] not in ('PREPARED','WAITING_EXIT'):
+            raise ValueError('此次搬迁已结束或计划已变化，未重复执行')
+        def waiting(message):
+            current=status()
+            phase=current['phase'] if current and current['state']=='APPLYING' else 'WAITING_LOCKS'
+            record(plan,'APPLYING',phase,message)
+        with access.session(waiting):
+            return _apply(plan)
+
+def _apply(plan):
     source,target,p=paths(plan)
     try:current=Path.cwd().resolve()
     except FileNotFoundError:current=source
@@ -383,72 +478,80 @@ def apply(plan):
         safe=location.control();safe.mkdir(parents=True,exist_ok=True);os.chdir(safe)
     from application_reset import _exclusive,_check_other_processes
     try:
-        with control_gate():
-            if config_hash()!=plan['before_config_sha256']:raise ValueError('数据位置配置已变化，未切换')
-            if os.environ.get('REPLENISHMENT_DATA_DIR') or source!=location.base().resolve():raise ValueError('当前启用的资料位置与搬迁计划不同，未执行')
-            validate_base(source);validate_base(target)
-            if target.exists() and any(target.iterdir()) or p['stage'].exists() or p['backup'].exists():raise ValueError('搬迁目录已变化，未覆盖已有资料')
-            require_browsers_closed(source);require_directory_release(source);record(plan,'APPLYING','WAITING_LOCKS','核对当前资料占用')
-            with _exclusive(source/'settings'),ExitStack() as stack:
-                _check_other_processes();entries=files(source)
-                initial_names={name for name,_ in entries};initial_folders=directories(source);guard_files=set()
-                require_space(target.parent,sum(file.stat().st_size for _,file in entries)*2+128*1024**2)
-                for relative,file in entries:
-                    if active_database(relative,file):
-                        wal=Path(str(file)+'-wal');had_wal=wal.exists()
-                        # Extended Windows names are I/O-only. As a SQLite URI
-                        # their device prefix would be interpreted as a remote host.
-                        uri=(source/relative).as_uri()+'?mode=rw'
-                        if os.name=='nt' and len(str(source/relative).encode('utf-16-le'))>=500:
-                            uri+='&vfs=win32-longpath'
-                        db=stack.enter_context(closing(sqlite3.connect(uri,uri=True,timeout=.3,isolation_level=None)))
-                        # A read guard must not checkpoint away the original WAL
-                        # when it closes, before the verified directory rename.
-                        db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,True)
-                        try:db.execute('BEGIN EXCLUSIVE')
-                        except sqlite3.OperationalError as exc:raise ValueError('资料库仍被原任务或其他窗口占用，未搬迁：'+relative) from exc
-                        if not had_wal and wal.is_file():guard_files.add(relative+'-wal')
-                # Opening a clean WAL-mode DB creates its WAL even without a
-                # business write. Freeze after acquiring guards; only these
-                # known sidecars may extend the first census. Other changes
-                # still fail, and every WAL byte receives normal validation.
-                guarded=files(source);guarded_names={name for name,_ in guarded};guarded_folders=directories(source)
-                if guarded_names!=initial_names|guard_files or guarded_folders!=initial_folders:
-                    raise changed_scope('核对占用时资料范围发生外部变化，未切换',initial_names|guard_files,guarded_names,initial_folders,guarded_folders)
-                entries=guarded
-                require_space(target.parent,sum(file.stat().st_size for _,file in entries)*2+128*1024**2)
-                _copy(plan,source,p['stage'],entries)
-                require_browsers_closed(source);_check_other_processes()
-                verify_source(plan,source)
-            if config_hash()!=plan['before_config_sha256']:raise ValueError('数据位置配置已变化，未切换')
-            require_directory_release(source)
-            if target.exists():target.rmdir()  # Exact empty destination only.
-            record(plan,'APPLYING','TARGET_READY','副本校验完成，准备切换资料位置')
-            p['stage'].rename(target)
-            record(plan,'APPLYING','SOURCE_RENAME','保留旧位置完整副本')
-            try:source.rename(p['backup'])
-            except PermissionError as exc:raise ValueError('Windows拒绝改名旧资料目录，可能仍有本程序资源或其他程序占用，尚未确认占用者。未切换，原位置保持；请保留诊断后正常关闭占用程序再重试。') from exc
-            # SQLite locks must be released for a Windows directory rename.
-            # Detect a writer that committed and closed in that short interval;
-            # never activate the older copy over its newly committed facts.
-            verify_source(plan,p['backup'])
-            pin_backup(plan)
-            from directory_links import create
-            record(plan,'APPLYING','LINKING','保留历史文件路径兼容')
-            create(source,target)
-            atomic_json(location.config_file(),_config(plan))
-            record(plan,'APPLYING','CONFIG_COMMITTED','新位置已启用，正在保留恢复副本')
-            try:
-                result=archive_backup(plan)
-                phase='CLEANUP_PENDING' if result['old_copy_remains'] else 'COMPLETED'
-                return record(plan,'COMPLETED',phase,'数据已搬迁，完整恢复副本保留',result=result)
-            except BaseException as exc:
-                return record(plan,'COMPLETED','CLEANUP_PENDING','新位置已启用；旧位置副本尚待归档或清理',error={'type':type(exc).__name__,'message':str(exc),'traceback':traceback.format_exc()})
+        if config_hash()!=plan['before_config_sha256']:raise ValueError('数据位置配置已变化，未切换')
+        if os.environ.get('REPLENISHMENT_DATA_DIR') or source!=location.base().resolve():raise ValueError('当前启用的资料位置与搬迁计划不同，未执行')
+        validate_base(source);validate_base(target)
+        copies.require_binding(plan)
+        seen={}
+        if p['backup'].exists() or p['archive'].exists():raise ValueError('搬迁副本位置已变化，未覆盖已有资料')
+        if copies.available(plan):
+            _,seen=copies.inspect(plan)
+        elif target.exists() and any(target.iterdir()) or p['stage'].exists():raise ValueError('搬迁目录已变化，未覆盖已有资料')
+        require_browsers_closed(source);require_directory_release(source);record(plan,'APPLYING','WAITING_LOCKS','核对当前资料占用')
+        with _exclusive(source/'settings'),ExitStack() as stack:
+            _check_other_processes();entries=files(source)
+            initial_names={name for name,_ in entries};initial_folders=directories(source);guard_files=set()
+            require_space(target.parent,copies.required(entries,seen))
+            for relative,file in entries:
+                if active_database(relative,file):
+                    wal=Path(str(file)+'-wal');had_wal=wal.exists()
+                    # Enter first so the byte comparison runs after SQLite
+                    # has released its own mandatory Win32 range locks.
+                    stack.enter_context(access.sqlite_lock_bytes(file))
+                    # Extended Windows names are I/O-only. As a SQLite URI
+                    # their device prefix would be interpreted as a remote host.
+                    uri=(source/relative).as_uri()+'?mode=rw'
+                    if os.name=='nt' and len(str(source/relative).encode('utf-16-le'))>=500:
+                        uri+='&vfs=win32-longpath'
+                    db=stack.enter_context(closing(sqlite3.connect(uri,uri=True,timeout=.3,isolation_level=None)))
+                    # A read guard must not checkpoint away the original WAL
+                    # when it closes, before the verified directory rename.
+                    db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,True)
+                    try:db.execute('BEGIN EXCLUSIVE')
+                    except sqlite3.OperationalError as exc:raise ValueError('资料库仍被原任务或其他窗口占用，未搬迁：'+relative) from exc
+                    if not had_wal and wal.is_file():guard_files.add(relative+'-wal')
+            # Opening a clean WAL-mode DB creates its WAL even without a
+            # business write. Freeze after acquiring guards; only these
+            # known sidecars may extend the first census. Other changes
+            # still fail, and every WAL byte receives normal validation.
+            guarded=files(source);guarded_names={name for name,_ in guarded};guarded_folders=directories(source)
+            if guarded_names!=initial_names|guard_files or guarded_folders!=initial_folders:
+                raise changed_scope('核对占用时资料范围发生外部变化，未切换',initial_names|guard_files,guarded_names,initial_folders,guarded_folders)
+            entries=guarded
+            require_space(target.parent,copies.required(entries,seen))
+            _copy(plan,source,p['stage'],entries)
+            require_browsers_closed(source);_check_other_processes()
+            verify_source(plan,source)
+        if config_hash()!=plan['before_config_sha256']:raise ValueError('数据位置配置已变化，未切换')
+        require_space(target.parent,sum(file.stat().st_size for _,file in entries)+64*1024**2)
+        require_directory_release(source)
+        copies.require_binding(plan)
+        if target.exists():access.attempt('移除新位置的空目录',target,target.rmdir)
+        record(plan,'APPLYING','TARGET_READY','副本校验完成，准备切换资料位置')
+        access.attempt('启用已校验的副本',p['stage'],lambda:p['stage'].rename(target))
+        record(plan,'APPLYING','SOURCE_RENAME','保留旧位置完整副本')
+        try:access.attempt('旧资料目录更名',source,lambda:source.rename(p['backup']))
+        except (PermissionError,ValueError) as exc:raise ValueError('Windows拒绝改名旧资料目录，原位置保持。'+str(exc)) from exc
+        # SQLite locks must be released for a Windows directory rename.
+        # Detect a writer that committed and closed in that short interval;
+        # never activate the older copy over its newly committed facts.
+        verify_source(plan,p['backup'])
+        pin_backup(plan)
+        verify_target(plan,target)
+        from directory_links import create
+        record(plan,'APPLYING','LINKING','保留历史文件路径兼容')
+        create(source,target)
+        atomic_json(location.config_file(),_config(plan))
+        record(plan,'APPLYING','CONFIG_COMMITTED','新位置已启用，正在保留恢复副本')
+        return _finish_archive(plan)
     except BaseException as exc:
+        if _committed(plan):
+            return _pending(plan,exc)
         try:_rollback(plan)
         except BaseException as rollback:
             record(plan,'FAILED','RECOVERY_REQUIRED','未能自动恢复原位置，请保留全部副本',error={'message':str(exc),'traceback':traceback.format_exc()},rollback_error=str(rollback));raise
-        record(plan,'FAILED','ROLLED_BACK','未切换，继续使用原位置；迁移材料保留',error={'type':type(exc).__name__,'message':str(exc),'traceback':''.join(traceback.format_exception(type(exc),exc,exc.__traceback__))})
+        message='原位置保持，打开“数据保存位置”可复核后继续上次搬迁' if copies.available(plan) else '未切换，继续使用原位置；迁移材料保留'
+        record(plan,'FAILED','ROLLED_BACK',message,error=_error(exc))
         raise
 
 def recover():
@@ -456,24 +559,53 @@ def recover():
     if not value or value['state'] not in ACTIVE:return value
     plan=read_json(plan_file(value['nonce']));source,target,p=paths(plan)
     with control_gate():
+        current=status()
+        if current.get('nonce')!=value['nonce'] or current['state'] not in ACTIVE:return current
         if _committed(plan):
             location.base()  # Missing configured drive must not fall back or create data.
             if not source.exists():
                 from directory_links import create
                 create(source,target)
             if not source.is_junction() or source.resolve()!=target.resolve():raise ValueError('旧位置兼容链接已变化，请保留现场；未打开业务资料')
-            return record(plan,'COMPLETED','CLEANUP_PENDING','搬迁已生效；旧位置副本保留，请核对后继续归档清理')
+            verified=bool(current.get('archive_verified') and _same_archive(current))
+            return record(plan,'COMPLETED','CLEANUP_PENDING','搬迁已生效；请核对后继续归档清理',archive_verified=verified)
         _rollback(plan)
-        return record(plan,'FAILED','ROLLED_BACK','上次搬迁未完成，已保留并恢复原位置；不会自动重放复制',error={'message':'进程在切换完成前中断；原位置已恢复，副本保留'})
+        detail='上次搬迁中断，原位置已恢复。'
+        if copies.available(plan):detail+='可在“数据保存位置”继续上次搬迁，系统将重新核对已复制的文件。'
+        return record(plan,'FAILED','ROLLED_BACK',detail,error={'message':detail})
 
 def retry_cleanup(progress=lambda _:None,cancel=None):
     value=status()
     if not value or value['state']!='COMPLETED':raise ValueError('没有已完成搬迁的旧位置副本可清理')
     plan=read_json(plan_file(value['nonce']));paths(plan)
     if not _committed(plan):raise ValueError('当前资料位置已变化，未清理旧副本')
-    with control_gate():
-        try:
-            result=archive_backup(plan,progress,cancel)
-            return record(plan,'COMPLETED','CLEANUP_PENDING' if result['old_copy_remains'] else 'COMPLETED','完整恢复副本保留，旧位置清理已处理',result=result)
-        except BaseException as exc:
-            record(plan,'COMPLETED','CLEANUP_PENDING','旧副本归档或清理未完成；新位置与已有恢复副本保持',error={'message':str(exc),'traceback':traceback.format_exc()});raise
+    with control_gate(),access.session(progress,cancel):
+        current=status()
+        if current['nonce']!=plan['nonce'] or not _committed(plan) or location.base()!=Path(plan['target']):
+            raise ValueError('当前资料位置或操作已变化，未清理旧副本')
+        if current['phase']=='COMPLETED':return current
+        if current['phase']!='CLEANUP_PENDING':raise ValueError('上次搬迁尚未确认启用，未清理旧副本')
+        return _finish_archive(plan,progress,cancel,manual=True)
+
+def _error(exc):
+    return {'type':type(exc).__name__,'message':str(exc),'access':getattr(exc,'access',None),
+            'traceback':''.join(traceback.format_exception(type(exc),exc,exc.__traceback__))}
+
+def _pending(plan,exc):
+    current=status() or {}
+    verified=bool(current.get('archive_verified') and _same_archive(current))
+    message='新位置已启用。'+('恢复归档已核验，旧副本清理尚未完成。' if verified else '恢复归档尚未核验，旧副本保留。')
+    return record(plan,'COMPLETED','CLEANUP_PENDING',message+'无需再搬迁，请继续归档或清理。',archive_verified=verified,error=_error(exc))
+
+def _finish_archive(plan,progress=lambda _:None,cancel=None,*,manual=False):
+    try:
+        record(plan,'APPLYING','ARCHIVE_PRECHECK','新位置已启用，准备核验恢复归档',archive_verified=False)
+        result=archive_backup(plan,progress,cancel)
+        pending=result['old_copy_remains']
+        return record(plan,'COMPLETED','CLEANUP_PENDING' if pending else 'COMPLETED',
+                      '新位置已启用，恢复归档已核验。'+('旧副本清理尚未完成。' if pending else '旧位置业务副本已清理。'),
+                      archive_verified=True,result=result)
+    except BaseException as exc:
+        value=_pending(plan,exc)
+        if manual:raise
+        return value

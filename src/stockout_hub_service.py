@@ -150,6 +150,8 @@ def execute(journal,rid,rpc,cancel,progress=lambda _:None):
             observed=values['observed']
             if date_of(observed)!=row['day']:
                 raise ValueError('原文件观测业务日与缺货任务不同，库存按原观测日期留存')
+            if stores and values.get('operating'):
+                values['source_run']=row['store_run']
             store_commit=prepare_catalog(stores,path,code,**values) if stores else None
             warehouse_commit=None
             if wh and code in row['warehouses']:

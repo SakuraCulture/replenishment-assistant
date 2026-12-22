@@ -24,6 +24,7 @@ import {PurchaseBindingService,MachinePurchaseBinding} from './purchase-binding.
 import {takeOverPurchase,originalExportSource,recordOriginalExport} from './purchase-manual.mjs';
 import {releaseSession} from './machine-session.mjs';
 import {CollectionMaintenance} from './machine-maintenance.mjs';
+import {ConnectionJournal} from './connection-journal.mjs';
 import {clientConnectionState} from './browser-connection.mjs';
 import {resumableReview} from './collection-recovery.mjs';
 
@@ -37,6 +38,7 @@ async function main(){
   await verifyInstallation();const root=path.resolve(rootArg[1]);
   lock=await ExclusiveLock.acquire(path.join(root,'coordinator.lock.sqlite'));
   state=await StateStore.open(root);const commands=new MachineCommands(state);
+  const journal=new ConnectionJournal(root);browsers.trace=journal.record;
   const configurationRecovered=await recoverConfiguration(root);setup=new MachineSetup({root,browsers,state});
   template=new MachineTemplate({root,state,browsers});
   const purchases=await PurchaseCreates.open(state);purchases.recover();
@@ -81,7 +83,7 @@ async function main(){
     let request,result,stop=false,kick=false;
     try{
       request=validateRequest(raw);
-      const configurationActions=['discover','setup.start','setup.check_login','setup.verify_saved','setup.commit','template.start'];
+      const configurationActions=['discover','setup.start','setup.check_login','setup.restore_login','setup.verify_saved','setup.commit','template.start'];
       const collectionControl=['resume','retry','collection.continue'].includes(request.action)?commands.get(request.command_id):null;
       const independent=request.action==='reserve'?independentCollection(request.command):
         !!collectionControl&&independentCollection(collectionControl.request);
@@ -106,6 +108,7 @@ async function main(){
         }
         case 'discover':result=await setup.discover();break;
         case 'setup.start':result=setup.begin(request);break;
+        case 'setup.restore_login':result=await setup.verifySaved([],true);break;
         case 'setup.check_login':result=await setup.verifySaved([]);break;
         case 'setup.verify_saved':result=await setup.verifySaved(request.codes);break;
         case 'setup.status':result=setup.status(request.setup_id);break;
@@ -180,7 +183,7 @@ async function main(){
         }
         case 'session.release':result=await releaseSession({runtime,commands,setup,template,purchase,receiptSync,bindingCheck});break;
         case 'session.status':result={host_pid:process.pid,...browsers.status()};break;
-        case 'session.health':{const client=setup.client||browsers.browser?.client;result={state:clientConnectionState(client),login_state:client?.loginState||'UNKNOWN',login_error:client?.loginError||null};break;}
+        case 'session.health':{const client=setup.client||browsers.browser?.client;result={state:clientConnectionState(client),login_state:client?.loginState||'UNKNOWN',login_error:client?.loginError||null,reason:client?.disconnectReason||'',last_event:journal.last};break;}
         case 'ping':result={closing:runtime.closing,active_command_id:runtime.active?.id||null,active_purchase_id:purchase.busy?purchase.job.id:null,active_receipt_id:receiptSync.busy?receiptSync.job.id:null,active_binding_id:bindingCheck.busy?bindingCheck.job.id:null};break;
         case 'list':{const records=commands.list(),offset=request.offset||0,limit=request.limit||50;result={total:records.length,items:records.slice(offset,offset+limit).map(publicRecord)};break;}
         case 'reserve':{

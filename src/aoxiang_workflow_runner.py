@@ -17,7 +17,7 @@ RETRYABLE = {'TASK_PENDING', 'PURCHASE_DOWNLOAD_HTTP', 'DOWNLOAD_FAILED', 'DOWNL
 # Only queries of the already bound PO may continue on the existing schedule.
 # Identity conflicts, changed orders and ambiguous uploads still require review.
 RECEIPT_READ_BACKOFF = continuity.PLATFORM | continuity.TECHNICAL
-SESSION_ERRORS = {'COMPONENT_EXITED', 'COMPONENT_DISCONNECTED', 'PROTOCOL_FRAME', 'FRAME_TOO_LARGE', 'DISPATCH_UNKNOWN', 'RESPONSE_UNKNOWN', 'WORKER_RESPONSE_UNKNOWN', 'WRONG_IDENTITY', 'CONNECTION_NOT_ESTABLISHED', 'LOGIN_REQUIRED'}
+SESSION_ERRORS = {'COMPONENT_EXITED', 'COMPONENT_DISCONNECTED', 'PROTOCOL_FRAME', 'FRAME_TOO_LARGE', 'DISPATCH_UNKNOWN', 'RESPONSE_UNKNOWN', 'WORKER_RESPONSE_UNKNOWN','BROWSER_DISCONNECTED','READ_WORKER_TIMEOUT', 'WRONG_IDENTITY', 'CONNECTION_NOT_ESTABLISHED', 'LOGIN_REQUIRED'}
 
 
 def package_ref(p):
@@ -273,7 +273,8 @@ class Runner:
             if (job['kind']=='prepare' and job.get('daily_preview')
                     and (is_busy(exc) or isinstance(exc,CommitBusy) or
                          getattr(exc,'code',None) in ('COMPONENT_DISCONNECTED','CONNECTION_NOT_ESTABLISHED',
-                                                      'COMPONENT_EXITED','WORKER_RESPONSE_UNKNOWN'))):
+                                                      'COMPONENT_EXITED','WORKER_RESPONSE_UNKNOWN','BROWSER_DISCONNECTED','READ_WORKER_TIMEOUT',
+                                                      'IDENTITY_RESPONSE_TIMEOUT','SETUP_STEP_TIMEOUT'))):
                 checkpoint(self.cancel)
                 deferred=self.store.defer_local_preview(id,self.execution_token,
                     reason='等待翱象连接恢复' if getattr(exc,'code',None) in SESSION_ERRORS else '资料库忙')

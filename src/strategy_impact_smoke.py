@@ -121,6 +121,9 @@ def measure(ui,d,title):
     start=clock()
     ui.click(d.measure,'精确测算采购影响 · '+title)
     feedback=clock()-start
+    if title=='resume' and ui.report.get('recording'):
+        from strategy_scale_smoke import foreground
+        foreground(ui,d)
     ui.wait(lambda:not d.trial_active,title+' 整店计算返回',1700)
     elapsed=clock()-start
     r=d.review

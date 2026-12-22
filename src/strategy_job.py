@@ -19,6 +19,8 @@ from work_repository import Conflict, read_connection, now, today
 from workbench_writer import transaction
 
 ADD, ADJUST, TEMP, CLEAR, STOP, RESUME = ACTIONS = ('新增策略','调整策略','临时调整','清除限制','停用','恢复')
+UPSERT, CREATE_ONLY, EDIT_ONLY, LAYER = ADD_MODES = ('新增或更新（推荐）','仅新增','仅调整已有策略','叠加独立策略')
+RESELECT = '旧草稿，请选择办理方式'
 MODES = ('全部统一','按商品','按门店','逐组合')
 SIDES = ('minimum','maximum')
 TABLE = 'product_strategy_drafts_v2'
@@ -103,10 +105,62 @@ class Job:
     query: str = ''
     drill: tuple | None = None
     context: dict = field(default_factory=dict)
+    form: dict | None = None
+    intent: str = UPSERT
+    new_period: tuple = ()  # approval is valid only for the frozen adjustment subset
+
+    def target(self,n):
+        """Resolve a manual add against its captured ledger. Never match on display name."""
+        raw=self.row(n)
+        base=self.basis.get(pair_of(raw),())
+        if self.intent not in ADD_MODES:
+            raise ValueError('旧版草稿须重选办理方式，确认是否叠加')
+        if self.intent==LAYER:
+            return None,'叠加' if base else '新增'
+        if self.intent==CREATE_ONLY:
+            return None,'跳过' if base else '新增'
+        if not base:
+            if raw.get('id') or raw.get('revision') is not None:
+                raise ValueError('原策略身份已失效，请核对后重新选择')
+            return None,'跳过' if self.intent==EDIT_ONLY else '新增'
+        if raw.get('id'):
+            choices=[v for v in base if v['id']==raw['id'] and v['revision']==raw['revision']]
+            if len(choices)!=1:
+                raise ValueError('原版本已变化，请重新核对原记录')
+        else:
+            choices=base
+        if len(choices)!=1:
+            raise ValueError('多条候选，点「核对原记录」指定一条，或保留原记录')
+        old=choices[0]
+        if not old['enabled']:
+            raise ValueError('原策略已停用，若要恢复请到全部策略记录办理')
+        if old['end'] and old['end']<self.day:
+            raise ValueError('原策略已到期，请核对有效期或明确叠加')
+        if not raw.get('id'):
+            if self.start or self.end:
+                if (old['start'],old['end'])!=(self.start or self.day,None if self.end=='长期' else self.end):
+                    raise ValueError('有效期不同，请核对原记录或明确叠加')
+            elif old['end'] or old['start']>self.day:
+                raise ValueError('仅有临时或未来策略，请核对原记录或明确叠加')
+        return old,'更新'
+
+    def set_intent(self,intent):
+        if intent not in ADD_MODES or self.kind!=ADD or self.source:
+            raise ValueError('无效的办理方式')
+        if self.intent==intent:return
+        # Never carry an explicitly selected target through an intent change.
+        for n,patch in list(self.edits.items()):
+            if 'id' in patch:
+                self.edits[n]={k:v for k,v in patch.items() if k not in ('id','revision')}
+        self.intent=intent
+        self.rev+=1
+
 
     def snapshot(self):
         # Published edit records are replaced, never edited in place.
         other = copy(self)
+        if self.form:
+            other.form = self.form.copy()
         for k in ('rows','basis','edits','active','withdrawn','trail','routes','specs','context'):
             setattr(other,k,getattr(self,k).copy())
         return other
@@ -133,8 +187,13 @@ class Job:
         return self.edits.keys() & scope
 
     def original(self,n):
+        if self.kind==ADD and not self.source:
+            try:return self.target(n)[0]
+            except ValueError:return None
         row=self.row(n)
-        return next((p for p in self.basis.get(pair_of(row),()) if p['id']==row.get('id')),None)
+        items=self.basis.get(pair_of(row),())
+        if self.kind==ADJUST and not row.get('id') and len(items)==1:return items[0]
+        return next((p for p in items if p['id']==row.get('id')),None)
 
     def seed(self, pairs, previous, records=None):
         # Preserve exact sparse selections. Never expand a checked diagonal into a rectangle.
@@ -150,6 +209,8 @@ class Job:
             entry = {'store':pair[0],'sku':pair[1]}
             if self.kind not in (ADD,TEMP) and existing:
                 entry.update(id=existing['id'],revision=existing['revision'])
+                if self.kind==ADJUST and chosen and (chosen.get('_picked') or 'enabled' in chosen):
+                    entry['_picked']=True
             key=pair,entry.get('id') if records else None
             n=index.get(key)
             if n is None:
@@ -246,10 +307,12 @@ class Job:
         row=self.row(n)
         if pair_of(p)!=pair_of(row):
             raise ValueError('门店或商品与原行不一致。')
-        if row.get('id') and row['id']!=p['id']:
+        if self.kind!=ADD and row.get('id') and row['id']!=p['id']:
             raise ValueError('原策略身份不一致。请回原记录重新发起。')
         self.basis[pair_of(row)]=entries
-        self.edit({n:{'id':p['id'],'revision':p['revision']}},'重新核对指定版本')
+        patch=dict(id=p['id'],revision=p['revision'])
+        if self.kind==ADJUST:patch['_picked']=True
+        self.edit({n:patch},'重新核对指定版本')
 
     def request(self, n, current):
         raw=self.row(n)
@@ -273,7 +336,23 @@ class Job:
                     raise ValueError('原策略已经到期，请先明确调整有效期再恢复')
         else:
             req=dict(line=n, store=s,sku=k)
-            if self.kind not in (ADD,TEMP):
+            if self.kind==ADD:
+                if rules.pair_version(base)!=rules.pair_version(current.get(pair,())):
+                    raise ValueError('原版本已变化，请核对最新正式值')
+                chosen,op=self.target(n)
+                if op=='跳过':return None
+                if chosen:
+                    req.update(id=chosen['id'],expected=chosen['revision'])
+            if self.kind==ADJUST:
+                from strategy_adjustment import match,present
+                old=match(self,raw,pair,current)
+                if old:
+                    req.update(id=old['id'],expected=old['revision'])
+                elif not any(present(raw.get(k)) for k in SIDES):
+                    return None
+                elif self.end and not self.start:
+                    raise ValueError('新增没有原期限，请指定开始日并确认期限')
+            elif self.kind not in (ADD,TEMP):
                 if not raw.get('id'):
                     raise ValueError('缺少原策略身份，请定位一条具体规则')
                 req.update(id=raw['id'],expected=raw['revision'])
@@ -287,6 +366,7 @@ class Job:
             else:
                 for key in SIDES:
                     if key in raw:
+                        if self.kind in (ADJUST,ADD) and isinstance(raw[key],str) and not raw[key].strip():continue
                         if self.kind==CLEAR and raw[key] is not None:
                             raise ValueError('清除限制只能选择要移除的一侧')
                         req[key]=raw[key]
@@ -305,6 +385,19 @@ class Job:
                         req['end']=None if self.end=='长期' else rules.end_date(self.end)
                     if self.kind==TEMP and not req.get('end'):
                         raise ValueError('临时调整必须指定截止日期')
+        if self.kind==ADJUST and not self.source and not req.get('id') and self.new_period:
+            start,end=self.new_period
+            if not start:raise ValueError('新增必须明确开始日')
+            req.update(start=rules.end_date(start),end=rules.end_date(end))
+        if self.kind==ADD and not self.source and req.get('id'):
+            # Reapplying an identical quantity must not rewrite a reason or name.
+            def equivalent(key):
+                value=req.get(key,chosen.get(key))
+                if key in SIDES and value is not None:value=rules.decimal(value,'持有量')
+                return value==chosen.get(key)
+            if all(equivalent(key) for key in (*SIDES,'start','end')):
+                req.pop('reason',None)
+                req.pop('name',None)
         # Compare the whole pair, including other overlapping records.
         if rules.pair_version(base)!=rules.pair_version(current.get(pair,())):
             raise ValueError('原版本已变化，请核对最新正式值')
@@ -317,6 +410,7 @@ class Job:
         pairs={pair_of(self.row(n)) for n in kept}
         common={k:getattr(self,k) for k in ('kind','day','uid','rev','reason','start','end','name','stores','skus',
                                            'scale','unresolved','excluded','operator','period','only_marked','query','drill')}
+        if self.kind==ADD and not self.source:common['intent']=self.intent
         common.update(context=self.context,marks=sorted(set(self.marks)&kept & self.active),withdrawn=sorted(self.withdrawn & kept),
                       specs={k:{f:(sorted(v) if isinstance(v,frozenset) else v)
                                 for f,v in asdict(q).items()} for k,q in self.specs.items()},
@@ -325,6 +419,8 @@ class Job:
                       basis=[(p,v) for p,v in self.basis.items() if p in pairs and v],
                       active=sorted(self.active-skip),trail=self.trail,
                       routes=[(p,v) for p,v in self.routes.items() if p in pairs],file=self.source['file'] if self.source else None)
+        if self.form:
+            common['form']=self.form
         if skip:
             available={pair_of(self.row(n)) for n in common['active']}
             common['stores']=sorted({s for s,k in available})
@@ -409,6 +505,12 @@ def load_job(repo,uid):
         obj[key]={tuple(p):v for p,v in obj[key]}
     for key in ('stores','skus'):
         obj[key]=tuple(obj[key])
+    if obj.get('kind')==ADD and not info:obj.setdefault('intent',RESELECT)
+    # v2/v3 storage deliberately elides every empty baseline. Only restore that
+    # representation after the entire manifest has passed its integrity checks.
+    if obj.get('kind') in (ADD,ADJUST) and not info:
+        for row in obj['rows'].values():
+            obj['basis'].setdefault(pair_of(row),[])
     return Job(**obj,disk=disk)
 
 
@@ -514,7 +616,8 @@ def examine(j, keys, repo, catalog, stores, cancel=None):
         if i%256==0:
             checkpoint(cancel)
         try:
-            requests.append(j.request(n,current))
+            req=j.request(n,current)
+            if req is not None:requests.append(req)
         except (ValueError,TypeError,OverflowError,ArithmeticError) as exc:
             store,sku=pair_of(original[i])
             msg=str(exc)
@@ -562,10 +665,35 @@ def commit(j,review,repo,cache,stores,actor,progress,cancel):
         raise Conflict('经办人已变化，请重新核对。')
     if review['key']!=(j.uid,j.rev) or review['proposal']['notices'] or j.day!=today():
         raise Conflict('日期、草稿或核对结果已变化，请重新核对。')
-    if not review['proposal']['changes']:
+    mixed=j.kind==ADJUST and not j.source
+    if not review['proposal']['changes'] and not j.form and not mixed:
         raise ValueError('没有实际变更。')
     keys=frozenset(review['keys'])
-    if not keys<=j.active or {req['line'] for req in review['proposal']['requests']}!=keys:
+    expected=keys
+    if mixed:
+        from strategy_adjustment import verify,partition,seal,MODIFY
+        # A fully selected, updates-only review from the older direct save entry
+        # proves each existing ID. Never infer an approval to create or skip.
+        if 'adjustment' not in review:
+            groups=partition(j,review,keys)
+            if groups[MODIFY]!=keys or not keys:
+                raise Conflict('混合调整须先核对实际修改和新增范围')
+            review=review.copy()
+            seal(j,review,groups,False)
+        expected=verify(j,review)
+    if j.kind==ADD and not j.source:
+        if j.intent not in ADD_MODES:raise Conflict('请重选办理方式')
+        confirmed=[j.request(n,j.basis) for n in sorted(keys)]
+        if [x for x in confirmed if x is not None]!=review['proposal']['requests']:
+            raise Conflict('办理方式或目标策略已变化，请重新核对')
+        expected={x['line'] for x in confirmed if x is not None}
+    if j.form:
+        ledger=review['ledger']
+        if (set(ledger)!=keys or keys!=set(j.rows) or not j.source or
+                any(row['state']=='待处理' for row in ledger.values())):
+            raise Conflict('请先核对原表全部待处理行。')
+        expected={n for n,r in ledger.items() if r['state']!='跳过' and not r.get('unchanged_state')}
+    if not keys<=j.active or {req['line'] for req in review['proposal']['requests']}!=expected:
         raise Conflict('提交清单与核对范围不一致。')
     if j.source and keys!=j.active:
         raise Conflict('Excel 需完整核对所有导入行。')
@@ -574,6 +702,12 @@ def commit(j,review,repo,cache,stores,actor,progress,cancel):
     title=draft_title(j,keys) if pending else None
     basis=review.get('store_versions',{})
     def verify_basis(db):
+        if mixed:
+            from strategy_adjustment import check_skips
+            check_skips(db,j,review)
+        if j.form:
+            from strategy_import import verify
+            verify(db,j,review)
         # Also check unedited SKUs: store budget coupling may have changed the comparison.
         if basis and rules.exists(db):
             current=defaultdict(list)
@@ -608,11 +742,26 @@ def commit(j,review,repo,cache,stores,actor,progress,cancel):
                    saved_lines=[c['line'] for c in proposal['changes']],
                    file=j.source['file'] if j.source else None,submitted=sorted(keys),
                    saved=[(c['line'],p['id'],p['revision'],p['action']) for c,p in zip(proposal['changes'],saved)])
+        if mixed:
+            from strategy_adjustment import receipt
+            receipt(j,review,trail)
+        if j.kind==ADD and not j.source:
+            trail.update(intent=j.intent,skipped=sorted(keys-expected))
+        if j.form:
+            from strategy_import import record
+            record(db,j,review,saved,trail)
         db.execute(f'INSERT INTO {ARCHIVE} VALUES(?,?,?,?,?)',
                    (review['token'],j.uid,stamp,actor,pack(trail)))
     try:
+        if mixed and not proposal['changes']:
+            # Close only a verified no-op batch. Do not fabricate a business version.
+            with transaction(repo.path,cancel,operation='product_strategy.draft') as db:
+                verify_basis(db)
+                finalize(db,[],now())
+            return [],pending
         return save_checked(repo,cache,proposal,snapshot,review['products'],review['signatures'],
-                            actor,j.source,progress,cancel,finalize=finalize,preflight=verify_basis),pending
+                            actor,j.source,progress,cancel,finalize=finalize,preflight=verify_basis,
+                            **({'record_unchanged':True} if j.form else {})),pending
     except Exception:
         recovered=recovered_submission(repo,j,review,actor)
         if recovered is not None:

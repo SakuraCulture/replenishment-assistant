@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QApplication,QMessageBox,QPushButton
 
 def context(args):
     out=Path(args[0]).resolve();case=args[1]
+    if not re.fullmatch('[a-zA-Z0-9_-]{1,90}',case):raise ValueError('Invalid private fixture case')
     marker=json.loads((out/'synthetic.json').read_text('utf-8'))
     local=Path(marker.get('localappdata','')).resolve()
     if marker.get('synthetic') is not True or marker.get('live_platform') is not False or Path(os.environ.get('LOCALAPPDATA','')).resolve()!=local or Path(marker.get('source','')).absolute()!=local/'YoutuanTools/补货助手' or local.parent!=Path(os.environ['TEMP']).resolve() or not re.fullmatch('replenishment-location-[a-f0-9]{16}',local.name) or os.environ.get('REPLENISHMENT_DATA_DIR'):
@@ -38,7 +39,10 @@ def install_startup(app,args):
             since=box.property('qa_wait_from')
             if since is None:since=time.monotonic();box.setProperty('qa_wait_from',since)
             if time.monotonic()-since<.6:return
-        emit('real_message',title=title,text=box.text(),phase=runtime.phase)
+        if case.startswith('fixture-'):
+            box.grab().save(str(out/(case+'-'+title+'.png')))
+            if title=='数据位置未更改':app._preflight_declined=True
+        emit('real_message',title=title,text=box.text(),detail=box.detailedText(),info=box.informativeText(),phase=runtime.phase)
         cancel=case=='cancel' and title=='确认搬迁全部本机资料'
         button=box.button(QMessageBox.StandardButton.No if cancel else QMessageBox.StandardButton.Yes) or box.button(QMessageBox.StandardButton.Ok)
         if case=='unsaved_cancel' and title=='有未保存的作业变更':button=next(b for b in box.buttons() if b.text()=='取消')
@@ -57,11 +61,41 @@ def start_smoke(app,win,args):
         raise AssertionError('Synthetic root mismatch; acceptance must not operate on this window')
     emit('opened',root=str(win.repository.folder))
     original_copy=move._copy
+    def barrier(phase):
+        emit('barrier',phase=phase)
+        until=time.monotonic()+40
+        while not (out/(case+'-go')).exists():
+            if time.monotonic()>until:raise TimeoutError('Isolated acceptance barrier expired')
+            time.sleep(.05)
     def require_no_qt(*values):
         assert QApplication.instance() is None,'Qt must be destroyed before copying storage'
         emit('copy_after_qt_destroyed',instance_guard_retained=runtime.primary.lock is not None)
+        if case=='fixture-copy-lock':barrier('COPY_START')
         return original_copy(*values)
     move._copy=require_no_qt
+    if case=='fixture-archive-lock':
+        original=move.archive_backup
+        def wait_for_archive(*a,**kw):
+            barrier('CONFIG_COMMITTED')
+            return original(*a,**kw)
+        move.archive_backup=wait_for_archive
+    if case=='fixture-space':
+        # Only the reported free space is simulated. Never actually fill a disk.
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        original=move.require_space
+        def low_space(folder,size):
+            emit('simulated_capacity',bytes_free=1,required=size)
+            with patch.object(move.shutil,'disk_usage',return_value=SimpleNamespace(free=1)):
+                original(folder,size)
+        move.require_space=low_space
+    if case=='fixture-transient':
+        import relocation_access as access
+        pre=access.preflight_read
+        def sample(path):
+            if path.name=='Cookies':emit('preflight_read',name=path.name)
+            return pre(path)
+        access.preflight_read=sample
     if case in ('busy-second','reopen-offline'):
         raise AssertionError('A second or missing-drive launch reached the business window')
     win.auto_check.stop();win.jst_generator.stopped=True;win.jst_generator.timer.stop();win.aoxiang_workflows.stopping=True;win.aoxiang_workflows.timer.stop()
@@ -134,7 +168,7 @@ def start_smoke(app,win,args):
             if path==location.config_file():emit('intentional_interruption',phase='CONFIG_COMMITTED');os._exit(73)
             return result
         move.atomic_json=stop
-    chosen=[False];finished=[False];started=time.monotonic()
+    chosen=[False];finished=[False];started=time.monotonic();retry_sent=[False]
     def quit_normally():
         if finished[0]:return
         finished[0]=True;win._discard_close=True;win.close()
@@ -143,9 +177,27 @@ def start_smoke(app,win,args):
             box=QApplication.activeModalWidget()
             if box and box.objectName()=='dataLocationDialog':
                 if not chosen[0]:
-                    chosen[0]=True;box.target.setText(json.loads((out/'synthetic.json').read_text('utf-8'))['target'])
-                    box.grab().save(str(out/'data-location-dialog.png'))
-                    QTimer.singleShot(0,box,box.move.click)
+                    chosen[0]=True
+                    if case not in ('fixture-resume','fixture-cleanup'):
+                        box.target.setText(json.loads((out/'synthetic.json').read_text('utf-8'))['target'])
+                    action=box.cleanup if case=='fixture-cleanup' else box.move
+                    emit('dialog',button=action.text(),enabled=action.isEnabled(),target=box.target.text(),note=box.note.text())
+                    box.grab().save(str(out/(case+'-dialog.png' if case.startswith('fixture-') else 'data-location-dialog.png')))
+                    QTimer.singleShot(0,box,action.click)
+                elif case=='fixture-cleanup':
+                    value=move.status()
+                    if value['phase']=='COMPLETED' and not box.cleanup.isEnabled():
+                        emit('archive_finished',nonce=value['nonce'],note=box.note.text())
+                        box.grab().save(str(out/(case+'-result.png')));box.reject();QTimer.singleShot(0,win,quit_normally)
+                elif getattr(app,'_preflight_declined',False):
+                    if not getattr(app,'_preflight_seen',False):
+                        app._preflight_seen=True
+                        emit('preflight_block',enabled=box.move.isEnabled(),pending=bool(getattr(win,'_data_location_request',None)),root=str(win.repository.folder),note=box.note.text())
+                    if case in ('fixture-space','fixture-reject'):
+                        box.reject();QTimer.singleShot(0,win,quit_normally)
+                    elif not retry_sent[0] and (out/(case+'-retry')).exists():
+                        retry_sent[0]=True;app._preflight_declined=False
+                        emit('retry_in_place');QTimer.singleShot(0,box,box.move.click)
                 elif case in ('cancel','unsaved_cancel','viewer_failure'):
                     value=move.status()
                     if value and value['state']=='CANCELLED':box.reject();QTimer.singleShot(0,win,quit_normally)

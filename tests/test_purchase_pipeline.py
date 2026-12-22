@@ -70,6 +70,29 @@ class PipelineTests(unittest.TestCase):
             out = self.run_batch(out, client)
         self.fail('Automatic retry did not terminate')
 
+    def test_disconnect_after_acceptance_and_during_lookup_never_resubmits(self):
+        from aoxiang_client import ComponentError
+        job=self.batch(2);p=Platform(['p0','p1']);original=p.request
+        raw=[];lost=set()
+        def request(action,**values):
+            pid=values.get('purchase_id')
+            raw.append((action,pid))
+            if action=='purchase.submit' and pid=='p0':
+                original(action,**values);lost.add(pid)
+                raise ComponentError('RESPONSE_UNKNOWN','lost reply')
+            if action=='purchase.status' and pid in lost:
+                lost.remove(pid);raise ComponentError('COMPONENT_EXITED','fixture')
+            if action=='purchase.start' and pid=='p1' and raw.count((action,pid))==1:
+                raise ComponentError('COMPONENT_DISCONNECTED','lost verification')
+            if action=='purchase.start':
+                self.assertEqual(values['expected_task_id'],'TASK-'+pid)
+            return original(action,**values)
+        p.request=request
+        done=self.run_due_passes(job,p)
+        self.assertEqual(done['state'],'COMPLETED')
+        self.assertEqual([x[1] for x in raw if x[0]=='purchase.submit'],['p0','p1'])
+        self.assertTrue(all(i['state']=='BOUND' for i in done['items']))
+
     def unsent_component_record(self, n):
         folder = self.root/'component-state'
         folder.mkdir(exist_ok=True)

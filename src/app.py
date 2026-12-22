@@ -14,6 +14,9 @@ def _main():
     app.setPalette(palette);app.setStyleSheet(STYLE)
     icon=Path(__file__).parent/'app.ico'
     if icon.exists():app.setWindowIcon(QIcon(str(icon)))
+    if sys.argv[1:]==['--operating-recovery'] or sys.argv[1:2]==['--operating-recovery-smoke']:
+        from operating_data.recovery_ui import launch
+        return launch(app,sys.argv[2:] if sys.argv[1]=='--operating-recovery-smoke' else None)
     from application_runtime import Runtime,settings_root
     from application_recovery import Session,TICKET_ENV
     import data_location
@@ -27,6 +30,10 @@ def _main():
         if logs.absolute()!=data_location.default_base()/'settings' and not data_location.config():
             raise ValueError('Synthetic location acceptance root mismatch')
     app.aboutToQuit.connect(lambda:runtime.transition('EVENT_LOOP_EXIT'))
+    def stop_operating_data():
+        if 'operating_data.bridge' in sys.modules:
+            sys.modules['operating_data.bridge'].shutdown()
+    app.aboutToQuit.connect(stop_operating_data)
     from single_instance import SingleInstance,scope
     primary=SingleInstance(scope(sys.argv,logs),parent=app,data_root=logs)
     runtime.primary=primary
@@ -92,6 +99,15 @@ def _main():
     from PySide6.QtCore import QTimer
     QTimer.singleShot(0,win,lambda:notice(win,logs))
     smokes.start_window_smokes(app,win,sys.argv)
+    def show_local_notice():
+        bridge=sys.modules.get('operating_data.bridge')
+        if bridge and hasattr(win,'status'):
+            notes=bridge.notices()
+            if notes:
+                win.status.setText(notes[-1]+(f' 等 {len(notes)} 项' if len(notes)>1 else ''))
+    notice_timer=QTimer(win)
+    notice_timer.timeout.connect(show_local_notice)
+    notice_timer.start(2200)
     runtime.workbench_ready=True
     runtime.emit('WORKBENCH_READY')
     code=app.exec()

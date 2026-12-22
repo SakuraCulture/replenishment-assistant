@@ -50,6 +50,22 @@ class Confirmation(unittest.TestCase):
                          for t in ('jst_generations','jst_reservations','jst_steps'))+(
                 db.execute("SELECT count(*) FROM jst_events WHERE action='生成聚水潭订单'").fetchone()[0],)
 
+    def test_queue_keeps_digest_at_click_and_applies_only_existing_preview_authority(self):
+        plan=self.plan()
+        shown=plan['digest']
+        values=plan['payload']
+        approved=b.confirmation.with_preview(plan)
+        with patch.object(b,'execute',return_value='receipt') as execute:
+            self.assertEqual('receipt',b.execute_guided(self.path,values,shown,False))
+        self.assertEqual((self.path,approved,False),execute.call_args.args[:3])
+        self.assertNotIn('prepare_local_preview',values)
+        prior=self.counts()
+        values['plans'][0]['summary']['amount']='0.01'
+        plan['digest']=orders.digest(values)
+        with self.assertRaises(wr.Conflict):
+            b.execute_guided(self.path,values,shown,True)
+        self.assertEqual(prior,self.counts())
+
     def test_resume_with_independent_later_success_and_two_links(self):
         plan=self.plan(self.add('B',**{'0001':6,'0002':3}),self.add('C',**{'0002':4,'0003':3}),
                        self.add('D',**{'0003':7}),self.add('E',**{'0004':7}))

@@ -72,6 +72,65 @@ class Callbacks(unittest.TestCase):
             if m.reader:m.reader.wait();self.app.processEvents()
             shiboken6.delete(m.status);shiboken6.delete(m)
         self.addCleanup(cleanup);return m,path
+    def test_scheduled_review_waits_for_publication_and_never_replays(self):
+        m,_=self.manager()
+        center=unittest.mock.Mock()
+        m.host.production_tasks=center
+        m.publisher=object()
+        self.assertTrue(m.review_blocked())
+        m.load_ready('only-this-run',7)
+        center.submit.assert_not_called()
+        center.notice.assert_called_once()
+        m.publisher=None
+        m.host.aoxiang_workflows.maintenance_depth=1
+        self.assertTrue(m.review_blocked())
+        m.host.aoxiang_workflows.maintenance_depth=0
+        self.assertFalse(m.review_blocked())
+        center.submit.assert_not_called()
+        m.host.production=object()
+        m.load_ready('only-this-run',7)
+        center.submit.assert_called_once()
+        self.assertEqual(center.submit.call_args.kwargs['key'],('scheduled-review','only-this-run',7))
+
+    def test_review_ignores_idle_allocation_poll_and_checks_activity_again_on_load(self):
+        m,_=self.manager()
+        center=m.host.production_tasks=unittest.mock.Mock()
+        m.host.production=object()
+        gen=m.host.jst_generator
+        gen.worker=object()
+        gen.committing=False
+        with patch('unattended_resources.configured', return_value=False):
+            # An unknown worker must still block. Only an explicitly idle poll is safe.
+            self.assertTrue(m.review_blocked())
+            gen.active_work=False
+            self.assertTrue(m.busy())
+            self.assertFalse(m.review_blocked())
+            m.load_ready('exact-run',4)
+            center.submit.assert_called_once()
+            self.assertEqual(center.submit.call_args.kwargs['key'],('scheduled-review','exact-run',4))
+            gen.active_work=True
+            center.submit.call_args.kwargs['success'](object())
+            center.notice.assert_called_once()
+            self.assertEqual(center.notice.call_args.args[0],'定时结果仍保留')
+            m.load_ready('exact-run',4)
+            center.submit.assert_called_once()
+            self.assertTrue(m.review_blocked())
+            gen.active_work=False
+            gen.committing=True
+            self.assertTrue(m.review_blocked())
+            gen.committing=False
+            m.publisher=object()
+            self.assertTrue(m.review_blocked())
+            m.publisher=None
+            m.host.worker=object()
+            self.assertTrue(m.review_blocked())
+            m.host.worker=None
+            m.host.aoxiang_workflows.maintenance_depth=1
+            self.assertTrue(m.review_blocked())
+            m.host.aoxiang_workflows.maintenance_depth=0
+            self.assertFalse(m.review_blocked())
+            center.submit.assert_called_once()
+
     def test_maintenance_poll_performs_no_database_access(self):
         m,path=self.manager();c=sqlite3.connect(path);c.execute('BEGIN EXCLUSIVE')
         try:

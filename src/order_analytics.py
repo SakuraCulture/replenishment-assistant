@@ -10,7 +10,6 @@ from payment_facts import effective_rows
 from decimal import Decimal
 from pathlib import Path
 import hashlib
-import io
 import json
 import sqlite3
 
@@ -113,22 +112,26 @@ class Evidence:
         return self.work[revision]
 
     def catalog(self, order, warehouse):
-        return self.catalogs(order['payload'].get('work_revision')).get(warehouse, {})
+        c=self.catalogs(order['payload'].get('work_revision')).get(warehouse, {})
+        if c.get('operating') and c.get('warehouse')!=warehouse:
+            raise ValueError('签发时采用资料与查询仓别不一致')
+        return c
 
     def source(self, catalog):
         sha, sheet = catalog.get('source_sha256'), catalog.get('sheet')
-        key = (sha, sheet)
+        choice=catalog.get('operating')
+        key=(sha,sheet,catalog.get('warehouse'),catalog.get('revision'),digest(choice) if choice else None)
         if key not in self.sources:
             record = source_archive.read(self.db, sha) if sha else None
             result = {};heads=[]
-            if record:
-                import openpyxl
+            present=False
+            if record or choice:
                 from input_adapter import identifier
                 from warehouse_catalog import ARCHIVE_ALIASES
-                book = openpyxl.load_workbook(io.BytesIO(record[1]),read_only=True,data_only=True,keep_links=False)
-                try:
-                    if sheet not in book.sheetnames: raise ValueError('当时仓资料工作表不一致')
-                    ws=book[sheet];ws.reset_dimensions();it=ws.iter_rows(values_only=True)
+                from operating_data.frozen_catalog import fields as frozen,root_of
+                with frozen(root_of(self.db) if not record else None,catalog,catalog.get('warehouse'),record,self.cancel) as it:
+                    present=it is not None
+                    if it is None:it=iter(())
                     heads=[str(v).strip() if v is not None else '' for v in next(it,())]
                     if '商品状态' not in heads:
                         status_alias = ARCHIVE_ALIASES['商品状态']
@@ -142,8 +145,7 @@ class Evidence:
                             sku,error=identifier(raw['商品编码'])
                             if error: continue
                             result[sku] = None if sku in result else {**raw,'source_row':rownum}
-                finally: book.close()
-            self.sources[key]={'items':result,'headers':heads,'present':bool(record)}
+            self.sources[key]={'items':result,'headers':heads,'present':present}
             if len(self.sources)>4:self.sources.popitem(last=False)
         self.sources.move_to_end(key)
         return self.sources[key]

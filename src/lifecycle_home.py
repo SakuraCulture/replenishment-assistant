@@ -23,6 +23,49 @@ from query_scope import oid_batches
 DOCUMENT_STAGES = (*ALL_STAGES, JST_ORDER)
 
 
+class SnapshotChanged(wr.Conflict):
+    """A committed change invalidated the tracking reader's projection."""
+
+
+def _cold_summaries(db, idx, selected, visibility, versions, keys, cached, cancel):
+    """Decode fixed signed versions without holding a workbench read lock.
+
+    Only the tracking worker retries a changed snapshot. Never cache results
+    from different commits, even when an auxiliary tracking DB is unavailable.
+    """
+    pending = []
+    for head in selected:
+        warehouse = head.get('warehouse')
+        if not warehouse or not head.get('snapshot_digest') or visibility.get((head['oid'], warehouse), {}).get('deleted'):
+            continue
+        for stage in ('return', 'operations'):
+            identity = (*warehouse_revision(head), stage)
+            key = keys.get(identity)
+            if key is not None and key not in cached:
+                pending.append((head, stage, versions[identity], key))
+    if not pending:
+        return
+    version = db.execute('PRAGMA data_version').fetchone()
+    db.rollback()
+    prepared = {}
+    for head, stage, fixed, key in pending:
+        checkpoint(cancel)
+        # Both stages are self-contained. Payment proofs, active generations
+        # and retained receipts still require the original read transaction.
+        summary = document_summary(current(db, head, stage, fixed))
+        text = json.dumps(summary, ensure_ascii=False)
+        prepared[key] = (text, hashlib.sha256(text.encode()).hexdigest())
+    checkpoint(cancel)
+    db.execute('BEGIN')
+    # Pin the new snapshot before comparing on the same connection.
+    db.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchone()
+    if db.execute('PRAGMA data_version').fetchone() != version:
+        raise SnapshotChanged('仓单作业状态持续变化，原办理范围已保留，请稍后点「查询」。')
+    idx.executemany('INSERT OR REPLACE INTO lifecycle_projection VALUES(?,?,?)',
+                    ((key, *value) for key, value in prepared.items()))
+    cached.update(prepared)
+
+
 def _signed_parts(profile, rows, needs_legacy):
     found = {}
     for group, row in signed_rows(rows, profile):
@@ -125,6 +168,8 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
             checkpoint(cancel)
             cached_documents.update((key,(payload,sha)) for key,payload,sha in idx.execute(
                 'SELECT k,payload,sha FROM lifecycle_projection WHERE k IN ('+placeholders+')',keys))
+        if metrics is not None and not fulfilment and order_kind == 'normal_model':
+            _cold_summaries(db, idx, selected, visibility, versions, doc_keys, cached_documents, cancel)
         for n, h in enumerate(selected):
             wh = h.get('warehouse')
             needs_legacy = ((h['oid'], h['revision']) in legacy_keys and

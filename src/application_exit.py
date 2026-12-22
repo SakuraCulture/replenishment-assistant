@@ -125,10 +125,8 @@ def notice(host,root):
     if moved and not moved.get('acknowledged') and moved['state'] in ('COMPLETED','FAILED'):
         from data_location import journal_file
         from stockout_common import atomic_json
-        if moved['state']=='COMPLETED':
-            message='数据已保存在新位置：'+moved['target']+'\n恢复副本：'+moved['archive']
-            if moved['phase']=='CLEANUP_PENDING':message+='\n旧位置副本尚待归档或清理，请在“显示与帮助 → 数据保存位置”处理。'
-        else:message='上次数据搬迁未完成，原资料或恢复副本保留；不会自动重放。\n'+moved.get('error',{}).get('message',moved['message'])
+        from data_location_progress import result_text
+        message=result_text(moved)
         QMessageBox.information(host,'数据保存位置结果',message)
         moved['acknowledged']=True;atomic_json(journal_file(),moved)
     value=latest(root)

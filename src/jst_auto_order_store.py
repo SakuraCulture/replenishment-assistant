@@ -425,7 +425,8 @@ def list_orders(path, *, warehouse_scope=None):
             if not exists(db, table):
                 continue
             fields = ('online','stage','sequence','store','name','warehouse','number','shop',
-                      'sku_count','quantity','amount','preview_amount','internal','status','reason','import_receipt','import_not_sent','manual_handoff','manual_proposal','oid','gid','revision','upstream_stamp','original_exception','company')
+                      'sku_count','quantity','amount','preview_amount','internal','status','reason','import_receipt','import_not_sent','manual_handoff','manual_proposal','oid','gid','revision','upstream_stamp','original_exception','company',
+                      'review_sequence')
             for row in db.execute('''SELECT online,stage,sequence,json_extract(payload,'$.head.store'),
                    json_extract(payload,'$.head.name'),warehouse,json_extract(payload,'$.head.number'),
                    json_extract(payload,'$.shop.name'),json_extract(payload,'$.stats.sku_count'),
@@ -433,9 +434,13 @@ def list_orders(path, *, warehouse_scope=None):
                    json_extract(proof,'$.amount'),internal,platform_status,reason,
                    json_extract(proof,'$.import_receipt'),json_extract(proof,'$.import_not_sent'),json_extract(proof,'$.manual_handoff.id'),
                    json_extract(proof,'$.manual_proposal.id'),oid,gid,json_extract(payload,'$.head.revision'),json_extract(payload,'$.generation.stamp'),
-                   json_extract(proof,'$.original_exception'),json_extract(proof,'$.binding.company')
+                   json_extract(proof,'$.original_exception'),json_extract(proof,'$.binding.company'),
+                   json_extract(proof,'$.one_click_review')
                    FROM '''+table+where+' ORDER BY created DESC,rowid',params):
-                record=dict(zip(fields,row))
+                record=dict(zip(fields,row,strict=True))
+                review_sequence=record.pop('review_sequence')
+                if record['stage']=='PREVIEWED' and review_sequence:
+                    record['one_click_review']=True
                 raw=record.pop('import_receipt')
                 receipt=wr.loads(raw) if raw else None
                 raw=record.pop('import_not_sent')

@@ -365,7 +365,7 @@ with lock_file(host_folder()/'workbench-write-locks'/(identity(db)[0]+'.lock')):
         self.assertEqual(b.drain(self.path),[])
         self.assertEqual(len(b.execute(self.path,self.new())['generated']),1)
 
-    def test_two_warehouses_same_sku_are_independent(self):
+    def two_warehouse_preview(self):
         import order_lifecycle as lc
         h=self.f.second_store()
         # Add an independent signed SD head using the existing fixture contract.
@@ -379,7 +379,10 @@ with lock_file(host_folder()/'workbench-write-locks'/(identity(db)[0]+'.lock')):
         # Use normal lifecycle APIs so source rows/units remain validated.
         targets=lc.current_targets(self.path);sd=next(x for x in targets if x['store']=='U' and x['warehouse']=='山东仓')
         self.f.f.h=sd;self.f.f.save('return',[{'门店编码':'U','供货仓':'山东仓','商品编码':'0001','门店确认数量':80}]);self.f.f.h=self.h
-        p=b.preview_new(self.path,[self.h,sd],{'河北仓':fixture.catalog(stock=100),'山东仓':fixture.catalog('山东仓',stock=70)})
+        return b.preview_new(self.path,[self.h,sd],{'河北仓':fixture.catalog(stock=100),'山东仓':fixture.catalog('山东仓',stock=70)})
+
+    def test_two_warehouses_same_sku_are_independent(self):
+        p=self.two_warehouse_preview()
         r=b.execute(self.path,p);self.assertFalse(r['errors'])
         self.assertEqual([j.get(self.path,g)['summary']['quantity'] for g in r['generated']],['40','70'])
 

@@ -74,9 +74,15 @@ def available_requests(path):
         return result
 
 
-def _units(db, catalog, wanted, cancel):
+def _units(db, catalog, wanted, cancel, *, warehouse=None):
     sha = catalog.get('source_sha256')
     retained = source_archive.read(db, sha) if sha else None
+    if not retained and catalog.get('operating'):
+        from operating_data.frozen_catalog import fields,root_of
+        with fields(root_of(db),catalog,warehouse,None,cancel) as cells:
+            if cells is None:
+                return {}
+            return _unit_rows(cells,catalog,wanted,cancel)
     source = Path(catalog.get('source_path') or '.')
     raw = retained[1] if retained else source.read_bytes() if sha and source.is_file() else None
     if raw is None or hashlib.sha256(raw).hexdigest() != sha:
@@ -86,21 +92,26 @@ def _units(db, catalog, wanted, cancel):
         sheet = catalog.get('sheet')
         if sheet not in book:
             return {}
-        cells = book[sheet].values
-        titles = list(next(cells, ()))
-        if titles.count('商品编码') != 1 or titles.count('商品单位') != 1:
-            return {}
-        sku_column, unit_column = titles.index('商品编码'), titles.index('商品单位')
-        found = {}
-        for i, values in enumerate(cells, 2):
-            checkpoint(cancel)
-            sku, issue = requests.input_adapter.identifier(values[sku_column])
-            unit = values[unit_column]
-            if not issue and sku in wanted and catalog['items'][sku].get('_row') == i and isinstance(unit, str) and unit.strip():
-                found[sku] = unit.strip()
-        return found
+        return _unit_rows(book[sheet].values,catalog,wanted,cancel)
     finally:
         book.close()
+
+
+def _unit_rows(cells, catalog, wanted, cancel):
+    titles = list(next(cells, ()))
+    if titles.count('商品编码') != 1 or titles.count('商品单位') != 1:
+        return {}
+    sku_column, unit_column = titles.index('商品编码'), titles.index('商品单位')
+    found = {}
+    for i, values in enumerate(cells, 2):
+        checkpoint(cancel)
+        if len(values) <= max(sku_column,unit_column):
+            continue
+        sku, issue = requests.input_adapter.identifier(values[sku_column])
+        unit = values[unit_column]
+        if not issue and sku in wanted and catalog['items'][sku].get('_row') == i and isinstance(unit, str) and unit.strip():
+            found[sku] = unit.strip()
+    return found
 
 
 def _selection(db, selections):
@@ -195,7 +206,7 @@ def preview(path, selections, *, previous=None, cancel=None):
                                 adoption=versions.get(wh), batch_id=batch_id, included=[])
                     base['included'] = sorted(material_stock.included(db, wh, base))
                     stocks[wh] = base
-                    units[wh] = _units(db, catalog, {r['sku'] for r in rows if r['warehouse']==wh and r['sku'] in catalog['items']}, cancel)
+                    units[wh] = _units(db, catalog, {r['sku'] for r in rows if r['warehouse']==wh and r['sku'] in catalog['items']}, cancel, warehouse=wh)
             value = dict(id=batch_id, created=created, day=created[:10], selections=selections, stocks=stocks, units=units)
         value['rows'] = _calculate(db, selections, value['stocks'], value['units'], cancel)
     return {'payload':value, 'digest':jst_orders.digest(value)}

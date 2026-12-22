@@ -123,14 +123,16 @@ def warehouses(values):
 
 
 def stage_master(repo,source,warehouse,*,run,expected=None,expected_rows=None,observed=None,
-                 cancel=None,progress=lambda _:None,quarantine=None):
+                 cancel=None,progress=lambda _:None,quarantine=None,operating=None,source_run=None):
     from stockout_facts import table,verified_rows
     from stockout_common import number
     from admission import tags
     from stockout_tags import assessment
     warehouses([warehouse])
     sha=expected or file_hash(source)
-    path=repo.retain(source,sha,cancel)
+    from operating_data.analysis import retained,original_hash
+    path=retained(repo,source,sha,cancel,run=run,platform='jst',scope=warehouse,
+                  observed=observed,choice=operating,quarantine=quarantine,expected_rows=expected_rows)
     observed=observed or now()
     day=date_of(observed)
     if repo.run(run)['day']!=day:
@@ -178,7 +180,7 @@ def stage_master(repo,source,warehouse,*,run,expected=None,expected_rows=None,ob
         if batch:
             with repo.connect(True) as db:
                 db.executemany('INSERT INTO facts VALUES('+','.join('?'*17)+')',batch)
-    if not count or file_hash(path)!=sha:
+    if not count or original_hash(path)!=sha:
         raise ValueError('仓资料没有商品行或读取期间已变化')
     if expected_rows is not None and count!=expected_rows:
         raise ValueError('仓原件商品行数与回执不一致')

@@ -79,11 +79,11 @@ class Library(QDialog):
     def refresh(self):
         previous=self.current() if hasattr(self,'values') else None
         self.values=self.joined.match_cells(self.repo.list(),lambda p:(p['name'],len(p['stores']),p['updated'],
-                '逐店选择参数预案' if p.get('parameter_mode')=='per_store_presets' else '旧预案 · 保持原勾选参数'))
+                ('逐店选择参数预案 · 调整 '+str(sum(bool(i.get('plan_override')) for i in p['stores']))+' 家') if p.get('parameter_mode')=='per_store_presets' else '旧预案 · 保持原勾选参数'))
         self.table.setRowCount(len(self.values))
         for i,p in enumerate(self.values):
             for j,x in enumerate([p['name'],len(p['stores']),p['updated'],'；'.join(w+f' {v[0]:g}+{v[1]:g}天' for w,v in p['config']['warehouses'].items())]):self.table.setItem(i,j,QTableWidgetItem(str(x)))
-            self.table.item(i,3).setText('逐店选择参数预案' if p.get('parameter_mode')=='per_store_presets' else '旧预案 · 保持原勾选参数')
+            self.table.item(i,3).setText(('逐店选择参数预案 · 调整 '+str(sum(bool(i.get('plan_override')) for i in p['stores']))+' 家') if p.get('parameter_mode')=='per_store_presets' else '旧预案 · 保持原勾选参数')
         if previous and self.joined.plan:
             self.table.setCurrentCell(-1,-1)
             if previous in self.values:self.table.selectRow(self.values.index(previous))
@@ -177,17 +177,19 @@ class Library(QDialog):
             from parameter_presets import freeze
             p=freeze(p,self.host.work_repository)
         except ValueError as exc:QMessageBox.warning(self,'预案未采用',str(exc));return
-        if self.host.loaded or self.host.job_dirty:
+        if self.host.loaded or self.host.job_dirty or p.get('_plan_mapping'):
             from interaction_rules import configuration_changes
             configs={s:self.host.config_for(s) for s in (i['code'] for i in p['stores']) if s in self.host.store_widgets}
             import parameter_maintenance as pm
-            mapping=pm.mapping_snapshot(self.host.work_repository.path)
+            mapping=p.get('_plan_mapping') or pm.mapping_snapshot(self.host.work_repository.path)
             if mapping['conflict']:QMessageBox.warning(self,'预案未采用','请先统一分类映射');return
             rows=[]
             for s,c in configs.items():
                 from workbench_actions import plan_record
                 target=plan_record(p,{'preset':{'config':c},'ui':{}},mapping,s)['preset']['config'];rows+=configuration_changes({s:c},target)
             rows=[['本次名单','门店','当前已选 '+str(len(self.host.selected_codes()))+' 家','、'.join(i['name'] for i in p['stores'])],*rows]
+            from plan_parameters import describe,who
+            rows.extend([[who(i),'本计划指定','—',describe(i)] for i in p['stores'] if i.get('plan_override')])
             note='采用各店选定的完整参数及全局映射；原本次结果失效，预算和主从仓保留。' if p.get('parameter_mode')=='per_store_presets' else '采用旧预案勾选参数及全局映射；原本次结果失效，其他参数、预算和主从仓保留。'
             if not review_rows(self,'采用预案并核对范围',['范围','项目','原值','新值'],rows,note,'采用到本次作业'):return
         try:plans.apply(self.host,p);self.accept()

@@ -100,7 +100,7 @@ def control(manager,cancel,progress):
             progress('等待原连接安全释放')
 
 
-def continue_original(jobs,client,cid,stores,day):
+def continue_original(jobs,client,cid,stores,day,*,strict=False):
     local=jobs.get(cid)
     original=local['command']['scope']['warehouse_codes']
     if (local['context'].get('day')!=day or local['state'] in ('CANCELLED','ENDED')
@@ -114,6 +114,8 @@ def continue_original(jobs,client,cid,stores,day):
              or local.get('sequence') or set(original)!=stores or day!=today()
              or local['context'].get('local_ended_codes')):
             raise
+        if strict and (local.get('last_error') or {}).get('code')!='EXPORT_NOT_DISPATCHED':
+            raise ValueError('上次结果未明，原请求未查清，不重发')
         current=client.request('configuration')
         cmd=local['command']
         if (not current.get('enabled') or current.get('account_binding')!=cmd['account_binding'] or
@@ -136,24 +138,25 @@ def continue_original(jobs,client,cid,stores,day):
         return jobs.get(cid)
     return job
 
-def perform(path,home,uid,day,confirmed,manager,progress,cancel,*,window=18):
+def perform(path,home,uid,day,confirmed,manager,progress,cancel,*,window=18,observer=None):
     """After explicit authorization. Each result contains its original link or missing prerequisite."""
     if day!=today() or not confirmed or any(s!=a['store'] or a['day']!=day for s,a in confirmed.items()):
         raise ValueError('需核对本日及本次实际选择的门店')
     if not LOCK.acquire(blocking=False):
         raise ValueError('正在办理一批策略取数，请查看原作业')
     try:
-        return collect(path,home,uid,day,confirmed,manager,progress,cancel,window)
+        return collect(path,home,uid,day,confirmed,manager,progress,cancel,window,observer=observer)
     finally:
         LOCK.release()
 
 
-def collect(path,home,uid,day,confirmed,manager,progress,cancel,window):
+def collect(path,home,uid,day,confirmed,manager,progress,cancel,window,*,observer=None):
     groups=defaultdict(set)
     requested=[]
     result={s:dict(info,state='未办理') for s,info in confirmed.items()}
     def status():
         save(home,'fetch',signature(uid),dict(job=uid,day=day,items=result))
+        if observer:observer.changed(result)
         progress(f"已核实 {sum(i['state']=='已核实' for i in result.values())}/{len(result)} 店，"
                  f"待核 {sum(i['state']=='待核' for i in result.values())} 店。可停止等待，保留已受理编号")
     def fail(stores,msg):
@@ -174,7 +177,8 @@ def collect(path,home,uid,day,confirmed,manager,progress,cancel,window):
                     continue
                 try:
                     digest=it['result']['sha256']
-                    Advice(path,day,s,job['id'],digest).read()
+                    if observer:observer.capture(s,job,it)
+                    else:Advice(path,day,s,job['id'],digest).read()
                     choice=dict(id='ax:'+job['id'],sha=digest)
                     result[s].update(state='已核实',message='原件通过核验，可用于本次库存测算',choice=choice)
                 except Cancelled:
@@ -212,6 +216,8 @@ def collect(path,home,uid,day,confirmed,manager,progress,cancel,window):
     try:
         with control(manager,cancel,progress) as client:
             waiting={}
+            if observer and active:
+                observer.guard(configuration_for_new(client,progress,cancel),active,jobs)
             def receive(job,stores):
                 inspect(job,stores)
                 if job['state'] in ACTIVE:
@@ -220,7 +226,7 @@ def collect(path,home,uid,day,confirmed,manager,progress,cancel,window):
             for cid,stores in active.items():
                 checkpoint(cancel)
                 try:
-                    receive(continue_original(jobs,client,cid,stores,day),stores)
+                    receive(continue_original(jobs,client,cid,stores,day,strict=observer is not None),stores)
                 except Cancelled:
                     raise
                 except Exception as exc:
@@ -232,6 +238,7 @@ def collect(path,home,uid,day,confirmed,manager,progress,cancel,window):
                          for s in r['command']['scope']['warehouse_codes']}
                 available=lookup(path,day,requested)
                 config=configuration_for_new(client,progress,cancel)
+                if observer:observer.guard(config,{},jobs)
                 allowed={x['buyerWarehouseCode'] for x in config.get('targets',[])}
                 need=[]
                 for s in requested:
@@ -245,6 +252,7 @@ def collect(path,home,uid,day,confirmed,manager,progress,cancel,window):
                     checkpoint(cancel)
                     scope=need[offset:offset+256]
                     try:
+                        if observer:observer.guard(config,{},jobs)
                         cmd,ctx=export_intent(jobs,config,scope,'refresh' if any(confirmed[s].get('update')
                                                           for s in scope) else 'reuse',day=day)
                         ctx.update(strategy_job=uid)

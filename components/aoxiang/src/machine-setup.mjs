@@ -59,7 +59,8 @@ export class MachineSetup{
         const waitingLogin=params.verificationOnly&&!params.targets.length&&['WAIT_LOGIN','IDENTITY_CHECK_FAILED','IDENTITY_RESPONSE_TIMEOUT'].includes(this.job.error?.code)&&
           !this.control.signal.aborted&&this.client&&!this.client.closed;
         if(waitingLogin)this.pendingLogin={candidate:params.candidate,hash:configurationHash(params.saved)};
-        else if(!this.browsers||!this.preview||this.control.signal.aborted)await this.closeClient();
+        else if(!this.browsers||!this.preview||this.control.signal.aborted)
+          await this.closeClient({preserveRead:this.control.signal.aborted||['PAUSED','SETUP_STEP_TIMEOUT','IDENTITY_RESPONSE_TIMEOUT','IDENTITY_CHECK_FAILED','WAIT_LOGIN'].includes(this.job.error?.code)});
         if(this.control.signal.aborted){this.preview=null;this.job.state='CANCELLED';this.job.stage='核验已停止，未保存新配置';}
         else if(this.preview&&this.job.state==='RUNNING'){
           if(params.verificationOnly){
@@ -81,7 +82,7 @@ export class MachineSetup{
     });
     return this.status(this.job.id);
   }
-  async verifySaved(codes){
+  async verifySaved(codes,restoreOnly=false){
     const old=await readConfiguration(this.root);
     if(!old.config||!old.binding?.enabled)fail('NOT_CONFIGURED','请先选择Edge配置并核验门店，无需手填账号ID');
     if(codes.length&&!old.config.enabled)fail('TARGET_UNVERIFIED','请先核验当前Edge商家下的门店对应');
@@ -92,7 +93,7 @@ export class MachineSetup{
     });
     // Read-only platform verification. Observed login metadata follows Edge;
     // selected store mappings are only committed by explicit setup/save.
-    return this.begin({candidate:{edge_executable:old.binding.edgeExecutable,actual_profile_path:old.binding.actualProfilePath},output_root:old.binding.outputRoot,targets,verificationOnly:true,saved:old});
+    return this.begin({candidate:{edge_executable:old.binding.edgeExecutable,actual_profile_path:old.binding.actualProfilePath},output_root:old.binding.outputRoot,targets,verificationOnly:true,saved:old,restoreOnly});
   }
   status(id){if(this.job?.id!==id)fail('SETUP_NOT_FOUND','当前连接核验已失效，请重新核验');return structuredClone(this.job);}
   check(){if(this.control.signal.aborted)fail('PAUSED','配置核验已停止，未保存新配置');}
@@ -110,8 +111,16 @@ export class MachineSetup{
       })]);
     }finally{clearTimeout(timer);signal.removeEventListener('abort',abort);}
   }
-  async closeClient({healthy=false}={}){
-    if(!(healthy&&this.borrowed))await this.client?.stop();
+  async closeClient({healthy=false,preserveRead=false}={}){
+    // Cancelling an observer must not terminate another job's shared worker.
+    // Drain outstanding IPC before the next owner may touch the page.
+    if((healthy||preserveRead)&&this.borrowed&&this.client&&this.browsers?.browser?.client===this.client){
+      await this.client.drain?.();
+      if(!healthy){
+        this.browsers.browser.connected=null;
+        this.browsers.trace?.('handoff',this.job?.error?.code||'RECHECK_REQUIRED');
+      }
+    }else if(!(healthy&&this.borrowed))await this.client?.stop('SETUP_FINISHED');
     this.client=null;this.borrowed=false;this.pendingLogin=null;
   }
   async handoffLogin(){
@@ -148,12 +157,17 @@ export class MachineSetup{
     }else this.client.onPhase=onPhase;
     this.pendingLogin=null;
     if(!this.client)this.client=new this.Client({onPhase});
+    if(this.browsers?.trace)this.client.trace=this.browsers.trace;
     this.job.stage='核验登录与商家';
-    const result=await this.readStep(()=>this.borrowed||waiting?(this.client.observeLogin?this.client.observeLogin():this.client.recheckLogin()):this.client.connect({candidate:{...profile,edgeExecutable:edge.executable},
+    const result=await this.readStep(()=>(this.borrowed||waiting)&&this.client.disconnectReason!=='JOB_PAGE_CLOSED'?
+      (params.restoreOnly?this.client.recheckLogin(old.config.tenantBinding):
+        this.client.observeLogin?this.client.observeLogin():this.client.recheckLogin()):
+      this.client.connect({candidate:{...profile,edgeExecutable:edge.executable},expectedIdentity:params.restoreOnly?old.config.tenantBinding:undefined,
       stateRoot:this.root,timeout:old.config?.resourceLimits.connectTimeoutMs||60000,pageTimeoutMs:old.config?.resourceLimits.pageTimeoutMs||30000,
       mode:'background_tab',source:'D13'}),(old.config?.resourceLimits.connectTimeoutMs||60000)+(old.config?.resourceLimits.pageTimeoutMs||30000)*2);this.check();
     this.connected=result;
     const changed=old.config&&!sameIdentity(old.config.tenantBinding,result.identity);
+    if(params.restoreOnly&&changed)fail('WRONG_IDENTITY','恢复时商家或账号已变化，保留原任务，未更改绑定');
     const merchantChanged=!!old.config&&old.config.tenantBinding.merchantCode!==result.identity.merchantCode;
     this.job.identity={account_id:result.identity.accountId,merchant_code:result.identity.merchantCode,display_name:result.identity.displayName};
     this.job.merchant_changed=merchantChanged;

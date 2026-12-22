@@ -341,7 +341,7 @@ def prepare_data(repo, cache, day, requests, stores, progress, cancel, *, contex
     return (*baseline,catalog,preview_counts(proposal,catalog,context,cancel))
 
 
-def save_checked(repo,cache,proposal,stores,products,signatures,operator,source,progress,cancel, *, finalize=None, preflight=None):
+def save_checked(repo,cache,proposal,stores,products,signatures,operator,source,progress,cancel, *, finalize=None, preflight=None, record_unchanged=False):
     from app_defaults import WAREHOUSES
     from catalog_write_lock import acquire
     with ExitStack() as stack:
@@ -351,6 +351,8 @@ def save_checked(repo,cache,proposal,stores,products,signatures,operator,source,
             if cache.signatures() != signatures:
                 raise Conflict('仓商品资料在预览后已变化，请重新核对。')
         checks={'preflight':preflight} if preflight is not None else {}
+        if record_unchanged:
+            checks['record_unchanged']=True
         return repo.save(proposal,stores,products,operator,source,progress,cancel,finalize=finalize,**checks)
 
 

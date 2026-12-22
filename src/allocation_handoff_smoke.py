@@ -146,7 +146,9 @@ def exercise(ui):
         ui.log('库存分配入口打开原窗口',in_progress=visible[0].previewing,requests=len(calls))
         ui.shot('03-手动接手',visible[0])
         if ui.case=='dual_busy':
-            assert visible[0].previewing and len(calls)==1
+            assert visible[0].previewing
+            assert 1<=len(calls)<=2 and len({r['warehouse'] for r in calls})==len(calls)
+            assert all(c['attempt']==1 and c['request']=='start' for c in calls)
 
     def poll():
         if not entered.is_set():

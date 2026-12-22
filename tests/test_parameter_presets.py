@@ -106,10 +106,19 @@ class WorkbenchPresets(unittest.TestCase):
         from PySide6.QtCore import Qt
         d=StorePlanEditor(self.w,self.plan)
         try:
-            self.assertEqual([r['code'] for r in d.rows],['B','A']);self.assertEqual(d.table.cellWidget(1,2).currentData(),None)
-            d.table.setCurrentCell(1,1);d.move(-1);self.assertEqual(d.rows[0]['code'],'A')
+            self.assertEqual([r['code'] for r in d.rows],['B','A']);self.assertEqual(d.rows[1]['preset_id'],None)
+            self.assertFalse(d.selected)
+            from plan_editor import Members
+            from unittest.mock import patch
+            def accept_move(members):
+                members.list.setCurrentRow(1);members.move(-1);return True
+            with patch.object(Members,'exec',accept_move),patch('plan_editor.review',return_value=True):
+                d.members()
+            self.assertEqual(d.rows[0]['code'],'A')
             self.assertEqual(d.batch.findData('standard'),-1)
-            d.batch.setCurrentIndex(d.batch.findData(self.p['id']));d.set_selected();d.collect()
+            d.check_visible(True)
+            d.batch.setCurrentIndex(d.batch.findData(self.p['id']))
+            with patch('plan_editor.review',return_value=True):d.choose()
             self.assertTrue(all(r['preset_id']==self.p['id'] for r in d.rows))
             d.check_visible(False);self.assertTrue(all(d.table.item(i,0).checkState()==Qt.CheckState.Unchecked for i in range(2)))
         finally:d.deleteLater()

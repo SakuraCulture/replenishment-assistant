@@ -357,12 +357,52 @@ def payment(a):
     a.press(bridge.select_all)
     a.wait(lambda:len(p.checked)==2,'勾选两仓',10)
     a.shot(a.win,'重进后实付')
-    a.press(bridge.buttons['核对聚水潭付款资料'])
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QToolButton
+    control, = (button for button in p.findChildren(QToolButton)
+                if button.text() == '环节工具' and button.isVisible())
+    menu = control.menu()
+    def choose_payment():
+        try:
+            action, = (item for item in menu.actions() if item.text() == '核对聚水潭付款资料')
+            require(action.isVisible() and action.isEnabled(), '原单核对不可用')
+            a.shot(menu, '付款环节工具')
+            click_at(a, menu, menu.actionGeometry(action).center(), action.text())
+        except BaseException:
+            import traceback
+            a.modal_error = traceback.format_exc()
+            menu.close()
+    QTimer.singleShot(150, control, choose_payment)
+    click_at(a, control, control.rect().center(), control.text())
     d = a.wait(lambda:a.view(Review), '实付资料就绪后自动打开', 15)
     a.shot(d,'实付必须人工确认')
     a.mark('两仓原单已带入，未勾选且不能保存', not d.complete.isChecked() and
            not d.save.isEnabled() and len(d.model.rows)==2 and not d.payment_differences,
            total=d.payment_total.text(), count=len(d.model.rows), save=d.save.isEnabled())
+    from decimal import Decimal
+    expected = sorted([[r['warehouse'], str(r['allocated']), str(r['allocated']), '0',
+                        f"{Decimal(r['amount']):.2f}", '0.00', r['sku'], f"{Decimal(r['amount']):.2f}"]
+                       for r in a.orders.values()])
+
+    def compare(label):
+        actual = sorted([[d.model.data(d.model.index(i, column)) for column in (1, 3, 4, 5, 6, 7, 8, 9)]
+                         for i in range(d.model.rowCount())])
+        a.mark(label, d.model.columnCount() == 16 and all(len(row) == 16 for row in d.model.rows)
+               and actual == expected and not d.save.isEnabled() and not d.complete.isChecked(),
+               expected=expected, actual=actual, columns=d.model.headers)
+    compare('初次打开逐仓核对实配与付款')
+    require(d.category.isVisible() and d.category.isEnabled(), '付款差异筛选不可操作')
+    d.category.setFocus()
+    QTest.keyClick(d.category, Qt.Key.Key_End)
+    a.pump()
+    a.mark('两仓均相符时差异为空', d.category.currentText() == '实配与付款差异'
+           and d.model.rowCount() == 0, group=d.category.currentText())
+    a.shot(d,'实配与付款差异')
+    QTest.keyClick(d.category, Qt.Key.Key_Home)
+    a.pump()
+    require(d.category.currentText() == '全部', '未回到付款全范围')
+    compare('从差异返回全部两仓金额未变')
+    a.shot(d,'返回全部仍需确认')
     a.press(visible(d,'取消'))
     a.pump(250)
     a.mark('关闭核对没有实际付款或外部采购', a.stage_count('payment')==0 and
@@ -582,3 +622,51 @@ def adjust(a):
     a.shot(a.win,'仅制表不提交')
     a.mark('两仓各制表一次，未提交订单', counts(a)=={'sync.start':2,'order.preview':2},
            calls=counts(a))
+
+
+def verify_review_pages(a, batch):
+    """A separate offline exercise. Use the real pager and leave a narrow view selected."""
+    from order_lifecycle import fingerprint
+    from PySide6.QtGui import QAccessible
+    review = batch.review
+    model, pages = review.model, review.goods_pages
+    complete = len(review.all_rows)
+    before = fingerprint(batch.plan)
+    require(complete > 400 and model.pages > 2 and model.page == 1, '分页样本应超过两页')
+    require(len(model.indices) == complete and not review.save.isEnabled(), '核对开始时完整范围未确认')
+    start = time.perf_counter()
+    surface = QAccessible.queryAccessibleInterface(review.table)
+    nodes = surface.childCount()
+    require(0 < nodes <= (model.rowCount()+1)*(model.columnCount()+1), '明细辅助功能范围异常')
+    for i in range(nodes):
+        child = surface.child(i)
+        if child is not None:
+            child.text(QAccessible.Text.Name)
+    access_ms = round((time.perf_counter()-start)*1000, 2)
+    a.press(pages.next)
+    require(model.page == 2 and model.index(0, 2).data() == str(review.all_rows[200][2]),
+            '翻页后首行错位')
+    a.shot(batch, '回传核对第二页')
+    pages.jump.setFocus()
+    QTest.keyClick(pages.jump, Qt.Key.Key_End, Qt.KeyboardModifier.ControlModifier)
+    if model.page != model.pages:
+        pages.jump.selectAll()
+        QTest.keyClicks(pages.jump, str(model.pages))
+        QTest.keyClick(pages.jump, Qt.Key.Key_Tab)
+    a.pump(30)
+    sku = str(review.all_rows[-1][2])
+    require(model.page == model.pages and not pages.next.isEnabled()
+            and model.index(model.rowCount()-1, 2).data() == sku, '最后一行错位')
+    a.shot(batch, '回传核对末页')
+    require(sku.isascii() and sku.isalnum(), '离线键盘样本编码')
+    review.search.setFocus()
+    QTest.keyClicks(review.search, sku)
+    a.pump(35)
+    a.shot(batch, '末页商品全局搜索')
+    selected = len(model.indices)
+    require(0 < selected < complete and model.page == 1 and any(
+        str(model.rows[i][2]) == sku for i in model.indices), '全批搜索漏行')
+    require(not review.save.isEnabled() and before == fingerprint(batch.plan),
+            '翻页或搜索改变确认或保存范围')
+    a.mark('翻页与筛选不改变回传保存范围', True, total=complete, matched=selected,
+           documents=len(batch.plan['plans']), accessible=nodes, query_ms=access_ms)

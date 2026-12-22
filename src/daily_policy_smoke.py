@@ -211,6 +211,17 @@ def exercise(win,modal,report,evidence,click,wait,drop,shot,check,button,
             actual=after[store]['rows'][sku]['quantity']
             check(actual==expected,f'{store} {sku} 预计{expected} 实际{actual}')
     check(win.results['NS02']['budget']['spent']==156,'河北日常用满156元，政策未挤占')
+    if report['phase']=='policy-paired':
+        click(win.nav[3])
+        modal['menu_click']('选择','勾选当前可签发结果')
+        click(win.daily_desk.review.sign)
+        wait(lambda:win.worker is None and win.signing_footer.import_returns.isVisible(),'正常签发并导出合单')
+        with sp.connection(path) as db:
+            check(len(heads(db))==4 and db.execute('SELECT count(*) FROM special_runs').fetchone()[0]==0,
+                  '三店四仓单，无独立政策执行单')
+        shot(win,'签发完成')
+        verify_comments(list((evidence/'签发').glob('*.xlsx')),check)
+        return
     check_quantity_notes(win,click,shot,check,write)
     click(win.nav[3]);click(win.policy_review_btn);click(win.issue_btn)
     with sp.connection(path) as db:
@@ -230,6 +241,14 @@ def exercise(win,modal,report,evidence,click,wait,drop,shot,check,button,
     click(win.merchant_btn);wait(lambda:win.worker is None,'复用原导出')
     check(digests()==first,'重复导出四单的全部业务单元格和隐藏页签发标识一致')
     files=list(folder.glob('*.xlsx'))
+    verify_comments(files,check)
+    downstream(win,orders,files,evidence,modal,click,wait,shot,check,button,write,marker)
+    desk.reload(ids['增量目标24']);desk.show();click(desk.preview_button);desk.reject()
+
+
+def verify_comments(files,check):
+    from openpyxl import load_workbook
+    import order_identity
     check(len(files)==4,'导出四张原仓单')
     for f in files:
         b=load_workbook(f)
@@ -246,8 +265,6 @@ def exercise(win,modal,report,evidence,click,wait,drop,shot,check,button,
                     check(cell.comment and cell.comment.text.startswith(f'签发数量 {cell.value} 件 ·')
                           and '实际补货' not in cell.comment.text,sku+' 签发批注与 Q 列一致')
         b.close()
-    downstream(win,orders,files,evidence,modal,click,wait,shot,check,button,write,marker)
-    desk.reload(ids['增量目标24']);desk.show();click(desk.preview_button);desk.reject()
 
 
 def downstream(win,orders,files,evidence,modal,click,wait,shot,check,button,write,marker):

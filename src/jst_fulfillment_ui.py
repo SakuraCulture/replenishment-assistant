@@ -44,6 +44,9 @@ class OriginalPaymentReview(Review):
                                   None,None,'门店付款单'])
         self.model.headers = ['店铺','仓','商品名称','实配量','平台量','数量差','商品金额','金额差',
                               '商品编码','实配金额','内部单号','补货单号','上游需求','与需求差','处理说明','上次保存量']
+        # ReviewRows keeps a full, fixed display for paging. Switch the
+        # backing rows with the headers before any selection or repaint.
+        self.model.replace(self.display_rows(self.all_rows))
         self.review_tabs.setTabText(0, '实配与付款')
         self.category.addItem('实配与付款差异')
         self.category.setItemText(self.category.findText('数量变化'),'与上游需求有变化')
@@ -81,14 +84,16 @@ class OriginalPaymentReview(Review):
         kind = self.category.currentText()
         if kind not in ('实配与付款差异','与上游需求有变化'):
             return super().filter_rows()
-        rows = [r for r in self.all_rows if self.scope_numbers is None or r[0] in self.scope_numbers]
-        if kind == '实配与付款差异':
-            rows = [r for r in rows if (r[0],r[2]) in self.payment_differences]
-        else:
-            rows = [r for r in rows if r[6] is not None and Decimal(str(r[6]))!=0]
-        self.model.replace(self.display_rows(rows))
-        self.model.filter(self.search.text())
-        self.view_scope.setText(f'当前查看 {self.model.rowCount()} / {len(self.all_rows)} 行。确认保存范围仍为本批全部 {self.review_count} 份。')
+        def matches(row):
+            if self.scope_numbers is not None and row[0] not in self.scope_numbers:
+                return False
+            if kind == '实配与付款差异':
+                return (row[0], row[2]) in self.payment_differences
+            return row[6] is not None and Decimal(str(row[6])) != 0
+
+        positions = (i for i, row in enumerate(self.all_rows) if matches(row))
+        self.model.select(positions, self.search.text())
+        self.view_scope.setText(f'当前查看 {len(self.model.indices)} / {len(self.all_rows)} 行。确认保存范围仍为本批全部 {self.review_count} 份。')
 
 
 def make_review(parent, plan, overview):

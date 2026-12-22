@@ -133,12 +133,16 @@ def merge(old, new, cancel=None):
     if 'warehouse_rows' in old:
         result['warehouse_rows'] = {wh: combine(rows, new['warehouse_rows'][wh], store)
                                     for wh, rows in old['warehouse_rows'].items()}
+    if hasattr(new,'secondary') or hasattr(old,'secondary'):
+        from operating_data.parallel import Pair
+        return Pair(result,merge(getattr(old,'secondary',old),getattr(new,'secondary',new),cancel))
     return result
 
 
 def check(paths, old, request, progress=lambda _: None, cancel=None):
     """A file is the smallest unit for intake. Other independent, valid files can proceed."""
-    from source_archive import capture
+    from operating_data.readers import retain,checked as read_version
+    from functools import partial
     from store_update_log import file_stamp
     paths = list(dict.fromkeys(str(Path(p).resolve()) for p in paths))
     if not paths:
@@ -146,16 +150,28 @@ def check(paths, old, request, progress=lambda _: None, cancel=None):
     expected = set(request['codes'])
     plan = set(request['plan'])
     proof = request.get('proof', {})
+    sources = {}
     if request.get('originals'):
         from store_originals import verify_originals
-        verify_originals(request, paths, progress, cancel)
+        proof=verify_originals(request, paths, progress, cancel)
+        sources={p:v['operating'] for p,v in proof.items() if v.get('operating')}
+    elif any(v.get('operating') for v in proof.values()):
+        raise ValueError('缺少原采集记录，不能采用所选经营版本')
     if proof and set(proof) != set(paths):
         raise ValueError('原采集回执与采用文件不一致，请从原记录继续')
     errors, choices = {}, {}
     prior = (old or {}).get('intake') or {}
     by_code = defaultdict(list)
     progress('正在读取文件 · '+str(len(paths))+' 份')
-    items = list(checked_files(paths, progress, cancel))
+    read={'task':partial(read_version,sources=sources,root=Path(request['db']).parent)} if sources else {}
+    items = list(checked_files(paths, progress, cancel, **read))
+    def changed(path):
+        if path not in request.get('stamps',{}):
+            return False
+        new=file_stamp(path)
+        if new is None and not Path(path).exists() and sources.get(path,{}).get('mode')=='active':
+            return False
+        return request['stamps'][path]!=new
     progress('正在识别门店 · 按文件明细中的门店编码核对')
     for item in items:
         f = item['report']
@@ -164,7 +180,13 @@ def check(paths, old, request, progress=lambda _: None, cancel=None):
             errors[path] = f['error']
             continue
         found = owners(f)
-        if not found or set(item['names']) != found:
+        choice=sources.get(path)
+        if item.get('_shadow_error'):
+            from operating_data.bridge import warn
+            warn(ValueError(item['_shadow_error']),progress)
+        if f.get('operating')!=(choice if choice and choice['mode']=='active' else None):
+            errors[path]='实际读取版本与原任务采用清单不符'
+        elif not found or set(item['names']) != found:
             errors[path] = '未能从明细唯一识别门店'
         elif proof and (path not in proof or proof[path]['sha256'] != item['hash']
                         or found != {proof[path]['code']}):
@@ -173,7 +195,7 @@ def check(paths, old, request, progress=lambda _: None, cancel=None):
             errors[path] = '含计划外门店 '+ '、'.join(sorted(found - plan))+'，请核对计划或选择其他原件'
         elif expected and found - expected:
             errors[path] = '门店编码不一致，目标 '+ '、'.join(sorted(expected))+'，文件含 '+ '、'.join(sorted(found))
-        elif path in request.get('stamps', {}) and request['stamps'][path] != file_stamp(path):
+        elif changed(path):
             errors[path] = '原件在检查或中断期间已变化，请重新选择，不自动替换'
         elif path in request.get('pinned', {}) and request['pinned'][path] != item['hash']:
             errors[path] = '上次检查后文件已变化，请重新选择本店原件'
@@ -198,7 +220,8 @@ def check(paths, old, request, progress=lambda _: None, cancel=None):
         if path in errors:
             continue
         if (prior.get('hashes', {}).get(path) == item['hash'] and owners(f) <= set(old['stores'])
-                and all(any(report['path'] == path and c in owners(report) for report in prior['files'])
+                and all(any(report['path'] == path and c in owners(report)
+                            and report.get('operating')==f.get('operating') for report in prior['files'])
                         for c in owners(f)) and not request.get('force')):
             reused.append(path)
         else:
@@ -208,7 +231,7 @@ def check(paths, old, request, progress=lambda _: None, cancel=None):
     missing = sorted(expected - by_code.keys())
     result = dict(errors=errors, choices=choices, missing=missing, codes=codes, reused=reused,
                   accepted=accepted_paths, files=[item['report'] for item in items], loaded=None,
-                  pinned={item['report']['path']: item['hash'] for item in items if 'hash' in item})
+                  proof=proof,pinned={item['report']['path']: item['hash'] for item in items if 'hash' in item})
     if not codes:
         return result
     checkpoint(cancel)
@@ -216,6 +239,9 @@ def check(paths, old, request, progress=lambda _: None, cancel=None):
     repo = master if isinstance(master, batch_service.warehouse_catalog.Repository) else None
     if repo is not None:
         master, versions = repo.snapshots()
+        if any(c.get('operating') for c in master.values()):
+            from operating_data.warehouses import published
+            master = published(repo.folder, master, 'update', progress, cancel)
     if not master:
         raise ValueError('原作业缺少可校验的商品资料，请先核对仓快照')
     def intake():
@@ -263,9 +289,10 @@ def check(paths, old, request, progress=lambda _: None, cancel=None):
         if d['_source'] == '资料匹配':
             defaults[d['B']][d['AU']] = DEFAULT_WAREHOUSES.get(d['AU'], (-1, -1))
     result.update(defaults=defaults, counts=counts)
+    reports={x['path']:x for x in data['files']}
     for path in accepted_paths:
-        capture(request['db'], path, data['hashes'][path], progress, cancel)
-        if path in request.get('stamps', {}) and request['stamps'][path] != file_stamp(path):
+        retain(request['db'],path,data['hashes'][path],reports[path],progress,cancel)
+        if changed(path):
             raise ValueError('原件在校验期间已变化，未采用：'+Path(path).name)
     checkpoint(cancel)
     progress('正在合并原作业 · 仅更新 '+str(len(codes))+' 家，保留其余门店')

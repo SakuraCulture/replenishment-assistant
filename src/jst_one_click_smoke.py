@@ -19,7 +19,8 @@ def start_smoke(app, win, args):
     phase = args[1]
     spec = json.loads((out/'synthetic.json').read_text(encoding='utf-8'))
     path = win.work_repository.path
-    if (phase not in ('exercise', 'reopen', 'redo') or spec.get('case') != 'jst-one-click'
+    review = spec.get('case')=='jst-review'
+    if ((not review and (phase not in ('exercise', 'reopen', 'redo') or spec.get('case') != 'jst-one-click'))
             or spec.get('synthetic') is not True or spec.get('live_platform') is not False
             or Path(os.environ.get('REPLENISHMENT_DATA_DIR', '')).resolve() != out/'settings'
             or Path(os.environ.get('LOCALAPPDATA', '')).resolve() != out/'test-appdata'
@@ -45,6 +46,10 @@ def start_smoke(app, win, args):
     win.browser_status.initial.stop()
     for job in (win.jst_generator, win.aoxiang_workflows, win.browser_status, win.jst_fulfillment_runner, win.scheduled):
         job.timer.stop()
+
+    if review:
+        from jst_preview_review_smoke import exercise
+        return exercise(app,win,out,phase,spec)
 
     expected = {row['warehouse']: row for row in spec['orders']}
     port = fixture.Component(out/'fixture-component')
@@ -165,7 +170,15 @@ def start_smoke(app, win, args):
         timer.timeout.connect(check_filters)
         timer.start(25)
         try:
-            page.auto_tasks_btn.click()
+            # The allocation page scopes its button to the current orders.
+            # Only the all-tasks entry includes the two older previews.
+            if getattr(page,'desk',None) is not None:
+                page.desk.open_tasks()
+                center = page.desk.task_dialog
+                button(center,'全部自动下单任务').click()
+                button(center,'关闭').click()
+            else:
+                page.auto_tasks_btn.click()
             if not tested:wait(lambda:bool(tested))
         finally:
             timer.stop()

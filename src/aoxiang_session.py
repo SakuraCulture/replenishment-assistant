@@ -83,8 +83,9 @@ class SessionGate:
 
 class SessionOwner:
     """One application owns the transport; leases only own the current business operation."""
-    def __init__(self, factory):
+    def __init__(self, factory, trace=lambda code: None):
         self.factory = factory
+        self.trace = trace
         self.client = None
         self.started = False
         self.lock = threading.RLock()
@@ -92,7 +93,10 @@ class SessionOwner:
     def start(self):
         with self.lock:
             if self.client is not None and self.started and self.client.running:
-                return
+                if not getattr(self.client,'_failure',None):
+                    return
+                if not self.close(timeout=1):
+                    raise RuntimeError('正在等待原翱象组件安全退出，请保留原任务')
             if self.client is not None:
                 # An unacknowledged startup may still be running. Never spawn beside it.
                 if self.client.running:
@@ -123,6 +127,7 @@ class SessionLease:
         self.owner, self.ticket, self.cancelled = owner, ticket, cancelled
         self.control_only = control_only
         self.started = self.released = False
+        self.release_uncertain = False
 
     @property
     def running(self):
@@ -160,10 +165,19 @@ class SessionLease:
             client = self.owner.client
             if client.running and not getattr(client, '_failure', None):
                 try:
-                    if not client.request('session.release', timeout=max(timeout, 5))['idle']:
+                    idle = client.request('session.release', timeout=max(timeout, 5))['idle']
+                    if self.release_uncertain:
+                        self.owner.trace('HANDOFF_CONFIRMED')
+                    self.release_uncertain = False
+                    if idle is not True:
                         return False
                 except Exception:
-                    # Unknown release: close cooperatively; never grant a new owner early.
+                    # Recheck the same idempotent handoff once. Never grant on a timeout.
+                    if not self.release_uncertain:
+                        self.release_uncertain = True
+                        self.owner.trace('HANDOFF_RECHECK')
+                        return False
+                    self.owner.trace('HANDOFF_DRAIN')
                     if not self.owner.close(timeout):
                         return False
             elif not self.owner.close(timeout):

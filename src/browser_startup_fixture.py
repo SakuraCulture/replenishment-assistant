@@ -17,7 +17,7 @@ class AxFixture:
     def request(self, action, **values):
         self.calls.append((action, copy.deepcopy(values)))
         if action == 'configuration': return {'configured': True, 'enabled': True}
-        if action == 'setup.check_login':
+        if action in ('setup.check_login','setup.restore_login'):
             self.job = {'id': 'qa-login', 'state': 'FAILED' if self.login_error else 'VERIFIED',
                         'identity': {'display_name': '隔离商家'}, 'error': self.login_error}
             return copy.deepcopy(self.job)

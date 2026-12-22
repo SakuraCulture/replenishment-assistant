@@ -19,6 +19,27 @@ class SigningFeedbackTests(unittest.TestCase):
                   failed=Mock(),refresh_job_label=Mock(),refresh_archive=Mock(),delivery_done=Mock(),
                   production=NS(record_signatures=Mock()))
 
+    def test_stale_preview_only_claims_no_commit_for_verified_precommit_conflict(self):
+        import signing_review_ui as review
+        from work_failures import WorkFailure
+        for state in ('not_started', 'unknown', 'committed'):
+            host=self.host()
+            host.show_delivery_receipt=Mock()
+            reason='Conflict：当天草稿已被另一窗口更新，请刷新（门店 A）'
+            failure=WorkFailure(dict(exception_type='Conflict',reason=reason,
+                                     export_task='same-id',commit_state=state),reason)
+            with patch.object(review,'Session',side_effect=failure):
+                review.open_review(host,['A'])
+            host.show_delivery_receipt.assert_called_once_with('same-id',inline=True)
+            text=host.status.setText.call_args.args[0]
+            if state=='not_started':
+                self.assertIn('本窗口未提交',text)
+                self.assertIn('请刷新并查原单',text)
+                self.assertIn('门店 A',text)
+            else:
+                self.assertNotIn('未提交',text)
+                self.assertIn('核对',text)
+
     def test_busy_or_dirty_entries_explain_without_starting_a_second_operation(self):
         for method in ('confirm_normal','export_current'):
             for field,value,word in [('worker',object(),'另一个作业'),('input_dirty',True,'输入资料已变化')]:

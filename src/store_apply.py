@@ -89,6 +89,7 @@ def _publish(host, result, pending, epochs):
         host._calculation_input = host.loaded
         host._calculation_settings = {s: v for s, v in host._calculation_settings.items() if s not in codes}
         host._calculation_prepared = host._calculation_prepared - codes
+        host._calculation_uncertain = getattr(host, '_calculation_uncertain', set()) - codes
     if host.current_store in codes:
         host.result = None
         host.dirty = True
@@ -100,7 +101,7 @@ def _publish(host, result, pending, epochs):
 def publish(host, result, pending, epochs, commit):
     tracked = ('loaded', 'states', 'store_widgets', 'default_by_store', 'saved_store_defaults',
                'overrides', 'store_presets', '_store_parameter_origins', 'deletion_generations',
-               '_calculation_input', '_calculation_settings', '_calculation_prepared', 'result', 'dirty')
+               '_calculation_input', '_calculation_settings', '_calculation_prepared', '_calculation_uncertain', 'result', 'dirty')
     previous = {name: getattr(host, name, None) for name in tracked}
     paths = host.sales.paths
     initial, hydrating = host.initializing, host._hydrating

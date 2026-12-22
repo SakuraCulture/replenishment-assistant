@@ -358,6 +358,9 @@ def _preview_evidence(order, result, *, verify_original_buyer=True):
 
 def _preview_for_submit(order, result):
     evidence=_preview_evidence(order,result,verify_original_buyer=False)
+    # A second preview (including the separate task window) is not consent.
+    if (order.get('proof') or {}).get('one_click_review'):
+        evidence['one_click_review'] = order['sequence'] + 1
     if order['payload'].get('import_format')==template.SINGLE:
         if result.get('order_count')!=1 or result.get('import_format')!=template.SINGLE or evidence['amount'] is None:
             raise Check('单商品模式缺少一张整单及金额的完整平台预览，请核对原文件')
@@ -855,7 +858,7 @@ def _preview_current(path, browser, order, cancel, progress):
 
 
 def _process(path, browser, order, action, cancel, *, expected_binding=None, include_payment=False,
-             progress=lambda _:None):
+             progress=lambda _:None, review_account=None):
     if order.get('historical'):
         if action=='recover' and (order.get('proof') or {}).get('binding') and order['stage'] in store.UNRESOLVED:
             from daily_order_rounds import managed
@@ -907,6 +910,12 @@ def _process(path, browser, order, action, cancel, *, expected_binding=None, inc
             raise Check('本次预览的仓账号或店铺与原任务不同')
         if expected_binding is not None and evidence['binding']!=expected_binding:
             raise Check('本次核验的企业、仓账号或店铺标识与已通过的配置不同，请人工核对')
+        if review_account is not None:
+            # New shop ID must come from the native preview, under the exact
+            # verified warehouse account that supplied the stock.
+            if not review_account or any(evidence['binding'].get(k)!=v for k,v in review_account.items()):
+                raise Check('平台预览与本次核验的仓账号不符，请核对本仓连接')
+            evidence['one_click_review'] = order['sequence'] + 1
         return _save(path,order,'PREVIEWED',cancel,check_plan=True,proof=evidence,reason='平台预览通过，等待确认导入')
     if action!='submit' or order['stage']!='PREVIEWED':
         raise Check('请先预览并确认本次原文件')
@@ -916,8 +925,11 @@ def _process(path, browser, order, action, cancel, *, expected_binding=None, inc
         require_jst_dispatch(db,order)
         _require_plan(db,order['payload'])
     fresh=browser.action('stage_import',order)
-    if not _same_order(_preview_for_submit(order,fresh),order['proof']) or not fresh.get('permit'):
+    checked = _preview_for_submit(order,fresh)
+    if not _same_order(checked,order['proof']) or not fresh.get('permit'):
         raise Check('平台预览或目标店铺已变化，请重新预览')
+    if order['proof'].get('one_click_review') and checked['amount']!=order['proof'].get('amount'):
+        raise Check('核对后平台预览金额已变化，未提交。请重新预览并核对')
     intent=_save(path,order,'IMPORT_UNKNOWN',cancel,check_plan=True,reason='已保存导入意图，等待原单回查')
     progress('正在办理聚水潭导入，已保存原编号，尚未核实平台结果')
     dispatched=_send_intent(path,browser,intent,'import',fresh['permit'])
@@ -929,7 +941,7 @@ def _process(path, browser, order, action, cancel, *, expected_binding=None, inc
 
 
 def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *, approved=None, prepare_payment=None,
-            expected_binding=None):
+            expected_binding=None, review_account=None):
     """Process at most the explicitly confirmed selection, in displayed order."""
     if action=='submit' and len(keys)>1:
         from platform_order_scope import require_single
@@ -952,7 +964,17 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
             responses.append(dict(online=online,stage='REVIEW',ok=False,reason='原下单任务已找不到，请刷新'))
             seen(online,False)
             continue
-        if approved is not None and order['sequence']!=approved.get(online):
+        # A general "submit selected" or an older window holding only a sequence
+        # cannot authorize a first/changed one-click delivery preview.
+        marked = (order['proof'] or {}).get('one_click_review')
+        if action=='submit' and marked:
+            expected = (order['sequence'],order['file_sha'])
+            if marked!=order['sequence'] or (approved or {}).get(online)!=expected:
+                responses.append(dict(online=online,stage=order['stage'],ok=False,
+                                      reason='请重新核对本张仓单的店铺、配送资料和平台预览，未重复提交'))
+                seen(online,False)
+                continue
+        elif approved is not None and order['sequence']!=approved.get(online):
             responses.append({'online':online,'stage':order['stage'],'ok':False,
                               'reason':'确认范围内的任务已更新，请刷新后重新核对'})
             seen(online,False)
@@ -964,9 +986,11 @@ def process(path, keys, browser, action, progress=lambda _:None, cancel=None, *,
             if action=='preview' and order['stage']=='PREVIEWED' and not order.get('historical') and not store.manual_pending(order):
                 original_file=order['workbook']
                 scope={'binding':(order['proof'] or {}).get('binding'),'file_sha':order['file_sha']}
+                if (order['proof'] or {}).get('one_click_review'):
+                    scope['one_click_review'] = order['proof']['one_click_review']
                 order=_save(path,order,'PREPARED',cancel,proof=scope,reason='重新预览通过后可确认导入')
                 order['workbook']=original_file
-            result=_process(path,browser,order,action,cancel,expected_binding=expected_binding,
+            result=_process(path,browser,order,action,cancel,expected_binding=expected_binding,review_account=review_account,
                             include_payment=bool(prepare_payment),progress=progress)
             if result.get('lookup_exception'):
                 ok=False

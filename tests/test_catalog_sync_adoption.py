@@ -92,6 +92,81 @@ class Adoption(unittest.TestCase):
   self.assertEqual(saved,v.candidate(self.receipt));self.assertEqual(j.catalogs(self.repo.path)['山东仓']['catalog'],saved)
   self.assertEqual(self.ad.catalogs.current_digest('山东仓'),self.ad.get(ack['apply_id'])['new_digest'])
 
+ def delayed_publication(self,on_retry,*,block_rounds=1,cancel=None):
+  from catalog_binding_guard import adoption_guard
+  from catalog_write_lock import acquire
+  from contextlib import contextmanager
+  from unittest.mock import Mock
+  import time
+  self.batch['purpose']='allocation_baseline'
+  self.item['observation']=s.stock_observation(self.repo.path,'山东仓')
+  self.client=Mock()
+  self.retries=[]
+  self.attempts=0
+  prepare=self.ad.catalogs.prepare_publication
+  clock=Mock(wraps=time)
+  # Start the outer clock early. Keep real SQLite time and the short lock deadline.
+  clock.monotonic.side_effect=lambda:time.monotonic()-13.3*max(0,block_rounds-self.attempts)
+  with closing(sqlite3.connect(self.repo.path)) as reader:
+   @contextmanager
+   def hold_reader(*args,**kwargs):
+    with prepare(*args,**kwargs) as prepared:
+     self.attempts+=1
+     if self.attempts<=block_rounds:
+      reader.execute('BEGIN')
+      self.assertEqual(reader.execute('SELECT count(*) FROM catalog_sync_applies').fetchone(),(0,))
+     yield prepared
+   def progress(text):
+    if '等待资料库空闲后核对原文件' not in str(text):return
+    self.retries.append(text)
+    reader.rollback()
+    # Both gates must be free during backoff. The failed intent cannot be visible.
+    with adoption_guard(self.node,self.batch,self.item),acquire(self.settings,'山东仓',timeout=0):
+     self.assertEqual(reader.execute('SELECT count(*) FROM catalog_sync_applies').fetchone(),(0,))
+     self.assertIsNone(self.ad.catalogs.current_digest('山东仓'))
+    on_retry()
+   with patch.object(self.ad.catalogs,'prepare_publication',hold_reader),patch.object(s,'time',clock):
+    return s.adopt_allocation_stock(self.ad,self.batch,self.item,progress,cancel,client=self.client)
+
+ def test_slow_archive_then_busy_publication_reuses_original_without_export(self):
+  ack=self.delayed_publication(lambda:None)
+  self.assertEqual((self.attempts,len(self.retries)),(2,1))
+  self.client.request.assert_called_once_with('sync.acknowledge_adoption',batch_id='batch',item_id='item',receipt=ack,timeout=3)
+  self.assertEqual(ack['source_sha256'],self.receipt['source_sha256'])
+  self.assertEqual(self.ad.get(ack['apply_id'])['state'],'APPLIED')
+  self.assertEqual(self.ad.apply(self.batch,self.item),ack)
+  with closing(sqlite3.connect(self.repo.path)) as db:
+   self.assertEqual(db.execute('SELECT count(*) FROM source_files').fetchone(),(1,))
+   self.assertEqual(db.execute('SELECT count(*) FROM catalog_sync_applies').fetchone(),(1,))
+   self.assertFalse(j.exists(db))
+
+ def test_busy_publication_retry_cannot_renew_the_shared_deadline(self):
+  from sqlite_write import CommitBusy
+  with self.assertRaises(CommitBusy):
+   self.delayed_publication(lambda:None,block_rounds=2)
+  self.assertEqual((self.attempts,len(self.retries)),(2,1))
+  self.assertIsNone(self.ad.catalogs.current_digest('山东仓'))
+  self.client.request.assert_not_called()
+
+ def test_slow_archive_then_cancel_or_changed_source_never_publishes(self):
+  stop=threading.Event()
+  with self.assertRaises(Cancelled):
+   self.delayed_publication(stop.set,cancel=stop)
+  self.client.request.assert_not_called()
+  with self.assertRaises(ValueError):
+   self.delayed_publication(lambda:Path(self.receipt['source']).write_bytes(b'changed'))
+  self.assertIsNone(self.ad.catalogs.current_digest('山东仓'))
+  self.client.request.assert_not_called()
+
+ def test_changed_binding_during_publication_retry_stops_before_receipt(self):
+  def rebind():
+   self.ad.state_reader=lambda _:{'batches':[dict(self.batch,items=[self.item])],
+                                  'accounts':[dict(self.item['account'],expectedUid='changed')]}
+  with self.assertRaisesRegex(ValueError,'账号绑定已变化'):
+   self.delayed_publication(rebind)
+  self.assertIsNone(self.ad.catalogs.current_digest('山东仓'))
+  self.client.request.assert_not_called()
+
  def test_invalid_stock_holds_adoption_only_for_affected_warehouse(self):
   self.ad.apply(self.batch,self.item);old=self.ad.catalogs.current_digest('山东仓')
   def candidate(warehouse,item_id,rows,columns=None):

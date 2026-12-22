@@ -4,6 +4,9 @@ from pathlib import Path
 
 from openpyxl import load_workbook
 
+import json
+import plan_parameters as local
+import parameter_maintenance as pm
 import import_templates
 import parameter_presets as presets
 import parameter_schema
@@ -22,6 +25,39 @@ def _text(value):
     return '' if value is None else str(value).strip()
 
 
+FORMAT='本计划调整 V1（项数）'
+DETAIL='本计划调整 V1'
+DETAIL_FIELDS=['计划名称','门店编码','仓或分类','字段','设置方式','数值','字段路径']
+
+
+def _details(book, fields):
+    if (DETAIL in book.sheetnames) != (FORMAT in fields):
+        raise ValueError('计划调整标记和明细页须同时存在，请重新完整导出')
+    if DETAIL not in book.sheetnames:return {}
+    sheet=book[DETAIL]
+    sheet.reset_dimensions()
+    rows=iter(sheet.iter_rows())
+    if [_text(c.value) for c in next(rows,())]!=DETAIL_FIELDS:
+        raise ValueError('本计划调整明细表头或格式版本有误')
+    groups=defaultdict(list)
+    for index,cells in enumerate(rows,2):
+        try:
+            if not any(c.value is not None for c in cells):continue
+            if any(c.data_type in ('e','f') for c in cells):raise ValueError('请粘贴为值')
+            plan,code,scope,label,mode,val,raw=[c.value for c in cells]
+            if type(code)!=str:raise ValueError('门店编码必须是文本')
+            f=json.loads(raw)
+            change={'path':f,'op':mode}
+            if val is not None:change['value']=val
+            local.paths({local.KEY:{'schema':1,'changes':[change]}})
+            if label!=pm.title(tuple(f)) or scope!=('通用' if len(f)==2 else f[1]):
+                raise ValueError('仓、分类或字段与路径不符')
+            groups[(_text(plan),code)].append(change)
+        except (TypeError,ValueError,KeyError) as exc:
+            raise ValueError(f'计划调整明细第 {index} 行 · {exc}') from exc
+    return groups
+
+
 def read(paths, progress=lambda _: None, cancel=None):
     groups, sources = {}, {}
     for path in dict.fromkeys(Path(p).resolve() for p in paths):
@@ -37,7 +73,8 @@ def read(paths, progress=lambda _: None, cancel=None):
             iterator = iter(sheet.iter_rows())
             headers = [_text(cell.value) for cell in next(iterator, ())]
             fields = [header for header in headers if header]
-            unknown = set(fields) - set(REQUIRED + OPTIONAL)
+            unknown = set(fields) - set(REQUIRED + OPTIONAL) - {FORMAT}
+            details=_details(book,fields)
             if unknown:
                 raise ValueError(f'{path.name} 有无法导入的列 {"、".join(sorted(unknown))}')
             if len(fields) != len(set(fields)) or any(h not in fields for h in REQUIRED):
@@ -65,13 +102,22 @@ def read(paths, progress=lambda _: None, cancel=None):
                     order = number(order) if order else None
                     if order is not None and (order < 1 or order != int(order)):
                         raise ValueError('顺序须为正整数')
-                    groups.setdefault(plan_name, []).append({
+                    specific = {}
+                    if FORMAT in fields:
+                        values=details.pop((plan_name,store),[])
+                        if type(row.get(FORMAT))!=int or row[FORMAT]!=len(values):
+                            raise ValueError('调整明细项数或门店编码不符')
+                        if values:
+                            specific[local.KEY]={'schema':1,'changes':values}
+                            specific=local.set_fields(specific,{})
+                    groups.setdefault(plan_name, []).append({**specific,
                         'code': store, 'name': _text(row.get('门店名称')), 'order': order,
                         'preset': _text(row.get('参数预案')), 'note': _text(row.get('计划备注')),
                         'source': source,
                     })
                 except ValueError as exc:
                     raise ValueError(f'{source}：{exc}') from exc
+            if details:raise ValueError('调整明细没有对应的计划和门店 '+str(next(iter(details))))
         finally:
             book.close()
         if digest(path) != checksum:
@@ -106,6 +152,9 @@ def _store(row, known, prior, choices, mode):
     if row['name'] and row['name'] != known_name:
         raise ValueError(f'{code} 的门店名称与登记不符，当前为「{known_name}」')
     value = {**prior, 'code': code, 'name': known_name}
+    if local.KEY in row:
+        if mode!=presets.MODE:raise ValueError('请先转换为逐店计划')
+        value[local.KEY]=row[local.KEY]
     choice = row['preset']
     if mode != presets.MODE:
         if choice:
@@ -163,6 +212,8 @@ def prepare(data, snapshot, names):
                 raise ValueError(f"{row['source']}：{exc}") from exc
         value = {**base, 'stores': stores, 'note': next(iter(note), base.get('note', ''))}
         plans.validate(value)
+        if any(i.get(local.KEY) for i in stores):
+            local.validate_sources(snapshot,value,snapshot['mapping'])
         if old and stores == old['stores'] and value['note'] == old.get('note', ''):
             unchanged += 1
             continue
@@ -178,6 +229,8 @@ def prepare(data, snapshot, names):
             previous = _choice_label(old_store, active)
             if old_store and previous != params:
                 params = f'{previous} → {params}'
+            if local.KEY in store:
+                params+=' · '+(local.describe(old_store) or '随来源')+' → '+local.describe(store)
             action = '保留'
             if not old_store:
                 action = '加入'
@@ -188,7 +241,7 @@ def prepare(data, snapshot, names):
                            params if base.get('parameter_mode') == presets.MODE else '沿用旧计划参数'])
         for code, (index, item) in before.items():
             if code not in retained:
-                review.append([name, '移出', index, '', f"{item['name']} · {code}", ''])
+                review.append([name, '移出', index, '', f"{item['name']} · {code}",local.describe(item)])
     return {'edits': edits, 'rows': review, 'unchanged': unchanged}
 
 
@@ -229,6 +282,23 @@ def export(path, snapshot, progress=lambda _: None, cancel=None):
     progress('写入补货计划表')
     book = import_templates.make_workbook(KIND, blank_rows=len(values))
     sheet = book[SHEET]
+    settings={(p['name'],s['code']):s for p in snapshot['plans'] for s in p['stores'] if s.get(local.KEY)}
+    if settings:
+        sheet.cell(1,7,FORMAT)
+        sheet.column_dimensions['G'].width=28
+        detail=book.create_sheet(DETAIL)
+        detail.append(DETAIL_FIELDS)
+        for col,width in zip('ABCDEFG',[22,20,16,36,14,14,55]):detail.column_dimensions[col].width=width
+        for row in values:
+            item=settings.get((row[0],row[1]),{})
+            changes=item.get(local.KEY,{}).get('changes',[])
+            row.append(len(changes))
+            for change in changes:
+                f=change['path']
+                detail.append([row[0],row[1],f[1] if len(f)==3 else '通用',pm.title(tuple(f)),
+                               change['op'],change.get('value'),json.dumps(f,ensure_ascii=False)])
+                for cell in detail[detail.max_row]:
+                    if type(cell.value)==str:cell.data_type='s'
     for row_index, row in enumerate(values, 2):
         for column, value in enumerate(row, 1):
             cell = sheet.cell(row_index, column, value)

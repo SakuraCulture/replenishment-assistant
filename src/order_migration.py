@@ -30,6 +30,19 @@ STATE_DIRS={'command-files','downloads','assets','reports','purchase-files','pur
 JST_FILES={'jobs.json','store.guard.json'}
 SUFFIXES={'.xlsx','.csv','.xls','.pdf'}
 
+def _check_operating_dependencies(root, *, replacing=False):
+    """An order archive cannot replace or strand content-addressed monthly data."""
+    folder=Path(root)
+    if replacing and ((folder/'.operating-data.json').exists() or (folder/'operating_data').exists()):
+        raise ValueError('此处已有经营资料。普通订单包不含经营索引及月份分区，不能整体替换。请先用一致性备份恢复到新目录。')
+    path=folder/MAIN_DB
+    if path.is_file():
+        with closing(_readonly(path)) as db:
+            if (db.execute("SELECT 1 FROM sqlite_schema WHERE name='odc_receipts'").fetchone()
+                    and db.execute("SELECT 1 FROM odc_receipts LIMIT 1").fetchone()):
+                raise ValueError('订单引用经营资料版本。普通订单包缺少独立分区，请使用一致性备份及恢复。')
+
+
 def owned(name):
     p=PurePosixPath(name)
     if name!=p.as_posix() or p.is_absolute() or any(x in ('..','.','') for x in p.parts) or '\\' in name or ':' in name:return False
@@ -204,6 +217,7 @@ def export(root,destination,progress=lambda _:None,cancel=None,*,catalog_state=N
     if target.exists() or target.suffix.lower()!='.zip':raise ValueError('请选择尚不存在的.zip迁移包')
     if target.is_relative_to(root):raise ValueError('迁移包请保存到应用资料目录之外')
     check_database_formats(root,phase='导出前检查资料库格式',cancel=cancel)
+    _check_operating_dependencies(root)
     sources=tree(root)
     if root/'workbench.sqlite3' not in sources:raise ValueError('没有完整订单库，不能生成空迁移包')
     target.parent.mkdir(parents=True,exist_ok=True)
@@ -347,6 +361,7 @@ def manifest(path):
 def prepare(root,package,progress=lambda _:None,cancel=None,*,mode='replace'):
     if mode not in ('replace','merge'):raise ValueError('未知的订单导入方式')
     root=validate_root(root)
+    if mode=='replace':_check_operating_dependencies(root,replacing=True)
     check_database_formats(root, phase='本机资料库格式预检', cancel=cancel)
     require_closed(root,progress,cancel)
     package=Path(package).resolve()
@@ -377,6 +392,7 @@ def prepare(root,package,progress=lambda _:None,cancel=None,*,mode='replace'):
             for entry in value['entries']:
                 if entry['path'] in DBS:
                     verify_database(stage/entry['path'],main=entry['path']=='workbench.sqlite3',cancel=cancel,progress=progress,standalone=True)
+            _check_operating_dependencies(stage)
             if value['format'] in SELECTION_FORMATS:_validate_selection(stage/'workbench.sqlite3',value)
         with measure('migration.prepare.package'):
             checksum=file_hash(package)
@@ -582,6 +598,8 @@ def _apply(plan):
         from migration_status import record,reporter
         record(plan,'APPLYING',phase='WAITING_LOCKS')
         _check_other_processes();require_closed(root)
+        _check_operating_dependencies(root,replacing=True)
+        _check_operating_dependencies(stage)
         resource_check(root.parent,sum(p.stat().st_size for p in root_io.rglob('*') if p.is_file()))
         from catalog_migration import local_connections,restore as restore_catalog
         catalog_local=local_connections(root)

@@ -656,6 +656,7 @@ class Gateway(QObject):
                 h.active_plan = copy.deepcopy(p['plan'] or p.get('active_plan')); h.run_codes = list(dict.fromkeys([*h.run_codes, *r['codes']]))
                 h.reset_calculation_snapshot()
                 h._calculation_input = h.loaded; h._calculation_profile = copy.deepcopy(p['profile']); h._calculation_settings = copy.deepcopy(p['jobs'])
+                h._calculation_prepared = set(h._calculation_settings)
                 h.current_store = None; h.result = None; h.dirty = True
             finally: h.initializing = False
             h.selection_changed(); h.refresh_tables(); h.touch(); h.navigate(3)

@@ -134,6 +134,16 @@ class Jobs:
                 raise ValueError('相同回执序号返回不同内容，需核对')
             db.execute('UPDATE ax_jobs SET state=?,sequence=?,record=?,last_error=NULL,updated=? WHERE id=?',
                        (record['state'], sequence, raw, now(), command_id))
+        if current[3]!=raw and ((self.path.parent.parent/'operating_data').exists()
+                                or (self.path.parent.parent/'.operating-data.json').exists()):
+            # The component acknowledgement is already durable. Local shadow
+            # intake cannot change its state, cause a retry or hold the ax lock.
+            from operating_data.bridge import observe_ax
+            try:
+                observe_ax(self.path,self.get(command_id),json.loads(current[3]) if current[3] else None)
+            except Exception as exc:
+                from operating_data.bridge import warn
+                warn(exc)
         return True
 
     def dispatch(self, client, command_id: str) -> dict:

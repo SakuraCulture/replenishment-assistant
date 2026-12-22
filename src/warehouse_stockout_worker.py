@@ -69,15 +69,19 @@ def execute(repo,operation,args,cancel,progress,rpc):
     try:
         repo.change(rid,state='RUNNING')
         if operation=='ingest':
-            service.load_master(repo,args['path'],args['warehouse'],run=rid,cancel=cancel,progress=progress)
+            service.load_master(repo,args['path'],args['warehouse'],run=rid,cancel=cancel,progress=progress,
+                                expected=args.get('sha256'),expected_rows=args.get('rows'),
+                                observed=args.get('observed'),operating=args.get('operating'))
         elif operation=='recalculate':
             with repo.connect() as db:
                 snapshots=[dict(r) for r in db.execute('SELECT s.*,o.path FROM run_snapshots r JOIN snapshots s ON s.id=r.snapshot JOIN originals o ON o.sha=s.source_sha WHERE r.run=?',(source['id'],))]
             if not snapshots:raise ValueError('原分析数据已删除或原件缺失，不能重算')
             for row in snapshots:
-                target=Path(row['path']).resolve()
-                if target.parent!=(repo.folder/'originals').resolve() or file_hash(target)!=row['source_sha']:raise ValueError('原件位置或完整性校验失败')
-                service.load_master(repo,target,row['warehouse'],run=rid,expected=row['source_sha'],expected_rows=row['rows'],observed=row['observed'],cancel=cancel,progress=progress)
+                from operating_data.analysis import replay,options
+                target,info=replay(repo,source['id'],'jst',row['warehouse'],row['source_sha'],row['path'],row['observed'])
+                service.load_master(repo,target,row['warehouse'],run=rid,expected=row['source_sha'],
+                                    expected_rows=info.get('expected_rows',row['rows']),observed=row['observed'],
+                                    cancel=cancel,progress=progress,**options(info,catalog=True,run=rid))
         else:
             from stockout_acquisition import collect_catalogs
             def loader(repo,path,warehouse,**values):return service.load_master(repo,path,warehouse,run=rid,**values)

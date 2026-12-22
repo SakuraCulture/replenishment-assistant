@@ -2,6 +2,7 @@
 import hashlib,os,shutil,sqlite3,tempfile
 from contextlib import closing
 from pathlib import Path
+import relocation_access as access
 
 JOURNAL_MAGIC=bytes.fromhex('d9d505f920a163d7')
 CHUNK=1024*1024
@@ -18,14 +19,14 @@ def _remove_scratch(folder,parent):
 
 def _hash(path,tick):
     value=hashlib.sha256()
-    with path.open('rb') as file:
-        while block:=file.read(CHUNK):value.update(block);tick()
+    with access.reading(path,'核对数据库校验材料') as file:
+        while block:=access.block(file,CHUNK):value.update(block);tick()
     return value.digest()
 
 def _copy_file(source,target,tick):
     value=hashlib.sha256()
-    with source.open('rb') as original,target.open('xb') as copy:
-        while block:=original.read(CHUNK):copy.write(block);value.update(block);tick()
+    with access.reading(source,'读取数据库校验材料') as original,access.attempt('写入数据库校验副本',target,lambda:target.open('xb')) as copy:
+        while block:=access.block(original,CHUNK):copy.write(block);value.update(block);tick()
         copy.flush();os.fsync(copy.fileno())
     if _hash(target,tick)!=value.digest() or _hash(source,tick)!=value.digest():
         raise ValueError('数据库校验材料在复制期间变化：'+str(source))

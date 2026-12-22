@@ -223,7 +223,7 @@ class Projection:
         if j.source:
             self.fix_bar.setVisible(grid)
         self.save_marked.setVisible(not j.source and (len(j.active)>1 or bool(self.marked)))
-        self.save_marked.setToolTip('只核对全局已勾选的待改行，包含其他页面和筛选隐藏的勾选。')
+        self.save_marked.setToolTip('只核对当前筛选内已勾选的待改行，含其他页。' if self.mixed and grid else '只核对全局已勾选的待改行，包含其他页面和筛选隐藏的勾选。')
         self.cancel_marks.setToolTip('清空本作业所有勾选，草稿保持不变。')
         self.only.setToolTip('筛选只改变当前显示。全部保存仍包含隐藏的待改行。')
 

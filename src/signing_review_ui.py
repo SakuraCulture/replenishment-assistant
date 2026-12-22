@@ -222,7 +222,12 @@ def open_review(host, stores, *, warehouse_scope=None, destination=None):
         if task:
             host.tracking_stale = True
             host.show_delivery_receipt(task, inline=True)
-            signing_feedback(host, '请核对签发导出结果中的已完成及待续项。')
+            evidence = exc.evidence
+            if evidence.get('commit_state') == 'not_started' and evidence.get('exception_type') == 'Conflict':
+                reason = evidence.get('reason', '').removeprefix('Conflict：').strip()
+                signing_feedback(host, '本窗口未提交，请刷新并查原单。' + reason)
+            else:
+                signing_feedback(host, '请核对签发导出结果中的已完成及待续项。')
         else:
             from readable_ui import failure
             failure(host, '签发导出未完成', exc)

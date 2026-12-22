@@ -7,10 +7,7 @@ import daily_batch
 from performance_counters import Counters
 from runtime_support import checkpoint
 import work_repository as wr
-
-
-class _SnapshotChanged(wr.Conflict):
-    """The tracking reader saw different committed versions in one projection."""
+from lifecycle_home import SnapshotChanged as _SnapshotChanged
 
 
 class Query:

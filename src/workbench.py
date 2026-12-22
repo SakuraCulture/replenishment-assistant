@@ -176,7 +176,11 @@ class Workbench(ParameterUi,BatchWindow):
         resume={}
         if self.loaded and getattr(self,'_calculation_input',None) is self.loaded:
             pending={s:v for s,v in self._calculation_settings.items() if self.states.get(s,{}).get('state') in ('已停止','计算失败','排队中','计算中','等待内存')}
-            if pending:resume={'calculation_resume':{'settings':pending,'profile':self._calculation_profile}}
+            if pending:
+                import resume_rules
+                resume={'calculation_resume':resume_rules.pack(
+                    pending,self._calculation_profile,self._calculation_prepared,
+                    getattr(self,'_calculation_uncertain',set()))}
         return {**resume,'deletion_generations':copy.deepcopy(getattr(self,'deletion_generations',{})),'admission_required':True,'active_plan':copy.deepcopy(self.active_plan),'schema':1,'day':self.job_day,'app_version':VERSION,'model_version':MODEL_VERSION,'loaded':loaded,'states':self.states,'results':self.results,'catalogs':self.catalogs,'profile':self.profile,'input_dirty':self.input_dirty,'store_presets':{s:self.preset_for(s) for s in self.store_widgets},'overrides':self.overrides,'default_by_store':self.default_by_store,'store_ui':{s:self.store_ui(s) for s in self.store_widgets},'sales':self.sales.paths,'products':self.products.path,'legacy':self.master_legacy.isChecked(),'concurrency':self.concurrency.value(),'exception':self.exception.isChecked(),'export_log':self.export_log,'pending_copy':getattr(self,'pending_copy',None)}
     def confirm_overwrite(self,old,new):
         a=old['summary'];b=wr.summary(new);oldstores=a['stores'];newstores=b['stores']
@@ -273,6 +277,8 @@ class Workbench(ParameterUi,BatchWindow):
             if self.loaded:self.loaded['intake']['frozen']=True
             resume=p.get('calculation_resume')
             if self.loaded and resume and not self.readonly:
+                import resume_rules
+                self._calculation_prepared,self._calculation_uncertain=resume_rules.restore(resume,self.states)
                 self._calculation_input=self.loaded;self._calculation_profile=clone(resume['profile'])
                 self._calculation_settings=clone(resume['settings']);self.run_codes=list(self._calculation_settings)
                 for store in self.run_codes:

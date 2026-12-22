@@ -3,6 +3,8 @@ from importlib import import_module
 
 
 WINDOW_SMOKES = {
+    '--operating-center-smoke': 'operating_center_smoke',
+    '--operating-history-smoke': 'operating_history_smoke',
     '--store-resume-smoke': 'store_resume_smoke',
     '--joined-filters-smoke': 'joined_filters_smoke',
     '--daily-continuity-smoke': 'daily_continuity_smoke',
@@ -43,6 +45,9 @@ WINDOW_SMOKES = {
     '--deletion-lifecycle-smoke': 'deletion_lifecycle_smoke',
     '--maintenance-issued-smoke': 'maintenance_issued_smoke',
     '--reset-selected-smoke': 'reset_selected_smoke',
+    '--attainment-smoke': 'attainment_smoke',
+    '--plan-fields-smoke': 'plan_fields_smoke',
+    '--ax-continuity-smoke': 'ax_continuity_smoke',
     '--startup-connections-smoke': 'browser_startup_smoke',
     '--stockout-smoke': 'stockout_smoke',
     '--collection-reexport-smoke': 'collection_reexport_smoke',

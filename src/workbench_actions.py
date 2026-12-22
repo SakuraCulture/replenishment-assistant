@@ -59,6 +59,7 @@ def plan_record(plan, original, mapping, store=None):
     if plan.get('parameter_mode')=='per_store_presets':
         if store not in plan.get('_resolved_presets',{}):raise ValueError('补货预案尚未冻结该店参数，请重新采用预案：'+str(store))
         p=copy.deepcopy(plan['_resolved_presets'][store])
+        mapping=plan.get('_plan_mapping') or mapping
         p['plan_source']={k:copy.deepcopy(plan[k]) for k in ('id','name','revision','updated','standard_version')}
     else:
         p = plans.preset(plan)

@@ -1,0 +1,1 @@
+"""Versioned business inputs. The order repository remains the business authority."""

@@ -109,6 +109,11 @@ class Driver:
             if self.error:
                 dialog.reject()
                 return
+            if dialog.objectName()=='operatingSelection' and self.case.startswith('odc'):
+                self.click(visible[labels.index('选中筛选结果')])
+                self.shot('02-本店本次原任务',dialog)
+                return self.click(next(x for x in dialog.findChildren(QAbstractButton)
+                                       if x.text()=='更新所选门店'))
             if dialog.objectName()=='guidedSigningReview' and self.case=='issue':
                 if dialog.refreshing or dialog.preview is None:
                     if time.monotonic()-self.first_seen<25:
@@ -186,7 +191,8 @@ class Driver:
         if self.h.pages.currentIndex()!=0:
             self.click(self.h.nav[0])
             self.pump(240)
-        if self.h.readonly or self.h.job_day!='2026-12-17':
+        from datetime import date
+        if self.h.readonly or self.h.job_day!=date.today().isoformat():
             raise AssertionError(('需使用测试当天同模型草稿',self.h.job_day))
         self.event('打开今日草稿', day=self.h.job_day, summary=self.v.summary, counts=self.v.counts)
 

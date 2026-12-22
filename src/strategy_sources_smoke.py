@@ -173,6 +173,15 @@ class Records:
         self.session=self
         self.stores=win.loaded['stores']
         self.originals={}
+        self.operating=(root/'operating.json').is_file()
+        if self.operating and not restored:
+            from operating_data.store import Center
+            from operating_data.identity import Access
+            from operating_data.audit import token
+            center=Center.create(self.base.parent)
+            for code in self.stores:
+                a=Access('ax',token(self.config['account_binding']),code,'replenishment')
+                center.configure(a,{'capture':True,'strategy':True},actor='隔离验收',reason='策略库存证据')
         from app_defaults import WAREHOUSES
         if not restored:
             for code in self.stores:
@@ -197,6 +206,9 @@ class Records:
         target.write_bytes(file.read_bytes())
         it.update(state='SUCCEEDED',error=None,result=dict(sha256=sha,bytes=file.stat().st_size,file=str(target),
               account_binding=self.config['account_binding'],warehouse_code=c,run_id=it['run_id'],task_id=it['task_id']))
+        if self.operating:
+            it['result'].update(rows=4,columns=12,acquisition_date=self.day,reused=False,
+                                semantic_version='1',collected_at=self.day+'T08:00:00+08:00')
 
     def receipt(self,cmd):
         from aoxiang_jobs import fingerprint
@@ -285,6 +297,8 @@ def supplement(win,repo,day,ui,d,mode):
         ui.click(d.recalc)
         ui.ready(d,'本地重新测算')
         assert seen==transport.calls
+        if transport.operating:
+            inventory_trace(ui.root,'before',approved)
         ui.shot('补取-03-库存可用',d)
     checks=[v['command_id'] for a,v in seen if a=='status']
     issued=[v['command'] for a,v in seen if a=='reserve']
@@ -295,6 +309,14 @@ def supplement(win,repo,day,ui,d,mode):
     assert sorted(checks)==sorted(original[s] for s in ('QA03','QA04','QA05'))
     assert sum(a=='collection.retry_selected' for a,v in seen)==1
     ui.check(signature(win.loaded,win.results)==before,'每日作业和门店资料未被试算接管，刷新零请求')
+
+
+def inventory_trace(folder,name,data):
+    fields=[]
+    for (store,sku),row in sorted(data['details'].items()):
+        fields.append(dict(store=store,sku=sku,**{k:row.get(k) for k in (
+            'position','known','action','status','price','qty','reasons','amount','stock')}))
+    write(folder/('inventory-'+name+'.json'),dict(rows=fields,coverage=data['coverage'],counts=counts(data)))
 
 
 def resume_fetch(win,repo,day,ui,d):
@@ -326,10 +348,17 @@ def resume_fetch(win,repo,day,ui,d):
     manager=win.aoxiang_workflows
     with patch.object(manager.session,'lease',transport.lease),patch.object(manager,'ensure_owner',transport.ensure_owner):
         found=ui.ready(d,'恢复已核实资料')
+        if transport.operating:
+            inventory_trace(ui.root,'reopen',found)
+            ui.check(all(found['details'][s,'000001']['position']==6 for s in ('QA02','QA03','QA05','QA06')),
+                     '无原始下载时保留四店原选择，未借同日其他版本')
+            ui.shot('补取-04A-原采用版本',d)
         ui.check([counts(found).get(c,0) for c in TITLES]==[1,4,0,2] and not transport.calls,
                  '重启核对原件，不重复查询平台，原 4 份资料仍有效')
         ui.modal(lambda:ui.click(d.sources),'strategyTrialSources',view)
         latest=ui.ready(d,'重启续查结果')
+        if transport.operating:
+            inventory_trace(ui.root,'late',latest)
         ui.check([counts(latest).get(c,0) for c in TITLES]==[1,5,0,1] and latest['details']['QA04','000001']['position']==6,
                  '只核准新返回的一店，权限异常店仍待核')
     ui.report.update(original=cid,calls=transport.calls)

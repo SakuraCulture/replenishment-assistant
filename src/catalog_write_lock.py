@@ -12,7 +12,7 @@ class FileLockBusy(TimeoutError):
 
 
 @contextmanager
-def lock_file(path, cancel=None, *, timeout=5, on_wait=None):
+def lock_file(path, cancel=None, *, timeout=5, on_wait=None, interval=.05):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('a+b') as handle:
         deadline = time.monotonic()+timeout
@@ -34,7 +34,7 @@ def lock_file(path, cancel=None, *, timeout=5, on_wait=None):
                 if on_wait is not None:
                     on_wait()
                     on_wait = None
-                time.sleep(.05)
+                time.sleep(interval)
         try:
             yield
         finally:

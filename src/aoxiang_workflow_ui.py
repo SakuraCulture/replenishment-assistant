@@ -93,7 +93,9 @@ class Manager(QObject):
         self.store = Workflows(Path(host.repository.folder) / 'aoxiang',business_path=host.work_repository.path)
         self.order_signature=None
         self.gate = SessionGate()
-        self.session = SessionOwner(lambda: self.client_factory(component_root(), self.store.folder / 'component-state'))
+        from ax_connection import trace
+        self.session = SessionOwner(lambda: self.client_factory(component_root(), self.store.folder / 'component-state'),
+                                    lambda code:trace(self.store.folder,code))
         self.session_closer = self.queue_reader = None
         self.worker = self.token = None
         self.live_uploads = {}

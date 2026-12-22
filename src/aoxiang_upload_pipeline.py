@@ -146,7 +146,7 @@ def run_upload(runner, job):
 
     def fail(item, error, mode=None):
         code = error['code']
-        if code in SESSION_ERRORS:
+        if code in SESSION_ERRORS and mode!='verify':
             update(item, error=error)
             raise ComponentError(code, error['message'], error.get('details'))
         if mode:
@@ -200,6 +200,7 @@ def run_upload(runner, job):
 
     def submit(item):
         invoked = False
+        original_checked = False
         try:
             require_orders(runner.business_path, [item])
             record, observed = status(item)
@@ -233,13 +234,14 @@ def run_upload(runner, job):
                 client.request('purchase.submit', purchase_id=package['id'])
             except ComponentError as exc:
                 if exc.code not in ('RESPONSE_UNKNOWN','DISPATCH_UNKNOWN','WORKER_RESPONSE_UNKNOWN',
-                                    'COMPONENT_DISCONNECTED','COMPONENT_EXITED'):
+                                    'COMPONENT_DISCONNECTED','COMPONENT_EXITED','BROWSER_DISCONNECTED'):
                     raise
                 # A lost reply is not permission to submit again. A durable
                 # task ID allows the read-only verification pass to continue.
                 update(item, submission_unresolved=True)
                 checkpoint(runner.cancel)
                 record, observed = status(item)
+                original_checked = True
                 if settle(item, record, observed):
                     return
                 if not known_receipt(record):
@@ -274,7 +276,13 @@ def run_upload(runner, job):
         except Exception as exc:
             error = item_error(exc)
             retry = None
-            if database_busy_error(error):
+            if not original_checked and (invoked or item.get('submission_unresolved')) and error['code'] in (
+                    'COMPONENT_EXITED','COMPONENT_DISCONNECTED','DISPATCH_UNKNOWN','RESPONSE_UNKNOWN',
+                    'BROWSER_DISCONNECTED','WORKER_RESPONSE_UNKNOWN','READ_WORKER_TIMEOUT'):
+                # Lost host reply. Pin this item to original-status queries even across a restart.
+                update(item, submission_unresolved=True)
+                retry='verify'
+            elif database_busy_error(error):
                 observed = item.get('purchase_observation') or {}
                 scheduled = (item.get('purchase_retry') or {}).get('mode')
                 previously_invoked = item.get('submission_started') and scheduled != 'prepare'
@@ -307,7 +315,8 @@ def run_upload(runner, job):
             observed = item.get('purchase_observation') or {}
             if known_receipt(observed) and error['code'] in ('WRONG_IDENTITY','PURCHASE_ACCESS_REQUIRED') and runner.refresh_reader(error):
                 error={'code':'BROWSER_DISCONNECTED','message':'已重新核验登录，仅查原受理任务'}
-            retry = database_busy_error(error) or (known_receipt(observed) and verification_retryable(error))
+            retry = (database_busy_error(error) or
+                     (known_receipt(observed) or item.get('submission_unresolved')) and verification_retryable(error))
             fail(item, error, 'verify' if retry else None)
 
     try:

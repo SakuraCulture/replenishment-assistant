@@ -7,7 +7,7 @@ import batch_service
 from aoxiang_acquisition import verify_loaded
 
 
-def adopt(host, value, *, guided=False, merge=False, background=False, on_adopted=None, confirm_parent=None):
+def adopt(host, value, *, guided=False, merge=False, background=False, on_adopted=None, confirm_parent=None, stay_current=False):
     if host.worker or host.readonly or host.closing:
         return False
     products = host.products.path if host.master_legacy.isChecked() else host.catalog_repository if host.catalogs else None
@@ -24,7 +24,8 @@ def adopt(host, value, *, guided=False, merge=False, background=False, on_adopte
             host.status.setText('原任务业务日与当前草稿不一致，请回到原日作业。')
             return False
         proof = {str(Path(i['file']).resolve()): {'code': i['warehouse_code'], 'sha256': i['sha256'],
-                                                  'command_id': value.get('command_id', '')}
+                                                  'command_id': value.get('command_id', ''),
+                                                  **({'operating':i['operating']} if i.get('operating') else {})}
                  for i in value['files']}
         if len(proof) != len(value['files']) or not proof:
             host.status.setText('原任务文件与门店无法一一对应，请核对原件。')
@@ -53,7 +54,8 @@ def adopt(host, value, *, guided=False, merge=False, background=False, on_adopte
     host.auto_check.stop()
     incoming = [item['file'] for item in value['files']]
     existing = [p for p in host.sales.paths if p not in incoming] if merge else []
-    paths = [*incoming, *existing]
+    from operating_data.readers import paths_for
+    paths = paths_for(value,[*incoming,*existing])
 
     def success(loaded):
         try:
@@ -74,20 +76,23 @@ def adopt(host, value, *, guided=False, merge=False, background=False, on_adopte
             elif report['path'] in prior_source:
                 report['source'] = prior_source[report['path']]
         with QSignalBlocker(host.sales):
-            host.sales.paths = paths
+            host.sales.paths = list(paths)
             host.sales.refresh()
         flow = getattr(host, 'production', None)
         if flow is not None:
             flow.calculate_after_check = guided and not background
             flow.record_acquisition(value)
-        if background:
+        if background or stay_current:
             host.loaded_ok(loaded, stay_current=True)
             if guided and flow is not None:
                 flow.calc_after_load = tuple(item['warehouse_code'] for item in value['files'])
         else:
             host.loaded_ok(loaded)
         omitted = len(value.get('omitted', ()))
-        note = f'翱象 {len(incoming)} 份文件已检查并采用'
+        count=sum(bool(f.get('operating')) for f in loaded['intake']['files'])
+        note = f'翱象 {len(incoming)} 份资料已检查并采用'
+        if count:
+            note += f' · 其中 {count} 份来自已核验经营版本'
         if omitted:
             note += f' · {omitted} 家取数未通过，见原采集记录'
         host.status.setText(note + ' · 已解析门店参数。')

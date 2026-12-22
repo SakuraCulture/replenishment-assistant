@@ -72,7 +72,7 @@ class Manager(QObject):
 
     def platform(self,cancel):return Platforms(self.folder,self.repo.path,self.host.aoxiang_workflows,self.catalog_owner,cancel)
 
-    def busy(self):
+    def busy(self, *, review=False):
         h=self.host
         pending=getattr(h,'_large_io_dialog',None)
         maintenance=getattr(getattr(h,'aoxiang_workflows',None),'maintenance_depth',0)
@@ -83,7 +83,18 @@ class Manager(QObject):
                     getattr(getattr(h,'browser_startup',None),'workers',None) or
                     not parallel and (h.catalog_sessions.session.lease or getattr(getattr(h,'stockout',None),'worker',None)
                                       or getattr(getattr(h,'timed_workbench',None),'worker',None)) or
-                    not parallel and h.jst_generator.worker or getattr(h,'closing',False))
+                    not parallel and self._allocation_busy(h.jst_generator,review) or getattr(h,'closing',False))
+
+    @staticmethod
+    def _allocation_busy(generator,review):
+        if not generator.worker:
+            return False
+        # A 3s empty queue poll can finish before its Qt finished signal is handled.
+        # Generator marks active_work before recovery, authorization or allocation.
+        # Only review of a frozen run may overlap that idle poll. The load callback
+        # rechecks before adoption. Preserve the stricter scheduler admission rule.
+        return (not review or getattr(generator,'active_work',None) is not False or
+                bool(getattr(generator,'committing',False)))
 
     def timed_active(self,timed,hub):
         return bool(self.worker or self.publisher or timed.worker or
@@ -223,13 +234,18 @@ class Manager(QObject):
         self.dialog.finished.connect(lambda _:setattr(self,'dialog',None));self.dialog.show()
         if any(r['state'] in ('COMPLETE','REVIEW','PAUSED','RUNNING') for r in self.recent):self.dialog.tabs.setCurrentIndex(1)
 
+    def review_blocked(self):
+        # A complete run may become visible while its catalogs are still
+        # being handed to the workbench. Keep the original epoch in view.
+        return bool(self.publisher or self.busy(review=True))
+
     def load_ready(self, rid, epoch):
         """Load the exact frozen run. No takeover while the operator is elsewhere."""
         from PySide6.QtWidgets import QApplication
         from work_repository import today
         h = self.host
         center = h.production_tasks
-        if self.busy():
+        if self.review_blocked():
             center.notice('定时补货', '当前作业仍在运行，请稍后从本批接手。')
             return
         if getattr(h,'scheduled_source_run',None) == rid and getattr(self, 'review_epoch', None) == (rid, epoch):
@@ -254,7 +270,7 @@ class Manager(QObject):
 
         def ready(value):
             focus = QApplication.focusWidget()
-            if (self.busy() or h.loaded is not before[0] or h.production is not before[1]
+            if (self.review_blocked() or h.loaded is not before[0] or h.production is not before[1]
                     or not h.home_console.decisions.isVisible() or QApplication.activeModalWidget()
                     or (focus and (focus.inherits('QLineEdit') or focus.inherits('QTextEdit')
                                    or focus.inherits('QAbstractSpinBox') or focus.window() != h))):
@@ -273,6 +289,8 @@ class Manager(QObject):
         h._calculation_profile = record['payload']['profile']
         h._calculation_input = h.loaded
         h._calculation_settings = copy.deepcopy(basis['jobs'])
+        h._calculation_prepared = set(h._calculation_settings)
+        h._calculation_uncertain = set()
         self.review_epoch = (rid, epoch)
         h.show_section(1)
         h.navigate(3)
@@ -603,11 +621,11 @@ class Window(QDialog):
         self.bar.setRange(0,(len(r['stores']) or 1) if counted or not active else 0);self.bar.setValue(done)
         elapsed=max(0,int((sr.stamp()-datetime.fromisoformat(r['created'])).total_seconds()))
         self.detail.setText(f"{r['stage']} · {'本次已用 '+str(elapsed//60)+'分'+str(elapsed%60)+'秒 · ' if active else ''}最后业务更新 {r['updated'][11:19]} · {r['message']}\n关闭窗口不会停止任务；停止需等运行中的门店安全完成。")
-        allowed={'核对已完成门店':bool(done) and r['state'] not in sr.ACTIVE,'继续原任务':r['state'] in ('REVIEW','PAUSED'),'重试所选失败门店':False,'暂停本次':r['state'] in ('RUNNING','QUEUED'),'结束本次':r['state'] not in ('ENDED','MISSED'),'删除已结束记录':r['state'] in ('ENDED','MISSED')}
+        allowed={'核对已完成门店':bool(done) and r['state'] not in sr.ACTIVE,'继续原任务':r['state'] in ('REVIEW','PAUSED') and not sr.transferred_only(r),'重试所选失败门店':False,'暂停本次':r['state'] in ('RUNNING','QUEUED'),'结束本次':r['state'] not in ('ENDED','MISSED'),'删除已结束记录':r['state'] in ('ENDED','MISSED')}
         for name,b in self.run_actions.items():b.setEnabled(allowed[name])
-        labels={'PENDING':'等待','READY':'可核对','RUNNING':'计算中','FAILED':'需处理','WAITING_MEMORY':'等待内存'}
+        labels={'PENDING':'等待','READY':'可核对','RUNNING':'计算中','FAILED':'需处理','WAITING_MEMORY':'等待内存','TRANSFERRED':'已转次日'}
         failures=self.retryable_stores(r)
-        self.checked_stores.intersection_update(s['code'] for s in r['stores'] if s['state']!='READY')
+        self.checked_stores.intersection_update(failures)
         self.stores.blockSignals(True)
         fill(self.stores,[['',s['name'],labels.get(s['state'],s['state']),f"{s['amount']:,.2f}" if 'amount'in s else '—',s['message']] for s in r['stores']])
         for i,s in enumerate(r['stores']):
@@ -628,7 +646,7 @@ class Window(QDialog):
 
     def retryable_stores(self,run):
         if run['state'] not in ('REVIEW','PAUSED','ENDED'):return []
-        return [s['code'] for s in run['stores'] if s['state']!='READY']
+        return sr.retryable_codes(run)
 
     def store_checked(self,item):
         if item.column()!=0:return
