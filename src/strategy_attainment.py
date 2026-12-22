@@ -66,9 +66,10 @@ def check(target,fact=None,error=''):
         if a<0:flags.append('负库存')
         if lo is not None and a<lo<=p:flags.append('依赖在途')
         if f.get('stock_issue'):flags.append(f['stock_issue'])
-        if f.get('sale') is None:flags.append('缺售价')
-        if f.get('price') is None:flags.append('缺采购价')
-        if not f.get('box'):flags.append('缺箱规')
+        if not f.get('inventory_only'):
+            if f.get('sale') is None:flags.append('缺售价')
+            if f.get('price') is None:flags.append('缺采购价')
+            if not f.get('box'):flags.append('缺箱规')
         if f.get('denied'):flags.append('采购受限 · '+f['denied'])
     return dict(target,available=a,transit=t,position=p,gap=gap,over=over,state=state,
                 issue=issue,flags='、'.join(flags))
@@ -221,15 +222,23 @@ def receipt_index(path,day,stores):
 
 def current_inventory(repo,day,targets,current,catalog,cancel,merchant,allowed,wanted,progress):
     """Prefer immutable references. Cache facts only after checking the original on each reuse."""
-    from strategy_reference import Advice
+    from strategy_inventory_proof import project_all,archive_day
     from strategy_archives import find
     from scheduled_snapshots import identity_for
-    from strategy_trial_store import restore_facts
     path=repo.path
     available=receipt_index(path,day,targets)
     archives=find(path,day,set(targets),cancel)
     result=defaultdict(list)
     errors={}
+    for s,job,item,record,error in project_all(repo,day,targets,available,merchant,allowed,wanted,catalog,cancel,progress):
+        if error:
+            errors[s]='原件待核 · '+error[:125]
+            continue
+        facts,proof=record
+        receipt=item['result']
+        stamp=stock_time(day,receipt.get('stock_at'),receipt.get('inventory_at'))
+        label='核验建议' if proof=='原表日期' else '核验建议 · '+proof
+        result[s].append(candidate(label,job['id'],receipt['sha256'],stamp,facts,item.get('task_id',''),job['id']))
     for n,(s,skus) in enumerate(targets.items(),1):
         checkpoint(cancel)
         if not merchant or s not in allowed:
@@ -238,28 +247,7 @@ def current_inventory(repo,day,targets,current,catalog,cancel,merchant,allowed,w
         selected=wanted.get(s)
         progress(f'本地核实 {n}/{len(targets)} 店 · {s}')
         files=set()
-        for job,item in available.get(s,()):
-            if selected and job['id']!=selected:continue
-            receipt=item.get('result') or {}
-            sha=receipt.get('sha256')
-            if not sha or str(job['command']['account_binding'].get('merchant_code'))!=merchant:continue
-            try:
-                ref=Advice(path,day,s,job['id'],sha)
-                guard=ref.guard(s)
-                files.add(sha)
-                key=signature('stock-review/1',guard,sorted(skus),getattr(catalog,'meta',{}),allowed[s])
-                cache=read(folder(repo),'inventory',key)
-                if cache and cache.get('key')==key:
-                    facts=restore_facts(cache['facts'])
-                else:
-                    raw=ref.read()
-                    facts=evidence(raw,s,skus,catalog,day,cancel)
-                    if facts:
-                        save(folder(repo),'inventory',key,dict(key=key,facts=facts))
-                stamp=stock_time(day,receipt.get('stock_at'),receipt.get('inventory_at'))
-                result[s].append(candidate('核验建议',job['id'],sha,stamp,facts,item.get('task_id',''),job['id']))
-            except Cancelled:raise
-            except Exception as e:errors[s]='原件待核 · '+str(e)[:125]
+        files.update(i['sha'] for i in result.get(s,()))
         if selected:continue
         sources=list(archives.get(s,()))
         if s in current:sources.append(dict(label='当前日常',ref=identity_for(current,s),number='current',sha=''))
@@ -267,6 +255,7 @@ def current_inventory(repo,day,targets,current,catalog,cancel,merchant,allowed,w
             checkpoint(cancel)
             try:
                 val=item['ref']
+                if archive_day(val,s) not in (None,day):continue
                 raw=val if isinstance(val,dict) else val.read()
                 if source_day(raw,s)!=day:continue
                 audit=[f for f in raw.get('import_audit',{}).get('files',()) if s in f.get('verified_stores',{})]
@@ -368,6 +357,8 @@ def load(repo,day,catalog,current,progress,cancel,*,snapshot='',frozen_rules=Non
             for row in prev['rows']:
                 if row['store'] in missing and row['state']!=UNKNOWN:prior[row_key(row)]=row
             missing-={s for s,k in prior}
+    checkpoint(cancel)
+    progress('汇总库存依据与待核原因')
     rows=rows_for(targets,choices,errors,states,prior)
     # AX returns a whole store file even for one selected SKU. A new file cannot advance
     # unselected items. Revalidate their former evidence independently.
@@ -450,16 +441,10 @@ class Observer:
             if jobs.get(cid)['command']['account_binding']!=binding:
                 raise ValueError('原请求账号变化，先核对翱象登录与原任务')
 
-    def capture(self,s,job,item,raw):
-        from strategy_reference import Advice
-        if job['command']['account_binding']['merchant_code']!=self.report['merchant']:
-            raise ValueError('资料所属企业不同')
-        day=self.report['day']
-        if source_day(raw,s)!=day:raise ValueError('库存业务日不符')
-        ref=Advice(self.repo.path,day,s,job['id'],item['result']['sha256'])
-        key=signature('stock-review/1',ref.guard(s),sorted(self.skus[s]),getattr(self.catalog,'meta',{}),self.scope[s]['mapping'])
-        facts=evidence(raw,s,self.skus[s],self.catalog,day,self.cancel)
-        if facts:save(folder(self.repo),'inventory',key,dict(key=key,facts=facts))
+    def capture(self,s,job,item):
+        from strategy_inventory_proof import from_receipt
+        from_receipt(self.repo,self.report['day'],s,self.skus[s],job,item,self.report['merchant'],
+                     self.scope[s]['mapping'],self.catalog,self.cancel)
 
     def changed(self,items):
         dirty={}

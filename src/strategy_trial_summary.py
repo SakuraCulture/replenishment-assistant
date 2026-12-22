@@ -52,7 +52,7 @@ class Reading(Mapping):
 
 def visible_id(job,keys):
     # Exclude display state, operator and transient object addresses.
-    return signature(MODEL,job.day,job.kind,job.uid,job.rev,job.name,job.reason,job.period,job.start,job.end,
+    return signature(MODEL,job.day,job.kind,job.uid,job.rev,job.intent,job.name,job.reason,job.period,job.start,job.end,
                      keys,job.rows,job.edits,[(p,v) for p,v in job.basis.items() if v],
                      sorted(job.active),job.unresolved,job.excluded)
 
@@ -78,7 +78,7 @@ def publish(job,report,home,cancel):
         view=dict(identity=visible_id(job,report['keys']),inspected=inspect,inputs=report['inputs'],
                   roster=report['roster'],audit=report['audit'],versions=signature(report['store_versions']),
                   coverage=report['coverage'],keys=report['keys'],paired={s:list(ps) for s,ps in report['pairs'].items()},
-                  modified=[c['line'] for c in report['proposal']['changes']])
+                  operation_counts=report.get('operation_counts',{}),operations=list(report.get('operations',{}).items()),modified=[c['line'] for c in report['proposal']['changes']])
         for key in ('details','skus','stores'):
             checkpoint(cancel)
             view[key]=columns(report[key])
@@ -90,6 +90,7 @@ def publish(job,report,home,cancel):
 
 
 def restore(job,keys,repo,stores,catalog,inventory,loaded,profile,context,cache,cancel):
+    from strategy_job import ADJUST
     if len(keys)<2000 or job.source or job.specs or job.routes or not job.disk:
         return
     from strategy_analysis import stock_guard,ledger_versions,roster_proof
@@ -102,6 +103,9 @@ def restore(job,keys,repo,stores,catalog,inventory,loaded,profile,context,cache,
         view=read(home,'view',signature(job.uid))
         if not view or view['identity']!=visible_id(job,keys):
             return
+        operations=dict(view.get('operations',[]))
+        if job.kind==ADJUST and set(operations)!=set(keys):return
+        groups={tag:{n for n,v in operations.items() if v==tag} for tag in set(operations.values())}
         pairs=view['paired']
         versions=ledger_versions(repo,pairs)
         if (view['roster']!=roster_proof(stores,pairs) or view['versions']!=signature(versions)
@@ -126,9 +130,9 @@ def restore(job,keys,repo,stores,catalog,inventory,loaded,profile,context,cache,
         summary=Reading(view['total'])['all']
         if len(rows['details'])!=summary['count']:
             return
-        return dict(view_only=True,key=(job.uid,job.rev),stamp=context,keys=keys,groups={},issues={},blocked=set(),
+        return dict(view_only=True,key=(job.uid,job.rev),stamp=context,keys=keys,groups=groups,issues={},blocked=set(),
                     pairs=pairs,inputs=view['inputs'],coverage=view['coverage'],cache={},model_errors={},
                     modified=set(view['modified']),audit=view['audit'],complete=set(pairs),prior=prior,
-                    store_versions=versions,roster=view['roster'],summary=summary,phase='exact',exact_keys=keys,**rows)
+                    operation_counts=view.get('operation_counts',{}),operations=operations,store_versions=versions,roster=view['roster'],summary=summary,phase='exact',exact_keys=keys,**rows)
     except (OSError,ValueError,ArithmeticError,KeyError,IndexError,TypeError):
         return

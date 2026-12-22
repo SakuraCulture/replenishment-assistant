@@ -265,6 +265,11 @@ def check_rules(job, keys, repo, stores, catalog, inventory, context, cancel):
         proposal,products,current=examine(job,keys,repo,catalog,stores,cancel)
     if job.specs:
         check_scope(job,proposal,inventory,catalog,cancel)
+    from strategy_job import ADJUST
+    mixed=job.kind==ADJUST and not job.source
+    if mixed:
+        from strategy_adjustment import isolate
+        isolate(proposal,job,keys)
     groups=defaultdict(set)
     issues={}
     for issue in proposal['notices']:
@@ -288,8 +293,21 @@ def check_rules(job, keys, repo, stores, catalog, inventory, context, cancel):
                 issues=issues,groups=dict(groups),current=current,details={},stores={},skus={},summary=pending,cache={},
                 model_errors={},store_versions=ledger_versions(repo,selected),inputs={},pairs=pairs,changes=changes,phase='rules',
                 roster=roster_proof(stores,selected),blocked={issue['store'] for issue in proposal['notices']},coverage={},complete=set(),exact_keys=())
-    if job.form:
+    if mixed:
+        from strategy_adjustment import classify as classify_adjustments
+        classify_adjustments(result)
+    elif job.form:
         bind(job,result,detail)
+    else:
+        from strategy_job import ADD
+        if job.kind==ADD and not job.source:
+            ops=dict.fromkeys(keys,'跳过')
+            ops.update((r['line'],'无变化') for r in proposal['requests'])
+            ops.update((r['line'],job.target(r['line'])[1]) for r in proposal['changes'])
+            ops.update(dict.fromkeys(issues,'待核'))
+            from collections import Counter
+            result['operations']=ops
+            result['operation_counts']=dict(Counter(ops.values()))
     return result
 
 

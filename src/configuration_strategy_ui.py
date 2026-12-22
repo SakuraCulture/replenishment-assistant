@@ -46,7 +46,10 @@ class StrategyPage(QWidget):
     def refresh(self):
         view = self.tabs.views.get(self.tabs.key)
         if view:
-            view.entered()
+            if self.tabs.key==PRODUCT_STRATEGIES:
+                view.reload()
+                view.manager.schedule()
+            else:view.entered()
 
 
 class StoreStrategies(QWidget):

@@ -18,6 +18,7 @@ from product_strategies import active_range,range_text,pair_version,grouped
 from product_strategies_io import COLUMNS
 from replenishment_plans import Repository
 from strategy_job import (ADD,ADJUST,TEMP,STOP,RESUME,CLEAR,MODES,SIDES,Job,abandon,
+                          ADD_MODES,UPSERT,CREATE_ONLY,EDIT_ONLY,LAYER,RESELECT,
                           pair_of,describe,commit)
 from strategy_analysis import run_review,stamp,verify_stock,check_scope
 from strategy_sources import capture_editor
@@ -96,7 +97,8 @@ class Editor(TrialView,Projection,QDialog):
         self.j.operator=self.who.text().strip()
         self.who.setMaxLength(60)
         self.who.setMaximumWidth(185)
-        self.body.addLayout(row(self.head,label('作业 '+job.uid[:8]),None,label('核对日 '+job.day),
+        self.day_notice=label('核对日 '+job.day)
+        self.body.addLayout(row(self.head,label('作业 '+job.uid[:8]),None,self.day_notice,
                                 label('经办人'),self.who))
         self.reason=edit('新建必填经营原因，调整留空沿用')
         self.reason.setMaxLength(200)
@@ -130,6 +132,21 @@ class Editor(TrialView,Projection,QDialog):
         for btn in (self.store_btn,self.product_btn):
             btn.setVisible(not job.source)
         self.scope_bar=row(self.store_btn,self.product_btn)
+        if job.kind==ADD:
+            self.intent=choice(ADD_MODES if job.intent in ADD_MODES else (RESELECT,*ADD_MODES))
+            self.intent.setObjectName('strategyIntent')
+            self.intent.setCurrentText(job.intent)
+            self.intent.currentTextChanged.connect(self.change_intent)
+            self.scope_bar.addWidget(self.intent)
+            self.intent_note=Brief()
+            self.intent_note.setWordWrap(True)
+            self.body.addWidget(self.intent_note)
+            self.show_intent()
+        self.mixed=job.kind==ADJUST and not job.source
+        if self.mixed:
+            from strategy_adjustment import GROUPS
+            self.class_buttons={k:button(k,partial(self.show_group,k)) for k in GROUPS}
+            self.body.addLayout(row(*self.class_buttons.values(),button('全部分类',partial(self.show_group,None))))
         self.scope_bar.addWidget(self.scope_note,1)
         self.init_trial()
         self.body.addLayout(self.scope_bar)
@@ -251,6 +268,32 @@ class Editor(TrialView,Projection,QDialog):
         QApplication.instance().aboutToQuit.connect(self.quitting)
         fit_dialog(self,1470,863)
 
+
+    def show_group(self,kind):
+        if self._view:self.view.setCurrentIndex(0)
+        self.issue.setCurrentIndex(max(0,self.issue.findData(kind)) if kind else 0)
+
+    def change_intent(self,intent):
+        if intent not in ADD_MODES:return
+        self.j.set_intent(intent)
+        if self.intent.itemText(0)==RESELECT:
+            with QSignalBlocker(self.intent):self.intent.removeItem(0)
+        self.last=self.reference=None
+        self.invalidate()
+        self.render(restore=True)
+
+    def show_intent(self,report=None):
+        if self.j.kind!=ADD:return
+        hint={UPSERT:'无记录则新增。有一条长期策略时更新原记录，留空的数量沿用原值。多条须核对。',
+              CREATE_ONLY:'已有记录的店品全部跳过，包括停用及到期记录。',
+              EDIT_ONLY:'只更新匹配到的原策略，没有记录的店品跳过。多条须核对。',
+              LAYER:'另存独立规则，原记录保留。重叠期间下限取大、上限取小，不能放宽原限制。'
+              }.get(self.j.intent,'请明确选择办理方式，原草稿尚未生效。')
+        self.dates.setItemText(0,'立即长期' if self.j.intent in (CREATE_ONLY,LAYER) else '新增长期，更新沿用')
+        counts=(report or {}).get('operation_counts')
+        if counts:
+            hint='  ·  '.join(f'{k} {counts[k]:,}' for k in ('新增','更新','叠加','无变化','跳过','待核') if counts.get(k))+'    '+hint
+        self.intent_note.update_text(hint)
 
     def date_visibility(self):
         v=self.dates.currentIndex()
@@ -394,14 +437,21 @@ class Editor(TrialView,Projection,QDialog):
         names=title(self.owner.stores,s),product(self.catalog,k)
         name=('全部统一',names[1],names[0],names[0]+' / '+names[1])[mode]
         fields=[set() for _ in range(6)]
-        quick=j.kind in (ADD,TEMP) and not j.source
+        quick=j.kind==TEMP and not j.source
+        ops=(self.review or self.validated or {}).get('operations',{})
         for n in ids:
             r=j.edits.get(n,{}) if quick else j.row(n)
             base=j.basis.get(self.index[n][:2],())
             b=j.original(n) if base and not quick else None
             old=(b.get('minimum'),b.get('maximum')) if b else active_range(base,j.day) if base else (None,None)
+            action=ops.get(n)
+            if self.mixed and action=='已跳过':
+                action=(self.review or self.validated).get('explanations',{}).get(n,action)
+            if j.kind==ADD and action is None:
+                try:action=j.target(n)[1]
+                except ValueError:action='待核'
             for f,v in zip(fields,(*old,r.get('minimum','未改'),r.get('maximum','未改'),
-                                   self.issues.get(n,'待改' if j.dirty(n) else '—'),r.get('operation',j.kind))):
+                                   self.issues.get(n,action or ('待改' if j.dirty(n) else '—')),action or r.get('operation',j.kind))):
                 if len(f)<2:
                     f.add(v)
             if all(len(f)==2 for f in fields):
@@ -770,7 +820,12 @@ class Editor(TrialView,Projection,QDialog):
             return self.problem('该店品没有匹配的原记录。请核对门店和商品编码。')
         old=self.j.original(n)
         tip='草稿依据  '+describe(old)+'\n拟修改  '+str({k:v for k,v in self.j.edits.get(n,{}).items() if k in SIDES})
-        if self.j.kind in (ADD,TEMP):
+        if self.j.kind==ADD and self.j.intent in (UPSERT,EDIT_ONLY) and raw.get('id') and not entries:
+            return self.problem('原记录已失效，请核对后重新选择。')
+        if self.j.kind==ADD and self.j.intent in (UPSERT,EDIT_ONLY) and entries:
+            choices=[p for p in entries if p['enabled'] and (not p['end'] or p['end']>=self.j.day)]
+            if not choices:return self.problem('原策略已停用或到期。请先在全部策略记录中明确处理。')
+        elif self.j.kind in (ADD,TEMP):
             if QMessageBox.question(self,'重新核对重叠范围',tip+'\n当前正式规则\n'+
                     '\n'.join(map(describe,entries))+'\n按当前规则重新核对新增？')==QMessageBox.StandardButton.Yes:
                 self.j.basis[s,k]=entries
@@ -820,6 +875,7 @@ class Editor(TrialView,Projection,QDialog):
         if self.busy or self.resolving:
             return
         self.j.day=today()
+        self.day_notice.setText('核对日 '+self.j.day)
         self.previous={}
         self.invalidate()
         self.delay.stop()
@@ -829,6 +885,7 @@ class Editor(TrialView,Projection,QDialog):
         j=self.j
         keys=self.changes()
         report=self.review or self.validated
+        self.show_intent(report)
         eligible=keys & self.marked
         outside=len(j.pending(outside=True)) if len(j.rows)!=len(j.active) else 0
         hidden=len(keys-set(self.filtered)) if not self._view and len(self.filtered)<len(j.active) else 0
@@ -852,7 +909,9 @@ class Editor(TrialView,Projection,QDialog):
             reason='选择门店和商品，或从「更多操作」重新纳入范围外草稿'
         elif not keys:
             reason='请编辑数量或要调整的字段'
-        elif j.kind in (ADD,TEMP) and not j.reason:
+        elif j.kind==ADD and j.intent not in ADD_MODES:
+            reason='请选择办理方式'
+        elif (j.kind==TEMP or j.kind==ADD and j.intent in (LAYER,CREATE_ONLY)) and not j.reason:
             reason='请填写经营原因'
         elif self.dates.currentIndex()==1 and (not j.start or not j.end):
             reason='请明确填写起止日期'
@@ -862,10 +921,14 @@ class Editor(TrialView,Projection,QDialog):
             reason='正在核对待改内容'
         elif not j.operator:
             reason='请在右上填写本次经办人'
+        if self.mixed:
+            from strategy_adjustment_ui import buttons
+            self.measure.setEnabled(bool(report and keys) and not (self.busy or self.trial_active or self.resolving))
+            return buttons(self,report,keys,eligible,reason,hidden,outside)
         if report and report['issues']:
             blocked=f"待修正 {len(report['issues']):,} 行 · "+next(iter(report['issues'].values()))
         elif not count:
-            blocked='与已有策略一致，无需生成版本'
+            blocked='当前范围全部跳过或无变化，无需保存' if j.kind==ADD else '与已有策略一致，无需生成版本'
         else:
             blocked=''
         self.measure.setEnabled(bool(report and keys) and not (self.busy or self.trial_active or self.resolving))
@@ -884,6 +947,8 @@ class Editor(TrialView,Projection,QDialog):
             status+=f' · 勾选待改 {len(eligible):,} 行'
         if outside:
             status+=f' · 范围外保留 {outside:,} 行'
+        if j.kind==ADD:
+            self.bind_btn.setVisible(self._view==0 and bool(self.issue_sets) and not self.drill)
         self.problem(status+'    |    '+(reason or blocked or '未确认前不影响正式策略'))
 
     def build_args(self,j,keys):
@@ -954,7 +1019,8 @@ class Editor(TrialView,Projection,QDialog):
             self.issue.setCurrentIndex(max(0,self.issue.findData(key)))
             self.issue_key=self.issue.currentData()
         a=r['summary']
-        state=('配置待修正' if self.issues else '精算部分待核' if r['model_errors'] else
+        state=('部分待核，可先办其他项' if self.mixed and self.issues and len(self.issues)<len(r['keys']) else
+               '配置待修正' if self.issues else '精算部分待核' if r['model_errors'] else
                '仅理论测算' if not a['increase_known'] else '部分待核' if a['waiting'] else '精算完成')
         self.impact_state('failed' if self.issues else 'ready' if state=='精算完成' else 'partial')
         if not self.trial_active:
@@ -990,7 +1056,8 @@ class Editor(TrialView,Projection,QDialog):
             self.change_filter()
         full=self.review or self.validated
         pending=self.changes()
-        keys=tuple(sorted(pending & self.marked if marked else pending))
+        scope=self.visible_marks() if self.mixed and not self._view else self.marked
+        keys=tuple(sorted(pending & scope if marked else pending))
         if not keys or tuple(sorted(pending))!=full['keys'] or stamp(self.owner.host,self.catalog,self.j.day)!=full['stamp']:
             return self.invalidate()
         if not self.autosave.drain():
@@ -1003,7 +1070,13 @@ class Editor(TrialView,Projection,QDialog):
         message=''
         try:
             snapshot=self.capture()
-            frozen=self.freeze_marked(snapshot,keys) if keys!=full['keys'] or full.get('view_only') else dict(full)
+            if self.mixed:
+                from strategy_adjustment_ui import choose
+                choice=choose(self,snapshot,full,keys)
+                if not choice:return
+                keys,frozen=choice
+            else:
+                frozen=self.freeze_marked(snapshot,keys) if keys!=full['keys'] or full.get('view_only') else dict(full)
             if full.get('view_only') and keys==full['keys'] and (full['roster']!=frozen['roster'] or
                     full['store_versions']!=frozen['store_versions'] or full['summary']!=frozen['summary'] or
                     full['inputs']!=frozen['inputs'] or full['complete']!=frozen['complete']):
@@ -1011,12 +1084,17 @@ class Editor(TrialView,Projection,QDialog):
             if ((self.review or self.validated) is not full or snapshot.rev!=self.j.rev or frozen['keys']!=keys or
                     frozen['stamp']!=stamp(self.owner.host,self.catalog,self.j.day)):
                 raise ValueError('作业或输入依据已变化，请重新核对。')
-            if frozen['issues'] or not frozen['proposal']['changes']:
+            if frozen['issues'] or not frozen['proposal']['changes'] and not self.mixed:
                 raise ValueError(next(iter(frozen['issues'].values()),'所选范围未发生实际变化。'))
             remain=len(pending)-len(keys)+len(snapshot.pending(outside=True))
             frozen['scope_note']=('仅保存勾选' if marked else '全部配置范围')+f' · 核对 {len(keys):,} 行 · 另保留 {remain:,} 行草稿'
             hidden=len(set(keys)-set(self.filtered)) if not self._view else None
             frozen['scope_note']+=f' · 含隐藏 {hidden:,} 行' if hidden is not None else ' · 汇总筛选不改变提交范围'
+            if self.mixed:
+                a=frozen['adjustment']
+                a['withheld']=full['operation_counts'].get('待确认新增',0)-len(a['authorized'])
+                a['issues']=len(full['issues'])
+                frozen['scope_note']+=f" · 跳过 {len(a['skipped']):,} · 暂缓新增 {a['withheld']:,} · 待核 {a['issues']:,}"
             d=Confirmation(self,snapshot,frozen)
             try:
                 if not d.exec():
@@ -1033,6 +1111,8 @@ class Editor(TrialView,Projection,QDialog):
             counts=Counter(p['action'] for p in saved)
             self.owner.operator=snapshot.operator
             self.owner.receipt='已保存 '+str(len(saved))+' 条 · '+'  '.join(f'{k} {v}' for k,v in counts.items())
+            if self.mixed:
+                self.owner.receipt+=f" · 跳过 {len(a['skipped']):,} · 暂缓新增 {a['withheld']:,} · 待核 {a['issues']:,}"
             if kept:
                 self.owner.receipt+=f' · 另保留 {remain:,} 行，点「未完成作业」继续'
             self.owner.receipt+=' · 回执 '+frozen['token'][:10]+' · 已冻结作业保持原样，新作业按生效日期采用'

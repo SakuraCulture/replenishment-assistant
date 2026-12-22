@@ -456,6 +456,9 @@ class Confirmation(QDialog):
         changes=review['proposal']['changes']
         pairs={(c['values']['store'],c['values']['sku']) for c in changes}
         def op(c):
+            if 'adjustment' in review:return '修改' if c['before'] else '确认新增'
+            if c['line'] in review.get('operations',{}):
+                return review['operations'][c['line']]
             p=c['before']
             if not p:
                 return '临时新增' if job.kind==TEMP else '新增'
@@ -463,7 +466,14 @@ class Confirmation(QDialog):
                 return '恢复' if c['values']['enabled'] else '停用'
             return '清除限制' if job.kind=='清除限制' else '调整'
         from collections import Counter
-        counts=Counter(map(op,changes))
+        counts=review.get('operation_counts') or Counter(map(op,changes))
+        if 'adjustment' in review:
+            counts=Counter('修改' if c['before'] else '新增' for c in changes)
+            counts['跳过']=len(review['adjustment']['skipped'])
+            if not changes:v.addWidget(Brief('只结束跳过项并保留原因，无正式策略写入。'))
+            if any(c['before'] and c['values']['minimum'] is None and c['values']['maximum'] is None for c in changes):
+                v.addWidget(Brief('本次含清除两侧限制，确认后对应原规则不再提供库存限制。请核对差异。'))
+        elif review.get('operations'):v.addWidget(Brief('办理方式  '+job.intent+'    仅下方变更记录写入，跳过和无变化不增版。'))
         v.addWidget(label(f"确认变更   {len(set(s for s,k in pairs))} 家门店 · {len(set(k for s,k in pairs))} 款商品 · {len(pairs):,} 组",
                           'consoleHeading'))
         v.addWidget(Brief('    '.join(f'{k} {a:,}' for k,a in counts.items())+'     经办人 '+job.operator+'     核对日 '+job.day))
@@ -504,7 +514,7 @@ class Confirmation(QDialog):
             b=c['before'] or {}
             x=c['values']
             p=original[pair_of(x)]
-            return (title(parent.owner.stores,x['store']),x['product'],x['sku'],op(c),
+            return (title(parent.owner.stores,x['store'])+' · '+x['store'],x['product'],x['sku'],op(c),
                     range_text(b.get('minimum'),b.get('maximum')),range_text(x['minimum'],x['maximum']),
                     range_text(p['before'],p['upper_before']),range_text(p['after'],p['upper_after']),
                     x['start'],x['end'] or '长期',x['reason'],len(p['overlap']),describe(c['before']),
@@ -567,7 +577,7 @@ class Confirmation(QDialog):
             locate(self.find.text())
         tabs.currentChanged.connect(tab)
         tab(0)
-        self.save=button('确认保存策略',self.accept,True)
+        self.save=button('确认保存策略' if changes else '确认结束跳过项',self.accept,True)
         v.addLayout(row(label('仅修改商品经营策略，已锁定的补货作业不变，不生成订单。'),None,
                         button('返回修改',self.reject),self.save))
         fit_dialog(self,1410,745)

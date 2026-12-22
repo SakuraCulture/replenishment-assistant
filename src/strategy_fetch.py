@@ -177,8 +177,8 @@ def collect(path,home,uid,day,confirmed,manager,progress,cancel,window,*,observe
                     continue
                 try:
                     digest=it['result']['sha256']
-                    raw=Advice(path,day,s,job['id'],digest).read()
-                    if observer:observer.capture(s,job,it,raw)
+                    if observer:observer.capture(s,job,it)
+                    else:Advice(path,day,s,job['id'],digest).read()
                     choice=dict(id='ax:'+job['id'],sha=digest)
                     result[s].update(state='已核实',message='原件通过核验，可用于本次库存测算',choice=choice)
                 except Cancelled:

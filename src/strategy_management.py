@@ -3,7 +3,8 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from functools import partial
 
-from PySide6.QtCore import Qt,QDate,QSignalBlocker
+from PySide6.QtCore import Qt,QDate,QSignalBlocker,Signal,QTimer
+from time import monotonic
 from PySide6.QtWidgets import (QVBoxLayout,QDialog,QDateEdit,QFileDialog,QWidget,QInputDialog,
                                 QSplitter,QTextBrowser,QButtonGroup,QHBoxLayout,QMessageBox)
 from business_ui import run
@@ -101,7 +102,43 @@ def audit_rows(path,ident,version,progress,cancel):
     return []
 
 
+def initial_view(repo,day,cancel):
+    """Publish a usable rule list before any store workbook is parsed."""
+    shops=roster(repo.path)
+    checkpoint(cancel)
+    records=repo.list()
+    by_pair=rules.grouped(records)
+    active={}
+    stats={}
+    pending={}
+    for i,(pair,entries) in enumerate(by_pair.items()):
+        if i%1024==0:checkpoint(cancel)
+        selected=[p for p in entries if rules.status(p,day)=='生效中' and rules.has_bounds(p)]
+        if not selected:continue
+        active[pair]=selected
+        first=selected[0]
+        limits=(first['minimum'],first.get('maximum')) if len(selected)==1 else rules.range_for(selected)
+        if limits not in pending:
+            pending[limits]=dict(new=limits,low=limits[0],high=limits[1],state='核对中',issue='正在核实本地库存依据',
+                                 flags='',source='',at='',task='',command='',prior=None)
+        stats[pair]=pending[limits]
+    return shops,records,by_pair,active,stats,day,False,None
+
+
+def stock_projection(repo,day,catalog,items,records,progress,cancel):
+    from strategy_attainment import load,bounds,row_key
+    targets=bounds(records,day)
+    checkpoint(cancel)
+    report=load(repo,day,catalog,items,progress,cancel,frozen_rules=targets)
+    checkpoint(cancel)
+    data={}
+    for v in report['rows']:
+        data[row_key(v)]=dict(v,new=(v['low'],v['high']))
+    return report,data
+
+
 class Management(StrategyServices):
+    reading=Signal(int,str)
     def __init__(self,host):
         super().__init__(host)
         self.host,self.manager=host,manager(host)
@@ -121,11 +158,21 @@ class Management(StrategyServices):
         self.operator=''
         self.ticked=set()
         self.lookup={}
+        self.stock=None
+        self.browsable=False
+        self.showing=None
+        self.stock_id=None
+        self.stock_loader=LatestRead(self)
+        self.stock_loader.ready.connect(self.adopt_stock)
+        self.reading.connect(self.advance)
+        self.stock_timer=QTimer(self)
+        self.stock_timer.setInterval(1000)
+        self.stock_timer.timeout.connect(self.show_progress)
         self.loader=LatestRead(self)
         self.loader.ready.connect(self.adopt)
         self.search_wait=when(self,160,self.render)
-        self.manager.loaded.connect(self.reload)
-        self.manager.load_error.connect(self.message)
+        self.manager.loaded.connect(self.catalog_ready)
+        self.manager.load_error.connect(self.catalog_error)
         self.mode=0
         layout=QVBoxLayout(self)
         layout.setContentsMargins(0,0,0,0)
@@ -151,7 +198,9 @@ class Management(StrategyServices):
             ('当前有效库存上下限',lambda:self.perform(lambda:self.export('effective',self.effective_export())))])
         self.reopen=button('未完成作业',lambda:self.perform(self.restore))
         self.last_import=button('导入回执',lambda:self.perform(lambda:guided.receipt(self)))
-        layout.addLayout(row(*tabs,None,label('业务日期'),self.date,self.last_import,self.reopen,self.export_btn))
+        from strategy_adjustment_ui import history as adjustments
+        self.last_adjustment=button('调整回执',lambda:self.perform(lambda:adjustments(self)))
+        layout.addLayout(row(*tabs,None,label('业务日期'),self.date,self.last_import,self.last_adjustment,self.reopen,self.export_btn))
         self.metrics=label('正在读取本地策略','consoleHeading')
         layout.addWidget(self.metrics)
         from strategy_attainment_ui import Bar
@@ -171,7 +220,7 @@ class Management(StrategyServices):
         self.toolbar=QWidget()
         self.action_btn={}
         for t in ACTIONS:
-            self.action_btn[t]=button(t,lambda _,a=t:self.perform(lambda:self.begin(a)),t==ADD)
+            self.action_btn[t]=button('新增或更新' if t==ADD else t,lambda _,a=t:self.perform(lambda:self.begin(a)),t==ADD)
         self.import_btn=button('导入 Excel',lambda:self.perform(self.import_xls))
         self.toolbar.setLayout(row(*self.action_btn.values(),self.import_btn,None,
                     button('勾选筛选结果',self.select_all),button('取消勾选',self.reset_checks)))
@@ -214,40 +263,118 @@ class Management(StrategyServices):
                              button('详情',lambda:self.side.setVisible(not self.side.isVisible()))))
         layout.addWidget(self.note)
 
+    def local_key(self):
+        path=self.repo.path
+        def key(p):
+            try:
+                st=p.stat()
+                return st.st_size,st.st_mtime_ns,st.st_ino
+            except OSError:return None
+        return (self.date.date().toString('yyyy-MM-dd'),key(path),key(path.with_name(path.name+'-wal')),
+                key(path.parent/'store_supply.json'))
+
     def entered(self):
         if not self.host.readonly:
             from strategy_trial_store import idle_maintenance
             idle_maintenance(self.repo)
-        self.reload()
-        self.manager.schedule()
+        if self.mode==0 and self.showing==0 and self.local_key()==self.rule_key:
+            # Re-entry only. Explicit Refresh and every post-save reload always reread the ledger.
+            if self.ready:
+                self.stock_id=None
+                self.start_stock()
+        else:self.reload()
+        if not self.manager.loading and not self.manager.schedule_timer.isActive():
+            self.manager.schedule()
+
+    def capture_items(self):
+        h=self.host
+        from final_list_preparation import captured_results
+        return captured_results(h.results,tuple(h.results)) if self.day==h.job_day and not h.input_dirty else {}
 
     def reload(self,*_):
-        self.ready=False
-        self.day=self.date.date().toString('yyyy-MM-dd')
+        self.stock_loader.stop()
+        self.stock_timer.stop()
+        self.ready=self.browsable=False
+        self.showing=self.stock_id=None
+        self.rule_key=self.local_key()
+        self.day=self.rule_key[0]
         self.toolbar.setEnabled(False)
         self.history_bar.setEnabled(False)
-        self.note.update_text((self.receipt+'  ·  ' if self.receipt else '')+'读取本地策略与库存依据…')
-        h=self.host
-        # Scheduled handoffs and partially reviewed drafts may both be lazy.
-        # Capture their references here, leave loading the required stores to read_view.
-        from final_list_preparation import captured_results
-        items=captured_results(h.results, tuple(h.results)) if self.day==h.job_day and not h.input_dirty else {}
-        args=self.repo,self.day,self.mode==2,self.manager.data,items
         self.stock_bar.setEnabled(False)
-        review=self.mode==0
-        self.loader.submit(lambda cancel:read_view(*args,cancel,review=review))
+        self.note.update_text((self.receipt+'  ·  ' if self.receipt else '')+'正在读取本地策略…')
+        if self.mode==0:
+            day=self.day
+            self.stock_bar.title.setText('先读取策略，再核对本地库存。不会向平台发起采集。')
+            self.loader.submit(lambda cancel:initial_view(self.repo,day,cancel))
+        else:
+            args=self.repo,self.day,self.mode==2,self.manager.data,self.capture_items()
+            self.loader.submit(lambda cancel:read_view(*args,cancel))
 
     def adopt(self,reply,error):
         if error:
+            self.metrics.setText('本地策略读取失败，请刷新重试')
             return self.message(error)
         self.stores,self.records,self.ledger,self.effective,self.data,self.day,self.history_view,self.stock=reply
-        self.stock_bar.setEnabled(self.mode==0)
         self.configured_stores={s for s,k in self.ledger}
-        self.ready=True
+        self.browsable=True
+        self.showing=self.mode
+        self.ready=self.mode!=0
         self.toolbar.setEnabled(True)
         self.history_bar.setEnabled(True)
         self.reopen.setText(f'未完成作业 ({len(drafts(self.repo))})')
         self.render()
+        if self.mode==0:self.start_stock()
+
+    def catalog_ready(self,data):
+        if self.showing==0:self.start_stock()
+        elif self.showing==1:self.reload()
+
+    def catalog_error(self,msg):
+        if self.showing==0 and self.manager.data is None:
+            self.stock_timer.stop()
+            self.stock_bar.title.setText('商品目录未就绪，请刷新重试 · '+str(msg))
+        self.message(msg)
+
+    def advance(self,serial,text):
+        if serial==self.stock_loader.serial and self.stock_timer.isActive():
+            self.stage=text
+            self.show_progress()
+
+    def show_progress(self):
+        self.stock_bar.title.setText(f'{self.stage}  ·  已用 {int(monotonic()-self.started)} 秒  ·  可查看、编辑策略或切换页面，无需反复刷新')
+
+    def start_stock(self):
+        catalog=self.manager.data
+        if self.stock_id is not None and self.stock_id is catalog:return
+        self.stock_loader.stop()
+        self.ready=False
+        self.stock_id=catalog
+        self.started=monotonic()
+        self.stage='正在核对本地库存' if catalog else '正在读取本地商品目录'
+        self.stock_bar.setEnabled(False)
+        for state,control in self.stock_bar.cards.items():control.setText(state)
+        self.stock_timer.start()
+        self.show_progress()
+        if catalog is None:
+            if self.manager.error:self.catalog_error(self.manager.error)
+            return
+        args=self.repo,self.day,catalog,self.capture_items(),self.records
+        serial=self.stock_loader.serial+1
+        self.stock_loader.submit(lambda cancel:stock_projection(*args,lambda text:self.reading.emit(serial,text),cancel))
+
+    def adopt_stock(self,result,error):
+        self.stock_timer.stop()
+        if error:
+            self.stock_id=None
+            self.stock_bar.title.setText('库存核查未完成，请点右上角刷新 · '+str(error))
+            return
+        if self.showing!=0 or self.mode!=0 or self.host.closing:return
+        pos=self.table.position()
+        self.stock,self.data=result
+        self.ready=True
+        self.stock_bar.setEnabled(True)
+        self.render()
+        self.table.restore(pos)
 
     def preselect(self,shops):
         self.store_set=shops
@@ -271,7 +398,7 @@ class Management(StrategyServices):
         self.group.setVisible(i!=2)
         self.export_btn.setVisible(i!=2)
         self.reopen.setVisible(i!=2)
-        if not self.ready or self.history_view!=(i==2) or (self.stock is not None)!=(i==0):
+        if self.showing!=i:
             self.reload()
         else:
             self.render()
@@ -355,7 +482,7 @@ class Management(StrategyServices):
         return [r for entries in self.lookup.values() for r in entries]
 
     def render(self,*_):
-        if not self.ready:
+        if not self.browsable:
             return
         self.search_wait.stop()
         self.store_btn.setText('门店范围'+(f' {len(self.store_set)}' if self.store_set else ''))
@@ -390,7 +517,8 @@ class Management(StrategyServices):
                 '未达下限':(d.get('gap') or 0)>0,'超出上限':(d.get('over') or 0)>0}.get(group,rules.status(p,self.day)==group)
 
         if self.mode==0:
-            lookup={k:r for k,r in self.effective.items() if any(matches(p) for p in r)}
+            lookup=(self.effective if not (terms or stores or skus) and group=='全部' else
+                    {k:r for k,r in self.effective.items() if any(matches(p) for p in r)})
         else:
             for p in self.records:
                 if matches(p):
@@ -426,7 +554,7 @@ class Management(StrategyServices):
                     p.get('source',{}).get('name','—'))
         from joined_strategy import management_filter
         keys=management_filter(self,heads,keys,vals,axis)
-        self.lookup={k:lookup[k] for k in keys}
+        self.lookup=lookup if not axis and len(keys)==len(lookup) else {k:lookup[k] for k in keys}
         lookup=self.lookup
         if axis:
             key=lambda ident:pair_of(lookup[ident][0])[axis-1]
@@ -447,14 +575,14 @@ class Management(StrategyServices):
             opt.setChecked(not self.table.isColumnHidden(i))
             opt.toggled.connect(lambda yes,c=i:self.table.setColumnHidden(c,not yes))
         if self.mode!=2:
-            pairs={pair_of(group[0]) for group in lookup.values()}
+            pairs=lookup.keys() if self.mode==0 else {pair_of(group[0]) for group in lookup.values()}
             self.metrics.setText(f'门店 {len({p[0] for p in pairs}):,}    商品 {len({p[1] for p in pairs}):,}    '
                 f'有效店品 {len(pairs & self.effective.keys()):,}    临时 {sum(bool(p["end"]) for a in lookup.values() for p in a):,}    '
                 f'即将到期 {sum(rules.expiring(p,self.day) for a in lookup.values() for p in a):,}    '
                 f'冲突 {sum(rules.conflicted(*self.data[p]["new"]) for p in pairs):,}')
         else:
             self.metrics.setText(f'历史变更  {len(lookup):,} 条 · 只读')
-        if self.mode==0:self.stock_bar.render()
+        if self.mode==0 and self.ready:self.stock_bar.render()
         self.counts()
         self.detail()
         empty='本范围尚无匹配策略，日常补货按其他有效规则执行。可点「新增策略」。'
@@ -462,7 +590,7 @@ class Management(StrategyServices):
             if self.mode!=2 and lookup else '历史仅供查阅，选择具体版本可导出原件。' if self.mode==2 else empty))
 
     def begin(self,kind):
-        if not self.ready or self.mode==2:
+        if not self.browsable or self.mode==2:
             return
         if self.search_wait.isActive():
             self.render()

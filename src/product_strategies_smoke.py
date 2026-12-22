@@ -134,6 +134,11 @@ def start_smoke(app, win, args):
         recorder = None
         try:
             app.setQuitOnLastWindowClosed(False)
+            if mode.startswith('scoped') and mode.isalnum():
+                from strategy_scoped_smoke import exercise as scoped_exercise
+                scoped_exercise(app,win,root,mode[6:],report,modal,check,wait,shot)
+                report['passed']=True
+                return
             if mode.startswith('import') and mode.isalnum():
                 from strategy_import_smoke import exercise_import
                 exercise_import(app,win,root,mode[6:],report,modal,wait,shot)
