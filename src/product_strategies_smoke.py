@@ -134,7 +134,7 @@ def start_smoke(app, win, args):
         recorder = None
         try:
             app.setQuitOnLastWindowClosed(False)
-            if mode in ('box','ownership','festival','routes','links','legacybox','triplet'):
+            if mode in ('box','ownership','festival','routes','links','legacybox','triplet','life','lifegroup','lifebatch','lifeexcel','lifescale','lifedraft','lifedate','liferestart'):
                 from strategy_box_smoke import start
                 start(win,repo,day,root,modal,check,wait,shot,report,mode)
                 report['passed']=True

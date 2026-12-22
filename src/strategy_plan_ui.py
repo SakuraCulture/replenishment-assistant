@@ -108,7 +108,10 @@ class Hub(QDialog):
         self.next=button('预览改为一箱上限' if one_box else '配置勾选范围',self.safe(self.configure),True)
         self.download=button('导出独立调整表',self.safe(self.export_table))
         self.read=button('回填调整表',self.safe(self.import_table))
-        body.addLayout(row(self.download,self.read,button('草稿与回执',self.safe(self.records)),None,
+        from strategy_lifecycle_ui import from_current
+        self.delete_btn=button('删除 / 转移',self.safe(lambda:from_current(m,self)))
+        self.delete_btn.setVisible(not one_box)
+        body.addLayout(row(self.download,self.read,self.delete_btn,button('草稿与回执',self.safe(self.records)),None,
                            button('返回',self.reject),self.next))
         for btn in (self.read,self.download):
             btn.setVisible(not one_box)
@@ -273,11 +276,23 @@ class History(QDialog):
         body=QVBoxLayout(self)
         self.table=Table(self)
         self.items={v[0]:v[1:] for v in p.history(hub.m.repo,hub.tenant)}
+        self.checked=set()
         self.table.show_rows(('时间','办理内容','状态','确认编号'),self.items,
-            lambda k:(*self.items[k][:2],'已保存' if self.items[k][2] else '预览留稿',k))
+            lambda k:(*self.items[k][:2],'已保存' if self.items[k][2] else '预览留稿',k),self.checked)
         body.addWidget(self.table)
         body.addWidget(PageBar(self.table))
-        body.addLayout(row(button('返回',self.reject),None,button('打开记录',hub.safe(self.read),True)))
+        def mark():
+            self.checked.update(k for k,v in self.items.items() if not v[2])
+            self.table.viewport().update()
+        def drop():
+            from strategy_lifecycle_ui import cleanup
+            result=cleanup(self,hub.m,'plan',{k:self.items[k][0] for k in self.checked})
+            if result:
+                done,held=result
+                hub.note.setText(f'已删除 {len(done)} 份预览草稿，保护 {len(held)} 份关联原件。')
+                self.reject()
+        self.drop=button('删除勾选草稿',hub.safe(drop))
+        body.addLayout(row(button('勾选全部未提交',mark),self.drop,None,button('返回',self.reject),button('打开记录',hub.safe(self.read),True)))
         fit_dialog(self,870,520)
 
     def read(self):
@@ -303,7 +318,7 @@ class History(QDialog):
         if args['day']!=self.hub.day:raise ValueError('此预览已跨业务日，请按当前有效成员重新选择')
         changes={(s,k):dict(local,old_proof=proof,scope=scope) for s,k,local,scope,proof in args['rows']}
         self.parameters=dict(keys=list(changes),changes=changes,source=args['args'].get('source'),raw=raw,
-                             draft=args['args'],actor=args['actor'])
+                             draft=dict(args['args'],resumed_from=key),actor=args['actor'])
         self.accept()
 
 

@@ -29,7 +29,7 @@ import product_strategies as rules
 
 def read_view(repo,day,history,catalog,results,cancel,*,review=False):
     shops=roster(repo.path)
-    records=repo.list()
+    records=repo.list(as_of=day)
     by_pair=rules.grouped(records)
     stats={}
     enabled={}
@@ -106,7 +106,7 @@ def initial_view(repo,day,cancel):
     """Publish a usable rule list before any store workbook is parsed."""
     shops=roster(repo.path)
     checkpoint(cancel)
-    records=repo.list()
+    records=repo.list(as_of=day)
     by_pair=rules.grouped(records)
     active={}
     stats={}
@@ -231,7 +231,7 @@ class Management(StrategyServices):
                     button('勾选筛选结果',self.select_all),button('取消勾选',self.reset_checks)))
         layout.addWidget(self.toolbar)
         self.history_bar=QWidget()
-        self.hist_action=choice(('全部操作','新建','编辑','停用','恢复'))
+        self.hist_action=choice(('全部操作','新建','编辑','停用','恢复','删除','预约退出','取消预约','恢复已删除','撤销 · 还原原值','删除并转移','仅清除一侧','删除独立调整','只结束临时'))
         self.hist_action.currentIndexChanged.connect(self.render)
         self.hist_begin=edit('起始日期')
         self.hist_end=edit('截止日期')
@@ -264,7 +264,12 @@ class Management(StrategyServices):
         self.note=Brief()
         self.transfer=button('导出可应用策略清单',lambda:self.perform(lambda:guided.transfer(self)))
         self.transfer.hide()
-        layout.addLayout(row(self.count,None,self.transfer,button('所选记录历史',lambda:self.perform(self.line_history)),
+        from strategy_lifecycle_ui import from_current,view_archive
+        self.remove_btn=button('删除策略',lambda:self.perform(lambda:from_current(self)))
+        self.recycle=button('回收站 / 撤销',lambda:self.perform(lambda:view_archive(self)))
+        self.remove_btn.setToolTip('勾选可见的原记录。可跨页或预约退出，影响预览不会写入。')
+        self.recycle.setToolTip('恢复已删除策略、取消预约、按原批次撤销、查看办理回执')
+        layout.addLayout(row(self.count,None,self.remove_btn,self.recycle,self.transfer,button('所选记录历史',lambda:self.perform(self.line_history)),
                              button('详情',lambda:self.side.setVisible(not self.side.isVisible()))))
         layout.addWidget(self.note)
 
@@ -301,9 +306,12 @@ class Management(StrategyServices):
         self.stock_timer.stop()
         self.ready=self.browsable=False
         self.showing=self.stock_id=None
+        from strategy_lifecycle import binding
+        self.life_tenant=binding(self.repo.path)
         self.rule_key=self.local_key()
         self.day=self.rule_key[0]
         self.toolbar.setEnabled(False)
+        self.remove_btn.setEnabled(False)
         self.history_bar.setEnabled(False)
         self.stock_bar.setEnabled(False)
         self.note.update_text((self.receipt+'  ·  ' if self.receipt else '')+'正在读取本地策略…')
@@ -325,6 +333,7 @@ class Management(StrategyServices):
         self.showing=self.mode
         self.ready=self.mode!=0
         self.toolbar.setEnabled(True)
+        self.remove_btn.setEnabled(not self.host.readonly)
         self.history_bar.setEnabled(True)
         self.reopen.setText(f'未完成作业 ({len(drafts(self.repo))})')
         self.render()
@@ -395,6 +404,7 @@ class Management(StrategyServices):
             x.setChecked(n==i)
         self.ticked.clear()
         self.toolbar.setVisible(i!=2)
+        self.remove_btn.setVisible(i!=2)
         self.box_review.setVisible(i==0)
         self.plans.setVisible(i==0)
         self.stock_bar.setVisible(i==0)
@@ -534,11 +544,15 @@ class Management(StrategyServices):
                 '资料待核':d.get('position') is None or d.get('price') is None,
                 '未达下限':(d.get('gap') or 0)>0,'超出上限':(d.get('over') or 0)>0}.get(group,rules.status(p,self.day)==group)
 
+        # The aggregated stock range still needs all its underlying terms.
+        # Mutations, unlike that display, are restricted to the matching IDs.
+        self.life_matches=matches
         if self.mode==0:
             lookup=(self.effective if not (terms or stores or skus) and group=='全部' else
                     {k:r for k,r in self.effective.items() if any(matches(p) for p in r)})
         else:
             for p in self.records:
+                if self.mode!=2 and p.get('closed_by'):continue
                 if matches(p):
                     lookup[p['id'],p['revision']]=[p]
         axis=self.dim.currentIndex()
@@ -566,7 +580,7 @@ class Management(StrategyServices):
                    '策略名称','创建时间','更新时间','门店编码','导入原件')
             def vals(k):
                 p=lookup[k][0]
-                return (title(self.stores,p['store']),p['product'],p['sku'],rules.status(p,self.day),
+                return (title(self.stores,p['store']),p['product'],p['sku'],(rules.status(p,self.day)+' · '+p['retirement']['on']+'退出' if p.get('retirement') else rules.status(p,self.day)),
                     rules.range_text(p['minimum'],p.get('maximum')),p['start'],p['end'] or '长期',p['reason'],
                     p['action'],p['operator'],p['revision'],p['id'],p['name'],p['created'],p['saved'],p['store'],
                     p.get('source',{}).get('name','—'))
@@ -678,8 +692,9 @@ class Management(StrategyServices):
         table.setObjectName('strategyResumeJobs')
         body.addWidget(table,1)
         body.addWidget(PageBar(table))
+        d.marked=set()
         table.show_rows(('作业及范围','最后保存','草稿版本'),range(len(jobs)),
-                        lambda i:jobs[i][1:],widths=(610,240,100))
+                        lambda i:jobs[i][1:],d.marked,widths=(54,540,230,100))
         d.scope=label('')
         d.scope.setTextFormat(Qt.TextFormat.PlainText)
         d.scope.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -703,7 +718,19 @@ class Management(StrategyServices):
         table.selectionModel().currentChanged.connect(selected)
         table.rows.modelReset.connect(selected)
         table.setCurrentIndex(table.rows.index(0,0))
-        body.addLayout(row(d.drop,None,button('返回',d.reject),d.resume))
+        from strategy_lifecycle_ui import cleanup
+        def discard_many():
+            result=cleanup(d,self,'job',{jobs[n][0]:jobs[n][3] for n in d.marked})
+            if result:
+                done,held=result
+                self.reopen.setText(f'未完成作业 ({len(drafts(self.repo))})')
+                self.message(f'已清理 {len(done)} 份草稿，保留 {len(held)} 份有关联回执的记录。')
+                d.reject()
+        d.clear_many=button('删除勾选草稿',lambda:self.perform(discard_many))
+        def mark_all():
+            d.marked.update(range(len(jobs)))
+            table.viewport().update()
+        body.addLayout(row(d.drop,button('勾选全部页',mark_all),d.clear_many,None,button('返回',d.reject),d.resume))
         fit_dialog(d,1070,430)
         table.horizontalHeader().setStretchLastSection(False)
         result=d.exec()
@@ -715,7 +742,9 @@ class Management(StrategyServices):
         if result==2:
             if QMessageBox.question(self,'放弃配置作业',description+'\n仅移除此作业的未提交内容，正式策略不变。确认放弃？',
                     QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)==QMessageBox.StandardButton.Yes:
-                abandon(self.repo,Job('',uid=uid,disk=version))
+                from strategy_lifecycle import binding,clean_drafts
+                done,held=clean_drafts(self.repo,'job',{uid:version},binding(self.repo.path),self.operator or '本机放弃草稿')
+                if held:return self.message('本作业已有关联回执，请保留原稿和已确认依据。')
                 self.reopen.setText(f'未完成作业 ({len(drafts(self.repo))})')
                 self.message('已放弃选中的草稿，其他作业与正式策略不变。')
             return

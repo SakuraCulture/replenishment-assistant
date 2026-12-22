@@ -340,6 +340,8 @@ def preview(ledger,pairs,opts,facts,day,products,*,changes=None,cancel=None):
             if local.get('skip'):
                 row.update(op='排除',problem='保留当前安排')
                 continue
+            if any(x.get('retirement') for x in records):
+                raise ValueError('已有预约退出，请核对并取消预约后再变更归属')
             if any(x['enabled'] and x['start']>day and rules.has_bounds(x) for x in records):
                 raise ValueError('有未来生效安排，请先核对日期交接')
             if f.get('issue') or not f.get('wh') or not step or not f.get('version'):
@@ -442,6 +444,10 @@ def save(repo,review,facts,operator,progress=lambda _:None,cancel=None):
         if existing:
             if existing[0]!=token:raise Conflict('同一操作编号的确认范围已变化')
             return rules.loads(existing[1])
+        from strategy_lifecycle import check_draft
+        check_draft(db,'plan',uid)
+        if opts.get('resumed_from'):
+            check_draft(db,'plan',opts['resumed_from'])
         for statement in rules.SCHEMA:db.execute(statement)
         ledger=rules.grouped(rules.read(db,requests=[dict(store=s,sku=k) for s,k in take]))
         if opts['op'] in (JOIN,REVISE,NEW):
@@ -507,6 +513,9 @@ def retain(repo,review,tenant,changes,actor,scope,progress,cancel):
     with transaction(repo.path,cancel,operation='product_holding.save',progress=progress) as db:
         db.execute(DRAFT)
         args=review['args']
+        from strategy_lifecycle import check_draft
+        check_draft(db,'plan',review['uid'])
+        if args.get('resumed_from'):check_draft(db,'plan',args['resumed_from'])
         db.execute('INSERT INTO holding_plan_review VALUES(?,?,?,?,?,?)',(review['uid'],now(),tenant,
                    f"{args['op']} {args.get('label','')} · {len(entries)} 组",data,review.get('original')))
 

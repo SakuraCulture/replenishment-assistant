@@ -42,6 +42,11 @@ def start(win,repo,day,root,modal,check,wait,shot,report,mode):
     QTest.qWait(120)
     ui=Driver(root,report,modal,check,wait,shot)
     m,settings=seed(win,day,ui)
+    if mode.startswith('life'):
+        from strategy_lifecycle_smoke import verify
+        verify(ui,win,m,settings,repo,day,mode,root)
+        ui.finish()
+        return
     if mode in ('routes','triplet'):
         if mode=='routes':routes(ui,win,m,day)
         else:triplet(ui,m,day)

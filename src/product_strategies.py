@@ -37,7 +37,13 @@ def end_date(value):
     return date.fromisoformat(raw).isoformat() if raw else None
 
 
+def retired(policy, day):
+    return bool(policy.get('retirement') and policy['retirement']['on'] <= day)
+
+
 def status(policy, day):
+    if retired(policy, day):
+        return '已删除'
     if not policy['enabled']:
         return '已停用'
     if policy['start'] > day:
@@ -61,7 +67,15 @@ def exists(db):
     return bool(db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (TABLE,)).fetchone())
 
 
-def read(db, stores=None, day=None, *, sku=None, requests=None):
+def read(db, stores=None, day=None, *, sku=None, requests=None, as_of=None):
+    # read(day=...) freezes that business day. Maintenance sees even disabled
+    # and expired rows, but a retired identity is only in history / recycle.
+    moment = day or as_of or today()
+    def visible(rows):
+        for payload, in rows:
+            policy = loads(payload)
+            if not retired(policy, moment):
+                yield policy
     if (stores is not None and not stores) or not exists(db):
         return []
     predicates, args = [], []
@@ -90,11 +104,11 @@ def read(db, stores=None, day=None, *, sku=None, requests=None):
             JOIN {TABLE} AS p ON p.store=original.store AND p.sku=original.sku
             WHERE original.id=wanted.value
         ''', (dumps(sorted(pairs)), dumps(sorted(ids))))
-        return sorted((loads(payload) for payload, in rows),
+        return sorted(visible(rows),
                       key=lambda p: (p['store'], p['sku'], p['start'], p['id']))
     where = ' WHERE ' + ' AND '.join(predicates) if predicates else ''
-    return [loads(payload) for payload, in db.execute(
-        f'SELECT payload FROM {TABLE}{where} ORDER BY store, sku, starts, id', args)]
+    return list(visible(db.execute(
+        f'SELECT payload FROM {TABLE}{where} ORDER BY store, sku, starts, id', args)))
 
 
 def grouped(policies):
@@ -197,6 +211,8 @@ def prepare_one(request, current, stores, products, day):
         before = current.get(ident)
         if before is None or before['revision'] != request.get('expected'):
             raise ValueError('策略版本已变化，请刷新后重新预览')
+        if before.get('retirement'):
+            raise ValueError('此策略已预约退出，请先到删除与撤销中核对预约')
     values = {**(before or {}), **{field: request[field] for field in FIELDS if field in request}}
     normalized = {key: text(values.get(key)) for key in ('name', 'reason')}
     normalized.update(store=code(values.get('store')), sku=code(values.get('sku')))
@@ -295,8 +311,8 @@ def maintenance_request(request, by_pair, day):
     if not request.get('import_match') and 'pair_version' not in request:
         return request
     pair = code(request.get('store')), code(request.get('sku'))
-    previous = by_pair.get(pair, ())
-    if 'pair_version' in request and request['pair_version'] != pair_version(previous):
+    previous = [p for p in by_pair.get(pair, ()) if not p.get('closed_by')]
+    if 'pair_version' in request and request['pair_version'] != pair_version(by_pair.get(pair, ())):
         raise ValueError('本组合已有变更，请刷新后重新核对')
     if request.get('import_match') == '批量停用':
         raise ValueError('批量停用需匹配一条当前有效策略；请到单店或单商品视图核对具体策略版本')
@@ -415,9 +431,9 @@ class Repository:
     def __init__(self, path):
         self.path = Path(path)
 
-    def list(self, stores=None, day=None, *, sku=None, requests=None):
+    def list(self, stores=None, day=None, *, sku=None, requests=None, as_of=None):
         with closing(read_connection(self.path)) as db:
-            return read(db, stores, day, sku=sku, requests=requests)
+            return read(db, stores, day, sku=sku, requests=requests, as_of=as_of)
 
     def configured(self, day, store=None, field=None):
         if field not in (None,'minimum','maximum'):
@@ -452,7 +468,7 @@ class Repository:
         with closing(read_connection(self.path)) as db:
             if not exists(db):
                 return set()
-            return {key for key, in db.execute(f'SELECT DISTINCT {axis} FROM {TABLE}')}
+            return {key for key, in db.execute(f"SELECT DISTINCT {axis} FROM {TABLE} WHERE COALESCE(json_extract(payload,'$.retirement.on'),'9999-12-31')>?",(today(),))}
 
     def active_stores(self, day):
         with closing(read_connection(self.path)) as db:
@@ -499,6 +515,8 @@ class Repository:
                     sha TEXT PRIMARY KEY,name TEXT NOT NULL,saved TEXT NOT NULL,content BLOB NOT NULL)''')
                 db.execute('INSERT OR IGNORE INTO source_files VALUES(?,?,?,?)',
                            (source_info['sha'], source_info['name'], stamp, raw))
+            from strategy_lifecycle import binding, record_batch
+            tenant = binding(self.path)
             saved = []
             for change in latest['changes']:
                 checkpoint(cancel)
@@ -509,6 +527,10 @@ class Repository:
                           if not before['enabled'] and values['enabled'] else '编辑') if before else '新建'
                 entry = {**values, 'id': ident, 'revision': revision, 'created': before['created'] if before else stamp,
                          'saved': stamp, 'operator': operator, 'action': action}
+                if before and before.get('merchant') and before['merchant'] != tenant:
+                    raise Conflict('策略企业不符，请恢复正确的本地资料')
+                if tenant:
+                    entry['merchant'] = tenant
                 proof = (products.get(entry['sku'], {}).get('unit_evidence') if entry['enabled'] else None)
                 proof = proof or (before or {}).get('unit_evidence')
                 if proof:
@@ -519,15 +541,23 @@ class Repository:
                 saved.append(entry)
             if finalize is not None:
                 finalize(db, saved, stamp)
+            elif saved:
+                record_batch(db, saved, stamp, operator, tenant)
             return saved
 
 
 def write_version(db,entry):
     ident,revision=entry["id"],entry["revision"]
     payload = dumps(entry)
+    # Keep the contractual dates in the evidence. Index only the remaining
+    # eligibility, including for the SQL-only configured / active store queries.
+    last = entry['end']
+    if entry.get('retirement'):
+        prior = (date.fromisoformat(entry['retirement']['on']) - timedelta(days=1)).isoformat()
+        last = min(last or prior, prior)
     db.execute('INSERT INTO product_holding_versions VALUES(?,?,?)', (ident, revision, payload))
     db.execute(f'''INSERT INTO {TABLE} VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                 enabled=excluded.enabled, starts=excluded.starts, ends=excluded.ends,
                 revision=excluded.revision, payload=excluded.payload''',
                (ident, entry['store'], entry['sku'], entry['enabled'], entry['start'],
-                entry['end'], revision, payload))
+                last, revision, payload))
