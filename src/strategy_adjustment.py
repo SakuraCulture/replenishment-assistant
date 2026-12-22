@@ -15,6 +15,7 @@ def match(job,raw,pair,current):
     before=job.basis[pair]
     if rules.pair_version(before)!=rules.pair_version(current.get(pair,())):
         raise ValueError('原版本已变化，请核对最新正式值')
+    before=[v for v in before if not v.get('closed_by')]
     if raw.get('id'):
         chosen=[p for p in before if p['id']==raw['id'] and p['revision']==raw.get('revision')]
         if not chosen:raise ValueError('原记录或版本已变化，不能转为新增')
@@ -108,8 +109,8 @@ def check_skips(db,job,report):
     from strategy_job import pair_of
     empty={pair_of(job.row(n)) for n in report['adjustment']['skipped'] if not job.basis.get(pair_of(job.row(n)))}
     if empty and rules.exists(db):
-        for pair in db.execute(f'SELECT store,sku FROM {rules.TABLE} WHERE store IN (SELECT value FROM json_each(?))',
-                                (json.dumps(sorted({s for s,k in empty})),)):
+        for pair in db.execute(f"SELECT store,sku FROM {rules.TABLE} WHERE store IN (SELECT value FROM json_each(?)) AND COALESCE(json_extract(payload,'$.retirement.on'),'9999-12-31')>?",
+                                (json.dumps(sorted({s for s,k in empty})),job.day)):
             if tuple(pair) in empty:raise Conflict('原空店品已有策略，请重新核对')
 
 def receipt(job,report,trail):

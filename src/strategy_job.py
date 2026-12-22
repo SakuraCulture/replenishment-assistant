@@ -96,6 +96,8 @@ class Job:
     routes: dict = field(default_factory=dict)
     unresolved: int = 0
     excluded: int = 0
+    scope_reasons: tuple = ()
+    scope_revisions: dict = field(default_factory=dict)
     scale: int = 3
     operator: str = ''
     withdrawn: set = field(default_factory=set)
@@ -112,7 +114,7 @@ class Job:
     def target(self,n):
         """Resolve a manual add against its captured ledger. Never match on display name."""
         raw=self.row(n)
-        base=self.basis.get(pair_of(raw),())
+        base=[v for v in self.basis.get(pair_of(raw),()) if not v.get('closed_by')]
         if self.intent not in ADD_MODES:
             raise ValueError('旧版草稿须重选办理方式，确认是否叠加')
         if self.intent==LAYER:
@@ -240,6 +242,8 @@ class Job:
         self.seed(items(),previous,records=bool(chosen))
         self.stores,self.skus=tuple(scope.stores),tuple(scope.products)
         self.routes=dict(scope.warehouses)
+        self.scope_reasons=tuple((s,k,r) for (s,k),r in scope.reasons.items())
+        self.scope_revisions=dict(scope.revisions)
         self.unresolved,self.excluded=scope.unresolved,scope.excluded
 
     def edit(self, updates, cause='表格编辑'):
@@ -411,7 +415,7 @@ class Job:
         common={k:getattr(self,k) for k in ('kind','day','uid','rev','reason','start','end','name','stores','skus',
                                            'scale','unresolved','excluded','operator','period','only_marked','query','drill')}
         if self.kind==ADD and not self.source:common['intent']=self.intent
-        common.update(context=self.context,marks=sorted(set(self.marks)&kept & self.active),withdrawn=sorted(self.withdrawn & kept),
+        common.update(scope_reasons=self.scope_reasons,scope_revisions=self.scope_revisions,context=self.context,marks=sorted(set(self.marks)&kept & self.active),withdrawn=sorted(self.withdrawn & kept),
                       specs={k:{f:(sorted(v) if isinstance(v,frozenset) else v)
                                 for f,v in asdict(q).items()} for k,q in self.specs.items()},
                       rows=[(i,d) for i,d in self.rows.items() if i in kept],
@@ -530,6 +534,8 @@ def draft_title(j,omit=()):
 
 
 def persist(db,j,payload,blocks=None,*,title=None):
+    from strategy_lifecycle import check_draft
+    check_draft(db,'job',j.uid)
     db.execute(f'''CREATE TABLE IF NOT EXISTS {TABLE}(
         id TEXT PRIMARY KEY,version INTEGER,title TEXT,stamp TEXT,payload BLOB,original BLOB)''')
     actual=db.execute(f'SELECT version FROM {TABLE} WHERE id=?',(j.uid,)).fetchone()
@@ -732,7 +738,8 @@ def commit(j,review,repo,cache,stores,actor,progress,cancel):
         persist(db,j,payload,title=title)
         db.execute(f'''CREATE TABLE IF NOT EXISTS {ARCHIVE}(
             token TEXT PRIMARY KEY,job TEXT,stamp TEXT,operator TEXT,details BLOB)''')
-        trail=dict(job=j.uid,revision=j.rev,operation=j.kind,corrections=j.trail,
+        from strategy_lifecycle import binding
+        trail=dict(job=j.uid,revision=j.rev,operation=j.kind,corrections=j.trail,tenant=binding(repo.path),
                    day=j.day,model=review['model'],catalog_sha256=sha256(pack(review['signatures'])).hexdigest(),
                    impact=review['summary'],retained=pending,stage=review.get('phase'),
                    scope_note=review.get('scope_note'),coverage=review.get('coverage',{}),

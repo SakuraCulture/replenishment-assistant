@@ -274,6 +274,11 @@ def restore(result):
 
 
 def explain(row):
+    origin=(row.get('_strategy_origin') or {}).get('text')
+    return ' · '.join(filter(None,(origin,explanation(row))))
+
+
+def explanation(row):
     info = row.get('_product_holding')
     if not info:
         return stock_limits.explain(row)

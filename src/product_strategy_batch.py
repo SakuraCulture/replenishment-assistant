@@ -4,7 +4,8 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 
 from app_defaults import WAREHOUSES
-from product_catalog import price_sites
+from product_catalog import has_price_filter, matches_warehouse, outbound_filter, outbound_kind, price_sites
+import product_catalog_price as pricing
 from product_strategy_identity import row_units, unit_names
 from product_strategies import active_range, grouped, has_bounds, pair_version, status
 from result_semantics import work_eligible
@@ -36,6 +37,8 @@ class Scope:
     warehouses: dict = field(default_factory=dict)
     unresolved: int = 0
     excluded: int = 0
+    reasons: dict = field(default_factory=dict)
+    revisions: dict = field(default_factory=dict)
 
     @property
     def theoretical(self):
@@ -65,7 +68,7 @@ class Scope:
         return self.rows
 
 
-def warehouse_evidence(store, result, wanted, catalog, cancel):
+def warehouse_evidence(store, result, wanted, catalog, cancel, reasons=None):
     """Use the retained ownership, catalog version, and exact SKU evidence."""
     confirmed = {}
     ambiguous = set()
@@ -85,12 +88,40 @@ def warehouse_evidence(store, result, wanted, catalog, cancel):
                 or len(row_units(row) | unit_names((site.unit, site.sites[warehouse].unit))) > 1
                 or not meta.get('product_revision')
                 or meta['product_revision'] != catalog.meta[warehouse].get('revision')):
+            if reasons is not None:
+                reasons[store,sku] = ('地采或未匹配' if row.get('_source')!='资料匹配' else
+                    '准入或执行受限' if not work_eligible(row) else
+                    '供货仓不明' if warehouse not in WAREHOUSES or route.get('assigned')!=warehouse else
+                    '缺档或身份待核' if not site or site.identity_issue or warehouse not in site.sites else
+                    '仓档版本不一致' if not meta.get('product_revision') or meta.get('product_revision')!=catalog.meta[warehouse].get('revision') else
+                    '单位或仓档待核')
             ambiguous.add(sku)
             continue
         if sku in confirmed and warehouse!=confirmed[sku]:
             ambiguous.add(sku)
+            if reasons is not None:
+                reasons[store,sku] = '供货仓不唯一'
         confirmed[sku] = warehouse
     return {sku:warehouse for sku,warehouse in confirmed.items() if sku not in ambiguous}
+
+
+def check_actual(item, spec, warehouse):
+    # Keep directory-level pricing scopes. When selecting by outbound size, all
+    # warehouse predicates must hold together on the assigned route.
+    site = item.sites[warehouse]
+    if outbound_filter(spec):
+        if site.raw.get('商品状态') == '禁用':
+            return None, '准入或执行受限'
+        if outbound_kind(site) == '非法出库量':
+            return None, '非法出库量'
+        if spec.warehouse in WAREHOUSES and spec.warehouse != warehouse or not matches_warehouse(site,spec):
+            return False, warehouse+' · '+outbound_kind(site)+' · 出库或标签条件不符'
+    if has_price_filter(spec):
+        if spec.price_scope == pricing.ACTUAL and site.sale_price.amount is None:
+            return None, '实际仓缺基本售价'
+        if not price_sites(item,spec,actual=warehouse):
+            return False, '售价或仓档条件不符'
+    return True, ''
 
 
 def read_scope(repo, stores, skus, specs, catalog, results, day, cancel):
@@ -98,29 +129,33 @@ def read_scope(repo, stores, skus, specs, catalog, results, day, cancel):
     wanted = frozenset(specs).intersection(skus)
     if wanted and stores:
         actual, accepted, unresolved, excluded = {},[],0,0
+        reasons, revisions = {},{}
         for store in stores:
             checkpoint(cancel)
             result = results.get(store)
-            evidence = warehouse_evidence(store,result,wanted,catalog,cancel) if result and catalog else {}
+            evidence = warehouse_evidence(store,result,wanted,catalog,cancel,reasons) if result and catalog else {}
             for sku in skus:
                 if sku not in wanted:
                     accepted.append((store,sku))
                     continue
                 warehouse = evidence.get(sku)
                 if not warehouse:
+                    reasons.setdefault((store,sku), '无该商品行' if catalog else '缺少仓档')
                     unresolved += 1
                     continue
                 item = catalog.products[sku]
-                site = item.sites[warehouse]
-                spec = specs[sku]
-                if site.sale_price.amount is None:
+                match, why = check_actual(item,specs[sku],warehouse)
+                if why:
+                    reasons[store,sku] = why
+                if match is None:
                     unresolved += 1
-                elif price_sites(item,spec,actual=warehouse):
+                elif match:
+                    revisions[warehouse] = catalog.meta[warehouse]['revision']
                     accepted.append((store,sku))
                     actual[store,sku] = warehouse
                 else:
                     excluded += 1
-        scope = Scope(stores,skus,tuple(accepted),actual,unresolved,excluded)
+        scope = Scope(stores,skus,tuple(accepted),actual,unresolved,excluded,reasons,revisions)
     selected = set(skus)
     previous = grouped(p for p in repo.list(stores) if p['sku'] in selected) if stores and selected else {}
     floors = {pair:active_range(rows,day) for pair,rows in previous.items()}

@@ -103,7 +103,11 @@ def recheck(job,repo,cancel):
     checkpoint(cancel)
     if set(job.rows)!=job.active or files.digest(list(job.rows.items()))!=job.form['raw']:
         raise Conflict('原表行或作业范围与原件不符，请重新选择原文件。')
-    job.basis=rules.grouped(repo.list(requests=[job.row(n) for n in job.rows]))
+    current=rules.grouped(repo.list(requests=[job.row(n) for n in job.rows]))
+    if job.basis and any({p['id'] for p in entries} - {p['id'] for p in current.get(pair,())}
+                         for pair,entries in job.basis.items()):
+        raise Conflict('原作业中的策略已退出，旧稿不可重新匹配。请用新模板另建作业。')
+    job.basis=current
     if not job.rev or job.day!=today():
         job.rev+=1
     job.day=today()
@@ -155,6 +159,8 @@ def prior(db,keys):
 
 def _locate(job,n,raw,existing,prev,stores,products,codes):
     """Resolve intent before any numerical comparison. Never use a foreign primary key."""
+    pair_guard=rules.pair_version(existing)
+    existing=[p for p in existing if not p.get('closed_by')]
     opts=job.form
     mode=opts['mode']
     cross=mode==APPLY
@@ -288,7 +294,7 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
             raise Problem('两侧均清除','清除后将不再有任何限制','请改用批量停用，或至少保留一侧限制','最低持有量、最高持有量')
     if fixed:
         req.update(id=fixed['id'],expected=fixed['revision'])
-    req['pair_version']=rules.pair_version(existing)
+    req['pair_version']=pair_guard
     return req,fixed,''
 
 
@@ -310,6 +316,42 @@ def _flag(rec,error):
     rec.update(state='待处理',group=err.group,field=err.field,why=str(err),advice=err.advice,locked=err.locked)
 
 
+def retired_origins(db,job):
+    """A repair may release a typo, never a historical deleted identity."""
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='holding_life_runs'").fetchone():
+        return set()
+    # Use original, immutable cells even if the user later edits a reference.
+    by_id=defaultdict(list)
+    for n,raw in job.rows.items():
+        ident=raw.get('id') or raw.get('origin')
+        if ident:by_id[str(ident).strip()].append(n)
+    rejected=set()
+    if by_id:
+        sql="""SELECT v.id,json_extract(v.payload,'$.store'),json_extract(v.payload,'$.sku'),max(v.revision)
+               FROM json_each(?) q CROSS JOIN product_holding_versions v
+               WHERE v.id=q.value AND json_type(v.payload,'$.retirement')='object' GROUP BY v.id"""
+        for ident,s,k,revision in db.execute(sql,(json.dumps(list(by_id)),)):
+            for n in by_id[ident]:
+                raw=job.rows[n]
+                if not raw.get('id') and pair_of(raw)!=(s,k):continue
+                ref=str(raw.get('revision') or raw.get('origin_revision') or '')
+                if not ref.isdecimal() or len(ref)>18 or int(ref)<=revision:
+                    rejected.add(n)
+    # Also guard an unversioned replay of the very same saved workbook.
+    # An explicitly new seven-column ADD is allowed to create a fresh identity.
+    digest=job.source['file']['sha']
+    if job.form['mode']!=ADD and db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name='source_files'").fetchone() and db.execute(
+            'SELECT 1 FROM source_files WHERE sha=?',(digest,)).fetchone():
+        sql="""SELECT json_extract(v.payload,'$.source.line')
+               FROM product_holding_versions v JOIN product_holding_versions later
+                 ON later.id=v.id AND later.revision>v.revision
+               WHERE json_extract(v.payload,'$.source.sha')=?
+                 AND json_type(later.payload,'$.retirement')='object'"""
+        rejected.update(n for n, in db.execute(sql,(digest,)) if n in job.rows)
+    return rejected
+
+
 def evaluate(job,keys,repo,catalog,stores,cancel,detail):
     if set(keys)!=job.active or set(keys)!=set(job.rows):
         raise Conflict('Excel 需要完整核对全部原表行。')
@@ -320,6 +362,7 @@ def evaluate(job,keys,repo,catalog,stores,cancel,detail):
     origins=prior_keys(job)
     with closing(read_connection(repo.path)) as db:
         previous=prior(db,origins)
+        retired=retired_origins(db,job)
     if any(rules.pair_version(job.basis.get(k,()))!=rules.pair_version(current.get(k,()))
            for k in current.keys()|job.basis.keys()):
         raise Conflict('核对过程中原策略变化，请重新核对。')
@@ -342,6 +385,9 @@ def evaluate(job,keys,repo,catalog,stores,cancel,detail):
         if len(existing)==1:
             rec['old']=existing[0]
         try:
+            if n in retired:
+                raise Problem('原策略已退出','原表对应策略已有退出记录，解除引用也不能覆盖现状',
+                              '请保留本机，或从回收站核对。确需新建请另用七列简表选择仅新增')
             req,before,why=_locate(job,n,raw,existing,previous.get(origins[n]),stores,products,codes)
             rec['old']=before
             if raw.get('_skip'):
@@ -432,7 +478,8 @@ def seal(job,review):
 
 def verify(db,job,review):
     if (review['token']!=job.form['token'] or review['seal']!=seal(job,review) or
-            prior(db,review['origins'])!=review['previous']):
+            prior(db,review['origins'])!=review['previous'] or
+            any(review['ledger'][n]['state']!='跳过' for n in retired_origins(db,job))):
         raise Conflict('导入内容或原采用依据已变化，请重新核对。')
 
 

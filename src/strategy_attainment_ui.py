@@ -141,6 +141,10 @@ class Bar(QWidget):
         if times and any(i['at']==core.NO_TIME for i in self.items):timed+=' · 部分未知'
         self.title.setText(f"更新范围 {c['shops']} 店 / {c['total']:,} 组合   已知达成率 {c['rate']}（{c['met']:,}/{c['known']:,}）"
                            f"   资料覆盖率 {c['coverage']}   待核 {count} 店 / {c['pending']:,} 组合   库存时点 {timed}")
+        if self.items:
+            only=sum(v['low'] is None and v['high'] is not None for v in self.items)
+            stops=sum(v['high']==0 for v in self.items)
+            self.title.setText(self.title.text()+f'   仅设上限 {only:,} · 停补 {stops:,}（可重叠）')
         for state,key in zip(core.STATES,('met','low','high','pending')):
             self.cards[state].setText(f'{state} {c[key]:,}')
         for action in ('一键更新达成情况','更新勾选门店','仅补取缺失资料'):

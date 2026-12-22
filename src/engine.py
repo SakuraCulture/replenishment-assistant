@@ -292,6 +292,8 @@ def apply_budget(result,budget=None,profile=None,progress=lambda s:None,cancel=N
         apply_scene(result,holiday_scenes,cancel)
     if holding_policies:
         from product_stock_limits import limit_candidates
+        from strategy_plan import resolve_batch
+        resolve_batch(result,holding_policies)
         limit_candidates(result,holding_policies,cancel=cancel)
     progress('正在按门店预算分配必卖与其他商品…' if budget is not None else '正在标记必卖清单…')
     result['budget']=allocation.apply(result['rows'],budget,lambda:checkpoint(cancel)) if budget is not None else {'enabled':False}

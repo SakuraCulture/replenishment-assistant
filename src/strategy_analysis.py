@@ -215,7 +215,7 @@ def summarize(report, details):
 
 def check_scope(job, proposal, inventory, catalog, cancel):
     """A price-qualified SKU cannot silently become an unconditional SKU."""
-    from product_catalog import price_sites
+    from product_strategy_batch import check_actual
     by_store=defaultdict(dict)
     for req in proposal['requests']:
         if req.get('sku') in job.specs and req.get('enabled') is not False:
@@ -230,9 +230,11 @@ def check_scope(job, proposal, inventory, catalog, cancel):
             facts={}
         for k,n in ids.items():
             wh=facts.get(k,{}).get('wh')
-            if not wh or job.routes.get((s,k))!=wh or not price_sites(catalog.products[k],job.specs[k],actual=wh):
+            if (not wh or job.routes.get((s,k))!=wh or
+                    wh in job.scope_revisions and job.scope_revisions[wh]!=catalog.meta[wh]['revision'] or
+                    not check_actual(catalog.products[k],job.specs[k],wh)[0]):
                 proposal['notices'].append(dict(line=n,store=s,sku=k,
-                      reason='实际供货仓或售价选品依据变化，请重新选品核对范围'))
+                      reason='实际供货仓、箱规版本或售价选品依据变化，请重新选品核对范围'))
 
 
 def roster_proof(stores,selected):

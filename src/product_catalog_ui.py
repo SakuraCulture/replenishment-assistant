@@ -250,6 +250,7 @@ class Browser(QWidget):
         self.query_error = ''
         self.spec = None
         self.choice_specs = {}
+        self.actual_scope = actual_prices
         self.loader = LatestRead(self)
         self.loader.ready.connect(self.load_results)
         self.trigger = QTimer(self)
@@ -436,7 +437,10 @@ class Browser(QWidget):
         for sku in self.choice_specs.keys() - self.checked:
             del self.choice_specs[sku]
         spec = self.spec
-        if not self.query_pending and spec and spec.price_scope == pricing.ACTUAL and has_price_filter(spec):
+        from product_catalog import outbound_filter
+        if not self.query_pending and spec and (
+                self.actual_scope and outbound_filter(spec) or
+                spec.price_scope == pricing.ACTUAL and has_price_filter(spec)):
             for sku in new_keys & self.in_scope:
                 self.choice_specs[sku] = spec
 

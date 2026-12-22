@@ -518,6 +518,12 @@ def assemble(dialog, delegate):
     d.detail_text.setMinimumWidth(100)
     d.detail_text.setAccessibleName('商品决策详情')
     detail.addWidget(d.detail_text, 1)
+    def frozen_details():
+        from strategy_plan_ui import show_frozen
+        idx=d.current_product_index()
+        if idx.isValid():show_frozen(d,d.model.entries[idx.row()])
+    d.strategy_trace=button('查本批策略依据',frozen_details)
+    detail.addWidget(d.strategy_trace)
     d.restore_current_btn = button('恢复此款自动量', d.restore_current)
     d.restore_current_btn.setEnabled(False)
     d.restore_current_btn.setVisible(d.editable)
@@ -721,6 +727,8 @@ def detail_html(model, index):
             proof = manual_excess(row,model.qty(index))
             if proof and not proof['problem']:
                 facts.append(('人工上限例外明细',exception_text(proof)))
+        if row.get('_strategy_origin'):
+            facts.insert(0,('本批归属',row['_strategy_origin']['text']))
         body += section('商品经营策略', facts)
     body += section('人工调整', (
         ('拟签发数量', model.qty(index)), ('较自动差额', model.column_value(index, 10)),
