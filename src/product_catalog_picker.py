@@ -218,10 +218,11 @@ class Picker(QDialog):
         else:
             checked = self.browser.checked
             resolving_actual = (self.browser.query_pending and
-                                self.browser.filters.price_scope.currentData()==pricing.ACTUAL)
+                                (self.browser.actual_scope or self.browser.filters.price_scope.currentData()==pricing.ACTUAL))
             self.choose.setEnabled(bool(checked or self.allow_empty) and not self.browser.filters.price_error
                                    and not resolving_actual and not self.browser.joined.session.error)
-            self.note.update_text(f'已选 {len(checked):,} 款 · 筛选外 {len(checked - self.browser.in_scope):,} 款')
+            suffix = ' · 出库条件将在确认后按门店实际仓复核' if self.browser.actual_scope and self.browser.choice_specs else ''
+            self.note.update_text(f'已选 {len(checked):,} 款 · 筛选外 {len(checked - self.browser.in_scope):,} 款'+suffix)
 
     def change_amount(self, key, value):
         self.quantities[key] = value

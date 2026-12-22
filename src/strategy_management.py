@@ -200,7 +200,9 @@ class Management(StrategyServices):
         self.last_import=button('导入回执',lambda:self.perform(lambda:guided.receipt(self)))
         from strategy_adjustment_ui import history as adjustments
         self.last_adjustment=button('调整回执',lambda:self.perform(lambda:adjustments(self)))
-        layout.addLayout(row(*tabs,None,label('业务日期'),self.date,self.last_import,self.last_adjustment,self.reopen,self.export_btn))
+        from strategy_box_ui import inspect
+        self.box_review=button('箱规风险',lambda:self.perform(lambda:inspect(self)))
+        layout.addLayout(row(*tabs,self.box_review,None,label('业务日期'),self.date,self.last_import,self.last_adjustment,self.reopen,self.export_btn))
         self.metrics=label('正在读取本地策略','consoleHeading')
         layout.addWidget(self.metrics)
         from strategy_attainment_ui import Bar
@@ -390,6 +392,7 @@ class Management(StrategyServices):
             x.setChecked(n==i)
         self.ticked.clear()
         self.toolbar.setVisible(i!=2)
+        self.box_review.setVisible(i==0)
         self.stock_bar.setVisible(i==0)
         if i!=0 and self.group.currentText() in ('已达成','未达成明细'):
             with QSignalBlocker(self.group):self.group.setCurrentIndex(0)

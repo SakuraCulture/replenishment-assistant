@@ -822,6 +822,9 @@ class Editor(TrialView,Projection,QDialog):
                         button('返回',d.reject),button('重新纳入勾选组合',d.accept,True)))
         fit_dialog(d,830,470)
         if d.exec() and marked:
+            if self.j.specs and any(pair_of(self.j.row(n)) not in self.j.routes
+                    and self.j.row(n)['sku'] in self.j.specs for n in marked):
+                return self.problem('原供货条件不再匹配，请重新选品核对范围。')
             self.j.active.update(marked)
             self.j.renumber()
             self.j.rev+=1

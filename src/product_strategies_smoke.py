@@ -134,6 +134,11 @@ def start_smoke(app, win, args):
         recorder = None
         try:
             app.setQuitOnLastWindowClosed(False)
+            if mode in ('box','ownership','festival','routes'):
+                from strategy_box_smoke import start
+                start(win,repo,day,root,modal,check,wait,shot,report,mode)
+                report['passed']=True
+                return
             if mode.startswith('scoped') and mode.isalnum():
                 from strategy_scoped_smoke import exercise as scoped_exercise
                 scoped_exercise(app,win,root,mode[6:],report,modal,check,wait,shot)
