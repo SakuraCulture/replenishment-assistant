@@ -153,13 +153,16 @@ def _quiet(_):
     pass
 
 
-def _inline(fn,*args,**kwargs):
-    return fn(*args,**kwargs)
-
-
-def _normalize(code,paths,catalogs,tables,checked,cancel,progress,fast):
+def _normalize(code,paths,catalogs,tables,checked,cancel,progress,fast,grouped=None):
     # Keep all catalog and adapter operations on the owner thread.
-    intake=batch_service.intake(paths,catalogs,progress=progress,cancel=cancel,checked=checked,scheduled_scalars=fast)
+    if grouped is None:
+        intake=batch_service.intake(paths,catalogs,progress=progress,cancel=cancel,checked=checked,scheduled_scalars=fast)
+    else:
+        import warehouse_catalog
+        for wh,catalog in catalogs.items():
+            warehouse_catalog.validate(catalog)
+            if wh!=catalog['warehouse']:raise ValueError('仓资料标签不一致')
+        intake=dict(grouped,products=None,products_snapshot=None,catalogs=catalogs)
     # Source identity has been checked around the read and archived by hash.
     intake['frozen']=True
     if not intake['selected'] and intake['conflicts']:
@@ -179,6 +182,7 @@ class PendingInputs:
 
     def valid(self, code):
         r = self.runner
+        checkpoint(r.cancel)
         state = r.repo.get(r.rid)
         if state['epoch'] != r.epoch:
             raise wr.Conflict('原执行已退出，未派发后续门店')
@@ -228,14 +232,25 @@ class PendingInputs:
         # Measured 283 MB at 15k x 54. Include additional live structures and 20% margin.
         return ((128*1024**2 + rows*24*1024)*6+4)//5
 
-    def __call__(self, code, step=_inline):
-        fast=step is not _inline
+    def description(self,code):
+        import json
+        from scheduled_reads import Request
+        sources=[]
+        for path,digest in self.files[code].items():
+            if len(self.scopes[path])!=1:return None
+            choice=self.choices.get(path)
+            if choice and choice['mode']!='active':return None
+            sources.append((path,digest,frozenset(self.scopes[path]),json.dumps(choice) if choice else None))
+        return Request(code,str(self.runner.repo.path.parent),tuple(sources))
+
+    def __call__(self, code, *, grouped=None):
+        fast=grouped is not None
         from file_intake import check_file
         from operating_data.readers import checked as check_version,retain
         from performance_log import begin
         r=self.runner
         name='input:'+code
-        self.mark(code,'prepare_start')
+        if grouped is None:self.mark(code,'prepare_start')
         if name in self.digests:
             loaded=r.repo.value(r.rid,name,expected=self.digests[name])
             self.mark(code,'read_done',code='snapshot')
@@ -244,18 +259,27 @@ class PendingInputs:
             checked=[]
             for index,(path,digest) in enumerate(paths.items()):
                 checkpoint(r.cancel)
+                if grouped is not None:
+                    report=grouped['files'][index]
+                    if (report['path']!=path or grouped['hashes'][path]!=digest or
+                            report.get('operating')!=self.choices.get(path) or
+                            set(grouped['stores'])!={code}):
+                        raise ValueError('准备返回的原件或门店范围不符')
+                    if (path,digest) not in self.archived:
+                        retain(r.repo.path,path,digest,report,r.progress,r.cancel)
+                        self.archived.add((path,digest))
+                    continue
                 options=dict(store=code,allowed=frozenset(self.scopes[path]),expected=digest,cancel=r.cancel)
-                if fast:options['scheduled_scalars']=True
                 choice=self.choices.get(path)
                 if choice:
-                    value=step(check_version,index,path,sources={path:copy.deepcopy(choice)},root=r.repo.path.parent,**options)
+                    value=check_version(index,path,sources={path:copy.deepcopy(choice)},root=r.repo.path.parent,**options)
                     if value.get('_shadow_error'):
                         from operating_data.bridge import warn
                         warn(ValueError(value['_shadow_error']),r.progress)
                     if choice['mode']=='active' and value['report'].get('operating')!=choice:
                         raise ValueError(code+' · 定时门店原经营版本核对失败，请恢复原资料')
                 else:
-                    value=step(check_file,index,path,**options)
+                    value=check_file(index,path,**options)
                 if value['report']['error']:
                     raise ValueError(f'{code} · {Path(path).name}：{value["report"]["error"]}')
                 checked.append(value)
@@ -265,9 +289,9 @@ class PendingInputs:
             modes={self.choices.get(path,{}).get('mode','excel') for path in paths}
             self.mark(code,'read_done',code=next(iter(modes)) if len(modes)==1 else 'mixed')
             loaded=_normalize(code,tuple(paths),self.catalogs,self.tables,checked,r.cancel,
-                        _quiet if fast else r.progress,fast)
+                        _quiet if fast else r.progress,fast,grouped)
             del checked
-            if paths:del value
+            if paths and grouped is None:del value
             if fast:
                 checkpoint(r.cancel)
                 if not self.valid(code):raise Cancelled('原任务已停止')
@@ -460,7 +484,7 @@ class Runner:
                 trace=inputs.timing=Trace(self.repo.path.parent,self.epoch,jobs)
                 import os
                 requested=os.environ.get('REPLENISHMENT_PREP_MODE','')
-                if workers>1 and requested in ('drain','pipeline') and not any(
+                if workers>1 and requested=='dual' and not any(
                         item.get('mode')!='active' for item in inputs.choices.values()):
                     inputs.dispatch_mode=requested
                 trace.event(None,'limit_change',lanes=workers,code=inputs.dispatch_mode)

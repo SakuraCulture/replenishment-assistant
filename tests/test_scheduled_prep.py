@@ -24,25 +24,26 @@ class ScheduledPrepTests(unittest.TestCase):
             commit_total_bytes=1<<30, physical_available_bytes=6<<30)
         self.rid = self.repo.manual(self.plan)['id']
 
-    def execute(self, mode='pipeline'):
+    def execute(self, mode='dual'):
         with patch.dict(os.environ, REPLENISHMENT_PREP_MODE=mode):
             se.Runner(self.repo, self.backend, self.root).execute(self.rid)
         return self.repo.get(self.rid)
 
     def test_stop_read_then_resume_without_replacing_ready(self):
-        original = file_intake.check_file
+        original = prep_timing.Trace.event
         reads = []
-        def read(*args, **kw):
-            reads.append((threading.current_thread().name, kw['store']))
-            if kw['store'] == 'B':
+        def event(trace, store, stage, **kw):
+            original(trace,store,stage,**kw)
+            if stage=='prepare_start':
+                reads.append(store)
+            if stage=='read_start':
+                self.assertNotEqual(os.getpid(),kw['pid'])
+            if store=='A' and stage=='submitted':
                 self.repo.request_pause(self.rid)
-                kw['cancel'].set()
-            return original(*args, **kw)
-        with patch.object(file_intake, 'check_file', read):
-            state = self.execute()
+        with patch.object(prep_timing.Trace,'event',event):
+            state=self.execute()
         self.assertEqual(state['state'], 'PAUSED', state['message'])
-        self.assertEqual([x[1] for x in reads], ['A','B'])
-        self.assertTrue(all(t.startswith('scheduled-read') for t,_ in reads))
+        self.assertEqual(reads, ['A','B'])
         before = self.repo.digests(self.rid)
         self.assertIn('result:A', before)
         self.assertNotIn('input:B', before)
@@ -54,8 +55,7 @@ class ScheduledPrepTests(unittest.TestCase):
 
     def test_missing_counters_falls_back(self):
         self.backend.commit_sample = lambda: {}
-        with patch.object(batch_service,'ThreadPoolExecutor', wraps=batch_service.ThreadPoolExecutor), \
-                patch.object(file_intake,'check_file',wraps=file_intake.check_file) as check:
+        with patch.object(file_intake,'check_file',wraps=file_intake.check_file) as check:
             result = self.execute()
         self.assertEqual(result['state'],'COMPLETE',result['message'])
         self.assertEqual(check.call_count, 2)
@@ -72,3 +72,22 @@ class ScheduledPrepTests(unittest.TestCase):
         self.assertNotIn('private',repr(data))
         self.assertNotIn('name',data)
         self.assertIsNone(prep_timing.clean(dict(attempt='bad',stage='saved')))
+
+
+    def test_collection_retry_only_when_busy(self):
+        from timed_workbench_ui import read_collections
+        from sqlite3 import OperationalError
+        from unittest.mock import Mock
+        cancel=threading.Event()
+        locked=OperationalError('database is locked')
+        read=Mock(side_effect=[locked, '40/40'])
+        self.assertEqual(read_collections(read,(),cancel),'40/40')
+        self.assertEqual(read.call_count,2)
+        read=Mock(side_effect=OperationalError('disk I/O error'))
+        with self.assertRaises(OperationalError):
+            read_collections(read,(),cancel)
+        self.assertEqual(read.call_count,1)
+        read=Mock(side_effect=locked)
+        with patch.object(cancel,'wait'), self.assertRaises(OperationalError):
+            read_collections(read,(),cancel)
+        self.assertEqual(read.call_count,6)

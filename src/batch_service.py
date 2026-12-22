@@ -2,7 +2,7 @@
 from __future__ import annotations
 import copy,json,multiprocessing,os,time
 from collections import defaultdict,deque
-from concurrent.futures import ProcessPoolExecutor,ThreadPoolExecutor,wait,FIRST_COMPLETED
+from concurrent.futures import ProcessPoolExecutor,wait,FIRST_COMPLETED
 from contextlib import nullcontext
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
@@ -50,7 +50,7 @@ def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None,froz
     if products and not frozen_master:
         product_sheet,_=engine.sheet_name(products,'products')
         product_snapshot,_=engine.adapter.read_table(products,product_sheet,['商品编码','基本售价','分类','出库箱规'])
-    groups=defaultdict(list);files=[];stores={};headers=[];hashes={products:product_hash} if products else {}
+    hashes={products:product_hash} if products else {}
     from file_intake import checked_files
     if checked is None and choices:
         from operating_data.readers import files as version_files
@@ -59,7 +59,18 @@ def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None,froz
         isinstance(checked,(list,tuple)) and any(r.get('_shadow') for r in checked))
     if pair:
         checked=list(checked)
-    for item in checked_files(paths,progress,cancel) if checked is None else checked:
+    if checked is None:checked=checked_files(paths,progress,cancel)
+    grouped=group_sales(checked,hashes,scheduled_scalars)
+    if products and not frozen_master and engine.adapter.digest(Path(products))!=product_hash:raise ValueError('商品资料读取期间发生变化，请重试。')
+    value=dict(grouped,products=products,products_snapshot=product_snapshot,catalogs=catalogs)
+    if pair:
+        from operating_data.parallel import pair_intake
+        return pair_intake(value,checked,catalogs or products,progress,cancel,frozen_master)
+    return value
+
+def group_sales(checked,hashes,scheduled_scalars):
+    groups=defaultdict(list);files=[];stores={};headers=[]
+    for item in checked:
         report=item['report'];files.append(report)
         if report['error']:continue
         path=report['path'];staged=item['staged'];names=item['names']
@@ -93,14 +104,11 @@ def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None,froz
             seen[fingerprint]=rec;variants.append(rec)
         if len(variants)==1:selected.append(variants[0])
         else:conflicts.append({'id':len(conflicts),'store':store,'sku':sku,'variants':variants,'choice':None})
-    if products and not frozen_master and engine.adapter.digest(Path(products))!=product_hash:raise ValueError('商品资料读取期间发生变化，请重试。')
-    value={'files':files,'stores':stores,'headers':headers,'hashes':hashes,'products':products,'products_snapshot':product_snapshot,'catalogs':catalogs,'selected':selected,'conflicts':conflicts,'duplicates':duplicates}
     if trace:
         log.check(selected,conflicts)
-    if pair:
-        from operating_data.parallel import pair_intake
-        return pair_intake(value,checked,catalogs or products,progress,cancel,frozen_master)
-    return value
+    return dict(files=files,stores=stores,headers=headers,hashes=hashes,
+                selected=selected,conflicts=conflicts,duplicates=duplicates)
+
 
 def prepare(data,progress=lambda s:None,cancel=None,*,catalog_tables=None,scheduled_scalars=False):
     """Project deduplicated records through the exact historical XLSX cell boundary."""
@@ -303,10 +311,18 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
         if pool_error is None:pool_error=pool_failure(exc,prefix)
         return pool_error
     mode=getattr(input_for,'dispatch_mode','original') if max_workers>1 else 'original'
-    pipeline=mode=='pipeline'
-    preparation=ThreadPoolExecutor(1,thread_name_prefix='scheduled-read') if pipeline else nullcontext()
-    with preparation as reader, ProcessPoolExecutor(max_workers=max_workers,mp_context=multiprocessing.get_context('spawn'),initializer=prepare_pool_worker,initargs=(prefix,)) as pool:
-        drain=mode in ('drain','pipeline')
+    from scheduled_reads import Window,init_reader_pool
+    drain=mode=='dual'
+    dual=drain and any(input_for.prepare_bytes(code) for code in jobs)
+    ctx=multiprocessing.get_context('spawn')
+    signal=ctx.Event() if dual else None
+    init=(init_reader_pool,(prefix,signal)) if dual else (prepare_pool_worker,(prefix,))
+    def memory():
+        sample=resources()
+        return min(sample.get('commit_limit_bytes',0)-sample.get('commit_total_bytes',2**63),
+                   sample.get('physical_available_bytes',0))-shared.reserved()
+    with ProcessPoolExecutor(max_workers=max_workers,mp_context=ctx,initializer=init[0],initargs=init[1]) as pool, (
+            Window(input_for,pool,signal,max_workers,memory) if dual else nullcontext()) as window:
         def collect(done):
             while done:
                 future=done.pop()
@@ -330,39 +346,12 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
             while done:=[f for f in active if f.done()]:
                 collect(list(reversed(done)))
 
-        def prepare_step(fn,*args,**kwargs):
-            # The only pending read belongs to the next eligible store. No callbacks
-            # acquire locks, mutate the runner or write business data.
-            future=reader.submit(fn,*args,**kwargs)
-            while not future.done():
-                wait((*active,future),timeout=.2,return_when=FIRST_COMPLETED)
-                drain_completed()
-                if pool_error or cancel and cancel.is_set():
-                    future.cancel()
-                    break
-            if pool_error:
-                raise RuntimeError(pool_error)
-            if cancel and cancel.is_set():
-                from runtime_support import Cancelled
-                raise Cancelled('本次已停止')
+        def service():
             drain_completed()
-            return future.result()
-
+            if pool_error:raise RuntimeError(pool_error)
         def prepare_one(store):
-            amount=input_for.prepare_bytes(store) if pipeline else 0
-            if amount:
-                sample=resources()
-                room=min(sample.get('commit_limit_bytes',0)-sample.get('commit_total_bytes',2**63),
-                         sample.get('physical_available_bytes',0))-shared.reserved()
-                if room>=amount+reserve and trace is not None:
-                    trace.event(store,'limit_change',lanes=max_workers,preparing=1,ready=0,
-                                active=len(active),bytes=amount,room=room,code=mode)
-                    try:
-                        return input_for(store,prepare_step)
-                    finally:
-                        trace.event(store,'limit_change',lanes=max_workers,preparing=0,ready=0,
-                                    active=len(active),bytes=0,code=mode)
-                trace.event(store,'wait_reason',code='memory',bytes=amount,room=max(0,room))
+            if window:
+                return window.prepare(pending,active,service)
             return input_for(store)
 
         def fill():
@@ -401,6 +390,9 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
                     if retain_results:out[store]=None
                     continue
                 required=estimated_worker_bytes(store_inputs[store])
+                if window and window.futures and (room is None or room-window.reserve()<required+reserve):
+                    window.discard()
+                    room=room_bytes()
                 if room is not None and room<required+reserve:
                     wait_for_memory(store,room,required+reserve)
                     return

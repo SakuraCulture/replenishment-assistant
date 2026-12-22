@@ -9,10 +9,10 @@ _kernel = ContextVar('scheduled_core', default=None)
 _writer = ContextVar('scheduled_writer', default=None)
 FIELDS = frozenset(('seq epoch pid lanes waiting active preparing ready bytes room rows '
                     'dropped ns cpu_ns queue_ns lock_ns hold_ns commit_ns').split())
-STAGES = frozenset(('eligible prepare_start read_done normalize_done input_saved ready submitted '
+STAGES = frozenset(('eligible prepare_start read_start parsed grouped read_done normalize_done input_saved ready submitted '
                     'worker_enter core_start core_end worker_exit future_done collected save_start '
                     'saved failed limit_change wait_reason db end start').split())
-CODES = frozenset('active excel shadow snapshot mixed memory slot cancelled pool input result original drain pipeline other'.split())
+CODES = frozenset('active excel shadow snapshot mixed memory slot cancelled pool input result original dual other'.split())
 
 
 def clean(row):
