@@ -151,6 +151,20 @@ def source_bound_jobs(repo, rid, jobs, bindings):
 
 class PendingInputs:
     timing = None
+    dispatch_mode = 'original'
+
+    def valid(self, code):
+        r = self.runner
+        state = r.repo.get(r.rid)
+        if state['epoch'] != r.epoch:
+            raise wr.Conflict('原执行已退出，未派发后续门店')
+        if state['state'] != 'RUNNING' or state.get('control'):
+            r.cancel.set()
+            return False
+        if code not in sr.retryable_codes(state):
+            raise wr.Conflict('门店已办结，未重复派发')
+        return True
+
 
     def mark(self,store,stage,**kwargs):
         if self.timing:self.timing.event(store,stage,**kwargs)
@@ -405,7 +419,12 @@ class Runner:
                 self.update('计算门店',f'同时计算最多{workers}家；运行中的门店安全完成后暂停')
                 from prep_timing import Trace,_writer
                 trace=inputs.timing=Trace(self.repo.path.parent,self.epoch,jobs)
-                trace.event(None,'limit_change',lanes=workers,code='original')
+                import os
+                requested=os.environ.get('REPLENISHMENT_PREP_MODE','')
+                if workers>1 and requested=='drain' and not any(
+                        item.get('mode')!='active' for item in inputs.choices.values()):
+                    inputs.dispatch_mode=requested
+                trace.event(None,'limit_change',lanes=workers,code=inputs.dispatch_mode)
                 for code in jobs:trace.event(code,'eligible')
                 persistence=[]
                 def notify(s,state,result,error):

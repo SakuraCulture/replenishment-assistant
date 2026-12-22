@@ -274,47 +274,8 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
         if pool_error is None:pool_error=pool_failure(exc,prefix)
         return pool_error
     with ProcessPoolExecutor(max_workers=max_workers,mp_context=multiprocessing.get_context('spawn'),initializer=prepare_pool_worker,initargs=(prefix,)) as pool:
-        def fill():
-            nonlocal waiting
-            if pool_error or cancel and cancel.is_set():waiting=None;return
-            if not pending or len(active)>=max_workers:return
-            room=room_bytes()
-            while pending and len(active)<max_workers and not (cancel and cancel.is_set()):
-                store,settings=pending[0]
-                if input_for is not None and store not in store_inputs:
-                    if room is not None and room<128*1024**2+reserve:
-                        wait_for_memory(store,room,128*1024**2+reserve)
-                        return
-                    with begin('calculation.prepare_store'):
-                        store_inputs[store]=input_for(store)
-                    room=room_bytes()
-                one=store_inputs[store]
-                if (one.get('blocked') or common.get('blocked',{})).get(store):
-                    waiting=None
-                    pending.popleft();store_inputs.pop(store);notify(store,'计算失败',None,'存在重复冲突，请先处理')
-                    if retain_results:out[store]=None
-                    continue
-                required=estimated_worker_bytes(store_inputs[store])
-                if room is not None and room<required+reserve:
-                    wait_for_memory(store,room,required+reserve)
-                    return
-                if room is not None:room-=required
-                waiting=None;pending.popleft();one={**common,**store_inputs.pop(store)}
-                notify(store,'计算中',None,'')
-                try:
-                    args=(one,store,copy.deepcopy(settings),profile if input_for is not None else copy.deepcopy(profile))
-                    future=trace.submit(pool,calculate_store,store,*args) if trace else pool.submit(calculate_store,*args)
-                except BrokenProcessPool as exc:
-                    if retain_results:out[store]=None
-                    notify(store,'计算失败',None,fail_pool(exc));return
-                active[future]=store
-        fill()
-        while active or waiting is not None:
-            if not active:
-                if cancel:cancel.wait(.2)
-                else:time.sleep(.2)
-                fill();continue
-            done,_=wait(active,timeout=.2,return_when=FIRST_COMPLETED)
+        drain=getattr(input_for,'dispatch_mode','original')=='drain'
+        def collect(done):
             while done:
                 future=done.pop()
                 store=active.pop(future)
@@ -332,6 +293,62 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
                     if retain_results:out[store]=result
                     del result
                 del future
+
+        def drain_completed():
+            while done:=[f for f in active if f.done()]:
+                collect(list(reversed(done)))
+
+        def fill():
+            nonlocal waiting
+            if pool_error or cancel and cancel.is_set():waiting=None;return
+            if not pending or len(active)>=max_workers:return
+            room=room_bytes()
+            while pending and len(active)<max_workers and not (cancel and cancel.is_set()):
+                store,settings=pending[0]
+                if drain:
+                    drain_completed()
+                    if pool_error or not input_for.valid(store):return
+                if input_for is not None and store not in store_inputs:
+                    if room is not None and room<128*1024**2+reserve:
+                        wait_for_memory(store,room,128*1024**2+reserve)
+                        return
+                    with begin('calculation.prepare_store'):
+                        store_inputs[store]=input_for(store)
+                    if drain:
+                        drain_completed()
+                        if pool_error or cancel and cancel.is_set() or not input_for.valid(store):return
+                    room=room_bytes()
+                one=store_inputs[store]
+                if (one.get('blocked') or common.get('blocked',{})).get(store):
+                    waiting=None
+                    pending.popleft();store_inputs.pop(store);notify(store,'计算失败',None,'存在重复冲突，请先处理')
+                    if retain_results:out[store]=None
+                    continue
+                required=estimated_worker_bytes(store_inputs[store])
+                if room is not None and room<required+reserve:
+                    wait_for_memory(store,room,required+reserve)
+                    return
+                if room is not None:room-=required
+                if drain and (cancel and cancel.is_set() or not input_for.valid(store)):return
+                waiting=None;pending.popleft();one={**common,**store_inputs.pop(store)}
+                notify(store,'计算中',None,'')
+                try:
+                    args=(one,store,copy.deepcopy(settings),profile if input_for is not None else copy.deepcopy(profile))
+                    if drain and (cancel and cancel.is_set() or not input_for.valid(store)):
+                        notify(store,'已停止',None,'未启动，可重新计算');return
+                    future=trace.submit(pool,calculate_store,store,*args) if trace else pool.submit(calculate_store,*args)
+                except BrokenProcessPool as exc:
+                    if retain_results:out[store]=None
+                    notify(store,'计算失败',None,fail_pool(exc));return
+                active[future]=store
+        fill()
+        while active or waiting is not None:
+            if not active:
+                if cancel:cancel.wait(.2)
+                else:time.sleep(.2)
+                fill();continue
+            done,_=wait(active,timeout=.2,return_when=FIRST_COMPLETED)
+            collect(done)
             fill()
         for store,_ in pending:notify(store,'已停止',None,('进程池已退出，' if pool_error else '')+'未启动，可重新计算')
     return out
