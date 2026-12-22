@@ -57,6 +57,9 @@ class Advanced(QDialog):
             self.add(form, key, title, [(('全部' if values else '本版本无可筛选字段'), ''), *((v, v) for v in values)],
                      getattr(spec, key))
         self.add(form, 'state', '平台商品状态', (('全部', ''), *((v, v) for v in ('启用','备用','禁用'))), spec.state)
+        self.add(form, 'outbound_mode', '出库方式', [('全部',''), ('单件（含空白按1）','单件'),
+            ('箱规品（整数大于1）','箱规品'), ('小数步长','小数步长'), ('空白按1','空白按1'),
+            ('非法出库量（待核）','非法出库量')], spec.outbound_mode)
         self.ranges = {}
         for key, title in (('box','标准装箱数量区间'), ('outbound','最小出库量区间')):
             low, high = (QLineEdit('' if n is None else str(n)) for n in getattr(spec, key))
@@ -67,7 +70,7 @@ class Advanced(QDialog):
         self.note = Brief('价格、箱规、类目和标签由同一仓记录满足；跨仓使用所选命中范围。')
         layout.addWidget(self.note)
         layout.addLayout(row(None, button('取消', self.reject), button('应用筛选', self.apply, True)))
-        fit_dialog(self, 560, 490)
+        fit_dialog(self, 600, 555)
 
     def add(self, form, key, title, options, selected):
         box = combo(options)
@@ -315,7 +318,7 @@ class Filters(QWidget):
         scopes = self.advanced_values
         if scopes.get('warehouse') or tags:
             text.append(scopes.get('warehouse') or '任一仓命中')
-        keys = ('model', 'unit', 'state', 'packing', 'kind')
+        keys = ('model', 'unit', 'state', 'packing', 'kind', 'outbound_mode')
         text.extend(scopes[key] for key in keys if scopes.get(key))
         for key, title in (('box','装箱'), ('outbound','最小出库')):
             if any(v is not None for v in scopes.get(key, ())):

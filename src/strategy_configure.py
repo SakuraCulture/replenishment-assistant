@@ -147,6 +147,8 @@ class Editor(TrialView,Projection,QDialog):
             from strategy_adjustment import GROUPS
             self.class_buttons={k:button(k,partial(self.show_group,k)) for k in GROUPS}
             self.body.addLayout(row(*self.class_buttons.values(),button('全部分类',partial(self.show_group,None))))
+        self.range_detail=button('核对排除与待核',self.scope_details)
+        self.scope_bar.addWidget(self.range_detail)
         self.scope_bar.addWidget(self.scope_note,1)
         self.init_trial()
         self.body.addLayout(self.scope_bar)
@@ -397,6 +399,23 @@ class Editor(TrialView,Projection,QDialog):
             return scope,previous
         self.resolver.submit(prepare)
 
+    def scope_details(self):
+        d=QDialog(self)
+        d.setWindowTitle('本次未进入配置的店品 · 重新选品后重新核对')
+        v=QVBoxLayout(d)
+        rows=self.j.scope_reasons
+        summary=Counter(reason for s,k,reason in rows)
+        t=Table(d)
+        title=label('   '.join(f'{r} {n:,}' for r,n in summary.items()))
+        title.setWordWrap(True)
+        v.addWidget(title)
+        t.show_rows(('门店编码','商品编码','排除或待核原因'),tuple(range(len(rows))),lambda i:rows[i],None)
+        v.addWidget(t)
+        v.addWidget(PageBar(t))
+        v.addWidget(button('返回',d.accept))
+        fit_dialog(d,865,515)
+        d.exec()
+
     def on_scope(self,result,error):
         if self.closed:
             return
@@ -532,6 +551,7 @@ class Editor(TrialView,Projection,QDialog):
                 text+=f'（隐藏 {len(self.marked-active):,}）'
             if j.unresolved or j.excluded:
                 text+=f' · 资料待核 {j.unresolved:,} · 排除 {j.excluded:,}'
+        self.range_detail.setVisible(bool(j.scope_reasons))
         self.scope_note.update_text(text)
         if self._view in (1,2):
             hint='双击'+('门店' if self._view==1 else '商品')+'直接调整，点击金额列可按投入排序。筛选只影响显示，金额按全局方案汇总。'

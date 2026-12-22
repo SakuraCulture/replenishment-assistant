@@ -123,6 +123,7 @@ class Query:
     box: tuple = (None, None)
     unit: str = ''
     outbound: tuple = (None, None)
+    outbound_mode: str = ''
     packing: str = ''
     kind: str = ''
     attribute: str = ''
@@ -374,7 +375,27 @@ def matches(item, spec, configured):
     return not has_price_filter(spec) or bool(price_sites(item,spec))
 
 
+def outbound_kind(site):
+    raw = site.raw.get('出库箱规')
+    step = site.outbound
+    if raw is None or isinstance(raw, str) and not raw.strip():
+        return '空白按1'
+    if isinstance(raw, bool) or step is None or not 0 < step <= 2**53-1:
+        return '非法出库量'
+    if step != int(step):
+        return '小数步长'
+    return '单件' if step == 1 else '箱规品'
+
+
+def outbound_filter(spec):
+    return bool(spec.outbound_mode or any(v is not None for v in spec.outbound))
+
+
 def matches_warehouse(site, spec):
+    if spec.outbound_mode:
+        kind = outbound_kind(site)
+        if kind != spec.outbound_mode and not (kind == '空白按1' and spec.outbound_mode == '单件'):
+            return False
     if spec.category and site.category[:len(spec.category)] != spec.category:
         return False
     if spec.model and site.model != spec.model:

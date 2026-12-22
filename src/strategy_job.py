@@ -96,6 +96,8 @@ class Job:
     routes: dict = field(default_factory=dict)
     unresolved: int = 0
     excluded: int = 0
+    scope_reasons: tuple = ()
+    scope_revisions: dict = field(default_factory=dict)
     scale: int = 3
     operator: str = ''
     withdrawn: set = field(default_factory=set)
@@ -240,6 +242,8 @@ class Job:
         self.seed(items(),previous,records=bool(chosen))
         self.stores,self.skus=tuple(scope.stores),tuple(scope.products)
         self.routes=dict(scope.warehouses)
+        self.scope_reasons=tuple((s,k,r) for (s,k),r in scope.reasons.items())
+        self.scope_revisions=dict(scope.revisions)
         self.unresolved,self.excluded=scope.unresolved,scope.excluded
 
     def edit(self, updates, cause='表格编辑'):
@@ -411,7 +415,7 @@ class Job:
         common={k:getattr(self,k) for k in ('kind','day','uid','rev','reason','start','end','name','stores','skus',
                                            'scale','unresolved','excluded','operator','period','only_marked','query','drill')}
         if self.kind==ADD and not self.source:common['intent']=self.intent
-        common.update(context=self.context,marks=sorted(set(self.marks)&kept & self.active),withdrawn=sorted(self.withdrawn & kept),
+        common.update(scope_reasons=self.scope_reasons,scope_revisions=self.scope_revisions,context=self.context,marks=sorted(set(self.marks)&kept & self.active),withdrawn=sorted(self.withdrawn & kept),
                       specs={k:{f:(sorted(v) if isinstance(v,frozenset) else v)
                                 for f,v in asdict(q).items()} for k,q in self.specs.items()},
                       rows=[(i,d) for i,d in self.rows.items() if i in kept],
