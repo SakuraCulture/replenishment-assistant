@@ -149,6 +149,30 @@ def source_bound_jobs(repo, rid, jobs, bindings):
             for store, settings in jobs.items()}
 
 
+def _quiet(_):
+    pass
+
+
+def _inline(fn,*args,**kwargs):
+    return fn(*args,**kwargs)
+
+
+def _normalize(code,paths,catalogs,tables,checked,cancel,progress,fast):
+    # Keep all catalog and adapter operations on the owner thread.
+    intake=batch_service.intake(paths,catalogs,progress=progress,cancel=cancel,checked=checked,scheduled_scalars=fast)
+    # Source identity has been checked around the read and archived by hash.
+    intake['frozen']=True
+    if not intake['selected'] and intake['conflicts']:
+        from warehouse_catalog import metadata
+        loaded={'intake':intake,'stores':intake['stores'],'normalized':[],
+                'blocked':{code:len(intake['conflicts'])},'warehouses':list(catalogs),
+                'config':batch_service.engine.config(),'hashes':intake['hashes'],
+                'catalogs':{w:metadata(c) for w,c in catalogs.items()}}
+    else:
+        loaded=batch_service.prepare(intake,cancel=cancel,catalog_tables=tables,scheduled_scalars=fast)
+    return loaded
+
+
 class PendingInputs:
     timing = None
     dispatch_mode = 'original'
@@ -184,10 +208,28 @@ class PendingInputs:
             self.files.setdefault(code, {})[path]=digest
             self.scopes.setdefault(path, set()).add(code)
         self.tables = {wh: product_table(wh, catalog) for wh, catalog in catalogs.items()}
+        self.sizes={}
+        for item in manifest['files']:
+            store=item['warehouse_code']
+            rows=item.get('rows')
+            if type(rows) is not int or rows<=0 or type(item.get('columns')) is not int or not 1<=item['columns']<=64:
+                self.sizes[store]=0
+            elif self.sizes.get(store,1):
+                self.sizes[store]=self.sizes.get(store,0)+rows
         self.archived = set()
         self.digests = runner.repo.digests(runner.rid)
 
-    def __call__(self, code):
+    def prepare_bytes(self,code):
+        if 'input:'+code in self.digests:
+            return 0
+        rows=self.sizes.get(code,0)
+        if not 0 < rows <= 20000:
+            return 0
+        # Measured 283 MB at 15k x 54. Include additional live structures and 20% margin.
+        return ((128*1024**2 + rows*24*1024)*6+4)//5
+
+    def __call__(self, code, step=_inline):
+        fast=step is not _inline
         from file_intake import check_file
         from operating_data.readers import checked as check_version,retain
         from performance_log import begin
@@ -202,17 +244,18 @@ class PendingInputs:
             checked=[]
             for index,(path,digest) in enumerate(paths.items()):
                 checkpoint(r.cancel)
-                options=dict(store=code,allowed=self.scopes[path],expected=digest,cancel=r.cancel)
+                options=dict(store=code,allowed=frozenset(self.scopes[path]),expected=digest,cancel=r.cancel)
+                if fast:options['scheduled_scalars']=True
                 choice=self.choices.get(path)
                 if choice:
-                    value=check_version(index,path,sources=self.choices,root=r.repo.path.parent,**options)
+                    value=step(check_version,index,path,sources={path:copy.deepcopy(choice)},root=r.repo.path.parent,**options)
                     if value.get('_shadow_error'):
                         from operating_data.bridge import warn
                         warn(ValueError(value['_shadow_error']),r.progress)
                     if choice['mode']=='active' and value['report'].get('operating')!=choice:
                         raise ValueError(code+' · 定时门店原经营版本核对失败，请恢复原资料')
                 else:
-                    value=check_file(index,path,**options)
+                    value=step(check_file,index,path,**options)
                 if value['report']['error']:
                     raise ValueError(f'{code} · {Path(path).name}：{value["report"]["error"]}')
                 checked.append(value)
@@ -221,17 +264,13 @@ class PendingInputs:
                     self.archived.add((path,digest))
             modes={self.choices.get(path,{}).get('mode','excel') for path in paths}
             self.mark(code,'read_done',code=next(iter(modes)) if len(modes)==1 else 'mixed')
-            intake=batch_service.intake(paths,self.catalogs,progress=r.progress,cancel=r.cancel,checked=checked)
-            # Source identity has been checked around the read and archived by hash.
-            intake['frozen']=True
-            if not intake['selected'] and intake['conflicts']:
-                from warehouse_catalog import metadata
-                loaded={'intake':intake,'stores':intake['stores'],'normalized':[],
-                        'blocked':{code:len(intake['conflicts'])},'warehouses':list(self.catalogs),
-                        'config':batch_service.engine.config(),'hashes':intake['hashes'],
-                        'catalogs':{w:metadata(c) for w,c in self.catalogs.items()}}
-            else:
-                loaded=batch_service.prepare(intake,cancel=r.cancel,catalog_tables=self.tables)
+            loaded=_normalize(code,tuple(paths),self.catalogs,self.tables,checked,r.cancel,
+                        _quiet if fast else r.progress,fast)
+            del checked
+            if paths:del value
+            if fast:
+                checkpoint(r.cancel)
+                if not self.valid(code):raise Cancelled('原任务已停止')
             self.mark(code,'normalize_done')
             head=snapshots.input_head(loaded)
             loaded['intake']={k:v for k,v in loaded['intake'].items() if k!='catalogs'}
@@ -421,7 +460,7 @@ class Runner:
                 trace=inputs.timing=Trace(self.repo.path.parent,self.epoch,jobs)
                 import os
                 requested=os.environ.get('REPLENISHMENT_PREP_MODE','')
-                if workers>1 and requested=='drain' and not any(
+                if workers>1 and requested in ('drain','pipeline') and not any(
                         item.get('mode')!='active' for item in inputs.choices.values()):
                     inputs.dispatch_mode=requested
                 trace.event(None,'limit_change',lanes=workers,code=inputs.dispatch_mode)

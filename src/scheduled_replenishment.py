@@ -393,6 +393,14 @@ class Repository:
         with shared.payload(p.size), (fence() if fence else nullcontext()), self.db(True,immediate=bool(fence)) as db:
             r=self._get(db,rid)
             if r['epoch']!=epoch or r['state'] not in ('RUNNING','PAUSING'):raise wr.Conflict('本次执行已退出，未采用迟到结果')
+            if name.startswith('input:') and input_head is not None:
+                prior=db.execute('SELECT digest FROM scheduled_values WHERE run_id=? AND name=?',
+                                 (rid,name)).fetchone()
+                if prior:
+                    if prior[0]==p.digest:return
+                    raise wr.Conflict('本店已有不同输入快照，请沿原任务核对')
+                if name[6:] not in retryable_codes(r):
+                    raise wr.Conflict('门店已办结，未替换原输入')
             if name.startswith('catalog:'):
                 warehouse=name.removeprefix('catalog:')
                 if value.get('warehouse')!=warehouse:raise ValueError('采用资料与原仓不一致')

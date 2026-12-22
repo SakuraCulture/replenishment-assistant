@@ -61,7 +61,7 @@ def bridge_cell(ws,value,force_text=True):
     return value
 
 
-def bridge_table(headers,records,sheet,required=(),*,header_text=False,checkpoint=lambda:None):
+def bridge_table(headers,records,sheet,required=(),*,header_text=False,checkpoint=lambda:None,cache_scalars=False):
     """Internal only: values that previously passed through an empty 1900 workbook.
 
     An empty in-memory workbook supplies Cell's binding/validation context only.
@@ -72,9 +72,22 @@ def bridge_table(headers,records,sheet,required=(),*,header_text=False,checkpoin
         # Writer omits trailing None cells; an empty string has an explicit cell.
         last=next((i+1 for i in range(len(headers)-1,-1,-1) if headers[i] is not None),0)
         header=[bridge_cell(ws,x,header_text) for x in headers[:last]]
+        # A local projection cache is confined to this one in-memory workbook.
+        # Keys distinguish bool, int and text. Floats (signed zero), dates and
+        # arbitrary objects always cross the complete historical projection.
+        cache={}
+        def cell(value):
+            if type(value) not in (str,int,bool,type(None)) or (type(value) is str and len(value)>128):
+                return bridge_cell(ws,value)
+            key=(type(value),value)
+            if key in cache:return cache[key]
+            result=bridge_cell(ws,value)
+            if len(cache)<2048:cache[key]=result
+            return result
         def values():
             for row in records:
                 checkpoint()
-                yield [bridge_cell(ws,row.get(h)) for h in headers]
+                if cache_scalars:yield [cell(row.get(h)) for h in headers]
+                else:yield [bridge_cell(ws,row.get(h)) for h in headers]
         return table_records(header,values(),sheet,required)
     finally:book.close()

@@ -8,7 +8,10 @@ import engine
 from runtime_support import checkpoint,Cancelled
 
 
-def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None,operating=None,root=None):
+_CELL_TYPES = frozenset((str,int,float,bool,type(None)))
+
+
+def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None,operating=None,root=None,scheduled_scalars=False):
     """Top-level spawn target. Only original sequence number and resolved path cross in."""
     report={'path':path,'rows':0,'stores':0,'error':''}
     try:
@@ -41,7 +44,13 @@ def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None,op
         for raw in rows:
             code=code_for(raw)
             sku,sku_error=engine.adapter.identifier(raw.get(sf['sku']))
-            raw=copy.deepcopy(raw)
+            # A scheduled reader owns its row, but never mutate a workbook record.
+            # Scalar cells are immutable; preserve recursive isolation for other codecs.
+            if scheduled_scalars and type(raw) is dict and all(
+                    type(v) in _CELL_TYPES for v in raw.values()):
+                raw=raw.copy()
+            else:
+                raw=copy.deepcopy(raw)
             raw['基础单位']=raw.get('基础单位',raw.get('库存单位',raw.get('单位类型')))
             values={k:v for k,v in raw.items() if k!='_row'}
             # Invalid SKU rows remain distinct and are diagnosed by the original adapter.

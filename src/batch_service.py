@@ -2,7 +2,8 @@
 from __future__ import annotations
 import copy,json,multiprocessing,os,time
 from collections import defaultdict,deque
-from concurrent.futures import ProcessPoolExecutor,wait,FIRST_COMPLETED
+from concurrent.futures import ProcessPoolExecutor,ThreadPoolExecutor,wait,FIRST_COMPLETED
+from contextlib import nullcontext
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 import engine
@@ -18,7 +19,21 @@ class NoReadableSales(ValueError):
         self.files = files
 
 
-def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None,frozen_master=None):
+def _same_cells(a,b):
+    # Strictly sufficient for the historical JSON fingerprint. Python equality
+    # alone conflates bool/int/float and +/-0. Fallback handles those and dates.
+    if a!=b:
+        return False
+    for k,v in a.items():
+        t=type(v)
+        if t is not type(b[k]) or t not in (str,int,float,bool,type(None)):
+            return False
+        if t is float and v==0:
+            return False
+    return True
+
+
+def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None,frozen_master=None,scheduled_scalars=False):
     choices=getattr(paths,'choices',{})
     paths=list(dict.fromkeys(str(Path(p).resolve()) for p in paths))
     catalogs=(products if checked is not None else copy.deepcopy(products)) if isinstance(products,dict) else None
@@ -60,6 +75,14 @@ def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None,froz
         from operating_data.compare import MergeLog
         log=MergeLog(trace)
     for (store,sku),records in groups.items():
+        if scheduled_scalars:
+            first=records[0]
+            if len(records)==1 or all(_same_cells(first['values'],other['values']) for other in records[1:]):
+                selected.append(first)
+                if trace:
+                    for other in records[1:]:log.merged(other,first)
+                duplicates+=len(records)-1
+                continue
         variants=[];seen={}
         for rec in records:
             fingerprint=json.dumps({k:v for k,v in rec['values'].items() if v is not None},sort_keys=True,ensure_ascii=False,default=str)
@@ -79,7 +102,7 @@ def intake(paths,products,progress=lambda s:None,cancel=None,*,checked=None,froz
         return pair_intake(value,checked,catalogs or products,progress,cancel,frozen_master)
     return value
 
-def prepare(data,progress=lambda s:None,cancel=None,*,catalog_tables=None):
+def prepare(data,progress=lambda s:None,cancel=None,*,catalog_tables=None,scheduled_scalars=False):
     """Project deduplicated records through the exact historical XLSX cell boundary."""
     versions={}
     if any(r.get('operating') for r in data.get('files',())):
@@ -93,7 +116,7 @@ def prepare(data,progress=lambda s:None,cancel=None,*,catalog_tables=None):
         else:records.append(c['variants'][c['choice']])
     if not records:raise ValueError('所有记录均有冲突，请先选择保留记录。')
     from table_records import bridge_table
-    sales_table=bridge_table(data['headers'],(r['values'] for r in records),'补货建议',checkpoint=lambda:engine.checkpoint(cancel))
+    sales_table=bridge_table(data['headers'],(r['values'] for r in records),'补货建议',checkpoint=lambda:engine.checkpoint(cancel),cache_scalars=scheduled_scalars)
     from source_binding import bindings,restore
     origins=bindings(sales_table,records,data['headers'])
     if data.get('catalogs'):
@@ -257,9 +280,15 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
     trace=getattr(input_for,'timing',None)
     pending=deque(jobs.items());active={};out={};pool_error=None;waiting=None
     reserve=256*1024**2
+    def resources():
+        try:
+            return system() or {}
+        except OSError:
+            # Counters can become unavailable during a run. Disable private read-ahead.
+            return {}
     def room_bytes():
-        sample=system()
-        return sample['commit_limit_bytes']-sample['commit_total_bytes']-shared.reserved() if 'commit_limit_bytes' in sample else None
+        sample=resources()
+        return sample['commit_limit_bytes']-sample['commit_total_bytes']-shared.reserved() if 'commit_limit_bytes' in sample and 'commit_total_bytes' in sample else None
     def wait_for_memory(store,room,required):
         nonlocal waiting
         unit=64*1024**2
@@ -273,8 +302,11 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
         nonlocal pool_error
         if pool_error is None:pool_error=pool_failure(exc,prefix)
         return pool_error
-    with ProcessPoolExecutor(max_workers=max_workers,mp_context=multiprocessing.get_context('spawn'),initializer=prepare_pool_worker,initargs=(prefix,)) as pool:
-        drain=getattr(input_for,'dispatch_mode','original')=='drain'
+    mode=getattr(input_for,'dispatch_mode','original') if max_workers>1 else 'original'
+    pipeline=mode=='pipeline'
+    preparation=ThreadPoolExecutor(1,thread_name_prefix='scheduled-read') if pipeline else nullcontext()
+    with preparation as reader, ProcessPoolExecutor(max_workers=max_workers,mp_context=multiprocessing.get_context('spawn'),initializer=prepare_pool_worker,initargs=(prefix,)) as pool:
+        drain=mode in ('drain','pipeline')
         def collect(done):
             while done:
                 future=done.pop()
@@ -298,10 +330,46 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
             while done:=[f for f in active if f.done()]:
                 collect(list(reversed(done)))
 
+        def prepare_step(fn,*args,**kwargs):
+            # The only pending read belongs to the next eligible store. No callbacks
+            # acquire locks, mutate the runner or write business data.
+            future=reader.submit(fn,*args,**kwargs)
+            while not future.done():
+                wait((*active,future),timeout=.2,return_when=FIRST_COMPLETED)
+                drain_completed()
+                if pool_error or cancel and cancel.is_set():
+                    future.cancel()
+                    break
+            if pool_error:
+                raise RuntimeError(pool_error)
+            if cancel and cancel.is_set():
+                from runtime_support import Cancelled
+                raise Cancelled('本次已停止')
+            drain_completed()
+            return future.result()
+
+        def prepare_one(store):
+            amount=input_for.prepare_bytes(store) if pipeline else 0
+            if amount:
+                sample=resources()
+                room=min(sample.get('commit_limit_bytes',0)-sample.get('commit_total_bytes',2**63),
+                         sample.get('physical_available_bytes',0))-shared.reserved()
+                if room>=amount+reserve and trace is not None:
+                    trace.event(store,'limit_change',lanes=max_workers,preparing=1,ready=0,
+                                active=len(active),bytes=amount,room=room,code=mode)
+                    try:
+                        return input_for(store,prepare_step)
+                    finally:
+                        trace.event(store,'limit_change',lanes=max_workers,preparing=0,ready=0,
+                                    active=len(active),bytes=0,code=mode)
+                trace.event(store,'wait_reason',code='memory',bytes=amount,room=max(0,room))
+            return input_for(store)
+
         def fill():
             nonlocal waiting
             if pool_error or cancel and cancel.is_set():waiting=None;return
             if not pending or len(active)>=max_workers:return
+            waiting=None
             room=room_bytes()
             while pending and len(active)<max_workers and not (cancel and cancel.is_set()):
                 store,settings=pending[0]
@@ -313,7 +381,15 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
                         wait_for_memory(store,room,128*1024**2+reserve)
                         return
                     with begin('calculation.prepare_store'):
-                        store_inputs[store]=input_for(store)
+                        try:store_inputs[store]=prepare_one(store)
+                        except Exception:
+                            if trace:trace.event(store,'failed',code='input')
+                            # A stopped read must not discard work already dispatched.
+                            if drain:
+                                while active:
+                                    finished,_=wait(active,return_when=FIRST_COMPLETED)
+                                    collect(finished)
+                            raise
                     if drain:
                         drain_completed()
                         if pool_error or cancel and cancel.is_set() or not input_for.valid(store):return
