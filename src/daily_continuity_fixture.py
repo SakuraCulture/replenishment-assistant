@@ -34,7 +34,7 @@ def validate(win, root, phase):
         raise ValueError('仅限独立合成样本目录')
     data = load(sample/'frozen.json')
     stores = {r['store'] for r in data['orders'].values()}
-    if stores != {f'QA87{n+1:03d}' for n in range(data['stores'])} or not 1 <= len(stores) <= 40:
+    if stores != {f'QA87{n+1:03d}' for n in range(data['stores'])} or not 1 <= len(stores) <= (120 if spec.get("prep_probe") and spec["mode"]=="scheduled" else 40):
         raise ValueError('非隔离门店')
     for name, digest in data['hashes'].items():
         if spec.get('odc',{}).get('absent') and name.startswith(('sales/','catalogs/')):

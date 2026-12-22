@@ -84,14 +84,22 @@ class Repository:
     @contextmanager
     def db(self,write=False,*,immediate=False):
         from workbench_writer import connect
+        if write:
+            from prep_timing import db_done,_clock
+            queued=_clock()
         db=connect(self.path,timeout=.05 if immediate else 1,create=True) if write else sqlite3.connect(self.path,timeout=1)
         db.row_factory=sqlite3.Row
         try:
             if write:
                 from sqlite_write import begin,commit
+                turn=_clock()
                 begin(db,None,deadline=monotonic() if immediate else None)
+                locked=_clock()
             yield db
-            if write:commit(db,None,deadline=monotonic()+.1 if immediate else None)
+            if write:
+                committing=_clock()
+                commit(db,None,deadline=monotonic()+.1 if immediate else None)
+                db_done(queued,turn,locked,committing,_clock())
         except BaseException:db.rollback();raise
         finally:db.close()
 

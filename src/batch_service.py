@@ -155,6 +155,8 @@ def calculate_store(loaded:InputBatch,store:str,settings:StoreSettings,profile,p
         return calculate(loaded,store,settings,profile,progress,cancel)
     trial={'_trial_rows_only':True} if _trial_rows_only else {}
     engine.checkpoint(cancel)
+    from prep_timing import core
+    core()
     started=time.time()
     if loaded.get('catalogs'):loaded=warehouse_catalog.route_store(loaded,store,settings.get('supply_route'))
     if settings.get('parameter_config'):
@@ -171,6 +173,7 @@ def calculate_store(loaded:InputBatch,store:str,settings:StoreSettings,profile,p
         holiday_scenes=settings.get('holiday_scenes'),holding_policies=settings.get('product_holding'),**trial)
     if loaded.get('catalogs'):result.update(catalogs=loaded['catalogs'],supply_route=loaded['supply_route'])
     result['version']=diagnostic();result['task']={'pid':os.getpid(),'started':started,'finished':time.time()}
+    core()
     result['effective_settings']=copy.deepcopy(settings)
     if settings.get('daily_policies'):
         from daily_policy import apply
@@ -251,6 +254,7 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
     runtime=current()
     prefix=runtime.folder/'worker-errors'/('calculation-'+uuid4().hex) if runtime is not None else None
     system=system or Counters().system
+    trace=getattr(input_for,'timing',None)
     pending=deque(jobs.items());active={};out={};pool_error=None;waiting=None
     reserve=256*1024**2
     def room_bytes():
@@ -262,6 +266,7 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
         state=(store,room//unit,required)
         if waiting!=state:
             waiting=state
+            if trace:trace.event(store,'wait_reason',code='memory',room=max(0,room),bytes=required)
             notify(store,'等待内存' if input_for is not None else '排队中',None,
                    f'提交余量 {max(0,room)/1024**2:,.0f} MiB，预计需要 {required/1024**2:,.0f} MiB（含保护余量）；恢复后自动继续')
     def fail_pool(exc):
@@ -296,8 +301,9 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
                 if room is not None:room-=required
                 waiting=None;pending.popleft();one={**common,**store_inputs.pop(store)}
                 notify(store,'计算中',None,'')
-                try:future=pool.submit(calculate_store,one,store,copy.deepcopy(settings),
-                                       profile if input_for is not None else copy.deepcopy(profile))
+                try:
+                    args=(one,store,copy.deepcopy(settings),profile if input_for is not None else copy.deepcopy(profile))
+                    future=trace.submit(pool,calculate_store,store,*args) if trace else pool.submit(calculate_store,*args)
                 except BrokenProcessPool as exc:
                     if retain_results:out[store]=None
                     notify(store,'计算失败',None,fail_pool(exc));return
@@ -313,7 +319,7 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
                 future=done.pop()
                 store=active.pop(future)
                 try:
-                    result=future.result()
+                    result=trace.result(store,future) if trace else future.result()
                 except BrokenProcessPool as exc:
                     if retain_results:out[store]=None
                     notify(store,'计算失败',None,fail_pool(exc))

@@ -150,6 +150,11 @@ def source_bound_jobs(repo, rid, jobs, bindings):
 
 
 class PendingInputs:
+    timing = None
+
+    def mark(self,store,stage,**kwargs):
+        if self.timing:self.timing.event(store,stage,**kwargs)
+
     def __init__(self, runner, manifest, catalogs, allowed):
         from warehouse_catalog import product_table
         self.runner, self.catalogs = runner, catalogs
@@ -174,8 +179,10 @@ class PendingInputs:
         from performance_log import begin
         r=self.runner
         name='input:'+code
+        self.mark(code,'prepare_start')
         if name in self.digests:
             loaded=r.repo.value(r.rid,name,expected=self.digests[name])
+            self.mark(code,'read_done',code='snapshot')
         else:
             paths=self.files[code]
             checked=[]
@@ -198,6 +205,8 @@ class PendingInputs:
                 if (path,digest) not in self.archived:
                     retain(r.repo.path,path,digest,value['report'],r.progress,r.cancel)
                     self.archived.add((path,digest))
+            modes={self.choices.get(path,{}).get('mode','excel') for path in paths}
+            self.mark(code,'read_done',code=next(iter(modes)) if len(modes)==1 else 'mixed')
             intake=batch_service.intake(paths,self.catalogs,progress=r.progress,cancel=r.cancel,checked=checked)
             # Source identity has been checked around the read and archived by hash.
             intake['frozen']=True
@@ -209,11 +218,17 @@ class PendingInputs:
                         'catalogs':{w:metadata(c) for w,c in self.catalogs.items()}}
             else:
                 loaded=batch_service.prepare(intake,cancel=r.cancel,catalog_tables=self.tables)
+            self.mark(code,'normalize_done')
             head=snapshots.input_head(loaded)
             loaded['intake']={k:v for k,v in loaded['intake'].items() if k!='catalogs'}
             with begin('calculation.persist_store_input'):
-                r.repo.save_value(r.rid,name,loaded,r.epoch,input_head=head)
+                from prep_timing import _writer
+                token=_writer.set((self.timing,code,'input') if self.timing else None)
+                try:r.repo.save_value(r.rid,name,loaded,r.epoch,input_head=head)
+                finally:_writer.reset(token)
+            self.mark(code,'input_saved')
         common,stores=batch_service.calculation_inputs(loaded,{code:None},True)
+        self.mark(code,'ready',rows=len(stores[code]['normalized']))
         return {**common,**stores[code]}
 
 
@@ -388,12 +403,22 @@ class Runner:
                         self.repo.save_value(rid,'new-product-store-lists',bindings,self.epoch)
                     jobs=source_bound_jobs(self.repo,rid,jobs,bindings)
                 self.update('计算门店',f'同时计算最多{workers}家；运行中的门店安全完成后暂停')
+                from prep_timing import Trace,_writer
+                trace=inputs.timing=Trace(self.repo.path.parent,self.epoch,jobs)
+                trace.event(None,'limit_change',lanes=workers,code='original')
+                for code in jobs:trace.event(code,'eligible')
                 persistence=[]
                 def notify(s,state,result,error):
                     if result is not None:
+                        trace.event(s,'save_start')
+                        token=_writer.set((trace,s,'result'))
                         try:self.repo.save_value(rid,'result:'+s,result,self.epoch,store=s,
                                                  review=snapshots.projection(result,frozen.get('new_focus')))
-                        except Exception as exc:persistence.append(exc);self.cancel.set();raise
+                        except Exception as exc:
+                            trace.event(s,'failed',code='result')
+                            persistence.append(exc);self.cancel.set();raise
+                        finally:_writer.reset(token)
+                        trace.event(s,'saved')
                     else:
                         self.repo.store_state(rid,s,{'计算中':'RUNNING','等待内存':'WAITING_MEMORY',
                                                   '已停止':'PENDING'}.get(state,'FAILED'),error or state,self.epoch)
@@ -403,6 +428,7 @@ class Runner:
                     profile=priority_list.catalog_profile(catalogs)
                 batch_service.run(None,jobs,profile,workers,notify,self.cancel,input_for=inputs,retain_results=False,
                                   system=getattr(self.backend,'commit_sample',None))
+                trace.event(None,'end',ns=trace.last)
                 if resources:resources.release_heavy(self)
                 if persistence:raise persistence[0]
             checkpoint(self.cancel)
