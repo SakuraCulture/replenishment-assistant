@@ -49,12 +49,12 @@ def verify(ui,win,m,settings,repo,day,mode,root):
         proposal=repo.preview([dict(args,store=s,sku=k) for s,k in pairs],shops,samples)
         assert not proposal['notices'],proposal['notices']
         return repo.save(proposal,shops,samples,'QA')
-    def group(pairs,op=plan.NEW,keep=False,**kw):
+    def group(pairs,op=plan.NEW,draft_only=False,**kw):
         if op==plan.NEW:kw.setdefault('terms',plan.preset('售罄再补'))
         opts=dict(op=op,reason='独立校验',**kw)
         proposal=plan.preview(rules.grouped(repo.list()),pairs,opts,facts,day,samples)
         assert len(plan.pending(proposal))==len(pairs),proposal['rows']
-        if keep:
+        if draft_only:
             plan.retain(repo,proposal,'',{},'QA',{},lambda _:None,None)
             return proposal
         return plan.save(repo,proposal,facts,'QA')
@@ -228,11 +228,42 @@ def verify(ui,win,m,settings,repo,day,mode,root):
         check(len(active())==3 and len(back())==0,'批量恢复后单一归属')
         choose([Y])
         remove('08-退出并移交',pre=lambda d:field(d.related,1))
-        group([Y],plan.JOIN,gid=dest,adopt=True,keep=True)
+        group([Y],plan.JOIN,gid=dest,adopt=True)
         ready()
-        library(0,'09-新归属保留',counts=(0,1),save=False)
+        replacement=active()[Y]
+        check(replacement['managed']['gid']==dest and replacement['id']!=back()[0]['id'],
+              '原常态甲已退，乙的新身份已正式保存')
+        def fight(d):
+            r=d.result['rows'][0]
+            check('已有现行安排' in r['issue'] and replacement['id'][:8] in r['competing'],
+                  '恢复待核明确展示当前归属编号')
+        library(0,'09-新归属保留',counts=(0,1),post=fight,save=False)
+        check(active()[Y]==replacement,'未确认时保持常态乙')
         library(0,'10-新归属确认转回',pre=lambda d:(ui.click(d.replace),field(d.related,1)),counts=(1,0))
-        check(len(repo.list(day=day))==3 and active()[Y]['managed']['gid']==gid,'新归属确认转回不会双重执行')
+        check(len(repo.list(day=day))==3 and active()[Y]['managed']['gid']==gid and
+              {r['id'] for r in back()}=={replacement['id']},'新归属确认转回不会双重执行')
+    elif mode=='lifepatch':
+        first=add([X,Y])
+        ready()
+        choose([X])
+        remove('01-只清上限',pre=lambda d:(field(d.method,1),field(d.side,1)),counts=(1,0))
+        check(active()[X]['maximum'] is None and active()[X]['minimum']==3,'只清上限不移除下限')
+        library(2,'02-撤销清除',mark=False,find=results[-1]['id'],counts=(1,0))
+        check(active()[X]['maximum']==12 and active()[X]['revision']==3,'撤销清除按原值')
+        proposal=repo.preview([dict(id=first[1]['id'],expected=1,enabled=False)],shops,samples)
+        repo.save(proposal,shops,samples,'QA-disabled')
+        ready()
+        check(Y not in active() and len(back())==0,'停用并非删除')
+        library(2,'03-撤销批量停用',mark=False,find='QA-disabled',counts=(1,0))
+        check(active()[Y]['maximum']==12 and active()[Y]['revision']==3,'按原凭据恢复停用')
+        aid=group([U],label='移交原归属')['action']['gid']
+        bid=group([V],label='移交目标')['action']['gid']
+        moving=group([U],plan.JOIN,gid=bid,adopt=True,keep=True)
+        ready()
+        check(active()[U]['managed']['gid']==bid,'原按策略管理完成成员转移')
+        library(2,'04-撤销原工作台转移',mark=False,find=moving['id'],counts=(1,0))
+        check(active()[U]['managed']['gid']==aid and active()[V]['managed']['gid']==bid and
+              len(repo.list(day=day))==4,'恢复原归属及其他成员不变')
     elif mode=='lifebatch':
         add([X,Y,Z])
         add([X],name='另一条',minimum=1,maximum=16)
@@ -363,9 +394,9 @@ def verify(ui,win,m,settings,repo,day,mode,root):
         from PySide6.QtWidgets import QInputDialog
         drafts=[jobs.Job(jobs.ADD,reason='草稿'+str(i)) for i in range(3)]
         for d in drafts:d.disk=jobs.save_job(repo,d)
-        done=group([Y],label='有回执',keep=True)
+        done=group([Y],label='有回执',draft_only=True)
         plan.save(repo,done,facts,'QA')
-        pending=group([X],label='未提交',keep=True)
+        pending=group([X],label='未提交',draft_only=True)
         def confirm(d):
             assert isinstance(d,QInputDialog)
             d.setTextValue('QA113')
