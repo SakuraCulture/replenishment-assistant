@@ -428,12 +428,23 @@ class Repository:
             sql = f'SELECT DISTINCT sku FROM {TABLE} WHERE enabled=1 AND starts<=? AND (ends IS NULL OR ends>=?) AND (json_extract(payload, \'$.minimum\') IS NOT NULL OR json_extract(payload, \'$.maximum\') IS NOT NULL)'
             args = (day, day)
             if field is not None:
-                sql += ' AND json_extract(payload, ?) IS NOT NULL'
-                args += ('$.'+field,)
+                # A temporary term can create or clear one side without a ledger write on expiry.
+                sql = sql.replace('DISTINCT sku','sku,payload')
             if store is not None:
                 sql += ' AND store=?'
                 args += (store,)
-            return {sku for sku, in db.execute(sql, args)}
+            if field is None:
+                return {sku for sku, in db.execute(sql,args)}
+            from strategy_plan import current
+            selected=set()
+            for sku,payload in db.execute(sql,args):
+                entry=loads(payload)
+                if plan:=entry.get('managed'):
+                    event=current(plan,day)
+                    value={**plan['base'],**plan['own'],**(event['terms'] if event else {})}.get(field)
+                else:value=entry.get(field)
+                if value is not None:selected.add(sku)
+            return selected
 
     def scoped_keys(self, axis):
         if axis not in ('store', 'sku'):

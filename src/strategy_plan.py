@@ -149,6 +149,10 @@ def resolve_batch(result,frozen):
                         (meta.get('routing') or {}).get('assigned')!=wh or not meta.get('product_revision')):
                     raise ValueError('当批供货仓、来源或版本待核')
                 step=decimal(row.get('BD'),'实际出库量')
+                if 'O' in row:
+                    from quantity_contract import default_outbound_step
+                    if decimal(default_outbound_step(row['O']))!=step:
+                        raise ValueError('当批出库原值与有效步长不一致')
                 if step<=0:raise ValueError('出库步长待核')
                 steps.add(step)
                 evidence.append([wh,meta['product_revision'],scalar(step)])
@@ -194,16 +198,32 @@ def bounds(plan,day,step):
     return t[LOW],t[HIGH]
 
 
+def previous_bounds(record,day,step,row,*,normal=False):
+    """A changed pack can invalidate the OLD target. Never borrow its valuation.
+    A human correction must still honour a stop and pass every NEW interval.
+    """
+    plan=record['managed']
+    if normal:plan=dict(plan,events=[])
+    try:
+        return bounds(plan,day,step)
+    except ValueError as exc:
+        recorded=record.get('pack_step')
+        if recorded is None or decimal(recorded)==decimal(step):raise
+        previous=bounds(plan,day,recorded)
+        row['old_issue']=f"原出库 {recorded} 改为 {step}，原区间无法沿用 · {exc}"
+        return None,0 if previous[1]==0 else None
+
+
 def member(old, group, args, day, step):
     op=args['op']
     patch=args.get('terms',{})
     if set(patch)-set(SIDES):raise ValueError('未知目标字段')
     plan=deepcopy(old)
     if op in (NEW,JOIN):
-        if old and old['gid']==group['gid']:return old
-        if old and 'keep' not in args:raise ValueError('请确认转移时保留或移除独立值')
-        plan=dict(group,own=plan['own'] if plan and args.get('keep') else {},
-                  events=plan['events'] if plan else [],joined=day,join_reason=args['reason'])
+        if not old or old['gid']!=group['gid']:
+            if old and 'keep' not in args:raise ValueError('请确认转移时保留或移除独立值')
+            plan=dict(group,own=plan['own'] if plan and args.get('keep') else {},
+                      events=plan['events'] if plan else [],joined=day,join_reason=args['reason'])
     elif not old:raise ValueError('请先确认常态归属')
     elif op==REVISE:
         if plan['gid']!=group['gid']:raise ValueError('不属于本次统一修订范围')
@@ -216,11 +236,33 @@ def member(old, group, args, day, step):
         plan['own'].update(patch)
     elif op==FOLLOW:
         for side in args['reset']:plan['own'].pop(side,None)
+    elif op==SEASON:
+        label=args.get('label','').strip()
+        if not label or len(label)>80:raise ValueError('请填写临时名称，最多80字')
+        start,end=rules.end_date(args.get('start')),rules.end_date(args.get('end'))
+        if not start or not end or not day<=start<=end or not rules.after_end(end):
+            raise ValueError('临时起止须完整，开始不得早于今天，结束不得早于开始')
+        if not patch:raise ValueError('临时至少替代一侧，请填写数量或选择经营方式')
+        for event in plan['events']:
+            if event['start']<=end and event['end']>=start:
+                raise ValueError(f"期间交叉 · {event['label']} {event['start']} 至 {event['end']}，请拆期或排除")
+        if set(patch)&set(plan['own']) and not args.get('replace_own'):
+            raise ValueError('涉及独立值，请明确确认临时替代，或排除本组')
+        stopped=convert(plan['own'].get(HIGH,plan['base'].get(HIGH)),step)==0
+        plan['events'].append(dict(id=args['event_id'],label=label,start=start,end=end,terms=patch,
+                reason=args['reason'],release=bool(stopped and args.get('release')),
+                replace_own=bool(args.get('replace_own'))))
+        plan['events'].sort(key=lambda e:e['start'])
+    elif op==END:
+        active=[x for x in plan['events'] if x['id']==args.get('event_id') and x['end']>=day]
+        if len(active)!=1:raise ValueError('不在该临时安排的未结束名单内')
+        plan['events'].remove(active[0])
     elif op==REMOVE:
         if any(x['end']>=day for x in plan['events']):raise ValueError('仍有临时安排，请先确认提前结束')
         return None
     else:raise ValueError('未知策略操作')
     if plan:
+        plan['own'].update(args.get('specific',{}))
         target(dict(plan,events=[]),day,step)
         for e in plan['events']:
             if e['end']>=day:target(plan,max(day,e['start']),step)
@@ -241,6 +283,7 @@ def master(owners,args,pairs):
     gid=args.get('gid','')
     name=args.get('label','').strip()
     if op==NEW:
+        if not any(args.get('terms',{}).values()):raise ValueError('新常态须至少设置一侧持有量')
         if not name or len(name)>80:raise ValueError('请填写新常态名称，最多80字')
         if not gid or gid in owners:raise Conflict('新归属身份已被使用，请重新预览')
         return dict(gid=gid,label=name,version=1,base=args['terms'])
@@ -272,6 +315,7 @@ def preview(ledger,pairs,opts,facts,day,products,*,changes=None,cancel=None):
     if not args.get('reason','').strip() or len(args['reason'])>200:raise ValueError('请填写本次经营原因（最多200字）')
     if not pairs or len(set(pairs))!=len(pairs):raise ValueError('请核对勾选范围，店品不得重复')
     if op==NEW:args.setdefault('gid',uuid4().hex)
+    if op==SEASON:args.setdefault('event_id',uuid4().hex)
     group=master(groups((v for rows in ledger.values() for v in rows),day),args,pairs)
     out={}
     for pos,pair in enumerate(pairs):
@@ -307,7 +351,7 @@ def preview(ledger,pairs,opts,facts,day,products,*,changes=None,cancel=None):
             if old and active[0].get('merchant') and active[0]['merchant']!=args.get('merchant'):
                 raise ValueError('原归属企业不符，请核实企业绑定')
             if old:
-                row['old']=bounds(old,day,step)
+                row['old']=previous_bounds(active[0],day,step,row)
             elif active:
                 if op not in (NEW,JOIN) or not local.get('adopt'):
                     raise ValueError('沿用原规则，须明确确认接管现有范围')
@@ -319,7 +363,9 @@ def preview(ledger,pairs,opts,facts,day,products,*,changes=None,cancel=None):
                 if not row['old'][1] or row['old'][1]>=step:
                     raise ValueError('本组不属于正上限不足一箱')
                 local['terms']={HIGH:quantity(step if local.get('fixed') else 1,FIXED if local.get('fixed') else BOX)}
-                if old:local['op']=EDIT
+                if old:
+                    local['op']=EDIT
+                    row['op']=EDIT
                 elif not active:raise ValueError('没有原策略')
             plan=member(old,group,local,day,step)
             if local.get('one_box') and not old:
@@ -329,16 +375,24 @@ def preview(ledger,pairs,opts,facts,day,products,*,changes=None,cancel=None):
             if len(row['reason'])>200:raise ValueError('经营原因过长')
             if plan:
                 tick=target(plan,day,step)
-                new=tick[LOW],tick[HIGH]
+                as_of=local['start'] if op==SEASON else day
+                intended=target(plan,as_of,step)
+                if old and as_of!=day:row['old']=previous_bounds(active[0],as_of,step,row)
+                new=intended[LOW],intended[HIGH]
+                row['execution']=intended
+                row['periods']=[dict(label=x['label'],start=x['start'],end=x['end'],
+                                    values=bounds(plan,max(day,x['start']),step),restore=rules.after_end(x['end']),
+                                    following=bounds(plan,rules.after_end(x['end']),step))
+                                for x in plan['events'] if x['end']>=day]
                 normal=bounds(dict(plan,events=[]),day,step)
                 row.update(tick=tick,normal=normal)
-                if any(x and x[1]==OFFSET for x in patch_values(plan,day)) and op!=REMOVE and (
+                if any(x and x[1]==OFFSET for x in patch_values(plan,day)) and op not in (REMOVE,END) and (
                         step!=int(step) or f.get('position') is None or f['position']<0 or f['position']!=int(f['position'])):
                     raise ValueError('提前补需要可核的非负整数库存位置，请改用自定义试算')
             else:
                 new=(None,None)
                 normal=new
-            was=bounds(dict(old,events=[]),day,step) if old else row['old']
+            was=previous_bounds(active[0],day,step,row,normal=True) if old else row['old']
             if (was[1]==0 and normal[1]!=0 or row['old'][1]==0 and new[1]!=0) and not local.get('release'):
                 raise ValueError(STOP)
             if op in (NEW,JOIN) and active and (not old or old['gid']!=group['gid']):
@@ -347,10 +401,10 @@ def preview(ledger,pairs,opts,facts,day,products,*,changes=None,cancel=None):
             if plan==old:row['op']='无变化'
             price=fixed(f.get('price'))
             cap=money(fixed(new[1]),price)
-            before=money(fixed(row['old'][1]),price)
+            before=None if row.get('old_issue') else money(fixed(row['old'][1]),price)
             row.update(plan=plan,new=new,estimate=cap,prior_value=before,
                        delta=cap-before if cap is not None and before is not None else None,
-                       pack_value=money(step,price),relax=was[1]==0 and normal[1]!=0,
+                       pack_value=money(step,price),relax=(was[1]==0 and normal[1]!=0 or row['old'][1]==0 and new[1]!=0),
                        trial=evaluate(*new,step,f.get('position')))
         except (ValueError,TypeError,ArithmeticError) as exc:
             row.update(problem=str(exc))

@@ -42,8 +42,9 @@ def start(win,repo,day,root,modal,check,wait,shot,report,mode):
     QTest.qWait(120)
     ui=Driver(root,report,modal,check,wait,shot)
     m,settings=seed(win,day,ui)
-    if mode=='routes':
-        routes(ui,win,m,day)
+    if mode in ('routes','triplet'):
+        if mode=='routes':routes(ui,win,m,day)
+        else:triplet(ui,m,day)
         ui.finish()
         return
     if mode!='box':
@@ -156,22 +157,7 @@ def routes(ui,win,m,day):
         ui.check(len(b.checked)==119 and len(b.choice_specs)==119,'第1与第3页保留119款，不含第2页')
         ui.shot('06-跳页选择',x)
         ui.click(x.choose)
-    from types import SimpleNamespace
-    from PySide6.QtCore import QObject, Signal
-    class Offline(QObject):
-        loaded=Signal(object)
-        load_error=Signal(str)
-        progress=Signal(str)
-        refresh_progress=Signal(str,str,str)
-        data=cat
-        refresh_status={}
-        def actions(self):return ()
-        def schedule(self,*a,**k):pass
-    host=SimpleNamespace(public_products=Offline(),work_repository=m.host.work_repository)
-    cat.source_errors={}
-    cat.focus_error=cat.mapping_error=''
-    cat.enrichment_pending=False
-    picker=Picker(m,host,actual_prices=True)
+    picker=offline_picker(m,cat)
     ui.modal(picker.exec,'sharedProductPicker',dialog)
     ui.check(len(picker.result_specs)==119,'确认无范围扩大')
     j=Job(ADD,day)
@@ -188,3 +174,100 @@ def routes(ui,win,m,day):
     ui.check('reduction' not in diagnose([dict(policy,revision=2)],day,fact,None),'版本不符不冒用真实减量')
     ui.check(diagnose([policy],day,dict(fact,position=None),None)['state']=='资料待核','缺在途不计为达成')
     ui.report['A20']={k:str(v) for k,v in r.items()}
+    import strategy_plan as p
+    pair=('S','K')
+    zero=dict(step=Decimal(12),position=Decimal(0),unit='个',wh='山东仓',version='1',price=None)
+    trial=p.preview({},[pair],dict(op=p.NEW,label='售罄',reason='核对',terms=p.preset('售罄再补')),
+                    {pair:zero},day,{'K':dict(name='商品',unit='个')})['rows'][pair]
+    ui.check(not trial['problem'] and trial['estimate'] is None and trial['trial']['guarantee']==12,
+             '真实零库存、缺售价保留数量，不估金额')
+    ui.check('reduction' not in diagnose([policy],day,zero,None),'未试算不报实际减量')
+
+
+def offline_picker(m,cat):
+    from product_catalog_picker import Picker
+    from types import SimpleNamespace
+    from PySide6.QtCore import QObject, Signal
+    class Offline(QObject):
+        loaded=Signal(object)
+        load_error=Signal(str)
+        progress=Signal(str)
+        refresh_progress=Signal(str,str,str)
+        data=cat
+        refresh_status={}
+        def actions(self):return ()
+        def schedule(self,*a,**k):pass
+    host=SimpleNamespace(public_products=Offline(),work_repository=m.host.work_repository)
+    cat.source_errors={}
+    cat.focus_error=cat.mapping_error=''
+    cat.enrichment_pending=False
+    return Picker(m,host,actual_prices=True)
+
+
+def triplet(ui,m,day):
+    """Use only masked site facts. The independent expected CSV is opened AFTER selection."""
+    import csv,json,hashlib
+    from collections import Counter
+    from product_catalog import Catalog
+    from product_strategy_batch import read_scope
+    from product_strategies_smoke import example
+    from warehouse_catalog import revision
+    payload=(ui.root/'triplet.json').read_bytes()
+    ui.check(hashlib.sha256(payload).hexdigest()=='b3845a70ff05cc0a8da4e3a8101dd2839470a42dfc57f497cdf8a996b0b474c4',
+             '原样本脱敏输入校验')
+    data=json.loads(payload)
+    books={}
+    for wh,sites in data['pub'].items():
+        book=example(wh,day,898)
+        book['items']={k:dict(book['items'][k],商品单位=unit,出库箱规=step,商品状态=status)
+                       for k,(step,status,unit) in sites.items()}
+        book['revision']=revision(book['items'])
+        books[wh]=book
+    cat=Catalog(books,{},day,{})
+    sources={}
+    for s,rows in data['rows'].items():
+        result=sources[s]=dict(rows=[])
+        for k,wh,match,unit,step,disabled,ban,refused,stopped,assigned,version in rows:
+            result['rows'].append(dict(B=s,E=k,AU=wh,G=unit,BD=step,S='禁用' if disabled else '启用',
+                _source='资料匹配' if match else '无匹配',_meta=dict(
+                admission=dict(reasons=['受限'] if refused else []),execution_exclusions=['不执行'] if ban else [],
+                export_status='停采' if stopped else '正常',routing=dict(assigned=wh if assigned else None),
+                product_revision=books[wh]['revision'] if version else '')))
+    picker=offline_picker(m,cat)
+    def select(x):
+        b=x.browser
+        ui.wait(lambda:len(b.keys)==898 and not b.query_pending,'三店范围898款')
+        def fill(v):
+            ui.typed(v.ranges['outbound'][0],'2','单独设置最小出库量')
+            ui.shot('21-最小出库量不选售价',v)
+            ui.enter(v,'应用筛选')
+        ui.modal(lambda:ui.click(b.filters.extra),'商品目录 · 详细筛选',fill)
+        ui.wait(lambda:len(b.keys)==519 and not b.query_pending,'目录命中519款')
+        ui.enter(x,'勾选筛选')
+        ui.shot('22-确认跨页519款',x)
+        ui.click(x.choose)
+    ui.modal(picker.exec,'sharedProductPicker',select)
+    scope=read_scope(m.repo,tuple(sources),tuple(picker.result_values),picker.result_specs,cat,sources,day,None)[0]
+    ui.check(scope.theoretical==1557 and len(scope.rows)==527 and scope.unresolved==1027 and scope.excluded==3,
+             f'实际入选 {len(scope.rows)}，排除 {scope.excluded}，待核 {scope.unresolved}')
+    included=Counter(scope.rows)
+    counts=Counter(s for s,k in scope.rows)
+    ui.check([counts[s] for s in sorted(sources)]==[175,178,174],'分别175、178、174组')
+    failures=0
+    reasons=Counter()
+    with (ui.root/'history_expected.csv').open(encoding='utf-8-sig') as src,(ui.root/'1557组核对.csv').open('w',encoding='utf-8-sig',newline='') as output:
+        expected=csv.reader(src)
+        writer=csv.writer(output)
+        writer.writerow([*next(expected),'出现次数','实际仓','原因','核对'])
+        for s,k,kind,wh,*tail in expected:
+            pair=('QA0'+s[1:],k[1:].zfill(6))
+            count=included[pair]
+            resolved=scope.warehouses.get(pair,'')
+            why=scope.reasons.get(pair,'')
+            exact=(count==int(kind=='符合出库条件') and (resolved==wh if count else
+                   ('河北仓' in why if kind=='实际仓单件' else (why or '无该商品行')==kind)))
+            reasons[kind]+=1
+            failures+=int(not exact)
+            writer.writerow([s,k,kind,wh,*tail,count,resolved,why or ('无该商品行' if not count else ''),'一致' if exact else '差异'])
+    ui.report['totals']=dict(stores=dict(counts),reasons=dict(reasons),differences=failures)
+    ui.check(not failures and sum(reasons.values())==1557,f'独立逐组对账差异 {failures}')

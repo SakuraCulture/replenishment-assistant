@@ -157,3 +157,73 @@ class Plans(TestCase):
             self.assertEqual(p.history(self.repo,'',review['uid'])[1],data)
             self.assertEqual(self.active()[0]['source']['line'],2)
 
+
+
+    def test_scheduled_override_one_side_expiry_and_intersection(self):
+        gid=self.setup_group()
+        a='2026-12-23'
+        b='2026-12-24'
+        c='2026-12-25'
+        self.use(p.EDIT,terms={p.HIGH:p.quantity(25)})
+        o=dict(label='节庆',start=a,end=b,terms={p.LOW:p.quantity(18)})
+        self.use(p.SEASON,**o)
+        prior=self.active()
+        self.assertEqual(p.bounds(prior[0]['managed'],DAY,12),(1,25))
+        self.assertIn('交叉',self.preview(p.SEASON,**dict(o,start=b,end=c))['rows'][X]['problem'])
+        self.use(p.REVISE,(X,Y),day=a,gid=gid,terms=p.preset('严格件数',2,20))
+        current=self.active(b)[0]['managed']
+        self.assertEqual(p.bounds(current,b,12),(18,25))
+        self.assertEqual(p.bounds(current,c,12),(2,25))
+        self.assertEqual(p.bounds(prior[0]['managed'],c,12),(1,25))
+        self.assertEqual(p.bounds(self.active(DAY)[0]['managed'],DAY,12),(1,25))
+
+    def test_overlap_restore_stop_conflict_and_scoped_corrections(self):
+        self.setup_group()
+        o=dict(label='特殊期',start=DAY,end='2026-12-25',terms=p.preset('严格件数',20,40))
+        self.use(p.EDIT,terms=p.preset('停止新增'))
+        self.assertIn('独立值',self.preview(p.SEASON,**o)['rows'][X]['problem'])
+        self.assertIn('解除停补',self.preview(p.SEASON,replace_own=True,**o)['rows'][X]['problem'])
+        self.use(p.SEASON,release=True,replace_own=True,**o)
+        self.assertEqual(p.bounds(self.active()[0]['managed'],'2026-12-26',12),(None,0))
+        self.assertEqual(self.repo.configured('2026-12-26','A','minimum'),set())
+        self.assertEqual(self.repo.configured(DAY,'A','minimum'),{'01'})
+        self.assertTrue(self.preview(p.REMOVE)['rows'][X]['problem'])
+
+    def test_conflicts_and_cross_tenant_are_not_consumed(self):
+        self.setup_group()
+        old=self.active()
+        old[0]['merchant']='A'
+        result,_=specimen(old)
+        self.assertTrue(result['product_holding_identity'])
+        self.assertEqual(result['rows'][0]['_candidate_qty'],0)
+        self.assertTrue(self.preview(p.SEASON,label='只改下限',start=DAY,end=DAY,
+                                  terms={p.LOW:p.quantity(3,p.BOX)})['rows'][X]['problem'])
+        bad=self.preview(p.SEASON,label='只改下限',start=DAY,end=DAY,
+                         terms={p.LOW:p.quantity(1)})
+        self.assertFalse(bad['rows'][X]['problem'])
+
+    def test_target_missing_price_real_zero_and_without_model(self):
+        from strategy_box import diagnose
+        self.setup_group()
+        fr=fact()
+        fr['price']=None
+        self.f[X]=fr
+        preview=self.preview(p.EDIT,terms=p.preset('严格件数',2,24))
+        self.assertIsNone(preview['rows'][X]['estimate'])
+        self.assertEqual(preview['rows'][X]['trial']['guarantee'],12)
+        r=diagnose(self.active(),DAY,fr,None)
+        self.assertEqual(r['state'],'未达下限')
+        self.assertNotIn('reduction',r)
+        self.assertNotIn('gap',diagnose(self.active(),DAY,dict(fr,position=None),None))
+
+    def test_can_correct_infeasible_previous_trigger_without_valuing_it(self):
+        self.use(p.NEW,label='原箱规',terms=p.preset('提前补一箱',2))
+        self.f[X]=fact(1)
+        unchanged=self.preview(p.EDIT,terms={p.LOW:p.quantity(1)})
+        self.assertIn('触发',unchanged['rows'][X]['problem'])
+        fix=self.preview(p.EDIT,terms=p.preset('售罄再补'))
+        self.assertFalse(fix['rows'][X]['problem'])
+        self.assertIn('原区间无法沿用',fix['rows'][X]['old_issue'])
+        self.assertIsNone(fix['rows'][X]['delta'])
+        self.publish(fix)
+        self.assertEqual(r.active_range(self.active(),DAY),(1,1))
