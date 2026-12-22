@@ -131,6 +131,11 @@ def plans(ui,win,m,settings,repo,day,mode):
             ui.enter(h,'返回')
         ui.modal(lambda:ui.click(m.plans),'planHub',resume)
         ui.check(active()==current,'重开草稿未提交不改原值')
+        from strategy_box import diagnose
+        unknown=diagnose([current[X]],day,{},None)
+        ui.check(unknown['limits_pending'] and unknown['low'] is None and unknown['high'] is None and
+                 'reduction' not in unknown,'缺实际仓不展示批准时的 3 和 14，不推断减量')
+        ui.report['missing_route']=unknown
     guard.stop()
 
 

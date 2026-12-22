@@ -48,7 +48,10 @@ def basis(source, selected, catalog, progress, cancel):
             if step is None or any(fixed(r.get('BD'))!=step for r in rows):
                 f['issue']='当批出库量与仓档不一致'
                 continue
-            if result.get('product_holding_identity',{}).get(k):
+            issue=result.get('product_holding_identity',{}).get(k)
+            # A validated route may be used to correct a former pack-based rule.
+            # A missing identity, mixed routes or a different failure still blocks.
+            if issue and not (len(rows)==1 and (rows[0].get('_strategy_origin') or {}).get('terms_issue')==issue):
                 f['issue']='单位或商品身份待核'
                 continue
             f['step']=step
@@ -85,16 +88,25 @@ def evaluate(low, high, step, position):
     return out
 
 
-def diagnose(entries, day, fact, item):
+def diagnose(entries, day, fact, item, *, merchant=None):
     from strategy_plan import project
-    try:
-        entries=[project(row,day,fact.get('step')) for row in entries]
-    except ValueError as exc:
-        fact=dict(fact,issue=str(exc))
-    lo,hi=map(fixed,active_range(entries,day))
+    from product_strategy_identity import unit_names
     step,p=fact.get('step'),fact.get('position')
     flags=[]
     why=fact.get('issue','')
+    if len(unit_names([fact.get('unit')]+[x.get('unit') for x in entries]))>1:
+        why='策略与当批库存单位不同'
+    managed=any(x.get('managed') for x in entries)
+    if managed:
+        if len(entries)!=1:why='存在多条生效归属'
+        elif entries[0].get('merchant') and entries[0]['merchant']!=merchant:why='常态所属企业不符'
+        elif not step:why=why or '未取得当批有效供货仓箱规，请核对批准时依据与本批资料'
+        if not why:
+            try:entries=[project(row,day,step) for row in entries]
+            except ValueError as exc:why=str(exc)
+    # Never show the once-approved conversion as the effective interval.
+    pending=bool(managed and why)
+    lo,hi=(None,None) if pending else tuple(map(fixed,active_range(entries,day)))
     if len(entries)>1:
         flags.append(MULTI)
     if item and len({site.outbound for site in item.sites.values() if site.outbound})>1:
@@ -105,8 +117,6 @@ def diagnose(entries, day, fact, item):
         flags.append(SMALL)
     if conflicted(lo,hi):
         why='上下限冲突'
-    if any(x.get('unit') and fact.get('unit') and x['unit']!=fact['unit'] for x in entries):
-        why='策略与当批库存单位不同'
     state=UNKNOWN
     out={}
     if not why and p is not None and step:
@@ -125,5 +135,5 @@ def diagnose(entries, day, fact, item):
     else:
         flags.append(UNKNOWN)
         why=why or ('未取得当批有效供货依据' if not step else '可用或有效在途待核')
-    out.update(low=lo,high=hi,state=state,why=why,flags=flags)
+    out.update(low=lo,high=hi,state=state,why=why,flags=flags,limits_pending=pending)
     return out

@@ -227,3 +227,19 @@ class Plans(TestCase):
         self.assertIsNone(fix['rows'][X]['delta'])
         self.publish(fix)
         self.assertEqual(r.active_range(self.active(),DAY),(1,1))
+
+    def test_missing_and_invalid_route_does_not_display_old_limits_or_stop(self):
+        from strategy_box import diagnose
+        self.use(p.NEW,label='按箱',terms=p.preset('提前补一箱',2))
+        for fr in ({},fact(1),dict(fact(),issue='版本变化')):
+            r0=diagnose(self.active(),DAY,fr,None)
+            self.assertTrue(r0['limits_pending'])
+            self.assertEqual((r0['low'],r0['high'],r0['state']),(None,None,'资料待核'))
+            self.assertNotIn('主动停补',r0['flags'])
+            self.assertNotIn('reduction',r0)
+        orig=diagnose(self.active(),DAY,dict(fact(24),position=None),None)
+        self.assertEqual((orig['low'],orig['high'],orig['state']),(3,26,'资料待核'))
+        result,fr=specimen(self.active(),step=1)
+        single=result['rows'][0]
+        self.assertEqual(single['_strategy_origin']['terms_issue'],result['product_holding_identity']['01'])
+        self.assertEqual(single['_candidate_qty'],0)

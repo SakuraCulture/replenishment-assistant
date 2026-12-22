@@ -136,7 +136,10 @@ class Hub(QDialog):
 
     def detail(self,*_):
         pair=self.table.current()
-        if pair:self.info.setPlainText(about(self.active.get(pair),self.day))
+        if pair:
+            issue=self.m.data.get(pair,{}).get('rule_issue')
+            note='本批待核 · '+issue+'\n' if issue else ''
+            self.info.setPlainText(note+about(self.active.get(pair),self.day))
 
     def near(self,axis):
         pair=self.table.current()
@@ -187,7 +190,9 @@ class Hub(QDialog):
             event=p.current(g,self.day) if g else None
             independent=(g or {}).get('own',{})
             data=self.m.data.get(pair,{})
-            target='核对中' if g and (data.get('state')=='核对中' or data.get('rule_issue')) else text_range(data.get('new',(None,None)))
+            if g and (data.get('rule_issue') or not data):target='资料待核'
+            elif g and data.get('state')=='核对中':target='核对中' if self.m.ready is False else '资料待核'
+            else:target=text_range(data.get('new',(None,None)))
             return (title(self.m.stores,s),(r or {}).get('product',product(cat,k)),owner_text(r),
                     event['label'] if event else owner_text(r),target,
                     *(p.display(independent[t]) if t in independent else '跟随' if g else '—' for t in p.SIDES),

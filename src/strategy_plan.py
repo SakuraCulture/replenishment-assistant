@@ -134,6 +134,8 @@ def resolve_batch(result,frozen):
         if sku not in found:continue
         rows=found[sku]
         entry=entries[0]
+        validated=False
+        terms_issue=''
         try:
             if entry.get('merchant') and frozen.get('merchant')!=entry['merchant']:
                 raise ValueError('企业身份不符，请核对原策略')
@@ -163,6 +165,7 @@ def resolve_batch(result,frozen):
             dynamic=any(t and t[1]!=FIXED for t in terms.values())
             if len(steps)>1 and dynamic:raise ValueError('同一店品有多种出库量，按箱换算待核')
             step=min(steps)
+            validated=not result.get('product_holding_identity',{}).get(sku)
             resolved=project(entry,frozen['day'],step)
             resolved.update(supply='、'.join(dict.fromkeys(r[0] for r in evidence)),
                             route_evidence=evidence,pack_step=scalar(step) if len(steps)==1 else '分仓',
@@ -172,12 +175,13 @@ def resolve_batch(result,frozen):
             # be reported as a business stop or written back to the live policy.
             issue='经营目标待核 · '+str(exc)
             resolved=dict(entry,minimum=None,maximum=0,resolution_issue=issue,executing='待核')
-            result.setdefault('product_holding_identity',{})[sku]=issue
+            if validated:terms_issue=issue
+            result.setdefault('product_holding_identity',{}).setdefault(sku,issue)
         frozen['items'][sku]=[resolved]
         for row in rows:
             row['_strategy_origin']=dict(group=resolved['managed']['label'],gid=resolved['managed']['gid'],
                 executing=resolved.get('executing','待核'),text=resolved.get('resolution_issue') or trace(resolved),
-                id=resolved['id'],revision=resolved['revision'])
+                id=resolved['id'],revision=resolved['revision'],terms_issue=terms_issue)
 
 
 def groups(records,day):

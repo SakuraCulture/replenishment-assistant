@@ -26,9 +26,11 @@ def inspect(owner):
     source=capture(owner,owner.day,{s for s,k in records})
     cat=owner.manager.data
     day=owner.day
+    from strategy_attainment import local_identity
     def read(progress,cancel):
+        merchant=local_identity(owner.repo.path)[0]
         facts=basis(source,records,cat,progress,cancel)
-        return facts,{p:diagnose(v,day,facts.get(p,{}),cat.products.get(p[1])) for p,v in records.items()}
+        return facts,{p:diagnose(v,day,facts.get(p,{}),cat.products.get(p[1]),merchant=merchant) for p,v in records.items()}
     facts,rows=run(owner,read,(),'按本地日常资料核对箱规和候选量')
     Review(owner,day,records,facts,rows,cat).exec()
 
@@ -91,11 +93,13 @@ class Review(QDialog):
         def values(p):
             s,k=p
             r,f=self.results[p],self.facts.get(p,{})
+            def limit(name):
+                if r.get('limits_pending'):return '待核'
+                return r[name] if r[name] is not None else '未设'
             def metric(name):
                 return fmt(r[name]) if name in r else '待计算'
             return (title(self.owner.stores,s),self.entries[p][0]['product'],f.get('wh'),f.get('kind'),f.get('step'),
-                    r['state'],'、'.join(r['flags']) or '—',r['low'] if r['low'] is not None else '未设',
-                    r['high'] if r['high'] is not None else '未设',f.get('position'),r.get('legal'),
+                    r['state'],'、'.join(r['flags']) or '—',limit('low'),limit('high'),f.get('position'),r.get('legal'),
                     metric('before'),metric('after'),metric('reduction'),r['why'],k,s)
         self.side.clear()
         self.table.show_rows(('门店','商品','实际仓','出库类型','有效步长','库存状态','限制与风险','下限','上限','库存位置',
