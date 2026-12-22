@@ -484,8 +484,11 @@ class Runner:
                 trace=inputs.timing=Trace(self.repo.path.parent,self.epoch,jobs)
                 import os
                 requested=os.environ.get('REPLENISHMENT_PREP_MODE','')
-                if workers>1 and requested=='dual' and not any(
-                        item.get('mode')!='active' for item in inputs.choices.values()):
+                # A resume made entirely of stored inputs has no read-ahead work.
+                # Preserve the original submission order, including on heavy snapshots.
+                if (workers>1 and requested=='dual'
+                        and all(item.get('mode')=='active' for item in inputs.choices.values())
+                        and any(inputs.prepare_bytes(code) for code in jobs)):
                     inputs.dispatch_mode=requested
                 trace.event(None,'limit_change',lanes=workers,code=inputs.dispatch_mode)
                 for code in jobs:trace.event(code,'eligible')

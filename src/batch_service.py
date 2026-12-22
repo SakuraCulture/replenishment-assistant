@@ -313,7 +313,7 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
     mode=getattr(input_for,'dispatch_mode','original') if max_workers>1 else 'original'
     from scheduled_reads import Window,init_reader_pool
     drain=mode=='dual'
-    dual=drain and any(input_for.prepare_bytes(code) for code in jobs)
+    dual=drain
     ctx=multiprocessing.get_context('spawn')
     signal=ctx.Event() if dual else None
     init=(init_reader_pool,(prefix,signal)) if dual else (prepare_pool_worker,(prefix,))
@@ -409,6 +409,9 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
                     if retain_results:out[store]=None
                     notify(store,'计算失败',None,fail_pool(exc));return
                 active[future]=store
+                # The executor now owns the inputs. Don't pin them, or a previous
+                # collected result, throughout the next read and normalization.
+                del args,one,future
         fill()
         while active or waiting is not None:
             if not active:

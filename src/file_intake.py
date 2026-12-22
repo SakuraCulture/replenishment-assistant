@@ -41,18 +41,19 @@ def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None,op
         ambiguous=set(sf.values()) & set(info['duplicate_unused_headers'])
         if ambiguous:raise ValueError('已映射表头重复：'+ '、'.join(sorted(ambiguous)))
         staged=[];names={};verified={}
-        for raw in rows:
+        for position,raw in enumerate(rows):
             code=code_for(raw)
             sku,sku_error=engine.adapter.identifier(raw.get(sf['sku']))
-            # A scheduled reader owns its row, but never mutate a workbook record.
-            # Scalar cells are immutable; preserve recursive isolation for other codecs.
-            if scheduled_scalars and type(raw) is dict and all(
-                    type(v) in _CELL_TYPES for v in raw.values()):
-                raw=raw.copy()
-            else:
+            # Both adapters return a fresh list of row dictionaries. Release
+            # each consumed slot in this worker. Keep original coordinates in
+            # staged records, and still deep-copy non-scalar cell types.
+            if scheduled_scalars and type(rows) is list:
+                rows[position]=None
+            if not (scheduled_scalars and type(raw) is dict and all(
+                    type(v) in _CELL_TYPES for v in raw.values())):
                 raw=copy.deepcopy(raw)
-            raw['基础单位']=raw.get('基础单位',raw.get('库存单位',raw.get('单位类型')))
             values={k:v for k,v in raw.items() if k!='_row'}
+            values['基础单位']=raw.get('基础单位',raw.get('库存单位',raw.get('单位类型')))
             # Invalid SKU rows remain distinct and are diagnosed by the original adapter.
             key=(code,sku if not sku_error else f"待核:{path}:{raw['_row']}")
             staged.append((key,{'values':values,'path':path,'sheet':sheet,'row':raw['_row']}))

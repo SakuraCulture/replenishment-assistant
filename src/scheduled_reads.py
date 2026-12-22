@@ -53,6 +53,9 @@ def read_sales(request):
     except NoReadableSales as exc:
         # The UI exception includes original file objects and a custom constructor.
         raise ValueError(str(exc)) from None
+    # Drop all unselected source rows before queue serialization starts.
+    items.clear()
+    item=None
     checkpoint(cancel)
     return grouped,(os.getpid(),start,parsed,perf_counter_ns(),process_time_ns()-cpu)
 
