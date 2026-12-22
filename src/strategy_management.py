@@ -118,6 +118,7 @@ def initial_view(repo,day,cancel):
         active[pair]=selected
         first=selected[0]
         limits=(first['minimum'],first.get('maximum')) if len(selected)==1 else rules.range_for(selected)
+        if first.get('managed'):limits=(None,None)
         if limits not in pending:
             pending[limits]=dict(new=limits,low=limits[0],high=limits[1],state='核对中',issue='正在核实本地库存依据',
                                  flags='',source='',at='',task='',command='',prior=None)
@@ -201,8 +202,10 @@ class Management(StrategyServices):
         from strategy_adjustment_ui import history as adjustments
         self.last_adjustment=button('调整回执',lambda:self.perform(lambda:adjustments(self)))
         from strategy_box_ui import inspect
+        from strategy_plan_ui import open_hub
+        self.plans=button('按策略管理',lambda:self.perform(lambda:open_hub(self)),True)
         self.box_review=button('箱规风险',lambda:self.perform(lambda:inspect(self)))
-        layout.addLayout(row(*tabs,self.box_review,None,label('业务日期'),self.date,self.last_import,self.last_adjustment,self.reopen,self.export_btn))
+        layout.addLayout(row(*tabs,self.plans,self.box_review,None,label('业务日期'),self.date,self.last_import,self.last_adjustment,self.reopen,self.export_btn))
         self.metrics=label('正在读取本地策略','consoleHeading')
         layout.addWidget(self.metrics)
         from strategy_attainment_ui import Bar
@@ -393,6 +396,7 @@ class Management(StrategyServices):
         self.ticked.clear()
         self.toolbar.setVisible(i!=2)
         self.box_review.setVisible(i==0)
+        self.plans.setVisible(i==0)
         self.stock_bar.setVisible(i==0)
         if i!=0 and self.group.currentText() in ('已达成','未达成明细'):
             with QSignalBlocker(self.group):self.group.setCurrentIndex(0)
@@ -471,6 +475,9 @@ class Management(StrategyServices):
                    '原任务 '+(v['task'] or v['command'] or '—'),
                    ('核对策略上下限与商品单位' if v['rule_issue'] or '单位' in v['issue'] else
                     '仅补取缺失资料，或在「依据与记录」核对来源' if v['issue'] else '库存核查不含采购精算'),*lines]
+        if p.get('managed'):
+            from strategy_plan_ui import about
+            lines.insert(0,about(p,self.day))
         for r in (listed if self.mode==2 else self.ledger[pair]):
             lines.extend([rules.status(r,self.day)+'  '+describe(r),'经营原因   '+r['reason'],
                        r['operator']+'  '+r['saved'],r['id'],''])
@@ -479,7 +486,15 @@ class Management(StrategyServices):
     def effective_export(self):
         pairs={pair_of(p) for p in self.visible_policies()}
         current=[r for r in rules.effective_rows((p for pair in pairs for p in self.ledger[pair]),self.day)]
-        return [(self.day,*v) for v in effective_table(current,self.stores)]
+        resolved=[]
+        for store,sku,interval,records in current:
+            if any(r.get('managed') for r in records):
+                datum=self.data.get((store,sku),{})
+                if self.mode or not self.ready or datum.get('rule_issue') or not datum.get('new'):
+                    raise ValueError('请在有效策略中完成本批箱规核对后导出，缺资料可导出达成情况')
+                interval=datum['new']
+            resolved.append((store,sku,interval,records))
+        return [(self.day,*v) for v in effective_table(resolved,self.stores)]
 
     def visible_policies(self):
         return [r for entries in self.lookup.values() for r in entries]
@@ -541,7 +556,7 @@ class Management(StrategyServices):
                 r=lookup[pair]
                 s,k=pair
                 d=self.data[pair]
-                return (title(self.stores,s),r[0]['product'],k,*('未设置' if x is None else x for x in d['new']),
+                return (title(self.stores,s),r[0]['product'],k,*('待核' if r[0].get('managed') and (d.get('rule_issue') or d.get('state')=='核对中') else '未设置' if x is None else x for x in d['new']),
                         d.get('available'),d.get('transit'),d.get('position'),
                         '未设置' if d['low'] is None else d.get('gap'),'未设置' if d['high'] is None else d.get('over'),
                         '有' if any(p['end'] for p in r) else '无','有' if rules.conflicted(*d['new']) else '无',

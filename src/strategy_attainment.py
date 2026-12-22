@@ -43,6 +43,38 @@ def bounds(policies,day):
         result[s,k]=dict(store=s,sku=k,product=rules[0]['product'],unit=next(iter(units),'SKU单位'),
                          low=low,high=high,rule_issue=reason,
                          rules=' / '.join(sorted(str(p['id'])+' V'+str(p['revision']) for p in rules)))
+        if rules[0].get('managed'):
+            result[s,k]['_member']=rules[0]
+    return result
+
+
+def resolved(repo,day,catalog,current,targets,progress,cancel):
+    from types import SimpleNamespace
+    from strategy_sources import Sources
+    from strategy_box import basis
+    from strategy_plan import project
+    members={key:r['_member'] for key,r in targets.items() if '_member' in r}
+    if not members:return targets
+    result=targets.copy()
+    merchant=local_identity(repo.path)[0]
+    source=Sources(repo,SimpleNamespace(day=day,uid='holding-routes-'+day),
+                   {s for s,k in members},current,None,None)
+    facts=basis(source,members,catalog,progress,cancel) if catalog and day==today() else {}
+    for pair,entry in members.items():
+        row=result[pair]=targets[pair].copy()
+        row.pop('_member')
+        f=facts.get(pair,{})
+        try:
+            if row['rule_issue']:raise ValueError(row['rule_issue'])
+            if entry.get('merchant') and entry['merchant']!=merchant:
+                raise ValueError('常态所属企业不符')
+            if f.get('issue') or not f.get('step'):
+                raise ValueError(f.get('issue') or '缺有效供货仓箱规，历史批次请看原快照')
+            if len(unit_names([entry.get('unit'),f.get('unit')]))>1:raise ValueError('库存单位发生变化')
+            tick=project(entry,day,f['step'])
+            row.update(low=fixed(tick['minimum']),high=fixed(tick['maximum']))
+        except ValueError as exc:
+            row.update(low=None,high=None,rule_issue=str(exc))
     return result
 
 
@@ -306,6 +338,7 @@ def load(repo,day,catalog,current,progress,cancel,*,snapshot='',frozen_rules=Non
         return historical(repo.path,day,snapshot,allowed,merchant)
     progress('核对生效策略和库存依据')
     targets=frozen_rules if frozen_rules is not None else bounds(repo.list(),day)
+    targets=resolved(repo,day,catalog,current,targets,progress,cancel)
     by=store_scope(targets)
     states=heads(repo.path,merchant,day) if day==today() else {}
     wanted={s:v['command'] for s,v in states.items() if v.get('command') and v.get('state')=='已核实'}
@@ -468,7 +501,8 @@ def update(repo,report,mode,scope,manager,catalog,current,progress,cancel,*,pref
             raise ValueError('原企业或门店发生变化，未派发')
         if any(head!=report['updates'].get(s) for s,head in heads(path,merchant,day).items() if s in scope):
             raise ValueError('已有更新记录，请刷新本地显示并沿原任务核对')
-        target=bounds(repo.list(),day)
+        raw_target=bounds(repo.list(),day)
+        target=resolved(repo,day,catalog,current,raw_target,progress,cancel)
         expected=[v for v in report['rows'] if v['store'] in scope]
         if [target.get(row_key(v)) for v in expected]!=[{k:v[k] for k in ('store','sku','product','unit','low','high','rules','rule_issue')} for v in expected] or len(expected)!=sum(s in scope for s,k in target):
             raise ValueError('有效策略已变化，请先刷新本地显示')
@@ -498,7 +532,7 @@ def update(repo,report,mode,scope,manager,catalog,current,progress,cancel,*,pref
         fresh=load(repo,day,catalog,current,progress,cancel,frozen_rules=target,working=rid)
         publish(path,rid,fresh)
         fresh['run']=rid
-        if target!=bounds(repo.list(),day):
+        if raw_target!=bounds(repo.list(),day):
             fresh=load(repo,day,catalog,current,progress,cancel)
             fresh['run']=rid
             fresh['changed']=True

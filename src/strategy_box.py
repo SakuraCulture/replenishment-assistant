@@ -86,6 +86,11 @@ def evaluate(low, high, step, position):
 
 
 def diagnose(entries, day, fact, item):
+    from strategy_plan import project
+    try:
+        entries=[project(row,day,fact.get('step')) for row in entries]
+    except ValueError as exc:
+        fact=dict(fact,issue=str(exc))
     lo,hi=map(fixed,active_range(entries,day))
     step,p=fact.get('step'),fact.get('position')
     flags=[]

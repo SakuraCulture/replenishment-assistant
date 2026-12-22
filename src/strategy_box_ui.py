@@ -41,6 +41,7 @@ class Review(QDialog):
         self.setObjectName('boxReview')
         body=QVBoxLayout(self)
         counts=Counter(flag for v in rows.values() for flag in v['flags'])
+        self.marked=set()
         self.group=choice(FILTERS)
         self.q=edit('查门店、商品、策略或原因')
         self.size=label('')
@@ -55,11 +56,23 @@ class Review(QDialog):
         self.side=QTextBrowser()
         self.side.setMaximumHeight(126)
         body.addWidget(self.side)
+        self.upgrade=button('预览改为一箱上限',lambda:self.owner.perform(self.change))
+        body.addLayout(row(button('勾选当前筛选',self.mark),self.upgrade,None,label('仅勾选的正上限不足一箱项可调整，停补项保持不变。')))
         self.table.selectionModel().currentChanged.connect(self.detail)
         self.group.currentTextChanged.connect(self.refresh)
         self.q.textChanged.connect(self.refresh)
         self.refresh()
         fit_dialog(self,1370,760)
+
+    def mark(self):
+        self.marked.update(self.table.rows.identities)
+        self.refresh()
+
+    def change(self):
+        from strategy_plan_ui import open_hub
+        keys={pair for pair in self.table.rows.identities if pair in self.marked and SMALL in self.results[pair]['flags']}
+        if not keys:raise ValueError('请先勾选正上限不足一箱的店品')
+        if open_hub(self.owner,selection=keys,one_box=True):self.accept()
 
     def refresh(self,*_):
         mode=self.group.currentText()
@@ -86,7 +99,7 @@ class Review(QDialog):
                     metric('before'),metric('after'),metric('reduction'),r['why'],k,s)
         self.side.clear()
         self.table.show_rows(('门店','商品','实际仓','出库类型','有效步长','库存状态','限制与风险','下限','上限','库存位置',
-                              '最多可补','原候选','裁剪后','实际减量','原因','商品编码','门店编码'),keys,values)
+                              '最多可补','原候选','裁剪后','实际减量','原因','商品编码','门店编码'),keys,values,self.marked)
         if keys:
             self.table.setCurrentIndex(self.table.rows.index(0,0))
             self.detail()

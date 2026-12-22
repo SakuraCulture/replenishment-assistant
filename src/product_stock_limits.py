@@ -59,7 +59,7 @@ def facts(rows, rules, identity_issue=''):
         units.update(row_units(row))
     fact = {'lower':low,'upper':high,'unit':unit_label(units),'room':0,'position':None,
             'problem':'','policies':rules}
-    problem = identity_issue
+    problem = identity_issue or next((p["resolution_issue"] for p in rules if p.get("resolution_issue")), "")
     if conflicted(low,high):
         problem = '库存上下限冲突'
     elif len(units) > 1:
@@ -277,7 +277,7 @@ def flags(row, final=None):
         marked.append('product_limit_over')
     if not cap['problem'] and cap['room']>0 and cap['legal']==0:
         marked.append('product_limit_carton')
-    if cap['upper']==0:
+    if cap['upper']==0 and not cap['problem']:
         marked.append('product_limit_stop')
     if cap['problem']=='库存上下限冲突':
         marked.append('product_limit_conflict')

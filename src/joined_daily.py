@@ -6,6 +6,14 @@ from joined_fields import columns, cell_value
 import final_list_insights as insight
 
 
+def strategy_columns(row):
+    a=row.get('_strategy_origin') or {}
+    limit=row.get('_product_limit') or {}
+    legacy='沿用原规则' if limit or row.get('_product_holding') else '按日常模型'
+    return dict(plan_owner=a.get('group',legacy),plan_execution=a.get('executing',legacy),
+                plan_reason=limit.get('problem') or limit.get('reason') or (row.get('_product_holding') or {}).get('reason'))
+
+
 def bind(d,headers):
     from preissue_ui import INVENTORY_COLUMN
     names={1:'shop_name',2:'warehouse',3:'sku',4:'name',5:'available',6:'inbound',
@@ -22,9 +30,12 @@ def bind(d,headers):
     choices={k:'quick.'+k for k in d.quick_items if k not in ('all',insight.CONSUMABLES)}
     fields=(*columns(headers,skip=(0,),mapping=metric),
             Field('store','门店编码','code'),Field('no_sales','无销量','flag'),
+            Field('plan_owner','常态归属','enum'),Field('plan_execution','当前执行策略','enum'),
+            Field('plan_reason','经营限制原因','text'),
             *(Field(key,insight.GROUPS[k],'flag',hint=insight.GROUP_HELP.get(k,'')) for k,key in choices.items()))
     def options(key):
         f=d.joined.by_key[key]
+        if key in ('plan_owner','plan_execution'):return {strategy_columns(x)[key] for _,x in d.model.entries}
         if f.column is None: return ()
         return {str(v) for i in range(len(d.model.entries))
                 if (v:=d.model.column_value(i,f.column)) is not None}
@@ -80,6 +91,7 @@ def evaluate(d):
             continue
         total+=1
         value={f.key:cell_value(f,model.column_value(i,f.column)) for f in values}
+        if any(k.startswith('plan_') for k in plan.used):value.update(strategy_columns(row))
         value['store']=store
         value['no_sales']=model.basis[i].no_sales
         if quick:

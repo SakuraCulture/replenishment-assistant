@@ -184,6 +184,10 @@ def attach(db, jobs, day):
         settings.pop('product_holding', None)
     for (store, sku), rows in grouped(p for p in read(db, jobs, day) if has_bounds(p)).items():
         frozen = jobs[store].setdefault('product_holding', {'schema': 1, 'day': day, 'items': {}})
+        if any(p.get('merchant') for p in rows) and 'merchant' not in frozen:
+            from strategy_attainment import local_identity
+            file=next((r[2] for r in db.execute('PRAGMA database_list') if r[1]=='main'),'')
+            frozen['merchant']=local_identity(Path(file))[0] if file else ''
         frozen['items'][sku] = rows
 
 
@@ -327,6 +331,10 @@ def prepare(policies, requests, stores, products, day, *, cancel=None):
         try:
             request = maintenance_request(request, by_pair, day)
             before, value = prepare_one(request, current, stores, products, day)
+            if before and (before.get('managed') or before.get('closed_by')) or any(
+                    x.get('managed') and x['enabled'] and overlap(value,x)
+                    for x in by_pair.get((value['store'],value['sku']),())):
+                raise ValueError('已纳入常态或已交接的历史记录，请到「按策略管理」核对，不能叠加覆盖')
             if before:
                 identifiers[before['id']] += 1
             identity = (value['store'], value['sku'], value['name'].casefold(), value['start'], value['end'],
@@ -496,14 +504,19 @@ class Repository:
                     entry['unit_evidence'] = proof
                 if source_info:
                     entry['source'] = {**source_info, 'line': change['line']}
-                payload = dumps(entry)
-                db.execute('INSERT INTO product_holding_versions VALUES(?,?,?)', (ident, revision, payload))
-                db.execute(f'''INSERT INTO {TABLE} VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-                            enabled=excluded.enabled, starts=excluded.starts, ends=excluded.ends,
-                            revision=excluded.revision, payload=excluded.payload''',
-                           (ident, entry['store'], entry['sku'], entry['enabled'], entry['start'],
-                            entry['end'], revision, payload))
+                write_version(db,entry)
                 saved.append(entry)
             if finalize is not None:
                 finalize(db, saved, stamp)
             return saved
+
+
+def write_version(db,entry):
+    ident,revision=entry["id"],entry["revision"]
+    payload = dumps(entry)
+    db.execute('INSERT INTO product_holding_versions VALUES(?,?,?)', (ident, revision, payload))
+    db.execute(f'''INSERT INTO {TABLE} VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                enabled=excluded.enabled, starts=excluded.starts, ends=excluded.ends,
+                revision=excluded.revision, payload=excluded.payload''',
+               (ident, entry['store'], entry['sku'], entry['enabled'], entry['start'],
+                entry['end'], revision, payload))
