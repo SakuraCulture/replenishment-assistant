@@ -179,6 +179,7 @@ def _normalize(code,paths,catalogs,tables,checked,cancel,progress,fast,grouped=N
 class PendingInputs:
     timing = None
     dispatch_mode = 'original'
+    bounded_input = False
 
     def valid(self, code):
         r = self.runner
@@ -252,7 +253,10 @@ class PendingInputs:
         name='input:'+code
         if grouped is None:self.mark(code,'prepare_start')
         if name in self.digests:
-            loaded=r.repo.value(r.rid,name,expected=self.digests[name])
+            # Large saved inputs otherwise tie up the interpreter during one
+            # monolithic JSON parse. Both readers verify the entire digest.
+            options={'bounded':True} if self.bounded_input else {}
+            loaded=r.repo.value(r.rid,name,expected=self.digests[name],**options)
             self.mark(code,'read_done',code='snapshot')
         else:
             paths=self.files[code]
@@ -486,9 +490,9 @@ class Runner:
                 requested=os.environ.get('REPLENISHMENT_PREP_MODE','')
                 # A resume made entirely of stored inputs has no read-ahead work.
                 # Preserve the original submission order, including on heavy snapshots.
-                if (workers>1 and requested=='dual'
-                        and all(item.get('mode')=='active' for item in inputs.choices.values())
-                        and any(inputs.prepare_bytes(code) for code in jobs)):
+                inputs.bounded_input=(workers>1 and requested=='dual'
+                                      and all(item.get('mode')=='active' for item in inputs.choices.values()))
+                if inputs.bounded_input and any(inputs.prepare_bytes(code) for code in jobs):
                     inputs.dispatch_mode=requested
                 trace.event(None,'limit_change',lanes=workers,code=inputs.dispatch_mode)
                 for code in jobs:trace.event(code,'eligible')

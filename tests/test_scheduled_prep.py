@@ -91,3 +91,12 @@ class ScheduledPrepTests(unittest.TestCase):
         with patch.object(cancel,'wait'), self.assertRaises(OperationalError):
             read_collections(read,(),cancel)
         self.assertEqual(read.call_count,6)
+
+    def test_input_blocks_equal_and_digest_still_mandatory(self):
+        self.assertEqual(self.execute()['state'],'COMPLETE')
+        key='input:A'
+        expected=self.repo.digests(self.rid)[key]
+        self.assertEqual(self.repo.value(self.rid,key,expected=expected),
+                         self.repo.value(self.rid,key,expected=expected,bounded=True))
+        with self.assertRaises(se.wr.Conflict):
+            self.repo.value(self.rid,key,expected='0'*64,bounded=True)

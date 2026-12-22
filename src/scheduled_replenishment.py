@@ -451,12 +451,12 @@ class Repository:
         with self.db() as db:
             return dict(db.execute('SELECT name,digest FROM scheduled_values WHERE run_id=?',(rid,)))
 
-    def value(self,rid,name,default=None,*,expected=None,db=None):
+    def value(self,rid,name,default=None,*,expected=None,db=None,bounded=False):
         with (self.db() if db is None else nullcontext(db)) as db:
             row=db.execute('SELECT digest,payload FROM scheduled_values WHERE run_id=? AND name=?',(rid,name)).fetchone()
             if expected is not None and (row is None or row[0]!=expected):
                 raise wr.Conflict('定时任务原快照已变化或不存在，请重新打开运行记录')
-            return chunks.load(row[1],db,expected=row[0]) if row else default
+            return chunks.load(row[1],db,expected=row[0],bounded=bounded) if row else default
 
     def store_state(self,rid,code,state,message,epoch):
         with self.db(True) as db:
