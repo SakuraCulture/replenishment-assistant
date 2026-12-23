@@ -9,7 +9,7 @@ import batch_service
 from result_semantics import exclusion_reason, numeric, order_quantity, order_amount
 from scheduled_snapshots import Reference
 from strategy_stock import fixed, money
-from strategy_trial_inputs import expand, pinned_settings, proof, source_shape
+from strategy_trial_inputs import routed_local, expand, pinned_settings, proof, source_shape
 from strategy_trial_store import read, save, packed, verified_bytes
 from work_memory import snapshot
 
@@ -35,6 +35,9 @@ def project(store, result, head):
     for row in rows:
         line = serial_line(row)
         w, k, q = line[1], line[2], line[13]
+        if routed_local(row) and q == '未计算':
+            # No central demand in either scenario. Never price a local purchase.
+            line[13] = q = 0
         if not numeric(q):
             raise ValueError(f'{k} 自动建议量待核，不能计入完整门店')
         meta = row.get('_meta',{})
@@ -70,6 +73,10 @@ def compare(store, request, a, b):
         after = new[k][1]
         if new[k][0]!=w or v[2:11]!=new[k][2:11]:
             raise ValueError(f'{k} 归属仓或计量依据不一致')
+        if w == '地采' and source == '地采商品':
+            if k in chosen:
+                missing.add(k)
+            continue
         if k in chosen or before!=after:
             deltas[k] = [before,after,w]
             if k not in chosen:

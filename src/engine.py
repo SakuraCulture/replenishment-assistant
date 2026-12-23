@@ -306,7 +306,7 @@ def apply_budget(result,budget=None,profile=None,progress=lambda s:None,cancel=N
             actual_warehouse=present.get(item['sku'])
             state=f'本次归属{actual_warehouse}' if actual_warehouse else '未出现在本次门店导出'
         else:
-            state='已排除：'+exclusion_reason(d) if exclusion_reason(d) else '地采，资料未匹配' if d['_source']=='地采商品' else '数据待核' if issue_text(d) or d.get('_mandatory_holding',{}).get('state')=='待核' else '有补货需求' if numeric(d.get('_candidate_qty')) and d['_candidate_qty']>0 else '已满足最低持有，无需补货'
+            state='已排除：'+exclusion_reason(d) if exclusion_reason(d) else ('地采，'+d['_meta']['routing']['reason'] if d.get('_meta',{}).get('routing',{}).get('blocked') else '地采，资料未匹配') if d['_source']=='地采商品' else '数据待核' if issue_text(d) or d.get('_mandatory_holding',{}).get('state')=='待核' else '有补货需求' if numeric(d.get('_candidate_qty')) and d['_candidate_qty']>0 else '已满足最低持有，无需补货'
         entry={'sku':item['sku'],'name':item.get('name',''),'state':state}
         if by_warehouse:entry['warehouse']=item['warehouse']
         audit.append(entry)

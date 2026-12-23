@@ -13,6 +13,7 @@ from product_strategy_impact import source_day
 from runtime_support import checkpoint
 from store_originals import _records
 from warehouse_catalog import Repository, route_store
+from supply_exceptions import records
 from work_repository import read_connection
 
 
@@ -44,6 +45,9 @@ class Advice:
         value=self.receipt()
         fixed=(self.day,self.store,self.command,self.digest,value['request']['account_binding'],
                Repository(self.path.parent).routes().get(self.store),self.context()['revision'])
+        head = records(self.path, {store}).get(store)
+        if head:
+            fixed += (head['checksum'],)
         choice=value['files'][0].get('operating',{})
         return (*fixed,choice['ref']) if choice.get('mode')=='active' else fixed
 
@@ -60,7 +64,9 @@ class Advice:
         if raw.get('catalogs'):
             if not route:
                 raise ValueError('未核实本店供货顺序，先在门店档案核对供货关系')
-            raw=route_store(raw,self.store,route)
+            raw=route_store(raw,self.store,route,records(self.path,{self.store}).get(self.store))
+        elif records(self.path,{self.store}).get(self.store,{}).get('items'):
+            raise ValueError('分仓禁供缺少本店供货仓依据')
         raw=admission.apply(raw,self.store,self.context())
         result=dict(store=self.store,rows=[],import_audit=dict(files=raw['intake']['files']))
         if source_day(result,self.store)!=self.day:

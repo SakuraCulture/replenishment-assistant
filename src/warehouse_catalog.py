@@ -483,7 +483,10 @@ def _prepare_catalogs(catalogs,load,*,validate_catalogs=True):
         if validate_catalogs:validate(catalog)
         loaded=load(wh,catalog)
         identities = {}
+        pending = {r['商品编码'] for r in catalog.get('quarantined', ())}
         for d,m in loaded['normalized']:
+            if d['E'] in pending:
+                m['warehouse_pending'] = True
             row=catalog['items'].get(d['E'])
             if d['E'] in consumables:
                 m['store_consumable'] = True
@@ -525,37 +528,63 @@ def catalog_state(pair):
     return '档案禁用' if str(row.get('S') or '').strip() == '禁用' else '已匹配商品档案'
 
 
-def route_store(loaded: InputBatch, store: str, route) -> InputBatch:
+def route_store(loaded: InputBatch, store: str, route, exceptions=None) -> InputBatch:
+    from supply_exceptions import checked, filtered, local
+    items = checked(store, exceptions)
     validate_route(route, loaded['catalogs'])
     primary, secondary = route['primary'], route.get('secondary')
     main_rows = [pair for pair in loaded['warehouse_rows'][primary] if pair[0]['B'] == store]
     other_rows = [pair for pair in loaded['warehouse_rows'][secondary] if pair[0]['B'] == store] if secondary else ()
     rows = []
+    if items and secondary and len(main_rows) != len(other_rows):
+        raise ValueError(f'{store} 双仓商品明细不完整，未执行分仓禁供判断')
     for i, main in enumerate(main_rows):
         other = other_rows[i] if secondary else None
         main_meta = main[1]
         other_meta = other[1] if other else {}
-        target = select_demand_warehouse(primary, secondary, main, other)
-        row, meta = copy.deepcopy(main if target == primary else other)
-        if meta['match'] == MATCHED:
-            row['AU'] = target
-            if target == primary:
-                reason = '主仓有商品档案，需求归属主仓'
-            elif main_meta['match'] == UNMATCHED:
-                reason = '主仓无商品档案，需求归属从仓'
+        sku = main[0]['E']
+        removed = [w for w in (primary, secondary) if w in items.get(sku, ())]
+        if removed:
+            if other and other[0]['E'] != sku:
+                raise ValueError(f'{store} / {sku} 双仓商品行不一致')
+            allowed = filtered(sku, primary, secondary, items)
+            target = allowed[0] if allowed else None
+            pair = main if target == primary else other
+            if target and (pair[1]['match'] not in (MATCHED, UNMATCHED)
+                           or pair[1].get('warehouse_pending')
+                           or any('编码' in b or '重复' in b for b in pair[1]['blocking'])):
+                raise ValueError(f'{store} / {sku} {target} 商品资料待核，不能按无档处理')
+            if target and pair[1]['match'] == MATCHED:
+                row, meta = copy.deepcopy(pair)
+                row['AU'] = target
+                reason = f'{removed[0]}禁供，仅由{target}供货'
             else:
-                reason = '主仓无可用库存，从仓同编码商品有货，需求归属从仓'
-        elif row['_source'] == '地采商品':
-            row['AU'] = '地采'
-            reason = '所选供货仓无此商品档案，按本次地采处理' if secondary else f'本次仅由{primary}供货，该仓无此商品档案，按本次地采处理'
+                row, meta = local(pair if target else main)
+                reason = f'{removed[0]}禁供，{target}无此商品档案' if target else '本店可供货仓均已禁供'
         else:
-            row['AU'] = target
-            reason = '商品编码或资料匹配待核'
+            target = select_demand_warehouse(primary, secondary, main, other)
+            row, meta = copy.deepcopy(main if target == primary else other)
+            if meta['match'] == MATCHED:
+                row['AU'] = target
+                if target == primary:
+                    reason = '主仓有商品档案，需求归属主仓'
+                elif main_meta['match'] == UNMATCHED:
+                    reason = '主仓无商品档案，需求归属从仓'
+                else:
+                    reason = '主仓无可用库存，从仓同编码商品有货，需求归属从仓'
+            elif row['_source'] == '地采商品':
+                row['AU'] = '地采'
+                reason = '所选供货仓无此商品档案，按本次地采处理' if secondary else f'本次仅由{primary}供货，该仓无此商品档案，按本次地采处理'
+            else:
+                row['AU'] = target
+                reason = '商品编码或资料匹配待核'
         meta['routing'] = {
             'primary': primary, 'secondary': secondary, 'assigned': row['AU'],
             'primary_state': catalog_state(main), 'secondary_state': catalog_state(other) if other else '未配置',
             'primary_stock': main_meta.get('warehouse_available'), 'secondary_stock': other_meta.get('warehouse_available'),
             'reason': reason, 'version': DEMAND_ROUTING_VERSION,
         }
+        if removed:
+            meta['routing'].update(blocked=removed, exception_version=exceptions['version'])
         rows.append((row, meta))
     return {**loaded, 'normalized': rows, 'supply_route': copy.deepcopy(route)}

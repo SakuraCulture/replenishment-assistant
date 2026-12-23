@@ -62,6 +62,14 @@ def pinned_settings(ref):
         return model_settings({'effective_settings':values.get(path)})
 
 
+def routed_local(row):
+    meta = row.get('_meta') or {}
+    route = meta.get('routing') or {}
+    return (row.get('_source') == '地采商品' and route.get('blocked')
+            and row.get('AU') == route.get('assigned') == '地采'
+            and meta.get('blocking') == ['待补商品资料'])
+
+
 def source_shape(rows, store):
     seen, errors = set(), []
     amounts = []
@@ -71,7 +79,7 @@ def source_shape(rows, store):
             errors.append(str(k or '缺编码')+' 来源重复或门店不一致')
         seen.add(k)
         meta = row.get('_meta') or {}
-        if (not row.get('_source') or row.get('_signing_block') or meta.get('blocking')
+        if (not row.get('_source') or row.get('_signing_block') or (meta.get('blocking') and not routed_local(row))
             or not row.get('AU') or not row.get('G')):
             errors.append(str(k)+' 归属、身份或计量待核')
         if row.get('_source')=='资料匹配' and not row.get('_signing_block'):

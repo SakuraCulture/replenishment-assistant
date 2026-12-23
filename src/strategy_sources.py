@@ -172,7 +172,8 @@ class Sources(Results):
 
 def prepare(inventory,cancel):
     if isinstance(inventory,Sources):
-        inventory.collect(cancel)
+        from supply_trials import prepare_routes
+        prepare_routes(inventory, cancel)
 
 
 def capture_editor(editor,job,stores):

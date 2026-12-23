@@ -224,7 +224,7 @@ class Repository:
             if r.get('store')!=s or any(d.get('B')!=s for d in r['rows']):raise ValueError('门店结果混入其他门店')
             if len({d['E'] for d in r['rows']})!=len(r['rows']):raise ValueError('门店商品编码不唯一')
             old = self.head(day, s) if expected_orders.get(s) else None
-            final = signing_result(r, day, signed_digest=old['digest'] if old else None,
+            final = signing_result(r, day, restricted=restricted, signed_digest=old['digest'] if old else None,
                                    new_focus=payload.get('new_focus'), cancel=cancel)
             if final is not r:
                 adjusted[s] = r = final
@@ -387,7 +387,11 @@ class Repository:
             latest_restricted = current_codes(self.work.path)
             if latest_restricted != restricted:
                 for s in codes:
-                    verify_order_scope(result_in_transaction(payload['results'],s,db), latest_restricted)
+                    from preissue import ordinary_scope
+                    checked = result_in_transaction(payload['results'],s,db)
+                    verify_order_scope(checked, latest_restricted)
+                    if ordinary_scope(checked, latest_restricted) is not checked:
+                        raise wr.Conflict('耗材分类已变化，请重新核对签发范围：'+s)
             for s in codes:
                 verify_result(db,result_in_transaction(payload['results'],s,db),required=bool(payload.get('admission_required')))
             old=db.execute('SELECT revision,digest FROM jobs WHERE day=?',(day,)).fetchone()

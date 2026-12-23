@@ -128,6 +128,8 @@ def read_scope(repo, stores, skus, specs, catalog, results, day, cancel):
     scope = Scope(stores,skus)
     wanted = frozenset(specs).intersection(skus)
     if wanted and stores:
+        from strategy_sources import prepare
+        prepare(results, cancel)
         actual, accepted, unresolved, excluded = {},[],0,0
         reasons, revisions = {},{}
         for store in stores:

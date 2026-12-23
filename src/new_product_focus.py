@@ -72,10 +72,10 @@ class Repository:
 
 def require_for(data,day,results):
     from new_products import is_new
-    from result_semantics import work_eligible
+    from result_semantics import omitted_zero_consumable, work_eligible
     from warehouse_newness import for_row
     if data is not None:validate(data)
-    if any(d.get('_source')=='资料匹配' and is_new(d) and work_eligible(d) and not for_row(d,day)
+    if any(d.get('_source')=='资料匹配' and is_new(d) and work_eligible(d) and not omitted_zero_consumable(d) and not for_row(d,day)
            and not d.get('_meta',{}).get('new_product_source')
            and not d.get('_preissue',{}).get('current_month') for r in results for d in r['rows']):
         if data is None:raise ValueError('请先导入新品明细的关注清单，或明确设置“本月无关注新品”；不能猜测新品分组')

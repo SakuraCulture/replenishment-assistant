@@ -189,7 +189,13 @@ def calculate_store(loaded:InputBatch,store:str,settings:StoreSettings,profile,p
     from prep_timing import core
     core()
     started=time.time()
-    if loaded.get('catalogs'):loaded=warehouse_catalog.route_store(loaded,store,settings.get('supply_route'))
+    if loaded.get('catalogs'):
+        loaded = warehouse_catalog.route_store(loaded, store, settings.get('supply_route'), settings.get('supply_exceptions'))
+    elif settings.get('supply_exceptions') is not None:
+        from supply_exceptions import checked
+        rules = checked(store, settings['supply_exceptions'])
+        if any(d['B'] == store and d['E'] in rules for d, m in loaded['normalized']):
+            raise ValueError('命中分仓禁供，缺少本批供货仓依据，请核对仓资料')
     if settings.get('parameter_config'):
         import parameter_schema
         loaded=parameter_schema.apply(loaded,settings['parameter_config'])

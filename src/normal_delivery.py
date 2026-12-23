@@ -119,7 +119,7 @@ def prepare_owned_batch(repository,payload,codes,progress=lambda s:None,cancel=N
         result=frozen['results'][store]
         if frozen.get('input_dirty') or frozen['states'][store]['state']!='已完成':raise ValueError('结果已失效：'+store)
         head_order=repository.head(frozen['day'],store)
-        final = signing_result(result, frozen['day'], signed_digest=head_order['digest'] if head_order else None,
+        final = signing_result(result, frozen['day'], restricted=restricted, signed_digest=head_order['digest'] if head_order else None,
                                new_focus=frozen.get('new_focus'), cancel=cancel)
         if final is not result:
             adjusted[store] = result = final

@@ -18,7 +18,7 @@ def restore(resume, states):
         # Older drafts saved the settings but no completion flag. A calculation
         # start or a captured rule proves that all optional sources were read.
         frozen = {s for s, cfg in settings.items()
-                  if states[s].get('started_at') or any(key in cfg for key in OPTIONAL)}
+                  if states[s].get('started_at') or 'supply_exceptions' in cfg or any(key in cfg for key in OPTIONAL)}
         return frozen, settings.keys() - frozen
     flags = resume['preparation']
     if (not isinstance(flags, dict) or any(flags.get(s) not in ('frozen', 'legacy', 'pending')
@@ -33,6 +33,9 @@ def prepare(path, batch, fresh, uncertain, day):
     # Never mutate an unproven historical basis while checking it.
     jobs = {s: deepcopy(batch[s]) if s in uncertain else batch[s] for s in fresh}
     attach(path, jobs, day)
+    for s in jobs.keys() & set(uncertain):
+        if 'supply_exceptions' not in batch[s]:
+            jobs[s].pop('supply_exceptions', None)
     changed = [s for s in fresh if s in uncertain and jobs[s] != batch[s]]
     if changed:
         raise ValueError('旧草稿缺少规则冻结记录，现有活动、政策或经营策略与原快照不一致。'
