@@ -100,10 +100,10 @@ class Review(QDialog):
                 return fmt(r[name]) if name in r else '待计算'
             return (title(self.owner.stores,s),self.entries[p][0]['product'],f.get('wh'),f.get('kind'),f.get('step'),
                     r['state'],'、'.join(r['flags']) or '—',limit('low'),limit('high'),f.get('position'),r.get('legal'),
-                    metric('before'),metric('after'),metric('reduction'),r['why'],k,s)
+                    metric('before'),metric('after'),metric('reduction'),r['why'],k,s,r['upper_mode'])
         self.side.clear()
         self.table.show_rows(('门店','商品','实际仓','出库类型','有效步长','库存状态','限制与风险','下限','上限','库存位置',
-                              '最多可补','原候选','裁剪后','实际减量','原因','商品编码','门店编码'),keys,values,self.marked)
+                              '最多可补','原候选','裁剪后','实际减量','原因','商品编码','门店编码','上限方式'),keys,values,self.marked)
         if keys:
             self.table.setCurrentIndex(self.table.rows.index(0,0))
             self.detail()

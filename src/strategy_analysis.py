@@ -104,7 +104,7 @@ def freeze(store,entries,day):
         if p['store']==store and rules.status(p,day)=='生效中' and rules.has_bounds(p):
             items[p['sku']].append(p)
     if items:
-        return dict(schema=1,day=day,items=dict(items))
+        return dict(schema=1,pack_rule=2,day=day,items=dict(items))
 
 
 def simulate(loaded,profile,result,store,existing,changes,day,cancel):
@@ -352,8 +352,8 @@ def quick_formula():
     from functools import lru_cache
 
     @lru_cache(maxsize=8192, typed=True)
-    def amounts(before, after, position, step, sale, price):
-        inputs = dict(wh=True, position=position, step=step, sale=sale, price=price)
+    def amounts(before, after, position, step, sale, price, old_mode, upper_mode):
+        inputs = dict(wh=True,old_mode=old_mode,upper_mode=upper_mode, position=position, step=step, sale=sale, price=price)
         # Inbound wording also uses available quantity. It is added per line.
         result = analyze((before,after),inputs)
         return {k:v for k,v in result.items() if k not in inputs}
@@ -364,7 +364,7 @@ def quick_formula():
                 or facts.get('sale') is None or facts.get('price') is None):
             return analyze(bounds, facts)
         before, after = bounds
-        derived = amounts(before, after, facts['position'], facts['step'], facts['sale'], facts['price'])
+        derived = amounts(before, after, facts['position'], facts['step'], facts['sale'], facts['price'],facts.get('old_mode'),facts.get('upper_mode'))
         row = {**facts, **derived}
         inbound_text(after, row)
         return row
@@ -430,9 +430,11 @@ def quick_review(job,report,catalog,inventory,loaded,cache,cancel,progress=None,
             if i%512==0:
                 checkpoint(cancel)
             before,after=terms(p)
+            modes=dict(old_mode=p.get('old_mode'),upper_mode=p.get('upper_mode'),pack_rule=2)
             row=previous.get(sku)
+            if row and any(row.get(k)!=v for k,v in modes.items()):row=None
             if not row or row['old']!=before or row['new']!=after or row['changed']!=(sku in modified):
-                row=formula((before,after),stock.get(sku,{}))
+                row=formula((before,after),dict(stock.get(sku,{}),**modes))
                 row.update(changed=sku in modified,indirect=False,source=info['source'])
                 if info.get('history') and not stock:
                     row.update(historical=True,pending='仅有历史记录，未计入今日')

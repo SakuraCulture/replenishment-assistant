@@ -402,6 +402,11 @@ class Job:
             if all(equivalent(key) for key in (*SIDES,'start','end')):
                 req.pop('reason',None)
                 req.pop('name',None)
+        if not self.source and self.kind in (ADD,TEMP,ADJUST):
+            if raw.get('upper_mode'):
+                req['upper_mode']=raw['upper_mode']
+            elif not req.get('id'):
+                req['upper_mode']='箱规兼容'
         # Compare the whole pair, including other overlapping records.
         if rules.pair_version(base)!=rules.pair_version(current.get(pair,())):
             raise ValueError('原版本已变化，请核对最新正式值')

@@ -15,7 +15,8 @@ from work_repository import Conflict, dumps, loads, now, read_connection, today
 from workbench_writer import transaction
 
 TABLE = 'product_holding_policies'
-FIELDS = ('name', 'store', 'sku', 'product', 'unit', 'minimum', 'maximum', 'start', 'end', 'reason', 'enabled')
+import pack_limits as pack
+FIELDS = ('upper_mode', 'name', 'store', 'sku', 'product', 'unit', 'minimum', 'maximum', 'start', 'end', 'reason', 'enabled')
 STATES = ('生效中', '待生效', '即将到期', '已到期', '已停用')
 SCHEMA = (
     f'''CREATE TABLE IF NOT EXISTS {TABLE}(
@@ -197,7 +198,7 @@ def attach(db, jobs, day):
     for settings in jobs.values():
         settings.pop('product_holding', None)
     for (store, sku), rows in grouped(p for p in read(db, jobs, day) if has_bounds(p)).items():
-        frozen = jobs[store].setdefault('product_holding', {'schema': 1, 'day': day, 'items': {}})
+        frozen = jobs[store].setdefault('product_holding', {'schema': 1, 'pack_rule':pack.VERSION, 'day': day, 'items': {}})
         if any(p.get('merchant') for p in rows) and 'merchant' not in frozen:
             from strategy_attainment import local_identity
             file=next((r[2] for r in db.execute('PRAGMA database_list') if r[1]=='main'),'')
@@ -233,6 +234,8 @@ def prepare_one(request, current, stores, products, day):
         if amount is not None and (amount < 0 or amount > 2**53-1):
             raise ValueError(title+'须为可精确记录的非负库存数量')
         normalized[key] = None if amount is None else scalar(amount)
+    if values.get('upper_mode') is not None:
+        normalized['upper_mode']=pack.mode(values['upper_mode'])
     if before is None and not has_bounds(normalized):
         raise ValueError('请至少设置一侧库存限制')
     if before and any(normalized[key] != before[key] for key in ('store', 'sku')):
@@ -392,12 +395,15 @@ def prepare(policies, requests, stores, products, day, *, cancel=None):
         pair = store, sku
         old, new = by_pair[pair], after[pair]
         fresh_key = None
+        old_mode,_=pack.source([r for r in old if status(r,day)=='生效中'])
+        new_mode,mixed_mode=pack.source([r for r in new if status(r,day)=='生效中'])
+        modes=dict(old_mode=old_mode,upper_mode=new_mode,mode_conflict=mixed_mode)
         if not old and len(new) == 1:
             rule = new[0]
             fresh_key = (rule['enabled'], rule['start'], rule['end'], rule['minimum'], rule['maximum'])
             if fresh_key in fresh_ranges:
                 lo, hi, span, effective = fresh_ranges[fresh_key]
-                rows.append({'store':store, 'sku':sku, 'existing':old, 'overlap':[],
+                rows.append({**modes,'store':store, 'sku':sku, 'existing':old, 'overlap':[],
                              'before':None, 'after':lo, 'upper_before':None, 'upper_after':hi,
                              'conflicts':[], 'range_changes':list(span), 'effective_changes':list(effective)})
                 continue
@@ -418,7 +424,7 @@ def prepare(policies, requests, stores, products, day, *, cancel=None):
         low_before, high_before = active_range(old, day)
         low_after, high_after = active_range(new, day)
         timeline = transitions(old, new, day)
-        rows.append({'store':store, 'sku':sku, 'existing':old, 'overlap':list(cited.values()),
+        rows.append({**modes,'store':store, 'sku':sku, 'existing':old, 'overlap':list(cited.values()),
                      'before':low_before, 'after':low_after, 'upper_before':high_before,'upper_after':high_after,
                      'conflicts':problems, 'range_changes':timeline,
                      'effective_changes':[(d,a[0],b[0]) for d,a,b in timeline if a[0]!=b[0]]})

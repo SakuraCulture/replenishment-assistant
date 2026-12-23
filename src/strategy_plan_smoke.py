@@ -72,13 +72,36 @@ def plans(ui,win,m,settings,repo,day,mode):
                     ui.check(bool(getattr(v,'receipt',None)) and not alerts,'回执 '+key+str(alerts))
                     saved.append(v.receipt)
                 else:v.reject()
-            ui.modal(lambda:ui.click(h.next),'planProposal',review)
+            ui.modal(lambda:ui.click(h.migration if key=='V2-03' else h.next),'planProposal',review)
             if not commit:ui.enter(h,'返回')
         ui.modal(lambda:ui.click(m.plans),'planHub',action)
         if commit:
             ui.wait(lambda:m.browsable and m.ready and any(saved[0]['id'] in (r.get('confirmation'),r.get('closed_by')) for r in m.records),
                     '保存后有效页重新就绪 '+key,18)
             ui.check(len(saved[0]['changed'])>0,'有效提交 '+key)
+    if mode=='packv2':
+        from result_semantics import order_quantity
+        from pack_limits import STRICT,FLEX
+        def first_flex(v):
+            ui.typed(v.name,'PackV2','策略名称')
+            ui.typed(v.lo,'1','下限件')
+            ui.typed(v.hi,'1','上限件')
+        def strict(v):
+            ui.typed(v.hi,'1','独立上限')
+            v.execution.setCurrentText(STRICT)
+        def read(mode,q):
+            win.results=calculate()
+            values=[order_quantity(win.results[s]['rows'][0]) for s,k in (X,Y)]
+            ui.check(active()[X]['upper_mode']==mode and values==[q,1],mode+' 两店执行 '+str(values))
+        change(p.NEW,'pick',first_flex,'V2-01')
+        read(FLEX,12)
+        change(p.EDIT,[X],strict,'V2-02')
+        read(STRICT,0)
+        change(p.EDIT,[X],lambda v:ui.click(v.adopt),'V2-03')
+        read(FLEX,12)
+        ui.shot('V2-04-策略回读',win)
+        guard.stop()
+        return
     def first(v):
         ui.typed(v.name,'Base','常态名称')
         v.mode.setCurrentText('售罄再补')
@@ -272,6 +295,7 @@ def joint(ui,win,m,settings,repo,day,change,calculate,active):
     try:
         display.show()
         QTest.qWait(110)
+        if not display.right_toggle.isChecked():ui.click(display.right_toggle)
         display.table.selectRow(0)
         ui.check('plan_owner' in display.joined.by_key and 'plan_execution' in display.joined.by_key,'组合筛选可查常态和当前执行')
         def inspect(dialog):

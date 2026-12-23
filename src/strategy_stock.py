@@ -114,12 +114,12 @@ def evidence(result, store, skus, catalog, day, cancel, *, valid=None):
     return facts_for(groups, result.get('product_holding_identity', {}), store, catalog, day, cancel, valid=valid)
 
 
-def coverage(bounds, fact):
+def coverage(bounds, fact, mode=None):
     """Mathematical gap, whole steps required, room, feasible floor, unmet target, reason."""
     low, high = map(fixed, bounds)
     p = fact.get('position')
     step = fact.get('step')
-    gap = None if low is None or p is None else max(ZERO, low - p)
+    gap = None if low is None or p is None else max(ZERO, low - max(ZERO,p))
     cap = ZERO if high == 0 else None
     if low is not None and high is not None and low > high:
         return gap, None, None, None, None, '上下限冲突'
@@ -128,8 +128,8 @@ def coverage(bounds, fact):
         if not room:
             cap = ZERO
         elif step and step > 0:
-            value, why = packed_limit(room, {'BD':step})
-            cap = None if why else fixed(value)
+            from pack_limits import bounds as calculate
+            cap = calculate(low,high,p,step,mode)['legal']
     if low is None or low == 0:
         return gap, ZERO, cap, ZERO, ZERO, '未设下限' if low is None else '零下限不追加'
     if p is None:
@@ -159,7 +159,7 @@ def inbound_text(after, f):
 
 
 def estimate(before, after, f):
-    a, b = coverage(before, f), coverage(after, f)
+    a, b = coverage(before, f, f.get('old_mode')), coverage(after, f, f.get('upper_mode'))
     f.update(old_gap=a[0], old_required=a[1], old_capacity=a[2], old_cover=a[3],
              gap=b[0], required=b[1], capacity=b[2], cover=b[3], missed=b[4], risk=b[5])
     sale = f.get('sale')

@@ -3,6 +3,7 @@ from collections import defaultdict
 from decimal import Decimal, ROUND_FLOOR
 
 import result_semantics as sem
+import pack_limits as pack
 from preissue import decimal, money_value, quantity, scalar
 from product_strategies import conflicted, has_bounds, range_for
 from product_strategy_identity import row_units, unit_label, unit_names
@@ -22,10 +23,15 @@ AUDIT_FIELDS = (
     ('specified_upper','指定最高持有量',112),
     ('lower','最终有效最低持有量',129), ('upper','最终有效最高持有量',129),
     ('position','当前库存位置',104), ('model_demand','原模型补货需求',112),
-    ('limited_demand','上下限约束后需求',127), ('room','最高允许新增补货量',127),
+    ('limited_demand','上下限约束后需求',127), ('room','原始上限空间',127),
     ('legal','箱规允许的最大补货量',135), ('theoretical_cut','因上限减少的理论需求',140),
     ('candidate_cut','因上限减少的可安排数量',145), ('signed_position','预计补后库存位置',123),
     ('reason','上限限制原因',220),
+    ('upper_mode','上限执行方式',112),('holding_base','指定保障基数',108),
+    ('floor_gap','本仓剩余保障缺口',130),('guarantee','保障整箱量',108),
+    ('full','空间内整箱量',108),('ordinary','普通上界',104),('used','前仓已用',104),
+    ('before_over','原有超量',104),('extra_over','本次新增超量',116),
+    ('execution','预算后安排',104),('signed','拟签发量',104),('pack_rule','换算规则版本',110),
 )
 
 
@@ -59,6 +65,8 @@ def facts(rows, rules, identity_issue=''):
         units.update(row_units(row))
     fact = {'lower':low,'upper':high,'unit':unit_label(units),'room':0,'position':None,
             'problem':'','policies':rules}
+    mode, conflict = pack.source(rules)
+    fact.update(upper_mode=mode, mode_conflict=conflict)
     problem = identity_issue or next((p["resolution_issue"] for p in rules if p.get("resolution_issue")), "")
     if conflicted(low,high):
         problem = '库存上下限冲突'
@@ -78,6 +86,22 @@ def facts(rows, rules, identity_issue=''):
         fact['room'] = 0 if high==0 else scalar(max(ZERO,decimal(high)-position))
     fact['problem'] = problem
     return fact
+
+
+def allowance(basis,row,used=ZERO):
+    return pack.bounds(basis['lower'],basis['upper'],basis['position'],row.get('BD'),
+                       basis['upper_mode'],used)
+
+
+def step_limit(basis,row,used=ZERO):
+    if basis['problem']:
+        return {},basis['problem']
+    try:
+        data = allowance(basis,row,used)
+        quantity(data['legal'], row['BD'])
+        return {k:scalar(v) for k,v in data.items()},''
+    except (ValueError,ArithmeticError):
+        return {},'最小出库单位待核'
 
 
 def packed_limit(room, row):
@@ -102,6 +126,8 @@ def reason_for(audit):
         if audit.get('reserved_for_peers') and audit['reserved_for_peers'] >= audit['room']:
             return '同一门店商品的剩余空间已由其他供货仓占用'
         return '剩余补货空间不足一个最小出库单位'
+    if audit.get('legal',0)>audit.get('full',audit['legal']):
+        return '按最低保障适配整箱' if audit['legal']>audit['ordinary'] else '正空间不足一箱，按一箱封顶'
     if audit.get('candidate_cut') or audit.get('theoretical_cut') or audit.get('later_cut'):
         return '指定最高持有量限制新增补货'
     return ''
@@ -120,25 +146,27 @@ def limit_candidates(result, frozen=None, identity=None, cancel=None):
     for sku,rows,rules in scoped(result,frozen,cancel):
         checkpoint(cancel)
         basis = facts(rows,rules,identity.get(sku,''))
-        available = decimal(basis['room'])
+        used = ZERO
         for row in rows:
-            local, box_issue = packed_limit(available,row)
-            legal = local if not basis['problem'] else 0
+            details, box_issue = step_limit(basis,row,used)
+            legal = details.get('legal',0)
+            # Reserve the extra minimum guarantee for the residual-budget stage.
+            ordinary = details.get('ordinary',0)
             raw = row.get('_candidate_qty')
             previous = row.get('_product_limit',{})
             before = raw if sem.numeric(raw) else None
             if previous.get('candidate') == before and previous.get('candidate_cut'):
                 before = previous.get('candidate_before',before)
-            candidate = min(raw,legal) if sem.numeric(raw) else None
+            candidate = min(raw,ordinary) if sem.numeric(raw) else None
             if candidate is not None and raw>candidate:
                 value = priced(row,candidate)
                 row.update(_candidate_qty=candidate,_candidate_amount=value)
                 if not row.get('_budget_active') or '_execution_qty' in row:
                     row.update(_execution_qty=candidate,_execution_amount=value)
             # A row with an explicit source (e.g. first fill) may keep an independent execution field.
-            if sem.numeric(row.get('_execution_qty')) and row['_execution_qty']>legal:
-                row.update(_execution_qty=legal,_execution_amount=priced(row,legal))
-            available -= decimal(candidate) if candidate is not None and candidate>=0 else ZERO
+            if sem.numeric(row.get('_execution_qty')) and row['_execution_qty']>ordinary:
+                row.update(_execution_qty=ordinary,_execution_amount=priced(row,ordinary))
+            used += decimal(candidate) if candidate is not None and candidate>=0 else ZERO
             target = sem.pre_round_target(row)
             effective = target
             if target is not None:
@@ -148,6 +176,8 @@ def limit_candidates(result, frozen=None, identity=None, cancel=None):
             state = {**basis,'problem':basis['problem'] or box_issue, 'model_target':target,
                      'effective_target':effective, 'candidate_before':before,'candidate':candidate,'legal':legal,
                      'candidate_cut':scalar(max(ZERO,decimal(before)-decimal(candidate))) if before is not None and candidate is not None else 0}
+            state.update(details,pack_rule=pack.VERSION,
+                         before_over=scalar(max(ZERO,decimal(basis['position'])-decimal(basis['upper']))) if basis['position'] is not None else None)
             row['_product_limit'] = state
             update_theory(row)
         if len(rows)>1 and not basis['problem']:
@@ -156,9 +186,13 @@ def limit_candidates(result, frozen=None, identity=None, cancel=None):
             for row in rows:
                 state = row['_product_limit']
                 own = decimal(state['candidate']) if state['candidate'] is not None else ZERO
-                reserved = decimal(basis['room'])-available-own
-                legal, _ = packed_limit(max(ZERO,decimal(basis['room'])-reserved),row)
-                state['legal'] = legal
+                reserved = used-own
+                # Preserve priority. A later guarantee already occupied by a peer
+                # cannot reopen the one-pack allowance, including in list edits.
+                if reserved:
+                    peer, _ = step_limit(basis,row,reserved)
+                    for key in ('legal','ordinary'):
+                        state[key] = max(scalar(own), min(state.get(key,0),peer.get(key,0)))
                 state['reserved_for_peers'] = scalar(reserved)
                 state['reason'] = reason_for(state)
     return result
@@ -173,7 +207,7 @@ def update_theory(row, demand=None):
     if sem.numeric(basis_demand) and not cap['problem']:
         raw = max(ZERO,decimal(basis_demand))
         if cap['lower'] is not None and cap['position'] is not None:
-            raw = max(raw,decimal(cap['lower'])-decimal(cap['position']))
+            raw = max(raw,decimal(cap['lower'])-max(ZERO,decimal(cap['position'])))
         limited = min(raw,decimal(cap['room']))
         cap['limited_demand'],cap['theoretical_cut'] = scalar(limited),scalar(raw-limited)
         cap['theoretical_cut_value'] = (money_value((raw-limited)*decimal(row['V']))
@@ -192,7 +226,8 @@ def manual_excess(row, proposed):
     cap = row.get('_product_limit')
     if not cap or not sem.numeric(proposed) or proposed<=0:
         return None
-    if decimal(proposed) <= decimal(cap['room']) and not cap['problem']:
+    allowed = cap['legal'] if cap.get('upper_mode')==pack.FLEX else cap['room']
+    if decimal(proposed) <= decimal(allowed) and not cap['problem']:
         return None
     position, upper = cap['position'],cap['upper']
     projected = scalar(decimal(position)+decimal(proposed)) if position is not None else None
@@ -219,6 +254,7 @@ def validate(result, *, confirmed=False, cancel=None, skip_unexecutable=False):
         cap = facts(rows,rules,result.get('product_holding_identity',{}).get(sku,''))
         total = ZERO
         positives = []
+        legal = not cap['problem']
         for row in rows:
             if skip_unexecutable and product_block(row):
                 continue
@@ -226,13 +262,16 @@ def validate(result, *, confirmed=False, cancel=None, skip_unexecutable=False):
             if not sem.numeric(amount) or amount<=0:
                 continue
             try:
-                total += packs(amount,row.get('BD'))*decimal(row['BD'])
+                proposed = packs(amount,row.get('BD'))*decimal(row['BD'])
+                if legal and proposed > allowance(cap,row,total)['legal']:
+                    legal = False
+                total += proposed
             except (ValueError, ArithmeticError) as exc:
                 raise ValueError(f'{sku}：最终签发箱规待核') from exc
             positives.append(row)
-        if not positives or not cap['problem'] and total<=decimal(cap['room']):
+        if not positives or legal:
             continue
-        if confirmed and not cap['problem'] and len(rows)==1:
+        if confirmed and not cap['problem'] and cap['upper']!=0 and len(rows)==1:
             row, = positives
             manual = row.get('_preissue',{})
             proof = manual.get('stock_limit_exception')
@@ -246,6 +285,14 @@ def value(row, key, final=None):
     audit = row.get('_product_limit')
     if audit is None:
         return None
+    if key in ('signed','execution','extra_over'):
+        qty = sem.order_quantity(row) if final is None else final
+        if key=='execution':
+            return row.get('_preissue',{}).get('automatic_quantity',sem.order_quantity(row))
+        if key=='signed':
+            return qty
+        if audit['position'] is None or not sem.numeric(qty):return None
+        return scalar(pack.excess(decimal(audit['position'])+decimal(audit.get('used',0)),audit['upper'],qty))
     if key == 'reason':
         proof = manual_excess(row, final if final is not None else sem.order_quantity(row))
         if proof and not proof['problem']:
@@ -293,9 +340,14 @@ def explain(row):
     if cap.get('problem'):
         return cap['problem']+' · 暂停该商品新增补货'
     text = [f"最高持有量 {sem.fmt(cap['upper'])}{cap['unit']}", '库存及有效在途 '+sem.fmt(cap['position']),
-            '最多允许新增 '+sem.fmt(cap['room']), '按箱规最多 '+sem.fmt(cap['legal'])]
+            '原始空间 '+sem.fmt(cap['room']),cap.get('upper_mode',pack.STRICT), '按箱规最多 '+sem.fmt(cap['legal'])]
     if cap.get('model_target') is not None:
         text.insert(0, '原模型库存目标 '+sem.fmt(cap['model_target']))
+    if cap.get('mode_conflict'):
+        text.append('同值上限执行方式冲突，按严格上限，请核对')
+    if cap.get('pack_rule'):
+        text.append('保障量 '+sem.fmt(cap.get('guarantee'))+' · 普通上界 '+sem.fmt(cap.get('ordinary'))+
+                    ' · 原有超量 '+sem.fmt(cap.get('before_over'))+' · 本次新增超量 '+sem.fmt(value(row,'extra_over')))
     if cap.get('reason'):
         text.append(cap['reason'])
     if exception := row.get('_preissue',{}).get('stock_limit_exception'):

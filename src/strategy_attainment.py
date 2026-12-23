@@ -19,7 +19,29 @@ from strategy_trial_store import signature, packed, read, save, folder
 from work_repository import read_connection, today
 from workbench_writer import transaction
 
-OK, LOW, HIGH, UNKNOWN = STATES = ('已达成','未达下限','超出上限','资料待核')
+import pack_limits as pack
+OK, LOW, HIGH, UNKNOWN, ADAPTED = STATES = ('已达成','未达下限','超出上限','资料待核','箱规适配达成')
+PACK_COLUMNS={'upper_mode':'上限方式','supply':'实际仓','pack_step':'出库量','pack_price':'基本售价','pack_value':'单箱货值',
+              'previous_supply':'批准仓','previous_step':'批准出库量','previous_value':'批准单箱货值','pack_delta':'单箱货值差',
+              'pack_change':'变化','pack_issue':'箱规依据','explained':'可解释超量','unexplained':'未解释超量','over_value':'超量货值','pack_rule':'规则版本号'}
+
+
+def pack_info(f,old=None):
+    old=old or {}
+    step=fixed(f.get('step')) if not f.get('issue') else None
+    price=fixed(f.get('price'))
+    wh=f.get('wh')
+    prev=fixed(old.get('pack_step'))
+    prior=fixed(old.get('pack_price'))
+    source=old.get('supply')
+    value=step*price if step and price is not None else None
+    before=prev*prior if prev and prior is not None else None
+    change=('依据待核' if not step else '首次无基准' if not prev or not source else '换仓' if wh!=source
+            else '开放拆零' if step==1 and prev>1 else '同仓换包装' if step!=prev else '无变化')
+    return dict(pack_step=step,pack_price=price,supply=wh,pack_value=value,pack_change=change,
+                previous_supply=source,previous_step=prev,previous_value=before,pack_rule=pack.VERSION,
+                pack_issue=f.get('issue') or ('' if step else '实际仓或出库量待核'),
+                pack_delta=value-before if value is not None and before is not None else None)
 PARTIAL='未达成明细'
 NO_TIME='当日资料，库存时点未知'
 ZERO=Decimal(0)
@@ -43,6 +65,8 @@ def bounds(policies,day):
         result[s,k]=dict(store=s,sku=k,product=rules[0]['product'],unit=next(iter(units),'SKU单位'),
                          low=low,high=high,rule_issue=reason,
                          rules=' / '.join(sorted(str(p['id'])+' V'+str(p['revision']) for p in rules)))
+        selected,clash=pack.source(rules)
+        result[s,k].update(upper_mode=selected,mode_conflict=clash)
         if rules[0].get('managed'):
             result[s,k]['_member']=rules[0]
     return result
@@ -54,14 +78,16 @@ def resolved(repo,day,catalog,current,targets,progress,cancel):
     from strategy_box import basis
     from strategy_plan import project
     members={key:r['_member'] for key,r in targets.items() if '_member' in r}
-    if not members:return targets
+    if not targets or not members and (not catalog or all('pack_rule' in r for r in targets.values())):return targets
     result=targets.copy()
     merchant=local_identity(repo.path)[0]
     source=Sources(repo,SimpleNamespace(day=day,uid='holding-routes-'+day),
-                   {s for s,k in members},current,None,None)
-    facts=basis(source,members,catalog,progress,cancel) if catalog and day==today() else {}
+                   {s for s,k in targets},current,None,None)
+    facts=basis(source,targets,catalog,progress,cancel) if catalog and day==today() else {}
+    for pair in targets:
+        result[pair]=dict(targets[pair],**pack_info(facts.get(pair,{}),members.get(pair)))
     for pair,entry in members.items():
-        row=result[pair]=targets[pair].copy()
+        row=result[pair]
         row.pop('_member')
         f=facts.get(pair,{})
         try:
@@ -72,7 +98,7 @@ def resolved(repo,day,catalog,current,targets,progress,cancel):
                 raise ValueError(f.get('issue') or '缺有效供货仓箱规，历史批次请看原快照')
             if len(unit_names([entry.get('unit'),f.get('unit')]))>1:raise ValueError('库存单位发生变化')
             tick=project(entry,day,f['step'])
-            row.update(low=fixed(tick['minimum']),high=fixed(tick['maximum']))
+            row.update(merchant=merchant, upper_mode=tick['upper_mode'],low=fixed(tick['minimum']),high=fixed(tick['maximum']))
         except ValueError as exc:
             row.update(low=None,high=None,rule_issue=str(exc))
     return result
@@ -89,12 +115,18 @@ def check(target,fact=None,error=''):
     flags=[]
     p=gap=over=None
     state=UNKNOWN
+    explained=ZERO
+    if target.get('mode_conflict'):flags.append('同值上限执行方式冲突，按严格上限')
     lo,hi=target['low'],target['high']
     if not issue:
         p=stock_position(dict(K=a,L=t))
-        if lo is not None:gap=max(ZERO,lo-p)
+        if lo is not None:gap=max(ZERO,lo-p) if lo>0 else ZERO
         if hi is not None:over=max(ZERO,p-hi)
         state=LOW if gap else HIGH if over else OK
+        if over:
+            explained=pack.attribution(target,f,p,over)
+            if explained==over:state=ADAPTED
+            else:flags.append('超量来源待核')
         if a<0:flags.append('负库存')
         if lo is not None and a<lo<=p:flags.append('依赖在途')
         if f.get('stock_issue'):flags.append(f['stock_issue'])
@@ -104,7 +136,9 @@ def check(target,fact=None,error=''):
             if not f.get('box'):flags.append('缺箱规')
         if f.get('denied'):flags.append('采购受限 · '+f['denied'])
     return dict(target,available=a,transit=t,position=p,gap=gap,over=over,state=state,
-                issue=issue,flags='、'.join(flags))
+                issue=issue,flags='、'.join(flags),explained=explained if over is not None else None,
+                unexplained=over-explained if over is not None else None,
+                over_value=over*target['pack_price'] if over is not None and target.get('pack_price') is not None else None)
 
 
 def rate(n,d):
@@ -126,8 +160,8 @@ def metrics(items):
     known=total-counts[UNKNOWN]
     if len(units)==1:shortage,excess=next(iter(units.values()))
     else:shortage=excess=None
-    return dict(total=total,shops=len(shops),known=known,met=counts[OK],low=counts[LOW],high=counts[HIGH],
-                pending=counts[UNKNOWN],rate=rate(counts[OK],known),coverage=rate(known,total),
+    return dict(total=total,shops=len(shops),known=known,met=counts[OK]+counts[ADAPTED],normal=counts[OK],adapted=counts[ADAPTED],low=counts[LOW],high=counts[HIGH],
+                pending=counts[UNKNOWN],rate=rate(counts[OK]+counts[ADAPTED],known),coverage=rate(known,total),
                 shortage=shortage,excess=excess,units=dict(units))
 
 

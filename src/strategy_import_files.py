@@ -21,15 +21,18 @@ from xlsx_exports import stream_book, write_table
 
 FIELDS = ('store','sku','minimum','maximum','start','end','reason')
 TITLES = {v:k for k,v in COLUMNS}
-SIMPLE = tuple(TITLES[k] for k in FIELDS)
+MODE = '上限执行方式'
+TITLES['upper_mode']=MODE
+SIMPLE = (*[TITLES[k] for k in FIELDS],MODE)
 TRANSFER = '可应用策略清单'
 FIX = '原作业修正'
 META = '交接核验'
-T_KEYS = (*FIELDS,'store_name','product','unit','name','enabled','origin','origin_revision','barcode')
+T_KEYS = (*FIELDS,'upper_mode','store_name','product','unit','name','enabled','origin','origin_revision','barcode')
 T_HEADER = (*SIMPLE,'门店名称','商品名称','库存单位','策略名称','状态','来源策略编号','来源版本','商品条码')
-F_HEADER = ('原表行','问题字段','待处理原因','修正建议',*('原'+x for x in SIMPLE),*('修正'+x for x in SIMPLE))
+F_HEADER = ('原表行','问题字段','待处理原因','修正建议',*('原'+x for x in SIMPLE[:-1]),*('修正'+x for x in SIMPLE[:-1]))
 TAMPER = '应用清单内容或核验信息已变化，请从来源电脑重新导出。要另行录入，请用简化模板重新核对。'
 HELP = [
+    (MODE,'可填箱规兼容或严格上限。新版表新增留空按箱规兼容，旧表新增按严格上限，修改留空保留原方式。'),
     ('填表位置','只读取「商品经营策略」页，第 2 行起填写。以下示例不参与导入。'),
     ('门店编码、商品编码','两列已设文本。请粘贴原始文本，保留前导零和 19 位编码。不要输入公式。'),
     ('新建并生效','示例　门店 0008　商品 0000123456789012345　最高持有量 1。经营原因可在导入窗口统一填。'),
@@ -70,7 +73,7 @@ def template(path, progress=lambda _:None, cancel=None):
         sheet=book.create_sheet(SHEET)
         sheet.freeze_panes='C2'
         sheet.sheet_view.showGridLines=True
-        for i,width in enumerate((22,29,18,18,20,20,44),1):
+        for i,width in enumerate((22,29,18,18,20,20,44,22),1):
             dim=sheet.column_dimensions[get_column_letter(i)]
             dim.width=width
             if i<=2:
@@ -158,23 +161,26 @@ def _metadata(book):
 def _transfer(book,sheet,lines,scope,cancel):
     meta=_metadata(book)
     signature=meta.pop('内容摘要',None)
+    header=_strict(next(lines,()))
+    old=header==T_HEADER[:7]+T_HEADER[8:]
+    fields=T_KEYS[:7]+T_KEYS[8:] if old else T_KEYS
     if (meta.get('格式')!='经营策略交接/1' or set(meta)!={'格式','企业范围','导出批次','规则数'}
-            or _strict(next(lines,()))!=T_HEADER):
+            or (not old and header!=T_HEADER)):
         raise ValueError(TAMPER)
     values=[]
     for cells in lines:
         checkpoint(cancel)
         row=_strict(cells)
-        if len(row)>len(T_KEYS):
+        if len(row)>len(fields):
             raise ValueError(TAMPER)
-        values.append(row+(None,)*(len(T_KEYS)-len(row)))
+        values.append(row+(None,)*(len(fields)-len(row)))
     if not values or digest([meta,values])!=signature or meta['规则数']!=len(values):
         raise ValueError(TAMPER)
     if not scope.strip() or scope.strip()!=meta['企业范围']:
         raise ValueError('请核实并填写本机所属的企业范围，须与来源企业一致。没有核准前不能应用。')
     result={}
     for i,row in enumerate(values,2):
-        r=dict(zip(T_KEYS,row))
+        r=dict(zip(fields,row))
         if (not all(isinstance(r[k],str) and r[k].strip() for k in
                     ('store','sku','store_name','product','origin','start')) or
                 type(r['origin_revision']) is not int or r['origin_revision']<1 or r['enabled'] not in ('启用','停用')):
@@ -188,7 +194,7 @@ def load(content, applying, scope, progress, cancel):
     with closing(_book(content)) as book:
         names=set(book.sheetnames)
         if '店品达成' in names or '范围与汇总' in names:
-            raise ValueError('这是库存达成核查的只读结果，请下载七列模板或导出可应用策略清单。')
+            raise ValueError('这是库存达成核查的只读结果，请下载简化模板或导出可应用策略清单。')
         if '失败记录' in names:
             raise ValueError('这是失败记录，只有原表行、编码和待处理原因，缺少可执行的数量或操作。请找回原维护表，或在此下载简化模板重新填写。')
         if '有效上下限' in names:
@@ -213,7 +219,7 @@ def load(content, applying, scope, progress, cancel):
         records=iter(sheet.rows)
         header=next(records,())
         headings=[str(c.value or '').strip() for c in header]
-        mapping={**dict(COLUMNS),'截止日期':'end'}
+        mapping={**dict(COLUMNS),MODE:'upper_mode','截止日期':'end'}
         keys=[mapping.get(h) for h in headings]
         used=[k for k in keys if k]
         if (any(c.data_type in ('f','e') for c in header) or
@@ -227,7 +233,7 @@ def load(content, applying, scope, progress, cancel):
         unknown=[h for h in headings if h and h not in mapping and h not in ('状态','维护人','创建时间','更新时间')]
         if unknown:
             raise ValueError('无法识别表头「'+'、'.join(unknown[:4])+'」。请先和下载模板核对列名。')
-        kind='原记录导出' if '状态' in headings else '旧维护表' if set(used)-set(FIELDS) else '简化表'
+        kind='原记录导出' if '状态' in headings else '旧维护表' if set(used)-set(FIELDS)-{'upper_mode'} else '简化表'
         result={}
         for i,cells in enumerate(records,2):
             if i%256==0:
@@ -235,7 +241,7 @@ def load(content, applying, scope, progress, cancel):
                 checkpoint(cancel)
             if not any(c.value not in (None,'') for c in cells):
                 continue
-            row={}
+            row={'_mode_column':True} if MODE in headings else {}
             errors={}
             for col,c in enumerate(cells):
                 if c.value in (None,''):

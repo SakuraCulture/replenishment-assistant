@@ -90,6 +90,7 @@ def start(win,repo,day,root,modal,check,wait,shot,report,mode):
         ui.modal(lambda:ui.click(d.product_btn),'sharedProductPicker',lambda dialog:ui.enter(dialog,'取消'))
         ui.modal(lambda:ui.click(d.range_detail),'本次未进入配置的店品 · 重新选品后重新核对',
                  lambda v:(ui.shot('02-未进入范围',v),ui.enter(v,'返回')))
+        d.execution.setCurrentText('严格上限')
         ui.typed(d.hi,'1','严格上限1件')
         ui.click(d.apply)
         ui.ready(d,'保存前核对',36)

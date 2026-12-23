@@ -202,6 +202,9 @@ class Editor(TrialView,Projection,QDialog):
                                 self.check_results,self.cancel_marks,self.actions))
         self.lo=edit('下限，空白保留')
         self.hi=edit('上限，空白保留')
+        self.execution=choice(['新增兼容，修改保留','箱规兼容','严格上限'])
+        self.execution.setVisible(not job.source and job.kind in (ADD,TEMP,ADJUST))
+        self.execution.activated.connect(self.change_execution)
         self.apply=button('批量设量',self.uniform)
         self.numbers=QWidget()
         self.paste=button('粘贴数量',lambda:self.table.paste())
@@ -213,7 +216,7 @@ class Editor(TrialView,Projection,QDialog):
         self.hi_title=label('拟定上限')
         self.lo.textEdited.connect(self.number_edited)
         self.hi.textEdited.connect(self.number_edited)
-        self.numbers.setLayout(row(self.lo_title,self.lo,self.hi_title,self.hi,self.apply,self.lower,self.upper,self.paste,self.undo_btn,self.single_undo))
+        self.numbers.setLayout(row(self.lo_title,self.lo,self.hi_title,self.hi,self.execution,self.apply,self.lower,self.upper,self.paste,self.undo_btn,self.single_undo))
         self.body.addWidget(self.numbers)
         self.fix_field=choice(list(PATCH_FIELDS))
         self.fix_field.setCurrentText('操作')
@@ -609,6 +612,11 @@ class Editor(TrialView,Projection,QDialog):
             if control.text()!=text:
                 control.setText(text)
 
+    def change_execution(self,*_):
+        if self.simple and self.single_id in self.j.active:
+            self.j.edit({self.single_id:{'upper_mode':self.execution.currentText() if self.execution.currentIndex() else None}})
+            self.after_quantity()
+
     def number_edited(self,*_):
         if not self.simple:
             self.hint_wait.start()
@@ -723,6 +731,8 @@ class Editor(TrialView,Projection,QDialog):
             if side and len(ids)>1:
                 if QMessageBox.question(self,'核对清除范围',self.batch_description(ids,updates)+'。确定清除这一侧？')!=QMessageBox.StandardButton.Yes:
                     return
+            if not side and self.execution.isVisible() and self.execution.currentIndex():
+                updates['upper_mode']=self.execution.currentText()
             self.j.edit(dict.fromkeys(ids,updates),'批量设量')
         except ValueError as exc:
             return self.problem(exc)

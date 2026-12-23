@@ -105,6 +105,8 @@ def add_comparison(store, source, report, details, catalog):
         if f.get('wh')!=wh:
             reason = reason or '实际供货仓或商品版本待核'
             continue
+        if sku in chosen:
+            f=dict(f,upper_mode=chosen[sku].get('upper_mode'),old_mode=chosen[sku].get('old_mode'))
         row = analyze(bounds,f,(fixed(a),fixed(b)))
         row.update(changed=current.get('changed',False), indirect=sku not in chosen,
                    source=report['coverage'][store]['source'])

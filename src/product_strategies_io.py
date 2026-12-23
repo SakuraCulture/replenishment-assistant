@@ -70,7 +70,7 @@ def scan(path, progress=lambda _: None, cancel=None, *, capture=False):
         sheet.reset_dimensions()
         rows = sheet.iter_rows()
         headings = [text(c.value) for c in next(rows, ())]
-        recognized = {**dict(COLUMNS), '截止日期':'end'}
+        recognized = {**dict(COLUMNS), '上限执行方式':'upper_mode', '截止日期':'end'}
         keys = [recognized[title] for title in headings if title in recognized]
         required = {recognized[title] for title in REQUIRED}
         if len(keys) != len(set(keys)) or not required <= set(keys):
@@ -100,7 +100,7 @@ def row_of(policy, day):
     keys = ('store', 'sku', 'product', 'minimum', 'start', 'end', 'reason', 'unit', 'name', 'id', 'revision')
     return [*(policy.get(key) if key != 'end' else policy[key] or LONG for key in keys),
             '启用' if policy['enabled'] else '停用', policy.get('maximum'), status(policy, day),
-            policy['operator'], policy['created'], policy['saved']]
+            policy['operator'], policy['created'], policy['saved'],policy.get('upper_mode')]
 
 
 def export(path, mode, rows, day, progress=lambda _: None, cancel=None):
@@ -131,7 +131,7 @@ def export(path, mode, rows, day, progress=lambda _: None, cancel=None):
                 write_table(book, '失败记录', ('原表行','门店编码','商品编码','待处理原因'),
                             ((x['line'], x['store'], x['sku'], x['reason']) for x in rows), cancel=cancel, row_count=len(rows))
             else:
-                write_table(book, SHEET, (*[title for title, _ in COLUMNS], '状态', '维护人', '创建时间', '更新时间'),
+                write_table(book, SHEET, (*[title for title, _ in COLUMNS], '状态', '维护人', '创建时间', '更新时间', '上限执行方式'),
                             (row_of(x, day) for x in rows), cancel=cancel, row_count=len(rows))
             progress('保存商品经营策略 Excel')
             book.save(temp)
