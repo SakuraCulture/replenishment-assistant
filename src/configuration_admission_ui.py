@@ -3,6 +3,7 @@ from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import QHBoxLayout, QListWidget, QPushButton, QSplitter, QVBoxLayout, QWidget
 
 from admission_overview_ui import Overview
+from supply_exception_ui import SupplyPage
 from configuration_history_ui import EventPage
 from configuration_ui import Summary, Tabs, heading, panel, preferences, remember
 from daily_desk import menu_button
@@ -23,6 +24,7 @@ class AdmissionPage(QWidget):
             ('二类医疗资质', lambda: AdmissionList(self, host, 'qualification')),
             ('门店拒收清单', lambda: AdmissionList(self, host, 'refusals')),
             ('变更记录', lambda: EventPage(self, host.work_repository.path, 'admission')),
+            ('分仓禁供', lambda: SupplyPage(self, host)),
         ))
         layout.addWidget(self.tabs, 1)
 

@@ -327,6 +327,9 @@ class SpecialEditor(QDialog):
         self.actions()
         results = self.current_results() if self.specs else {}
         retained = subset(results,[code for code in self.stores if code in results])
+        if self.specs and results:
+            from strategy_box_ui import capture
+            retained = capture(self.owner, self.owner.day, self.stores)
         args = (self.owner.repo,self.stores,self.products,dict(self.specs),self.owner.manager.data,
                 retained,self.owner.day)
         self.reader.submit(lambda cancel:read_scope(*args,cancel))
