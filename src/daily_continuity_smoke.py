@@ -317,6 +317,9 @@ class Walk:
             else:
                 manifest = {'files':[{'file':str(p),'warehouse_code':p.stem,'sha256':file_hash(p)} for p in files]}
             mm.platform = lambda cancel:SyntheticPlatforms(mm.repo,catalogs,manifest,cancel,calls)
+        if self.spec.get('prep_probe'):
+            from scheduled_prep_smoke import exercise
+            return exercise(self, mm)
         if previous:
             from datetime import timedelta
             clock = mm.repo.clock
@@ -783,6 +786,8 @@ class Walk:
                       actual=len(self.ledger))
 
     def walk(self, stack):
+        if self.spec.get('prep_probe') and self.spec['mode']=='scheduled':
+            return self.schedule(sorted((self.root/'sample/sales').glob('*.xlsx')))
         if self.scenario=='work-overlap':
             if self.phase=='exercise':return self.sign()
             from overlap_smoke import exercise

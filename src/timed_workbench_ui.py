@@ -549,6 +549,7 @@ class Workbench(QDialog):
         self.collect_loader=LatestRead(self)
         self.collect_loader.ready.connect(self.collections_loaded)
         self.collect_loading=None
+        self.collect_again=False
         self.collection_data,self.collect_rows=[],[]
         self.collection_offset=0
         collect_layout.addWidget(self.collect_runs,1)
@@ -611,29 +612,48 @@ class Workbench(QDialog):
     def refresh_collections(self):
         from joined_schedule import collections
         b=self.collect_filter
-        if self.collect_loading==b.session.serial:return
+        if self.collect_loading==b.session.serial:
+            # Coalesce lifecycle notifications, including the final READY.
+            self.collect_again=True
+            return
         if b.session.error and not b.session.pending:return
         host=self.manager.host
         claimed=host.stockout_hub.message if getattr(host.stockout_hub,'scheduled_claim',None) else ''
         args=(self.manager.root,host.scheduled.repo,self.manager.repo,claimed,b.plan)
         self.collect_loader.stop()
         self.collect_loading=b.session.serial
-        if b.plan:
-            self.collect_loader.submit(lambda cancel:collections(*args,cancel))
+        self.collect_again=False
+        if b.plan or getattr(host.scheduled,'worker',None):
+            self.collect_loader.submit(lambda cancel:read_collections(collections,args,cancel))
         else:
             try:self.collections_loaded(collections(*args),'')
-            except Exception as exc:self.collections_loaded(None,str(exc))
+            except Exception as exc:
+                from sqlite_write import is_busy
+                if not is_busy(exc):
+                    self.collections_loaded(None,str(exc))
+                    return
+                self.note.setText('本地资料正在保存，稍后自动更新运行记录。')
+                self.collect_loader.submit(lambda cancel:read_collections(collections,args,cancel))
 
     def collections_loaded(self,value,error):
         self.collect_loading=None
+        retry=self.collect_again
+        self.collect_again=False
+        if error and retry:
+            # A new notification arrived during this read.
+            self.refresh_collections()
+            return
         if error:
             self.collect_filter.fail(error)
             self.note.setText('未更新运行记录，原列表保留，请重试。'+str(error))
             return
         rows,result=value
         self.collect_filter.accept(result)
+        if self.note.text()=='本地资料正在保存，稍后自动更新运行记录。':
+            self.note.setText('已更新运行记录。')
         self.collection_data=rows
         self.show_collection_page()
+        if retry:self.refresh_collections()
 
     def search_collections(self):
         self.collection_offset=0
@@ -908,3 +928,19 @@ class Materials(QDialog):
             self.refresh()
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, '资料未登记', str(exc))
+
+
+def read_collections(read,args,cancel):
+    # Only retry the read, never dispatch the business command again.
+    from sqlite_write import is_busy
+    from runtime_support import checkpoint
+    from time import monotonic
+    deadline=monotonic()+8
+    for delay in (.12,.3,.65,1.,1.5,None):
+        checkpoint(cancel)
+        try:
+            return read(*args,cancel)
+        except Exception as exc:
+            if not is_busy(exc) or delay is None or monotonic()>=deadline:
+                raise
+            cancel.wait(delay)

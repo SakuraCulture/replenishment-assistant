@@ -149,7 +149,55 @@ def source_bound_jobs(repo, rid, jobs, bindings):
             for store, settings in jobs.items()}
 
 
+def _quiet(_):
+    pass
+
+
+def _normalize(code,paths,catalogs,tables,checked,cancel,progress,fast,grouped=None):
+    # Keep all catalog and adapter operations on the owner thread.
+    if grouped is None:
+        intake=batch_service.intake(paths,catalogs,progress=progress,cancel=cancel,checked=checked,scheduled_scalars=fast)
+    else:
+        import warehouse_catalog
+        for wh,catalog in catalogs.items():
+            warehouse_catalog.validate(catalog)
+            if wh!=catalog['warehouse']:raise ValueError('仓资料标签不一致')
+        intake=dict(grouped,products=None,products_snapshot=None,catalogs=catalogs)
+    # Source identity has been checked around the read and archived by hash.
+    intake['frozen']=True
+    if not intake['selected'] and intake['conflicts']:
+        from warehouse_catalog import metadata
+        loaded={'intake':intake,'stores':intake['stores'],'normalized':[],
+                'blocked':{code:len(intake['conflicts'])},'warehouses':list(catalogs),
+                'config':batch_service.engine.config(),'hashes':intake['hashes'],
+                'catalogs':{w:metadata(c) for w,c in catalogs.items()}}
+    else:
+        loaded=batch_service.prepare(intake,cancel=cancel,catalog_tables=tables,scheduled_scalars=fast)
+    return loaded
+
+
 class PendingInputs:
+    timing = None
+    dispatch_mode = 'original'
+    bounded_input = False
+
+    def valid(self, code):
+        r = self.runner
+        checkpoint(r.cancel)
+        state = r.repo.get(r.rid)
+        if state['epoch'] != r.epoch:
+            raise wr.Conflict('原执行已退出，未派发后续门店')
+        if state['state'] != 'RUNNING' or state.get('control'):
+            r.cancel.set()
+            return False
+        if code not in sr.retryable_codes(state):
+            raise wr.Conflict('门店已办结，未重复派发')
+        return True
+
+
+    def mark(self,store,stage,**kwargs):
+        if self.timing:self.timing.event(store,stage,**kwargs)
+
     def __init__(self, runner, manifest, catalogs, allowed):
         from warehouse_catalog import product_table
         self.runner, self.catalogs = runner, catalogs
@@ -165,26 +213,70 @@ class PendingInputs:
             self.files.setdefault(code, {})[path]=digest
             self.scopes.setdefault(path, set()).add(code)
         self.tables = {wh: product_table(wh, catalog) for wh, catalog in catalogs.items()}
+        self.sizes={}
+        for item in manifest['files']:
+            store=item['warehouse_code']
+            rows=item.get('rows')
+            if type(rows) is not int or rows<=0 or type(item.get('columns')) is not int or not 1<=item['columns']<=64:
+                self.sizes[store]=0
+            elif self.sizes.get(store,1):
+                self.sizes[store]=self.sizes.get(store,0)+rows
         self.archived = set()
         self.digests = runner.repo.digests(runner.rid)
 
-    def __call__(self, code):
+    def prepare_bytes(self,code):
+        if 'input:'+code in self.digests:
+            return 0
+        rows=self.sizes.get(code,0)
+        if not 0 < rows <= 20000:
+            return 0
+        # Measured 283 MB at 15k x 54. Include additional live structures and 20% margin.
+        return ((128*1024**2 + rows*24*1024)*6+4)//5
+
+    def description(self,code):
+        import json
+        from scheduled_reads import Request
+        sources=[]
+        for path,digest in self.files[code].items():
+            if len(self.scopes[path])!=1:return None
+            choice=self.choices.get(path)
+            if choice and choice['mode']!='active':return None
+            sources.append((path,digest,frozenset(self.scopes[path]),json.dumps(choice) if choice else None))
+        return Request(code,str(self.runner.repo.path.parent),tuple(sources))
+
+    def __call__(self, code, *, grouped=None):
+        fast=grouped is not None
         from file_intake import check_file
         from operating_data.readers import checked as check_version,retain
         from performance_log import begin
         r=self.runner
         name='input:'+code
+        if grouped is None:self.mark(code,'prepare_start')
         if name in self.digests:
-            loaded=r.repo.value(r.rid,name,expected=self.digests[name])
+            # Large saved inputs otherwise tie up the interpreter during one
+            # monolithic JSON parse. Both readers verify the entire digest.
+            options={'bounded':True} if self.bounded_input else {}
+            loaded=r.repo.value(r.rid,name,expected=self.digests[name],**options)
+            self.mark(code,'read_done',code='snapshot')
         else:
             paths=self.files[code]
             checked=[]
             for index,(path,digest) in enumerate(paths.items()):
                 checkpoint(r.cancel)
-                options=dict(store=code,allowed=self.scopes[path],expected=digest,cancel=r.cancel)
+                if grouped is not None:
+                    report=grouped['files'][index]
+                    if (report['path']!=path or grouped['hashes'][path]!=digest or
+                            report.get('operating')!=self.choices.get(path) or
+                            set(grouped['stores'])!={code}):
+                        raise ValueError('准备返回的原件或门店范围不符')
+                    if (path,digest) not in self.archived:
+                        retain(r.repo.path,path,digest,report,r.progress,r.cancel)
+                        self.archived.add((path,digest))
+                    continue
+                options=dict(store=code,allowed=frozenset(self.scopes[path]),expected=digest,cancel=r.cancel)
                 choice=self.choices.get(path)
                 if choice:
-                    value=check_version(index,path,sources=self.choices,root=r.repo.path.parent,**options)
+                    value=check_version(index,path,sources={path:copy.deepcopy(choice)},root=r.repo.path.parent,**options)
                     if value.get('_shadow_error'):
                         from operating_data.bridge import warn
                         warn(ValueError(value['_shadow_error']),r.progress)
@@ -198,22 +290,26 @@ class PendingInputs:
                 if (path,digest) not in self.archived:
                     retain(r.repo.path,path,digest,value['report'],r.progress,r.cancel)
                     self.archived.add((path,digest))
-            intake=batch_service.intake(paths,self.catalogs,progress=r.progress,cancel=r.cancel,checked=checked)
-            # Source identity has been checked around the read and archived by hash.
-            intake['frozen']=True
-            if not intake['selected'] and intake['conflicts']:
-                from warehouse_catalog import metadata
-                loaded={'intake':intake,'stores':intake['stores'],'normalized':[],
-                        'blocked':{code:len(intake['conflicts'])},'warehouses':list(self.catalogs),
-                        'config':batch_service.engine.config(),'hashes':intake['hashes'],
-                        'catalogs':{w:metadata(c) for w,c in self.catalogs.items()}}
-            else:
-                loaded=batch_service.prepare(intake,cancel=r.cancel,catalog_tables=self.tables)
+            modes={self.choices.get(path,{}).get('mode','excel') for path in paths}
+            self.mark(code,'read_done',code=next(iter(modes)) if len(modes)==1 else 'mixed')
+            loaded=_normalize(code,tuple(paths),self.catalogs,self.tables,checked,r.cancel,
+                        _quiet if fast else r.progress,fast,grouped)
+            del checked
+            if paths and grouped is None:del value
+            if fast:
+                checkpoint(r.cancel)
+                if not self.valid(code):raise Cancelled('原任务已停止')
+            self.mark(code,'normalize_done')
             head=snapshots.input_head(loaded)
             loaded['intake']={k:v for k,v in loaded['intake'].items() if k!='catalogs'}
             with begin('calculation.persist_store_input'):
-                r.repo.save_value(r.rid,name,loaded,r.epoch,input_head=head)
+                from prep_timing import _writer
+                token=_writer.set((self.timing,code,'input') if self.timing else None)
+                try:r.repo.save_value(r.rid,name,loaded,r.epoch,input_head=head)
+                finally:_writer.reset(token)
+            self.mark(code,'input_saved')
         common,stores=batch_service.calculation_inputs(loaded,{code:None},True)
+        self.mark(code,'ready',rows=len(stores[code]['normalized']))
         return {**common,**stores[code]}
 
 
@@ -388,12 +484,30 @@ class Runner:
                         self.repo.save_value(rid,'new-product-store-lists',bindings,self.epoch)
                     jobs=source_bound_jobs(self.repo,rid,jobs,bindings)
                 self.update('计算门店',f'同时计算最多{workers}家；运行中的门店安全完成后暂停')
+                from prep_timing import Trace,_writer
+                trace=inputs.timing=Trace(self.repo.path.parent,self.epoch,jobs)
+                import os
+                requested=os.environ.get('REPLENISHMENT_PREP_MODE','')
+                # A resume made entirely of stored inputs has no read-ahead work.
+                # Preserve the original submission order, including on heavy snapshots.
+                inputs.bounded_input=(workers>1 and requested=='dual'
+                                      and all(item.get('mode')=='active' for item in inputs.choices.values()))
+                if inputs.bounded_input and any(inputs.prepare_bytes(code) for code in jobs):
+                    inputs.dispatch_mode=requested
+                trace.event(None,'limit_change',lanes=workers,code=inputs.dispatch_mode)
+                for code in jobs:trace.event(code,'eligible')
                 persistence=[]
                 def notify(s,state,result,error):
                     if result is not None:
+                        trace.event(s,'save_start')
+                        token=_writer.set((trace,s,'result'))
                         try:self.repo.save_value(rid,'result:'+s,result,self.epoch,store=s,
                                                  review=snapshots.projection(result,frozen.get('new_focus')))
-                        except Exception as exc:persistence.append(exc);self.cancel.set();raise
+                        except Exception as exc:
+                            trace.event(s,'failed',code='result')
+                            persistence.append(exc);self.cancel.set();raise
+                        finally:_writer.reset(token)
+                        trace.event(s,'saved')
                     else:
                         self.repo.store_state(rid,s,{'计算中':'RUNNING','等待内存':'WAITING_MEMORY',
                                                   '已停止':'PENDING'}.get(state,'FAILED'),error or state,self.epoch)
@@ -403,6 +517,7 @@ class Runner:
                     profile=priority_list.catalog_profile(catalogs)
                 batch_service.run(None,jobs,profile,workers,notify,self.cancel,input_for=inputs,retain_results=False,
                                   system=getattr(self.backend,'commit_sample',None))
+                trace.event(None,'end',ns=trace.last)
                 if resources:resources.release_heavy(self)
                 if persistence:raise persistence[0]
             checkpoint(self.cancel)

@@ -1,0 +1,146 @@
+"""Two bounded, read-only scheduled sales preparations. No task or UI in workers."""
+import os
+from concurrent.futures import FIRST_COMPLETED, wait
+from dataclasses import dataclass
+from time import perf_counter_ns,process_time_ns
+from runtime_support import Cancelled,checkpoint
+
+_stop = None
+
+
+def init_reader_pool(prefix, signal):
+    from worker_diagnostics import prepare_pool_worker
+    global _stop
+    prepare_pool_worker(prefix)
+    _stop = signal
+
+
+@dataclass(frozen=True)
+class Request:
+    store: str
+    root: str
+    # An independent immutable description, in original manifest order.
+    sources: tuple
+
+
+def read_sales(request):
+    from batch_service import group_sales, NoReadableSales
+    from file_intake import check_file
+    from operating_data.readers import checked
+    from pathlib import Path
+    import json
+    start=perf_counter_ns()
+    cpu=process_time_ns()
+    cancel=_stop
+    items=[]
+    for index,(path,digest,allowed,choice_json) in enumerate(request.sources):
+        checkpoint(cancel)
+        options=dict(store=request.store,allowed=allowed,expected=digest,cancel=cancel,scheduled_scalars=True)
+        if choice_json:
+            choice=json.loads(choice_json)
+            item=checked(index,path,sources={path:choice},root=Path(request.root),**options)
+            if choice['mode']!='active' or item['report'].get('operating')!=choice:
+                raise ValueError(request.store+' · 定时门店原经营版本核对失败，请恢复原资料')
+        else:
+            item=check_file(index,path,**options)
+        if item['report']['error']:
+            raise ValueError(f"{request.store} · {Path(path).name}：{item['report']['error']}")
+        items.append(item)
+    parsed=perf_counter_ns()
+    checkpoint(cancel)
+    try:
+        grouped=group_sales(items,{},True)
+    except NoReadableSales as exc:
+        # The UI exception includes original file objects and a custom constructor.
+        raise ValueError(str(exc)) from None
+    # Drop all unselected source rows before queue serialization starts.
+    items.clear()
+    item=None
+    checkpoint(cancel)
+    return grouped,(os.getpid(),start,parsed,perf_counter_ns(),process_time_ns()-cpu)
+
+
+class Window:
+    """Only the scheduler mutates this window. At most two pending stores."""
+    def __init__(self, inputs, executor, stop, workers, memory):
+        self.inputs=inputs
+        self.executor=executor
+        self.stop=stop
+        self.workers=workers
+        self.memory=memory
+        self.futures={}
+        self.trace=inputs.timing
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self,*exc):
+        self.discard()
+
+    def discard(self):
+        if self.futures:
+            self.stop.set()
+            running=[f for f,_ in self.futures.values() if not f.cancel()]
+            if running:
+                wait(running)
+            self.futures.clear()
+            self.stop.clear()
+
+    def reserve(self):
+        return sum(n for f,n in self.futures.values() if not f.done())
+
+    def level(self,store,active,room):
+        ready=sum(f.done() for f,_ in self.futures.values())
+        self.trace.event(store,'limit_change',lanes=self.workers,active=len(active),
+                         preparing=len(self.futures)-ready,ready=ready,bytes=sum(n for _,n in self.futures.values()),
+                         room=max(room,0),code=self.inputs.dispatch_mode)
+
+    def prepare(self,pending,active,drain):
+        from itertools import islice
+        head=pending[0][0]
+        for code,_ in islice(pending,2):
+            if code in self.futures:
+                continue
+            amount=self.inputs.prepare_bytes(code)
+            if not amount or len(active)+len(self.futures)>=self.workers:
+                break
+            # Keep a slot for the first ready computation. Reading never
+            # consumes a fourth process solely for speculative work.
+            if len(active)+len(self.futures)>=3:
+                break
+            request=self.inputs.description(code)
+            if request is None:
+                break
+            room=self.memory()-self.reserve()
+            # Keep the next compute dispatch affordable even with both reads in flight.
+            guard=256<<20
+            if code!=head:
+                guard+= (128<<20)+self.inputs.sizes[head]*96*1024
+            if room<amount+guard:
+                self.trace.event(code,'wait_reason',code='memory',bytes=amount+guard,room=max(0,room))
+                break
+            if not self.inputs.valid(code):
+                raise Cancelled('本次已停止')
+            self.trace.event(code,'prepare_start')
+            future=self.executor.submit(read_sales,request)
+            self.futures[code]=(future,amount)
+            self.level(code,active,room)
+        if head not in self.futures:
+            return self.inputs(head)
+        future,_=self.futures[head]
+        while not future.done():
+            wait((*active,future),timeout=.2,return_when=FIRST_COMPLETED)
+            drain()
+            if not self.inputs.valid(head):
+                raise Cancelled('本次已停止')
+        drain()
+        if not self.inputs.valid(head):
+            raise Cancelled('本次已停止')
+        grouped,times=future.result()
+        pid,start,parsed,end,cpu=times
+        self.trace.event(head,'read_start',ns=start,pid=pid)
+        self.trace.event(head,'parsed',ns=parsed,pid=pid)
+        self.trace.event(head,'grouped',ns=end,pid=pid,cpu_ns=cpu)
+        del self.futures[head]
+        self.level(head,active,self.memory())
+        return self.inputs(head,grouped=grouped)

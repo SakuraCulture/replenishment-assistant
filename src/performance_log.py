@@ -447,9 +447,13 @@ def clean_record(raw):
     import math
     if not isinstance(raw,dict) or type(raw.get('at')) not in (int,float) or not math.isfinite(raw['at']):return None
     kind=raw.get('kind');session=raw.get('session')
-    if kind not in ('session','operation_start','operation_end','phase','sample','stopped','tracking.query','allocation.stock','work.timing'):return None
+    if kind not in ('session','operation_start','operation_end','phase','sample','stopped','tracking.query','allocation.stock','work.timing','scheduled.timing'):return None
     if type(session) is not str or not re.fullmatch('[a-f0-9]{12}',session):return None
     result={'at':raw['at'],'kind':kind,'session':session}
+    if kind=='scheduled.timing':
+        from prep_timing import clean
+        values=clean(raw)
+        return {**result,**values} if values else None
     if kind in ('operation_start','operation_end','phase'):
         identifier=raw.get('id')
         if type(identifier) is not str or not re.fullmatch('[0-9]{1,16}',identifier):return None

@@ -84,14 +84,22 @@ class Repository:
     @contextmanager
     def db(self,write=False,*,immediate=False):
         from workbench_writer import connect
+        if write:
+            from prep_timing import db_done,_clock
+            queued=_clock()
         db=connect(self.path,timeout=.05 if immediate else 1,create=True) if write else sqlite3.connect(self.path,timeout=1)
         db.row_factory=sqlite3.Row
         try:
             if write:
                 from sqlite_write import begin,commit
+                turn=_clock()
                 begin(db,None,deadline=monotonic() if immediate else None)
+                locked=_clock()
             yield db
-            if write:commit(db,None,deadline=monotonic()+.1 if immediate else None)
+            if write:
+                committing=_clock()
+                commit(db,None,deadline=monotonic()+.1 if immediate else None)
+                db_done(queued,turn,locked,committing,_clock())
         except BaseException:db.rollback();raise
         finally:db.close()
 
@@ -385,6 +393,14 @@ class Repository:
         with shared.payload(p.size), (fence() if fence else nullcontext()), self.db(True,immediate=bool(fence)) as db:
             r=self._get(db,rid)
             if r['epoch']!=epoch or r['state'] not in ('RUNNING','PAUSING'):raise wr.Conflict('本次执行已退出，未采用迟到结果')
+            if name.startswith('input:') and input_head is not None:
+                prior=db.execute('SELECT digest FROM scheduled_values WHERE run_id=? AND name=?',
+                                 (rid,name)).fetchone()
+                if prior:
+                    if prior[0]==p.digest:return
+                    raise wr.Conflict('本店已有不同输入快照，请沿原任务核对')
+                if name[6:] not in retryable_codes(r):
+                    raise wr.Conflict('门店已办结，未替换原输入')
             if name.startswith('catalog:'):
                 warehouse=name.removeprefix('catalog:')
                 if value.get('warehouse')!=warehouse:raise ValueError('采用资料与原仓不一致')
@@ -435,12 +451,12 @@ class Repository:
         with self.db() as db:
             return dict(db.execute('SELECT name,digest FROM scheduled_values WHERE run_id=?',(rid,)))
 
-    def value(self,rid,name,default=None,*,expected=None,db=None):
+    def value(self,rid,name,default=None,*,expected=None,db=None,bounded=False):
         with (self.db() if db is None else nullcontext(db)) as db:
             row=db.execute('SELECT digest,payload FROM scheduled_values WHERE run_id=? AND name=?',(rid,name)).fetchone()
             if expected is not None and (row is None or row[0]!=expected):
                 raise wr.Conflict('定时任务原快照已变化或不存在，请重新打开运行记录')
-            return chunks.load(row[1],db,expected=row[0]) if row else default
+            return chunks.load(row[1],db,expected=row[0],bounded=bounded) if row else default
 
     def store_state(self,rid,code,state,message,epoch):
         with self.db(True) as db:

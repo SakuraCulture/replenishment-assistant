@@ -8,7 +8,10 @@ import engine
 from runtime_support import checkpoint,Cancelled
 
 
-def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None,operating=None,root=None):
+_CELL_TYPES = frozenset((str,int,float,bool,type(None)))
+
+
+def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None,operating=None,root=None,scheduled_scalars=False):
     """Top-level spawn target. Only original sequence number and resolved path cross in."""
     report={'path':path,'rows':0,'stores':0,'error':''}
     try:
@@ -38,12 +41,19 @@ def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None,op
         ambiguous=set(sf.values()) & set(info['duplicate_unused_headers'])
         if ambiguous:raise ValueError('已映射表头重复：'+ '、'.join(sorted(ambiguous)))
         staged=[];names={};verified={}
-        for raw in rows:
+        for position,raw in enumerate(rows):
             code=code_for(raw)
             sku,sku_error=engine.adapter.identifier(raw.get(sf['sku']))
-            raw=copy.deepcopy(raw)
-            raw['基础单位']=raw.get('基础单位',raw.get('库存单位',raw.get('单位类型')))
+            # Both adapters return a fresh list of row dictionaries. Release
+            # each consumed slot in this worker. Keep original coordinates in
+            # staged records, and still deep-copy non-scalar cell types.
+            if scheduled_scalars and type(rows) is list:
+                rows[position]=None
+            if not (scheduled_scalars and type(raw) is dict and all(
+                    type(v) in _CELL_TYPES for v in raw.values())):
+                raw=copy.deepcopy(raw)
             values={k:v for k,v in raw.items() if k!='_row'}
+            values['基础单位']=raw.get('基础单位',raw.get('库存单位',raw.get('单位类型')))
             # Invalid SKU rows remain distinct and are diagnosed by the original adapter.
             key=(code,sku if not sku_error else f"待核:{path}:{raw['_row']}")
             staged.append((key,{'values':values,'path':path,'sheet':sheet,'row':raw['_row']}))
