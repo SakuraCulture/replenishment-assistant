@@ -67,7 +67,17 @@ def exact_amount(d):
     return decimal(sem.order_amount(d))
 
 
+def _without_order_scope(result):
+    # The ordinary-order projection is not part of the original calculation/edit evidence.
+    if not any('_normal_zero_consumable' in row for row in result['rows']):
+        return result
+    return {**result, 'rows': [
+        {k:v for k,v in row.items() if k != '_normal_zero_consumable'}
+        if '_normal_zero_consumable' in row else row for row in result['rows']]}
+
+
 def original(result):
+    result = _without_order_scope(result)
     state = result.get('preissue')
     if not state:return result
     if state.get('schema') != SCHEMA:raise ValueError('不支持的签发调整格式')
@@ -372,6 +382,7 @@ def validate_result(result, day, *, cancel=None):
         from product_stock_limits import validate as verify_limits
         verify_limits(result,cancel=cancel,skip_unexecutable=True)
         return
+    result = _without_order_scope(result)
     if state.get('day')!=day:raise ValueError('人工调整属于其他业务日期，请重新复核')
     prepared=preview(result,state['edits'],day,lists=state.get('lists',{}),cancel=cancel,
                      zero_blocked='product_blocks' in state)
@@ -390,22 +401,49 @@ def validate_payload(payload, codes, *, cancel=None):
         validate_result(result,payload['day'],cancel=cancel)
 
 
-def signing_result(result, day, *, signed_digest=None, new_focus=None, cancel=None):
+def _confirmed_zero(row):
+    qty = sem.order_quantity(row)
+    return sem.numeric(qty) and not isinstance(qty, bool) and qty == 0
+
+
+def ordinary_scope(result, restricted):
+    """Keep the audit row, but exclude even zero-quantity informational new items."""
+    from store_consumables import is_row
+    rows = None
+    for i, row in enumerate(result['rows']):
+        marked = row.get('_normal_zero_consumable', False)
+        omit = ((row['E'] in restricted or is_row(row)) and row.get('_source') == '资料匹配'
+                and not row.get('_signing_block') and sem.work_eligible(row)
+                and _confirmed_zero(row) and bool(sem.new_product_group(row)))
+        if omit != marked:
+            if rows is None:
+                rows = list(result['rows'])
+            rows[i] = dict(row)
+            if omit:
+                rows[i]['_normal_zero_consumable'] = True
+            else:
+                rows[i].pop('_normal_zero_consumable')
+    return result if rows is None else {**result, 'rows':rows}
+
+
+def signing_result(result, day, *, signed_digest=None, new_focus=None, cancel=None, restricted=()):
     """Freeze the row-level zeros even if the user signs without opening final review."""
     state = result.get('preissue', {})
-    if state.get('product_blocks') or not any(product_block(row) for row in result['rows']):
-        return result
     if signed_digest:
         from normal_orders import fingerprint_owned
         if fingerprint_owned(result, new_focus) == signed_digest:
             return result
-    prepared = preview(result, state.get('edits', {}), day, cancel=cancel)
-    return finalize(prepared, state.get('confirmed', ()))
+    if not state.get('product_blocks') and any(product_block(row) for row in result['rows']):
+        verify_order_scope(result, restricted)
+        prepared = preview(result, state.get('edits', {}), day, cancel=cancel)
+        result = finalize(prepared, state.get('confirmed', ()))
+    return ordinary_scope(result, restricted)
 
 
 def verify_order_scope(result, restricted=()):
     from store_consumables import REASON, is_row
-    blocked = [row['E'] for row in result['rows'] if (row['E'] in restricted or is_row(row)) and sem.work_eligible(row)]
+    blocked = [row['E'] for row in result['rows'] if (row['E'] in restricted or is_row(row)) and sem.work_eligible(row)
+               and not _confirmed_zero(row)]
     if blocked:
         raise ValueError(f"{result['store']} · {REASON}，请核对仓商品资料并重新计算后签发（{'、'.join(blocked[:8])}）")
 

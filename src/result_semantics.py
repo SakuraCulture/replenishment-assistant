@@ -152,6 +152,10 @@ def new_product_group(row, focused=(), known=True):
     return '本月新品' if row['E'] in focused else '往期新品'
 
 
+def omitted_zero_consumable(row):
+    return row.get('_normal_zero_consumable') is True and order_quantity(row) == 0
+
+
 def signed_rows(rows, profile, *, for_order=False, restricted_skus=()):
     """Classify signed rows in source order, including an iterable of row blocks."""
     from new_product_focus import members
@@ -159,6 +163,7 @@ def signed_rows(rows, profile, *, for_order=False, restricted_skus=()):
     focused=members(profile)
     for row in rows:
         if row.get('_source')!='资料匹配' or row.get('_signing_block') or not work_eligible(row):continue
+        if omitted_zero_consumable(row):continue
         if for_order and (row['E'] in restricted_skus or is_consumable(row)):continue
         if row.get('_daily_policy'):
             from daily_policy import SHEET, contribution
