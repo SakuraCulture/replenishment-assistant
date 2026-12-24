@@ -7,40 +7,93 @@ from stockout_facts import adopt_catalog, stage_catalog, load_store
 from runtime_support import Cancelled, checkpoint
 
 
-EXPORT_WAIT_SECONDS = 3600
+# Hard stop for one worker lease. Individual exports and idle time have
+# independent limits; clock ticks and repeat platform polls are not progress.
+EXPORT_WAIT_SECONDS = 3*3600
+EXPORT_IDLE_SECONDS = 15*60
+EXPORT_ITEM_SECONDS = 5*60
+_PHASES = {'QUERY_STORE':'查询门店','QUERY_VERIFIED':'准备导出','MENU_READY':'核对范围',
+           'INTENT_RECORDED':'等待受理','RETRY_UNSENT_EXPORT':'等待受理',
+           'READ_ORIGINAL':'核对原任务','ACCEPTED':'已受理','WAIT_TASK':'等待取件',
+           'SAVED':'已取件','RECOVERING':'恢复原任务'}
 
 
 class ExportTimeout(TimeoutError):
     """A retained command exhausted its wait, not a request to stop the schedule."""
 
 
+def export_snapshot(items,count):
+    accepted=taken=unstarted=review=0
+    reached=set()
+    stage=''
+    working=None
+    for pos,item in enumerate(items):
+        key=item.get('index',pos)
+        state=item['state']
+        phase=item.get('phase')
+        task=bool(item.get('task_id'))
+        if task:
+            accepted+=1
+            reached.add((key,'accepted'))
+        if state=='SUCCEEDED':
+            taken+=1
+            reached.add((key,'file'))
+        elif state in ('FAILED','NEEDS_REVIEW','INTERRUPTED','ENDED'):
+            review+=1
+            reached.add((key,'review'))
+        elif state=='PENDING' and not task and not phase:
+            unstarted+=1
+        elif state=='RUNNING':
+            if phase in ('QUERY_VERIFIED','MENU_READY','INTENT_RECORDED'):
+                reached.add((key,phase))
+            if phase!='WAIT_TASK':
+                stage=_PHASES.get(phase,'核对进度')
+                if not task and phase in ('RUNNING','RECOVERING','QUERY_STORE','QUERY_VERIFIED','MENU_READY','INTENT_RECORDED'):
+                    working=key
+    summary=(f'平台已受理 {accepted} 家 · 已取件 {taken}/{count} 家 · 未提交 {unstarted} 家 · 待核 {review} 家')
+    return summary,reached,working,stage or ('等待平台取件' if accepted>taken else '等待原任务')
+
+
 def _wait_for_export(jobs, client, cid, count, cancel, progress):
     from aoxiang_acquisition import ACTIVE
-    deadline=time.monotonic()+EXPORT_WAIT_SECONDS
-    stopping=None
-    last_progress=None
+    started=last=began=time.monotonic()
+    stopping=working=shown=None
+    reason=''
+    seen=set()
     while True:
         job=refresh_job(jobs,client,cid)
         items=(job.get('record') or {}).get('items',[])
-        counts=(sum(bool(i.get('task_id')) for i in items),sum(i['state']=='SUCCEEDED' for i in items),
-                sum(i['state'] in ('FAILED','NEEDS_REVIEW','INTERRUPTED') for i in items))
-        if counts!=last_progress:
-            progress(f'批量导出 {count} 家：平台已受理 {counts[0]} 家，已取得文件 {counts[1]} 家，待处理 {counts[2]} 家')
-            last_progress=counts
+        summary,reached,current,stage=export_snapshot(items,count)
+        tick=time.monotonic()
+        if reached-seen:
+            last=tick
+            seen.update(reached)
+        if current!=working:
+            working,began=current,tick
         active=job['state'] in ACTIVE
-        if not active or (stopping is not None and time.monotonic()>=stopping):
+        if not active or (stopping is not None and tick>=stopping):
             if cancel.is_set():
-                raise Cancelled('已安全暂停；已受理导出保留原任务，继续时先查询原结果')
-            # A terminal result can race the pause RPC. Use the actual receipt.
+                raise Cancelled('已请求安全暂停；'+summary+'。继续时先核原任务，不重发已受理项')
             if stopping is not None and job['state'] not in ('SUCCEEDED','COMPLETED_WITH_ERRORS'):
-                raise ExportTimeout(f'翱象导出等待超过60分钟，已取得文件 {counts[1]}/{count} 家。'
-                                    '已保留原任务，继续时先核对原结果。')
+                raise ExportTimeout(f'翱象导出{reason}，{summary}。保留原任务，继续时先核对原结果。')
+            progress(summary+(' · 核验已取原件，待核项请继续原任务' if len(items)!=count or any(i['state']!='SUCCEEDED' for i in items) else ' · 核验原件'))
             return job,items
-        if stopping is None and (cancel.is_set() or time.monotonic()>=deadline):
-            stopping=time.monotonic()+90
-            if job['state']!='PAUSE_REQUESTED':
-                client.request('pause',command_id=cid)
+        if stopping is None:
+            if cancel.is_set():reason='请求暂停'
+            elif tick-started>=EXPORT_WAIT_SECONDS:reason='达到整批安全时限'
+            elif tick-last>=EXPORT_IDLE_SECONDS:reason='连续 15 分钟无新回执或阶段进展'
+            elif current is not None and tick-began>=EXPORT_ITEM_SECONDS:reason='单店导出前段超过 5 分钟'
+            if reason:
+                stopping=tick+90
+                if job['state']!='PAUSE_REQUESTED':
+                    client.request('pause',command_id=cid)
+        label='正在暂停，保留原任务' if stopping is not None else stage
+        key=(summary,label,int((tick-started)//15))
+        if shown!=key:
+            progress(f'{label} · {summary} · 已用 {int(tick-started)} 秒，距上次进展 {int(tick-last)} 秒 · 自动核对原任务')
+            shown=key
         time.sleep(.4)
+
 
 
 class Client:
@@ -53,8 +106,9 @@ class Client:
 def refresh_job(jobs,client,cid):
     current=jobs.get(cid)
     record=client.request('status',command_id=cid)
-    if current.get('record')!=record:
-        jobs.observe(cid,record)
+    if current.get('record')==record:
+        return current
+    jobs.observe(cid,record)
     return jobs.get(cid)
 
 
@@ -189,6 +243,11 @@ def _collect_catalog_batch(repo,rid,rpc,cancel,progress,operation,items,warehous
             observed=(native.get('scope') or {}).get('exportedAt') or (item.get('observation') or {}).get('observed_at')
             if not observed:
                 observed=run['day']+'T'+now().split('T',1)[1]
+            source={'source_sha256':receipt['source_sha256'],'batch':bid,'item':item['id'],
+                    'account':digest([account['expectedCoid'],account['expectedUid']]),'observed':observed}
+            previous=sources.get(wh) or {}
+            if any(previous[k]!=source[k] for k in ('source_sha256','batch','item','account') if k in previous):
+                raise ValueError('已留存的原仓来源与本次批次、任务项或账号不符，保留原记录')
             prepared=None
             if wh not in catalogs:
                 prepared=loader(repo,receipt['source'],wh,expected=receipt['source_sha256'],
@@ -200,8 +259,8 @@ def _collect_catalog_batch(repo,rid,rpc,cancel,progress,operation,items,warehous
                 catalogs[wh]=sha
             else:
                 sha=catalogs[wh]
-            sources[wh]={'source_sha256':sha,'batch':bid,'item':item['id'],
-                         'account':digest([account['expectedCoid'],account['expectedUid']]),'observed':observed}
+            if sha!=source['source_sha256']:raise ValueError('仓分析记录与原件摘要不一致')
+            sources[wh]=source
             verified=repo.run(rid)['external']
             verified.update(catalog_sources=sources,catalog_validation=observations)
             repo.change(rid,catalogs=catalogs,external=verified)
@@ -226,7 +285,7 @@ def _collect_catalog_batch(repo,rid,rpc,cancel,progress,operation,items,warehous
 
 
 def collect_stores(repo,rid,configuration,rpc,cancel,progress,*,recover_only=False):
-    """Use the business export pipeline: submit all stores, then collect originals.
+    """Use one persisted command with interleaved submission and collection.
 
     Keep the existing store->command map so pre-0.47.1 single-store intentions
     resume unchanged. A new command owns all still-unassigned, eligible stores.
@@ -238,6 +297,7 @@ def collect_stores(repo,rid,configuration,rpc,cancel,progress,*,recover_only=Fal
     from scheduled_wait import Wait
     jobs=Jobs(repo.root/'aoxiang'/'jobs.sqlite3');client=Client(rpc,'ax')
     root=Path(rpc('ax_root'));run=repo.run(rid);basis=repo.settings(run['basis'])
+    recover_only=recover_only or run['day']!=today()
     stores={s['code']:s for s in basis['stores']}
     states={s['store']:s['state'] for s in run['stores']}
     external=run['external'];commands=dict(external.get('ax_commands',{}))
@@ -265,10 +325,12 @@ def collect_stores(repo,rid,configuration,rpc,cancel,progress,*,recover_only=Fal
         if code in blocked:
             failed([code],'该门店已有未完成或待核对的原采集，请先处理原任务：'+blocked[code])
         else:fresh.append(code)
+    if fresh and recover_only:
+        failed(fresh,'未提交项已跨日，仅核对原任务，不新建导出')
     if fresh and not recover_only:
         checkpoint(cancel)
         try:
-            job=prepare(jobs,configuration,fresh,'refresh',day=today(),purpose='stockout_analysis',owner=rid,independent=independent)
+            job=prepare(jobs,configuration,fresh,'refresh',day=run['day'],purpose='stockout_analysis',owner=rid,independent=independent)
             new_command=job['id']
             commands.update({code:job['id'] for code in fresh})
             external['ax_commands']=commands
@@ -293,8 +355,9 @@ def collect_stores(repo,rid,configuration,rpc,cancel,progress,*,recover_only=Fal
                     or command['account_binding']!=configuration['account_binding']
                     or command['basis_versions']['store_mapping']!=configuration['store_mapping_version']):
                 raise ValueError('原命令用途、门店范围或连接身份不符，未重试')
-            progress(f'批量采集 {len(codes)} 家：'+('提交各店导出，平台同时生成文件' if cid==new_command else '先核对原任务，复用已取得的文件'))
+            progress(f'批量采集 {len(codes)} 家：'+('每批最多 4 店，交替提交和取件' if cid==new_command else '先核对原任务，复用已取得的文件'))
             if cid==new_command:
+                if today()!=run['day']:raise ValueError('已跨日，未提交新导出')
                 jobs.dispatch(client,cid)
             else:
                 # A persisted PREPARED intent may have lost its acceptance reply.
@@ -303,7 +366,7 @@ def collect_stores(repo,rid,configuration,rpc,cancel,progress,*,recover_only=Fal
                     job=refresh_job(jobs,client,cid)
                 except (ComponentError,Wait) as exc:
                     # The worker bridge transports component errors as Wait.
-                    if (recover_only or exc.code!='COMMAND_NOT_FOUND' or job['state']!='PREPARED'
+                    if (recover_only or today()!=run['day'] or exc.code!='COMMAND_NOT_FOUND' or job['state']!='PREPARED'
                             or job.get('record') is not None or job['context'].get('local_ended_codes')):
                         raise
                     checkpoint(cancel)
@@ -313,11 +376,15 @@ def collect_stores(repo,rid,configuration,rpc,cancel,progress,*,recover_only=Fal
                     if job['state'] in ('PAUSED','INTERRUPTED'):
                         jobs.observe(cid,client.request('resume',command_id=cid))
                     elif job['state']=='NEEDS_REVIEW':
-                        jobs.observe(cid,client.request('collection.continue',command_id=cid))
+                        try:
+                            jobs.observe(cid,client.request('collection.continue',command_id=cid))
+                        except (ComponentError,Wait) as exc:
+                            # No independently runnable item. Still read completed files below.
+                            if exc.code!='COMMAND_TRANSITION':raise
                     elif job['state']=='COMPLETED_WITH_ERRORS' and not recover_only:
                         indices=[i['index'] for i in job['record']['items'] if i['state']=='FAILED' and i['warehouse_code'] in wanted]
                         if indices:jobs.observe(cid,client.request('retry',command_id=cid,indices=indices,sequence=job['sequence']))
-            job,items=_wait_for_export(jobs,client,cid,len(codes),cancel,progress)
+            job,items=_wait_for_export(jobs,client,cid,len(command['scope']['warehouse_codes']),cancel,progress)
             if not any(i['state']=='SUCCEEDED' for i in items):
                 reasons=[(i.get('error') or {}).get('message','') for i in items]
                 raise ValueError('原导出尚未取得可用原件：'+('；'.join(x for x in reasons if x) or job['state'])+'。保留原任务编号，继续时先核对原结果。')
@@ -331,6 +398,9 @@ def collect_stores(repo,rid,configuration,rpc,cancel,progress,*,recover_only=Fal
                         item=omitted[code];reason=(item.get('error') or {}).get('message') or item['state']
                         raise ValueError('原导出尚未取得可用原件：'+reason+'。保留原任务编号，继续时先核对原结果。')
                     file=files[code];progress('校验并解析 '+stores[code]['name']+'；其余原件保留在磁盘')
+                    from stockout_common import date_of
+                    if date_of(file['collected_at'])!=run['day']:
+                        raise ValueError('原件查询日期与缺货业务日不同，保留原件，不纳入原日')
                     choice=file.get('operating')
                     load_store(repo,rid,code,file['file'],observed=file['collected_at'],expected=file['sha256'],
                                expected_rows=file['rows'],cancel=cancel,progress=progress,
@@ -341,6 +411,28 @@ def collect_stores(repo,rid,configuration,rpc,cancel,progress,*,recover_only=Fal
         except Exception as exc:
             checkpoint(cancel)
             failed(wanted,str(exc))
+
+
+def recorded_progress(repo,rid):
+    # Read only our local receipts. Old runs may contain a command per store or
+    # refer to a subset of an older command after selective re-export.
+    from aoxiang_jobs import Jobs
+    run=repo.run(rid)
+    refs=run['external'].get('ax_commands',{})
+    if not refs:return ''
+    path=repo.root/'aoxiang'/'jobs.sqlite3'
+    if not path.is_file():return '原作业库未找到，请核对原记录'
+    jobs=Jobs(path)
+    selected={}
+    for cid in dict.fromkeys(refs.values()):
+        record=(jobs.get(cid) or {}).get('record') or {}
+        for item in record.get('items',[]):
+            code=item['warehouse_code']
+            if refs.get(code)==cid:selected[code]=item
+    if not selected:return '原任务尚无可核对回执，请继续核对原任务'
+    summary=export_snapshot(selected.values(),len(run['stores']))[0]
+    missing=len(run['stores'])-len(selected)
+    return summary+(f' · 另有 {missing} 家回执待核' if missing else '')
 
 
 def execute(repo,rid,rpc,cancel,progress=lambda _:None,*,catalogs_prepared=False,recover_only=False):
@@ -366,7 +458,7 @@ def execute(repo,rid,rpc,cancel,progress=lambda _:None,*,catalogs_prepared=False
         rpc('release_ax')
         # A resumed run keeps successful catalogs. Never silently switch its basis.
         if not catalogs_prepared and not external.get('catalogs_frozen'):
-            collect_catalogs(repo,rid,rpc,cancel,progress)
+            collect_catalogs(repo,rid,rpc,cancel,progress,recover_only=recover_only or run['day']!=today())
             external=repo.run(rid)['external'];external['catalogs_frozen']=not external.get('catalogs_pending',False);repo.change(rid,external=external)
         collect_stores(repo,rid,configuration,rpc,cancel,progress,recover_only=recover_only)
         checkpoint(cancel)

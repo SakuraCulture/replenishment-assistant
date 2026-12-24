@@ -105,6 +105,15 @@ export class Coordinator{
          }
         const identity=run.identity,target=item.target,semanticVersion=attempt?.semanticVersion||this.config.exportPolicy.semanticVersion,scope=attempt?.scopeHash||scopeHash(target.buyerWarehouseCode,semanticVersion);
         const purpose=this.state.collectionPurposeForRun(run.id,run);
+        const timing=purpose==='stockout_analysis';
+        const began=performance.now();
+        let clock=began;
+        const lap=()=>{
+          if(!timing)return {};
+          const now=performance.now(),duration_ms=Math.round(now-clock);
+          clock=now;
+          return {duration_ms,phase_ms:Math.round(now-began)};
+        };
         const isolated=independent||!!run.consumer||!!this.state.db.prepare('SELECT 1 FROM collection_consumers WHERE run_id=?').get(run.id);
         const key=assetKey({...identity,purpose,buyerWarehouseCode:target.buyerWarehouseCode,acquisitionDate:run.day,scopeHash:scope,semanticVersion});
         const existing=this.state.getAsset(key);
@@ -123,6 +132,7 @@ export class Coordinator{
           if(phase==='collect')fail('MISSING_SUBMISSION','尚未提交的门店不能在下载阶段创建导出');
           if(run.day!==businessDate())fail('NEW_DAY_REQUIRED','未提交项已跨日，请先结束旧作业，再建立当日批次');
           const query=await readBeforeExport(()=>this.adapter.querySingle(target.buyerWarehouseCode,target.displayName));
+          if(timing)await this.progress('QUERY_VERIFIED',{warehouseCode:target.buyerWarehouseCode,...lap()});
           if(!sameIdentity(query.identity,identity))fail('WRONG_IDENTITY','当前查询的账号/商家与作业不符');
           if(!reviewOriginal&&run.mode!=='rerun'&&existing){
             try{const file=await this.validateAsset(existing);item={...item,stage:'REUSED',assetKey:key,assetSnapshot:existing};this.state.putItem(item);await this.progress('REUSED',{warehouseCode:target.buyerWarehouseCode,file,collectedAt:existing.collectedAt});continue;}
@@ -137,6 +147,11 @@ export class Coordinator{
           if(!query.total)fail('EMPTY_UNVERIFIED','当前查询为0，零行文件契约尚未验证，不制造空Excel');
           await checkOutput(this.binding.outputRoot,{minimumFreeBytes:this.config.resourceLimits.maxCompressedFileBytes*2+(existing?.bytes||0)+16777216});
           const baseline=await readBeforeExport(()=>this.adapter.prepareExport(query));
+          if(timing){
+            await this.progress('MENU_READY',{warehouseCode:target.buyerWarehouseCode,...lap()});
+            this.stopped();
+            if(run.day!==businessDate())fail('NEW_DAY_REQUIRED','准备导出期间已跨日，未发出新导出');
+          }
           if(prior&&!canReplaceFailedExport(this.state.getAttempt(prior.id),run,item,retryId,retryError))
             fail('SUBMISSION_UNKNOWN','原导出回执已变化，请继续核对原任务',{taskId:prior.taskId});
           if(unsent){
@@ -170,7 +185,7 @@ export class Coordinator{
             if(this.state.getAttempt(attempt.id).additionalTaskIds?.length)fail('SUBMISSION_UNKNOWN','同一意图出现多个受理任务，保留所有证据并停止');
             if(!matchesReceipt(accepted,target.buyerWarehouseCode,semanticVersion)&&accepted.scope)fail('WRONG_SCOPE_ACCEPTED','导出受理范围与本项不一致',{taskId:accepted.taskId});
             attempt={...this.state.getAttempt(attempt.id),stage:'ACCEPTED',taskId:accepted.taskId,receipt:accepted};this.state.putAttempt(attempt);
-            await this.progress('ACCEPTED',{runId:run.id,attemptId:attempt.id,warehouseCode:target.buyerWarehouseCode,taskId:attempt.taskId});
+            await this.progress('ACCEPTED',{...lap(),runId:run.id,attemptId:attempt.id,warehouseCode:target.buyerWarehouseCode,taskId:attempt.taskId});
           }catch(e){
             const current=this.state.getAttempt(attempt.id);
             const positive=current.taskId&&!current.additionalTaskIds?.length&&matchesReceipt(current.receipt,target.buyerWarehouseCode,semanticVersion);
@@ -203,7 +218,7 @@ export class Coordinator{
           do{
             this.stopped();task=await this.adapter.findTask(attempt.taskId);
             if(task.taskStatus==='FINISHED')break;
-            attempt={...attempt,stage:'RUNNING'};this.state.putAttempt(attempt);await this.progress('WAIT_TASK',{warehouseCode:target.buyerWarehouseCode,taskId:attempt.taskId});
+            attempt={...attempt,stage:'RUNNING'};this.state.putAttempt(attempt);await this.progress('WAIT_TASK',{...lap(),warehouseCode:target.buyerWarehouseCode,taskId:attempt.taskId});
             if(phase==='collect')return {...run,pending:true};
             if(Date.now()>=until)fail('TASK_PENDING','任务仍待完成；继续时跟踪原任务');
             await this.abortableWait(this.config.resourceLimits.pollIntervalMs);
@@ -245,7 +260,7 @@ export class Coordinator{
         asset.sourceRunId=run.id;
         const saved=await this.publish({state:this.state,outputRoot:this.binding.outputRoot,sourceFile:downloaded.file,asset,attemptId:attempt.id,replace:independent||run.mode==='rerun'});
         attempt={...attempt,stage:'SUCCEEDED',assetKey:saved.assetKey,assetSnapshot:saved,completedAt:now()};this.state.putAttempt(attempt);
-        item={...item,stage:'SUCCEEDED',assetKey:saved.assetKey,assetSnapshot:saved};this.state.putItem(item);await this.progress('SAVED',{warehouseCode:target.buyerWarehouseCode,taskId:attempt.taskId,file:path.join(this.binding.outputRoot,saved.relativePath),rows:validation.rows});
+        item={...item,stage:'SUCCEEDED',assetKey:saved.assetKey,assetSnapshot:saved};this.state.putItem(item);await this.progress('SAVED',{...lap(),warehouseCode:target.buyerWarehouseCode,taskId:attempt.taskId,file:path.join(this.binding.outputRoot,saved.relativePath),rows:validation.rows});
       }
       if(phase==='submit'&&this.state.getItems(run.id).some(i=>!DONE.has(i.stage)))return {...run,pending:true};
       const {errorCode,...cleanRun}=run;run={...cleanRun,status:'SUCCEEDED',completedAt:now()};this.state.putRun(run);await writeRunReport(this.state,run,this.binding);await this.progress('COMPLETE',{runId:run.id});return run;

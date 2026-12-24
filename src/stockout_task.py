@@ -86,8 +86,7 @@ class Bridge:
         raise ValueError('未知分析会话请求')
 
     def publish_catalog(self,batch_id,item_id):
-        from catalog_sync import Adoptions
-        from work_repository import Conflict
+        from catalog_sync import Adoptions, CatalogSuperseded
         if batch_id not in self.catalog_batches:
             raise ValueError('仓资料不属于本次分析采集')
         owner=self.host.catalog_sessions.session
@@ -97,13 +96,14 @@ class Bridge:
         item=next((i for i in batch['items'] if i['id']==item_id),None) if batch else None
         if not item or 'current_catalog_digest' not in (item.get('observation') or {}):
             raise ValueError('该记录缺少当前仓资料查询依据，请重新采集')
-        bound={**item,'expected_catalog_digest':item['observation']['current_catalog_digest']}
+        expected=item['observation']['current_catalog_digest']
         path=Path(self.host.work_repository.path)
         if not path.is_file():raise ValueError('仓资料采用所需的工作库不存在')
         service=Adoptions(self.host.repository.folder,path,owner.folder,state_reader=lambda bid:read(batch_id=bid))
-        try:return service.apply(batch,bound,self.progress,self.cancel,publish_analysis=True)
-        except Conflict:
-            if service.catalogs.current_digest(item['account']['warehouse'])==bound['expected_catalog_digest']:raise
+        try:
+            return service.apply(batch,item,self.progress,self.cancel,publish_analysis=True,
+                                 publication_digest=expected)
+        except CatalogSuperseded:
             return {'warehouse':item['account']['warehouse'],'superseded':True}
 
     def release_ax(self):

@@ -87,7 +87,7 @@ class NativeFixture:
                     sha=file_hash(source);destination=folder/(str(index)+'-'+sha+'.xlsx');source.rename(destination)
                     native='native-'+cid+'-'+code
                     result={'warehouse_code':code,'run_id':native,'file':str(destination.resolve()),'sha256':sha,'bytes':destination.stat().st_size,
-                            'rows':2,'account_binding':command['account_binding'],'collected_at':'2026-11-07T08:00:00+08:00'}
+                            'rows':2,'account_binding':command['account_binding'],'collected_at':getattr(self,'observed',{}).get(code,'2026-11-07T08:00:00+08:00')}
                     self.results[(cid,code)]=result
                     failed=code in self.fail_codes
                     items.append({'index':index,'warehouse_code':code,'run_id':native,'task_id':'accepted-'+native,
@@ -117,6 +117,12 @@ class NativeFixture:
 
 class PipelineTests(unittest.TestCase):
     def setUp(self):
+        # NativeFixture's original warehouse and store observations are on this day.
+        from unittest.mock import patch
+        for name in ('stockout_repository.today','stockout_acquisition.today'):
+            clock=patch(name,return_value='2026-11-07')
+            clock.start()
+            self.addCleanup(clock.stop)
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name)
         self.repo=Repository(self.root/'settings');self.repo.initialize()
         self.repo.save_settings({'stores':[{'code':'S','name':'测试门店'}],'routes':{'S':{'primary':'山东仓','secondary':None}},'profile':None})
@@ -141,6 +147,8 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(job['context']['purpose'],'stockout_analysis')
         self.assertEqual([s['store'] for s in result['stores']],['T','S','U'])
         self.assertTrue(all(s['state']=='READY' for s in result['stores']))
+        from stockout_acquisition import recorded_progress
+        self.assertIn('平台已受理 3 家 · 已取件 3/3 家',recorded_progress(self.repo,rid))
 
     def test_partial_batch_revision_retries_only_failed_store_same_command(self):
         self.select(['S','T','U']);self.native.fail_codes={'T'};rid=self.repo.new_run()['id']
@@ -153,6 +161,29 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual([r['indices'] for r in retries],[[1]])
         self.assertEqual(self.native.commands[cid]['items'][0],original)
         self.assertEqual(self.repo.run(rid),first)
+
+    def test_cross_day_never_creates_missing_command(self):
+        from unittest.mock import patch
+        rid=self.repo.new_run()['id']
+        with patch('stockout_acquisition.today',return_value='2026-11-08'):
+            try:self.run_it(rid)
+            except ValueError:pass  # No publishable store
+        self.assertFalse(self.native.commands)
+        self.assertFalse(any(p.get('action') in ('reserve','sync.start') for _,p in self.native.calls))
+        self.assertNotEqual(self.repo.run(rid)['state'],'COMPLETE')
+
+    def test_cross_day_accepted_file_requires_original_observation_day(self):
+        from unittest.mock import patch
+        self.select(['S','T']);rid=self.repo.new_run()['id'];self.native.pause_on_reserve=True
+        self.native.observed={'T':'2026-11-08T00:01:00+08:00'}
+        with self.assertRaises(Cancelled):self.run_it(rid)
+        self.cancel.clear()
+        first=len(self.native.calls)
+        with patch('stockout_acquisition.today',return_value='2026-11-08'):
+            outcome=self.run_it(rid)
+        self.assertEqual([s['state'] for s in outcome['stores']],['READY','FAILED'])
+        self.assertFalse(any(p.get('action') in ('reserve','retry') for _,p in self.native.calls[first:]))
+        self.assertEqual(len(self.native.commands),1)
 
     def test_multistore_cancel_keeps_batch_identity(self):
         self.select(['S','T','U']);rid=self.repo.new_run()['id'];self.native.pause_on_reserve=True

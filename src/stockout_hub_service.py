@@ -1,5 +1,6 @@
 """Recoverable analysis orchestration. Native capture once; two independent consumers."""
 import json
+import sqlite3
 import uuid
 from pathlib import Path
 from stockout_common import atomic_json,read_json,now,today,date_of,digest,file_hash,resource_check,WAREHOUSES
@@ -21,7 +22,7 @@ class Journal:
     def recent(self,*,limit=100,include=None):
         folder=self.folder/'runs'
         if not folder.exists():return []
-        keys=('id','trigger','mode','day','state','created','updated','stores','warehouses','required','errors','store_run','warehouse_run','planned_at','planned_day','waits','layer_status')
+        keys=('id','trigger','mode','day','state','created','updated','stores','warehouses','required','errors','store_run','warehouse_run','planned_at','planned_day','waits','layer_status','export_status')
         paths=sorted(folder.glob('*.json'),key=lambda p:p.stat().st_mtime,reverse=True)
         window=paths[:limit]
         if include and limit is not None:
@@ -143,7 +144,7 @@ def execute(journal,rid,rpc,cancel,progress=lambda _:None):
         raise ValueError('原手动作业已跨日，请按原采集记录核对')
     checkpoint(cancel);resource_check(journal.root);stores,wh=children(journal,row)
     from scheduled_wait import temporary
-    errors={};waits={};journal.change(rid,state='RUNNING',errors=errors,waits=waits)
+    errors={};waits={};journal.change(rid,state='RUNNING',errors=errors,waits=waits,export_status='')
     try:
         def load(repo,path,code,**values):
             checkpoint(cancel)
@@ -258,6 +259,13 @@ def execute(journal,rid,rpc,cancel,progress=lambda _:None):
                     progress('门店分析未完成：'+str(exc))
         layer_status=None
         if stores:
+            from stockout_acquisition import recorded_progress
+            try:
+                status=recorded_progress(stores,row['store_run'])
+            except (OSError,ValueError,KeyError,RuntimeError,sqlite3.Error):
+                status='回执摘要暂不可用，请核对原任务'
+            journal.change(rid,export_status=status)
+
             from stockout_layering import coverage
             layer_status=coverage(stores,row['store_run'])
         return journal.change(rid,state='PARTIAL' if errors else 'COMPLETE',errors=errors,waits=waits,layer_status=layer_status)
