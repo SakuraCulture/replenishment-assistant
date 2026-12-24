@@ -62,6 +62,10 @@ def adoption_guard(state_root, batch, item, cancel=None, *, state_reader=None):
             keys = ('id', 'warehouse', 'expectedCompany', 'expectedCoid', 'expectedUid', 'mappingVerified', 'bindingVersion', 'binding')
             if not account or any(account.get(k) != item['account'].get(k) for k in keys):
                 raise ValueError('原采集账号绑定已变化，旧资料不会采用')
+            if batch.get('purpose')=='stockout_analysis':
+                if (any(current_batch.get(k)!=batch.get(k) for k in ('purpose','operation_id'))
+                        or any(current.get(k)!=item.get(k) for k in ('account','native','observation','expected_catalog_digest'))):
+                    raise ValueError('缺货分析原批次、任务身份或仓查询依据已变化，未采用')
             if current.get('receipt') != item.get('receipt'):
                 raise ValueError('原采集回执已变化，等待重新核对')
         yield

@@ -223,6 +223,8 @@ class Page(QWidget):
             progress=f" · 原件 {layers['accepted']}/{layers['planned']} 店 · 已分层 {layers['layered']}/{layers['planned']} 店"
             if layers['waiting_warehouses']:
                 progress+=' · 等'+'、'.join(layers['waiting_warehouses'])+'同日资料'
+        if row.get('export_status'):
+            progress+=' · '+row['export_status']
         self.note.setText(names.get(row['state'],row['state'])+progress+' · '+'；'.join(row.get('errors',{}).values()))
     def continue_run(self):
         if self.runs.currentData():self.entry.start('hub_collect',{'resume':self.runs.currentData()},self.completed,background=self.background.isChecked())

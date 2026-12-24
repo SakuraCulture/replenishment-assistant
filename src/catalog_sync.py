@@ -15,6 +15,11 @@ from catalog_write_lock import acquire
 from workbench_writer import transaction
 
 
+class CatalogSuperseded(wr.Conflict):
+    # Only a stale compare-and-swap may be reported as superseded.
+    pass
+
+
 class SyncProgress(str):
     def __new__(cls,message,data):
         obj=super().__new__(cls,message);obj.business_event=data;return obj
@@ -70,15 +75,28 @@ class Adoptions:
             if publication and state=='APPLIED':
                 publication.acknowledge()
         return results
-    def apply(self,batch,item,progress=lambda _:None,cancel=None,*,publish_analysis=False,on_prepared=None):
+    def apply(self,batch,item,progress=lambda _:None,cancel=None,*,publish_analysis=False,on_prepared=None,publication_digest=...):
         checkpoint(cancel)
         if batch.get('purpose')=='stockout_analysis' and not publish_analysis:
             raise ValueError('分析资料须从本次采集入口发布')
+        # Never rewrite the signed batch member to carry the observation-time fence.
+        expected=item.get('expected_catalog_digest')
+        if publish_analysis and batch.get('purpose')=='stockout_analysis':
+            observed=item.get('observation') or {}
+            if 'items' in batch and [i for i in batch['items'] if i['id']==item['id']]!=[item]:
+                raise ValueError('缺货分析仓回执与原任务项不一致，未发布')
+            expected=observed.get('current_catalog_digest',expected)
+            if publication_digest is not ... and ('current_catalog_digest' not in observed or publication_digest!=expected):
+                raise ValueError('缺货分析发布依据与仓查询时版本不一致')
+        elif publication_digest is not ...:
+            raise ValueError('仅缺货分析可使用查询时仓版本')
+        elif 'expected_catalog_digest' not in item:
+            raise ValueError('原仓任务缺少版本保护依据')
         from catalog_binding_guard import adoption_guard
         with adoption_guard(self.state_root,batch,item,cancel,state_reader=self.state_reader):
             pass
-        return self._apply(batch,item,progress,cancel,on_prepared=on_prepared)
-    def _apply(self,batch,item,progress=lambda _:None,cancel=None,*,on_prepared=None):
+        return self._apply(batch,item,progress,cancel,expected=expected,on_prepared=on_prepared)
+    def _apply(self,batch,item,progress=lambda _:None,cancel=None,*,expected,on_prepared=None):
         checkpoint(cancel)
         purpose=batch.get('purpose')
         if purpose not in ('default_catalog','allocation_baseline','stockout_analysis'):
@@ -109,7 +127,6 @@ class Adoptions:
         self.ensure(progress,cancel=cancel);checkpoint(cancel)
         from operating_data.warehouses import retain
         retain(self.path,data,progress,cancel)
-        expected=item['expected_catalog_digest']
         old,old_digest,_=self.catalogs._current(warehouse)
         ack={'apply_id':ident,'warehouse':warehouse,'source_sha256':data['source_sha256'],'revision':data['revision'],'purpose':purpose,'adopted_at':wr.now()}
         from catalog_binding_guard import adoption_guard
@@ -126,7 +143,7 @@ class Adoptions:
                 if prior and prior['new_digest'] is not None and current==prior['new_digest']:
                     self.mark(ident,'APPLIED',deadline=time.monotonic()+.1,publication=publication);return json.loads(prior['payload'])['ack']
                 if current!=expected or current!=old_digest:
-                    raise wr.Conflict('采集期间'+warehouse+'资料已被其他窗口更新，文件已留存但未采用')
+                    raise CatalogSuperseded('采集期间'+warehouse+'资料已被其他窗口更新，文件已留存但未采用')
                 same_evidence=old and old.get('source_observation')==data.get('source_observation')
                 new_digest=staged_digest
                 if (old and not str(current).startswith('legacy:') and old.get('source_sha256')==data['source_sha256']

@@ -125,7 +125,7 @@ def exercise(win,out,store,require):
                 if case=='deadline':
                     require(info['state']=='REVIEW' and journal.run(rid)['state']=='REVIEW','超时单进入待核而非人工暂停')
                     detail=capture('01-等待原任务补跑','待自动补跑')
-                    require('60分钟' in detail and '原任务' in detail,'显示等待超时和恢复依据')
+                    require('整批安全时限' in detail and '原任务' in detail and '已取件' in detail,'显示等待超时和恢复依据')
                 else:
                     require(info['state']=='PAUSED' and journal.run(rid)['state']=='PAUSED','人工暂停双端持久化')
                     q.recover();poll()

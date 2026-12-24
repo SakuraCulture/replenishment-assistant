@@ -64,6 +64,8 @@ def jst_event(batch,item,*,origin='auto',day=None):
     r=item['receipt']
     a=item['account']
     native=item['native']
+    if 'items' in batch and [x for x in batch['items'] if x['id']==item['id']]!=[item]:
+        raise ReviewRequired('聚水潭原始回执不一致，请核对原批次内的任务项和查询依据')
     s=native['scope']
     _required(native,'file','sha256','nativeTaskRef','bytes','completedAt','expectedRows')
     _required(s,'coid','uid','queriedAt','company')
@@ -74,8 +76,7 @@ def jst_event(batch,item,*,origin='auto',day=None):
             or (a.get('expectedCompany') and a['expectedCompany']!=s['company'])
             or Path(native['file'])!=Path(r['source'])
             or r.get('raw_rows',r['rows'])!=native['expectedRows']
-            or s.get('expectedRows',native['expectedRows'])!=native['expectedRows']
-            or 'items' in batch and [x for x in batch['items'] if x['id']==item['id']]!=[item]):
+            or s.get('expectedRows',native['expectedRows'])!=native['expectedRows']):
         raise ReviewRequired('聚水潭原任务、企业、仓、范围或原始回执不一致')
     observed=s['queriedAt']
     t=datetime.fromisoformat(observed)

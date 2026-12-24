@@ -238,3 +238,22 @@ test('派发前明确暂停可继续；未把未发送意图当成已提交任�
   assert.equal(c.state.rows('attempts')[0].stage,'CANCELLED_BEFORE_SUBMIT');assert.deepEqual(c.counts(),{submits:0,downloads:0});
   const r=c.state.rows('runs')[0];await new Coordinator(c.args).run({runId:r.id});assert.deepEqual(c.counts(),{submits:1,downloads:1});c.state.close();
 });
+
+test('stockout stages timed across submit and original collection',async t=>{
+  const {planReplenishmentRun,insertRunPlan}=await import('../src/run-plan.mjs');
+  const c=await context(),events=[];
+  t.after(()=>c.state.close());
+  const plan=planReplenishmentRun(c.args.config,{mode:'normal',batchId:'default',warehouseCode:'WARE01'});
+  plan.run.consumer={purpose:'stockout_analysis',owner:'isolation',independent:true};
+  c.state.write(()=>insertRunPlan(c.state.db,plan));
+  const coordinator=new Coordinator({...c.args,onProgress:e=>events.push(e)});
+  const params={runId:plan.run.id,independent:true};
+  await coordinator.run({...params,phase:'submit'});
+  await coordinator.run({...params,phase:'collect'});
+  assert.deepEqual(c.counts(),{submits:1,downloads:1});
+  for(const stage of ['QUERY_VERIFIED','MENU_READY','ACCEPTED','SAVED']){
+    const e=events.find(evt=>evt.stage===stage);
+    assert.ok(e&&e.duration_ms>=0&&e.phase_ms>=e.duration_ms,stage);
+  }
+  console.log('timings',events.filter(e=>e.duration_ms!==undefined).map(e=>[e.stage,e.duration_ms,e.phase_ms]));
+});

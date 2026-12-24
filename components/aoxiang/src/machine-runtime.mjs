@@ -8,6 +8,24 @@ const reviewFailures=new Set(['SUBMISSION_UNKNOWN','WRONG_SCOPE_ACCEPTED','UNRES
 const settled=new Set(['SUCCEEDED','FAILED','ENDED','NEEDS_REVIEW']);
 export const errorInfo=e=>({code:e.code||'FAILED',message:redact(e.message||'自动化操作失败'),details:redact(e.details||{})});
 
+// Stockout uses the same command journal and one browser. Probe already accepted
+// tasks first, then collect once per small wave; only the final pass may poll.
+// Slow or missing results must not hold up submission of unrelated stores.
+function* phasesFor(started,pipeline,stockout,inScope){
+  if(!pipeline){yield {phase:'complete'};return;}
+  if(!stockout){yield {phase:'submit'};yield {phase:'collect',drain:true};return;}
+  const todo=started.items.filter(i=>inScope(i)&&!settled.has(i.state));
+  const held=todo.filter(i=>i.task_id).map(i=>i.index);
+  if(held.length)yield {phase:'collect',indices:new Set(held)};
+  const fresh=todo.filter(i=>!i.task_id).map(i=>i.index);
+  for(let at=0;at<fresh.length;at+=4){
+    const indices=new Set(fresh.slice(at,at+4));
+    yield {phase:'submit',indices};
+    yield {phase:'collect',indices};
+  }
+  yield {phase:'collect',drain:true};
+}
+
 // Serial browser queue; control requests remain independent of awaited browser I/O.
 export class MachineRuntime{
   constructor({commands,executeItem,onEvent=()=>{},needsReview=()=>false,canResumeReview=()=>false,onFatal=()=>{},pipeline=false,canStart=()=>true,durableQueue=false}){
@@ -138,15 +156,20 @@ export class MachineRuntime{
     const started=this.change(id,'RUNNING'),selected=started.selected_retry?.indices;
     const inScope=item=>!selected||selected.includes(item.index);
     try{
-      const phases=this.pipeline?['submit','collect']:['complete'];
-      for(const phase of phases){
-      const deadline=Date.now()+this.commands.get(id).config_snapshot.resourceLimits.taskWaitBudgetMs;
+      const purpose=this.commands.state?.collectionPurposeForRun?.(started.items[0]?.run_id,started.request)??collectionPurpose(started.request);
+      const stockout=this.pipeline&&purpose==='stockout_analysis';
       const missing=new Map();
+      const budget=started.config_snapshot.resourceLimits.taskWaitBudgetMs;
+      const firstPoll=new Map();
+      for(const {phase,indices,drain} of phasesFor(started,this.pipeline,stockout,inScope)){
+      const deadline=Date.now()+budget;
       do{
       for(const initial of this.commands.get(id).items){
-        if(!inScope(initial)||settled.has(initial.state)||missing.has(initial.index))continue;
+        if(!inScope(initial)||settled.has(initial.state)||missing.has(initial.index)||indices&&!indices.has(initial.index))continue;
+        if(stockout&&phase==='collect'&&!firstPoll.has(initial.index))firstPoll.set(initial.index,Date.now());
         if(control.signal.aborted){this.change(id,'PAUSED');return;}
-        this.updateItem(id,initial.index,{state:'RUNNING',error:null});
+        this.updateItem(id,initial.index,{state:'RUNNING',error:null,
+          ...(stockout?{phase:phase==='submit'?'QUERY_STORE':'READ_ORIGINAL'}:{})});
         try{
           const record=this.commands.get(id);
           const execute=()=>this.executeItem({record,item:initial,phase,signal:control.signal,onProgress:e=>{
@@ -164,6 +187,12 @@ export class MachineRuntime{
             }
           }
           if(this.pipeline&&result?.pending){
+            if(stockout&&phase==='collect'&&Date.now()-firstPoll.get(initial.index)>=budget){
+              const info={code:'TASK_PENDING',message:'该店原任务仍在生成，保留受理号，继续时只查原任务',details:{}};
+              this.updateItem(id,initial.index,{state:'INTERRUPTED',phase:'WAIT_TASK',error:info});
+              missing.set(initial.index,info);
+              continue;
+            }
             this.updateItem(id,initial.index,{state:'RUNNING',phase:'WAIT_TASK',error:null});
             continue;
           }
@@ -171,7 +200,7 @@ export class MachineRuntime{
         }catch(error){
           const info=errorInfo(error);
           // An unknown platform acceptance always outranks a local pause request.
-          if(reviewFailures.has(info.code)||this.needsReview(initial)){
+          if(reviewFailures.has(info.code)||stockout&&info.code==='MISSING_SUBMISSION'||this.needsReview(initial)){
             this.updateItem(id,initial.index,{state:'NEEDS_REVIEW',error:info});
             if(!this.pipeline||control.signal.aborted||['WRONG_IDENTITY','WAIT_LOGIN','IDENTITY_CHECK_FAILED','IDENTITY_RESPONSE_TIMEOUT'].includes(info.code)){
               this.change(id,'NEEDS_REVIEW',{error:info});return;
@@ -195,6 +224,7 @@ export class MachineRuntime{
         }
       }
       if(control.signal.aborted){this.change(id,'PAUSED');return;}
+      if(stockout&&!drain)break;
       const pending=this.commands.get(id).items.some(i=>inScope(i)&&!settled.has(i.state)&&!missing.has(i.index));
       if(!pending&&missing.size){this.change(id,'INTERRUPTED',{error:missing.values().next().value});return;}
       if(phase!=='collect'||!pending)break;
