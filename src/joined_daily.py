@@ -3,6 +3,7 @@ from PySide6.QtCore import QModelIndex, QSignalBlocker
 from joined_filter import Field, Rule, Outcome
 from joined_filter_ui import FilterBar
 from joined_fields import columns, cell_value
+import daily_exclusions as exclusions
 import final_list_insights as insight
 
 
@@ -27,14 +28,16 @@ def bind(d,headers):
     metric={i:Field(key,headers[i],kinds.get(i,'money' if i in money else 'number'),
                     hint='缺值按待核，零按已知量' if i not in kinds else '')
             for i,key in names.items()}
-    choices={k:'quick.'+k for k in d.quick_items if k not in ('all',insight.CONSUMABLES)}
+    choices={k:'quick.'+k for k in d.quick_items if k != 'all' and k not in exclusions.VIEWS}
     fields=(*columns(headers,skip=(0,),mapping=metric),
+            Field('tags','商品标签','tags',hint='采用本批归属仓的商品标签，未取得标签资料时待核'),
             Field('store','门店编码','code'),Field('no_sales','无销量','flag'),
             Field('plan_owner','常态归属','enum'),Field('plan_execution','当前执行策略','enum'),
             Field('plan_reason','经营限制原因','text'),
             *(Field(key,insight.GROUPS[k],'flag',hint=insight.GROUP_HELP.get(k,'')) for k,key in choices.items()))
     def options(key):
         f=d.joined.by_key[key]
+        if key=='tags':return {v for v in d.model.categories['tags'] if v}
         if key in ('plan_owner','plan_execution'):return {strategy_columns(x)[key] for _,x in d.model.entries}
         if f.column is None: return ()
         return {str(v) for i in range(len(d.model.entries))
@@ -92,6 +95,7 @@ def evaluate(d):
         total+=1
         value={f.key:cell_value(f,model.column_value(i,f.column)) for f in values}
         if any(k.startswith('plan_') for k in plan.used):value.update(strategy_columns(row))
+        if 'tags' in plan.used:value['tags']=exclusions.tags(row)
         value['store']=store
         value['no_sales']=model.basis[i].no_sales
         if quick:

@@ -54,7 +54,9 @@ def upper_impact(row, related, pair, identity):
         return ('—','—','—','—','—',reason)
     position = Decimal(str(basis['position']))
     excess = max(Decimal(0),position-Decimal(str(upper)))
-    legal,box_reason = packed_limit(basis['room'],row)
+    from product_stock_limits import step_limit
+    details,box_reason=step_limit(dict(basis,upper_mode=pair.get('upper_mode',basis['upper_mode'])),row)
+    legal=details.get('legal')
     price = row.get('V')
     value = f'{excess*Decimal(str(price)):,.2f}' if numeric(price) and price>0 else '—'
     return (basis['position'],str(excess),basis['room'],legal,value,box_reason or '按库存位置估算')

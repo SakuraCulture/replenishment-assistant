@@ -52,6 +52,16 @@ class GuidedImportTests(TestCase):
         with patch('product_strategy_ui.roster',return_value=self.shops):
             return commit(self.j,report,self.repo,None,self.shops,'经办',silent,None)[0]
 
+    def test_execution_mode_legacy_and_edit(self):
+        self.j=self.read([['001',self.sku,1,2]],files.SIMPLE[:-1])
+        self.assertEqual(self.save(self.check())[0].get('upper_mode','严格上限'),'严格上限')
+        self.j=self.read([['001',self.sku,1,3]])
+        self.assertEqual(self.save(self.check())[0].get('upper_mode','严格上限'),'严格上限')
+        self.j=self.read([['001',self.sku,1,4,None,None,None,'箱规兼容']])
+        self.assertEqual(self.save(self.check())[0]['upper_mode'],'箱规兼容')
+        self.j=self.read([['001',self.sku,1,5]],files.SIMPLE[:-1])
+        self.assertEqual(self.save(self.check())[0]['upper_mode'],'箱规兼容')
+
     def test_idempotent_and_recover(self):
         self.j.disk=save_job(self.repo,self.j)
         self.j=load_job(self.repo,self.j.uid)
@@ -60,6 +70,7 @@ class GuidedImportTests(TestCase):
         self.assertEqual(saved,self.save(r))
         self.assertEqual(1,len(self.repo.history(saved[0]['id'])))
         self.assertFalse(drafts(self.repo))
+        self.assertEqual('箱规兼容',saved[0]['upper_mode'])
         self.assertEqual('001',saved[0]['store'])
         self.assertEqual(self.sku,saved[0]['sku'])
         self.j=self.read([['001',self.sku,None,1]])
@@ -89,7 +100,7 @@ class GuidedImportTests(TestCase):
             self.save(r)
 
     def test_legacy_enable_is_not_add(self):
-        self.j=self.read([['001',self.sku,None,1,None,None,None,'启用']],(*files.SIMPLE,'操作'))
+        self.j=self.read([['001',self.sku,None,1,None,None,None,'启用']],(*files.SIMPLE[:-1],'操作'))
         self.assertEqual('恢复无目标',self.check()['ledger'][2]['group'])
         flow.correct(self.j,{2:{'_new':True}},'明确转新增')
         self.assertEqual({'新增':1},self.check()['counts'])

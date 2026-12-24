@@ -11,6 +11,7 @@ from ui_controls import button,label
 from stocking_ui import AsyncDialog,StockingDialog
 from runtime_support import checkpoint
 from export_progress import RowProgress,prefixed
+import daily_exclusions as exclusions
 import preissue as rules
 import result_semantics as sem
 import work_repository as wr
@@ -111,7 +112,12 @@ class FinalModel(QAbstractTableModel):
         store, sku = self.key(i)
         return self.edits[store].get(sku, {})
 
+    def excluded(self, i):
+        return not self.basis[i].work or bool(self.edit_for(i).get('batch_skip'))
+
     def qty(self, i):
+        if self.excluded(i):
+            return 0
         return 0 if self.basis[i].signing_block else self.edit_for(i).get('quantity', self.automatic(i))
 
     def automatic(self, i):
@@ -174,7 +180,7 @@ class FinalModel(QAbstractTableModel):
         if not index.isValid():
             return Qt.ItemFlag.NoItemFlags
         flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-        if getattr(self, 'read_only', False) or insights.CONSUMABLES in self.base_groups[index.row()]:
+        if getattr(self, 'read_only', False) or self.excluded(index.row()):
             return flags
         if index.column() == CHECK:
             flags |= Qt.ItemFlag.ItemIsUserCheckable
@@ -184,6 +190,8 @@ class FinalModel(QAbstractTableModel):
 
     def risk_text(self, i):
         key = self.key(i)
+        if self.excluded(i):
+            return self.blocks[i] or self.edit_for(i).get('reason', '本批不补')
         formal = self.risks.get(key)
         note = ('已确认：' if key in self.confirmed else '待确认：') + formal if formal else ''
         edit = self.edit_for(i)
@@ -279,7 +287,7 @@ class FinalModel(QAbstractTableModel):
             return None
         i, column = index.row(), index.column()
         if column == CHECK:
-            if role == Qt.ItemDataRole.CheckStateRole and insights.CONSUMABLES not in self.base_groups[i]:
+            if role == Qt.ItemDataRole.CheckStateRole and not self.excluded(i):
                 return Qt.CheckState.Checked if self.key(i) in self.checked else Qt.CheckState.Unchecked
             return None
         numeric_columns = (5,6,8,9,10,11,12,15,16,17,18,19,20,21,22,23,24,25,26,27)
@@ -329,7 +337,7 @@ class FinalModel(QAbstractTableModel):
         if not index.isValid():
             return False
         i, column = index.row(), index.column()
-        if insights.CONSUMABLES in self.base_groups[i]:
+        if self.excluded(i):
             return False
         store, row = self.entries[i]
         key = store, row['E']
@@ -381,12 +389,14 @@ class FinalModel(QAbstractTableModel):
         self.changed(True)
         return True
 
-    def replace_edits(self, updates, lists=None, cleared=()):
+    def replace_edits(self, updates, lists=None, cleared=(), *, release=False):
         keys = set(cleared)
         for key in keys:
             self.invalid.pop(key, None)
         for store, edits in updates.items():
             before = self.edits[store]
+            if not release:
+                edits = {**edits, **{k:v for k,v in before.items() if v.get('batch_skip') and (store,k) in self.positions}}
             keys.update((store, sku) for sku in before.keys() | edits.keys() if before.get(sku) != edits.get(sku))
             self.edits[store] = copy.deepcopy(edits)
         for store, listings in (lists or {}).items():
@@ -394,6 +404,8 @@ class FinalModel(QAbstractTableModel):
                 self.lists[store] = copy.deepcopy(listings)
                 keys.update((store, sku) for sku in self.edits[store])
         for key in keys:
+            if key in self.positions and self.excluded(self.positions[key]):
+                self.checked.discard(key)
             self.update_row(key)
         self.notify(QUANTITY, None, (self.positions[key] for key in keys if key in self.positions))
         self.changed(True)
@@ -449,7 +461,7 @@ class FinalFilter(QSortFilterProxyModel):
         key = model.key(i)
         view = model.decision_at(i)
         base = model.base_groups[i]
-        if insights.CONSUMABLES in base:
+        if model.excluded(i):
             return base
         if key in model.risks or key in model.confirmed:
             base = review_groups(view, model.entries[i][1], model.basis[i], model.blocks[i],
@@ -477,10 +489,12 @@ class FinalFilter(QSortFilterProxyModel):
             return False
         key = store, row['E']
         choice = model.decision_at(i)
-        consumable = insights.CONSUMABLES in choice.flags
-        if not ignore_quick and (self.quick == insights.CONSUMABLES) != consumable:
+        excluded = model.excluded(i)
+        if not ignore_quick and (self.quick in exclusions.VIEWS) != excluded:
             return False
-        mode = '全部' if consumable else self.mode
+        if not ignore_quick and excluded and self.quick not in choice.flags:
+            return False
+        mode = '全部' if excluded else self.mode
         if mode != '全部':
             if mode == '可调整' and model.blocks[i]:
                 return False
@@ -811,7 +825,7 @@ class FinalListDialog(AsyncDialog):
             if not isinstance(saved,dict) or set(saved)-{'business','quick','query','mode','facets'}:
                 raise ValueError('视图字段不再可用')
             spec=saved.get('business',{})
-            if not isinstance(spec,dict) or set(spec)-{'categories','profiles','numbers','groups','high_value_threshold',*business_filters.STATES}:
+            if not isinstance(spec,dict) or set(spec)-{'categories','profiles','tags','numbers','groups','high_value_threshold',*business_filters.STATES}:
                 raise ValueError('高级条件已失效')
             business_filters.validate(spec)
             if saved.get('quick',self.start_group) not in self.quick_items or self.scope.findText(saved.get('mode','全部'))<0:
@@ -996,7 +1010,7 @@ class FinalListDialog(AsyncDialog):
         visible_count = len(checked & self.shown()) if checked else 0
         outside = len(checked) - visible_count
         count = len(checked) if self.selection_scope.currentIndex() else visible_count
-        consumables = self.proxy.quick == insights.CONSUMABLES
+        consumables = self.proxy.quick in exclusions.VIEWS
         if consumables:
             count = 0
         self.selection_status.setText(f'命中 {self.proxy.rowCount():,} · 筛选内 {visible_count:,} · 筛选外 {outside:,}')
@@ -1011,6 +1025,8 @@ class FinalListDialog(AsyncDialog):
         self.use_listing.setEnabled(not consumables)
         scope = self.results[self.proxy.store]['store_name'] if self.proxy.store else f'所选{len(self.codes)}店'
         stores = (self.proxy.store,) if self.proxy.store else self.codes
+        from daily_exclusions_ui import update_caption
+        update_caption(self, stores)
         edits = sum(len(self.model.edits[s]) for s in stores)
         invalid = len(self.model.invalid)
         risk = self.risk_count(stores)
@@ -1101,7 +1117,9 @@ class FinalListDialog(AsyncDialog):
         o.text('delta', f'¥{delta:+,.2f}', f'已计价项目较原自动安排；{total["delta_all_unknown"]:,} 款差额待核。')
         o.text('units', f"{sums['items']:,} 条 / {insights.number_text(sums['units'])}",
                '正拟签发数量的门店商品记录数及库存单位数量合计。')
-        o.text('edited', f"{total['manual_count']:,}款")
+        skipped = sum(self.model.group_counts[s][exclusions.MANUAL] for s in stores)
+        note = f' · 含不补 {skipped:,}' if skipped else ''
+        o.text('edited', f"{total['manual_count']:,}款" + note, '手动排除计入人工调整，左侧已人工调整仅列仍可操作的商品。')
         o.text('new', insights.amount_text(total['new_amount'], total['new_unknown']))
         coverage = sums['coverage_value'] / sums['coverage_daily'] if sums['coverage_daily'] else None
         text = f'{coverage:,.1f}天' if coverage is not None else '待核'
@@ -1171,7 +1189,7 @@ class FinalListDialog(AsyncDialog):
         key = self.model.key(i)
         edit = self.model.edit_for(i)
         token = (key, self.model.qty(i), edit.get('reason'), self.model.risk_text(i))
-        self.restore_current_btn.setEnabled(bool(edit) or key in self.model.invalid)
+        self.restore_current_btn.setEnabled(not self.model.excluded(i) and (bool(edit) or key in self.model.invalid))
         if token == self.detail_token:
             return
         from final_list_layout import detail_html
@@ -1183,7 +1201,7 @@ class FinalListDialog(AsyncDialog):
 
     def check_visible(self, on):
         shown = set(self.shown())
-        if on and self.proxy.quick == insights.CONSUMABLES:
+        if on and self.proxy.quick in exclusions.VIEWS:
             return
         changed = shown - self.model.checked if on else shown & self.model.checked
         if on:
@@ -1203,10 +1221,10 @@ class FinalListDialog(AsyncDialog):
         self.changed(False)
 
     def chosen(self):
-        if self.proxy.quick == insights.CONSUMABLES or not self.model.checked:
+        if self.proxy.quick in exclusions.VIEWS or not self.model.checked:
             return []
         keys = self.model.checked if self.selection_scope.currentIndex() else self.model.checked & self.shown()
-        return sorted(self.model.positions[key] for key in keys)
+        return sorted(self.model.positions[key] for key in keys if not self.model.excluded(self.model.positions[key]))
 
     def edit_reason(self):
         from PySide6.QtWidgets import QLineEdit
@@ -1272,6 +1290,7 @@ class FinalListDialog(AsyncDialog):
             self.restore_rows([source.row()], '当前商品')
 
     def restore_rows(self, indices, scope):
+        indices = [i for i in indices if not self.model.excluded(i)]
         if not indices:
             self.status('请勾选要恢复的商品。')
             return
@@ -1289,7 +1308,7 @@ class FinalListDialog(AsyncDialog):
 
 
     def restore_all(self):
-        if QMessageBox.question(self,'放弃所选门店全部调整',f'将清除本窗口{len(self.codes)}店的全部清单、人工和待核对调整（包括已不在结果中的商品），恢复自动数量。核对并应用后生效。',QMessageBox.StandardButton.Ok|QMessageBox.StandardButton.Cancel,QMessageBox.StandardButton.Cancel)!=QMessageBox.StandardButton.Ok:return
+        if QMessageBox.question(self,'放弃所选门店全部调整',f'将清除本窗口{len(self.codes)}店的全部清单、人工和待核对调整（包括已不在结果中的商品），恢复自动数量。本批不补保持有效。核对并应用后生效。',QMessageBox.StandardButton.Ok|QMessageBox.StandardButton.Cancel,QMessageBox.StandardButton.Cancel)!=QMessageBox.StandardButton.Ok:return
         self.model.replace_edits({s:{} for s in self.codes},{s:{} for s in self.codes},cleared=list(self.model.invalid))
     def preview(self):
         self.table.clearFocus()
@@ -1409,7 +1428,7 @@ class FinalListDialog(AsyncDialog):
         self.outcome={'action':'draft','drafts':{s:{'edits':copy.deepcopy(self.model.edits[s]),'lists':copy.deepcopy(self.model.lists[s]),'day':self.host.job_day,'status':'待核对'} for s in self.codes}}
         self.dirty=False;self.accept()
     def choose_list(self):
-        if self.proxy.quick == insights.CONSUMABLES:
+        if self.proxy.quick in exclusions.VIEWS:
             return
         if self.model.invalid:self.message.setText('请先修正当前非法数量');return
         d=StockingDialog(self.host,codes=self.codes)
@@ -1417,7 +1436,7 @@ class FinalListDialog(AsyncDialog):
         d.deleteLater()
     def use_list(self,listing):
         replace=False
-        if any(e.get('kind')=='manual' for values in self.model.edits.values() for e in values.values()):
+        if any(e.get('kind')=='manual' and not e.get('batch_skip') for values in self.model.edits.values() for e in values.values()):
             box=QMessageBox(self);box.setWindowTitle('清单遇到已人工修改商品');box.setText('默认保留已人工修改行（包括人工0）。如选择覆盖，仅覆盖本清单且符合本次库存状态的行。');keep=box.addButton('保留人工修改',QMessageBox.ButtonRole.AcceptRole);over=box.addButton('预览覆盖清单内人工修改',QMessageBox.ButtonRole.ActionRole);cancel=box.addButton('取消',QMessageBox.ButtonRole.RejectRole);box.setDefaultButton(keep);box.exec()
             if box.clickedButton() is cancel:return
             replace=box.clickedButton() is over

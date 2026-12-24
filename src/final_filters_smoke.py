@@ -38,6 +38,8 @@ def start_smoke(app,win,args):
                 rows=[row(s,'drink',24,24,'饮料',10,30,price=2.25),row(s,'premium',24,24,'饮料',10,30,price=5.51),
                       row(s,'food',12,12,'食品',1,5),row(s,'missing',1,0,None,0,None),
                       row(s,'bad-price',1,1,'日用品',8,30,price=0)]
+                rows[0]['_meta']['product_tags']='饮品，常规'
+                rows[1]['_meta']['product_tags']='饮品；夏季'
                 rows[0].update(AP=36,AL=12,L=12)
                 rows[-1].update(BV=None,_candidate_amount=None)
                 supply=row(s,'tape',1,20,CATEGORY,8,15,price=.5)
@@ -108,6 +110,9 @@ def start_smoke(app,win,args):
                 f=app.activeModalWidget()
                 if not isinstance(f,FilterDialog):QTimer.singleShot(20,configure_filters);return
                 try:
+                    tags=f.lists['tags']
+                    for i in range(tags.count()):
+                        if tags.item(i).text()=='饮品':tags.item(i).setCheckState(Qt.CheckState.Checked)
                     w=f.lists['categories']
                     for i in range(w.count()):w.item(i).setCheckState(Qt.CheckState.Checked if w.item(i).text()=='饮料' else Qt.CheckState.Unchecked)
                     op,low,high=f.numbers['month'];op.setCurrentIndex(op.findData('ge'));low.setText('30')
@@ -137,6 +142,45 @@ def start_smoke(app,win,args):
             require(all(d.model.edits[s]['drink']['quantity']==48 and len(d.model.edits[s])==1 for s in win.results),'Batch adds each product own minimum pack, writes reason, and protects hidden products')
             QTest.qWait(50)
             require(d.proxy.rowCount()==0, '批量填入后缺口即时收敛，原缺口与补后持有量组合筛选自动更新')
+            from PySide6.QtWidgets import QMessageBox
+            d.reset_filters()
+            d.tags_button.click()
+            panel=d.joined.panel
+            panel.lookup.setText('夏')
+            require(panel.listing.count()==1 and panel.listing.item(0).text()=='夏季','常驻商品标签入口可搜索归属仓标签')
+            panel.listing.item(0).setCheckState(Qt.CheckState.Checked)
+            QTest.qWait(80)
+            d.grab().save(str(out/'07-标签快捷入口.png'))
+            panel.apply_button.click()
+            require(set(d.shown())=={(s,'premium') for s in win.results},'常驻标签筛选与高级筛选一致')
+            d.reset_filters()
+            def find_season():
+                f=app.activeModalWidget()
+                if not isinstance(f,FilterDialog):QTimer.singleShot(20,find_season);return
+                try:
+                    tags=f.lists['tags']
+                    for i in range(tags.count()):
+                        if tags.item(i).text()=='夏季':tags.item(i).setCheckState(Qt.CheckState.Checked)
+                    f.grab().save(str(out/'07-商品标签.png'))
+                    f.accept()
+                except Exception:modal_errors.append(traceback.format_exc());f.reject()
+            QTimer.singleShot(20,find_season);d.business_btn.click()
+            require(set(d.shown())=={(s,'premium') for s in win.results},'按夏季标签只命中两店对应商品')
+            def agree_skip():
+                box=app.activeModalWidget()
+                if isinstance(box,QMessageBox) and box.windowTitle()=='确认本批不补':
+                    box.grab().save(str(out/'08-排除影响.png'))
+                    box.button(QMessageBox.StandardButton.Ok).click()
+            QTimer.singleShot(50,agree_skip)
+            next(a for a in d.skip_button.menu().actions() if '将当前筛选结果' in a.text()).trigger()
+            d.reset_filters()
+            d.check_visible(True)
+            require(len(d.model.checked)==8 and all(k[1]!='premium' for k in d.model.checked),'重置并重新全选仍排除两店夏季品及耗材')
+            next(a for a in d.skip_button.menu().actions() if '查看本批手动排除' in a.text()).trigger()
+            QTest.qWait(80)
+            require(len(d.shown())==2 and not d.bulk_btn.isEnabled() and not d.select_btn.isEnabled(),
+                    '手动排除组只读，仍可核对排除原因')
+            d.grab().save(str(out/'09-本批不补.png'))
             d.preview();wait(lambda:d.task is None);require(d.prepared is not None,'Final budget/risk review succeeds after batch reason assignment')
             d.confirm_all.setChecked(True);require(d.apply_btn.isEnabled(),'Apply enabled only after successful review and risk acknowledgement')
             d.apply_btn.click();wait(lambda:d.task is None);require(d.outcome['action']=='apply','Actual apply produces final results')
@@ -201,6 +245,9 @@ def start_smoke(app,win,args):
                 selected=warehouse_execution.heads(db)
             for head in selected:
                 parent=repository.get(head['day'],head['store'])
+                omitted=next(row for row in parent['payload']['result']['rows'] if row['E']=='premium')
+                require(sem.order_quantity(omitted)==0 and omitted['_preissue']['batch_skip']
+                        and omitted['_preissue']['automatic_quantity']==24,'排除商品签发量为零，原始数量可追溯')
                 blocked=next(row for row in parent['payload']['result']['rows'] if row['E']=='bad-price')
                 require(sem.order_quantity(blocked)==0 and blocked['AS']==1 and '基本售价' in blocked['_signing_block'],
                         '签发归档的异常商品数量为 0，原始模型数量和阻断理由均可追溯')
@@ -214,7 +261,7 @@ def start_smoke(app,win,args):
                             'Signed workbook opens on a sheet with product details')
                     codes={row[HEADERS.index('商品编码')] for sheet in SHEETS for row in
                            book[sheet].iter_rows(min_row=2, values_only=True)}
-                    require('drink' in codes and not {'tape','bad-price'} & codes,'签发与补导文件包含正常商品，排除门店耗材和签发量为 0 的售价异常商品')
+                    require('drink' in codes and not {'tape','bad-price','premium'} & codes,'签发与补导文件包含正常商品，排除夏季品、门店耗材和签发量为 0 的售价异常商品')
                 finally:book.close()
             report={'passed':True,**diagnostic(),'checks':checks,'synthetic':True,'live_platform':False}
         except Exception:report={'passed':False,'checks':checks,'error':traceback.format_exc()}

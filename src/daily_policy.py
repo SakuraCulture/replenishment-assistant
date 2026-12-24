@@ -154,10 +154,10 @@ def apply(result, cancel=None, *, _trial_rows_only=False):
             issue(top,'整箱超过批准量，暂不追加')
             continue
         cap=d.get('_product_limit')
-        if cap and wanted>dec(cap['legal']):
+        if cap and wanted>dec(cap.get('ordinary',cap['legal'])):
             from product_stock_limits import update_theory
             wanted_before=wanted
-            wanted=dec(cap['legal'])
+            wanted=dec(cap.get('ordinary',cap['legal']))
             info['stock_limit_before']=cap
             d['_product_limit']=cap={**cap,'later_cut':float(wanted_before-wanted)}
             update_theory(d,top['goal'])

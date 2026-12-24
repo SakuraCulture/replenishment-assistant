@@ -365,6 +365,11 @@ def assemble(dialog, delegate):
     d.condition_button, d.condition_menu = menu_button('筛选条件', d)
     d.condition_menu.aboutToShow.connect(d.filter_menu)
     tools.addWidget(d.condition_button)
+    d.tags_button = button('商品标签', lambda: d.joined.open_field('tags'))
+    d.tags_button.setToolTip('按本批归属仓标签筛选，可任选、同时满足或排除多个标签。筛选不会改变拟签发数量。')
+    tools.addWidget(d.tags_button)
+    from daily_exclusions_ui import attach
+    attach(d, tools, menu_button)
     tools.addStretch()
     body.addLayout(tools)
     d.overview = Overview(d)
@@ -688,7 +693,10 @@ def detail_html(model, index):
         prefix = f'<h4 style="color:#176C63;margin:10px 0 4px">{title}</h4>'
         lines = (f'<span style="color:#60777D">{name}</span>　{text(value)}<br>' for name, value in fields)
         return prefix + ''.join(lines)
+    import daily_exclusions as exclusions
     body = f'<b>{text(row.get("D"))}</b>'
+    if 'excluded' in choice.flags:
+        body += section('作业排除', (('原因', model.risk_text(index)),))
     if CONSUMABLES in choice.flags:
         return body + section('门店耗材', (
             ('操作入口', CONSUMABLE_REASON),
@@ -699,6 +707,7 @@ def detail_html(model, index):
     body += section('商品信息', (
         ('门店 / 供货仓', f'{model.results[store]["store_name"]} / {row.get("AU") or "待核"}'),
         ('编码', row.get('E')), ('条码', row.get('F')), ('类目', row.get('_category')),
+        ('商品标签', exclusions.tag_text(exclusions.tags(row))),
         ('必采状态', model.column_value(index, 29)), ('基本售价（元）', row.get('V')),
         ('箱规 / 单位', model.column_value(index, 7)),
     ))

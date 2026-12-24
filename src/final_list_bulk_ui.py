@@ -121,6 +121,8 @@ def plan(model, indices, mode, amount, reason, rounding='nearest', *, allow_skip
         before_number = insights.numeric(before)
         old = model.edits[store].get(sku, {})
         try:
+            if old.get('batch_skip'):
+                raise ValueError('本批不补，请先解除排除')
             if model.blocks[i] and not (basis.signing_block and mode == 'zero'):
                 raise ValueError(model.blocks[i])
             if basis.signing_block:

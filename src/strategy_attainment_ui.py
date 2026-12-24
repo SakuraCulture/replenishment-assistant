@@ -53,13 +53,13 @@ def output(path,r,items,keys,names,view,progress,cancel):
     for k,v in [('用途','商品经营策略达成核查 · 库存观察，不含采购精算'),('企业',r['merchant'] or '待核'),('业务日',r['day']),
                 ('快照',r['snapshot']),('核对时间',r['stamp']),('库存时点跨度',' 至 '.join(times[::max(1,len(times)-1)]) or '未提供'),
                 ('库存时点未知数',sum(i['at']==core.NO_TIME for i in items)),('导出范围',view),('导出行数',len(keys)),
-                ('范围门店',counts['shops']),('范围总数',counts['total']),('已知数',counts['known']),('已达成',counts['met']),
+                ('范围门店',counts['shops']),('范围总数',counts['total']),('已知数',counts['known']),('合计达成',counts['met']),('已达成',counts['normal']),('箱规适配达成',counts['adapted']),
                 ('未达下限',counts['low']),('超出上限',counts['high']),('资料待核',counts['pending']),
                 ('已知达成率',counts['rate']),('资料覆盖率',counts['coverage']),('已知率分母','已知组合，覆盖率分母为范围总数')]:
         add(summary,[k,v])
     for unit,(lo,hi) in counts['units'].items():add(summary,['下限缺口 / 超上限 · '+unit,str(lo)+' / '+str(hi)])
     heads=['门店编码','商品编码','门店','商品名称','单位','有效下限','有效上限','可用库存','有效在途','库存位置','达成状态',
-        '下限缺口','超出上限','待核原因','辅助提示','来源','库存时点','原命令','任务号','来源摘要','规则版本','上次位置（仅参考）']
+        '下限缺口','超出上限','待核原因','辅助提示','来源','库存时点','原命令','任务号','来源摘要','规则版本','上次位置（仅参考）',*core.PACK_COLUMNS.values()]
     complete=tab('店品达成',heads)
     issues=tab('资料待核',heads)
     records=tab('更新记录',['门店编码','业务日','批次','处理方式','结果','原命令','任务号','备注'])
@@ -74,7 +74,7 @@ def output(path,r,items,keys,names,view,progress,cancel):
                 if name=='gap' and v['low'] is None or name=='over' and v['high'] is None:return '未设置'
                 return v[name] if v[name] is not None else '待核'
             data=[*k,title(names,k[0]),v['product'],v['unit'],*(field(a) for a in
-                   ('low','high','available','transit','position','state','gap','over','issue','flags','source','at','command','task','proof','rules')),v['prior']]
+                   ('low','high','available','transit','position','state','gap','over','issue','flags','source','at','command','task','proof','rules')),v['prior'],*(v.get(t) for t in core.PACK_COLUMNS)]
             add(complete,data)
             if v['state']==core.UNKNOWN:add(issues,data)
         for s in sorted({s for s,k in keys}):
@@ -145,7 +145,7 @@ class Bar(QWidget):
             only=sum(v['low'] is None and v['high'] is not None for v in self.items)
             stops=sum(v['high']==0 for v in self.items)
             self.title.setText(self.title.text()+f'   仅设上限 {only:,} · 停补 {stops:,}（可重叠）')
-        for state,key in zip(core.STATES,('met','low','high','pending')):
+        for state,key in zip(core.STATES,('normal','low','high','pending','adapted')):
             self.cards[state].setText(f'{state} {c[key]:,}')
         for action in ('一键更新达成情况','更新勾选门店','仅补取缺失资料'):
             self.buttons[action].setEnabled(m.day==today() and not m.host.readonly and bool(self.data))

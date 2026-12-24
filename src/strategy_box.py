@@ -72,19 +72,19 @@ def basis(source, selected, catalog, progress, cancel):
     return facts
 
 
-def evaluate(low, high, step, position):
+import pack_limits as pack
+
+def evaluate(low, high, step, position, mode=None):
     """Explain the lower guarantee only. No candidate is invented from a ceiling."""
     low,high,step,position=map(fixed,(low,high,step,position))
     if position is None or not step or step<=0 or conflicted(low,high):
         return {}
+    calc=pack.bounds(low,high,position,step,mode)
     out={}
-    if high is not None:
-        room=max(Decimal(0),high-position) if high else Decimal(0)
-        out['legal']=(room/step).to_integral_value(rounding=ROUND_FLOOR)*step
+    if high is not None:out['legal']=calc['legal']
     if low is not None:
-        gap=max(Decimal(0),low-position)
-        need=(gap/step).to_integral_value(rounding=ROUND_CEILING)*step
-        out.update(gap=gap,guarantee=min(need,out.get('legal',need)))
+        need=calc['guarantee']
+        out.update(gap=calc['floor_gap'],guarantee=min(need,out.get('legal',need)))
     return out
 
 
@@ -122,7 +122,7 @@ def diagnose(entries, day, fact, item, *, merchant=None):
     if not why and p is not None and step:
         state=('未达下限' if lo is not None and p<lo else '超出上限' if hi is not None and p>hi
                else '未超上限' if lo is None else '区间内')
-        out=evaluate(lo,hi,step,p)
+        out=evaluate(lo,hi,step,p,pack.source(entries)[0])
         if out.get('gap',0)>out.get('guarantee',0):
             flags.append(GAP)
         if (fact.get('versions')==pair_version(entries) and
@@ -135,5 +135,5 @@ def diagnose(entries, day, fact, item, *, merchant=None):
     else:
         flags.append(UNKNOWN)
         why=why or ('未取得当批有效供货依据' if not step else '可用或有效在途待核')
-    out.update(low=lo,high=hi,state=state,why=why,flags=flags,limits_pending=pending)
+    out.update(upper_mode=pack.source(entries)[0],low=lo,high=hi,state=state,why=why,flags=flags,limits_pending=pending)
     return out

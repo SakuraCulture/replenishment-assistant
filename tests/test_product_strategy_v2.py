@@ -136,7 +136,7 @@ class StrategyJobs(TestCase):
     def test_negative_position_and_missing_price(self):
         facts={'position':Decimal(-3),'wh':'河北仓','sale':Decimal(7)}
         r=analyze(((None,None),(12,None)),facts,(Decimal(3),Decimal(6)))
-        self.assertEqual(r['gap'],15)
+        self.assertEqual(r['gap'],12)
         self.assertIsNone(r['gap_cost'])
         self.assertIsNone(r['cost'])
         self.assertEqual(r['target'],84)

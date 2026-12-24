@@ -13,6 +13,7 @@ from runtime_support import checkpoint
 from work_repository import Conflict, dumps, now
 from workbench_writer import transaction
 
+import pack_limits as pack
 LOW,HIGH=SIDES=('minimum','maximum')
 NEW,JOIN,REVISE,EDIT,FOLLOW,REMOVE,SEASON,END=OPS=(
     '新建常态','加入或转移','统一修订','独立调整','恢复跟随','移出常态','临时替代','提前结束临时')
@@ -82,6 +83,15 @@ def current(plan,day):
     return found[0] if found else None
 
 
+def execution_mode(plan,day):
+    event=current(plan,day)
+    if event and HIGH in event['terms']:
+        return pack.mode(event.get('upper_mode'))
+    if HIGH in plan['own']:
+        return pack.mode(plan.get('own_mode'))
+    return pack.mode(plan.get('base_mode'))
+
+
 def target(plan,day,step):
     event=current(plan,day)
     source={}
@@ -104,7 +114,7 @@ def target(plan,day,step):
     if event and not event.get('release'):
         normal=plan['own'].get(HIGH,plan['base'].get(HIGH))
         if convert(normal,step)==0 and values[HIGH]!=0:raise ValueError(STOP)
-    return dict(values,origins=source,executing=event['label'] if event else plan['label'],
+    return dict(values,upper_mode=execution_mode(plan,day),origins=source,executing=event['label'] if event else plan['label'],
                 temporary=event and [event['start'],event['end']])
 
 
@@ -119,7 +129,7 @@ def trace(entry):
     if not plan:return LEGACY
     origins=entry.get('origins',{})
     return (f"常态 {plan['label']} V{plan['version']} · 执行 {entry.get('executing',plan['label'])}"
-            f" · 下限 {origins.get(LOW,'待核')} · 上限 {origins.get(HIGH,'待核')}"
+            f" · {entry.get('upper_mode',pack.STRICT)} · 下限 {origins.get(LOW,'待核')} · 上限 {origins.get(HIGH,'待核')}"
             f" · {entry.get('supply','待核')} 出库 {entry.get('pack_step','待核')}")
 
 
@@ -190,6 +200,7 @@ def groups(records,day):
         g=p.get('managed')
         if not g or rules.status(p,day)!='生效中':continue
         master={k:g[k] for k in ('gid','label','version','base')}
+        master['base_mode']=pack.mode(g.get('base_mode'))
         main=out.setdefault(g['gid'],dict(master,members=set()))
         if any(main[k]!=v for k,v in master.items()):
             raise Conflict('同一常态策略存在多个有效版本，请核对来源')
@@ -223,10 +234,14 @@ def member(old, group, args, day, step):
     patch=args.get('terms',{})
     if set(patch)-set(SIDES):raise ValueError('未知目标字段')
     plan=deepcopy(old)
+    prior=execution_mode(dict(old,events=[]),day) if old else pack.STRICT
+    requested=args.get('upper_mode')
+    if requested:pack.mode(requested)
     if op in (NEW,JOIN):
         if not old or old['gid']!=group['gid']:
             if old and 'keep' not in args:raise ValueError('请确认转移时保留或移除独立值')
-            plan=dict(group,own=plan['own'] if plan and args.get('keep') else {},
+            inherited=plan.get('own_mode',pack.STRICT) if plan and args.get('keep') else pack.STRICT
+            plan=dict(group,own_mode=inherited,own=plan['own'] if plan and args.get('keep') else {},
                       events=plan['events'] if plan else [],joined=day,join_reason=args['reason'])
     elif not old:raise ValueError('请先确认常态归属')
     elif op==REVISE:
@@ -237,6 +252,7 @@ def member(old, group, args, day, step):
     elif op==EDIT:
         if not patch and not args.get('reset'):raise ValueError('请选择独立调整的字段')
         for side in args.get('reset',()):plan['own'].pop(side,None)
+        if HIGH in patch:plan['own_mode']=requested or prior
         plan['own'].update(patch)
     elif op==FOLLOW:
         for side in args['reset']:plan['own'].pop(side,None)
@@ -253,7 +269,7 @@ def member(old, group, args, day, step):
         if set(patch)&set(plan['own']) and not args.get('replace_own'):
             raise ValueError('涉及独立值，请明确确认临时替代，或排除本组')
         stopped=convert(plan['own'].get(HIGH,plan['base'].get(HIGH)),step)==0
-        plan['events'].append(dict(id=args['event_id'],label=label,start=start,end=end,terms=patch,
+        plan['events'].append(dict(id=args['event_id'],label=label,start=start,end=end,terms=patch,upper_mode=requested or prior,
                 reason=args['reason'],release=bool(stopped and args.get('release')),
                 replace_own=bool(args.get('replace_own'))))
         plan['events'].sort(key=lambda e:e['start'])
@@ -266,7 +282,9 @@ def member(old, group, args, day, step):
         return None
     else:raise ValueError('未知策略操作')
     if plan:
+        if HIGH in args.get('specific',{}):plan['own_mode']=requested or prior
         plan['own'].update(args.get('specific',{}))
+        if HIGH not in plan['own']:plan.pop('own_mode',None)
         target(dict(plan,events=[]),day,step)
         for e in plan['events']:
             if e['end']>=day:target(plan,max(day,e['start']),step)
@@ -290,24 +308,28 @@ def master(owners,args,pairs):
         if not any(args.get('terms',{}).values()):raise ValueError('新常态须至少设置一侧持有量')
         if not name or len(name)>80:raise ValueError('请填写新常态名称，最多80字')
         if not gid or gid in owners:raise Conflict('新归属身份已被使用，请重新预览')
-        return dict(gid=gid,label=name,version=1,base=args['terms'])
+        upper=args['terms'].get(HIGH)
+        default=pack.STRICT if upper and upper[1]!=FIXED or args.get('one_box') else pack.FLEX
+        return dict(gid=gid,label=name,version=1,base=args['terms'],base_mode=pack.mode(args.get('upper_mode') or default))
     if op not in (REVISE,JOIN):return {}
     g=owners.get(gid)
     if not g:raise Conflict('未找到当前有效的目标策略')
     new={k:g[k] for k in ('gid','version','base','label')}
+    new['base_mode']=pack.mode(g.get('base_mode'))
     if op==REVISE:
         if g['members']!=set(pairs):
             raise Conflict('统一修订须核对该常态的全体成员，请按策略查看并勾选全部，或改用独立调整')
         base={**g['base'],**args.get('terms',{})}
         if not any(base.values()):raise ValueError('请保留至少一侧常态约束')
         if len(name)>80:raise ValueError('策略名称最多80字')
-        if base!=new['base'] or name and name!=new['label']:
-            new.update(base=base,label=name or g['label'],version=g['version']+1)
+        selected=pack.mode(args.get('upper_mode') or new['base_mode']) if HIGH in args.get('terms',{}) else new['base_mode']
+        if selected!=new['base_mode'] or base!=new['base'] or name and name!=new['label']:
+            new.update(base=base,base_mode=selected,label=name or g['label'],version=g['version']+1)
     return new
 
 
 def proof(fact):
-    return {key:fact.get(key) for key in ('wh','version','raw','step','unit','position','price','issue')}
+    return {key:fact.get(key) for key in ('wh','version','raw','step','unit','position','available','transit','price','issue')}
 
 
 def preview(ledger,pairs,opts,facts,day,products,*,changes=None,cancel=None):
@@ -359,7 +381,7 @@ def preview(ledger,pairs,opts,facts,day,products,*,changes=None,cancel=None):
             if old:
                 row['old']=previous_bounds(active[0],day,step,row)
             elif active:
-                if op not in (NEW,JOIN) or not local.get('adopt'):
+                if not local.get('migrate') and (op not in (NEW,JOIN) or not local.get('adopt')):
                     raise ValueError('沿用原规则，须明确确认接管现有范围')
                 if any(v['end'] is not None for v in active):
                     raise ValueError('旧临时或有限期规则尚未结束，请先核对期间')
@@ -373,7 +395,27 @@ def preview(ledger,pairs,opts,facts,day,products,*,changes=None,cancel=None):
                     local['op']=EDIT
                     row['op']=EDIT
                 elif not active:raise ValueError('没有原策略')
-            plan=member(old,group,local,day,step)
+            row['old_mode']=execution_mode(old,day) if old else pack.source(active)[0]
+            selected_group=group
+            if local.get('migrate'):
+                if not local.get('adopt'):raise ValueError('请先确认接管原严格件数上限')
+                if f.get('denied'):raise ValueError('商品受限，请单独核对')
+                if len(active)!=1 or not row['old'][1] or row['old_mode']==pack.FLEX:
+                    raise ValueError('仅可切换唯一且有效的正严格上限')
+                if old and any(x['end']>=day for x in old['events']):
+                    raise ValueError('临时或未来安排请先单独核对')
+                if old:
+                    term=old['own'].get(HIGH,old['base'].get(HIGH))
+                    if not term or term[1]!=FIXED:raise ValueError('按箱目标保留原单位，请单独核对')
+                    local.update(op=EDIT,terms={HIGH:term},upper_mode=pack.FLEX)
+                    row['op']='切换独立上限'
+                else:
+                    local.update(op=NEW,terms={},upper_mode=pack.FLEX)
+                    selected_group=dict(gid=uuid4().hex,label=active[0]['name'],version=1,
+                        base={side:quantity(q) if q is not None else None for side,q in zip(SIDES,row['old'])},
+                        base_mode=pack.FLEX)
+                    row['op']='接管旧规则并转兼容'
+            plan=member(old,selected_group,local,day,step)
             if local.get('one_box') and not old:
                 if row['old'][0] is not None:plan['own'][LOW]=quantity(row['old'][0])
                 if local.get('fixed'):plan['own'].update(local['terms'])
@@ -411,7 +453,8 @@ def preview(ledger,pairs,opts,facts,day,products,*,changes=None,cancel=None):
             row.update(plan=plan,new=new,estimate=cap,prior_value=before,
                        delta=cap-before if cap is not None and before is not None else None,
                        pack_value=money(step,price),relax=(was[1]==0 and normal[1]!=0 or row['old'][1]==0 and new[1]!=0),
-                       trial=evaluate(*new,step,f.get('position')))
+                       trial=evaluate(*new,step,f.get('position'),row.get('execution',{}).get('upper_mode')),
+                       prior_trial=evaluate(*row['old'],step,f.get('position'),row['old_mode']))
         except (ValueError,TypeError,ArithmeticError) as exc:
             row.update(problem=str(exc))
     return dict(rows=out,day=day,args=args,group=group,uid=uuid4().hex)
@@ -485,7 +528,7 @@ def save(repo,review,facts,operator,progress=lambda _:None,cancel=None):
                         name=r['plan']['label'],managed=r['plan'],reason=reason,start=day,end=None,
                         operator=actor,action=r['op'],saved=saved,created=saved,id=ident,revision=1,
                         merchant=opts.get('merchant',''),replaces=r['source'],confirmation=uid,supply=r['proof']['wh'],
-                        pack_step=scalar(r['proof']['step']),catalog_version=r['proof']['version'],
+                        pack_step=scalar(pack.number(r['proof']['step'])),pack_price=scalar(pack.number(r['proof']['price'])) if r['proof']['price'] is not None else None,catalog_version=r['proof']['version'],
                         source_line=r.get('line'),**r['tick'])
                 if source:values['source']=dict(source,line=r['line'])
                 rules.write_version(db,values)

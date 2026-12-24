@@ -33,7 +33,7 @@ def choose(parent,name):
 
 def download(parent):
     if path:=choose(parent,'商品经营策略简化模板'):
-        return run(parent,files.template,(path,),'生成七列模板')
+        return run(parent,files.template,(path,),'生成上下限模板')
 
 
 def transfer(owner):
@@ -138,6 +138,7 @@ class Guided(QDialog):
             self.marked=set(job.marks)
             opts=job.form
             self.mode.setCurrentIndex(flow.MODES.index(opts['mode']))
+            self.legacy_mode.setChecked(bool(opts.get('legacy_flex')))
             for key,widget in self.fields.items():
                 widget.setText(opts[key])
             self.overwrite.setChecked(opts['overwrite'])
@@ -152,10 +153,11 @@ class Guided(QDialog):
         box.setContentsMargins(6,2,6,4)
         self.mode=choice(('新增或更新（推荐）',*flow.MODES[1:]))
         self.hint=plain()
-        box.addLayout(row(plain('1　选择业务目的','consoleHeading'),self.mode,None))
+        self.legacy_mode=QCheckBox('旧表新增也采用箱规兼容（仅影响未指定模式的新记录）')
+        box.addLayout(row(plain('1　选择业务目的','consoleHeading'),self.mode,self.legacy_mode,None))
         box.addWidget(self.hint)
         box.addSpacing(10)
-        self.template=button('下载七列模板',lambda:self.act(self.get_template))
+        self.template=button('下载上下限模板',lambda:self.act(self.get_template))
         self.pick=button('选择 Excel 文件',self.pick_file,True)
         self.file_hint=plain('请选择填写后的 .xlsx 文件。')
         box.addLayout(row(plain('2　填写模板与统一设置','consoleHeading'),None,self.template,self.pick))
@@ -193,6 +195,7 @@ class Guided(QDialog):
         self.hint.setText(flow.HINTS[i])
         state=i in (3,4)
         self.scope.setVisible(i==5)
+        self.legacy_mode.setVisible(i in (0,1))
         self.defaults.setVisible(i<3)
         self.template.setVisible(i!=5)
         self.instructions.setText(
@@ -306,7 +309,7 @@ class Guided(QDialog):
 
     def begin(self):
         opts={k:x.text().strip() for k,x in self.fields.items()}
-        opts.update(mode=flow.MODES[self.mode.currentIndex()],overwrite=self.overwrite.isChecked())
+        opts.update(mode=flow.MODES[self.mode.currentIndex()],legacy_flex=self.legacy_mode.isChecked() and self.mode.currentIndex() in (0,1),overwrite=self.overwrite.isChecked())
         if not self.j:
             if not self.path:
                 self.pick_file()
@@ -420,9 +423,9 @@ class Guided(QDialog):
             old,new=r['old'],r['new']
             effective=flow.rules.range_text(*r['effective']) if r['effective'] else '—'
             return (n,r['state'],r['store_name'],r['product'],bounds(old),bounds(new),effective,r['why'],
-                    r['advice'],r['store'],r['sku'],period(old),period(new),(new or {}).get('reason',''))
+                    r['advice'],r['store'],r['sku'],period(old),period(new),(new or {}).get('reason',''),(old or {}).get('upper_mode','严格上限') if old else '—',(new or {}).get('upper_mode','严格上限') if new else '—')
         self.table.show_rows(('原表行','结果','门店','商品','原下限 / 上限','拟下限 / 上限','当日有效区间',
-                              '处理说明','修正建议','门店编码','商品编码','原期间','拟定期间','经营原因'),
+                              '处理说明','修正建议','门店编码','商品编码','原期间','拟定期间','经营原因','原上限方式','新上限方式'),
                              self.visible_keys,values,self.marked if self.step==3 else None)
         self.counts()
         changes=[c for c in report['proposal']['changes'] if ledger[c['line']]['state']!='待处理']

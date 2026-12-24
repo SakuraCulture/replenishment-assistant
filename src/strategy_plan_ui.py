@@ -1,5 +1,6 @@
 """Exact-pair member navigation and a separate, explicit confirmation domain."""
 from functools import partial
+import pack_limits as pack
 from PySide6.QtWidgets import QDialog,QVBoxLayout,QCheckBox,QFileDialog,QTextBrowser,QWidget
 from PySide6.QtCore import QSignalBlocker,QDate
 from PySide6.QtWidgets import QDateEdit
@@ -68,7 +69,7 @@ def named(groups):
 class Hub(QDialog):
     def __init__(self,m,selected=None,one_box=False):
         super().__init__(m)
-        self.setWindowTitle('常态归属与店品执行')
+        self.setWindowTitle('批量设置上下限 · 常态归属与店品执行')
         self.setObjectName('planHub')
         self.m,self.day,self.cat=m,m.day,m.manager.data
         self.one_box=one_box
@@ -80,6 +81,7 @@ class Hub(QDialog):
         self.keys=set(self.active) if selected is None else set(selected)
         self.focus=None
         self.scope={}
+        self.extra={}
         self.proofs={}
         self.theory=None
         body=QVBoxLayout(self)
@@ -89,6 +91,14 @@ class Hub(QDialog):
         self.exec_filter=choice(['全部执行','有独立值','临时执行中','有临时安排','仅看勾选'])
         for name in sorted({x['label'] for r in self.active.values() for x in r.get('managed',{}).get('events',())}):
             self.exec_filter.addItem('执行 · '+name,name)
+        self.packing=choice(['全部出库方式','单件','箱规品','小数步长','箱规变化','换仓','首次无基准'])
+        self.packing.currentIndexChanged.connect(self.refresh)
+        self.price_floor,self.step_floor,self.value_floor=(edit(t) for t in ('基本售价 ≥','出库量 ≥','单箱货值 ≥'))
+        for c in (self.price_floor,self.step_floor,self.value_floor):
+            c.setMaximumWidth(136)
+            c.returnPressed.connect(self.refresh)
+        body.addLayout(row(self.packing,self.price_floor,self.step_floor,self.value_floor,
+            button('按实际仓筛选',self.safe(self.refresh)),None))
         self.note=label('')
         self.note.setWordWrap(True)
         body.addLayout(row(self.filter,self.exec_filter,self.find,button('重置范围',self.clear_filters),
@@ -106,12 +116,14 @@ class Hub(QDialog):
         body.addWidget(self.info)
         body.addWidget(self.note)
         self.next=button('预览改为一箱上限' if one_box else '配置勾选范围',self.safe(self.configure),True)
+        self.migration=button('预览切换为箱规兼容',self.safe(lambda:self.launch(self.selected(),migrate=True)))
+        self.migration.setVisible(not one_box)
         self.download=button('导出独立调整表',self.safe(self.export_table))
         self.read=button('回填调整表',self.safe(self.import_table))
         from strategy_lifecycle_ui import from_current
         self.delete_btn=button('删除 / 转移',self.safe(lambda:from_current(m,self)))
         self.delete_btn.setVisible(not one_box)
-        body.addLayout(row(self.download,self.read,self.delete_btn,button('草稿与回执',self.safe(self.records)),None,
+        body.addLayout(row(self.migration,self.download,self.read,self.delete_btn,button('草稿与回执',self.safe(self.records)),None,
                            button('返回',self.reject),self.next))
         for btn in (self.read,self.download):
             btn.setVisible(not one_box)
@@ -140,7 +152,7 @@ class Hub(QDialog):
     def detail(self,*_):
         pair=self.table.current()
         if pair:
-            issue=self.m.data.get(pair,{}).get('rule_issue')
+            issue=self.m.data.get(pair,self.extra.get(pair,{})).get('rule_issue')
             note='本批待核 · '+issue+'\n' if issue else ''
             self.info.setPlainText(note+about(self.active.get(pair),self.day))
 
@@ -158,6 +170,8 @@ class Hub(QDialog):
             self.refresh()
 
     def clear_filters(self,*_,refresh=True):
+        with QSignalBlocker(self.packing):self.packing.setCurrentIndex(0)
+        for c in (self.price_floor,self.step_floor,self.value_floor):c.clear()
         self.focus=None
         with QSignalBlocker(self.find),QSignalBlocker(self.filter),QSignalBlocker(self.exec_filter):
             self.find.clear()
@@ -167,6 +181,13 @@ class Hub(QDialog):
 
     def refresh(self,*_):
         cat=self.cat
+        try:
+            minimums=[pack.number(c.text().strip()) if c.text().strip() else None for c in (self.price_floor,self.step_floor,self.value_floor)]
+        except ValueError:
+            self.note.setText('请输入有效数值')
+            self.visible=[]
+            self.table.show_rows(('门店',),[],lambda _:(),self.marked)
+            return
         q=self.find.text().strip().casefold()
         g=self.filter.currentIndex()
         ex=self.exec_filter.currentIndex()
@@ -176,6 +197,14 @@ class Hub(QDialog):
             s,k=pair
             r=self.active.get(pair)
             a=(r or {}).get('managed')
+            d=self.m.data.get(pair,self.extra.get(pair,{}))
+            step=d.get('pack_step')
+            change=d.get('pack_change')
+            if self.packing.currentIndex() and self.packing.currentText() not in (
+                    '单件' if step==1 else '箱规品' if step and step>1 else '小数步长' if step else '',
+                    change, '箱规变化' if change in ('换仓','同仓换包装','开放拆零') else ''):continue
+            if any(v is not None and (d.get(k) is None or pack.number(d[k])<v)
+                   for v,k in zip(minimums,('pack_price','pack_step','pack_value'))):continue
             if g==1 and (not r or a) or g==2 and r:continue
             if g>2 and (not a or a['gid']!=self.filter.currentData()):continue
             e=p.current(a,self.day) if a else None
@@ -192,16 +221,17 @@ class Hub(QDialog):
             g=(r or {}).get('managed')
             event=p.current(g,self.day) if g else None
             independent=(g or {}).get('own',{})
-            data=self.m.data.get(pair,{})
+            data=self.m.data.get(pair,self.extra.get(pair,{}))
             if g and (data.get('rule_issue') or not data):target='资料待核'
             elif g and data.get('state')=='核对中':target='核对中' if self.m.ready is False else '资料待核'
             else:target=text_range(data.get('new',(None,None)))
             return (title(self.m.stores,s),(r or {}).get('product',product(cat,k)),owner_text(r),
                     event['label'] if event else owner_text(r),target,
                     *(p.display(independent[t]) if t in independent else '跟随' if g else '—' for t in p.SIDES),
-                    event['end'] if event else '—',k,s,(r or {}).get('reason',''))
+                    event['end'] if event else '—',k,s,(r or {}).get('reason',''),
+                    *(data.get(t) for t in ('upper_mode','supply','pack_price','pack_step','pack_value','pack_change','previous_step','previous_value','pack_delta')))
         self.info.clear()
-        self.table.show_rows(('门店','商品','常态归属','当前执行','有效下限 / 上限','独立下限','独立上限','临时截止','商品编码','门店编码','经营原因'),
+        self.table.show_rows(('门店','商品','常态归属','当前执行','有效下限 / 上限','独立下限','独立上限','临时截止','商品编码','门店编码','经营原因','上限方式','实际仓','基本售价','出库量','单箱货值','箱规变化','原步长','原单箱货值','单箱货值差'),
                              self.visible,values,self.marked)
         if self.visible:self.table.setCurrentIndex(self.table.rows.index(0,0))
         self.summarize()
@@ -217,7 +247,14 @@ class Hub(QDialog):
         source=capture(m,self.day,ss)
         def fetch(progress,cancel):
             if specs:source.collect(cancel)
-            return read_scope(m.repo,ss,ks,specs,self.cat,source,self.day,cancel)[0]
+            from strategy_attainment import pack_info
+            domain=read_scope(m.repo,ss,ks,specs,self.cat,source,self.day,cancel)[0]
+            extra=set(domain.rows)-m.data.keys()
+            if extra:
+                from strategy_box import basis
+                facts=basis(source,extra,self.cat,progress,cancel)
+                self.extra.update({key:pack_info(f) for key,f in facts.items()})
+            return domain
         domain=run(self,fetch,(),'核对实际供货仓')
         keys=set(domain.rows)
         self.note.setText(f'理论 {domain.theoretical} 组 · 命中 {len(keys)} · 排除 {domain.excluded} · 待核 {domain.unresolved}。原有勾选已换为本次名单。')
@@ -324,15 +361,16 @@ class History(QDialog):
 
 DIFF=('门店','商品','办理方式','原归属','原下限 / 上限','拟执行下限 / 上限','核对结果','实际仓','出库量','位置',
       '保障补量','最多可补','单箱货值','原上限货值','新上限货值','上限货值差','常态含独立','下限来源','上限来源',
-      '商品编码','门店编码','原表行','仓档版本','原记录','经营原因')
+      '商品编码','门店编码','原表行','仓档版本','原记录','经营原因','原上限方式','新上限方式','可用','有效在途','保障后持有','本次新增超量','新增超量货值','原保障量','保障量变化','保障货值差')
 
 
 class Proposal(QDialog):
-    def __init__(self,hub,keys,*,changes=None,source=None,raw=None,draft=None,actor=''):
+    def __init__(self,hub,keys,*,changes=None,source=None,raw=None,draft=None,actor='',migrate=False):
         super().__init__(hub)
         self.setWindowTitle('配置与确认 · 仅办理当前名单')
         self.setObjectName('planProposal')
         self.hub=hub
+        self.migrate=migrate or (draft or {}).get('migrate',False)
         self.keys=keys
         self.m=hub.m
         self.changes=changes or {}
@@ -359,11 +397,15 @@ class Proposal(QDialog):
         self.name=edit('新策略名称')
         self.dest=choice(['选择目标常态'])
         for name,k in named(hub.groups):self.dest.addItem(name,k)
+        self.execution=choice(['新增兼容，修改保留',pack.FLEX,pack.STRICT])
+        self.side_actions=[choice(['保留原值','设置数量','取消限制']) for _ in p.SIDES]
         self.mode=choice(['自定义','严格件数','售罄再补','提前补一箱','保持一至两箱','停止新增'])
         self.lo=edit('空白保留，或填清除')
         self.hi=edit('空白保留，或填清除')
         self.lu=choice(['件','箱'])
         self.hu=choice(['件','箱'])
+        for control,action in zip((self.lo,self.hi),self.side_actions):
+            control.textChanged.connect(lambda text,a=action:a.setCurrentIndex(2 if text=='清除' else int(bool(text.strip()))))
         self.keep=choice(['保留独立值','取消原独立值'])
         self.adopt=QCheckBox('确认转移或接管')
         self.legacy=QCheckBox('已核对旧重叠记录')
@@ -379,9 +421,9 @@ class Proposal(QDialog):
         self.lo_title=label('下限')
         self.hi_title=label('上限')
         intent=QVBoxLayout()
-        intent.addLayout(row(self.op,self.dest,self.name,self.mode,self.keep,self.event))
+        intent.addLayout(row(self.op,self.dest,self.name,self.mode,self.execution,self.keep,self.event))
         intent.addWidget(self.date_line)
-        intent.addLayout(row(self.lo_title,self.lo,self.lu,self.hi_title,self.hi,self.hu,*self.follow,self.fixed))
+        intent.addLayout(row(self.lo_title,self.side_actions[0],self.lo,self.lu,self.hi_title,self.side_actions[1],self.hi,self.hu,*self.follow,self.fixed))
         intent.addLayout(row(self.adopt,self.legacy,self.release,self.why,self.who))
         self.intent=panel(intent)
         body.addWidget(self.intent)
@@ -428,7 +470,11 @@ class Proposal(QDialog):
             self.name.setText('上限随实际箱规')
             self.hi.setText('1')
             self.hu.setCurrentIndex(1)
-        if source:self.op.setCurrentText(p.EDIT)
+        if draft and draft.get('upper_mode'):self.execution.setCurrentText(draft['upper_mode'])
+        if source or self.migrate:self.op.setCurrentText(p.EDIT)
+        if self.migrate:
+            self.why.setText((draft or {}).get('reason','切换为箱规兼容'))
+            self.adopt.setText('确认接管所选原上限')
         if draft:
             self.name.setText(draft.get('label',''))
             self.why.setText(draft['reason'])
@@ -474,7 +520,7 @@ class Proposal(QDialog):
 
     def adapt(self,*_):
         op=self.op.currentText()
-        importing=bool(self.source)
+        importing=bool(self.source or self.migrate)
         edit=op in (p.NEW,p.EDIT,p.REVISE,p.SEASON) and not importing and not self.one
         moving=op in (p.NEW,p.JOIN)
         setting=self.mode.currentText()
@@ -489,7 +535,9 @@ class Proposal(QDialog):
         self.mode.setVisible(edit)
         self.keep.setVisible(moving and not self.one)
         self.fixed.setVisible(self.one)
-        self.adopt.setVisible(moving)
+        self.execution.setVisible(direct and setting!='严格件数')
+        for action in self.side_actions:action.setVisible(direct)
+        self.adopt.setVisible(moving or self.migrate)
         self.legacy.setVisible(moving)
         for c in self.follow:c.setVisible(op in (p.FOLLOW,p.REVISE))
         for c in (self.hi,self.hi_title):c.setVisible(direct)
@@ -502,8 +550,9 @@ class Proposal(QDialog):
             p.SEASON:'仅替代填写的字段。截止日当天有效，次日按届时常态及独立值恢复。出现交叉须先拆期或排除。',
             p.END:'仅结束所选临时安排，今天起重新按常态及独立值执行。已冻结作业不变。',
             p.REMOVE:'结束归属后按日常模型计算。若要停止新增补货，请设置上限 0。'}.get(op,
-            '按实际供货仓换算。一箱限制补后库存，留空保留，清除解除该侧限制，上限 0 停止新增。'))
-        if importing:self.hint.setText('已读取本机独立调整清单 · '+self.source['name'])
+            '按实际供货仓换算。兼容允许必要的首箱或保障整箱。售罄再补预设为下限 1 件、上限 1 箱。上限 0 停止新增。'))
+        if self.migrate:self.hint.setText('保留件数目标，仅将所选严格上限改为箱规兼容。旧规则转常态，已有常态使用独立上限。停补及冲突项不切换。')
+        elif importing:self.hint.setText('已读取本机独立调整清单 · '+self.source['name'])
         if self.one:self.hint.setText('只改正上限不足一箱的勾选店品，保留下限。旧策略须明确接管，已归属项改为独立上限。')
         if self.frozen:self.hint.setText('恢复原预览，须重新核对。当时的仓档、库存或策略发生变化将单列。')
 
@@ -519,9 +568,9 @@ class Proposal(QDialog):
         self.check.show()
         self.adapt()
         self.summary.setText(f'拟核对 {len(self.keys):,} 组。生效日期 {self.hub.day}。未预览，未保存。')
-        self.table.show_rows(('门店','商品','原归属','原下限 / 上限','商品编码','门店编码'),self.keys,
+        self.table.show_rows(('门店','商品','原归属','原下限 / 上限','商品编码','门店编码','原上限方式'),self.keys,
             lambda pair:(title(self.m.stores,pair[0]),product(self.hub.cat,pair[1]),owner_text(self.hub.active.get(pair)),
-                         text_range(self.m.data.get(pair,{}).get('new',(None,None))),pair[1],pair[0]))
+                         text_range(self.m.data.get(pair,self.hub.extra.get(pair,{})).get('new',(None,None))),pair[1],pair[0],self.m.data.get(pair,{}).get('upper_mode','—')))
         self.details.clear()
         if self.keys:self.table.setCurrentIndex(self.table.rows.index(0,0))
 
@@ -531,12 +580,23 @@ class Proposal(QDialog):
         reset=[t for t,c in zip(p.SIDES,self.follow) if c.isChecked()] if op in (p.FOLLOW,p.REVISE) else []
         if op==p.FOLLOW and not reset:raise ValueError('请选择恢复跟随的字段')
         patch={}
-        if op in (p.NEW,p.EDIT,p.REVISE,p.SEASON) and not self.source:
+        if op in (p.NEW,p.EDIT,p.REVISE,p.SEASON) and not self.source and not self.migrate:
             patch=p.preset(self.mode.currentText(),self.lo.text().strip(),self.hi.text().strip(),
                            self.lu.currentText(),self.hu.currentText())
+        if self.mode.currentText() in ('自定义','严格件数') and op in (p.NEW,p.REVISE,p.SEASON,p.EDIT) and not self.source:
+            for side,action in zip(p.SIDES,self.side_actions):
+                if action.currentIndex()==0:patch.pop(side,None)
+                if action.currentIndex()==2:patch[side]=None
+                if action.currentIndex()==1 and not patch.get(side):raise ValueError('请选择设置数量并填写有效目标')
         args=dict(op=op,label=self.name.text().strip() if op in (p.NEW,p.REVISE,p.SEASON) else '',reason=self.why.text().strip(),terms=patch,reset=reset,
                   adopt=self.adopt.isChecked(),release=self.release.isChecked(),overlap=self.legacy.isChecked(),
                   keep=self.keep.currentIndex()==0,one_box=self.one,fixed=self.fixed.isChecked(),source=self.source)
+        if self.migrate:
+            args.update(migrate=True,upper_mode=pack.FLEX)
+        elif p.HIGH in patch:
+            if self.mode.currentText()=='严格件数' or patch[p.HIGH] and patch[p.HIGH][1]!=p.FIXED:
+                args['upper_mode']=pack.STRICT
+            elif self.execution.currentIndex():args['upper_mode']=self.execution.currentText()
         if op==p.SEASON:args.update(start=self.start.text(),end=self.end.text(),replace_own=self.replace.isChecked())
         if op==p.END:
             if not self.event.currentData():raise ValueError('请选择需要结束的临时安排')
@@ -595,7 +655,7 @@ class Proposal(QDialog):
         self.confirm.show()
         self.filter_bar.show()
         self.exceptions.setVisible(self.op.currentText() in (p.SEASON,p.EDIT,p.NEW,p.JOIN,p.REVISE)
-                                  and not (self.frozen or self.source or self.one))
+                                  and not (self.frozen or self.source or self.one or self.migrate))
         self.take=p.pending(self.review)
         rows=self.review['rows']
         self.omit=sum(bool(r['problem']) for r in rows.values())
@@ -621,7 +681,7 @@ class Proposal(QDialog):
     def ready(self,*_):
         if self.review:
             self.confirm.setEnabled(bool(self.take) and not self.blocked and (not self.omit or self.partial.isChecked()))
-            self.confirm.setText(f'确认已核范围 {len(self.take):,} 组')
+            self.confirm.setText(f'本次保存 {len({s for s,k in self.take})} 店 {len({k for s,k in self.take})} 款 {len(self.take):,} 组')
 
     def values(self,pair):
         s,k=pair
@@ -629,11 +689,21 @@ class Proposal(QDialog):
         t=r.get('trial',{})
         origins=r.get('execution',{}).get('origins',{})
         f=r['proof']
+        after=t.get('guarantee',0) if t else None
+        before=r.get('prior_trial',{}).get('guarantee',0) if r.get('prior_trial') else None
+        pos=f.get('position')
+        price=f.get('price')
+        projected=pos+after if after is not None and pos is not None else None
+        extra=pack.excess(pos,r['new'][1],after) if projected is not None else None
+        delta=after-before if after is not None and before is not None else None
         return (title(self.m.stores,s),r['product'],r['op'],r['was'],r.get('old_issue') or text_range(r['old']),
                 text_range(r['new']) if 'new' in r else '暂不办理',r['problem'] or '已核',
                 f['wh'],f['step'],f['position'],t.get('guarantee'),t.get('legal'),r.get('pack_value'),
                 r.get('prior_value'),r.get('estimate'),r.get('delta'),text_range(r['normal']) if r.get('normal') else '—',
-                origins.get(p.LOW),origins.get(p.HIGH),k,s,r['line'],f['version'],'、'.join(r['source']),r.get('reason',''))
+                origins.get(p.LOW),origins.get(p.HIGH),k,s,r['line'],f['version'],'、'.join(r['source']),r.get('reason',''),
+                r.get('old_mode'),r.get('execution',{}).get('upper_mode'),f.get('available'),f.get('transit'),
+                projected,extra,extra*price if price and extra is not None else None,before,delta,
+                delta*price if price and delta is not None else None)
 
     def render(self,*_):
         if not self.review:return
@@ -651,7 +721,7 @@ class Proposal(QDialog):
             if q and q not in ' '.join([*pair,r['product'],r['problem'],title(self.m.stores,pair[0])]).casefold():continue
             visible.append(pair)
         known=[r['delta'] for r in self.take.values() if r['delta'] is not None]
-        self.summary.setText(f"{len({s for s,k in rows})} 店 {len({k for s,k in rows})} 款 · "+f'显示 {len(visible):,} / {len(rows):,} 组 · 拟变更 {len(self.take):,} · 待核或排除 {self.omit:,} · 无变化 {len(rows)-len(self.take)-self.omit:,}'
+        self.summary.setText(f"保障试算，不含完整模型 · {len({s for s,k in rows})} 店 {len({k for s,k in rows})} 款 · "+f'显示 {len(visible):,} / {len(rows):,} 组 · 拟变更 {len(self.take):,} · 待核或排除 {self.omit:,} · 无变化 {len(rows)-len(self.take)-self.omit:,}'
                 f' · 上限货值差 {amount(sum(known) if known else None)}（可比 {len(known)}/{len(self.take)}，不代表签发额）'
                 +(' · 统一修订有待核项，请修正或单独调整' if self.blocked else ''))
         self.details.clear()

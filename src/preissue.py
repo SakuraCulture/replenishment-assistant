@@ -265,6 +265,9 @@ def preview(result, edits, day, *, lists=None, expected=None, cancel=None, progr
             out['rows'][i] = {**d, '_signing_block': block}
             continue
         if d['E'] not in edits:continue
+        if edits[d['E']].get('batch_skip'):
+            if edits[d['E']].get('quantity') != 0 or edits[d['E']].get('kind') != 'manual':
+                raise ValueError(d['E']+'：本批不补商品不得安排数量')
         error=blocked(d)
         if error:raise ValueError(d['E']+'：'+error)
         e = copy.deepcopy(edits[d['E']]); q = quantity(e.get('quantity'),d.get('BD'))
@@ -290,6 +293,8 @@ def preview(result, edits, day, *, lists=None, expected=None, cancel=None, progr
         # List membership is retained even when the target is already satisfied.
         if not changed_qty and kind=='manual' and q!=0 and not ref:continue
         e.update(quantity=q,kind=kind,reason=reason)
+        if e.get('batch_skip'):
+            e['warehouse'] = d['AU']  # keep the store-SKU decision across warehouse changes
         if e.get('warehouse',d['AU']) != d['AU']:raise ValueError(d['E']+'：归属仓已变化，请重新核对')
         e['warehouse']=d['AU']; normalized[d['E']]=e
         money=decimal(q)*decimal(d['V']); x=copy.deepcopy(d)
@@ -300,6 +305,8 @@ def preview(result, edits, day, *, lists=None, expected=None, cancel=None, progr
                'source':copy.deepcopy(e.get('source')),'target':e.get('target'),'strategy':e.get('strategy'),
                'original_fields':{k:{'present':k in d,'value':copy.deepcopy(d.get(k))} for k in EXEC_FIELDS},
                'original_order':list(d)}
+        if e.get('batch_skip'):
+            audit['batch_skip'] = True
         if proof:
             audit['stock_limit_exception'] = proof
         if changed_qty:
@@ -456,6 +463,8 @@ def list_edits(result, listing, strategy, target=None, scopes=('zero',), *, repl
     for item in listing['items']:
         sku=item['sku'];d=by_code.get(sku)
         if d is None:pending.append({'sku':sku,'reason':'缺本店销量库存记录'});continue
+        if out.get(sku,{}).get('batch_skip'):
+            skipped.append({'sku':sku,'reason':'本批不补，未覆盖'});continue
         reason=blocked(d)
         if reason:pending.append({'sku':sku,'reason':reason});continue
         if stock_scope(d) not in scopes:skipped.append({'sku':sku,'reason':'不在所选库存状态'});continue

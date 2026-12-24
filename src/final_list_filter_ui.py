@@ -46,10 +46,16 @@ class FilterDialog(QDialog):
                 values = set(category_values[key]) if category_values is not None else {rules.category(row, model) for row in rows}
                 values.update(spec.get(key, []))
                 self.choice_list(choices, key, title, [(v, v or '资料缺失') for v in sorted(values, key=str)])
+                if key == 'categories':
+                    tags = (set(category_values.get('tags', ())) if category_values is not None else
+                            {tag for row in rows for tag in rules.exclusions.tag_choices(row)})
+                    tags.update(spec.get('tags', ()))
+                    self.choice_list(choices, 'tags', '商品标签', [
+                        (v, '标签资料缺失' if v is None else v or '无标签') for v in sorted(tags, key=str)])
             self.choice_list(choices, 'groups', '叠加业务条件', [(k, GROUPS[k]) for k in COMBINATION_GROUPS])
             body.addLayout(choices)
 
-        info = QLabel('数值与勾选的业务条件须同时满足。同组类目任一命中。' if numeric_fields is None
+        info = QLabel('数值与勾选的业务条件须同时满足。类目、标签各组内任选其一，组间同时满足。' if numeric_fields is None
                       else '各项数值条件须同时满足。')
         info.setWordWrap(True)
         body.addWidget(info)

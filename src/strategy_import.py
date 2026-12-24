@@ -202,7 +202,7 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
             mode=ADD
     op=rules.text(data.pop('operation',''))
     if op not in ('','启用','停用','新增','修改'):
-        raise Problem('操作不明','旧表操作无法识别','请核对旧操作列或使用七列简表','操作')
+        raise Problem('操作不明','旧表操作无法识别','请核对旧操作列或使用简化表','操作')
     has_id=bool(data.get('id'))
     if has_id!=('revision' in data):
         raise Problem('引用残缺','版本有值但缺少对应策略编号' if not has_id else '原策略编号存在但缺少版本',
@@ -281,6 +281,11 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
         if not cross and opts.get('reason') and (not fixed or opts.get('overwrite')):
             data.setdefault('reason',opts['reason'])
         req=maintenance(data,n)
+        from pack_limits import mode as parse_mode, FLEX
+        if raw.get('upper_mode'):
+            req['upper_mode']=parse_mode(raw['upper_mode'])
+        elif not fixed and (raw.get('_mode_column') or opts.get('legacy_flex')) and not cross:
+            req['upper_mode']=FLEX
         req.pop('import_match',None)
         if cross and (end and end<job.day):
             raise Problem('来源已到期','来源有效期已结束','请核对来源有效期')
@@ -387,7 +392,7 @@ def evaluate(job,keys,repo,catalog,stores,cancel,detail):
         try:
             if n in retired:
                 raise Problem('原策略已退出','原表对应策略已有退出记录，解除引用也不能覆盖现状',
-                              '请保留本机，或从回收站核对。确需新建请另用七列简表选择仅新增')
+                              '请保留本机，或从回收站核对。确需新建请另用简化表选择仅新增')
             req,before,why=_locate(job,n,raw,existing,previous.get(origins[n]),stores,products,codes)
             rec['old']=before
             if raw.get('_skip'):

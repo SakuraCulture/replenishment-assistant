@@ -3,6 +3,7 @@ import copy
 from collections import Counter
 from dataclasses import dataclass
 
+import daily_exclusions as exclusions
 import final_list_insights as insights
 from final_list_filters import category
 import new_product_focus
@@ -57,7 +58,7 @@ def change_rollup(values, basis, decision, blocked, sign):
 
 
 def review_groups(view, row, basis, block, *, invalid=False, formal=False, confirmed=False):
-    if CONSUMABLES in view.flags:
+    if CONSUMABLES in view.flags or 'excluded' in view.flags:
         return view.flags
     groups = set(view.flags)
     review = bool(view.risks or formal)
@@ -115,7 +116,9 @@ def prepare_rows(results, drafts, focus=None, *, focused=None, focus_known=False
         edits[store] = copy.deepcopy(draft['edits']) if draft is not None and 'edits' in draft else preissue.requests(result)
         if edits[store]:
             for row in result['rows']:
-                if row['E'] in edits[store] and (is_consumable(row) or preissue.product_block(row)):
+                edit = edits[store].get(row['E'])
+                if edit is not None and (is_consumable(row) or preissue.product_block(row)
+                                         or (edit.get('batch_skip') and preissue.blocked(row))):
                     del edits[store][row['E']]
         lists[store] = copy.deepcopy((draft or {}).get('lists', result.get('preissue', {}).get('lists', {})))
     entries = [(store, row) for store, result in results.items() for row in result['rows']]
@@ -127,7 +130,7 @@ def prepare_rows(results, drafts, focus=None, *, focused=None, focus_known=False
     counts = {store: Counter() for store in results}
     positions = {}
     warehouses = {}
-    facets = {'categories': set(), 'profiles': set()}
+    facets = {'categories': set(), 'profiles': set(), 'tags': set()}
     for i, (store, row) in enumerate(entries):
         if i % 256 == 0:
             checkpoint(cancel)
@@ -138,6 +141,7 @@ def prepare_rows(results, drafts, focus=None, *, focused=None, focus_known=False
         positions[key] = i
         if row.get('AU'):
             warehouses[row['AU']] = None
+        facets['tags'].update(exclusions.tag_choices(row))
         facets['categories'].add(category(row, False))
         facets['profiles'].add(category(row, True))
         searches.append(search_text(row, store + ' ' + results[store]['store_name']))

@@ -48,7 +48,7 @@ def bounded_float(value):
     return money_value(value)  # All diagnostic numeric nodes must be finite.
 
 
-def evaluate(row, entries, day, identity_problem=None):
+def evaluate(row, entries, day, identity_problem=None, *, current=True, used=0):
     entries = [p for p in entries if p.get('minimum') is not None]
     minimum = max(p['minimum'] for p in entries)
     units = row_units(row) | unit_names(p.get('unit') for p in entries)
@@ -70,7 +70,9 @@ def evaluate(row, entries, day, identity_problem=None):
         basis['reason'] = identity_problem or sem.exclusion_reason(row) or '本店可用库存或有效在途待核'
         return basis, Decimal(0)
     position = dec(k) + dec(inbound)
-    gap = max(Decimal(0), dec(minimum) - position)
+    base = max(Decimal(0), position) if current else position
+    gap = max(Decimal(0), dec(minimum) - base - dec(used))
+    basis.update(holding_base=bounded_float(base),used=bounded_float(used))
     basis.update(position=bounded_float(position), floor_gap=bounded_float(gap))
     reason = identity_problem or sem.exclusion_reason(row) or (cap or {}).get('problem')
     if identity_problem or len(units) > 1:
@@ -134,7 +136,7 @@ def gap_info(row, final=None):
     q = sem.order_quantity(row) if final is None else final
     if 'position' not in info or not sem.numeric(q):
         return None, info.get('reason') or '预计库存位置待核'
-    shortage = max(Decimal(0), dec(info['minimum']) - dec(info['position']) - dec(q))
+    shortage = max(Decimal(0), dec(info['minimum']) - dec(info.get('holding_base',info['position'])) - dec(info.get('used',0)) - dec(q))
     if not shortage:
         return 0, ''
     reason = info.get('reason') or '本次安排低于保障目标'
@@ -173,6 +175,22 @@ def apply(result, cancel=None, *, _trial_rows_only=False):
     reserved = dec(budget['spent_exact']) if budget.get('enabled') else None
     ledger, extras, matched = [], [], set()
     duplicates = {sku for sku, count in Counter(d['E'] for d in result['rows'] if d['E'] in items).items() if count > 1}
+    shared = {}
+    if frozen.get('pack_rule')==2 and duplicates:
+        groups = {sku:[] for sku in duplicates}
+        for r in result['rows']:
+            if r['E'] in groups:groups[r['E']].append(r)
+        route=result.get('supply_route',{})
+        priority={route.get(k):i for i,k in enumerate(('primary','secondary')) if route.get(k)}
+        for sku, peers in groups.items():
+            if (sku in issues or len(peers)!=2 or len({v.get('AU') for v in peers})!=2
+                    or any(v.get('AU') not in priority or v.get('_source')!='资料匹配' for v in peers)
+                    or len({(v.get('K'),v.get('L')) for v in peers})!=1
+                    or any(not sem.numeric(v.get('_candidate_qty')) or v['_candidate_qty']<0 for v in peers)
+                    or len(set().union(*(row_units(v) for v in peers)))>1):
+                continue
+            a,b=sorted(peers,key=lambda r:priority[r['AU']])
+            shared[sku]=a,b
     for d in result['rows']:
         sku = d['E']
         if sku not in items:
@@ -182,7 +200,15 @@ def apply(result, cancel=None, *, _trial_rows_only=False):
         if not any(p.get('minimum') is not None for p in items[sku]):
             continue
         issue = '门店商品来源重复，商品身份待核' if sku in duplicates else issues.get(sku)
-        audit, addition = evaluate(d, items[sku], frozen['day'], issue)
+        split=shared.get(sku)
+        used=0
+        if split:
+            issue=None
+            used=(split[1] if d is split[0] else split[0])['_candidate_qty']
+        audit, addition = evaluate(d, items[sku], frozen['day'], issue, used=used, current=frozen.get('pack_rule')==2 or any(p.get('upper_mode') for p in items[sku]))
+        if split and d is not split[0]:
+            addition=0
+            audit.update(requested_extra=0,reason='同一店品仅由优先仓保障下限')
         executed = sem.order_quantity(d)
         d['_product_holding'] = audit
         audit['automatic'] = executed if sem.numeric(executed) else None

@@ -203,7 +203,7 @@ class Management(StrategyServices):
         self.last_adjustment=button('调整回执',lambda:self.perform(lambda:adjustments(self)))
         from strategy_box_ui import inspect
         from strategy_plan_ui import open_hub
-        self.plans=button('按策略管理',lambda:self.perform(lambda:open_hub(self)),True)
+        self.plans=button('批量设置上下限',lambda:self.perform(lambda:open_hub(self)),True)
         self.box_review=button('箱规风险',lambda:self.perform(lambda:inspect(self)))
         layout.addLayout(row(*tabs,self.plans,self.box_review,None,label('业务日期'),self.date,self.last_import,self.last_adjustment,self.reopen,self.export_btn))
         self.metrics=label('正在读取本地策略','consoleHeading')
@@ -218,7 +218,7 @@ class Management(StrategyServices):
         self.search=edit('门店、商品、标签、编号、原因、经办人')
         self.search.textChanged.connect(lambda *_:self.search_wait.start())
         self.group=choice(('全部','长期策略','临时策略','即将到期','未达下限','超出上限','策略冲突','重叠策略',
-                           '资料待核','已停用','待生效','已到期','生效中','已达成','未达成明细'))
+                           '资料待核','已停用','待生效','已到期','生效中','已达成','箱规适配达成','未达成明细'))
         self.group.currentIndexChanged.connect(self.render)
         self.fields=menu_button('字段',[])
         layout.addLayout(row(self.dim,self.store_btn,self.sku_btn,self.group,self.search,self.fields,button('重置',self.reset)))
@@ -408,7 +408,7 @@ class Management(StrategyServices):
         self.box_review.setVisible(i==0)
         self.plans.setVisible(i==0)
         self.stock_bar.setVisible(i==0)
-        if i!=0 and self.group.currentText() in ('已达成','未达成明细'):
+        if i!=0 and self.group.currentText() in ('已达成','箱规适配达成','未达成明细'):
             with QSignalBlocker(self.group):self.group.setCurrentIndex(0)
         self.transfer.setVisible(i==1)
         self.history_bar.setVisible(i==2)
@@ -537,7 +537,7 @@ class Management(StrategyServices):
             if group=='全部':
                 return True
             d=self.data[s,k]
-            if self.mode==0 and group in ('资料待核','已达成','未达成明细','未达下限','超出上限'):
+            if self.mode==0 and group in ('资料待核','已达成','箱规适配达成','未达成明细','未达下限','超出上限'):
                 return (d['state'] in ('未达下限','超出上限')) if group=='未达成明细' else d['state']==group
             return {'长期策略':not p['end'],'临时策略':bool(p['end']),'即将到期':rules.expiring(p,self.day),
                 '策略冲突':rules.conflicted(*d['new']),'重叠策略':len(self.effective.get((s,k),()))>1,
@@ -564,8 +564,9 @@ class Management(StrategyServices):
             self.ticked.intersection_update(self.effective if self.mode==0 else
                                             ((p['id'],p['revision']) for p in self.records))
         if self.mode==0:
+            from strategy_attainment import PACK_COLUMNS
             heads=('门店','商品','商品编码','有效下限','有效上限','可用库存','有效在途','库存位置','保障缺口','超上限',
-                   '临时规则','冲突','生效规则','门店编码','库存达成','原因与提示','资料时点','来源','上次位置（参考）')
+                   '临时规则','冲突','生效规则','门店编码','库存达成','原因与提示','资料时点','来源','上次位置（参考）',*PACK_COLUMNS.values())
             def vals(pair):
                 r=lookup[pair]
                 s,k=pair
@@ -574,7 +575,7 @@ class Management(StrategyServices):
                         d.get('available'),d.get('transit'),d.get('position'),
                         '未设置' if d['low'] is None else d.get('gap'),'未设置' if d['high'] is None else d.get('over'),
                         '有' if any(p['end'] for p in r) else '无','有' if rules.conflicted(*d['new']) else '无',
-                        '、'.join(describe(p) for p in r),s,d['state'],d['issue'] or d['flags'] or '—',d['at'] or '待核',d['source'] or '—',d['prior'] if d['prior'] is not None else '—')
+                        '、'.join(describe(p) for p in r),s,d['state'],d['issue'] or d['flags'] or '—',d['at'] or '待核',d['source'] or '—',d['prior'] if d['prior'] is not None else '—',*(d.get(t) for t in PACK_COLUMNS))
         else:
             heads=('门店','商品','商品编码','状态','原定区间','生效日','截止日','经营原因','操作','维护人员','版本','策略身份',
                    '策略名称','创建时间','更新时间','门店编码','导入原件')

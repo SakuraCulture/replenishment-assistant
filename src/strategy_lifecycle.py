@@ -233,7 +233,7 @@ def _masters(db,day,ids,tenant):
 
 
 def master_values(m):
-    return {k:m[k] for k in ('gid','version','label','base')}
+    return {k:m[k] for k in ('gid','version','label','base','base_mode') if k in m}
 
 
 def _stops(r,day):

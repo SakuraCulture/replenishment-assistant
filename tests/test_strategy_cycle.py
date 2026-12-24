@@ -254,7 +254,7 @@ class DecisionCycleTests(TestCase):
         three=analyze(terms,dict(fact,position=None),(Decimal(6),Decimal(0)))
         a=total([one,two,three])
         self.assertEqual((a['count'],a['gap_known'],a['cost_known'],a['waiting']),(3,2,1,2))
-        self.assertEqual((a['gap'],a['cost'],a['net']),(8,15,15))
+        self.assertEqual((a['gap'],a['cost'],a['net']),(6,15,15))
         self.assertIsNone(three['gap'])
         self.assertIsNone(two['saving'])
         self.assertIn('不比较缺值',transition(total([one]),a))
