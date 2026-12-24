@@ -158,4 +158,3 @@ class Workflow(unittest.TestCase):
         self.assertEqual(final['preissue']['edits']['0']['warehouse'],'山东仓')
         self.assertEqual(len(list(sem.signed_rows(final['rows'],None))),6000)
         self.assertEqual(d.model.money.summary()['total'],6000*24)
-
