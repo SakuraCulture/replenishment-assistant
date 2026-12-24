@@ -9,10 +9,12 @@ import product_holding as holding_policy
 import product_stock_limits as stock_limits
 import result_semantics as sem
 from supply_review import EMPTY, Supply, assess, confirmed_no_sales, inventory_target
+import daily_exclusions as exclusions
 from store_consumables import CATEGORY, GROUP as CONSUMABLES, REASON as CONSUMABLE_REASON, is_row as is_consumable
 
 
 GROUPS = {
+    **exclusions.TITLES,
     'review_scope': '本次审核范围',
     'all': '全部工作商品',
     CONSUMABLES: CATEGORY,
@@ -38,7 +40,7 @@ GROUPS = {
     **stock_limits.GROUPS,
     'new': '新品',
     'local': '地采商品',
-    'excluded': '排除商品',
+    'excluded': '排除商品（不含耗材）',
     'admission': '商品准入问题',
     'uncomputed': '未计算商品',
     'unpriced': '补货未计价',
@@ -74,13 +76,14 @@ GROUP_HELP = {
 }
 
 GROUP_SECTIONS = (
-    ('作业范围', ('review_scope', 'all', CONSUMABLES, 'auto', 'planned', 'edited', 'checked')),
+    ('作业范围', ('review_scope', 'all', 'auto', 'planned', 'edited', 'checked')),
+    ('作业排除', exclusions.VIEWS),
     ('待处理与建议核对', ('execution_blocked', 'business_review', 'risk', 'planned_clear', 'unpriced')),
     ('缺货与供应保障', ('out', 'out_unplanned', 'inbound_covered', 'inbound_short', 'out_no_inbound',
                    'out_pending', 'inbound_risk', 'stock_shortage', 'under', 'fast_thin', 'must_gap')),
     ('库存与资金', ('over', 'slow_heavy', 'high_value', 'pack_over', 'budget_gap')),
     ('商品经营策略', (*holding_policy.GROUPS, *stock_limits.GROUPS, 'strategy_risk')),
-    ('特殊商品及资料', ('new', 'local', 'excluded', 'admission', 'uncomputed')),
+    ('特殊商品及资料', ('new', 'local', 'uncomputed')),
 )
 COMBINATION_GROUPS = ('out', 'out_unplanned', 'inbound_covered', 'inbound_short', 'out_no_inbound', 'out_pending',
                       'fast_thin', 'slow_heavy', 'stock_shortage', 'under', 'over', 'planned',
@@ -210,8 +213,9 @@ class Decision:
 
 
 def decision(basis, row, quantity, edit, blocked, invalid=''):
-    if is_consumable(row):
-        return Decision(ZERO, None, None, ZERO, frozenset({CONSUMABLES}), ())
+    if not basis.work or (edit and edit.get('batch_skip')):
+        return Decision(ZERO, basis.holding, depth(basis.holding, basis.daily), ZERO,
+                        exclusions.groups(row, edit and edit.get('batch_skip')), ())
     q = ZERO if basis.signing_block else numeric(quantity)
     held = basis.holding + q if basis.holding is not None and q is not None else None
     days = depth(held, basis.daily)

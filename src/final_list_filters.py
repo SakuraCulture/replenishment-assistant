@@ -3,6 +3,7 @@ from decimal import Decimal
 from operator import eq, ge, gt, le, lt
 
 import final_list_insights as insights
+import daily_exclusions as exclusions
 import preissue
 from store_consumables import CATEGORY, is_row as is_consumable
 
@@ -87,6 +88,7 @@ def validate(spec):
 
 def compile_spec(spec):
     ready = {**spec, 'numbers': {}}
+    ready['tags'] = frozenset(spec.get('tags', ()))
     ready['groups'] = frozenset(spec.get('groups', ()))
     for key, rule in spec.get('numbers', {}).items():
         op = rule['op']
@@ -122,6 +124,9 @@ def numeric_accepts(candidate, rule):
 def accepts(row, quantity, spec, *, view=None, basis=None, risk=None, groups=()):
     if any(key not in groups for key in spec.get('groups', ())):
         return False
+    selected_tags = spec.get('tags')
+    if selected_tags and not any(value in selected_tags for value in exclusions.tag_choices(row)):
+        return False
     for key, model in (('categories', False), ('profiles', True)):
         selected = spec.get(key)
         if selected and category(row, model) not in selected:
@@ -140,6 +145,9 @@ def accepts(row, quantity, spec, *, view=None, basis=None, risk=None, groups=())
 
 def conditions(spec, fields=FIELDS):
     parts = []
+    if spec.get('tags'):
+        captions = ['标签资料缺失' if v is None else v or '无标签' for v in spec['tags']]
+        parts.append(('tags', None, '商品标签（' + ' 或 '.join(captions) + '）'))
     for key, title in (('categories', '商品类目'), ('profiles', '模型分类')):
         if spec.get(key):
             parts.append((key, None, title + '（' + ' 或 '.join('资料缺失' if x is None else x for x in spec[key]) + '）'))

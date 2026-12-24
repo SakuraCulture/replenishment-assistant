@@ -164,6 +164,10 @@ def signed_rows(rows, profile, *, for_order=False, restricted_skus=()):
     for row in rows:
         if row.get('_source')!='资料匹配' or row.get('_signing_block') or not work_eligible(row):continue
         if omitted_zero_consumable(row):continue
+        if row.get('_preissue', {}).get('batch_skip'):
+            if order_quantity(row) != 0:
+                raise ValueError(row['E']+'：本批不补商品数量异常，请核对')
+            continue
         if for_order and (row['E'] in restricted_skus or is_consumable(row)):continue
         if row.get('_daily_policy'):
             from daily_policy import SHEET, contribution
