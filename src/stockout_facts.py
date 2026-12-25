@@ -7,11 +7,13 @@ from stockout_common import (identifier, digest, file_hash, number, date_of, enc
                             WAREHOUSES, VIEWS, VERSION, TAG_VERSION)
 from runtime_support import checkpoint
 from priority_list import is_catalog_profile
-from warehouse_routing import select_warehouse
+from warehouse_routing import (select_warehouse, select_demand_warehouse, MATCHED, UNMATCHED,
+                               DEMAND_ROUTING_VERSION, disabled_obstacle)
+from supply_exceptions import checked, filtered
 from virtual_categories import RETIRED
 from stockout_tags import tokens as virtual_tokens, assessment as is_assessment
 
-CATALOG_FIELDS=('商品编码','商品名称','商品状态','可用数','分类','供应商名称','虚拟分类')
+CATALOG_FIELDS=('商品编码','商品名称','商品状态','可用数','分类','供应商名称','虚拟分类','基本售价','出库箱规')
 ARCHIVE_HEADERS={'商品名':'商品名称','产品分类':'分类','启用':'商品状态','供应商':'供应商名称'}
 STORE_FIELDS=('仓库/门店编码','商品编码','商品名称','月销','可用库存','在途库存','分类','补货状态')
 
@@ -91,31 +93,53 @@ def stage_catalog(repo, source, warehouse, *, expected=None, expected_rows=None,
                   observed=observed,choice=operating,quarantine=quarantine,expected_rows=expected_rows)
     with repo.connect() as db:
         prior=db.execute('SELECT rows FROM catalogs WHERE sha=? LIMIT 1',(sha,)).fetchone()
-    if prior:
-        if expected_rows is not None and prior[0]!=expected_rows-len(quarantine or {}):
+        if prior and expected_rows is not None and prior[0]!=expected_rows-len(quarantine or {}):
             raise ValueError('仓原件条数与平台回执不一致')
+        projected=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_route'").fetchone()
+        ready=prior and projected and db.execute('SELECT COUNT(*) FROM catalog_route WHERE sha=?',(sha,)).fetchone()[0]==prior[0]+len(quarantine or {})
+    if ready:
         return sha,warehouse,prior[0],observed or now()
     count=0
-    with table(path,['商品编码'],cancel,used=CATALOG_FIELDS) as (heads,rows):
+    with table(path,['商品编码'],cancel,used=CATALOG_FIELDS,warehouse_master=True) as (heads,rows):
         # The metadata row controls visibility. An interrupted staging write is
         # replaced only while no finalized catalog references these bytes.
         with repo.connect(write=True) as db:
-            db.execute('DELETE FROM catalog_items WHERE sha=?',(sha,))
+            # Preserve the original projection when enriching a pre-upgrade catalog.
+            db.execute('''CREATE TABLE IF NOT EXISTS catalog_route(
+                sha TEXT, sku TEXT, status TEXT, category TEXT, supplier TEXT,
+                price REAL, step REAL, PRIMARY KEY(sha,sku))''')
+            if not prior:
+                db.execute('DELETE FROM catalog_items WHERE sha=?',(sha,))
+                db.execute('DELETE FROM catalog_route WHERE sha=?',(sha,))
+        # A historical catalog may already be referenced. Enrich only after full
+        # validation, in one transaction. Never delete a published projection.
+        enrichment=[]
         batch=[];batch_bytes=0
         for line,row,sku,pending in verified_rows(rows,quarantine):
             tags=str(row.get('虚拟分类') or '') if '虚拟分类' in heads else None
-            status='资料待核' if pending else str(row.get('商品状态') or '')
+            status='资料待核' if pending else str(row.get('商品状态') or '').strip()
             stock=None if pending else number(row.get('可用数'))
+            step=row.get('出库箱规')
+            unit=1 if step is None or str(step).strip() in ('','/') else number(step)
             batch.append((sha,sku,str(row.get('商品名称') or ''),status,stock,
-                          str(row.get('分类') or ''),str(row.get('供应商名称') or ''),tags,line))
+                          str(row.get('分类') or ''),str(row.get('供应商名称') or ''),tags,line,number(row.get('基本售价')),unit))
             count+=1
             batch_bytes+=len(encoded(batch[-1]).encode('utf-8'))
-            if len(batch)>=1000 or batch_bytes>=4*1024*1024:
+            if prior:
+                r=batch.pop()
+                enrichment.append((r[0],r[1],r[3],r[5],r[6],r[9],r[10]))
+            elif len(batch)>=1000 or batch_bytes>=4*1024*1024:
                 _catalog_batch(repo,batch);batch=[];batch_bytes=0;progress(f'{warehouse}已读取{count}款资料')
         if batch:
             _catalog_batch(repo,batch)
     if count<1 or (expected_rows is not None and count!=expected_rows) or original_hash(path)!=sha:
         raise ValueError('仓原件为空、条数不符或读取期间变化')
+    if prior:
+        if count!=prior[0]+len(quarantine or {}):
+            raise ValueError('仓原件与历史商品条数不一致')
+        checkpoint(cancel)
+        with repo.connect(write=True) as db:
+            db.executemany('INSERT OR IGNORE INTO catalog_route VALUES(?,?,?,?,?,?,?)',enrichment)
     return sha,warehouse,count-len(quarantine or {}),observed or now()
 
 
@@ -136,34 +160,66 @@ def _catalog_batch(repo,batch):
     resource_check(repo.folder)
     try:
         with repo.connect(write=True) as db:
-            db.executemany('INSERT INTO catalog_items VALUES(?,?,?,?,?,?,?,?,?)',batch)
+            db.executemany('INSERT INTO catalog_items VALUES(?,?,?,?,?,?,?,?,?)',(r[:9] for r in batch))
+            db.executemany('INSERT INTO catalog_route VALUES(?,?,?,?,?,?,?)',
+                           ((r[0],r[1],r[3],r[5],r[6],r[9],r[10]) for r in batch))
     except sqlite3.IntegrityError as exc:
         raise ValueError('仓商品编码重复，不能取第一条或重复扩行') from exc
 
 
-def classify(db,sku,route,catalogs):
+def _route_pair(sku, item):
+    if item is None:
+        return {}, {'match':UNMATCHED}
+    return ({'E':sku,'S':item['status'],'V':item['price'],'O':item['step'] or 0},
+            {'match':MATCHED,'warehouse_available':item['stock']})
+
+
+def classify(db,sku,route,catalogs,*,limits=None):
     pending=('pending','归属待核',None,'供货路线或所需仓资料缺失')
     if not route or route.get('primary') not in WAREHOUSES:
         return pending
     primary,secondary=route['primary'],route.get('secondary')
     if secondary not in (None,*WAREHOUSES) or secondary==primary:
         return pending
+    # None denotes a task frozen before per-store restrictions were captured.
+    if limits is not None:
+        allowed=filtered(sku,primary,secondary,limits)
+        if not allowed:
+            return 'local','地采',None,'本店可供货仓均已禁供'
+        restricted=len(allowed)<(2 if secondary else 1)
+        primary,secondary=allowed[0],allowed[1] if len(allowed)>1 else None
     if any(w not in catalogs for w in (primary,secondary) if w):
         return pending
-    selected={w:db.execute('SELECT * FROM catalog_items WHERE sha=? AND sku=?',(catalogs[w],sku)).fetchone() for w in (primary,secondary) if w}
-    if any(row is not None and row['status']=='资料待核' for row in selected.values()):
+    query=('SELECT * FROM catalog_items WHERE sha=? AND sku=?' if limits is None else
+           '''SELECT c.sha,c.sku,c.name,r.status,c.stock,r.category,r.supplier,c.tags,c.rownum,r.price,r.step
+              FROM catalog_items c LEFT JOIN catalog_route r USING(sha,sku) WHERE c.sha=? AND c.sku=?''')
+    selected={w:db.execute(query,(catalogs[w],sku)).fetchone() for w in (primary,secondary) if w}
+    if any(row is not None and row['status'] in ('资料待核',None) for row in selected.values()):
         return 'pending','归属待核',None,'本次仓资料含待核商品，可用库存未知'
     p=selected[primary]
     state=('无该商品' if p is None else '禁用' if p['status']=='禁用' else
            '可用数待核' if p['stock'] is None else '有货' if p['stock']>0 else '无货')
     match=lambda r:'商品编码精确匹配' if r is not None else '资料未匹配'
-    target,_=select_warehouse(primary,secondary,state,match(p),match(selected.get(secondary)))
+    detail=''
+    if limits is None:
+        target,_=select_warehouse(primary,secondary,state,match(p),match(selected.get(secondary)))
+    else:
+        main=_route_pair(sku,p)
+        other=_route_pair(sku,selected[secondary]) if secondary else None
+        target=select_demand_warehouse(primary,secondary,main,other)
+        obstacle=disabled_obstacle(main,other)
+        if obstacle.endswith('待核'):
+            return 'pending','归属待核',None,'主仓商品禁用，'+obstacle
+        if restricted:
+            detail='已排除禁供仓；'
+        elif obstacle:
+            detail=obstacle+'；'
     row=selected[target]
     if row is None:
         if not any(r is not None for r in selected.values()):
             return 'local','地采',None,'本次所选供货仓无该商品，按本次地采处理'
         return pending
-    return 'center',target,row,f'按已采用供货设置归属{target}；主仓{state}'
+    return 'center',target,row,detail+f'按已采用供货设置归属{target}；主仓{state}'
 
 
 def load_store(repo,rid,store,source,*,observed,expected=None,expected_rows=None,cancel=None,progress=lambda _:None,operating=None):
@@ -180,6 +236,11 @@ def load_store(repo,rid,store,source,*,observed,expected=None,expected_rows=None
     path=retained(repo,source,sha,cancel,run=rid,platform='ax',scope=store,
                   observed=observed,choice=operating,expected_rows=expected_rows)
     identity=[store,day,observed,sha,run['basis'],run['catalogs'],VERSION,TAG_VERSION]
+    limits=None
+    if 'supply_limits' in run['external']:
+        snapshot=run['external']['supply_limits'].get(store)
+        limits=checked(store,snapshot)
+        identity.extend([DEMAND_ROUTING_VERSION,snapshot])
     if operating and operating.get('mode')=='active':
         identity.append(operating['ref']['event'])
     if run['external'].get('recalculate'):identity.append(rid)
@@ -217,7 +278,7 @@ def load_store(repo,rid,store,source,*,observed,expected=None,expected_rows=None
             eligible=int(month>0) if valid_month else None
             bad=int(not valid_month or eligible==1 and stock is None)
             zero=int(eligible==1 and stock==0)
-            source_type,warehouse,product,reason=classify(reader,sku,basis.get('routes',{}).get(store),run['catalogs'])
+            source_type,warehouse,product,reason=classify(reader,sku,basis.get('routes',{}).get(store),run['catalogs'],limits=limits)
             tags=product['tags'] if product is not None else None
             if scoped:
                 source=profile['warehouses'].get(warehouse)

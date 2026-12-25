@@ -116,7 +116,7 @@ class Repository(StockoutDatabase):
                 db.execute('INSERT INTO settings_current VALUES(1,?) ON CONFLICT(id) DO UPDATE SET version=excluded.version', (version,))
         return self.settings(version)
 
-    def new_run(self, *, trigger='manual', day=None, source_run=None, fresh_source=None, reexport_scope=None, reexport_publications=None, run_id=None, basis_version=None, publication_basis=None, retain_ready=False):
+    def new_run(self, *, trigger='manual', day=None, source_run=None, fresh_source=None, reexport_scope=None, reexport_publications=None, run_id=None, basis_version=None, publication_basis=None, retain_ready=False, supply_limits=None):
         if source_run and fresh_source:raise ValueError('继续原任务与重新采集不能同时选择')
         if run_id:
             with self.connect() as db:prior=db.execute('SELECT trigger,source_run FROM runs WHERE id=?',(run_id,)).fetchone()
@@ -134,6 +134,12 @@ class Repository(StockoutDatabase):
         rid = run_id or uuid.uuid4().hex
         from version_info import INFO
         external=dict(old['external'] if old and not fresh_source else {})
+        if not source_run:
+            if supply_limits is None:
+                import stockout_settings
+                supply_limits = stockout_settings.supply_limits(self.root, basis['stores'])
+            if supply_limits is not False:  # pre-upgrade frozen hub plan
+                external['supply_limits'] = supply_limits
         external.pop('log_deleted_at',None)
         if reexport_scope is not None:
             if not source_run or not reexport_scope or not set(reexport_scope).issubset({s['store'] for s in old['stores']}):raise ValueError('重导修订必须来自原作业的明确门店范围')
