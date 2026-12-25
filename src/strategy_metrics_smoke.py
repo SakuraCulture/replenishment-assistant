@@ -38,7 +38,7 @@ def exercise(run):
             errors.append(dialog.text())
             dialog.reject()
         if not isinstance(dialog,Metrics):return
-        timer.stop()
+        if lines:return
         try:
             lines.extend(dialog.lines)
             run.check('按策略批次',len(dialog.groups)==1,len(dialog.groups))
@@ -64,6 +64,8 @@ def exercise(run):
             run.check('保存', (run.out/'勾选.xlsx').is_file(),dialog.count.text())
             dialog.filter.setCurrentIndex(3)
             run.check('限制重铺',len(dialog.visible) in (30,31),len(dialog.visible))
+            # Repeat a local refresh containing identical rule identities.
+            m.lookup={pair:list(rules) for pair,rules in m.lookup.items()}
             dialog.accept()
         except BaseException:
             import traceback

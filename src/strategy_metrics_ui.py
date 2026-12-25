@@ -119,15 +119,26 @@ class Metrics(QDialog):
         self.count.setText(f'已导出 {n:,} 组 · {dest}')
 
 
+def unchanged(m,day,lookup,checked):
+    # Refresh may replace both dictionaries while this read-only dialog is open.
+    # Transfer only checked identities, never stock or calculated results.
+    if m.mode!=0 or not m.browsable or m.day!=day or m.ticked!=checked:return False
+    if lookup is m.lookup:return True
+    if lookup.keys()!=m.lookup.keys():return False
+    return all(a is m.lookup[k] or sorted(map(core.identity,a))==sorted(map(core.identity,m.lookup[k]))
+               for k,a in lookup.items())
+
+
 def show(m,axis):
     if not m.ready or m.mode!=0:raise ValueError('请先完成当前业务日的本地策略核对')
     if m.search_wait.isActive():m.render()
     if not m.lookup:raise ValueError('当前条件没有有效策略')
     lookup=m.lookup
-    stock=m.stock
+    day=m.day
+    checked=m.ticked.copy()
     result=run(m,core.collect,(m.repo.path,m.day,lookup,m.data,m.stores,m.capture_items()),'汇总策略经营情况')
     def check():
-        if m.lookup is not lookup or m.stock is not stock or not m.ready:
+        if not unchanged(m,day,lookup,checked):
             raise ValueError('当前策略或筛选范围已更新，请重新打开汇总')
     check()
     dialog=Metrics(m,result,axis)

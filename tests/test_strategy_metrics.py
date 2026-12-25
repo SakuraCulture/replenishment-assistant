@@ -46,6 +46,21 @@ class Metrics(unittest.TestCase):
             self.assertIsNone(v.amount)
             self.assertEqual(v.cap,'待核')
 
+    def test_refresh(self):
+        from types import SimpleNamespace
+        from strategy_metrics_ui import unchanged
+        p=sample()[0]
+        original={'key':[p]}
+        m=SimpleNamespace(mode=0,day='day',lookup={'key':[dict(p)]},ticked=set(),browsable=True)
+        self.assertTrue(unchanged(m,'day',original,set()))
+        m.lookup['key'][0]['revision']+=1
+        self.assertFalse(unchanged(m,'day',original,set()))
+        m.lookup={}
+        self.assertFalse(unchanged(m,'day',original,set()))
+        m.lookup=original
+        m.ticked.add('key')
+        self.assertFalse(unchanged(m,'day',original,set()))
+
     def test_isolation(self):
         p,d,x=sample()
         raw=dict(store='S',rows=[x],effective_settings=dict(warehouse_new_day='2026-12-22'),account_binding=dict(merchant_code='A'))
