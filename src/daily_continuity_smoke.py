@@ -393,6 +393,9 @@ class Walk:
             self.press(visible(w,'获取资料并计算'))
             run = self.wait(lambda:not w.worker and visible(w,'审核本轮并签发'),'整批计算',500)
             self.shot(w,'计算完成')
+            if self.spec.get('pool_probe'):
+                from business_pool_smoke import review
+                review(self)
             if self.scenario=='draft-race':
                 self.press(w.save_job_btn)
                 self.wait(lambda:not w.job_dirty and w.saved_time,'多窗核对原稿保存')

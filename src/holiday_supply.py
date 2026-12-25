@@ -52,6 +52,8 @@ def project(row, entries, day, rules, exception):
     span = [(start + timedelta(days=i), min(1, duration-i))
             for i in range(int(duration.to_integral_value(rounding=ROUND_CEILING)))]
     reason = sem.exclusion_reason(row) or sem.issue_text(row)
+    if (row.get('_business_pool') or {}).get('state') in ('未经营','仅在途'):
+        reason=reason or '未经营或仅在途，保留原保障，不追加场景量'
     if not reason and (row.get('_source') != '资料匹配' or
                        not all(sem.numeric(row.get(k)) for k in ('K','L','V','BD','AM','AO','AP','_candidate_qty')) or
                        row['BD'] <= 0 or row['V'] <= 0):

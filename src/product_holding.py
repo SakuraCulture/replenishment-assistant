@@ -63,6 +63,10 @@ def evaluate(row, entries, day, identity_problem=None, *, current=True, used=0):
     if cap and basis['effective_target'] is not None:
         basis['effective_target'] = min(basis['effective_target'], cap['upper'])
     k, inbound = row.get('K'), row.get('L')
+    from business_pool import lower_block
+    if minimum and (blocked:=lower_block(row)):
+        basis.update(reason=identity_problem or blocked, pool_skipped=True, effective_target=min(model_target,cap['upper']) if cap and model_target is not None else model_target)
+        return basis, Decimal(0)
     if minimum == 0:
         basis.update(floor_gap=0, extra_theory=0, extra_value=0)
         return basis, Decimal(0)
@@ -131,6 +135,7 @@ def gap_info(row, final=None):
     info = row.get('_product_holding')
     if not info:
         return None, ''
+    if info.get('pool_skipped'):return None, info['reason']
     if info['minimum'] == 0:
         return 0, ''
     q = sem.order_quantity(row) if final is None else final
@@ -153,6 +158,7 @@ def applies(row, key, final=None):
         return False
     if key == 'product_holding':
         return True
+    if info.get('pool_skipped'):return False
     if key == 'product_holding_extra':
         return bool(info.get('extra_theory') or info.get('requested_extra'))
     gap, _ = gap_info(row, final)

@@ -180,6 +180,10 @@ def run_calculation(loaded:InputBatch,store:str,warehouses:WarehouseCycles,enabl
     from new_product_sources import is_source_context, member_sets, classify
     selected_sources = is_source_context(monthly_first_fill)
     members = member_sets(monthly_first_fill) if selected_sources else None
+    # Only an actual daily run has store admission evidence. Legacy previews
+    # without this evidence retain their frozen semantics and cannot sign.
+    daily_scope=bool(warehouse_new_day and (loaded.get('admission_checked') or
+                     any(m.get('admission') for _,m in rows)))
     for i,(d,m) in enumerate(rows):
         checkpoint(cancel)
         if i%300==0:progress(f'正在计算 {i:,} / {len(rows):,} 件商品…')
@@ -225,6 +229,9 @@ def run_calculation(loaded:InputBatch,store:str,warehouses:WarehouseCycles,enabl
         # second, interactive copy for manual baseline restoration or signing.
         if x is b and not _trial_rows_only:x=copy.deepcopy(x)
         x.update(_audit=a,_base_qty=b['AS'],_base_amount=b['BV'],_preview=False)
+        if daily_scope and m.get('routing'):
+            import business_pool
+            business_pool.freeze(x,warehouse_new_day)
         result.append(x)
     checkpoint(cancel);progress('正在核对数量、金额与例外隔离…')
     checks=adapter.business_checks(result,p,extreme_restore=extreme_restore)
@@ -285,7 +292,9 @@ def apply_budget(result,budget=None,profile=None,progress=lambda s:None,cancel=N
             raise ValueError(f"{d['AU']}商品 {d['E']} 的必卖标签待核，请刷新本仓商品资料后重新检查")
         d['_candidate_qty']=0 if excluded else quantity(d)
         d['_candidate_amount']=0 if excluded else amount_value(d)
-        mandatory_holding.apply(d,minimum)
+        import business_pool
+        if not business_pool.prepare(d):
+            mandatory_holding.apply(d,minimum)
     new_products.seed_monthly(result,monthly_first_fill,cancel,budget=budget)
     if holiday_scenes:
         from holiday_supply import apply as apply_scene

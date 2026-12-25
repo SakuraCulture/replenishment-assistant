@@ -274,6 +274,8 @@ def preview(result, edits, day, *, lists=None, expected=None, cancel=None, progr
         kind=e.get('kind','manual')
         if kind not in KINDS:raise ValueError('未知调整类型')
         from restock_policy import guard_new
+        from business_pool import guard
+        guard(d,q,mode=(e.get('batch_adjustment') or {}).get('mode') or (kind if e.get('list_revision') else None))
         guard_new(base,d,kind,q)
         ref=e.get('list_revision')
         if kind!='manual' or ref:
@@ -383,6 +385,11 @@ def validate_result(result, day, *, cancel=None):
     from restock_policy import guard_new
     for row in result['rows']:
         if row.get('_new_requested',0)>0 and not product_block(row):guard_new(result)
+        pool=row.get('_business_pool')
+        if pool and not row.get('_preissue') and sem.orderable(row):
+            if (pool['state']=='仅在途' or (pool['state']=='未经营' and
+                    not row.get('_new_requested') and not row.get('_must_sell'))):
+                raise ValueError(row['E']+'：未核实铺货依据，请核对自动量')
     state=result.get('preissue')
     if not state:
         if any('_preissue' in d or '_signing_block' in d for d in result['rows']):raise ValueError('调整行缺少整店校验依据')
@@ -476,7 +483,10 @@ def list_edits(result, listing, strategy, target=None, scopes=('zero',), *, repl
             from product_stock_limits import cap_quantity
             q=cap_quantity(d,q)
         from restock_policy import guard_new
-        try:guard_new(result,d,listing['kind'],q)
+        from business_pool import guard
+        try:
+            guard(d,q,mode=listing['kind'])
+            guard_new(result,d,listing['kind'],q)
         except ValueError as exc:pending.append({'sku':sku,'reason':str(exc)});continue
         out[sku]={'quantity':scalar(q),'reason':KINDS[listing['kind']],'kind':listing['kind'],'target':t,'strategy':strategy,
                   'warehouse':d['AU'],'sequence':sequence,'edited_at':wr.now(),'list_revision':listing['revision'],

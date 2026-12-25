@@ -63,6 +63,8 @@ def issue_text(d):
 def exclusion_reason(d):
     reasons=list(d.get('_meta',{}).get('admission',{}).get('reasons',[]))
     reasons.extend(d.get('_meta',{}).get('execution_exclusions',[]))
+    pool=d.get('_business_pool') or {}
+    if pool.get('state')=='资料待核':reasons.append(pool['basis'])
     if str(d.get('S') or '').strip()=='禁用':reasons.append('商品资料禁用')
     if str(d.get('_meta',{}).get('export_status') or '').strip()=='停采':reasons.append('补货建议停采')
     return '；'.join(dict.fromkeys(reasons))

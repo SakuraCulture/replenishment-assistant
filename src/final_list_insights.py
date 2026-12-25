@@ -13,7 +13,10 @@ import daily_exclusions as exclusions
 from store_consumables import CATEGORY, GROUP as CONSUMABLES, REASON as CONSUMABLE_REASON, is_row as is_consumable
 
 
+import business_pool
+
 GROUPS = {
+    **business_pool.GROUPS,
     **exclusions.TITLES,
     'review_scope': '本次审核范围',
     'all': '全部工作商品',
@@ -78,6 +81,7 @@ GROUP_HELP = {
 GROUP_SECTIONS = (
     ('作业范围', ('review_scope', 'all', 'auto', 'planned', 'edited', 'checked')),
     ('作业排除', exclusions.VIEWS),
+    ('基础商品池',tuple(business_pool.GROUPS)),
     ('待处理与建议核对', ('execution_blocked', 'business_review', 'risk', 'planned_clear', 'unpriced')),
     ('缺货与供应保障', ('out', 'out_unplanned', 'inbound_covered', 'inbound_short', 'out_no_inbound',
                    'out_pending', 'inbound_risk', 'stock_shortage', 'under', 'fast_thin', 'must_gap')),
@@ -85,7 +89,7 @@ GROUP_SECTIONS = (
     ('商品经营策略', (*holding_policy.GROUPS, *stock_limits.GROUPS, 'strategy_risk')),
     ('特殊商品及资料', ('new', 'local', 'uncomputed')),
 )
-COMBINATION_GROUPS = ('out', 'out_unplanned', 'inbound_covered', 'inbound_short', 'out_no_inbound', 'out_pending',
+COMBINATION_GROUPS = (*business_pool.GROUPS, 'out', 'out_unplanned', 'inbound_covered', 'inbound_short', 'out_no_inbound', 'out_pending',
                       'fast_thin', 'slow_heavy', 'stock_shortage', 'under', 'over', 'planned',
                       'high_value', 'product_holding_gap', 'strategy_risk', 'inbound_risk', 'unpriced')
 
@@ -220,7 +224,7 @@ def decision(basis, row, quantity, edit, blocked, invalid=''):
     held = basis.holding + q if basis.holding is not None and q is not None else None
     days = depth(held, basis.daily)
     amount = ZERO if q == 0 else q * basis.price if q is not None and basis.price is not None else None
-    flags, risks = set(), []
+    flags, risks = business_pool.flags(row), []
     supply = assess(row, q, edit, basis=basis)
     if supply.gap:
         flags.add('stock_shortage')

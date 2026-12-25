@@ -58,7 +58,12 @@ def change_rollup(values, basis, decision, blocked, sign):
 
 
 def review_groups(view, row, basis, block, *, invalid=False, formal=False, confirmed=False):
-    if CONSUMABLES in view.flags or 'excluded' in view.flags:
+    if CONSUMABLES in view.flags:
+        return view.flags
+    if 'excluded' in view.flags:
+        reasons = row.get('_meta', {}).get('admission', {}).get('reasons', ())
+        if any('待核' in reason or '待补' in reason for reason in reasons):
+            return view.flags.union(('review_scope',))
         return view.flags
     groups = set(view.flags)
     review = bool(view.risks or formal)

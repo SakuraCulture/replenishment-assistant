@@ -35,7 +35,7 @@ HEADERS = (
     '必采状态', '商品类目', '库存单位',
     *(heading for _, heading, _ in holding_policy.FINAL_COLUMNS),
     *(heading for _, heading, _ in stock_limits.AUDIT_FIELDS),
-    *(heading for heading, _ in insights.INVENTORY_COLUMNS),
+    *(heading for heading, _ in insights.INVENTORY_COLUMNS), '经营状态','基础商品池',
 )
 CHECK, STORE, WAREHOUSE, SKU, NAME, QUANTITY, REASON, RISK = 0, 1, 2, 3, 4, 9, 13, 14
 ROW_FIELDS = {2: 'AU', 3: 'E', 4: 'D', 5: 'K', 6: 'L', 18: 'I', 19: 'J', 23: 'V', 28: 'F', 30: '_category', 31: 'G'}
@@ -205,6 +205,8 @@ class FinalModel(QAbstractTableModel):
 
     def column_value(self, i, column):
         store, row = self.entries[i]
+        if column>=len(HEADERS)-2:
+            return row.get('_business_pool',{}).get(('state','group')[column-(len(HEADERS)-2)],'未留存')
         if column in ROW_FIELDS:
             return row.get(ROW_FIELDS[column])
         if column == INVENTORY_COLUMN:
@@ -355,6 +357,8 @@ class FinalModel(QAbstractTableModel):
         try:
             quantity = rules.quantity(value, row['BD']) if column == QUANTITY else self.qty(i)
             from restock_policy import guard_new
+            from business_pool import guard
+            guard(row,quantity)
             guard_new(self.results[store], row, 'manual', quantity)
             old = self.edit_for(i)
             from product_stock_limits import manual_excess
@@ -490,9 +494,9 @@ class FinalFilter(QSortFilterProxyModel):
         key = store, row['E']
         choice = model.decision_at(i)
         excluded = model.excluded(i)
-        if not ignore_quick and (self.quick in exclusions.VIEWS) != excluded:
+        if not ignore_quick and self.quick!='review_scope' and (self.quick in exclusions.VIEWS) != excluded:
             return False
-        if not ignore_quick and excluded and self.quick not in choice.flags:
+        if not ignore_quick and excluded and self.quick not in self.quick_groups(i):
             return False
         mode = '全部' if excluded else self.mode
         if mode != '全部':
