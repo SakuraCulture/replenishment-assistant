@@ -81,6 +81,11 @@ def preview(repo,rid,action,mode='current'):
                     file=catalog_files[key]={**dict(row),'path':path}
                     if info:
                         file.update(version_evidence=info,observed=info['observed'])
+            if mode=='current':
+                from stockout_settings import supply_limits
+                plan['supply_limits']=supply_limits(repo.root, plan['stores'])
+            elif 'supply_limits' in run['external']:
+                plan['supply_limits']=run['external']['supply_limits']
             plan.update(mode=mode,basis=basis['version'],snapshots=snapshots,catalog_files=list(catalog_files.values()),
                         publications=publications,missing=len(run['stores'])-len(snapshots),
                         scope='仅用本作业留存的原件或已核验经营版本重算，保留原观测日期；全部完成后发布新修订，旧修订保留；不会连接平台或改补货资料')
@@ -95,7 +100,7 @@ def delete_log(repo,plan,cancel=None):
         if preview(repo,plan['run'],'delete_log')!=plan:raise ValueError('作业记录已变化，请重新预览')
         run=repo.run(plan['run']);external=run['external']
         keep={k:external[k] for k in ('versions','identity','ax_commands','catalog_operation','catalog_owner',
-                                     'catalog_items','catalogs_pending','catalogs_frozen') if k in external}
+                                     'catalog_items','catalogs_pending','catalogs_frozen','supply_limits') if k in external}
         if external.get('recalculate'):keep['recalculated_from']=run['source_run']
         keep['log_deleted_at']=now()
         checkpoint(cancel)
@@ -137,6 +142,8 @@ def recalculate(repo,plan=None,*,resume=None,cancel=None,progress=lambda _:None)
             db.execute('BEGIN IMMEDIATE');idle(db)
             if preview(repo,plan['run'],'recalculate',plan['mode'])!=plan:raise ValueError('重算依据已变化，请重新预览')
             external={'versions':{k:INFO[k] for k in ('version','model_version','routing_version')},'recalculate':plan}
+            if 'supply_limits' in plan:
+                external['supply_limits']=plan['supply_limits']
             db.execute('INSERT INTO runs(id,day,basis,trigger,state,message,created,updated,source_run,external) VALUES(?,?,?,?,?,?,?,?,?,?)',
                        (rid,min(plan['publications']),frozen['version'],'recalculate','PREPARED','已保存本地重算意图',now(),now(),plan['run'],encoded(external)))
             for store in plan['stores']:

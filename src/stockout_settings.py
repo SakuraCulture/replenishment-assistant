@@ -5,6 +5,16 @@ import sqlite3
 from stockout_common import WAREHOUSES, digest
 
 
+def supply_limits(folder, stores):
+    from supply_exceptions import read
+    path = folder / 'workbench.sqlite3'
+    if not path.exists():
+        return {}
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
+        db.execute('BEGIN')
+        return read(db, {s['code'] for s in stores})
+
+
 def supply_snapshot(folder, stores):
     path = folder / 'workbench.sqlite3'
     codes = sorted({s['code'] for s in stores})

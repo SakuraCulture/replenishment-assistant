@@ -244,12 +244,20 @@ class OneClick(TestCase):
         self.assertEqual(state(), before)
         self.assertFalse(self.component.orders)
 
-    def test_corrected_account_requires_new_verification_before_refresh(self):
+    def test_same_company_version_does_not_invalidate_store(self):
         plan = self.preflight(self.heads[:1])
         self.component.accounts[0]['bindingVersion'] = 8
+        result, = self.run_approved(plan['ready'])
+        self.assertTrue(result.get('internal'),result)
+        self.assertEqual(len(self.component.orders),1)
+
+    def test_corrected_account_requires_same_company_before_refresh(self):
+        plan = self.preflight(self.heads[:1])
+        self.component.accounts[0]['bindingVersion'] = 8
+        self.component.accounts[0]['expectedCoid']='777'
         blocked, = self.run_approved(plan['ready'])
         self.assertEqual(blocked['status'], '待核', blocked)
-        self.assertIn('仓账号或绑定版本已变化', blocked['message'])
+        self.assertIn('企业ID', blocked['message'])
         self.assertFalse(self.component.calls)
 
     def test_cancel_before_dispatch_does_not_touch_browser_or_business_records(self):

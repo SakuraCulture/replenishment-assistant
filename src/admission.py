@@ -81,7 +81,7 @@ def apply(loaded,store,context,*,_trial_rows_only=False):
     # This pass only assigns top-level fields. Engine deep-copies each pair
     # before any nested edits. Preserve full isolation for all daily callers.
     rows=loaded['normalized']
-    out={**loaded,'normalized':[(dict(d),dict(m)) for d,m in rows] if _trial_rows_only else copy.deepcopy(rows)}
+    out={**loaded,'admission_checked':True,'normalized':[(dict(d),dict(m)) for d,m in rows] if _trial_rows_only else copy.deepcopy(rows)}
     for d,m in out['normalized']:
         if d['B']==store and d['_source']=='资料匹配':
             m['admission']=check(context,d['E'],m)

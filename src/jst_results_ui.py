@@ -84,13 +84,15 @@ class ResultsPage(QWidget):
         self.payment_selected_btn=button('按勾选核对付款（0单）',self.payment_selected)
         row.addWidget(self.payment_all_btn);row.addWidget(self.payment_selected_btn);v.addLayout(row)
         row=QHBoxLayout()
+        self.company_btn=button('按仓批量重新核验',self.check_company)
+        self.company_btn.setToolTip('仅核验当前筛选内的勾选仓单，不重新分配，不导入订单')
         self.one_click_btn=button('一键分配下单',self.one_click)
         self.one_click_btn.setObjectName('jstOneClick')
         self.one_click_btn.setToolTip('首次或资料变更先预览，逐单核对后下单。已有分配沿用原任务，已发起的只查原单。')
         self.auto_prepare_btn=button('准备自动下单',self.auto_prepare)
         self.auto_tasks_btn=button('自动下单任务',self.auto_tasks)
         self.auto_profiles_btn=button('买家和收货资料',self.auto_profiles)
-        row.addWidget(self.one_click_btn);row.addWidget(self.auto_prepare_btn);row.addWidget(self.auto_tasks_btn);row.addWidget(self.auto_profiles_btn);v.addLayout(row)
+        row.addWidget(self.company_btn);row.addWidget(self.one_click_btn);row.addWidget(self.auto_prepare_btn);row.addWidget(self.auto_tasks_btn);row.addWidget(self.auto_profiles_btn);v.addLayout(row)
         row=QHBoxLayout();self.retry_btn=button('重试未完成导出',self.retry);self.stop_btn=button('停止本次导出',self.stop)
         row.addWidget(self.retry_btn);row.addWidget(self.stop_btn);self.tools_btn=button('其他订单操作',self.tools);row.addWidget(self.tools_btn);v.addLayout(row)
         self.day.dateChanged.connect(self.day_changed);self.end.dateChanged.connect(self.day_changed);self.search.textChanged.connect(self.filter_changed);self.warehouse.currentIndexChanged.connect(self.filter_changed)
@@ -147,6 +149,7 @@ class ResultsPage(QWidget):
             self.auto_prepare_btn.setText('正在制表或预览…')
         if effective and not m:self.auto_prepare_btn.setText('查看暂不能制表的原因')
         chosen=len(self.chosen & visible)
+        self.company_btn.setEnabled(ready and not self.reading and not busy and not preparing and chosen>0 and not getattr(self.host,'closing',False))
         self.one_click_btn.setText(f'一键分配下单（{chosen}单）')
         self.one_click_btn.setEnabled(ready and not self.reading and not busy and not preparing and chosen>0 and not getattr(self.host,'closing',False))
         self.auto_profiles_btn.setEnabled(not busy and not self.closing)
@@ -841,6 +844,25 @@ class ResultsPage(QWidget):
             start, end = self.date_range()
             log=jst_ui.Logs(d,self.host,start,end);log.exec();log.deleteLater()
         v.addWidget(button('批次作业日志',logs));v.addWidget(button('返回结果页',d.reject));d.exec();d.deleteLater();self.refresh()
+
+    def check_company(self):
+        from jst_one_click_ui import verify_scope
+        from lifecycle_ui import warn
+        from runtime_support import Cancelled
+        if self.worker or self.reading or self.reviewing or self.closing or self.host.closing:return
+        heads=[r['head'] for r in self.visible_records() if service.key(r['head']) in self.chosen]
+        if not heads:return
+        self.reviewing=True
+        self.controls()
+        try:
+            verify_scope(self,heads)
+        except Cancelled:
+            self.status.setText('已停止核验，未分配、未下单，原单可继续核对。')
+        except Exception as exc:
+            warn(self,exc)
+        finally:
+            self.reviewing=False
+            self.controls()
 
     def one_click(self):
         import jst_one_click as operation

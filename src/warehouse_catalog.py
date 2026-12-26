@@ -14,7 +14,7 @@ import warehouse_newness as newness
 
 from app_defaults import WAREHOUSES
 from data_contracts import InputBatch
-from warehouse_routing import DEMAND_ROUTING_VERSION, MATCHED, UNMATCHED, select_demand_warehouse
+from warehouse_routing import DEMAND_ROUTING_VERSION, MATCHED, UNMATCHED, disabled_obstacle, select_demand_warehouse
 _UNSET=object()
 _CURRENT_FIELD='_current_warehouse_catalog'
 _CURRENT_PREFIX=b'{\n  "_current_warehouse_catalog": 1,'
@@ -566,7 +566,10 @@ def route_store(loaded: InputBatch, store: str, route, exceptions=None) -> Input
             row, meta = copy.deepcopy(main if target == primary else other)
             if meta['match'] == MATCHED:
                 row['AU'] = target
-                if target == primary:
+                if main_meta['match'] == MATCHED and catalog_state(main) == '档案禁用':
+                    reason = ('主仓商品禁用，需求归属从仓' if target == secondary else
+                              '主仓有商品档案，主仓商品禁用，' + disabled_obstacle(main, other))
+                elif target == primary:
                     reason = '主仓有商品档案，需求归属主仓'
                 elif main_meta['match'] == UNMATCHED:
                     reason = '主仓无商品档案，需求归属从仓'

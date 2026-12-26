@@ -263,8 +263,20 @@ class StatusFilterTests(unittest.TestCase):
 
     def test_disabled_uses_selected_supply_warehouse_not_other_warehouse(self):
         settings=self.repo.settings();settings['routes']['S']['secondary']='河北仓';self.repo.save_settings(settings)
+        # A pre-upgrade observation did not require price evidence. A new run must
+        # withhold the switch until its peer would pass the daily route checks.
         path=workbook(self.root/'secondary.xlsx',['商品编码','商品状态','可用数'],[['A','禁用',1],['B','启用',1],['C','启用',1]])
         hb=load_catalog(self.repo,path,'河北仓');old=self.repo.run(self.repo.recent()[0]['id'])
+        for legacy,expected in [(True,'河北仓'),(False,'归属待核')]:
+            run=self.repo.new_run(supply_limits=False if legacy else {})
+            self.repo.change(run['id'],catalogs={**old['catalogs'],'河北仓':hb})
+            load_store(self.repo,run['id'],'S',self.root/'store.xlsx',observed='2026-11-07T08:30:00+08:00')
+            self.repo.publish(run['id'])
+            rows=metrics.detail(self.repo,{**self.q,'exclude_stopped':False})['items']
+            self.assertEqual(next(r['warehouse'] for r in rows if r['sku']=='B'),expected)
+        path=workbook(self.root/'complete.xlsx',['商品编码','商品状态','可用数','基本售价','出库箱规'],
+                      [['A','禁用',1,3,1],['B','启用',1,3,1],['C','启用',1,3,1]])
+        hb=load_catalog(self.repo,path,'河北仓')
         new=self.repo.new_run();self.repo.change(new['id'],catalogs={**old['catalogs'],'河北仓':hb})
         load_store(self.repo,new['id'],'S',self.root/'store.xlsx',observed='2026-11-07T09:00:00+08:00');self.repo.publish(new['id'])
         rows=metrics.detail(self.repo,{**self.q,'exclude_stopped':False})['items']

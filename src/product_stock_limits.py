@@ -63,7 +63,9 @@ def facts(rows, rules, identity_issue=''):
     units = unit_names(p.get('unit') for p in rules if has_bounds(p))
     for row in rows:
         units.update(row_units(row))
-    fact = {'lower':low,'upper':high,'unit':unit_label(units),'room':0,'position':None,
+    from business_pool import lower_block
+    effective_low=None if any(lower_block(row) for row in rows) else low
+    fact = {'lower':effective_low,'upper':high,'unit':unit_label(units),'room':0,'position':None,
             'problem':'','policies':rules}
     mode, conflict = pack.source(rules)
     fact.update(upper_mode=mode, mode_conflict=conflict)

@@ -292,7 +292,7 @@ class Editor(TrialView,Projection,QDialog):
         hint={UPSERT:'无记录则新增。有一条长期策略时更新原记录，留空的数量沿用原值。多条须核对。',
               CREATE_ONLY:'已有记录的店品全部跳过，包括停用及到期记录。',
               EDIT_ONLY:'只更新匹配到的原策略，没有记录的店品跳过。多条须核对。',
-              LAYER:'另存独立规则，原记录保留。重叠期间下限取大、上限取小，不能放宽原限制。'
+              LAYER:'另建常规策略，期间不得与原常规重叠。短期叠加请改用「临时调整」并指定起止日。'
               }.get(self.j.intent,'请明确选择办理方式，原草稿尚未生效。')
         self.dates.setItemText(0,'立即长期' if self.j.intent in (CREATE_ONLY,LAYER) else '新增长期，更新沿用')
         counts=(report or {}).get('operation_counts')

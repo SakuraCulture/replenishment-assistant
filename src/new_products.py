@@ -55,7 +55,7 @@ def seed_monthly(result, context, cancel=None,*,budget=None):
         if explicit:
             if not selected_source or selected_source['state']!='入选':continue
         elif not (basis['new'] if basis is not None else d['E'] in focused):continue
-        reason=blocked_reason(d)
+        reason=blocked_reason(d, automatic=True)
         if reason:skipped[d['E']]=reason;continue
         q,note=first_fill.suggestion(d)
         reason=first_fill.quantity_issue(d,q)
@@ -113,18 +113,34 @@ def zero_demand(row):
     return all(sem.numeric(row.get(k)) and row[k] == 0 for k in ('J', 'K', 'L')) and (row.get('N') is None or row.get('N')=='' or sem.numeric(row.get('N')) and row['N']==0)
 
 
+def long_previous(row):
+    """Manual previous-stock range only. Never loosen automatic seeding."""
+    pool = row.get('_business_pool') or {}
+    if (not pool.get('eligible') or pool.get('state')!='未经营' or pool.get('group')!='往期新品'
+            or not pool.get('reintroduce') or pool.get('source_reason')
+            or row.get('_source')!='资料匹配' or row.get('_signing_block')
+            or not sem.numeric(row.get('N')) or row['N']<30
+            or not all(sem.numeric(row.get(k)) for k in ('J','K','L'))
+            or row['J']!=0 or row['K']>0 or row['L']!=0):
+        return False
+    from store_consumables import is_row
+    return (not is_row(row) and not sem.exclusion_reason(row) and not sem.issue_text(row)
+            and not warehouse_newness.row_screening_reason(row))
+
+
 def is_new(row):
-    return zero_demand(row) and not warehouse_newness.row_screening_reason(row)
+    return (zero_demand(row) and not warehouse_newness.row_screening_reason(row)) or long_previous(row)
 
 
-def blocked_reason(row):
+def blocked_reason(row, *, automatic=False):
     if reason:=warehouse_newness.row_screening_reason(row):return reason
-    if not zero_demand(row):return '四项有效零值条件不成立'
+    previous = not automatic and long_previous(row)
+    if not previous and not zero_demand(row):return '四项有效零值条件不成立'
     if sem.exclusion_reason(row):return sem.exclusion_reason(row)
     if row.get('_source') != '资料匹配':return '商品资料未匹配，地采待核'
     if sem.issue_text(row):return sem.issue_text(row)
     if any(not sem.numeric(row.get(k)) or row[k] != 0 for k in ('H','I')):return '日销/周销与月销零值不一致，销量待核'
-    if not sem.numeric(row.get('AS')) or row['AS'] != 0:return '原模型建议非零或待核，请核对'
+    if not sem.numeric(row.get('AS')) or (row['AS'] != 0 and not (previous and row['AS']==row['_business_pool'].get('suppressed'))):return '原模型建议非零或待核，请核对'
     for key, name in [('V','基本售价'),('BD','最小出库单位')]:
         if isinstance(row.get(key),bool) or not sem.numeric(row.get(key)) or row[key] <= 0:return name+'待核'
     return ''
@@ -167,6 +183,8 @@ def apply(base, selections, cancel=None, progress=lambda s:None):
         d['_new_requested']=requested;d['_candidate_qty']=q
         d['_new_stockout_basis']='原缺货天数为空，按用户确认口径视为0识别新品' if d.get('N') in (None,'') else '原缺货天数为0'
         d['_candidate_amount']=float(Decimal(str(q))*Decimal(str(d['V'])))
+        if long_previous(d):
+            d['_new_stockout_basis']=f"缺货 {d['N']:g} 天，往期新品人工重新铺货"
         # Unlimited execution is explicit; AS/BV retain the model's zero suggestion.
         d['_execution_qty']=q;d['_execution_amount']=d['_candidate_amount']
     from product_stock_limits import limit_candidates
@@ -174,6 +192,8 @@ def apply(base, selections, cancel=None, progress=lambda s:None):
     if result.get('budget',{}).get('enabled'):
         result['budget']=allocation.apply(result['rows'],base['budget']['limit'],lambda:checkpoint(cancel))
     result['new_products']={'selection':copy.deepcopy(selections),'rule':'J/K/L numeric zero; N numeric zero or blank treated as zero; raw N retained; explicit selection','priority':allocation.POLICY}
+    if any(long_previous(by_code[sku]) for sku in selections):
+        result['new_products']['rule']+='; explicit long-stockout previous products retain original days'
     result['summary']=sem.summarize(result['rows'])
     return product_holding.apply(daily_policy.apply(result,cancel), cancel)
 

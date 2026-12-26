@@ -213,6 +213,7 @@ class Guided(QDialog):
         self.totals={s:button(s,lambda _,state=s:self.filter_state(state)) for s in flow.OUTCOMES}
         layout.addLayout(row(*self.totals.values()))
         self.info=plain()
+        self.info.setWordWrap(True)
         layout.addWidget(self.info)
         self.group=choice(['全部'])
         self.find=edit('门店、商品、编码、原因或原表行')
@@ -257,7 +258,7 @@ class Guided(QDialog):
         if step>=3:
             self.render()
             if step==4:
-                self.message.setText('确认将按以上整表范围办理。已签发及冻结作业不变，未产生变更的行只记回执。')
+                self.message.setText(f"整表保存，含原编号改期 {self.review['rescheduled']:,} 条。请核对原期间和拟定期间，改期只增版本，不另建策略。")
             else:
                 self.message.setText('仍有待处理行，不能部分保存。请筛选问题，勾选同类行修正，或查看原策略。'
                                      if self.review['issues'] else '全表已核对。勾选用于修正，不决定最终保存范围。')
@@ -392,6 +393,8 @@ class Guided(QDialog):
             self.find.clear()
             self.group.clear()
             self.group.addItem(f'全部 {len(current.rows):,}','')
+            if report['rescheduled']:
+                self.group.addItem(f"原编号改期 {report['rescheduled']:,}",'改期')
             for s,n in groups.most_common():
                 self.group.addItem(f'{s} {n:,}',s)
             for s in flow.OUTCOMES:
@@ -416,24 +419,28 @@ class Guided(QDialog):
         ledger=report['ledger']
         group=self.group.currentData()
         word=self.find.text().strip().lower()
-        self.visible_keys=[n for n,r in ledger.items() if (not group or group in (r['group'],r['state'])) and
+        self.visible_keys=[n for n,r in ledger.items() if (not group or group in (r['group'],r['state']) or group=='改期' and r.get('rescheduled')) and
             (not word or word in ' '.join([str(n),r['store_name'],r['product'],r['store'],r['sku'],r['why']]).lower())]
         def values(n):
             r=ledger[n]
             old,new=r['old'],r['new']
             effective=flow.rules.range_text(*r['effective']) if r['effective'] else '—'
-            return (n,r['state'],r['store_name'],r['product'],bounds(old),bounds(new),effective,r['why'],
-                    r['advice'],r['store'],r['sku'],period(old),period(new),(new or {}).get('reason',''),(old or {}).get('upper_mode','严格上限') if old else '—',(new or {}).get('upper_mode','严格上限') if new else '—')
-        self.table.show_rows(('原表行','结果','门店','商品','原下限 / 上限','拟下限 / 上限','当日有效区间',
-                              '处理说明','修正建议','门店编码','商品编码','原期间','拟定期间','经营原因','原上限方式','新上限方式'),
-                             self.visible_keys,values,self.marked if self.step==3 else None)
+            return (n,r['state'],r['store_name'],r['product'],bounds(old),bounds(new),period(old),period(new),effective,r['why'],
+                    r['advice'],r['store'],r['sku'],(new or {}).get('reason',''),(old or {}).get('upper_mode','严格上限') if old else '—',(new or {}).get('upper_mode','严格上限') if new else '—')
+        # Both dates must be visible even when the table recomputes widths on a step change.
+        span=max(182,self.table.fontMetrics().horizontalAdvance('2000-12-31 至 2099-12-31')+22)
+        widths=((49,) if self.step==3 else ())+(76,76,162,172,114,114,span,span,121,255,260,175,185,225,125,125)
+        self.table.show_rows(('原表行','结果','门店','商品','原下限 / 上限','拟下限 / 上限','原期间','拟定期间','当日有效区间',
+                              '处理说明','修正建议','门店编码','商品编码','经营原因','原上限方式','新上限方式'),
+                             self.visible_keys,values,self.marked if self.step==3 else None,widths=widths)
         self.counts()
         changes=[c for c in report['proposal']['changes'] if ledger[c['line']]['state']!='待处理']
         zeros=sum(x['values']['maximum']==0 for x in changes)
         clears=sum((x['before'] or {}).get(side) is not None and x['values'][side] is None
                    for side in ('minimum','maximum') for x in changes)
         self.info.setText(f"{self.j.form['type']} · {self.j.form['mode']} · 核对日 {self.j.day} · 整表 {len(ledger):,} 行 · "
-                           f"变更 {len(changes):,} 行 / {len(changes):,} 个实际目标 · 上限为零 {zeros} · "
+                           f"唯一店品 {report['unique_pairs']:,} · 重复行 {len(ledger)-report['unique_pairs']:,}（合并 {report['duplicate_rows']:,}）"
+                           f" · 存量常规重复 {report['duplicate_pairs']:,} 组 · 变更 {len(changes):,} 行（原编号改期 {report['rescheduled']:,}） · 上限为零 {zeros} · "
                            f"清除 {clears} 处 · 已存草稿 {self.j.uid[:8]}")
 
     def counts(self):
@@ -530,9 +537,11 @@ class Guided(QDialog):
         info.setReadOnly(True)
         lines=[r['why'],r['advice'],'本次填写　'+'　'.join(files.TITLES[k]+' '+str(raw.get(k,'空白')) for k in files.FIELDS[2:]),
                f"原值 {bounds(r['old'])}　{period(r['old'])}",f"拟定 {bounds(r['new'])}　{period(r['new'])}"]
+        if self.j.form['mode']==flow.ADD and raw.get('id'):
+            lines.append(f"来源编号 {raw['id']} · 版本 {raw.get('revision','未知')}（仅追溯，按目标店品办理）")
         if raw.get('origin'):
             lines.append(f"来源 {raw['origin']} V{raw['origin_revision']} · {raw.get('unit') or '单位待核'} · 空白侧保留本机")
-        lines.extend(f"{i}　{jobs.describe(p)}　{flow.rules.status(p,self.j.day)}　{p['reason']}" for i,p in enumerate(options,1))
+        lines.extend(f"{i}　{'临时' if p.get('temporary') else '常规'}　{jobs.describe(p)}　{flow.rules.status(p,self.j.day)}　{p['reason']}" for i,p in enumerate(options,1))
         p=self.review['pairs'].get(key[0],{}).get(key[1],{})
         for day,old,new in p.get('range_changes',()):
             lines.append(f"{day} 起　实际 {flow.rules.range_text(*old)} → {flow.rules.range_text(*new)}")

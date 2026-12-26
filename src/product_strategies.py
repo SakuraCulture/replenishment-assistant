@@ -16,7 +16,7 @@ from workbench_writer import transaction
 
 TABLE = 'product_holding_policies'
 import pack_limits as pack
-FIELDS = ('upper_mode', 'name', 'store', 'sku', 'product', 'unit', 'minimum', 'maximum', 'start', 'end', 'reason', 'enabled')
+FIELDS = ('temporary', 'upper_mode', 'name', 'store', 'sku', 'product', 'unit', 'minimum', 'maximum', 'start', 'end', 'reason', 'enabled')
 STATES = ('生效中', '待生效', '即将到期', '已到期', '已停用')
 SCHEMA = (
     f'''CREATE TABLE IF NOT EXISTS {TABLE}(
@@ -64,6 +64,55 @@ def overlap(first, second):
             and max(first['start'], second['start']) <= min(first['end'] or '9999-12-31', second['end'] or '9999-12-31'))
 
 
+def identify_legacy(db, entries):
+    """A deadline alone does not identify temporary adjustments made before r126."""
+    candidates = {p['id']:p for p in entries if p.get('end') and p.get('created')
+                  and not (p.get('temporary') or p.get('closed_by') or p.get('managed'))}
+    if not candidates:
+        return
+    from strategy_job import ARCHIVE, TEMP, unpack
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (ARCHIVE,)).fetchone():
+        return
+    stamps = sorted({p['created'] for p in candidates.values()})
+    for stamp, blob in db.execute(f'SELECT stamp,details FROM {ARCHIVE} WHERE stamp IN (SELECT value FROM json_each(?))',
+                                  (dumps(stamps),)):
+        receipt = unpack(blob)
+        if receipt.get('operation') == TEMP:
+            for _, ident, revision, _action in receipt['saved']:
+                row = candidates.get(ident)
+                if row and revision == 1 and row['created'] == stamp:
+                    row['temporary'] = True
+
+
+def exclusive(a, b):
+    # Inclusive dates, with an early exit effective at the start of its day.
+    if not (a['enabled'] and b['enabled'] and has_bounds(a) and has_bounds(b) and overlap(a,b)):
+        return False
+    start = max(a['start'], b['start'])
+    if retired(a,start) or retired(b,start):
+        return False
+    return bool(a.get('managed') or b.get('managed') or
+                bool(a.get('temporary')) == bool(b.get('temporary')))
+
+
+def guard_versions(db, ids):
+    """Check final heads in the writer transaction, after all handoffs and closures."""
+    if not ids:
+        return
+    rows = db.execute(f"""SELECT a.payload,b.payload FROM json_each(?) q
+        CROSS JOIN {TABLE} a CROSS JOIN {TABLE} b
+        WHERE a.id=q.value AND b.store=a.store AND b.sku=a.sku AND a.id<>b.id
+        AND a.enabled=1 AND b.enabled=1 AND (a.ends IS NULL OR a.ends>=b.starts)
+        AND (b.ends IS NULL OR b.ends>=a.starts)""", (dumps(ids),))
+    pairs = [(loads(a),loads(b)) for a,b in rows]
+    if pairs:
+        heads = {p['id']:p for pair in pairs for p in pair}
+        identify_legacy(db,heads.values())
+        for a,b in pairs:
+            if exclusive(heads[a['id']],heads[b['id']]):
+                raise Conflict(f"{a['store']} / {a['sku']} 同类策略有效期重叠，请重新核对")
+
+
 def exists(db):
     return bool(db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (TABLE,)).fetchone())
 
@@ -73,10 +122,14 @@ def read(db, stores=None, day=None, *, sku=None, requests=None, as_of=None):
     # and expired rows, but a retired identity is only in history / recycle.
     moment = day or as_of or today()
     def visible(rows):
+        scoped = []
         for payload, in rows:
             policy = loads(payload)
             if not retired(policy, moment):
+                if not day and policy.get('end'):
+                    scoped.append(policy)
                 yield policy
+        identify_legacy(db, scoped)
     if (stores is not None and not stores) or not exists(db):
         return []
     predicates, args = [], []
@@ -234,6 +287,12 @@ def prepare_one(request, current, stores, products, day):
         if amount is not None and (amount < 0 or amount > 2**53-1):
             raise ValueError(title+'须为可精确记录的非负库存数量')
         normalized[key] = None if amount is None else scalar(amount)
+    if 'temporary' in request and (request['temporary'] is not True or before and not before.get('temporary')):
+        raise ValueError('不能更改策略类型，请单独办理临时调整')
+    if values.get('temporary'):
+        if not normalized['end'] or not values.get('start'):
+            raise ValueError('临时调整须指定起止日期')
+        normalized['temporary'] = True
     if values.get('upper_mode') is not None:
         normalized['upper_mode']=pack.mode(values['upper_mode'])
     if before is None and not has_bounds(normalized):
@@ -327,7 +386,7 @@ def maintenance_request(request, by_pair, day):
             raise ValueError('已有生效的临时或重叠策略，请填写编号版本，或明确选择新增')
     else:
         interval = request.get('start') or day, request.get('end')
-        matches = [p for p in previous if p['enabled'] and (p['start'], p['end']) == interval]
+        matches = [p for p in previous if p['enabled'] and not p.get('temporary') and (p['start'], p['end']) == interval]
     if len(matches) > 1:
         raise ValueError('同一组合匹配多条已有策略，请填写明确的策略编号和版本')
     if not matches and request.get('import_match') == '修改':
@@ -357,7 +416,7 @@ def prepare(policies, requests, stores, products, day, *, cancel=None):
             if before:
                 identifiers[before['id']] += 1
             identity = (value['store'], value['sku'], value['name'].casefold(), value['start'], value['end'],
-                        value['enabled'], value['minimum'], value['maximum'])
+                        value['enabled'], value['minimum'], value['maximum'], value.get('temporary'))
             keys[identity] += 1
             revisions.append((line, before, value, identity))
         except (TypeError, ValueError, OverflowError) as exc:
@@ -413,6 +472,12 @@ def prepare(policies, requests, stores, products, day, *, cancel=None):
             if value['enabled']:
                 conflicts.extend(other for other in new if other is not value and other['enabled'] and overlap(value, other))
         cited = {d.get('id') or (d['name'], d['start'], d['end']): d for d in conflicts}
+        for change in change_by_pair[pair]:
+            value = change['values']
+            if any(other is not value and exclusive(value,other) for other in new):
+                reason = ('临时策略期间重叠，请核对原临时安排' if value.get('temporary') else
+                          '同一店品常规策略有效期重叠，请修改原策略或使用有起止日期的临时调整')
+                notices.append(dict(line=change['line'], store=store, sku=sku, reason=reason))
         enabled_changes = [id(value) for value in modified if value['enabled'] and has_bounds(value)]
         problems = conflicts_in(new, enabled_changes) if enabled_changes else []
         for issue in problems:
@@ -545,6 +610,7 @@ class Repository:
                     entry['source'] = {**source_info, 'line': change['line']}
                 write_version(db,entry)
                 saved.append(entry)
+            guard_versions(db, [p['id'] for p in saved])
             if finalize is not None:
                 finalize(db, saved, stamp)
             elif saved:

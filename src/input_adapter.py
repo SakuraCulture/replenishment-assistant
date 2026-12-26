@@ -169,6 +169,8 @@ def prepare_records(sr,sinfo,pr,pinfo,config):
               'category':record.get(pf['category']) if record else None,
               'export_status':raw.get(sf.get('replenishment_status')),
               'export_updated':raw.get(sf.get('updated'))}
+        for field,key in [('开始缺货时间','out_since'),('最近补货时间','last_replenished'),('在途来源','inbound_origin')]:
+            if raw.get(field):meta[key]=str(raw[field])
         if record and '商品标签' in record:
             meta.update(product_tags=record['商品标签'],product_tags_known=True)
         normalized.append((d,meta));counts[match]+=1

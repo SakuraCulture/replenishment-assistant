@@ -63,6 +63,8 @@ def issue_text(d):
 def exclusion_reason(d):
     reasons=list(d.get('_meta',{}).get('admission',{}).get('reasons',[]))
     reasons.extend(d.get('_meta',{}).get('execution_exclusions',[]))
+    pool=d.get('_business_pool') or {}
+    if pool.get('state')=='资料待核':reasons.append(pool['basis'])
     if str(d.get('S') or '').strip()=='禁用':reasons.append('商品资料禁用')
     if str(d.get('_meta',{}).get('export_status') or '').strip()=='停采':reasons.append('补货建议停采')
     return '；'.join(dict.fromkeys(reasons))
@@ -130,7 +132,8 @@ def orderable(d):
 
 def new_product_group(row, focused=(), known=True):
     """Use the same saved grouping for selection, review and signed export."""
-    from new_products import is_new
+    from new_products import is_new, long_previous
+    if long_previous(row):return '往期新品'
     from warehouse_newness import for_row, requires_inbound_date
     selected = row.get('_meta', {}).get('new_product_source')
     if selected:
@@ -174,7 +177,12 @@ def signed_rows(rows, profile, *, for_order=False, restricted_skus=()):
             if contribution(row)>0 and orderable(row):
                 yield SHEET,row
                 continue
-        group=new_product_group(row,focused)
+        # Previously signed rows have no extension marker. Keep their original
+        # sheet/return contract, even when the workbook is regenerated later.
+        pool=row.get('_business_pool') or {}
+        legacy=(pool.get('group')=='往期新品' and not pool.get('previous_scope')
+                and not row.get('_normal_previous') and numeric(row.get('N')) and row['N']>=30)
+        group=None if legacy else new_product_group(row,focused)
         if group:yield group,row
         elif orderable(row):yield '中心仓动销补货清单',row
 
@@ -249,7 +257,7 @@ def _execution_explanation(d):
     if issue_text(d):return issue_text(d)
     adjustment=d.get('_preissue',{})
     if adjustment.get('delta') or adjustment.get('kind')=='manual' and adjustment.get('quantity')==0:
-        return f"签发前调整：自动{fmt(adjustment['automatic_quantity'])} → 最终{fmt(adjustment['quantity'])}；{adjustment['reason']}"
+        return f"签发前调整：自动{fmt(adjustment['automatic_quantity'])} → 最终{fmt(adjustment['quantity'])}；{adjustment.get('reason') or '未填写原因'}"
     if d.get('_budget_overrun'):return d['_budget_reason']+f"；本店超预算{d['_budget_overrun']['overspend']:.2f}元（上限5%）"
     if d.get('_new_requested',0)>0:
         source=d.get('_monthly_first_fill')
@@ -263,6 +271,10 @@ def _execution_explanation(d):
     if d.get('_mandatory_holding') and (d['_mandatory_holding'].get('state')!='已核验' or d['_mandatory_holding'].get('added_quantity',0)>0):
         from mandatory_holding import explanation as holding_explanation
         return holding_explanation(d)
+    if (d.get('_business_pool') or {}).get('group')=='往期新品' and order_quantity(d)==0:
+        from new_products import long_previous
+        if long_previous(d):
+            return '缺货 '+fmt(d['N'])+' 天，未经营，往期新品待选。保留原模型依据，不自动重新铺货'
     if d['_source']=='地采商品':return '商品资料未匹配，按地采单列；保留销量库存，本版不补造价格或数量'
     if d.get('_preview'):return '已匹配，等待计算'
     return d.get('BM','')
@@ -349,8 +361,16 @@ def scene_decision(d, *, detail=False, signed=False):
 
 
 def explanation(d, *, signed=False):
-    recovery=extreme_recovery_reason(d)
+    # A suppressed stockout suggestion never contributes to the order. In
+    # particular, a matching policy or manual quantity is not model recovery.
+    pool=d.get('_business_pool') or {}
+    suppressed=pool.get('state') in ('未经营','仅在途') and pool.get('suppressed')
+    overridden=d.get('_signed_correction') or d.get('_preissue',{}).get('delta')
+    recovery=None if suppressed or overridden or d.get('_daily_policy') else extreme_recovery_reason(d)
     text=_execution_explanation(d) if recovery is None else recovery
+    if suppressed and not exclusion_reason(d) and not issue_text(d):
+        basis=pool['state']+'，原模型建议 '+fmt(pool['suppressed'])+' 未自动执行'
+        text=' · '.join(filter(None,(basis,text if text!=d.get('BM') else '')))
     if d.get('_daily_policy'):
         from daily_policy import note
         # BM belongs to the pre-policy model. Keep it in the snapshot, but

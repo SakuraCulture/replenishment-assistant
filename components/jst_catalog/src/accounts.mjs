@@ -36,7 +36,9 @@ async function readPortalOrderIdentity(page,account,readOriginal=false){
   if(readOriginal){
     if(!observed?.uid||observed.uid!==account.expectedUid)
       throw new CatalogError('WRONG_ACCOUNT','原仓会话用户未核实，请检查本仓登录后继续查原单');
-    return {uid:observed.uid};
+    if(!/^[1-9]\d*$/.test(observed.coid)||observed.coid!==account.expectedCoid)
+      throw new CatalogError('WRONG_ACCOUNT','当前企业ID与原仓不一致或未核实，请切换企业后核对原单');
+    return {uid:observed.uid,coid:observed.coid};
   }
   if(!observed?.company||!/^[1-9]\d*$/.test(observed.coid)||!/^[1-9]\d*$/.test(observed.uid))return null;
   requireWarehouseAccount(observed,account);

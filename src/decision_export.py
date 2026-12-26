@@ -105,7 +105,7 @@ def projected(order,warehouse,*,repo=None,cancel=None):
                        '补后预计持有天数':coverage,'执行状态':sem.order_status(d),'业务说明':sem.explanation(d),
                        '资料说明':'；'.join(filter(None,[note,sem.issue_text(d)])),
                        '模型版本':model_version or '未留存',
-                       '最终签发执行数':q,'最终签发金额':sem.order_amount(d),'核心决策理由':__import__('normal_exports').decision(d)})
+                       '最终签发执行数':q,'最终签发金额':sem.order_amount(d),'核心决策理由':__import__('normal_exports').visible_decision(d)})
         record.update(zip(SUPPLY_HEADERS, supply_values(d, assess(d, q)), strict=True))
         return record
     from itertools import chain

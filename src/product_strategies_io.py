@@ -1,5 +1,7 @@
 """Excel maintenance using explicit strategy IDs and the existing source archive."""
 from contextlib import closing
+from datetime import datetime, date
+import re
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -9,7 +11,7 @@ import openpyxl
 
 from export_files import publish_new
 from preissue import decimal
-from product_strategies import end_date, status, text
+from product_strategies import status, text
 from runtime_support import checkpoint
 from xlsx_exports import stream_book, write_table
 
@@ -22,6 +24,32 @@ COLUMNS = (
 )
 REQUIRED = {'门店编码', '商品编码'}
 LONG = '长期有效'
+
+
+class DateError(ValueError):
+    def __init__(self, field, message):
+        self.field=field
+        super().__init__(field+' · '+message)
+
+
+def import_day(value, field):
+    """Interpret date-only cells and naive midnight timestamps from older drafts."""
+    if value in (None,''):
+        return None
+    raw=value.isoformat() if isinstance(value,(datetime,date)) else str(value).strip()
+    if field=='失效日期' and raw==LONG:
+        return None
+    parts=re.fullmatch(r'([0-9]{4}-[0-9]{2}-[0-9]{2})(?:[T ](.*))?',raw)
+    if parts:
+        try:
+            result=date.fromisoformat(parts[1]).isoformat()
+        except ValueError:
+            pass
+        else:
+            if parts[2] is not None and not re.fullmatch(r'00:00(?::00(?:[.]0+)?)?',parts[2]):
+                raise DateError(field,'含非零时刻、时区或无效时间，请明确业务日期后填写 YYYY-MM-DD')
+            return result
+    raise DateError(field,'无效日期，请填写真实存在的 YYYY-MM-DD 日期')
 
 
 def maintenance(values, number):
@@ -47,9 +75,11 @@ def maintenance(values, number):
         if values.get(side) == '清除':
             values[side] = None
     if 'start' in values:
-        values['start'] = end_date(values['start'])
+        values['start'] = import_day(values['start'],'生效日期')
     if 'end' in values:
-        values['end'] = None if values['end'] == LONG else end_date(values['end'])
+        values['end'] = import_day(values['end'],'失效日期')
+    if values.get('start') and values.get('end') and values['start']>values['end']:
+        raise DateError('生效日期、失效日期','失效日期早于生效日期，请核对先后顺序')
     if operation in ('启用', '停用'):
         values['enabled'] = operation == '启用'
     return {'line': number, **values}
@@ -99,7 +129,7 @@ def scan(path, progress=lambda _: None, cancel=None, *, capture=False):
 def row_of(policy, day):
     keys = ('store', 'sku', 'product', 'minimum', 'start', 'end', 'reason', 'unit', 'name', 'id', 'revision')
     return [*(policy.get(key) if key != 'end' else policy[key] or LONG for key in keys),
-            '启用' if policy['enabled'] else '停用', policy.get('maximum'), status(policy, day),
+            '启用' if policy['enabled'] else '停用', policy.get('maximum'), ('临时·' if policy.get('temporary') else '')+status(policy, day),
             policy['operator'], policy['created'], policy['saved'],policy.get('upper_mode')]
 
 

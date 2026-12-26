@@ -216,6 +216,7 @@ def _heads(db,pairs):
         entry=loads(raw)
         if raw!=proof or pick(entry)!=(s,k,i,v) or not s or not k:bad.add((s,k))
         ledger[s,k].append(entry)
+    rules.identify_legacy(db,(p for entries in ledger.values() for p in entries))
     return ledger,bad
 
 
@@ -406,16 +407,17 @@ def _project(db,row,records,selected,masters,options,f,products,stores,day):
             if not retirement or (retirement['on']>day)!=(action==CANCEL):
                 raise Conflict('原预约或删除状态已变化')
             prior=_version(db,p['id'],p['revision']-1)
+            if p.get('temporary'):prior['temporary']=True
             if pair(prior)!=pair(p):raise Conflict('原店品身份不一致')
             if action==CANCEL:
                 original=dict(prior,revision=p['revision'])
-                put(original,CANCEL)
+                restored.append(put(original,CANCEL))
             else:
                 row['original']='；'.join(arrangement(_version(db,q['id'],q['revision']-1),day) for q in sources)
                 if prior['enabled'] and (not prior['end'] or prior['end']>=day):
                     others=[v for i,v in kept.items() if i not in selected_ids and v['enabled']
                             and [i,v['revision']] not in retirement.get('peers',[])
-                            and rules.overlap(prior,v) and (not v['end'] or v['end']>=day)]
+                            and rules.exclusive(prior,v) and (not v['end'] or v['end']>=day)]
                     if others:
                         row['competing']='；'.join(arrangement(v,day) for v in others)
                         if not allow:raise Conflict('已有现行安排，保留现状。确认替换才会移除冲突项')
@@ -434,6 +436,7 @@ def _project(db,row,records,selected,masters,options,f,products,stores,day):
                 if typ=='changed' and (p.get('closed_by') or retirement):
                     raise Conflict('存在后续交接或预约')
                 prior=_version(db,p['id'],p['revision']-1)
+                if p.get('temporary'):prior['temporary']=True
                 apply(p,prior,'撤销 · 还原原值')
         else:
             if p['id'] not in kept or retirement:raise Conflict('请从正式当前记录办理，预约退出请先取消')
@@ -479,7 +482,7 @@ def _project(db,row,records,selected,masters,options,f,products,stores,day):
             (not x['end'] or x['end']>=on)]
     for r in restored:
         if r not in active:continue
-        if any((x.get('managed') or r.get('managed')) and x is not r and rules.overlap(x,r) for x in active):
+        if any(x is not r and rules.exclusive(x,r) for x in active):
             raise Conflict('将产生重复归属或叠加约束，请单独核对现行安排')
     if restored and any(c.get('end') is None or c['end']>=day for c in rules.conflicts_in(active)):
         raise Conflict('原值与当前目标存在上下限冲突')
@@ -624,6 +627,7 @@ def commit(repo,review,facts,products,stores,progress=lambda x:None,cancel=None,
                 p['saved']=stamp
                 rules.write_version(db,p)
                 versions.append([p['id'],p['revision']])
+        rules.guard_versions(db,[i for i,_ in versions])
         action='删除并转移' if opts.get('target') else opts['action']
         summary=f"{opts['on']} 起 · {again['count']:,} 组 / {len(versions):,} 条 · 跳过 {again['skipped']:,} 组 · "+opts['reason']
         result=dict(id=uid,at=stamp,action=action,options=opts,versions=versions,count=again['count'],

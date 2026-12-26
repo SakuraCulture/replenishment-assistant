@@ -6,7 +6,7 @@ from input_adapter import numeric
 from runtime_support import checkpoint
 from supply_exceptions import edit, filtered
 from warehouse_catalog import Repository
-from warehouse_routing import MATCHED, UNMATCHED, select_demand_warehouse
+from warehouse_routing import MATCHED, UNMATCHED, disabled_obstacle, select_demand_warehouse
 from work_repository import Repository as Work
 
 
@@ -34,6 +34,9 @@ def predict(route, sku, banned, catalogs, pending):
     if pairs[target][1]['match'] == UNMATCHED:
         prefix = '、'.join(w for w in (primary, secondary) if w in banned)
         return '地采', (prefix+'禁供，' if prefix else '') + '、'.join(allowed)+'无此商品档案'
+    if len(allowed)==2 and pairs[primary][0].get('S')=='禁用':
+        reason=disabled_obstacle(pairs[primary],pairs[secondary])
+        return target, '主仓商品禁用，'+(reason or '需求归属从仓')
     if pairs[target][0]['S'] == '禁用':
         return target, '商品禁用，仍排除'
     return target, '仅剩该仓，缺货不切仓' if len(allowed)==1 and secondary else '按原供货关系判断'

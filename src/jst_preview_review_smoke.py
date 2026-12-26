@@ -23,6 +23,17 @@ A, B = ('N',HB), ('N',SD)
 T, U = ('T',SD), ('T',HB)
 Z = ('Z',SD)
 PLAN = {
+    'company_scope':([T,U,D,Z],[]),
+    'company_wrong':([T,U],[]),
+    'company_shop':([T,U],[]),
+    'company_repeat':([T,U,D,Z],[]),
+    'company_check':([T,U,D,Z],[]),
+    'company_go':([T,U],[T,U]),
+    'company_resume':([D],[D]),
+    'company_recheck':([T,U,D],[]),
+    'company_lookup':([T,U,D],[]),
+    'company_unknown':([U],[U]),
+    'company_recover':([U],[]),
     'first':([C],[]),
     'continue':([C],[C]),
     'lookup':([C],[]),
@@ -63,11 +74,22 @@ def exercise(app,win,out,phase,spec):
         def order(self, action, request, args):
             if (phase=='failed' and action=='order.preview' and request['shop']=='N · 山东仓新店铺'):
                 raise ComponentError('PREVIEW_CHANGED','模拟单店平台预览未通过')
-            return super().order(action,request,args)
+            result=super().order(action,request,args)
+            if phase=='company_shop' and action=='order.probe' and request['warehouse']==HB:
+                result['binding']['shop_id']='999'
+            return result
 
     port = Platform(out/'fixture-component')
     port.stock = spec['stock']
-    port.drop_import_response = phase=='unknown'
+    only_check=phase in ('company_check','company_scope','company_wrong','company_shop','company_repeat','company_recheck')
+    if phase.startswith('company_'):
+        port.accounts[0].update(expectedUid='88',bindingVersion=9)
+        port.accounts[1].update(bindingVersion=8)
+        if phase in ('company_recover','company_lookup','company_recheck'):
+            port.accounts[0].update(expectedUid='97',bindingVersion=11)
+        if phase=='company_wrong':
+            port.accounts[0].update(expectedCoid='999')
+    port.drop_import_response = phase in ('unknown','company_unknown')
     history = out/'fixture-platform.json'
     if history.exists():
         port.orders = json.loads(history.read_text('utf-8'))
@@ -204,7 +226,32 @@ def exercise(app,win,out,phase,spec):
                 return
             if isinstance(dialog,QMessageBox):
                 raise AssertionError((dialog.text(),dialog.detailedText()))
-            if isinstance(dialog,PreviewReview):
+            if title=='按仓批量重新核验':
+                from PySide6.QtWidgets import QComboBox
+                seen.append(dialog)
+                if phase=='company_scope':
+                    field=dialog.findChild(QComboBox)
+                    for _ in range(field.findData(HB)):
+                        QTest.keyClick(field,Qt.Key.Key_Down)
+                    assert field.currentData()==HB
+                save(dialog,'核验范围')
+                press(dialog,'开始核验（不下单）')
+            elif title=='按仓核验结果':
+                seen.append(dialog)
+                rows=dialog.findChild(QTableView).model().rows
+                report['results']=rows
+                save(dialog,'逐单结果')
+                actual={ids[row[2]]:row[3] for row in rows}
+                wanted_result={T:'已通过',U:'已通过',D:'待确认',Z:'待核'}
+                if phase=='company_recheck':
+                    wanted_result=dict.fromkeys(wanted,'仅核原单')
+                elif phase=='company_scope':
+                    wanted_result={U:'已通过',D:'待确认'}
+                elif phase in ('company_wrong','company_shop'):
+                    wanted_result={T:'已通过',U:'待处理'}
+                assert actual==wanted_result,rows
+                press(dialog,'仅勾选本次通过项' if phase=='company_check' else '保留原勾选并关闭')
+            elif isinstance(dialog,PreviewReview):
                 seen.append(dialog)
                 dialogs.append(dict(title=title))
                 # Product details opens a nested modal; keep the observer timer free.
@@ -288,7 +335,11 @@ def exercise(app,win,out,phase,spec):
                 wait(lambda:not cancel_scope and not page.reviewing and not page.reading)
                 assert not port.calls and not current_tasks()
                 checks.append('首次取消整批未拉库存、未分配、未预览、未下单')
-            if phase in ('other','other_confirm'):
+            if only_check:
+                trigger(page,'订单生成',page.company_btn.text())
+                wait(lambda:not page.reviewing and report.get('results'))
+                assert len(page.chosen)==(2 if phase=='company_check' else len(wanted))
+            elif phase in ('other','other_confirm'):
                 trigger(page,'订单生成',page.auto_tasks_btn.text())
                 def orders_window():
                     return next((d for d in app.topLevelWidgets() if isinstance(d,Orders) and d.isVisible()),None)
@@ -317,7 +368,18 @@ def exercise(app,win,out,phase,spec):
             assert calls['order.import']==len(confirm)+(2 if phase in ('mixed','failed') else 0),calls
             assert len(port.orders)==previous+calls['order.import']
             assert not any(k in calls for k in ('order.audit','order.stage_audit'))
-            if phase in ('lookup','original','verify'):
+            if phase.startswith('company_'):
+                assert not calls['sync.start']
+                if only_check:
+                    assert not (calls.keys()-{'order.probe','order.lookup'}),calls
+                    assert report['before_tasks']==report['after_tasks']
+                    checks.append('核验前后原任务一致，无库存采集、文件预览、下单和付款')
+                elif phase in ('company_go','company_resume'):
+                    assert calls['order.preview']==len(confirm)
+                    assert all(t['internal'] for t in report['after_tasks'] if ids[t['number']] in wanted)
+                elif phase=='company_unknown':
+                    assert any(t['stage']=='IMPORT_UNKNOWN' for t in report['after_tasks'])
+            if phase in ('lookup','original','verify','company_lookup','company_recover'):
                 assert not (calls.keys()-{'order.lookup','order.payment_detail'}),calls
                 assert calls['order.lookup']==len(wanted)
             if phase in ('continue','remaining','repair','edit','lookup','verify','original','other','other_confirm'):

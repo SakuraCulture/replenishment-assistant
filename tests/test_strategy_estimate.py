@@ -100,7 +100,7 @@ class StockTests(TestCase):
             x,y=result['pairs']
             for name in ['conflicts','existing','overlap','range_changes','effective_changes']:
                 self.assertIsNot(x[name],y[name])
-        req=[change('A',18,None,1),change('B',18,None,2),change('B',None,12,3)]
+        req=[change('A',18,None,1),change('B',18,None,2),dict(change('B',None,12,3),temporary=True)]
         d=rules.prepare([],req,stores,products,day)
         self.assertEqual([v['store'] for v in d['notices']],['B'])
         self.assertIn('2026-12-19',d['notices'][0]['reason'])

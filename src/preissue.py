@@ -69,11 +69,11 @@ def exact_amount(d):
 
 def _without_order_scope(result):
     # The ordinary-order projection is not part of the original calculation/edit evidence.
-    if not any('_normal_zero_consumable' in row for row in result['rows']):
+    if not any('_normal_zero_consumable' in row or '_normal_previous' in row for row in result['rows']):
         return result
     return {**result, 'rows': [
-        {k:v for k,v in row.items() if k != '_normal_zero_consumable'}
-        if '_normal_zero_consumable' in row else row for row in result['rows']]}
+        {k:v for k,v in row.items() if k not in ('_normal_zero_consumable','_normal_previous')}
+        if '_normal_zero_consumable' in row or '_normal_previous' in row else row for row in result['rows']]}
 
 
 def original(result):
@@ -274,6 +274,8 @@ def preview(result, edits, day, *, lists=None, expected=None, cancel=None, progr
         kind=e.get('kind','manual')
         if kind not in KINDS:raise ValueError('未知调整类型')
         from restock_policy import guard_new
+        from business_pool import guard
+        guard(d,q,mode=(e.get('batch_adjustment') or {}).get('mode') or (kind if e.get('list_revision') else None))
         guard_new(base,d,kind,q)
         ref=e.get('list_revision')
         if kind!='manual' or ref:
@@ -379,10 +381,62 @@ def finalize(prepared, confirmed=(), *, current=None):
     return out
 
 
+def _verify_pool_policy(result, pending, cancel):
+    """Prove an explicit policy delta on the frozen, pre-edit store snapshot.
+
+    Replay only the policy overlay, never the sales model or new inventory.
+    All store rows participate in the original choice and residual budget.
+    The transaction still checks current policy versions and prior usage.
+    """
+    import daily_policy
+    import product_holding
+    def reject(row, why):
+        shop = result.get('store_name') or ''
+        raise ValueError(f"{shop}（{result.get('store','')}）· {row.get('AU','仓待核')} · "
+                         f"{row['E']} · {row['_business_pool']['state']} · 拟签发 {sem.order_quantity(row)}："
+                         f"未核实铺货依据，{why}。请在商品决策工作台按编码核对政策及拟签发量")
+    base = original(result)
+    first = pending[0][1]
+    if not base.get('daily_policy') or not base.get('effective_settings',{}).get('daily_policies'):
+        reject(first,'缺少随日常政策快照')
+    # Restore pops row fields and reuses the original budget. Isolate both,
+    # including stock-limit audit dictionaries changed by update_theory.
+    probe = dict(base, rows=[dict(r) for r in base['rows']])
+    try:
+        product_holding.restore(probe)
+        daily_policy.restore(probe)
+        probe['budget'] = dict(probe['budget'])
+        for r in probe['rows']:
+            if r.get('_product_limit'):
+                r['_product_limit'] = dict(r['_product_limit'])
+        daily_policy.apply(probe, cancel, _trial_rows_only=True)
+    except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
+        reject(first, '原政策依据不完整或无法还原')
+    for index,row in pending:
+        saved, expected = base['rows'][index], probe['rows'][index]
+        info = expected.get('_daily_policy') or {}
+        if (not info.get('leader') or not info.get('before') or info['base'] != 0 or info['daily'] != 0
+                or saved.get('_daily_policy') != info or saved.get('B') != result.get('store')
+                or not result.get('store') or blocked(saved)
+                or bool(saved.get('_budget_active')) != bool(probe['budget'].get('enabled'))
+                or any(saved.get(k) != expected.get(k) for k in daily_policy.FIELDS)
+                or sem.order_quantity(saved) != info['applied'] or sem.order_quantity(row) > info['applied']):
+            reject(row,'政策归属、原量、预算或金额与本批依据不符')
+
+
 def validate_result(result, day, *, cancel=None):
     from restock_policy import guard_new
-    for row in result['rows']:
+    pending = []
+    for index,row in enumerate(result['rows']):
         if row.get('_new_requested',0)>0 and not product_block(row):guard_new(result)
+        pool=row.get('_business_pool')
+        if pool and sem.orderable(row):
+            if (pool['state']=='仅在途' or (pool['state']=='未经营' and
+                    not row.get('_new_requested') and not row.get('_must_sell') and
+                    (not row.get('_preissue') or not pool.get('reintroduce')))):
+                pending.append((index,row))
+    if pending:
+        _verify_pool_policy(result, pending, cancel)
     state=result.get('preissue')
     if not state:
         if any('_preissue' in d or '_signing_block' in d for d in result['rows']):raise ValueError('调整行缺少整店校验依据')
@@ -414,7 +468,8 @@ def _confirmed_zero(row):
 
 
 def ordinary_scope(result, restricted):
-    """Keep the audit row, but exclude even zero-quantity informational new items."""
+    """Project the new workbook scope only at a new signature, never on an archived revision."""
+    from new_products import long_previous
     from store_consumables import is_row
     rows = None
     for i, row in enumerate(result['rows']):
@@ -422,14 +477,20 @@ def ordinary_scope(result, restricted):
         omit = ((row['E'] in restricted or is_row(row)) and row.get('_source') == '资料匹配'
                 and not row.get('_signing_block') and sem.work_eligible(row)
                 and _confirmed_zero(row) and bool(sem.new_product_group(row)))
-        if omit != marked:
+        pool=row.get('_business_pool') or {}
+        extend=not pool.get('previous_scope') and long_previous(row)
+        if omit != marked or extend != row.get('_normal_previous',False):
             if rows is None:
                 rows = list(result['rows'])
             rows[i] = dict(row)
+            if extend:
+                rows[i]['_normal_previous']=True
+            else:
+                rows[i].pop('_normal_previous',None)
             if omit:
                 rows[i]['_normal_zero_consumable'] = True
             else:
-                rows[i].pop('_normal_zero_consumable')
+                rows[i].pop('_normal_zero_consumable',None)
     return result if rows is None else {**result, 'rows':rows}
 
 
@@ -476,7 +537,10 @@ def list_edits(result, listing, strategy, target=None, scopes=('zero',), *, repl
             from product_stock_limits import cap_quantity
             q=cap_quantity(d,q)
         from restock_policy import guard_new
-        try:guard_new(result,d,listing['kind'],q)
+        from business_pool import guard
+        try:
+            guard(d,q,mode=listing['kind'])
+            guard_new(result,d,listing['kind'],q)
         except ValueError as exc:pending.append({'sku':sku,'reason':str(exc)});continue
         out[sku]={'quantity':scalar(q),'reason':KINDS[listing['kind']],'kind':listing['kind'],'target':t,'strategy':strategy,
                   'warehouse':d['AU'],'sequence':sequence,'edited_at':wr.now(),'list_revision':listing['revision'],

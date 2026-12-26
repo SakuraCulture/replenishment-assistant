@@ -435,6 +435,9 @@ class Audit(Replay):
 
     def execute(self):
         self.setup()
+        if self.mode=='strategy-metrics':
+            from strategy_metrics_smoke import exercise
+            return exercise(self)
         if self.mode=='rules':return self.boundaries()
         if self.mode.startswith(('inspect-','crash-')):return self.interruption()
         n,m={'small':(3,5),'quick':(50,4),'one':(1,500),'ten':(10,500),'full':(50,500)}[self.mode]

@@ -1,7 +1,6 @@
 """Turn a complete import job into requests for the existing holding-policy engine."""
 from collections import defaultdict, Counter
 from contextlib import closing
-from datetime import date
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -10,7 +9,7 @@ from uuid import uuid4
 import product_strategies as rules
 import strategy_import_files as files
 from product_strategy_identity import unit_name
-from product_strategies_io import maintenance, LONG
+from product_strategies_io import maintenance, LONG, DateError, import_day
 from purchase_io import code
 from runtime_support import checkpoint
 from strategy_job import Job, pair_of, unpack, ARCHIVE
@@ -19,8 +18,8 @@ from work_repository import Conflict, now, today, read_connection
 AUTO, ADD, EDIT, OFF, ON, APPLY = MODES = (
     '新增或更新','仅新增','仅修改','批量停用','批量恢复','应用其他电脑的策略')
 HINTS = (
-    '例如统一设置最高持有量 1。有唯一长期策略就更新，没有就新建并生效。有歧义先核对。',
-    '例如给未配置的店品新增下限。已设置的保留原样，不叠加第二条。',
+    '例如统一设置最高持有量 1。唯一生效常规按原编号更新，日期留空沿用，填写会改期。没有策略才新建。',
+    '例如给未配置的店品新增下限。按本机门店和商品编码判断，已有生效常规保留跳过。来源编号和版本仅供追溯。',
     '例如把原上限调到 5。未找到原策略时先核对，不会新建。',
     '例如停止一批原限制。只填两列编码即可，保留数量和有效期。',
     '例如重新启用已停用的原策略。只填两列编码即可，不会新建或延长有效期。',
@@ -36,11 +35,12 @@ def begin(path,options,progress,cancel):
     raw=path.read_bytes()
     if not raw:
         raise ValueError('文件为空，请重新选择。')
-    kind,rows,meta=files.load(raw,options['mode']==APPLY,options.get('scope',''),progress,cancel)
+    provenance={}
+    kind,rows,meta=files.load(raw,options['mode']==APPLY,options.get('scope',''),progress,cancel,provenance=provenance)
     file={'name':path.name,'sha':sha256(raw).hexdigest()}
     job=Job('Excel 导入',source=dict(file=file,content=raw),rows=rows,active=set(rows))
     job.form=dict(options,type=kind,transfer=meta,undo=[],token=uuid4().hex,
-                  raw=files.digest(list(rows.items())))
+                  raw=files.digest(list(rows.items())),**provenance)
     job.renumber()
     return job
 
@@ -52,10 +52,7 @@ def set_options(job,options):
         raise ValueError('本机企业范围与交接清单不符。')
     for field in ('start','end'):
         if options[field] and not (field=='end' and options[field]==LONG):
-            try:
-                date.fromisoformat(options[field])
-            except ValueError:
-                raise ValueError('统一日期请按 YYYY-MM-DD 填写。') from None
+            import_day(options[field],files.TITLES[field])
     if any(job.form.get(k)!=v for k,v in options.items()):
         if job.form['mode']!=options['mode']:
             job.edits={}
@@ -98,14 +95,23 @@ def undo(job):
     job.renumber()
 
 
+def _references(job,keys):
+    rows=[job.row(n) for n in keys]
+    if job.form['mode']==ADD:
+        return [dict(store=r.get('store'),sku=r.get('sku')) for r in rows]
+    return rows
+
+
 def recheck(job,repo,cancel):
     # Refresh only on an explicit recheck. Bound rows still carry their own revision.
     checkpoint(cancel)
     if set(job.rows)!=job.active or files.digest(list(job.rows.items()))!=job.form['raw']:
         raise Conflict('原表行或作业范围与原件不符，请重新选择原文件。')
-    current=rules.grouped(repo.list(requests=[job.row(n) for n in job.rows]))
+    refs=_references(job,job.rows)
+    targets={pair_of(r) for r in refs}
+    current=rules.grouped(repo.list(requests=refs))
     if job.basis and any({p['id'] for p in entries} - {p['id'] for p in current.get(pair,())}
-                         for pair,entries in job.basis.items()):
+                         for pair,entries in job.basis.items() if job.form["mode"]!=ADD or pair in targets):
         raise Conflict('原作业中的策略已退出，旧稿不可重新匹配。请用新模板另建作业。')
     job.basis=current
     if not job.rev or job.day!=today():
@@ -147,7 +153,8 @@ def prior_keys(job):
     if job.form['mode']==APPLY:
         return {n:files.digest(['交接',job.form['scope'],raw['origin']]) for n,raw in job.rows.items()}
     # Protect corrections when the uncorrected original is imported again.
-    return {n:files.digest(['原件',job.form['raw'],job.form['mode'],n]) for n in job.rows}
+    original=job.form.get('original_key',job.form['raw'])
+    return {n:files.digest(['原件',original,job.form['mode'],n]) for n in job.rows}
 
 
 def prior(db,keys):
@@ -166,7 +173,7 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
     cross=mode==APPLY
     for k,why in raw.get('_bad',{}).items():
         if k not in job.edits.get(n,{}) and not (raw.get('_release') and k in ('revision','id')):
-            raise Problem('单元格错误',why,'请在原行改为可信的文本或实际值',files.TITLES[k])
+            raise Problem('单元格错误',why,'请在原行改为可信的文本或实际值',files.TITLES.get(k,'状态'))
     s,k=pair_of(raw)
     if not s or not k or any(str(raw[key])!=str(raw[key]).strip() for key in ('store','sku')):
         raise Problem('编码错误','门店或商品编码缺失或含首尾空格','请核对原始文本编码','门店编码、商品编码')
@@ -183,6 +190,8 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
             raise Problem('商品身份','商品名称、条码或本机档案与来源不一致','请重新核准两端的商品身份','商品编码',locked=True)
         if not unit_name(raw.get('unit')) or unit_name(raw.get('unit'))!=unit_name(product.get('unit')):
             raise Problem('单位差异','来源与本机商品单位缺失或不一致','核对商品单位后重新导出','库存单位',locked=True)
+        if raw.get('role')=='临时调整':
+            raise Problem('来源临时安排','此项为临时调整，不能覆盖或新建常规策略','请保留本机，另用临时调整核对起止日期')
         if raw['enabled']!='启用':
             raise Problem('来源已停用','来源是停用记录，不会自动停用或创建本机规则','保留本机或另用批量停用核对')
     if prev:
@@ -191,8 +200,10 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
             raise Problem('本机后改','原采用后本机策略被修改、停用或移除','本次请保留本机。确需调整时从本机原策略办理')
         if cross and raw['origin_revision']<source_version:
             raise Problem('旧清单','本机已采用更新的来源版本','请保留本机或重新导出')
-        if not cross and not raw.get('_ack'):
+        if not cross and mode!=ADD and not raw.get('_ack'):
             raise Problem('已修正原表','原作业曾修正本行。重导原值可能覆盖修正','请保留本机，或选定原策略重新核对')
+    if mode in (EDIT,OFF,ON) and raw.get('_release') and (job.rows[n].get('id') or job.rows[n].get('revision')):
+        raise Problem('版本变化','修改、停用或恢复必须核实原记录编号及版本','请从原记录重新导出或保留本机')
     if raw.get('_release'):
         data.pop('id',None)
         data.pop('revision',None)
@@ -203,6 +214,37 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
     op=rules.text(data.pop('operation',''))
     if op not in ('','启用','停用','新增','修改'):
         raise Problem('操作不明','旧表操作无法识别','请核对旧操作列或使用简化表','操作')
+    regular=[p for p in existing if not p.get('temporary')]
+    if mode==ADD:
+        original=job.rows[n]
+        if (op=='停用' or original.get('operation')=='停用' or
+                original.get('_source_state') in ('已停用','停用','已删除','删除','已到期')):
+            raise Problem('来源不可新增','原记录已停用、退出或过期，不能按启用记录新建','请核对原记录或保留本机')
+        if opts['type']=='原记录导出' and original.get('_source_state'):
+            raise Problem('来源状态待核','原记录状态无法确认或为临时安排','请核对原记录，临时策略另用临时调整')
+        if op not in ('','新增') and not (op=='启用' and opts['type']=='原记录导出'):
+            raise Problem('操作冲突','旧表操作与仅新增不一致','请先核对操作列')
+        # Only the destination pair is an identity. Never carry a copied primary
+        # key into maintenance(), even when the same ID exists on this machine.
+        data.pop('id',None)
+        data.pop('revision',None)
+        if s not in stores or stores[s].get('outside'):
+            raise Problem('门店身份','目标门店不在当前有效目录','核对本机门店档案')
+        product=products.get(k)
+        if not product or product.get('issue'):
+            raise Problem('商品身份','目标商品不存在或身份待核','请核对本机商品档案')
+        units={unit_name(x) for x in (data.get('unit'),product.get('unit'),
+                                     *(p.get('unit') for p in existing)) if unit_name(x)}
+        if len(units)>1:
+            raise Problem('单位差异','库存单位与目标档案不一致','核对库存单位后重新导入')
+        if existing:
+            if len(regular)!=1:
+                raise Problem('多条候选' if regular else '仅有临时策略',
+                              '目标有多条常规记录或仅有临时安排','核对目标原记录或明确跳过')
+            match=regular[0]
+            if match.get('retirement') or rules.status(match,job.day)!='生效中' or not rules.has_bounds(match):
+                raise Problem('原状态待核','已有常规策略为'+rules.status(match,job.day)+'或已清除、预约退出','核对原记录，不自动新增或恢复')
+            return None,match,'仅新增 · 目标店品已有生效常规，保留本机'
     has_id=bool(data.get('id'))
     if has_id!=('revision' in data):
         raise Problem('引用残缺','版本有值但缺少对应策略编号' if not has_id else '原策略编号存在但缺少版本',
@@ -230,9 +272,20 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
             mode=EDIT
     elif op and opts['type']!='原记录导出' and op!={ADD:'新增',EDIT:'修改',OFF:'停用',ON:'启用'}.get(mode):
         raise Problem('操作冲突','旧表操作与本次方式不一致','请确认原操作，或回到新增或更新按旧表操作核对','操作')
-    if opts['type']=='原记录导出' and mode==AUTO and op in ('启用','停用'):
-        if not fixed or fixed['enabled']!=(op=='启用'):
-            mode=ON if op=='启用' else OFF
+    if mode in (AUTO,APPLY):
+        if opts['type']=='原记录导出' and (not fixed or op=='停用' or raw.get('_source_state')):
+            raise Problem('来源状态待核','原记录缺少有效引用或非生效常规','核对原记录，停用或恢复请选对应方式')
+        if (fixed and fixed.get('temporary')) or (existing and not regular):
+            raise Problem('仅有临时策略','不能将临时安排作为常规策略更新','请核对原记录，临时调整请单独办理')
+        if mode==AUTO and fixed and rules.status(fixed,job.day)=='已到期':
+            raise Problem('已到期','原策略已经到期','请明确核实原有效期后单独修改')
+        if len(regular)>1:
+            raise Problem('多条候选','同一店品有多条常规候选','请核对期间和版本，另用仅修改定位原记录')
+        existing=regular
+    elif mode==EDIT and not fixed and existing:
+        if not regular:
+            raise Problem('仅有临时策略','请明确选择临时调整原记录','请核对原记录编号和版本')
+        existing=regular
     state=mode in (OFF,ON)
     local={f:data[f] for f in ('start','end') if f in data}
     if not state and not cross:
@@ -243,7 +296,7 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
     start=date_fields.get('start') or job.day
     end=date_fields.get('end')
     if mode==ADD and fixed:
-        return None,fixed,'已定位本机策略，仅新增时保留本机'
+        raise Problem('操作冲突','明确新增不能修改已选记录','请返回核对本次办理方式')
     if not fixed:
         if not existing:
             if mode==ON:
@@ -257,12 +310,15 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
             if mode==ON and match['end'] and match['end']<job.day:
                 raise Problem('已到期','原策略已经到期，不能直接恢复','请先核对原策略的有效期')
             exact=(match['start'],match['end'])==(start,end)
-            if (local and not exact) or (not local and match['end']):
+            # AUTO is anchored to one current regular ID, never to a date interval.
+            if mode!=AUTO and ((local and not exact) or (not local and match['end'])):
                 raise Problem('期间待核','仅有临时策略或期间不一致，不能据此新增或改期','先定位原记录，另加临时规则请用临时调整','生效日期、失效日期')
             fixed=match
     if fixed:
         if mode==ADD:
             return None,fixed,'仅新增，已有配置保留本机'
+        if mode==AUTO and (fixed.get('retirement') or not rules.has_bounds(fixed)):
+            raise Problem('原状态待核','原策略已预约退出或已无有效限制','请先核对原策略状态')
         if prev and fixed['id']!=prev[0]:
             raise Problem('本机后改','与原采用的目标不同','请核实原回执后从本机原记录办理')
         if not state and not fixed['enabled'] and not (
@@ -298,6 +354,13 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
         if fixed and not any(req.get(side,fixed.get(side)) is not None for side in ('minimum','maximum')):
             raise Problem('两侧均清除','清除后将不再有任何限制','请改用批量停用，或至少保留一侧限制','最低持有量、最高持有量')
     if fixed:
+        if not state:
+            proposed_start=req.get('start') or fixed['start']
+            proposed_end=req.get('end',fixed['end'])
+            if proposed_end and proposed_end<proposed_start:
+                raise DateError('生效日期、失效日期','失效日期早于生效日期，请同时核对留空沿用的原日期')
+            if mode==AUTO and proposed_end and proposed_end<job.day:
+                raise Problem('已到期','拟定失效日早于核对日，不能自动结束常规策略','请明确核对失效日或办理停用')
         req.update(id=fixed['id'],expected=fixed['revision'])
     req['pair_version']=pair_guard
     return req,fixed,''
@@ -306,6 +369,8 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
 def _issue(error):
     if isinstance(error,Problem):
         return error
+    if isinstance(error,DateError):
+        return Problem('日期错误',str(error),'请修正日期，零点时间可直接读取，不会自动截去非零时刻',error.field)
     why=str(error)
     if any(t in why for t in ('isoformat','day is out','month must','日期','截止')):
         return Problem('日期错误','起止日期无效或先后颠倒','请核对生效和失效日期','生效日期、失效日期')
@@ -345,7 +410,7 @@ def retired_origins(db,job):
     # Also guard an unversioned replay of the very same saved workbook.
     # An explicitly new seven-column ADD is allowed to create a fresh identity.
     digest=job.source['file']['sha']
-    if job.form['mode']!=ADD and db.execute(
+    if (job.form['mode']!=ADD or job.form['type']!='简化表') and db.execute(
             "SELECT 1 FROM sqlite_schema WHERE name='source_files'").fetchone() and db.execute(
             'SELECT 1 FROM source_files WHERE sha=?',(digest,)).fetchone():
         sql="""SELECT json_extract(v.payload,'$.source.line')
@@ -360,7 +425,7 @@ def retired_origins(db,job):
 def evaluate(job,keys,repo,catalog,stores,cancel,detail):
     if set(keys)!=job.active or set(keys)!=set(job.rows):
         raise Conflict('Excel 需要完整核对全部原表行。')
-    policies=repo.list(requests=[job.row(n) for n in keys])
+    policies=repo.list(requests=_references(job,keys))
     current=rules.grouped(policies)
     products=catalog.validation(set(job.skus)) if catalog else {}
     codes={k:barcode(catalog,k) for k in job.skus}
@@ -409,7 +474,7 @@ def evaluate(job,keys,repo,catalog,stores,cancel,detail):
             rec['new']=value
             if not old and value['end'] and value['end']<job.day:
                 raise Problem('已到期','拟新增策略的失效日期已过','请核对失效日期')
-            token=(pair,req.get('id')) if old else (pair,value['start'],value['end'])
+            token=(pair,req.get('id'))
             grouped[token].append(n)
             planned[n]=req
         except (ValueError,ArithmeticError,TypeError,OverflowError) as exc:
@@ -452,6 +517,9 @@ def evaluate(job,keys,repo,catalog,stores,cancel,detail):
                ('恢复' if req['enabled'] else '停用') if 'enabled' in req else '更新')
         why={'新增':'新建并生效','更新':'已匹配原策略，空白保留','停用':'保留原数量，仅停用',
              '恢复':'重新启用原策略','无变化':'与本机一致，不增版'}[state]
+        if state=='更新' and any(old[k]!=rec['new'][k] for k in ('start','end')):
+            rec['rescheduled']=True
+            why=f"原编号改期 · V{old['revision']} → V{old['revision']+1}，空白沿用"
         if state=='新增' and rec['new']['start']>job.day:
             why='新建，按生效日启用'
         if job.form['mode']==APPLY and old:
@@ -459,12 +527,20 @@ def evaluate(job,keys,repo,catalog,stores,cancel,detail):
                        if job.row(n).get(f) is None and old.get(f) is not None]
             if preserved:
                 why+=' · 来源空白，保留本机'+'及'.join(preserved)
+        if state=='新增' and job.form['mode']==ADD and job.rows[n].get('id'):
+            why+=' · 按目标店品新建本机编号'
         if p and p['overlap']:
             why+=f" · 与 {len(p['overlap'])} 条策略重叠，按期间合并"
         rec.update(state=state,why=why)
     proposal['notices']=[dict(line=n,store=r['store'],sku=r['sku'],reason=r['why'])
                          for n,r in ledger.items() if r['state']=='待处理']
-    detail.update(ledger=ledger,origins=origins,previous=previous,
+    pairs={pair_of(r) for r in ledger.values()}
+    duplicates=sum(sum(not p.get('temporary') and not p.get('closed_by') and rules.has_bounds(p)
+                       and rules.status(p,job.day)=='生效中' for p in current.get(pair,()))>1 for pair in pairs)
+    detail.update(rescheduled=sum(bool(row.get('rescheduled')) for row in ledger.values()),
+                  unique_pairs=len(pairs), duplicate_pairs=duplicates,
+                  duplicate_rows=sum('duplicate' in r for r in ledger.values()),
+                  ledger=ledger,origins=origins,previous=previous,
                   counts=Counter(r['state'] for r in ledger.values()))
     return proposal,products,current
 

@@ -22,15 +22,16 @@ from ui_controls import button, label
 LIMIT_START = 32 + len(FINAL_COLUMNS)
 LIMIT_FIELDS = tuple(range(LIMIT_START, LIMIT_START+len(LIMIT_COLUMNS)))
 INVENTORY_FIELDS = tuple(range(LIMIT_START+len(LIMIT_COLUMNS), LIMIT_START+len(LIMIT_COLUMNS)+len(INVENTORY_COLUMNS)))
-COLUMN_ORDER = (0, 4, 1, 2, 3, 28, 30, 29, 18, 19, 20, 5, 6, 21, 22, 7, 31, 23, 8, 9, 10, 11, 12,
+POOL_COLUMNS=(INVENTORY_FIELDS[-1]+1, INVENTORY_FIELDS[-1]+2)
+COLUMN_ORDER = (0, 4, 1, 2, *POOL_COLUMNS, 3, 28, 30, 29, 18, 19, 20, 5, 6, 21, 22, 7, 31, 23, 8, 9, 10, 11, 12,
                 14, *INVENTORY_FIELDS, 15, 24, 25, 26, 27, 13, 16, 17, 33, *LIMIT_FIELDS,
                 *(column for column in range(32,LIMIT_START) if column != 33))
 COLUMN_WIDTHS = (47, 99, 66, 130, 168, 68, 50, 82, 73, 86, 76, 100, 100, 175, 252, 92, 90,
                  110, 64, 64, 85, 103, 103, 85, 96, 96, 96, 95, 130, 87, 115, 88,
-                 *(width for _, _, width in (*FINAL_COLUMNS,*LIMIT_COLUMNS)), *(width for _,width in INVENTORY_COLUMNS))
+                 *(width for _, _, width in (*FINAL_COLUMNS,*LIMIT_COLUMNS)), *(width for _,width in INVENTORY_COLUMNS),94,112)
 BASE_COLUMNS = frozenset((0, 4, 9))
 VIEWS = {
-    '常规补货': (1, 2, 19, 5, 6, 7, 8, 11, 15),
+    '常规补货': (1, 2, *POOL_COLUMNS, 19, 5, 6, 7, 8, 11, 15),
     '库存深度': (1, 2, 20, 5, 6, 21, 22, 8, 12, 15),
     '库存数量': (1, 2, 5, 6, *INVENTORY_FIELDS, 14),
     '资金治理': (1, 2, 23, 24, 25, 11, 26, 27),
@@ -695,6 +696,18 @@ def detail_html(model, index):
         return prefix + ''.join(lines)
     import daily_exclusions as exclusions
     body = f'<b>{text(row.get("D"))}</b>'
+    view=model.money.views[model.key(index)]
+    if view.get('_daily_policy') or view.get('_preissue'):
+        from normal_exports import visible_decision
+        from daily_policy import note
+        reason=visible_decision(view)
+        fields=[('拟签发依据',reason)]
+        if view.get('_daily_policy') and reason!=note(view):
+            fields.append(('本次政策贡献',note(view)))
+        body+=section('本次决策理由', fields)
+    if row.get('_business_pool'):
+        from business_pool import detail
+        body += section('经营资格与保障', detail(row))
     if 'excluded' in choice.flags:
         body += section('作业排除', (('原因', model.risk_text(index)),))
     if CONSUMABLES in choice.flags:

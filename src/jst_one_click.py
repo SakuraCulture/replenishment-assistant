@@ -64,8 +64,9 @@ def _verified_binding(db, head, shop, profile, cancel):
                     and payload['profile']['values'] == profile['values']
                     and proof.get('file_sha') == saved['file_sha']
                     and binding.get('warehouse') == head['warehouse'] and binding.get('shop') == shop['name']
-                    and all(binding.get(k) for k in ('company', 'coid', 'uid', 'shop_id'))
-                    and binding.get('version') is not None):
+                    and binding.get('shop_id')):
+                if not automatic.stable_target(binding,binding):
+                    raise automatic.Check('历史企业ID或店铺ID未核实，请查原凭据')
                 return binding, ''
     return None, '配送资料或店铺已变更' if seen else '首次核对配送与店铺'
 
@@ -89,6 +90,8 @@ def _prepare_entry(path, db, head, pending, cancel):
     purchases.validate_head(db, head)
     from order_keys import validate_demand_basis
     validate_demand_basis(db, head)
+    from daily_order_rounds import daily
+    is_daily = daily(db,head)
     original = tasks.read_warehouse_order(db, head)
     if original and tasks.manual_pending(original):
         raise automatic.Check('本单已转人工办理，请先核对原平台订单')
@@ -102,7 +105,8 @@ def _prepare_entry(path, db, head, pending, cancel):
         if paid and not paid['payload'].get('pending') and not (redo and redo['successor']==original['online']):
             raise automatic.Check('该单已保存正式付款，请进入后续环节')
         return {'head': head, 'mode': 'recover', 'online': original['online'], 'sequence': original['sequence'],
-                'shop': original['payload']['shop']}
+                'shop': original['payload']['shop'], 'gid':original['gid'], 'daily':is_daily,
+                'binding':(original.get('proof') or {}).get('binding')}
     blocker = saved_execution_reason(db, head, allow_redo=True)
     if blocker:
         raise automatic.Check(blocker + '，请核对原订单')
@@ -143,7 +147,11 @@ def _prepare_entry(path, db, head, pending, cancel):
         elif proof.get('one_click_review'):
             binding, reason = None, '原预览待人工核对'
             resume = (original['stage']=='PREVIEWED' and proof['one_click_review']==original['sequence'])
-    config = dict(shop=shop, profile_version=profile['version'], binding=binding,
+    prior = ((original or {}).get('proof') or {}).get('binding')
+    if prior and prior.get('shop')!=shop['name']:
+        prior = {k:prior.get(k) for k in ('warehouse','coid')}
+    company=automatic.allocation_company(db,generation) if gid and is_daily else None
+    config = dict(company=company,daily=is_daily, prior=prior, shop=shop, profile_version=profile['version'], binding=binding,
                   review_reason=reason, resume_review=resume)
     return {'head': head, 'mode': 'order' if gid else 'allocate', 'gid': gid, 'basis': generations.digest(basis),
             'online': (original or {}).get('online'), 'sequence': (original or {}).get('sequence'), **config}
@@ -197,7 +205,9 @@ def _unchanged(path, selected, results, progress, cancel):
 
 
 def _account_scope(account, warehouse):
-    if (account.get('mappingVerified') is True and account.get('warehouse')==warehouse
+    import re
+    if (re.fullmatch('[1-9][0-9]*',str(account.get('expectedCoid')))
+            and account.get('mappingVerified') is True and account.get('warehouse')==warehouse
             and all(account.get(k) for k in ('expectedCompany','expectedCoid','expectedUid'))
             and account.get('bindingVersion') is not None):
         return dict(warehouse=warehouse, company=account['expectedCompany'], coid=account['expectedCoid'],
@@ -206,8 +216,17 @@ def _account_scope(account, warehouse):
 
 def _matches(scope, entry):
     binding = entry['binding']
-    return bool(scope) and (bool(entry.get('review_reason')) if binding is None
-                            else all(binding.get(k)==v for k,v in scope.items()))
+    if not scope:
+        return False
+    if not entry.get('daily'):
+        return (bool(entry.get('review_reason')) if binding is None
+                else all(binding.get(k)==v for k,v in scope.items()))
+    if entry.get('company') and entry['company']!=scope['coid']:
+        return False
+    for original in (binding,entry.get('prior')):
+        if original is not None and any(original.get(k)!=scope[k] for k in ('warehouse','coid')):
+            return False
+    return bool(binding or entry.get('review_reason'))
 
 
 def _refresh(path, owner, warehouse, entries, progress, cancel, trace, shared=None):
@@ -219,12 +238,14 @@ def _refresh(path, owner, warehouse, entries, progress, cancel, trace, shared=No
     account = next((a for a in accounts if a['warehouse']==warehouse),{})
     scope = _account_scope(account, warehouse)
     if not any(_matches(scope,e) for e in entries):
-        return None, '仓账号或绑定版本已变化，请核验本仓及店铺'
+        return None, '仓账号未核实或企业ID与原仓不一致，请核验本仓及店铺'
     if not account.get('enabled'):
         raise automatic.Check('该仓自动同步尚未启用')
     if shared:
         receipt=shared['payload']['new_batch']['stock_proof'][warehouse]
-        if _account_scope(receipt['verified_account'], warehouse)!=scope:
+        source=_account_scope(receipt['verified_account'],warehouse)
+        if not source or source['coid']!=scope['coid'] or (
+                source!=scope and not all(e.get('daily') for e in entries)):
             return None,'本轮库存账号与本次下单账号不符，请核对原预览'
         progress(warehouse+'沿用本批已刷新的库存及原分配顺序')
         return receipt,None
@@ -423,7 +444,8 @@ def _order(path, entry, gid, browser, scope, progress, cancel):
                 or order['payload']['profile']['version'] != entry['profile_version']):
             raise automatic.Check('原任务或配送与店铺资料已变化，请核对原任务')
         preview, = automatic.process(path, [online], browser, 'preview', progress, cancel,
-                                     approved={online: order['sequence']}, expected_binding=entry['binding'],
+                                     approved={online: order['sequence']}, expected_binding=({**entry['binding'], **scope}
+                                         if entry['binding'] else None),
                                      review_account=scope if entry['review_reason'] else None)
         if not preview['ok'] or preview['stage'] != 'PREVIEWED':
             return _result(head, '预览待核', preview['reason'], online=online)
@@ -475,8 +497,19 @@ def submit_reviews(path, approved, owner, progress=lambda _: None, cancel=None):
                         raise automatic.Check('核对内容已变化，未提交。请重新打开原预览')
                     wh = h['warehouse']
                     scope = _account_scope(accounts.get(wh,{}),wh)
-                    if not _matches(scope,review):
-                        raise automatic.Check('仓账号或绑定版本已变化，未提交。请核对本仓及店铺')
+                    with closing(wr.read_connection(path)) as db:
+                        order = tasks.read(db,online)
+                    if not order or not _matches(scope,{**review,'daily':automatic.confirmation.daily_read(order)}):
+                        raise automatic.Check('仓账号未核实或企业ID与原仓不一致，未提交。请核对本仓及店铺')
+                    if any(review['binding'].get(k)!=v for k,v in scope.items()):
+                        preview, = automatic.process(path,[online],browser,'preview',progress,cancel,
+                            approved={online:review['sequence']},review_account=scope,
+                            expected_binding={**review['binding'],**scope})
+                        if not preview['ok'] or preview['stage']!='PREVIEWED':
+                            raise automatic.Check(preview['reason'])
+                        r = _review_row(path,h,online,review['gid'],preview['sequence'],review['reason'])
+                        if any(r['review'][k]!=v for k,v in review.items() if k not in ('sequence','binding')):
+                            raise automatic.Check('重新预览后金额或内容发生变化，未提交。请核对新预览')
                     status, = automatic.process(path,[online],browser,'submit',progress,cancel,
                                                 approved=reviewed_scope([r]),
                                                 prepare_payment=jst_fulfillment.pull_order_payment)
@@ -522,7 +555,7 @@ def execute(path, approved, owner, progress=lambda _: None, cancel=None, *, shar
             for entry in new_by_warehouse[wh]:
                 if not _matches(scope, entry):
                     head = entry['head']
-                    results[_key(head)] = _result(head,'待核','仓账号或绑定版本已变化，请核验本仓及店铺')
+                    results[_key(head)] = _result(head,'待核','仓账号未核实或企业ID与原仓不一致，请核验本仓及店铺')
         else:
             for entry in new_by_warehouse[wh]:
                 head = entry['head']
@@ -544,9 +577,14 @@ def execute(path, approved, owner, progress=lambda _: None, cancel=None, *, shar
                     key = _key(head)
                     wh = head['warehouse']
                     scope = _account_scope(accounts.get(wh,{}),wh)
-                    if entry['mode']!='recover' and (not _matches(scope,entry)
-                            or key in gids and scope!=_account_scope(receipts[wh]['verified_account'],wh)):
-                        results[key] = _result(head,'待核','仓账号或绑定版本已变化，请核验本仓及店铺')
+                    if (key in gids and shared and entry.get('daily') and
+                            (not scope or scope['coid']!=receipts[wh]['verified_account']['expectedCoid'])):
+                        results[key]=_result(head,'待核','原库存与当前企业ID不一致，保留原分配')
+                        continue
+                    if (entry['mode']!='recover' or entry.get('daily')) and (not _matches(scope,entry)
+                            or key in gids and (not shared or not entry.get('daily'))
+                            and scope!=_account_scope(receipts[wh]['verified_account'],wh)):
+                        results[key] = _result(head,'待核','仓账号未核实或企业ID与原仓不一致，请核验本仓及店铺')
                         continue
                     try:
                         results[key] = _order(path, entry, gids.get(key, entry.get('gid')), browser, scope, progress, cancel)

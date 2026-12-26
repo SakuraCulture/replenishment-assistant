@@ -23,6 +23,7 @@ MODES = {
         'add_units': '增加库存单位', 'subtract_units': '减少库存单位',
         'packs': '每款设为相同最小出库单位个数', 'quantity': '设置相同库存单位数量', 'zero': '清零',
     },
+    '重新铺货': {'reintroduce':'仅未经营可选商品 · 每款补足指定出库单位数'},
     '比例': {'percent_up': '在当前拟签发量基础上增加', 'percent_down': '在当前拟签发量基础上减少',
            'percent_of': '调整至当前拟签发量的比例'},
     '深度': {'days_up': '增加指定天数的需求量', 'days_down': '减少指定天数的需求量',
@@ -38,6 +39,10 @@ def adjusted(row, current, mode, amount, rounding):
     """Return theoretical and pack-valid quantities, plus an unmet constraint if any."""
     if current is None or current < 0:
         raise ValueError('当前拟签发数量待核')
+    if mode=='reintroduce':
+        if amount<=0:raise ValueError('请输入正整数箱数或出库单位数')
+        q=max(current,preissue.decimal(old_rules.adjusted_quantity(row,current,'packs',amount)))
+        return q,preissue.quantity(q,row['BD']),''
     if mode in EXACT_MODES:
         quantity = old_rules.adjusted_quantity(row, current, mode, amount)
         return preissue.decimal(quantity), quantity, ''
@@ -99,7 +104,7 @@ def plan(model, indices, mode, amount, reason, rounding='nearest', *, allow_skip
     amount = preissue.decimal(amount, '调整值')
     if amount < 0:
         raise ValueError('调整值不能为负数')
-    if mode in ('add', 'subtract', 'packs') and amount != amount.to_integral_value():
+    if mode in ('add', 'subtract', 'packs','reintroduce') and amount != amount.to_integral_value():
         raise ValueError('最小出库单位个数须为非负整数')
 
     updates = {}
@@ -135,6 +140,8 @@ def plan(model, indices, mode, amount, reason, rounding='nearest', *, allow_skip
                     if legal < preissue.decimal(next_qty):
                         next_qty = preissue.quantity(legal,row['BD'])
                         problem = '按指定最高持有量及箱规调整'
+                from business_pool import guard
+                guard(row,next_qty,mode=mode)
                 guard_new(model.results[store], row, 'manual', next_qty)
                 if model.lists[store].get(old.get('list_revision'), {}).get('kind') == 'new':
                     guard_new(model.results[store], row, 'new', next_qty)
@@ -349,11 +356,11 @@ class BulkDialog(AsyncDialog):
     def change_mode(self, *_):
         mode = self.mode.currentData() or ''
         unit = '%' if mode.startswith('percent_') else '天' if mode.startswith(('days_', 'depth_')) else '库存单位'
-        if mode in ('add', 'subtract', 'packs'):
+        if mode in ('add', 'subtract', 'packs','reintroduce'):
             unit = '出库单位'
         self.amount_label.setText(unit)
         self.amount.setEnabled(mode != 'zero')
-        self.rounding.setEnabled(mode not in EXACT_MODES and not mode.endswith(('_min', '_max')))
+        self.rounding.setEnabled(mode!='reintroduce' and mode not in EXACT_MODES and not mode.endswith(('_min', '_max')))
         if mode.endswith(('_min', '_max')):
             self.rounding.setCurrentIndex(1 if mode.endswith('_min') else 2)
         self.rounding.setToolTip('下限向上取整，上限向下取整。数量按每款的实际供货仓箱规处理。')

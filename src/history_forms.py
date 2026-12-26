@@ -68,7 +68,7 @@ def form(repo,order,scope,sku,cancel=None):
         import order_lifecycle
         downstream=order_lifecycle.snapshot(repo.work.path,order,cancel=cancel) if wh else None
         later=next((x for x in downstream['rows'] if x[0]==sku),None) if downstream else None
-        data={'签发事实':{'商品编码':sku,'商品名称':d.get('D'),'供货仓':d.get('AU'),'签发数量':sem.order_quantity(d),'签发金额':sem.order_amount(d),'已记录核心理由':normal_exports.decision(d)},
+        data={'签发事实':{'商品编码':sku,'商品名称':d.get('D'),'供货仓':d.get('AU'),'签发数量':sem.order_quantity(d),'签发金额':sem.order_amount(d),'已记录核心理由':normal_exports.visible_decision(d)},
               '当时销量库存':{LABELS[k]:d.get(k,'历史未留存此项') for k in ('H','I','J','K','L','N','BA')},
               '实际参数与供货':{LABELS[k]:d.get(k,'历史未留存此项') for k in ('AG','AH','AN','AL','BD','V','U')},
               '数量变化':{LABELS[k]:d.get(k,'历史未留存此项') for k in ('AR','BQ','AS','_base_qty','_candidate_qty','_budget_gap')},
@@ -90,7 +90,7 @@ def form(repo,order,scope,sku,cancel=None):
             # Execution is budget/status-aware; _execution_* alone is only a
             # pre-budget first-fill override, absent on ordinary moving goods.
             data['_execution_qty']=sem.order_quantity(d);data['_execution_amount']=sem.order_amount(d)
-            data.update(核心理由=normal_exports.decision(d),当时资料与来源=d.get('_meta'),一箱例外=d.get('_audit'))
+            data.update(核心理由=normal_exports.visible_decision(d),当时资料与来源=d.get('_meta'),一箱例外=d.get('_audit'))
             if d.get('_inbound_cap'):data['在途保底限制']=d['_inbound_cap']
             risk=sem.inbound_risk(d)
             if risk:data['需人工复核']=risk['text']

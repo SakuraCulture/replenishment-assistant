@@ -533,6 +533,7 @@ def save(repo,review,facts,operator,progress=lambda _:None,cancel=None):
                 if source:values['source']=dict(source,line=r['line'])
                 rules.write_version(db,values)
             changed.append([s,k,r['source'],ident,r['op']])
+        rules.guard_versions(db,[item[3] for item in changed if item[3]])
         receipt=dict(id=uid,day=day,actor=actor,action=opts,changed=changed,
             omitted=[[s,k,r['problem'] or r['op']] for (s,k),r in review['rows'].items() if (s,k) not in take])
         db.execute('INSERT INTO holding_actions VALUES(?,?,?,?)',(uid,saved,token,dumps(receipt)))

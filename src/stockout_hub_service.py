@@ -52,6 +52,9 @@ def preview(root,mode,warehouses=None,*,basis_version=None):
     result={'mode':mode,'day':day,'basis':settings,'warehouses':outputs,'required':required,
             'stores':(settings or {}).get('stores',[]),
             'publication_basis':{'store':store_pub,'warehouse':warehouse_pubs}}
+    if settings:
+        from stockout_settings import supply_limits
+        result['supply_limits'] = supply_limits(stores.root, settings['stores'])
     result['token']=digest(result)
     return result
 
@@ -125,6 +128,7 @@ def children(journal,row):
         stores=Repository(journal.root);stores.initialize()
         expected=row.get('publication_basis')
         stores.new_run(run_id=row['store_run'],basis_version=row['basis']['version'],trigger='hub:'+row['id'],day=row['day'],source_run=row.get('store_source'),
+                       supply_limits=row.get('supply_limits', False),
                        publication_basis={row['day']:expected['store']} if expected and not row.get('store_source') else None)
     if row['warehouse_run']:
         from warehouse_stockout import Repository

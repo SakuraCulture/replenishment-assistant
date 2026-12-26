@@ -213,6 +213,10 @@ class Management(StrategyServices):
         layout.addWidget(self.stock_bar)
         self.dim=choice(('店品明细','按门店查看','按商品查看'))
         self.dim.currentIndexChanged.connect(self.render)
+        from strategy_metrics_ui import show as metrics_view
+        self.dim.hide()
+        self.metrics_btn=menu_button('经营汇总',[(name,partial(self.perform,partial(metrics_view,self,i)))
+                       for i,name in enumerate(('按策略汇总','按门店汇总','按商品汇总'))])
         self.store_btn=button('门店范围',lambda:self.perform(self.select_stores))
         self.sku_btn=button('商品和标签',lambda:self.perform(self.select_skus))
         self.search=edit('门店、商品、标签、编号、原因、经办人')
@@ -221,7 +225,7 @@ class Management(StrategyServices):
                            '资料待核','已停用','待生效','已到期','生效中','已达成','箱规适配达成','未达成明细'))
         self.group.currentIndexChanged.connect(self.render)
         self.fields=menu_button('字段',[])
-        layout.addLayout(row(self.dim,self.store_btn,self.sku_btn,self.group,self.search,self.fields,button('重置',self.reset)))
+        layout.addLayout(row(self.metrics_btn,self.dim,self.store_btn,self.sku_btn,self.group,self.search,self.fields,button('重置',self.reset)))
         self.toolbar=QWidget()
         self.action_btn={}
         for t in ACTIONS:
@@ -406,6 +410,8 @@ class Management(StrategyServices):
         self.toolbar.setVisible(i!=2)
         self.remove_btn.setVisible(i!=2)
         self.box_review.setVisible(i==0)
+        self.metrics_btn.setVisible(i==0)
+        self.dim.setVisible(i!=0)
         self.plans.setVisible(i==0)
         self.stock_bar.setVisible(i==0)
         if i!=0 and self.group.currentText() in ('已达成','箱规适配达成','未达成明细'):
@@ -555,7 +561,7 @@ class Management(StrategyServices):
                 if self.mode!=2 and p.get('closed_by'):continue
                 if matches(p):
                     lookup[p['id'],p['revision']]=[p]
-        axis=self.dim.currentIndex()
+        axis=self.dim.currentIndex() if self.mode!=0 else 0
         def sort(k):
             s,p=pair_of(lookup[k][0])
             return (p,s) if axis==2 else (s,p)

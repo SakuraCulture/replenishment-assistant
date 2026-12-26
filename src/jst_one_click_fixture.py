@@ -113,6 +113,11 @@ class Component:
                 raise ComponentError('RESPONSE_UNKNOWN', '合成断线')
             return {}
         wh, online = spec['warehouse'], spec['online']
+        if action=='order.probe':
+            account=next(a for a in self.accounts if a['warehouse']==wh)
+            return dict(binding=dict(warehouse=wh,shop=spec['shop'],company=account['expectedCompany'],
+                coid=account['expectedCoid'],uid=account['expectedUid'],version=account['bindingVersion'],
+                shop_id='22' if wh=='河北仓' else '44'))
         if action in ('order.preview', 'order.stage_import'):
             if online in self.orders:
                 return {'exists': True}

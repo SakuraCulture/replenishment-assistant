@@ -56,7 +56,7 @@ class WarehouseFallbackTests(unittest.TestCase):
                 ('both_empty', 0, 99, 3, 0, '河北仓'),
                 ('both_empty', 0, 99, None, 3, '河北仓'),
                 ('child_disabled', 0, 99, 3, 3, '河北仓'),
-                ('both_main_disabled', 0, 99, 3, 3, '河北仓')):
+                ('both_main_disabled', 0, 99, 3, 3, '山东仓')):
             with self.subTest(sku=sku, main=main_stock, other=other_stock, price=price, step=step):
                 data=copy.deepcopy(loaded)
                 _, main_meta=next((d,m) for d,m in data['warehouse_rows']['河北仓'] if d['E']==sku)
@@ -69,7 +69,7 @@ class WarehouseFallbackTests(unittest.TestCase):
                 self.assertEqual((d['AU'],d['V'],d['O']),expected_fields)
                 self.assertEqual(m['routing']['version'],DEMAND_ROUTING_VERSION)
                 if expected=='山东仓':
-                    self.assertIn('主仓无可用库存',m['routing']['reason'])
+                    self.assertIn('主仓商品禁用' if sku=='both_main_disabled' else '主仓无可用库存',m['routing']['reason'])
         rows={d['E']:(d,m) for d,m in wc.route_store(loaded,'QA',route)['normalized']}
         d,m=rows['child_only']
         self.assertEqual((d['AU'],d['V'],d['O']),('山东仓',3,3))
@@ -102,7 +102,9 @@ class WarehouseFallbackTests(unittest.TestCase):
             self.assertEqual(a,b);self.assertEqual((a['AG'],a['AH'],a['V'],a['BD']),(9,4,2,6))
             self.assertEqual(a['_meta']['product_row'],next(m['product_row'] for d,m in loaded['warehouse_rows']['河北仓'] if d['E']==sku))
         self.assertGreater(engine.order_quantity(rows['main_only_empty']),0)
-        for sku in ('main_only_disabled','main_only_stopped','both_main_disabled'):
+        self.assertEqual(rows['both_main_disabled']['AU'],'山东仓')
+        self.assertGreater(engine.order_quantity(rows['both_main_disabled']),0)
+        for sku in ('main_only_disabled','main_only_stopped'):
             self.assertEqual(engine.order_quantity(rows[sku]),0)
         self.assertGreater(engine.order_quantity(rows['child_disabled']),0)
         for d in out['rows']:
