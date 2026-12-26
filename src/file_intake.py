@@ -16,6 +16,8 @@ def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None,op
     report={'path':path,'rows':0,'stores':0,'error':''}
     try:
         if operating is None:
+            from operating_data.activity import record
+            record('business_parse',size=Path(path).stat().st_size,root=root)
             before=engine.adapter.digest(Path(path))
             if expected is not None and before!=expected:raise ValueError('已验收文件校验值变化')
         cfg=engine.config();sf=cfg['sales_fields']

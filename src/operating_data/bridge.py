@@ -206,6 +206,9 @@ def selected(center,event,path,use,*,cancel=None,progress=lambda _:None,allow_ne
         if row and row[1]!=event.fingerprint:
             center.incident(event.id,'CONFLICT',event.fingerprint)
             raise ReviewRequired('原任务项收到矛盾回执，原版本保留，冲突已隔离')
+        from .eligibility import no_conflict
+        with center.reader() as db:
+            no_conflict(db,event.id)
         if row and row[0] in ('READY','REVIEW','DAMAGED'):
             ref=center.reference(event,use)
         elif allow_new and 'capture' in flags:

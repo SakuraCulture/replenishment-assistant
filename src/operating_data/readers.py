@@ -40,7 +40,7 @@ def paths_for(value,paths=None,*,use=None):
     return Selection(rows,choices) if choices else rows
 
 
-def choose_ax(root,job,index,actual,use,*,progress=lambda _:None,cancel=None):
+def choose_ax(root,job,index,actual,use,*,progress=lambda _:None,cancel=None,allow_new=None):
     if not use:
         return None
     center=Center.optional(root)
@@ -53,7 +53,11 @@ def choose_ax(root,job,index,actual,use,*,progress=lambda _:None,cancel=None):
         return None
     try:
         event=ax_event(job,index)
-        return selected(center,event,actual,use,progress=progress,cancel=cancel)
+        from .eligibility import check_receipt, local_authority
+        local_authority(root).check(job,code)
+        check_receipt(job, job['record']['items'][index], job['context']['day'], code)
+        return selected(center,event,actual,use,progress=progress,cancel=cancel,
+                        allow_new=(use!='strategy' if allow_new is None else allow_new))
     except Cancelled:
         raise
     except Exception as exc:
@@ -107,6 +111,8 @@ def checked(index,path,*,sources,root=None,cancel=None,**kw):
         return check_file(index,path,cancel=cancel,**kw)
     if choice['mode']=='active':
         return check_file(index,path,cancel=cancel,operating=choice,root=root,**kw)
+    from .activity import record
+    record('shadow_parse',root=root,ref=choice['ref']['dataset'],use=choice['use'])
     old=check_file(index,path,cancel=cancel,**kw)
     try:
         new=check_file(index,path,cancel=cancel,operating=choice,root=root,**kw)

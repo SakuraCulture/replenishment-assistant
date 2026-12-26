@@ -16,6 +16,7 @@ from .storage import Storage,now,require_room,json_text
 from .workbook import CODEC,PARSER,values
 from . import blocks
 from .projection import validate
+from .activity import record as activity
 
 
 def event_record(row):
@@ -46,12 +47,14 @@ def _check_source(path,event):
 
 def _independent(reader,path,cancel,*,check_seal=True):
     from .reference import Reference,compare_rows
+    from .value_view import compare
     with Reference(path) as ref:
         if ref.epoch!=reader.epoch or ref.formats!=reader.formats or len(ref.sheets)!=len(reader.sheets):
             raise ReviewRequired('独立复核发现日期系统、格式或表数差异')
         for s in ref.sheets:
             n=s['index']
-            report=compare_rows(n,ref.rows(n),reader.rows(n,verify_projection=True,cancel=cancel),max_errors=1)
+            original=compare(reader,n,ref.rows(n),cancel)
+            report=compare_rows(n,original,reader.rows(n,verify_projection=True,cancel=cancel),max_errors=1)
             if report['differences']:
                 d=report['differences'][0]
                 raise ReviewRequired(f"独立核对发现表 {n} 行 {d['row']} 列 {d['column']} {d['reason']}")
@@ -125,6 +128,7 @@ class Center(Storage):
             if db.execute('''UPDATE operation SET step=?,updated=?,reason=?,proof=? WHERE id=? AND step='CHECKING' ''',
                           (state,stamp,'、'.join(issues) or None,seal,ds)).rowcount!=1:
                 raise ReviewRequired('入库恢复记录不完整')
+        activity('publish' if not issues else 'quarantine',root=self.root,ref=ds,rows=content['nrows'])
         if issues:
             raise ReviewRequired('已保留原始内容，暂不可采用。'+'、'.join(issues[:3]))
 
@@ -154,6 +158,7 @@ class Center(Storage):
                     # the frozen digest. Reopen and cover every byte, row and
                     # index together in a new read transaction before publication.
                     db.rollback()
+                    activity('validation_parse',root=self.root,ref=ds,size=event.size)
                     _independent(reader,path,cancel,check_seal=False)
                     db.execute('BEGIN')
                     verified=blocks.Reader(db,event.access,cid,event.source_sha,content)
@@ -179,24 +184,28 @@ class Center(Storage):
             return ref
 
     def _resolve(self,ds,access,use,*,review=False):
-        access.authorize(use)
         with self.reader() as db:
-            d=db.execute('SELECT * FROM dataset WHERE id=?',(ds,)).fetchone()
-            if not d or d['state']!='READY' and not (review and d['state']=='REVIEW' and use=='history'):
-                raise ReviewRequired('所选版本缺失、未完成或待核，不能改用别的版本')
-            src=db.execute('SELECT * FROM intake_event WHERE id=?',(d['event_id'],)).fetchone()
-            op=db.execute('SELECT * FROM operation WHERE id=?',(ds,)).fetchone()
-            if not src or not op:
-                raise ReviewRequired('找不到原始采集或核验记录')
-            event=event_record(src)
-            if event.template=='legacy_catalog' and use not in ('history','shadow','stockout'):
-                raise ReviewRequired('历史普通档案仅供追溯及原分析，不可替代本轮刷新')
-            if (access!=event.access or ds!=event.dataset_id(CODEC,PARSER) or d['codec']!=CODEC or d['parser']!=PARSER
-                    or d['month']!=event.month or d['content_id']!=content_id(event)
-                    or proof(event,d)!=d['proof_sha'] or op['proof']!=d['proof_sha']
-                    or op['dataset_id']!=ds or op['step']!=d['state']):
-                raise ReviewRequired('所选版本的账号、范围、格式或核验摘要有误')
-            return event,dict(d)
+            return self.resolve_on(db,ds,access,use,review=review)
+
+    def resolve_on(self,db,ds,access,use,*,review=False):
+        """Same checks for a single reference and a complete list snapshot."""
+        access.authorize(use)
+        d=db.execute('SELECT * FROM dataset WHERE id=?',(ds,)).fetchone()
+        if not d or d['state']!='READY' and not (review and d['state']=='REVIEW' and use=='history'):
+            raise ReviewRequired('所选版本缺失、未完成或待核，不能改用别的版本')
+        src=db.execute('SELECT * FROM intake_event WHERE id=?',(d['event_id'],)).fetchone()
+        op=db.execute('SELECT * FROM operation WHERE id=?',(ds,)).fetchone()
+        if not src or not op:
+            raise ReviewRequired('找不到原始采集或核验记录')
+        event=event_record(src)
+        if event.template=='legacy_catalog' and use not in ('history','shadow','stockout'):
+            raise ReviewRequired('历史普通档案仅供追溯及原分析，不可替代本轮刷新')
+        if (access!=event.access or ds!=event.dataset_id(CODEC,PARSER) or d['codec']!=CODEC or d['parser']!=PARSER
+                or d['month']!=event.month or d['content_id']!=content_id(event)
+                or proof(event,d)!=d['proof_sha'] or op['proof']!=d['proof_sha']
+                or op['dataset_id']!=ds or op['step']!=d['state']):
+            raise ReviewRequired('所选版本的账号、范围、格式或核验摘要有误')
+        return event,dict(d)
 
     def _ref(self,event,data):
         return dict(owner=self.owner,dataset=data['id'],event=event.id,proof=data['proof_sha'],
@@ -242,7 +251,12 @@ class Center(Storage):
                     if sheet_info['index']!=n:
                         for _ in book.rows(sheet_info['index'],verify_projection=True,cancel=cancel):
                             pass
-            it=values(book.rows(n,verify_projection=not sealed,cancel=cancel),book.formats,book.epoch)
+            from .value_view import read
+            it=read(book,n,cancel) if sealed else None
+            if it is None:
+                it=values(book.rows(n,verify_projection=not sealed,cancel=cancel),book.formats,book.epoch)
+            else:
+                activity('projection_read',root=self.root,ref=ref['dataset'],use=use)
             header=next(it)
             heads={str(x).strip() for x in header if x is not None}
             fields=alternate if alternate and set(alternate)<=heads else required
@@ -250,6 +264,8 @@ class Center(Storage):
             book.check_count()
             if alternate is not None:
                 info['alternate']=fields is alternate
+            activity('shadow_read' if use=='shadow' else 'formal_read',root=self.root,
+                     ref=ref['dataset'],use=use,rows=len(rows),size=sum(v[7] for v in book.structure['blocks']))
             return sheet,heads,rows,info
 
     def history(self,access,day=None,*,limit=200,all_states=False):

@@ -168,14 +168,10 @@ def metrics(items):
 def local_identity(path):
     """Only inspect the currently adopted local binding. Never start a browser to display a page."""
     try:
-        conf=json.loads((path.parent/'aoxiang/component-state/config/portable.config.json').read_text('utf-8-sig'))
-        tenant=conf['tenantBinding']
-        if not conf.get('enabled') or not tenant.get('merchantCode') or not tenant.get('accountId'):
-            return '',{}
-        t=conf['targets']
-        ids=Counter(s['buyerWarehouseCode'] for s in t)
-        return str(tenant['merchantCode']),{s['buyerWarehouseCode']:signature(s) for s in t
-                if ids[s['buyerWarehouseCode']]==1 and s.get('enabled',True)}
+        from operating_data.eligibility import local_authority
+        from operating_data.audit import token
+        authority=local_authority(path.parent)
+        return authority.merchant,{s:token(authority.account,s,t) for s,t in authority.targets.items()}
     except (OSError,ValueError,KeyError,TypeError,AttributeError):
         return '',{}
 
@@ -197,6 +193,8 @@ def resolve(options,chosen=''):
     if chosen:
         current=next((o for o in options if o['key']==chosen),None)
         return (current,'') if current else (None,'原依据失效，请重选')
+    if any(not o.get('at') for o in options):
+        return None,'库存观测时间待核，请核对来源后重选'
     if len({o['digest'] for o in options})==1:
         return max(options,key=lambda x:x['at']),''
     if all(o['at'] for o in options):
@@ -302,7 +300,8 @@ def current_inventory(repo,day,targets,current,catalog,cancel,merchant,allowed,w
             continue
         facts,proof=record
         receipt=item['result']
-        stamp=stock_time(day,receipt.get('stock_at'),receipt.get('inventory_at'))
+        from operating_data.eligibility import observation
+        stamp,_=observation(day,receipt)
         label='核验建议' if proof=='原表日期' else '核验建议 · '+proof
         result[s].append(candidate(label,job['id'],receipt['sha256'],stamp,facts,item.get('task_id',''),job['id']))
     for n,(s,skus) in enumerate(targets.items(),1):
@@ -314,7 +313,9 @@ def current_inventory(repo,day,targets,current,catalog,cancel,merchant,allowed,w
         progress(f'本地核实 {n}/{len(targets)} 店 · {s}')
         files=set()
         files.update(i['sha'] for i in result.get(s,()))
-        if selected:continue
+        # Do not let a second, less precise copy in a draft override a live
+        # platform source or sidestep a rejected active version.
+        if selected or s in errors:continue
         sources=list(archives.get(s,()))
         if s in current:sources.append(dict(label='当前日常',ref=identity_for(current,s),number='current',sha=''))
         for item in sources:
@@ -325,11 +326,13 @@ def current_inventory(repo,day,targets,current,catalog,cancel,merchant,allowed,w
                 raw=val if isinstance(val,dict) else val.read()
                 if source_day(raw,s)!=day:continue
                 audit=[f for f in raw.get('import_audit',{}).get('files',()) if s in f.get('verified_stores',{})]
-                origin=(raw.get('account_binding') or {}).get('merchant_code')
-                if not origin and audit and all(f.get('sha256') in files for f in audit):origin=merchant
-                if not origin and audit and all(f.get('merchant_code')==merchant for f in audit):origin=merchant
-                if origin!=merchant:
-                    errors.setdefault(s,'日常资料缺少本企业的可核验来源')
+                if audit and all(f.get('sha256') in files for f in audit):
+                    continue
+                from operating_data.eligibility import local_authority
+                from operating_data.audit import token
+                binding=raw.get('account_binding') or {}
+                if token(binding)!=local_authority(path.parent).account:
+                    errors.setdefault(s,'日常资料缺少本企业及账号的可核验来源')
                     continue
                 facts=evidence(raw,s,skus,catalog,day,cancel)
                 stamp=stock_time(day,raw.get('inventory_at'),*(f.get('inventory_at') for f in audit))
@@ -406,6 +409,9 @@ def load(repo,day,catalog,current,progress,cancel,*,snapshot='',frozen_rules=Non
         state=states.get(s,{})
         if s in pending:
             errors[s]=pending[s].get('message') or '本轮仍待查回'
+            continue
+        if s in problems and problems[s].startswith('原件待核'):
+            errors[s]=problems[s]
             continue
         if state.get('mapping') and state['mapping']!=allowed.get(s):
             errors[s]='门店映射已变，请核对后主动更新'
@@ -500,7 +506,10 @@ class Observer:
         merchant,allowed=local_identity(self.repo.path)
         binding=config.get('account_binding') or {}
         codes={i.get('buyerWarehouseCode') for i in config.get('targets',())}
-        if (not config.get('enabled') or not merchant or merchant!=self.report['merchant']
+        from operating_data.eligibility import local_authority
+        from operating_data.audit import token
+        if (token(binding)!=local_authority(self.repo.path.parent).account
+                or not config.get('enabled') or not merchant or merchant!=self.report['merchant']
                 or binding.get('merchant_code')!=merchant or any(s not in codes or allowed.get(s)!=i['mapping']
                                                                 for s,i in self.scope.items())):
             raise ValueError('企业、目录或本店权限发生变化，请恢复原绑定后核对原请求')

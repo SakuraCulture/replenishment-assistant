@@ -18,7 +18,13 @@ class Observer(Fixture):
         binding=dict(merchant_code='qa',account_id='a')
         cmd=dict(protocol_version=1,command_id=cid,account_binding=binding,
                  scope={'warehouse_codes':[self.a.scope]},operation='replenishment.export')
-        job=jobs.register(cmd,dict(day=self.v.day))
+        target=dict(buyerWarehouseCode=self.a.scope, buyerWarehouseName='隔离门店')
+        from aoxiang_directory import atomic_json
+        config=jobs.path.parent/'component-state/config/portable.config.json'
+        config.parent.mkdir(exist_ok=True)
+        atomic_json(config,dict(enabled=True,tenantBinding=dict(merchantCode='qa',accountId='a'),
+                                targets=[target]))
+        job=jobs.register(cmd,dict(day=self.v.day,stores=[target]))
         result=dict(account_binding=binding,warehouse_code=self.a.scope,file=str(path),
                     sha256=self.v.source_sha,bytes=self.v.size,rows=3,columns=14,run_id='r',task_id='t',
                     collected_at=self.v.collected)

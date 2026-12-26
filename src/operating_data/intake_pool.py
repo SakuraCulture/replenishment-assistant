@@ -170,18 +170,26 @@ def prepare(root,job,files,use,cancel,progress):
     if not center:
         return
     entries=[]
+    from .eligibility import check_receipt, local_authority, no_conflict
+    authority=None
     from .readers import check_ax_path
     for item in files:
         checkpoint(cancel)
         access=ax_access(job['command'],job['context'],item['warehouse_code'])
         if not {use,'capture'}<=center.features(access):
             continue
+        if authority is None:
+            authority=local_authority(root)
+        code=item['warehouse_code']
+        authority.check(job,code)
+        check_receipt(job,job['record']['items'][item['index']],job['context']['day'],code)
         event=ax_event(job,item['index'])
         access.authorize(use)
         path=check_ax_path(center,event,item['file'])
         if not path.is_file():
             continue
         with center.reader() as db:
+            no_conflict(db,event.id)
             row=db.execute('SELECT state FROM dataset WHERE id=?',(event.dataset_id(CODEC,PARSER),)).fetchone()
         if not row or row[0]=='WAITING':
             entries.append((event,path))

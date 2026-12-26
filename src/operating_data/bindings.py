@@ -80,7 +80,9 @@ def reserve(center,job,revision,purpose,scope,params,refs,*,validate=True):
             if Intent.from_row(center.owner,prior)!=item or prior['state']=='REVIEW':
                 raise ReviewRequired('原作业已冻结其他依据或待核，只能沿原版继续或明确新建修订')
         else:
+            from .eligibility import no_conflict
             for ref in refs:
+                no_conflict(db,ref['event'])
                 if not db.execute("SELECT 1 FROM dataset WHERE id=? AND state='READY' AND proof_sha=?",
                                   (ref['dataset'],ref['proof'])).fetchone():
                     raise ReviewRequired('登记采用前版本已变化')

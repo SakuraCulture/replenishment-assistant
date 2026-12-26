@@ -4,43 +4,11 @@ from __future__ import annotations
 from pathlib import Path
 from runtime_support import Cancelled,checkpoint
 from .audit import ReviewRequired
-from .receipts import ax_event
-from .store import Center
+from .availability import offers, check_selection
 
 
-def offers(root,day,use,progress,cancel):
-    from store_originals import _records
-    center=Center.optional(root)
-    if not center:
-        raise ReviewRequired('本机未启用经营资料。现有自动采集和手工导入入口可继续使用。')
-    result=[]
-    skipped=0
-    for job in _records(Path(root)/'aoxiang',day):
-        if job['state'] in ('ENDED','CANCELLED'):
-            continue
-        ended=set(job['context'].get('local_ended_codes',()))
-        for i,item in enumerate(job['record'].get('items',())):
-            checkpoint(cancel)
-            if item.get('state')!='SUCCEEDED' or item['warehouse_code'] in ended:
-                continue
-            try:
-                event=ax_event(job,i)
-                a=event.access
-                flags=center.features(a)
-                if use not in flags and 'shadow' not in flags:
-                    skipped+=1
-                    continue
-                ref=center.reference(event,use)
-                center.locate(event.month)
-                result.append(dict(scope=a.scope,account=a.account[:10],task=event.task,
-                    command=event.operation,day=event.day,time=event.observed,rows=event.expected_rows,
-                    proof=ref,mode='active' if use in flags else 'shadow'))
-            except (ValueError,OSError,KeyError,IndexError):
-                skipped+=1
-    return result,skipped
-
-
-def confirm(root,day,use,subset,progress,cancel):
+def confirm(root,day,use,subset,progress,cancel,*,automatic=False):
+    check_selection(root,day,use,subset,progress,cancel,automatic=automatic)
     from aoxiang_acquisition import manifest,freeze_manifest
     from store_originals import _records
     commands={x['command'] for x in subset}
@@ -61,6 +29,7 @@ def confirm(root,day,use,subset,progress,cancel):
         row=stores[f['warehouse_code']]
         if f.get('operating')!={'ref':row['proof'],'mode':row['mode'],'use':use}:
             raise ReviewRequired('本次采用模式或原版本已变化，请重新选择')
+    check_selection(root,day,use,subset,progress,cancel,automatic=automatic)
     freeze_manifest(value,folder)
     return value
 

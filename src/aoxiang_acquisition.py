@@ -85,7 +85,7 @@ def configuration_for_new(client, progress, cancel=None):
 
 
 def manifest(job, state_root, *, allow_empty=False, allow_active=False, only=None, use=None,
-             progress=lambda _:None, cancel=None):
+             progress=lambda _:None, cancel=None, explicit_intake=False):
     """Accept only complete validated files in the command's original order, even after interruption."""
     record, command = job.get('record'), job['command']
     if not record or record['state'] in ACTIVE and not allow_active:
@@ -125,6 +125,10 @@ def manifest(job, state_root, *, allow_empty=False, allow_active=False, only=Non
         if actual != expected.resolve():
             raise ValueError('命令原件位置不符或缺失，不能猜测同日文件')
         present=actual.is_file()
+        if present:
+            from operating_data.activity import record as activity
+            activity('file_hash',root=Path(state_root).resolve().parent.parent,
+                     size=actual.stat().st_size,ref=digest,use=use or '')
         if present and (actual.stat().st_size != result['bytes'] or file_hash(actual) != digest):
             raise ValueError('已验收文件变化，未采用')
         entry=dict(result,index=index)
@@ -133,7 +137,8 @@ def manifest(job, state_root, *, allow_empty=False, allow_active=False, only=Non
         if actual!=Path(result['file']).resolve():
             entry['file']=str(actual)
         files.append(entry)
-    if use and files:
+    build=use!='strategy' or explicit_intake
+    if use and files and build:
         from operating_data.intake_pool import prepare
         prepare(Path(state_root).resolve().parent.parent,job,files,use,cancel,progress)
     for entry in files:
@@ -142,7 +147,7 @@ def manifest(job, state_root, *, allow_empty=False, allow_active=False, only=Non
         if use:
             from operating_data.readers import choose_ax
             choice=choose_ax(Path(state_root).resolve().parent.parent,job,entry['index'],actual,use,
-                             progress=progress,cancel=cancel)
+                             progress=progress,cancel=cancel,allow_new=build)
         if not actual.is_file() and (not choice or choice['mode']!='active'):
             raise ValueError('命令原件位置不符或缺失，不能猜测同日文件')
         if choice:
