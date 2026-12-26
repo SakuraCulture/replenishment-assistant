@@ -31,8 +31,8 @@ def _main():
             raise ValueError('Synthetic location acceptance root mismatch')
     app.aboutToQuit.connect(lambda:runtime.transition('EVENT_LOOP_EXIT'))
     def stop_operating_data():
-        if 'operating_data.bridge' in sys.modules:
-            sys.modules['operating_data.bridge'].shutdown()
+        shutdown=getattr(sys.modules.get('operating_data.bridge'),'shutdown',None)
+        if shutdown:shutdown()
     app.aboutToQuit.connect(stop_operating_data)
     from single_instance import SingleInstance,scope
     primary=SingleInstance(scope(sys.argv,logs),parent=app,data_root=logs)
@@ -101,8 +101,11 @@ def _main():
     smokes.start_window_smokes(app,win,sys.argv)
     def show_local_notice():
         bridge=sys.modules.get('operating_data.bridge')
-        if bridge and hasattr(win,'status'):
-            notes=bridge.notices()
+        # A background first import adds the module before its body completes.
+        # Do not wait on that import from the GUI. Keep notices for the next tick.
+        drain=getattr(bridge,'notices',None)
+        if drain and hasattr(win,'status'):
+            notes=drain()
             if notes:
                 win.status.setText(notes[-1]+(f' 等 {len(notes)} 项' if len(notes)>1 else ''))
     notice_timer=QTimer(win)

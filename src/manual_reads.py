@@ -34,10 +34,11 @@ class Source:
     counts: list
     stored: object = None
 
-    def description(self):
+    def description(self,project=False):
         return Request(self.code,str(self.root),
                        ((self.path,self.choice['ref']['source_sha'],frozenset({self.code}),
-                         json.dumps(self.choice)),))
+                         json.dumps(self.choice)),),dict(path=self.path,choice=self.choice,head=self.head,
+                         config=self.config,counts=self.counts) if project else None)
 
     def read(self, *, grouped=None, tables=None, cancel=None):
         if self.stored is not None:
@@ -166,6 +167,8 @@ class Inputs:
         self.cancel=cancel
         self.timing=timing
         self.owner=owner
+        self.encoded=owner.encoded if owner else {}
+        self.pool_catalogs=loaded['intake'].get('catalogs') if owner else None
         self.refs={s:v[0] for s,v in loaded['normalized'].parts.items() if s in jobs}
         self.effective_sizes={s:v[1] for s,v in loaded['normalized'].parts.items() if s in jobs}
         self.sizes={s:(ref.head['report']['rows'] if isinstance(ref,Source) else self.effective_sizes[s])
@@ -186,13 +189,26 @@ class Inputs:
         return (128*(1<<20)+self.sizes[code]*24*1024)*6//5
 
     def description(self,code):
-        return self.refs[code].description() if self.prepare_bytes(code) else None
+        return self.refs[code].description(bool(self.owner)) if self.prepare_bytes(code) else None
 
     def __call__(self,code,*,grouped=None):
         from batch_service import calculation_inputs
         if grouped is None:
             self.timing.event(code,'prepare_start')
         ref=self.refs.get(code)
+        from prep_payload import Pinned,Projected
+        if isinstance(grouped,Projected):
+            if (grouped.store!=code or grouped.head['rows']!=ref.counts[0]
+                    or grouped.head['source_hashes']!={ref.path:ref.choice['ref']['source_sha']}
+                    or grouped.head['files'][0].get('operating')!=ref.choice):
+                raise ValueError('手动准备的依据与原核对范围不一致')
+            self.timing.event(code,'normalize_done')
+            ref.stored=self.owner.input(code,None,grouped.packed)
+            self.timing.event(code,'input_saved')
+        if self.owner and isinstance(ref,Source) and code in self.owner.inputs:
+            receipt=self.owner.inputs[code]
+            self.timing.event(code,'ready',rows=ref.counts[0])
+            return {'_pinned_input':Pinned(receipt.path,receipt.run,code,receipt.digest,ref.counts[0],self.commons)}
         if not isinstance(ref,Source):
             # After a local replacement only the unmodified stores are lazy.
             _,store=calculation_inputs(self.loaded,{code:None},True)

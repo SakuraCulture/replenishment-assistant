@@ -5,14 +5,16 @@ from dataclasses import dataclass
 from time import perf_counter_ns,process_time_ns
 from runtime_support import Cancelled,checkpoint
 
-_stop = None
+_stop = _catalogs = _tables = None
 
 
-def init_reader_pool(prefix, signal):
+def init_reader_pool(prefix, signal, catalogs=None):
     from worker_diagnostics import prepare_pool_worker
-    global _stop
+    global _stop,_catalogs,_tables
     prepare_pool_worker(prefix)
     _stop = signal
+    _catalogs=catalogs
+    _tables=None
 
 
 @dataclass(frozen=True)
@@ -21,6 +23,7 @@ class Request:
     root: str
     # An independent immutable description, in original manifest order.
     sources: tuple
+    manual: dict | None = None
 
 
 def read_sales(request,*,cancel=None):
@@ -58,6 +61,18 @@ def read_sales(request,*,cancel=None):
     item=None
     checkpoint(cancel)
     return grouped,(os.getpid(),start,parsed,perf_counter_ns(),process_time_ns()-cpu)
+
+
+def prepare(request):
+    global _tables
+    grouped,times=read_sales(request)
+    if not _catalogs or grouped['conflicts'] or not grouped['selected']:
+        return grouped,times
+    if _tables is None:
+        from warehouse_catalog import product_table,validate
+        _tables={w:product_table(w,validate(c)) for w,c in _catalogs.items()}
+    from prep_payload import project
+    return project(request,grouped,_catalogs,_tables,_stop),times
 
 
 class Window:
@@ -103,10 +118,8 @@ class Window:
             amount=self.inputs.prepare_bytes(code)
             if not amount or len(active)+len(self.futures)>=self.workers:
                 break
-            # Keep a slot for the first ready computation. Reading never
-            # consumes a fourth process solely for speculative work.
-            if len(active)+len(self.futures)>=3:
-                break
+            # Both kinds of work share the same pool. A read can take the
+            # fourth slot after the first ready input has been submitted.
             request=self.inputs.description(code)
             if request is None:
                 break
@@ -115,7 +128,7 @@ class Window:
             if not self.inputs.valid(code):
                 raise Cancelled('本次已停止')
             self.trace.event(code,'prepare_start')
-            future=self.executor.submit(read_sales,request)
+            future=self.executor.submit(prepare,request)
             self.futures[code]=(future,amount)
             self.level(code,active)
         if head not in self.futures:

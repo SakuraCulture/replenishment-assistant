@@ -33,7 +33,7 @@ def core():
 
 
 def timed_store(*args):
-    from batch_service import calculate_store
+    from prep_payload import calculate as calculate_store
     marks = []
     token = _kernel.set(marks)
     try:
@@ -96,6 +96,9 @@ class Trace:
 
     def submit(self, pool, fn, store, *args):
         self.event(store,'submitted')
+        if not self.detail and args and isinstance(args[0],dict) and '_pinned_input' in args[0]:
+            from prep_payload import calculate
+            fn=calculate
         future = pool.submit(timed_store if self.detail else fn, *args)
         if self.detail:
             future.add_done_callback(lambda _: self.done.__setitem__(store,_clock()))

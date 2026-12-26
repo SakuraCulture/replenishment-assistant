@@ -150,6 +150,7 @@ class Journal:
         # Also guard stores which have no result yet.
         self.guard['warehouse_generations'].update(payload.get('warehouse_deletion_generations',{}))
         self.inputs={}
+        self.encoded={}
         self.finished=set()
 
     def _check(self,db):
@@ -240,7 +241,7 @@ class Journal:
         if value.get('store',code)!=code:
             raise wr.Conflict('计算结果与本店不符')
         self.timing.event(code,'save_start')
-        self.put('result:'+code,prepared or chunks.prepare(value,compression=1))
+        self.put('result:'+code,prepared or self.encoded.pop(code,None) or chunks.prepare(value,compression=1))
         self.finished.add(code)
         self.timing.event(code,'saved')
 

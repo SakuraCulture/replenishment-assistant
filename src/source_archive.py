@@ -50,7 +50,14 @@ def retained_import(fn,args,result,dbpath,progress,cancel):
     """Called in the existing import worker after validation, before UI adoption."""
     import batch_service,warehouse_catalog,new_product_focus,priority_list
     files={}
-    if fn is batch_service.load:files=(result.get('intake') or {}).get('hashes',{})
+    if fn is batch_service.load:
+        files=(result.get('intake') or {}).get('hashes',{})
+        from manual_reads import deferred
+        if files and deferred(result):
+            # Upgrade backup precedes both the first retained binary and the
+            # first manual snapshot. Never copy a growing batch under a lock.
+            from storage_chunks import backup_before_write
+            backup_before_write(dbpath,progress,cancel=cancel)
     elif fn is warehouse_catalog.import_catalog:files={result['source_path']:result['source_sha256']}
     elif fn is new_product_focus.import_list:files={result['source_path']:result['source_sha256']}
     elif fn is priority_list.import_profile:

@@ -277,6 +277,8 @@ def calculation_inputs(loaded,jobs,borrow_input):
 
 
 def estimated_worker_bytes(store):
+    if '_pinned_input' in store:
+        return 128*1024**2+store['_pinned_input'].rows*96*1024
     rows=max(len(store['normalized']),max((len(r) for r in store.get('warehouse_rows',{}).values()),default=0))
     # Includes the spawned interpreter and private normalized/model/result rows.
     return (128*1024**2+rows*96*1024)*(2 if '_operating_shadow' in store else 1)
@@ -328,11 +330,13 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
         return pool_error
     mode=getattr(input_for,'dispatch_mode','original') if max_workers>1 else 'original'
     from scheduled_reads import Window,init_reader_pool
-    drain=mode=='dual'
-    dual=drain
+    dual=mode=='dual'
+    drain=dual or bool(getattr(input_for,'pinned',None))
+    receipts={}
     ctx=multiprocessing.get_context('spawn')
     signal=ctx.Event() if dual else None
-    init=(init_reader_pool,(prefix,signal)) if dual else (prepare_pool_worker,(prefix,))
+    catalogs=getattr(input_for,'pool_catalogs',None)
+    init=(init_reader_pool,(prefix,signal,catalogs)) if dual else (prepare_pool_worker,(prefix,))
     from prep_budget import Capacity
     with Capacity(resources,input_for,active,trace) as capacity, ProcessPoolExecutor(max_workers=max_workers,mp_context=ctx,initializer=init[0],initargs=init[1]) as pool, (
             Window(input_for,pool,signal,max_workers,capacity) if dual else nullcontext()) as window:
@@ -350,6 +354,12 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
                     if retain_results:out[store]=None
                     notify(store,'计算失败',None,failure(exc,stage='门店计算',store=store))
                 else:
+                    from prep_payload import Encoded
+                    if isinstance(result,Encoded):
+                        if not hasattr(input_for,'encoded'):
+                            raise ValueError('计算归档没有原任务归属')
+                        input_for.encoded[store]=result.checked(store,receipts.pop(future))
+                        result=result.value
                     notify(store,'已完成',result,'')
                     if retain_results:out[store]=result
                     del result
@@ -419,6 +429,8 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
                     if retain_results:out[store]=None
                     notify(store,'计算失败',None,fail_pool(exc));return
                 active[future]=store
+                if ref:=one.get("_pinned_input"):
+                    receipts[future]=ref.identity
                 # The executor now owns the inputs. Don't pin them, or a previous
                 # collected result, throughout the next read and normalization.
                 del args,one,future

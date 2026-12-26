@@ -404,7 +404,12 @@ class Walk:
                 from operating_acceptance import verify_adoption
                 verify_adoption(self)
             self.shot(w,'准备数据')
+            if self.spec.get('manual_probe'):
+                from preparation_smoke import lanes,observe
+                lanes(self)
             self.press(visible(w,'获取资料并计算'))
+            if self.spec.get('manual_probe'):
+                observe(self)
             run = self.wait(lambda:not w.worker and visible(w,'审核本轮并签发'),'整批计算',500)
             self.shot(w,'计算完成')
             if self.spec.get('pool_probe'):

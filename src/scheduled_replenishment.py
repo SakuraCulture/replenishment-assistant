@@ -386,10 +386,16 @@ class Repository:
                     message='原任务已跨业务日，请先核对原平台回执和资料日期' if after_process_exit and r['day']!=day and not r.get('control') else '上次中断；继续前核对原平台任务，不重新提交'
                     self._save(db,r,message)
 
-    def save_value(self,rid,name,value,epoch,*,store=None,adoption=None,input_head=None,review=None,initial_stores=None,fence=None):
+    def save_value(self,rid,name,value,epoch,*,store=None,adoption=None,input_head=None,review=None,initial_stores=None,fence=None,encoded=None):
         # Encode outside the write transaction; immutable blocks deduplicate shared data.
-        with self.db() as db:known=chunks.known(db)
-        p=chunks.prepare(value,known)
+        if encoded is not None:
+            if not (name=='result:'+str(store) and store or
+                    name.startswith('input:') and input_head is not None):
+                raise wr.Conflict('只可采用本店输入与计算结果')
+            p=encoded
+        else:
+            with self.db() as db:known=chunks.known(db)
+            p=chunks.prepare(value,known,compression=1 if name.startswith(('input:','result:')) else -1)
         from operating_data.schedules import plan,attach
         mark=plan(self,rid,name,value,p.digest)
         with shared.payload(p.size), (fence() if fence else nullcontext()), self.db(True,immediate=bool(fence)) as db:

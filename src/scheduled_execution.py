@@ -202,6 +202,8 @@ class PendingInputs:
     def __init__(self, runner, manifest, catalogs, allowed):
         from warehouse_catalog import product_table
         self.runner, self.catalogs = runner, catalogs
+        self.pool_catalogs=catalogs
+        self.encoded={}
         self.files, self.scopes, self.hashes = {}, {}, {}
         self.choices={}
         if any(f.get('operating') for f in manifest['files']):
@@ -227,6 +229,8 @@ class PendingInputs:
                        if len(self.dimensions)!=len(manifest['files']) and
                        sum(item['file']==f['file'] for item in manifest['files'])>1}
         self.fast={}
+        self.pinned={}
+        self.effective_sizes={}
         self.archived = set()
         self.digests = runner.repo.digests(runner.rid)
 
@@ -234,9 +238,23 @@ class PendingInputs:
         from prep_policy import enabled,independent
         if workers<=1 or not enabled(self.runner.repo.path,'scheduled'):
             return
+        heads={s['code']:s.get('input') or {} for s in self.runner.repo.get(self.runner.rid)['stores']}
         for code in jobs:
             if 'input:'+code in self.digests:
                 self.bounded_input=True
+                head=heads.get(code,{})
+                n=head.get('rows')
+                # Resume an independently frozen input without sending it through
+                # the parent and process queue. Use the original path for legacy,
+                # shared or ambiguous files, oversized and conflicted inputs.
+                if (code not in self.repeated and self.files.get(code) and
+                        type(n) is int and 1<=n<=self.sizes.get(code,0)<=20000 and
+                        head.get('source_hashes')==self.files[code] and
+                        not head.get('conflicts') and not head.get('blocked',{}).get(code) and
+                        all(self.scopes[p]=={code} for p in self.files[code]) and
+                        all(type(k) is int and 0<=k<=n for k in head.get('warehouse_rows',{}).values())):
+                    self.pinned[code]=n
+                    self.effective_sizes[code]=n
             elif code not in self.repeated and self.sizes.get(code):
                 n=independent(self.runner.repo.path.parent,code,self.files.get(code),
                               self.scopes,self.choices,'scheduled',dimensions=self.dimensions)
@@ -274,7 +292,35 @@ class PendingInputs:
         r=self.runner
         name='input:'+code
         if grouped is None:self.mark(code,'prepare_start')
+        from prep_payload import Projected,Pinned
+        if isinstance(grouped,Projected):
+            head=grouped.head
+            if (grouped.store!=code or head['source_hashes']!=self.files[code] or
+                    len(head['files'])!=len(self.files[code])):
+                raise ValueError('定时门店准备与原采集不符')
+            for report,(path,digest) in zip(head['files'],self.files[code].items(),strict=True):
+                if report.get('path')!=path or report.get('operating')!=self.choices.get(path):
+                    raise ValueError('定时门店原件或版本不符')
+                if (path,digest) not in self.archived:
+                    retain(r.repo.path,path,digest,report,r.progress,r.cancel)
+                    self.archived.add((path,digest))
+            self.mark(code,'read_done',code='active')
+            self.mark(code,'normalize_done')
+            if not self.valid(code):raise Cancelled('原任务已停止')
+            from prep_timing import _writer
+            token=_writer.set((self.timing,code,'input') if self.timing else None)
+            try:r.repo.save_value(r.rid,name,grouped.evidence,r.epoch,input_head=head,encoded=grouped.packed)
+            finally:_writer.reset(token)
+            self.mark(code,'input_saved')
+            self.mark(code,'ready',rows=head['rows'])
+            return dict(blocked=head['blocked'],_pinned_input=Pinned(r.repo.path,r.rid,code,
+                        grouped.packed.digest,head['rows'],None))
         if name in self.digests:
+            if code in self.pinned:
+                if not self.valid(code):raise Cancelled('原任务已停止')
+                n=self.pinned[code]
+                self.mark(code,'ready',rows=n,code='snapshot')
+                return dict(_pinned_input=Pinned(r.repo.path,r.rid,code,self.digests[name],n,None,self.files[code]))
             # Large saved inputs otherwise tie up the interpreter during one
             # monolithic JSON parse. Both readers verify the entire digest.
             options={'bounded':True} if self.bounded_input else {}
@@ -517,7 +563,8 @@ class Runner:
                         trace.event(s,'save_start')
                         token=_writer.set((trace,s,'result'))
                         try:self.repo.save_value(rid,'result:'+s,result,self.epoch,store=s,
-                                                 review=snapshots.projection(result,frozen.get('new_focus')))
+                                                 review=snapshots.projection(result,frozen.get('new_focus')),
+                                                 **({'encoded':inputs.encoded.pop(s)} if s in inputs.encoded else {}))
                         except Exception as exc:
                             trace.event(s,'failed',code='result')
                             persistence.append(exc);self.cancel.set();raise

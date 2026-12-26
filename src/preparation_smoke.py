@@ -26,3 +26,53 @@ def watch(w,view):
     w.mark('经营资料预览',states=[(r['scope'],r['state'],r['command'],r['task']) for r in view.rows],
            text=view.title.text(),next=view.scope_note.text(),summary=view.warehouse.text())
     w.press(view.take,decision=True)
+
+
+def lanes(w):
+    import time
+    value=w.spec['manual_probe']
+    h=w.win
+    w.press(h.nav[1])
+    spin=w.wait(lambda:h.concurrency if h.concurrency.isVisible() else None,'并发门店可设')
+    if value=='auto':
+        if not h.automatic_lanes.isChecked():w.press(h.automatic_lanes)
+    else:
+        require(value in (1,2,4),'隔离并发档位')
+        if h.automatic_lanes.isChecked():w.press(h.automatic_lanes)
+        require(spin.isEnabled(),'并发设置不可用')
+        spin.setFocus()
+        for i in range(abs(spin.value()-value)):
+            before=time.perf_counter_ns()
+            QTest.keyClick(spin,Qt.Key.Key_Up if spin.value()<value else Qt.Key.Key_Down)
+            w.result.setdefault('key_events',[]).append([before,time.perf_counter_ns()])
+    w.mark('本轮计算档位',spin.value()==(4 if value=='auto' else value),limit=spin.value(),automatic=h.automatic_lanes.isChecked())
+    w.shot(h,'本轮并发档位')
+    w.press(h.nav[0])
+    w.result['calculate_ns']=time.perf_counter_ns()
+
+
+def observe(w):
+    import time
+    h=w.win
+    probes=w.result['switches']=[]
+    deadline=time.monotonic()+2300
+    target=time.monotonic()+.25
+    while h.worker:
+        w.pump(30)
+        w.check_running()
+        if w.modal_error:raise AssertionError(w.modal_error)
+        if time.monotonic()>deadline:raise TimeoutError(h.status.text())
+        if len(probes)<30 and h.worker and time.monotonic()>target:
+            dest=3 if h.pages.currentIndex()==2 else 2
+            button=h.nav[dest]
+            if button.isEnabled() and button.isVisible():
+                start=time.perf_counter_ns()
+                w.press(button)
+                w.wait(lambda:h.pages.currentIndex()==dest and h.pages.currentWidget().isVisible(),'切换计算页面',10)
+                probes.append([start,time.perf_counter_ns()])
+                if len(probes)==4:w.shot(h,'计算中切页')
+            target=time.monotonic()+.85
+    w.result['visible_ns']=time.perf_counter_ns()
+    require(len(h.results)==w.sample['stores'] and all(st['state']=='已完成' for st in h.states.values()),
+            [(k,s['error']) for k,s in h.states.items() if s['state']!='已完成'][:5])
+    if h.pages.currentIndex()!=3:w.press(h.nav[3])
