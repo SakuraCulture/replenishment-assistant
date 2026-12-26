@@ -64,7 +64,7 @@ class Jobs:
         db.execute('PRAGMA synchronous=FULL')
         return db
 
-    def register(self, command: dict, context: dict) -> dict:
+    def register(self, command: dict, context: dict, *, validate=None) -> dict:
         command_id = command.get('command_id')
         if not isinstance(command_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}', command_id):
             raise ValueError('命令编号无效')
@@ -78,6 +78,8 @@ class Jobs:
                 if previous != (raw, basis):
                     raise ValueError('原命令或业务来源不能更换，请保留原作业关联')
             else:
+                if validate is not None:
+                    validate(db)
                 db.execute('INSERT INTO ax_jobs VALUES(?,?,?,?,?,?,?,?,?)',
                            (command_id, digest, raw, basis, 'PREPARED', 0, None, None, now()))
         return self.get(command_id)

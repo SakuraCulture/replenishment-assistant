@@ -78,13 +78,15 @@ def review_feedback(item, record, active, selected):
 class FetchDialog(ComponentDialog):
     adoption_available = Signal(object, bool)
 
-    def __init__(self, parent, folder, day, *, client_factory=ProcessClient, guided=False, codes=None, original=None):
+    def __init__(self, parent, folder, day, *, client_factory=ProcessClient, guided=False, codes=None, original=None, reuse_request=None):
         super().__init__(parent)
         self.setWindowTitle('获取翱象补货建议')
         self.resize(1040, 760)
         self.folder = Path(folder) / 'aoxiang'
         self.day = day
         self.original = original
+        self.reuse_request = reuse_request
+        self.reuse_job = None
         self.adopt_scope = set(codes) if codes is not None else None
         self.init_client(parent, client_factory, control_only=True)
         self.started = False
@@ -145,6 +147,9 @@ class FetchDialog(ComponentDialog):
         self.policy = QComboBox()
         self.policy.addItem('今日已有合格文件则复用，缺少的再获取', 'reuse')
         self.policy.addItem('重新采集最新文件（明确刷新）', 'refresh')
+        if reuse_request:
+            self.policy.setCurrentIndex(self.policy.findData(reuse_request.policy))
+            self.setWindowTitle(reuse_request.action+' · 确认取数范围')
         options.addWidget(self.policy, 1)
         self.start_btn = button('获取所选并计算' if guided else '获取所选门店补货建议',
                                 self.start_fetch, True)
@@ -214,6 +219,8 @@ class FetchDialog(ComponentDialog):
             self.identity.setText(self.configuration['display_name'] + ' · ' + self.configuration['account_binding']['merchant_code'])
             original=self.configuration['targets'];by_code={t['buyerWarehouseCode']:t for t in original}
             targets=[by_code[c] for c in dict.fromkeys([*self.plan_stores,*by_code]) if c in by_code]
+            if self.reuse_request:
+                targets=[t for t in targets if t['buyerWarehouseCode'] in self.plan_stores]
             self.stores.setRowCount(len(targets))
             for row, target in enumerate(targets):
                 check = QCheckBox()
@@ -269,6 +276,9 @@ class FetchDialog(ComponentDialog):
         if self.worker or self._closing:
             return
         codes, policy = self.selected_codes(), self.policy.currentData()
+        if self.reuse_request and (self.reuse_job or tuple(codes)!=self.reuse_request.codes):
+            self.status.setText('范围变化或本次已有原任务。请从经营资料重新核对。')
+            return
         self.guided_start = False
         if not codes:
             return
@@ -290,7 +300,10 @@ class FetchDialog(ComponentDialog):
                             and set(codes).intersection(command['scope']['warehouse_codes'])):
                         return (self.jobs.get(pending['id']),
                                 self.jobs.recent(include_unfinished=True, exclude_analysis=True), configuration, False)
-            job = prepare(self.jobs, configuration, codes, policy, day=self.day)
+            if self.reuse_request:
+                job = self.reuse_request.register(self.jobs, configuration, codes, policy)
+            else:
+                job = prepare(self.jobs, configuration, codes, policy, day=self.day)
             try:
                 self.jobs.dispatch(self.client, job['id'])
             except ComponentError:
@@ -303,6 +316,8 @@ class FetchDialog(ComponentDialog):
     def start_checked(self,data):
         self._checking_new_fetch=False
         job, history, configuration, created = data
+        if self.reuse_request:
+            self.reuse_job=job['id']
         original_codes = job['command']['scope']['warehouse_codes']
         authorized = created or (job['context']['day'] == self.day and set(original_codes) == set(self.selected_codes()))
         if authorized and self.guided:
@@ -566,8 +581,12 @@ class FetchDialog(ComponentDialog):
 
     def adopt_original(self, command_id, *, partial=False, intentional=False, only=None):
         def operation(progress):
+            scoped=getattr(self,'reuse_request',None)
+            if scoped and command_id!=self.reuse_job:
+                raise ValueError('当前选择并非本次取数任务，未采用')
+            use=scoped.use if scoped else ('update' if getattr(self,'adopt_scope',None) else 'daily')
             value = manifest(self.jobs.get(command_id), self.folder / 'component-state', allow_active=partial, only=only,
-                             use='update' if getattr(self,'adopt_scope',None) else 'daily', progress=progress)
+                             use=use, progress=progress)
             freeze_manifest(value, self.folder)
             return value
         def success(value):
@@ -693,10 +712,22 @@ class FetchDialog(ComponentDialog):
         can_stream = getattr(self, 'managed_background', False) and active
         self.adopt_btn.setText('先检查已验收门店' if can_stream else '采用已验收文件并检查')
         self.adopt_btn.setEnabled(available and (not active or can_stream) and successes)
+        if self.reuse_request:
+            for widget in (self.policy, self.stores, self.all_btn, self.none_btn, self.reexport_btn):
+                widget.setEnabled(False)
+            self.start_btn.setText(f'{self.reuse_request.action}（{count} 家）' if not self.reuse_job else '本次已登记')
+            if self.reuse_job or tuple(self.selected_codes())!=self.reuse_request.codes:
+                self.start_btn.setEnabled(False)
+            if not self.reuse_job or (self.current or {}).get('id')!=self.reuse_job:
+                for widget in (self.adopt_btn,self.end_btn,self.delete_btn,self.cancel_request_btn,
+                               self.pause_btn,self.resume_btn,self.retry_items_btn,self.details):
+                    widget.setEnabled(False)
+            else:
+                self.details.setEnabled(available)
         self.close_btn.setEnabled(not self._closing)
 
 
-def open_fetch(host, *, guided=False, codes=None, merge=False, original=None):
+def open_fetch(host, *, guided=False, codes=None, merge=False, original=None, reuse_request=None):
     if host.closing or not original and (host.worker or host.readonly):
         return
     host.auto_check.stop()
@@ -714,10 +745,10 @@ def open_fetch(host, *, guided=False, codes=None, merge=False, original=None):
         def current_context():
             return host.production, host.job_day, tuple(host.sales.paths), id(host.loaded)
         context = current_context()
-        key = ('ax-acquisition',original,host.job_day,tuple(codes or ()),guided,merge)
+        key = ('ax-acquisition',original,host.job_day,tuple(codes or ()),guided,merge,reuse_request)
 
         def build():
-            view = FetchDialog(host,host.repository.folder,host.job_day,guided=guided,codes=codes,original=original)
+            view = FetchDialog(host,host.repository.folder,host.job_day,guided=guided,codes=codes,original=original,reuse_request=reuse_request)
             adopted = set()
             view.guided_context = lambda: context == current_context()
 
@@ -751,6 +782,8 @@ def open_fetch(host, *, guided=False, codes=None, merge=False, original=None):
                     return
                 partial = (view.current or {}).get('state') in ACTIVE
                 append = same_context and (scoped or partial or bool(adopted) or bool(host.loaded and host.active_plan))
+                if reuse_request and not host.loaded and not merge:
+                    append=False
                 start_next = guided and same_context
 
                 def checked():
@@ -773,7 +806,7 @@ def open_fetch(host, *, guided=False, codes=None, merge=False, original=None):
             view.adoption_available.connect(adopt_ready)
             return view
         return center.show_view(key, build)
-    dialog = FetchDialog(host, host.repository.folder, host.job_day, guided=guided, codes=codes)
+    dialog = FetchDialog(host, host.repository.folder, host.job_day, guided=guided, codes=codes, reuse_request=reuse_request)
     may_adopt = show_modal(host, dialog)
     if may_adopt and dialog.adoption and not host.closing:
         from aoxiang_input_ui import adopt

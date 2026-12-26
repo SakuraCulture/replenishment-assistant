@@ -185,6 +185,10 @@ class Walk:
         if not dialog or dialog is self.last_modal:
             return
         try:
+            if dialog.objectName()=='reusableSources' and self.spec.get('reuse_ui'):
+                self.last_modal=dialog
+                import preparation_smoke
+                return preparation_smoke.watch(self,dialog)
             if dialog.objectName()=='operatingSelection' and self.spec.get('odc'):
                 self.last_modal=dialog
                 self.press(visible(dialog,'选中筛选结果'))
@@ -391,7 +395,8 @@ class Walk:
             self.result['route_started'] = stamp()
             self.press(self.wait(lambda:visible(w,'开始日常补货'),'开始补货'))
             if self.spec.get('odc'):
-                self.press(self.wait(lambda:visible(w,'选择经营版本'),'原采集版本'))
+                self.press(self.wait(lambda:visible(w,'经营资料复用' if self.spec.get('reuse_ui')
+                                                     else '选择经营版本'),'原采集版本'))
             else:
                 self.press(self.wait(lambda:visible(w,'添加补货文件'),'选择建议'))
             self.wait(lambda:not w.worker and w.loaded and visible(w,'获取资料并计算'),'导入建议')

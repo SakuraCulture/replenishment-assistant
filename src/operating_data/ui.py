@@ -570,10 +570,8 @@ class Desk(QDialog):
             return
         changes={k:b.isChecked() for k,b in policy.boxes.items() if b.isEnabled()
                  and b.checkState()!=Qt.CheckState.PartiallyChecked}
-        for a,old in zip(scopes,values):
-            if self.center.features(a)!=old:
-                raise ReviewRequired('设置已由其他窗口变更，请刷新后核对')
-            self.center.configure(a,changes,actor=policy.actor.text(),reason=policy.reason.text())
+        self.center.configure_many(scopes,changes,actor=policy.actor.text(),reason=policy.reason.text(),
+                                   expected=values)
         self.refresh()
         self.note.setText(f'已核对并记录 {len(scopes)} 个范围的开关。原件继续保留。')
 

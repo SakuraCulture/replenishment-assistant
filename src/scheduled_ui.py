@@ -508,6 +508,7 @@ class Window(QDialog):
             b.setEnabled(False)  # The original run is resolved asynchronously by select().
             self.run_actions[text]=b;actions.addWidget(b)
         details=QHBoxLayout();details.addWidget(button('查看所选门店当时参数',self.parameters));details.addWidget(button('查看本次采用仓资料',self.catalog_details))
+        details.addWidget(button('本次经营资料',self.source_details))
         details.addWidget(button('采用本任务仓资料为默认',self.publish));details.addWidget(button('按新资料另跑',self.repeat_with_current));bv.addLayout(details)
         self.note=label('','muted')
         self.read_status=label('','muted')
@@ -767,6 +768,19 @@ class Window(QDialog):
                 self.note.setText(result[0])
                 for catalog in result[1].values():self.m.host.current_warehouse_adopted(catalog)
             self.call(apply,adopted)
+        self.guard(act)
+
+    def source_details(self):
+        def act():
+            from operating_data.scope import scheduled_rows
+            run=self.selected()
+            def display(rows):
+                from interaction_ui import show_rows
+                show_rows(self,'本次经营资料 · '+run['day'],
+                          ['门店','门店编码','业务日','本次来源','读取方式','库存观测','原始行数',
+                           '版本或原件摘要','平台任务','原采集号','账号摘要','办理状态'],rows,
+                          '仅查看本次冻结记录。原任务沿原号接续，新一轮按计划重新取数。')
+            self.call(lambda _:scheduled_rows(self.m.repo,run),display)
         self.guard(act)
 
     def catalog_details(self):

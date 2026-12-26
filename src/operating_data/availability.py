@@ -155,6 +155,9 @@ def snapshot(root, day, use='daily', codes=None, progress=lambda _: None, cancel
         else:
             state = REVIEW
         if fixed:
+            adopted = next((v for v in options if v['proof']==fixed.get('proof')), None)
+            if adopted:
+                fixed = dict(fixed, observed=adopted['observed'], command=adopted['command'])
             state = FROZEN
             if selected and selected['proof'] == fixed.get('proof'):
                 reason = '沿用已冻结依据'

@@ -200,26 +200,37 @@ class Storage:
             return flags
 
     def configure(self,access,features,*,actor,reason):
+        self.configure_many([access],features,actor=actor,reason=reason)
+
+    def configure_many(self,accesses,features,*,actor,reason,expected=None):
+        if not accesses or len(set(accesses))!=len(accesses) or (expected is not None and len(accesses)!=len(expected)):
+            raise ReviewRequired('所选账号和用途范围缺失或重复')
         if not actor.strip() or not reason.strip() or not features or not features.keys()<=FEATURES:
             raise ReviewRequired("须明确开关、经办人及变更依据")
         from .compatibility import read
         with self.writer('configure') as db:
             if read(db,self.owner)[0]:
                 raise ReviewRequired('兼容模式已停用新入口。原设置保留，退出后再修改。')
-            for feature,enabled in features.items():
-                if type(enabled) is not bool:
-                    raise ReviewRequired('开关值无效')
-                if feature not in ('capture','backfill','retire'):
-                    access.authorize(feature)
-                key=(*access.key,feature)
-                old=db.execute("""SELECT enabled FROM policy WHERE platform=? AND account=? AND scope=?
-                                AND purpose=? AND feature=?""",key).fetchone()
-                if old and bool(old[0])==enabled:
-                    continue
-                db.execute('INSERT OR REPLACE INTO policy VALUES(?,?,?,?,?,?)',(*key,int(enabled)))
-                db.execute("""INSERT INTO policy_log(platform,account,scope,purpose,feature,prior,
-                           enabled,actor,reason,changed_at) VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                           (*key,old[0] if old else 0,int(enabled),actor,reason,now()))
+            for idx,access in enumerate(accesses):
+                if expected is not None:
+                    current={r[0] for r in db.execute("""SELECT feature FROM policy WHERE platform=?
+                        AND account=? AND scope=? AND purpose=? AND enabled=1""",access.key)}
+                    if current!=set(expected[idx]):
+                        raise ReviewRequired('设置已由其他窗口变更，请刷新后核对')
+                for feature,enabled in features.items():
+                    if type(enabled) is not bool:
+                        raise ReviewRequired('开关值无效')
+                    if feature not in ('capture','backfill','retire'):
+                        access.authorize(feature)
+                    key=(*access.key,feature)
+                    old=db.execute("""SELECT enabled FROM policy WHERE platform=? AND account=? AND scope=?
+                                    AND purpose=? AND feature=?""",key).fetchone()
+                    if old and bool(old[0])==enabled:
+                        continue
+                    db.execute('INSERT OR REPLACE INTO policy VALUES(?,?,?,?,?,?)',(*key,int(enabled)))
+                    db.execute("""INSERT INTO policy_log(platform,account,scope,purpose,feature,prior,
+                               enabled,actor,reason,changed_at) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                               (*key,old[0] if old else 0,int(enabled),actor,reason,now()))
 
     def incident(self,event_id,code,fingerprint):
         with self.writer('incident') as db:
