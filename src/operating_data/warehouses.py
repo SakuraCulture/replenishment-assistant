@@ -127,6 +127,7 @@ def published(root,catalogs,use,progress,cancel,*,continuing=False):
     if use not in ('daily','strategy','update','scheduled','stockout'):
         raise ReviewRequired('商品资料不能代替本轮库存刷新')
     result={}
+    to_check=[]
     for wh,c in catalogs.items():
         choice=c.get('operating')
         if not choice:
@@ -149,6 +150,7 @@ def published(root,catalogs,use,progress,cancel,*,continuing=False):
             continue
         current=dict(choice,use=use)
         _,_,_,_,event=_scope(current,root,'jst',c['source_sha256'])
+        to_check.append(event)
         evidence=dict(c['source_observation'],kind='jst_full_archive')
         if (str(evidence.get('taskId'))!=event.task or evidence.get('queriedAt')!=event.observed
                 or evidence.get('expectedRows')!=event.expected_rows):
@@ -160,6 +162,8 @@ def published(root,catalogs,use,progress,cancel,*,continuing=False):
         data.update(imported_at=c['imported_at'],operating=current)
         check_projection(center,ref,data)
         result[wh]=data
+    from .eligibility import warehouse_authority
+    warehouse_authority(root,to_check)
     return result
 
 

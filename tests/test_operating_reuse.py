@@ -61,6 +61,14 @@ class Scope(Fixture):
                 self.assertEqual(LONG,data['staged'][0][1]['values']['商品编码'])
         self.assertEqual(1,self.counts()['dataset'])
 
+    def test_mapping_between_acceptance_and_dispatch(self):
+        from operating_data.eligibility import calculation_scope
+        proof=self.confirm(self.selected()['version'])['files'][0]['operating']
+        calculation_scope(self.root,[proof],[self.code])
+        self.configure(buyerWarehouseId='moved')
+        self.assertRaises(ReviewRequired,calculation_scope,self.root,[proof],[self.code])
+        self.assertRaises(ReviewRequired,calculation_scope,self.root,[proof],[self.code],continuing=True)
+
     def test_revoke_and_grant_not_same_preview(self):
         prior=self.selected()['version']
         self.enable(daily=False)

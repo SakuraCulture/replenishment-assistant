@@ -172,6 +172,10 @@ class Journal:
             if self.resume:
                 with closing(wr.read_connection(self.path)) as db:
                     if not exists(db,self.run):self.resume=False
+            from operating_data.eligibility import calculation_scope
+            from operating_data.publication import evidence
+            calculation_scope(self.path.parent,evidence(self.payload['loaded']),jobs,
+                              continuing=self.resume,cancel=cancel)
             if self.resume:
                 with closing(wr.read_connection(self.path)) as db:
                     b,refs,old=read_basis(self.path,db,self.run)
@@ -191,8 +195,6 @@ class Journal:
                     db.execute('UPDATE manual_runs SET epoch=epoch+1 WHERE id=?',(self.run,))
                     self.epoch+=1
             else:
-                from operating_data.publication import evidence
-                evidence(self.payload['loaded'])
                 self.epoch=1
                 with closing(wr.read_connection(self.path)) as db:
                     original=revision(db,self.day)

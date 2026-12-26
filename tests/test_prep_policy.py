@@ -20,7 +20,7 @@ def adopt(root,data,day,use='scheduled'):
     account=dict(merchant_code='demo',account_id='tester')
     files=data['files']
     codes=[f['warehouse_code'] for f in files]
-    cmd=dict(operation='replenishment.export',command_id=cid,account_binding=account,
+    cmd=dict(protocol_version=1,operation='replenishment.export',command_id=cid,account_binding=account,
              scope=dict(warehouse_codes=codes))
     ctx=dict(day=day,stores=[dict(buyerWarehouseCode=c,buyerWarehouseName='测试'+c) for c in codes])
     cfg=root/'aoxiang/component-state/config/portable.config.json'
@@ -35,7 +35,11 @@ def adopt(root,data,day,use='scheduled'):
         f.update(file=str(path),index=i,account_binding=account,rows=2,columns=11,run_id='r',task_id='t'+str(i),
                  bytes=path.stat().st_size,collected_at=day+'T08:00:00+08:00')
         results.append(dict(state='SUCCEEDED',index=i,warehouse_code=codes[i],task_id=f['task_id'],run_id='r',result=dict(f)))
-    rec=dict(id=cid,request=cmd,items=results)
+    from aoxiang_jobs import Jobs,fingerprint
+    rec=dict(id=cid,request=cmd,items=results,state='SUCCEEDED',sequence=1,fingerprint=fingerprint(cmd))
+    jobs=Jobs(root/'aoxiang/jobs.sqlite3')
+    jobs.register(cmd,ctx)
+    jobs.observe(cid,rec)
     for i,f in enumerate(files):
         event=ax_event(dict(id=cid,context=ctx,command=cmd,record=rec),i)
         center.configure(event.access,dict(capture=True,scheduled=True,daily=True),actor='QA',reason='允许正式读取')

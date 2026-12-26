@@ -115,3 +115,86 @@ def no_conflict(db, event_id):
     if db.execute("""SELECT 1 FROM incident WHERE event_id=? AND
                      code IN ('CONFLICT','HISTORY_CONFLICT') LIMIT 1""", (event_id,)).fetchone():
         raise ReviewRequired('同一原任务项回执冲突，已保留原版。请核对原任务，勿再次采集')
+
+def warehouse_authority(root, events):
+    """Re-read the local journal. A successful earlier import is not a login.
+
+    Compare an active reader only with the same warehouse's verified binding,
+    not with a global revision or the other warehouse's current employee.
+    Never use this for historical display, payment or order recovery.
+    """
+    if not events:
+        return
+    from .receipts import jst_access
+    folder = Path(root) / 'jst_catalog_sync'
+    try:
+        journal = json.loads(checked_file(folder/'jobs.json').read_text('utf8'))
+        marker = json.loads(checked_file(folder/'store.guard.json').read_text('utf8'))
+        if (not marker.get('storeId') or marker['storeId'] != journal['storeId']
+                or journal['schemaVersion'] != 1):
+            raise ValueError()
+        for event in events:
+            wh = event.access.scope
+            accounts = [v for v in journal['accounts'].values() if v.get('warehouse') == wh]
+            if len(accounts) != 1:
+                raise ReviewRequired(wh+' 当前绑定缺失或重名，请先核对本仓')
+            account = accounts[0]
+            if (not account.get('enabled') or not account.get('mappingVerified')
+                    or jst_access(account,event.access.purpose) != event.access
+                    or event.binding_version and str(account.get('bindingVersion','')) != event.binding_version):
+                raise ReviewRequired(wh+' 企业、账号或绑定已变化，保留原作业，请先核对本仓')
+    except ReviewRequired:
+        raise
+    except (KeyError, TypeError, OSError, AttributeError, ValueError) as exc:
+        raise ReviewRequired('无法核清聚水潭本仓绑定，请先恢复本机原采集账本') from exc
+
+
+def calculation_scope(root, proofs, codes, *, continuing=False, cancel=None):
+    """Gate a new dispatch after a UI choice, never select another version."""
+    from .compatibility import permits
+    from .identity import Access
+    from .receipts import ax_event
+    from .store import Center
+    from runtime_support import checkpoint
+    from store_originals import _records
+    if not proofs:
+        return
+    codes = set(codes)
+    root = Path(root)
+    center = Center(root)
+    jobs = {}
+    authority = None
+    warehouses = []
+    with center.reader() as db:
+        for choice in proofs:
+            checkpoint(cancel)
+            ref, use = choice['ref'], choice['use']
+            access = Access(**ref['access'])
+            code = access.scope
+            if access.platform == 'ax' and code not in codes:
+                continue
+            event, data = center.resolve_on(db,ref['dataset'],access,use)
+            if choice['mode'] != 'active' or ref != center._ref(event,data):
+                raise ReviewRequired(code+' · 原版本摘要或采用方式变化，请重新核对')
+            no_conflict(db,event.id)
+            if not (permits(center,access,use,ref) if continuing else use in center.features(access)):
+                raise ReviewRequired(code+' · 本入口读取许可已变化，未切换到其他来源')
+            if access.platform == 'jst':
+                warehouses.append(event)
+                continue
+            if access.purpose != 'replenishment' or use not in ('daily','update','scheduled'):
+                raise ReviewRequired(code+' · 所选资料不能用于日常补货')
+            if authority is None:
+                authority = local_authority(root)
+            key = event.day, event.operation
+            if key not in jobs:
+                jobs[key] = next(_records(root/'aoxiang', *key), None)
+            job = jobs[key]
+            if not job:
+                raise ReviewRequired(code+' · 原门店任务缺少回执，保留原版')
+            authority.check(job,code)
+            index = int(event.item)
+            check_receipt(job,job['record']['items'][index],event.day,code)
+            if ax_event(job,index).fingerprint != event.fingerprint:
+                raise ReviewRequired(code+' · 原任务项已变化，请从原号核对')
+    warehouse_authority(root,warehouses)

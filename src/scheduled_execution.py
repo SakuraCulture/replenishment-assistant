@@ -534,6 +534,12 @@ class Runner:
                             self.defer('计算等待本地名额、内存和资料卷余量')
                             return
                 self.update('检查文件','逐店准备待算门店，保留已验收原件及原行号')
+                from operating_data.eligibility import calculation_scope
+                from operating_data.schedules import sources
+                proofs=sources('sales',manifest)+[
+                    c['operating'] for c in catalogs.values() if c.get('operating')]
+                calculation_scope(self.repo.path.parent,proofs,eligible,
+                                  continuing=bool(current.get('operating')),cancel=self.cancel)
                 inputs=PendingInputs(self,manifest,catalogs,frozen['records'])
                 if 'catalogs' not in inputs.digests or missing:
                     self.repo.save_value(rid,'catalogs',catalogs,self.epoch)
