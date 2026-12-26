@@ -361,8 +361,16 @@ def scene_decision(d, *, detail=False, signed=False):
 
 
 def explanation(d, *, signed=False):
-    recovery=extreme_recovery_reason(d)
+    # A suppressed stockout suggestion never contributes to the order. In
+    # particular, a matching policy or manual quantity is not model recovery.
+    pool=d.get('_business_pool') or {}
+    suppressed=pool.get('state') in ('未经营','仅在途') and pool.get('suppressed')
+    overridden=d.get('_signed_correction') or d.get('_preissue',{}).get('delta')
+    recovery=None if suppressed or overridden or d.get('_daily_policy') else extreme_recovery_reason(d)
     text=_execution_explanation(d) if recovery is None else recovery
+    if suppressed and not exclusion_reason(d) and not issue_text(d):
+        basis=pool['state']+'，原模型建议 '+fmt(pool['suppressed'])+' 未自动执行'
+        text=' · '.join(filter(None,(basis,text if text!=d.get('BM') else '')))
     if d.get('_daily_policy'):
         from daily_policy import note
         # BM belongs to the pre-policy model. Keep it in the snapshot, but

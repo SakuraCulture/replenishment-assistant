@@ -104,3 +104,17 @@ class Previous(unittest.TestCase):
             self.assertIn('新增数量',normal_exports.visible_decision(row))
             self.assertEqual(daily_policy.contribution(row),6)
 
+
+    def test_suppressed_recovery_is_not_policy_or_manual_credit(self):
+        row=frozen()['rows'][0]
+        row.update(AW='极端缺货自动拉回',BO=6,BM='极端恢复错误标识')
+        note=sem.explanation(row,signed=True)
+        self.assertIn('政策净增 13',note)
+        self.assertIn('原模型建议 6 未自动执行',note)
+        self.assertNotIn('调整原因未留存',note)
+        self.assertNotIn('极端恢复错误标识',note)
+        shown=draft_review.project(row,dict(quantity=6,reason='单层陈列'),{})
+        note=sem.explanation(shown,signed=True)
+        self.assertIn('单层陈列',note)
+        self.assertIn('政策净增 6',note)
+        self.assertNotIn('按一个出库单位恢复',note)
