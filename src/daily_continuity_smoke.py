@@ -187,7 +187,7 @@ class Walk:
         try:
             if self.spec.get('source_exercise'):
                 if not self.modal_error and dialog.windowTitle()=='操作未完成':
-                    if not self.spec.get('source_exercise') in ('damaged','invalid'):
+                    if not self.spec.get('source_exercise') in ('damaged','invalid','adopt-guard'):
                         self.modal_error='未预期的失败窗口 '+getattr(dialog,'text',lambda:'' )()
                 if self.modal_error:dialog.reject()
                 return

@@ -2,6 +2,30 @@
 from host_admission import Lease, MIB
 
 
+SOURCE_ROW = 24*1024
+CALC_ROW = 96*1024
+
+
+def scheduled_limit(requested, jobs, inputs):
+    """Bound simultaneous workers when all fresh inputs shrink on grouping.
+
+    Preparation reserves 24 KiB per source row vs 96 KiB per calculated
+    item. When even the row-only read budget covers expansion on every
+    store, dispatch a read pair in the same pool instead of retaining two
+    more mostly idle interpreters. Never infer size for an unknown source.
+    This cap is additional to (not a replacement for) per-store leases.
+    """
+    if requested <= 2 or not jobs or inputs.dispatch_mode != 'dual':
+        return requested
+    for store in jobs:
+        raw = inputs.fast.get(store)
+        unique = inputs.effective_sizes.get(store)
+        if not (type(raw) is int and type(unique) is int and 0 < unique <= raw <= 20000
+                and unique*CALC_ROW <= raw*SOURCE_ROW):
+            return requested
+    return 2
+
+
 class Capacity:
     def __init__(self, system, inputs, active, trace):
         self.system = system
@@ -25,8 +49,8 @@ class Capacity:
         source = self.inputs
         n = getattr(source,'sizes',{}).get(store,0)
         k = getattr(source,'effective_sizes',{}).get(store,n)
-        expansion = 128*MIB+max(k,0)*96*1024
-        prep = (128*MIB+max(n,0)*24*1024)*6//5
+        expansion = 128*MIB+max(k,0)*CALC_ROW
+        prep = (128*MIB+max(n,0)*SOURCE_ROW)*6//5
         return max(expansion,prep)+256*MIB
 
     def admit(self, store, required=None, *, ahead=False):

@@ -28,6 +28,30 @@ def peer(start, next_step):
     os._exit(0)
 
 
+class ScheduledWindow(TestCase):
+    def test_verified_grouping_only(self):
+        from prep_budget import scheduled_limit
+        from types import SimpleNamespace
+        jobs = ('A','B')
+        side = SimpleNamespace(dispatch_mode='dual',fast={'A':8000,'B':15482},
+                               effective_sizes={'A':2000,'B':412})
+        for n in (1,2,4):
+            self.assertEqual(scheduled_limit(n,jobs,side),min(n,2))
+        self.assertEqual(scheduled_limit(4,(),side),4)
+        for size in (0,1999.5,True,2001,8000,None):
+            side.effective_sizes['A']=size
+            self.assertEqual(scheduled_limit(4,jobs,side),4)
+        side.effective_sizes['A']=800
+        side.dispatch_mode='original'
+        self.assertEqual(scheduled_limit(4,jobs,side),4)
+        side.dispatch_mode='dual'
+        del side.fast['B']
+        self.assertEqual(scheduled_limit(4,jobs,side),4)
+        side.fast={'A':15000,'B':15000}
+        side.effective_sizes=side.fast.copy()
+        self.assertEqual(scheduled_limit(4,jobs,side),4)
+
+
 class Budgets(TestCase):
     def setUp(self):
         stack=self.enterContext(ExitStack())

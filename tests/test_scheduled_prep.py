@@ -10,6 +10,20 @@ import file_intake
 import prep_timing
 
 
+class FrozenSourceErrors(unittest.TestCase):
+    def test_preserve_partition_error_while_requiring_reference(self):
+        from scheduled_reads import Request, read_sales
+        args=('01.xlsx','a',frozenset({'01'}),'{"mode":"active"}')
+        request=Request('01','.',(args,))
+        with patch('operating_data.readers.checked') as checked:
+            checked.return_value={'report':{'error':'分区数据损坏，请恢复原版'}}
+            with self.assertRaisesRegex(ValueError, '01.*分区数据损坏'):
+                read_sales(request)
+            checked.return_value={'report':{'error':''}}
+            with self.assertRaisesRegex(ValueError, '01.*原经营版本核对失败'):
+                read_sales(request)
+
+
 class ScheduledPrepTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

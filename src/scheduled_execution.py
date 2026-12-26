@@ -350,12 +350,12 @@ class PendingInputs:
                     if value.get('_shadow_error'):
                         from operating_data.bridge import warn
                         warn(ValueError(value['_shadow_error']),r.progress)
-                    if choice['mode']=='active' and value['report'].get('operating')!=choice:
-                        raise ValueError(code+' · 定时门店原经营版本核对失败，请恢复原资料')
                 else:
                     value=check_file(index,path,**options)
                 if value['report']['error']:
                     raise ValueError(f'{code} · {Path(path).name}：{value["report"]["error"]}')
+                if choice and choice['mode']=='active' and value['report'].get('operating')!=choice:
+                    raise ValueError(code+' · 定时门店原经营版本核对失败，请恢复原资料')
                 checked.append(value)
                 if (path,digest) not in self.archived:
                     retain(r.repo.path,path,digest,value['report'],r.progress,r.cancel)
@@ -559,10 +559,14 @@ class Runner:
                         bindings.update(dict.fromkeys(unbound,key))
                         self.repo.save_value(rid,'new-product-store-lists',bindings,self.epoch)
                     jobs=source_bound_jobs(self.repo,rid,jobs,bindings)
-                self.update('计算门店',f'同时计算最多{workers}家；运行中的门店安全完成后暂停')
                 from prep_timing import Trace,_writer
+                from prep_budget import scheduled_limit
                 trace=inputs.timing=Trace(self.repo.path.parent,self.epoch,jobs)
                 inputs.configure(workers,jobs)
+                limit=scheduled_limit(workers,jobs,inputs)
+                note='按合并后的商品量控制并发，' if limit<workers else ''
+                workers=limit
+                self.update('计算门店',f'{note}同时计算最多{workers}家；运行中的门店安全完成后暂停')
                 trace.event(None,'limit_change',lanes=workers,code=inputs.dispatch_mode)
                 for code in jobs:trace.event(code,'eligible')
                 persistence=[]

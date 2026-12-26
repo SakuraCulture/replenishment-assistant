@@ -43,12 +43,12 @@ def read_sales(request,*,cancel=None):
         if choice_json:
             choice=json.loads(choice_json)
             item=checked(index,path,sources={path:choice},root=Path(request.root),**options)
-            if choice['mode']!='active' or item['report'].get('operating')!=choice:
-                raise ValueError(request.store+' · 门店原经营版本核对失败，请恢复原资料')
         else:
             item=check_file(index,path,**options)
         if item['report']['error']:
             raise ValueError(f"{request.store} · {Path(path).name}：{item['report']['error']}")
+        if choice_json and (choice['mode']!='active' or item['report'].get('operating')!=choice):
+            raise ValueError(request.store+' · 门店原经营版本核对失败，请恢复原资料')
         items.append(item)
     parsed=perf_counter_ns()
     checkpoint(cancel)

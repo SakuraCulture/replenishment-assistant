@@ -164,6 +164,12 @@ def run(a,stack):
     def show(take):
         modal(a,lambda:press(a,a.win,'经营资料复用'),lambda d:inspect(a,d,adopt=take),
               lambda d:d.objectName()=='reusableSources')
+    if flag in ('disable-reuse','resume-reuse'):
+        from reuse_recovery_smoke import fallback
+        return fallback(a,flag=='disable-reuse')
+    if flag=='adopt-guard':
+        from reuse_recovery_smoke import verify_before_compute
+        return verify_before_compute(a,show)
     if flag in ('mixed','revoke','mirror','mirror-diff','damaged','invalid'):
         from reuse_conflict_smoke import run as conflict
         return conflict(a,stack,flag)
