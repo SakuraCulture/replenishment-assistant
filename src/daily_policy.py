@@ -40,7 +40,19 @@ def note(d, *, quantity_label=None):
     extra = contribution(d)
     q = dec(sem.order_quantity(d))
     primary = '政策主导' if extra else '日常覆盖政策' if q>=dec(info['goal']) else '日常主导'
-    names = '、'.join(a['title']+('（主因）' if extra and a['plan']==info['leader'] else '') for a in info['targets'])
+    labels={'increment':'新增数量','holding':'持有下限','extra':'额外新增'}
+    policies=[]
+    for a in info['targets']:
+        text=a['title']+('（主因）' if extra and a['plan']==info['leader'] else '')
+        label=labels.get(a.get('kind'))
+        if label and a.get('chosen') is not None:
+            text+=' · '+label+' '+_qty_text(a['chosen'])+str(d.get('G') or '')
+        if a.get('policy_reason'):
+            text+=' · '+a['policy_reason']
+        if a.get('version_reason') and a['version_reason']!=a.get('policy_reason'):
+            text+=' · 发布或修订依据 '+a['version_reason']
+        policies.append(text)
+    names='；'.join(policies)
     daily, goal = dec(info['daily']), dec(info['goal'])
     parts = [primary, '日常基准 '+_qty_text(daily), '政策净增 '+_qty_text(extra)]
     if quantity_label:

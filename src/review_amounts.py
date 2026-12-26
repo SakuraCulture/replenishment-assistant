@@ -16,7 +16,12 @@ def is_manual(d):
 def is_new(d):
     # The union of normal_exports.groups' two new-product sheets; focus only
     # moves a row between those sheets and cannot change this union.
+    if d.get('_daily_policy') and sem.orderable(d):
+        from daily_policy import contribution
+        if contribution(d)>0:return False
     return (d.get('_source') == '资料匹配' and sem.work_eligible(d)
+            and not d.get('_signing_block') and not sem.omitted_zero_consumable(d)
+            and not d.get('_preissue',{}).get('batch_skip')
             and sem.new_product_group(d) in ('本月新品','往期新品'))
 
 

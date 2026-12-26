@@ -284,8 +284,10 @@ def decision(basis, row, quantity, edit, blocked, invalid=''):
             risks.append(stock_limits.value(row,'reason',quantity))
     if basis.center and row.get('_must_sell') and not row.get('_mandatory_holding'):
         risks.append('必采最低持有依据未留存')
-    if basis.fresh:
-        flags.add('new')
+    if basis.fresh and not edit.get('batch_skip') and not blocked:
+        from daily_policy import contribution
+        if not row.get('_daily_policy') or q is not None and not contribution(row,q):
+            flags.add('new')
     if edit.get('kind') == 'manual':
         flags.add('edited')
     if invalid or (blocked and basis.work and row.get('_source') != '地采商品'):

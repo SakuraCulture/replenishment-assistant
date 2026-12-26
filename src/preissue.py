@@ -69,11 +69,11 @@ def exact_amount(d):
 
 def _without_order_scope(result):
     # The ordinary-order projection is not part of the original calculation/edit evidence.
-    if not any('_normal_zero_consumable' in row for row in result['rows']):
+    if not any('_normal_zero_consumable' in row or '_normal_previous' in row for row in result['rows']):
         return result
     return {**result, 'rows': [
-        {k:v for k,v in row.items() if k != '_normal_zero_consumable'}
-        if '_normal_zero_consumable' in row else row for row in result['rows']]}
+        {k:v for k,v in row.items() if k not in ('_normal_zero_consumable','_normal_previous')}
+        if '_normal_zero_consumable' in row or '_normal_previous' in row else row for row in result['rows']]}
 
 
 def original(result):
@@ -468,7 +468,8 @@ def _confirmed_zero(row):
 
 
 def ordinary_scope(result, restricted):
-    """Keep the audit row, but exclude even zero-quantity informational new items."""
+    """Project the new workbook scope only at a new signature, never on an archived revision."""
+    from new_products import long_previous
     from store_consumables import is_row
     rows = None
     for i, row in enumerate(result['rows']):
@@ -476,14 +477,20 @@ def ordinary_scope(result, restricted):
         omit = ((row['E'] in restricted or is_row(row)) and row.get('_source') == '资料匹配'
                 and not row.get('_signing_block') and sem.work_eligible(row)
                 and _confirmed_zero(row) and bool(sem.new_product_group(row)))
-        if omit != marked:
+        pool=row.get('_business_pool') or {}
+        extend=not pool.get('previous_scope') and long_previous(row)
+        if omit != marked or extend != row.get('_normal_previous',False):
             if rows is None:
                 rows = list(result['rows'])
             rows[i] = dict(row)
+            if extend:
+                rows[i]['_normal_previous']=True
+            else:
+                rows[i].pop('_normal_previous',None)
             if omit:
                 rows[i]['_normal_zero_consumable'] = True
             else:
-                rows[i].pop('_normal_zero_consumable')
+                rows[i].pop('_normal_zero_consumable',None)
     return result if rows is None else {**result, 'rows':rows}
 
 

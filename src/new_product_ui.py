@@ -53,6 +53,7 @@ class NewProductModel(QAbstractTableModel):
         if i not in self.cache:
             d=self.rows[i];notes='；'.join(d.get('_meta',{}).get('notes',[]))
             reason=self.reasons[i] or ('可选 · 缺箱规按1' if '箱规空白' in notes else '可选 · 按最小单位倍数')
+            if np.long_previous(d):reason+=f"；缺货 {d['N']:g} 天，往期新品，需主动选择"
             if d.get('N') in (None,''):reason+='；缺货天数空白按0'
             self.cache[i]={k:sem.fmt(v) for k,v in {1:d.get('D',''),2:d['E'],3:'是' if d.get('_must_sell') else '否',4:d.get('_category'),5:d.get('AU'),6:d.get('G'),7:d.get('BD'),10:reason}.items()}
         return self.cache[i]

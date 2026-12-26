@@ -15,7 +15,8 @@ def project(base, edit, lists):
     view=dict(base,_execution_qty=q,_execution_amount=amount)
     if q!=before:view['_budget_gap']=0
     if base.get('_budget_active'):view.update(_allocated_qty=q,_allocated_amount=amount)
-    view['_preissue']={'kind':kind,'automatic_quantity':before,'automatic_amount':sem.order_amount(base),
+    view['_preissue']={'kind':kind,'quantity':q,'delta':q-before,'reason':edit.get('reason',''),
+                      'automatic_quantity':before,'automatic_amount':sem.order_amount(base),
                       'current_month':rules.current_month(base) and (kind!='manual' or edit.get('list_revision') in lists)}
     return view
 

@@ -105,7 +105,7 @@ def history(db,store,skip_day=None,*,plan=None,version=None,latest=False):
         yield from head_events(db,h,links,plan=plan,version=version)
 
 
-def freeze(db,stores,day):
+def freeze(db,stores,day,*,include_basis=True):
     if not plans.enabled(db,'policy'):return {}
     from policy_calculation import current_bodies
     from policy_revision import credit_issue
@@ -115,6 +115,12 @@ def freeze(db,stores,day):
     for body in current_bodies(db):
         if body.get('execution')!='daily' or not plans.in_window(body,{},at):continue
         if not (body['start'][:10]<=day<=body['end'][:10]):continue
+        basis={}
+        if include_basis:
+            published=db.execute('SELECT reason FROM special_versions WHERE plan=? AND version=?',
+                                 (body['plan'],body['version'])).fetchone()
+            if published and published[0] and published[0].strip() not in ('','首次发布'):
+                basis['version_reason']=published[0].strip()
         replies={}
         for store,seq,data,sha in db.execute('SELECT store,seq,body,sha FROM special_confirmations WHERE plan=? AND version=? ORDER BY seq',
                                           (body['plan'],body['version'])):
@@ -138,7 +144,9 @@ def freeze(db,stores,day):
                 **({'mode':'持有下限' if kind=='holding' else '固定新增',
                     'maintain':kind=='holding','goal_type':line['goal_type'],
                     'store_name':line.get('store_name',''),'name':line.get('name','')} if per_line else {}),
-                'kind':kind,'chosen':chosen,'reply':reply[0] if reply else 0,
+                **({'policy_reason':line['reason'].strip()} if include_basis and
+                   isinstance(line.get('reason'),str) and line['reason'].strip() else {}),
+                **basis,'kind':kind,'chosen':chosen,'reply':reply[0] if reply else 0,
                 'binding':[line[k] for k in ('merchant','account','shop','supplier','currency','settlement')],
                 'hold':'等待门店确认' if body['require_confirmation'] and not reply else '',
                 'used':'0','pending':False,'reached':False})
@@ -196,7 +204,9 @@ def publish(db,result,children,day):
     saved=result.get('effective_settings',{}).get('daily_policies')
     if not saved:return
     store=result['store']
-    latest=freeze(db,(store,),day).get(store,[])
+    # Older frozen tasks did not carry the publication text. Never backfill
+    # it from a later version. All original identity/progress checks still apply.
+    latest=freeze(db,(store,),day,include_basis=any('version_reason' in a or 'policy_reason' in a for a in saved)).get(store,[])
     for head in children:
         wh=head['warehouse']
         selected={d['E'] for d in result['rows'] if d.get('AU')==wh}

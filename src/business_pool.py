@@ -65,6 +65,8 @@ def freeze(row, day):
         group={'入选':'本月新品','未入选':'往期新品','排除':'新品排除'}.get(stage,'新品归期待核')
         pool.update(state=IDLE,group=group,basis='长期缺货' if n and n>=30 else '无经营痕迹',
                     reintroduce=stage in ('入选','未入选') and not why,source_reason=why)
+        if group=='往期新品' and n and n>=30 and not why:
+            pool['previous_scope']=1
 
 
 def prepare(row):

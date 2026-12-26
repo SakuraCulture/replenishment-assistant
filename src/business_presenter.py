@@ -270,7 +270,7 @@ def historical(repo,order,scope,sku,cancel=None,*,selected=None):
         rows=[field_row(d,k) for k in ('D','AU')]
         rows += [['最终签发量',value_text(sem.order_quantity(d),missing='待核'),str(d.get('G') or '库存单位'),'当前记录的最终数量'],
                  ['最终签发金额',value_text(sem.order_amount(d),'BV',missing='待核'),'元','按当时基本售价'],
-                 ['核心理由',normal_exports.decision(d),'','详见数量形成过程']]
+                 ['核心理由',normal_exports.visible_decision(d),'','详见数量形成过程']]
         a=d.get('_preissue')
         if a:rows += [['人工 / 清单调整',value_text(a.get('delta')),str(d.get('G') or '库存单位'),a.get('reason','')]]
         if d.get('_product_holding') or d.get('_product_limit'):

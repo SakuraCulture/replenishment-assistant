@@ -696,6 +696,15 @@ def detail_html(model, index):
         return prefix + ''.join(lines)
     import daily_exclusions as exclusions
     body = f'<b>{text(row.get("D"))}</b>'
+    view=model.money.views[model.key(index)]
+    if view.get('_daily_policy') or view.get('_preissue'):
+        from normal_exports import visible_decision
+        from daily_policy import note
+        reason=visible_decision(view)
+        fields=[('拟签发依据',reason)]
+        if view.get('_daily_policy') and reason!=note(view):
+            fields.append(('本次政策贡献',note(view)))
+        body+=section('本次决策理由', fields)
     if row.get('_business_pool'):
         from business_pool import detail
         body += section('经营资格与保障', detail(row))

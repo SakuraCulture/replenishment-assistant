@@ -71,7 +71,7 @@ def signed_rows(order,wh):
         for d in items:
             if ao.warehouse(d)!=wh:continue
             status=d.get('AT');status='未提供' if status=='未提供（不作为数量拦截）' else status
-            result.append([group]+[d.get(k) for k in 'A B C D E F G H I J K L M N'.split()]+[d.get('BD'),d.get('V'),sem.order_quantity(d) if sem.orderable(d) else 0,status,d.get('AU'),d.get('AV'),ao.number(order['number'],wh),ne.decision(d)])
+            result.append([group]+[d.get(k) for k in 'A B C D E F G H I J K L M N'.split()]+[d.get('BD'),d.get('V'),sem.order_quantity(d) if sem.orderable(d) else 0,status,d.get('AU'),d.get('AV'),ao.number(order['number'],wh),ne.visible_decision(d)])
     return result
 
 

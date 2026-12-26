@@ -112,6 +112,25 @@ def decision(d):
     return scene
 
 
+def visible_decision(d):
+    # Retain the original compact category for old reports. Show only
+    # evidence supporting the effective quantity in this revision.
+    if d.get('_signing_block') or sem.exclusion_reason(d) or sem.issue_text(d):
+        return d.get('_signing_block') or decision(d)
+    correction=d.get('_signed_correction')
+    edit=correction or d.get('_preissue') or {}
+    reason=str(edit.get('reason') or '').strip()
+    if (reason and edit.get('quantity')==sem.order_quantity(d)
+            and (correction or edit.get('kind')=='manual' and edit.get('delta'))):
+        return reason
+    if d.get('_daily_policy'):
+        from daily_policy import note
+        return note(d)
+    if new_products.long_previous(d) and not sem.orderable(d) and decision(d)=='新品未选':
+        return '往期新品待选'
+    return decision(d)
+
+
 def ordinary_decision(d):
     excluded=sem.exclusion_reason(d)
     if '二类医疗资质' in excluded:return '资质不符'
@@ -206,7 +225,8 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
                 ws.protection.scenarios=True
             ws.oddHeader.center.text=order['number']+' '+rev+(' 历史修订' if historical else '')
             ws.column_dimensions['P'].width=12;ws.column_dimensions['R'].width=14;ws.column_dimensions['U'].width=14
-            if any((r.get('_holiday_scene') or {}).get('calculation_version')==2 for r in rows):
+            if any((r.get('_holiday_scene') or {}).get('calculation_version')==2
+                   or r.get('_daily_policy') or r.get('_preissue') or r.get('_signed_correction') for r in rows):
                 ws.column_dimensions['U'].width=48
             ws.print_options.horizontalCentered=False
             if issued:
@@ -251,7 +271,7 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
                 visible=[d.get(k) for k in 'A B C D E F G H I J K L M N'.split()]+[d.get('BD'),d.get('V'),qty,status,d.get('AU'),d.get('AV')]
                 sku=d.get('E')
                 actual=sku is not None and bool(str(sku).strip())
-                values=visible+[decision(d)]
+                values=visible+[visible_decision(d)]
                 if issued:
                     values.append(None)
                     height=product_name_height(d.get('D'))
@@ -259,12 +279,13 @@ def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,strea
                         ws.row_dimensions[rn].height=height
                 scene_row=(d.get('_holiday_scene') or {}).get('calculation_version')==2
                 notes={}
-                if scene_row or reason or qty==0 or d.get('_daily_policy'):
+                rich=bool(scene_row or d.get('_daily_policy') or d.get('_preissue') or d.get('_signed_correction'))
+                if rich or reason or qty==0:
                     notes[17]=sem.explanation(d,signed=issued)
-                if scene_row:
+                if rich:
                     notes[21]=notes[17]
-                    if issued:ws.row_dimensions[rn].height=max(ws.row_dimensions[rn].height or 0,32)
-                append(values,rn,notes,scene_row=scene_row,
+                    if issued:ws.row_dimensions[rn].height=max(ws.row_dimensions[rn].height or 0,32,product_name_height(values[20]) or 0)
+                append(values,rn,notes,scene_row=rich,
                        edit_quantity=issued and actual and mode == export_settings.QUANTITY_ONLY,
                        edit_mark=issued and actual)
                 remaining-=len(headers)

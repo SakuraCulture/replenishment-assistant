@@ -1,7 +1,7 @@
 """Presentation-only predicates shared by final-list, detail and new selection."""
 import result_semantics as sem
 
-GROUPS=['全部工作商品','动销补货','本月新品','往期新品','其他工作商品','新品归期待核']
+GROUPS=['全部工作商品','动销补货','本月新品','往期新品','其他工作商品','新品归期待核','政策单']
 KINDS={'manual':'人工改量','new':'新品补足','plan':'计划补足','promotion':'活动补足'}
 
 def search_text(d,extra=''):
@@ -11,6 +11,9 @@ def matches(text,needle):return all(word in text for word in needle.lower().spli
 
 def group(d,focused=(),known=True):
     if d.get('_source')!='资料匹配' or not sem.work_eligible(d):return '其他工作商品'
+    if d.get('_daily_policy') and sem.orderable(d):
+        from daily_policy import contribution, SHEET
+        if contribution(d)>0:return SHEET
     return sem.new_product_group(d,focused,known) or ('动销补货' if sem.orderable(d) else '其他工作商品')
 
 def budget_state(d):
