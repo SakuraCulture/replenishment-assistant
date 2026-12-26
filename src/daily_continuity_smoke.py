@@ -185,6 +185,9 @@ class Walk:
         if not dialog or dialog is self.last_modal:
             return
         try:
+            if self.spec.get('source_exercise'):
+                if self.modal_error:dialog.reject()
+                return
             if dialog.objectName()=='reusableSources' and self.spec.get('reuse_ui'):
                 self.last_modal=dialog
                 import preparation_smoke
@@ -808,6 +811,12 @@ class Walk:
                       actual=len(self.ledger))
 
     def walk(self, stack):
+        if self.spec.get('prep_fault') and self.phase=='exercise':
+            from prep_fault_smoke import inject
+            inject(self,stack)
+        if self.spec.get('source_exercise') and self.phase=='exercise':
+            from reuse_ui_smoke import run
+            return run(self,stack)
         if self.spec.get('prep_probe') and self.spec['mode']=='scheduled':
             return self.schedule(sorted((self.root/'sample/sales').glob('*.xlsx')))
         if self.scenario=='work-overlap':

@@ -169,6 +169,8 @@ class ProcessClient:
             self._pending[request_id] = response
         try:
             with self._write_lock:
+                from operating_data.activity import request as measure
+                measure('ax', action, values)
                 self._process.stdin.write(data)
                 self._process.stdin.flush()
             try:

@@ -269,9 +269,13 @@ def read_basis(path,db,run):
     return basis,refs,row[2]
 
 
-def pending(path,day):
+def pending(path,day=None):
     with closing(wr.read_connection(path)) as db:
         if not exists(db):return []
+        if day is None:
+            return db.execute('''SELECT m.id,m.created,m.total,m.done,m.day
+                FROM manual_runs m LEFT JOIN jobs j ON j.day=m.day
+                WHERE m.revision IS j.revision ORDER BY m.day DESC,m.created DESC''').fetchall()
         return db.execute('''SELECT id,created,total,done FROM manual_runs
             WHERE day=? AND revision IS ? ORDER BY created DESC''',(day,revision(db,day))).fetchall()
 
@@ -323,19 +327,25 @@ def open_pending(h):
     from catalog_write_lock import FileLockBusy
     if h.worker:return
     path=h.work_repository.path
-    rows=pending(path,wr.today())
+    rows=pending(path)
     if not rows:
-        QMessageBox.information(h,'恢复中断计算','今日没有待核计算。已保存的作业可从草稿记录继续。')
+        QMessageBox.information(h,'恢复中断计算','没有待核的中断计算。已保存的作业可从草稿记录继续。')
         return
-    labels=[f'{t} · {r[:8]} · 已保存 {done}/{total} 店 · 剩余 {total-done} 店' for r,t,total,done in rows]
-    choice,ok=QInputDialog.getItem(h,'恢复中断计算','选择原计算，先查回已保存结果。未完成门店可在进度页继续。',labels,0,False)
+    labels=[f'{day} · {t} · {r[:8]} · 已保存 {done}/{total} 店 · 剩余 {total-done} 店'+
+            (' · 历史只读' if day!=wr.today() else '') for r,t,total,done,day in rows]
+    choice,ok=QInputDialog.getItem(h,'恢复中断计算','选择原计算，先查回已保存结果。当天未完成的门店可在进度页继续，历史结果只读。',labels,0,False)
     if not ok or not h.leave_current('恢复原计算'):return
     run=rows[labels.index(choice)][0]
     def loaded(record):
         h.restore_job(record,owned=True)
+        if h.readonly:
+            h.status.setText('历史计算已按原依据打开，只读查看。未改为今天，未重算。')
+            return
+        h.run_codes=list(record['scope'])
         h._manual_calculation=run
         h._manual_scope=set(record['scope'])
         h.touch()
+        h.refresh_tables()
         h.navigate(2 if record['payload'].get('calculation_resume') else 3)
         h.status.setText('已查回原计算结果，未重算已完成门店。请核对后保存草稿。')
     def read(path,run,*,progress,cancel):

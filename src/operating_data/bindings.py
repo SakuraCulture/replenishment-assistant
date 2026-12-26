@@ -147,6 +147,9 @@ def reconcile(center,key,*,verify=True):
         elif op:
             db.execute("UPDATE binding SET state='APPLIED',main_op=?,applied_at=? WHERE id=?",
                        (op,now(),key))
+    if op and row['state'] != 'APPLIED':
+        from .activity import record
+        record('version_adopted',root=center.root,ref=key)
     return op
 
 

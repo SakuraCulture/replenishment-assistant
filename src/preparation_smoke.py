@@ -75,4 +75,4 @@ def observe(w):
     w.result['visible_ns']=time.perf_counter_ns()
     require(len(h.results)==w.sample['stores'] and all(st['state']=='已完成' for st in h.states.values()),
             [(k,s['error']) for k,s in h.states.items() if s['state']!='已完成'][:5])
-    if h.pages.currentIndex()!=3:w.press(h.nav[3])
+    if h.pages.currentIndex()!=2:w.press(h.nav[2])

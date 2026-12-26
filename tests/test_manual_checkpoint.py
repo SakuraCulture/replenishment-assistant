@@ -54,6 +54,13 @@ class ManualReceipts(unittest.TestCase):
         self.assertEqual(set(c.restore(self.path,self.run)['payload']['results']),{'A','B'})
         self.assertIsNone(self.repo.get_job(self.day))
 
+    def test_pending_history_does_not_mutate_dates(self):
+        with self.active() as j:
+            j.result('B',{'store':'B','amount':0,'rows':[]})
+        self.assertEqual(c.pending(self.path)[0][2:], (2,1,self.day))
+        self.assertEqual(c.restore(self.path,self.run)['day'],self.day)
+        self.assertIsNone(self.repo.get_job(self.day))
+
     def test_before_commit(self):
         with self.active() as j:
             with patch.object(chunks,'put',side_effect=OSError('blocked write')):

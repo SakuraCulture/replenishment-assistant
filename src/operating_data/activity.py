@@ -17,6 +17,24 @@ _sequence = 0
 _errors = 0
 
 
+def request(platform, action, values):
+    """Measure a protocol write attempt, not the business result.
+
+    No session, paths, customer names or payload are added to the trace.
+    A response lost after write is still an attempt; count a new result only
+    in the durable receipt. A reserve is not proof of a platform download.
+    """
+    try:
+        op = values.get('command', {}).get('operation', '') if action == 'reserve' else ''
+        names = [action] + ([op] if op else [])
+        tag = '.'.join(str(x) for x in names)
+        clean = tag if len(tag) < 96 and tag.isascii() and all(
+            c.isalnum() or c in '-_.' for c in tag) else 'other'
+        record(platform + '_request', use=clean)
+    except Exception:
+        record(platform + '_request', use='other')
+
+
 def record(stage, *, size=0, rows=0, root=None, ref='', use='', count=1):
     global _sequence, _errors
     try:

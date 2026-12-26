@@ -60,6 +60,10 @@ def _main():
             if supervised:raise
             runtime.exception(*sys.exc_info(),event='PROCESS_RECOVERY_SETUP_FAILED')
         recover(logs)
+        if (logs.parent / '.settings.diagnostics' / 'preparation').is_dir():
+            from operating_data.activity import record as prep_record
+            prep_record('session_open', root=logs)
+            app.aboutToQuit.connect(lambda: prep_record('session_exit', root=logs))
         from order_migration import recover as recover_orders
         recover_orders(logs)
         if (logs/'迁入原文件映射.json').is_file():os.environ['REPLENISHMENT_PORTABLE_PATHS']=str(logs/'迁入原文件映射.json')
