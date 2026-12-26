@@ -99,7 +99,7 @@ def scan(path, progress=lambda _: None, cancel=None, *, capture=False):
 def row_of(policy, day):
     keys = ('store', 'sku', 'product', 'minimum', 'start', 'end', 'reason', 'unit', 'name', 'id', 'revision')
     return [*(policy.get(key) if key != 'end' else policy[key] or LONG for key in keys),
-            '启用' if policy['enabled'] else '停用', policy.get('maximum'), status(policy, day),
+            '启用' if policy['enabled'] else '停用', policy.get('maximum'), ('临时·' if policy.get('temporary') else '')+status(policy, day),
             policy['operator'], policy['created'], policy['saved'],policy.get('upper_mode')]
 
 

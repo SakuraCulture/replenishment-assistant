@@ -100,7 +100,9 @@ class Route:
             assert path.is_file(),path
         def browse(w):
             assert isinstance(w,QFileDialog)
-            self.fill(w.findChild(QLineEdit,'fileNameEdit'),str(path),'文件名')
+            w.setDirectory(str(path.parent))
+            self.fill(w.findChild(QLineEdit,'fileNameEdit'),path.name,'文件名')
+            assert w.selectedFiles() and path.resolve()==type(path)(w.selectedFiles()[0]).resolve()
             self.log('文件框选择',path.name)
             self.image(w,'文件框-'+path.stem)
             QTest.keyClick(w,Qt.Key.Key_Return)
@@ -245,6 +247,34 @@ class Route:
 
     def run(self):
         case=self.case
+        if case in ('UniqueResume','UniqueRepeat','UniqueConflict','UniqueOriginal'):
+            def unique(d):
+                if case=='UniqueResume':
+                    expect={'新增':1000,'跳过':18461}
+                    self.snapshot(d,'续办',expect)
+                    assert d.j.row(2)['reason']=='旧稿人工修正' and d.j.row(19462)['_skip']
+                    self.click(d.retry)
+                    self.snapshot(d,'原位重核',expect)
+                else:
+                    name={'UniqueRepeat':'real','UniqueOriginal':'original','UniqueConflict':'collision'}[case]
+                    self.enter(d,name,1,reason='')
+                    if case=='UniqueConflict':
+                        self.snapshot(d,'重复及冲突',{'待处理':2,'新增':1,'跳过':1})
+                        self.click(d.exit_btn)
+                        return
+                    if case=='UniqueOriginal':
+                        self.snapshot(d,'原表核对',{'跳过':67662,'待处理':378})
+                        assert {r['store'] for r in d.review['ledger'].values() if r['state']=='待处理'}=={'TEST'}
+                        self.click(d.totals['待处理'])
+                        self.image(d,'目录外门店')
+                        self.click(d.exit_btn)
+                        return
+                    self.snapshot(d,'重导',{'跳过':19461})
+                self.save(d,True)
+            self.open(unique,case=='UniqueResume')
+            if case in ('UniqueRepeat','UniqueResume'):
+                self.proof()
+            return
         if case in ('Export','Export2'):
             return self.export_scope()
         if case=='Proof':

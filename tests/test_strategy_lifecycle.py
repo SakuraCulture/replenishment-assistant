@@ -84,8 +84,8 @@ class Lifecycle(TestCase):
 
     def test_overlap_and_restore(self):
         one=self.add()[0]
-        two=self.add(minimum=8,name='第二条')[0]
-        view=self.view([two])
+        two=self.add(minimum=8,name='第二条',temporary=True,start=D,end=T)[0]
+        view=self.view([two],related=life.DROP)
         self.assertEqual(view['rows'][0]['after'],'5 / 12')
         self.save(view)
         self.assertEqual(self.all(),[one])

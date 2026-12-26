@@ -120,6 +120,10 @@ class Job:
         if self.intent==LAYER:
             return None,'叠加' if base else '新增'
         if self.intent==CREATE_ONLY:
+            normal=[p for p in base if not p.get('temporary')]
+            if base and (len(normal)!=1 or rules.status(normal[0],self.day)!='生效中'
+                         or not rules.has_bounds(normal[0]) or normal[0].get('retirement')):
+                raise ValueError('仅新增遇到临时、非生效或多条策略，请先核对原记录')
             return None,'跳过' if base else '新增'
         if not base:
             if raw.get('id') or raw.get('revision') is not None:
@@ -134,6 +138,8 @@ class Job:
         if len(choices)!=1:
             raise ValueError('多条候选，点「核对原记录」指定一条，或保留原记录')
         old=choices[0]
+        if old.get('temporary'):
+            raise ValueError('临时调整不能作为常规策略更新，请在原记录中单独核对')
         if not old['enabled']:
             raise ValueError('原策略已停用，若要恢复请到全部策略记录办理')
         if old['end'] and old['end']<self.day:
@@ -389,6 +395,8 @@ class Job:
                         req['end']=None if self.end=='长期' else rules.end_date(self.end)
                     if self.kind==TEMP and not req.get('end'):
                         raise ValueError('临时调整必须指定截止日期')
+        if not self.source and self.kind==TEMP:
+            req['temporary']=True
         if self.kind==ADJUST and not self.source and not req.get('id') and self.new_period:
             start,end=self.new_period
             if not start:raise ValueError('新增必须明确开始日')

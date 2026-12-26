@@ -126,9 +126,13 @@ def transfer(path,rows,scope,progress=lambda _:None,cancel=None):
     if not scope or len(scope)>100 or not rows:
         raise ValueError('请确认交接的企业范围和要导出的原策略。')
     payload=[tuple(normalized(r.get(k)) for k in T_KEYS) for r in rows]
+    header=T_HEADER
+    if any(r.get('temporary') for r in rows):
+        header=(*T_HEADER,'策略类型')
+        payload=[(*p,'临时调整' if r.get('temporary') else '常规') for r,p in zip(rows,payload)]
     meta={'格式':'经营策略交接/1','企业范围':scope,'导出批次':uuid4().hex,'规则数':len(payload)}
     meta['内容摘要']=digest([meta,payload])
-    return special_book(path,TRANSFER,T_HEADER,payload,meta,cancel,progress)
+    return special_book(path,TRANSFER,header,payload,meta,cancel,progress)
 
 
 def _book(content):
@@ -163,9 +167,10 @@ def _transfer(book,sheet,lines,scope,cancel):
     signature=meta.pop('内容摘要',None)
     header=_strict(next(lines,()))
     old=header==T_HEADER[:7]+T_HEADER[8:]
-    fields=T_KEYS[:7]+T_KEYS[8:] if old else T_KEYS
+    typed=header==(*T_HEADER,'策略类型')
+    fields=T_KEYS[:7]+T_KEYS[8:] if old else (*T_KEYS,'role') if typed else T_KEYS
     if (meta.get('格式')!='经营策略交接/1' or set(meta)!={'格式','企业范围','导出批次','规则数'}
-            or (not old and header!=T_HEADER)):
+            or (not old and not typed and header!=T_HEADER)):
         raise ValueError(TAMPER)
     values=[]
     for cells in lines:
@@ -181,6 +186,8 @@ def _transfer(book,sheet,lines,scope,cancel):
     result={}
     for i,row in enumerate(values,2):
         r=dict(zip(fields,row))
+        if typed and r['role'] not in ('临时调整','常规'):
+            raise ValueError(TAMPER)
         if (not all(isinstance(r[k],str) and r[k].strip() for k in
                     ('store','sku','store_name','product','origin','start')) or
                 type(r['origin_revision']) is not int or r['origin_revision']<1 or r['enabled'] not in ('启用','停用')):
@@ -219,7 +226,7 @@ def load(content, applying, scope, progress, cancel):
         records=iter(sheet.rows)
         header=next(records,())
         headings=[str(c.value or '').strip() for c in header]
-        mapping={**dict(COLUMNS),MODE:'upper_mode','截止日期':'end'}
+        mapping={**dict(COLUMNS),MODE:'upper_mode','截止日期':'end','状态':'_source_state'}
         keys=[mapping.get(h) for h in headings]
         used=[k for k in keys if k]
         if (any(c.data_type in ('f','e') for c in header) or
@@ -252,6 +259,9 @@ def load(content, applying, scope, progress, cancel):
                 if not key:
                     continue
                 v=normalized(c.value)
+                # Keep r125 content fingerprints for ordinary active exports.
+                if key=='_source_state' and v in ('生效中','待生效','即将到期'):
+                    continue
                 row[key]=v
                 if c.data_type in ('f','e','b'):
                     errors[key]=f'{get_column_letter(col+1)} 列含公式或错误值，请改为实际值'

@@ -125,13 +125,13 @@ class StoreProductTests(TestCase):
         self.assertEqual(product_holding.impact(result)['arranged_value'],48)
 
     def test_T06_overlapping_strategies_only_use_maximum(self):
-        self.saved(wanted(12), wanted(24, name='节日策略', start=DAY, end=DAY))
+        self.saved(wanted(12), wanted(24, name='节日策略', start=DAY, end=DAY, temporary=True))
         d = self.calc()['rows'][0]
         self.assertEqual(sem.order_quantity(d),24)
         self.assertEqual(sorted(item['minimum'] for item in d['_product_holding']['policies']),[12,24])
 
     def test_T07_expiry_disabling_restoration_and_zero(self):
-        first, temporary = self.saved(wanted(12),wanted(24,name='临时',start=DAY,end=DAY))
+        first, temporary = self.saved(wanted(12),wanted(24,name='临时',start=DAY,end=DAY,temporary=True))
         self.assertEqual(sem.order_quantity(self.calc(day='2026-12-10')['rows'][0]),12)
         stopped, = self.saved({'id':temporary['id'],'expected':1,'enabled':False})
         self.assertEqual(sem.order_quantity(self.calc()['rows'][0]),12)
@@ -285,6 +285,9 @@ class StoreProductTests(TestCase):
         proposal = self.repo.preview(requests[:1],self.stores,KNOWN,DAY)
         self.assertEqual(len(proposal['pairs'][0]['overlap']),1)
         self.assertEqual(proposal['pairs'][0]['effective_changes'],[])
+        with self.assertRaises(ValueError):  # name and dates alone cannot authorize layering
+            self.repo.save(proposal,self.stores,KNOWN,'测试人员',source)
+        proposal = self.repo.preview([dict(requests[0],temporary=True)],self.stores,KNOWN,DAY)
         saved, = self.repo.save(proposal,self.stores,KNOWN,'测试人员',source)
         self.assertEqual(saved['source']['sha'],source['file']['sha'])
         with closing(self.work.connect()) as db:

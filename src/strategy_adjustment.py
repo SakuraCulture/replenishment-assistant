@@ -28,6 +28,8 @@ def match(job,raw,pair,current):
     if len(chosen)!=1 or len(before)>1 and not raw.get('_picked'):
         raise ValueError('多条候选，请在逐组合中点「核对原记录」指定一条')
     found=chosen[0]
+    if found.get('temporary') and not raw.get('id'):
+        raise ValueError('临时调整须明确指定原记录，请先核对')
     if (found['store'],found['sku'])!=pair:
         raise ValueError('原店品身份不一致，请核对原记录')
     if not found['enabled']:raise ValueError('原策略已停用，请单独核对恢复')

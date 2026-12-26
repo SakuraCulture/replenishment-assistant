@@ -213,6 +213,7 @@ class Guided(QDialog):
         self.totals={s:button(s,lambda _,state=s:self.filter_state(state)) for s in flow.OUTCOMES}
         layout.addLayout(row(*self.totals.values()))
         self.info=plain()
+        self.info.setWordWrap(True)
         layout.addWidget(self.info)
         self.group=choice(['全部'])
         self.find=edit('门店、商品、编码、原因或原表行')
@@ -433,7 +434,8 @@ class Guided(QDialog):
         clears=sum((x['before'] or {}).get(side) is not None and x['values'][side] is None
                    for side in ('minimum','maximum') for x in changes)
         self.info.setText(f"{self.j.form['type']} · {self.j.form['mode']} · 核对日 {self.j.day} · 整表 {len(ledger):,} 行 · "
-                           f"变更 {len(changes):,} 行 / {len(changes):,} 个实际目标 · 上限为零 {zeros} · "
+                           f"唯一店品 {report['unique_pairs']:,} · 重复行 {len(ledger)-report['unique_pairs']:,}（合并 {report['duplicate_rows']:,}）"
+                           f" · 存量常规重复 {report['duplicate_pairs']:,} 组 · 变更 {len(changes):,} 行 · 上限为零 {zeros} · "
                            f"清除 {clears} 处 · 已存草稿 {self.j.uid[:8]}")
 
     def counts(self):
@@ -530,9 +532,11 @@ class Guided(QDialog):
         info.setReadOnly(True)
         lines=[r['why'],r['advice'],'本次填写　'+'　'.join(files.TITLES[k]+' '+str(raw.get(k,'空白')) for k in files.FIELDS[2:]),
                f"原值 {bounds(r['old'])}　{period(r['old'])}",f"拟定 {bounds(r['new'])}　{period(r['new'])}"]
+        if self.j.form['mode']==flow.ADD and raw.get('id'):
+            lines.append(f"来源编号 {raw['id']} · 版本 {raw.get('revision','未知')}（仅追溯，按目标店品办理）")
         if raw.get('origin'):
             lines.append(f"来源 {raw['origin']} V{raw['origin_revision']} · {raw.get('unit') or '单位待核'} · 空白侧保留本机")
-        lines.extend(f"{i}　{jobs.describe(p)}　{flow.rules.status(p,self.j.day)}　{p['reason']}" for i,p in enumerate(options,1))
+        lines.extend(f"{i}　{'临时' if p.get('temporary') else '常规'}　{jobs.describe(p)}　{flow.rules.status(p,self.j.day)}　{p['reason']}" for i,p in enumerate(options,1))
         p=self.review['pairs'].get(key[0],{}).get(key[1],{})
         for day,old,new in p.get('range_changes',()):
             lines.append(f"{day} 起　实际 {flow.rules.range_text(*old)} → {flow.rules.range_text(*new)}")
