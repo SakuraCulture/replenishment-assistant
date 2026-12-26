@@ -104,7 +104,7 @@ def _feed_ref(store,ref,feed,fragment=False):
         else:feed(raw)
 
 
-def prepare(value,existing=(),progress=lambda _:None,binding=None,*,store=None,rows_from=None,compression=-1):
+def prepare(value,existing=(),progress=lambda _:None,binding=None,*,store=None,rows_from=None,compression=-1,receipt_db=None):
     """Encode once in bounded row blocks; never materialize a whole JSON string."""
     if rows_from is not None and store is None:
         raise ValueError('复用签发行块必须使用本批私有编码文件')
@@ -168,7 +168,11 @@ def prepare(value,existing=(),progress=lambda _:None,binding=None,*,store=None,r
                 key=k if isinstance(k,str) else json.dumps(k,ensure_ascii=False,allow_nan=False)
                 if i:feed(b', ')
                 feed(codec.dumps(key).encode()+b': ')
-                child = copy_rows() if target and key=='rows' else walk(v[k],depth+1,rows_from is not None and depth==0 and key=='result')
+                origin=(v.refs.get(k) if isinstance(v,Results) and k not in v.overrides else None)
+                if receipt_db is not None and store is None and hasattr(origin,'copy_result'):
+                    child=origin.copy_result(k,receipt_db,feed,progress)
+                else:
+                    child = copy_rows() if target and key=='rows' else walk(v[k],depth+1,rows_from is not None and depth==0 and key=='result')
                 items.append([key,child])
             feed(b'}');return ['dict',items]
         if isinstance(v,_ARRAYS) and len(v)>BLOCK_ROWS:

@@ -61,6 +61,41 @@ class ManualReceipts(unittest.TestCase):
         self.assertEqual(c.restore(self.path,self.run)['day'],self.day)
         self.assertIsNone(self.repo.get_job(self.day))
 
+    def test_result_reference_reuses_blocks_and_keeps_manual_changes(self):
+        from unittest.mock import patch
+        from dataclasses import replace
+        from scheduled_snapshots import subset
+        from storage_chunks import prepare,put,load,known
+        from contextlib import closing
+        source={'store':'B','rows':[{'n':i,'sku':str(i).zfill(10)} for i in range(615)]}
+        with self.active() as journal:
+            ref=journal.result('B',source)
+        ready=c.Completed(ref,dict(row_warehouses=['河北仓']),{})
+        results=ready.attach({'A':{'store':'A','rows':[]}},'B')
+        with self.assertRaises(wr.Conflict):ready.attach(results,'B')
+        with self.assertRaises(wr.Conflict):ready.attach({},'A')
+        payload={'results':results}
+        with closing(self.repo.connect()) as db,db:
+            first=known(db)
+            with patch.object(c.Reference,'read',side_effect=AssertionError('不能整店展开')):
+                copied=prepare(payload,first,receipt_db=self.path)
+            expected=prepare({'results':{'A':results['A'],'B':source}})
+            self.assertEqual(copied.digest,expected.digest)
+            self.assertEqual(load(put(db,copied),db)['results']['B'],source)
+            self.assertEqual(first-known(db),set())
+        self.assertEqual(results['B'],source)
+        alt=subset(results,['B'])
+        alt['B']=dict(source,adjusted=2)
+        self.assertEqual(prepare(alt,receipt_db=self.path).digest,prepare({'B':alt['B']}).digest)
+        self.assertNotIn('adjusted',results['B'])
+        with self.assertRaises(wr.Conflict):prepare(payload,receipt_db=self.path.parent/'other.sqlite3')
+        results.refs['B']=replace(ref,digest='f'*64)
+        with self.assertRaises(wr.Conflict):prepare(payload,receipt_db=self.path)
+        results.refs['B']=ref
+        with closing(self.repo.connect()) as db,db:
+            db.execute('DELETE FROM snapshot_chunks')
+        with self.assertRaisesRegex(ValueError,'快照内容块缺失'):prepare(payload,receipt_db=self.path)
+
     def test_before_commit(self):
         with self.active() as j:
             with patch.object(chunks,'put',side_effect=OSError('blocked write')):

@@ -154,7 +154,7 @@ class Repository:
         return {'revision':revision,'saved':stamp,'digest':digest}
 
 
-def prepare_job(day,payload,progress=lambda _:None,*,known=(),store=None):
+def prepare_job(day,payload,progress=lambda _:None,*,known=(),store=None,receipt_db=None):
         if date.fromisoformat(day).isoformat()!=day:raise ValueError('日期须为YYYY-MM-DD')
         if payload.get('schema')!=1 or payload.get('day')!=day:raise ValueError('作业快照与日期不一致')
         info=summary(payload)
@@ -164,5 +164,5 @@ def prepare_job(day,payload,progress=lambda _:None,*,known=(),store=None):
         proof=evidence(payload.get('loaded'))
         if proof:
             info['_operating']=proof
-        prepared=chunks.prepare(payload,known,progress,store=store)
+        prepared=chunks.prepare(payload,known,progress,store=store,receipt_db=receipt_db)
         return info,prepared,prepared.digest

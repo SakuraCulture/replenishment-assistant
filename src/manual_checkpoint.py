@@ -62,6 +62,29 @@ class Reference:
                 return self.read(conn)
         return chunks.load(self.manifest(db),db,expected=self.digest,bounded=True)
 
+    def copy_result(self, code, database, feed, progress):
+        """Reuse a committed manifest only on its own database. Revalidate
+        every content block and the whole business digest while streaming.
+        """
+        if self.path.resolve()!=Path(database).resolve() or self.name!='result:'+code:
+            raise wr.Conflict('门店结果不属于当前资料库或所选门店')
+        with closing(wr.read_connection(database)) as db:
+            db.execute('BEGIN')
+            pack=chunks.require_manifest(self.manifest(db))
+            tree=pack['tree']
+            reader=chunks.Reader(db,progress)
+            if (pack['digest']!=self.digest or
+                    reader.read(chunks.node_at(tree,('store',)))!=code):
+                raise wr.Conflict('原门店结果标识不一致')
+            check=hashlib.sha256()
+            def accept(block):
+                check.update(block)
+                feed(block)
+            reader.emit(tree,accept)
+            if check.hexdigest()!=self.digest:
+                raise wr.Conflict('原门店结果内容校验失败')
+            return tree
+
     def raw_rows(self,path):
         with closing(wr.read_connection(self.path)) as db:
             manifest=chunks.require_manifest(self.manifest(db))
@@ -73,6 +96,29 @@ class Reference:
             reader=chunks.Reader(db)
             for part in node[1] if node[0]=='array' else (node,):
                 yield part,reader.raw(part)
+
+
+@dataclass(frozen=True)
+class Completed:
+    """The UI keeps a projection, plus the exact committed version for drill-down."""
+    ref: Reference
+    head: dict
+    task: dict
+
+    @classmethod
+    def project(cls,ref,value,focus):
+        from scheduled_snapshots import projection
+        return cls(ref,projection(value,focus),dict(value.get('task',{})))
+
+    def attach(self,results,code):
+        from scheduled_snapshots import Results
+        if self.ref.name!='result:'+code or code in results:
+            raise wr.Conflict('门店回执归属不符或已经接收')
+        if not isinstance(results,Results):
+            results=Results({},{},dict(results))
+        results.refs[code]=self.ref
+        results.heads[code]=self.head
+        return results
 
 
 def read_rows(ref,path,count):
@@ -135,7 +181,9 @@ def capture(h,worker,retry):
             edits=deepcopy(edits['edits']),lists=deepcopy(edits.get('lists',{})),
             day=h.job_day,status='重算后待复核'))
     payload['states']=deepcopy(payload['states'])
-    payload['results']=dict(payload['results'])
+    from scheduled_snapshots import subset
+    # Keep overrides and receipt identities separate when retrying a subset.
+    payload['results']=subset(payload['results'],list(payload['results']))
     payload['loaded'],sources=inputs_view(payload['loaded'])
     worker.journal=Journal(path,previous or uuid4().hex,payload,sources,bool(previous))
     h._manual_calculation=worker.journal.run
@@ -243,9 +291,10 @@ class Journal:
         if value.get('store',code)!=code:
             raise wr.Conflict('计算结果与本店不符')
         self.timing.event(code,'save_start')
-        self.put('result:'+code,prepared or self.encoded.pop(code,None) or chunks.prepare(value,compression=1))
+        ref=self.put('result:'+code,prepared or self.encoded.pop(code,None) or chunks.prepare(value,compression=1))
         self.finished.add(code)
         self.timing.event(code,'saved')
+        return ref
 
 
 def exists(db,run=None):
@@ -303,7 +352,11 @@ def restore(path,run,progress=lambda *_:None,cancel=None):
                 result=ref.read(db)
                 if result.get('store',s)!=s:
                     raise wr.Conflict('已保存结果归属不符')
-                p['results'][s]=result
+                if b['sources']:
+                    view=Completed.project(ref,result,p.get('new_focus'))
+                    p['results']=view.attach(p['results'],s)
+                else:
+                    p['results'][s]=result
                 p.get('new_product_bases',{}).pop(s,None)
                 t=result.get('task',{})
                 st.update(state='已完成',error='',started_at=t.get('started'),finished_at=t.get('finished'))

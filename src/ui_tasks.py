@@ -98,7 +98,10 @@ class BatchWorker(QThread):
                 def notify(store,state,result,error):
                     nonlocal waiting
                     if result is not None and journal:
-                        journal.result(store,result)
+                        ref=journal.result(store,result)
+                        if journal.sources:
+                            from manual_checkpoint import Completed
+                            result=Completed.project(ref,result,journal.payload.get('new_focus'))
                     if state in ('已完成','计算失败','已停止'):
                         completed.add(store)
                     held,message=progress.update(store,state,error)
@@ -112,7 +115,7 @@ class BatchWorker(QThread):
                         self.waiting.emit(held)
                     if not self.cancel.is_set():self.status.emit(message)
                     self.changed.emit(store,state,result,error)
-                batch_service.run(self.loaded,self.jobs,self.profile,self.workers,notify,self.cancel,borrow_input=True,**({'journal':journal} if journal else {}))
+                batch_service.run(self.loaded,self.jobs,self.profile,self.workers,notify,self.cancel,borrow_input=True,**({'journal':journal,'retain_results':False} if journal else {}))
         except engine.Cancelled:
             for store in self.jobs.keys()-completed:
                 self.changed.emit(store,'已停止',None,'可按原计算输入继续')

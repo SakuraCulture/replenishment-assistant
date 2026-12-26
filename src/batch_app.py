@@ -517,8 +517,13 @@ class BatchWindow(WarehouseUi,SessionWindow):
         if state in ('已完成', '计算失败', '已停止'):
             task['finished_at'] = time()
         if result:
-            self.results[store] = result
-            timings = result.get('task', {})
+            from manual_checkpoint import Completed
+            if isinstance(result,Completed):
+                self.results=result.attach(self.results,store)
+                timings=result.task
+            else:
+                self.results[store] = result
+                timings = result.get('task', {})
             if timings.get('started') and timings.get('finished'):
                 task.update(started_at=timings['started'], finished_at=timings['finished'])
         self.refresh_tables();self.update_controls()
