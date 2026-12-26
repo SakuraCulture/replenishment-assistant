@@ -46,8 +46,18 @@ class Response(ControlledCollection):
 
     def request(self,action,**kw):
         cid=kw.get('command_id') or kw.get('command',{}).get('command_id')
-        self.event(action,command=cid)
-        if action=='configuration':return self.config
+        self.event('preflight' if action=='configuration' and not getattr(self,'sales_step',False)
+                   else action,command=cid)
+        if action=='configuration' and not getattr(self,'sales_step',False):return self.config
+        from aoxiang_client import ComponentError
+        variant=self.walk.spec['round_test']
+        if action=='configuration':
+            count=sum(x['action']==action for x in self.observed)
+            cap={'first-timeout':1,'twice-timeout':2}.get(variant,0)
+            if count<=cap:
+                self.event('identity-timeout',attempt=count)
+                raise ComponentError('IDENTITY_RESPONSE_TIMEOUT','隔离模拟：确认前身份核对超时')
+            return self.config
         if action=='reserve':
             require(self.receipt is None and not self.anchor.exists(),'原模拟任务不能重发')
             command=kw['command']
@@ -64,10 +74,22 @@ class Response(ControlledCollection):
                     item.update(state='INTERRUPTED',error={'code':'TASK_NOT_FOUND','message':'隔离原回执尚未定位'})
                 else:self.succeed(item)
                 self.receipt['items'].append(item)
+            if variant=='lost-ack':
+                self.receipt['sequence']=2
+                atomic_json(self.anchor,self.receipt)
+                self.event('lost-reply',command=cid)
+                raise ComponentError('BROWSER_DISCONNECTED','隔离模拟：受理后连接中断，先查询原任务')
             atomic_json(self.anchor,self.receipt)
             return {'record':copy.deepcopy(self.receipt)}
         require(self.receipt and self.receipt['id']==cid,'非原任务不查')
-        if action=='status':return copy.deepcopy(self.receipt)
+        if action=='status':
+            returned=copy.deepcopy(self.receipt)
+            if variant=='lost-ack' and sum(x['action']==action for x in self.observed)==2:
+                returned.update(sequence=1,state='RUNNING')
+                for item in returned['items']:
+                    item.update(state='WAIT_TASK',result=None)
+                self.event('late',command=cid,sequence=1)
+            return returned
         require(action=='collection.continue' and self.walk.spec['round_test']=='complete-one',action)
         failed=[item for item in self.receipt['items'] if item['state']!='SUCCEEDED']
         require(len(failed)==1,'补办范围不一致')
@@ -82,8 +104,15 @@ def platforms(a,manager,catalogs,files,calls):
     response=Response(a,files)
     converted={k:(dict(v,operating=dict(v['operating'],use='scheduled'))
                   if v.get('operating') else v) for k,v in catalogs.items()}
+    class Observed(RetryPlatforms):
+        def sales(self,runner,basis):
+            response.sales_step=True
+            try:
+                return super().sales(runner,basis)
+            finally:
+                response.sales_step=False
     def open_transport(cancel):
-        backend=RetryPlatforms(manager.repo,converted,{'files':list(response.sources.values())},
+        backend=Observed(manager.repo,converted,{'files':list(response.sources.values())},
                                cancel,calls,response)
         # Replace only the protocol, not the production unattended quota.
         backend.resources=manager.catalog_owner.resources

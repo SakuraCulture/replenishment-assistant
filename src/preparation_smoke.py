@@ -54,6 +54,9 @@ def lanes(w):
 def observe(w):
     import time
     h=w.win
+    if w.spec.get('prep_fault') in ('exit-worker','stop-read','stop-core'):
+        from prep_fault_smoke import through_failure
+        through_failure(w)
     probes=w.result['switches']=[]
     deadline=time.monotonic()+2300
     target=time.monotonic()+.25

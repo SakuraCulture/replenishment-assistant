@@ -1,4 +1,5 @@
 """Warehouse evidence and a local, read-only explanation of holding constraints."""
+import sqlite3
 from collections import defaultdict
 from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING
 
@@ -27,7 +28,15 @@ def basis(source, selected, catalog, progress, cancel):
     for i,(s,keys) in enumerate(by.items(),1):
         checkpoint(cancel)
         progress(f'按本批供货仓核对 {i}/{len(by)} 店 · {s}')
-        result=source.get(s) or {}
+        try:
+            result=source.get(s) or {}
+        except (OSError,ValueError,sqlite3.Error) as exc:
+            # Reading one lazy source must not prevent checking the other
+            # stores or returning to this store's original acquisition.
+            reason='本店原依据待核 · '+str(exc)[:145]
+            for k in keys:
+                facts[s,k]=dict(issue=reason)
+            continue
         groups=group_rows(result.get('rows',()),s,keys,cancel)
         why={}
         routes=warehouse_evidence(s,result,keys,catalog,cancel,why)

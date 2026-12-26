@@ -59,6 +59,18 @@ def start_smoke(app,win,args):
                 page=win.warehouse_stockout.page;day=QDate.fromString(today(),'yyyy-MM-dd');page.start.setDate(day);page.end.setDate(day);page.query();wait()
                 require('50.00%' in page.total.text(),'大仓固定排除考核品后缺货率50%');win.grab().save(str(out/'warehouse-hub.png'))
                 root.page.tabs.setCurrentIndex(0);wait();require(win.warehouse_stockout.page is None,'切换到门店释放大仓页面')
+                if '--constraint' in args:
+                    denied=[]
+                    win.stockout.start('ingest',fixture,denied.append)
+                    wait()
+                    error=getattr(win.stockout.page,'last_error','')
+                    label=fixture['expect']
+                    (out/'denied.json').write_text(json.dumps(dict(error=error,label=label,
+                        accepted=len(denied)),ensure_ascii=False),'utf-8')
+                    win.grab().save(str(out/'unavailable.png'))
+                    require(not denied and error and any(t in error for t in label),
+                            '未获许可或缺少必需列时不能发布缺货结果 · '+str(error))
+                    return complete()
                 for previous in fixture.pop('previous',[]):
                     prior=request(win.stockout,'ingest',previous)
                     require(prior['state'] in ('COMPLETE','PARTIAL'),'同日较早观测已发布')

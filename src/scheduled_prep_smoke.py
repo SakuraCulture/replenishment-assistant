@@ -27,6 +27,9 @@ def exercise(a, manager):
     pick(a,page.collect_runs,row,'选择原批次')
     require(page.collection_row()[4]==rid,'批次不一致')
     a.shot(page,'原运行')
+    check_resume=a.spec.get('round_test') in ('twice-timeout','lost-ack','first-timeout')
+    if check_resume:
+        manager.timer.start()
     if not automatic:
         a.result['click_ns']=time.perf_counter_ns()
         a.press(visible(page,'继续原运行'))
@@ -46,6 +49,10 @@ def exercise(a, manager):
             run=manager.repo.get(rid)
             if run['state'] in ('COMPLETE','REVIEW','ENDED') or (started and run['state']=='PAUSED'):
                 break
+            if check_resume and run['state']=='WAITING' and 'first_wait' not in a.result:
+                a.result['first_wait']={k:run.get(k) for k in ('stage','message','next_check','state','automatic_retry','wait_code')}
+                page.refresh_collections()
+                a.shot(page,'受阻已保留原作业')
         if time.monotonic()>deadline:
             raise TimeoutError(page.note.text())
         if len(probes)<30 and time.monotonic()>=probe_time:
@@ -68,6 +75,19 @@ def exercise(a, manager):
                state=run['state'],message=run.get('message'),stores=run['stores'])
         page.close()
         return
+    if check_resume:
+        manager.timer.stop()
+        steps=a.result['schedule_reads']['protocol']
+        actions=[s['action'] for s in steps]
+        case=a.spec['round_test']
+        a.mark('故障与原号接续', actions.count('identity-timeout')==
+               {'first-timeout':1,'twice-timeout':2,'lost-ack':0}[case]
+               and actions.count('configuration')==({'first-timeout':2,'twice-timeout':3,'lost-ack':1}[case])
+               and ('first_wait' in a.result)==(case!='first-timeout')
+               and actions.count('late')==int(case=='lost-ack') and actions.count('reserve')==1
+               and actions.count('accepted')==actions.count('download')==a.sample['stores']
+               and len({s['command'] for s in steps if s.get('command')})==1,
+               variant=case,steps=steps)
     a.mark('逐店计算结果已保存',run['state']=='COMPLETE' and a.result['ready']==a.sample['stores'],
            state=run['state'],message=run.get('message'))
     page.close()

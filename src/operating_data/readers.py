@@ -82,7 +82,7 @@ def _scope(choice,root,platform,expected=None):
     from .compatibility import permits
     if (mode not in ('active','shadow') or mode=='active' and not permits(center,access,use,ref)
             or mode=='shadow' and 'shadow' not in center.features(access)):
-        raise ReviewRequired('所选入口已关闭，保留原作业。请先核实兼容办理条件')
+        raise ReviewRequired('所选入口已关闭，保留原作业。请先核实读取许可和兼容办理条件')
     return center,ref,access,use,event
 
 

@@ -532,6 +532,32 @@ class Observer:
         if dirty:record(self.repo.path,self.rid,dirty)
 
 
+def same_targets(targets,rows,scope):
+    """Only the business basis of each displayed row belongs to this fence.
+
+    Rows also carry inventory, observed time, and computed attainment. The
+    current targets include execution mode, routed pack facts and ownership.
+    A removed optional fact matters just as much as a changed one.
+    """
+    left={pair for pair in targets if pair[0] in scope}
+    optional={'merchant',*pack_info({})}
+    for row in rows:
+        if not row.get('store') or not row.get('sku'):
+            return False
+        if row['store'] not in scope:
+            continue
+        pair=row_key(row)
+        if pair not in left:
+            return False
+        left.remove(pair)
+        current=targets[pair]
+        if any(k not in row or row[k]!=v for k,v in current.items()):
+            return False
+        if any(k in row and k not in current for k in optional):
+            return False
+    return not left
+
+
 def update(repo,report,mode,scope,manager,catalog,current,progress,cancel,*,preference=None):
     from catalog_write_lock import lock_file
     import strategy_fetch as fetch
@@ -546,13 +572,13 @@ def update(repo,report,mode,scope,manager,catalog,current,progress,cancel,*,pref
             raise ValueError('已有更新记录，请刷新本地显示并沿原任务核对')
         raw_target=bounds(repo.list(as_of=day),day)
         target=resolved(repo,day,catalog,current,raw_target,progress,cancel)
-        expected=[v for v in report['rows'] if v['store'] in scope]
-        if [target.get(row_key(v)) for v in expected]!=[{k:v[k] for k in ('store','sku','product','unit','low','high','rules','rule_issue')} for v in expected] or len(expected)!=sum(s in scope for s,k in target):
+        if not same_targets(target,report['rows'],scope):
             raise ValueError('有效策略已变化，请先刷新本地显示')
         if not preference:
             checked=prepare(repo,report,mode,set(scope),progress,cancel,products=set(next(iter(scope.values())).get('products',())))
             if scope!=checked or any(i['action']==fetch.BLOCK for i in scope.values()):raise ValueError('原任务或可办理范围变化，请重新核对')
         checkpoint(cancel)
+        expected=[v for v in report['rows'] if v['store'] in scope]
         # Re-open exactly the same operation when its last receipt was not painted.
         rid=None
         ids={report['updates'].get(s,{}).get('run') for s in scope}
@@ -572,7 +598,9 @@ def update(repo,report,mode,scope,manager,catalog,current,progress,cancel,*,pref
             fetch.perform(path,folder(repo),'attainment-'+rid,day,scope,manager,progress,cancel,observer=observer)
         checkpoint(cancel)
         if (merchant,allowed)!=local_identity(path) or day!=today():raise ValueError('绑定或日期已变化，请查看原记录')
-        fresh=load(repo,day,catalog,current,progress,cancel,frozen_rules=target,working=rid)
+        # Freeze the selected policies, not the pre-download projection of the
+        # warehouse. The new receipts supply evidence for that very projection.
+        fresh=load(repo,day,catalog,current,progress,cancel,frozen_rules=raw_target,working=rid)
         publish(path,rid,fresh)
         fresh['run']=rid
         if raw_target!=bounds(repo.list(as_of=day),day):

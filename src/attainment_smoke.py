@@ -52,6 +52,7 @@ class Transport(Records):
         n=int(s[2:])
         a,t=(3,2) if 37<=n<=44 else (11,3) if n in (45,46) else (6,2)
         if self.phase=='new' and n==1:a=0
+        if self.phase=='clock' and n==1:a,t=0,0
         size=self.m-1 if self.phase=='part' and n==2 else self.m
         book=openpyxl.Workbook(write_only=True)
         sheet=book.create_sheet()
@@ -73,6 +74,12 @@ class Transport(Records):
         if self.operating:
             it['result'].update(rows=size,columns=12,acquisition_date=self.day,reused=False,
                                 semantic_version='1',collected_at=self.day+'T08:00:00+08:00')
+        if self.phase=='clock':
+            if n==2:
+                it['result'].pop('collected_at',None)
+            elif n==3:
+                it['result'].update(stock_at=self.day+'T00:15:00+08:00',
+                                    inventory_at=self.day+'T00:16:00+08:00')
         self.frozen.append([self.phase,cid,s,a,t,size,sha])
 
     def receipt(self,cmd):
@@ -439,6 +446,17 @@ class Audit(Replay):
             from strategy_metrics_smoke import exercise
             return exercise(self)
         if self.mode=='rules':return self.boundaries()
+        if self.mode=='clock':
+            self.init(3,5)
+            manager=self.win.aoxiang_workflows
+            with patch.object(manager.session,'lease',self.ax.lease),patch.object(manager,'ensure_owner',self.ax.ensure_owner):
+                self.action('clock','一键更新达成情况')
+                self.stat('clock-1',[0,5,0,10])
+                self.reload()
+                self.stat('clock-2',[0,5,0,10])
+                assert all(v['position']==(0 if v['store']=='QA01' else None) for v in self.m.stock['rows'])
+                assert sum(self.ax.requests.values())==3 and not self.win.results and not self.work.list_jobs()
+            return
         if self.mode.startswith(('inspect-','crash-')):return self.interruption()
         n,m={'small':(3,5),'quick':(50,4),'one':(1,500),'ten':(10,500),'full':(50,500)}[self.mode]
         self.init(n,m)

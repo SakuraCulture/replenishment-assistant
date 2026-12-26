@@ -1259,6 +1259,11 @@ class Session:
                    '只登记一张勾选预览上传')
         upload = reopened.current
         assert len(upload['items'])==1 and upload['items'][0]['key']==hb['number']
+        # Guided full-batch success accepts and disposes its preview. Inspect
+        # that exact registered task via the normal workbench on return.
+        reopened=manager.open_queue(upload['id'])
+        self.until(lambda:reopened.isVisible() and reopened.id==upload['id'] and
+                   reopened.current and reopened.current['id']==upload['id'],'返回原登记批次')
         assert not reopened.upload_btn.isEnabled()
         reopened.upload()
         self.tick(100)

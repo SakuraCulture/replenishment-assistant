@@ -322,7 +322,7 @@ class Walk:
         import warehouse_catalog as wc
         catalogs = wc.Repository(self.path.parent).catalogs()
         calls = self.result['schedule_reads'] = {'calls':[]}
-        if self.spec.get('round_test') in ('timer','defer-one','complete-one'):
+        if self.spec.get('round_test') in ('timer','defer-one','complete-one','first-timeout','twice-timeout','lost-ack'):
             from scheduled_round_smoke import platforms
             mm.platform=platforms(self,mm,catalogs,files,calls)
         elif self.spec.get('odc',{}).get('first_intake'):

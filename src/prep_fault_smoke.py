@@ -24,6 +24,17 @@ def inject(a,stack):
         write('edge',edge=edge,**kw)
         threading.Event().wait(75)
         raise TimeoutError('未取得隔离观察器回应')
+    if tag in ('exit-worker','stop-read','stop-core'):
+        from functools import partial
+        import prep_timing,scheduled_reads
+        require_for_test(a.root,tag)
+        module=scheduled_reads if tag=='stop-read' else prep_timing
+        field='prepare' if tag=='stop-read' else 'timed_store'
+        hook=patch.object(module,field,partial(child_edge,a.root,os.getpid(),tag))
+        hook.start()
+        a.restore_edge=hook.stop
+        stack.callback(hook.stop)
+        return
     if tag=='saved37':
         from scheduled_replenishment import Repository
         save=Repository.save_value
@@ -115,6 +126,77 @@ def inject(a,stack):
         stack.enter_context(patch.object(Capacity,'done',done))
         return
     raise ValueError('未知隔离注入点')
+
+
+def require_for_test(root,kind):
+    meta=json.loads((root/'qa-daily-87.json').read_text('utf8'))
+    if not (meta['synthetic'] is True and meta['live_platform'] is False and meta['prep_fault']==kind
+            and root.is_absolute() and root.resolve()==root
+            and (root/'synthetic.json').is_file() and kind in ('exit-worker','stop-read','stop-core')):
+        raise RuntimeError('需要原隔离试验资料')
+
+
+def child_edge(root,owner,kind,*args):
+    import multiprocessing
+    import prep_timing,scheduled_reads
+    from operating_data.blocks import Reader
+    require_for_test(root,kind)
+    parent=multiprocessing.parent_process()
+    if not parent or parent.pid!=owner or os.getpid()==owner:
+        raise RuntimeError('必须为原验收进程的隔离计算子进程')
+    reading=kind=='stop-read'
+    code=args[0].store if reading else args[1]
+    calculate=scheduled_reads.prepare if reading else prep_timing.timed_store
+    if code!='QA87002':
+        return calculate(*args)
+    obj,field=(Reader,'sealed') if reading else (prep_timing,'core')
+    real=getattr(obj,field)
+    def edge(*a,**kw):
+        flag=root/'edge.json'
+        if not flag.exists():
+            from aoxiang_directory import atomic_json
+            atomic_json(flag,dict(tag=kind,store=code,worker=os.getpid(),owner=owner,clock=time.perf_counter_ns()))
+            if kind=='exit-worker':
+                # This child owns no DB writes, and only runs in the isolated fixture.
+                os._exit(72)
+            time.sleep(2.7)
+        return real(*a,**kw)
+    with patch.object(obj,field,edge):
+        return calculate(*args)
+
+
+def through_failure(a):
+    from daily_continuity_smoke import visible
+    h=a.win
+    f=a.root/'edge.json'
+    kind=a.spec['prep_fault']
+    a.wait(lambda:f.is_file() or not h.worker,'模拟条件达到',40)
+    if not f.is_file():
+        raise AssertionError(('未触发',kind,h.status.text(),h.states))
+    record=json.loads(f.read_text('utf8'))
+    if kind!='exit-worker':
+        if h.pages.currentIndex()!=2:a.press(h.nav[2])
+        a.press(a.wait(lambda:visible(h,'停止剩余任务'),'原位停止',4))
+        record['request_ns']=time.perf_counter_ns()
+    a.wait(lambda:not h.worker,'安全停止',70)
+    a.restore_edge()
+    a.shot(h,'保留已完成门店')
+    done=dict(h.results)
+    phases={s:v['state'] for s,v in h.states.items()}
+    left=[k for k in phases if k not in done]
+    a.mark('停止或进程退出后部分结果保留',
+           bool(left) and all(phases[k] in ('计算失败','已停止') for k in left)
+           and (kind!='exit-worker' or '计算失败' in phases.values()),
+           marker=record,phases=phases,ready=list(done),status=h.status.text())
+    if h.pages.currentIndex()!=2:a.press(h.nav[2])
+    for state in ('计算失败','已停止'):
+        n=sum(row['state']==state for row in h.states.values())
+        if n:
+            text=f'重试本批失败门店（{n}家）' if state=='计算失败' else f'继续本轮已停止的 {n} 家'
+            a.press(a.wait(lambda:visible(h,text),text,8))
+            a.wait(lambda:not h.worker and all(row['state']!=state for row in h.states.values()),'仅继续未成功店',150)
+    a.mark('原批已成功门店未被重算',all(h.results.get(k) is v for k,v in done.items()),
+           before=list(done),after=list(h.results))
 
 
 def resume(a):
