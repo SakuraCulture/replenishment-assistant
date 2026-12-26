@@ -20,7 +20,7 @@ def verify(db,progress=lambda _:None,cancel=None,*,observe_block=None):
     with measure('migration.verify.snapshots'),closing(sqlite3.connect(':memory:')) as scratch:
         chunks.require_current(db,cancel);editor=Editor(db,scratch,report,cancel,observe_block=observe_block)
         tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        for table in ('jobs','normal_revisions','normal_work_revisions','scheduled_values'):
+        for table in ('jobs','normal_revisions','normal_work_revisions','scheduled_values','manual_values'):
             if table not in tables:continue
             total=db.execute('SELECT COUNT(*) FROM '+table).fetchone()[0];counts[table]=0
             fields='payload'+(',digest' if table!='normal_work_revisions' else '')
@@ -33,7 +33,7 @@ def verify(db,progress=lambda _:None,cancel=None,*,observe_block=None):
                     actual=fingerprint_owned(payload.get('result'),payload.get('new_focus'),verified_size=manifest['size'])
                     if manifest.get('binding')!=record[1] or actual!=record[1]:raise ValueError('正常单业务指纹不一致')
                 elif editor.checksum(manifest['tree'])!=(manifest['digest'],manifest['size']):raise ValueError('备份快照校验失败')
-                if table in ('jobs','scheduled_values') and manifest['digest']!=record[1]:raise ValueError('作业快照与索引不一致')
+                if table in ('jobs','scheduled_values','manual_values') and manifest['digest']!=record[1]:raise ValueError('作业快照与索引不一致')
                 counts[table]+=1
             report(RowProgress('校验备份 '+table,total,total))
     return counts

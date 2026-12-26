@@ -144,8 +144,9 @@ class BatchWindow(WarehouseUi,SessionWindow):
         self.loaded=loaded;self.input_dirty=False;self.results={};self.result=None;self.current_store=None;self.overrides={};self.dirty=True;self.run_codes=[]
         self.scheduled_source_run=None
         self.default_by_store={s:{w:DEFAULT_WAREHOUSES[w] for w in loaded.get('catalogs',{})} for s in loaded['stores']}
-        for d,m in loaded['normalized']:
-            if d['_source']=='资料匹配':self.default_by_store[d['B']][d['AU']]=DEFAULT_WAREHOUSES.get(d['AU'],(-1,-1))
+        if 'row_counts' not in loaded:
+            for d,m in loaded['normalized']:
+                if d['_source']=='资料匹配':self.default_by_store[d['B']][d['AU']]=DEFAULT_WAREHOUSES.get(d['AU'],(-1,-1))
         data=loaded['intake'];self.file_report.setRowCount(len(data['files']))
         for i,f in enumerate(data['files']):
             for j,value in enumerate([Path(f['path']).name,f['rows'],f['stores'],f['error'] or '读取成功']):self.file_report.setItem(i,j,QTableWidgetItem(str(value)))
@@ -400,6 +401,7 @@ class BatchWindow(WarehouseUi,SessionWindow):
     def reset_calculation_snapshot(self):
         """Input, settings and priority list form one task snapshot, never a partial cache."""
         self._calculation_settings={};self._calculation_input=None;self._queued_retries=[]
+        self.__dict__.pop('_manual_calculation',None)
         self._calculation_scope = object()
         self._calculation_prepared = set()
         self._calculation_uncertain = set()
@@ -463,6 +465,8 @@ class BatchWindow(WarehouseUi,SessionWindow):
             worker.prepared.connect(self.calculation_prepared)
         worker.deletion_generations={s:getattr(self,'deletion_generations',{}).get(s,0) for s in jobs}
         worker.warehouse_deletion_generations={s:getattr(self,'warehouse_deletion_generations',{}).get(s,{}) for s in jobs}
+        from manual_checkpoint import capture
+        capture(self,worker,reuse)
         worker.changed.connect(self.task_changed);worker.failed.connect(self.batch_failed);worker.finished.connect(self.job_finished)
         if not background:
             self.pages.setCurrentIndex(2)

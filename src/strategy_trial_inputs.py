@@ -127,6 +127,8 @@ def cut(data, selected, path, assign, cancel):
                 assign(s, RefSlice(ref, tuple(data.path), n))
             elif isinstance(ref, AdoptedRows):
                 assign(s, ref.values)
+            elif ref is not None:
+                assign(s,list(data.for_stores((s,))))
     else:
         grouped = defaultdict(list)
         for i, entry in enumerate(data or ()):

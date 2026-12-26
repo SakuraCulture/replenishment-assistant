@@ -232,6 +232,7 @@ class Workbench(ParameterUi,BatchWindow):
                 saved=request(self,session,'save',None)
         except Cancelled:self.status.setText('已取消保存，原记录保留。');return False
         except Exception as exc:self.failed('作业未完成保存，请在作业记录核对状态：'+str(exc));return False
+        self.__dict__.pop('_manual_calculation',None)
         self.saved_time=saved['saved'];self.job_dirty=False;self.refresh_job_label();self.status.setText('已保存 '+self.job_day+' 的完整作业。');return True
     def leave_current(self,next_action='继续当前操作'):
         if not self.job_dirty:return True

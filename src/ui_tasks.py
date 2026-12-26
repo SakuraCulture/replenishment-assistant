@@ -83,16 +83,24 @@ class BatchWorker(QThread):
     def __init__(self,loaded,jobs,profile,workers,parent):
         super().__init__(parent);self.loaded=loaded;self.jobs=jobs;self.profile=profile;self.workers=workers;self.cancel=threading.Event()
     def run(self):
+        completed=set()
         try:
             engine.checkpoint(self.cancel)
             if getattr(self, 'prepare_jobs', None):
                 self.prepare_jobs(self.jobs)
                 self.prepared.emit(self.jobs)
-            with performance_log.begin('calculation.batch') as metrics:
+            from contextlib import nullcontext
+            journal=getattr(self,'journal',None)
+            hold=journal.active(self.jobs,self.profile,self.cancel) if journal else nullcontext()
+            with hold,performance_log.begin('calculation.batch') as metrics:
                 progress=CalculationProgress(len(self.jobs))
                 waiting=False
                 def notify(store,state,result,error):
                     nonlocal waiting
+                    if result is not None and journal:
+                        journal.result(store,result)
+                    if state in ('已完成','计算失败','已停止'):
+                        completed.add(store)
                     held,message=progress.update(store,state,error)
                     if state in ('已完成','计算失败','已停止'):
                         metrics.progress(RowProgress('门店计算'+state,len(progress.terminal),len(self.jobs)))
@@ -104,9 +112,9 @@ class BatchWorker(QThread):
                         self.waiting.emit(held)
                     if not self.cancel.is_set():self.status.emit(message)
                     self.changed.emit(store,state,result,error)
-                batch_service.run(self.loaded,self.jobs,self.profile,self.workers,notify,self.cancel,borrow_input=True)
+                batch_service.run(self.loaded,self.jobs,self.profile,self.workers,notify,self.cancel,borrow_input=True,**({'journal':journal} if journal else {}))
         except engine.Cancelled:
-            for store in self.jobs:
+            for store in self.jobs.keys()-completed:
                 self.changed.emit(store,'已停止',None,'可按原计算输入继续')
         except Exception as exc:
             from diagnostics import failure

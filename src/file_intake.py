@@ -40,56 +40,67 @@ def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None,op
         else:
             from operating_data.readers import sales
             before,(sheet,heads,rows,info)=sales(operating,root,required,selected,cancel,expected,path)
-        ambiguous=set(sf.values()) & set(info['duplicate_unused_headers'])
-        if ambiguous:raise ValueError('已映射表头重复：'+ '、'.join(sorted(ambiguous)))
-        staged=[];names={};verified={}
-        for position,raw in enumerate(rows):
-            code=code_for(raw)
-            sku,sku_error=engine.adapter.identifier(raw.get(sf['sku']))
-            # Both adapters return a fresh list of row dictionaries. Release
-            # each consumed slot in this worker. Keep original coordinates in
-            # staged records, and still deep-copy non-scalar cell types.
-            if scheduled_scalars and type(rows) is list:
-                rows[position]=None
-            if not (scheduled_scalars and type(raw) is dict and all(
-                    type(v) in _CELL_TYPES for v in raw.values())):
-                raw=copy.deepcopy(raw)
-            values={k:v for k,v in raw.items() if k!='_row'}
-            values['基础单位']=raw.get('基础单位',raw.get('库存单位',raw.get('单位类型')))
-            # Invalid SKU rows remain distinct and are diagnosed by the original adapter.
-            key=(code,sku if not sku_error else f"待核:{path}:{raw['_row']}")
-            staged.append((key,{'values':values,'path':path,'sheet':sheet,'row':raw['_row']}))
-            names.setdefault(code,str(raw.get(sf['store_name']) or code))
-            proof = verified.setdefault(code, {'rows':0, 'days':set()})
-            proof['rows'] += 1
-            for field in ('资料日期','数据日期','统计日期','业务日期'):
-                stated = raw.get(field)
-                if isinstance(stated, datetime):
-                    stated = stated.date()
-                if isinstance(stated, date):
-                    proof['days'].add(stated.isoformat())
-                elif isinstance(stated, str):
-                    try:
-                        proof['days'].add(date.fromisoformat(stated.strip()).isoformat())
-                    except ValueError:
-                        pass
-        if not staged:raise ValueError('文件没有商品记录。')
-        if operating:
-            if set(verified)!={operating['ref']['access']['scope']}:
-                raise ValueError('明细归属与冻结版本范围不符')
-            if operating['mode']=='active':
-                report['operating']=operating
-        report.update(rows=sum(counts.values()) if store is not None else len(staged),
-                      stores=len(counts) if store is not None else len(names))
-        report['verified_stores'] = {code: {'rows': proof['rows'], 'days': sorted(proof['days'])}
-                                     for code, proof in verified.items()}
-        if store is not None:
-            report.update(rows_by_store=counts, source='翱象采集')
-        return {'index':index,'report':report,'staged':staged,'names':names,'headers':sorted(heads|{'基础单位'}),'hash':before}
+        return stage(index,path,report,before,operating,sheet,heads,rows,info,sf,store,counts,scheduled_scalars)
     except Cancelled:raise
     except Exception as exc:
         report['error']=str(exc)
         return {'index':index,'report':report}
+
+
+
+
+def stage(index,path,report,before,operating,sheet,heads,rows,info,sf,store,counts,scheduled_scalars):
+    """Shared row checks. Never grants an operating reference on its own."""
+    def code_for(raw):
+        code,error=engine.adapter.identifier(raw.get(sf['store_code']))
+        if error:raise ValueError(f"第{raw['_row']}行门店编码无效：{error}；请使用文本编码")
+        return code
+    ambiguous=set(sf.values()) & set(info['duplicate_unused_headers'])
+    if ambiguous:raise ValueError('已映射表头重复：'+ '、'.join(sorted(ambiguous)))
+    staged=[];names={};verified={}
+    for position,raw in enumerate(rows):
+        code=code_for(raw)
+        sku,sku_error=engine.adapter.identifier(raw.get(sf['sku']))
+        # Both adapters return a fresh list of row dictionaries. Release
+        # each consumed slot in this worker. Keep original coordinates in
+        # staged records, and still deep-copy non-scalar cell types.
+        if scheduled_scalars and type(rows) is list:
+            rows[position]=None
+        if not (scheduled_scalars and type(raw) is dict and all(
+                type(v) in _CELL_TYPES for v in raw.values())):
+            raw=copy.deepcopy(raw)
+        values={k:v for k,v in raw.items() if k!='_row'}
+        values['基础单位']=raw.get('基础单位',raw.get('库存单位',raw.get('单位类型')))
+        # Invalid SKU rows remain distinct and are diagnosed by the original adapter.
+        key=(code,sku if not sku_error else f"待核:{path}:{raw['_row']}")
+        staged.append((key,{'values':values,'path':path,'sheet':sheet,'row':raw['_row']}))
+        names.setdefault(code,str(raw.get(sf['store_name']) or code))
+        proof = verified.setdefault(code, {'rows':0, 'days':set()})
+        proof['rows'] += 1
+        for field in ('资料日期','数据日期','统计日期','业务日期'):
+            stated = raw.get(field)
+            if isinstance(stated, datetime):
+                stated = stated.date()
+            if isinstance(stated, date):
+                proof['days'].add(stated.isoformat())
+            elif isinstance(stated, str):
+                try:
+                    proof['days'].add(date.fromisoformat(stated.strip()).isoformat())
+                except ValueError:
+                    pass
+    if not staged:raise ValueError('文件没有商品记录。')
+    if operating:
+        if set(verified)!={operating['ref']['access']['scope']}:
+            raise ValueError('明细归属与冻结版本范围不符')
+        if operating['mode']=='active':
+            report['operating']=operating
+    report.update(rows=sum(counts.values()) if store is not None else len(staged),
+                  stores=len(counts) if store is not None else len(names))
+    report['verified_stores'] = {code: {'rows': proof['rows'], 'days': sorted(proof['days'])}
+                                 for code, proof in verified.items()}
+    if store is not None:
+        report.update(rows_by_store=counts, source='翱象采集')
+    return {'index':index,'report':report,'staged':staged,'names':names,'headers':sorted(heads|{'基础单位'}),'hash':before}
 
 
 def checked_files(paths,progress=lambda s:None,cancel=None,*,task=check_file):

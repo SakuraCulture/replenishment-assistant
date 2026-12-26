@@ -1,0 +1,85 @@
+"""Manual calculation receipts. No real data or platform calls."""
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import threading
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from catalog_write_lock import FileLockBusy
+import manual_checkpoint as c
+import storage_chunks as chunks
+import work_repository as wr
+
+
+class ManualReceipts(unittest.TestCase):
+    def setUp(self):
+        f=TemporaryDirectory()
+        self.addCleanup(f.cleanup)
+        self.repo=wr.Repository(Path(f.name))
+        self.path=self.repo.path
+        self.run=uuid4().hex
+        self.jobs={'B':{'x':1},'A':{'x':2}}
+        self.inputs={'normalized':list(range(513))}
+        self.profile={'id':'frozen'}
+        self.day=wr.today()
+        self.p=dict(day=self.day,loaded={'stores':{'B':'乙','A':'甲'}},results={},
+                    states={s:dict(name=s,state='排队中') for s in self.jobs})
+        self.cancel=threading.Event()
+
+    def active(self,retry=False,jobs=None):
+        j=c.Journal(self.path,self.run,self.p,None,retry)
+        return j.active(jobs or self.jobs,self.profile,self.cancel)
+
+    def test_interruption_after_commit(self):
+        with self.active() as j:
+            j.input('B',self.inputs)
+            j.result('B',{'store':'B','amount':0,'rows':[]})
+            j.input('A',self.inputs)
+            with self.assertRaises(FileLockBusy):c.restore(self.path,self.run)
+        self.assertEqual(c.pending(self.path,self.day)[0][2:],(2,1))
+        data=c.restore(self.path,self.run)['payload']
+        self.assertEqual(list(data['loaded']['stores']),['B','A'])
+        self.assertEqual(data['states']['B']['state'],'已完成')
+        self.assertEqual(data['states']['A']['state'],'已停止')
+        self.assertEqual(data['calculation_resume']['settings'],{'A':{'x':2}})
+        with self.assertRaises(wr.Conflict),self.active(True):pass
+        with self.active(True,{'A':{'x':2}}) as next_owner:
+            self.assertEqual(next_owner.inputs['A'].read(),self.inputs)
+            with self.assertRaises(wr.Conflict):j.result('A',{'store':'A','rows':[]})
+            with self.assertRaises(wr.Conflict):next_owner.result('A',{'store':'B','rows':[]})
+            next_owner.result('A',{'store':'A','rows':[]})
+        self.assertEqual(c.pending(self.path,self.day)[0][2:],(2,2))
+        self.assertEqual(set(c.restore(self.path,self.run)['payload']['results']),{'A','B'})
+        self.assertIsNone(self.repo.get_job(self.day))
+
+    def test_before_commit(self):
+        with self.active() as j:
+            with patch.object(chunks,'put',side_effect=OSError('blocked write')):
+                with self.assertRaises(OSError):j.result('A',{'store':'A','rows':[]})
+            self.assertTrue(j.valid('A'))
+        self.assertFalse(c.restore(self.path,self.run)['payload']['results'])
+        with self.assertRaises(wr.Conflict),self.active(True,{'A':{'x':77}}):pass
+
+    def test_identity_and_duplicate(self):
+        with self.active() as j:
+            ref=j.input('A',self.inputs)
+            self.assertEqual(j.input('A',self.inputs),ref)
+            with self.assertRaises(wr.Conflict):j.input('A',{'normalized':[]})
+            self.assertEqual(list(c.read_rows(ref,('normalized',),513)),self.inputs['normalized'])
+            with self.assertRaises(wr.Conflict):list(c.read_rows(ref,('normalized',),514))
+            with closing(self.repo.connect()) as db,db:
+                db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?)",(self.day,'new','','','',''))
+            with self.assertRaises(wr.Conflict):j.result('A',{'store':'A','rows':[]})
+        with self.assertRaises(wr.Conflict):c.restore(self.path,self.run)
+        self.assertEqual(c.pending(self.path,self.day),[])
+
+    def test_two_windows_cannot_confirm_same_calculation(self):
+        with self.active():
+            with self.assertRaises(FileLockBusy), self.active(True):pass
+        with self.active(True) as j:
+            j.result('B',{'store':'B','rows':[]})
+            with self.assertRaises(wr.Conflict):j.result('B',{'store':'B','rows':[]})
+        with closing(self.repo.connect()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM manual_values WHERE name='result:B'").fetchone(),(1,))

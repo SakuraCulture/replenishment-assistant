@@ -23,7 +23,7 @@ class Request:
     sources: tuple
 
 
-def read_sales(request):
+def read_sales(request,*,cancel=None):
     from batch_service import group_sales, NoReadableSales
     from file_intake import check_file
     from operating_data.readers import checked
@@ -31,7 +31,7 @@ def read_sales(request):
     import json
     start=perf_counter_ns()
     cpu=process_time_ns()
-    cancel=_stop
+    if cancel is None:cancel=_stop
     items=[]
     for index,(path,digest,allowed,choice_json) in enumerate(request.sources):
         checkpoint(cancel)
@@ -40,7 +40,7 @@ def read_sales(request):
             choice=json.loads(choice_json)
             item=checked(index,path,sources={path:choice},root=Path(request.root),**options)
             if choice['mode']!='active' or item['report'].get('operating')!=choice:
-                raise ValueError(request.store+' · 定时门店原经营版本核对失败，请恢复原资料')
+                raise ValueError(request.store+' · 门店原经营版本核对失败，请恢复原资料')
         else:
             item=check_file(index,path,**options)
         if item['report']['error']:

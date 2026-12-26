@@ -36,7 +36,7 @@ def require_current(db,cancel=None):
     """
     from runtime_support import checkpoint
     available={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    for table in ('normal_revisions','normal_work_revisions','warehouse_execution_revisions','jobs','scheduled_values'):
+    for table in ('normal_revisions','normal_work_revisions','warehouse_execution_revisions','jobs','scheduled_values','manual_values'):
         if table not in available:continue
         for header, in db.execute(f'SELECT substr(payload,1,?) FROM {table}',(len(MAGIC),)):
             checkpoint(cancel)
@@ -104,7 +104,7 @@ def _feed_ref(store,ref,feed,fragment=False):
         else:feed(raw)
 
 
-def prepare(value,existing=(),progress=lambda _:None,binding=None,*,store=None,rows_from=None):
+def prepare(value,existing=(),progress=lambda _:None,binding=None,*,store=None,rows_from=None,compression=-1):
     """Encode once in bounded row blocks; never materialize a whole JSON string."""
     if rows_from is not None and store is None:
         raise ValueError('复用签发行块必须使用本批私有编码文件')
@@ -130,7 +130,7 @@ def prepare(value,existing=(),progress=lambda _:None,binding=None,*,store=None,r
             raw=codec.dumps(v).encode();digest=hashlib.sha256(raw).hexdigest();raw_size=len(raw)
             feed(raw[1:-1] if fragment else raw)
             if digest not in seen:
-                blocks[digest]=(len(raw),zlib.compress(raw));seen.add(digest)
+                blocks[digest]=(len(raw),zlib.compress(raw,compression));seen.add(digest)
         else:
             digest,raw_size=store.encode(v,feed,fragment)
             blocks.keys[digest]=None
@@ -173,6 +173,18 @@ def prepare(value,existing=(),progress=lambda _:None,binding=None,*,store=None,r
             feed(b'}');return ['dict',items]
         if isinstance(v,_ARRAYS) and len(v)>BLOCK_ROWS:
             feed(b'[');parts=[]
+            if isinstance(v,Rows) and store is None and all(
+                    hasattr(getattr(ref,'stored',None),'raw_rows') for ref,_ in v.parts.values()):
+                for ref,_ in v.parts.values():
+                    for part,raw in ref.stored.raw_rows(v.path):
+                        if parts:feed(b', ')
+                        feed(raw[1:-1])
+                        parts.append(part)
+                        if part[1] not in seen:
+                            blocks[part[1]]=(len(raw),zlib.compress(raw,compression))
+                            seen.add(part[1])
+                feed(b']')
+                return ['array',parts]
             if isinstance(v,Rows):groups=v.blocks(BLOCK_ROWS)
             else:
                 values=iter(v)

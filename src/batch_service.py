@@ -168,6 +168,15 @@ def load(paths,products,progress=lambda s:None,cancel=None,*,use='daily'):
         if any(c.get('operating') for c in products.values()):
             from operating_data.warehouses import published
             products=published(repository.folder,products,use,progress,cancel)
+        if use=='daily' and getattr(paths,'choices',{}):
+            from manual_reads import preview
+            loaded=preview(paths,products,repository.folder,progress,cancel)
+            if loaded is not None:
+                if any(repository.current_digest(wh)!=version for wh,version in versions.items()):
+                    raise ValueError('检查期间当前仓资料已刷新，请重新检查文件')
+                loaded['warehouse_catalog_versions']=versions
+                return loaded
+            progress('来源需要整体核对，按原方式检查全部资料')
     data=intake(paths,products,progress,cancel)
     # UI must be able to resolve a dataset consisting entirely of conflicts.
     if not data['selected'] and data['conflicts']:
@@ -275,7 +284,7 @@ def estimated_worker_bytes(store):
 
 @formal
 def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:None,cancel=None,*,
-        borrow_input=False,input_for=None,retain_results=True,system=None):
+        borrow_input=False,input_for=None,retain_results=True,system=None,journal=None):
     """Submit only available slots: stop never starts queued stores; running stores finish."""
     if not 1<=max_workers<=4:raise ValueError('并发门店数必须为1至4。')
     from application_runtime import current
@@ -283,7 +292,15 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
     from performance_counters import Counters
     from performance_log import begin
     from uuid import uuid4
+    from manual_reads import Inputs,deferred
+    if input_for is None and deferred(loaded):
+        from prep_timing import Trace
+        from data_location import root
+        trace=journal.timing if journal else Trace(root(),1,jobs)
+        input_for=Inputs(loaded,jobs,cancel,trace,max_workers,journal)
     if input_for is None:
+        if journal:
+            for code in jobs:journal.timing.event(code,'prepare_start')
         with begin('calculation.prepare_input'):
             common,store_inputs=calculation_inputs(loaded,jobs,borrow_input)
     else:
@@ -291,7 +308,7 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
     runtime=current()
     prefix=runtime.folder/'worker-errors'/('calculation-'+uuid4().hex) if runtime is not None else None
     system=system or Counters().system
-    trace=getattr(input_for,'timing',None)
+    trace=getattr(input_for,'timing',None) or getattr(journal,'timing',None)
     pending=deque(jobs.items());active={};out={};pool_error=None;waiting=None
     def resources():
         try:

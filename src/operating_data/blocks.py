@@ -134,6 +134,7 @@ def write(center,loc,event,cid,path,probe,cancel):
     from .activity import record
     from . import value_view
     view=None
+    summary=None
     record('first_parse',root=center.root,ref=cid,size=event.size)
     with Workbook(path) as book:
         for s in book.sheets:
@@ -148,12 +149,18 @@ def write(center,loc,event,cid,path,probe,cancel):
             maps.append(proj.summary(s))
             if proj.active:
                 view=builder.finish(n)
+                if view:
+                    from .store_head import project
+                    summary=project(builder,event,s['name'],cancel)
         structure=dict(epoch=book.epoch,sheets=book.sheets,formats=book.formats,
                        issues=book.issues,protected=sorted(book.evidence),maps=maps,blocks=chunks)
     with center.month_reader(loc) as db:
         structure['payload_sha256_v1']=payload_digest(db,seq,cancel)
     if view is not None:
         structure[value_view.FEATURE]=view[0]
+        if summary is not None:
+            from .store_head import FEATURE
+            structure[FEATURE]=summary
         require_room(loc[0],len(view[1])*3)
     text=json_text(structure)
     h=digest(text.encode('utf-8'))
