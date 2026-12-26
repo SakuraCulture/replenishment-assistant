@@ -298,20 +298,31 @@ class Walk:
         for job in (w.browser_status, w.jst_fulfillment_runner, w.scheduled):
             job.timer.stop()
         self.manager.client_factory = lambda *_:self.ax
+        if self.spec.get('round_test') in ('timer','resume37'):
+            self.result['opened_ns']=time.perf_counter_ns()
+            self.schedule(sorted((self.root/'sample/sales').glob('*.xlsx')),install=True)
+            w.scheduled.timer.start()
         if self.scenario.startswith('receipt-'):
             self.manager.store.clock = lambda: time.time()+self.advanced
         w.resize(1470,880)
         self.timer.start()
         self.log('就绪 '+str(self.result['build'].get('build_id')))
 
-    def schedule(self, files, *, previous=False):
+    def schedule(self, files, *, previous=False,install=False):
         from scheduled_smoke import SyntheticPlatforms
         mm = self.win.scheduled
-        self.wait(lambda:not mm.reader,'定时准备')
+        if not install:
+            self.wait(lambda:not mm.reader,'定时准备')
+            if 'opened_ns' in self.result:
+                from scheduled_prep_smoke import exercise
+                return exercise(self,mm)
         import warehouse_catalog as wc
         catalogs = wc.Repository(self.path.parent).catalogs()
         calls = self.result['schedule_reads'] = {'calls':[]}
-        if self.spec.get('odc',{}).get('first_intake'):
+        if self.spec.get('round_test') in ('timer','defer-one','complete-one'):
+            from scheduled_round_smoke import platforms
+            mm.platform=platforms(self,mm,catalogs,files,calls)
+        elif self.spec.get('odc',{}).get('first_intake'):
             from operating_acceptance import fresh_schedule
             mm.platform=fresh_schedule(self,mm,catalogs,files,calls)
         else:
@@ -324,6 +335,7 @@ class Walk:
             else:
                 manifest = {'files':[{'file':str(p),'warehouse_code':p.stem,'sha256':file_hash(p)} for p in files]}
             mm.platform = lambda cancel:SyntheticPlatforms(mm.repo,catalogs,manifest,cancel,calls)
+        if install:return
         if self.spec.get('prep_probe'):
             from scheduled_prep_smoke import exercise
             return exercise(self, mm)
