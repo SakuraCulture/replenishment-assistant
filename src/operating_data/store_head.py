@@ -90,6 +90,34 @@ def report(head,path,choice):
     return value
 
 
+def allocation_rows(center,ref,access,use,event):
+    """A size hint for one store. Never use this to accept a source or drop rows.
+
+    Reader validates the structure against the adopted dataset. The worker
+    verifies the streams and checks the actual grouped count before expanding.
+    An old/unavailable index has no right to reduce the raw reservation.
+    """
+    import engine
+    import sqlite3
+    try:
+        with center.open(ref,access,use) as book:
+            if not book.structure.get('payload_sha256_v1'):
+                return None
+            head=book.structure.get(FEATURE)
+            if (not head or head['store']!=access.scope or head['mapping']!=token(engine.config()['sales_fields'])
+                    or head['report']['stores']!=1 or head['report']['rows']!=event.expected_rows
+                    or not isinstance(head['skus'],list) or type(head['duplicates']) is not int):
+                return None
+            count=len(head['skus'])
+            if (0<count<event.expected_rows and count+head['duplicates']==event.expected_rows
+                    and len(set(head['skus']))==count):
+                return count
+    except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):
+        # A failed sizing hint does not authorize any fallback to another
+        # file. The full reader still enforces the original version.
+        return None
+
+
 def checked(center,ref,access,use,event,cancel):
     """No version, no preview. Older or non-scalar files use full validation."""
     import engine

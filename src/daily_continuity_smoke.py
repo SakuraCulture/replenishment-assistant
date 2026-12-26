@@ -336,7 +336,9 @@ class Walk:
                 from side_capture_smoke import observe
                 manifest=observe(self)
             else:
-                manifest = {'files':[{'file':str(p),'warehouse_code':p.stem,'sha256':file_hash(p)} for p in files]}
+                mapping=self.spec.get('shared_mapping',{})
+                manifest = {'files':[{'file':str(p),'warehouse_code':code,'sha256':file_hash(p)}
+                                     for p in files for code in mapping.get(p.name,[p.stem])]}
             mm.platform = lambda cancel:SyntheticPlatforms(mm.repo,catalogs,manifest,cancel,calls)
         if install:return
         if self.spec.get('prep_probe'):
@@ -421,6 +423,11 @@ class Walk:
             if self.spec.get('odc'):
                 from operating_acceptance import verify_adoption
                 verify_adoption(self)
+            if getattr(self,'dimensions_report',None):
+                from manual_reads import deferred
+                self.dimensions_report('manual',fast=deferred(w.loaded),codes=sorted(w.loaded['stores']),
+                                       files=[t['path'] for t in w.loaded['intake']['files']],
+                                       duplicates=w.loaded['intake'].get('duplicates'))
             self.shot(w,'准备数据')
             if self.spec.get('manual_probe'):
                 from preparation_smoke import lanes,observe

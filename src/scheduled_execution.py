@@ -257,7 +257,8 @@ class PendingInputs:
                     self.effective_sizes[code]=n
             elif code not in self.repeated and self.sizes.get(code):
                 n=independent(self.runner.repo.path.parent,code,self.files.get(code),
-                              self.scopes,self.choices,'scheduled',dimensions=self.dimensions)
+                              self.scopes,self.choices,'scheduled',dimensions=self.dimensions,
+                              effective=self.effective_sizes)
                 if n and n==self.sizes[code]:
                     self.fast[code]=n
         if self.fast:
@@ -282,7 +283,8 @@ class PendingInputs:
             choice=self.choices.get(path)
             if not choice or choice['mode']!='active':return None
             sources.append((path,digest,frozenset(self.scopes[path]),json.dumps(choice) if choice else None))
-        return Request(code,str(self.runner.repo.path.parent),tuple(sources))
+        return Request(code,str(self.runner.repo.path.parent),tuple(sources),
+                       effective=self.effective_sizes.get(code))
 
     def __call__(self, code, *, grouped=None):
         fast=grouped is not None

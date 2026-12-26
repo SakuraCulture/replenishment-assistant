@@ -24,6 +24,9 @@ def inject(a,stack):
         write('edge',edge=edge,**kw)
         threading.Event().wait(75)
         raise TimeoutError('未取得隔离观察器回应')
+    if tag=='dimensions':
+        dimensions(stack,write,a)
+        return
     if tag in ('exit-worker','stop-read','stop-core'):
         from functools import partial
         import prep_timing,scheduled_reads
@@ -126,6 +129,39 @@ def inject(a,stack):
         stack.enter_context(patch.object(Capacity,'done',done))
         return
     raise ValueError('未知隔离注入点')
+
+
+def dimensions(stack,write,a):
+    """Observe real admission without changing decisions. Test malformed descriptors separately."""
+    from prep_policy import bounded,independent
+    from scheduled_execution import PendingInputs
+    for rows,columns,n in ((0,1,0),(1,1,1),(1,0,0),(1,64,1),(1,65,0),
+                            (20000,64,20000),(20001,64,0),(-1,53,0),(1,-2,0),
+                            (1,None,0),(None,1,0),(True,1,0),(1,False,0)):
+        actual=bounded([(rows,columns)])
+        write('case',source='隔离描述',rows=rows,columns=columns,expected=n,actual=actual)
+        assert actual==n
+    for items,n in (([],0),([(1,1),(19999,63)],20000),([(1,65),(1,2)],0),
+                    ([(10001,1),(10000,1)],0)):
+        actual=bounded(items)
+        write('case',source='隔离多表描述',items=items,expected=n,actual=actual)
+        assert actual==n
+    code='QA87001'
+    for choice,scope in (({},set()),({}, {code}),({'mode':'active','use':'daily'},{code}),
+                         ({'mode':'shadow','use':'daily','ref':1},{code}),
+                         ({'mode':'active','use':'daily','ref':1},{code,'QA87002'})):
+        n=independent(a.path.parent,code,{'sample':'test'},{'sample':scope},{'sample':choice},'daily')
+        write('case',source='隔离归属',scope=sorted(scope),choice=choice,expected=0,actual=n)
+        assert not n
+    original=PendingInputs.configure
+    def schedule(pending,*args,**kwargs):
+        value=original(pending,*args,**kwargs)
+        write('scheduled',files=pending.files,dimensions=pending.dimensions,sizes=pending.sizes,
+              repeated=sorted(pending.repeated),fast=pending.fast,pinned=pending.pinned,
+              effective=pending.effective_sizes)
+        return value
+    stack.enter_context(patch.object(PendingInputs,'configure',schedule))
+    a.dimensions_report=write
 
 
 def require_for_test(root,kind):

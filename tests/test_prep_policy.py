@@ -73,6 +73,38 @@ class ReadPolicy(unittest.TestCase):
         self.assertFalse(policy.enabled(path,'manual'))
         self.assertTrue(policy.enabled(path,'scheduled'))
 
+    def test_index_can_only_refine_expansion_after_the_actual_file_is_eligible(self):
+        from unittest.mock import patch
+        from prep_budget import Capacity,MIB
+        from types import SimpleNamespace
+        root=Path(self.enterContext(tempfile.TemporaryDirectory()))
+        info=adopt(root,fixture(root)[-1],sr.stamp().date().isoformat())
+        paths=paths_for(info)
+        path=paths[0]
+        files={path:info['files'][0]['sha256']}
+        scopes={path:{'A'}}
+        effective={}
+        args=(root,'A',files,scopes,paths.choices,'scheduled')
+        with patch('operating_data.store_head.allocation_rows',return_value=1) as probe:
+            self.assertFalse(policy.independent(*args,dimensions={},effective=effective))
+            self.assertFalse(effective)
+            probe.assert_not_called()
+            self.assertEqual(policy.independent(*args,effective=effective),2)
+            self.assertEqual(effective,{'A':1})
+        from scheduled_reads import Request,read_sales
+        sources=((path,files[path],frozenset({'A'}),json.dumps(paths.choices[path])),)
+        grouped,_=read_sales(Request('A',str(root),sources))
+        count=len(grouped['selected'])
+        self.assertGreater(count,0)
+        with self.assertRaisesRegex(ValueError,'去重后商品数与版本索引不一致'):
+            read_sales(Request('A',str(root),sources,effective=count+1))
+        self.assertEqual(len(read_sales(Request('A',str(root),sources,effective=count))[0]['selected']),count)
+        source=SimpleNamespace(sizes={'A':15000},effective_sizes={'A':1875})
+        amount=Capacity(None,source,{},None).estimate('A')
+        self.assertEqual(amount,(128*MIB+15000*24*1024)*6//5+256*MIB)
+        source.effective_sizes={}
+        self.assertEqual(Capacity(None,source,{},None).estimate('A'),384*MIB+15000*96*1024)
+
     def test_per_store_path_coverage(self):
         root=Path(self.enterContext(tempfile.TemporaryDirectory()))
         info=adopt(root,fixture(root)[-1],sr.stamp().date().isoformat())

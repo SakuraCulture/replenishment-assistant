@@ -24,6 +24,7 @@ class Request:
     # An independent immutable description, in original manifest order.
     sources: tuple
     manual: dict | None = None
+    effective: int | None = None
 
 
 def read_sales(request,*,cancel=None):
@@ -56,6 +57,9 @@ def read_sales(request,*,cancel=None):
     except NoReadableSales as exc:
         # The UI exception includes original file objects and a custom constructor.
         raise ValueError(str(exc)) from None
+    if request.effective is not None and (grouped['conflicts'] or
+            set(grouped['stores'])!={request.store} or len(grouped['selected'])!=request.effective):
+        raise ValueError(request.store+' · 去重后商品数与版本索引不一致，请核对原资料')
     # Drop all unselected source rows before queue serialization starts.
     items.clear()
     item=None

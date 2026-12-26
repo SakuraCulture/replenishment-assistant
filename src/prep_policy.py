@@ -58,7 +58,7 @@ def bounded(items):
     return total if 0<total<=20000 else 0
 
 
-def independent(root, code, files, scopes, choices, use, *, dimensions=None):
+def independent(root, code, files, scopes, choices, use, *, dimensions=None, effective=None):
     from operating_data.readers import _scope,check_ax_path
     from operating_data.eligibility import instant
     if not code or not files:
@@ -76,7 +76,13 @@ def independent(root, code, files, scopes, choices, use, *, dimensions=None):
                 or dimensions is not None and dimensions.get(path)!=(event.expected_rows,event.expected_cols)):
             return 0
         totals.append((event.expected_rows,event.expected_cols))
-    return bounded(totals)
+    count=bounded(totals)
+    if count and effective is not None and len(files)==1:
+        from operating_data.store_head import allocation_rows
+        n=allocation_rows(center,ref,access,use,event)
+        if n is not None:
+            effective[code]=n
+    return count
 
 
 def controls(parent,repository):
