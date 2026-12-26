@@ -247,6 +247,36 @@ class Route:
 
     def run(self):
         case=self.case
+        if case in ('DateStage','DateSave','DateOriginal','DateRepeat'):
+            def dates(d):
+                if case=='DateOriginal':
+                    self.enter(d,'original',reason='')
+                    self.snapshot(d,'真实原表',{'新增':54284,'更新':7872,'待处理':328})
+                    assert d.review['rescheduled']==7872 and not d.next_btn.isEnabled()
+                    self.click(d.totals['待处理'])
+                    self.image(d,'身份待核')
+                elif case=='DateRepeat':
+                    self.enter(d,'repeat',reason='')
+                    self.snapshot(d,'防覆盖')
+                    assert not d.review['counts']['新增']
+                else:
+                    expect={'新增':11589,'更新':7871,'跳过':1}
+                    self.snapshot(d,'重开',expect)
+                    assert d.j.row(4)['reason']=='保留旧稿修正' and d.j.row(5)['_skip']
+                    self.click(d.retry)
+                    self.snapshot(d,'原位重核',expect)
+                    self.select(d.group,d.group.findData('改期'))
+                    assert len(d.visible_keys)==d.review['rescheduled']==7871
+                    self.image(d,'原编号改期')
+                    self.select(d.group,0)
+                    if case=='DateSave':
+                        self.save(d,True)
+                        return
+                self.click(d.exit_btn)
+            self.open(dates,case in ('DateStage','DateSave'))
+            if case=='DateSave':
+                self.proof()
+            return
         if case in ('UniqueResume','UniqueRepeat','UniqueConflict','UniqueOriginal'):
             def unique(d):
                 if case=='UniqueResume':

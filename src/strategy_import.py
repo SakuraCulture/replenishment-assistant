@@ -1,7 +1,6 @@
 """Turn a complete import job into requests for the existing holding-policy engine."""
 from collections import defaultdict, Counter
 from contextlib import closing
-from datetime import date
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -10,7 +9,7 @@ from uuid import uuid4
 import product_strategies as rules
 import strategy_import_files as files
 from product_strategy_identity import unit_name
-from product_strategies_io import maintenance, LONG
+from product_strategies_io import maintenance, LONG, DateError, import_day
 from purchase_io import code
 from runtime_support import checkpoint
 from strategy_job import Job, pair_of, unpack, ARCHIVE
@@ -19,7 +18,7 @@ from work_repository import Conflict, now, today, read_connection
 AUTO, ADD, EDIT, OFF, ON, APPLY = MODES = (
     '新增或更新','仅新增','仅修改','批量停用','批量恢复','应用其他电脑的策略')
 HINTS = (
-    '例如统一设置最高持有量 1。有唯一长期策略就更新，没有就新建并生效。有歧义先核对。',
+    '例如统一设置最高持有量 1。唯一生效常规按原编号更新，日期留空沿用，填写会改期。没有策略才新建。',
     '例如给未配置的店品新增下限。按本机门店和商品编码判断，已有生效常规保留跳过。来源编号和版本仅供追溯。',
     '例如把原上限调到 5。未找到原策略时先核对，不会新建。',
     '例如停止一批原限制。只填两列编码即可，保留数量和有效期。',
@@ -36,11 +35,12 @@ def begin(path,options,progress,cancel):
     raw=path.read_bytes()
     if not raw:
         raise ValueError('文件为空，请重新选择。')
-    kind,rows,meta=files.load(raw,options['mode']==APPLY,options.get('scope',''),progress,cancel)
+    provenance={}
+    kind,rows,meta=files.load(raw,options['mode']==APPLY,options.get('scope',''),progress,cancel,provenance=provenance)
     file={'name':path.name,'sha':sha256(raw).hexdigest()}
     job=Job('Excel 导入',source=dict(file=file,content=raw),rows=rows,active=set(rows))
     job.form=dict(options,type=kind,transfer=meta,undo=[],token=uuid4().hex,
-                  raw=files.digest(list(rows.items())))
+                  raw=files.digest(list(rows.items())),**provenance)
     job.renumber()
     return job
 
@@ -52,10 +52,7 @@ def set_options(job,options):
         raise ValueError('本机企业范围与交接清单不符。')
     for field in ('start','end'):
         if options[field] and not (field=='end' and options[field]==LONG):
-            try:
-                date.fromisoformat(options[field])
-            except ValueError:
-                raise ValueError('统一日期请按 YYYY-MM-DD 填写。') from None
+            import_day(options[field],files.TITLES[field])
     if any(job.form.get(k)!=v for k,v in options.items()):
         if job.form['mode']!=options['mode']:
             job.edits={}
@@ -156,7 +153,8 @@ def prior_keys(job):
     if job.form['mode']==APPLY:
         return {n:files.digest(['交接',job.form['scope'],raw['origin']]) for n,raw in job.rows.items()}
     # Protect corrections when the uncorrected original is imported again.
-    return {n:files.digest(['原件',job.form['raw'],job.form['mode'],n]) for n in job.rows}
+    original=job.form.get('original_key',job.form['raw'])
+    return {n:files.digest(['原件',original,job.form['mode'],n]) for n in job.rows}
 
 
 def prior(db,keys):
@@ -312,12 +310,15 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
             if mode==ON and match['end'] and match['end']<job.day:
                 raise Problem('已到期','原策略已经到期，不能直接恢复','请先核对原策略的有效期')
             exact=(match['start'],match['end'])==(start,end)
-            if (local and not exact) or (not local and match['end'] and mode!=AUTO):
+            # AUTO is anchored to one current regular ID, never to a date interval.
+            if mode!=AUTO and ((local and not exact) or (not local and match['end'])):
                 raise Problem('期间待核','仅有临时策略或期间不一致，不能据此新增或改期','先定位原记录，另加临时规则请用临时调整','生效日期、失效日期')
             fixed=match
     if fixed:
         if mode==ADD:
             return None,fixed,'仅新增，已有配置保留本机'
+        if mode==AUTO and (fixed.get('retirement') or not rules.has_bounds(fixed)):
+            raise Problem('原状态待核','原策略已预约退出或已无有效限制','请先核对原策略状态')
         if prev and fixed['id']!=prev[0]:
             raise Problem('本机后改','与原采用的目标不同','请核实原回执后从本机原记录办理')
         if not state and not fixed['enabled'] and not (
@@ -353,6 +354,13 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
         if fixed and not any(req.get(side,fixed.get(side)) is not None for side in ('minimum','maximum')):
             raise Problem('两侧均清除','清除后将不再有任何限制','请改用批量停用，或至少保留一侧限制','最低持有量、最高持有量')
     if fixed:
+        if not state:
+            proposed_start=req.get('start') or fixed['start']
+            proposed_end=req.get('end',fixed['end'])
+            if proposed_end and proposed_end<proposed_start:
+                raise DateError('生效日期、失效日期','失效日期早于生效日期，请同时核对留空沿用的原日期')
+            if mode==AUTO and proposed_end and proposed_end<job.day:
+                raise Problem('已到期','拟定失效日早于核对日，不能自动结束常规策略','请明确核对失效日或办理停用')
         req.update(id=fixed['id'],expected=fixed['revision'])
     req['pair_version']=pair_guard
     return req,fixed,''
@@ -361,6 +369,8 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
 def _issue(error):
     if isinstance(error,Problem):
         return error
+    if isinstance(error,DateError):
+        return Problem('日期错误',str(error),'请修正日期，零点时间可直接读取，不会自动截去非零时刻',error.field)
     why=str(error)
     if any(t in why for t in ('isoformat','day is out','month must','日期','截止')):
         return Problem('日期错误','起止日期无效或先后颠倒','请核对生效和失效日期','生效日期、失效日期')
@@ -507,6 +517,9 @@ def evaluate(job,keys,repo,catalog,stores,cancel,detail):
                ('恢复' if req['enabled'] else '停用') if 'enabled' in req else '更新')
         why={'新增':'新建并生效','更新':'已匹配原策略，空白保留','停用':'保留原数量，仅停用',
              '恢复':'重新启用原策略','无变化':'与本机一致，不增版'}[state]
+        if state=='更新' and any(old[k]!=rec['new'][k] for k in ('start','end')):
+            rec['rescheduled']=True
+            why=f"原编号改期 · V{old['revision']} → V{old['revision']+1}，空白沿用"
         if state=='新增' and rec['new']['start']>job.day:
             why='新建，按生效日启用'
         if job.form['mode']==APPLY and old:
@@ -524,7 +537,8 @@ def evaluate(job,keys,repo,catalog,stores,cancel,detail):
     pairs={pair_of(r) for r in ledger.values()}
     duplicates=sum(sum(not p.get('temporary') and not p.get('closed_by') and rules.has_bounds(p)
                        and rules.status(p,job.day)=='生效中' for p in current.get(pair,()))>1 for pair in pairs)
-    detail.update(unique_pairs=len(pairs), duplicate_pairs=duplicates,
+    detail.update(rescheduled=sum(bool(row.get('rescheduled')) for row in ledger.values()),
+                  unique_pairs=len(pairs), duplicate_pairs=duplicates,
                   duplicate_rows=sum('duplicate' in r for r in ledger.values()),
                   ledger=ledger,origins=origins,previous=previous,
                   counts=Counter(r['state'] for r in ledger.values()))

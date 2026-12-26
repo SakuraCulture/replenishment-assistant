@@ -1,6 +1,6 @@
 """Excel contracts for the guided operating-strategy job. Never load cached formula values."""
 from contextlib import closing
-from datetime import date, datetime
+from datetime import date, datetime, time
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -38,8 +38,8 @@ HELP = [
     ('新建并生效','示例　门店 0008　商品 0000123456789012345　最高持有量 1。经营原因可在导入窗口统一填。'),
     ('仅修改','数量空白保留原值，0 是实际数量。填写「清除」解除单侧限制。两侧都要解除时请批量停用。'),
     ('上限为 0','限制新增自动补货。数量按商品库存口径填写。'),
-    ('日期','按 YYYY-MM-DD 填写，失效当天仍有效。新增默认从业务日开始并长期有效。'),
-    ('保留与改期','修改留空保留。改期先在差异页定位原策略，失效日期填「长期有效」可改为长期。'),
+    ('日期','支持 Excel 日期、YYYY-MM-DD 或零点时间，失效当天仍有效。新增默认从业务日开始并长期有效。'),
+    ('保留与改期','修改留空保留。新增或更新时，唯一有效常规策略可按原编号改期，确认前请核对前后日期。失效日期填「长期有效」可改为长期。'),
     ('经营原因','行内值优先。统一值只补新增空白，修改原值需在窗口明确勾选。'),
     ('停用或恢复','只需填两个编码。恢复只用于重新启用已停用的原策略。新策略默认启用。'),
     ('与其他电脑交接','请到全部策略记录导出可应用策略清单。对方收到后在导入窗口选择应用其他电脑的策略。'),
@@ -98,7 +98,7 @@ def template(path, progress=lambda _:None, cancel=None):
 
 def normalized(v):
     if isinstance(v,datetime):
-        return v.date().isoformat() if not v.time() else v.isoformat()
+        return v.date().isoformat() if v.tzinfo is None and v.time()==time.min else v.isoformat()
     if isinstance(v,date):
         return v.isoformat()
     if isinstance(v,float) and v.is_integer():
@@ -197,7 +197,7 @@ def _transfer(book,sheet,lines,scope,cancel):
     return result, meta
 
 
-def load(content, applying, scope, progress, cancel):
+def load(content, applying, scope, progress, cancel, *, provenance=None):
     with closing(_book(content)) as book:
         names=set(book.sheetnames)
         if '店品达成' in names or '范围与汇总' in names:
@@ -242,6 +242,7 @@ def load(content, applying, scope, progress, cancel):
             raise ValueError('无法识别表头「'+'、'.join(unknown[:4])+'」。请先和下载模板核对列名。')
         kind='原记录导出' if '状态' in headings else '旧维护表' if set(used)-set(FIELDS)-{'upper_mode'} else '简化表'
         result={}
+        legacy={}
         for i,cells in enumerate(records,2):
             if i%256==0:
                 progress(f'读取{kind} · 第 {i:,} 行')
@@ -259,6 +260,9 @@ def load(content, applying, scope, progress, cancel):
                 if not key:
                     continue
                 v=normalized(c.value)
+                if provenance is not None and isinstance(c.value,datetime) and v!=c.value.isoformat():
+                    # The immutable source and r126 correction ledger used full timestamps.
+                    legacy.setdefault(i,{})[key]=c.value.isoformat()
                 # Keep r125 content fingerprints for ordinary active exports.
                 if key=='_source_state' and v in ('生效中','待生效','即将到期'):
                     continue
@@ -273,6 +277,8 @@ def load(content, applying, scope, progress, cancel):
             result[i]=row
         if not result:
             raise ValueError('数据页没有记录，请从第 2 行起填写。')
+        if legacy:
+            provenance['original_key']=digest([(n,{**row,**legacy.get(n,{})}) for n,row in result.items()])
         return kind,result,{}
 
 

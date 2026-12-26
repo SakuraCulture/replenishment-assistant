@@ -52,6 +52,72 @@ class GuidedImportTests(TestCase):
         with patch('product_strategy_ui.roster',return_value=self.shops):
             return commit(self.j,report,self.repo,None,self.shops,'经办',silent,None)[0]
 
+    def test_native_date_and_draft_strict_midnight(self):
+        from datetime import datetime
+        from product_strategies_io import import_day,DateError
+        self.j=self.read([['001',self.sku,2,None,datetime(2026,12,26),datetime(2099,12,26)]])
+        self.assertEqual(self.j.rows[2]['start'],'2026-12-26')
+        legacy={**self.j.rows[2],'start':'2026-12-26T00:00:00','end':'2099-12-26T00:00:00'}
+        self.assertEqual(self.j.form['original_key'],files.digest([(2,legacy)]))
+        self.j.rows[2]=legacy
+        with self.assertRaises(Conflict):
+            self.check()
+        # Reconstruct the independent r126 draft fingerprint.
+        self.j.form['raw']=self.j.form.pop('original_key')
+        self.assertEqual(self.check()['counts'],{'新增':1})
+        self.assertTrue(legacy['start'].endswith('T00:00:00'))
+        for suffix in ('','T00:00:00',' 00:00:00.000',' 00:00'):
+            self.assertEqual(import_day('2028-02-29'+suffix,'生效日期'),'2028-02-29')
+        for bad in ('2026-02-29','2026-13-01','2026-12-26T00:00:00Z','2026-12-26 00:00:00.0000001',
+                    datetime(2026,12,26,12,1),'2026-12-26T00:00:01'):
+            with self.assertRaises(DateError):
+                import_day(bad,'生效日期')
+
+    def test_inverted_and_repair_date(self):
+        from datetime import datetime
+        self.j=self.read([['001',self.sku,3,None,datetime(2099,12,30),datetime(2099,12,10)]])
+        review=self.check()
+        self.assertIn('早于',review['ledger'][2]['why'])
+        path=self.base/'repair.xlsx'
+        files.export_repair(path,self.j,review,silent,None)
+        wb=openpyxl.load_workbook(path)
+        wb[files.FIX].cell(2,16).value=datetime(2026,12,26)
+        wb.save(path)
+        edits=files.read_repair(path,self.j,review,silent,None)
+        flow.correct(self.j,edits,'修正起始日期')
+        self.assertEqual(self.check()['counts'],{'新增':1})
+
+    def test_date_only_nonoverlap_same_identity(self):
+        self.j=self.read([['001',self.sku,2,None,today(),today()]])
+        p,=self.save(self.check())
+        new_day=rules.after_end(today())
+        self.j=self.read([['001',self.sku,None,None,new_day,'长期有效']])
+        report=self.check()
+        self.assertEqual(report['rescheduled'],1)
+        self.assertEqual(self.repo.list(),[p])
+        q,=self.save(report)
+        self.assertEqual((q['id'],q['revision'],q['start'],q['end'],q['minimum']),(p['id'],2,new_day,None,2))
+        self.assertEqual(len(self.repo.history(p['id'])),2)
+        self.assertEqual(len(self.repo.list()),1)
+
+    def test_reschedule_with_temporary_and_stale_preview(self):
+        p,=self.save(self.check())
+        req=dict(store='001',sku=self.sku,temporary=True,maximum=3,start=today(),end=rules.after_end(today()),reason='临时')
+        temp,=self.repo.save(self.repo.preview([req],self.shops,self.goods),self.shops,self.goods,'测试')
+        self.j=self.read([['001',self.sku,None,4,None,'2099-12-31']])
+        old_job=self.j
+        old=self.check()
+        self.j=self.read([['001',self.sku,None,5,None,'2099-12-30']])
+        q,=self.save(self.check())
+        self.assertEqual((q['id'],q['revision'],q['start'],q['maximum']),(p['id'],2,p['start'],5))
+        self.j=old_job
+        with self.assertRaises(Conflict):
+            self.save(old)
+        self.assertEqual(self.repo.history(temp['id']),[temp])
+        self.assertEqual(len(self.repo.list()),2)
+        self.j=self.read([['001',self.sku,None,6,None,'2020-01-01']])
+        self.assertEqual(self.check()['counts'],{'待处理':1})
+
     def test_execution_mode_legacy_and_edit(self):
         self.j=self.read([['001',self.sku,1,2]],files.SIMPLE[:-1])
         self.assertEqual(self.save(self.check())[0].get('upper_mode','严格上限'),'严格上限')
