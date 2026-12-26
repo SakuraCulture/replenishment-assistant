@@ -583,20 +583,25 @@ export class OrderFlow {
     const lastPreview=this.previews.get(page);
     this.previews.delete(page);
     const {scope,mark}=this.driver.orderScope
-      ? await this.driver.orderScope(page,account,{fresh:action==='stage_import'||action==='stage_audit',readOriginal:originalRead})
+      ? await this.driver.orderScope(page,account,{fresh:action==='probe'||action==='preview'||action==='stage_import'||action==='stage_audit',readOriginal:originalRead})
       : await this.driver.query(page,account);
-    if (scope.uid!==account.expectedUid||!originalRead&&(scope.coid!==account.expectedCoid||scope.company!==account.expectedCompany))
+    if (scope.uid!==account.expectedUid||scope.coid!==account.expectedCoid||(!originalRead&&scope.company!==account.expectedCompany))
       fail('ACCOUNT_CHANGED','浏览器企业或用户身份与原仓账号不同');
-    if(originalRead&&(spec.binding?.warehouse!==account.warehouse||spec.binding.shop!==spec.shop||
+    if(spec.allocated_coid!==undefined&&spec.allocated_coid!==scope.coid)
+      fail('ACCOUNT_CHANGED','企业ID与原分配不一致，不得预览');
+    if((originalRead || spec.binding) && (spec.binding?.coid!==scope.coid ||
+        spec.binding.warehouse!==spec.warehouse || spec.binding.shop!==spec.shop ||
         !/^[1-9]\d*$/.test(spec.binding.shop_id||'')))
-      fail('ACCOUNT_CHANGED','原仓和店铺标识未核实');
+      fail('ACCOUNT_CHANGED','原企业ID、仓或平台店铺未核实，未继续办理');
     check(signal);
     await this.pages.dismissImportReceipt?.(page);
     check(signal);
-    const scoped=originalRead?{warehouse:account.warehouse,shop:spec.shop}:{warehouse:spec.warehouse,shop:spec.shop,company:scope.company,
+    const scoped=originalRead?{warehouse:account.warehouse,shop:spec.shop,coid:scope.coid}:{warehouse:spec.warehouse,shop:spec.shop,company:scope.company,
       coid:scope.coid,uid:scope.uid,version:account.bindingVersion};
     if (action==='probe') {
       const {shop_id}=await this.pages.openImport(page,spec);
+      if(!/^[1-9]\d*$/.test(shop_id||'') || spec.binding && shop_id!==spec.binding.shop_id)
+        fail('ACCOUNT_CHANGED','平台店铺ID与原店铺不同或未核实');
       return {binding:{...scoped,shop_id}};
     }
     if(action==='payment_detail') {
@@ -623,7 +628,7 @@ export class OrderFlow {
     const binding={...scoped,shop_id};
     if (!/^[1-9]\d*$/.test(shop_id||'')||(originalRead?
        shop_id!==spec.binding.shop_id||facts.found&&(facts.shop!==spec.shop||facts.online!==spec.online):
-       spec.binding&&!same(binding,spec.binding)))
+       spec.binding&&(action==='preview'?shop_id!==spec.binding.shop_id:!same(binding,spec.binding))))
       fail('ACCOUNT_CHANGED','核验店铺与本次目标或原任务不同');
     if (action==='preview'&&mark&&this.driver.orderMark&&stamp&&!facts.issues?.length) {
       this.previews.set(page,{frame,stamp,shop_id,binding,mark,sha:spec.sha,format:spec.import_format??MULTI,

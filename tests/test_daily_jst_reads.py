@@ -84,7 +84,7 @@ class Continuation(unittest.TestCase):
     def test_order_changes_are_saved_as_actuals_not_payment(self):
         case=self.case
         self.portal.payment_receipt=lambda order:dict(found=True,online=order['online'],internal=order['internal'],
-            binding={k:v for k,v in order['proof']['binding'].items() if k in ('shop','warehouse','shop_id')},
+            binding={k:v for k,v in order['proof']['binding'].items() if k in ('shop','warehouse','shop_id','coid')},
             native_status='已付款待审核',items=[dict(sku='OTHER',qty='3',price='2',amount='6')],
             detail_count=1,currency='CNY',freight='1',amount='7')
         reply=case.submit()

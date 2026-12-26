@@ -106,7 +106,7 @@ class AllocationLayout:
         self.select_page = button('勾选本页', self.check_page)
         exports = menus('导出', [page.all_btn, page.selected_btn, page.evidence_btn, None, page.folder_btn, page.open_btn])
         selection = menus('勾选', [self.select_page, buttons['勾选筛选结果'], buttons['清空勾选']])
-        ordering = menus('订单生成', [page.one_click_btn, page.auto_prepare_btn, page.auto_tasks_btn])
+        ordering = menus('订单生成', [page.one_click_btn, page.company_btn, page.auto_prepare_btn, page.auto_tasks_btn])
         recovery = menus('恢复', [page.continue_btn, page.recovery_btn, page.retry_btn, page.stop_btn,
                                  ('查看作业消息', self.show_export_status)])
         more = menus('环节工具', [page.batch_btn, page.payment_all_btn, page.payment_selected_btn,

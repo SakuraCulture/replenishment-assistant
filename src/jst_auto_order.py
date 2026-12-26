@@ -229,7 +229,8 @@ def _client_error(exc):
     messages={
         'ACCOUNT_UNVERIFIED':'该仓专用浏览器和聚水潭企业尚未绑定核验',
         'LOGIN_REQUIRED':'请登录该仓专用浏览器后，继续原任务',
-        'ACCOUNT_CHANGED':'该仓账号或企业已有变化，请核对原绑定',
+        'ACCOUNT_CHANGED':'本仓企业、平台店铺或当前登录核验不一致，请按仓重新核验',
+        'WRONG_ACCOUNT':'当前登录企业或会话未核实，请检查本仓企业及登录',
         'SHOP_AMBIGUOUS':'平台店铺未唯一匹配，请核对该仓店铺名称和原店铺',
         'SHOP_CONTROL_UNAVAILABLE':'聚水潭导入页的店铺下拉框或店铺标识暂未识别，请查看网页',
         'SHOP_NOT_FOUND':'聚水潭导入页找不到全名一致的店铺，请核对该仓映射',
@@ -312,6 +313,11 @@ class Browser:
             spec['lines']=p['lines']
             if p.get('import_format')==template.SINGLE:
                 spec['import_format']=template.SINGLE
+        if action=='preview':
+            if order.get('allocated_coid'):
+                spec['allocated_coid']=order['allocated_coid']
+            if not spec['binding'] and order.get('expected_shop'):
+                spec['binding']=order['expected_shop']
         if action in ('preview','stage_import'):
             spec['file']=base64.b64encode(order['workbook']).decode('ascii')
             spec['sha']=order['file_sha']
@@ -389,6 +395,40 @@ def _preview_names(db, order):
     return names
 
 
+def allocation_company(db,generation):
+    """Use only an unambiguous original warehouse receipt, never today's catalog."""
+    catalog=generation.get('catalog') or {}
+    wh=generation['head']['warehouse']
+    sha=catalog.get('source_sha256')
+    if not sha or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_sync_applies'").fetchone():
+        return None
+    companies=set()
+    for raw, in db.execute("""SELECT payload FROM catalog_sync_applies WHERE warehouse=? AND
+                            source_sha=? AND state='APPLIED' """,(wh,sha)):
+        data=wr.loads(raw)
+        ack=data.get('ack') or {}
+        if ack.get('revision')!=catalog.get('revision'):
+            continue
+        account=data.get('account') or {}
+        coid=account.get('expectedCoid')
+        if (account.get('warehouse')!=wh or account.get('mappingVerified') is not True
+                or not re.fullmatch('[1-9][0-9]*',str(coid)) or ack.get('source_sha256')!=sha
+                or ack.get('warehouse')!=wh):
+            raise Check('原分配仓资料的企业ID未核实，保留分配，请查原采集记录')
+        companies.add(coid)
+    if len(companies)>1:
+        raise Check('原仓资料存在不同企业ID，请核对原采集记录')
+    return next(iter(companies),None)
+
+
+def stable_target(old, new):
+    # Only historical receipts use this comparison. A live import permit
+    # continues to pin the entire current session and the exact preview.
+    return bool(old and new and all(old.get(k) and old[k]==new.get(k)
+                for k in ('warehouse','coid','shop','shop_id'))
+                and all(re.fullmatch('[1-9][0-9]*', str(old[k])) for k in ('coid','shop_id')))
+
+
 def _event(db, order, title, detail):
     allocations.event(db,order['payload']['head'],title,
                       {'online':order['online'],'gid':order['gid'],**detail})
@@ -410,6 +450,8 @@ def _save(path, order, stage, cancel, *, check_plan=False, proof=None, reason=''
                 guard_jst(db,path,order)
         elif stage=='AUDIT_UNKNOWN' and order['stage']=='IMPORTED':
             require_jst_dispatch(db,order,reuse=True)
+        if stage=='PREPARED' and order['stage']=='PREVIEWED' and order['proof']:
+            _event(db,order,'重新预览前原凭据',dict(sequence=order['sequence'],proof=order['proof']))
         result=store.update(db,order,stage,proof=proof,reason=reason)
         if stage=='IMPORT_UNKNOWN' and confirmation.daily_read(result):
             from daily_jst_reads import begin_read,finish
@@ -874,7 +916,8 @@ def _process(path, browser, order, action, cancel, *, expected_binding=None, inc
     if action=='probe':
         observed=browser.action('probe',order)
         binding=(order['proof'] or {}).get('binding')
-        if binding and observed.get('binding')!=binding:
+        if binding and observed.get('binding')!=binding and not (
+                confirmation.daily_read(order) and stable_target(binding,observed.get('binding'))):
             raise Check('本次核验的账号或店铺与原任务不同')
         if order['stage']!='PREPARED':
             return {**order,'reason':'已核对本仓企业、店铺和导入入口'}
@@ -903,20 +946,35 @@ def _process(path, browser, order, action, cancel, *, expected_binding=None, inc
         db.execute('BEGIN')
         _require_plan(db,order['payload'])
         order['preview_names']=_preview_names(db,order)
+        company=None
+        if confirmation.daily_read(order):
+            company=allocation_company(db,allocations.read_generation(db,order['gid'])[0])
     if action=='preview':
+        if company:
+            if (expected_binding and company!=expected_binding.get('coid')
+                    or review_account and company!=review_account.get('coid')):
+                raise Check('企业ID与原分配不一致，未发起预览')
+            order['allocated_coid']=company
+        if expected_binding:
+            order['expected_shop']=expected_binding
         evidence=_preview_for_submit(order,_preview_current(path,browser,order,cancel,progress))
+        if company and company!=evidence['binding'].get('coid'):
+            raise Check('预览企业ID与原分配仓资料不同，未提交')
         prior=(order['proof'] or {}).get('binding')
-        if prior and evidence['binding']!=prior:
-            raise Check('本次预览的仓账号或店铺与原任务不同')
+        if prior and evidence['binding']!=prior and not (
+                confirmation.daily_read(order) and stable_target(prior,evidence['binding'])):
+            raise Check('本次预览的企业、仓账号或店铺与原任务不同')
         if expected_binding is not None and evidence['binding']!=expected_binding:
             raise Check('本次核验的企业、仓账号或店铺标识与已通过的配置不同，请人工核对')
         if review_account is not None:
             # New shop ID must come from the native preview, under the exact
-            # verified warehouse account that supplied the stock.
+            # current warehouse session, independent of the stock operator.
             if not review_account or any(evidence['binding'].get(k)!=v for k,v in review_account.items()):
                 raise Check('平台预览与本次核验的仓账号不符，请核对本仓连接')
             evidence['one_click_review'] = order['sequence'] + 1
         return _save(path,order,'PREVIEWED',cancel,check_plan=True,proof=evidence,reason='平台预览通过，等待确认导入')
+    if company and company!=((order['proof'] or {}).get('binding') or {}).get('coid'):
+        raise Check('原预览企业ID与原分配仓资料不同，未提交')
     if action!='submit' or order['stage']!='PREVIEWED':
         raise Check('请先预览并确认本次原文件')
     from daily_order_rounds import require_jst_dispatch

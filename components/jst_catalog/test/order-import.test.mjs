@@ -94,21 +94,24 @@ test('an active native order action makes the shared browser busy',async()=>{
   assert.equal((await service.command({action:'session.release'})).idle,true);
 });
 
-test('daily original has no enterprise or buyer requirement but keeps account permissions, shop and preflight',async()=>{
+test('daily original requires the same enterprise without pinning buyer but keeps account permissions, shop and preflight',async()=>{
   const {service,driver,orderPages,calls}=setup();
   const {binding}=await service.command({action:'order.preview',spec});
   const lookup={action:'order.lookup',spec:{...spec,binding},daily_original:true,identity_only:true};
+  const query=driver.query;
   driver.query=async()=>({scope:{uid:account.expectedUid}});
+  await assert.rejects(service.command(lookup),{code:'ACCOUNT_CHANGED'});
+  driver.query=query;
   orderPages.importResult=async(page,input)=>{
     assert.equal(input.originalRead,true);
     return {online,internal:'802',shop,shop_id:'100',found:true,native_status:'已付款待审核'};
   };
   const found=await service.command(lookup);
   assert.equal(found.internal,'802');
-  assert.deepEqual(found.binding,{warehouse,shop,shop_id:'100'});
+  assert.deepEqual(found.binding,{warehouse,shop,shop_id:'100',coid:account.expectedCoid});
   orderPages.paymentDetail=async()=>({...found,shop_id:found.binding.shop_id,buyer_check:'mismatch',items:[{sku:'extra'}]});
   assert.equal((await service.command({...lookup,action:'order.payment_detail'})).items[0].sku,'extra');
-  await assert.rejects(service.command({...lookup,action:'order.stage_import'}),{code:'ACCOUNT_CHANGED'});
+  await assert.rejects(service.command({...lookup,spec:{...spec,binding:{...binding,uid:'987'}},action:'order.stage_import'}),{code:'ACCOUNT_CHANGED'});
   for(const change of [{shop_id:'101'},{shop:'不同店'},{online:online+'0'}]){
     orderPages.importResult=async()=>({...found,shop,shop_id:'100',...change});
     await assert.rejects(service.command(lookup),{code:'ACCOUNT_CHANGED'});
@@ -142,4 +145,23 @@ test('daily leases permit other warehouse during a slow original but cannot shar
     await assert.rejects(service.command({...command(sd,'preview'),scope:[warehouse]}),{code:'SESSION_CONFLICT'});
     assert.equal(calls.filter(([a])=>a==='submit').length,1);
   }finally{release();await job;}
+});
+
+test('employee turnover permits only a same-company same-shop new preview and probe, never an old permit',async()=>{
+  const {service,calls,data,driver}=setup();
+  const {binding}=await service.command({action:'order.preview',spec});
+  const frozen={...spec,binding};
+  const staged=await service.command({action:'order.stage_import',spec:frozen});
+  const a=data.accounts[warehouse];
+  a.expectedUid='71';a.bindingVersion++;
+  driver.query=async()=>({scope:{company:a.expectedCompany,coid:a.expectedCoid,uid:a.expectedUid}});
+  await assert.rejects(service.command({action:'order.import',warehouse,online,permit:staged.permit}),{code:'ACCOUNT_CHANGED'});
+  await assert.rejects(service.command({action:'order.preview',spec:{...spec,allocated_coid:'9'}}),{code:'ACCOUNT_CHANGED'});
+  for(const action of ['order.probe','order.preview']){
+    assert.equal((await service.command({action,spec:frozen})).binding.uid,'71');
+    for(const delta of [{coid:'9'},{coid:''},{shop_id:'999'},{warehouse:'山东仓'}])
+      await assert.rejects(service.command({action,spec:{...spec,binding:{...binding,...delta}}}),{code:'ACCOUNT_CHANGED'});
+  }
+  await assert.rejects(service.command({action:'order.stage_import',spec:frozen}),{code:'ACCOUNT_CHANGED'});
+  assert.equal(calls.filter(([name])=>name==='submit').length,0);
 });

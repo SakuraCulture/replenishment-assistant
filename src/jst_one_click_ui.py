@@ -305,3 +305,54 @@ def show_outcome(page, records):
         dialog.exec()
     finally:
         dialog.deleteLater()
+
+
+def verify_scope(page,heads):
+    from PySide6.QtWidgets import QComboBox
+    from catalog_session_ui import manager
+    from platform_order_scope import choose
+    import jst_company_check
+    import jst_results
+    heads=choose(page,page.path,heads)
+    if not heads:return
+    dialog=QDialog(page)
+    dialog.setWindowTitle('按仓批量重新核验')
+    layout=QVBoxLayout(dialog)
+    layout.addWidget(label('仅核验当前筛选内勾选的仓单。保留原分配，不导入、不付款。'))
+    warehouse=QComboBox()
+    warehouse.addItem(f'全部所选仓（{len(heads)} 张）','')
+    for wh in sorted({h['warehouse'] for h in heads}):
+        warehouse.addItem(f"{wh}（{sum(h['warehouse']==wh for h in heads)} 张）",wh)
+    layout.addWidget(warehouse)
+    layout.addWidget(button('开始核验（不下单）',dialog.accept,primary=True))
+    layout.addWidget(button('取消',dialog.reject))
+    if not dialog.exec():return
+    wh=warehouse.currentData()
+    selected=[h for h in heads if not wh or h['warehouse']==wh]
+    records=run(page,jst_company_check.verify,(page.path,selected,manager(page.host).session),'按仓核验原分配和原单')
+    if page.host.closing:return
+    passed=[r for r in records if r['status']=='已通过']
+    original=sum(r['status']=='仅核原单' for r in records)
+    summary=f'已通过 {len(passed)} 张 · 仅核原单 {original} 张 · 待处理 {len(records)-len(passed)-original} 张 · 未下单'
+    page.status.setText(summary)
+    result=QDialog(page)
+    result.setWindowTitle('按仓核验结果')
+    _fit(result,1210,555)
+    root=QVBoxLayout(result)
+    root.addWidget(label(summary))
+    root.addWidget(label('核验不改变原分配。只勾选通过项后，可点「一键分配下单」继续。已发起的只查原单。','muted'))
+    rows=[(_name(r['head']),r['head']['warehouse'],r['head']['number'],r['status'],
+           r.get('company','—'),r.get('shop','—'),r['message']) for r in records]
+    table,_=grid(result,('门店','仓','补货单号','结果','企业','平台店铺','原因与下一步'),rows,
+                 preferred_widths=(145,70,225,95,150,140,360))
+    root.addWidget(table,1)
+    actions=QHBoxLayout()
+    root.addLayout(actions)
+    actions.addStretch()
+    actions.addWidget(button('保留原勾选并关闭',result.reject))
+    if passed:
+        actions.addWidget(button('仅勾选本次通过项',result.accept,primary=True))
+    if result.exec() and passed:
+        page.chosen.clear()
+        page.chosen.update(jst_results.key(r['head']) for r in passed)
+        page.render()

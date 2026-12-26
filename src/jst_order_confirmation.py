@@ -31,6 +31,7 @@ def same_original(order, result):
     payload = order['payload']
     return bool(result.get('online') == order['online']
             and result.get('warehouse',payload['head']['warehouse']) == payload['head']['warehouse']
+            and frozen.get('coid') and frozen['coid']==seen.get('coid')
             and frozen.get('warehouse') == seen.get('warehouse') == payload['head']['warehouse']
             and frozen.get('shop') == seen.get('shop') == payload['shop']['name']
             and frozen.get('shop_id') and frozen.get('shop_id') == seen.get('shop_id')

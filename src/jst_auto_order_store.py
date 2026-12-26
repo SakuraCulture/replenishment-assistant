@@ -316,6 +316,10 @@ def put_prepared(db, payload, workbook, expected):
     digest=token(payload)
     if old and old['digest']==digest:
         return old
+    if old and old['proof']:
+        from jst_order_store import event
+        event(db,head,'重新制表前原凭据',dict(online=online,gid=old['gid'],sequence=old['sequence'],
+                                    proof=old['proof'],file_sha=old['file_sha']))
     stamp=wr.now()
     db.execute('''INSERT INTO jst_auto_orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(online) DO UPDATE SET gid=excluded.gid,stage=excluded.stage,sequence=excluded.sequence,
