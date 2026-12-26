@@ -376,7 +376,16 @@ class Walk:
         self.stage = '准备与签发'
         files = sorted((self.root/'sample/sales').glob('*.xlsx'))
         self.selection = list(map(str,files))
-        if self.spec['mode']=='scheduled':
+        if self.spec.get('resume_issue') and self.scenario=='work-overlap':
+            self.result['route_started'] = stamp()
+            self.press(self.wait(lambda:w.home_console.resume_btn if w.home_console.resume_btn.isVisible()
+                                 and w.home_console.resume_btn.isEnabled() else None,'从首页续作原稿',35))
+            self.wait(lambda:not w.worker and w.loaded and len(w.results)==self.sample['stores'],'恢复原结果',45)
+            if not w.daily_desk.review.sign.isVisible():
+                self.press(w.nav[3])
+            self.shot(w,'接手旧版原结果')
+            self.press(w.daily_desk.review.sign)
+        elif self.spec['mode']=='scheduled':
             self.schedule(files)
         else:
             self.result['route_started'] = stamp()

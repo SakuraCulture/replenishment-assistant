@@ -381,15 +381,62 @@ def finalize(prepared, confirmed=(), *, current=None):
     return out
 
 
+def _verify_pool_policy(result, pending, cancel):
+    """Prove an explicit policy delta on the frozen, pre-edit store snapshot.
+
+    Replay only the policy overlay, never the sales model or new inventory.
+    All store rows participate in the original choice and residual budget.
+    The transaction still checks current policy versions and prior usage.
+    """
+    import daily_policy
+    import product_holding
+    def reject(row, why):
+        shop = result.get('store_name') or ''
+        raise ValueError(f"{shop}（{result.get('store','')}）· {row.get('AU','仓待核')} · "
+                         f"{row['E']} · {row['_business_pool']['state']} · 拟签发 {sem.order_quantity(row)}："
+                         f"未核实铺货依据，{why}。请在商品决策工作台按编码核对政策及拟签发量")
+    base = original(result)
+    first = pending[0][1]
+    if not base.get('daily_policy') or not base.get('effective_settings',{}).get('daily_policies'):
+        reject(first,'缺少随日常政策快照')
+    # Restore pops row fields and reuses the original budget. Isolate both,
+    # including stock-limit audit dictionaries changed by update_theory.
+    probe = dict(base, rows=[dict(r) for r in base['rows']])
+    try:
+        product_holding.restore(probe)
+        daily_policy.restore(probe)
+        probe['budget'] = dict(probe['budget'])
+        for r in probe['rows']:
+            if r.get('_product_limit'):
+                r['_product_limit'] = dict(r['_product_limit'])
+        daily_policy.apply(probe, cancel, _trial_rows_only=True)
+    except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
+        reject(first, '原政策依据不完整或无法还原')
+    for index,row in pending:
+        saved, expected = base['rows'][index], probe['rows'][index]
+        info = expected.get('_daily_policy') or {}
+        if (not info.get('leader') or not info.get('before') or info['base'] != 0 or info['daily'] != 0
+                or saved.get('_daily_policy') != info or saved.get('B') != result.get('store')
+                or not result.get('store') or blocked(saved)
+                or bool(saved.get('_budget_active')) != bool(probe['budget'].get('enabled'))
+                or any(saved.get(k) != expected.get(k) for k in daily_policy.FIELDS)
+                or sem.order_quantity(saved) != info['applied'] or sem.order_quantity(row) > info['applied']):
+            reject(row,'政策归属、原量、预算或金额与本批依据不符')
+
+
 def validate_result(result, day, *, cancel=None):
     from restock_policy import guard_new
-    for row in result['rows']:
+    pending = []
+    for index,row in enumerate(result['rows']):
         if row.get('_new_requested',0)>0 and not product_block(row):guard_new(result)
         pool=row.get('_business_pool')
-        if pool and not row.get('_preissue') and sem.orderable(row):
+        if pool and sem.orderable(row):
             if (pool['state']=='仅在途' or (pool['state']=='未经营' and
-                    not row.get('_new_requested') and not row.get('_must_sell'))):
-                raise ValueError(row['E']+'：未核实铺货依据，请核对自动量')
+                    not row.get('_new_requested') and not row.get('_must_sell') and
+                    (not row.get('_preissue') or not pool.get('reintroduce')))):
+                pending.append((index,row))
+    if pending:
+        _verify_pool_policy(result, pending, cancel)
     state=result.get('preissue')
     if not state:
         if any('_preissue' in d or '_signing_block' in d for d in result['rows']):raise ValueError('调整行缺少整店校验依据')
