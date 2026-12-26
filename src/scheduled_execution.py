@@ -222,13 +222,33 @@ class PendingInputs:
                 self.sizes[store]=0
             elif self.sizes.get(store,1):
                 self.sizes[store]=self.sizes.get(store,0)+rows
+        self.dimensions={f['file']:(f.get('rows'),f.get('columns')) for f in manifest['files']}
+        self.repeated={f['warehouse_code'] for f in manifest['files']
+                       if len(self.dimensions)!=len(manifest['files']) and
+                       sum(item['file']==f['file'] for item in manifest['files'])>1}
+        self.fast={}
         self.archived = set()
         self.digests = runner.repo.digests(runner.rid)
+
+    def configure(self,workers,jobs):
+        from prep_policy import enabled,independent
+        if workers<=1 or not enabled(self.runner.repo.path,'scheduled'):
+            return
+        for code in jobs:
+            if 'input:'+code in self.digests:
+                self.bounded_input=True
+            elif code not in self.repeated and self.sizes.get(code):
+                n=independent(self.runner.repo.path.parent,code,self.files.get(code),
+                              self.scopes,self.choices,'scheduled',dimensions=self.dimensions)
+                if n and n==self.sizes[code]:
+                    self.fast[code]=n
+        if self.fast:
+            self.dispatch_mode='dual'
 
     def prepare_bytes(self,code):
         if 'input:'+code in self.digests:
             return 0
-        rows=self.sizes.get(code,0)
+        rows=self.fast.get(code,0)
         if not 0 < rows <= 20000:
             return 0
         # Measured 283 MB at 15k x 54. Include additional live structures and 20% margin.
@@ -238,10 +258,11 @@ class PendingInputs:
         import json
         from scheduled_reads import Request
         sources=[]
+        if not self.prepare_bytes(code):return None
         for path,digest in self.files[code].items():
             if len(self.scopes[path])!=1:return None
             choice=self.choices.get(path)
-            if choice and choice['mode']!='active':return None
+            if not choice or choice['mode']!='active':return None
             sources.append((path,digest,frozenset(self.scopes[path]),json.dumps(choice) if choice else None))
         return Request(code,str(self.runner.repo.path.parent),tuple(sources))
 
@@ -487,14 +508,7 @@ class Runner:
                 self.update('计算门店',f'同时计算最多{workers}家；运行中的门店安全完成后暂停')
                 from prep_timing import Trace,_writer
                 trace=inputs.timing=Trace(self.repo.path.parent,self.epoch,jobs)
-                import os
-                requested=os.environ.get('REPLENISHMENT_PREP_MODE','')
-                # A resume made entirely of stored inputs has no read-ahead work.
-                # Preserve the original submission order, including on heavy snapshots.
-                inputs.bounded_input=(workers>1 and requested=='dual'
-                                      and all(item.get('mode')=='active' for item in inputs.choices.values()))
-                if inputs.bounded_input and any(inputs.prepare_bytes(code) for code in jobs):
-                    inputs.dispatch_mode=requested
+                inputs.configure(workers,jobs)
                 trace.event(None,'limit_change',lanes=workers,code=inputs.dispatch_mode)
                 for code in jobs:trace.event(code,'eligible')
                 persistence=[]

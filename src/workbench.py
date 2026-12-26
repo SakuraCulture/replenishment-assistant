@@ -181,6 +181,8 @@ class Workbench(ParameterUi,BatchWindow):
                 resume={'calculation_resume':resume_rules.pack(
                     pending,self._calculation_profile,self._calculation_prepared,
                     getattr(self,'_calculation_uncertain',set()))}
+        if hasattr(self,'automatic_lanes') and self.automatic_lanes.isChecked():
+            resume['automatic_lanes']=True
         return {**resume,'deletion_generations':copy.deepcopy(getattr(self,'deletion_generations',{})),'admission_required':True,'active_plan':copy.deepcopy(self.active_plan),'schema':1,'day':self.job_day,'app_version':VERSION,'model_version':MODEL_VERSION,'loaded':loaded,'states':self.states,'results':self.results,'catalogs':self.catalogs,'profile':self.profile,'input_dirty':self.input_dirty,'store_presets':{s:self.preset_for(s) for s in self.store_widgets},'overrides':self.overrides,'default_by_store':self.default_by_store,'store_ui':{s:self.store_ui(s) for s in self.store_widgets},'sales':self.sales.paths,'products':self.products.path,'legacy':self.master_legacy.isChecked(),'concurrency':self.concurrency.value(),'exception':self.exception.isChecked(),'export_log':self.export_log,'pending_copy':getattr(self,'pending_copy',None)}
     def confirm_overwrite(self,old,new):
         a=old['summary'];b=wr.summary(new);oldstores=a['stores'];newstores=b['stores']
@@ -284,6 +286,8 @@ class Workbench(ParameterUi,BatchWindow):
                 for store in self.run_codes:
                     if self.states[store]['state'] not in ('已停止','计算失败'):
                         self.states[store].update(state='已停止',error='可按原计算输入继续')
+            if hasattr(self,'automatic_lanes'):
+                self.automatic_lanes.setChecked(p.get('automatic_lanes') is True and p['concurrency']==4)
             self.sales.paths=list(p['sales']);self.sales.refresh();self.products.path=p['products'];self.products.filename.setText(p['products'] or '尚未选择');self.master_legacy.setChecked(p['legacy']);self.concurrency.setValue(p['concurrency']);self.exception.setChecked(p['exception']);self.refresh_catalog_labels();self.refresh_profile_label()
             if self.loaded:
                 self.populate_stores();self.initializing=True

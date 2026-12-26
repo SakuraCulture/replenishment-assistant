@@ -93,15 +93,33 @@ def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None,op
 
 
 def checked_files(paths,progress=lambda s:None,cancel=None,*,task=check_file):
+    from host_admission import admitted, MIB
+    sizes=[]
+    for path in paths:
+        try:
+            n=Path(path).stat().st_size
+        except OSError:
+            n=0
+        sizes.append(max(256*MIB,20*n))
+    if not sizes:
+        return
+    with admitted('import',sum(sorted(sizes)[-2:]),cancel,progress) as grant:
+        serial=any(grant.sample[k] is None for k in ('commit','physical'))
+        yield from _checked_files(paths,progress,cancel,task=task,serial=serial)
+
+
+def _checked_files(paths,progress,cancel,*,task,serial):
     """At most two unmerged tasks. Completion order never controls merge order.
 
     Cancellation stops submission, cancels unstarted futures, discards results and
     joins running read-only tasks. No unsafe thread/process termination is used.
     The keyword-only task seam is for deterministic spawn tests, not UI settings.
     """
-    if len(paths)==1:
-        checkpoint(cancel);progress('读取补货建议：'+Path(paths[0]).name)
-        result=task(0,paths[0]);checkpoint(cancel);yield result;return
+    if len(paths)==1 or serial:
+        for index,path in enumerate(paths):
+            checkpoint(cancel);progress('读取补货建议：'+Path(path).name)
+            result=task(index,path);checkpoint(cancel);yield result
+        return
     checkpoint(cancel)
     from worker_diagnostics import prepare_pool_worker
     pool=ProcessPoolExecutor(max_workers=2,mp_context=multiprocessing.get_context('spawn'),

@@ -70,7 +70,9 @@ class CalculationProgress:
             count=sum(s==name for s in self.terminal.values())
             if count:parts.append(f'{name} {count} 家')
         if self.active:parts.append(f'计算中 {len(self.active)} 家')
-        if self.hold:parts.append(f'{self.hold[0]} 等待内存，{self.hold[1]}')
+        if self.hold:
+            label='等待内存' if any(k in self.hold[1] for k in ('提交余量','物理内存','MiB')) else '等待资源'
+            parts.append(f'{self.hold[0]} {label}，{self.hold[1]}')
         return bool(self.hold and not self.active),' · '.join(parts)
 
 

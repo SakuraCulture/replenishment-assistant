@@ -366,7 +366,13 @@ class Editor(QDialog):
         for i,n in enumerate('一二三四五六日'):
             c=QCheckBox('周'+n);c.setChecked(i<5);days.addWidget(c);self.days.append(c)
         form.addRow('执行星期',days);self.date=QDateEdit();self.date.setCalendarPopup(True);self.date.setDate(self.date.date().currentDate());form.addRow('指定日期',self.date)
-        self.workers=QSpinBox();self.workers.setRange(1,4);self.workers.setValue(2);form.addRow('同时计算门店数',self.workers)
+        self.workers=QSpinBox();self.workers.setRange(1,4);self.workers.setValue(2)
+        lane=QHBoxLayout()
+        self.automatic_lanes=__import__('prep_policy').auto_box(self.workers,(existing or {}).get('automatic_lanes') is True)
+        lane.addWidget(self.workers)
+        lane.addWidget(self.automatic_lanes)
+        lane.addWidget(button('多店准备方式',lambda:__import__('prep_policy').controls(self,manager.repo)))
+        form.addRow('同时计算门店数',lane)
         self.catalog_source=QComboBox();self.catalog_source.addItem('本次从聚水潭重新采集','refresh');self.catalog_source.addItem('固定当前默认仓资料','default')
         form.addRow('仓资料采用方式',self.catalog_source)
         from new_product_sources import WAREHOUSES, LABELS, DYNAMIC
@@ -411,7 +417,7 @@ class Editor(QDialog):
                  if selector.currentData() is not None}
         return sr.schedule_value({'name':self.name.text(),'plan_id':self.plan.currentData(),'plan_name':plan['name'] if plan else '', 'stores':plan['stores'] if plan else [],
             'time':self.clock.time().toString('HH:mm'),'kind':self.kind.currentData(),'date':self.date.date().toString('yyyy-MM-dd'),
-            'weekdays':[i for i,c in enumerate(self.days) if c.isChecked()],'workers':self.workers.value(),
+            'weekdays':[i for i,c in enumerate(self.days) if c.isChecked()],'workers':self.workers.value(),**({'automatic_lanes':True} if self.automatic_lanes.isChecked() else {}),
             'catalog_source':self.catalog_source.currentData(),'new_product_modes':modes,'enabled':False})
 
     def save(self,enabled):

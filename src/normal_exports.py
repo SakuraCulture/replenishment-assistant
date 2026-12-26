@@ -326,6 +326,17 @@ def returned_template(order, warehouse, progress, cancel, *, restricted_skus=())
 
 def export(order,path,cancel=None,progress=lambda s:None,*,warehouse=None,resources=None,
            monthly_new_sheet_editable=False, issued_protection=None, _lifecycle_template=False, restricted_skus=()):
+    from host_admission import admitted, MIB
+    # The existing workbook budget is still authoritative for streaming.
+    # This reservation is held through publication, independently of other windows.
+    with admitted('export',384*MIB,cancel,progress):
+        return _export(order,path,cancel,progress,warehouse=warehouse,resources=resources,
+            monthly_new_sheet_editable=monthly_new_sheet_editable,issued_protection=issued_protection,
+            _lifecycle_template=_lifecycle_template,restricted_skus=restricted_skus)
+
+
+def _export(order,path,cancel,progress,*,warehouse,resources,monthly_new_sheet_editable,
+            issued_protection,_lifecycle_template,restricted_skus):
     # The old single-sheet flag is retained for legacy callers. New exports use the full setting.
     from engine import checkpoint
     protection = None

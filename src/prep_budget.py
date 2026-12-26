@@ -1,0 +1,51 @@
+"""One admission for preparation, expansion, core and durable owner receipt."""
+from host_admission import Lease, MIB
+
+
+class Capacity:
+    def __init__(self, system, inputs, active, trace):
+        self.system = system
+        self.inputs = inputs
+        self.active = active
+        self.trace = trace
+        self.tickets = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self,*args):
+        for lease in self.tickets.values():
+            lease.close()
+
+    def done(self, store):
+        if ticket:=self.tickets.pop(store,None):
+            ticket.close()
+
+    def estimate(self, store):
+        source = self.inputs
+        n = getattr(source,'sizes',{}).get(store,0)
+        k = getattr(source,'effective_sizes',{}).get(store,n)
+        expansion = 128*MIB+max(k,0)*96*1024
+        prep = (128*MIB+max(n,0)*24*1024)*6//5
+        return max(expansion,prep)+256*MIB
+
+    def admit(self, store, required=None, *, ahead=False):
+        # Reserve both phases in advance so a pair of ready results cannot
+        # keep each other waiting for expansion. A transition never drops a lease.
+        ticket=self.tickets.setdefault(store,Lease('store'))
+        amount=self.estimate(store) if required is None else required+256*MIB
+        why=ticket.reserve(amount,self.system,speculative=ahead)
+        sample=ticket.sample
+        if self.trace:
+            self.trace.event(store,'grant' if not why else 'wait_reason',code='memory' if why else 'slot',
+                             bytes=amount,active=sample.get('active',0),
+                             physical=sample.get('physical') or 0,commit=sample.get('commit') or 0,
+                             pending=sample.get('pending',0),oldest_ns=int(sample.get('oldest',0)*1e9),
+                             reserved=sample.get('before',0))
+        return why
+
+    def allow_read(self,store,head):
+        if store!=head and self.admit(store,ahead=True):
+            return False
+        sample=self.tickets[store].sample
+        return sample.get('physical') is not None and sample.get('commit') is not None

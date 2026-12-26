@@ -62,6 +62,7 @@ class Preparation(StoreActions):
             ('下载补货模板', lambda: __import__('import_ui').download(h, 'sales')),
             ('移出本次文件列表', self.details),
             ('核对所选资料依据', self.selected_details),
+            ('多店准备方式', lambda:__import__('prep_policy').controls(h,h.work_repository)),
             ('资料与连接维护', self.details),
         ])
         from operating_data.picker import open_picker

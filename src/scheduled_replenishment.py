@@ -52,6 +52,8 @@ def schedule_value(value):
     else:
         if date.fromisoformat(x.get('date','')).isoformat()!=x['date']:raise ValueError('执行日期无效')
     if type(x.get('workers',2)) is not int or not 1<=x.get('workers',2)<=4:raise ValueError('同时计算门店数须为1至4')
+    if type(x.get('automatic_lanes',False)) is not bool or x.get('automatic_lanes') and x.get('workers')!=4:
+        raise ValueError('自动档必须保留计算上限')
     x['workers']=x.get('workers',2);x['timezone']='Asia/Shanghai'
     if x.get('catalog_source','refresh') not in ('refresh','default'):raise ValueError('仓资料采用方式无效')
     if 'new_product_modes' in x:

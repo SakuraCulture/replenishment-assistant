@@ -25,11 +25,17 @@ class ScheduledPrepTests(unittest.TestCase):
         self.rid = self.repo.manual(self.plan)['id']
 
     def execute(self, mode='dual'):
-        with patch.dict(os.environ, REPLENISHMENT_PREP_MODE=mode):
+        from prep_policy import read,save
+        if mode=='original':
+            save(self.repo.path,read(self.repo.path),True,False,'QA')
+        with patch.dict(os.environ):
+            os.environ.pop('REPLENISHMENT_PREP_MODE',None)
             se.Runner(self.repo, self.backend, self.root).execute(self.rid)
         return self.repo.get(self.rid)
 
     def test_stop_read_then_resume_without_replacing_ready(self):
+        from test_prep_policy import adopt
+        adopt(self.root,self.manifest,self.repo.get(self.rid)['day'])
         original = prep_timing.Trace.event
         reads = []
         def event(trace, store, stage, **kw):

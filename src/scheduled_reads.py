@@ -62,12 +62,12 @@ def read_sales(request):
 
 class Window:
     """Only the scheduler mutates this window. At most two pending stores."""
-    def __init__(self, inputs, executor, stop, workers, memory):
+    def __init__(self, inputs, executor, stop, workers, capacity):
         self.inputs=inputs
         self.executor=executor
         self.stop=stop
         self.workers=workers
-        self.memory=memory
+        self.capacity=capacity
         self.futures={}
         self.trace=inputs.timing
 
@@ -83,17 +83,16 @@ class Window:
             running=[f for f,_ in self.futures.values() if not f.cancel()]
             if running:
                 wait(running)
+            for code in self.futures:
+                self.capacity.done(code)
             self.futures.clear()
             self.stop.clear()
 
-    def reserve(self):
-        return sum(n for f,n in self.futures.values() if not f.done())
-
-    def level(self,store,active,room):
+    def level(self,store,active):
         ready=sum(f.done() for f,_ in self.futures.values())
         self.trace.event(store,'limit_change',lanes=self.workers,active=len(active),
                          preparing=len(self.futures)-ready,ready=ready,bytes=sum(n for _,n in self.futures.values()),
-                         room=max(room,0),code=self.inputs.dispatch_mode)
+                         code=self.inputs.dispatch_mode)
 
     def prepare(self,pending,active,drain):
         from itertools import islice
@@ -111,20 +110,14 @@ class Window:
             request=self.inputs.description(code)
             if request is None:
                 break
-            room=self.memory()-self.reserve()
-            # Keep the next compute dispatch affordable even with both reads in flight.
-            guard=256<<20
-            if code!=head:
-                guard+= (128<<20)+self.inputs.sizes[head]*96*1024
-            if room<amount+guard:
-                self.trace.event(code,'wait_reason',code='memory',bytes=amount+guard,room=max(0,room))
+            if not self.capacity.allow_read(code,head):
                 break
             if not self.inputs.valid(code):
                 raise Cancelled('本次已停止')
             self.trace.event(code,'prepare_start')
             future=self.executor.submit(read_sales,request)
             self.futures[code]=(future,amount)
-            self.level(code,active,room)
+            self.level(code,active)
         if head not in self.futures:
             return self.inputs(head)
         future,_=self.futures[head]
@@ -142,5 +135,5 @@ class Window:
         self.trace.event(head,'parsed',ns=parsed,pid=pid)
         self.trace.event(head,'grouped',ns=end,pid=pid,cpu_ns=cpu)
         del self.futures[head]
-        self.level(head,active,self.memory())
+        self.level(head,active)
         return self.inputs(head,grouped=grouped)

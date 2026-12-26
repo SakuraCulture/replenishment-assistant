@@ -42,6 +42,7 @@ class ResourceTests(unittest.TestCase):
                 self.assertEqual(resources.check(), expected)
                 self.assertEqual(resources.warehouse_slots(), 2 if second_mark == 123 else 1)
             self.assertTrue(resources.try_heavy(second, temp))
+            self.addCleanup(resources.release_heavy,second)
 
     def test_wait_for_same_warehouse_and_drain_unknown_without_stopping_sibling(self):
         with TemporaryDirectory() as temp:
