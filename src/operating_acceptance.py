@@ -212,7 +212,7 @@ def stock_fixture(client,batch,item,observation):
     return {}
 
 
-def verified_stock(ui,wh,bid,item,native,sample,progress,cancel):
+def verified_stock(ui,wh,bid,item,native,sample,progress,cancel,*,stock=10):
     """Closed platform fixture. Exercise the actual receipt validator, adoption,
     stock lock and version reader instead of injecting a pre-approved balance.
     """
@@ -234,7 +234,7 @@ def verified_stock(ui,wh,bid,item,native,sample,progress,cancel):
         raise ValueError('重复获取或隔离样本路径异常')
     p.parent.mkdir(parents=True,exist_ok=True)
     products={s:2 for s in sample['items']}
-    archive_sample(p,wh,products,10)
+    archive_sample(p,wh,products,stock)
     native_item(p,b,item,datetime.now().astimezone().isoformat(),native,len(products))
     a=jst_event(b,item).access
     if ('shadow' if ui.spec.get('allocation_shadow') else 'allocation') not in c.features(a):

@@ -317,14 +317,30 @@ class Session:
         self.log('27张目标仓单及25张翻页对照单',scope=primary,others=[n for n in old if n not in primary],
                  checked=[a,b],button=page.reallocate_btn.text())
         self.shot('02-两页两单')
+        live_redo=self.spec.get('fresh_redo') is True
+        if live_redo:
+            import catalog_sync_ui, warehouse_catalog
+            from operating_acceptance import verified_stock
+            def replacement(owner,folder,path,whs,purpose,resume,scope,progress,cancel,**kwargs):
+                self.report['simulated_reads'].extend(whs)
+                assert list(whs)==scope==['河北仓'] and purpose=='default_catalog' and resume is None
+                data=warehouse_catalog.Repository(self.path.parent).catalogs()['河北仓']
+                ack=verified_stock(self,'河北仓','hb-new',dict(id='hb-refresh'),'410017',data,progress,cancel,stock=6500)
+                self.report['new_stock']=ack['batch']['items'][0]['adoption']
+                return ack
+            catalog_sync_ui.collect_scoped=replacement
         self.click(page.reallocate_btn)
         self.until(lambda:any(isinstance(v,GenerationDialog) and not v.previewing
                   for v in self.win.production_tasks.views.values()) and self.report['simulated_reads'],'模拟断线')
         dlg=next(v for v in self.win.production_tasks.views.values() if isinstance(v,GenerationDialog))
-        self.log('刷新失败',message=dlg.status.text())
-        assert not dlg.plan and snapshot()==old
-        self.shot('03-原占用保护',dlg)
-        self.click(dlg.cached_btn)
+        if live_redo:
+            assert self.report['simulated_reads']==['河北仓'] and 'new_stock' in self.report
+            self.shot('03-本次新资料',dlg)
+        else:
+            self.log('刷新失败',message=dlg.status.text())
+            assert not dlg.plan and snapshot()==old
+            self.shot('03-原占用保护',dlg)
+            self.click(dlg.cached_btn)
         self.until(lambda:dlg.plan and dlg.generate_btn.isEnabled(),'重新分配')
         plans=dlg.plan['payload']['plans']
         checked=[r['head']['number'] for r in plans]
@@ -335,8 +351,13 @@ class Session:
         self.until(lambda:dlg.receipt and dlg.worker is None,'提交重做')
         self.log('确认回执',generated=dlg.receipt['generated'],errors=dlg.receipt['errors'])
         assert not dlg.receipt['errors'] and len(dlg.receipt['generated'])==2
-        self.shot('05-重做回执',dlg)
-        dlg.close()
+        if live_redo:
+            self.tick(400)
+        if any(v is dlg and v.isVisible() for v in self.app.topLevelWidgets()):
+            self.shot('05-重做回执',dlg)
+            dlg.close()
+        else:
+            self.shot('05-重做回执已回主表')
         self.tick(500)
         self.settle()
         page.refresh()
@@ -347,6 +368,7 @@ class Session:
         assert set(changed)=={a,b} and len(new)==52
         assert new[a]['batch']==new[b]['batch'] and new[a]['batch'] not in [old[a]['batch'],old[b]['batch']]
         assert {new[a]['gid'],new[b]['gid']}==set(dlg.receipt['generated'])
+        if live_redo:assert self.report['simulated_reads']==['河北仓']
 
     def stock(self):
         from jst_ui import GenerationDialog
