@@ -54,6 +54,46 @@ class ManualReceipts(unittest.TestCase):
         self.assertEqual(set(c.restore(self.path,self.run)['payload']['results']),{'A','B'})
         self.assertIsNone(self.repo.get_job(self.day))
 
+    def test_handoff_requires_visible_old_version_or_draft(self):
+        from operating_data.handoff import _guards
+        self.assertFalse(_guards(self.path.parent,{},None)[1])
+        self.p.update(schema=1,model_version='drill',input_dirty=False)
+        with self.active() as j:
+            j.result('B',dict(store='B',rows=[],summary=dict(amount=0)))
+        def check():
+            counts,holds=_guards(self.path.parent,{},None)
+            self.assertEqual(counts['手动计算记录'],1)
+            self.assertEqual(list(holds.values()),[1])
+            self.assertIn('恢复中断计算',next(iter(holds)))
+        check()
+        with self.active(True,{'A':self.jobs['A']}) as j:
+            j.result('A',dict(store='A',rows=[],summary=dict(amount=0)))
+        check()
+        # A real new revision supersedes the journal, whose evidence is retained.
+        recovered=c.restore(self.path,self.run)['payload']
+        self.repo.save_job(self.day,recovered)
+        self.assertFalse(c.pending(self.path,self.day))
+        counts,holds=_guards(self.path.parent,{},None)
+        self.assertFalse(holds)
+        self.assertEqual((counts['草稿'],counts['手动计算记录']),(1,1))
+
+    def test_warehouse_probe_follows_receipt_and_verifies_immutable_rows(self):
+        from scheduled_snapshots import Results
+        from reuse_shared_smoke import frozen_results
+        by=Results({},{})
+        with self.active() as j:
+            for code in self.jobs:
+                value=dict(store=code,task=dict(pid=1,started=3,finished=4),rows=[{'qty':5}])
+                ref=j.result(code,value)
+                by.refs[code]=ref
+        original=by['B']
+        initial=frozen_results(by)
+        self.assertIsNot(original,by['B'])
+        self.assertEqual(initial,frozen_results(by))
+        by['B']['rows'][0]['qty']=6
+        with self.assertRaises(AssertionError):
+            frozen_results(by)
+
     def test_pending_history_does_not_mutate_dates(self):
         with self.active() as j:
             j.result('B',{'store':'B','amount':0,'rows':[]})

@@ -6,6 +6,23 @@ from daily_continuity_smoke import require,visible
 from reuse_ui_smoke import press,modal
 
 
+def frozen_results(results):
+    """Verify the pinned receipt AND the full result, even after an LRU eviction."""
+    import hashlib
+    from manual_checkpoint import Reference
+    from scheduled_snapshots import identity_for
+    from snapshot_json import dumps
+    current={}
+    for code in results:
+        ident=identity_for(results,code)
+        value=results[code]
+        signature=hashlib.sha256(dumps(value).encode('utf8')).hexdigest()
+        if isinstance(ident,Reference):
+            require(ident.name=='result:'+code and ident.digest==signature,'门店计算回执与结果不一致')
+        current[code]=(id(ident),value.get('task'),signature)
+    return current
+
+
 def exercise(a,show,update):
     from preparation_smoke import lanes,observe
     from operating_data.scope import frozen_reports
@@ -17,8 +34,9 @@ def exercise(a,show,update):
     a.press(visible(h,'获取资料并计算'))
     observe(a)
     first=frozen_reports(h.loaded)
-    old=h.loaded['catalogs']
-    results={k:(id(v),v.get('task')) for k,v in h.results.items()}
+    from copy import deepcopy
+    old=deepcopy(h.loaded['catalogs'])
+    results=frozen_results(h.results)
     a.shot(h,'明确计算后')
     a.press(h.save_job_btn)
     a.wait(lambda:not h.job_dirty and h.saved_time,'草稿保存回执')
@@ -44,5 +62,8 @@ def exercise(a,show,update):
         modal(a,lambda:press(a,view,'版本变化与影响'),affected,lambda d:d.objectName()=='interactionReview')
         press(a,view,'返回')
     modal(a,lambda:press(a,h,'经营资料复用'),desk,lambda d:d.objectName()=='reusableSources')
-    a.mark('不动原批',not h.worker and first==frozen_reports(h.loaded) and old==h.loaded['catalogs'] and
-           results=={k:(id(v),v.get('task')) for k,v in h.results.items()},first=first,tasks=results)
+    after=frozen_reports(h.loaded)
+    actual=frozen_results(h.results)
+    a.mark('不动原批',not h.worker and first==after and old==h.loaded['catalogs'] and
+           results==actual,first=first,tasks=results,after=after,actual=actual,
+           same_catalogs=old==h.loaded['catalogs'],idle=not h.worker)
