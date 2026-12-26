@@ -267,7 +267,11 @@ class Route:
                     self.snapshot(d,'原位重核',expect)
                     self.select(d.group,d.group.findData('改期'))
                     assert len(d.visible_keys)==d.review['rescheduled']==7871
+                    needed=d.table.fontMetrics().horizontalAdvance('2000-12-31 至 2099-12-31')
+                    widths=[d.table.columnWidth(d.table.rows.headers.index(h)) for h in ('原期间','拟定期间')]
+                    self.log('完整日期宽度','原期间和拟定期间',widths=widths,text_width=needed)
                     self.image(d,'原编号改期')
+                    assert min(widths)>=needed+10
                     self.select(d.group,0)
                     if case=='DateSave':
                         self.save(d,True)

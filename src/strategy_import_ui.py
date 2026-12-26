@@ -427,9 +427,12 @@ class Guided(QDialog):
             effective=flow.rules.range_text(*r['effective']) if r['effective'] else '—'
             return (n,r['state'],r['store_name'],r['product'],bounds(old),bounds(new),period(old),period(new),effective,r['why'],
                     r['advice'],r['store'],r['sku'],(new or {}).get('reason',''),(old or {}).get('upper_mode','严格上限') if old else '—',(new or {}).get('upper_mode','严格上限') if new else '—')
+        # Both dates must be visible even when the table recomputes widths on a step change.
+        span=max(182,self.table.fontMetrics().horizontalAdvance('2000-12-31 至 2099-12-31')+22)
+        widths=((49,) if self.step==3 else ())+(76,76,162,172,114,114,span,span,121,255,260,175,185,225,125,125)
         self.table.show_rows(('原表行','结果','门店','商品','原下限 / 上限','拟下限 / 上限','原期间','拟定期间','当日有效区间',
                               '处理说明','修正建议','门店编码','商品编码','经营原因','原上限方式','新上限方式'),
-                             self.visible_keys,values,self.marked if self.step==3 else None)
+                             self.visible_keys,values,self.marked if self.step==3 else None,widths=widths)
         self.counts()
         changes=[c for c in report['proposal']['changes'] if ledger[c['line']]['state']!='待处理']
         zeros=sum(x['values']['maximum']==0 for x in changes)
