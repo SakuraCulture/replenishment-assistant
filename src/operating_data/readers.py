@@ -99,7 +99,7 @@ def check_ax_path(center,event,path):
 def sales(choice,root,required,include,cancel,expected,path):
     center,ref,a,use,event=_scope(choice,root,'ax',expected)
     check_ax_path(center,event,path)
-    data=center.read_table(ref,a,use,required,include=include,cancel=cancel)
+    data=center.read_table(ref,a,use,required,include=include,cancel=cancel,shadow=choice.get('mode')=='shadow')
     return event.source_sha,data
 
 

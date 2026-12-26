@@ -34,7 +34,8 @@ def table(root,path,warehouse,choice,required,alternate,cancel):
     if warehouse!=access.scope:
         raise ReviewRequired('不得借用其他仓资料')
     check_path(center,event,path)
-    return event.source_sha,center.read_table(ref,access,use,required,alternate=alternate,cancel=cancel)
+    return event.source_sha,center.read_table(ref,access,use,required,alternate=alternate,
+                                               cancel=cancel,shadow=choice.get('mode')=='shadow')
 
 
 def projection(expected,actual):

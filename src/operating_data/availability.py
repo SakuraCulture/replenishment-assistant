@@ -46,7 +46,7 @@ def _policy(db, account, use):
     return flags, changed, generation, paused
 
 
-def _one(center, db, authority, job, item, day, code, use, policy):
+def _one(center, db, authority, job, item, day, code, use, policy, cancel):
     flags, changes, generation, paused = policy
     check_receipt(job, item, day, code)
     mapping = authority.check(job, code)
@@ -63,6 +63,7 @@ def _one(center, db, authority, job, item, day, code, use, policy):
         raise ReviewRequired('采集范围或文件摘要有变化，请核对原回执')
     at, basis = observation(day, item['result'])
     ref = center._ref(actual, data)
+    center.recheck_failed(ref, actual, data, use, cancel)
     mode = 'active' if use in modes else 'shadow'
     return dict(scope=code, account=authority.account[:10], task=event.task, command=event.operation,
                 index=item['index'], day=day, time=at or '未知', observed=at, clock=basis,
@@ -116,7 +117,7 @@ def _inspect(root, day, use, codes, progress, cancel):
                     checkpoint(cancel)
                     if len(items) != len(original) or item.get('index') != i:
                         raise ReviewRequired('采集回执范围不完整或次序异常')
-                    row = _one(center, db, authority, job, item, day, code, use, policy)
+                    row = _one(center, db, authority, job, item, day, code, use, policy, cancel)
                     month = row['month']
                     if month not in checked:
                         loc = center.locate(month)
@@ -136,7 +137,7 @@ def _inspect(root, day, use, codes, progress, cancel):
 
 
 def snapshot(root, day, use='daily', codes=None, progress=lambda _: None, cancel=None, *, frozen=None):
-    """One index snapshot, no content scan or implicit backfill on a list refresh."""
+    """One index snapshot, only recheck known read failures with no implicit backfill on a list refresh."""
     authority, seen, problems, pending = _inspect(root, day, use, codes, progress, cancel)
     rows = []
     for code in dict.fromkeys(codes if codes is not None else authority.targets):

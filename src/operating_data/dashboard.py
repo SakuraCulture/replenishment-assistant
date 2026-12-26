@@ -52,9 +52,10 @@ class Stores(GridModel):
         return False
 
 
-def local_list(root,day,use,codes,fixed,progress,cancel):
+def local_list(root,day,use,codes,fixed,repo,cache,progress,cancel):
+    from .impact import published_catalogs
     rows=snapshot(root,day,use,codes,progress,cancel,frozen=fixed)
-    return rows
+    return rows,published_catalogs(repo,cache,cancel)
 
 
 def _head(doc):
@@ -95,6 +96,8 @@ class SourceDialog(QDialog):
         self.epoch=prep.updates.epoch
         self.rows=[]
         self.next=None
+        self.catalog_cache={}
+        self.dependencies={}
         self.setWindowTitle('本批经营资料 · '+self.day)
         self.setObjectName('reusableSources')
         self.resize(1200,690)
@@ -181,14 +184,16 @@ class SourceDialog(QDialog):
         h=self.host
         before=self.table.currentIndex().row()
         prior=self.rows[self.model.indices[before]]['scope'] if 0<=before<len(self.model.indices) else ''
-        values=run(self,local_list,(self.root,self.day,self.use,self.codes,self.fixed),'仅查询本地已核验资料')
+        values,cache=run(self,local_list,(self.root,self.day,self.use,self.codes,self.fixed,
+                               h.catalog_repository,self.catalog_cache),'仅查询本地已核验资料')
         self.guard()
         self.routes=h.catalog_repository.routes()
         for code,settings in h.store_widgets.items():
             if settings.get('primary'):
                 self.routes[code]=dict(primary=settings['primary'].currentData(),
                                        secondary=settings['secondary'].currentData())
-        self.catalogs=self.prep.controls.latest_catalogs() or {}
+        self.catalog_cache=cache
+        self.catalogs={wh:value for wh,(_,value) in cache.items()}
         self.changed,self.impacted,self.unknown=catalog_impact(
             self.fixed,self.routes,self.prep.controls.adopted_catalogs(),self.catalogs)
         self.rows=values
@@ -258,29 +263,58 @@ class SourceDialog(QDialog):
             c=row['scope']
             item=row.get('version') or {}
             old=row.get('frozen') or {}
-            if c not in self.impacted and c not in targets and c not in self.unknown:
+            if c not in self.impacted and c not in targets and c not in self.unknown and c not in self.dependencies:
                 continue
             shared='、'.join(self.impacted.get(c,())) or ('供货待核' if c in self.unknown else '无')
+            route=self.routes.get(c,{})
+            scope=' / '.join(w for w in (route.get('primary'),route.get('secondary')) if w)
             if c not in targets:action='保留本批'
             elif item.get('proof',{}).get('source_sha') in old.get('files',[]):action='同摘要，再核身份'
             else:action='替换后需重算' if old else '新增检查'
             result.append([c,row['name'],_head(old) or ('原件' if old else '—'),
-                           _head(item) or '—',action,shared,row['reason']])
+                           _head(item) or '—',action,shared,'、'.join(self.dependencies.get(c,())) or '—',
+                           scope or '待核',row['reason']])
         return result
 
     def show_impact(self,targets,*,confirm=False):
         from interaction_ui import review_rows
+        from .impact import details
+        from parameter_schema import signature
+        self.guard()
+        h=self.host
+        # Snapshot controls on the GUI thread. Read the database and saved
+        # versions on the helper thread, only for explicit impact previews.
+        memory=getattr(h,'_calculation_settings',{}) if getattr(h,'_calculation_input',None) is self.original else {}
+        prior=[c for c in self.fixed if c in h.results or c in memory]
+        configs={}
+        for c in prior:
+            if h.store_widgets.get(c,{}).get('invalid',True):
+                continue
+            try:
+                configs[c]=dict(parameter_signature=signature(h.config_for(c)),supply_route=self.routes.get(c))
+            except (ValueError,KeyError):
+                continue
+        self.dependencies=(run(self,details,(self.path,self.day,prior,h.results,memory,configs),
+                              '仅比较本批当前规则和原快照') if prior else {})
+        self.guard()
         affected=len(set(self.fixed).intersection(targets))
         note=(f'本次核对 {len(targets)} 家，原批另 {len(self.fixed)-affected} 家保留。'
               '资料更换会使对应的原计算与人工调整失效，采用后须明确重算。原签发和原草稿保留。'
-              '共享仓变化仅提示，不会自动采用新仓版本。')
+              f'仓版本变化影响 {len(self.impacted)} 家，规则变动或待核 {len(self.dependencies)} 家。'
+              '原批保持冻结。换用新仓请另开作业，选原资料并确认计算。')
         versions='　'.join(f'{wh} {old} → {new}' for wh,(old,new) in self.changed.items())
-        return review_rows(self,'版本变化与影响',['门店编码','名称','已用版','可选版','本次','共享变化','原因'],
+        return review_rows(self,'版本变化与影响',['门店编码','名称','已用版','可选版','本次','变化仓','规则变化或待核','本批供货仓','原因'],
                            self.impact_rows(targets),note+'\n'+versions,'确认采用' if confirm else '',
-                           widths=(125,170,120,120,158,125,245))
+                           widths=(116,152,110,110,136,106,145,170,240))
 
     def impact(self):
-        self.show_impact({r['scope'] for r in eligible(self.chosen(),REUSE)})
+        try:
+            self.reload()
+            self.show_impact({r['scope'] for r in eligible(self.chosen(),REUSE)})
+        except Cancelled:
+            self.note.setText('已停止核对，原批保留')
+        except Exception as exc:
+            QMessageBox.warning(self,'核对版本变化',str(exc)[:300])
 
     def proceed(self,action):
         try:

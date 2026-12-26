@@ -186,6 +186,9 @@ class Walk:
             return
         try:
             if self.spec.get('source_exercise'):
+                if not self.modal_error and dialog.windowTitle()=='操作未完成':
+                    if not self.spec.get('source_exercise') in ('damaged','invalid'):
+                        self.modal_error='未预期的失败窗口 '+getattr(dialog,'text',lambda:'' )()
                 if self.modal_error:dialog.reject()
                 return
             if dialog.objectName()=='reusableSources' and self.spec.get('reuse_ui'):

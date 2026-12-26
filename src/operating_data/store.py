@@ -19,6 +19,11 @@ from .projection import validate
 from .activity import record as activity
 
 
+# A failed read is a hint to recheck that exact content on a subsequent
+# list refresh. It can never serve as evidence of a successful read.
+_suspect=set()
+
+
 def event_record(row):
     data=json.loads(row['detail'])
     event=Event(access=Access(**data.pop('access')),**data)
@@ -229,9 +234,20 @@ class Center(Storage):
     @contextmanager
     def open(self,ref,access,use='history',*,review=False):
         event,d=self.inspect_ref(ref,access,use,review=review)
-        loc=self.locate(event.month)
-        with self.month_reader(loc) as db:
-            yield blocks.Reader(db,access,d['content_id'],event.source_sha,d)
+        key=(self.owner,event.month,d['content_id'])
+        try:
+            loc=self.locate(event.month)
+            with self.month_reader(loc) as db:
+                yield blocks.Reader(db,access,d['content_id'],event.source_sha,d)
+        except ReviewRequired as exc:
+            _suspect.add(key)
+            raise ReviewRequired(f'{event.access.scope} · {event.month} 分区 · 版本 {ref["dataset"][:10]} · {exc}') from exc
+
+    def recheck_failed(self,ref,event,data,use,cancel):
+        key=(self.owner,event.month,data['content_id'])
+        if key in _suspect:
+            self.verify(ref,event.access,use,cancel=cancel)
+            _suspect.discard(key)
 
     def verify(self,ref,access,use='history',*,cancel=None):
         with self.open(ref,access,use) as book:
@@ -239,7 +255,7 @@ class Center(Storage):
             return dict(sheets=len(book.sheets),rows=sum(b[4] for b in book.structure['blocks']),
                         cells=sum(b[5] for b in book.structure['blocks']))
 
-    def read_table(self,ref,access,use,required,*,alternate=None,include=None,cancel=None):
+    def read_table(self,ref,access,use,required,*,alternate=None,include=None,cancel=None,shadow=False):
         import input_adapter
         with self.open(ref,access,use) as book:
             p=next(m for m in book.structure['maps'] if m['active'])
@@ -264,7 +280,7 @@ class Center(Storage):
             book.check_count()
             if alternate is not None:
                 info['alternate']=fields is alternate
-            activity('shadow_read' if use=='shadow' else 'formal_read',root=self.root,
+            activity('shadow_read' if shadow or use=='shadow' else 'formal_read',root=self.root,
                      ref=ref['dataset'],use=use,rows=len(rows),size=sum(v[7] for v in book.structure['blocks']))
             return sheet,heads,rows,info
 

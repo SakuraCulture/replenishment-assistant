@@ -28,23 +28,33 @@ PHASES = {'CONNECTING': '连接 Edge，必要时请允许调试连接', 'PROFILE
           'SAVED': '下载和文件校验完成', 'REUSED': '复用今日已验收文件', 'COMPLETE': '当前门店已完成'}
 
 
+def state_text(value):
+    return STATES.get(value, '原任务状态待核，请先查原号')
+
+
+def _error(value):
+    if isinstance(value,dict):
+        return value
+    return {'message':str(value)} if value else {}
+
+
 def history_label(job):
     context = job['context']
     created = datetime.fromisoformat(context['created']).astimezone().strftime('%Y-%m-%d %H:%M:%S')
     names = '、'.join(i['displayName'] for i in context['stores'])
-    return f'{created} · {names} · {STATES[job["state"]]}'
+    return f'{created} · {names} · {state_text(job["state"])}'
 
 
 def can_review_row(item, record):
     selection = record.get('selected_retry') or {}
     return (item['state'] == 'NEEDS_REVIEW'
-            or item['state'] == 'INTERRUPTED' and (item.get('error') or {}).get('code') == 'EXPORT_NOT_DISPATCHED'
+            or item['state'] == 'INTERRUPTED' and _error(item.get('error')).get('code') == 'EXPORT_NOT_DISPATCHED'
             or selection.get('review_original') and item.get('index') in selection['indices']
             and item['state'] in {'PAUSED', 'RUNNING', 'INTERRUPTED', 'PENDING'})
 
 
 def review_feedback(item, record, active, selected):
-    error = item.get('error') or {}
+    error = _error(item.get('error'))
     details = error.get('details') or {}
     result = details.get('reviewResult')
     if not selected and not result:
@@ -374,8 +384,8 @@ class FetchDialog(ComponentDialog):
         self.details.setRowCount(len(items))
         for row, item in enumerate(items):
             self.details.setRowHeight(row, 48)
-            result, error = item.get('result') or {}, item.get('error') or {}
-            values = [names[item['warehouse_code']] + '\n' + item['warehouse_code'], STATES[item['state']],
+            result, error = item.get('result') or {}, _error(item.get('error'))
+            values = [names[item['warehouse_code']] + '\n' + item['warehouse_code'], state_text(item.get('state')),
                       result.get('rows', '—'), ('今日复用' if result.get('reused') else '本次下载') if result else '—',
                       failure_message(str(error.get('code',''))+'：'+str(error.get('message',''))) if error else PHASES.get(item.get('phase'), '')]
             if item['state'] == 'ENDED':
@@ -408,13 +418,13 @@ class FetchDialog(ComponentDialog):
         finished = sum(i['state'] in {'SUCCEEDED', 'FAILED', 'ENDED'} for i in items)
         self.progress.setRange(0, max(len(items), 1))
         self.progress.setValue(finished)
-        error = job.get('last_error') or record.get('error') or {}
+        error = _error(job.get('last_error') or record.get('error'))
         phase_text = review_status or self.last_phase
         if not review_status and job['state']=='NEEDS_REVIEW':
             phase_text='可在待核门店点「核对并重试」，已验收门店沿用本批结果。'
         accepted = sum(bool(i.get('task_id')) for i in items)
         self.progress.setFormat('%v / %m 家已处理')
-        self.status.setText(f'{STATES[job["state"]]} · 已受理导出 {accepted} 家 · 已处理 {finished}/{len(items)} 家 · {phase_text}' +
+        self.status.setText(f'{state_text(job["state"])} · 已受理导出 {accepted} 家 · 已处理 {finished}/{len(items)} 家 · {phase_text}' +
                             (f' · 本窗口已等待 {int(time.monotonic() - self.began)} 秒' if active else '') +
                             (' · '+failure_message(str(error.get('code',''))+'：'+str(error.get('message',''))) if error and not review_status else ''))
         self.status.setToolTip(str(error) if error else '')

@@ -186,15 +186,19 @@ def freeze(db,stores,day,*,include_basis=True):
 
 def attach(path,jobs,day):
     with plans.connection(path) as db:
-        frozen=freeze(db,jobs,day)
-        from holiday_scenes import freeze as freeze_scenes
-        for settings in jobs.values():
-            settings.pop('holiday_scenes',None)
-        freeze_scenes(db,jobs,day)
-        from product_strategies import attach as attach_product_holding
-        attach_product_holding(db, jobs, day)
-        from supply_exceptions import attach as attach_supply
-        attach_supply(db, jobs)
+        attach_on(db,jobs,day)
+
+
+def attach_on(db,jobs,day):
+    frozen=freeze(db,jobs,day)
+    from holiday_scenes import freeze as freeze_scenes
+    for settings in jobs.values():
+        settings.pop('holiday_scenes',None)
+    freeze_scenes(db,jobs,day)
+    from product_strategies import attach as attach_product_holding
+    attach_product_holding(db, jobs, day)
+    from supply_exceptions import attach as attach_supply
+    attach_supply(db, jobs)
     for store,settings in jobs.items():
         settings.pop('daily_policies',None)
         if store in frozen:settings['daily_policies']=frozen[store]
