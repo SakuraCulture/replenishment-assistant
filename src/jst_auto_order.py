@@ -52,6 +52,11 @@ def load_profiles(path, heads, progress=lambda _:None, cancel=None):
 
 
 def _shop(db, h):
+    from store_links import require
+    try:
+        require(db, [h['store']])
+    except wr.Conflict as exc:
+        raise Check(str(exc)) from exc
     row=None
     if payment_shop_names.has(db,'lifecycle_mappings'):
         row=db.execute("SELECT payload FROM lifecycle_mappings WHERE stage='payment' AND name=?",

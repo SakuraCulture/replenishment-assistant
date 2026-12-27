@@ -384,6 +384,8 @@ class Repository:
             # Guard the complete day payload again under the commit lock: a
             # deletion during preparation must not revive an unselected store.
             deletion_barrier.validate(db,result_guard)
+            from store_links import require
+            require(db,codes)
             latest_restricted = current_codes(self.work.path)
             if latest_restricted != restricted:
                 for s in codes:

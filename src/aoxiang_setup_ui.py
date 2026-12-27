@@ -183,7 +183,7 @@ class SetupDialog(ComponentDialog):
     def directory_loaded(self, data):
         self.data = data
         self.fill_directory()
-        self.status.setText(f'已保存 {len(data["items"])} 家门店；勾选要核验的门店。原文件已留存。')
+        self.status.setText(f'已留存 {len(data["items"])} 家门店 · 请到门店档案查看自动关联结果，勾选门店可核验平台身份')
 
     def download_template(self):
         from import_ui import download

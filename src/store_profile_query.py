@@ -71,6 +71,7 @@ def roster(snapshot, *, schedules=None, active_strategies=()):
     profiles, directory, configs = (snapshot[key] for key in ('profiles', 'directory', 'configs'))
     directory_items = snapshot.get('directory_items', {})
     keys = dict.fromkeys((*directory, *profiles, *configs))
+    state = snapshot.get('association', {})
     rows = {}
     for code in keys:
         identity = directory_items.get(code, {})
@@ -80,7 +81,11 @@ def roster(snapshot, *, schedules=None, active_strategies=()):
         plans = snapshot['plans'].get(code, ())
         primary, secondary = ui.get('primary'), ui.get('secondary')
         current = snapshot['templates'].get((profile.get('template') or {}).get('id'))
+        reason = state.get('blocked') or state.get('errors', {}).get(code, '')
         rows[code] = {**blanks, **identity, **profile, 'code': code,
+                      'identity_error':reason, 'enterprise':state.get('merchant',''),
+                      'identity_state':('身份冲突' if reason else '已确认' if code in directory else
+                                        '目录外待核' if directory else '沿用原资料'),
                       'name': profile.get('name') or directory.get(code) or config.get('name') or code,
                       'directory_name': directory.get(code, ''), 'archived': code in profiles,
                       'outside': bool(directory) and code not in directory,

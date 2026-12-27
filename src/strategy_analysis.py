@@ -238,7 +238,8 @@ def check_scope(job, proposal, inventory, catalog, cancel):
 
 
 def roster_proof(stores,selected):
-    fields=('code','name','outside','primary','secondary','status','archived','template','current_template')
+    fields=('code','name','outside','primary','secondary','status','archived','template','current_template',
+            'identity_error','enterprise')
     return {s:digest(tuple(stores[s].get(k) for k in fields)) if s in stores else None for s in selected}
 
 
@@ -258,11 +259,14 @@ def ledger_versions(repo,shops):
     return {s:tuple(sorted(rows)) for s,rows in versions.items()}
 
 
-def check_rules(job, keys, repo, stores, catalog, inventory, context, cancel):
+def check_rules(job, keys, repo, stores, catalog, inventory, context, cancel, *, normal_stores=False):
     if job.form:
         from strategy_import import evaluate,bind
         detail={}
         proposal,products,current=evaluate(job,keys,repo,catalog,stores,cancel,detail)
+        if normal_stores:
+            from strategy_store_scope import select
+            keys,proposal=select(job,detail,proposal,current,stores,products,cancel)
     else:
         proposal,products,current=examine(job,keys,repo,catalog,stores,cancel)
     if job.specs:
@@ -289,7 +293,7 @@ def check_rules(job, keys, repo, stores, catalog, inventory, context, cancel):
     pending=total([])
     pending.update(count=len(proposal['pairs']),changed=len({(c['values']['store'],c['values']['sku'])
                                                           for c in proposal['changes']}),waiting=len(proposal['pairs']))
-    selected=job.stores if job.form else pairs
+    selected=detail['division']['stores'] if normal_stores else job.stores if job.form else pairs
     result=dict(model=MODEL_VERSION,key=(job.uid,job.rev),token=uuid4().hex,keys=tuple(keys),stamp=context,
                 proposal=proposal,products=products,signatures=catalog.signatures if must_check and catalog else None,
                 issues=issues,groups=dict(groups),current=current,details={},stores={},skus={},summary=pending,cache={},
@@ -453,7 +457,7 @@ def quick_review(job,report,catalog,inventory,loaded,cache,cancel,progress=None,
 
 
 def run_review(job,keys,repo,stores,catalog,inventory,loaded,profile,context,cache,cancel,progress=None,
-               *, publish=None, exact=False, status=None, ready=None):
+               *, publish=None, exact=False, status=None, ready=None, normal_stores=False):
     from strategy_measure import assess
     from strategy_sources import prepare
     if job.specs or ready:
@@ -468,7 +472,7 @@ def run_review(job,keys,repo,stores,catalog,inventory,loaded,profile,context,cac
                 verify_stock(ready,inventory,catalog,job.day,cancel)
             except ValueError:
                 ready=None
-    report=ready or check_rules(job,keys,repo,stores,catalog,inventory,context,cancel)
+    report=ready or check_rules(job,keys,repo,stores,catalog,inventory,context,cancel,normal_stores=normal_stores)
     if publish is not None:
         publish(report)
     prepare(inventory,cancel)

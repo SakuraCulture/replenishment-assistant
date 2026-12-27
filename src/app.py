@@ -102,6 +102,8 @@ def _main():
     from application_exit import notice
     from PySide6.QtCore import QTimer
     QTimer.singleShot(0,win,lambda:notice(win,logs))
+    from store_reconcile import start as start_store_association
+    QTimer.singleShot(420,win,lambda:start_store_association(win))
     smokes.start_window_smokes(app,win,sys.argv)
     def show_local_notice():
         bridge=sys.modules.get('operating_data.bridge')

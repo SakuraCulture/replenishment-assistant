@@ -112,6 +112,13 @@ def validate_for_upload(path, package, configuration, suppliers, *, cancel=None,
 
 def check_admission(path,plan,*,db=None):
     from admission import execution_evidence
+    from store_links import require
+    from work_repository import read_connection
+    if db is None:
+        with closing(read_connection(path)) as reader:
+            require(reader,[plan['head']['store']])
+    else:
+        require(db,[plan['head']['store']])
     evidence=execution_evidence(path,plan['head']['store'],plan['head']['warehouse'],[r['sku'] for r in plan['rows']],db=db)
     blocked=[sku+'：'+'；'.join(a['reasons']) for sku,a in evidence['items'].items() if a['reasons']]
     if blocked:raise ValueError('采购准入未通过，原付款事实保留：\n'+'\n'.join(blocked))

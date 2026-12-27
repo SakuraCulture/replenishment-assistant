@@ -102,6 +102,8 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
     if track_platform:import order_tracking_refs
     terms=request.get('search','').strip().lower().split()
     selected = [h for h in heads if (not start or h['day'] >= start) and (not end or h['day'] <= end)]
+    if request.get('_profile_store'):
+        selected = [h for h in selected if h['store'] == request['_profile_store']]
     selected_parents=list(selected)
     with closing(sqlite3.connect(cache)) as idx, closing(wr.read_connection(path, timeout=10)) as db:
         db.execute('BEGIN'); visibility = ao.states(db)

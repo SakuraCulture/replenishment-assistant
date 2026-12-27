@@ -1,0 +1,181 @@
+"""Adopt a verified directory independently of its resumable profile projection."""
+from contextlib import closing
+from hashlib import sha256
+from pathlib import Path
+
+import aoxiang_directory as directory
+from catalog_write_lock import lock_file
+from runtime_support import checkpoint
+from store_links import OWNER, LINKS, SYNC, scope, describe, _present
+from work_repository import Conflict, dumps, loads, now, read_connection
+from workbench_writer import transaction
+
+CHUNK = 160
+SCHEMA = (
+    f'CREATE TABLE IF NOT EXISTS {OWNER}(id INTEGER PRIMARY KEY CHECK(id=1), merchant TEXT, backup TEXT)',
+    f'CREATE TABLE IF NOT EXISTS {LINKS}(code TEXT PRIMARY KEY, name TEXT, version TEXT, proof TEXT)',
+    f'CREATE TABLE IF NOT EXISTS {SYNC}(id TEXT PRIMARY KEY, version TEXT, saved TEXT, summary TEXT)',
+    'CREATE TABLE IF NOT EXISTS directory_names_v1(sync_id TEXT, code TEXT, prior TEXT, current TEXT, '
+    'PRIMARY KEY(sync_id,code))',
+)
+
+
+def _legacy_check(db, merchant, *, headers_only=False):
+    # One bounded-memory source check on upgrade. An old attributed workspace
+    # must not be re-labelled just because another employee first opens it.
+    known = set()
+    for table in ('holding_life_batches', 'holding_life_runs'):
+        if _present(db, table):
+            known.update(x for x, in db.execute(f"SELECT DISTINCT tenant FROM {table} WHERE tenant<>''"))
+    if not headers_only and _present(db, 'product_holding_policies'):
+        known.update(x for x, in db.execute("""SELECT DISTINCT json_extract(payload,'$.merchant')
+              FROM product_holding_policies WHERE instr(payload,'"merchant"')>0""") if x)
+    if len(known | ({merchant} if merchant else set())) > 1:
+        raise Conflict('原策略与本机企业身份不一致，保留全部原资料，请先核对原企业')
+    return merchant or next(iter(known), '')
+
+
+def _identity(doc, merchant, proofs, errors):
+    codes = sorted(item['code'] for item in doc['items'])
+    raw = dumps([doc.get('adoption', ''), doc['version'], merchant,
+                 [(code, proofs.get(code), errors.get(code)) for code in codes]])
+    return sha256(raw.encode()).hexdigest()
+
+
+def _state(db, folder, doc):
+    merchant, proofs, errors = scope(db, folder, doc)
+    if not _present(db, OWNER):
+        merchant = _legacy_check(db, merchant)
+    key = _identity(doc, merchant, proofs, errors)
+    found = db.execute(f'SELECT summary FROM {SYNC} WHERE id=?', (key,)).fetchone() if _present(db, SYNC) else None
+    count = len(doc['items'])
+    result = (loads(found[0]) if found else
+              dict(checked=0, size=count, filled=0, created=0, existing=0, pending=0, done=False, reasons={}))
+    return merchant, proofs, errors, key, result
+
+
+def _backup(db, path, progress):
+    from schema_backup import backup
+    if not any(_present(db, name) and db.execute(f'SELECT 1 FROM {name} LIMIT 1').fetchone()
+               for name in ('store_profiles','stores','normal_orders','jobs','product_holding_policies',
+                            'replenishment_plans','store_admission','jst_auto_profiles','product_strategy_drafts_v2')):
+        return 'initial'
+    return backup(path, 'before-store-links-', progress).name
+
+
+def _project(db, item, identity, doc, key):
+    from store_profiles import prepare, _publish
+    code = item['code']
+    record = db.execute('SELECT revision,payload FROM store_profiles WHERE code=?',(code,)).fetchone()
+    old = loads(record[1]) if record else None
+    if record and (not old or old.get('revision') != record[0] or old.get('code') != code):
+        raise Conflict('原档案身份或版本待核')
+    # Empty once explicitly cleared by the operator must remain empty.
+    values = {}
+    if old:
+        fields = {k:v for k in directory.REGION_HEADERS if (v:=item.get(k)) and not old.get(k)}
+        if fields:
+            for raw, in db.execute('SELECT payload FROM store_profile_versions WHERE code=?',(code,)):
+                before = loads(raw)
+                fields = {k:v for k,v in fields.items() if not before.get(k)}
+            values = fields
+    action = 'existing' if old else 'created'
+    if not old or values:
+        snapshot = dict(directory={code:item['name']}, directory_items={code:item},
+                        profiles={code:old} if old else {}, pending=[])
+        proposal = prepare(snapshot, [{'code':code,'values':values}], mode='edit' if old else 'initialize')
+        if proposal['errors']:
+            raise Conflict(proposal['errors'][0]['reason'])
+        if proposal['changes']:
+            change = proposal['changes'][0]
+            revision = old['revision']+1 if old else 1
+            stamp = now()
+            saved = {**(old or {}), **change['values'], 'code':code, 'revision':revision,
+                     'operator':'门店目录自动关联', 'saved':stamp, 'effective':stamp,
+                     'action':'directory_fill' if old else 'initialize', 'directory_version':doc['version']}
+            _publish(db, 'store_profiles', 'store_profile_versions', 'code', code, revision, saved)
+            if old:
+                action = 'filled'
+    previous = db.execute(f'SELECT name,proof FROM {LINKS} WHERE code=?',(code,)).fetchone()
+    prior = previous[0] if previous else doc.get('prior_names',{}).get(code)
+    if prior and prior != item['name']:
+        db.execute('INSERT INTO directory_names_v1 VALUES(?,?,?,?)',(key,code,prior,item['name']))
+    proof = identity or (loads(previous[1]) if previous else {})
+    db.execute(f'''INSERT INTO {LINKS} VALUES(?,?,?,?) ON CONFLICT(code) DO UPDATE SET
+                name=excluded.name,version=excluded.version,proof=excluded.proof''',
+               (code,item['name'],doc['version'],dumps(proof)))
+    return action
+
+
+def resume(folder, expected=None, *, progress=lambda _:None, cancel=None):
+    """The current file is the durable handoff. A database failure never rolls it backwards."""
+    from store_profiles import SCHEMA as profile_schema
+    folder = Path(folder)
+    path = folder / 'workbench.sqlite3'
+    with lock_file(folder/'aoxiang/.store-directory.write-lock', cancel, timeout=12):
+        doc = directory.load_for_settings(folder)
+        if not doc:
+            return ''
+        if expected and expected != doc.get('adoption'):
+            raise Conflict('门店目录已更新，请查看最新一次关联记录')
+        if not path.exists():
+            return '目录已保存 · 待工作台首次打开后补建'
+        with closing(read_connection(path)) as reader:
+            reader.execute('BEGIN')
+            merchant, proofs, errors, key, result = _state(reader, folder, doc)
+        while not result['done']:
+            checkpoint(cancel)
+            with transaction(path, cancel, operation='store_profiles.link', progress=progress) as db:
+                latest = _state(db, folder, doc)
+                if latest[3] != key:
+                    raise Conflict('目录或企业核对依据发生变化，请重新核对')
+                result = latest[4]
+                if result['done']:
+                    break
+                if not _present(db, OWNER):
+                    saved = _backup(db, path, progress)
+                    for sql in (*profile_schema, *SCHEMA):
+                        db.execute(sql)
+                    db.execute(f'INSERT INTO {OWNER} VALUES(1,?,?)',(merchant,saved))
+                elif merchant:
+                    db.execute(f"UPDATE {OWNER} SET merchant=? WHERE id=1 AND merchant=''",(merchant,))
+                start = result['checked']
+                for item in doc['items'][start:start+CHUNK]:
+                    checkpoint(cancel)
+                    code = item['code']
+                    try:
+                        if code in errors:
+                            raise Conflict(errors[code])
+                        action = _project(db,item,proofs.get(code),doc,key)
+                        result[action] += 1
+                    except Conflict as exc:
+                        result['pending'] += 1
+                        result['reasons'][code] = str(exc)
+                    result['checked'] += 1
+                result['done'] = result['checked'] == result['size']
+                verified, current, pending = scope(db, folder, doc)
+                if verified != merchant or _identity(doc,verified,current,pending)!=key:
+                    raise Conflict('企业依据已变更，请核对门店关联')
+                db.execute(f'''INSERT INTO {SYNC} VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                    saved=excluded.saved,summary=excluded.summary''',(key,doc['version'],now(),dumps(result)))
+            progress(f"门店目录已保存，已核对 {result['checked']}/{result['size']} 家")
+        return describe({'result':result})
+
+
+def start(host):
+    """Local, cancellable, one shot. Use the workbench's resource and exit coordination."""
+    path = host.work_repository.path
+    center = getattr(host,'production_tasks',None)
+    if not center or not any((root/'store-directory.json').exists()
+                         for root in (path.parent/'aoxiang',path.parent)):
+        return
+    def finished(message):
+        if host.closing:
+            return
+        page = getattr(host,'store_profile_scene',None)
+        if page and page.isVisible():
+            page.directory_note.update_text(str(message)+' · 请点刷新本地查看')
+        elif message and hasattr(host,'status') and not getattr(host,'worker',None):
+            host.status.setText('门店目录 · '+str(message))
+    center.submit(resume,(path.parent,), '核对本机门店目录与原档案', key='store_profiles.link',
+                  resources=('store_directory',), success=finished, failed=finished)

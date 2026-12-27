@@ -27,6 +27,20 @@ def recent_failure(folder, directory):
 
 def show_history(parent, data, folder):
     rows = []
+    from contextlib import closing
+    from work_repository import read_connection
+    from store_links import _present, readiness, describe
+    path = folder / 'workbench.sqlite3'
+    if path.is_file():
+        with closing(read_connection(path)) as db:
+            state = readiness(db, folder, data)
+            rows.append(('档案关联','','本机',describe(state)))
+            rows.extend(('身份待核','',code,reason) for code,reason in state['errors'].items())
+            if _present(db,'directory_names_v1'):
+                rows.extend(('目录更名',time_text(stamp),code,f'{prior} → {current}') for
+                            stamp,code,prior,current in db.execute(
+                    '''SELECT s.saved,n.code,n.prior,n.current FROM directory_names_v1 n
+                       JOIN directory_reconciliations_v1 s ON s.id=n.sync_id ORDER BY s.rowid DESC'''))
     if data:
         rows.append(('成功目录', time_text(data.get('saved_at')), data.get('source', {}).get('name', '已保存目录'),
                      data['version']))
@@ -64,7 +78,7 @@ class DirectorySync(QDialog):
             body.addWidget(value, row, column * 2 + 1)
             self.fields[title] = value
         layout.addLayout(body)
-        layout.addWidget(Brief('请导入从翱象导出的完整门店目录。导入后可在「目录内未建档」逐家建档，也可批量初始化。'))
+        layout.addWidget(Brief('导入翱象完整目录后自动补建身份明确的档案。保留原有配置、订单和计划，移出目录不代表闭店。'))
         layout.addStretch()
         footer = QHBoxLayout()
         footer.addWidget(button('连接检查', self.check_connection))
@@ -104,8 +118,9 @@ class DirectorySync(QDialog):
                   len(snapshot['pending']) if directory else '待目录核对')
         for widget, value in zip(self.fields.values(), values):
             widget.setText(str(value))
+        from store_links import describe
         message = ('最近一次同步失败 · ' + self.failure['reason'] if self.failure else
-                   '目录可用 · 可查看本次身份变化' if directory else snapshot['directory_error'])
+                   describe(snapshot.get('association',{})) if directory else snapshot['directory_error'])
         if self.failure and directory:
             message += ' · 正在使用上次成功目录。'
         elif not directory and snapshot['profiles']:

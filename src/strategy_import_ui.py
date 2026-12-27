@@ -18,6 +18,7 @@ import strategy_analysis as analysis
 import strategy_import as flow
 import strategy_import_files as files
 import strategy_job as jobs
+from strategy_store_scope import partition
 from strategy_sources import capture_editor
 
 
@@ -82,6 +83,9 @@ def receipt(owner,key=None):
     layout.addWidget(plain(f"{stamp} · {actor} · {audit['file']['name']} · {data['options']['mode']}\n"
                            f"回执 {token} · 实际生成 {len(audit['saved']):,} 个版本"))
     layout.addWidget(plain(counts_text(data['counts'])))
+    if scope:=audit.get('store_scope'):
+        layout.addWidget(plain(f"作业 {audit['job'][:8]} · 原表 {scope['total']:,} 行 · "
+                         f"本次办理 {len(data['ledger']):,} 行 · 当次暂缓 {len(scope['left']):,} 行（保留原稿）"))
     layout.itemAt(0).widget().setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     table=Table(dlg)
     lookup={str(n):(i,v) for n,i,v,_ in audit['saved']}
@@ -121,6 +125,7 @@ class Guided(QDialog):
         self.stack=QStackedWidget()
         self.head=plain('','consoleHeading')
         self.message=plain()
+        self.message.setWordWrap(True)
         self.message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout=QVBoxLayout(self)
         layout.addLayout(row(self.head,None,plain('经办人'),self.actor))
@@ -130,14 +135,18 @@ class Guided(QDialog):
         self.setup_table()
         self.exit_btn=button('取消',self.reject)
         self.back=button('上一步',self.previous)
+        self.partial=button('仅保存正常门店',lambda:self.act(lambda:self.refresh(normal_stores=True)))
+        self.handled=button('已办理回执',lambda:self.act(self.read_round))
+        self.directory=button('更新门店目录',lambda:self.act(self.update_directory))
         self.next_btn=button('查看差异',self.advance,True)
-        layout.addLayout(row(self.exit_btn,None,self.back,self.next_btn))
+        layout.addLayout(row(self.exit_btn,self.handled,self.directory,None,self.back,self.partial,self.next_btn))
         self.steps(1)
         fit_dialog(self,1260,745)
         if job:
             self.marked=set(job.marks)
             opts=job.form
             self.mode.setCurrentIndex(flow.MODES.index(opts['mode']))
+            self.mode.setEnabled(not opts.get('rounds'))
             self.legacy_mode.setChecked(bool(opts.get('legacy_flex')))
             for key,widget in self.fields.items():
                 widget.setText(opts[key])
@@ -179,8 +188,8 @@ class Guided(QDialog):
         self.fields['scope']=edit('核实所属企业后，填写与来源一致的企业范围')
         self.scope.setLayout(row(plain('本机企业范围'),self.fields['scope']))
         box.addWidget(self.scope)
-        box.addWidget(plain('原记录维护表可直接核对。有效上下限和失败报告仅供查阅。修正表请回到「未完成作业」回填。'
-                            '文件核对和修正只存草稿，最后一步确认才改变策略。'))
+        box.addWidget(plain('原记录维护表可直接核对。有效上下限和失败报告仅供查阅。修正表请回到「未完成作业」回填。\n'
+                            '遇到异常，可先确认保存正常门店。同店其余行随异常暂缓，保留原稿供续办。最后一步确认才改变策略。'))
         box.addStretch()
         scroll=QScrollArea()
         scroll.setWidgetResizable(True)
@@ -246,24 +255,62 @@ class Guided(QDialog):
         self.stack.addWidget(page)
 
 
+    def read_round(self):
+        history=self.j.form['rounds']
+        index=len(history)-1
+        if index:
+            choices=[f"第 {i} 次 · {len(v['stores'])} 店 {v['count']:,} 行 · {v['token'][:10]}"
+                     for i,v in enumerate(history,1)]
+            value,ok=QInputDialog.getItem(self,'查看已办理范围','选择原回执',choices,index,False)
+            if not ok:
+                return
+            index=choices.index(value)
+        receipt(self.owner,history[index]['token'])
+
+    def update_directory(self):
+        from import_ui import choose
+        from aoxiang_directory import import_for_settings
+        paths=choose(self,'aoxiang_stores','选择翱象完整门店目录')
+        if paths:
+            run(self,import_for_settings,(self.owner.repo.path.parent,paths[0]),'同步门店目录并关联')
+            self.refresh(cause='已更新门店目录')
+
     def steps(self,step):
         self.step=step
+        continuation=bool(self.j and self.j.form.get('rounds'))
+        division=self.review.get('division') if self.review else None
+        held=step==3 and bool(self.review['issues'])
+        self.directory.setVisible(held)
+        self.partial.setVisible(held)
+        self.handled.setVisible(continuation)
+        self.exit_btn.setText(('保留剩余草稿' if continuation else '保留全部草稿') if self.j else '取消')
         self.stack.setCurrentIndex(int(step>=3))
-        self.head.setText({1:'导入策略',3:'3　查看差异与修正',4:'4　确认整表保存'}[step])
+        scope='正常门店' if division else '剩余门店' if continuation else '整表'
+        self.head.setText({1:'导入策略',3:'3　查看差异与修正',4:'4　确认保存'+scope}[step])
         self.back.setVisible(step!=1)
-        self.next_btn.setText({1:'查看差异',3:'核对整表',4:'确认保存'}[step])
+        self.next_btn.setText({1:'查看差异',3:'核对'+scope,4:'确认保存'+('正常门店' if division else '')}[step])
         self.next_btn.setEnabled(step==1 or bool(self.review and not self.review['issues']))
         for w in (self.all_btn,self.none_btn,self.repair,self.full):
             w.setVisible(step==3)
         if step>=3:
             self.render()
-            if step==4:
-                self.message.setText(f"整表保存，含原编号改期 {self.review['rescheduled']:,} 条。请核对原期间和拟定期间，改期只增版本，不另建策略。")
+            if division:
+                self.message.setText(f"仅保存下列 {len(division['stores'])} 店 {len(division['keys']):,} 行，"
+                                     f"其余 {len(division['held'])} 店 {len(division['remaining']):,} 行保留在原作业，未跳过。")
+            elif step==4:
+                self.message.setText(f"{scope}保存，含原编号改期 {self.review['rescheduled']:,} 条。请核对原期间和拟定期间，改期只增版本，不另建策略。")
+            elif held:
+                group=self.review['store_partition']
+                self.partial.setEnabled(bool(group['keys']) and not group['reason'])
+                self.message.setText(group['reason'] or ('同店异常暂缓整店。可先核对正常门店，再确认保存。' if group['keys']
+                                      else '当前每店都有待处理行，请先修正再核对。'))
             else:
-                self.message.setText('仍有待处理行，不能部分保存。请筛选问题，勾选同类行修正，或查看原策略。'
-                                     if self.review['issues'] else '全表已核对。勾选用于修正，不决定最终保存范围。')
+                self.message.setText(scope+'已核对。勾选用于修正，不决定最终保存范围。')
 
     def previous(self):
+        if self.step==4 and self.review.get('division'):
+            self.act(self.refresh)
+            return
         self.steps(3 if self.step==4 else 1)
         if self.step==1:
             self.message.setText('可调整统一设置，已录原表与修正仍保留。切换业务目的须重新核对。')
@@ -331,7 +378,7 @@ class Guided(QDialog):
         h=self.owner.host
         return h.results if not h.input_dirty and h.job_day==today() else {}
 
-    def refresh(self,*,job=None,updates=None,cause='',undo=False,exact=False,fix=None):
+    def refresh(self,*,job=None,updates=None,cause='',undo=False,exact=False,fix=None,normal_stores=False):
         current=job or self.j.snapshot()
         h=self.owner.host
         repo=self.owner.repo
@@ -366,9 +413,16 @@ class Guided(QDialog):
                         self.owner.manager.cache.signatures()!=self.catalog.signatures):
                 raise Conflict('修正依据已变化，原草稿保留。请重新核对后导出修正表。')
             flow.recheck(current,repo,cancel)
-            progress(f'核对 {len(current.rows):,} 行，检查原策略与实际上下限')
-            result=analysis.run_review(current,tuple(sorted(current.rows)),repo,stores,catalog,sources,sources,
-                profile,ctx,{},cancel,lambda i,total:progress(f'测算补货影响 · {i}/{total} 店'),exact=exact)
+            progress(f'核对 {len(current.active):,} 行，检查原策略与实际上下限')
+            result=analysis.run_review(current,tuple(sorted(current.active)),repo,stores,catalog,sources,sources,
+                profile,ctx,{},cancel,lambda i,total:progress(f'测算补货影响 · {i}/{total} 店'),
+                exact=exact,normal_stores=normal_stores)
+            if normal_stores:
+                scope=result['division']
+                if any(scope.get(k)!=v for k,v in previous['store_partition'].items()):
+                    raise Conflict('可办理的门店范围已经变化，请重新核对全部再确认')
+            else:
+                result['store_partition']=partition(current,result['ledger'])
             progress('保留原表、修正与未完成作业')
             current.disk=jobs.save_job(repo,current,progress,cancel)
             return result
@@ -392,7 +446,10 @@ class Guided(QDialog):
         with QSignalBlocker(self.group),QSignalBlocker(self.find):
             self.find.clear()
             self.group.clear()
-            self.group.addItem(f'全部 {len(current.rows):,}','')
+            self.group.addItem(f"全部 {len(report['ledger']):,}",'')
+            if report['issues']:
+                self.group.addItem('待核门店全部行','待核门店')
+                self.group.addItem('正常门店全部行','正常门店')
             if report['rescheduled']:
                 self.group.addItem(f"原编号改期 {report['rescheduled']:,}",'改期')
             for s,n in groups.most_common():
@@ -402,9 +459,9 @@ class Guided(QDialog):
                     self.group.addItem(f'{s} {report["counts"][s]:,}',s)
         self.impact.setText(summary(report)+('　存在未来策略，当日测算不代表未来变化。' if any(
             c['values']['start']>current.day for c in report['proposal']['changes']) else ''))
-        self.steps(3)
+        self.steps(4 if normal_stores else 3)
         if cause:
-            self.message.setText(cause+f" · 已重核 {len(current.rows):,} 行，待处理 {len(report['issues']):,} 行。")
+            self.message.setText(cause+f" · 已重核 {len(current.active):,} 行，待处理 {len(report['issues']):,} 行。")
 
     def filter_state(self,state):
         with QSignalBlocker(self.find):
@@ -419,13 +476,17 @@ class Guided(QDialog):
         ledger=report['ledger']
         group=self.group.currentData()
         word=self.find.text().strip().lower()
-        self.visible_keys=[n for n,r in ledger.items() if (not group or group in (r['group'],r['state']) or group=='改期' and r.get('rescheduled')) and
+        split=report.get('store_partition') or report['division']
+        held=set(split['held'])
+        self.visible_keys=[n for n,r in ledger.items() if (not group or group in (r['group'],r['state']) or group=='改期' and r.get('rescheduled')
+            or group=='待核门店' and r['store'] in held or group=='正常门店' and r['store'] not in held) and
             (not word or word in ' '.join([str(n),r['store_name'],r['product'],r['store'],r['sku'],r['why']]).lower())]
         def values(n):
             r=ledger[n]
             old,new=r['old'],r['new']
             effective=flow.rules.range_text(*r['effective']) if r['effective'] else '—'
-            return (n,r['state'],r['store_name'],r['product'],bounds(old),bounds(new),period(old),period(new),effective,r['why'],
+            outcome='同店暂缓' if r['store'] in held and r['state']!='待处理' else r['state']
+            return (n,outcome,r['store_name'] or r['store'],r['product'],bounds(old),bounds(new),period(old),period(new),effective,r['why'],
                     r['advice'],r['store'],r['sku'],(new or {}).get('reason',''),(old or {}).get('upper_mode','严格上限') if old else '—',(new or {}).get('upper_mode','严格上限') if new else '—')
         # Both dates must be visible even when the table recomputes widths on a step change.
         span=max(182,self.table.fontMetrics().horizontalAdvance('2000-12-31 至 2099-12-31')+22)
@@ -438,7 +499,10 @@ class Guided(QDialog):
         zeros=sum(x['values']['maximum']==0 for x in changes)
         clears=sum((x['before'] or {}).get(side) is not None and x['values'][side] is None
                    for side in ('minimum','maximum') for x in changes)
-        self.info.setText(f"{self.j.form['type']} · {self.j.form['mode']} · 核对日 {self.j.day} · 整表 {len(ledger):,} 行 · "
+        stage=(f"原表 {len(self.j.rows):,} 行 · 已办 {len(self.j.rows)-len(self.j.active):,} 行 · "
+               f"可办理 {len(split['stores'])} 店 {len(split['keys']):,} 行 · 待核 {len(held)} 店"
+               f"（错误 {len(split['errors']):,} 行 · 同店暂缓 {split['delayed']:,} 行）\n")
+        self.info.setText(stage+f"{self.j.form['type']} · {self.j.form['mode']} · 核对日 {self.j.day} · 本次 {len(ledger):,} 行 · "
                            f"唯一店品 {report['unique_pairs']:,} · 重复行 {len(ledger)-report['unique_pairs']:,}（合并 {report['duplicate_rows']:,}）"
                            f" · 存量常规重复 {report['duplicate_pairs']:,} 组 · 变更 {len(changes):,} 行（原编号改期 {report['rescheduled']:,}） · 上限为零 {zeros} · "
                            f"清除 {clears} 处 · 已存草稿 {self.j.uid[:8]}")
@@ -583,13 +647,14 @@ class Guided(QDialog):
             progress('复核库存、预算、目录和策略版本')
             analysis.verify_stock(frozen,src,self.catalog,j.day,cancel)
             verify_model(j,frozen,src,src,profile,cancel)
-            progress('保存整表策略、历史及原表回执')
+            progress('保存已确认门店的策略、历史及原表回执')
             return jobs.commit(j,frozen,self.owner.repo,self.owner.manager.cache,self.owner.stores,
                                actor,progress,cancel)
         self.next_btn.setEnabled(False)
-        saved,_=run(self,submit,(),'保存已核对的导入作业',cancellable=False)
+        saved,pending=run(self,submit,(),'保存已核对的导入作业',cancellable=False)
         self.saved=True
-        self.owner.receipt=f"已保存 {len(saved):,} 个版本 · {counts_text(frozen['counts'])} · 回执 {frozen['token'][:10]}"
+        note=(f"剩余 {len(j.active)-len(frozen['keys']):,} 行请从「未完成作业」续办 · " if pending else '')
+        self.owner.receipt=note+f"已保存 {len(saved):,} 个版本 · {counts_text(frozen['counts'])} · 回执 {frozen['token'][:10]}"
         self.owner.operator=actor
         h.daily_desk.schedule()
         self.accept()

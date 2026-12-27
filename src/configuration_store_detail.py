@@ -57,7 +57,7 @@ class StoreDetail(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(8)
-        self.profile = page.snapshot['profiles'][code]
+        self.profile = self.profile_row()
         actions = []
         if self.profile['status'] == '筹备中':
             actions.append(button('进入新店开业', lambda: self.leave(lambda: self.page.open_opening(self.code))))
@@ -78,14 +78,48 @@ class StoreDetail(QDialog):
         fit_dialog(self, 1080, 700)
 
     def refresh(self):
-        self.profile = self.page.snapshot['profiles'][self.code]
-        self.identity.setText(' · '.join((self.code, shown(self.profile['store_type']),
-                                         shown(self.profile['status']),
-                                         '经营档案待完善' if missing(self.profile) else '经营档案完整')))
+        self.profile = self.profile_row()
+        record = self.page.directory_rows[self.code]
+        state = record['identity_error'] or record['identity_state']
+        self.identity.setWordWrap(True)
+        self.identity.setText(' · '.join((self.code, state, self.profile.get('status') or '经营状态未确认',
+                    '经营档案待完善' if missing(self.profile) else '经营档案完整',
+                    self.page.parameter_state(self.code),f"关联计划 {len(record['plan_names'])} 个")))
         for view in self.tabs.views.values():
             if isinstance(view, DetailSection):
                 view.refresh()
         self.tabs.entered()
+
+    def profile_row(self):
+        if self.code in self.page.snapshot['profiles']:
+            return self.page.snapshot['profiles'][self.code]
+        return {**self.page.directory_rows[self.code], 'revision':0, 'saved':'', 'operator':''}
+
+    def edit_profile(self):
+        if self.profile['revision']:
+            self.page._editor(self.profile)
+        else:
+            self.page._editor(seed=self.page.snapshot['directory_items'][self.code], mode='create')
+
+    def orders(self):
+        from business_ui import run
+        from interaction_ui import show_rows
+        from lifecycle_home import read
+        request = dict(order_kind='all',all_records=True,platform_tracking=True,
+                       _profile_store=self.code,_fulfillment=True)
+        result = run(self,read,(self.page.repo.path,self.host.history_reader.cache,request),'读取本店订单及履约记录')
+        rows = []
+        for value in result['records']:
+            if value['store'] != self.code:
+                raise ValueError('门店与单据编码不一致，请核对原单')
+            refs = value.get('platform_tracking',{})
+            health = value.get('health',{})
+            rows.append((value['day'], value['number'], value['name'], value['warehouse'],
+                         value['status'], '有有效记录' if health.get('payment') else '待核或无记录',
+                         '、'.join(refs.get('ax_numbers',())) or '—',
+                         '已登记' if health.get('receipt') else (value.get('receipt_progress') or {}).get('label','—')))
+        show_rows(self,'本店订单与履约进度',('业务日','仓单号','签发时名称','仓','当前状态','付款记录',
+                  '翱象采购单号','实收记录'),rows,f'门店 {self.code} · 共 {len(rows)} 张仓单 · 仅查询本机留存记录')
 
     def leave(self, action):
         self.accept()
@@ -136,7 +170,8 @@ class DetailSection(QWidget):
             'delivery': self.delivery,
         }
         actions = {
-            'business': [('编辑门店档案', lambda: detail.page._editor(detail.profile))],
+            'business': [('编辑门店档案', detail.edit_profile),
+                         ('查看商品经营策略', self.product_strategies), ('订单与履约进度', detail.orders)],
             'supply': [('编辑主从仓与预算', lambda: edit_routes(self, self.host, [self.code],
                                                                detail.page.snapshot['configs']))],
             'strategy': [('编辑完整策略', lambda: full_strategy(self, self.host, self.code)),
@@ -173,11 +208,14 @@ class DetailSection(QWidget):
                 self, self.host, lambda: [self.code], detail.edit,
                 kinds={'store_routes', 'store_budget'}, exports=False)))
         for title, action in actions[kind]:
-            leaves = title in ('查看补货计划库', '维护商品经营策略', '定位补货策略中心')
+            leaves = title in ('查看补货计划库', '维护商品经营策略', '定位补货策略中心', '查看商品经营策略')
             control = button(title, lambda checked=False, fn=action, close=leaves: self.detail.edit(fn, reload=not close),
                              primary=kind != 'delivery' and title == actions[kind][0][0])
             if title == '查看本次已采用':
                 control.setVisible(self.code in self.host.store_widgets)
+            if detail.page.directory_rows[self.code]['identity_error'] and title not in ('订单与履约进度','查看本次已采用'):
+                control.setEnabled(False)
+                control.setToolTip('请先核对企业与门店身份，保留原单据和资料')
             controls.addWidget(control)
         layout.addLayout(controls)
 
@@ -206,7 +244,13 @@ class DetailSection(QWidget):
         link = profile['template'] or {}
         template = snapshot['templates'].get(link.get('id'), link)
         origins = target_origins(profile)
-        rows = []
+        refs = snapshot['linked'].get(self.code,{})
+        source = self.detail.page.context(self.code)
+        rows = [('经营策略记录', '—', str(refs.get('商品经营策略',0))+' 条', '含停用及到期，生效范围见商品经营与准入'),
+                ('本地订单','—',str(refs.get('历史订单',0))+' 单','原始订单及其仓单进度')]
+        for warehouse, delivery in source['shipping'].items():
+            shop = source['shop_errors'].get(warehouse) or ('已配置' if source['names'].get(warehouse) else '待补齐')
+            rows.append((warehouse+'履约','—','配送'+delivery_status(delivery)+' · 店铺'+shop, '仅本仓下单前需核实'))
         for key, (title, field, unit) in TARGETS.items():
             value, reference = profile.get(key), template.get(field)
             origin = origins.get(key)
@@ -224,7 +268,7 @@ class DetailSection(QWidget):
         rows += [('目录身份', '—', '目录内' if item else '目录外待核' if snapshot['directory'] else '待有效目录核对',
                   '翱象门店目录'),
                  ('待完善字段', '—', '、'.join(FIELDS[key] for key in missing(profile)) or '已完善', '门店档案'),
-                 ('档案版本', '—', f"V{profile['revision']:03d}", '门店档案'),
+                 ('档案版本', '—', f"V{profile['revision']:03d}" if profile['revision'] else '尚未建档', '门店档案'),
                  ('最后维护', '—', shown(profile['operator']), shown(profile['saved']))]
         return rows
 
@@ -285,7 +329,13 @@ class DetailSection(QWidget):
                   ('默认补货预算', budget(self.record.get('ui', {})), '门店默认')]
         plans = [plan for plan in page.snapshot['plan_records'].values()
                  if any(member['code'] == self.code for member in plan['stores'])]
-        result.extend(('关联补货计划', plan['name'], f"补货计划库 · V{plan['revision']:03d}") for plan in plans)
+        from plan_parameters import describe
+        for plan in plans:
+            member = next(item for item in plan['stores'] if item['code']==self.code)
+            selected = member.get('preset_id') or '沿用门店原选择'
+            edits = describe(member)
+            result.append(('关联补货计划', plan['name'], f"补货计划库 · V{plan['revision']:03d}"))
+            result.append(('本计划参数来源', selected, edits or '无本计划单独调参'))
         if not plans:
             result.append(('关联补货计划', '未关联', '补货计划库'))
         for name, ident, when, at in dict.fromkeys(page.schedules.get(self.code, ())):
@@ -316,6 +366,9 @@ class DetailSection(QWidget):
         rows = [(title, f"{counts[key] if counts['products'] else 0} 款", '当日生效商品经营策略') for key, title in (
             ('floor', '指定最低持有量'), ('ceiling', '指定最高持有量'), ('interval', '同时设置上下限'),
             ('stop', '停止新增补货'), ('waiting', '策略待核'))]
+        all_rules = Repository(self.detail.page.repo.path).list((self.code,))
+        rows.insert(0,('生效店品', f"{counts['products']} 款",day))
+        rows.append(('已停用策略',str(sum(not r['enabled'] for r in all_rules))+' 条','不含已删除记录'))
         return rows + [('二类医疗资质', context['qualification_state'], '门店准入'),
                 ('核验状态', record.get('state', '未登记'), '门店准入'),
                 ('核验人', shown(record.get('reviewer')), '门店准入'),
