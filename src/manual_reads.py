@@ -1,7 +1,7 @@
 """Manual preparation from approved single-store versions.
 
-Preflight reads sealed source headers, file identities and duplicate links only.
-It yields the same bounded Rows used by scheduled snapshots. A store is expanded
+Preflight uses sealed indices where present. An older version is checked in a
+bounded worker and returns only its manifest. The same store is expanded
 on demand and checked against its preflight before the owner can save or use it.
 """
 from __future__ import annotations
@@ -64,6 +64,50 @@ class Source:
                     intake={'selected':data['selected']})
 
 
+def _preview_old(index,path,*,requests):
+    """Build only an in-memory manifest for an already adopted older version."""
+    from operating_data.activity import record
+    request=requests[path]
+    grouped,_=read_sales(request)
+    ((expected_path,sha,_,description),)=request.sources
+    choice=json.loads(description)
+    if (path!=expected_path or grouped['hashes']!={path:sha}
+            or len(grouped['files'])!=1 or grouped['files'][0].get('operating')!=choice):
+        raise ReviewRequired(request.store+' · 旧经营资料预检与采用凭据不符，请核对原任务')
+    head=store_head.make(grouped,request.store,engine.config()['sales_fields'])
+    record('legacy_scope_read',root=request.root,use=choice['use'],ref=choice['ref']['dataset'],
+           rows=grouped['files'][0]['rows'])
+    return dict(index=index,head=head)
+
+
+def _read_old(root,missing,choices,heads,progress,cancel):
+    """Use the same bounded checker as imports. Never keep the workers' rows."""
+    from contextlib import closing
+    from functools import partial
+    from file_intake import checked_files
+    from host_admission import MIB
+    from prep_budget import SOURCE_ROW
+    jobs={}
+    for path,(code,_,sha) in missing.items():
+        source=(path,sha,frozenset({code}),json.dumps(choices[path]))
+        jobs[path]=Request(code,str(root),(source,))
+    paths=list(jobs)
+    reservation=128*MIB+SOURCE_ROW*max(n for _,n,_ in missing.values())
+    task=partial(_preview_old,requests=jobs)
+    with closing(checked_files(paths,progress,cancel,task=task,reservation_floor=reservation)) as stream:
+        for i,part in enumerate(stream):
+            checkpoint(cancel)
+            path=paths[i]
+            code,n,_=missing[path]
+            if part['index']!=i:
+                raise ReviewRequired('门店预检顺序与原任务不符')
+            if not part['head']:
+                return False
+            heads[path]=store_head.verify_scope(part['head'],code,n)
+            progress(f'按店核对旧版经营资料 · {i+1}/{len(paths)} 家，明细随计算读取')
+    return all(heads[p] is not store_head.NEEDS_SCAN for p in paths)
+
+
 def preview(paths,catalogs,root,progress,cancel):
     root=Path(root)
     choices=getattr(paths,'choices',{})
@@ -73,6 +117,8 @@ def preview(paths,catalogs,root,progress,cancel):
     if set(keys)!=set(choices) or len(keys)!=len(choices):
         return None
     stores={}
+    heads={}
+    missing={}
     reports=[]
     refs={}
     hashes={}
@@ -95,15 +141,25 @@ def preview(paths,catalogs,root,progress,cancel):
             return None
         day,account=event.day,access.account
         head=store_head.checked(center,ref,access,use,event,cancel)
-        if not head or headers is not None and head['headers']!=headers:
+        if head is None:
+            return None
+        if head is store_head.NEEDS_SCAN:
+            missing[path]=(code,event.expected_rows,event.source_sha)
+        stores[code]=None
+        heads[path]=head
+        hashes[path]=event.source_sha
+        progress(f'核对独立门店版本 · {i+1}/{len(keys)} 家，按计算顺序展开')
+    if missing and not _read_old(root,missing,choices,heads,progress,cancel):
+        return None
+    for code,path in zip(stores,keys,strict=True):
+        head=heads[path]
+        if headers is not None and head['headers']!=headers:
             return None
         headers=head['headers']
         stores[code]=head['name']
         duplicates+=head['duplicates']
-        reports.append(store_head.report(head,path,choice))
-        hashes[path]=event.source_sha
+        reports.append(store_head.report(head,path,choices[path]))
         refs[code]=(path,head)
-        progress(f'核对独立门店版本 · {i+1}/{len(keys)} 家，按计算顺序展开')
     # Project the actual master through the very same adapter. If the SKU
     # keys cannot be shown to be unambiguous, use the full historical path.
     from table_records import bridge_table

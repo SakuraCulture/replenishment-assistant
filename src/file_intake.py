@@ -103,7 +103,7 @@ def stage(index,path,report,before,operating,sheet,heads,rows,info,sf,store,coun
     return {'index':index,'report':report,'staged':staged,'names':names,'headers':sorted(heads|{'基础单位'}),'hash':before}
 
 
-def checked_files(paths,progress=lambda s:None,cancel=None,*,task=check_file):
+def checked_files(paths,progress=lambda s:None,cancel=None,*,task=check_file,reservation_floor=0):
     from host_admission import admitted, MIB
     sizes=[]
     for path in paths:
@@ -111,7 +111,7 @@ def checked_files(paths,progress=lambda s:None,cancel=None,*,task=check_file):
             n=Path(path).stat().st_size
         except OSError:
             n=0
-        sizes.append(max(256*MIB,20*n))
+        sizes.append(max(256*MIB,20*n,reservation_floor))
     if not sizes:
         return
     with admitted('import',sum(sorted(sizes)[-2:]),cancel,progress) as grant:

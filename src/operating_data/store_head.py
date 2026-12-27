@@ -14,6 +14,7 @@ from .audit import token,stable_bytes,ReviewRequired
 
 FEATURE='store_scope_v1'
 PLACEHOLDER='@source'
+NEEDS_SCAN=object()
 
 
 def project(builder,event,sheet,cancel):
@@ -122,17 +123,23 @@ def checked(center,ref,access,use,event,cancel):
     """No version, no preview. Older or non-scalar files use full validation."""
     import engine
     with center.open(ref,access,use) as book:
+        if FEATURE not in book.structure:
+            # Absence is not a successful check. A full read of this same
+            # version is required before its item set can be used.
+            return NEEDS_SCAN
         head=book.structure.get(FEATURE)
         if not head or head.get('mapping')!=token(engine.config()['sales_fields']):
             return None
         if not book.sealed(cancel):
             return None
         book.check_count()
-        code=access.scope
-        rows=event.expected_rows
-        if (head['store']!=code or head['report']['rows']!=rows or head['report']['stores']!=1
-                or set(head['report']['verified_stores'])!={code}
-                or head['report']['verified_stores'][code]['rows']!=rows
-                or not head['skus'] or len(head['skus'])+head['duplicates']!=rows):
-            raise ReviewRequired('预检店品清单与冻结凭据不符，请沿原记录核查')
-        return head
+        return verify_scope(head,access.scope,event.expected_rows)
+
+
+def verify_scope(head,code,rows):
+    if (head['store']!=code or head['report']['rows']!=rows or head['report']['stores']!=1
+            or set(head['report']['verified_stores'])!={code}
+            or head['report']['verified_stores'][code]['rows']!=rows
+            or not head['skus'] or len(head['skus'])+head['duplicates']!=rows):
+        raise ReviewRequired('预检店品清单与冻结凭据不符，请沿原记录核查')
+    return head
