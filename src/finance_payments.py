@@ -4,6 +4,7 @@ Business lines are saved by the regular lifecycle writer. The intake table is
 only a draft. It cannot mark an order paid. The receipt table is committed in
 the very same transaction as the payment version, audit and preview request.
 """
+from io_stages import timed
 from contextlib import closing
 from decimal import Decimal
 from hashlib import sha256
@@ -56,6 +57,7 @@ def _mark(item,reason):
     item.pop('plan',None)
 
 
+@timed
 def _prepare(db,item):
     online=item['online']
     order=matching.identity(db,online)
@@ -152,6 +154,7 @@ def _record(path,items,files,restored,cancel,progress):
                  token,wr.dumps(refs),item.get('issue',''),wr.now()))
 
 
+@timed
 def prepare(path,paths,heads=None,progress=lambda _:None,cancel=None,*,retained=None,restored=None):
     from work_progress import report
     files,lines=finance_files.read(paths,progress,cancel,retained=retained)
@@ -195,6 +198,7 @@ def pending(db,heads):
     return result
 
 
+@timed
 def reopen(path,heads,progress=lambda _:None,cancel=None):
     with closing(wr.read_connection(path)) as db:
         db.execute('BEGIN')
@@ -317,6 +321,7 @@ def _plan(entries,approval):
                 finance_approval={**approval,'entries':[entry for item,entry in entries]})
 
 
+@timed
 def commit(path,items,approval,progress=lambda _:None,cancel=None):
     """On a known validation conflict isolate the offending order(s).
     Unknown outcomes are never replayed. Only recover committed receipts.

@@ -4,6 +4,7 @@ The canonical JSON stream is identical to snapshot_json.dumps. A manifest is
 not a mutable cache: its checksum covers its ordered tree and every block hash.
 Only version-2 manifests are supported. Garbage collection lives in maintenance.
 """
+from io_stages import timed
 import hashlib,json,zlib,uuid,os
 from itertools import islice
 from dataclasses import dataclass
@@ -340,6 +341,7 @@ def select_value(value,path):
     if path[0]=='*':return {k:select_value(v,path[1:]) for k,v in value.items()}
     return select_value(value[path[0]],path[1:])
 
+@timed
 def load(blob,db=None,expected=None,paths=None,binding=None,progress=lambda _:None,*,bounded=False,day_view=None):
     m=require_manifest(blob)
     if expected and m['digest']!=expected:raise ValueError('作业快照清单与索引不一致')

@@ -1,4 +1,5 @@
 """One current normal order per day/store, immutable revisions and atomic draft save."""
+from io_stages import timed
 import copy,hashlib,json,sqlite3,uuid,time
 from work_admission import formal, shared
 from runtime_support import checkpoint,CommitProgress
@@ -55,6 +56,7 @@ def fingerprint(result,new_focus=None):
     return hashlib.sha256(wr.dumps(business).encode()).hexdigest()
 
 
+@timed
 def fingerprint_owned(result,new_focus=None,*,verified_size=None):
     """Same canonical digest; caller exclusively owns the decoded, unmodified tree."""
     business={k:v for k,v in result.items() if k not in RESULT_DIGEST_EXCLUSIONS}
@@ -190,6 +192,7 @@ class Repository:
             db.execute('INSERT INTO normal_events(at,oid,revision,action,detail) VALUES(?,?,?,?,?)',(wr.now(),order['oid'],order['revision'],action,wr.dumps(detail)))
 
     @formal
+    @timed
     def confirm(self,payload,codes,expected_job,expected_orders,*,progress=lambda _:None,headers_only=False,cancel=None,prepared_heads=None,warehouses=None):
         from encoding_store import Store
         with Store(self.work.path,progress) as store:
@@ -369,7 +372,9 @@ class Repository:
         checkpoint(cancel)
         pending = (work_pack.size if changed_job or prepared else 0) + sum(p[5].size for p in prepared)
         pending += sum(c.size for items in publications.values() for c in items.values())
+        trace('归档申请写入', size=pending)
         with shared.payload(pending),closing(self.work.writer(timeout=.1)) as db,db:
+            trace('归档取得写入准入')
             lock_wait = time.perf_counter()
             progress('等待归档写锁（可取消）…')
             db.execute('PRAGMA busy_timeout=100');deadline=time.monotonic()+10
@@ -379,6 +384,7 @@ class Repository:
                 except sqlite3.OperationalError as exc:
                     if 'locked' not in str(exc).lower() or time.monotonic()>=deadline:raise
             lock_acquired = time.perf_counter()
+            trace('归档事务取得写锁')
             progress('已取得写锁，校验修订并准备事务内容（可取消）…')
             checkpoint(cancel)
             # Guard the complete day payload again under the commit lock: a
@@ -416,6 +422,7 @@ class Repository:
                 if current_revision!=expected_orders.get(s) or current_revision!=(planned[s][2] if planned[s] else None):
                     where=signing_row_blocks.location(next(h for h in heads if h['store']==s),'、'.join(selected_warehouses[s]))
                     raise wr.Conflict(f'正常单已更新，请重新查看差异：{where}')
+            trace('归档完成版本校验')
             checked_rows=signing_row_blocks.verify(db,work_pack,work_revision,heads,{v[0]:v[5] for v in prepared},
                                                     publications,reused,present,changed_job,cancel)
             # Legacy parents already represented both warehouses. Convert them
@@ -439,6 +446,7 @@ class Repository:
                     route_schema(db)
                     db.execute('INSERT OR REPLACE INTO lifecycle_routes VALUES(?,?,2)',(oid,rev))
                 db.execute('INSERT INTO normal_events(at,oid,revision,action,detail) VALUES(?,?,?,?,?)',(stamp,oid,rev,'确认归档' if rev==1 else '同日覆盖修订',wr.dumps({'number':number,'day':day,'store':s,'summary':summary,'previous_revision':rev-1 or None})))
+            trace('归档完成父单写入')
             for head in heads:
                 s=head['store']
                 result=result_in_transaction(payload['results'],s,db)
@@ -468,6 +476,7 @@ class Repository:
             commit_start = time.perf_counter()
             db.commit()
             committed = time.perf_counter()
+        trace('归档已提交')
         notify(CommitProgress(False))
         trace('归档等待写锁', seconds=lock_acquired-lock_wait)
         trace('归档持锁到提交前', seconds=commit_start-lock_acquired)
@@ -477,6 +486,7 @@ class Repository:
         if headers_only:return heads
         with stage('读取并验证签发快照',notify):return [{**self.get(day,h['store'],h['revision'],progress=notify),**({'warehouse_heads':h['warehouse_heads']} if choice is not None else {})} for h in heads]
 
+    @timed
     def verify_issued(self,heads,*,progress=lambda _:None):
         """Read back exact committed identities, without loading result payloads."""
         with closing(self.work.connect()) as db:

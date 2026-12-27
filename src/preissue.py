@@ -4,6 +4,7 @@ Published result trees are immutable. Only edited rows are copied. Original
 execution fields/order and store budget are retained, allowing exact restoration.
 """
 from __future__ import annotations
+from io_stages import timed
 import copy
 import hashlib
 import math
@@ -453,6 +454,7 @@ def validate_result(result, day, *, cancel=None):
     verify_limits(result,confirmed=True,cancel=cancel)
 
 
+@timed
 def validate_payload(payload, codes, *, cancel=None):
     drafts = payload.get('preissue_drafts', {})
     for s in codes:
@@ -494,6 +496,7 @@ def ordinary_scope(result, restricted):
     return result if rows is None else {**result, 'rows':rows}
 
 
+@timed
 def signing_result(result, day, *, signed_digest=None, new_focus=None, cancel=None, restricted=()):
     """Freeze the row-level zeros even if the user signs without opening final review."""
     state = result.get('preissue', {})

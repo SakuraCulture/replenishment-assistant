@@ -2,6 +2,7 @@
 
 No computation or implicit payment conversion. Old ledgers are read-only inputs.
 """
+from io_stages import timed
 import copy, hashlib, os, sqlite3, tempfile, time, uuid
 from contextlib import closing
 from decimal import Decimal
@@ -180,6 +181,7 @@ def _allocation_token(db,head,stage,staged):
     return (store.allocation_round(db,head,stage) or (None,))[0]
 
 
+@timed
 def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=False, *, staged=None,_verified=None,
               aoxiang_payment_review=None, known_zero_skus=(), receipt_payment_only=False, receipt_purchase=None,
               adopt_return=False, finance=None):
@@ -274,6 +276,7 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
     if proofs:plan['_read_proofs']=proofs
     return plan
 
+@timed
 def prepare(path, scanned, bindings, progress=lambda _: None, cancel=None, *, staged=None,_owned=False):
     """Bindings are exact whole-document heads, no per-line quantity allocations."""
     stage = scanned['stage']
@@ -365,6 +368,7 @@ class _RollbackWait(str):
 
 _SAVE_BUSY_SECONDS=10
 
+@timed
 def commit(path, plan, progress=lambda _: None, cancel=None):
     import lifecycle_recovery
     from work_progress import report

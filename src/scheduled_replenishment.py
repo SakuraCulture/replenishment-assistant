@@ -1,4 +1,5 @@
 """Durable schedules and isolated calculation results. No Qt or platform actions."""
+from io_stages import timed
 import copy, hashlib, json, sqlite3, uuid
 from work_admission import shared
 from time import monotonic
@@ -459,6 +460,7 @@ class Repository:
         with self.db() as db:
             return dict(db.execute('SELECT name,digest FROM scheduled_values WHERE run_id=?',(rid,)))
 
+    @timed
     def value(self,rid,name,default=None,*,expected=None,db=None,bounded=False):
         with (self.db() if db is None else nullcontext(db)) as db:
             row=db.execute('SELECT digest,payload FROM scheduled_values WHERE run_id=? AND name=?',(rid,name)).fetchone()

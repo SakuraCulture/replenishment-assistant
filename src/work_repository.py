@@ -1,4 +1,5 @@
 """Local transactional daily records and immutable full parameter presets."""
+from io_stages import timed
 import copy,sqlite3,uuid
 from work_admission import shared
 from contextlib import closing
@@ -154,6 +155,7 @@ class Repository:
         return {'revision':revision,'saved':stamp,'digest':digest}
 
 
+@timed
 def prepare_job(day,payload,progress=lambda _:None,*,known=(),store=None,receipt_db=None):
         if date.fromisoformat(day).isoformat()!=day:raise ValueError('日期须为YYYY-MM-DD')
         if payload.get('schema')!=1 or payload.get('day')!=day:raise ValueError('作业快照与日期不一致')

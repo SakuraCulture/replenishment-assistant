@@ -1,4 +1,5 @@
 """Explicit whole-document adapters; inventory units, immutable Excel originals."""
+from io_stages import timed
 import io
 from datetime import date, datetime
 from decimal import Decimal, localcontext
@@ -64,6 +65,7 @@ def payment_specs(info):
         result.append({**info,**sheet,'mapping':mapping,'defaults':{'数量单位':'库存单位'},'adapter':'paid_order','paid_columns':columns})
     return result
 
+@timed
 def inspect(paths, progress=lambda _: None, cancel=None):
     infos = base.inspect(paths, progress, cancel)
     for f in infos:
@@ -96,6 +98,7 @@ def revision(value):
     if not n.is_finite() or n <= 0 or n != n.to_integral_value(): raise ValueError('签发修订须为正整数或V001')
     return int(n)
 
+@timed
 def scan(stage, specs, progress=lambda _: None, cancel=None):
     names = fields(stage); rows = []; files = []
     for i, spec in enumerate(specs):

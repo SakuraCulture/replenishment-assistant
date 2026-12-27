@@ -1,4 +1,5 @@
 """Prepare, submit and reconcile exact, warehouse-scoped 聚水潭 order tasks."""
+from io_stages import timed
 from contextlib import closing, contextmanager
 from decimal import Decimal
 from hashlib import sha256
@@ -126,6 +127,7 @@ def selection(records, chosen):
     return [{'gid':r['gid'],'head':r['head']} for r in result]
 
 
+@timed
 def prepare(path, selected, progress=lambda _:None, cancel=None, *, order_phone=None, expected_setup=None):
     """Freeze one portable native file per valid local warehouse order."""
     from platform_order_scope import require_single

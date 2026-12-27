@@ -1,4 +1,5 @@
 """Financial files. Read every business sheet and keep independent, exact order IDs."""
+from io_stages import timed
 from datetime import date
 from decimal import Decimal
 from io import BytesIO
@@ -134,6 +135,7 @@ def _line(values, file, sheet, line, headers, cells):
                 line=line,sheet=sheet,file=file,headers=headers,cells=cells,error=error)
 
 
+@timed
 def read(paths,progress=lambda _:None,cancel=None,*,retained=None):
     """Unparseable files never turn into an authoritative partial invoice."""
     seen=set()

@@ -37,6 +37,13 @@ def validate(win, root, phase):
     capacity=((spec.get('prep_probe') and spec['mode']=='scheduled') or
               (spec.get('manual_probe') in (1,2,4,'auto') and spec['mode']=='manual'
                and spec.get('scenario')=='draft-race' and phase=='exercise'))
+    # Only the independently frozen 120-store, 180-order local acceptance set.
+    # Never change the limit for ordinary files, recovery jobs or connected accounts.
+    if (spec.get('io_capacity') is True and spec['scenario']=='clean' and phase=='exercise'
+            and spec['mode'] in ('manual','scheduled') and data['stores']==120
+            and spec['frozen_sha256']=='9a108788281e2257150df6ec7ee80c4260427ce803a24682fab2d4895c35b15a'
+            and len(data.get('orders',{}))==180 and len(data['hashes'])==123):
+        capacity=True
     if stores != {f'QA87{n+1:03d}' for n in range(data['stores'])} or not 1 <= len(stores) <= (120 if capacity else 40):
         raise ValueError('非隔离门店')
     for name, digest in data['hashes'].items():

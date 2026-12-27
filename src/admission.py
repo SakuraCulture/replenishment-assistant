@@ -1,4 +1,5 @@
 """Store business eligibility. Immutable evidence, no prediction or allocation formula."""
+from io_stages import timed
 import copy,hashlib,json,re,sqlite3
 from contextlib import closing
 from datetime import datetime,date,timezone,timedelta
@@ -87,6 +88,7 @@ def apply(loaded,store,context,*,_trial_rows_only=False):
             m['admission']=check(context,d['E'],m)
             d['AT']='门店拒收' if any(x.startswith('门店拒收') for x in m['admission']['reasons']) else '无有效拒收记录'
     return out
+@timed
 def verify_result(db,result,*,required=False):
     context=result.get('effective_settings',{}).get('admission')
     if context is None:

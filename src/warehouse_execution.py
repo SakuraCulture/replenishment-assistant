@@ -4,6 +4,7 @@
 ``child_revision`` is the warehouse issue sequence. They are never substituted.
 Read-only legacy fallback does not upgrade or rewrite a user's database.
 """
+from io_stages import timed
 import hashlib
 from contextlib import closing, nullcontext
 from archive_orders import states as archive_states
@@ -182,6 +183,7 @@ def ensure_parent(db,oid,progress=lambda _:None,cancel=None,*,prepared=None):
         db.execute("INSERT INTO warehouse_execution_heads VALUES(?,?,?,?,'active',0)",(oid,warehouse,revision,child_revision))
 
 
+@timed
 def publish(db,oid,source_revision,identity_digest,saved,payload,selected,progress=lambda _:None,cancel=None,*,prepared=None,checked_rows=()):
     """Publish only the explicitly selected children; leave other heads exact."""
     from daily_order_rounds import managed, publish_document
@@ -332,6 +334,7 @@ def restore_snapshot(db, blob, digest, progress, *, exporting=False):
     return payload
 
 
+@timed
 def get_order(repository,head,view=None,progress=lambda _:None,*,db=None,export_io=False,fields=None):
     warehouse=head.get('warehouse')
     if warehouse:

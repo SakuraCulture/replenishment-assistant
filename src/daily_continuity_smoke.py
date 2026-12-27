@@ -125,6 +125,9 @@ class Walk:
     def wait(self, fn, label, timeout=180):
         begin = time.perf_counter()
         self.log('等待 '+label)
+        if self.spec.get('io_capacity') and self.sample['stores']==120:
+            # Only the external observation window, never application timeouts.
+            timeout *= 4
         try:
             while True:
                 self.check_running()

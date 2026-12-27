@@ -1,4 +1,5 @@
 """Scope, differences and formal confirmation for the same signed export."""
+from io_stages import trace
 from collections import Counter
 from functools import partial
 
@@ -181,11 +182,13 @@ class SigningReview(MerchantSelection):
         if not self.preview or self.refreshing or self.selection != self.warehouses():
             return
         try:
+            trace("签发确认点击")
             self.output_folder = export_settings.validate(self.destination.text().strip(), writable=True)
         except (OSError, ValueError) as exc:
             self.note.setText(str(exc))
             return
         if self.output_folder:
+            trace("签发目录已定")
             QDialog.accept(self)
 
 
@@ -207,6 +210,7 @@ def open_review(host, stores, *, warehouse_scope=None, destination=None):
                 receipt = request(host, session, 'delivery_execute', dialog.output_folder)
                 host.execution_warehouses = {**host.execution_warehouses, **dialog.selection}
                 host.delivery_done(receipt, inline=True)
+                trace("签发回执界面更新")
             else:
                 if dialog.property('applyAdjustments'):
                     pending = tuple(dialog.pending)

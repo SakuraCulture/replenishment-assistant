@@ -1,4 +1,5 @@
 """Local purchase packages. Original payment and all replenishment tables are read-only here."""
+from io_stages import timed
 import copy
 import json
 import os
@@ -22,6 +23,7 @@ def _write_new(path, value):
         os.fsync(stream.fileno())
 
 
+@timed
 def prepare(path, head, configuration, suppliers, receipt, directory, contract_path, *,
             expected_payment=None, cancel=None, progress=lambda _: None):
     import deletion_barrier

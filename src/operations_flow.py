@@ -1,4 +1,5 @@
 """Order-scoped lifecycle routing. Existing orders keep their original route."""
+from io_stages import timed
 from lifecycle_routes import CURRENT, LEGACY, demand_stage, identity, required, route, schema, stages
 
 
@@ -39,6 +40,7 @@ def adopt_plan(path, heads, progress=lambda _:None, cancel=None):
     return {'plans':plans,'files':[]}
 
 
+@timed
 def adoption_review(path, heads, progress=lambda _:None, cancel=None):
     """Give an operator a per-warehouse preview. A commit still checks each plan."""
     import work_repository as wr
@@ -69,6 +71,7 @@ def adoption_review(path, heads, progress=lambda _:None, cancel=None):
     return {**value, 'excluded_selection':excluded}
 
 
+@timed
 def adopt(path,heads,progress=lambda _:None,cancel=None):
     import order_lifecycle as lc
     return lc.commit(path,adopt_plan(path,heads,progress,cancel),progress,cancel)

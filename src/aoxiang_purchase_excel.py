@@ -1,4 +1,5 @@
 """Fill only the native template input rows, preserving all other ZIP members byte-for-byte."""
+from io_stages import timed
 import copy
 import hashlib
 import json
@@ -106,6 +107,7 @@ def build_input_sheet(raw, plan, spec, *, note=None):
     return rewritten.encode('utf-8')
 
 
+@timed
 def generate(plan, receipt, contract_path, target, *, progress=lambda _: None, cancel=None, note=None):
     checkpoint(cancel)
     if fingerprint(plan) != plan['fingerprint']:

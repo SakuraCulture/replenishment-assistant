@@ -1,4 +1,5 @@
 """At most two per-store encoding lanes. Only the caller owns SQLite writes."""
+from io_stages import timed
 import hashlib
 import multiprocessing as mp
 from multiprocessing.synchronize import Event
@@ -13,6 +14,7 @@ import storage_chunks as chunks
 from work_transfer import receive_tree, send_tree
 
 
+@timed
 def encode_store(work, store, progress, source=None, cancel=None):
     import warehouse_execution as execution
     from archive_orders import warehouse

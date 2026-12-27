@@ -6,7 +6,7 @@ import draft_spool
 import work_repository as wr
 from work_transfer import send_tree,receive_tree
 from runtime_support import checkpoint
-from io_stages import stage
+from io_stages import stage, trace
 from work_failures import FailureContext,WorkFailure,format_failure
 
 
@@ -45,6 +45,7 @@ def serve(connection,path,cancel):
             command=connection.recv()
             if command is None:return
             op,name=command if isinstance(command,tuple) and len(command)==2 else (command,None)
+            trace('签发进程接单',operation=op)
             failure_context=FailureContext(op)
             try:
                 if op in ('prepare_save','prepare_normal','delivery_prepare','delivery_probe'):
