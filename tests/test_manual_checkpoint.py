@@ -136,6 +136,55 @@ class ManualReceipts(unittest.TestCase):
             db.execute('DELETE FROM snapshot_chunks')
         with self.assertRaisesRegex(ValueError,'快照内容块缺失'):prepare(payload,receipt_db=self.path)
 
+    def test_manual_view_only_after_the_original_blocks_commit(self):
+        from dataclasses import replace
+        import pickle
+        import prep_payload as pp
+        from scheduled_snapshots import projection
+        original = dict(store='B', rows=[], summary={'amount': 4.5}, budget={}, task={'pid': 77},
+                        detail=['kept only in the original blocks'] * 4200)
+        with self.active() as j:
+            j.compact = True
+            receipt = j.input('B', self.inputs)
+            pin = pp.Pinned(j.path, j.run, 'B', receipt.digest, 513, {})
+            with patch.object(pp.Pinned, 'load', return_value={}), \
+                    patch('batch_service.calculate_store', return_value=original):
+                full = pp.calculate({'_pinned_input': pin}, 'B', {}, {})
+                small = pp.calculate({'_pinned_input': pin, '_manual_focus': None}, 'B', {}, {})
+                scheduled = pp.calculate({'_pinned_input': replace(pin, manual=None)}, 'B', {}, {})
+            self.assertEqual(full.value, original)
+            self.assertEqual(scheduled.value, original)
+            self.assertEqual(small.packed, full.packed)
+            self.assertIsInstance(small.value, pp.ManualView)
+            self.assertLess(len(pickle.dumps(small)), len(pickle.dumps(full)))
+            small = pickle.loads(pickle.dumps(small))
+            with self.assertRaises(wr.Conflict):
+                small.checked('A', pin.identity)
+            with self.assertRaises(wr.Conflict):
+                small.checked('B', replace(pin, run='foreign').identity)
+            with self.assertRaises(wr.Conflict):
+                replace(small, value=replace(small.value, digest='wrong')).checked('B', pin.identity)
+            for bad in [small.value, replace(small.value, task={'pid': 99}),
+                        replace(small.value, head={'summary': {'amount': 500}})]:
+                if bad is not small.value:
+                    j.encoded['B'] = small.packed
+                with self.assertRaises(wr.Conflict):
+                    j.result('B', bad)
+                self.assertTrue(j.valid('B'))
+            with self.assertRaises(wr.Conflict):
+                small.value.check('B', receipt, small.packed, {'unverified': True})
+            j.encoded['B'] = small.checked('B', pin.identity)
+            ref = j.result('B', small.value)
+            with self.assertRaises(wr.Conflict):
+                c.Completed.project(replace(ref, run='other'), small.value, None)
+            view = c.Completed.project(ref, small.value, None)
+            self.assertEqual(view.head, projection(original, None))
+            self.assertEqual(view.task, original['task'])
+            self.assertEqual(ref.read(), original)
+            self.assertEqual(view.attach({}, 'B')['B'], original)
+            with self.assertRaises(wr.Conflict):
+                j.result('B', small.value)
+
     def test_before_commit(self):
         with self.active() as j:
             with patch.object(chunks,'put',side_effect=OSError('blocked write')):

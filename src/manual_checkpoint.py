@@ -117,6 +117,12 @@ class Completed:
 
     @classmethod
     def project(cls,ref,value,focus):
+        from prep_payload import ManualView
+        if isinstance(value, ManualView):
+            if (ref.digest != value.digest or ref.run != value.identity[0]
+                    or ref.name != 'result:' + value.store):
+                raise wr.Conflict('已保存回执与门店核对摘要不一致')
+            return cls(ref, value.head, value.task)
         from scheduled_snapshots import projection
         return cls(ref,projection(value,focus),dict(value.get('task',{})))
 
@@ -298,9 +304,15 @@ class Journal:
         return self.inputs[code]
 
     def result(self,code,value,prepared=None):
+        from prep_payload import ManualView
         if not self.valid(code) or self.sources and code not in self.inputs:
             raise wr.Conflict('门店已完成或缺少原输入回执')
-        if value.get('store',code)!=code:
+        if isinstance(value, ManualView):
+            if not self.compact or prepared is not None:
+                raise wr.Conflict('当前作业必须保留完整门店结果')
+            prepared = self.encoded.pop(code, None)
+            value.check(code, self.inputs.get(code), prepared, self.payload.get('new_focus'))
+        elif value.get('store',code)!=code:
             raise wr.Conflict('计算结果与本店不符')
         self.timing.event(code,'save_start')
         ref=self.put('result:'+code,prepared or self.encoded.pop(code,None) or chunks.prepare(value,compression=1))

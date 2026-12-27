@@ -422,6 +422,11 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
                     return
                 if drain and (cancel and cancel.is_set() or not input_for.valid(store)):return
                 waiting=None;pending.popleft();one={**common,**store_inputs.pop(store)}
+                # Only the compact manual journal consumes a view. All other
+                # callers, including the scheduler, still get their full result.
+                if (journal is not None and not retain_results and journal.compact
+                        and '_pinned_input' in one):
+                    one['_manual_focus'] = journal.payload.get('new_focus')
                 notify(store,'计算中',None,'')
                 try:
                     args=(one,store,copy.deepcopy(settings),profile if input_for is not None else copy.deepcopy(profile))

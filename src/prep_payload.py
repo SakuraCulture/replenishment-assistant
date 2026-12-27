@@ -62,9 +62,44 @@ class Pinned:
         return {**common,**stores[store]}
 
 
+@dataclass(frozen=True)
+class ManualView:
+    """Only for a pinned manual store that will be read back by reference.
+
+    Keep the full result in the *same* prepared blocks. Returning a second,
+    expanded copy forces the window process to unpickle and discard every
+    product while servicing interactive events.
+    """
+    store: str
+    head: dict
+    task: dict
+    identity: tuple
+    digest: str
+    proof: str
+
+    @staticmethod
+    def signature(store, head, task, identity, digest, focus):
+        data = [store, head, task, list(identity), digest, focus]
+        return hashlib.sha256(chunks.codec.dumps(data).encode()).hexdigest()
+
+    @classmethod
+    def project(cls, result, identity, digest, focus):
+        from scheduled_snapshots import projection
+        fields = (result['store'], projection(result, focus), dict(result['task']), identity, digest)
+        return cls(*fields, cls.signature(*fields, focus))
+
+    def check(self, store, receipt, pack, focus):
+        from work_repository import Conflict
+        if (not receipt or not pack or self.store != store or self.digest != pack.digest
+                or self.identity[:3] != (receipt.run, store, receipt.digest)
+                or receipt.name != 'input:' + store
+                or self.proof != self.signature(store, self.head, self.task, self.identity, pack.digest, focus)):
+            raise Conflict('门店核对摘要与原输入或计算结果不一致，未采用')
+
+
 @dataclass
 class Encoded:
-    value: dict
+    value: dict | ManualView
     packed: chunks.Prepared
     identity: tuple
     digest: str
@@ -75,7 +110,13 @@ class Encoded:
         from work_repository import Conflict
         tag=hashlib.sha256(chunks.codec.dumps(store).encode()).hexdigest()
         node=chunks.node_at(self.packed.tree,("store",))
-        if (self.identity!=expected or self.identity[1]!=store or self.value.get("store")!=store or
+        if isinstance(self.value, ManualView):
+            if self.value.identity != self.identity or self.value.digest != self.digest:
+                raise Conflict("计算摘要不是本次输入的结果，未采用")
+            owner = self.value.store
+        else:
+            owner = self.value.get("store")
+        if (self.identity!=expected or self.identity[1]!=store or owner!=store or
                 self.digest!=self.packed.digest or not node or node[:2]!=["ref",tag]):
             raise Conflict("计算结果与本次门店、原输入或回执不符，已保留原有记录")
         return self.packed
@@ -84,6 +125,8 @@ class Encoded:
 def calculate(one,store,settings,profile):
     from batch_service import calculate_store
     spec=one.get('_pinned_input')
+    project_manual = isinstance(spec, Pinned) and spec.manual is not None and '_manual_focus' in one
+    focus = one.get('_manual_focus')
     if isinstance(spec,Pinned):
         one=spec.load(store)
     result=calculate_store(one,store,settings,profile)
@@ -91,6 +134,8 @@ def calculate(one,store,settings,profile):
         return result
     del one
     pack=chunks.prepare(result,compression=1)
+    if project_manual:
+        result = ManualView.project(result, spec.identity, pack.digest, focus)
     return Encoded(result,pack,spec.identity,pack.digest)
 
 
