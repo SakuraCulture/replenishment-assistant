@@ -123,7 +123,7 @@ def cut(data, selected, path, assign, cancel):
     if isinstance(data, Rows):
         for s in selected:
             ref, n = data.parts.get(s, (None, 0))
-            if isinstance(ref, Reference):
+            if isinstance(ref, Reference) or getattr(ref,'frozen_daily',False):
                 assign(s, RefSlice(ref, tuple(data.path), n))
             elif isinstance(ref, AdoptedRows):
                 assign(s, ref.values)

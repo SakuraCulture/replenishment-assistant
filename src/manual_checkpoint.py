@@ -60,7 +60,17 @@ class Reference:
         if db is None:
             with closing(wr.read_connection(self.path)) as conn:
                 return self.read(conn)
-        return chunks.load(self.manifest(db),db,expected=self.digest,bounded=True)
+        return chunks.load(self.manifest(db),db,expected=self.digest,bounded=True,
+                           day_view=self.path if self.name=='basis' else None)
+
+    def guard(self, store):
+        if self.name!='result:'+store or self.read().get('store')!=store:
+            raise wr.Conflict('原计算回执与本店不符')
+        return self.run, self.name, self.digest
+
+    def settings(self):
+        from strategy_trial_inputs import model_settings
+        return model_settings(self.read())
 
     def copy_result(self, code, database, feed, progress):
         """Reuse a committed manifest only on its own database. Revalidate
@@ -194,6 +204,8 @@ class Journal:
         self.path,self.run,self.payload,self.sources=Path(path),run,payload,sources
         self.resume=resume
         self.day=payload['day']
+        from manual_reads import deferred
+        self.compact=bool(sources) or deferred(payload.get('loaded'))
         self.guard=deletion_barrier.basis(payload)
         # Also guard stores which have no result yet.
         self.guard['warehouse_generations'].update(payload.get('warehouse_deletion_generations',{}))
@@ -341,6 +353,8 @@ def restore(path,run,progress=lambda *_:None,cancel=None):
         order=b.get('store_order',list(loaded['stores']))
         loaded['stores']={s:loaded['stores'][s] for s in order}
         restore_sources(path,p,b['sources'],refs)
+        from manual_reads import deferred
+        compact=bool(b['sources']) or deferred(loaded)
         todo={}
         for i,s in enumerate(b['order']):
             runtime_support.checkpoint(cancel)
@@ -352,7 +366,7 @@ def restore(path,run,progress=lambda *_:None,cancel=None):
                 result=ref.read(db)
                 if result.get('store',s)!=s:
                     raise wr.Conflict('已保存结果归属不符')
-                if b['sources']:
+                if compact:
                     view=Completed.project(ref,result,p.get('new_focus'))
                     p['results']=view.attach(p['results'],s)
                 else:

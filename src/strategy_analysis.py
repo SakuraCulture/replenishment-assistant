@@ -403,7 +403,7 @@ def quick_review(job,report,catalog,inventory,loaded,cache,cancel,progress=None,
                     valid=valuation.accepted(home,catalog,head.get('editions',{}))
                     stock=evidence(result,store,entries,catalog,job.day,cancel,valid=valid)
                     enough=bool(result and not head.get('issue'))
-                    info=dict(source='定时作业' if pinned else '当前日常' if result else '无资料',
+                    info=dict(source='定时作业' if isinstance(source,Reference) else '当前日常' if result else '无资料',
                               date=head.get('business_day'),full=enough,
                               reason='' if enough else head.get('issue') or ('缺完整整店输入或参数' if stock else '缺本店当日库存'))
                     if home and pinned and head:

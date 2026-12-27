@@ -99,7 +99,7 @@ class BatchWorker(QThread):
                     nonlocal waiting
                     if result is not None and journal:
                         ref=journal.result(store,result)
-                        if journal.sources:
+                        if journal.compact:
                             from manual_checkpoint import Completed
                             result=Completed.project(ref,result,journal.payload.get('new_focus'))
                     if state in ('已完成','计算失败','已停止'):

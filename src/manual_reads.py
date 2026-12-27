@@ -204,7 +204,8 @@ def preview(paths,catalogs,root,progress,cancel):
 
 def deferred(loaded):
     rows=loaded.get('normalized') if loaded else None
-    return isinstance(rows,Rows) and any(isinstance(ref,Source) for ref,n in rows.parts.values())
+    return isinstance(rows,Rows) and any(isinstance(ref,Source) or getattr(ref,'frozen_daily',False)
+                                         for ref,n in rows.parts.values())
 
 
 def common(loaded):

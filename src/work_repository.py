@@ -115,7 +115,7 @@ class Repository:
         with closing(self.connect()) as db:
             row=db.execute('SELECT revision,digest,saved,summary,payload FROM jobs WHERE day=?',(day,)).fetchone()
             if not row:return None
-            payload=chunks.load(row[4],db,expected=row[1],paths=paths,progress=progress,bounded=bounded)
+            payload=chunks.load(row[4],db,expected=row[1],paths=paths,progress=progress,bounded=bounded,day_view=self.path)
         return {'day':day,'revision':row[0],'digest':row[1],'saved':row[2],'summary':loads(row[3]),'payload':payload}
     def known_chunks(self):
         with closing(self.connect()) as db:return chunks.known(db)

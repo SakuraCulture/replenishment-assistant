@@ -340,12 +340,16 @@ def select_value(value,path):
     if path[0]=='*':return {k:select_value(v,path[1:]) for k,v in value.items()}
     return select_value(value[path[0]],path[1:])
 
-def load(blob,db=None,expected=None,paths=None,binding=None,progress=lambda _:None,*,bounded=False):
+def load(blob,db=None,expected=None,paths=None,binding=None,progress=lambda _:None,*,bounded=False,day_view=None):
     m=require_manifest(blob)
     if expected and m['digest']!=expected:raise ValueError('作业快照清单与索引不一致')
     if binding is not None and m.get('binding')!=binding:raise ValueError('归档清单与业务指纹不一致')
     if db is None:raise ValueError('分块快照需要数据库连接')
     reader=Reader(db,progress)
+    if bounded and day_view is not None and paths is None:
+        from saved_day_view import DayReader, MIN_BYTES
+        if m['size'] >= MIN_BYTES:
+            reader=DayReader(db,progress,m,day_view)
     if paths is not None:
         values={}
         for path in paths:
