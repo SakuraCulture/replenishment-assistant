@@ -4,6 +4,20 @@ from decimal import Decimal
 import strategy_attainment as review
 
 
+class ProfileScopeSnapshot(unittest.TestCase):
+    def test_store_jump_keeps_the_exact_saved_identity(self):
+        import threading
+        rows = [dict(store="门店 A", sku=f"{i:019}", unit='瓶\n/件', note='[","]',
+                     price=Decimal('1.20'), q=[None, i-1, False, {'x':'混合'}]) for i in range(4101)]
+        for n in (0, 1, 511, 512, 513, 1024, 1025, 4101):
+            args = ('原企业', '2026-12-22', rows[:n])
+            self.assertEqual(review.signature(*args), review._stock_signature(*args, None))
+        flag = threading.Event()
+        flag.set()
+        with self.assertRaises(review.Cancelled):
+            review._stock_signature(*args, flag)
+
+
 class AttainmentFence(unittest.TestCase):
     def setUp(self):
         self.rule=dict(store='A',sku='001',rules='fixture V1',product='sku',unit='个',

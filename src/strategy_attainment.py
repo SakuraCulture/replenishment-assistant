@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_HALF_UP
+from hashlib import sha256
 import json
 from pathlib import Path
 from time import monotonic
@@ -368,6 +369,22 @@ def rows_for(targets,choices,errors,states,previous=None):
     return rows
 
 
+def _stock_signature(merchant, day, rows, cancel):
+    """Hash the same JSON array without encoding the full chain in one GIL hold."""
+    if len(rows) <= 512:
+        return signature(merchant, day, rows)
+    # packed() uses compact JSON. Retain row order, array delimiters, None
+    # and exact number/text encoding so already frozen IDs remain valid.
+    digest = sha256(packed((merchant, day))[:-1] + b',[')
+    for start in range(0, len(rows), 512):
+        checkpoint(cancel)
+        if start:
+            digest.update(b',')
+        digest.update(packed(rows[start:start+512])[1:-1])
+    digest.update(b']]')
+    return digest.hexdigest()
+
+
 def load(repo,day,catalog,current,progress,cancel,*,snapshot='',frozen_rules=None,working=''):
     merchant,allowed=local_identity(repo.path)
     times=history(repo.path,merchant,day)
@@ -446,7 +463,7 @@ def load(repo,day,catalog,current,progress,cancel,*,snapshot='',frozen_rules=Non
         rows[idx]=rows_for({pair:targets[pair]},{s:previous},{s:retired},{})[0]
     return dict(day=day,merchant=merchant,allowed=allowed,rows=rows,options=options,
                 stamp=now(),updates={s:v for s,v in states.items() if s in by},
-                snapshot=signature(merchant,day,rows),frozen=False,run='')
+                snapshot=_stock_signature(merchant,day,rows,cancel),frozen=False,run='')
 
 
 def prepare(repo,report,mode,selected,progress,cancel,*,products=None):

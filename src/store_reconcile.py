@@ -1,5 +1,5 @@
 """Adopt a verified directory independently of its resumable profile projection."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from hashlib import sha256
 from pathlib import Path
 
@@ -54,13 +54,51 @@ def _state(db, folder, doc):
     return merchant, proofs, errors, key, result
 
 
-def _backup(db, path, progress):
-    from schema_backup import backup
-    if not any(_present(db, name) and db.execute(f'SELECT 1 FROM {name} LIMIT 1').fetchone()
+class _SnapshotChanged(Exception):
+    """A committed edit invalidated only the unpublished local image."""
+
+
+def _needs_backup(db):
+    return any(_present(db, name) and db.execute(f'SELECT 1 FROM {name} LIMIT 1').fetchone()
                for name in ('store_profiles','stores','normal_orders','jobs','product_holding_policies',
-                            'replenishment_plans','store_admission','jst_auto_profiles','product_strategy_drafts_v2')):
-        return 'initial'
-    return backup(path, 'before-store-links-', progress).name
+                            'replenishment_plans','store_admission','jst_auto_profiles','product_strategy_drafts_v2'))
+
+
+@contextmanager
+def _before_upgrade(path, cancel, progress):
+    """Copy without reserving the business writer. No gap in the final check.
+
+    Only compare PRAGMA data_version on the same connection, outside a read
+    transaction. A commit between staging and BEGIN IMMEDIATE invalidates the
+    whole staged image. No schema, ownership or checkpoint changes on a retry.
+    """
+    from schema_backup import stage_snapshot
+    with closing(read_connection(path)) as watch:
+        def stamp():
+            stat = path.stat()
+            return stat.st_dev, stat.st_ino, watch.execute('PRAGMA data_version').fetchone()[0]
+        version = stamp()
+        if _present(watch, OWNER):
+            yield None
+            return
+        def ensure_current():
+            checkpoint(cancel)
+            if version != stamp():
+                raise _SnapshotChanged()
+        def report(message):
+            progress(message)
+            ensure_current()
+        if not _needs_backup(watch):
+            def empty():
+                ensure_current()
+                return 'initial'
+            yield empty
+            return
+        with stage_snapshot(path, 'before-store-links-', report) as publish:
+            def checked():
+                ensure_current()
+                return publish().name
+            yield checked
 
 
 def _project(db, item, identity, doc, key):
@@ -109,6 +147,16 @@ def _project(db, item, identity, doc, key):
 
 def resume(folder, expected=None, *, progress=lambda _:None, cancel=None):
     """The current file is the durable handoff. A database failure never rolls it backwards."""
+    for attempt in range(3):
+        try:
+            return _resume(folder, expected, progress, cancel)
+        except _SnapshotChanged:
+            if attempt == 2:
+                raise Conflict('门店目录已保留，期间有其他作业保存资料。待写入结束后继续关联，不需重新同步目录。') from None
+            progress('其他作业已保存，按最新资料重新备份后继续关联门店')
+
+
+def _resume(folder, expected, progress, cancel):
     from store_profiles import SCHEMA as profile_schema
     folder = Path(folder)
     path = folder / 'workbench.sqlite3'
@@ -125,7 +173,8 @@ def resume(folder, expected=None, *, progress=lambda _:None, cancel=None):
             merchant, proofs, errors, key, result = _state(reader, folder, doc)
         while not result['done']:
             checkpoint(cancel)
-            with transaction(path, cancel, operation='store_profiles.link', progress=progress) as db:
+            with (_before_upgrade(path, cancel, progress) as publish,
+                  transaction(path, cancel, operation='store_profiles.link', progress=progress) as db):
                 latest = _state(db, folder, doc)
                 if latest[3] != key:
                     raise Conflict('目录或企业核对依据发生变化，请重新核对')
@@ -133,7 +182,9 @@ def resume(folder, expected=None, *, progress=lambda _:None, cancel=None):
                 if result['done']:
                     break
                 if not _present(db, OWNER):
-                    saved = _backup(db, path, progress)
+                    if publish is None:
+                        raise _SnapshotChanged()
+                    saved = publish()
                     for sql in (*profile_schema, *SCHEMA):
                         db.execute(sql)
                     db.execute(f'INSERT INTO {OWNER} VALUES(1,?,?)',(merchant,saved))

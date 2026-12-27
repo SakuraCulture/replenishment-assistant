@@ -101,6 +101,53 @@ class DirectoryLinks(unittest.TestCase):
                 require(db,['001'])
             self.assertIn('冲突',self.repo.snapshot()['association']['blocked'])
 
+    def test_backup_allows_business_commit_then_discards_stale_image(self):
+        import sqlite3
+        import schema_backup
+        with closing(sqlite3.connect(self.work.path, isolation_level=None)) as writer:
+            writer.execute("insert into jobs values('2026-12-25','r1','h','t','{}',x'41')")
+            original = schema_backup.file_hash
+            staged = []
+
+            def on_hash(path):
+                digest = original(path)
+                if path.name.endswith('incomplete'):
+                    staged.append(digest)
+                    if len(staged) == 1:
+                        writer.execute("update jobs set revision='r2'")
+                return digest
+
+            with patch('schema_backup.file_hash', side_effect=on_hash):
+                self.sync(('001', '甲'))
+            self.assertEqual(len(staged), 2)
+            self.assertNotEqual(*staged)
+            self.assertEqual(writer.execute('select code,revision from store_profiles').fetchall(), [('001',1)])
+            matches = list(self.root.glob('workbench.before-store-links-*.sqlite3'))
+            self.assertEqual(len(matches), 1)
+            self.assertEqual(original(matches[0]), staged[1])
+            with closing(sqlite3.connect(matches[0])) as saved:
+                self.assertEqual(saved.execute('select revision from jobs').fetchall(), [('r2',)])
+                self.assertEqual(saved.execute("select count(*) from sqlite_schema where name='store_profiles'").fetchone()[0], 0)
+            self.assertFalse(list(self.root.glob('*.incomplete*')))
+
+    def test_busy_backup_is_bounded_and_resumable(self):
+        import sqlite3
+        import schema_backup
+        with closing(sqlite3.connect(self.work.path, isolation_level=None)) as writer:
+            writer.execute("insert into jobs values('2026-12-25','r1','h','t','{}',x'41')")
+            original = schema_backup.file_hash
+            def change(path):
+                writer.execute("update jobs set revision=revision || 'x'")
+                return original(path)
+            with patch('schema_backup.file_hash', side_effect=change):
+                self.sync(('001', '甲'))
+            self.assertEqual(writer.execute('select revision from jobs').fetchall(), [('r1xxx',)])
+            self.assertFalse(list(self.root.glob('workbench.before-store-links-*.sqlite3')))
+            self.assertFalse(list(self.root.glob('*.incomplete*')))
+            self.assertFalse(self.repo.snapshot()['profiles'])
+            self.assertIn('完成', resume(self.root))
+            self.assertEqual(writer.execute('select code,revision from store_profiles').fetchall(), [('001',1)])
+
     def test_historical_only_is_not_a_new_store(self):
         with closing(self.work.connect()) as db, db:
             db.execute('CREATE TABLE product_holding_versions(id TEXT,revision INTEGER,payload TEXT)')
