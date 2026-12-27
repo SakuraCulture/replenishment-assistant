@@ -175,8 +175,15 @@ class Inputs:
                     for s,ref in self.refs.items()}
         self.tables=None
         candidates=[x for x in self.refs.values() if isinstance(x,Source)]
-        self.dispatch_mode=('dual' if workers>1 and candidates and
-                            enabled(candidates[0].root/'workbench.sqlite3','manual') else 'original')
+        self.dispatch_mode='original'
+        if (candidates and (workers>1 or owner and self.pool_catalogs)
+                and enabled(candidates[0].root/'workbench.sqlite3','manual')):
+            if workers>1:
+                self.dispatch_mode='dual'
+            else:
+                # One lane still prepares and computes serially. Keep parsing,
+                # normalizing and packing out of the interactive process.
+                self.dispatch_mode='single'
 
     def valid(self,code):
         checkpoint(self.cancel)

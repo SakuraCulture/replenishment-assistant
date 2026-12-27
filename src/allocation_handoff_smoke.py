@@ -220,8 +220,30 @@ def exercise(ui):
         win.job_day=work_repository.today()
         win.input_dirty=False
         panel=Management(win)
+        panel.entered()
+        ui.until(lambda:panel.ready and not panel.manager.loading and not panel.manager.schedule_timer.isActive(),'等待真实目录和已有策略面板',22)
+        ui.tick(200)
+        before_refresh=panel.stock_loader.serial
+        initial=panel.manager.data
+        fresh=[]
+        panel.manager.loaded.connect(lambda data:fresh.append(data))
+        # Duplicate replies without a change to the named publication must not be reloaded.
+        for wh in sorted(whs):
+            catalog_sync_ui.Dialog.on_business_event(SimpleNamespace(host=win,adopted=[]),dict(kind='adopted',ack={'warehouse':wh},catalog=samples[wh]))
+        ui.until(lambda:fresh or panel.manager.error,'核准原始目录信号',12)
+        ui.tick(200)
+        ui.log('相同目录仍使用原读取',same=initial is panel.manager.data,changed=panel.stock_loader.serial-before_refresh)
+        assert fresh[-1] is initial and panel.stock_loader.serial==before_refresh
+        # Reproduce a real publication with the existing synthetic contents so prices and allocation stay fixed.
+        lib=warehouse_catalog.Repository(ui.path.parent)
+        assert lib.folder.is_relative_to(ui.path.parent)
+        for wh in sorted(whs):
+            initial_sig=lib.published_identity(wh)
+            lib.save(samples[wh],expected_digest=lib.current_digest(wh))
+            assert initial_sig!=lib.published_identity(wh) and lib.catalogs()[wh]['revision']==samples[wh]['revision']
+        ui.log('隔离目录按原内容重新发布，保留商品版本')
         state=[]
-        panel.loader.ready.connect(lambda reply,error:state.append(str(error) if error else 'OK'))
+        panel.stock_loader.ready.connect(lambda reply,error:state.append(str(error) if error else 'OK'))
         previous=sys.excepthook
         sys.excepthook=lambda cls,err,tb:caught.append(''.join(traceback.format_exception(cls,err,tb)))
         try:
@@ -230,6 +252,7 @@ def exercise(ui):
                 catalog_sync_ui.Dialog.on_business_event(form,dict(kind='adopted',ack={'warehouse':wh},catalog=samples[wh]))
             ui.until(lambda:caught or state,'仓资料采用后刷新策略页',12)
             ui.tick(200)
+            assert panel.stock_loader.serial>before_refresh
             ui.log('定时结果刷新',result_type=type(win.results).__name__,loaded=state,errors=caught,adopted=form.adopted)
             assert not win.input_dirty and isinstance(win.results,Results) and state and set(state)=={'OK'} and not caught,caught
             assert panel.ready and len(form.adopted)==2

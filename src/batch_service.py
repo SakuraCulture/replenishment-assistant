@@ -328,18 +328,21 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
         nonlocal pool_error
         if pool_error is None:pool_error=pool_failure(exc,prefix)
         return pool_error
-    mode=getattr(input_for,'dispatch_mode','original') if max_workers>1 else 'original'
+    mode=getattr(input_for,'dispatch_mode','original')
     from scheduled_reads import Window,init_reader_pool
-    dual=mode=='dual'
-    drain=dual or bool(getattr(input_for,'pinned',None))
+    # A single-lane manual read uses the one existing worker and never
+    # reserves a second slot. Scheduled one-lane and compatibility paths
+    # retain their original input and recovery protocols.
+    reader_pool=(max_workers>1 and mode=='dual') or (max_workers==1 and mode=='single')
+    drain=reader_pool or bool(getattr(input_for,'pinned',None))
     receipts={}
     ctx=multiprocessing.get_context('spawn')
-    signal=ctx.Event() if dual else None
+    signal=ctx.Event() if reader_pool else None
     catalogs=getattr(input_for,'pool_catalogs',None)
-    init=(init_reader_pool,(prefix,signal,catalogs)) if dual else (prepare_pool_worker,(prefix,))
+    init=(init_reader_pool,(prefix,signal,catalogs)) if reader_pool else (prepare_pool_worker,(prefix,))
     from prep_budget import Capacity
     with Capacity(resources,input_for,active,trace) as capacity, ProcessPoolExecutor(max_workers=max_workers,mp_context=ctx,initializer=init[0],initargs=init[1]) as pool, (
-            Window(input_for,pool,signal,max_workers,capacity) if dual else nullcontext()) as window:
+            Window(input_for,pool,signal,max_workers,capacity) if reader_pool else nullcontext()) as window:
         def collect(done):
             while done:
                 future=done.pop()

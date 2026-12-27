@@ -217,7 +217,24 @@ def through_failure(a):
     a.wait(lambda:not h.worker,'安全停止',70)
     a.restore_edge()
     a.shot(h,'保留已完成门店')
+    # A disk-backed view retains just its most recently selected store.
+    # Verify the committed record and the entire reloaded result, not the
+    # lifetime of that one cache slot. In-memory results must stay identical.
+    def receipt(key):
+        from manual_checkpoint import Reference
+        from contextlib import closing
+        import work_repository
+        ref=getattr(h.results,'refs',{}).get(key)
+        if not isinstance(ref,Reference) or key in getattr(h.results,'overrides',{}):
+            return None
+        assert ref.name=='result:'+key
+        with closing(work_repository.read_connection(ref.path)) as db:
+            row=db.execute('SELECT rowid,digest FROM manual_values WHERE run_id=? AND name=?',
+                           (ref.run,ref.name)).fetchone()
+        assert row and row[1]==ref.digest
+        return ref.run,ref.name,row[0],ref.digest
     done=dict(h.results)
+    stamps={k:receipt(k) for k in done}
     phases={s:v['state'] for s,v in h.states.items()}
     left=[k for k in phases if k not in done]
     a.mark('停止或进程退出后部分结果保留',
@@ -231,8 +248,10 @@ def through_failure(a):
             text=f'重试本批失败门店（{n}家）' if state=='计算失败' else f'继续本轮已停止的 {n} 家'
             a.press(a.wait(lambda:visible(h,text),text,8))
             a.wait(lambda:not h.worker and all(row['state']!=state for row in h.states.values()),'仅继续未成功店',150)
-    a.mark('原批已成功门店未被重算',all(h.results.get(k) is v for k,v in done.items()),
-           before=list(done),after=list(h.results))
+    stable=all((h.results.get(k) is v) if stamps[k] is None else
+               (stamps[k]==receipt(k) and h.results.get(k)==v) for k,v in done.items())
+    a.mark('原批已成功门店未被重算',stable,
+           before=list(done),after=list(h.results),committed=stamps)
 
 
 def resume(a):
