@@ -155,7 +155,7 @@ class SigningReview(MerchantSelection):
             f'首次签发 {new} 家 · 更新或补签 {edits} 家 · 沿用原版 {reuse} 家')
         summaries, detail = normal_delivery.export_review_details(data)
         if self.preview[1]:
-            summaries.insert(0, '确认将保存本日草稿、签发所选仓单并写入所列目录。同名文件会覆盖。')
+            summaries.insert(0, '确认将保存本日草稿、签发所选仓单并写入所列目录。保留同名文件，重名项可在「导出任务与恢复」补导。')
         changes = [row for row in data['rows']
                    if row[1] != '商品字段' or row[4] in PRODUCT_FIELDS_FOR_SIGNING]
         if data['total'] > len(changes):

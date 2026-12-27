@@ -23,11 +23,13 @@ def encode_store(work, store, progress, source=None, cancel=None):
 
     record, digest, prepare_parent, selected, focus_revision, ordinal = work
     result = record['result']
+    links = getattr(store, 'signing_links', None)
+    inherited = links.inherit(result) if links is not None and source is None else None
     def encode(value, binding=None):
         checkpoint(cancel)
         if source is not None:
             return source.prepare(value, progress, binding)
-        return chunks.prepare(value, progress=progress, binding=binding, store=store)
+        return chunks.prepare(value, progress=progress, binding=binding, store=store, inherited=inherited)
     with stage('按门店编码归档快照'):
         parent = encode(record, digest) if prepare_parent else None
         if parent is not None:

@@ -157,7 +157,7 @@ def _record(path,items,files,restored,cancel,progress):
 @timed
 def prepare(path,paths,heads=None,progress=lambda _:None,cancel=None,*,retained=None,restored=None):
     from work_progress import report
-    files,lines=finance_files.read(paths,progress,cancel,retained=retained)
+    files,lines=finance_files.read(paths,progress,cancel,retained=retained,database=path)
     with closing(wr.read_connection(path)) as db:
         db.execute('BEGIN')
         items=matching.classify(db,lines,heads,cancel)

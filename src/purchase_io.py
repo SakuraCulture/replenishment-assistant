@@ -30,17 +30,21 @@ def code(value,optional=False):
 
 def digest(data):return hashlib.sha256(data).hexdigest()
 
+def sheet_headers(book):
+    sheets=[]
+    for ws in book.worksheets:
+        ws.reset_dimensions();it=ws.values;headers=list(next(it,()));sample=[]
+        for _,row in zip(range(3),it):sample.append(list(row))
+        sheets.append({'sheet':ws.title,'headers':headers,'sample':sample})
+    return sheets
+
+
 def inspect(paths,progress=lambda _:None,cancel=None):
     out=[]
     for index,p in enumerate(dict.fromkeys(str(Path(p).resolve()) for p in paths)):
         checkpoint(cancel);progress(RowProgress(f'识别采购文件 {index+1}/{len(paths)}：{Path(p).name}',index,len(paths)))
         raw=Path(p).read_bytes();sha=digest(raw);book=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=False,keep_links=False)
-        sheets=[]
-        try:
-            for ws in book.worksheets:
-                ws.reset_dimensions();it=ws.values;headers=list(next(it,()));sample=[]
-                for _,row in zip(range(3),it):sample.append(list(row))
-                sheets.append({'sheet':ws.title,'headers':headers,'sample':sample})
+        try:sheets=sheet_headers(book)
         finally:book.close()
         if adapter.digest(p)!=sha:raise ValueError('读取期间文件变化：'+p)
         out.append({'path':p,'sha':sha,'name':Path(p).name,'sheets':sheets})

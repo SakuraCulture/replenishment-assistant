@@ -268,6 +268,10 @@ class Runner:
         self.execution_token=job['execution_token']
         self.receipt_job=id if job['kind']=='receipt' else None
         try:
+            if job['kind']=='prepare' and job.get('daily_preview'):
+                from preview_read_scope import scope
+                with scope(self.business_path):
+                    return self._run_claimed(id,job)
             return self._run_claimed(id,job)
         except Exception as exc:
             if (job['kind']=='prepare' and job.get('daily_preview')

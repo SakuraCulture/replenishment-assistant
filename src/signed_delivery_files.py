@@ -1,11 +1,12 @@
 """Verified merchant original reuse and interruption-safe historical file publication."""
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import hashlib
 import os
 from pathlib import Path
 import tempfile
 
 from archive_orders import require_active
+from io_stages import trace
 from export_files import publish_new, sha256, verify_identity
 import export_receipts as receipts
 import normal_exports
@@ -21,9 +22,18 @@ KEYS = ('oid', 'day', 'store', 'warehouse', 'number', 'revision', 'digest', 'chi
         'source_parent_revision', 'snapshot_digest')
 
 
-def expected_identity(order, warehouse):
+def expected_identity(order, warehouse, repo=None, head=None):
     child = {**order, 'number': child_number(order.get('parent_number') or order['number'], warehouse)}
-    return [order_identity.entry(child, warehouse, name) for name in normal_exports.SHEETS]
+    sheets = list(normal_exports.SHEETS)
+    if head is not None:
+        from decimal import Decimal
+        from policy_progress import signed
+        if child['number'] != head['number']:
+            raise ValueError('待核文件与当前仓单号不一致')
+        with closing(repo.work.connect()) as db:
+            if any(Decimal(row['increment']) > 0 for row in signed(db, head).values()):
+                sheets.append('政策单')
+    return [order_identity.entry(child, warehouse, name) for name in sheets]
 
 
 def verify(path, identities, profile):
@@ -159,10 +169,15 @@ def publish(repository, receipt, item, path, digest, method, cancel, *, temporar
     if not receipts.update(filename, receipt):
         raise OSError('未能保存发布意图，未发布文件')
     checkpoint(cancel)
-    with transaction(filename, cancel) as db:
+    with ExitStack() as handles, transaction(filename, cancel) as db:
         check_order(db, item['head'])
         if temporary is not None:
             publish_new(temporary, path)
+            trace('签发表发布完成', task=receipt['id'])
+            if os.name == 'nt':
+                handles.enter_context(protected_file(path))
+            if sha256(path) != digest:
+                raise wr.Conflict('签发表发布后内容已变化，请先核对原文件')
         log_once(db, item, receipt['id'])
     item.update(state='已完成', stage='完成')
     if not receipts.update(filename, receipt):
@@ -175,15 +190,7 @@ def deliver(repository, descriptor, load_order, receipt, item, progress, cancel,
     item['requested_name'] = requested.name
     profile = item['output_profile']
     possible = candidates(repository, item, profile)
-    identities = expected_identity(descriptor, item['warehouse']) if possible else None
-    if possible:
-        from policy_progress import signed
-        from decimal import Decimal
-        with closing(repository.work.connect()) as db:
-            has_policy=any(Decimal(row['increment'])>0 for row in signed(db,item['head']).values())
-        if has_policy:
-            child={**descriptor,'number':item['head']['number']}
-            identities.append(order_identity.entry(child,item['warehouse'],'政策单'))
+    identities = expected_identity(descriptor, item['warehouse'], repository, head=item['head']) if possible else None
     for candidate in possible:
         checkpoint(cancel)
         source = Path(candidate['path'])

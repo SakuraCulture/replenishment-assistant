@@ -174,7 +174,7 @@ def draft(path,day,proof,digest,prior,progress):
 
 
 @timed
-def signing(path,day,proof,payload,heads,publications,changed,planned,digest,progress,cancel):
+def signing(path,day,proof,payload,heads,publications,changed,planned,digest,progress,cancel,*,prepared_evidence=None):
     """Store and child signatures are separately recoverable. Empty
     publications (unchanged identical signature) do not create new effects.
     """
@@ -191,8 +191,12 @@ def signing(path,day,proof,payload,heads,publications,changed,planned,digest,pro
         targets=publications[store]
         if not targets:
             continue
-        result=payload['results'][store]
-        used=evidence(result,store=store)
+        if prepared_evidence and store in prepared_evidence:
+            # From the complete pinned result used to encode this revision.
+            # The caller compares the descriptor again under its commit lock.
+            used=prepared_evidence[store]
+        else:
+            used=evidence(payload['results'][store],store=store)
         fixed=for_store(proof,store)
         if not used and not fixed:
             continue

@@ -63,7 +63,12 @@ def fingerprint_owned(result,new_focus=None,*,verified_size=None):
     if new_focus is not None:business={'result':business,'new_focus':focus.validate(new_focus)['revision']}
     # A fully checked, bounded on-disk snapshot permits the same canonical
     # encoder as fingerprint() without copying the decoded result tree.
-    if verified_size is not None and verified_size<=8*1024*1024:
+    if verified_size is not None and verified_size <= 24 * 1024**2:
+        if verified_size > 8 * 1024**2:
+            from adaptive_resources import Budget
+            if not Budget().restore_fits(verified_size):
+                from encoding_store import digest
+                return digest(business)
         try:return hashlib.sha256(wr.dumps(business).encode()).hexdigest()
         except MemoryError:pass
     from encoding_store import digest
@@ -156,8 +161,9 @@ class Repository:
                     from adaptive_resources import Budget
                     resources=Budget();bounded=not resources.restore_fits(chunks.require_manifest(blob)['size'])
                     progress('导出快照资源自适应：'+('逐块读取' if bounded else '完整解析')+'；'+resources.description())
-                payload=chunks.load(blob,db,binding=digest,progress=progress,bounded=bounded)
-                if fingerprint_owned(payload['result'],payload.get('new_focus'))!=digest:raise ValueError('归档快照校验失败')
+                proof = []
+                payload=chunks.load(blob,db,binding=digest,progress=progress,bounded=bounded,verified_business=proof)
+                if not proof and fingerprint_owned(payload['result'],payload.get('new_focus'))!=digest:raise ValueError('归档快照校验失败')
             return {**source,'payload':payload}
 
     def head(self,day,store):
@@ -196,8 +202,11 @@ class Repository:
     def confirm(self,payload,codes,expected_job,expected_orders,*,progress=lambda _:None,headers_only=False,cancel=None,prepared_heads=None,warehouses=None):
         from encoding_store import Store
         with Store(self.work.path,progress) as store:
-            return self._confirm(payload,codes,expected_job,expected_orders,progress=progress,
-                headers_only=headers_only,cancel=cancel,prepared_heads=prepared_heads,warehouses=warehouses,store=store)
+            try:
+                return self._confirm(payload,codes,expected_job,expected_orders,progress=progress,
+                    headers_only=headers_only,cancel=cancel,prepared_heads=prepared_heads,warehouses=warehouses,store=store)
+            finally:
+                store.signing_links = None
 
     def _confirm(self,payload,codes,expected_job,expected_orders,*,progress,headers_only,cancel,prepared_heads,warehouses,store):
         notify=progress
@@ -214,11 +223,21 @@ class Repository:
         choice=warehouses if warehouses is not None else payload.get('execution_warehouses')
         from preissue import signing_result, validate_payload, verify_order_scope
         from store_consumables import current_codes
-        validate_payload(payload,codes,cancel=cancel)
+        from fulfillment_io_policy import current as io_settings
+        from admission import verify_result
+        links = None
+        if io_settings(self.work.path).archive:
+            from signing_sources import Links
+            links = store.signing_links = Links(self.work.path, store, cancel)
+        else:
+            validate_payload(payload,codes,cancel=cancel)
         restricted = current_codes(self.work.path)
         adjusted = {}
-        for s in codes:
+        for index,s in enumerate(codes, 1):
             checkpoint(cancel)
+            if links is not None:
+                progress(f'核对签发依据 {index}/{len(codes)} 店 · {s}')
+                validate_payload(payload,(s,),cancel=cancel)
             if payload['states'].get(s,{}).get('state')!='已完成' or payload.get('input_dirty'):raise ValueError('门店结果失效或未完成：'+s)
             r=payload['results'][s]
             verify_order_scope(r, restricted)
@@ -231,6 +250,10 @@ class Repository:
                                    new_focus=payload.get('new_focus'), cancel=cancel)
             if final is not r:
                 adjusted[s] = r = final
+            if links is not None:
+                focus.require_for(payload.get('new_focus'),day,(r,))
+                with closing(self.work.connect()) as db:
+                    verify_result(db,r,required=bool(payload.get('admission_required')))
             available=execution.warehouses({'result':r,'new_focus':payload.get('new_focus')})
             selected=available if choice is None else choice.get(s,[])
             if not selected or len(selected)!=len(set(selected)) or any(w not in available for w in selected):raise ValueError('请选择本轮有效的执行仓：'+s)
@@ -241,7 +264,8 @@ class Repository:
             current = payload['results']
             payload = {**payload, 'results': ordered(tuple(current), adjusted, current)}
         info=wr.summary(payload)
-        focus.require_for(payload.get('new_focus'),day,(payload['results'][s] for s in codes))
+        if links is None:
+            focus.require_for(payload.get('new_focus'),day,(payload['results'][s] for s in codes))
         import deletion_barrier
         from scheduled_snapshots import result_in_transaction
         result_guard=deletion_barrier.basis(payload)
@@ -249,8 +273,8 @@ class Repository:
         # again inside BEGIN IMMEDIATE before publishing any prepared content.
         with closing(self.work.connect()) as db:
             planned_job=db.execute('SELECT revision,digest FROM jobs WHERE day=?',(day,)).fetchone()
-            from admission import verify_result
-            for s in codes:verify_result(db,payload['results'][s],required=bool(payload.get('admission_required')))
+            if links is None:
+                for s in codes:verify_result(db,payload['results'][s],required=bool(payload.get('admission_required')))
             deletion_barrier.validate(db,result_guard)
             planned={}
             planned_children={}
@@ -268,8 +292,12 @@ class Repository:
         focus_revision=focus.validate(payload['new_focus'])['revision'] if payload.get('new_focus') is not None else None
         prepared=[];heads=[];reused={};publications={};legacy={}
 
+        checked_sources = {}
         def plan(index, s, db):
             result=payload['results'][s];current=planned[s]
+            if links is not None and s in links.saved and prepared_info.get('_operating'):
+                from operating_data.publication import evidence
+                checked_sources[s] = copy.deepcopy(evidence(result,store=s))
             if current:
                 oid,number,prev,old_digest,saved=current
             else:
@@ -321,7 +349,7 @@ class Repository:
                     reused[s]=(source,signing_row_blocks.child_identity(expected[-1]))
             head['warehouse_heads']=expected
             heads.append(head)
-            progress(RowProgress(f'准备正常单：{len(heads)} / {len(codes)} 家',len(heads),len(codes)))
+            progress(RowProgress(f'准备正常单：{len(heads)} / {len(codes)} 家 · 正在归档，等待整批提交',len(heads),len(codes)))
 
         def encode_local(job):
             try:
@@ -338,6 +366,7 @@ class Repository:
                 checkpoint(cancel)
                 job = plan(index, s, db)
                 can_share = (index < len(codes) and job[2] is None and (job[3][2] or job[3][3])
+                             and (links is None or links.bound(s) is None)
                              and lane.fits(encoded_size(work_pack, s)))
                 if can_share and lane.send(job[3]):
                     parallel += 1
@@ -361,7 +390,7 @@ class Repository:
         trace('签发归档锁前编码路数', stores=len(codes), helper_stores=parallel, lanes=2 if parallel else 1)
         from operating_data.publication import signing
         adoption=signing(self.work.path,day,prepared_info.get('_operating'),payload,heads,
-                         publications,changed_job,planned_job,digest,progress,cancel)
+                         publications,changed_job,planned_job,digest,progress,cancel,prepared_evidence=checked_sources)
         adoption.remember(info)
         # Export recovery can persist these exact planned identities before the
         # transaction starts. Their existence is still checked against the DB;
@@ -401,7 +430,11 @@ class Repository:
                     if ordinary_scope(checked, latest_restricted) is not checked:
                         raise wr.Conflict('耗材分类已变化，请重新核对签发范围：'+s)
             for s in codes:
-                verify_result(db,result_in_transaction(payload['results'],s,db),required=bool(payload.get('admission_required')))
+                # A pinned result will also be read under this exact write
+                # transaction during warehouse publication below. Check admission
+                # against that read once, before any of its warehouses is issued.
+                if links is None or s not in links.saved:
+                    verify_result(db,result_in_transaction(payload['results'],s,db),required=bool(payload.get('admission_required')))
             old=db.execute('SELECT revision,digest FROM jobs WHERE day=?',(day,)).fetchone()
             if (old[0] if old else None)!=expected_job or old!=planned_job:
                 first=heads[0];where=signing_row_blocks.location(first,'、'.join(selected_warehouses[first['store']]))
@@ -425,6 +458,8 @@ class Repository:
             trace('归档完成版本校验')
             checked_rows=signing_row_blocks.verify(db,work_pack,work_revision,heads,{v[0]:v[5] for v in prepared},
                                                     publications,reused,present,changed_job,cancel)
+            if links is not None:
+                checked_rows |= links.recheck(db)
             # Legacy parents already represented both warehouses. Convert them
             # before changing their global calculation revision, then pin only
             # the explicitly selected child heads to the new result.
@@ -450,12 +485,19 @@ class Repository:
             for head in heads:
                 s=head['store']
                 result=result_in_transaction(payload['results'],s,db)
+                if links is not None and s in links.saved:
+                    verify_result(db,result,required=bool(payload.get('admission_required')))
+                    if s in checked_sources:
+                        from operating_data.publication import evidence
+                        if evidence(result,store=s) != checked_sources[s]:
+                            raise wr.Conflict('提交前门店经营依据已变化，请核对：'+s)
                 record={'schema':1,'model_version':MODEL_VERSION,'work_revision':work_revision,
                          'result':result,'preset':payload.get('store_presets',{}).get(s),
                         'new_focus':copy.deepcopy(payload.get('new_focus')),
                          'item_ids':{d['E']:item_id(head['oid'],d['E']) for d in result['rows']}}
                 try:
-                    execution.publish(db,head['oid'],head['revision'],head['digest'],head['saved'],record,selected_warehouses[s],progress,cancel,prepared=publications[s],checked_rows=checked_rows)
+                    execution.publish(db,head['oid'],head['revision'],head['digest'],head['saved'],record,selected_warehouses[s],progress,cancel,prepared=publications[s],checked_rows=checked_rows,
+                                      verified_size=links.bound(s) if links else None)
                 except wr.Conflict as exc:
                     if s not in reused:raise
                     raise wr.Conflict(f'{reused[s][0].location}：{exc}') from exc

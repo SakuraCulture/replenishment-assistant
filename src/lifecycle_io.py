@@ -65,6 +65,22 @@ def payment_specs(info):
         result.append({**info,**sheet,'mapping':mapping,'defaults':{'数量单位':'库存单位'},'adapter':'paid_order','paid_columns':columns})
     return result
 
+def attach_identity(f, wb):
+    import order_identity
+    f['properties'] = {p.name: p.value for p in wb.custom_doc_props}
+    f['identity']=order_identity.read(wb)
+    f['sheets']=[s for s in f['sheets'] if s['sheet']!=order_identity.SHEET]
+    from normal_exports import signed_business_width
+    for sheet in f['sheets']:
+        width=signed_business_width(sheet['sheet'], sheet['headers'], f['properties'])
+        if width:
+            sheet['signed_columns']=width
+            sheet['headers']=sheet['headers'][:width]
+            sheet['sample']=[row[:width] for row in sheet['sample']]
+    if f['properties'].get('补货助手最低模板') in ALL_STAGES:
+        f['sheets']=[s for s in f['sheets'] if not (s['sheet']=='填写说明' and s['headers']==['项目','说明'])]
+
+
 @timed
 def inspect(paths, progress=lambda _: None, cancel=None):
     infos = base.inspect(paths, progress, cancel)
@@ -74,19 +90,7 @@ def inspect(paths, progress=lambda _: None, cancel=None):
         if base.digest(raw) != f['sha']: raise ValueError('文件在读取期间变化')
         wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, keep_links=False)
         try:
-            import order_identity
-            f['properties'] = {p.name: p.value for p in wb.custom_doc_props}
-            f['identity']=order_identity.read(wb)
-            f['sheets']=[s for s in f['sheets'] if s['sheet']!=order_identity.SHEET]
-            from normal_exports import signed_business_width
-            for sheet in f['sheets']:
-                width=signed_business_width(sheet['sheet'], sheet['headers'], f['properties'])
-                if width:
-                    sheet['signed_columns']=width
-                    sheet['headers']=sheet['headers'][:width]
-                    sheet['sample']=[row[:width] for row in sheet['sample']]
-            if f['properties'].get('补货助手最低模板') in ALL_STAGES:
-                f['sheets']=[s for s in f['sheets'] if not (s['sheet']=='填写说明' and s['headers']==['项目','说明'])]
+            attach_identity(f, wb)
         finally: wb.close()
     return infos
 
@@ -99,10 +103,10 @@ def revision(value):
     return int(n)
 
 @timed
-def scan(stage, specs, progress=lambda _: None, cancel=None):
+def scan(stage, specs, progress=lambda _: None, cancel=None, *, opened=None):
     names = fields(stage); rows = []; files = []
     for i, spec in enumerate(specs):
-        checkpoint(cancel); p = Path(spec['path']); raw = p.read_bytes()
+        checkpoint(cancel); p = Path(spec['path']); raw = opened[0] if opened else p.read_bytes()
         if base.digest(raw) != spec['sha']: raise ValueError('映射后文件变化，请重新读取：' + p.name)
         files.append({k: spec[k] for k in ('path', 'name', 'sha')})
         mapping = dict(spec['mapping']); defaults = spec.get('defaults', {})
@@ -114,14 +118,14 @@ def scan(stage, specs, progress=lambda _: None, cancel=None):
         for key in required(stage):
             if stage=='payment' and spec.get('adapter')=='jst_import_return' and key in ('付款单号','实际金额'):continue
             if mapping.get(key) is None and defaults.get(key) in (None, ''): raise ValueError('缺少字段映射：' + key)
-        book = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=False, keep_links=False); cached = None
+        book = opened[1] if opened else openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=False, keep_links=False); cached = None
         width=spec.get('signed_columns')
         business_columns=set(columns)|set((spec.get('paid_columns') or {}).values())
         if spec.get('price_column') is not None:business_columns.add(spec['price_column'])
         cached_iterator=None;cached_position=0
         try:
             import order_identity
-            identities=order_identity.read(book)
+            identities=opened[2] if opened else order_identity.read(book)
             ws=book[spec['sheet']];ws.reset_dimensions()
             iterator=ws.iter_rows(max_col=width, values_only=True)
             if list(next(iterator, ())) != spec['headers']: raise ValueError('表头已变化')
@@ -138,7 +142,13 @@ def scan(stage, specs, progress=lambda _: None, cancel=None):
                     if price_column is not None:d['_price']=cells[price_column] if price_column<len(cells) else None
                     if any(isinstance(v, str) and v.startswith('=') for v in d.values()):
                         if cached is None:
-                            cached = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True, keep_links=False)
+                            if opened and opened[3] is not None:
+                                cached = opened[3]
+                            else:
+                                from io_stages import trace
+                                trace('导入公式缓存视图', source=spec['sha'][:12])
+                                cached = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True, keep_links=False)
+                                if opened:opened[3] = cached
                             cached_sheet=cached[spec['sheet']];cached_sheet.reset_dimensions()
                             cached_iterator=cached_sheet.iter_rows(max_col=width, values_only=True)
                         while cached_position<n:
@@ -209,8 +219,8 @@ def scan(stage, specs, progress=lambda _: None, cancel=None):
                 except (ValueError, ArithmeticError) as exc: raise ValueError(f'{p.name} / {ws.title} 第{n}行：{exc}') from exc
                 if n % 200 == 0: progress(RowProgress(f'读取{TITLES[stage]} {p.name} 第{n}行', i, len(specs)))
         finally:
-            book.close()
-            if cached: cached.close()
+            if not opened:book.close()
+            if cached and not opened:cached.close()
         if base.adapter.digest(p) != spec['sha']: raise ValueError('读取期间文件变化：' + p.name)
         progress(RowProgress(f'已校验文件 {i+1}/{len(specs)}', i+1, len(specs)))
     if not rows: raise ValueError('没有商品明细；请核对文件，或在目标订单中明确确认本环节整单为0')

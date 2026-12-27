@@ -136,8 +136,12 @@ def _line(values, file, sheet, line, headers, cells):
 
 
 @timed
-def read(paths,progress=lambda _:None,cancel=None,*,retained=None):
+def read(paths,progress=lambda _:None,cancel=None,*,retained=None,database=None):
     """Unparseable files never turn into an authoritative partial invoice."""
+    import fulfillment_io_policy as policy
+    import fulfillment_row_cache as cache
+    from io_stages import trace
+    reuse = bool(database and policy.current(database).imports)
     seen=set()
     all_rows=[]
     files=[]
@@ -155,6 +159,21 @@ def read(paths,progress=lambda _:None,cancel=None,*,retained=None):
         file=info or {'sha':digest,'name':p.name,'path':str(p)}
         progress('读取并校验财务付款单 · '+p.name)
         start=len(all_rows)
+        entry = None
+        if reuse:
+            entry = cache.address(database, 'finance', ['r130.1',openpyxl.__version__],
+                                  ['xls' if p.suffix.lower()=='.xls' else 'xlsx',digest])
+        saved = cache.read(entry)
+        if saved:
+            checkpoint(cancel)
+            if not info and base.adapter.digest(p)!=digest:
+                raise ValueError(p.name+' 读取期间文件有变化，请重新核对')
+            for row in saved:
+                row['file']=file
+                all_rows.append(row)
+            trace('复用财务原表行',source=digest[:12],rows=len(saved),bytes=len(raw))
+            files.append(file)
+            continue
         try:
             for title,iterator in _excel(p,raw):
                 headers=next(iterator,None)
@@ -182,6 +201,11 @@ def read(paths,progress=lambda _:None,cancel=None,*,retained=None):
             raise ValueError(p.name+' 没有财务明细，未将任何商品当作零')
         if not info and base.adapter.digest(p)!=digest:
             raise ValueError(p.name+' 读取期间文件有变化，请重新核对')
+        trace('财务原件全量解析',source=digest[:12],rows=len(all_rows)-start,bytes=len(raw))
+        if entry and len(all_rows)-start <= 75000:
+            # Only the immutable row parse, never the current shop binding,
+            # payment decision, order match or result of the prior review.
+            cache.write(entry, all_rows[start:])
         files.append(file)
     if not files:
         raise ValueError('请选择财务付款单')

@@ -64,6 +64,7 @@ class Preparation(StoreActions):
             ('核对所选资料依据', self.selected_details),
             ('恢复中断计算', lambda:__import__('manual_checkpoint').open_pending(h)),
             ('多店准备方式', lambda:__import__('prep_policy').controls(h,h.work_repository)),
+            ('履约处理方式', lambda:__import__('fulfillment_io_policy').controls(h,h.work_repository)),
             ('资料与连接维护', self.details),
         ])
         from operating_data.picker import open_picker

@@ -327,19 +327,23 @@ def returned_template(order, warehouse, progress, cancel, *, restricted_skus=())
 
 
 def export(order,path,cancel=None,progress=lambda s:None,*,warehouse=None,resources=None,
-           monthly_new_sheet_editable=False, issued_protection=None, _lifecycle_template=False, restricted_skus=()):
+           monthly_new_sheet_editable=False, issued_protection=None, _lifecycle_template=False, restricted_skus=(), _private=False):
     from host_admission import admitted, MIB
     # The existing workbook budget is still authoritative for streaming.
     # This reservation is held through publication, independently of other windows.
-    with admitted('export',384*MIB,cancel,progress):
+    from contextlib import nullcontext
+    from local_io_lanes import granted
+    # Private, bounded renders already hold a grant in the coordinator.
+    guard = nullcontext() if _private and granted('export') else admitted('export',384*MIB,cancel,progress)
+    with guard:
         return _export(order,path,cancel,progress,warehouse=warehouse,resources=resources,
             monthly_new_sheet_editable=monthly_new_sheet_editable,issued_protection=issued_protection,
-            _lifecycle_template=_lifecycle_template,restricted_skus=restricted_skus)
+            _lifecycle_template=_lifecycle_template,restricted_skus=restricted_skus,private=_private)
 
 
 @timed
 def _export(order,path,cancel,progress,*,warehouse,resources,monthly_new_sheet_editable,
-            issued_protection,_lifecycle_template,restricted_skus):
+            issued_protection,_lifecycle_template,restricted_skus,private=False):
     # The old single-sheet flag is retained for legacy callers. New exports use the full setting.
     from engine import checkpoint
     protection = None
@@ -383,7 +387,7 @@ def _export(order,path,cancel,progress,*,warehouse,resources,monthly_new_sheet_e
         try:os.replace(temp,path)
         except PermissionError as exc:
             raise PermissionError('无法写入签发单：'+str(path)+'；如文件正被占用，请关闭 Excel/WPS 后重试，并确认目录有写入权限。已有文件未替换。') from exc
-        trace('签发表发布完成')
+        trace('签发表私有文件完成' if private else '签发表发布完成')
     except BaseException as exc:
         try:exc.resource_budget=resources.stats()
         except Exception:pass

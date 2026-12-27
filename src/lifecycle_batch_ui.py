@@ -131,7 +131,8 @@ class BatchImport(QDialog):
         self.file_detail_btn.setEnabled(False)
         self.update_match_summary()
         try:
-            data=run(self,batch.read,(self.paths,self.stage),'读取并识别生命周期文件')
+            from lifecycle_file_reads import read_for
+            data=run(self,read_for,(self.host.work_repository.path,self.paths,self.stage),'读取并识别生命周期文件')
             self.documents, self.issues, self.files = data['documents'], data['issues'], data['files']
             self.excluded=[]
             self.file_detail_btn.setEnabled(bool(self.files))

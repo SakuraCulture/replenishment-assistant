@@ -34,7 +34,11 @@ def current(db, head, stage, version=None,*,as_of=None,_proofs=None,_verified=No
         if reused is not None:
             if _proofs is not None:_proofs[stage]=_verified[stage]
             return reused
-    document=decode(row)
+    if stage == 'payment' and not as_of and version is None and not include_superseded:
+        from preview_read_scope import payment
+        document = payment(db, head, row, decode)
+    else:
+        document=decode(row)
     if document and stage=='payment' and not as_of:
         from payment_facts import project
         document=project(db,head,document)
@@ -110,15 +114,22 @@ def legacy_return_record(old, products):
 def full_head(path,head,*,product_details=False):
     if 'products' in head and not product_details:
         return head
+    if not product_details:
+        from signed_product_index import lookup
+        return {**head, **lookup(repository(path), head)}
     order=execution.get_order(repository(path),head,view='export')
     if order['digest']!=head['digest']:raise wr.Conflict('签发快照已变化')
+    return {**head, **product_columns(order, head['warehouse'], True)}
+
+
+def product_columns(order, warehouse, product_details):
     result=order['payload']['result']
     products, details = {}, {}
     from store_consumables import is_row as is_consumable
     consumables = []
     for rows in sem.signed_groups(result, order['payload'].get('new_focus')).values():
         for row in rows:
-            if ao.warehouse(row) != head['warehouse']:
+            if ao.warehouse(row) != warehouse:
                 continue
             sku = row['E']
             if is_consumable(row):
@@ -129,7 +140,7 @@ def full_head(path,head,*,product_details=False):
                 details[sku] = {'条码': row.get('F'), '必采状态': {True:'必采',False:'非必采'}.get(row.get('_must_sell')),
                                 '单位': row.get('G'), '周销': row.get('I'), '月销': row.get('J'),
                                 '可用库存': row.get('K'), '在途': row.get('L'), '签发时基本售价': row.get('V')}
-    return {**head,'products':products, **({'product_details': details} if product_details else {}),
+    return {'products':products, **({'product_details': details} if product_details else {}),
             **({'store_consumable_skus': consumables} if consumables else {})}
 
 

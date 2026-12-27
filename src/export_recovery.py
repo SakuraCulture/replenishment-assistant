@@ -62,14 +62,16 @@ def inspect(database, task_id, progress=lambda _: None, cancel=None):
             same = bool(output.get('sha256') and path.is_file() and sha256(path) == output['sha256'])
             if same:
                 kind = receipt['kind']
-                pending = (kind == 'merchant' and item['state'] == '已生成' or
+                # A recovered artifact was produced and registered by its own
+                # separate export task, not the original publication intent.
+                pending = output is item and (kind == 'merchant' and item['state'] == '已生成' or
                            kind in ('merchant','lifecycle-stage') and item.get('publish_intent') and item['state'] != '已完成')
                 if pending and item.get('publish_intent'):
                     if item['publish_intent'] != {'path': item['path'], 'sha256': item['sha256']}:
                         raise ValueError('原发布意图与文件回执冲突')
                     if kind == 'merchant':
                         from signed_delivery_files import expected_identity, verify
-                        verify(path, expected_identity(order, heads[0]['warehouse']), item['output_profile'])
+                        verify(path, expected_identity(order, heads[0]['warehouse'], repo, heads[0]), item['output_profile'])
                     else:
                         from export_files import verify_identity
                         verify_identity(path, item['identities'])
@@ -124,7 +126,13 @@ def recover(database, review, selected, folder, progress=lambda _: None, cancel=
             detail = {'path': item['path'], 'sha256': item['sha256'], 'warehouse': head['warehouse'],
                       'child_number': head['number'], 'export_task': receipt['id']}
             from workbench_writer import transaction
-            with transaction(database, cancel) as db:
+            from signed_delivery_files import protected_file
+            from contextlib import nullcontext
+            import os
+            guard = protected_file(item['path']) if os.name == 'nt' else nullcontext()
+            with guard, transaction(database, cancel) as db:
+                if sha256(item['path']) != item['sha256']:
+                    raise ValueError('原发布文件已变化，请重新核对')
                 from archive_orders import require_active
                 require_active(db,head['oid'],head['warehouse'])
                 if item.get('publish_intent'):
