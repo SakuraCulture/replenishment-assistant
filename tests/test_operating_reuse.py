@@ -61,6 +61,77 @@ class Scope(Fixture):
                 self.assertEqual(LONG,data['staged'][0][1]['values']['商品编码'])
         self.assertEqual(1,self.counts()['dataset'])
 
+    def dispatch_with_writer(self, *, continuing, revoke=False, listing=False):
+        """Force a real pending commit between identity and permission checks."""
+        import sqlite3
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import closing
+        from operating_data.eligibility import calculation_scope
+        from operating_data.store import Center
+
+        proof=self.confirm(self.selected()['version'])['files'][0]['operating']
+        original=Center.resolve_on
+        writes=[]
+        def resolve(center,*args,**kw):
+            value=original(center,*args,**kw)
+            if not writes:
+                flags={'daily':False} if revoke else {'scheduled':True}
+                writes.append(pool.submit(self.enable,**flags))
+                limit=time.monotonic()+3
+                while time.monotonic()<limit:
+                    with closing(sqlite3.connect(center.index.as_uri()+'?mode=ro',uri=True,timeout=0)) as other:
+                        try:
+                            other.execute('SELECT 1 FROM odc_meta').fetchone()
+                        except sqlite3.OperationalError as exc:
+                            self.assertEqual(sqlite3.SQLITE_BUSY,exc.sqlite_errorcode)
+                            break
+                    time.sleep(.003)
+                else:
+                    self.fail('writer never entered pending commit')
+            return value
+        with ThreadPoolExecutor(1) as pool,patch.object(Center,'resolve_on',resolve):
+            try:
+                if listing:
+                    row=self.selected()
+                    self.assertEqual(available.AVAILABLE,row['state'],row)
+                else:
+                    calculation_scope(self.root,[proof],[self.code],continuing=continuing)
+            finally:
+                self.assertEqual(1,len(writes))
+                writes[0].result(timeout=6)
+
+    def test_local_writer_while_checking_list(self):
+        self.dispatch_with_writer(continuing=False,listing=True)
+
+    def test_local_writer_while_checking_current_selection(self):
+        self.dispatch_with_writer(continuing=False)
+
+    def test_local_writer_while_checking_frozen_selection(self):
+        self.dispatch_with_writer(continuing=True)
+
+    def test_concurrent_revocation_is_still_enforced(self):
+        with self.assertRaisesRegex(ReviewRequired,'读取许可已变化'):
+            self.dispatch_with_writer(continuing=True,revoke=True)
+
+    def test_store_busy_is_a_wait_and_revocation_is_not(self):
+        import sqlite3
+        from contextlib import closing
+        from operating_data.eligibility import calculation_scope
+        from scheduled_wait import code, temporary
+        proof=self.confirm(self.selected()['version'])['files'][0]['operating']
+        with closing(sqlite3.connect(self.c.index)) as writer:
+            writer.execute('BEGIN EXCLUSIVE')
+            with self.assertRaises(ReviewRequired) as busy:
+                calculation_scope(self.root,[proof],[self.code],continuing=True)
+        self.assertEqual('WAIT_WRITE_LOCK',code(busy.exception))
+        self.assertTrue(temporary(busy.exception))
+        calculation_scope(self.root,[proof],[self.code],continuing=True)
+        self.enable(daily=False)
+        with self.assertRaises(ReviewRequired) as denied:
+            calculation_scope(self.root,[proof],[self.code],continuing=True)
+        self.assertFalse(temporary(denied.exception))
+
     def test_mapping_between_acceptance_and_dispatch(self):
         from operating_data.eligibility import calculation_scope
         proof=self.confirm(self.selected()['version'])['files'][0]['operating']

@@ -165,6 +165,7 @@ def calculation_scope(root, proofs, codes, *, continuing=False, cancel=None):
     jobs = {}
     authority = None
     warehouses = []
+    resolved = []
     with center.reader() as db:
         for choice in proofs:
             checkpoint(cancel)
@@ -177,24 +178,32 @@ def calculation_scope(root, proofs, codes, *, continuing=False, cancel=None):
             if choice['mode'] != 'active' or ref != center._ref(event,data):
                 raise ReviewRequired(code+' · 原版本摘要或采用方式变化，请重新核对')
             no_conflict(db,event.id)
-            if not (permits(center,access,use,ref) if continuing else use in center.features(access)):
-                raise ReviewRequired(code+' · 本入口读取许可已变化，未切换到其他来源')
-            if access.platform == 'jst':
-                warehouses.append(event)
-                continue
-            if access.purpose != 'replenishment' or use not in ('daily','update','scheduled'):
-                raise ReviewRequired(code+' · 所选资料不能用于日常补货')
-            if authority is None:
-                authority = local_authority(root)
-            key = event.day, event.operation
-            if key not in jobs:
-                jobs[key] = next(_records(root/'aoxiang', *key), None)
-            job = jobs[key]
-            if not job:
-                raise ReviewRequired(code+' · 原门店任务缺少回执，保留原版')
-            authority.check(job,code)
-            index = int(event.item)
-            check_receipt(job,job['record']['items'][index],event.day,code)
-            if ax_event(job,index).fingerprint != event.fingerprint:
-                raise ReviewRequired(code+' · 原任务项已变化，请从原号核对')
+            resolved.append((event, access, use, ref))
+
+    # A commit queued behind this snapshot can prevent a second SQLite
+    # reader from opening. Release the snapshot before looking up current
+    # permissions, the original job or an earlier application receipt.
+    for event, access, use, ref in resolved:
+        checkpoint(cancel)
+        code = access.scope
+        if not (permits(center,access,use,ref) if continuing else use in center.features(access)):
+            raise ReviewRequired(code+' · 本入口读取许可已变化，未切换到其他来源')
+        if access.platform == 'jst':
+            warehouses.append(event)
+            continue
+        if access.purpose != 'replenishment' or use not in ('daily','update','scheduled'):
+            raise ReviewRequired(code+' · 所选资料不能用于日常补货')
+        if authority is None:
+            authority = local_authority(root)
+        key = event.day, event.operation
+        if key not in jobs:
+            jobs[key] = next(_records(root/'aoxiang', *key), None)
+        job = jobs[key]
+        if not job:
+            raise ReviewRequired(code+' · 原门店任务缺少回执，保留原版')
+        authority.check(job,code)
+        index = int(event.item)
+        check_receipt(job,job['record']['items'][index],event.day,code)
+        if ax_event(job,index).fingerprint != event.fingerprint:
+            raise ReviewRequired(code+' · 原任务项已变化，请从原号核对')
     warehouse_authority(root,warehouses)

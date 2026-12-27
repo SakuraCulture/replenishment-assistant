@@ -11,6 +11,7 @@ import uuid
 
 from catalog_write_lock import lock_file
 from workbench_writer import transaction
+from sqlite_write import is_busy
 from .audit import checked_file,stable_bytes,ReviewRequired
 from .schema import INDEX_DDL, MONTH_DDL
 from .identity import ISO_MONTH, FEATURES, Access
@@ -43,6 +44,11 @@ def _check(db, owner, kind):
         raise ReviewRequired('经营资料身份不符或版本超出支持范围，请核对原目录并升级')
 
 
+class ReadBusy(ReviewRequired):
+    """A temporary local lock never authorizes a new collection."""
+    code = 'WAIT_WRITE_LOCK'
+
+
 @contextmanager
 def _read(path,owner,kind):
     checked_file(path)
@@ -55,6 +61,8 @@ def _read(path,owner,kind):
             _check(db,owner,kind)
             yield db
     except sqlite3.DatabaseError as exc:
+        if is_busy(exc):
+            raise ReadBusy('经营资料正在写入，请稍后沿原任务继续，无需重新采集') from exc
         raise ReviewRequired('经营资料无法读取，请核实原分区或恢复对应版本') from exc
 
 

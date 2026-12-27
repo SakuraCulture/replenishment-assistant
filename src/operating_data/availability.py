@@ -46,7 +46,7 @@ def _policy(db, account, use):
     return flags, changed, generation, paused
 
 
-def _one(center, db, authority, job, item, day, code, use, policy, cancel):
+def _one(center, db, authority, job, item, day, code, use, policy):
     flags, changes, generation, paused = policy
     check_receipt(job, item, day, code)
     mapping = authority.check(job, code)
@@ -63,14 +63,14 @@ def _one(center, db, authority, job, item, day, code, use, policy, cancel):
         raise ReviewRequired('采集范围或文件摘要有变化，请核对原回执')
     at, basis = observation(day, item['result'])
     ref = center._ref(actual, data)
-    center.recheck_failed(ref, actual, data, use, cancel)
     mode = 'active' if use in modes else 'shadow'
-    return dict(scope=code, account=authority.account[:10], task=event.task, command=event.operation,
+    row = dict(scope=code, account=authority.account[:10], task=event.task, command=event.operation,
                 index=item['index'], day=day, time=at or '未知', observed=at, clock=basis,
                 rows=event.expected_rows, columns=event.expected_cols, month=event.month,
                 issued=data['verified_at'], proof=ref, mode=mode, content=data['business_sha'],
                 stamp=token(day, use, ref, mode, mapping, changes.get(code), generation,
                             job['record']['sequence'], at))
+    return row, actual, data
 
 
 def _inspect(root, day, use, codes, progress, cancel):
@@ -85,7 +85,7 @@ def _inspect(root, day, use, codes, progress, cancel):
     problems = defaultdict(list)
     pending = defaultdict(list)
     stale = defaultdict(list)
-    checked = {}
+    candidates = []
     with center.reader() as db:
         policy = _policy(db, authority.account, use)
         for job in _records(root / 'aoxiang', day):
@@ -117,22 +117,31 @@ def _inspect(root, day, use, codes, progress, cancel):
                     checkpoint(cancel)
                     if len(items) != len(original) or item.get('index') != i:
                         raise ReviewRequired('采集回执范围不完整或次序异常')
-                    row = _one(center, db, authority, job, item, day, code, use, policy, cancel)
-                    month = row['month']
-                    if month not in checked:
-                        loc = center.locate(month)
-                        with center.month_reader(loc):
-                            checked[month] = loc
-                    seen[code].append(row)
+                    record = _one(center, db, authority, job, item, day, code, use, policy)
+                    candidates.append((code, context, record))
                 except (OSError, KeyError, ValueError, TypeError, IndexError, sqlite3.Error) as exc:
                     problems[code].append(dict(context, reason=str(exc)[:175]))
-        for code in wanted:
-            if code not in authority.targets:
-                problems[code].append(dict(reason='请先核对本机门店映射', command='', task=''))
-            elif policy[-1] or use not in policy[0][code] and 'shadow' not in policy[0][code]:
-                problems[code].append(dict(reason='本入口未启用，请先核对资料范围', command='', task=''))
-            elif not seen[code]:
-                problems[code].extend(stale[code])
+    # Partition location and suspect-content verification may acquire the
+    # index again. A waiting publisher must be able to commit before either.
+    checked = set()
+    for code, context, (row, event, data) in candidates:
+        checkpoint(cancel)
+        try:
+            center.recheck_failed(row['proof'], event, data, use, cancel)
+            month = row['month']
+            if month not in checked:
+                with center.month_reader(center.locate(month)):
+                    checked.add(month)
+            seen[code].append(row)
+        except (OSError, KeyError, ValueError, TypeError, IndexError, sqlite3.Error) as exc:
+            problems[code].append(dict(context, reason=str(exc)[:175]))
+    for code in wanted:
+        if code not in authority.targets:
+            problems[code].append(dict(reason='请先核对本机门店映射', command='', task=''))
+        elif policy[-1] or use not in policy[0][code] and 'shadow' not in policy[0][code]:
+            problems[code].append(dict(reason='本入口未启用，请先核对资料范围', command='', task=''))
+        elif not seen[code]:
+            problems[code].extend(stale[code])
     return authority, seen, problems, pending
 
 
