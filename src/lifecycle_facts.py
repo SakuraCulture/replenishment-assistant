@@ -71,6 +71,9 @@ def upstream(db, head, stage, staged=None,*,receipt_payment_only=False,_proofs=N
         return {'stage':'payment', 'dependencies':{'payment':rules.basis_token(payment)},
                 'signed_digest':head['digest'], 'ready':ready, 'payment_only':True,
                 'products':rules.positive(provided_rows(payment)) if ready else {}}
+    if stage=='payment' and not staged:
+        from lifecycle_read_proofs import payment_upstream
+        _proofs, _verified = payment_upstream(db,head,_proofs,_verified)
     route=flow.stages(db,head,staged,including=stage)
     index=route.index(stage); tokens={}; previous=None; valid=True
     for s in route[:index]:

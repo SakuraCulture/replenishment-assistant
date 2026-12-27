@@ -13,7 +13,7 @@ from order_redo_platform_fixture import Ax, load
 from platform_import_manual_fixture import JstManual
 
 
-RECOVERY_CASES={'restart','allocate-kill','load-kill','publish-kill','alloc-pause','alloc-change',
+RECOVERY_CASES={'io-cut','io-repeat','restart','allocate-kill','load-kill','publish-kill','alloc-pause','alloc-change',
                 'alloc-stock','order-restart','receipt-rollback','ax-restart','alloc-ready','alloc-evidence'}
 
 

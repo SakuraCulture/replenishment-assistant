@@ -23,27 +23,49 @@ def _write_new(path, value):
         os.fsync(stream.fileno())
 
 
-@timed
-def prepare(path, head, configuration, suppliers, receipt, directory, contract_path, *,
-            expected_payment=None, cancel=None, progress=lambda _: None):
-    import deletion_barrier
-    command_id='purchase-'+uuid.uuid4().hex
-    deletion_barrier.register_package(path,head['oid'],command_id,head.get('warehouse'))
-    try:return _prepare(path,head,configuration,suppliers,receipt,directory,contract_path,command_id,
-                        expected_payment=expected_payment,cancel=cancel,progress=progress)
-    finally:deletion_barrier.package_finished(path,head['oid'],command_id,head.get('warehouse'))
-
-def _prepare(path, head, configuration, suppliers, receipt, directory, contract_path, command_id, *,
-             expected_payment=None, cancel=None, progress=lambda _: None):
+def prepared_plan(path,head,configuration,suppliers,expected_payment,cancel):
     plan = freeze_payment(path, head, configuration, suppliers, expected_payment=expected_payment, cancel=cancel)
     plan['admission']=check_admission(path,plan)
     from aoxiang_purchase import fingerprint
     plan['fingerprint']=fingerprint(plan)
+    return plan
+
+
+@timed
+def prepare(path, head, configuration, suppliers, receipt, directory, contract_path, *,
+            expected_payment=None, cancel=None, progress=lambda _: None, _prepared=None):
+    import deletion_barrier
+    command_id='purchase-'+uuid.uuid4().hex if _prepared is None else _prepared[0]
+    if command_id!='purchase-'+uuid.UUID(command_id.removeprefix('purchase-')).hex:
+        raise ValueError('本地预览编号无效')
+    deletion_barrier.register_package(path,head['oid'],command_id,head.get('warehouse'))
+    try:return _prepare(path,head,configuration,suppliers,receipt,directory,contract_path,command_id,
+                        expected_payment=expected_payment,cancel=cancel,progress=progress,prepared=_prepared)
+    finally:deletion_barrier.package_finished(path,head['oid'],command_id,head.get('warehouse'))
+
+def _prepare(path, head, configuration, suppliers, receipt, directory, contract_path, command_id, *,
+             expected_payment=None, cancel=None, progress=lambda _: None, prepared=None):
+    if prepared is None:
+        plan=prepared_plan(path,head,configuration,suppliers,expected_payment,cancel)
+        rendered=None
+    else:
+        from aoxiang_payment_preflight import require_selected_payment
+        ident,plan,rendered=prepared
+        targets=[x for x in configuration.get('targets',[]) if x['buyerWarehouseCode']==head['store']]
+        if (ident!=command_id or not configuration.get('configured') or not configuration.get('enabled')
+                or configuration['account_binding']!=plan['account_binding']
+                or configuration['store_mapping_version']!=plan['store_mapping_version']
+                or targets!=[plan['platform_store']] or suppliers.get(head['warehouse'])!=plan['supplier_code']
+                or any(head.get(k)!=value for k,value in plan['head'].items())
+                or check_admission(path,plan)!=plan['admission']):
+            raise ValueError('采购预制时账号、准入或原单已变化，请核对后再生成预览')
+        require_selected_payment(head,plan['payment'],expected_payment,plan.get('cancellation_review'))
     target = Path(directory) / command_id
     target.mkdir(parents=True, exist_ok=False)
     marker = 'AX_CREATE:' + command_id
     note = marker + ' 本地单:' + plan['head']['number']
-    generated = generate(plan, receipt, contract_path, target / '采购上传.xlsx', cancel=cancel, progress=progress, note=note)
+    generated = generate(plan, receipt, contract_path, target / '采购上传.xlsx', cancel=cancel, progress=progress, note=note,
+                         **({'_rendered':rendered} if rendered is not None else {}))
     checkpoint(cancel)
     # The component keeps a separate durable intent before any upload, not just this marker.
     intent = {'schema': 1, 'operation': 'purchase.create', 'id': command_id,

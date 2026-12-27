@@ -157,6 +157,9 @@ def _record(path,items,files,restored,cancel,progress):
 @timed
 def prepare(path,paths,heads=None,progress=lambda _:None,cancel=None,*,retained=None,restored=None):
     from work_progress import report
+    from lifecycle_read_proofs import payment_item
+    from fulfillment_io_policy import current as io_options
+    reuse=io_options(path).imports
     files,lines=finance_files.read(paths,progress,cancel,retained=retained,database=path)
     with closing(wr.read_connection(path)) as db:
         db.execute('BEGIN')
@@ -169,7 +172,8 @@ def prepare(path,paths,heads=None,progress=lambda _:None,cancel=None,*,retained=
                 continue
             progress(f"按原单核实财务凭据 {n}/{len(items)} · {item['head']['number']}")
             try:
-                _prepare(db,item)
+                with payment_item(db,reuse):
+                    _prepare(db,item)
             except (ValueError,ArithmeticError) as exc:
                 _mark(item,str(exc))
             report('done',current=n,total=len(items),label='已核对',unit='项')

@@ -53,6 +53,31 @@ class PinnedArchive(unittest.TestCase):
     def confirm(self, body, **kw):
         return self.repo.confirm(body,list(body['results']),None,{},headers_only=True,**kw)
 
+    def test_interleaved_projection_keeps_exact_bound_and_uses_serial_on_reordering(self):
+        from encoding_store import Store, Blocks
+        from types import SimpleNamespace
+        from hashlib import sha256
+        rows = [{'E':str(n).zfill(19),'value':'中文'+str(n)*90} for n in range(1033)]
+        data={'store':'S001','rows':rows}
+        limit = len(wr.dumps(data).encode())
+        with Store(self.work.path) as store:
+            links=SimpleNamespace(spool=store,bound=lambda _:limit,cancel=None)
+            source=signing_sources.Inherited(links,data,{'rows':None})
+            for selected in [rows[::2],rows[1:513:2],rows[:1]]:
+                output = bytearray()
+                blocks = Blocks(store)
+                tree=source.copy('rows',selected,blocks,output.extend)
+                self.assertEqual(output,wr.dumps(selected).encode())
+                self.assertEqual(sum(1 for _ in signing_sources._refs(tree)),(len(selected)+255)//256)
+                for _,digest,size in signing_sources._refs(tree):
+                    raw=b''.join(store.raw(digest))
+                    self.assertEqual(len(raw),size)
+                    self.assertEqual(sha256(raw).hexdigest(),digest)
+            for changed in [rows[::-1],rows[:1]*2,copy.deepcopy(rows[:3]),[]]:
+                self.assertIsNone(source.copy('rows',changed,Blocks(store),self.fail))
+            links.bound=lambda _:None
+            self.assertIsNone(source.copy('rows',rows[:3],Blocks(store),self.fail))
+
     def test_merged_draft_and_parent_and_both_children_retain_original_bytes(self):
         plain = self.batch()
         body = self.linked(plain)

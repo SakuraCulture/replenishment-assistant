@@ -6,11 +6,45 @@ Proofs are process-authenticated; edited, serialized-to-another-process, absent,
 or stale proofs simply fall back to the original full decoder. Nothing is
 persisted to lifecycle payloads, schemas, files or database caches.
 """
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib,hmac,secrets
 import snapshot_json as codec
 from order_keys import warehouse_revision
 
 _KEY=secrets.token_bytes(32)
+_scope = ContextVar('finance_upstream', default=None)
+
+
+@contextmanager
+def payment_item(db, enabled):
+    """A single order can be read twice: origin matching and payment preview."""
+    if not enabled or not db.in_transaction:
+        yield
+        return
+    token = _scope.set((db, {}))
+    try:
+        yield
+    finally:
+        _scope.reset(token)
+
+
+def payment_upstream(db, head, proofs, verified):
+    capture = _scope.get()
+    if capture is None or verified is not None or db is not capture[0] or not db.in_transaction:
+        return proofs, verified
+    state = capture[1]
+    key = warehouse_revision(head)
+    if 'key' not in state:
+        state.update(key=key, proofs=proofs if proofs is not None else {})
+        return state['proofs'], None
+    if state['key'] != key:
+        return proofs, verified
+    # Only return/operations have no external projection or platform-state rule.
+    # current() still looks up the effective DB row and validates its entire
+    # payload, version, order, warehouse and in-process MAC on each use.
+    memo = {stage: doc for stage, doc in state['proofs'].items() if stage in ('return','operations')}
+    return proofs, memo or None
 
 
 def identity(head,stage):
@@ -50,6 +84,8 @@ def reuse(head,stage,row,proof):
         version,saved,digest,raw=row
         if value[:4]!=[identity(head,stage),version,saved,digest] or not isinstance(raw,str):return None
         if value[4]!=hashlib.sha256(raw.encode('utf-8')).hexdigest():return None
+        from io_stages import trace
+        trace('已验证同版上游凭据', document=stage, bytes=len(raw))
         return {'version':version,'saved':saved,'digest':digest,'payload':codec.loads(value[5])}
     except (KeyError,TypeError,ValueError):
         return None

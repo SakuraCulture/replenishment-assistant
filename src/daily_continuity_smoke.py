@@ -188,6 +188,10 @@ class Walk:
         if not dialog or dialog is self.last_modal:
             return
         try:
+            if self.scenario=='io-repeat':
+                from fulfillment_repeat_smoke import watch
+                if watch(self,dialog):
+                    return
             if self.spec.get('source_exercise'):
                 if not self.modal_error and dialog.windowTitle()=='操作未完成':
                     if not self.spec.get('source_exercise') in ('damaged','invalid','adopt-guard'):
@@ -255,6 +259,8 @@ class Walk:
                 self.shot(dialog,'签发核对')
                 require(Path(dialog.destination.text()).resolve()==self.export,dialog.destination.text())
                 require(sum(map(len,dialog.warehouses().values())) == self.n, dialog.warehouses())
+                if self.scenario=='io-cut' and self.spec['io_point'].startswith('sign-'):
+                    atomic_json(self.root/'pre-confirm.json',self.result)
                 self.press(dialog.ok,decision=True)
             elif self.scenario=='large-return' and dialog.windowTitle()=='核对手动更正':
                 from daily_safety_smoke import inspect_changes
@@ -663,6 +669,62 @@ class Walk:
         self.wait(lambda:not self.view(Review),'实付保存自动返回',180)
         self.result['paid_at'] = stamp()
 
+    def recover_one_preview(self):
+        from aoxiang_workflow_ui import QueueDialog
+        self.stage='翱象采购'
+        def payment_versions():
+            with closing(sqlite3.connect(Path(self.path).resolve().as_uri()+'?mode=ro', uri=True)) as db:
+                return list(db.execute("SELECT oid,warehouse,revision,version,digest FROM lifecycle_versions WHERE stage='payment' ORDER BY oid,warehouse,revision,version"))
+        def find(state):
+            jobs=[x for x in self.manager.store.list() if x['kind']=='prepare']
+            if len(jobs)==1 and jobs[0]['state']==state:return jobs[0]
+        batch=self.wait(lambda:find('COMPLETED_WITH_ERRORS'),'实付已保存，一张预览待恢复',40)
+        def open_original():
+            button = self.bridge.next_scope
+            self.wait(lambda: button.isVisible() and button.isEnabled() and
+                      any(k in button.text() for k in ('处理原单','查看采购预览','核对原任务','查看原作业')),
+                      '从当前批次查看原预览',20)
+            self.shot(self.win,'实付成功单张待续')
+            self.press(button)
+            popup=self.wait(lambda:self.view(QueueDialog),'原位核对预览部分失败',20)
+            self.wait(lambda:popup.current and popup.current['id']==batch['id'] and
+                      '实付已保存' in popup.summary.text() and '采购预览 1/2' in popup.summary.text(),
+                      '实付已保存并显示准确采购预览进度',10)
+            return popup
+        before=payment_versions()
+        require(len(before)==2,before)
+        [completed]=[i for i in batch['items'] if i['state']=='PREPARED']
+        [broken]=[i for i in batch['items'] if i['state']=='REVIEW']
+        identity=completed['package']
+        proof=file_hash(identity['package_file'])
+        d=open_original()
+        self.shot(d,'已付预览一张待恢复')
+        self.press(visible(d,'收起'))
+        self.wait(lambda:not self.view(QueueDialog),'收起后重开原任务',10)
+        d=open_original()
+        d.table.scrollTo(d.table.model().index(broken['position'],8))
+        def visible_retry():
+            btn=d.table.cellWidget(broken['position'],8)
+            if btn and btn.isVisible() and btn.isEnabled() and '核对原任务并继续' in btn.text():
+                if d.childAt(btn.mapTo(d,btn.rect().center())) is btn:
+                    return btn
+        button=self.wait(visible_retry,'定位待恢复原任务按钮',10)
+        self.press(button)
+        ready=self.wait(lambda:find('READY'),'只续第二张失败的采购文件',40)
+        self.wait(lambda:'采购预览 2/2' in d.summary.text(),'两张采购预览恢复',10)
+        self.shot(d,'仅续一张已恢复')
+        after=payment_versions()
+        attempts=self.result['preview_attempts']
+        actual=[k for _,k in attempts]
+        first,failed=[i['head']['warehouse'] for i in (completed,broken)]
+        self.mark('仅重制失败的一张，已付及已就绪的文件不变，未上传',
+                  ready['id']==batch['id'] and before==after and proof==identity['package_sha256']
+                  and file_hash(identity['package_file'])==proof and ready['items'][completed['position']]['package']==identity
+                  and actual==[first,failed,failed] and not any(c[0] in ('purchase.submit','purchase.start') for c in self.ax.calls),
+                  original=identity['id'],batch=batch['id'],before=before,after=after,actual=actual,sha=proof)
+        self.press(visible(d,'收起'))
+        self.wait(lambda:not self.view(QueueDialog),'恢复完成返回工作台',10)
+
     def authorize(self, count):
         from aoxiang_workflow_ui import QueueDialog
         from daily_purchase_continuity import pending
@@ -796,6 +858,17 @@ class Walk:
                     raise OSError('隔离注入，采购预览已登记，应答中断')
                 return reply
             stack.enter_context(patch.object(aoxiang_preview_scope,'enqueue',interrupt))
+        elif self.scenario=='preview-one':
+            import aoxiang_purchase_tasks as tasks
+            require(self.n==2 and self.sample['stores']==1, '双仓隔离预览样本')
+            original = tasks.generate
+            attempts = self.result['preview_attempts'] = []
+            def generate(plan, *args, **kwargs):
+                attempts.append([stamp(), plan['head']['warehouse']])
+                if len(attempts)==2:
+                    raise OSError('隔离注入，第二张采购文件暂不可写')
+                return original(plan, *args, **kwargs)
+            stack.enter_context(patch.object(tasks, 'generate', generate))
         elif self.scenario=='busy':
             from aoxiang_workflow_runner import Runner
             original = Runner.prepare_item
@@ -836,6 +909,14 @@ class Walk:
                       actual=len(self.ledger))
 
     def walk(self, stack):
+        if self.scenario=='io-cut':
+            import fulfillment_cut_smoke as cuts
+            if self.phase=='recover':
+                return cuts.replay(self,stack)
+            cuts.install(self,stack)
+        if self.scenario=='io-repeat':
+            from fulfillment_repeat_smoke import exercise
+            return exercise(self)
         if self.spec.get('prep_fault') and self.phase=='exercise':
             from prep_fault_smoke import inject
             inject(self,stack)
@@ -929,6 +1010,8 @@ class Walk:
                 return exercise(self)
             if self.scenario in ('finance-split','finance-scope'):
                 first=self.n-2 if self.scenario=='finance-split' else 3
+            if self.scenario=='preview-one':
+                self.recover_one_preview()
             if self.scenario=='preview-fault':
                 self.prefix = '异常'
                 from progress_smoke import after_notification

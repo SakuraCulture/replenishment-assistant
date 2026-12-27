@@ -254,13 +254,27 @@ class Store:
             if self.file.write(data) != len(data):
                 raise OSError('签发编码临时文件写入不完整，尚未提交')
 
-    def encode(self, value, feed, fragment=False):
+    def encode(self, value, feed, fragment=False, *, verified_bound=None):
         self._refresh()
         start = self.file.seek(0, 2)
         raw_hash = hashlib.sha256(); packed_hash = hashlib.sha256()
         compressor = None; small = bytearray()
         size = 0; tail = b''; first = True
-        for raw in json_bytes(value,fast_limit=self.resources.fast_json_bytes,on_pressure=self._pressure):
+        # A private signing projection may supply an already measured upper
+        # bound. Never infer a size from the number of rows or store names.
+        parts = None
+        if (verified_bound and verified_bound <= 24*1024**2
+                and self.resources.restore_fits(verified_bound)):
+            try:
+                encoded = codec.dumps(value).encode('utf8')
+                if len(encoded) > verified_bound:
+                    raise ValueError('本仓归档内容超出已核实的原始范围')
+                parts = (encoded,)
+            except MemoryError:
+                self._pressure()
+        if parts is None:
+            parts = json_bytes(value,fast_limit=self.resources.fast_json_bytes,on_pressure=self._pressure)
+        for raw in parts:
             raw_hash.update(raw); size += len(raw)
             if compressor is None and len(small)+len(raw)<=SMALL_BLOCK:small.extend(raw)
             else:

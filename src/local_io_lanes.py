@@ -63,7 +63,7 @@ def width(lanes, count, *, threshold=6):
     return min(lanes or 4, 4, max(1, os.cpu_count() or 1), count)
 
 
-def ordered(work, process, lanes, kind, cancel, progress, *, label, started=None):
+def ordered(work, process, lanes, kind, cancel, progress, *, label, started=None, retain=False):
     """Work yields (descriptor, reservation bytes). No full batch queued.
 
     The owner must consume/close this iterator inside a finally/closing block.
@@ -128,10 +128,17 @@ def ordered(work, process, lanes, kind, cancel, progress, *, label, started=None
                     time.sleep(.025)
                 outcome = future.result()
             checkpoint(cancel)
-            # The result is a small descriptor, never a live workbook.
+            # A file descriptor may be released immediately. In-memory rows
+            # and workbooks keep their reservation through serial publication.
             slots.popleft()
-            lease.close()
-            yield item, outcome
+            try:
+                if not retain:
+                    lease.close()
+                yield item, outcome
+            finally:
+                if retain:
+                    lease.close()
+                del outcome, future
     finally:
         if stop is not None:
             stop.set()

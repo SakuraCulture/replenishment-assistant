@@ -128,69 +128,153 @@ def selection(records, chosen):
 
 
 @timed
+def _render_native(work, cancel):
+    """No browser, live client, allocation or ledger writes in the worker."""
+    path, row, order_phone, expected_setup = work
+    h=row['head']
+    stats={}
+    try:
+        with closing(wr.read_connection(path)) as db:
+            db.execute('BEGIN')
+            generation,digest=allocations.read_generation(db,row['gid'])
+            h=generation['head']
+            if any(h[k]!=row['head'][k] for k in HEAD_KEYS):
+                raise Check('所选仓单已变化，请刷新结果页')
+            old = store.read_warehouse_order(db,h)
+            if expected_setup is not None and any((old or {}).get(k)!=expected_setup[k] for k in ('online','sequence')):
+                raise Check('确认后的原下单任务已变化，请核对原任务')
+            if old and (old['stage'] in store.RELEASED or store.manual_pending(old)):
+                return {'existing': old['online'], 'head': h, 'sequence': old['sequence'], 'stats': stats}
+            successor = _successor_online(db,h) if not old else None
+            basis = successor or (_online(h) if not old else None)
+            online = old['online'] if old else store.after_withdrawals(db,basis)
+            proof=_generation_proof(db,generation,digest)
+            reason=saved_execution_reason(db,h,allow_redo=True)
+            if reason:
+                raise Check(reason+'，请核对原订单')
+            shop=_shop(db,h)
+            profile=store.profile(db,h['store'],h['warehouse'])
+            if expected_setup is not None and (shop!=expected_setup['shop']
+                    or (profile or {}).get('version')!=expected_setup['profile_version']):
+                raise Check('确认后的配送或店铺资料已变化，请重新核对')
+        contacts=(profile or {}).get('values',{})
+        if order_phone is not None:
+            contacts={**contacts,'phone':order_phone}
+        missing=[title for k,(_,title) in template.CONTACT.items() if not contacts.get(k)]
+        if missing:
+            raise Check('缺少'+'、'.join(missing))
+        lines,stats=template.order_lines(generation['rows'],cancel)
+        import_format=template.SINGLE if stats['sku_cell_chars']>template.MAX_CELL else template.MULTI
+        workbook,template_sha=template.make_file(contacts,online,lines,stats,import_format=import_format,cancel=cancel)
+        snapshot={'head':h,'gid':row['gid'],'generation':proof,'online':online,'shop':shop,'profile':profile,
+                  'lines':lines,'stats':{**stats,'file_bytes':len(workbook)},'template_sha':template_sha}
+        if import_format==template.SINGLE:
+            snapshot['import_format']=import_format
+        if order_phone is not None:
+            snapshot['order_phone']=order_phone
+        return {'snapshot': snapshot, 'workbook': workbook, 'stats': stats,
+                'head': h, 'sequence': (old or {}).get('sequence'), 'basis': basis, 'successor': successor}
+    except ValueError as exc:
+        return {'error': str(exc), 'head': h, 'stats': stats}
+
+
+def _publish_native(path,row,prepared,cancel,progress):
+    checkpoint(cancel)
+    if 'error' in prepared:
+        raise Check(prepared['error'])
+    h=prepared['head']
+    if any(h[k]!=row['head'][k] for k in HEAD_KEYS):
+        raise Check('仓单归属变化，请按签发修订核对')
+    if 'existing' in prepared:
+        with closing(wr.read_connection(path)) as db:
+            db.execute('BEGIN')
+            old=store.read_warehouse_order(db,h)
+            if (not old or old['online']!=prepared['existing'] or old['sequence']!=prepared['sequence']
+                    or not (old['stage'] in store.RELEASED or store.manual_pending(old))):
+                raise Check('原任务已更新，请查看原下单记录')
+            return old['online']
+    doc=prepared['snapshot']
+    if doc['gid']!=row['gid'] or doc['head']!=h:
+        raise Check('制表未绑定所选分配结果，未办理')
+    if sha256(template.TEMPLATE.read_bytes()).hexdigest()!=doc['template_sha']:
+        raise Check('制表时模板发生变化，未采用，请核对模板')
+    # Only this caller serializes the final recheck, sequence and workbook.
+    from workbench_writer import transaction
+    with transaction(path,cancel,operation='jst.prepare',progress=progress) as db:
+        _require_plan(db,doc)
+        if prepared['sequence'] is None:
+            number=store.after_withdrawals(db,prepared['basis'])
+            if _successor_online(db,h)!=prepared['successor'] or number!=doc['online']:
+                raise Check('撤回记录或线上单号已变化，请按原单核对')
+        store.schema(db)
+        store.put_prepared(db,doc,prepared['workbook'],prepared['sequence'])
+    return doc['online']
+
+
+def _single_native(work,cancel,progress,started):
+    from host_admission import admitted
+    from local_io_lanes import Outcome
+    for entry,amount in work:
+        checkpoint(cancel)
+        with admitted('export',amount,cancel,progress):
+            started(entry)
+            value=_render_native(entry,cancel)
+            yield entry, Outcome(value)
+
+
+def _native_jobs(path,selected,order_phone,expected_setup):
+    from host_admission import MIB
+    for row in selected:
+        with closing(wr.read_connection(path)) as db:
+            size=db.execute('SELECT length(CAST(payload AS BLOB)) FROM jst_generations WHERE gid=?',
+                            (row['gid'],)).fetchone() if allocations.exists(db) else None
+        amount=384*MIB+16*(size[0] if size and size[0] else 0)
+        yield (path,{'head':row['head'],'gid':row['gid']},order_phone,expected_setup),amount
+
+
+@timed
 def prepare(path, selected, progress=lambda _:None, cancel=None, *, order_phone=None, expected_setup=None):
     """Freeze one portable native file per valid local warehouse order."""
     from platform_order_scope import require_single
     require_single(path,selected,lambda row:row['head'])
     if order_phone is not None and (len(selected)!=1 or not re.fullmatch(r'[0-9]{11}',order_phone)):
         raise Check('单次测试号码只可用于一张仓单，需填11位数字')
+    from fulfillment_io_policy import current as io_options
+    from local_io_lanes import ordered, width
+    from io_stages import trace
+    from work_progress import report
     ready=[];failed=[]
-    for i, row in enumerate(selected,1):
-        checkpoint(cancel)
-        h=row['head']; stats={}
-        progress(RowProgress('制表 '+show_name(h),i-1,len(selected)))
-        try:
-            with closing(wr.read_connection(path)) as db:
-                db.execute('BEGIN')
-                generation,digest=allocations.read_generation(db,row['gid'])
-                h=generation['head']
-                if any(h[k]!=row['head'][k] for k in HEAD_KEYS):
-                    raise Check('所选仓单已变化，请刷新结果页')
-                old = store.read_warehouse_order(db,h)
-                if expected_setup is not None and any((old or {}).get(k)!=expected_setup[k] for k in ('online','sequence')):
-                    raise Check('确认后的原下单任务已变化，请核对原任务')
-                if old and (old['stage'] in store.RELEASED or store.manual_pending(old)):
-                    ready.append(old['online'])
-                    continue
-                online = old['online'] if old else store.after_withdrawals(db,_successor_online(db,h) or _online(h))
-                proof=_generation_proof(db,generation,digest)
-                reason=saved_execution_reason(db,h,allow_redo=True)
-                if reason:
-                    raise Check(reason+'，请核对原订单')
-                shop=_shop(db,h)
-                profile=store.profile(db,h['store'],h['warehouse'])
-                if expected_setup is not None and (shop!=expected_setup['shop']
-                        or (profile or {}).get('version')!=expected_setup['profile_version']):
-                    raise Check('确认后的配送或店铺资料已变化，请重新核对')
-            contacts=(profile or {}).get('values',{})
-            if order_phone is not None:
-                contacts={**contacts,'phone':order_phone}
-            missing=[title for k,(_,title) in template.CONTACT.items() if not contacts.get(k)]
-            if missing:
-                raise Check('缺少'+'、'.join(missing))
-            lines,stats=template.order_lines(generation['rows'],cancel)
-            import_format=template.SINGLE if stats['sku_cell_chars']>template.MAX_CELL else template.MULTI
-            workbook,template_sha=template.make_file(contacts,online,lines,stats,import_format=import_format,cancel=cancel)
-            snapshot={'head':h,'gid':row['gid'],'generation':proof,'online':online,'shop':shop,'profile':profile,
-                      'lines':lines,'stats':{**stats,'file_bytes':len(workbook)},'template_sha':template_sha}
-            if import_format==template.SINGLE:
-                snapshot['import_format']=import_format
-            if order_phone is not None:
-                snapshot['order_phone']=order_phone
-            # A simultaneous list refresh may briefly retain a read snapshot.
-            # Keep the same guarded transaction through a busy COMMIT.
-            from workbench_writer import transaction
-            with transaction(path,cancel,operation='jst.prepare',progress=progress) as db:
-                _require_plan(db,snapshot)
-                store.schema(db)
-                store.put_prepared(db,snapshot,workbook,(old or {}).get('sequence'))
-            ready.append(online)
-        except ValueError as exc:
-            failed.append({'order':show_name(h),'warehouse':h['warehouse'],'number':h['number'],'reason':str(exc),'stats':stats})
-        finally:
-            from work_progress import report
-            report('done',current=len(ready),total=len(selected),label='已备表',
-                   text=f'已备表或沿用 {len(ready)}/{len(selected)} 张 · 待核 {len(failed)} 张 · 本步不导入')
+    requested=io_options(path).lanes
+    count=len(selected)
+    lanes=width(requested,count,threshold=12)
+    # Preserve original serial behaviour for retries of one and the same
+    # warehouse order within a selection. Never fan out live operations.
+    if len({(row['head']['oid'], row['head']['warehouse']) for row in selected})!=count:
+        lanes=1
+    trace('聚水潭本机制表入队', requested=requested, width=lanes, count=count)
+    def started(work):
+        progress(RowProgress('制表 '+show_name(work[1]['head']),len(ready)+len(failed),count))
+    work=_native_jobs(path,selected,order_phone,expected_setup)
+    stream = (_single_native(work,cancel,progress,started) if lanes==1 else
+              ordered(work,_render_native,lanes,'export',cancel,progress,
+                      label='聚水潭制表',started=started,retain=True))
+    with closing(stream):
+        for entry, outcome in stream:
+            if outcome.error:
+                raise outcome.error
+            dto=outcome.value
+            try:
+                online=_publish_native(path,entry[1],dto,cancel,progress)
+                ready.append(online)
+                trace('聚水潭本机制表已登记', existing='existing' in dto)
+            except ValueError as exc:
+                h=dto['head']
+                failed.append({'order':show_name(h),'warehouse':h['warehouse'],'number':h['number'],
+                               'reason':str(exc),'stats':dto['stats']})
+            finally:
+                report('done',current=len(ready),total=count,label='已备表',
+                       text=f'已备表或沿用 {len(ready)}/{count} 张 · 待核 {len(failed)} 张 · 本步不导入')
+    trace('聚水潭本机制表完成',ready=len(ready),failed=len(failed))
     return {'ready':ready,'failed':failed}
 
 

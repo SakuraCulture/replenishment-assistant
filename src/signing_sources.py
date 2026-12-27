@@ -264,7 +264,43 @@ class Inherited(chunks.Reader):
         checkpoint(self.links.cancel)
         return self.links.raw(part)
 
+    def projected_rows(self, value, blocks, feed):
+        # A warehouse projection may omit arbitrary rows. An ordered subsequence
+        # of this fully verified store is bounded by the same canonical size.
+        # A replacement, reordering or added item uses the ordinary encoder.
+        original = self.original.get('rows')
+        if type(value) is not list or type(original) is not list or not value:
+            return None
+        bound = self.links.bound(self.original['store'])
+        if not bound or blocks.store is not self.links.spool:
+            return None
+        source = iter(original)
+        for row in value:
+            if not any(candidate is row for candidate in source):
+                return None
+        if len(value)==len(original):
+            return self.copy('rows', original, blocks, feed)
+
+        multiple = len(value)>chunks.BLOCK_ROWS
+        refs = []
+        if multiple:
+            feed(b'[')
+        for offset in range(0, len(value), chunks.BLOCK_ROWS):
+            checkpoint(self.links.cancel)
+            if offset:
+                feed(b', ')
+            part = value[offset:offset+chunks.BLOCK_ROWS]
+            digest, size = blocks.store.encode(part, feed, multiple, verified_bound=bound)
+            blocks.keys[digest]=None
+            refs.append(['ref', digest, size])
+        if multiple:
+            feed(b']')
+        trace('核实本仓子集编码', rows=len(value), blocks=len(refs))
+        return ['array', refs] if multiple else refs[0]
+
     def copy(self, key, value, blocks, feed):
+        if key=='rows' and key in self.fields and self.original[key] is not value:
+            return self.projected_rows(value, blocks, feed)
         if key not in self.fields or self.original[key] is not value:
             return None
         node = self.fields[key]
