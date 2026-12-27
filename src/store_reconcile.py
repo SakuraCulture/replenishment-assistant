@@ -228,5 +228,5 @@ def start(host):
             page.directory_note.update_text(str(message)+' · 请点刷新本地查看')
         elif message and hasattr(host,'status') and not getattr(host,'worker',None):
             host.status.setText('门店目录 · '+str(message))
-    center.submit(resume,(path.parent,), '核对本机门店目录与原档案', key='store_profiles.link',
-                  resources=('store_directory',), success=finished, failed=finished)
+    return center.submit(resume,(path.parent,), '核对本机门店目录与原档案', key='store_profiles.link',
+                         resources=('store_directory',), success=finished, failed=finished)

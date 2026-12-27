@@ -1,9 +1,10 @@
 """Store identity, resumable sync and unchanged historical owners."""
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import openpyxl
 
@@ -36,6 +37,31 @@ class DirectoryLinks(unittest.TestCase):
         atomic_json(self.root/'aoxiang/component-state/config/portable.config.json',
                     dict(enabled=True, tenantBinding=dict(merchantCode=tenant, accountId=employee),
                          targets=[dict(buyerWarehouseCode='001',storeId=ident)]))
+
+    def test_due_plan_registration_and_directory_first_handoff(self):
+        from scheduled_ui import Manager
+        from store_reconcile import start
+        self.sync(('001','甲'))
+        task = SimpleNamespace(worker=object())
+        center = Mock()
+        center.submit.return_value = task
+        host = SimpleNamespace(production_tasks=center, work_repository=self.work,
+                               timed_workbench=SimpleNamespace(worker=None))
+        host._startup_directory_check = start(host)
+        self.assertIs(host._startup_directory_check, task)
+        manager = SimpleNamespace(host=host, reader=None, closing=False, owner=False,
+                                  lock=Mock(), start_trigger_owner=Mock(), status=Mock(),
+                                  timed_active=Mock(return_value=False), active_retry=None)
+        manager.lock.acquire.return_value = True
+        with patch('scheduled_ui.Call') as call:
+            Manager.poll(manager)
+            manager.start_trigger_owner.assert_called_once()
+            call.assert_not_called()
+            self.assertIn('照常登记', manager.status.setText.call_args.args[0])
+            task.worker = None  # finished on success, failure or cancellation
+            Manager.poll(manager)
+            manager.start_trigger_owner.assert_called_once()
+            call.return_value.start.assert_called_once()
 
     def test_initialize_fill_and_return(self):
         code = '0001234567890123456789'

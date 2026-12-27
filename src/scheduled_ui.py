@@ -107,6 +107,13 @@ class Manager(QObject):
         if not self.owner and self.lock.acquire():
             self.owner=True;self.recovered=False;self.start_trigger_owner()
         hub=getattr(self.host,'stockout_hub',None)
+        # The trigger owner continues recording due plans independently. On
+        # first upgrade, even a WAITING handoff changes the snapshot generation.
+        # ProductionTasks releases worker on success, failure and cancellation.
+        linking=getattr(self.host,'_startup_directory_check',None)
+        if self.owner and getattr(linking,'worker',None) is not None and not self.timed_active(timed,hub):
+            self.status.setText('定时计划照常登记，门店档案核对结束后自动接续')
+            return
         pending=getattr(self.host,'_large_io_dialog',None)
         manager=getattr(self.host,'aoxiang_workflows',None)
         if (pending is not None and not pending._completed and not getattr(pending,'scoped_collection',False)) or getattr(manager,'maintenance_depth',0):
