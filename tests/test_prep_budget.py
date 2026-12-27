@@ -52,6 +52,38 @@ class ScheduledWindow(TestCase):
         self.assertEqual(scheduled_limit(4,jobs,side),4)
 
 
+    def test_auto_unindexed_limits_the_pool_but_reserves_the_full_source(self):
+        from prep_budget import Capacity,scheduled_limit
+        from types import SimpleNamespace
+        jobs=('A','B','C','D')
+        raw={k:20000 for k in jobs}
+        data=SimpleNamespace(dispatch_mode='dual',sizes=raw,fast=raw.copy(),effective_sizes={})
+        original=Capacity(None,data,{},None).estimate('A')
+        for workers in (1,2,4):
+            self.assertEqual(scheduled_limit(workers,jobs,data,automatic=True),min(2,workers))
+            self.assertEqual(scheduled_limit(workers,jobs,data,automatic=False),workers)
+        self.assertEqual(scheduled_limit(4,jobs,data,automatic='True'),4)
+        self.assertEqual(Capacity(None,data,{},None).estimate('A'),original)
+        self.assertGreater(original,2*GIB)
+        self.assertEqual(data.effective_sizes,{})
+        data.effective_sizes['B']=16000
+        self.assertEqual(scheduled_limit(4,jobs,data,automatic=True),2)
+        data.effective_sizes=raw.copy()
+        self.assertEqual(scheduled_limit(4,jobs,data,automatic=True),4)
+
+    def test_auto_unindexed_does_not_reclassify_shared_or_held_inputs(self):
+        from prep_budget import scheduled_limit
+        from types import SimpleNamespace
+        dataset=SimpleNamespace(dispatch_mode='original',fast=dict(A=12000,B=12000),effective_sizes={})
+        self.assertEqual(scheduled_limit(4,('A','B'),dataset,automatic=True),4)
+        dataset.dispatch_mode='dual'
+        for unresolved in (None,0,20001,False,1.5):
+            dataset.fast['B']=unresolved
+            self.assertEqual(scheduled_limit(4,('A','B'),dataset,automatic=True),4)
+        del dataset.fast['B']
+        self.assertEqual(scheduled_limit(4,('A','B'),dataset,automatic=True),4)
+
+
 class Budgets(TestCase):
     def setUp(self):
         stack=self.enterContext(ExitStack())

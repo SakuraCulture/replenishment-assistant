@@ -563,8 +563,11 @@ class Runner:
                 from prep_budget import scheduled_limit
                 trace=inputs.timing=Trace(self.repo.path.parent,self.epoch,jobs)
                 inputs.configure(workers,jobs)
-                limit=scheduled_limit(workers,jobs,inputs)
-                note='按合并后的商品量控制并发，' if limit<workers else ''
+                limit=scheduled_limit(workers,jobs,inputs,automatic=(current.get('schedule') or {}).get('automatic_lanes'))
+                note=''
+                if limit<workers:
+                    note=('按原始行数保守预留内存，' if any(s not in inputs.effective_sizes for s in jobs)
+                          else '按合并后的商品量控制并发，')
                 workers=limit
                 self.update('计算门店',f'{note}同时计算最多{workers}家；运行中的门店安全完成后暂停')
                 trace.event(None,'limit_change',lanes=workers,code=inputs.dispatch_mode)

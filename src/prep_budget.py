@@ -6,7 +6,7 @@ SOURCE_ROW = 24*1024
 CALC_ROW = 96*1024
 
 
-def scheduled_limit(requested, jobs, inputs):
+def scheduled_limit(requested, jobs, inputs, *, automatic=False):
     """Bound simultaneous workers when all fresh inputs shrink on grouping.
 
     Preparation reserves 24 KiB per source row vs 96 KiB per calculated
@@ -17,6 +17,14 @@ def scheduled_limit(requested, jobs, inputs):
     """
     if requested <= 2 or not jobs or inputs.dispatch_mode != 'dual':
         return requested
+    # Automatic schedules may include valid older operating versions without
+    # a verified post-merge count. Keep the two read slots productive without
+    # spawning extra long-lived workers to absorb a short admission burst.
+    # An unknown cardinality NEVER reduces a store's raw expansion lease.
+    if (automatic is True and all(type(inputs.fast.get(s)) is int and
+                                  0 < inputs.fast[s] <= 20000 for s in jobs) and
+            any(s not in inputs.effective_sizes for s in jobs)):
+        return 2
     for store in jobs:
         raw = inputs.fast.get(store)
         unique = inputs.effective_sizes.get(store)
