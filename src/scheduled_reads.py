@@ -25,9 +25,10 @@ class Request:
     sources: tuple
     manual: dict | None = None
     effective: int | None = None
+    selection: object | None = None
 
 
-def read_sales(request,*,cancel=None):
+def read_sales(request,*,cancel=None,verified=None):
     from batch_service import group_sales, NoReadableSales
     from file_intake import check_file
     from operating_data.readers import checked
@@ -36,13 +37,21 @@ def read_sales(request,*,cancel=None):
     start=perf_counter_ns()
     cpu=process_time_ns()
     if cancel is None:cancel=_stop
+    if request.selection is not None and (len(request.sources)!=1 or not request.sources[0][3]):
+        raise ValueError(request.store+' · 旧版输入必须沿用原核对依据，未读取替代文件')
     items=[]
     for index,(path,digest,allowed,choice_json) in enumerate(request.sources):
         checkpoint(cancel)
         options=dict(store=request.store,allowed=allowed,expected=digest,cancel=cancel,scheduled_scalars=True)
         if choice_json:
             choice=json.loads(choice_json)
-            item=checked(index,path,sources={path:choice},root=Path(request.root),**options)
+            if request.selection is not None:
+                from operating_data.legacy_selection import replay
+                item=replay(request,cancel)
+            else:
+                if verified is not None:
+                    options['verified']=verified
+                item=checked(index,path,sources={path:choice},root=Path(request.root),**options)
         else:
             item=check_file(index,path,**options)
         if item['report']['error']:
@@ -57,6 +66,9 @@ def read_sales(request,*,cancel=None):
     except NoReadableSales as exc:
         # The UI exception includes original file objects and a custom constructor.
         raise ValueError(str(exc)) from None
+    if request.selection is not None:
+        from operating_data.legacy_selection import reconcile
+        reconcile(request,grouped)
     if request.effective is not None and (grouped['conflicts'] or
             set(grouped['stores'])!={request.store} or len(grouped['selected'])!=request.effective):
         raise ValueError(request.store+' · 去重后商品数与版本索引不一致，请核对原资料')

@@ -96,10 +96,11 @@ def check_ax_path(center,event,path):
     return source
 
 
-def sales(choice,root,required,include,cancel,expected,path):
+def sales(choice,root,required,include,cancel,expected,path,*,verified=None):
     center,ref,a,use,event=_scope(choice,root,'ax',expected)
     check_ax_path(center,event,path)
-    data=center.read_table(ref,a,use,required,include=include,cancel=cancel,shadow=choice.get('mode')=='shadow')
+    data=center.read_table(ref,a,use,required,include=include,cancel=cancel,shadow=choice.get('mode')=='shadow',
+                           **({'verified':verified} if verified is not None else {}))
     return event.source_sha,data
 
 

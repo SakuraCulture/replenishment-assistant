@@ -34,6 +34,37 @@ def scheduled_limit(requested, jobs, inputs, *, automatic=False):
     return 2
 
 
+class DispatchWindow:
+    """Avoid retaining idle processes after *observing* a small prepared store.
+
+    Only restrict the number in flight, never infer a count or discount a
+    still-unknown lease for another store. As soon as any fully prepared
+    input needs more space for calculation than for reading, allow the
+    original lanes for this and all following stores. No extra process pool.
+    """
+    def __init__(self, ceiling, inputs, jobs):
+        self.ceiling=self.lanes=ceiling
+        self.raw={}
+        if (ceiling>2 and getattr(inputs,'dispatch_mode',None)=='dual'
+                and hasattr(inputs,'scheduled_focus') and jobs):
+            sizes={s:inputs.fast.get(s) for s in jobs}
+            if all(type(v) is int and 0<v<=20000 for v in sizes.values()):
+                self.raw=sizes
+
+    def observed(self, store, one):
+        if not self.raw:
+            return
+        from prep_payload import Pinned
+        pin=one.get('_pinned_input')
+        raw=self.raw.get(store)
+        if (not raw or not isinstance(pin,Pinned) or pin.code!=store or pin.manual is not None
+                or type(pin.rows) is not int or pin.rows<=0 or pin.rows*CALC_ROW>raw*SOURCE_ROW):
+            self.raw={}
+            self.lanes=self.ceiling
+        else:
+            self.lanes=2
+
+
 class Capacity:
     def __init__(self, system, inputs, active, trace):
         self.system = system

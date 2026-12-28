@@ -398,6 +398,12 @@ class Repository:
             with self.db() as db:known=chunks.known(db)
             p=chunks.prepare(value,known,compression=1 if name.startswith(('input:','result:')) else -1)
         from operating_data.schedules import plan,attach
+        from prep_payload import ScheduledView
+        view=value if isinstance(value,ScheduledView) else None
+        if view is not None:
+            if not store or name!='result:'+store or not encoded or input_head is not None or review is not None:
+                raise wr.Conflict('定时核对摘要须与原店完整结果一同保存')
+            value,review=view.metadata,view.head
         mark=plan(self,rid,name,value,p.digest)
         with shared.payload(p.size), (fence() if fence else nullcontext()), self.db(True,immediate=bool(fence)) as db:
             r=self._get(db,rid)
@@ -432,7 +438,13 @@ class Repository:
                 import deletion_barrier
                 row=db.execute("SELECT digest,payload FROM scheduled_values WHERE run_id=? AND name='basis'",(rid,)).fetchone()
                 basis=chunks.load(row['payload'],db,expected=row['digest']) if row else {}
+                scopes={}
+                if view is not None:
+                    view.check(rid,store,encoded,basis.get('new_focus'))
+                    view.check_input(db)
+                    scopes[store]=view.warehouses
                 deletion_barrier.validate(db,deletion_barrier.basis({'day':r['day'],'results':{store:value},
+                    'execution_warehouses':scopes,
                     'deletion_generations':basis.get('deletion_generations',{}),
                     'warehouse_deletion_generations':basis.get('warehouse_deletion_generations',{})}))
             pinned=attach(mark,db,r,name,p.digest)

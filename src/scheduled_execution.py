@@ -543,6 +543,7 @@ class Runner:
                 calculation_scope(self.repo.path.parent,proofs,eligible,
                                   continuing=bool(current.get('operating')),cancel=self.cancel)
                 inputs=PendingInputs(self,manifest,catalogs,frozen['records'])
+                inputs.scheduled_focus=frozen.get('new_focus')
                 if 'catalogs' not in inputs.digests or missing:
                     self.repo.save_value(rid,'catalogs',catalogs,self.epoch)
                 jobs={s:frozen['jobs'][s] for s in eligible}
@@ -577,8 +578,10 @@ class Runner:
                     if result is not None:
                         trace.event(s,'save_start')
                         token=_writer.set((trace,s,'result'))
-                        try:self.repo.save_value(rid,'result:'+s,result,self.epoch,store=s,
-                                                 review=snapshots.projection(result,frozen.get('new_focus')),
+                        try:
+                            from prep_payload import ScheduledView
+                            review=None if isinstance(result,ScheduledView) else snapshots.projection(result,frozen.get('new_focus'))
+                            self.repo.save_value(rid,'result:'+s,result,self.epoch,store=s,review=review,
                                                  **({'encoded':inputs.encoded.pop(s)} if s in inputs.encoded else {}))
                         except Exception as exc:
                             trace.event(s,'failed',code='result')

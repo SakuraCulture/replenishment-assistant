@@ -340,7 +340,8 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
     signal=ctx.Event() if reader_pool else None
     catalogs=getattr(input_for,'pool_catalogs',None)
     init=(init_reader_pool,(prefix,signal,catalogs)) if reader_pool else (prepare_pool_worker,(prefix,))
-    from prep_budget import Capacity
+    from prep_budget import Capacity,DispatchWindow
+    dispatch=DispatchWindow(max_workers,input_for,jobs)
     with Capacity(resources,input_for,active,trace) as capacity, ProcessPoolExecutor(max_workers=max_workers,mp_context=ctx,initializer=init[0],initargs=init[1]) as pool, (
             Window(input_for,pool,signal,max_workers,capacity) if reader_pool else nullcontext()) as window:
         def collect(done):
@@ -384,10 +385,10 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
         def fill():
             nonlocal waiting
             if pool_error or cancel and cancel.is_set():waiting=None;return
-            if not pending or len(active)>=max_workers:
+            if not pending or len(active)>=dispatch.lanes:
                 waiting=None
                 return
-            while pending and len(active)<max_workers and not (cancel and cancel.is_set()):
+            while pending and len(active)<dispatch.lanes and not (cancel and cancel.is_set()):
                 store,settings=pending[0]
                 if drain:
                     drain_completed()
@@ -410,6 +411,11 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
                         drain_completed()
                         if pool_error or cancel and cancel.is_set() or not input_for.valid(store):return
                 one=store_inputs[store]
+                if window:
+                    dispatch.observed(store,one)
+                    if window.workers!=dispatch.lanes:
+                        window.workers=dispatch.lanes
+                        window.level(store,active)
                 if (one.get('blocked') or common.get('blocked',{})).get(store):
                     waiting=None
                     pending.popleft();store_inputs.pop(store);notify(store,'计算失败',None,'存在重复冲突，请先处理')
@@ -422,11 +428,14 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
                     return
                 if drain and (cancel and cancel.is_set() or not input_for.valid(store)):return
                 waiting=None;pending.popleft();one={**common,**store_inputs.pop(store)}
-                # Only the compact manual journal consumes a view. All other
-                # callers, including the scheduler, still get their full result.
+                # Only owners persisting the entire worker pack can consume
+                # a review projection. Ordinary callers keep the full result.
                 if (journal is not None and not retain_results and journal.compact
                         and '_pinned_input' in one):
                     one['_manual_focus'] = journal.payload.get('new_focus')
+                elif (not retain_results and hasattr(input_for,'scheduled_focus')
+                        and '_pinned_input' in one):
+                    one['_scheduled_focus']=input_for.scheduled_focus
                 notify(store,'计算中',None,'')
                 try:
                     args=(one,store,copy.deepcopy(settings),profile if input_for is not None else copy.deepcopy(profile))

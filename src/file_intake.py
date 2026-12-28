@@ -11,7 +11,7 @@ from runtime_support import checkpoint,Cancelled
 _CELL_TYPES = frozenset((str,int,float,bool,type(None)))
 
 
-def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None,operating=None,root=None,scheduled_scalars=False):
+def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None,operating=None,root=None,scheduled_scalars=False,verified=None):
     """Top-level spawn target. Only original sequence number and resolved path cross in."""
     report={'path':path,'rows':0,'stores':0,'error':''}
     try:
@@ -39,7 +39,8 @@ def check_file(index,path,*,store=None,allowed=None,expected=None,cancel=None,op
             if before!=engine.adapter.digest(Path(path)):raise ValueError('读取期间文件变化，请保存后重试。')
         else:
             from operating_data.readers import sales
-            before,(sheet,heads,rows,info)=sales(operating,root,required,selected,cancel,expected,path)
+            before,(sheet,heads,rows,info)=sales(operating,root,required,selected,cancel,expected,path,
+                                                **({'verified':verified} if verified is not None else {}))
         return stage(index,path,report,before,operating,sheet,heads,rows,info,sf,store,counts,scheduled_scalars)
     except Cancelled:raise
     except Exception as exc:

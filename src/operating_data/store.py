@@ -255,7 +255,7 @@ class Center(Storage):
             return dict(sheets=len(book.sheets),rows=sum(b[4] for b in book.structure['blocks']),
                         cells=sum(b[5] for b in book.structure['blocks']))
 
-    def read_table(self,ref,access,use,required,*,alternate=None,include=None,cancel=None,shadow=False):
+    def read_table(self,ref,access,use,required,*,alternate=None,include=None,cancel=None,shadow=False,verified=None):
         import input_adapter
         with self.open(ref,access,use) as book:
             p=next(m for m in book.structure['maps'] if m['active'])
@@ -278,6 +278,10 @@ class Center(Storage):
             fields=alternate if alternate and set(alternate)<=heads else required
             rows,info=input_adapter.read_table(None,sheet,fields,_cells=(header,it),include=include)
             book.check_count()
+            if verified is not None and use=='daily' and not shadow:
+                # Same read transaction as the full stream and row checks.
+                verified['payload']=(book.structure['payload_sha256_v1'] if sealed else
+                                     blocks.payload_digest(book.db,book.seq,cancel))
             if alternate is not None:
                 info['alternate']=fields is alternate
             activity('shadow_read' if shadow or use=='shadow' else 'formal_read',root=self.root,

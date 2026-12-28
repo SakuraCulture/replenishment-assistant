@@ -1,7 +1,7 @@
 """Manual preparation from approved single-store versions.
 
 Preflight uses sealed indices where present. An older version is checked in a
-bounded worker and returns only its manifest. The same store is expanded
+bounded worker and returns a manifest with optional row positions. The store is expanded
 on demand and checked against its preflight before the owner can save or use it.
 """
 from __future__ import annotations
@@ -33,12 +33,14 @@ class Source:
     config: dict
     counts: list
     stored: object = None
+    selection: object = None
 
     def description(self,project=False):
         return Request(self.code,str(self.root),
                        ((self.path,self.choice['ref']['source_sha'],frozenset({self.code}),
                          json.dumps(self.choice)),),dict(path=self.path,choice=self.choice,head=self.head,
-                         config=self.config,counts=self.counts) if project else None)
+                         config=self.config,counts=self.counts) if project else None,
+                       selection=self.selection if project else None)
 
     def read(self, *, grouped=None, tables=None, cancel=None):
         if self.stored is not None:
@@ -64,11 +66,12 @@ class Source:
                     intake={'selected':data['selected']})
 
 
-def _preview_old(index,path,*,requests):
+def _preview_old(index,path,*,requests,project=False):
     """Build only an in-memory manifest for an already adopted older version."""
     from operating_data.activity import record
     request=requests[path]
-    grouped,_=read_sales(request)
+    verified={}
+    grouped,_=read_sales(request,verified=verified) if project else read_sales(request)
     ((expected_path,sha,_,description),)=request.sources
     choice=json.loads(description)
     if (path!=expected_path or grouped['hashes']!={path:sha}
@@ -77,10 +80,14 @@ def _preview_old(index,path,*,requests):
     head=store_head.make(grouped,request.store,engine.config()['sales_fields'])
     record('legacy_scope_read',root=request.root,use=choice['use'],ref=choice['ref']['dataset'],
            rows=grouped['files'][0]['rows'])
-    return dict(index=index,head=head)
+    result=dict(index=index,head=head)
+    if project:
+        from operating_data import legacy_selection
+        result['selection']=legacy_selection.index(request,grouped,head,verified)
+    return result
 
 
-def _read_old(root,missing,choices,heads,progress,cancel):
+def _read_old(root,missing,choices,heads,progress,cancel,selections=None):
     """Use the same bounded checker as imports. Never keep the workers' rows."""
     from contextlib import closing
     from functools import partial
@@ -93,7 +100,7 @@ def _read_old(root,missing,choices,heads,progress,cancel):
         jobs[path]=Request(code,str(root),(source,))
     paths=list(jobs)
     reservation=128*MIB+SOURCE_ROW*max(n for _,n,_ in missing.values())
-    task=partial(_preview_old,requests=jobs)
+    task=partial(_preview_old,requests=jobs,project=selections is not None)
     with closing(checked_files(paths,progress,cancel,task=task,reservation_floor=reservation)) as stream:
         for i,part in enumerate(stream):
             checkpoint(cancel)
@@ -104,6 +111,8 @@ def _read_old(root,missing,choices,heads,progress,cancel):
             if not part['head']:
                 return False
             heads[path]=store_head.verify_scope(part['head'],code,n)
+            if selections is not None and part.get('selection'):
+                selections[path]=part['selection']
             progress(f'按店核对旧版经营资料 · {i+1}/{len(paths)} 家，明细随计算读取')
     return all(heads[p] is not store_head.NEEDS_SCAN for p in paths)
 
@@ -149,7 +158,8 @@ def preview(paths,catalogs,root,progress,cancel):
         heads[path]=head
         hashes[path]=event.source_sha
         progress(f'核对独立门店版本 · {i+1}/{len(keys)} 家，按计算顺序展开')
-    if missing and not _read_old(root,missing,choices,heads,progress,cancel):
+    selections={}
+    if missing and not _read_old(root,missing,choices,heads,progress,cancel,selections):
         return None
     for code,path in zip(stores,keys,strict=True):
         head=heads[path]
@@ -188,7 +198,8 @@ def preview(paths,catalogs,root,progress,cancel):
     for code,(path,head) in refs.items():
         ids=head['skus']
         count=counts[code]=[len(ids),sum(s not in matched for s in ids)]
-        source=Source(root,code,path,deepcopy(choices[path]),head,catalogs,config,count)
+        source=Source(root,code,path,deepcopy(choices[path]),head,catalogs,config,count,
+                      selection=selections.get(path))
         parts[code]=(source,len(ids))
     intake=dict(products=None,products_snapshot=None,catalogs=catalogs,files=reports,
                 stores=stores,headers=headers,hashes=hashes,duplicates=duplicates,
