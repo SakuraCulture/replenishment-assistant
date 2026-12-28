@@ -103,6 +103,66 @@ class PinnedArchive(unittest.TestCase):
                 self.assertEqual(signed,actual)
                 self.assertEqual(normal_orders.fingerprint(signed['result']),child['snapshot_digest'])
 
+    def manual_rows(self, bad=None):
+        from manual_checkpoint import schema, Reference as Input
+        from manual_reads import Source
+        data={}; parts={}
+        with closing(self.work.connect()) as db,db:
+            schema(db)
+            chunks.schema(db)
+            for code in ('S01','S02'):
+                n=327
+                path=code+'.xlsx'
+                rows=[[dict(B=code,E=str(i).zfill(6)),{}] for i in range(n)]
+                selected=[dict(values={'门店':code},path=path) for _ in range(n)]
+                entry=dict(warehouse_rows={'山东仓':copy.deepcopy(rows)},normalized=rows,intake=dict(selected=selected))
+                if code=='S02':
+                    if bad=='normalized':rows[-1][0]['B']='S01'
+                    if bad=='warehouse':entry['warehouse_rows']['山东仓'][-1][0]['B']='S01'
+                    if bad=='selected':selected[-1]['values']['门店']='S01'
+                    if bad=='path':selected[-1]['path']='S01.xlsx'
+                pack=chunks.prepare(entry,compression=1)
+                ref=Input(self.work.path,'R','input:'+code,pack.digest)
+                db.execute('INSERT INTO manual_values VALUES(?,?,?,?)',(ref.run,ref.name,ref.digest,chunks.put(db,pack)))
+                source=Source(self.work.path.parent,code,path,{},dict(store=code),{'山东仓':{}},
+                              dict(sales_fields=dict(store_code='门店')),[n,0],ref)
+                data[code]=entry
+                parts[code]=(source,n)
+        loaded=dict(normalized=Rows(('normalized',),parts),warehouse_rows={'山东仓':Rows(('warehouse_rows','山东仓'),parts)},
+                    intake=dict(selected=Rows(('intake','selected'),parts)))
+        return loaded,data
+
+    def test_manual_compact_rows_archive_and_recheck(self):
+        from encoding_store import Store
+        body,stores=self.manual_rows()
+        with Store(self.work.path) as spool:
+            spool.signing_links=links=signing_sources.Links(self.work.path,spool,None)
+            encoded=chunks.prepare(body,store=spool)
+            self.assertEqual(links.inputs,327*2*3)
+            self.assertEqual(encoded.digest,chunks.prepare(body).digest)
+            with closing(self.work.connect()) as db,db:
+                db.execute('BEGIN IMMEDIATE')
+                ok=links.recheck(db)
+                blob=chunks.put(db,encoded,checked_rows=ok)
+                db.execute("DELETE FROM manual_values WHERE name='input:S02'")
+                with self.assertRaises(wr.Conflict):
+                    links.recheck(db)
+                restored=chunks.load(blob,db)
+                self.assertEqual(restored['normalized'],sum([s['normalized'] for s in stores.values()],[]))
+                self.assertEqual(restored['intake']['selected'],sum([s['intake']['selected'] for s in stores.values()],[]))
+                self.assertEqual(restored['warehouse_rows']['山东仓'],restored['normalized'])
+
+    def test_compact_inputs_reject_forged_row_ownership(self):
+        from encoding_store import Store
+        for field in ('normalized','warehouse','selected','path'):
+            with self.subTest(field=field),Store(self.work.path) as spool:
+                body,_=self.manual_rows(field)
+                spool.signing_links=signing_sources.Links(self.work.path,spool,None)
+                with self.assertRaisesRegex(wr.Conflict,'手动计算原行'):
+                    chunks.prepare(body,store=spool)
+                with closing(self.work.connect()) as db,db:
+                    db.execute("DELETE FROM manual_values")
+
     def test_input_count_and_location_and_damaged_file_fail_before_issue(self):
         body = self.linked(self.batch(1))
         parts = body['loaded']['normalized'].parts

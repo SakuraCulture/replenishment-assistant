@@ -47,6 +47,28 @@ def _source(ref):
     return type(ref) in (Reference, SavedResult, scheduled.Reference)
 
 
+def _compact_input(source, ref, code, path, count):
+    """Manual projections omit the stores map. Pin only the original store view."""
+    from manual_checkpoint import Reference
+    from manual_reads import Source
+    if type(ref) is not Reference or type(source) is not Source:
+        return None
+    if source.code!=code or source.head.get('store')!=code or source.counts[0]!=count:
+        raise wr.Conflict('手动计算依据与门店或原行数不符：'+code)
+    if path==('intake','selected'):
+        field=source.config.get('sales_fields',{}).get('store_code')
+        if not field:
+            return None
+        def owned(row):
+            return (isinstance(row,dict) and row.get('path')==source.path
+                    and isinstance(row.get('values'),dict) and row['values'].get(field)==code)
+        return owned
+    if path==('normalized',) or (len(path)==2 and path[0]=='warehouse_rows' and path[1] in source.catalogs):
+        return lambda row: (isinstance(row,list) and len(row)==2 and isinstance(row[0],dict)
+                            and row[0].get('B')==code)
+    return None
+
+
 def _manifest(db, ref):
     if type(ref) is scheduled.Reference:
         row = db.execute('SELECT digest,payload FROM scheduled_values WHERE run_id=? AND name=?',
@@ -110,7 +132,7 @@ class Links:
             raise wr.Conflict('同一资料块存在不同长度')
         return b''.join(self.spool.raw(node[1]))
 
-    def _load(self, ref, code, name, feed=None):
+    def _load(self, ref, code, name, feed=None, *, compact=False):
         if Path(ref.path).resolve() != self.path or ref.name != name + ':' + code or not ref.digest:
             raise wr.Conflict('计算回执与当前资料库、门店或业务范围不符：' + code)
         ident = type(ref), ref.run, ref.name, ref.digest
@@ -130,6 +152,9 @@ class Links:
             if name == 'result':
                 if reader.select(tree, ('store',)) != code:
                     raise wr.Conflict('原计算结果归属不符：' + code)
+            elif compact:
+                if {key for key,_ in tree[1]}!={'normalized','warehouse_rows','intake'}:
+                    return None
             else:
                 try:
                     if set(reader.select(tree, ('stores',))) != {code}:
@@ -172,18 +197,21 @@ class Links:
             ref = part if type(part) is scheduled.Reference else getattr(part, 'stored', None)
             if not _source(ref):
                 return None
-            tree = self._load(ref, code, 'input')
+            check = _compact_input(part, ref, code, rows.path, count)
+            if check is None and type(ref) is not scheduled.Reference:
+                return None
+            tree = self._load(ref, code, 'input', compact=check is not None)
             if tree is None:
                 return None
             item = chunks.node_at(tree, rows.path)
             if not item or item[0] not in ('ref', 'array'):
                 return None
-            refs.append((code, item[1] if item[0] == 'array' else (item,), count))
+            refs.append((code, item[1] if item[0] == 'array' else (item,), count, check))
         if not refs:
             return None
         children = []
         feed(b'[')
-        for code, parts, count in refs:
+        for code, parts, count, check in refs:
             actual = 0
             for part in parts:
                 checkpoint(self.cancel)
@@ -191,6 +219,8 @@ class Links:
                 group = json.loads(raw)
                 if type(group) is not list or not group:
                     raise wr.Conflict('原输入行内容不完整：' + code)
+                if check is not None and not all(check(row) for row in group):
+                    raise wr.Conflict('手动计算原行与本店不符，未签发：'+code)
                 actual += len(group)
                 del group
                 if children:
