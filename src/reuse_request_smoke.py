@@ -71,6 +71,52 @@ class LocalExport:
         return dict(record=dict(id=cid,request=cmd,fingerprint=fingerprint(cmd),state='SUCCEEDED',sequence=1,items=[item]))
 
 
+def automatic(a,stack,mode):
+    """Start from the ordinary action. The adapter never opens a live browser."""
+    from aoxiang_fetch_ui import FetchDialog
+    from operating_data.scope import frozen_reports
+    client=LocalExport(a)
+    original=FetchDialog.__init__
+    def offline(view,*args,**kw):
+        kw['client_factory']=lambda *_:client
+        original(view,*args,**kw)
+    stack.enter_context(patch.object(FetchDialog,'__init__',offline))
+    ui=a.win
+    def opened():
+        return next((v for v in a.app.topLevelWidgets()
+                     if isinstance(v,FetchDialog) and v.isVisible()),None)
+    a.mark('新开本批默认自动',ui.automatic_lanes.isChecked() and ui.concurrency.value()==4
+           and not ui.concurrency.isEnabled())
+    a.press(ui.aoxiang_fetch_btn)
+    view=a.wait(opened,'正常取数入口')
+    a.wait(lambda:view.configuration and not view.worker,'已核验范围')
+    a.press(view.all_btn)
+    codes=view.selected_codes()
+    a.mark('沿正常取数入口未进设置',view.policy.currentData()=='reuse' and not client.sent
+           and len(codes)==a.sample['stores'],codes=codes)
+    a.shot(view,'今日可复用则复用')
+    a.result['source_start_ns']=time.perf_counter_ns()
+    a.press(view.start_btn,decision=True)
+    if mode=='auto-new':
+        a.wait(lambda:not view.worker and client.sent and view.current and
+               view.current['id']==client.sent[0] and view.adopt_btn.isEnabled(),'采集成功',60)
+        a.shot(view,'本批已取回')
+        a.press(view.adopt_btn,decision=True)
+    a.wait(lambda:not view.worker and not ui.worker and not ui.production.updates.busy and
+           '份原采集文件已检查' in view.status.text(),'不进设置沿原任务采用',120)
+    a.result['adopted_ns']=time.perf_counter_ns()
+    after=frozen_reports(ui.loaded)
+    a.mark('按门店核对资料版本',sorted(after)==sorted(codes) and not ui.results,
+           versions=after,note=view.status.text(),selection=view.current['id'])
+    a.mark('没有额外请求',len(client.sent)==int(mode=='auto-new') and
+           not any(c['action']=='setup.check_login' for c in client.calls if mode!='auto-new'),
+           sent=client.sent,calls=client.calls)
+    a.shot(view,'已采用版本')
+    a.press(view.close_btn)
+    a.wait(lambda:not opened(),'取数窗口已关闭')
+    a.shot(ui,'已就绪')
+
+
 def exercise(a,stack,show,fill=False):
     from aoxiang_fetch_ui import FetchDialog
     from operating_data.scope import frozen_reports

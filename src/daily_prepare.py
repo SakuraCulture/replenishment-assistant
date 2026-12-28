@@ -201,7 +201,9 @@ class Preparation(StoreActions):
                 facts['paths'].append(path)
                 facts['rows'] += fields.get('rows', 0)
                 facts['days'].update(fields.get('days', ()))
-                facts['sources'].add(report.get('source') or ('人工导入' if 'verified_stores' in report else '已检查文件'))
+                ref=(report.get('operating') or {}).get('ref',{})
+                source=report.get('source') or ('人工导入' if 'verified_stores' in report else '已检查文件')
+                facts['sources'].add('经营版本 '+ref['dataset'][:10] if ref.get('dataset') else source)
         if not h.input_dirty:
             checked_filepaths.update(loaded.get('sales', ()))
         planned = {entry['code']: entry['name'] for entry in plan.get('stores', ())}
@@ -285,7 +287,9 @@ class Preparation(StoreActions):
                         f'{len(errors)} 份失败 · {unknown} 份待识别 · 冲突 {unresolved} 组 · 去重 {duplicates} 行')
         root=h.work_repository.path.parent
         exists=(root/'operating_data').exists() or (root/'.operating-data.json').exists()
-        self.reuse_button.setText('经营资料复用' if exists else '启用经营资料复用')
+        self.reuse_button.setText('经营资料复用' if exists else '核对本地索引')
+        self.reuse_button.setToolTip('已许可资料按同日、同店及原任务自动匹配。可查看本批依据、未命中原因或调整范围。'
+                                    if exists else '本地索引尚未就绪，请核对资料位置。原件保留。')
         self.reuse_button.setEnabled(not (h.worker or h.closing or h.readonly or self.updates.busy))
         self.controls.refresh(loaded, plan, planned)
         h.production.refresh(self.calculate, self.ready_only, self.guidance)

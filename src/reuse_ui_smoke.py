@@ -82,23 +82,26 @@ def authorize(a,d,features):
 def activate(a):
     from operating_data.store import Center
     root=a.path.parent
-    require(Center.optional(root) is None,'旧版无中心副本')
-    def initial(text):
-        def run(box):
-            require(isinstance(box,QMessageBox),'启用前确认')
-            a.shot(box,text)
-            press(a,box,text)
-        return run
-    def show():press(a,a.win,'启用经营资料复用')
-    modal(a,show,initial('暂不启用'))
-    a.mark('取消开通未建索引',not Center.optional(root))
-    def approve(box):
-        a.shot(box,'建立空索引确认')
-        a.press(box.button(QMessageBox.StandardButton.Yes),decision=True)
+    center=Center(root)
+    with center.reader() as db:
+        empty=all(not db.execute('SELECT 1 FROM '+table+' LIMIT 1').fetchone()
+                  for table in ('dataset','intake_event','policy','partition'))
+    a.mark('无配置旧版首次启动只建空索引',empty)
+    def show():press(a,a.win,'经营资料复用')
+    def review(dialog):
+        a.mark('尚未许可前不能采用',not dialog.take.isEnabled())
+        press(a,dialog,'返回')
+    modal(a,show,review,lambda d:d.objectName()=='reusableSources')
+    a.mark('查看后不作自动授权',not a.win.loaded and not a.win.results)
     def desk(d):
-        modal(a,lambda:a.press(d.create_btn),approve)
+        require(not d.create_btn.isVisible(),'本机索引已初始化')
         a.shot(d,'仅空索引')
         require(not d.versions,'启动不作批量处理')
+        bar=d.tabs.tabBar()
+        require(bar.tabText(1)=='历史回补与来源设置','来源设置页签')
+        QTest.mouseClick(bar,Qt.MouseButton.LeftButton,pos=bar.tabRect(1).center())
+        require(d.tabs.currentIndex()==1,'进入历史回补与来源设置')
+        a.shot(d,'历史回补与来源设置')
         press(a,d,'读取本机采集账本')
         a.shot(d,'原采集记录')
         require(d.sources,'本机采集记录')
@@ -110,9 +113,11 @@ def activate(a):
         a.mark('回补已完成',bool(d.versions),note=d.note.text(),versions=[x['id'] for x in d.versions])
         a.shot(d,'回补结果')
         press(a,d,'关闭')
-    modal(a,lambda:modal(a,lambda:modal(a,show,initial('查看设置与回补')),desk,
-                         lambda d:d.windowTitle()=='统一经营数据中心'),
-          lambda d:inspect(a,d,adopt=True),lambda d:d.objectName()=='reusableSources',timeout=240)
+    def manage(dialog):
+        modal(a,lambda:press(a,dialog,'资料设置与回补'),desk,
+              lambda d:d.windowTitle()=='统一经营数据中心',timeout=240)
+        inspect(a,dialog,adopt=True)
+    modal(a,show,manage,lambda d:d.objectName()=='reusableSources',timeout=240)
 
 
 def inspect(a,d,*,adopt=False):
@@ -176,6 +181,9 @@ def run(a,stack):
     if flag in ('shared','shared-new'):
         from reuse_shared_smoke import exercise as shared
         return shared(a,show,flag=='shared-new')
+    if flag in ('auto-new','auto-original','auto-ready'):
+        from reuse_request_smoke import automatic
+        return automatic(a,stack,flag)
     if flag in ('refresh','fill'):
         from reuse_request_smoke import exercise
         return exercise(a,stack,show,fill=flag=='fill')

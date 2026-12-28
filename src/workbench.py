@@ -13,6 +13,8 @@ class Workbench(ParameterUi,BatchWindow):
         self._hydrating=True;self._restoring=False;self.readonly=False;self.job_dirty=False;self.job_day=wr.today();self.saved_time='';self.store_presets={};self.explicit_defaults=True;self.export_log=[];self._discard_close=False;self._store_parameter_origins={}
         self.active_plan=None;self._mapping_error=''
         super().__init__();self.work_repository=wr.Repository(self.repository.folder)
+        from operating_data.bootstrap import initialize
+        initialize(self.work_repository.path.parent)
         from replenishment_plan_ui import open_library
         row=QHBoxLayout();self.plan_btn=button('选择补货计划',lambda:open_library(self,True));row.addWidget(self.plan_btn);row.addWidget(button('维护补货计划',lambda:open_library(self)));self.plan_note=label('未采用补货计划；可直接导入本次文件。','muted');row.addWidget(self.plan_note,1);self.import_page.layout().insertLayout(0,row)
         row=QHBoxLayout();self.job_label=label('','muted');row.addWidget(self.job_label,1)
@@ -252,6 +254,8 @@ class Workbench(ParameterUi,BatchWindow):
         self.saved_job_model_version=None
         self._store_parameter_origins={}
         self.scheduled_source_run=None
+        if hasattr(self,'automatic_lanes'):
+            self.automatic_lanes.setChecked(True)
         self.reset_calculation_snapshot()
         try:
             self.deletion_generations={};self.readonly=False;self.job_day=wr.today();self.saved_time='';self.loaded=None;self.results={};self.states={};self.store_widgets={};self.store_presets={};self.overrides={};self.default_by_store={};self.run_codes=[];self.current_store=None;self.result=None;self.input_dirty=True;self.dirty=True;self.export_log=[];self.pending_copy=None

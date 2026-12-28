@@ -296,22 +296,43 @@ class FetchDialog(ComponentDialog):
         self.began = time.monotonic()
         self.last_phase = ''
         self._checking_new_fetch=True
-        self.progress.setRange(0,0);self.status.setText('正在核验本次登录；尚未创建所选门店的采集任务。下方为历史记录。')
+        local_first=policy=='reuse' and not self.reuse_request and not self.original
+        self.progress.setRange(0,0)
+        self.status.setText('正在核对本日原任务和经营资料，尚未发起取数。' if local_first else
+                            '正在核验本次登录；尚未创建所选门店的采集任务。下方为历史记录。')
+        use='update' if self.adopt_scope else 'daily'
+        def pending_job(configuration):
+            for pending in self.jobs.unfinished():
+                command = pending['command']
+                if (pending['purpose'] == 'replenishment'
+                        and command['operation'] == 'replenishment.export'
+                        and command['account_binding']['merchant_code'] == configuration.get('account_binding', {}).get('merchant_code')
+                        and set(codes).intersection(command['scope']['warehouse_codes'])):
+                    return (self.jobs.get(pending['id']),
+                            self.jobs.recent(include_unfinished=True, exclude_analysis=True), configuration, False)
+
         def operation(progress):
+            request=self.reuse_request
+            if local_first:
+                if self.guided and (pending:=pending_job(self.configuration)):
+                    return pending
+                from operating_data.automatic import preferred, Closing, Local
+                stop=Closing(lambda:self._closing)
+                request=preferred(self.folder.parent,self.day,codes,self.configuration,progress,stop,
+                                  use=use,prepare_missing=True)
+                if isinstance(request,Local):
+                    return request
+                if stop.is_set():
+                    raise ValueError('已停止本次准备，未发起采集')
             self.ensure_client()
             self.jobs.synchronize(self.client)
             configuration=configuration_for_new(self.client,progress)
-            if self.guided:
-                for pending in self.jobs.unfinished():
-                    command = pending['command']
-                    if (pending['purpose'] == 'replenishment'
-                            and command['operation'] == 'replenishment.export'
-                            and command['account_binding']['merchant_code'] == configuration.get('account_binding', {}).get('merchant_code')
-                            and set(codes).intersection(command['scope']['warehouse_codes'])):
-                        return (self.jobs.get(pending['id']),
-                                self.jobs.recent(include_unfinished=True, exclude_analysis=True), configuration, False)
-            if self.reuse_request:
-                job = self.reuse_request.register(self.jobs, configuration, codes, policy)
+            if self.guided and (pending:=pending_job(configuration)):
+                return pending
+            if self._closing:
+                raise ValueError('窗口正在关闭，未发起新采集')
+            if request:
+                job = request.register(self.jobs, configuration, codes, policy)
             else:
                 job = prepare(self.jobs, configuration, codes, policy, day=self.day)
             try:
@@ -325,6 +346,22 @@ class FetchDialog(ComponentDialog):
 
     def start_checked(self,data):
         self._checking_new_fetch=False
+        from operating_data.automatic import Local
+        if isinstance(data,Local):
+            value=data.value
+            if (self._closing or data.codes!=tuple(self.selected_codes()) or
+                    self.day!=value['context']['day'] or self.policy.currentData()!='reuse'):
+                self.status.setText('作业范围已变化，未切换资料。请重新核对。')
+                return
+            self.guided_job=None
+            self.show_job(self.jobs.get(value['command_id']))
+            self.status.setText(f'已核实本地资料 {len(data.codes)} 家 · 沿原任务，无需再次取数。')
+            if getattr(self,'managed_background',False):
+                self.adoption_available.emit(value,False)
+            else:
+                self.adoption=value
+                self.close()
+            return
         job, history, configuration, created = data
         if self.reuse_request:
             self.reuse_job=job['id']
@@ -802,7 +839,9 @@ def open_fetch(host, *, guided=False, codes=None, merge=False, original=None, re
                     adopted.update(incoming)
                     if view._closing or view._can_close:
                         return
-                    view.status.setText(f'{len(adopted)} 份原采集文件已检查。'
+                    active=sum((f.get('operating') or {}).get('mode')=='active' for f in value['files'])
+                    version_note=f'本次采用经营版本 {active} 份。' if active else '沿原件核对。'
+                    view.status.setText(f'{len(adopted)} 份原采集文件已检查。'+version_note
                                         + ('已就绪门店进入计算，其余继续采集。' if partial and start_next else
                                            '已就绪门店进入计算。' if start_next else '可返回本批工作台继续。'))
 

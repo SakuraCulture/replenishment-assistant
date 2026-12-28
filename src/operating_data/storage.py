@@ -13,7 +13,7 @@ from catalog_write_lock import lock_file
 from workbench_writer import transaction
 from sqlite_write import is_busy
 from .audit import checked_file,stable_bytes,ReviewRequired
-from .schema import INDEX_DDL, MONTH_DDL
+from .schema import MONTH_DDL
 from .identity import ISO_MONTH, FEATURES, Access
 from .recovery import INDEX, MARKER
 
@@ -111,31 +111,8 @@ class Storage:
 
     @classmethod
     def create(cls,root):
-        """Explicit initialization only. A missing directory is never a new database."""
-        root=_regular(root)
-        checked_file(root/'workbench.sqlite3')
-        folder=_regular(root/'operating_data')
-        marker=root/MARKER
-        with lock_file(root/'.operating-init.lock'):
-            if marker.exists():
-                return cls(root)
-            if folder.exists():
-                raise ReviewRequired('有经营资料但缺少根标识，禁止空库覆盖，请恢复原标识')
-            with closing(sqlite3.connect((root/'workbench.sqlite3').as_uri()+'?mode=ro',uri=True)) as db:
-                if db.execute("SELECT 1 FROM sqlite_schema WHERE name='odc_receipts'").fetchone():
-                    raise ReviewRequired('订单库已有经营资料引用，禁止重新初始化')
-            app=root.parent/'.data-location.json'
-            owner=uuid.uuid4().hex
-            meta=dict(owner=owner,version=1,application=(json.loads(checked_file(app).read_text('utf-8'))['dataset_id']
-                                                      if app.exists() else None))
-            folder.mkdir()
-            (folder/'months').mkdir()
-            _init(root/INDEX,owner,'index',INDEX_DDL)
-            with marker.open('xb') as f:
-                f.write(stable_bytes(meta))
-                f.flush()
-                os.fsync(f.fileno())
-        return cls(root)
+        from .bootstrap import create
+        return create(cls,root)
 
     @classmethod
     def optional(cls,root):
@@ -201,8 +178,8 @@ class Storage:
     def features(self,access):
         from .compatibility import read
         with self.reader() as db:
-            flags={r[0] for r in db.execute("""SELECT feature FROM policy WHERE
-                    platform=? AND account=? AND scope=? AND purpose=? AND enabled=1""",access.key)}
+            from .effective import effective, options
+            flags=effective(access,options(db,access))
             if read(db,self.owner)[0]:
                 return (flags & {'history'}) | {'compatibility'}
             return flags
@@ -221,8 +198,8 @@ class Storage:
                 raise ReviewRequired('兼容模式已停用新入口。原设置保留，退出后再修改。')
             for idx,access in enumerate(accesses):
                 if expected is not None:
-                    current={r[0] for r in db.execute("""SELECT feature FROM policy WHERE platform=?
-                        AND account=? AND scope=? AND purpose=? AND enabled=1""",access.key)}
+                    from .effective import effective, options
+                    current=effective(access,options(db,access))
                     if current!=set(expected[idx]):
                         raise ReviewRequired('设置已由其他窗口变更，请刷新后核对')
                 for feature,enabled in features.items():

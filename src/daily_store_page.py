@@ -41,7 +41,9 @@ class StoresPage:
         h.store_search.setClearButtonEnabled(True)
         self.actions = QWidget()
         h.concurrency.setFixedWidth(53)
-        h.automatic_lanes=__import__('prep_policy').auto_box(h.concurrency)
+        h.automatic_lanes=__import__('prep_policy').auto_box(h.concurrency,auto=True)
+        h.automatic_lanes.toggled.connect(h.touch)
+        h.concurrency.valueChanged.connect(h.touch)
         self.actions.setLayout(row(button('上一步', lambda: h.navigate(0)), label('并发门店'), h.concurrency, h.automatic_lanes,
                                    h.calculate_btn))
         scope_bar = Brief()

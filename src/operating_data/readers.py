@@ -52,11 +52,11 @@ def choose_ax(root,job,index,actual,use,*,progress=lambda _:None,cancel=None,all
     if use not in flags and 'shadow' not in flags:
         return None
     try:
-        event=ax_event(job,index)
         from .eligibility import check_receipt, local_authority
         local_authority(root).check(job,code)
-        check_receipt(job, job['record']['items'][index], job['context']['day'], code)
-        return selected(center,event,actual,use,progress=progress,cancel=cancel,
+        check_receipt(job,job['record']['items'][index],job['context']['day'],code)
+        event=ax_event(job,index)
+        return selected(center,event,actual,use,progress=progress,cancel=cancel,job=job,
                         allow_new=(use!='strategy' if allow_new is None else allow_new))
     except Cancelled:
         raise

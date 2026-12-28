@@ -136,6 +136,12 @@ def auto_box(spin,auto=False):
         if checked:
             spin.setValue(4)
         spin.setDisabled(checked)
+    # A fixed selection loaded from a plan must not inherit a checked
+    # Auto indicator. A checked indicator always means a ceiling of four.
+    def changed(value):
+        if value != 4 and flag.isChecked():
+            flag.setChecked(False)
+    spin.valueChanged.connect(changed)
     flag.toggled.connect(apply)
     flag.setChecked(auto)
     return flag

@@ -237,8 +237,7 @@ class SourceDialog(QDialog):
         self.guard()
         if local_authority(self.root)!=auth:
             raise ReviewRequired('本机绑定或门店已变化，请刷新清单')
-        changes={k:b.isChecked() for k,b in policy.boxes.items() if b.isEnabled()
-                 and b.checkState()!=Qt.CheckState.PartiallyChecked}
+        changes=policy.changes()
         center.configure_many(scopes,changes,actor=policy.actor.text(),reason=policy.reason.text(),expected=values)
         self.reload()
 

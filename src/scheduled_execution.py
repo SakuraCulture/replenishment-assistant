@@ -664,6 +664,8 @@ def workbench_record(repo,rid):
         'overrides':{},'default_by_store':{},'sales':[x['path'] for x in loaded['intake']['files']],
         'products':'','legacy':False,'concurrency':basis['workers'],'exception':True,'export_log':[],
         'scheduled_run':rid}
+    if run['schedule'].get('automatic_lanes') is True and basis['workers']==4:
+        payload['automatic_lanes']=True
     return {'day':run['day'],'saved':run['updated'],'payload':payload},basis
 
 

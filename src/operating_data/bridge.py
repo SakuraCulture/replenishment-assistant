@@ -85,6 +85,22 @@ def background(size,cancel,progress=lambda _:None):
         shared.release(ticket)
 
 
+def _authorized(center,event,job):
+    """Recheck opt-in and current scope after any admission wait."""
+    if 'capture' not in center.features(event.access):
+        return False
+    from .effective import inherited
+    if inherited(center,event.access):
+        from .eligibility import local_authority, warehouse_authority
+        if event.access.platform=='ax':
+            from .automatic import verify_ax
+            if not job or verify_ax(local_authority(center.root),job,int(event.item),event.day)!=event:
+                raise ReviewRequired('本次采集身份或时点无法核实，请核对原任务')
+        else:
+            warehouse_authority(center.root,[event])
+    return True
+
+
 def _worker():
     global _thread
     while True:
@@ -93,10 +109,10 @@ def _worker():
                 _thread=None
                 return
             key=next(iter(_pending))
-            center,event,path=_pending[key]
+            center,event,path,job=_pending[key]
         try:
             with background(event.size,_stop):
-                if 'capture' in center.features(event.access):
+                if _authorized(center,event,job):
                     center.capture(event,path,cancel=_stop)
         except Cancelled:
             return
@@ -115,10 +131,10 @@ def shutdown():
         t.join()
 
 
-def enqueue(center,event,path):
+def enqueue(center,event,path,*,job=None):
     """Persist the intent first. If the process dies the recovery UI can resume."""
     global _thread
-    if 'capture' not in center.features(event.access):
+    if not _authorized(center,event,job):
         return
     key=(center.owner,event.fingerprint)
     with _lock:
@@ -130,7 +146,7 @@ def enqueue(center,event,path):
     if status in ('READY','REVIEW','DAMAGED'):
         return
     with _lock:
-        _pending[key]=(center,event,path)
+        _pending[key]=(center,event,path,job)
         if not _thread and not _stop.is_set():
             _thread=threading.Thread(target=_worker,name='operating-data-readback',daemon=True)
             _thread.start()
@@ -150,6 +166,8 @@ def ax_source(root,job,index):
 
 def observe_ax(path,job,previous):
     """After committing ax_jobs. Only consider newly completed result items."""
+    if job.get('command',{}).get('operation')!='replenishment.export':
+        return
     root=Path(path).absolute().parent.parent
     if not (root/'operating_data').exists() and not (root/'.operating-data.json').exists():
         return
@@ -161,7 +179,7 @@ def observe_ax(path,job,previous):
                 continue
             try:
                 event,source=ax_source(root,job,i)
-                enqueue(center,event,source)
+                enqueue(center,event,source,job=job)
             except Exception as exc:
                 warn(exc)
     except Exception as exc:
@@ -189,7 +207,7 @@ def observe_jst(root,batch,item,progress,*,day=None):
         warn(exc,progress)
 
 
-def selected(center,event,path,use,*,cancel=None,progress=lambda _:None,allow_new=True):
+def selected(center,event,path,use,*,cancel=None,progress=lambda _:None,allow_new=True,job=None):
     """A new adoption may wait for local verification, never for another export.
 
     A damaged or missing partition of an already published version cannot be
@@ -211,7 +229,12 @@ def selected(center,event,path,use,*,cancel=None,progress=lambda _:None,allow_ne
             no_conflict(db,event.id)
         if row and row[0] in ('READY','REVIEW','DAMAGED'):
             ref=center.reference(event,use)
+        elif row is None and 'capture' not in flags:
+            progress('本范围已关闭自动入库，未锁定版本，按原入口核对原件')
+            return None
         elif allow_new and 'capture' in flags:
+            if not _authorized(center,event,job):
+                raise ReviewRequired('经营资料入库许可变化，请刷新原任务')
             progress('正在核对原采集资料，沿原任务继续')
             ref=center.capture(event,path,cancel=cancel)
         else:

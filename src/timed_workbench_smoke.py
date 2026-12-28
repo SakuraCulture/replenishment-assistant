@@ -96,6 +96,8 @@ def exercise(app,win,root):
                     modal.mode.setCurrentIndex(modal.mode.findData('warehouse'))
                     modal.retry.setChecked(True)
                 else:
+                    assert modal.automatic_lanes.isChecked() and modal.workers.value()==4 and not modal.workers.isEnabled()
+                    modal.grab().save(str(root/'新任务自动.png'))
                     for selector,preset in zip(modal.days,presets):
                         selector.setCurrentIndex(selector.findData(preset['id']))
                     modal.catalog_source.setCurrentIndex(modal.catalog_source.findData('default'))
@@ -143,6 +145,7 @@ def exercise(app,win,root):
         assert pending[0]=='restock' and not pending[-1]
         restocks=sorted(scheduled.repo.list(limit=5)['items'],key=lambda row:row['planned_day'])
         assert [len(row['schedule']['stores']) for row in restocks]==[1,2]
+        assert all(r['schedule']['workers']==4 and r['schedule']['automatic_lanes'] is True for r in restocks)
         from timed_task_dispatch import Dispatch
         restarted=Dispatch(scheduled.repo)
         restarted.plans.due()

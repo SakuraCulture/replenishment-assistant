@@ -89,9 +89,13 @@ def candidate(root,batch,item,progress,cancel,*,day=None):
     old=None if use in flags else validation.candidate(receipt)
     try:
         event,path=jst_source(root,batch,item,day=day)
+        from .effective import inherited
+        if inherited(center,event.access):
+            from .eligibility import warehouse_authority
+            warehouse_authority(root,[event])
         choice=selected(center,event,path,use,progress=progress,cancel=cancel)
         if not choice:
-            return old
+            return old if old is not None else validation.candidate(receipt)
         scope=item['native']['scope']
         if (str(scope.get('taskId'))!=event.task or scope.get('warehouse')!=access.scope
                 or scope.get('expectedRows')!=event.expected_rows):

@@ -375,7 +375,7 @@ class Editor(QDialog):
         form.addRow('执行星期',days);self.date=QDateEdit();self.date.setCalendarPopup(True);self.date.setDate(self.date.date().currentDate());form.addRow('指定日期',self.date)
         self.workers=QSpinBox();self.workers.setRange(1,4);self.workers.setValue(2)
         lane=QHBoxLayout()
-        self.automatic_lanes=__import__('prep_policy').auto_box(self.workers,(existing or {}).get('automatic_lanes') is True)
+        self.automatic_lanes=__import__('prep_policy').auto_box(self.workers,existing is None or existing.get('automatic_lanes') is True)
         lane.addWidget(self.workers)
         lane.addWidget(self.automatic_lanes)
         lane.addWidget(button('多店准备方式',lambda:__import__('prep_policy').controls(self,manager.repo)))

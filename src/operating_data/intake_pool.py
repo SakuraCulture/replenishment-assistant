@@ -171,6 +171,7 @@ def prepare(root,job,files,use,cancel,progress):
         return
     entries=[]
     from .eligibility import check_receipt, local_authority, no_conflict
+    from .bridge import _authorized
     authority=None
     from .readers import check_ax_path
     for item in files:
@@ -191,7 +192,7 @@ def prepare(root,job,files,use,cancel,progress):
         with center.reader() as db:
             no_conflict(db,event.id)
             row=db.execute('SELECT state FROM dataset WHERE id=?',(event.dataset_id(CODEC,PARSER),)).fetchone()
-        if not row or row[0]=='WAITING':
+        if (not row or row[0]=='WAITING') and _authorized(center,event,job):
             entries.append((event,path))
     if len(entries)>1:
         for event,_ in entries:
