@@ -114,7 +114,13 @@ def compute(w,stack):
         def save(store,status,result,error):
             start=time.time_ns()
             notify(store,status,result,error)
-            trace.append(dict(store=store,status=status,begin=start,persisted=time.time_ns(),
+            persisted=time.time_ns()
+            from prep_payload import ScheduledView
+            if isinstance(result,ScheduledView):
+                assert result.store==store
+                result=manager.repo.value(rid,'result:'+store,expected=result.digest)
+                assert result['store']==store
+            trace.append(dict(store=store,status=status,begin=start,persisted=persisted,
                               task=result.get('task') if result else None))
         return old_run(loaded,jobs,profile,workers,save,cancel,**kw)
     stack.enter_context(patch.object(batch_service,'run',timed))
