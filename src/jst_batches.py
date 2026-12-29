@@ -573,7 +573,10 @@ def _execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=Non
         path,plan,progress,cancel,accept_issues=accept_issues),progress,cancel)
     bid = prepared['payload']['batch_id']
     with closing(sqlite3.connect(path)) as db:
+        db.execute('BEGIN')
         replay = bool(prepared['payload']['plans']) and all(db.execute('SELECT 1 FROM jst_steps WHERE operation=?',(p['operation'],)).fetchone() for p in prepared['payload']['plans'])
+        if replay and not plan['payload'].get('new_batch'):
+            prepared = confirmation.acknowledged_resume(db, prepared)
     if not replay and not background:
         prepared = confirmation.with_writer_retry(lambda: activate(
             path,prepared,progress,cancel,accept_issues=accept_issues),progress,cancel)

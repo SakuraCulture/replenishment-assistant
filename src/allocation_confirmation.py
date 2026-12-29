@@ -212,6 +212,33 @@ def read_authorized(path,bid,cancel=None):
         return {'payload':v,'digest':store.digest(v)},proof['accept_issues'],saved
 
 
+def acknowledged_resume(db, plan):
+    """Recover the precise intent saved by activate() for a completed retry.
+
+    A click on a paused batch carries the epoch before activation. Only the
+    control increment made by that click may differ. Never use this for
+    uncommitted work, to grant authority or to rewrite an existing receipt.
+    """
+    v = plan['payload']
+    if v['correction'] or not v.get('batch_id'):
+        return plan
+    row = db.execute('SELECT payload,digest FROM jst_runs WHERE runid=?', (v['runid'],)).fetchone()
+    if not row or row[1] == plan['digest']:
+        return plan
+    saved = store.decode(row)
+    epoch = v['batch_epoch']
+    if saved.get('batch_epoch') != epoch + 1:
+        return plan
+    updated = dict(v, batch_epoch=epoch + 1,
+                   plans=[dict(p, batch_epoch=epoch + 1) for p in v['plans']])
+    if (any(p.get('batch_epoch') != epoch for p in v['plans'])
+            or store.digest(updated) != row[1]):
+        raise wr.Conflict('原批确认依据与本次预览不同，请核对原批回执，未重新分配')
+    # commit() still checks the original operation, member, active generation,
+    # reservation and event under the writer lock.
+    return dict(payload=saved, digest=row[1])
+
+
 def already_committed(path,v):
     """Account for independent later rows committed before an earlier retry.
 

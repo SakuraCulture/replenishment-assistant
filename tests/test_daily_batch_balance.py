@@ -128,6 +128,21 @@ class DailyBatchBalance(unittest.TestCase):
         saved=batches.execute(f.path,reviewed)
         self.assertEqual(len(saved['generated']),2)
         self.assertFalse(saved['errors'])
+        # On resuming a paused batch, activation increments the epoch. A
+        # repeated click still carries the original preview, not that epoch.
+        repeat=batches.execute(f.path,reviewed)
+        self.assertEqual(repeat['generated'],saved['generated'])
+        self.assertFalse(repeat['errors'])
+        self.assertEqual(batches.continue_batch(f.path,bid)['generated'],saved['generated'])
+        altered=copy.deepcopy(reviewed)
+        altered['payload']['plans'][0]['rows'][0]['quantity']='1'
+        altered['digest']=orders.digest(altered['payload'])
+        with self.assertRaisesRegex(wr.Conflict,'回执|确认依据'):
+            batches.execute(f.path,altered)
+        with closing(sqlite3.connect(f.path)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM jst_steps').fetchone()[0],3)
+            self.assertEqual(batches.reservations(db,bid,'河北仓'),{'0001':120})
+            self.assertEqual(batches.reservations(db,first['batch_id'],'河北仓'),{'0001':120})
 
     def test_old_empty_field_survives_unrelated_change_and_recovery(self):
         f,first,heads=create(self)
