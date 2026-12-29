@@ -113,27 +113,15 @@ def reservations(db, wh, included, exclude=()):
     return values
 
 
-def held_elsewhere(db, wh, batch_id, exclude):
-    """Only untransferred old reservations can cross independent daily batches."""
-    totals={}
-    if not exists(db):
-        return totals
-    ignored=set(exclude)
-    has_batch = db.execute("SELECT 1 FROM sqlite_master WHERE name='jst_generation_batches'").fetchone()
-    sql="""
-        SELECT a.gid,r.sku,r.quantity FROM jst_active a
-        JOIN jst_headers h ON a.gid=h.gid
-        JOIN jst_reservations r ON a.gid=r.gid
-        LEFT JOIN jst_generation_batches b ON b.gid=a.gid
-        WHERE a.warehouse=? AND COALESCE(b.batch_id,'')<>?
-        AND json_extract(h.payload,'$.hold_since') IS NOT NULL
-        ORDER BY a.gid,r.sku"""
-    if not has_batch:
-        sql=sql.replace('LEFT JOIN jst_generation_batches b ON b.gid=a.gid','').replace("COALESCE(b.batch_id,'')","''")
-    for gid,sku,qty in db.execute(sql,(wh,batch_id)):
-        if gid not in ignored:
-            totals[sku]=totals.get(sku,Decimal(0))+Decimal(qty)
-    return {sku:allocation.text(q) for sku,q in totals.items()}
+def require_batch_balance(plan):
+    """Reject pending pre-fix allocations, without consulting other batches.
+
+    Old writers recorded positive foreign holds by demanded SKU. An absent
+    or empty map was already calculated from the correct batch balance.
+    Completed steps are replayed from receipts before this check.
+    """
+    if plan.get('batch_id') and plan.get('held_others') and plan['head'].get('kind') != 'material':
+        raise wr.Conflict(plan['head']['number']+' 旧预览扣除了其他批次的待交接库存，请重新预览本批剩余仓单后确认。已完成的分配保留。')
 
 
 def prepare_checked(path,heads,manual_order=False,correction=False,progress=lambda _:None,cancel=None,*,batch=None,current_catalogs=None,parallel=None):
@@ -212,18 +200,14 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
                     raise ValueError('重新分配须选齐该仓全部未锁已生成订单，避免改变其它订单占用')
         if not manual_order:
             orders.sort(key=lambda o: (o['saved'], o['head']['day'], o['head']['number']))
-        balances = {}; reserved = {}; cross = {}; held = {}
+        balances = {}; reserved = {}; cross = {}
         for wh, b in bases.items():
             exclude={o['old'] for o in orders if (correction or replace_allocations) and o['old']}
             used = jst_batches.reservations(db,batch['batch_id'],wh,exclude) if batch else ({} if material else reservations(db, wh, set(b['included']), exclude))
             wanted = {r['sku'] for o in orders if o['head']['warehouse']==wh for r in o['rows'] if Decimal(r['base_quantity'])>0}
             own_batch = batch['batch_id'] if batch else None
-            if own_batch and not material:
-                ignored = sorted(exclude | set(b.get('included',())))
-                held[wh] = held_elsewhere(db,wh,own_batch,ignored), ignored
-                for sku,qty in held[wh][0].items():
-                    if sku in wanted:
-                        used[sku]=used.get(sku,Decimal(0))+Decimal(qty)
+            # A daily batch starts at its own verified snapshot. Holds protect
+            # their original order, never the balance of a different batch.
             cross[wh] = material_stock.cross_reservations(db, wh, b, wanted, material=material, batch_id=own_batch, exclude=exclude)
             for sku, qty in cross[wh]['reserved'].items():
                 used[sku] = used.get(sku, Decimal(0))+Decimal(qty)
@@ -286,11 +270,6 @@ def prepare(path, heads, manual_order=False, correction=False, progress=lambda _
                      'catalog': warehouse_catalog.metadata(b['catalog']), 'draft_status': '待核对付款单'}
             if batch:
                 value.update(batch_id=batch['batch_id'],batch_epoch=batch['epoch'])
-                if wh in held:
-                    amounts,ignored=held[wh]
-                    value['held_others']={k:q for k,q in amounts.items() if k in wanted}
-                    if ignored:
-                        value['held_exclude']=ignored
                 if not batch.get('new'):
                     member=next((m for m in batch['members'] if (m['head']['oid'],m['head']['warehouse'])==(o['head']['oid'],wh)),None)
                     if not member or member['status']=='cancelled':raise wr.Conflict('订单不在本批有效范围')
@@ -358,11 +337,7 @@ def validate_plan(db, p, catalog_revisions=None, *, peer_tags=None):
             raise wr.Conflict('仓资料标签依据已更新，请重新分配：'+h['number'])
     purchases.validate_head(db, h)
     validate_replacement(db,p)
-    if p.get('batch_id') and h.get('kind')!='material':
-        actual=held_elsewhere(db,h['warehouse'],p['batch_id'],p.get('held_exclude',()))
-        needed={r['sku'] for r in p['rows'] if Decimal(r['demand'])>0}
-        if {sku:q for sku,q in actual.items() if sku in needed} != p.get('held_others',{}):
-            raise wr.Conflict('同仓商品的待交接占用已变化，请按当前库存重新预览：'+h['number'])
+    require_batch_balance(p)
     validate_allocation_gate(db,p,correction=True)
     if increases:=(p.get('manual_correction') or {}).get('material_increase'):
         from allocation_amendments import validate_material_claims

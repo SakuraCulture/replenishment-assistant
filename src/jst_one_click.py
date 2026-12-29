@@ -279,6 +279,8 @@ def shared_scope(plan,entries):
         base=spec['stocks'][wh]
         if not e:
             reasons[key]='不在本次可下单范围内'
+        elif p.get('held_others'):
+            reasons[key]='旧预览扣除了其他批次的待交接库存，请重新预览后确认'
         elif (p.get('old') or p.get('previous_payment') or p.get('old_round') or p.get('manual_correction')
               or p.get('platform_at_preview') or p.get('held_exclude')):
             reasons[key]='请从原工作台核对旧单及分配占用，未自动替换'

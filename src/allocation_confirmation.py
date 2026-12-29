@@ -195,6 +195,11 @@ def read_authorized(path,bid,cancel=None):
                 continue
             elif m['status'] not in ('pending','failed'):
                 raise wr.Conflict('原批已撤销或有仓单改版，旧动作不再继续')
+            elif p.get('held_others'):
+                # Approved but not saved. Do not replay a pre-upgrade draft
+                # that consumed a different batch's handoff reservation.
+                from jst_orders import require_batch_balance
+                require_batch_balance(p)
         if len(saved)==len(v['plans']):
             raise wr.Conflict('已确认范围已完成，其他仓单请另行确认')
         if spec['epoch']!=v['batch_epoch']:

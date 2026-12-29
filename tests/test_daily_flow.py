@@ -140,7 +140,7 @@ class Review(unittest.TestCase):
             with closing(wr.read_connection(f.path)) as db:
                 self.assertEqual(orders.active(db,f.h),gid if exported else None)
 
-    def test_other_task_cannot_consume_hold_or_delete_it(self):
+    def test_independent_daily_batch_ignores_hold_without_releasing_it(self):
         import test_jst
         case=test_jst.Service()
         case.setUp()
@@ -155,18 +155,21 @@ class Review(unittest.TestCase):
         with closing(sqlite3.connect(case.path)) as db,db:
             db.execute('BEGIN IMMEDIATE')
             rounds.protect_stock(db,head,'原需求更正')
-            self.assertEqual(orders.held_elsewhere(db,wh,'other',[]),{'0001':'40'})
+            self.assertTrue(rounds.hold(db,original['generated'][0]))
             with self.assertRaises(wr.Conflict):
                 batches.deleting_order(db,head['oid'],wh)
-            with self.assertRaises(wr.Conflict):
-                orders.validate_plan(db,plan['payload']['plans'][0])
+            orders.require_batch_balance(plan['payload']['plans'][0])
         next_plan=create(second)
-        self.assertEqual(next_plan['payload']['plans'][0]['summary']['quantity'],'60')
-        second_receipt=batches.execute(case.path,next_plan)
+        self.assertEqual(next_plan['payload']['plans'][0]['summary']['quantity'],'80')
+        # Confirm the preview made before the unrelated hold changed.
+        second_receipt=batches.execute(case.path,plan)
         self.assertTrue(second_receipt['generated'],second_receipt)
         with closing(wr.read_connection(case.path)) as db:
             self.assertEqual(batches.reservations(db,original['batch_id'],wh),{'0001':40})
-            self.assertEqual(batches.reservations(db,second_receipt['batch_id'],wh),{'0001':60})
+            self.assertEqual(batches.reservations(db,second_receipt['batch_id'],wh),{'0001':80})
+            self.assertTrue(rounds.hold(db,original['generated'][0]))
+            with self.assertRaises(wr.Conflict):
+                batches.deleting_order(db,head['oid'],wh)
 
     def test_manual_single_successor_and_late_conflict(self):
         for mode in (outcome.CANCEL,outcome.ABSENT):
