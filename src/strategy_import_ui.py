@@ -138,8 +138,10 @@ class Guided(QDialog):
         self.partial=button('仅保存正常门店',lambda:self.act(lambda:self.refresh(normal_stores=True)))
         self.handled=button('已办理回执',lambda:self.act(self.read_round))
         self.directory=button('更新门店目录',lambda:self.act(self.update_directory))
+        self.directory.setToolTip('增量补充门店，保留表外门店。完整同步或恢复请到门店档案')
+        self.store_issues=button('按店看原因',lambda:self.act(self.show_store_issues))
         self.next_btn=button('查看差异',self.advance,True)
-        layout.addLayout(row(self.exit_btn,self.handled,self.directory,None,self.back,self.partial,self.next_btn))
+        layout.addLayout(row(self.exit_btn,self.handled,self.store_issues,self.directory,None,self.back,self.partial,self.next_btn))
         self.steps(1)
         fit_dialog(self,1260,745)
         if job:
@@ -267,10 +269,28 @@ class Guided(QDialog):
             index=choices.index(value)
         receipt(self.owner,history[index]['token'])
 
+    def show_store_issues(self):
+        from interaction_ui import review_rows
+        totals=Counter()
+        first={}
+        for line,r in self.review['ledger'].items():
+            if r['state']=='待处理':
+                kind=r['group'] or '资料待核'
+                key=(r['store'] or '未识别',r['store_name'],kind,
+                     r['why'] if kind=='门店身份' else r['advice'])
+                totals[key]+=1
+                first.setdefault(key,line)
+        rows=[(code,name,totals[k],kind,first[k],hint)
+              for k in sorted(totals) for code,name,kind,hint in [k]]
+        review_rows(self,'按店核对待处理原因',('门店编码','门店','待核行','问题','首个原表行','原因与下一步'),
+                    rows,'按门店、问题和处理方法汇总。请用门店编码和问题筛选明细。\n'
+                    '同店暂缓，其他正常门店可先确认。原稿保留，修正后重新核对。','',
+                    widths=(163,220,72,106,96,360))
+
     def update_directory(self):
         from import_ui import choose
         from aoxiang_directory import import_for_settings
-        paths=choose(self,'aoxiang_stores','选择翱象完整门店目录')
+        paths=choose(self,'aoxiang_stores','选择翱象门店目录')
         if paths:
             run(self,import_for_settings,(self.owner.repo.path.parent,paths[0]),'同步门店目录并关联')
             self.refresh(cause='已更新门店目录')
@@ -281,6 +301,7 @@ class Guided(QDialog):
         division=self.review.get('division') if self.review else None
         held=step==3 and bool(self.review['issues'])
         self.directory.setVisible(held)
+        self.store_issues.setVisible(held)
         self.partial.setVisible(held)
         self.handled.setVisible(continuation)
         self.exit_btn.setText(('保留剩余草稿' if continuation else '保留全部草稿') if self.j else '取消')
@@ -303,7 +324,7 @@ class Guided(QDialog):
                 group=self.review['store_partition']
                 self.partial.setEnabled(bool(group['keys']) and not group['reason'])
                 self.message.setText(group['reason'] or ('同店异常暂缓整店。可先核对正常门店，再确认保存。' if group['keys']
-                                      else '当前每店都有待处理行，请先修正再核对。'))
+                                      else '每店都有待处理行，请按店看原因，修正后在本作业重新核对。'))
             else:
                 self.message.setText(scope+'已核对。勾选用于修正，不决定最终保存范围。')
 

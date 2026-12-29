@@ -481,12 +481,14 @@ def save(repo,review,facts,operator,progress=lambda _:None,cancel=None):
         raise ValueError('统一修订有未决成员，请先处理。其他动作可单独办理')
     token=stamp([day,actor,opts,sorted((p,key(r)) for p,r in take.items())])
     saved=now()
+    from store_history import require_strategy
     with transaction(repo.path,cancel,operation='product_holding.save',progress=progress) as db:
         db.execute(SCHEMA)
         existing=db.execute('SELECT digest,receipt FROM holding_actions WHERE id=?',(uid,)).fetchone()
         if existing:
             if existing[0]!=token:raise Conflict('同一操作编号的确认范围已变化')
             return rules.loads(existing[1])
+        require_strategy(db,(s for (s,k),r in take.items() if r.get('plan')))
         from strategy_lifecycle import check_draft
         check_draft(db,'plan',uid)
         if opts.get('resumed_from'):

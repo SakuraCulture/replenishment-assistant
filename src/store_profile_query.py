@@ -70,7 +70,9 @@ def roster(snapshot, *, schedules=None, active_strategies=()):
     blanks = {**dict.fromkeys(FIELDS, ''), 'template': None, 'target_basis': None, **dict.fromkeys(TARGETS)}
     profiles, directory, configs = (snapshot[key] for key in ('profiles', 'directory', 'configs'))
     directory_items = snapshot.get('directory_items', {})
-    keys = dict.fromkeys((*directory, *profiles, *configs))
+    continuity = snapshot.get('continuity', {})
+    known_local = sorted(c for c,item in continuity.items() if item.get('local'))
+    keys = dict.fromkeys((*directory, *profiles, *configs, *known_local))
     state = snapshot.get('association', {})
     rows = {}
     for code in keys:
@@ -82,11 +84,15 @@ def roster(snapshot, *, schedules=None, active_strategies=()):
         primary, secondary = ui.get('primary'), ui.get('secondary')
         current = snapshot['templates'].get((profile.get('template') or {}).get('id'))
         reason = state.get('blocked') or state.get('errors', {}).get(code, '')
+        local = continuity.get(code, {})
         rows[code] = {**blanks, **identity, **profile, 'code': code,
                       'identity_error':reason, 'enterprise':state.get('merchant',''),
+                      'local_verified':bool(local.get('local')), 'local_basis':local.get('basis'),
+                      'strategy_block':local.get('reason',''), 'local_sources':local.get('sources',()),
                       'identity_state':('身份冲突' if reason else '已确认' if code in directory else
+                                        '本机历史已核实' if local.get('local') else
                                         '目录外待核' if directory else '沿用原资料'),
-                      'name': profile.get('name') or directory.get(code) or config.get('name') or code,
+                      'name': profile.get('name') or directory.get(code) or config.get('name') or local.get('name') or code,
                       'directory_name': directory.get(code, ''), 'archived': code in profiles,
                       'outside': bool(directory) and code not in directory,
                       'primary': primary or '未设置', 'secondary': secondary,

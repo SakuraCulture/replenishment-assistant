@@ -292,7 +292,8 @@ def _check_target(r,day,f,products,stores,tenant):
     s,k=pair(r)
     if not r['enabled'] or (r['end'] and r['end']<day):return
     item=products.get(k)
-    if s not in stores or (isinstance(stores,dict) and stores[s].get('outside')):
+    from store_history import strategy_issue
+    if s not in stores or (isinstance(stores,dict) and strategy_issue(stores[s])):
         raise ValueError('恢复或转移需先核对门店')
     if not item or item.get('issue') or not item.get('unit') or unit_name(item['unit'])!=unit_name(r.get('unit')):
         raise ValueError('恢复或转移需核对商品档案与库存单位')
@@ -617,6 +618,10 @@ def commit(repo,review,facts,products,stores,progress=lambda x:None,cancel=None,
         if today()!=opts['day']:raise Conflict('已跨业务日，请重新核对')
         again=_review(db,review['selection'],opts,facts,products,stores,progress,cancel)
         if fingerprint(again)!=digest:raise Conflict('成员、版本或库存依据发生变化，未写入。请重新预览')
+        if opts.get('target') or opts['action'] != DELETE:
+            from store_history import require_strategy
+            require_strategy(db,(p['store'] for row in again['rows'] for p in row['changes']
+                                if p['enabled'] and (not p['end'] or p['end']>=opts['day'])),stores)
         stamp=now()
         versions=[]
         for n,r in enumerate(again['rows']):

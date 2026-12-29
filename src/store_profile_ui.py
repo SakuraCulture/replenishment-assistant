@@ -344,7 +344,8 @@ class Page(QWidget):
                           '营业中': sum(row['status'] == '营业中' for row in profiles),
                           '筹备中': sum(row['status'] == '筹备中' for row in profiles),
                           '待完善': len(profiles)-complete, '目录外待核': len(self.snapshot['pending'])})
-        self.summary.update_text(f'目录建档覆盖 {coverage} · 档案完整 {complete} 家（{rate}） · 目标SKU {target_summary}')
+        local_count = sum(r.get('local_verified',False) for r in self.directory_rows.values())
+        self.summary.update_text(f'目录建档覆盖 {coverage} · 本机历史核实 {local_count} 家 · 档案完整 {complete} 家（{rate}） · 目标SKU {target_summary}')
         manifest = self.snapshot['directory_file']
         if manifest:
             note = (f"翱象目录 · {manifest.get('source', {}).get('name', '已保存目录')} · "
@@ -355,7 +356,7 @@ class Page(QWidget):
             note = '最近同步失败 · ' + note
         if manifest:
             from store_links import describe
-            note = describe(self.snapshot['association']) + ' · ' + note
+            note = '目录内'+describe(self.snapshot['association']) + ' · ' + note
         self.directory_note.update_text(note)
         self.directory_note.setToolTip(note)
         options = {key: [(value, value) for value in sorted({row[key] for row in self.directory_rows.values() if row[key]})]
@@ -470,7 +471,7 @@ class Page(QWidget):
         config = self.snapshot['configs'].get(row['code']) or {}
         ui = config.get('ui', {})
         preset = config.get('preset', {})
-        state = ('目录外待核' if row['outside'] else '未建档' if not row['archived'] else
+        state = ('未建档' if not row['archived'] else
                  '待完善' if missing(row) else '档案完整')
         links = self.snapshot['linked'].get(row['code'],{})
         return ('', row['name'], row['code'], row['store_type'], row['primary'],
@@ -497,7 +498,7 @@ class Page(QWidget):
 
     def resume_association(self):
         from store_reconcile import resume
-        result = run(self,resume,(self.repo.path.parent,),'按已保存目录继续自动建档')
+        result = run(self,resume,(self.repo.path.parent,),'按原目录及可信历史继续自动建档')
         self.refresh()
         self.feedback.update_text(result or '请先同步完整目录')
 
@@ -509,11 +510,11 @@ class Page(QWidget):
             refs = data['linked'].get(code,{})
             rows.append((code,row['name'],row['identity_state'],'已建档' if row['archived'] else '未建档',
                          self.parameter_state(code),refs.get('商品经营策略',0),len(row['plan_names']),
-                         refs.get('历史订单',0),row['identity_error'] or '、'.join(refs)))
+                         refs.get('历史订单',0),row['identity_error'] or row.get('strategy_block') or '、'.join(row.get('local_sources') or refs)))
         for item in data['pending']:
             if item['code'] not in self.directory_rows:
                 rows.append((item['code'],'／'.join(item['names']),'目录外待核','未建档','—','—','—','—',
-                             '、'.join(item['sources'])))
+                             data.get('continuity',{}).get(item['code'],{}).get('reason') or '、'.join(item['sources'])))
         directory = data['directory']
         linked = sum('商品经营策略' in data['linked'].get(s,{}) for s in directory)
         configured = len(data['configs'].keys() & directory.keys())
@@ -576,7 +577,7 @@ class Page(QWidget):
                        ('档案状态', '待完善' if missing(current) else '档案完整'),
                        ('缺失字段', '、'.join(FIELDS[key] for key in missing(current)) or '已完善')]
             if row['outside']:
-                summary.append(('目录状态', '目录外待核'))
+                summary.append(('平台目录', '当前目录未收录，外部操作仍需核验'))
             elif row['directory_name'] and row['directory_name'] != current['name']:
                 summary.append(('翱象目录名称', row['directory_name']))
         elif code:
@@ -585,6 +586,7 @@ class Page(QWidget):
         if code in self.directory_rows:
             row = self.directory_rows[code]
             summary = [('门店身份', row['identity_error'] or row['identity_state']),
+                       ('策略维护', row.get('strategy_block') or ('沿用本机身份' if row['local_verified'] else '按原店核对')),
                        ('参数来源',self.parameter_state(code)), *summary]
             refs = self.snapshot['linked'].get(code,{})
             summary.extend([('商品策略记录',str(refs.get('商品经营策略',0))+' 条（含历史）'),

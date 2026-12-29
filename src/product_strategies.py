@@ -307,6 +307,10 @@ def prepare_one(request, current, stores, products, day):
     # An obsolete SKU can always be stopped, even after its catalog entry disappears.
     disabling = before and not normalized['enabled'] and all(
         normalized[key] == before.get(key) for key in ('name', 'reason', 'start', 'end', 'minimum', 'maximum'))
+    if not disabling and isinstance(stores,dict):
+        from store_history import strategy_issue
+        if reason := strategy_issue(stores.get(store)):
+            raise ValueError('门店身份待核 · '+store+' · '+reason)
     if store not in stores and not disabling:
         raise ValueError('门店身份无效 · '+store)
     product = products.get(sku, {})
@@ -573,9 +577,12 @@ class Repository:
         if not proposal['changes'] and not (record_unchanged and source and finalize and preflight):
             return []
         stamp = now()
+        from store_history import require_strategy
         with transaction(self.path, cancel, operation='product_holding.save', progress=progress) as db:
             from store_links import require
             require(db, (r['values']['store'] for r in proposal['changes']))
+            require_strategy(db, (r['values']['store'] for r in proposal['changes']
+                                  if r['values']['enabled']), stores)
             if preflight is not None:
                 preflight(db)
             latest = prepare(read(db, requests=proposal['requests']), proposal['requests'], stores, products, proposal['day'], cancel=cancel)

@@ -690,14 +690,11 @@ def recovered_submission(repo, j, review, actor):
 
 
 def commit(j,review,repo,cache,stores,actor,progress,cancel):
-    if j.form:
-        from catalog_write_lock import lock_file
-        from pathlib import Path
-        # Same lock order as directory adoption. Re-read the roster inside it,
-        # then let the policy writer check the version proof under transaction.
-        with lock_file(Path(repo.path).parent/'aoxiang/.store-directory.write-lock',cancel,timeout=12):
-            return _commit(j,review,repo,cache,stores,actor,progress,cancel)
-    return _commit(j,review,repo,cache,stores,actor,progress,cancel)
+    from store_history import write_scope
+    # The same lock order for Excel, bulk adjustments and ordinary edits:
+    # directory, then catalog, then the local strategy transaction.
+    with write_scope(repo.path,cancel):
+        return _commit(j,review,repo,cache,stores,actor,progress,cancel)
 
 
 def _commit(j,review,repo,cache,stores,actor,progress,cancel):

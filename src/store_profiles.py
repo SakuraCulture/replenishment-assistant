@@ -298,10 +298,19 @@ class Repository:
         plans, plan_records = _plan_names(db, tables)
         from store_links import overview, readiness
         association = readiness(db,self.path.parent,directory_file)
-        linked_data = overview(db,tables) if linked else {}
-        pending = _pending(directory, profiles, configs, plans, linked_data) if not error else []
+        from store_history import classify
+        # Include local business references even on the strategy read path; an
+        # incomplete current directory is not a list of the only local stores.
+        outside = (profiles.keys() | plans.keys() | configs.keys()) - directory.keys()
+        linked_data = overview(db,tables) if linked or (outside and association['merchant']) else {}
+        continuity = classify(db,tables,directory_file,association,profiles,configs,plans,linked_data,
+                              corrupt=error.startswith('门店目录待核'))
+        pending = _pending(directory, profiles, configs, plans, linked_data) if (not error or
+                       (association['merchant'] and not error.startswith('门店目录待核'))) else []
+        pending = [item for item in pending if not (
+            item['archived'] and continuity.get(item['code'],{}).get('local'))]
         return {'directory': directory, 'directory_items': directory_items,
-                'association':association, 'linked':linked_data,
+                'association':association, 'linked':linked_data, 'continuity':continuity,
                 'directory_file': directory_file, 'directory_error': error,
                 'profiles': profiles, 'templates': templates, 'template_versions': versions,
                 'configs': configs, 'plans': plans, 'plan_records': plan_records, 'pending': pending}

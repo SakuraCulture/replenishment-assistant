@@ -31,12 +31,18 @@ class Stores(Route):
         def enter(dialog):
             self.file(control(dialog,'选择文件'),'选择文件',self.root/'in'/(name+'.xlsx'))
             self.click(dialog.go)
-        self.modal(lambda:self.click(btn),'选择翱象完整门店目录',enter)
+        self.modal(lambda:self.click(btn),'选择翱象门店目录',enter)
 
     def sync(self,name):
         page=self.page
         def visit(dialog):
-            self.sheet(control(dialog,'导入目录并同步'),name)
+            def choose():
+                self.sheet(control(dialog,'导入目录并同步'),name)
+            if name=='dirMinus':
+                self.select(dialog.mode,1)
+                self.modal(choose,'interactionReview',lambda d:self.click(control(d,'确认完整同步')))
+            else:
+                choose()
             self.image(dialog,name)
             self.log('目录',name,note=dialog.result.original)
             self.click(control(dialog,'关闭'))
@@ -204,6 +210,150 @@ class Stores(Route):
         if repeat:assert self.report['second_locked']
         self.report['receipt']=self.m.receipt
 
+
+
+    def protect_directory(self):
+        self.click(self.win.navigation.buttons['stores'],'门店档案')
+        page=self.page=self.win.store_profile_scene
+        self.wait(lambda:page.snapshot,'打开门店档案')
+        self.sync('dirPlus')
+        self.sync('one')
+        snap=page.snapshot
+        assert len(snap['directory'])==3 and snap['directory']['0001']=='甲店新名'
+        self.image(self.win,'单店增量表外保留')
+
+        def change(dialog):
+            def complete():
+                self.sheet(control(dialog,'导入目录并同步'),'one')
+            def preview(confirmation, click):
+                table=confirmation.findChild(QTableView)
+                assert table.model().rowCount()==2
+                self.image(confirmation,click+'影响')
+                self.click(control(confirmation,click))
+            self.select(dialog.mode,1)
+            self.modal(complete,'interactionReview',lambda d:preview(d,'取消'))
+            assert len(page.snapshot['directory'])==3
+            self.modal(complete,'interactionReview',lambda d:preview(d,'确认完整同步'))
+            assert len(page.snapshot['directory'])==1 and len(page.snapshot['pending'])==2
+            self.image(dialog,'明确同步一店')
+            def restore(d):
+                self.image(d,'恢复范围')
+                self.click(control(d,'恢复上次目录'))
+            self.modal(lambda:self.click(dialog.restore),'interactionReview',restore)
+            assert page.snapshot['directory']==snap['directory']
+            assert page.snapshot['profiles']==snap['profiles']
+            self.report['restored']=dict(size=len(page.snapshot['directory']),
+                                         revisions={c:p['revision'] for c,p in page.snapshot['profiles'].items()})
+            self.image(dialog,'恢复目录档案不改')
+            self.click(control(dialog,'关闭'))
+        self.modal(lambda:self.click(control(page,'同步门店目录')),'storeDirectorySync',change)
+
+    def historical(self, case):
+        """Drive existing widgets on a signed-off, isolated regression fixture."""
+        from PySide6.QtWidgets import QLineEdit
+        proof = json.loads((self.root/'history.json').read_text('utf8'))
+        if case in ('HistoryList','HistoryReopen'):
+            self.click(self.win.navigation.buttons['stores'],'门店档案')
+            page=self.page=self.win.store_profile_scene
+            self.wait(lambda:page.snapshot,'打开门店档案')
+            limit=time.monotonic()+45
+            while len(page.snapshot['profiles']) < proof['profile'] and time.monotonic()<limit:
+                QTest.qWait(500)
+                self.click(control(page,'刷新本地'))
+            snap=page.snapshot
+            self.report['projection']=dict(directory=len(snap['directory']),profiles=len(snap['profiles']),
+                local=sorted(c for c,i in snap['continuity'].items() if i.get('local')),
+                pending=[i['code'] for i in snap['pending']],status=page.directory_note.original)
+            self.image(self.win,'本机历史补档')
+            assert len(snap['profiles'])==proof['profile'],self.report['projection']
+            assert len(snap['directory'])==1
+            self.dialog_rows(lambda:self.click(control(page,'查看关联结果')),'门店资料关联结果','补档依据')
+            return
+        self.click(self.win.navigation.buttons['parameters'],'补货策略中心')
+        page=self.win.configuration_scenes['parameters']
+        self.click(page.tabs.controls[TAB],'商品经营策略')
+        self.m=page.tabs.views[TAB]
+        self.wait(lambda:self.m.ready and self.m.manager.data and not self.m.manager.loading,'有效策略',150)
+        self.image(self.win,'有效策略')
+        if case=='HistoryCheck':
+            self.proof()
+            return
+
+        def skip(d,reason,count):
+            self.click(d.none_btn)
+            self.select(d.group,d.group.findData(reason))
+            assert len(d.visible_keys)==count,(reason,len(d.visible_keys))
+            self.click(d.all_btn)
+            self.select(d.action,1)
+            def hold(w):
+                edit=w.findChild(QLineEdit)
+                self.fill(edit,'本机回归保留原值，待核'+reason,'原店原品保护')
+                self.image(w,'独立跳过'+reason)
+                QTest.keyClick(edit,Qt.Key.Key_Return)
+            self.modal(lambda:self.click(d.apply),d.action.currentText(),hold)
+
+        def visit(d):
+            if case in ('HistoryRepeat','HistoryMix','HistoryLate'):
+                self.enter(d,'repeat',reason='本机隔离验收')
+                r=self.inspect(d,'重导对照')
+                if case=='HistoryRepeat':
+                    assert r['counts']=={'无变化':19461},r
+                if case=='HistoryLate':
+                    assert r['counts']=={'更新':12,'无变化':19449},r
+                if case=='HistoryMix':
+                    assert r['counts']=={'新增':779,'更新':64,'待处理':32,'无变化':12},r
+                    self.dialog_rows(lambda:self.click(d.store_issues),'按店核对待处理原因','原表异常')
+                    skip(d,'商品身份',30)
+                    skip(d,'上下限冲突',2)
+                    self.click(d.next_btn)
+                    self.inspect(d,'两表同店交集')
+                    self.confirm(d,True)
+                    return
+                self.click(d.exit_btn)
+                return
+            assert d.j.uid==proof['uid'] and d.j.source['file']['sha']==proof['digest']
+            assert not (self.root/'in/repeat.xlsx').exists()
+            first=self.inspect(d,'重启读回')
+            assert first['original']==proof['size']
+            self.click(d.retry)
+            again=self.inspect(d,'原位重新核对')
+            assert first['counts']==again['counts']
+            assert not any(x['group']=='门店身份' for x in d.review['ledger'].values())
+            if case=='HistoryBlock':
+                self.click(d.exit_btn)
+                return
+            if case=='HistorySmall':
+                assert again['counts']=={'待处理':835,'更新':52},again
+                self.click(d.back)
+                self.fill(d.fields['reason'],'本机隔离验收','隔离统一经营原因')
+                self.click(d.next_btn)
+                checked=self.inspect(d,'保留真实异常')
+                assert checked['counts']=={'待处理':32,'新增':803,'更新':52},checked
+                self.dialog_rows(lambda:self.click(d.store_issues),'按店核对待处理原因','按店看原因')
+                reasons=self.report['按店看原因']
+                assert len(reasons)<10 and sum(int(r[2]) for r in reasons)==32
+                skip(d,'商品身份',30)
+                skip(d,'上下限冲突',2)
+                small=self.inspect(d,'保留冲突原值')
+                assert small['counts']=={'跳过':32,'新增':803,'更新':52},small
+                self.click(d.exit_btn)
+                return
+            if case=='HistorySave':
+                assert again['counts']=={'跳过':32,'新增':803,'更新':52},again
+                assert len(d.j.edits)==32
+            elif case=='HistoryLarge':
+                assert again['counts']=={'新增':18390,'更新':1071},again
+                assert d.review['rescheduled']==1071
+                self.select(d.group,d.group.findData('改期'))
+                self.image(d,'保留原编号更新期间')
+                self.select(d.group,0)
+            else:
+                raise AssertionError(case)
+            self.click(d.next_btn)
+            self.inspect(d,'确认全表')
+            self.confirm(d,True)
+        self.open(visit,case not in ('HistoryRepeat','HistoryMix','HistoryLate'))
+
     def imports(self):
         case=self.case
         self.click(self.win.navigation.buttons['parameters'],'补货策略中心')
@@ -323,7 +473,11 @@ def exercise(app,win,root,case,report,modal,wait,shot):
     win.showMaximized()
     ui=Stores(app,win,root,case,report,modal,wait,shot)
     try:
-        if case in ('Sequence','Paused','NoProfile','Upgrade','Reload','AfterProfile','AfterRename','Old'):
+        if case=='SafeCatalog':
+            ui.protect_directory()
+        elif case.startswith('History'):
+            ui.historical(case)
+        elif case in ('Sequence','Paused','NoProfile','Upgrade','Reload','AfterProfile','AfterRename','Old'):
             ui.profiles()
         else:
             ui.imports()

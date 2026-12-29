@@ -44,7 +44,8 @@ def _identity(doc, merchant, proofs, errors):
 
 def _state(db, folder, doc):
     merchant, proofs, errors = scope(db, folder, doc)
-    if not _present(db, OWNER):
+    if not _present(db, OWNER) or not db.execute(
+            f"SELECT 1 FROM {OWNER} WHERE id=1 AND merchant<>''").fetchone():
         merchant = _legacy_check(db, merchant)
     key = _identity(doc, merchant, proofs, errors)
     found = db.execute(f'SELECT summary FROM {SYNC} WHERE id=?', (key,)).fetchone() if _present(db, SYNC) else None
@@ -156,6 +157,57 @@ def resume(folder, expected=None, *, progress=lambda _:None, cancel=None):
             progress('其他作业已保存，按最新资料重新备份后继续关联门店')
 
 
+def _history(path, progress, cancel):
+    """Project only missing basic records. Never write a platform link, roster or parameter."""
+    from store_profiles import Repository, SCHEMA as profile_schema, prepare, _publish
+    repo = Repository(path)
+    def missing(snap):
+        return {c:i for c,i in snap['continuity'].items()
+                if i.get('local') and c not in snap['profiles']}
+    with closing(read_connection(path)) as reader:
+        reader.execute('BEGIN')
+        if not _present(reader, OWNER):
+            return ''
+        snap = repo._snapshot(reader, linked=True)
+    if snap['association']['blocked']:
+        raise Conflict(snap['association']['blocked'])
+    review = missing(snap)
+    created = 0
+    keys = sorted(review)
+    for start in range(0, len(keys), CHUNK):
+        checkpoint(cancel)
+        with transaction(path,cancel,operation='store_profiles.link',progress=progress) as db:
+            current = repo._snapshot(db,linked=True)
+            ready = missing(current)
+            if current['association']['blocked']:
+                raise Conflict(current['association']['blocked'])
+            for sql in profile_schema:
+                db.execute(sql)
+            proposed = [dict(code=c, values=dict(name=ready[c]['name']))
+                        for c in keys[start:start+CHUNK] if c in ready and ready[c]==review[c]]
+            if not proposed:
+                continue
+            plan = prepare(current,proposed,mode='confirm')
+            stamp = now()
+            for change in plan['changes']:
+                checkpoint(cancel)
+                c = change['code']
+                # Protect orphaned historical revisions. They need investigation.
+                if db.execute('SELECT 1 FROM store_profile_versions WHERE code=? LIMIT 1',(c,)).fetchone():
+                    continue
+                saved = dict(change['values'], code=c, revision=1, saved=stamp, effective=stamp,
+                             operator='本机历史自动关联', action='history_link', sources=ready[c]['sources'],
+                             merchant=current['association']['merchant'], history_basis=ready[c]['basis'])
+                _publish(db,'store_profiles','store_profile_versions','code',c,1,saved)
+                created += 1
+            checkpoint(cancel)
+            refreshed = repo._snapshot(db,linked=True)
+            if any(refreshed['continuity'].get(c) != ready[c] for c in (r['code'] for r in plan['changes'])):
+                raise Conflict('历史门店核对依据发生变化，已保留原档案，请重新核对')
+        progress(f'已按本机历史补建 {created} 家门店档案')
+    return f'历史补档 {created} 家' if keys else ''
+
+
 def _resume(folder, expected, progress, cancel):
     from store_profiles import SCHEMA as profile_schema
     folder = Path(folder)
@@ -163,7 +215,9 @@ def _resume(folder, expected, progress, cancel):
     with lock_file(folder/'aoxiang/.store-directory.write-lock', cancel, timeout=12):
         doc = directory.load_for_settings(folder)
         if not doc:
-            return ''
+            if expected:
+                raise Conflict('原目录已变化，请检查目录文件')
+            return _history(path,progress,cancel) if path.exists() else ''
         if expected and expected != doc.get('adoption'):
             raise Conflict('门店目录已更新，请查看最新一次关联记录')
         if not path.exists():
@@ -188,8 +242,12 @@ def _resume(folder, expected, progress, cancel):
                     for sql in (*profile_schema, *SCHEMA):
                         db.execute(sql)
                     db.execute(f'INSERT INTO {OWNER} VALUES(1,?,?)',(merchant,saved))
-                elif merchant:
-                    db.execute(f"UPDATE {OWNER} SET merchant=? WHERE id=1 AND merchant=''",(merchant,))
+                else:
+                    # A legacy restore may contain an owner but no projection tables.
+                    for sql in (*profile_schema, *SCHEMA):
+                        db.execute(sql)
+                    if merchant:
+                        db.execute(f"UPDATE {OWNER} SET merchant=? WHERE id=1 AND merchant=''",(merchant,))
                 start = result['checked']
                 for item in doc['items'][start:start+CHUNK]:
                     checkpoint(cancel)
@@ -210,15 +268,16 @@ def _resume(folder, expected, progress, cancel):
                 db.execute(f'''INSERT INTO {SYNC} VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                     saved=excluded.saved,summary=excluded.summary''',(key,doc['version'],now(),dumps(result)))
             progress(f"门店目录已保存，已核对 {result['checked']}/{result['size']} 家")
-        return describe({'result':result})
+        return ' · '.join(filter(None,(describe({'result':result}),_history(path,progress,cancel))))
 
 
 def start(host):
     """Local, cancellable, one shot. Use the workbench's resource and exit coordination."""
     path = host.work_repository.path
     center = getattr(host,'production_tasks',None)
-    if not center or not any((root/'store-directory.json').exists()
-                         for root in (path.parent/'aoxiang',path.parent)):
+    if not center or not (any((root/'store-directory.json').exists()
+                         for root in (path.parent/'aoxiang',path.parent)) or
+                         (path.parent/'aoxiang/component-state/config/portable.config.json').exists()):
         return
     def finished(message):
         if host.closing:

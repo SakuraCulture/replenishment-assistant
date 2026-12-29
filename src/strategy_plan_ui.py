@@ -607,6 +607,7 @@ class Proposal(QDialog):
 
     def execute(self,writing=False):
         from strategy_analysis import roster_proof
+        from store_history import strategy_issue
         from product_strategy_ui import roster
         from contextlib import ExitStack
         from catalog_write_lock import acquire
@@ -634,8 +635,13 @@ class Proposal(QDialog):
                 if test and [f.get('wh'),f.get('version')]!=test:f['issue']='筛选后供货仓或版本已变化，请重新选品'
                 if entered.get('old_proof') and p.stamp(p.proof(f))!=entered['old_proof']:f['issue']='预览依据已变化，请重新配置'
                 if pair[0] not in m.stores:f['issue']='门店缺档'
+                elif opts['op'] != p.REMOVE and (issue:=strategy_issue(m.stores[pair[0]])):
+                    f['issue']=issue
             if writing:
-                with ExitStack() as stack:
+                from store_history import write_scope
+                with write_scope(m.repo.path,cancel), ExitStack() as stack:
+                    if roster_proof(roster(m.repo.path),shops)!=roster_proof(m.stores,shops):
+                        raise Conflict('门店档案已变化，请重新打开')
                     cache=m.manager.cache
                     for wh in WAREHOUSES:stack.enter_context(acquire(cache.repository.folder,wh,cancel))
                     if cache.signatures()!=h.cat.signatures:raise Conflict('仓资料已更新，请重新核对')

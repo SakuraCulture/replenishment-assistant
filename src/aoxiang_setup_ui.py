@@ -52,6 +52,7 @@ class SetupDialog(ComponentDialog):
         layout.addWidget(self.note)
         row = QHBoxLayout()
         self.import_btn = button('导入门店目录', self.import_directory)
+        self.import_btn.setToolTip('增量维护，保留表外门店。完整同步或恢复请到门店档案。')
         row.addWidget(self.import_btn)
         self.template_btn = button('下载门店目录模板', self.download_template)
         row.addWidget(self.template_btn)
@@ -183,7 +184,7 @@ class SetupDialog(ComponentDialog):
     def directory_loaded(self, data):
         self.data = data
         self.fill_directory()
-        self.status.setText(f'已留存 {len(data["items"])} 家门店 · 请到门店档案查看自动关联结果，勾选门店可核验平台身份')
+        self.status.setText(f'已增量维护，保留表外门店，现共 {len(data["items"])} 家门店 · 请到门店档案查看自动关联结果，勾选门店可核验平台身份')
 
     def download_template(self):
         from import_ui import download

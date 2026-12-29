@@ -23,7 +23,7 @@ class DirectoryLinks(unittest.TestCase):
         self.work = Work(self.root)
         self.repo = Repository(self.work.path)
 
-    def sync(self, *items, explicit=False):
+    def sync(self, *items, explicit=False, full=False):
         wb = openpyxl.Workbook()
         file = self.root/'stores.xlsx'
         wb.active.append(['门店编码','门店名称','省份','城市']+(['企业编码'] if explicit else []))
@@ -31,6 +31,11 @@ class DirectoryLinks(unittest.TestCase):
             wb.active.append(item)
         wb.save(file)
         wb.close()
+        if full:
+            from aoxiang_directory import preview_for_settings
+            review = preview_for_settings(self.root,file,'full')
+            self.assertEqual(len(review['affected']),1)
+            return import_for_settings(self.root,file,mode='full',approved=review)
         return import_for_settings(self.root, file)
 
     def bind(self, tenant, ident, employee='1'):
@@ -72,7 +77,7 @@ class DirectoryLinks(unittest.TestCase):
         self.assertEqual(first['configs'], {})
         self.assertTrue(all(p['revision']==1 and p['status']=='' and p['target'] is None for p in first['profiles'].values()))
         self.repo.commit(prepare(first,[dict(code='001',values={'name':'本机','city':'本地'})]),'用户')
-        self.sync(('001','甲新','河北','新城市'))
+        self.sync(('001','甲新','河北','新城市'),full=True)
         again = self.repo.snapshot()
         self.assertEqual([p['code'] for p in again['pending']],[code])
         self.assertEqual(again['profiles']['001']['province'],'河北')

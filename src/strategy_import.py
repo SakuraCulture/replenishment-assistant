@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import product_strategies as rules
+from store_history import strategy_issue
 import strategy_import_files as files
 from product_strategy_identity import unit_name
 from product_strategies_io import maintenance, LONG, DateError, import_day
@@ -140,7 +141,7 @@ def export_scope(path,entries,scope,repo,stores,catalog,progress,cancel):
         if current.get(p['id'])!=p:
             raise Conflict('导出范围内的原策略已变化，请刷新后重选。')
         s,k=pair_of(p)
-        if s not in stores or stores[s].get('outside'):
+        if s not in stores or strategy_issue(stores[s]):
             raise ValueError('来源门店不在本机目录，请核对 '+s)
         result.append(dict(p,store_name=stores[s]['name'],origin=p['id'],origin_revision=p['revision'],
                            barcode=barcode(catalog,k),enabled='启用' if p['enabled'] else '停用'))
@@ -190,7 +191,7 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
     if cross:
         shop=stores.get(s,{})
         product=products.get(k,{})
-        if not shop or shop.get('outside') or shop.get('name')!=raw['store_name']:
+        if not shop or strategy_issue(shop) or shop.get('name')!=raw['store_name']:
             raise Problem('门店身份','目标门店不存在、名称不符或已不在目录','核对企业和门店目录后重新交接','门店编码',locked=True)
         if (not product or product.get('issue') or product.get('name')!=raw.get('product')
                 or raw.get('barcode','')!=codes.get(k,'')):
@@ -235,7 +236,7 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
         # key into maintenance(), even when the same ID exists on this machine.
         data.pop('id',None)
         data.pop('revision',None)
-        if s not in stores or stores[s].get('outside'):
+        if s not in stores or strategy_issue(stores[s]):
             raise Problem('门店身份','目标门店不在当前有效目录','核对本机门店档案')
         product=products.get(k)
         if not product or product.get('issue'):
@@ -466,8 +467,8 @@ def evaluate(job,keys,repo,catalog,stores,cancel,detail):
         try:
             if stores.get(store,{}).get('identity_error'):
                 raise Problem('门店身份',stores[store]['identity_error'],'请核对企业和原门店身份',locked=True)
-            if stores.get(store,{}).get('outside'):
-                raise Problem('门店身份','门店不在当前目录，请核对原店','同步目录后继续本作业')
+            if reason := strategy_issue(stores.get(store)):
+                raise Problem('门店身份',reason,'到门店档案核对原店，返回本作业重新核对')
             if n in retired:
                 raise Problem('原策略已退出','原表对应策略已有退出记录，解除引用也不能覆盖现状',
                               '请保留本机，或从回收站核对。确需新建请另用简化表选择仅新增')
@@ -479,8 +480,6 @@ def evaluate(job,keys,repo,catalog,stores,cancel,detail):
             if not req:
                 rec.update(state='跳过',why=why)
                 continue
-            if stores.get(store,{}).get('outside') and req.get('enabled') is not False:
-                raise Problem('门店身份','此门店不在当前有效目录','核对目标机器的门店档案')
             old,value=rules.prepare_one(req,by_id,stores,products,job.day)
             if old and 'enabled' in req and old['enabled']==req['enabled']:
                 rec['unchanged_state']=True
@@ -573,10 +572,10 @@ def seal(job,review):
 
 def verify(db,job,review):
     from strategy_store_scope import guard,validate_selection
-    from store_links import require
+    from store_history import require_strategy
     guard(db,job)
     validate_selection(job,review)
-    require(db, (r['store'] for r in review['ledger'].values() if r['state']!='跳过'), directory=True)
+    require_strategy(db, (r['store'] for r in review['ledger'].values() if r['state']!='跳过'))
     if (review['token']!=job.form['token'] or review['seal']!=seal(job,review) or
             prior(db,review['origins'])!=review['previous'] or
             any(review['ledger'][n]['state']!='跳过' for n in retired_origins(db,job) & review['ledger'].keys())):

@@ -134,6 +134,9 @@ def validate(data):
                 or any(key in item and not isinstance(item[key], str) for key in REGION_HEADERS)):
             raise ValueError('门店目录编码或名称无效、重复')
         seen.add(item['code'])
+    removed = data.get('explicit_removals', [])
+    if (not isinstance(removed,list) or any(not isinstance(c,str) or not c or c in seen for c in removed)):
+        raise ValueError('门店目录移出记录待核，请先核对上次同步')
     if directory_version(data['items']) != data.get('version'):
         raise ValueError('门店目录内容与版本不一致，请重新导入')
     return data
@@ -170,16 +173,107 @@ def sync_status(folder):
         return {}
 
 
-def import_for_settings(folder, path, *, progress=lambda _: None, cancel=None):
+def _fingerprint(doc):
+    return hashlib.sha256(encoded(doc).encode('utf8')).hexdigest()
+
+
+def _archive(folder, before):
+    if before is None:
+        return ''
+    digest = _fingerprint(before)
+    path = folder / 'sources/store-directory/history' / (digest+'.json')
+    if not path.exists():
+        atomic_json(path, before)
+    if _fingerprint(validate(json.loads(path.read_text('utf8')))) != digest:
+        raise ValueError('同步前目录留存与原目录不一致，未采用')
+    return digest
+
+
+def _previous(folder, before):
+    digest = (before or {}).get('prior_snapshot','')
+    if not isinstance(digest,str) or not re.fullmatch('[a-f0-9]{64}',digest):
+        raise ValueError('无可核对的上次目录快照，请用原目录文件增量补回')
+    path = Path(folder) / 'aoxiang/sources/store-directory/history' / (digest+'.json')
+    data = validate(json.loads(path.read_text('utf8')))
+    if _fingerprint(data) != digest:
+        raise ValueError('上次目录快照校验失败，原目录未改变')
+    return data
+
+
+def _proposal(folder, before, data, mode):
+    from store_links import precheck
+    if mode not in ('merge','full','restore'):
+        raise ValueError('请选择增量维护或完整同步')
+    merchant = precheck(folder, data)
+    if before and before.get('enterprise') and merchant != before['enterprise']:
+        raise ValueError('原目录企业身份与当前绑定不一致，保留上次有效目录')
+    old = {v['code']:v for v in (before or {}).get('items',())}
+    incoming = {v['code']:v for v in data['items']}
+    candidate = dict(data)
+    if mode == 'merge':
+        items = dict(old)
+        for code, item in incoming.items():
+            # A partial sheet may omit regions. Keep those historical fields.
+            items[code] = {**old.get(code,{}), **item}
+        candidate.update(items=list(items.values()),version=directory_version(items.values()))
+    delta = changes(before,candidate)
+    absent = set((before or {}).get('explicit_removals', ())) | set(delta['removed'])
+    if mode=='restore':
+        absent.update(data.get('explicit_removals', ()))
+    candidate.update(explicit_removals=sorted(absent-incoming.keys()), mode=mode, changes=delta,
+                     prior_names={k:old[k]['name'] for k in delta['changed']},
+                     inherited=sorted(old.keys()-incoming.keys()) if mode=='merge' else [])
+    if merchant:
+        candidate['enterprise'] = merchant
+    receipt = dict(mode=mode, before=_fingerprint(before), source=_fingerprint([data['version'],data.get('source',{}).get('sha256'),data.get('enterprise'),data.get('prior_snapshot')]),
+                   enterprise=merchant, result=candidate['version'], original=len(old),
+                   total=len(candidate['items']), incoming=len(incoming), changes=delta,
+                   affected=[(k,old[k]['name']) for k in delta['removed']])
+    return candidate, receipt
+
+
+def preview_for_settings(folder, path, mode, *, progress=lambda _:None, cancel=None):
+    before = load_for_settings(folder)
+    data = (_previous(folder,before) if mode=='restore' else
+            read_directory(path, progress=progress, cancel=cancel))
+    return _proposal(folder,before,data,mode)[1]
+
+
+def _adopt(folder, before, data, mode, approved, cancel):
+    candidate, receipt = _proposal(folder.parent,before,data,mode)
+    if approved is not None and approved != receipt:
+        raise ValueError('目录、原件或企业在预览后已变化，请重新核对')
+    if not approved and (receipt['affected'] or mode in ('full','restore')):
+        raise ValueError('请先预览并确认完整目录范围，原目录未更改')
+    if (before and before.get('version') == candidate['version']
+            and before.get('enterprise') == candidate.get('enterprise')
+            and before.get('adoption') and before.get('mode') == mode
+            and before.get('source',{}).get('sha256') == data.get('source',{}).get('sha256')
+            and before.get('explicit_removals') == candidate['explicit_removals']):
+        previous = before.get('prior_snapshot','')
+    else:
+        previous = _archive(folder,before)
+    candidate.update(saved_at=now(), adoption=uuid4().hex, prior_snapshot=previous)
+    checkpoint(cancel)
+    atomic_json(folder/'store-directory.json', validate(candidate))
+    return candidate
+
+
+def import_for_settings(folder, path, *, progress=lambda _: None, cancel=None, mode='merge', approved=None):
     directory = Directory(Path(folder) / 'aoxiang')
     try:
-        saved = directory.save(read_directory(path, progress=progress, cancel=cancel),
-                               progress=progress, cancel=cancel, associate=True)
+        if mode == 'restore':
+            with lock_file(directory.folder / '.store-directory.write-lock', cancel):
+                before = load_for_settings(folder)
+                saved = _adopt(directory.folder,before,_previous(folder,before),mode,approved,cancel)
+        else:
+            saved = directory.save(read_directory(path, progress=progress, cancel=cancel),
+                                   progress=progress, cancel=cancel, associate=True, mode=mode, approved=approved)
     except Cancelled:
         raise
     except Exception as exc:
         atomic_json(directory.folder / 'store-directory-last-failure.json',
-                    {'at': now(), 'file': Path(path).name, 'reason': str(exc)})
+                    {'at': now(), 'file': Path(path).name if path else '恢复上次目录', 'reason': str(exc)})
         raise
     from store_reconcile import resume
     try:
@@ -203,7 +297,7 @@ class Directory:
     def load(self):
         return validate(json.loads(self.path.read_text(encoding='utf-8'))) if self.path.exists() else None
 
-    def save(self, data, *, progress=lambda _: None, cancel=None, associate=False):
+    def save(self, data, *, progress=lambda _: None, cancel=None, associate=False, mode='merge', approved=None):
         validate(data)
         checkpoint(cancel)
         source = Path(data['source']['path'])
@@ -230,25 +324,15 @@ class Directory:
             raise ValueError('已留存门店原件被改动，未采用')
         with lock_file(self.folder / '.store-directory.write-lock', cancel):
             checkpoint(cancel)
-            try:
-                before = self.load()
-                if before is None and self.folder.name == 'aoxiang':
-                    before = Directory(self.folder.parent).load()
-            except (ValueError, OSError, TypeError, KeyError):
-                before = None
-            saved = {**data, 'source': {**data['source'], 'retained_path': str(retained.resolve())},
-                     'saved_at': now(), 'changes': changes(before, data)}
+            before = self.load()
+            if before is None and self.folder.name == 'aoxiang':
+                before = Directory(self.folder.parent).load()
+            data = {**data, 'source': {**data['source'], 'retained_path': str(retained.resolve())}}
             if associate:
-                from store_links import precheck
-                merchant = precheck(self.folder.parent, data)
-                if before and before.get('enterprise') and merchant != before['enterprise']:
-                    raise ValueError('原目录企业身份与当前绑定不一致，保留上次有效目录')
-                if merchant:
-                    saved['enterprise'] = merchant
-                saved['adoption'] = uuid4().hex
-                changed = set(saved['changes']['changed'])
-                saved['prior_names'] = {v['code']:v['name'] for v in (before or {}).get('items',())
-                                        if v['code'] in changed}
+                saved = _adopt(self.folder,before,data,mode,approved,cancel)
+                progress(f'已保留 {len(saved["items"])} 家门店，平台编码核验在选店连接时执行')
+                return saved
+            saved = {**data,'saved_at':now(),'changes':changes(before,data)}
             atomic_json(self.path, saved)
         progress(f'已保存 {len(saved["items"])} 家门店；平台编码核验在选店连接时执行')
         return saved

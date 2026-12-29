@@ -239,7 +239,7 @@ def check_scope(job, proposal, inventory, catalog, cancel):
 
 def roster_proof(stores,selected):
     fields=('code','name','outside','primary','secondary','status','archived','template','current_template',
-            'identity_error','enterprise')
+            'identity_error','enterprise','local_basis','strategy_block')
     return {s:digest(tuple(stores[s].get(k) for k in fields)) if s in stores else None for s in selected}
 
 

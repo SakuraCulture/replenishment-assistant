@@ -24,7 +24,7 @@ def _code(value):
     return str(value).strip() if isinstance(value, (str, int)) and not isinstance(value, bool) else ''
 
 
-def binding(folder):
+def binding(folder, *, evidence=None):
     """Use the saved enterprise, not an operator, account or stale browser session."""
     file = Path(folder) / 'aoxiang/component-state/config/portable.config.json'
     if not file.exists():
@@ -41,7 +41,15 @@ def binding(folder):
         errors = {}
         for target in config.get('targets', ()):
             code = _code(target.get('buyerWarehouseCode'))
-            if not code or not target.get('enabled', True):
+            if not code:
+                continue
+            if evidence is not None:
+                item = evidence.setdefault(code, {})
+                if target.get('enabled', True) is not True:
+                    item['disabled'] = True
+                if target.get('mappingVerifiedAt') and code == str(target['buyerWarehouseCode']):
+                    item['name'] = _code(target.get('displayName'))
+            if not target.get('enabled', True):
                 continue
             identity = {k: _code(target[k]) for k in ('buyerWarehouseId', 'warehouseId', 'storeId', 'storeCode')
                         if _code(target.get(k))}
@@ -53,11 +61,11 @@ def binding(folder):
         raise Conflict('翱象企业资料不可读，请核对原资料目录') from exc
 
 
-def scope(db, folder, directory=None):
-    bound, targets, errors = binding(folder)
+def scope(db, folder, directory=None, *, evidence=None):
+    bound, targets, errors = binding(folder, evidence=evidence)
     row = db.execute(f'SELECT merchant FROM {OWNER} WHERE id=1').fetchone() if _present(db, OWNER) else None
     original = row[0] if row else ''
-    if not row:
+    if not original:
         # Compact audit headers also protect pre-upgrade workspaces while the
         # first resumable link task is pending. No history payloads on this path.
         from store_reconcile import _legacy_check
@@ -72,6 +80,8 @@ def scope(db, folder, directory=None):
         for code, proof in db.execute(f'SELECT code,proof FROM {LINKS}'):
             before = loads(proof)
             current = targets.get(code, {})
+            if evidence is not None and current.keys() & before.keys():
+                evidence.setdefault(code,{})['matched'] = True
             if any(current[k] != before[k] for k in current.keys() & before.keys()):
                 errors[code] = '原平台门店身份与现有编码不符，请核对原绑定'
             prior[code] = before
@@ -83,7 +93,8 @@ def precheck(folder, directory):
     if path.is_file():
         with closing(read_connection(path)) as db:
             merchant = scope(db, folder, directory)[0]
-            if not _present(db, OWNER):
+            if not _present(db, OWNER) or not db.execute(
+                    f"SELECT 1 FROM {OWNER} WHERE id=1 AND merchant<>''").fetchone():
                 from store_reconcile import _legacy_check
                 merchant = _legacy_check(db, merchant)
             return merchant
@@ -147,8 +158,9 @@ def overview(db, tables):
 
 
 def readiness(db, folder, directory):
+    evidence = {}
     try:
-        merchant, proofs, errors = scope(db, folder, directory)
+        merchant, proofs, errors = scope(db, folder, directory, evidence=evidence)
     except Conflict as exc:
         return dict(merchant='', errors={}, blocked=str(exc), result={})
     result = {}
@@ -169,7 +181,8 @@ def readiness(db, folder, directory):
                     status=value.get('reason','')
             except (ValueError,OSError,AttributeError):
                 status='上次建档状态待核'
-    return dict(merchant=merchant, errors=errors, blocked='', result=result, status=status)
+    return dict(merchant=merchant, errors=errors, blocked='', result=result, status=status,
+                evidence=evidence, proofs=proofs, consistent_ids=[c for c,x in evidence.items() if x.get('matched')])
 
 
 def describe(state):
