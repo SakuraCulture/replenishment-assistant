@@ -666,6 +666,27 @@ class OrderLayout:
             return center.allocation_routes.get(key)
         return None
 
+    def advance_one_click(self, scope, shared, results):
+        """Consume only the complete matching handoff. Decisions still come from saved tasks."""
+        if (not self.signed_batch or not self.saved_handoff or self.saved_handoff[0] != 'jst'
+                or not scope or scope.updated or scope.retired.is_set() or not scope.versions):
+            return
+        versions = {(oid, wh): version for oid, wh, version in self.handoff_operations}
+        if scope.versions != versions:
+            return
+        from order_keys import execution_reference
+        def key(head):
+            return execution_reference(head)[:5]
+        expected = {key(head) for head in self.saved_handoff[1]}
+        planned = {key(p['head']): p['gid'] for p in shared['payload']['plans']}
+        saved = {key(r['head']): r['allocated_gid'] for r in results if r.get('allocated_gid')}
+        if (len(expected) != len(results) or set(planned) != expected or saved != planned):
+            return
+        self.advance_after_allocation(self.handoff_operations, {
+            'prepare_platform': True,
+            'generated_heads': [{'head': r['head'], 'gid': r['allocated_gid']} for r in results],
+        })
+
     def advance_after_allocation(self, versions, receipt):
         if not versions or self.handoff_operations != versions or not receipt.get('prepare_platform'):
             return

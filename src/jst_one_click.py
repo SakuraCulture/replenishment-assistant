@@ -86,6 +86,32 @@ def _configuration(db, head):
     return shop, profile
 
 
+def _first_allocation_round(db, head, basis):
+    """An operations publication starts a round even before the first allocation."""
+    from daily_order_rounds import current
+
+    marker = generations.allocation_round(db, head)
+    if not marker or basis.get('stage') != 'operations':
+        return None
+    evidence = (basis.get('dependencies') or {}).get('operations')
+    if not evidence or not evidence.get('version') or not evidence.get('digest'):
+        return None
+    token = f"operations:{evidence['version']}"
+    if tuple(marker) != (token, 0, 0):
+        return None
+    signed = current(db, head, 'operations')
+    if (not signed or signed['revision'] != head['revision'] or
+            signed['version'] != evidence['version'] or not signed['ref'] or
+            signed['ref'] != evidence['digest']):
+        return None
+    # A superseded generation can still own stock even with no active pointer.
+    # Do not grant replacement authority to a later upstream revision.
+    if db.execute('SELECT 1 FROM jst_generations WHERE oid=? AND warehouse=? LIMIT 1',
+                  _key(head)).fetchone():
+        return None
+    return token
+
+
 def _prepare_entry(path, db, head, pending, cancel):
     purchases.validate_head(db, head)
     from order_keys import validate_demand_basis
@@ -153,6 +179,10 @@ def _prepare_entry(path, db, head, pending, cancel):
     company=automatic.allocation_company(db,generation) if gid and is_daily else None
     config = dict(company=company,daily=is_daily, prior=prior, shop=shop, profile_version=profile['version'], binding=binding,
                   review_reason=reason, resume_review=resume)
+    if is_daily and not gid and not original:
+        initial = _first_allocation_round(db, head, basis)
+        if initial:
+            config['first_allocation_round'] = initial
     return {'head': head, 'mode': 'order' if gid else 'allocate', 'gid': gid, 'basis': generations.digest(basis),
             'online': (original or {}).get('online'), 'sequence': (original or {}).get('sequence'), **config}
 
@@ -281,7 +311,8 @@ def shared_scope(plan,entries):
             reasons[key]='不在本次可下单范围内'
         elif p.get('held_others'):
             reasons[key]='旧预览扣除了其他批次的待交接库存，请重新预览后确认'
-        elif (p.get('old') or p.get('previous_payment') or p.get('old_round') or p.get('manual_correction')
+        elif (p.get('old') or p.get('previous_payment') or p.get('manual_correction')
+              or p.get('old_round') != e.get('first_allocation_round')
               or p.get('platform_at_preview') or p.get('held_exclude')):
             reasons[key]='请从原工作台核对旧单及分配占用，未自动替换'
         elif (not same_head(p['head'],e['head']) or generations.digest(p['basis'])!=e['basis']):

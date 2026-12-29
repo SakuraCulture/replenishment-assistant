@@ -98,8 +98,30 @@ def one_click(w):
                missing=sorted(missing),reason=[r for r in report if '资料待核' in r[-1]])
 
 
+def one_click_through_receipt(w):
+    """Keep the originally signed batch selected through all simulated handoffs."""
+    one_click(w)
+    w.jst.ship()
+    w.press(w.desk.nav[None])
+    w.wait(lambda:w.desk.stage is None and w.desk.current is w.page and w.page.table.isEnabled(),
+           '回到原签发批次')
+    w.shot(w.win,'回到原签发批次')
+    w.payment(w.n)
+    w.authorize(w.n)
+    w.receipts(w.n)
+    w.verify()
+
+
 def prepare(w,stack):
     w.jst.catalog_items=copy.deepcopy(w.sample['catalog_items'])
+    if w.spec.get('qa_one_click_settlement'):
+        require(w.spec['synthetic'] is True and w.spec['live_platform'] is False and
+                w.scenario == 'alloc-one' and w.spec.get('prior_sha256') and
+                w.sample['profile'] == 'independent' and w.n == 3, '仅限双店隔离平台样本')
+        w.jst.stock['河北仓'] = 120
+        w.jst.carton = 12
+        w.on_operations = one_click_through_receipt
+        return
     if w.scenario in ('alloc-except','alloc-unknown','alloc-mixed'):
         del w.jst.catalog_items['河北仓'][w.orders['QA87001|河北仓']['sku']]
     if w.scenario=='alloc-links':
