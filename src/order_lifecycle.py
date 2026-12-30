@@ -390,6 +390,24 @@ def commit(path, plan, progress=lambda _: None, cancel=None):
     return result
 
 
+def _changed_source_message(plan, source):
+    """Name the affected preview documents, never the selected row or a previous attachment."""
+    name = Path(source.get('path') or source.get('name') or '原文件').name
+    affected = {}
+    for part in plan.get('plans', ()):
+        # An unchanged business version can retain its old payload. In that case
+        # only source_evidence carries the files being reviewed on this attempt.
+        basis = part.get('source_evidence') or part['payload']
+        if any(f['sha'] == source['sha'] for f in basis.get('files', ())):
+            head = part['head']
+            affected[head['number'], head['warehouse']] = None
+    message = f'原文件在预览后变化，请重新读取「{name}」。'
+    if not affected:
+        return message
+    orders = '、'.join(f'{number}（{warehouse}）' for number, warehouse in affected)
+    return f'{message}\n关联仓单 {len(affected)} 张，{orders}'
+
+
 def _commit(path, plan, progress=lambda _: None, cancel=None):
     checkpoint(cancel); contents = []
     for i, f in enumerate(plan['files']):
@@ -400,7 +418,8 @@ def _commit(path, plan, progress=lambda _: None, cancel=None):
             if not row:raise ValueError('历史原件缺失')
             raw=row[0]
         else:raw = Path(f['path']).read_bytes()
-        if hashlib.sha256(raw).hexdigest() != f['sha']: raise ValueError('原文件在预览后变化，请重新读取')
+        if hashlib.sha256(raw).hexdigest() != f['sha']:
+            raise ValueError(_changed_source_message(plan, f))
         contents.append((f, raw)); progress(RowProgress(f'留存原件 {i+1}/{len(plan["files"])}', i+1, len(plan['files'])))
     checkpoint(cancel)
     import storage_chunks
