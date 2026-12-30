@@ -361,6 +361,11 @@ class Walk:
         else:
             task = mm.repo.manual(self.spec['schedule'])
         self.result['schedule_id'] = task['id']
+        # begin() stops the dispatcher until the synthetic adapters are installed.
+        # A cold start may still be reconciling stores. Keep the normal dispatcher
+        # active after enqueue, so a deferred first poll gets its regular retry.
+        if not mm.timer.isActive():
+            mm.timer.start()
         mm.poll()
         def finished():
             if mm.reader or mm.worker:
