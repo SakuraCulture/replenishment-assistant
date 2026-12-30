@@ -67,6 +67,8 @@ def verified_read(source, cancel):
                 if row['source']['sha'] != source.digest:
                     raise ValueError('已核原表来源不一致，请重新读取')
                 row['source']['file'] = path.name
+                # Projections from older versions may contain a broken identifier.
+                adapter.checked_sku(row['sku'], row)
         trace('复用原表行', source=source.digest[:12], ordinal=source.index,
               rows=sum(len(s['rows']) for s in value['scans']))
     else:

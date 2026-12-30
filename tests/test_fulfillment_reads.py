@@ -132,6 +132,81 @@ class ReRead(unittest.TestCase):
         self.assertFalse(data['documents'])
         self.assertIn('公式无缓存',data['issues'][0]['message'])
 
+    def test_damaged_sku_blocks_the_entire_source_but_not_an_independent_file(self):
+        good = self.source(7)
+        bad = self.source(12)
+        book = openpyxl.load_workbook(bad)
+        sheet = book.active
+        col = [c.value for c in sheet[1]].index('商品编码') + 1
+        sheet.append([c.value for c in sheet[2]])
+        sheet.cell(3, col).value = '00\ufffd1'
+        book.save(bad)
+        book.close()
+        for result in (self.load(bad, good), lifecycle_batch.read([bad, good], 'return')):
+            self.assertEqual(len(result['issues']), 1)
+            self.assertRegex(result['issues'][0]['message'], r'业务明细 第3行.*商品编码.*损坏')
+            self.assertEqual(len(result['documents']), 1)
+            self.assertEqual([r['quantity'] for r in result['documents'][0]['scan']['rows']], ['7'])
+        self.assertFalse(self.c.view()['present']['return'])
+
+    def test_previous_projection_and_renamed_file_do_not_bypass_sku_checks(self):
+        p = self.source(12)
+        data = self.load(p)
+        scan = data['documents'][0]['scan']
+        scan['rows'][0]['sku'] = '\ufffd'
+        cached = dict(scans=[scan], unknown=[], sheets=[['return', '业务明细']])
+        copy = self.root/'曾读取的回传.xlsx'
+        shutil.copyfile(p, copy)
+        with patch.object(cache, 'read', return_value=cached), patch.object(reads, '_parse', side_effect=AssertionError):
+            result = self.load(copy)
+        self.assertFalse(result['documents'])
+        self.assertIn('曾读取的回传.xlsx / 业务明细 第2行', result['issues'][0]['message'])
+        with self.assertRaisesRegex(ValueError, '商品编码.*损坏'):
+            lifecycle_batch.prepare(self.path, data['documents'])
+
+    def test_damaged_v1_preview_cannot_be_saved_or_retried(self):
+        # Simulate a real pending checkpoint with intact digests from the old reader.
+        import lifecycle_io
+        import lifecycle_recovery
+        import order_lifecycle
+        with patch.object(lifecycle_io, 'checked_sku', side_effect=lambda sku, *args:sku):
+            plan = self.c.plan(self.c.scan(items=[{'商品编码':'\ufffd','门店确认数量':12}]))
+        item = plan['plans'][0]
+        self.assertEqual(item['payload']['extra'], ['\ufffd'])
+        self.assertIn('0001', item['payload']['missing'])
+        interrupted = lifecycle_recovery.begin(self.path, plan)
+        with self.assertRaisesRegex(ValueError, '业务明细 第2行.*商品编码.*损坏'):
+            lifecycle_recovery.recover(self.path, interrupted['id'])
+        self.assertEqual(lifecycle_recovery.inspect(self.path, interrupted['id'])['action'], 'retry')
+        with patch.object(lifecycle_recovery, 'execute', side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, '商品编码.*损坏'):
+                order_lifecycle.commit(self.path, plan)
+        self.assertFalse(self.c.view()['present']['return'])
+
+    def test_completed_legacy_receipt_is_still_readable_without_new_effects(self):
+        import lifecycle_io
+        import lifecycle_recovery
+        with patch.object(lifecycle_io, 'checked_sku', side_effect=lambda sku, *args:sku):
+            self.c.save(items=[{'商品编码':'\ufffd','门店确认数量':12}])
+        saved, = lifecycle_recovery.recent(self.path)
+        with closing(sqlite3.connect(self.path)) as db:
+            before = db.execute('select * from lifecycle_versions').fetchall()
+            self.assertEqual(len(before), 1)
+            with patch.object(lifecycle_batch.service, 'commit', side_effect=AssertionError):
+                status = lifecycle_recovery.recover(self.path, saved['id'])
+            self.assertEqual(status['action'], 'completed')
+            self.assertTrue(status['receipt'])
+            self.assertEqual(db.execute('select * from lifecycle_versions').fetchall(), before)
+
+    def test_real_extra_and_long_text_still_preserve_exact_codes_and_missing_origin(self):
+        plan = self.c.plan(self.c.scan(items=[{'商品编码':'0001234567890123456', '商品名称':'样品\ufffd'},
+                                              {'商品编码':'新品-01', '门店确认数量':0}]))
+        part = plan['plans'][0]['payload']
+        self.assertCountEqual(part['extra'], ['0001234567890123456','新品-01'])
+        self.assertIn('0001', part['missing'])
+        lifecycle_batch.service.commit(self.path, plan)
+        self.assertTrue(self.c.view()['present']['return'])
+
     def test_before_save_changed_original_is_not_accepted_from_projection(self):
         p=self.source(3)
         before=self.load(p)

@@ -17,8 +17,8 @@ from normal_orders import read_repository as repository
 from lifecycle_facts import current, upstream, legacy_return, legacy_return_record, full_head, match_payment_rows
 from runtime_support import checkpoint, Cancelled
 from export_progress import RowProgress
-from lifecycle_io import STAGES, TITLES, QUANTITIES, DOCNUM, DOCDATE, fields
-from lifecycle_io import ALL_STAGES
+import lifecycle_io
+from lifecycle_io import ALL_STAGES, STAGES, TITLES, QUANTITIES, DOCNUM, DOCDATE, fields
 import lifecycle_routes as flow
 from jst_order_guards import guard_operations, guard_payment
 from jst_shipping import read as read_shipments
@@ -199,7 +199,7 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
         check_manual_payment(db,head,receipt_purchase,basis)
     if explicit_zero and not basis['ready']:raise ValueError('上游未就绪，不能确认整单为0')
     from store_consumables import document_codes, require_allowed
-    incoming = {row['sku'] for row in raw_rows}
+    incoming = {lifecycle_io.checked_sku(row['sku'], row) for row in raw_rows}
     restricted = document_codes(db, head, incoming | basis['products'].keys())
     require_allowed(incoming, restricted, head['number'])
     products = {sku: row for sku, row in basis['products'].items() if sku not in restricted}
@@ -373,6 +373,13 @@ def commit(path, plan, progress=lambda _: None, cancel=None):
     import lifecycle_recovery
     from work_progress import report
     documents=plan.get('plans',())
+    # An interrupted, pre-upgrade save can resume without scanning or planning.
+    # Leave completed receipts alone. Validate before creating a new checkpoint.
+    for part in documents:
+        checkpoint(cancel)
+        payload = part['payload']
+        for row in payload.get('raw_rows', payload.get('rows', ())):
+            lifecycle_io.checked_sku(row['sku'], row)
     count=len(documents)
     label={'return':'门店回传','operations':'运营签发'}.get(documents[0].get('stage')) if count else ''
     if label:

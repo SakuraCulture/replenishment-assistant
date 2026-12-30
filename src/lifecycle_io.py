@@ -102,6 +102,17 @@ def revision(value):
     if not n.is_finite() or n <= 0 or n != n.to_integral_value(): raise ValueError('签发修订须为正整数或V001')
     return int(n)
 
+def checked_sku(sku, row=None):
+    """A replacement character signals lost identifier data, never an extra SKU."""
+    if isinstance(sku, str) and '\ufffd' in sku:
+        location = ''
+        if row:
+            source = row.get('source') or next(iter(row.get('sources') or ()), {})
+            if source:
+                location = f"{source.get('file','')} / {source.get('sheet','')} 第{source.get('row','?')}行："
+        raise ValueError(location + '商品编码含损坏字符，不能识别为清单外商品。请核实原编码，按文本修正后重新导入')
+    return sku
+
 @timed
 def scan(stage, specs, progress=lambda _: None, cancel=None, *, opened=None):
     names = fields(stage); rows = []; files = []
@@ -205,7 +216,7 @@ def scan(stage, specs, progress=lambda _: None, cancel=None, *, opened=None):
                     wh = str(d['供货仓'] or '').strip()
                     if wh and wh not in ('河北仓', '山东仓'): raise ValueError('供货仓须为河北仓或山东仓')
                     currency = str(d.get('币种') or '').strip()
-                    rows.append({'sku': base.code(d['商品编码']), 'name': str(d['商品名称'] or ''), 'signed_number': signed, 'revision': rev, 'store': base.code(d['门店编码'], True), 'warehouse': wh, 'document_number': doc, 'document_date': day, 'quantity': qty, 'unit': unit, 'factor': factor, 'conversion_basis': basis, 'base_quantity': converted, 'amount': base.number(d.get('实际金额'), stage != 'payment'), 'currency': currency, 'note': d['备注'], 'source': {'sha': spec['sha'], 'file': p.name, 'sheet': ws.title, 'row': n}, 'raw_headers': spec['headers'], 'raw_values': list(cells)})
+                    rows.append({'sku': checked_sku(base.code(d['商品编码'])), 'name': str(d['商品名称'] or ''), 'signed_number': signed, 'revision': rev, 'store': base.code(d['门店编码'], True), 'warehouse': wh, 'document_number': doc, 'document_date': day, 'quantity': qty, 'unit': unit, 'factor': factor, 'conversion_basis': basis, 'base_quantity': converted, 'amount': base.number(d.get('实际金额'), stage != 'payment'), 'currency': currency, 'note': d['备注'], 'source': {'sha': spec['sha'], 'file': p.name, 'sheet': ws.title, 'row': n}, 'raw_headers': spec['headers'], 'raw_values': list(cells)})
                     rows[-1]['quantity_origin']='blank' if blank else 'zero' if Decimal(qty)==0 else 'value'
                     if ref:rows[-1]['identity_reference']={k:ref[k] for k in ('number','store','warehouse','day','revision','digest')}
                     if candidates:rows[-1]['identity_candidates']=[{k:e[k] for k in ('number','store','warehouse','day','revision','digest')} for e in candidates]
