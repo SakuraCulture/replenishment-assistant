@@ -34,7 +34,8 @@ def table(root,path,warehouse,choice,required,alternate,cancel):
     if warehouse!=access.scope:
         raise ReviewRequired('不得借用其他仓资料')
     check_path(center,event,path)
-    return event.source_sha,center.read_table(ref,access,use,required,alternate=alternate,cancel=cancel)
+    return event.source_sha,center.read_table(ref,access,use,required,alternate=alternate,
+                                               cancel=cancel,shadow=choice.get('mode')=='shadow')
 
 
 def projection(expected,actual):
@@ -88,9 +89,13 @@ def candidate(root,batch,item,progress,cancel,*,day=None):
     old=None if use in flags else validation.candidate(receipt)
     try:
         event,path=jst_source(root,batch,item,day=day)
+        from .effective import inherited
+        if inherited(center,event.access):
+            from .eligibility import warehouse_authority
+            warehouse_authority(root,[event])
         choice=selected(center,event,path,use,progress=progress,cancel=cancel)
         if not choice:
-            return old
+            return old if old is not None else validation.candidate(receipt)
         scope=item['native']['scope']
         if (str(scope.get('taskId'))!=event.task or scope.get('warehouse')!=access.scope
                 or scope.get('expectedRows')!=event.expected_rows):
@@ -127,6 +132,7 @@ def published(root,catalogs,use,progress,cancel,*,continuing=False):
     if use not in ('daily','strategy','update','scheduled','stockout'):
         raise ReviewRequired('商品资料不能代替本轮库存刷新')
     result={}
+    to_check=[]
     for wh,c in catalogs.items():
         choice=c.get('operating')
         if not choice:
@@ -149,6 +155,7 @@ def published(root,catalogs,use,progress,cancel,*,continuing=False):
             continue
         current=dict(choice,use=use)
         _,_,_,_,event=_scope(current,root,'jst',c['source_sha256'])
+        to_check.append(event)
         evidence=dict(c['source_observation'],kind='jst_full_archive')
         if (str(evidence.get('taskId'))!=event.task or evidence.get('queriedAt')!=event.observed
                 or evidence.get('expectedRows')!=event.expected_rows):
@@ -160,6 +167,8 @@ def published(root,catalogs,use,progress,cancel,*,continuing=False):
         data.update(imported_at=c['imported_at'],operating=current)
         check_projection(center,ref,data)
         result[wh]=data
+    from .eligibility import warehouse_authority
+    warehouse_authority(root,to_check)
     return result
 
 

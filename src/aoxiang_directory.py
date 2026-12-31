@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import tempfile
+from uuid import uuid4
 from pathlib import Path
 
 import openpyxl
@@ -47,6 +48,7 @@ def read_directory(path, *, progress=lambda _: None, cancel=None):
     before = file_hash(path)
     book = openpyxl.load_workbook(path, read_only=True, data_only=True, keep_links=False)
     candidates = []
+    enterprises = set()
     try:
         for sheet in book:
             checkpoint(cancel)
@@ -65,12 +67,15 @@ def read_directory(path, *, progress=lambda _: None, cancel=None):
                             raise ValueError(f'{sheet.title} 第{row_number}行存在多个{aliases[0]}列')
                         if found:
                             regions[key] = found[0]
+                    company = [i for i, v in enumerate(header) if v in ('企业编码','所属企业编码')]
+                    if len(company) > 1:
+                        raise ValueError('门店目录中有多个企业编码列')
                     candidates.append((sheet.title, row_number, header.index('门店编码'),
-                                       header.index('门店名称'), regions))
+                                       header.index('门店名称'), regions, company))
                     break
         if len(candidates) != 1:
             raise ValueError('需要且只能有一个含“门店编码、门店名称”的数据表，列位置可变')
-        sheet_name, header_row, code_col, name_col, region_cols = candidates[0]
+        sheet_name, header_row, code_col, name_col, region_cols, company = candidates[0]
         sheet = book[sheet_name]
         items, by_code, duplicates = [], {}, 0
         for number, row in enumerate(sheet.iter_rows(min_row=header_row + 1, values_only=True), header_row + 1):
@@ -78,6 +83,14 @@ def read_directory(path, *, progress=lambda _: None, cancel=None):
             if not any(v is not None and v != '' for v in row):
                 continue
             code, error = identifier(row[code_col] if len(row) > code_col else None)
+            if company:
+                idx = company[0]
+                value, problem = identifier(row[idx] if idx < len(row) else None)
+                if problem or not value or value != value.strip():
+                    raise ValueError(f'{sheet_name} 第{number}行企业编码待核')
+                enterprises.add(value)
+                if len(enterprises) > 1:
+                    raise ValueError('同一份目录有不同企业的门店，未采用')
             raw_name = row[name_col] if len(row) > name_col else None
             if error or code != code.strip():
                 raise ValueError(f'{sheet_name} 第{number}行：{error or "门店编码含前后空格，请修正原表"}')
@@ -106,6 +119,7 @@ def read_directory(path, *, progress=lambda _: None, cancel=None):
     if not items:
         raise ValueError('门店目录没有有效门店')
     return {'schema': 1, 'version': directory_version(items), 'items': items, 'duplicate_rows': duplicates,
+            **({'enterprise':enterprises.pop()} if enterprises else {}),
             'source': {'path': str(path), 'name': path.name, 'sha256': before, 'sheet': sheet_name, 'header_row': header_row},
             'saved_at': None}
 
@@ -120,6 +134,9 @@ def validate(data):
                 or any(key in item and not isinstance(item[key], str) for key in REGION_HEADERS)):
             raise ValueError('门店目录编码或名称无效、重复')
         seen.add(item['code'])
+    removed = data.get('explicit_removals', [])
+    if (not isinstance(removed,list) or any(not isinstance(c,str) or not c or c in seen for c in removed)):
+        raise ValueError('门店目录移出记录待核，请先核对上次同步')
     if directory_version(data['items']) != data.get('version'):
         raise ValueError('门店目录内容与版本不一致，请重新导入')
     return data
@@ -156,17 +173,120 @@ def sync_status(folder):
         return {}
 
 
-def import_for_settings(folder, path, *, progress=lambda _: None, cancel=None):
+def _fingerprint(doc):
+    return hashlib.sha256(encoded(doc).encode('utf8')).hexdigest()
+
+
+def _archive(folder, before):
+    if before is None:
+        return ''
+    digest = _fingerprint(before)
+    path = folder / 'sources/store-directory/history' / (digest+'.json')
+    if not path.exists():
+        atomic_json(path, before)
+    if _fingerprint(validate(json.loads(path.read_text('utf8')))) != digest:
+        raise ValueError('同步前目录留存与原目录不一致，未采用')
+    return digest
+
+
+def _previous(folder, before):
+    digest = (before or {}).get('prior_snapshot','')
+    if not isinstance(digest,str) or not re.fullmatch('[a-f0-9]{64}',digest):
+        raise ValueError('无可核对的上次目录快照，请用原目录文件增量补回')
+    path = Path(folder) / 'aoxiang/sources/store-directory/history' / (digest+'.json')
+    data = validate(json.loads(path.read_text('utf8')))
+    if _fingerprint(data) != digest:
+        raise ValueError('上次目录快照校验失败，原目录未改变')
+    return data
+
+
+def _proposal(folder, before, data, mode):
+    from store_links import precheck
+    if mode not in ('merge','full','restore'):
+        raise ValueError('请选择增量维护或完整同步')
+    merchant = precheck(folder, data)
+    if before and before.get('enterprise') and merchant != before['enterprise']:
+        raise ValueError('原目录企业身份与当前绑定不一致，保留上次有效目录')
+    old = {v['code']:v for v in (before or {}).get('items',())}
+    incoming = {v['code']:v for v in data['items']}
+    candidate = dict(data)
+    if mode == 'merge':
+        items = dict(old)
+        for code, item in incoming.items():
+            # A partial sheet may omit regions. Keep those historical fields.
+            items[code] = {**old.get(code,{}), **item}
+        candidate.update(items=list(items.values()),version=directory_version(items.values()))
+    delta = changes(before,candidate)
+    absent = set((before or {}).get('explicit_removals', ())) | set(delta['removed'])
+    if mode=='restore':
+        absent.update(data.get('explicit_removals', ()))
+    candidate.update(explicit_removals=sorted(absent-incoming.keys()), mode=mode, changes=delta,
+                     prior_names={k:old[k]['name'] for k in delta['changed']},
+                     inherited=sorted(old.keys()-incoming.keys()) if mode=='merge' else [])
+    if merchant:
+        candidate['enterprise'] = merchant
+    receipt = dict(mode=mode, before=_fingerprint(before), source=_fingerprint([data['version'],data.get('source',{}).get('sha256'),data.get('enterprise'),data.get('prior_snapshot')]),
+                   enterprise=merchant, result=candidate['version'], original=len(old),
+                   total=len(candidate['items']), incoming=len(incoming), changes=delta,
+                   affected=[(k,old[k]['name']) for k in delta['removed']])
+    return candidate, receipt
+
+
+def preview_for_settings(folder, path, mode, *, progress=lambda _:None, cancel=None):
+    before = load_for_settings(folder)
+    data = (_previous(folder,before) if mode=='restore' else
+            read_directory(path, progress=progress, cancel=cancel))
+    return _proposal(folder,before,data,mode)[1]
+
+
+def _adopt(folder, before, data, mode, approved, cancel):
+    candidate, receipt = _proposal(folder.parent,before,data,mode)
+    if approved is not None and approved != receipt:
+        raise ValueError('目录、原件或企业在预览后已变化，请重新核对')
+    if not approved and (receipt['affected'] or mode in ('full','restore')):
+        raise ValueError('请先预览并确认完整目录范围，原目录未更改')
+    if (before and before.get('version') == candidate['version']
+            and before.get('enterprise') == candidate.get('enterprise')
+            and before.get('adoption') and before.get('mode') == mode
+            and before.get('source',{}).get('sha256') == data.get('source',{}).get('sha256')
+            and before.get('explicit_removals') == candidate['explicit_removals']):
+        previous = before.get('prior_snapshot','')
+    else:
+        previous = _archive(folder,before)
+    candidate.update(saved_at=now(), adoption=uuid4().hex, prior_snapshot=previous)
+    checkpoint(cancel)
+    atomic_json(folder/'store-directory.json', validate(candidate))
+    return candidate
+
+
+def import_for_settings(folder, path, *, progress=lambda _: None, cancel=None, mode='merge', approved=None):
     directory = Directory(Path(folder) / 'aoxiang')
     try:
-        return directory.save(read_directory(path, progress=progress, cancel=cancel),
-                              progress=progress, cancel=cancel)
+        if mode == 'restore':
+            with lock_file(directory.folder / '.store-directory.write-lock', cancel):
+                before = load_for_settings(folder)
+                saved = _adopt(directory.folder,before,_previous(folder,before),mode,approved,cancel)
+        else:
+            saved = directory.save(read_directory(path, progress=progress, cancel=cancel),
+                                   progress=progress, cancel=cancel, associate=True, mode=mode, approved=approved)
     except Cancelled:
         raise
     except Exception as exc:
         atomic_json(directory.folder / 'store-directory-last-failure.json',
-                    {'at': now(), 'file': Path(path).name, 'reason': str(exc)})
+                    {'at': now(), 'file': Path(path).name if path else '恢复上次目录', 'reason': str(exc)})
         raise
+    from store_reconcile import resume
+    try:
+        note = resume(folder, saved['adoption'], progress=progress, cancel=cancel)
+    except Exception as exc:
+        note = '目录已保存 · 档案关联未完成，原进度保留。请从维护工具继续核对 · '+str(exc)
+        try:
+            atomic_json(directory.folder / 'store-link-last-failure.json',
+                        {'adoption':saved['adoption'],'version':saved['version'],'at':now(),'reason':str(exc)})
+        except OSError:
+            pass  # The adopted directory itself is the durable recovery input.
+    progress(note)
+    return saved
 
 
 class Directory:
@@ -177,7 +297,7 @@ class Directory:
     def load(self):
         return validate(json.loads(self.path.read_text(encoding='utf-8'))) if self.path.exists() else None
 
-    def save(self, data, *, progress=lambda _: None, cancel=None):
+    def save(self, data, *, progress=lambda _: None, cancel=None, associate=False, mode='merge', approved=None):
         validate(data)
         checkpoint(cancel)
         source = Path(data['source']['path'])
@@ -204,14 +324,15 @@ class Directory:
             raise ValueError('已留存门店原件被改动，未采用')
         with lock_file(self.folder / '.store-directory.write-lock', cancel):
             checkpoint(cancel)
-            try:
-                before = self.load()
-                if before is None and self.folder.name == 'aoxiang':
-                    before = Directory(self.folder.parent).load()
-            except (ValueError, OSError, TypeError, KeyError):
-                before = None
-            saved = {**data, 'source': {**data['source'], 'retained_path': str(retained.resolve())},
-                     'saved_at': now(), 'changes': changes(before, data)}
+            before = self.load()
+            if before is None and self.folder.name == 'aoxiang':
+                before = Directory(self.folder.parent).load()
+            data = {**data, 'source': {**data['source'], 'retained_path': str(retained.resolve())}}
+            if associate:
+                saved = _adopt(self.folder,before,data,mode,approved,cancel)
+                progress(f'已保留 {len(saved["items"])} 家门店，平台编码核验在选店连接时执行')
+                return saved
+            saved = {**data,'saved_at':now(),'changes':changes(before,data)}
             atomic_json(self.path, saved)
         progress(f'已保存 {len(saved["items"])} 家门店；平台编码核验在选店连接时执行')
         return saved

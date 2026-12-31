@@ -42,6 +42,22 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(self.c.reference(self.v),v['operating']['ref'])
         self.assertNotIn('operating',warehouses.published(self.s,c,'daily',print,None)['山东仓'])
         self.enable(daily=True,scheduled=True)
+        import json
+        folder=self.s/'jst_catalog_sync'
+        with self.assertRaises(ReviewRequired):
+            warehouses.published(self.s,c,'daily',print,None)
+        (folder/'store.guard.json').write_text(json.dumps(dict(storeId='test')))
+        path=folder/'jobs.json'
+        def bind(**override):
+            a=dict(self.i['account'],enabled=True,mappingVerified=True)
+            a.update(override)
+            path.write_text(json.dumps(dict(schemaVersion=1,storeId='test',accounts={'sd':a})))
+        for replacement in [dict(expectedUid='changed'),dict(expectedCoid='changed'),
+                            dict(enabled=False),dict(warehouse='河北仓'),dict(mappingVerified=False)]:
+            bind(**replacement)
+            with self.assertRaises(ReviewRequired):
+                warehouses.published(self.s,c,'daily',print,None)
+        bind()
         new=warehouses.published(self.s,c,'daily',print,None)['山东仓']
         self.assertEqual(v['operating']['ref'],new['operating']['ref'])
         self.assertEqual('daily',new['operating']['use'])

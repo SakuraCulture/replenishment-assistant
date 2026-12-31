@@ -1,5 +1,6 @@
 """Read the exact paid warehouse selection and any original procurement task."""
 
+from io_stages import timed
 import json
 import sqlite3
 from contextlib import closing, contextmanager, nullcontext
@@ -187,6 +188,7 @@ def existing_tasks(path, folder, heads, *, db=None, cancel=None):
     return result
 
 
+@timed
 def inspect_scope(path, folder, heads, progress=lambda _: None, cancel=None):
     """Recheck selected signing identity and effective payment in one read snapshot."""
     tasks = existing_tasks(path, folder, heads, cancel=cancel)
@@ -211,6 +213,7 @@ def inspect_scope(path, folder, heads, progress=lambda _: None, cancel=None):
     return result
 
 
+@timed
 def enqueue(store, heads, progress=lambda _: None, cancel=None):
     rows = inspect_scope(store.business_path, store.folder, heads, progress, cancel)
     changed = [r['head']['number'] for r in rows if r['state'] != 'ready']

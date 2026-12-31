@@ -27,7 +27,24 @@ class SnapshotChanged(wr.Conflict):
     """A committed change invalidated the tracking reader's projection."""
 
 
-def _cold_summaries(db, idx, selected, visibility, versions, keys, cached, cancel):
+def _summary(db, head, stage, document, versions, cancel, fulfilment, prior=None):
+    summary = document_summary(document)
+    if not fulfilment or not summary:
+        return summary
+    from fulfillment_data import document_facts
+    prices = None
+    if stage == 'operations' and not summary['pending']:
+        prior_version = versions.get((*warehouse_revision(head), 'return'))
+        if prior_version is not None:
+            if not prior or basis_token(prior)['version'] != prior_version:
+                prior = current(db, head, 'return', prior_version)
+            if prior and basis_token(prior) == summary['dependencies'].get('return'):
+                prices = prior['payload'].get('basis', {}).get('products')
+    summary['fulfilment'] = document_facts(document, stage, cancel, signed_products=prices)
+    return summary
+
+
+def _cold_summaries(db, idx, selected, visibility, versions, keys, cached, cancel, *, fulfilment=False):
     """Decode fixed signed versions without holding a workbench read lock.
 
     Only the tracking worker retries a changed snapshot. Never cache results
@@ -41,18 +58,28 @@ def _cold_summaries(db, idx, selected, visibility, versions, keys, cached, cance
         for stage in ('return', 'operations'):
             identity = (*warehouse_revision(head), stage)
             key = keys.get(identity)
-            if key is not None and key not in cached:
+            hit = cached.get(key)
+            if key is not None and not (hit and '"payment_projection"' not in hit[0]
+                                        and hashlib.sha256(hit[0].encode()).hexdigest() == hit[1]):
                 pending.append((head, stage, versions[identity], key))
     if not pending:
         return
     version = db.execute('PRAGMA data_version').fetchone()
     db.rollback()
     prepared = {}
+    previous = None
     for head, stage, fixed, key in pending:
         checkpoint(cancel)
         # Both stages are self-contained. Payment proofs, active generations
         # and retained receipts still require the original read transaction.
-        summary = document_summary(current(db, head, stage, fixed))
+        document = current(db, head, stage, fixed)
+        # A return and its dependent operation can be adjacent. The signed
+        # reference includes the revision and warehouse. Never share a price
+        # basis with the next warehouse, even if both orders have the same SKU.
+        prior = previous[1] if previous and previous[0] == warehouse_revision(head) else None
+        summary = _summary(db, head, stage, document, versions, cancel, fulfilment, prior)
+        previous = (warehouse_revision(head), document) if fulfilment and stage == 'return' else None
+        del document, prior
         text = json.dumps(summary, ensure_ascii=False)
         prepared[key] = (text, hashlib.sha256(text.encode()).hexdigest())
     checkpoint(cancel)
@@ -102,6 +129,8 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
     if track_platform:import order_tracking_refs
     terms=request.get('search','').strip().lower().split()
     selected = [h for h in heads if (not start or h['day'] >= start) and (not end or h['day'] <= end)]
+    if request.get('_profile_store'):
+        selected = [h for h in selected if h['store'] == request['_profile_store']]
     selected_parents=list(selected)
     with closing(sqlite3.connect(cache)) as idx, closing(wr.read_connection(path, timeout=10)) as db:
         db.execute('BEGIN'); visibility = ao.states(db)
@@ -168,8 +197,9 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
             checkpoint(cancel)
             cached_documents.update((key,(payload,sha)) for key,payload,sha in idx.execute(
                 'SELECT k,payload,sha FROM lifecycle_projection WHERE k IN ('+placeholders+')',keys))
-        if metrics is not None and not fulfilment and order_kind == 'normal_model':
-            _cold_summaries(db, idx, selected, visibility, versions, doc_keys, cached_documents, cancel)
+        if metrics is not None and order_kind == 'normal_model':
+            _cold_summaries(db, idx, selected, visibility, versions, doc_keys, cached_documents, cancel,
+                            fulfilment=fulfilment)
         for n, h in enumerate(selected):
             wh = h.get('warehouse')
             needs_legacy = ((h['oid'], h['revision']) in legacy_keys and
@@ -220,16 +250,8 @@ def read(path, cache, request, cancel=None, progress=lambda _: None, *, metrics=
                     if (cached and '"payment_projection"' not in cached[0]
                             and hashlib.sha256(cached[0].encode()).hexdigest()==cached[1]):summary=json.loads(cached[0])
                     else:
-                        document=current(db,head,s,version);summary=document_summary(document)
-                        if fulfilment and summary:
-                            prices = None
-                            if s == 'operations' and not summary['pending']:
-                                prior_version = versions.get((*warehouse_revision(head), 'return'))
-                                if prior_version is not None:
-                                    prior = current(db, head, 'return', prior_version)
-                                    if prior and basis_token(prior) == summary['dependencies'].get('return'):
-                                        prices = prior['payload'].get('basis', {}).get('products')
-                            summary['fulfilment'] = document_facts(document, s, cancel, signed_products=prices)
+                        document=current(db,head,s,version)
+                        summary=_summary(db,head,s,document,versions,cancel,fulfilment)
                         if with_number:
                             from aoxiang_payment_preflight import payment_row_status
                             summary['purchase_issue_code'], summary['purchase_issue'] = payment_row_status(document,cancel)

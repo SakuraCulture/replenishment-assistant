@@ -1,4 +1,5 @@
 """Modal progress keeps the UI event loop alive while an owned process handles large work I/O."""
+from io_stages import timed
 import multiprocessing,threading,time
 from contextlib import ExitStack
 import draft_spool
@@ -252,6 +253,7 @@ class Progress(QDialog):
         self.accept()
 
 
+@timed
 def request(parent,session,operation,value):
     host=parent
     while host is not None and not hasattr(host,'work_repository'):host=host.parentWidget()

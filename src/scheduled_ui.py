@@ -107,6 +107,13 @@ class Manager(QObject):
         if not self.owner and self.lock.acquire():
             self.owner=True;self.recovered=False;self.start_trigger_owner()
         hub=getattr(self.host,'stockout_hub',None)
+        # The trigger owner continues recording due plans independently. On
+        # first upgrade, even a WAITING handoff changes the snapshot generation.
+        # ProductionTasks releases worker on success, failure and cancellation.
+        linking=getattr(self.host,'_startup_directory_check',None)
+        if self.owner and getattr(linking,'worker',None) is not None and not self.timed_active(timed,hub):
+            self.status.setText('定时计划照常登记，门店档案核对结束后自动接续')
+            return
         pending=getattr(self.host,'_large_io_dialog',None)
         manager=getattr(self.host,'aoxiang_workflows',None)
         if (pending is not None and not pending._completed and not getattr(pending,'scoped_collection',False)) or getattr(manager,'maintenance_depth',0):
@@ -366,7 +373,13 @@ class Editor(QDialog):
         for i,n in enumerate('一二三四五六日'):
             c=QCheckBox('周'+n);c.setChecked(i<5);days.addWidget(c);self.days.append(c)
         form.addRow('执行星期',days);self.date=QDateEdit();self.date.setCalendarPopup(True);self.date.setDate(self.date.date().currentDate());form.addRow('指定日期',self.date)
-        self.workers=QSpinBox();self.workers.setRange(1,4);self.workers.setValue(2);form.addRow('同时计算门店数',self.workers)
+        self.workers=QSpinBox();self.workers.setRange(1,4);self.workers.setValue(2)
+        lane=QHBoxLayout()
+        self.automatic_lanes=__import__('prep_policy').auto_box(self.workers,existing is None or existing.get('automatic_lanes') is True)
+        lane.addWidget(self.workers)
+        lane.addWidget(self.automatic_lanes)
+        lane.addWidget(button('多店准备方式',lambda:__import__('prep_policy').controls(self,manager.repo)))
+        form.addRow('同时计算门店数',lane)
         self.catalog_source=QComboBox();self.catalog_source.addItem('本次从聚水潭重新采集','refresh');self.catalog_source.addItem('固定当前默认仓资料','default')
         form.addRow('仓资料采用方式',self.catalog_source)
         from new_product_sources import WAREHOUSES, LABELS, DYNAMIC
@@ -411,7 +424,7 @@ class Editor(QDialog):
                  if selector.currentData() is not None}
         return sr.schedule_value({'name':self.name.text(),'plan_id':self.plan.currentData(),'plan_name':plan['name'] if plan else '', 'stores':plan['stores'] if plan else [],
             'time':self.clock.time().toString('HH:mm'),'kind':self.kind.currentData(),'date':self.date.date().toString('yyyy-MM-dd'),
-            'weekdays':[i for i,c in enumerate(self.days) if c.isChecked()],'workers':self.workers.value(),
+            'weekdays':[i for i,c in enumerate(self.days) if c.isChecked()],'workers':self.workers.value(),**({'automatic_lanes':True} if self.automatic_lanes.isChecked() else {}),
             'catalog_source':self.catalog_source.currentData(),'new_product_modes':modes,'enabled':False})
 
     def save(self,enabled):
@@ -508,6 +521,7 @@ class Window(QDialog):
             b.setEnabled(False)  # The original run is resolved asynchronously by select().
             self.run_actions[text]=b;actions.addWidget(b)
         details=QHBoxLayout();details.addWidget(button('查看所选门店当时参数',self.parameters));details.addWidget(button('查看本次采用仓资料',self.catalog_details))
+        details.addWidget(button('本次经营资料',self.source_details))
         details.addWidget(button('采用本任务仓资料为默认',self.publish));details.addWidget(button('按新资料另跑',self.repeat_with_current));bv.addLayout(details)
         self.note=label('','muted')
         self.read_status=label('','muted')
@@ -767,6 +781,19 @@ class Window(QDialog):
                 self.note.setText(result[0])
                 for catalog in result[1].values():self.m.host.current_warehouse_adopted(catalog)
             self.call(apply,adopted)
+        self.guard(act)
+
+    def source_details(self):
+        def act():
+            from operating_data.scope import scheduled_rows
+            run=self.selected()
+            def display(rows):
+                from interaction_ui import show_rows
+                show_rows(self,'本次经营资料 · '+run['day'],
+                          ['门店','门店编码','业务日','本次来源','读取方式','库存观测','原始行数',
+                           '版本或原件摘要','平台任务','原采集号','账号摘要','办理状态'],rows,
+                          '仅查看本次冻结记录。原任务沿原号接续，新一轮按计划重新取数。')
+            self.call(lambda _:scheduled_rows(self.m.repo,run),display)
         self.guard(act)
 
     def catalog_details(self):

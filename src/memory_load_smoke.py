@@ -62,8 +62,11 @@ def start_smoke(app,win,args):
                 db.execute('UPDATE views SET projection=? WHERE k=?',('corrupted-derived-only','key'));db.commit()
             assert index.get('key',False) is None and index.get('key',True) is None
             checks.append('Actual cache reads old bytes, writes identical checksum, checks unrequested full projection corruption')
-            assert win.concurrency.value()==2
-            checks.append('Default replenishment calculation concurrency remains two')
+            assert win.automatic_lanes.isChecked() and win.concurrency.value()==4, '新作业默认自动，申请上限四路'
+            win.automatic_lanes.setChecked(False)
+            win.concurrency.setValue(2)
+            assert win.concurrency.value()==2 and not win.automatic_lanes.isChecked(), '固定两路仍可用'
+            checks.append('Auto default and explicit concurrency two')
             initial=win.catalog_repository.catalogs()
             for mode in ('cancel-directory','changed','cancel-confirm','restore'):
                 state.update(mode=mode,seen=set());state.pop('error',None)

@@ -53,6 +53,23 @@ def connect(path, *, timeout=.1, create=False, workflow=False, legacy_workflow=F
         raise
 
 
+def recover_interrupted_read(path):
+    """Let SQLite itself recover a hot journal before the startup backup probe.
+
+    Only open an existing file. Do not initialize or upgrade any business
+    tables, start a write transaction, or remove sidecars ourselves.
+    """
+    file = canonical(path, create=False)
+    key = identity(file)[0]
+    lock = host_folder()/'workbench-write-locks'/(key+'.lock')
+    with shared.writing(), lock_file(lock, None, timeout=BUSY_WAIT):
+        if identity(file)[0] != key:
+            raise Conflict('启动恢复时资料库已变化，请核对资料位置后重试')
+        with closing(sqlite3.connect(file.as_uri()+'?mode=rw', uri=True, timeout=10)) as db:
+            db.execute('PRAGMA query_only=ON')
+            db.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchall()
+
+
 def upgraded(db):
     return db.execute("""SELECT 1 FROM sqlite_schema WHERE type='table' AND
                         name IN ('host_format','daily_migration_keys','warehouse_stage_heads')""").fetchone() is not None

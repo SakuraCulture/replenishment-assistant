@@ -906,12 +906,26 @@ class ResultsPage(QWidget):
                 # orders. Expose the same immutable receipts when revisited.
                 gids=[r['allocated_gid'] for r in result if r.get('allocated_gid')]
                 if gids or any(row.get('batch_id') for row in result):
+                    # The shared preview is being retired without its normal
+                    # save callback. Hand the verified scope back to the signed
+                    # overview, but never start a second platform preparation.
+                    if self.desk is not None:
+                        overview = self.desk.pages.get(None)
+                        if overview is not None:
+                            overview.layout_bridge.advance_one_click(
+                                view.preview_scope, shared, result)
                     view.visit.end(f'本批已由一键作业办理，生成 {len(gids)} 张。待核单请在库存分配核对。',{'generated':gids})
                     view.generate_btn.setEnabled(False)
                     view.reject()
             if self.host.closing:return
             result=review_pending(self,result,prepared['skipped'],owner)
             if self.host.closing:return
+            # The result table, home task counts and platform decisions use
+            # different local readers. Refresh both even on partial replies.
+            if console := getattr(self.host, 'home_console', None):
+                console.read_metadata()
+            if tasks := getattr(self.host, 'home_tasks', None):
+                tasks.invalidate()
             runner=getattr(self.host,'jst_fulfillment_runner',None)
             if runner:runner.refresh_pending()
             if self.desk is not None and not self.isVisible():return

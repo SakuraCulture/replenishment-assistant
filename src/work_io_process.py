@@ -6,7 +6,7 @@ import draft_spool
 import work_repository as wr
 from work_transfer import send_tree,receive_tree
 from runtime_support import checkpoint
-from io_stages import stage
+from io_stages import stage, trace
 from work_failures import FailureContext,WorkFailure,format_failure
 
 
@@ -45,6 +45,7 @@ def serve(connection,path,cancel):
             command=connection.recv()
             if command is None:return
             op,name=command if isinstance(command,tuple) and len(command)==2 else (command,None)
+            trace('签发进程接单',operation=op)
             failure_context=FailureContext(op)
             try:
                 if op in ('prepare_save','prepare_normal','delivery_prepare','delivery_probe'):
@@ -61,7 +62,7 @@ def serve(connection,path,cancel):
                 checkpoint(cancel);writing=op in ('save','confirm_normal','delivery_execute','review_export','storage_copy','delete_orders','delete_job')
                 if op=='prepare_save':
                     encoded_job=None;payload=arguments;progress('正在校验完整作业并核对同日记录…')
-                    save_day=payload['day'];encoded_job=wr.prepare_job(save_day,payload,progress,known=ro.known_chunks());digest=encoded_job[2]
+                    save_day=payload['day'];encoded_job=wr.prepare_job(save_day,payload,progress,known=ro.known_chunks(),receipt_db=ro.path);digest=encoded_job[2]
                     with closing(ro.connect()) as db:row=db.execute('SELECT revision,digest,saved,summary FROM jobs WHERE day=?',(payload['day'],)).fetchone()
                     old={'revision':row[0],'digest':row[1],'saved':row[2],'summary':wr.loads(row[3])} if row else None
                     same=bool(old and old['digest']==digest)

@@ -143,6 +143,16 @@ def summary(job):
     void=f"，已核实作废{c['voided']}单" if c['voided'] else ''
     auto = sum(automatic_purchase_wait(job, item) for item in job['items'])
     retry = f' · {auto} 单等待自动重试' if auto else ''
+    if job['kind']=='prepare' and job.get('daily_preview'):
+        saved = f"实付已保存 · 采购预览 {c['success']}/{c['total']}"
+        left = c['review'] + c['pending'] + c['waiting']
+        if c['review']:
+            saved += f" · {c['review']} 单请查看原因，仅续未完成预览"
+        if left - c['review']:
+            saved += f" · {prefix} {left-c['review']} 单"
+        if c['skipped']:
+            saved += f" · 已跳过 {c['skipped']} 单"
+        return saved + retry
     return f"{prefix}：{success}{c['success']}单{wait}{void}，待处理{c['review']}单，未处理{c['pending']}单，已观察{c['observed']}单，已结束/跳过{c['skipped']}单{retry}"
 
 

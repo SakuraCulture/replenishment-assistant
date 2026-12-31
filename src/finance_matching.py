@@ -1,4 +1,5 @@
 """One financial document per active warehouse order. Goods never select the order."""
+from io_stages import timed
 from collections import defaultdict
 from decimal import Decimal
 from hashlib import sha256
@@ -13,6 +14,7 @@ from payment_facts import RULE
 from runtime_support import checkpoint
 
 
+@timed
 def candidates(db, rows, cancel=None):
     """Filter indexed identity columns first. Never deserialize every historical workbook."""
     if not orders.exists(db):
@@ -34,6 +36,7 @@ def candidates(db, rows, cancel=None):
     return result
 
 
+@timed
 def classify(db, rows, heads=None, cancel=None):
     targets=candidates(db,rows,cancel)
     index=defaultdict(set)

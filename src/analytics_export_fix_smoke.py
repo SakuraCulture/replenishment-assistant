@@ -72,7 +72,10 @@ def start_smoke(app,win,args):
             w.start.setText(spec['day']);w.end.setText(spec['day']);w.query()
             wait(lambda:w.worker is None and w.report is not None)
             require(len(w.report['heads'])==spec['orders'] and len(w.report['rows'])==spec['rows'],'实际查询保留全部64单与64000行')
-            require(win.concurrency.value()==2,'默认计算并发仍为2')
+            assert win.automatic_lanes.isChecked() and win.concurrency.value()==4, '新作业默认自动，申请上限四路'
+            win.automatic_lanes.setChecked(False)
+            win.concurrency.setValue(2)
+            assert win.concurrency.value()==2 and not win.automatic_lanes.isChecked(), '固定两路仍可用'
             target_dir=out/'exports';target_dir.mkdir(exist_ok=True)
             export_locations.save_file=lambda parent,title,name,*a,**k:(str(target_dir/name),'Excel (*.xlsx)')
             def export(index,selected=False):

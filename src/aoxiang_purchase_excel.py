@@ -1,4 +1,5 @@
 """Fill only the native template input rows, preserving all other ZIP members byte-for-byte."""
+from io_stages import timed
 import copy
 import hashlib
 import json
@@ -106,7 +107,7 @@ def build_input_sheet(raw, plan, spec, *, note=None):
     return rewritten.encode('utf-8')
 
 
-def generate(plan, receipt, contract_path, target, *, progress=lambda _: None, cancel=None, note=None):
+def checked_spec(plan, receipt, contract_path, cancel):
     checkpoint(cancel)
     if fingerprint(plan) != plan['fingerprint']:
         raise ValueError('采购预览内容已变化')
@@ -119,28 +120,59 @@ def generate(plan, receipt, contract_path, target, *, progress=lambda _: None, c
     limit = receipt.get('uiProductLimit')
     if limit is not None and (type(limit) is not int or limit < 1 or len(plan['rows']) > limit):
         raise ValueError('商品数量超出平台单次上限或上限无效，本期不自动拆单')
+    return next(s for s in contract['schema']['sheets'] if s['state'] == 'visible')
+
+
+def render_input(plan, receipt, spec, temp, cancel, note):
+    with zipfile.ZipFile(receipt['file']) as original:
+        book = ET.fromstring(original.read('xl/workbook.xml'))
+        sheet = next(s for s in book.findall('s:sheets/s:sheet', NS) if s.attrib['name'] == spec['name'])
+        rels = ET.fromstring(original.read('xl/_rels/workbook.xml.rels'))
+        rel = next(r for r in rels if r.attrib['Id'] == sheet.attrib['{' + REL + '}id'])
+        destination = rel.attrib['Target']
+        member = posixpath.normpath(destination.lstrip('/') if destination.startswith('/') else 'xl/' + destination)
+        if not member.startswith('xl/worksheets/'):
+            raise ValueError('模板工作表位置未支持')
+        rewritten = build_input_sheet(original.read(member), plan, spec, note=note)
+        with zipfile.ZipFile(temp, 'w') as output:
+            output.comment = original.comment
+            for entry in original.infolist():
+                checkpoint(cancel)
+                output.writestr(copy.copy(entry), rewritten if entry.filename == member else original.read(entry))
+    return member
+
+
+@timed
+def render_in_memory(plan, receipt, contract_path, *, note, cancel=None):
+    """Worker-only render. No file or platform instruction is created."""
+    import io
+    spec = checked_spec(plan, receipt, contract_path, cancel)
+    target = io.BytesIO()
+    member = render_input(plan, receipt, spec, target, cancel, note)
+    checkpoint(cancel)
+    if file_hash(receipt['file']) != receipt['sha256']:
+        raise ValueError('生成期间原模板发生变化，未采用')
+    data = target.getvalue()
+    return (member, data, hashlib.sha256(data).hexdigest(), note, plan['fingerprint'], receipt['sha256'])
+
+
+@timed
+def generate(plan, receipt, contract_path, target, *, progress=lambda _: None, cancel=None, note=None, _rendered=None):
+    spec = checked_spec(plan, receipt, contract_path, cancel)
     target = Path(target)
     if target.exists():
         raise FileExistsError('采购文件目标已存在，不能覆盖原采购依据')
-    spec = next(s for s in contract['schema']['sheets'] if s['state'] == 'visible')
     fd, temp = tempfile.mkstemp(dir=target.parent, suffix='.xlsx')
     os.close(fd)
     try:
-        with zipfile.ZipFile(receipt['file']) as original:
-            book = ET.fromstring(original.read('xl/workbook.xml'))
-            sheet = next(s for s in book.findall('s:sheets/s:sheet', NS) if s.attrib['name'] == spec['name'])
-            rels = ET.fromstring(original.read('xl/_rels/workbook.xml.rels'))
-            rel = next(r for r in rels if r.attrib['Id'] == sheet.attrib['{' + REL + '}id'])
-            destination = rel.attrib['Target']
-            member = posixpath.normpath(destination.lstrip('/') if destination.startswith('/') else 'xl/' + destination)
-            if not member.startswith('xl/worksheets/'):
-                raise ValueError('模板工作表位置未支持')
-            rewritten = build_input_sheet(original.read(member), plan, spec, note=note)
-            with zipfile.ZipFile(temp, 'w') as output:
-                output.comment = original.comment
-                for entry in original.infolist():
-                    checkpoint(cancel)
-                    output.writestr(copy.copy(entry), rewritten if entry.filename == member else original.read(entry))
+        if _rendered is None:
+            member = render_input(plan, receipt, spec, temp, cancel, note)
+        else:
+            member, data, proof, marker, basis, template = _rendered
+            if ((marker,basis,template)!=(note,plan['fingerprint'],receipt['sha256'])
+                    or hashlib.sha256(data).hexdigest()!=proof):
+                raise ValueError('本地预制表与当前付款或模板不一致，未采用')
+            Path(temp).write_bytes(data)
         checkpoint(cancel)
         if file_hash(receipt['file']) != receipt['sha256']:
             raise ValueError('生成期间原模板发生变化，未采用')

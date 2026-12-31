@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_HALF_UP
+from hashlib import sha256
 import json
 from pathlib import Path
 from time import monotonic
@@ -168,14 +169,10 @@ def metrics(items):
 def local_identity(path):
     """Only inspect the currently adopted local binding. Never start a browser to display a page."""
     try:
-        conf=json.loads((path.parent/'aoxiang/component-state/config/portable.config.json').read_text('utf-8-sig'))
-        tenant=conf['tenantBinding']
-        if not conf.get('enabled') or not tenant.get('merchantCode') or not tenant.get('accountId'):
-            return '',{}
-        t=conf['targets']
-        ids=Counter(s['buyerWarehouseCode'] for s in t)
-        return str(tenant['merchantCode']),{s['buyerWarehouseCode']:signature(s) for s in t
-                if ids[s['buyerWarehouseCode']]==1 and s.get('enabled',True)}
+        from operating_data.eligibility import local_authority
+        from operating_data.audit import token
+        authority=local_authority(path.parent)
+        return authority.merchant,{s:token(authority.account,s,t) for s,t in authority.targets.items()}
     except (OSError,ValueError,KeyError,TypeError,AttributeError):
         return '',{}
 
@@ -197,6 +194,8 @@ def resolve(options,chosen=''):
     if chosen:
         current=next((o for o in options if o['key']==chosen),None)
         return (current,'') if current else (None,'原依据失效，请重选')
+    if any(not o.get('at') for o in options):
+        return None,'库存观测时间待核，请核对来源后重选'
     if len({o['digest'] for o in options})==1:
         return max(options,key=lambda x:x['at']),''
     if all(o['at'] for o in options):
@@ -302,7 +301,8 @@ def current_inventory(repo,day,targets,current,catalog,cancel,merchant,allowed,w
             continue
         facts,proof=record
         receipt=item['result']
-        stamp=stock_time(day,receipt.get('stock_at'),receipt.get('inventory_at'))
+        from operating_data.eligibility import observation
+        stamp,_=observation(day,receipt)
         label='核验建议' if proof=='原表日期' else '核验建议 · '+proof
         result[s].append(candidate(label,job['id'],receipt['sha256'],stamp,facts,item.get('task_id',''),job['id']))
     for n,(s,skus) in enumerate(targets.items(),1):
@@ -314,7 +314,9 @@ def current_inventory(repo,day,targets,current,catalog,cancel,merchant,allowed,w
         progress(f'本地核实 {n}/{len(targets)} 店 · {s}')
         files=set()
         files.update(i['sha'] for i in result.get(s,()))
-        if selected:continue
+        # Do not let a second, less precise copy in a draft override a live
+        # platform source or sidestep a rejected active version.
+        if selected or s in errors:continue
         sources=list(archives.get(s,()))
         if s in current:sources.append(dict(label='当前日常',ref=identity_for(current,s),number='current',sha=''))
         for item in sources:
@@ -325,11 +327,13 @@ def current_inventory(repo,day,targets,current,catalog,cancel,merchant,allowed,w
                 raw=val if isinstance(val,dict) else val.read()
                 if source_day(raw,s)!=day:continue
                 audit=[f for f in raw.get('import_audit',{}).get('files',()) if s in f.get('verified_stores',{})]
-                origin=(raw.get('account_binding') or {}).get('merchant_code')
-                if not origin and audit and all(f.get('sha256') in files for f in audit):origin=merchant
-                if not origin and audit and all(f.get('merchant_code')==merchant for f in audit):origin=merchant
-                if origin!=merchant:
-                    errors.setdefault(s,'日常资料缺少本企业的可核验来源')
+                if audit and all(f.get('sha256') in files for f in audit):
+                    continue
+                from operating_data.eligibility import local_authority
+                from operating_data.audit import token
+                binding=raw.get('account_binding') or {}
+                if token(binding)!=local_authority(path.parent).account:
+                    errors.setdefault(s,'日常资料缺少本企业及账号的可核验来源')
                     continue
                 facts=evidence(raw,s,skus,catalog,day,cancel)
                 stamp=stock_time(day,raw.get('inventory_at'),*(f.get('inventory_at') for f in audit))
@@ -363,6 +367,22 @@ def rows_for(targets,choices,errors,states,previous=None):
                    prior=old.get('position') if old and row['state']==UNKNOWN else None)
         rows.append(row)
     return rows
+
+
+def _stock_signature(merchant, day, rows, cancel):
+    """Hash the same JSON array without encoding the full chain in one GIL hold."""
+    if len(rows) <= 512:
+        return signature(merchant, day, rows)
+    # packed() uses compact JSON. Retain row order, array delimiters, None
+    # and exact number/text encoding so already frozen IDs remain valid.
+    digest = sha256(packed((merchant, day))[:-1] + b',[')
+    for start in range(0, len(rows), 512):
+        checkpoint(cancel)
+        if start:
+            digest.update(b',')
+        digest.update(packed(rows[start:start+512])[1:-1])
+    digest.update(b']]')
+    return digest.hexdigest()
 
 
 def load(repo,day,catalog,current,progress,cancel,*,snapshot='',frozen_rules=None,working=''):
@@ -407,6 +427,9 @@ def load(repo,day,catalog,current,progress,cancel,*,snapshot='',frozen_rules=Non
         if s in pending:
             errors[s]=pending[s].get('message') or '本轮仍待查回'
             continue
+        if s in problems and problems[s].startswith('原件待核'):
+            errors[s]=problems[s]
+            continue
         if state.get('mapping') and state['mapping']!=allowed.get(s):
             errors[s]='门店映射已变，请核对后主动更新'
             continue
@@ -440,7 +463,7 @@ def load(repo,day,catalog,current,progress,cancel,*,snapshot='',frozen_rules=Non
         rows[idx]=rows_for({pair:targets[pair]},{s:previous},{s:retired},{})[0]
     return dict(day=day,merchant=merchant,allowed=allowed,rows=rows,options=options,
                 stamp=now(),updates={s:v for s,v in states.items() if s in by},
-                snapshot=signature(merchant,day,rows),frozen=False,run='')
+                snapshot=_stock_signature(merchant,day,rows,cancel),frozen=False,run='')
 
 
 def prepare(repo,report,mode,selected,progress,cancel,*,products=None):
@@ -500,7 +523,10 @@ class Observer:
         merchant,allowed=local_identity(self.repo.path)
         binding=config.get('account_binding') or {}
         codes={i.get('buyerWarehouseCode') for i in config.get('targets',())}
-        if (not config.get('enabled') or not merchant or merchant!=self.report['merchant']
+        from operating_data.eligibility import local_authority
+        from operating_data.audit import token
+        if (token(binding)!=local_authority(self.repo.path.parent).account
+                or not config.get('enabled') or not merchant or merchant!=self.report['merchant']
                 or binding.get('merchant_code')!=merchant or any(s not in codes or allowed.get(s)!=i['mapping']
                                                                 for s,i in self.scope.items())):
             raise ValueError('企业、目录或本店权限发生变化，请恢复原绑定后核对原请求')
@@ -523,6 +549,32 @@ class Observer:
         if dirty:record(self.repo.path,self.rid,dirty)
 
 
+def same_targets(targets,rows,scope):
+    """Only the business basis of each displayed row belongs to this fence.
+
+    Rows also carry inventory, observed time, and computed attainment. The
+    current targets include execution mode, routed pack facts and ownership.
+    A removed optional fact matters just as much as a changed one.
+    """
+    left={pair for pair in targets if pair[0] in scope}
+    optional={'merchant',*pack_info({})}
+    for row in rows:
+        if not row.get('store') or not row.get('sku'):
+            return False
+        if row['store'] not in scope:
+            continue
+        pair=row_key(row)
+        if pair not in left:
+            return False
+        left.remove(pair)
+        current=targets[pair]
+        if any(k not in row or row[k]!=v for k,v in current.items()):
+            return False
+        if any(k in row and k not in current for k in optional):
+            return False
+    return not left
+
+
 def update(repo,report,mode,scope,manager,catalog,current,progress,cancel,*,preference=None):
     from catalog_write_lock import lock_file
     import strategy_fetch as fetch
@@ -537,13 +589,13 @@ def update(repo,report,mode,scope,manager,catalog,current,progress,cancel,*,pref
             raise ValueError('已有更新记录，请刷新本地显示并沿原任务核对')
         raw_target=bounds(repo.list(as_of=day),day)
         target=resolved(repo,day,catalog,current,raw_target,progress,cancel)
-        expected=[v for v in report['rows'] if v['store'] in scope]
-        if [target.get(row_key(v)) for v in expected]!=[{k:v[k] for k in ('store','sku','product','unit','low','high','rules','rule_issue')} for v in expected] or len(expected)!=sum(s in scope for s,k in target):
+        if not same_targets(target,report['rows'],scope):
             raise ValueError('有效策略已变化，请先刷新本地显示')
         if not preference:
             checked=prepare(repo,report,mode,set(scope),progress,cancel,products=set(next(iter(scope.values())).get('products',())))
             if scope!=checked or any(i['action']==fetch.BLOCK for i in scope.values()):raise ValueError('原任务或可办理范围变化，请重新核对')
         checkpoint(cancel)
+        expected=[v for v in report['rows'] if v['store'] in scope]
         # Re-open exactly the same operation when its last receipt was not painted.
         rid=None
         ids={report['updates'].get(s,{}).get('run') for s in scope}
@@ -563,7 +615,9 @@ def update(repo,report,mode,scope,manager,catalog,current,progress,cancel,*,pref
             fetch.perform(path,folder(repo),'attainment-'+rid,day,scope,manager,progress,cancel,observer=observer)
         checkpoint(cancel)
         if (merchant,allowed)!=local_identity(path) or day!=today():raise ValueError('绑定或日期已变化，请查看原记录')
-        fresh=load(repo,day,catalog,current,progress,cancel,frozen_rules=target,working=rid)
+        # Freeze the selected policies, not the pre-download projection of the
+        # warehouse. The new receipts supply evidence for that very projection.
+        fresh=load(repo,day,catalog,current,progress,cancel,frozen_rules=raw_target,working=rid)
         publish(path,rid,fresh)
         fresh['run']=rid
         if raw_target!=bounds(repo.list(as_of=day),day):

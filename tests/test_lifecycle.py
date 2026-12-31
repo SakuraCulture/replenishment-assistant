@@ -157,7 +157,38 @@ class LifecycleTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM lifecycle_files').fetchone()[0],0)
     def test_source_change_before_commit_reject(self):
         plan=self.plan();p=Path(plan['files'][0]['path']);p.write_bytes(p.read_bytes()+b'changed')
-        with self.assertRaisesRegex(ValueError,'变化'):lc.commit(self.path,plan)
+        with self.assertRaisesRegex(ValueError,'变化') as caught:lc.commit(self.path,plan)
+        self.assertIn(p.name, str(caught.exception))
+        self.assertNotIn(str(p.parent), str(caught.exception))
+        self.assertIn(self.h['number'], str(caught.exception))
+        self.assertEqual(lc.history(self.path,self.h,'return'),[])
+
+    def test_changed_workbook_lists_both_warehouses_without_saving(self):
+        h = self.heads[1]
+        plan = self.plan(self.scan(items=[{}, {'补货单号':h['number'],'供货仓':h['warehouse'],'商品编码':'0002'}]))
+        p = Path(plan['files'][0]['path'])
+        p.write_bytes(p.read_bytes()+b'changed')
+        with self.assertRaisesRegex(ValueError, '关联仓单 2 张') as caught:
+            lc.commit(self.path, plan)
+        for head in self.heads:
+            self.assertIn(head['number'], str(caught.exception))
+            self.assertIn(head['warehouse'], str(caught.exception))
+            self.assertEqual(lc.history(self.path,head,'return'),[])
+
+    def test_changed_source_only_lists_current_bindings(self):
+        a, b = self.heads
+        original, replacement = {'sha':'a','name':'a.xlsx'}, {'sha':'b','name':'b.xlsx'}
+        first = {'head':a,'payload':{'files':[original]},'source_evidence':{'files':[replacement]}}
+        second = {'head':b,'payload':{'files':[original]}}
+        plan = {'plans':[first,second,first]}
+        for f, expected, excluded in ((replacement,a,b),(original,b,a)):
+            reason = lc._changed_source_message(plan,f)
+            self.assertIn(f['name'],reason)
+            self.assertIn('关联仓单 1 张',reason)
+            self.assertIn(expected['number'],reason)
+            self.assertNotIn(excluded['number'],reason)
+        self.assertNotIn('关联仓单',lc._changed_source_message(plan,{'sha':'c','name':'c.xlsx'}))
+
     def test_tampered_payload_reject_even_optimized_python(self):
         plan=self.plan();plan['plans'][0]['payload']['rows'][0]['base_quantity']='100'
         with self.assertRaisesRegex(ValueError,'预览内容'):lc.commit(self.path,plan)

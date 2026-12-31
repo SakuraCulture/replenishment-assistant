@@ -96,6 +96,8 @@ def import_catalog(path,warehouse,progress=lambda s:None,cancel=None,*,evidence=
         from operating_data.warehouses import table
         before,(sheet,heads,rows,info)=table(root,path,warehouse,operating,REQUIRED,ARCHIVE_REQUIRED,cancel)
     else:
+        from operating_data.activity import record
+        record('business_parse',root=root,use='catalog')
         before=engine.adapter.digest(path)
         sheet,heads,rows,info=engine.read_identified(path,'products',REQUIRED,alternate=ARCHIVE_REQUIRED)
     archive=info['alternate']

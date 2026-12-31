@@ -34,7 +34,11 @@ def _check_operating_dependencies(root, *, replacing=False):
     """An order archive cannot replace or strand content-addressed monthly data."""
     folder=Path(root)
     if replacing and ((folder/'.operating-data.json').exists() or (folder/'operating_data').exists()):
-        raise ValueError('此处已有经营资料。普通订单包不含经营索引及月份分区，不能整体替换。请先用一致性备份恢复到新目录。')
+        from operating_data.bootstrap import empty_automatic
+        if not empty_automatic(folder):
+            raise ValueError('此处已有经营资料。普通订单包不含经营索引及月份分区，不能整体替换。请先用一致性备份恢复到新目录。')
+    if replacing and (folder/'.operating-init.pending.json').exists():
+        raise ValueError('经营资料索引初始化尚未完成，请先重开原工作台核对')
     path=folder/MAIN_DB
     if path.is_file():
         with closing(_readonly(path)) as db:

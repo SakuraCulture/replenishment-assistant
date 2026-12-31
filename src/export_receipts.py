@@ -140,14 +140,19 @@ def recent(database, limit=100):
 def summary(receipt):
     files = receipt['files']
     complete = [f for f in files if f['state'] in ('已生成', '已完成')]
-    remaining = [f for f in files if f not in complete]
+    remaining = [f for f in files if f['state'] not in ('已生成', '已完成')]
+    def paths(items):
+        shown = '、'.join(f['path'] for f in items[:3]) or '无'
+        return shown + (f'（共 {len(items)} 份，完整路径见逐文件结果）' if len(items) > 3 else '')
     sign = receipt.get('signature', '原归档不变')
     from work_failures import format_failure
-    parts = ([format_failure(receipt['failure'])] if receipt.get('failure') else []) + [sign + '。', f'已生成 {len(complete)}/{len(files)} 份：' + ('、'.join(f['path'] for f in complete) or '无'),
-             '未生成：' + ('、'.join(f['path'] for f in remaining) or '无')]
-    for item in files:
-        if item.get('error'):
-            parts.append(Path(item['path']).name + '：' + item['error'])
+    parts = ([format_failure(receipt['failure'])] if receipt.get('failure') else []) + [sign + '。', f'已生成 {len(complete)}/{len(files)} 份：' + paths(complete),
+             '未生成：' + paths(remaining)]
+    errors = [item for item in files if item.get('error')]
+    for item in errors[:3]:
+        parts.append(Path(item['path']).name + '：' + item['error'])
+    if len(errors) > 3:
+        parts.append(f'另有 {len(errors)-3} 份需核对，请查看逐文件结果。')
     parts.extend(receipt.get('warnings', []))
     parts.append('可到“订单跟踪 → 导出任务与恢复”查看逐文件结果，按原修订补导出。任务 ' + receipt['id'])
     return '\n'.join(parts)

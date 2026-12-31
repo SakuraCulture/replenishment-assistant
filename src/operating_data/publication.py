@@ -7,6 +7,7 @@ to be reissued. No cross-database write locks.
 """
 from __future__ import annotations
 
+from io_stages import timed
 from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
@@ -140,6 +141,7 @@ class Publication:
         for item,op in self.entries:
             bindings.attach(db,item,op)
 
+    @timed
     def acknowledge(self):
         """After commit. Index failures can only schedule a local check."""
         for item,op in self.entries:
@@ -171,7 +173,8 @@ def draft(path,day,proof,digest,prior,progress):
     return mark
 
 
-def signing(path,day,proof,payload,heads,publications,changed,planned,digest,progress,cancel):
+@timed
+def signing(path,day,proof,payload,heads,publications,changed,planned,digest,progress,cancel,*,prepared_evidence=None):
     """Store and child signatures are separately recoverable. Empty
     publications (unchanged identical signature) do not create new effects.
     """
@@ -188,8 +191,12 @@ def signing(path,day,proof,payload,heads,publications,changed,planned,digest,pro
         targets=publications[store]
         if not targets:
             continue
-        result=payload['results'][store]
-        used=evidence(result,store=store)
+        if prepared_evidence and store in prepared_evidence:
+            # From the complete pinned result used to encode this revision.
+            # The caller compares the descriptor again under its commit lock.
+            used=prepared_evidence[store]
+        else:
+            used=evidence(payload['results'][store],store=store)
         fixed=for_store(proof,store)
         if not used and not fixed:
             continue

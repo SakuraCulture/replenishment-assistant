@@ -1,4 +1,5 @@
 """Durable schedules and isolated calculation results. No Qt or platform actions."""
+from io_stages import timed
 import copy, hashlib, json, sqlite3, uuid
 from work_admission import shared
 from time import monotonic
@@ -52,6 +53,8 @@ def schedule_value(value):
     else:
         if date.fromisoformat(x.get('date','')).isoformat()!=x['date']:raise ValueError('执行日期无效')
     if type(x.get('workers',2)) is not int or not 1<=x.get('workers',2)<=4:raise ValueError('同时计算门店数须为1至4')
+    if type(x.get('automatic_lanes',False)) is not bool or x.get('automatic_lanes') and x.get('workers')!=4:
+        raise ValueError('自动档必须保留计算上限')
     x['workers']=x.get('workers',2);x['timezone']='Asia/Shanghai'
     if x.get('catalog_source','refresh') not in ('refresh','default'):raise ValueError('仓资料采用方式无效')
     if 'new_product_modes' in x:
@@ -384,11 +387,23 @@ class Repository:
                     message='原任务已跨业务日，请先核对原平台回执和资料日期' if after_process_exit and r['day']!=day and not r.get('control') else '上次中断；继续前核对原平台任务，不重新提交'
                     self._save(db,r,message)
 
-    def save_value(self,rid,name,value,epoch,*,store=None,adoption=None,input_head=None,review=None,initial_stores=None,fence=None):
+    def save_value(self,rid,name,value,epoch,*,store=None,adoption=None,input_head=None,review=None,initial_stores=None,fence=None,encoded=None):
         # Encode outside the write transaction; immutable blocks deduplicate shared data.
-        with self.db() as db:known=chunks.known(db)
-        p=chunks.prepare(value,known)
+        if encoded is not None:
+            if not (name=='result:'+str(store) and store or
+                    name.startswith('input:') and input_head is not None):
+                raise wr.Conflict('只可采用本店输入与计算结果')
+            p=encoded
+        else:
+            with self.db() as db:known=chunks.known(db)
+            p=chunks.prepare(value,known,compression=1 if name.startswith(('input:','result:')) else -1)
         from operating_data.schedules import plan,attach
+        from prep_payload import ScheduledView
+        view=value if isinstance(value,ScheduledView) else None
+        if view is not None:
+            if not store or name!='result:'+store or not encoded or input_head is not None or review is not None:
+                raise wr.Conflict('定时核对摘要须与原店完整结果一同保存')
+            value,review=view.metadata,view.head
         mark=plan(self,rid,name,value,p.digest)
         with shared.payload(p.size), (fence() if fence else nullcontext()), self.db(True,immediate=bool(fence)) as db:
             r=self._get(db,rid)
@@ -423,7 +438,13 @@ class Repository:
                 import deletion_barrier
                 row=db.execute("SELECT digest,payload FROM scheduled_values WHERE run_id=? AND name='basis'",(rid,)).fetchone()
                 basis=chunks.load(row['payload'],db,expected=row['digest']) if row else {}
+                scopes={}
+                if view is not None:
+                    view.check(rid,store,encoded,basis.get('new_focus'))
+                    view.check_input(db)
+                    scopes[store]=view.warehouses
                 deletion_barrier.validate(db,deletion_barrier.basis({'day':r['day'],'results':{store:value},
+                    'execution_warehouses':scopes,
                     'deletion_generations':basis.get('deletion_generations',{}),
                     'warehouse_deletion_generations':basis.get('warehouse_deletion_generations',{})}))
             pinned=attach(mark,db,r,name,p.digest)
@@ -451,6 +472,7 @@ class Repository:
         with self.db() as db:
             return dict(db.execute('SELECT name,digest FROM scheduled_values WHERE run_id=?',(rid,)))
 
+    @timed
     def value(self,rid,name,default=None,*,expected=None,db=None,bounded=False):
         with (self.db() if db is None else nullcontext(db)) as db:
             row=db.execute('SELECT digest,payload FROM scheduled_values WHERE run_id=? AND name=?',(rid,name)).fetchone()

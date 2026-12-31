@@ -23,6 +23,8 @@ A, B = ('N',HB), ('N',SD)
 T, U = ('T',SD), ('T',HB)
 Z = ('Z',SD)
 PLAN = {
+    'store_address': ([C, D], [C]),
+    'store_conflict': ([C, D], []),
     'company_scope':([T,U,D,Z],[]),
     'company_wrong':([T,U],[]),
     'company_shop':([T,U],[]),
@@ -158,6 +160,8 @@ def exercise(app,win,out,phase,spec):
         save(dialog,'核对平台预览')
         rows = dialog.rows
         expected = set(wanted)-{T,U,Z} if phase=='mixed' else set(wanted)
+        if phase=='store_address':
+            expected={C}
         assert {ids[r['head']['number']] for r in rows}==expected,expected
         assert not dialog.checked and not dialog.submit.isEnabled()
         initial = current_tasks()
@@ -280,9 +284,17 @@ def exercise(app,win,out,phase,spec):
                 assert {r[2] for r in rows}=={target[k] for k in wanted},rows
                 assert len(rows)==len(wanted)
                 if title=='所选仓单待核':
+                    if phase=='store_conflict':
+                        assert all('门店身份' in r[-1] for r in rows),rows
+                        report['results']=rows
+                        press(dialog,'关闭')
+                        return
                     assert phase=='fill' and not filled and '地址' in rows[0][-1]
                     press(dialog,'补齐所选仓单资料')
                 elif title=='确认一键分配下单':
+                    if phase=='store_address':
+                        actions={ids[r[2]]:r[-1] for r in rows}
+                        assert '预览' in actions[C] and '地址' in actions[D],rows
                     if cancel_scope:
                         cancel_scope=False
                         press(dialog,'取消')
@@ -368,6 +380,12 @@ def exercise(app,win,out,phase,spec):
             assert calls['order.import']==len(confirm)+(2 if phase in ('mixed','failed') else 0),calls
             assert len(port.orders)==previous+calls['order.import']
             assert not any(k in calls for k in ('order.audit','order.stage_audit'))
+            if phase=='store_conflict':
+                assert not port.calls and report['before_tasks']==report['after_tasks']
+                checks.append('同编码平台门店身份变化，双仓均在预览前停下，未请求平台')
+            if phase=='store_address':
+                assert [(ids[t['number']],t['stage']) for t in report['after_tasks']]==[(C,'IMPORTED')]
+                checks.append('河北缺址未下单，山东按原流程核准一张，均为合成平台')
             if phase.startswith('company_'):
                 assert not calls['sync.start']
                 if only_check:

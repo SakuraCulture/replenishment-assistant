@@ -2,6 +2,7 @@
 
 No computation or implicit payment conversion. Old ledgers are read-only inputs.
 """
+from io_stages import timed
 import copy, hashlib, os, sqlite3, tempfile, time, uuid
 from contextlib import closing
 from decimal import Decimal
@@ -16,8 +17,8 @@ from normal_orders import read_repository as repository
 from lifecycle_facts import current, upstream, legacy_return, legacy_return_record, full_head, match_payment_rows
 from runtime_support import checkpoint, Cancelled
 from export_progress import RowProgress
-from lifecycle_io import STAGES, TITLES, QUANTITIES, DOCNUM, DOCDATE, fields
-from lifecycle_io import ALL_STAGES
+import lifecycle_io
+from lifecycle_io import ALL_STAGES, STAGES, TITLES, QUANTITIES, DOCNUM, DOCDATE, fields
 import lifecycle_routes as flow
 from jst_order_guards import guard_operations, guard_payment
 from jst_shipping import read as read_shipments
@@ -180,6 +181,7 @@ def _allocation_token(db,head,stage,staged):
     return (store.allocation_round(db,head,stage) or (None,))[0]
 
 
+@timed
 def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=False, *, staged=None,_verified=None,
               aoxiang_payment_review=None, known_zero_skus=(), receipt_payment_only=False, receipt_purchase=None,
               adopt_return=False, finance=None):
@@ -197,7 +199,7 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
         check_manual_payment(db,head,receipt_purchase,basis)
     if explicit_zero and not basis['ready']:raise ValueError('上游未就绪，不能确认整单为0')
     from store_consumables import document_codes, require_allowed
-    incoming = {row['sku'] for row in raw_rows}
+    incoming = {lifecycle_io.checked_sku(row['sku'], row) for row in raw_rows}
     restricted = document_codes(db, head, incoming | basis['products'].keys())
     require_allowed(incoming, restricted, head['number'])
     products = {sku: row for sku, row in basis['products'].items() if sku not in restricted}
@@ -274,6 +276,7 @@ def make_plan(db, head, stage, raw_rows, files, duplicates=0, explicit_zero=Fals
     if proofs:plan['_read_proofs']=proofs
     return plan
 
+@timed
 def prepare(path, scanned, bindings, progress=lambda _: None, cancel=None, *, staged=None,_owned=False):
     """Bindings are exact whole-document heads, no per-line quantity allocations."""
     stage = scanned['stage']
@@ -365,10 +368,18 @@ class _RollbackWait(str):
 
 _SAVE_BUSY_SECONDS=10
 
+@timed
 def commit(path, plan, progress=lambda _: None, cancel=None):
     import lifecycle_recovery
     from work_progress import report
     documents=plan.get('plans',())
+    # An interrupted, pre-upgrade save can resume without scanning or planning.
+    # Leave completed receipts alone. Validate before creating a new checkpoint.
+    for part in documents:
+        checkpoint(cancel)
+        payload = part['payload']
+        for row in payload.get('raw_rows', payload.get('rows', ())):
+            lifecycle_io.checked_sku(row['sku'], row)
     count=len(documents)
     label={'return':'门店回传','operations':'运营签发'}.get(documents[0].get('stage')) if count else ''
     if label:
@@ -377,6 +388,24 @@ def commit(path, plan, progress=lambda _: None, cancel=None):
     if label and isinstance(result,(list,tuple)):
         report('done',current=len(result),total=count,label='已保存',text=f'{label}已核实保存 {len(result)}/{count} 张')
     return result
+
+
+def _changed_source_message(plan, source):
+    """Name the affected preview documents, never the selected row or a previous attachment."""
+    name = Path(source.get('path') or source.get('name') or '原文件').name
+    affected = {}
+    for part in plan.get('plans', ()):
+        # An unchanged business version can retain its old payload. In that case
+        # only source_evidence carries the files being reviewed on this attempt.
+        basis = part.get('source_evidence') or part['payload']
+        if any(f['sha'] == source['sha'] for f in basis.get('files', ())):
+            head = part['head']
+            affected[head['number'], head['warehouse']] = None
+    message = f'原文件在预览后变化，请重新读取「{name}」。'
+    if not affected:
+        return message
+    orders = '、'.join(f'{number}（{warehouse}）' for number, warehouse in affected)
+    return f'{message}\n关联仓单 {len(affected)} 张，{orders}'
 
 
 def _commit(path, plan, progress=lambda _: None, cancel=None):
@@ -389,7 +418,8 @@ def _commit(path, plan, progress=lambda _: None, cancel=None):
             if not row:raise ValueError('历史原件缺失')
             raw=row[0]
         else:raw = Path(f['path']).read_bytes()
-        if hashlib.sha256(raw).hexdigest() != f['sha']: raise ValueError('原文件在预览后变化，请重新读取')
+        if hashlib.sha256(raw).hexdigest() != f['sha']:
+            raise ValueError(_changed_source_message(plan, f))
         contents.append((f, raw)); progress(RowProgress(f'留存原件 {i+1}/{len(plan["files"])}', i+1, len(plan['files'])))
     checkpoint(cancel)
     import storage_chunks

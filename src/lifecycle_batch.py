@@ -4,6 +4,7 @@ Whole source orders are never summed across files. A duplicate target/stage must
 be resolved by selecting one candidate before preview. File order is retained;
 within each target only the necessary lifecycle dependency order is applied.
 """
+from io_stages import timed
 import copy
 from pathlib import Path
 import lifecycle_io as io
@@ -59,6 +60,7 @@ def split_document(document,indices,target):
     return [d for _,d in sorted(groups,key=lambda item:item[0])]
 
 
+@timed
 def read(paths, stage=None, progress=lambda _:None, cancel=None):
     """Return successes and explicit unresolved files; caller must resolve/exclude."""
     documents=[];issues=[];files=[];seen=set()
@@ -122,6 +124,7 @@ def refresh_selected_demand(path,documents,progress=lambda _:None,cancel=None):
     return result
 
 
+@timed
 def prepare(path, documents, scope=None, progress=lambda _:None, cancel=None):
     selected=[copy.deepcopy(d) for d in documents if d.get('selected',True)]
     if not selected:raise ValueError('尚未选择要保存的完整单据')

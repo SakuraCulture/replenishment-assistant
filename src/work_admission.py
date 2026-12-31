@@ -22,6 +22,7 @@ class Admission:
         self.provider, self.clock = provider, clock
         self.formal = set()
         self.grants = {}
+        self.host_grants = {}
         self.history = deque(maxlen=256)
         self.writes = deque(maxlen=5)
         self.congested_until = 0
@@ -77,10 +78,23 @@ class Admission:
         with self.lock:
             self.pending[ticket] = (max(0, size), self.clock())
         try:
-            yield
+            from host_admission import pending
+            with pending(size):
+                yield
         finally:
             with self.lock:
                 self.pending.pop(ticket, None)
+
+    def pressure(self):
+        with self.lock:
+            now = self.clock()
+            if sum(item[0] for item in self.pending.values()) >= HIGH_BYTES:
+                return '待写资料较多，等待提交'
+            if any(now-t >= 2 for _, t in self.pending.values()):
+                return '前序写入等待较久，待提交后接续'
+            if self.writers or self.congested_until > now:
+                return '优先完成资料写入，待提交压力回落'
+            return ''
 
     def reserved(self):
         with self.lock:
@@ -130,6 +144,12 @@ class Admission:
                     reason = '资源恢复观察中'
                 else:
                     self.tight = False
+            if not reason and self is shared:
+                from host_admission import Lease
+                lease = Lease('optional')
+                reason = lease.reserve(required,self.provider,limit=lanes())
+                if not reason:
+                    self.host_grants[ticket] = lease
             if not reason:
                 self.grants[ticket] = required
             self.history.append(dict(at=now, physical=physical, commit=commit, before=reserved,
@@ -139,6 +159,9 @@ class Admission:
     def release(self, ticket):
         with self.lock:
             self.grants.pop(ticket, None)
+            lease = self.host_grants.pop(ticket,None)
+            if lease:
+                lease.close()
 
 
 def lanes():

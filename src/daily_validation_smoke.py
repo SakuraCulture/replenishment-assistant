@@ -317,14 +317,30 @@ class Session:
         self.log('27张目标仓单及25张翻页对照单',scope=primary,others=[n for n in old if n not in primary],
                  checked=[a,b],button=page.reallocate_btn.text())
         self.shot('02-两页两单')
+        live_redo=self.spec.get('fresh_redo') is True
+        if live_redo:
+            import catalog_sync_ui, warehouse_catalog
+            from operating_acceptance import verified_stock
+            def replacement(owner,folder,path,whs,purpose,resume,scope,progress,cancel,**kwargs):
+                self.report['simulated_reads'].extend(whs)
+                assert list(whs)==scope==['河北仓'] and purpose=='default_catalog' and resume is None
+                data=warehouse_catalog.Repository(self.path.parent).catalogs()['河北仓']
+                ack=verified_stock(self,'河北仓','hb-new',dict(id='hb-refresh'),'410017',data,progress,cancel,stock=6500)
+                self.report['new_stock']=ack['batch']['items'][0]['adoption']
+                return ack
+            catalog_sync_ui.collect_scoped=replacement
         self.click(page.reallocate_btn)
         self.until(lambda:any(isinstance(v,GenerationDialog) and not v.previewing
                   for v in self.win.production_tasks.views.values()) and self.report['simulated_reads'],'模拟断线')
         dlg=next(v for v in self.win.production_tasks.views.values() if isinstance(v,GenerationDialog))
-        self.log('刷新失败',message=dlg.status.text())
-        assert not dlg.plan and snapshot()==old
-        self.shot('03-原占用保护',dlg)
-        self.click(dlg.cached_btn)
+        if live_redo:
+            assert self.report['simulated_reads']==['河北仓'] and 'new_stock' in self.report
+            self.shot('03-本次新资料',dlg)
+        else:
+            self.log('刷新失败',message=dlg.status.text())
+            assert not dlg.plan and snapshot()==old
+            self.shot('03-原占用保护',dlg)
+            self.click(dlg.cached_btn)
         self.until(lambda:dlg.plan and dlg.generate_btn.isEnabled(),'重新分配')
         plans=dlg.plan['payload']['plans']
         checked=[r['head']['number'] for r in plans]
@@ -335,8 +351,13 @@ class Session:
         self.until(lambda:dlg.receipt and dlg.worker is None,'提交重做')
         self.log('确认回执',generated=dlg.receipt['generated'],errors=dlg.receipt['errors'])
         assert not dlg.receipt['errors'] and len(dlg.receipt['generated'])==2
-        self.shot('05-重做回执',dlg)
-        dlg.close()
+        if live_redo:
+            self.tick(400)
+        if any(v is dlg and v.isVisible() for v in self.app.topLevelWidgets()):
+            self.shot('05-重做回执',dlg)
+            dlg.close()
+        else:
+            self.shot('05-重做回执已回主表')
         self.tick(500)
         self.settle()
         page.refresh()
@@ -347,6 +368,7 @@ class Session:
         assert set(changed)=={a,b} and len(new)==52
         assert new[a]['batch']==new[b]['batch'] and new[a]['batch'] not in [old[a]['batch'],old[b]['batch']]
         assert {new[a]['gid'],new[b]['gid']}==set(dlg.receipt['generated'])
+        if live_redo:assert self.report['simulated_reads']==['河北仓']
 
     def stock(self):
         from jst_ui import GenerationDialog
@@ -1114,10 +1136,18 @@ class Session:
                     return dict(active=None, running=False, batches=[{'items': [item]}])
                 raise AssertionError(action)
 
+        native_read = payments.pull_order_payment
         def read(path, originals, browser, progress, stop):
             key, = originals
             spec = dict(warehouse=(sd, hb)[keys.index(key)], online=key)
-            return [browser.request('payment_detail', spec=spec, retained_only=True)]
+            if key!=keys[0] or not self.spec.get('sd_timeout'):
+                return [browser.request('payment_detail', spec=spec, retained_only=True)]
+            def timeout(action, order, **kw):
+                assert action=='payment_detail' and order['online']==key
+                browser.request('payment_detail',spec=spec,retained_only=True)
+                raise payments.automatic.PlatformCheck('隔离山东原单明细超时',code='READ_TIMEOUT')
+            with patch.object(browser,'action',timeout):
+                return native_read(path,originals,browser,progress,stop)
 
         def progress(*args):
             messages.append(list(map(str, args)))
@@ -1165,6 +1195,15 @@ class Session:
                 first = bg.result(timeout=6)
                 assert main.result(timeout=6) == {sd: sd, hb: hb}, (run, messages)
             assert [v['online'] for v in first] == keys[:1] and adopted == [hb, sd]
+            if self.spec.get('sd_timeout'):
+                assert first[0]['state']=='RETRY_PAYMENT_READ' and first[0]['timed_out']
+                assert '隔离山东原单明细超时' in first[0]['message']
+                import sqlite3
+                from contextlib import closing
+                with closing(sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True)) as db:
+                    assert db.execute('pragma quick_check').fetchone()==('ok',)
+                    assert db.execute('select count(*) from jst_auto_orders where online=?',(keys[0],)).fetchone()==(1,)
+                self.log('山东保存重查状态并按原单保留，独立河北未等待',item=first[0])
             for _ in range(3):
                 same, pending = rounds.current(self.path)
                 assert same == deadline and list(dict(pending)) == keys[1:]
@@ -1259,6 +1298,11 @@ class Session:
                    '只登记一张勾选预览上传')
         upload = reopened.current
         assert len(upload['items'])==1 and upload['items'][0]['key']==hb['number']
+        # Guided full-batch success accepts and disposes its preview. Inspect
+        # that exact registered task via the normal workbench on return.
+        reopened=manager.open_queue(upload['id'])
+        self.until(lambda:reopened.isVisible() and reopened.id==upload['id'] and
+                   reopened.current and reopened.current['id']==upload['id'],'返回原登记批次')
         assert not reopened.upload_btn.isEnabled()
         reopened.upload()
         self.tick(100)

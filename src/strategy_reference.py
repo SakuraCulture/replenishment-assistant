@@ -25,12 +25,13 @@ class Advice:
     command: str
     digest: str
 
-    def receipt(self):
+    def receipt(self,*,explicit_intake=False):
         root=self.path.parent/'aoxiang'
         job=next(_records(root,self.day,self.command),None)
         if not job or job['state'] in ('ENDED','CANCELLED') or self.store in job['context'].get('local_ended_codes',()):
             raise ValueError('原采集记录已发生变化')
-        value=manifest(job,root/'component-state',allow_active=True,only={self.store},use='strategy')
+        value=manifest(job,root/'component-state',allow_active=True,only={self.store},use='strategy',
+                       explicit_intake=explicit_intake)
         if len(value['files'])!=1 or value['files'][0]['sha256']!=self.digest:
             raise ValueError('原件摘要或数量待核')
         return value

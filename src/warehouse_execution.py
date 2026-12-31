@@ -4,6 +4,7 @@
 ``child_revision`` is the warehouse issue sequence. They are never substituted.
 Read-only legacy fallback does not upgrade or rewrite a user's database.
 """
+from io_stages import timed
 import hashlib
 from contextlib import closing, nullcontext
 from archive_orders import states as archive_states
@@ -182,7 +183,8 @@ def ensure_parent(db,oid,progress=lambda _:None,cancel=None,*,prepared=None):
         db.execute("INSERT INTO warehouse_execution_heads VALUES(?,?,?,?,'active',0)",(oid,warehouse,revision,child_revision))
 
 
-def publish(db,oid,source_revision,identity_digest,saved,payload,selected,progress=lambda _:None,cancel=None,*,prepared=None,checked_rows=()):
+@timed
+def publish(db,oid,source_revision,identity_digest,saved,payload,selected,progress=lambda _:None,cancel=None,*,prepared=None,checked_rows=(),verified_size=None):
     """Publish only the explicitly selected children; leave other heads exact."""
     from daily_order_rounds import managed, publish_document
     schema(db)
@@ -193,7 +195,13 @@ def publish(db,oid,source_revision,identity_digest,saved,payload,selected,progre
         checkpoint(cancel);old=state(db,oid,warehouse)
         if old and old['state']=='deleted':raise wr.Conflict('该仓单已永久删除；不能由旧草稿或默认勾选恢复，请新建本仓业务任务')
         previous=db.execute('SELECT snapshot_digest FROM warehouse_execution_revisions WHERE oid=? AND warehouse=? AND source_revision=?',(oid,warehouse,old['source_revision'])).fetchone() if old and old['state']=='active' else None
-        projected=project(payload,warehouse);snapshot_digest=_digest(projected)
+        projected=project(payload,warehouse)
+        if verified_size is None:
+            snapshot_digest = _digest(projected)
+        else:
+            from normal_orders import fingerprint_owned
+            snapshot_digest = fingerprint_owned(projected['result'], projected.get('new_focus'),
+                                                verified_size=verified_size)
         if previous and previous[0]==snapshot_digest:
             continue
         if old and old['state']=='active':
@@ -326,12 +334,14 @@ def restore_snapshot(db, blob, digest, progress, *, exporting=False):
         resources=Budget()
         bounded=not resources.restore_fits(chunks.require_manifest(blob)['size'])
         progress('导出快照资源自适应：'+('逐块读取' if bounded else '完整解析')+'；'+resources.description())
-    payload=chunks.load(blob,db,binding=digest,progress=progress,bounded=bounded)
-    if _digest(payload)!=digest:
+    proof = []
+    payload=chunks.load(blob,db,binding=digest,progress=progress,bounded=bounded,verified_business=proof)
+    if not proof and _digest(payload)!=digest:
         raise ValueError('仓单业务快照校验失败')
     return payload
 
 
+@timed
 def get_order(repository,head,view=None,progress=lambda _:None,*,db=None,export_io=False,fields=None):
     warehouse=head.get('warehouse')
     if warehouse:

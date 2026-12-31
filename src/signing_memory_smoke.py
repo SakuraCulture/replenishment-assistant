@@ -125,7 +125,10 @@ def start_smoke(app,win,args):
                 'version':diagnostic(),'checks':checks,'dialogs':dialogs,'screenshots':shots,'live_platform':False}
         payload=None
         try:
-            require(win.concurrency.value()==2,'默认计算并发仍为2，未降低并发')
+            assert win.automatic_lanes.isChecked() and win.concurrency.value()==4, '新作业默认自动，申请上限四路'
+            win.automatic_lanes.setChecked(False)
+            win.concurrency.setValue(2)
+            assert win.concurrency.value()==2 and not win.automatic_lanes.isChecked(), '固定两路仍可用'
             if phase=='reopen':
                 expected=json.loads((out/'expected.json').read_text('utf-8'))
                 require(len(win.orders.headers())==expected['files'],'实际EXE重新打开后全部签发仍存在')

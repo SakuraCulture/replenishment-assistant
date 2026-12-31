@@ -183,6 +183,10 @@ class Rows(Sequence):
                 if isinstance(ref, AdoptedRows):
                     yield from ref.values
                     continue
+                if hasattr(getattr(ref,'stored',None),'raw_rows'):
+                    from manual_checkpoint import read_rows
+                    yield from read_rows(ref.stored,self.path,self.parts[key][1])
+                    continue
                 data = ref.read()
                 for segment in self.path:
                     data = data[segment]

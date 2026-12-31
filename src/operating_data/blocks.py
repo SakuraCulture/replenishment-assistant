@@ -131,25 +131,43 @@ def write(center,loc,event,cid,path,probe,cancel):
     seq=row['seq']
     maps=[]
     chunks=[]
+    from .activity import record
+    from . import value_view
+    view=None
+    summary=None
+    record('first_parse',root=center.root,ref=cid,size=event.size)
     with Workbook(path) as book:
         for s in book.sheets:
             n=s['index']
             proj=Projection(event.access,n,book.formats,book.epoch)
-            parts=enumerate(batches(book.rows(n),cancel))
+            builder=value_view.Builder(event,book)
+            parts=enumerate(batches(builder.feed(book.rows(n)),cancel))
             for group in groups(prepare(part,n,b,proj) for b,part in parts):
                 for meta,added in append(center,loc,seq,group,cancel):
                     chunks.append(meta)
                     probe('after_block' if added else 'resume_block',len(chunks))
             maps.append(proj.summary(s))
+            if proj.active:
+                view=builder.finish(n)
+                if view:
+                    from .store_head import project
+                    summary=project(builder,event,s['name'],cancel)
         structure=dict(epoch=book.epoch,sheets=book.sheets,formats=book.formats,
                        issues=book.issues,protected=sorted(book.evidence),maps=maps,blocks=chunks)
     with center.month_reader(loc) as db:
         structure['payload_sha256_v1']=payload_digest(db,seq,cancel)
+    if view is not None:
+        structure[value_view.FEATURE]=view[0]
+        if summary is not None:
+            from .store_head import FEATURE
+            structure[FEATURE]=summary
+        require_room(loc[0],len(view[1])*3)
     text=json_text(structure)
     h=digest(text.encode('utf-8'))
     values=(text,h,token(CODEC,h,[v[6] for v in chunks]),sum(m[4] for m in chunks),sum(m[5] for m in chunks))
     sheets=[sheet_values(s,p) for s,p in zip(book.sheets,maps)]
     with center.month_writer(loc,'month.complete',cancel) as db:
+        value_view.install(db,seq,view)
         db.executemany('INSERT INTO sheet VALUES(?,?,?,?,?,?,?,?,?)',((seq,*s) for s in sheets))
         db.executemany('INSERT INTO field VALUES(?,?,?,?,?,?)',
                        ((seq,p['sheet'],*f) for p in maps for f in p['fields']))
@@ -255,6 +273,8 @@ class Reader:
             # decoding still succeeds, a changed encoded stream is rejected.
             self._deep(cancel)
             raise ReviewRequired('月库分段内容摘要已改变，请按原业务编号复核')
+        from .value_view import verify
+        verify(self)
         return True
 
     def verify(self,cancel=None):

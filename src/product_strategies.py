@@ -245,6 +245,8 @@ def synopsis(frozen, result=None):
 
 def attach(db, jobs, day):
     """Read one set of revisions for the whole run inside its read transaction."""
+    from store_links import require
+    require(db, jobs)
     day = end_date(day)
     if not day:
         raise ValueError('缺少商品经营策略的作业日期')
@@ -300,9 +302,15 @@ def prepare_one(request, current, stores, products, day):
     if before and any(normalized[key] != before[key] for key in ('store', 'sku')):
         raise ValueError('已保存的门店和商品身份固定，可复制策略后重新选定')
     store, sku = normalized['store'], normalized['sku']
+    if isinstance(stores,dict) and isinstance(stores.get(store), dict) and stores[store].get('identity_error'):
+        raise ValueError('门店身份冲突 · '+store+' · '+stores[store]['identity_error'])
     # An obsolete SKU can always be stopped, even after its catalog entry disappears.
     disabling = before and not normalized['enabled'] and all(
         normalized[key] == before.get(key) for key in ('name', 'reason', 'start', 'end', 'minimum', 'maximum'))
+    if not disabling and isinstance(stores,dict):
+        from store_history import strategy_issue
+        if reason := strategy_issue(stores.get(store)):
+            raise ValueError('门店身份待核 · '+store+' · '+reason)
     if store not in stores and not disabling:
         raise ValueError('门店身份无效 · '+store)
     product = products.get(sku, {})
@@ -569,7 +577,12 @@ class Repository:
         if not proposal['changes'] and not (record_unchanged and source and finalize and preflight):
             return []
         stamp = now()
+        from store_history import require_strategy
         with transaction(self.path, cancel, operation='product_holding.save', progress=progress) as db:
+            from store_links import require
+            require(db, (r['values']['store'] for r in proposal['changes']))
+            require_strategy(db, (r['values']['store'] for r in proposal['changes']
+                                  if r['values']['enabled']), stores)
             if preflight is not None:
                 preflight(db)
             latest = prepare(read(db, requests=proposal['requests']), proposal['requests'], stores, products, proposal['day'], cancel=cancel)

@@ -10,6 +10,20 @@ import file_intake
 import prep_timing
 
 
+class FrozenSourceErrors(unittest.TestCase):
+    def test_preserve_partition_error_while_requiring_reference(self):
+        from scheduled_reads import Request, read_sales
+        args=('01.xlsx','a',frozenset({'01'}),'{"mode":"active"}')
+        request=Request('01','.',(args,))
+        with patch('operating_data.readers.checked') as checked:
+            checked.return_value={'report':{'error':'分区数据损坏，请恢复原版'}}
+            with self.assertRaisesRegex(ValueError, '01.*分区数据损坏'):
+                read_sales(request)
+            checked.return_value={'report':{'error':''}}
+            with self.assertRaisesRegex(ValueError, '01.*原经营版本核对失败'):
+                read_sales(request)
+
+
 class ScheduledPrepTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -25,11 +39,17 @@ class ScheduledPrepTests(unittest.TestCase):
         self.rid = self.repo.manual(self.plan)['id']
 
     def execute(self, mode='dual'):
-        with patch.dict(os.environ, REPLENISHMENT_PREP_MODE=mode):
+        from prep_policy import read,save
+        if mode=='original':
+            save(self.repo.path,read(self.repo.path),True,False,'QA')
+        with patch.dict(os.environ):
+            os.environ.pop('REPLENISHMENT_PREP_MODE',None)
             se.Runner(self.repo, self.backend, self.root).execute(self.rid)
         return self.repo.get(self.rid)
 
     def test_stop_read_then_resume_without_replacing_ready(self):
+        from test_prep_policy import adopt
+        adopt(self.root,self.manifest,self.repo.get(self.rid)['day'])
         original = prep_timing.Trace.event
         reads = []
         def event(trace, store, stage, **kw):

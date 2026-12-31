@@ -1,4 +1,5 @@
 """Local transactional daily records and immutable full parameter presets."""
+from io_stages import timed
 import copy,sqlite3,uuid
 from work_admission import shared
 from contextlib import closing
@@ -115,7 +116,7 @@ class Repository:
         with closing(self.connect()) as db:
             row=db.execute('SELECT revision,digest,saved,summary,payload FROM jobs WHERE day=?',(day,)).fetchone()
             if not row:return None
-            payload=chunks.load(row[4],db,expected=row[1],paths=paths,progress=progress,bounded=bounded)
+            payload=chunks.load(row[4],db,expected=row[1],paths=paths,progress=progress,bounded=bounded,day_view=self.path)
         return {'day':day,'revision':row[0],'digest':row[1],'saved':row[2],'summary':loads(row[3]),'payload':payload}
     def known_chunks(self):
         with closing(self.connect()) as db:return chunks.known(db)
@@ -154,7 +155,8 @@ class Repository:
         return {'revision':revision,'saved':stamp,'digest':digest}
 
 
-def prepare_job(day,payload,progress=lambda _:None,*,known=(),store=None):
+@timed
+def prepare_job(day,payload,progress=lambda _:None,*,known=(),store=None,receipt_db=None):
         if date.fromisoformat(day).isoformat()!=day:raise ValueError('日期须为YYYY-MM-DD')
         if payload.get('schema')!=1 or payload.get('day')!=day:raise ValueError('作业快照与日期不一致')
         info=summary(payload)
@@ -164,5 +166,5 @@ def prepare_job(day,payload,progress=lambda _:None,*,known=(),store=None):
         proof=evidence(payload.get('loaded'))
         if proof:
             info['_operating']=proof
-        prepared=chunks.prepare(payload,known,progress,store=store)
+        prepared=chunks.prepare(payload,known,progress,store=store,receipt_db=receipt_db)
         return info,prepared,prepared.digest

@@ -8,11 +8,11 @@ _clock = time.perf_counter_ns
 _kernel = ContextVar('scheduled_core', default=None)
 _writer = ContextVar('scheduled_writer', default=None)
 FIELDS = frozenset(('seq epoch pid lanes waiting active preparing ready bytes room rows '
-                    'dropped ns cpu_ns queue_ns lock_ns hold_ns commit_ns').split())
+                    'physical commit pending oldest_ns reserved dropped ns cpu_ns queue_ns lock_ns hold_ns commit_ns').split())
 STAGES = frozenset(('eligible prepare_start read_start parsed grouped read_done normalize_done input_saved ready submitted '
                     'worker_enter core_start core_end worker_exit future_done collected save_start '
-                    'saved failed limit_change wait_reason db end start').split())
-CODES = frozenset('active excel shadow snapshot mixed memory slot cancelled pool input result original dual other'.split())
+                    'saved failed limit_change wait_reason db end start grant').split())
+CODES = frozenset('active excel shadow snapshot mixed memory slot cancelled pool input result original dual single other'.split())
 
 
 def clean(row):
@@ -33,7 +33,7 @@ def core():
 
 
 def timed_store(*args):
-    from batch_service import calculate_store
+    from prep_payload import calculate as calculate_store
     marks = []
     token = _kernel.set(marks)
     try:
@@ -96,6 +96,9 @@ class Trace:
 
     def submit(self, pool, fn, store, *args):
         self.event(store,'submitted')
+        if not self.detail and args and isinstance(args[0],dict) and '_pinned_input' in args[0]:
+            from prep_payload import calculate
+            fn=calculate
         future = pool.submit(timed_store if self.detail else fn, *args)
         if self.detail:
             future.add_done_callback(lambda _: self.done.__setitem__(store,_clock()))

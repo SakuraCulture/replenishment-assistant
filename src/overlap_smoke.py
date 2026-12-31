@@ -19,11 +19,14 @@ def await_start(root):
         time.sleep(.012)
 
 
-def ready_child(root, prefix):
-    from worker_diagnostics import prepare_pool_worker
-    prepare_pool_worker(prefix)
-    signal(root,'calculator-'+str(os.getpid()))
-    await_start(root)
+def gated_calculation(root,*args):
+    # Align the two workers after admission and input persistence. Waiting
+    # belongs outside the measurement of either store's actual calculation.
+    from prep_timing import timed_store
+    if args[1] in ('QA87002','QA87003'):
+        signal(root,'calculator-'+str(os.getpid()),store=args[1])
+        await_start(root)
+    return timed_store(*args)
 
 
 def send(w, dialog):
@@ -47,17 +50,19 @@ def send(w, dialog):
 
 def export(w,stack):
     from PySide6.QtWidgets import QFileDialog
-    import normal_delivery
+    import normal_exports
     wh={'heavy-sd':'山东仓','heavy-hb':'河北仓'}[w.phase]
     h=w.win
     w.stage='大单补导'
     w.target=w.root/(w.phase+'.xlsx')
     assert not w.target.exists()
     stack.enter_context(patch.object(QFileDialog,'getSaveFileName',lambda *a,**k:(str(w.target),'Excel (*.xlsx)')))
-    original=normal_delivery.export_signed
+    # Record the actual worksheet writing interval, after admission and grouping.
+    original=normal_exports._write_workbook
 
     @wraps(original)
     def started(*args,**kwargs):
+        assert 'export_start_ns' not in w.result
         signal(w.root,w.phase+'-waiting')
         await_start(w.root)
         w.result['export_start_ns']=time.time_ns()
@@ -65,12 +70,16 @@ def export(w,stack):
         w.result['export_end_ns']=time.time_ns()
         return result
 
-    stack.enter_context(patch.object(normal_delivery,'export_signed',started))
+    stack.enter_context(patch.object(normal_exports,'_write_workbook',started))
     h.show_section(2)
     w.wait(lambda:not h.archive_query_pending and h.archive_table.rowCount()==2,'历史仓单列表')
     i=next(i for i,v in enumerate(h.archive_orders) if v['warehouse']==wh)
     h.archive_table.scrollToItem(h.archive_table.item(i,3))
     w.pump(100)
+    bar=h.archive_table.horizontalScrollBar()
+    bar.setValue(bar.maximum())
+    w.pump(100)
+    w.shot(h,'原仓单选择')
     w.press(h.archive_table.cellWidget(i,h.archive_table.columnCount()-1))
     if w.modal_error:
         raise AssertionError(w.modal_error)
@@ -96,18 +105,22 @@ def compute(w,stack):
     calls=w.result['schedule_reads']={'calls':[]}
     trace=w.result['transitions']=[]
     readings=w.result['commit_samples']=[]
-    original=batch_service.ProcessPoolExecutor
-    def gated(*a,**k):
-        k.update(initializer=ready_child,initargs=(w.root,*k['initargs']))
-        return original(*a,**k)
-    stack.enter_context(patch.object(batch_service,'ProcessPoolExecutor',gated))
+    from functools import partial
+    import prep_timing
+    stack.enter_context(patch.object(prep_timing,'timed_store',partial(gated_calculation,w.root)))
 
     old_run=batch_service.run
     def timed(loaded,jobs,profile,workers,notify,cancel,**kw):
         def save(store,status,result,error):
             start=time.time_ns()
             notify(store,status,result,error)
-            trace.append(dict(store=store,status=status,begin=start,persisted=time.time_ns(),
+            persisted=time.time_ns()
+            from prep_payload import ScheduledView
+            if isinstance(result,ScheduledView):
+                assert result.store==store
+                result=manager.repo.value(rid,'result:'+store,expected=result.digest)
+                assert result['store']==store
+            trace.append(dict(store=store,status=status,begin=start,persisted=persisted,
                               task=result.get('task') if result else None))
         return old_run(loaded,jobs,profile,workers,save,cancel,**kw)
     stack.enter_context(patch.object(batch_service,'run',timed))

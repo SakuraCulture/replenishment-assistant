@@ -95,7 +95,11 @@ class Client:
         if len(body) > MAX_REQUEST_BYTES:raise ValueError('请求过大')
         with self.lock:self.pending[ident]=q
         try:
-            with self.write_lock:self.process.stdin.write(body);self.process.stdin.flush()
+            with self.write_lock:
+                from operating_data.activity import request as measure
+                measure('jst', action, values)
+                self.process.stdin.write(body)
+                self.process.stdin.flush()
             try:frame=q.get(timeout=timeout)
             except queue.Empty:raise ComponentError('RESPONSE_UNKNOWN','响应超时；请查询原任务，不能据此重复提交')
             if isinstance(frame,Exception):raise frame

@@ -28,6 +28,15 @@ def _guards(root, files, cancel):
                             ('实配','jst_generations'),('占用','jst_reservations'),('版本回执','odc_receipts')):
             if table in names:
                 counts[title]=db.execute('SELECT count(*) FROM '+table).fetchone()[0]
+        if 'manual_runs' in names:
+            # A saved daily draft supersedes its working receipts. A checkpoint
+            # with an unchanged parent is still resumable by this generation,
+            # even when every store finished but the UI did not save the draft.
+            counts['手动计算记录']=db.execute('SELECT count(*) FROM manual_runs').fetchone()[0]
+            n=db.execute("""SELECT count(*) FROM manual_runs m LEFT JOIN jobs j ON j.day=m.day
+                            WHERE m.revision IS j.revision""").fetchone()[0]
+            if n:
+                holds['手动计算仍有未保存的接续记录，请在当前版本从文件操作恢复中断计算并核对保存']=n
         for table in ('jst_auto_orders','jst_auto_order_history'):
             if table in names:
                 for stage,n in db.execute('SELECT stage,count(*) FROM '+table+' GROUP BY stage'):

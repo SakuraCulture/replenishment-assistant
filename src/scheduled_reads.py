@@ -5,14 +5,16 @@ from dataclasses import dataclass
 from time import perf_counter_ns,process_time_ns
 from runtime_support import Cancelled,checkpoint
 
-_stop = None
+_stop = _catalogs = _tables = None
 
 
-def init_reader_pool(prefix, signal):
+def init_reader_pool(prefix, signal, catalogs=None):
     from worker_diagnostics import prepare_pool_worker
-    global _stop
+    global _stop,_catalogs,_tables
     prepare_pool_worker(prefix)
     _stop = signal
+    _catalogs=catalogs
+    _tables=None
 
 
 @dataclass(frozen=True)
@@ -21,9 +23,12 @@ class Request:
     root: str
     # An independent immutable description, in original manifest order.
     sources: tuple
+    manual: dict | None = None
+    effective: int | None = None
+    selection: object | None = None
 
 
-def read_sales(request):
+def read_sales(request,*,cancel=None,verified=None):
     from batch_service import group_sales, NoReadableSales
     from file_intake import check_file
     from operating_data.readers import checked
@@ -31,20 +36,28 @@ def read_sales(request):
     import json
     start=perf_counter_ns()
     cpu=process_time_ns()
-    cancel=_stop
+    if cancel is None:cancel=_stop
+    if request.selection is not None and (len(request.sources)!=1 or not request.sources[0][3]):
+        raise ValueError(request.store+' · 旧版输入必须沿用原核对依据，未读取替代文件')
     items=[]
     for index,(path,digest,allowed,choice_json) in enumerate(request.sources):
         checkpoint(cancel)
         options=dict(store=request.store,allowed=allowed,expected=digest,cancel=cancel,scheduled_scalars=True)
         if choice_json:
             choice=json.loads(choice_json)
-            item=checked(index,path,sources={path:choice},root=Path(request.root),**options)
-            if choice['mode']!='active' or item['report'].get('operating')!=choice:
-                raise ValueError(request.store+' · 定时门店原经营版本核对失败，请恢复原资料')
+            if request.selection is not None:
+                from operating_data.legacy_selection import replay
+                item=replay(request,cancel)
+            else:
+                if verified is not None:
+                    options['verified']=verified
+                item=checked(index,path,sources={path:choice},root=Path(request.root),**options)
         else:
             item=check_file(index,path,**options)
         if item['report']['error']:
             raise ValueError(f"{request.store} · {Path(path).name}：{item['report']['error']}")
+        if choice_json and (choice['mode']!='active' or item['report'].get('operating')!=choice):
+            raise ValueError(request.store+' · 门店原经营版本核对失败，请恢复原资料')
         items.append(item)
     parsed=perf_counter_ns()
     checkpoint(cancel)
@@ -53,6 +66,12 @@ def read_sales(request):
     except NoReadableSales as exc:
         # The UI exception includes original file objects and a custom constructor.
         raise ValueError(str(exc)) from None
+    if request.selection is not None:
+        from operating_data.legacy_selection import reconcile
+        reconcile(request,grouped)
+    if request.effective is not None and (grouped['conflicts'] or
+            set(grouped['stores'])!={request.store} or len(grouped['selected'])!=request.effective):
+        raise ValueError(request.store+' · 去重后商品数与版本索引不一致，请核对原资料')
     # Drop all unselected source rows before queue serialization starts.
     items.clear()
     item=None
@@ -60,14 +79,26 @@ def read_sales(request):
     return grouped,(os.getpid(),start,parsed,perf_counter_ns(),process_time_ns()-cpu)
 
 
+def prepare(request):
+    global _tables
+    grouped,times=read_sales(request)
+    if not _catalogs or grouped['conflicts'] or not grouped['selected']:
+        return grouped,times
+    if _tables is None:
+        from warehouse_catalog import product_table,validate
+        _tables={w:product_table(w,validate(c)) for w,c in _catalogs.items()}
+    from prep_payload import project
+    return project(request,grouped,_catalogs,_tables,_stop),times
+
+
 class Window:
     """Only the scheduler mutates this window. At most two pending stores."""
-    def __init__(self, inputs, executor, stop, workers, memory):
+    def __init__(self, inputs, executor, stop, workers, capacity):
         self.inputs=inputs
         self.executor=executor
         self.stop=stop
         self.workers=workers
-        self.memory=memory
+        self.capacity=capacity
         self.futures={}
         self.trace=inputs.timing
 
@@ -83,17 +114,16 @@ class Window:
             running=[f for f,_ in self.futures.values() if not f.cancel()]
             if running:
                 wait(running)
+            for code in self.futures:
+                self.capacity.done(code)
             self.futures.clear()
             self.stop.clear()
 
-    def reserve(self):
-        return sum(n for f,n in self.futures.values() if not f.done())
-
-    def level(self,store,active,room):
+    def level(self,store,active):
         ready=sum(f.done() for f,_ in self.futures.values())
         self.trace.event(store,'limit_change',lanes=self.workers,active=len(active),
                          preparing=len(self.futures)-ready,ready=ready,bytes=sum(n for _,n in self.futures.values()),
-                         room=max(room,0),code=self.inputs.dispatch_mode)
+                         code=self.inputs.dispatch_mode)
 
     def prepare(self,pending,active,drain):
         from itertools import islice
@@ -104,27 +134,19 @@ class Window:
             amount=self.inputs.prepare_bytes(code)
             if not amount or len(active)+len(self.futures)>=self.workers:
                 break
-            # Keep a slot for the first ready computation. Reading never
-            # consumes a fourth process solely for speculative work.
-            if len(active)+len(self.futures)>=3:
-                break
+            # Both kinds of work share the same pool. A read can take the
+            # fourth slot after the first ready input has been submitted.
             request=self.inputs.description(code)
             if request is None:
                 break
-            room=self.memory()-self.reserve()
-            # Keep the next compute dispatch affordable even with both reads in flight.
-            guard=256<<20
-            if code!=head:
-                guard+= (128<<20)+self.inputs.sizes[head]*96*1024
-            if room<amount+guard:
-                self.trace.event(code,'wait_reason',code='memory',bytes=amount+guard,room=max(0,room))
+            if not self.capacity.allow_read(code,head):
                 break
             if not self.inputs.valid(code):
                 raise Cancelled('本次已停止')
             self.trace.event(code,'prepare_start')
-            future=self.executor.submit(read_sales,request)
+            future=self.executor.submit(prepare,request)
             self.futures[code]=(future,amount)
-            self.level(code,active,room)
+            self.level(code,active)
         if head not in self.futures:
             return self.inputs(head)
         future,_=self.futures[head]
@@ -142,5 +164,5 @@ class Window:
         self.trace.event(head,'parsed',ns=parsed,pid=pid)
         self.trace.event(head,'grouped',ns=end,pid=pid,cpu_ns=cpu)
         del self.futures[head]
-        self.level(head,active,self.memory())
+        self.level(head,active)
         return self.inputs(head,grouped=grouped)

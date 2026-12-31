@@ -70,7 +70,9 @@ class CalculationProgress:
             count=sum(s==name for s in self.terminal.values())
             if count:parts.append(f'{name} {count} 家')
         if self.active:parts.append(f'计算中 {len(self.active)} 家')
-        if self.hold:parts.append(f'{self.hold[0]} 等待内存，{self.hold[1]}')
+        if self.hold:
+            label='等待内存' if any(k in self.hold[1] for k in ('提交余量','物理内存','MiB')) else '等待资源'
+            parts.append(f'{self.hold[0]} {label}，{self.hold[1]}')
         return bool(self.hold and not self.active),' · '.join(parts)
 
 
@@ -81,16 +83,27 @@ class BatchWorker(QThread):
     def __init__(self,loaded,jobs,profile,workers,parent):
         super().__init__(parent);self.loaded=loaded;self.jobs=jobs;self.profile=profile;self.workers=workers;self.cancel=threading.Event()
     def run(self):
+        completed=set()
         try:
             engine.checkpoint(self.cancel)
             if getattr(self, 'prepare_jobs', None):
                 self.prepare_jobs(self.jobs)
                 self.prepared.emit(self.jobs)
-            with performance_log.begin('calculation.batch') as metrics:
+            from contextlib import nullcontext
+            journal=getattr(self,'journal',None)
+            hold=journal.active(self.jobs,self.profile,self.cancel) if journal else nullcontext()
+            with hold,performance_log.begin('calculation.batch') as metrics:
                 progress=CalculationProgress(len(self.jobs))
                 waiting=False
                 def notify(store,state,result,error):
                     nonlocal waiting
+                    if result is not None and journal:
+                        ref=journal.result(store,result)
+                        if journal.compact:
+                            from manual_checkpoint import Completed
+                            result=Completed.project(ref,result,journal.payload.get('new_focus'))
+                    if state in ('已完成','计算失败','已停止'):
+                        completed.add(store)
                     held,message=progress.update(store,state,error)
                     if state in ('已完成','计算失败','已停止'):
                         metrics.progress(RowProgress('门店计算'+state,len(progress.terminal),len(self.jobs)))
@@ -102,9 +115,9 @@ class BatchWorker(QThread):
                         self.waiting.emit(held)
                     if not self.cancel.is_set():self.status.emit(message)
                     self.changed.emit(store,state,result,error)
-                batch_service.run(self.loaded,self.jobs,self.profile,self.workers,notify,self.cancel,borrow_input=True)
+                batch_service.run(self.loaded,self.jobs,self.profile,self.workers,notify,self.cancel,borrow_input=True,**({'journal':journal,'retain_results':False} if journal else {}))
         except engine.Cancelled:
-            for store in self.jobs:
+            for store in self.jobs.keys()-completed:
                 self.changed.emit(store,'已停止',None,'可按原计算输入继续')
         except Exception as exc:
             from diagnostics import failure

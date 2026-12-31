@@ -54,7 +54,10 @@ def start_smoke(app,win,args):
         try:
             require(monitor is perf._current and monitor.thread.is_alive(),'默认低频记录已启动')
             require(monitor.folder.resolve().is_relative_to(out),'日志处于隔离资料目录')
-            require(win.concurrency.value()==2,'默认计算并发保持2')
+            assert win.automatic_lanes.isChecked() and win.concurrency.value()==4, '新作业默认自动，申请上限四路'
+            win.automatic_lanes.setChecked(False)
+            win.concurrency.setValue(2)
+            assert win.concurrency.value()==2 and not win.automatic_lanes.isChecked(), '固定两路仍可用'
             if phase=='full':
                 import work_repository as wr,normal_delivery as nd
                 from signing_memory_fixture import fixture

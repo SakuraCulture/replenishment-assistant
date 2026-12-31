@@ -32,7 +32,8 @@ def freeze_payment(path, head, configuration, suppliers, *, expected_payment=Non
     if not isinstance(supplier, str) or not supplier or supplier != supplier.strip():
         raise ValueError('缺少本仓供应商编码或编码含首尾空格')
     code(supplier)
-    with closing(purchases.connect(path)) as db:
+    from work_repository import read_connection
+    with closing(read_connection(path,timeout=10)) as db:
         db.execute('BEGIN')
         purchases.validate_head(db, head)
         payment = lifecycle.current(db, head, 'payment')

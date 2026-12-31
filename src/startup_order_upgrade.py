@@ -1,5 +1,6 @@
 """Run the pre-upgrade SQLite backup while the first visible window stays responsive."""
 from contextlib import closing
+import sqlite3
 
 from PySide6.QtCore import QEventLoop, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtWidgets import QProgressDialog
@@ -44,9 +45,21 @@ class UpgradeNotice(QProgressDialog):
 def prepare_existing_orders(path):
     if not path.is_file():
         return
-    with closing(work_repository.read_connection(path)) as reader:
-        if not normal_orders.needs_order_header_backup(reader):
-            return
+    def needs_backup():
+        with closing(work_repository.read_connection(path)) as reader:
+            return normal_orders.needs_order_header_backup(reader)
+
+    try:
+        needed = needs_backup()
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, 'sqlite_errorcode', None) not in (
+                sqlite3.SQLITE_READONLY_ROLLBACK, sqlite3.SQLITE_READONLY_RECOVERY):
+            raise
+        from workbench_writer import recover_interrupted_read
+        recover_interrupted_read(path)
+        needed = needs_backup()
+    if not needed:
+        return
 
     # No workbench or business timers have been constructed. The local event
     # loop can paint and service activation requests for the primary instance.

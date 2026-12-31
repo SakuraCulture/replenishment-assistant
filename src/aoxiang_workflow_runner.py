@@ -108,9 +108,13 @@ class Runner:
         p = item.get('package')
         if not p:
             template = self.template(self.store.get(job['id']),configuration)
+            local=getattr(self,'local_window',None)
+            prepared=local.take(item,configuration,suppliers,template) if local else None
             p = prepare(self.business_path, item['head'], configuration, suppliers, template,
                         self.store.folder / 'purchase-packages', self.component_root / 'assets/purchase-import-template-contract.json',
-                        expected_payment=item.get('expected_payment'), cancel=self.cancel, progress=self.progress)
+                        expected_payment=item.get('expected_payment'), cancel=self.cancel, progress=self.progress,
+                        **({'_prepared':prepared} if prepared is not None else {}))
+            del prepared
             try:atomic_json(Path(p['package_file']).parent / '本地任务索引.json', p)
             finally:
                 from deletion_barrier import package_finished
@@ -268,6 +272,11 @@ class Runner:
         self.execution_token=job['execution_token']
         self.receipt_job=id if job['kind']=='receipt' else None
         try:
+            if job['kind']=='prepare' and job.get('daily_preview'):
+                from preview_read_scope import scope
+                from local_purchase_previews import window
+                with scope(self.business_path), window(self,job):
+                    return self._run_claimed(id,job)
             return self._run_claimed(id,job)
         except Exception as exc:
             if (job['kind']=='prepare' and job.get('daily_preview')

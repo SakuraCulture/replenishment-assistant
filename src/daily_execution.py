@@ -108,7 +108,9 @@ class RunPage:
         self.difference = button('重算差异与原单', self.show_difference)
         self.difference.hide()
         self.actions = QWidget()
-        self.actions.setLayout(row(h.stop_btn, h.retry_btn, self.show_results, self.difference, self.audit_run))
+        self.resume_all = button('继续本轮未完成门店', self.continue_stopped)
+        self.resume_all.hide()
+        self.actions.setLayout(row(h.stop_btn, h.retry_btn, self.resume_all, self.show_results, self.difference, self.audit_run))
         self.last_tick = 0
 
     def refresh_clock(self):
@@ -120,6 +122,19 @@ class RunPage:
     def scope(self):
         h = self.h
         return h.run_codes or [code for code, state in h.states.items() if state['state'] in STATES]
+
+    def stopped(self):
+        h = self.h
+        if h.worker or h.input_dirty or h.readonly or not getattr(h,'_manual_calculation',None):
+            return []
+        return [s for s in self.scope() if s in getattr(h,'_manual_scope',())
+                and s in getattr(h,'_calculation_settings',{})
+                and h.states.get(s,{}).get('state')=='已停止' and s not in h.results]
+
+    def continue_stopped(self):
+        targets = self.stopped()
+        if targets:
+            self.h.retry_stores(targets)
 
     def show_difference(self):
         from store_recalc import show
@@ -153,6 +168,10 @@ class RunPage:
         self.progress.update_text(summary)
         self.segments.setToolTip(summary+'\n'+' · '.join(f'{s} {counts[s]}' for s in STATES))
         self.show_results.setEnabled(any(item['state']=='已完成' for item in h.states.values()))
+        targets = self.stopped()
+        self.resume_all.setVisible(bool(targets))
+        self.resume_all.setText(f'继续本轮已停止的 {len(targets)} 家')
+        self.resume_all.setToolTip('按原顺序继续本轮已停止门店，包含筛选外。已完成不重算，失败项请另行核对。')
         self.difference.setVisible(bool(done and len(self.scope()) == 1 and not h.worker
                                         and self.scope()[0] in h.production.updates.comparisons))
         self.audit_run.setVisible(bool(total and done == len(self.scope()) and not h.worker

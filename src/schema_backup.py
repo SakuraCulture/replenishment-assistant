@@ -1,5 +1,5 @@
 """Retain one verified pre-migration image for each exact database state."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 from pathlib import Path
 import sqlite3
@@ -9,8 +9,19 @@ from export_progress import RowProgress
 
 def backup(path, event, progress=lambda _: None):
     """The calling connection owns the database's immediate write reservation."""
+    with stage_snapshot(path, event, progress) as publish:
+        return publish()
+
+
+@contextmanager
+def stage_snapshot(path, event, progress=lambda _: None):
+    """Caller serializes the event and verifies the source before publish.
+
+    Legacy migrations already hold BEGIN IMMEDIATE. A directory upgrade can
+    instead do the copying and validation while only holding its directory
+    lock, then publish under BEGIN IMMEDIATE on an unchanged data_version.
+    """
     path=Path(path).resolve()
-    # Both callers hold BEGIN IMMEDIATE until the migration is committed.
     # Use SQLite to read the live database and its committed WAL pages. On
     # Windows a raw read across the database's lock bytes can fail with EACCES.
     partial = path.with_name(f'.{path.name}.{event}snapshot.incomplete')
@@ -30,12 +41,18 @@ def backup(path, event, progress=lambda _: None):
         # The snapshot is closed and has passed quick_check before we hash it.
         identity = file_hash(partial)
         target = path.with_name(f'{path.stem}.{event}{identity[:32]}.sqlite3')
-        if target.is_file():
-            if file_hash(target) != identity:
-                raise ValueError('已有迁移备份与本次完整快照不符：' + target.name)
+        existing = target.stat() if target.is_file() else None
+        if existing and file_hash(target) != identity:
+            raise ValueError('已有迁移备份与本次完整快照不符：' + target.name)
+
+        def publish():
+            if existing is None:
+                partial.rename(target)
+            elif not target.is_file() or target.stat() != existing:
+                raise ValueError('已有迁移备份已变动，请重新核对')
             return target
-        partial.rename(target)
-        return target
+
+        yield publish
     finally:
         clear_partial(partial)
 
@@ -46,7 +63,7 @@ def file_hash(path):
 
 
 def clear_partial(path):
-    # The writer reservation serializes retries. Only these staging files are
+    # The writer reservation or event lock serializes retries. Only these staging files are
     # disposable after a failed or interrupted backup.
     for suffix in ('-journal', '-wal', '-shm', ''):
         path.with_name(path.name + suffix).unlink(missing_ok=True)

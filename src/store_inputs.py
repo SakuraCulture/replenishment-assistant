@@ -213,13 +213,17 @@ def check(paths, old, request, progress=lambda _: None, cancel=None):
             for path in files:
                 errors[path] = '同店重复资料 · '+code+'，请选定一份原件，未合计库存'
                 choices[path] = sorted(owners(next(i['report'] for i in items if i['report']['path'] == path)))
+    from operating_data.scope import same_evidence
     accepted, reused = [], []
     for item in items:
         f = item['report']
         path = f['path']
         if path in errors:
             continue
-        if (prior.get('hashes', {}).get(path) == item['hash'] and owners(f) <= set(old['stores'])
+        if (old and not request.get('force') and owners(f)<=set(old['stores'])
+                and f.get('operating') and same_evidence(prior,f,item['hash'],Path(request['db']).parent,cancel)):
+            reused.append(path)
+        elif (prior.get('hashes', {}).get(path) == item['hash'] and owners(f) <= set(old['stores'])
                 and all(any(report['path'] == path and c in owners(report)
                             and report.get('operating')==f.get('operating') for report in prior['files'])
                         for c in owners(f)) and not request.get('force')):

@@ -1,4 +1,5 @@
 """Background preparation and one-confirmation signed export; no Qt access."""
+from io_stages import timed
 import copy
 import export_settings
 from pathlib import Path
@@ -6,7 +7,7 @@ from contextlib import closing
 import work_repository as wr
 import normal_orders,normal_exports,new_product_focus as focus
 from runtime_support import checkpoint
-from io_stages import stage
+from io_stages import stage, trace
 import export_receipts as receipts
 from export_files import sha256,explain_error
 from scheduled_snapshots import ordered, subset
@@ -105,17 +106,23 @@ def prepare_batch(repository,payload,codes,progress=lambda s:None,cancel=None):
     return prepare_owned_batch(repository,copy.deepcopy(payload),codes,progress=progress,cancel=cancel)
 
 
+@timed
 def prepare_owned_batch(repository,payload,codes,progress=lambda s:None,cancel=None,*,warehouses=None,on_plan=None):
     """Plan against the worker's exclusively owned snapshot."""
     progress('冻结本批次草稿并检查所选门店…');checkpoint(cancel)
     frozen=payload
     if not codes or len(codes)!=len(set(codes)):raise ValueError('请选择互不重复的有效门店')
     from preissue import signing_result, validate_payload, verify_order_scope
-    validate_payload(frozen,codes,cancel=cancel)
+    from fulfillment_io_policy import current as io_settings
+    optimized = io_settings(repository.work.path).archive
+    if not optimized:
+        validate_payload(frozen,codes,cancel=cancel)
     restricted = current_codes(repository.work.path)
     plans=[];head=job_head(repository.work,frozen['day']);execution={};adjusted={}
     for i,store in enumerate(codes,1):
         checkpoint(cancel);progress(f'核对门店 {i}/{len(codes)}：{store}')
+        if optimized:
+            validate_payload(frozen,(store,),cancel=cancel)
         result=frozen['results'][store]
         if frozen.get('input_dirty') or frozen['states'][store]['state']!='已完成':raise ValueError('结果已失效：'+store)
         head_order=repository.head(frozen['day'],store)
@@ -194,6 +201,7 @@ def selected_heads(repository,orders,warehouses):
     return result
 
 
+@timed
 def execute_batch(repository,batch,destination,progress=lambda s:None,cancel=None,*,consume=False,
                   on_receipt=lambda task:None,release_draft=lambda:None):
     """One archive transaction, sequential files, explicit partial-failure receipt."""
@@ -218,6 +226,12 @@ def execute_batch(repository,batch,destination,progress=lambda s:None,cancel=Non
          'day':payload['day'],'store':p['store'],'warehouse':f['warehouse']}
         for (p,f),path in zip(files,paths)],signature='尚未新增签发' if signed else '归档版本未改变',signed=signed,
         issued_protection=protection, monthly_new_sheet_editable=protection['本月新品'] != export_settings.READ_ONLY)
+    trace('签发导出任务',task=receipt['id'],files=len(files))
+    if consume:
+        from fulfillment_io_policy import current
+        receipt['render_lanes'] = current(repository.work.path).lanes
+        receipt['private_publish'] = signed
+        receipt['reuse_original'] = not signed
     failure_context.export_task = receipt['id']
     try:
         on_receipt(receipt['id'])
@@ -261,10 +275,12 @@ def execute_batch(repository,batch,destination,progress=lambda s:None,cancel=Non
         # Only the IPC worker opts in: its tree is exclusively owned. The full
         # draft and exact warehouse identities have already committed. Subsequent
         # files are read from those immutable revisions, not this input tree.
+        trace('归档释放输入开始')
         payload.clear();batch['consumed']=True
         release_draft()
         import gc
         gc.collect()
+        trace('归档释放输入结束')
         progress('签发归档已核实，已释放工作进程私有输入；按原签发修订导出…')
     completed=_write_exports(repository,records,receipt,progress,cancel)
     return {'paths':completed,'signed':signed,'saved':job_head(repository.work,day)['saved'] if signed else None,
@@ -273,6 +289,7 @@ def execute_batch(repository,batch,destination,progress=lambda s:None,cancel=Non
             'export_task':receipt['id'],'warnings':receipt['warnings']}
 
 
+@timed
 def _write_exports(repository,records,receipt,progress,cancel):
     import export_progress as ep
     from work_failures import FailureContext,WorkFailure
@@ -295,9 +312,16 @@ def _write_exports(repository,records,receipt,progress,cancel):
             raise ValueError('原签发修订身份变化，未导出替代版本：'+descriptor['store'])
         return loaded
     try:
+        if receipt.get('private_publish'):
+            from signed_render import deliver
+            done = deliver(repository, records, receipt, progress, cancel)
+            receipt['state'] = '已完成' if not receipt['warnings'] else '文件已完成，回执需核对'
+            receipts.update(repository.work.path,receipt)
+            return done
         restricted = current_codes(repository.work.path)
         for i,(descriptor,item) in enumerate(records,1):
             current=item;checkpoint(cancel);warehouse=item['warehouse'];path=Path(item['path'])
+            trace('读取签发仓单',ordinal=i,task=receipt['id'])
             with closing(repository.work.connect()) as db:require_active(db,descriptor['oid'],warehouse)
             item['output_profile'] = normal_exports.output_profile(descriptor, protection, restricted)
             item.update(stage='写出文件',state='正在写出');receipts.update(repository.work.path,receipt)
@@ -317,6 +341,7 @@ def _write_exports(repository,records,receipt,progress,cancel):
             item['stage']='记录导出日志';receipts.update(repository.work.path,receipt)
             repository.log(order,'带号导出',{'path':str(path),'sha256':item['sha256'],'warehouse':warehouse,'child_number':child_number(order['number'],warehouse),'export_task':receipt['id'],'output_profile':item['output_profile']})
             del order
+            trace('导出事件已登记',ordinal=i,task=receipt['id'])
             item.update(state='已完成',stage='完成');receipts.update(repository.work.path,receipt)
             progress(receipts.progress_summary(receipt))
     except Exception as exc:

@@ -125,6 +125,9 @@ class Walk:
     def wait(self, fn, label, timeout=180):
         begin = time.perf_counter()
         self.log('等待 '+label)
+        if self.spec.get('io_capacity') and self.sample['stores']==120:
+            # Only the external observation window, never application timeouts.
+            timeout *= 4
         try:
             while True:
                 self.check_running()
@@ -185,6 +188,20 @@ class Walk:
         if not dialog or dialog is self.last_modal:
             return
         try:
+            if self.scenario=='io-repeat':
+                from fulfillment_repeat_smoke import watch
+                if watch(self,dialog):
+                    return
+            if self.spec.get('source_exercise'):
+                if not self.modal_error and dialog.windowTitle()=='操作未完成':
+                    if not self.spec.get('source_exercise') in ('damaged','invalid','adopt-guard'):
+                        self.modal_error='未预期的失败窗口 '+getattr(dialog,'text',lambda:'' )()
+                if self.modal_error:dialog.reject()
+                return
+            if dialog.objectName()=='reusableSources' and self.spec.get('reuse_ui'):
+                self.last_modal=dialog
+                import preparation_smoke
+                return preparation_smoke.watch(self,dialog)
             if dialog.objectName()=='operatingSelection' and self.spec.get('odc'):
                 self.last_modal=dialog
                 self.press(visible(dialog,'选中筛选结果'))
@@ -242,6 +259,8 @@ class Walk:
                 self.shot(dialog,'签发核对')
                 require(Path(dialog.destination.text()).resolve()==self.export,dialog.destination.text())
                 require(sum(map(len,dialog.warehouses().values())) == self.n, dialog.warehouses())
+                if self.scenario=='io-cut' and self.spec['io_point'].startswith('sign-'):
+                    atomic_json(self.root/'pre-confirm.json',self.result)
                 self.press(dialog.ok,decision=True)
             elif self.scenario=='large-return' and dialog.windowTitle()=='核对手动更正':
                 from daily_safety_smoke import inspect_changes
@@ -291,20 +310,31 @@ class Walk:
         for job in (w.browser_status, w.jst_fulfillment_runner, w.scheduled):
             job.timer.stop()
         self.manager.client_factory = lambda *_:self.ax
+        if self.spec.get('round_test') in ('timer','resume37'):
+            self.result['opened_ns']=time.perf_counter_ns()
+            self.schedule(sorted((self.root/'sample/sales').glob('*.xlsx')),install=True)
+            w.scheduled.timer.start()
         if self.scenario.startswith('receipt-'):
             self.manager.store.clock = lambda: time.time()+self.advanced
         w.resize(1470,880)
         self.timer.start()
         self.log('就绪 '+str(self.result['build'].get('build_id')))
 
-    def schedule(self, files, *, previous=False):
+    def schedule(self, files, *, previous=False,install=False):
         from scheduled_smoke import SyntheticPlatforms
         mm = self.win.scheduled
-        self.wait(lambda:not mm.reader,'定时准备')
+        if not install:
+            self.wait(lambda:not mm.reader,'定时准备')
+            if 'opened_ns' in self.result:
+                from scheduled_prep_smoke import exercise
+                return exercise(self,mm)
         import warehouse_catalog as wc
         catalogs = wc.Repository(self.path.parent).catalogs()
         calls = self.result['schedule_reads'] = {'calls':[]}
-        if self.spec.get('odc',{}).get('first_intake'):
+        if self.spec.get('round_test') in ('timer','defer-one','complete-one','first-timeout','twice-timeout','lost-ack'):
+            from scheduled_round_smoke import platforms
+            mm.platform=platforms(self,mm,catalogs,files,calls)
+        elif self.spec.get('odc',{}).get('first_intake'):
             from operating_acceptance import fresh_schedule
             mm.platform=fresh_schedule(self,mm,catalogs,files,calls)
         else:
@@ -315,8 +345,11 @@ class Walk:
                 from side_capture_smoke import observe
                 manifest=observe(self)
             else:
-                manifest = {'files':[{'file':str(p),'warehouse_code':p.stem,'sha256':file_hash(p)} for p in files]}
+                mapping=self.spec.get('shared_mapping',{})
+                manifest = {'files':[{'file':str(p),'warehouse_code':code,'sha256':file_hash(p)}
+                                     for p in files for code in mapping.get(p.name,[p.stem])]}
             mm.platform = lambda cancel:SyntheticPlatforms(mm.repo,catalogs,manifest,cancel,calls)
+        if install:return
         if self.spec.get('prep_probe'):
             from scheduled_prep_smoke import exercise
             return exercise(self, mm)
@@ -328,6 +361,11 @@ class Walk:
         else:
             task = mm.repo.manual(self.spec['schedule'])
         self.result['schedule_id'] = task['id']
+        # begin() stops the dispatcher until the synthetic adapters are installed.
+        # A cold start may still be reconciling stores. Keep the normal dispatcher
+        # active after enqueue, so a deferred first poll gets its regular retry.
+        if not mm.timer.isActive():
+            mm.timer.start()
         mm.poll()
         def finished():
             if mm.reader or mm.worker:
@@ -391,15 +429,26 @@ class Walk:
             self.result['route_started'] = stamp()
             self.press(self.wait(lambda:visible(w,'开始日常补货'),'开始补货'))
             if self.spec.get('odc'):
-                self.press(self.wait(lambda:visible(w,'选择经营版本'),'原采集版本'))
+                self.press(self.wait(lambda:visible(w,'经营资料复用' if self.spec.get('reuse_ui')
+                                                     else '选择经营版本'),'原采集版本'))
             else:
                 self.press(self.wait(lambda:visible(w,'添加补货文件'),'选择建议'))
             self.wait(lambda:not w.worker and w.loaded and visible(w,'获取资料并计算'),'导入建议')
             if self.spec.get('odc'):
                 from operating_acceptance import verify_adoption
                 verify_adoption(self)
+            if getattr(self,'dimensions_report',None):
+                from manual_reads import deferred
+                self.dimensions_report('manual',fast=deferred(w.loaded),codes=sorted(w.loaded['stores']),
+                                       files=[t['path'] for t in w.loaded['intake']['files']],
+                                       duplicates=w.loaded['intake'].get('duplicates'))
             self.shot(w,'准备数据')
+            if self.spec.get('manual_probe'):
+                from preparation_smoke import lanes,observe
+                lanes(self)
             self.press(visible(w,'获取资料并计算'))
+            if self.spec.get('manual_probe'):
+                observe(self)
             run = self.wait(lambda:not w.worker and visible(w,'审核本轮并签发'),'整批计算',500)
             self.shot(w,'计算完成')
             if self.spec.get('pool_probe'):
@@ -625,6 +674,62 @@ class Walk:
         self.wait(lambda:not self.view(Review),'实付保存自动返回',180)
         self.result['paid_at'] = stamp()
 
+    def recover_one_preview(self):
+        from aoxiang_workflow_ui import QueueDialog
+        self.stage='翱象采购'
+        def payment_versions():
+            with closing(sqlite3.connect(Path(self.path).resolve().as_uri()+'?mode=ro', uri=True)) as db:
+                return list(db.execute("SELECT oid,warehouse,revision,version,digest FROM lifecycle_versions WHERE stage='payment' ORDER BY oid,warehouse,revision,version"))
+        def find(state):
+            jobs=[x for x in self.manager.store.list() if x['kind']=='prepare']
+            if len(jobs)==1 and jobs[0]['state']==state:return jobs[0]
+        batch=self.wait(lambda:find('COMPLETED_WITH_ERRORS'),'实付已保存，一张预览待恢复',40)
+        def open_original():
+            button = self.bridge.next_scope
+            self.wait(lambda: button.isVisible() and button.isEnabled() and
+                      any(k in button.text() for k in ('处理原单','查看采购预览','核对原任务','查看原作业')),
+                      '从当前批次查看原预览',20)
+            self.shot(self.win,'实付成功单张待续')
+            self.press(button)
+            popup=self.wait(lambda:self.view(QueueDialog),'原位核对预览部分失败',20)
+            self.wait(lambda:popup.current and popup.current['id']==batch['id'] and
+                      '实付已保存' in popup.summary.text() and '采购预览 1/2' in popup.summary.text(),
+                      '实付已保存并显示准确采购预览进度',10)
+            return popup
+        before=payment_versions()
+        require(len(before)==2,before)
+        [completed]=[i for i in batch['items'] if i['state']=='PREPARED']
+        [broken]=[i for i in batch['items'] if i['state']=='REVIEW']
+        identity=completed['package']
+        proof=file_hash(identity['package_file'])
+        d=open_original()
+        self.shot(d,'已付预览一张待恢复')
+        self.press(visible(d,'收起'))
+        self.wait(lambda:not self.view(QueueDialog),'收起后重开原任务',10)
+        d=open_original()
+        d.table.scrollTo(d.table.model().index(broken['position'],8))
+        def visible_retry():
+            btn=d.table.cellWidget(broken['position'],8)
+            if btn and btn.isVisible() and btn.isEnabled() and '核对原任务并继续' in btn.text():
+                if d.childAt(btn.mapTo(d,btn.rect().center())) is btn:
+                    return btn
+        button=self.wait(visible_retry,'定位待恢复原任务按钮',10)
+        self.press(button)
+        ready=self.wait(lambda:find('READY'),'只续第二张失败的采购文件',40)
+        self.wait(lambda:'采购预览 2/2' in d.summary.text(),'两张采购预览恢复',10)
+        self.shot(d,'仅续一张已恢复')
+        after=payment_versions()
+        attempts=self.result['preview_attempts']
+        actual=[k for _,k in attempts]
+        first,failed=[i['head']['warehouse'] for i in (completed,broken)]
+        self.mark('仅重制失败的一张，已付及已就绪的文件不变，未上传',
+                  ready['id']==batch['id'] and before==after and proof==identity['package_sha256']
+                  and file_hash(identity['package_file'])==proof and ready['items'][completed['position']]['package']==identity
+                  and actual==[first,failed,failed] and not any(c[0] in ('purchase.submit','purchase.start') for c in self.ax.calls),
+                  original=identity['id'],batch=batch['id'],before=before,after=after,actual=actual,sha=proof)
+        self.press(visible(d,'收起'))
+        self.wait(lambda:not self.view(QueueDialog),'恢复完成返回工作台',10)
+
     def authorize(self, count):
         from aoxiang_workflow_ui import QueueDialog
         from daily_purchase_continuity import pending
@@ -758,6 +863,17 @@ class Walk:
                     raise OSError('隔离注入，采购预览已登记，应答中断')
                 return reply
             stack.enter_context(patch.object(aoxiang_preview_scope,'enqueue',interrupt))
+        elif self.scenario=='preview-one':
+            import aoxiang_purchase_tasks as tasks
+            require(self.n==2 and self.sample['stores']==1, '双仓隔离预览样本')
+            original = tasks.generate
+            attempts = self.result['preview_attempts'] = []
+            def generate(plan, *args, **kwargs):
+                attempts.append([stamp(), plan['head']['warehouse']])
+                if len(attempts)==2:
+                    raise OSError('隔离注入，第二张采购文件暂不可写')
+                return original(plan, *args, **kwargs)
+            stack.enter_context(patch.object(tasks, 'generate', generate))
         elif self.scenario=='busy':
             from aoxiang_workflow_runner import Runner
             original = Runner.prepare_item
@@ -798,6 +914,20 @@ class Walk:
                       actual=len(self.ledger))
 
     def walk(self, stack):
+        if self.scenario=='io-cut':
+            import fulfillment_cut_smoke as cuts
+            if self.phase=='recover':
+                return cuts.replay(self,stack)
+            cuts.install(self,stack)
+        if self.scenario=='io-repeat':
+            from fulfillment_repeat_smoke import exercise
+            return exercise(self)
+        if self.spec.get('prep_fault') and self.phase=='exercise':
+            from prep_fault_smoke import inject
+            inject(self,stack)
+        if self.spec.get('source_exercise') and self.phase=='exercise':
+            from reuse_ui_smoke import run
+            return run(self,stack)
         if self.spec.get('prep_probe') and self.spec['mode']=='scheduled':
             return self.schedule(sorted((self.root/'sample/sales').glob('*.xlsx')))
         if self.scenario=='work-overlap':
@@ -885,6 +1015,8 @@ class Walk:
                 return exercise(self)
             if self.scenario in ('finance-split','finance-scope'):
                 first=self.n-2 if self.scenario=='finance-split' else 3
+            if self.scenario=='preview-one':
+                self.recover_one_preview()
             if self.scenario=='preview-fault':
                 self.prefix = '异常'
                 from progress_smoke import after_notification

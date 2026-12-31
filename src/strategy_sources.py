@@ -85,15 +85,27 @@ class Sources(Results):
             source=identity_for(self.current,s) if s in self.current else None
             if source:
                 pinned=isinstance(source,Reference)
-                full=bool(self.loaded and (pinned or source.get('effective_settings',{}).get('warehouses')))
+                full=bool(self.loaded)
                 if not pinned:
                     from product_strategy_impact import source_day
-                    if source_day(source,s)!=self.day:
+                    try:
+                        # Both an in-progress manual run and a large reopened day
+                        # may retain only the immutable receipt for this store.
+                        data=source if isinstance(source,dict) else source.read()
+                        if data.get('store',s)!=s:
+                            raise ValueError('结果不属于当前门店')
+                        full=bool(full and data.get('effective_settings',{}).get('warehouses'))
+                        observed=source_day(data,s)
+                        del data
+                    except (OSError,ValueError,RuntimeError,KeyError,sqlite3.Error) as exc:
+                        self.problems[s]='当前日常依据待核 · '+str(exc)[:110]
+                        continue
+                    if observed!=self.day:
                         other.add(s)
                         continue
                 self.options[s].append(dict(id='current',label='定时作业' if pinned else '当前日常',
                          kind='current',day=self.day,number=source.run if pinned else '当前',
-                         sha=source.digest if pinned else '',full=full,ref=source))
+                         sha=getattr(source,'digest',''),full=full,ref=source))
                 if full and s not in choices and not all_options:
                     continue
             other.add(s)

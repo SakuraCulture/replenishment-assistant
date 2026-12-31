@@ -62,6 +62,9 @@ class Preparation(StoreActions):
             ('下载补货模板', lambda: __import__('import_ui').download(h, 'sales')),
             ('移出本次文件列表', self.details),
             ('核对所选资料依据', self.selected_details),
+            ('恢复中断计算', lambda:__import__('manual_checkpoint').open_pending(h)),
+            ('多店准备方式', lambda:__import__('prep_policy').controls(h,h.work_repository)),
+            ('履约处理方式', lambda:__import__('fulfillment_io_policy').controls(h,h.work_repository)),
             ('资料与连接维护', self.details),
         ])
         from operating_data.picker import open_picker
@@ -71,7 +74,10 @@ class Preparation(StoreActions):
         self.add_button = button('添加补货文件', lambda:h.sales.choose(host=h))
         self.replace_button = button('替换所选资料', self.replace_selected)
         self.replace_button.setEnabled(False)
-        main.addLayout(row(h.aoxiang_fetch_btn, self.add_button, self.filters, None))
+        self.reuse_button=button('经营资料复用',self.open_sources)
+        self.reuse_button.setObjectName('reusableInputs')
+        self.reuse_button.setToolTip('查看本机版本和冻结依据、使用可用资料、仅补取缺失或更新勾选门店')
+        main.addLayout(row(h.aoxiang_fetch_btn, self.add_button, self.filters, None,self.reuse_button))
         search = row(self.search, self.replace_button)
         search.setStretch(0, 1)
         main.addLayout(search)
@@ -112,6 +118,10 @@ class Preparation(StoreActions):
         h.aoxiang_fetch_btn.setObjectName('')
         h.aoxiang_fetch_btn.setText('翱象取数 / 恢复')
         main.itemAt(0).layout().addWidget(desk.column_menu(self.grid, 'prepare', range(7), required=(0,4)))
+
+    def open_sources(self):
+        from operating_data.dashboard import open_sources
+        open_sources(self)
 
     def details(self):
         self.desk.popup('原文件、读取结果与共享资料维护', self.legacy, size=(1070, 805))
@@ -191,7 +201,9 @@ class Preparation(StoreActions):
                 facts['paths'].append(path)
                 facts['rows'] += fields.get('rows', 0)
                 facts['days'].update(fields.get('days', ()))
-                facts['sources'].add(report.get('source') or ('人工导入' if 'verified_stores' in report else '已检查文件'))
+                ref=(report.get('operating') or {}).get('ref',{})
+                source=report.get('source') or ('人工导入' if 'verified_stores' in report else '已检查文件')
+                facts['sources'].add('经营版本 '+ref['dataset'][:10] if ref.get('dataset') else source)
         if not h.input_dirty:
             checked_filepaths.update(loaded.get('sales', ()))
         planned = {entry['code']: entry['name'] for entry in plan.get('stores', ())}
@@ -273,6 +285,12 @@ class Preparation(StoreActions):
         unresolved = sum(entry.get('choice') is None for entry in loaded.get('intake',{}).get('conflicts', ()))
         self.summary = (f'{ready} 家就绪 · {waiting} 家待获取 · {exceptions} 家门店待核 · '
                         f'{len(errors)} 份失败 · {unknown} 份待识别 · 冲突 {unresolved} 组 · 去重 {duplicates} 行')
+        root=h.work_repository.path.parent
+        exists=(root/'operating_data').exists() or (root/'.operating-data.json').exists()
+        self.reuse_button.setText('经营资料复用' if exists else '核对本地索引')
+        self.reuse_button.setToolTip('已许可资料按同日、同店及原任务自动匹配。可查看本批依据、未命中原因或调整范围。'
+                                    if exists else '本地索引尚未就绪，请核对资料位置。原件保留。')
+        self.reuse_button.setEnabled(not (h.worker or h.closing or h.readonly or self.updates.busy))
         self.controls.refresh(loaded, plan, planned)
         h.production.refresh(self.calculate, self.ready_only, self.guidance)
         self.refresh_range()

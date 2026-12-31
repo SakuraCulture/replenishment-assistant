@@ -707,7 +707,11 @@ class ApplicationWindow(ArchiveBatchActions,Workbench):
             if QMessageBox.question(self,'重新计算与最终调整', '重新计算会生成新的自动结果，原人工调整保留为待核对草稿，确认风险需重新核对。已签发历史不变。\n'+'、'.join(originals),QMessageBox.StandardButton.Ok|QMessageBox.StandardButton.Cancel,QMessageBox.StandardButton.Cancel)!=QMessageBox.StandardButton.Ok:return
         if self.worker:
             return
-        super().start_calculation(codes,retry=retry,background=background)
+        self._before_recalculate=originals
+        try:
+            super().start_calculation(codes,retry=retry,background=background)
+        finally:
+            self.__dict__.pop('_before_recalculate',None)
         if self.worker:
             self.worker.production_flow = self.production
             for s,r in originals.items():

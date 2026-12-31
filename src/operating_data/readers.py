@@ -40,7 +40,7 @@ def paths_for(value,paths=None,*,use=None):
     return Selection(rows,choices) if choices else rows
 
 
-def choose_ax(root,job,index,actual,use,*,progress=lambda _:None,cancel=None):
+def choose_ax(root,job,index,actual,use,*,progress=lambda _:None,cancel=None,allow_new=None):
     if not use:
         return None
     center=Center.optional(root)
@@ -52,8 +52,12 @@ def choose_ax(root,job,index,actual,use,*,progress=lambda _:None,cancel=None):
     if use not in flags and 'shadow' not in flags:
         return None
     try:
+        from .eligibility import check_receipt, local_authority
+        local_authority(root).check(job,code)
+        check_receipt(job,job['record']['items'][index],job['context']['day'],code)
         event=ax_event(job,index)
-        return selected(center,event,actual,use,progress=progress,cancel=cancel)
+        return selected(center,event,actual,use,progress=progress,cancel=cancel,job=job,
+                        allow_new=(use!='strategy' if allow_new is None else allow_new))
     except Cancelled:
         raise
     except Exception as exc:
@@ -78,7 +82,7 @@ def _scope(choice,root,platform,expected=None):
     from .compatibility import permits
     if (mode not in ('active','shadow') or mode=='active' and not permits(center,access,use,ref)
             or mode=='shadow' and 'shadow' not in center.features(access)):
-        raise ReviewRequired('所选入口已关闭，保留原作业。请先核实兼容办理条件')
+        raise ReviewRequired('所选入口已关闭，保留原作业。请先核实读取许可和兼容办理条件')
     return center,ref,access,use,event
 
 
@@ -92,10 +96,11 @@ def check_ax_path(center,event,path):
     return source
 
 
-def sales(choice,root,required,include,cancel,expected,path):
+def sales(choice,root,required,include,cancel,expected,path,*,verified=None):
     center,ref,a,use,event=_scope(choice,root,'ax',expected)
     check_ax_path(center,event,path)
-    data=center.read_table(ref,a,use,required,include=include,cancel=cancel)
+    data=center.read_table(ref,a,use,required,include=include,cancel=cancel,shadow=choice.get('mode')=='shadow',
+                           **({'verified':verified} if verified is not None else {}))
     return event.source_sha,data
 
 
@@ -107,6 +112,8 @@ def checked(index,path,*,sources,root=None,cancel=None,**kw):
         return check_file(index,path,cancel=cancel,**kw)
     if choice['mode']=='active':
         return check_file(index,path,cancel=cancel,operating=choice,root=root,**kw)
+    from .activity import record
+    record('shadow_parse',root=root,ref=choice['ref']['dataset'],use=choice['use'])
     old=check_file(index,path,cancel=cancel,**kw)
     try:
         new=check_file(index,path,cancel=cancel,operating=choice,root=root,**kw)

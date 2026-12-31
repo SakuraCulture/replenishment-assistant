@@ -144,6 +144,11 @@ def start_smoke(app, win, args):
                 scoped_exercise(app,win,root,mode[6:],report,modal,check,wait,shot)
                 report['passed']=True
                 return
+            if mode.startswith('profile') and mode.isalnum():
+                from store_association_smoke import exercise as profiles
+                profiles(app,win,root,mode[7:],report,modal,wait,shot)
+                report['passed']=True
+                return
             if mode.startswith('import') and mode.isalnum():
                 from strategy_import_smoke import exercise_import
                 exercise_import(app,win,root,mode[6:],report,modal,wait,shot)

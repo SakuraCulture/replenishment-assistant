@@ -1,4 +1,5 @@
 """Merchant template: central-warehouse rows; audit detail stays in the archive."""
+from io_stages import timed
 import hashlib,json,os,re,tempfile
 from pathlib import Path
 from secrets import token_hex
@@ -13,7 +14,7 @@ import result_semantics as sem
 import new_products
 import new_product_focus as focus
 import export_progress as ep
-from io_stages import stage
+from io_stages import stage, trace
 from contextlib import closing
 from openpyxl.cell import WriteOnlyCell
 from adaptive_resources import Budget
@@ -179,6 +180,7 @@ class _ExportPressure(Exception):
     pass
 
 
+@timed
 def _write_workbook(order,grouped,path,cancel,progress,warehouse,resources,streamed,
                     *, issued=True, return_book=False, protection=None):
     from engine import checkpoint
@@ -325,7 +327,23 @@ def returned_template(order, warehouse, progress, cancel, *, restricted_skus=())
 
 
 def export(order,path,cancel=None,progress=lambda s:None,*,warehouse=None,resources=None,
-           monthly_new_sheet_editable=False, issued_protection=None, _lifecycle_template=False, restricted_skus=()):
+           monthly_new_sheet_editable=False, issued_protection=None, _lifecycle_template=False, restricted_skus=(), _private=False):
+    from host_admission import admitted, MIB
+    # The existing workbook budget is still authoritative for streaming.
+    # This reservation is held through publication, independently of other windows.
+    from contextlib import nullcontext
+    from local_io_lanes import granted
+    # Private, bounded renders already hold a grant in the coordinator.
+    guard = nullcontext() if _private and granted('export') else admitted('export',384*MIB,cancel,progress)
+    with guard:
+        return _export(order,path,cancel,progress,warehouse=warehouse,resources=resources,
+            monthly_new_sheet_editable=monthly_new_sheet_editable,issued_protection=issued_protection,
+            _lifecycle_template=_lifecycle_template,restricted_skus=restricted_skus,private=_private)
+
+
+@timed
+def _export(order,path,cancel,progress,*,warehouse,resources,monthly_new_sheet_editable,
+            issued_protection,_lifecycle_template,restricted_skus,private=False):
     # The old single-sheet flag is retained for legacy callers. New exports use the full setting.
     from engine import checkpoint
     protection = None
@@ -365,9 +383,11 @@ def export(order,path,cancel=None,progress=lambda s:None,*,warehouse=None,resour
         progress('核验文件中的补货单号、店仓与签发修订…');verify_identity(temp,identities);checkpoint(cancel)
         # The complete temporary workbook lives on the destination volume.
         # Never remove/truncate the previous signed file before publication.
+        trace('签发表核验完成')
         try:os.replace(temp,path)
         except PermissionError as exc:
             raise PermissionError('无法写入签发单：'+str(path)+'；如文件正被占用，请关闭 Excel/WPS 后重试，并确认目录有写入权限。已有文件未替换。') from exc
+        trace('签发表私有文件完成' if private else '签发表发布完成')
     except BaseException as exc:
         try:exc.resource_budget=resources.stats()
         except Exception:pass

@@ -1,4 +1,5 @@
 """Native 聚水潭 order XLS formats. Every output represents exactly one order."""
+from io_stages import timed
 from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO
@@ -69,6 +70,7 @@ def validate_phone(profile):
         raise ValueError('收货手机须为11位数字，请核对本仓配送资料')
 
 
+@timed
 def make_file(profile, online, lines, stats, *, template=TEMPLATE, import_format=MULTI, cancel=None):
     if import_format not in (MULTI,SINGLE):
         raise ValueError('未知聚水潭导入格式')

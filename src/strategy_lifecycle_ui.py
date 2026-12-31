@@ -326,7 +326,10 @@ class Review(QDialog):
             products=cat.validation(k for s,k in pairs) if cat else {}
             if not writing:
                 return life.preview(m.repo,picks,opts,facts,products,stores,progress,cancel)
-            with ExitStack() as locks:
+            from store_history import write_scope
+            with write_scope(m.repo.path,cancel), ExitStack() as locks:
+                if roster_proof(roster(m.repo.path),shops)!=roster_proof(stores,shops):
+                    raise Conflict('门店档案已变化，请刷新后重新选择')
                 needs_catalog=opts['action'] in (life.FOLLOW,life.END,life.RESTORE,life.UNDO) or opts['target']
                 if cat and needs_catalog:
                     cache=m.manager.cache

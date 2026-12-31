@@ -452,10 +452,13 @@ class Job:
 
 def drafts(repo,*,versions=False):
     with closing(read_connection(repo.path)) as db:
-        if not db.execute('SELECT 1 FROM sqlite_schema WHERE name=?',(TABLE,)).fetchone():
-            return []
+        from strategy_store_scope import list_rows
+        db.execute('BEGIN')
         fields='id,title,stamp,version' if versions else 'id,title,stamp'
-        return db.execute(f'SELECT {fields} FROM {TABLE} ORDER BY stamp DESC').fetchall()
+        records=list_rows(db,fields)
+        if db.execute('SELECT 1 FROM sqlite_schema WHERE name=?',(TABLE,)).fetchone():
+            records.extend(db.execute(f'SELECT {fields} FROM {TABLE}'))
+        return sorted(records,key=lambda r:r[2],reverse=True)
 
 
 def encode_draft(j):
@@ -497,7 +500,10 @@ def load_job(repo,uid):
     with closing(read_connection(repo.path)) as db:
         # A concurrent autosave must not mix one manifest with a different set of rows.
         db.execute('BEGIN')
-        rec=db.execute(f'SELECT version,payload,original FROM {TABLE} WHERE id=?',(uid,)).fetchone()
+        from strategy_store_scope import read as continuation
+        rec=continuation(db,uid)
+        if not rec and db.execute('SELECT 1 FROM sqlite_schema WHERE name=?',(TABLE,)).fetchone():
+            rec=db.execute(f'SELECT version,payload,original FROM {TABLE} WHERE id=?',(uid,)).fetchone()
         if not rec:
             raise Conflict('原作业已处理，请刷新草稿。')
         disk,data,content=rec
@@ -582,6 +588,11 @@ def view_stamp(j):
 
 
 def save_job(repo,j,progress=lambda _:None,cancel=None,*,written=None):
+    if j.form and j.form.get('rounds'):
+        from strategy_store_scope import persist as retain
+        with transaction(repo.path,cancel,operation='product_strategy.draft') as db:
+            retain(db,j)
+        return j.disk+1
     if j.disk and len(j.rows)>512 and written==view_stamp(j):
         # The same writer flushed this exact revision and set of checkmarks.
         # Only replace its view header; never regenerate rows for a tab switch.
@@ -679,6 +690,14 @@ def recovered_submission(repo, j, review, actor):
 
 
 def commit(j,review,repo,cache,stores,actor,progress,cancel):
+    from store_history import write_scope
+    # The same lock order for Excel, bulk adjustments and ordinary edits:
+    # directory, then catalog, then the local strategy transaction.
+    with write_scope(repo.path,cancel):
+        return _commit(j,review,repo,cache,stores,actor,progress,cancel)
+
+
+def _commit(j,review,repo,cache,stores,actor,progress,cancel):
     from product_strategy_ui import save_checked,roster
     if not actor.strip() or actor!=j.operator:
         raise Conflict('经办人已变化，请重新核对。')
@@ -708,17 +727,18 @@ def commit(j,review,repo,cache,stores,actor,progress,cancel):
         expected={x['line'] for x in confirmed if x is not None}
     if j.form:
         ledger=review['ledger']
-        if (set(ledger)!=keys or keys!=set(j.rows) or not j.source or
-                any(row['state']=='待处理' for row in ledger.values())):
-            raise Conflict('请先核对原表全部待处理行。')
+        from strategy_store_scope import validate_book, validate_selection
+        validate_book(j)
+        validate_selection(j,review)
         expected={n for n,r in ledger.items() if r['state']!='跳过' and not r.get('unchanged_state')}
     if not keys<=j.active or {req['line'] for req in review['proposal']['requests']}!=expected:
         raise Conflict('提交清单与核对范围不一致。')
-    if j.source and keys!=j.active:
+    if j.source and keys!=j.active and not (j.form and review.get('division')):
         raise Conflict('Excel 需完整核对所有导入行。')
-    pending=any(j.dirty(n) and n not in keys for n in j.rows)
-    payload=j.export_state(keys) if pending else None
-    title=draft_title(j,keys) if pending else None
+    split=j.form and (j.form.get('rounds') or review.get('division'))
+    pending=bool(j.active-keys) if split else any(j.dirty(n) and n not in keys for n in j.rows)
+    payload=j.export_state(keys) if pending and not split else None
+    title=draft_title(j,keys) if pending and not split else None
     basis=review.get('store_versions',{})
     def verify_basis(db):
         if mixed:
@@ -748,7 +768,8 @@ def commit(j,review,repo,cache,stores,actor,progress,cancel):
     def finalize(db, saved, stamp):
         if j.day!=today():
             raise Conflict('核对日已变更，请按最新业务日期重新核对。')
-        persist(db,j,payload,title=title)
+        if not split:
+            persist(db,j,payload,title=title)
         db.execute(f'''CREATE TABLE IF NOT EXISTS {ARCHIVE}(
             token TEXT PRIMARY KEY,job TEXT,stamp TEXT,operator TEXT,details BLOB)''')
         from strategy_lifecycle import binding
@@ -770,6 +791,9 @@ def commit(j,review,repo,cache,stores,actor,progress,cancel):
         if j.form:
             from strategy_import import record
             record(db,j,review,saved,trail)
+            if split:
+                from strategy_store_scope import advance
+                advance(db,j,review,trail)
         db.execute(f'INSERT INTO {ARCHIVE} VALUES(?,?,?,?,?)',
                    (review['token'],j.uid,stamp,actor,pack(trail)))
     try:

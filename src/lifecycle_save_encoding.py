@@ -1,8 +1,10 @@
 """Single traversal of lifecycle facts; exact existing JSON and digest bytes."""
+from io_stages import timed
 import hashlib
 import work_repository as wr
 
 
+@timed
 def encode(payload, *, retain=True, write=None):
     """Return stored JSON and the original file-path-independent fingerprint.
 

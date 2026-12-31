@@ -1,4 +1,5 @@
 """Scope, differences and formal confirmation for the same signed export."""
+from io_stages import trace
 from collections import Counter
 from functools import partial
 
@@ -154,7 +155,7 @@ class SigningReview(MerchantSelection):
             f'首次签发 {new} 家 · 更新或补签 {edits} 家 · 沿用原版 {reuse} 家')
         summaries, detail = normal_delivery.export_review_details(data)
         if self.preview[1]:
-            summaries.insert(0, '确认将保存本日草稿、签发所选仓单并写入所列目录。同名文件会覆盖。')
+            summaries.insert(0, '确认将保存本日草稿、签发所选仓单并写入所列目录。保留同名文件，重名项可在「导出任务与恢复」补导。')
         changes = [row for row in data['rows']
                    if row[1] != '商品字段' or row[4] in PRODUCT_FIELDS_FOR_SIGNING]
         if data['total'] > len(changes):
@@ -181,11 +182,13 @@ class SigningReview(MerchantSelection):
         if not self.preview or self.refreshing or self.selection != self.warehouses():
             return
         try:
+            trace("签发确认点击")
             self.output_folder = export_settings.validate(self.destination.text().strip(), writable=True)
         except (OSError, ValueError) as exc:
             self.note.setText(str(exc))
             return
         if self.output_folder:
+            trace("签发目录已定")
             QDialog.accept(self)
 
 
@@ -207,6 +210,7 @@ def open_review(host, stores, *, warehouse_scope=None, destination=None):
                 receipt = request(host, session, 'delivery_execute', dialog.output_folder)
                 host.execution_warehouses = {**host.execution_warehouses, **dialog.selection}
                 host.delivery_done(receipt, inline=True)
+                trace("签发回执界面更新")
             else:
                 if dialog.property('applyAdjustments'):
                     pending = tuple(dialog.pending)

@@ -212,6 +212,14 @@ def register(path, plan, progress=lambda _:None, cancel=None, *, accept_issues=F
     """Persist exact preview and membership atomically before any allocation."""
     v = plan['payload']; spec = v.get('new_batch')
     if orders.digest(v) != plan['digest']: raise ValueError('分配预览已变化，请重新预览')
+    # Reject affected legacy previews before reserving a version or granting
+    # authority. A verified, committed step still returns its original receipt.
+    if any(p.get('held_others') for p in v['plans']):
+        with closing(wr.read_connection(path)) as db:
+            db.execute('BEGIN')
+            for p in v['plans']:
+                if p.get('held_others') and not (exists(db) and confirmation.check_saved(db,p,v['runid'])):
+                    orders.require_batch_balance(p)
     if not spec:
         if v.get('batch_id'):
             with closing(sqlite3.connect(path)) as db:
@@ -476,6 +484,9 @@ def activate(path, plan, progress=lambda _:None, cancel=None, *, accept_issues=F
         if c['epoch'] != v['batch_epoch']: raise wr.Conflict('批次状态已变化，请重新核对')
         for wh,expected in v['states'].items():
             if state(db,bid,wh) != tuple(expected): raise wr.Conflict('本批占用已变化，请重新预览')
+        for p in v['plans']:
+            if p.get('held_others') and not confirmation.check_saved(db,p,v['runid']):
+                orders.require_batch_balance(p)
         if not c.get('replace_allocations'):_pause_other(db,bid,v['runid'])
         epoch = c['epoch'] + (c['status'] != 'active')
         db.execute("UPDATE jst_batches SET status='active',epoch=? WHERE batch_id=?",(epoch,bid))
@@ -562,7 +573,10 @@ def _execute(path, plan, accept_issues=False, progress=lambda _:None, cancel=Non
         path,plan,progress,cancel,accept_issues=accept_issues),progress,cancel)
     bid = prepared['payload']['batch_id']
     with closing(sqlite3.connect(path)) as db:
+        db.execute('BEGIN')
         replay = bool(prepared['payload']['plans']) and all(db.execute('SELECT 1 FROM jst_steps WHERE operation=?',(p['operation'],)).fetchone() for p in prepared['payload']['plans'])
+        if replay and not plan['payload'].get('new_batch'):
+            prepared = confirmation.acknowledged_resume(db, prepared)
     if not replay and not background:
         prepared = confirmation.with_writer_retry(lambda: activate(
             path,prepared,progress,cancel,accept_issues=accept_issues),progress,cancel)
@@ -690,6 +704,11 @@ def continue_batch(path,batch_id,progress=lambda _:None,cancel=None):
     with closing(sqlite3.connect(path)) as db:
         c=context(db,batch_id,load_stock=False)
         remaining=any(m['status'] in ('pending','failed') for m in c['members'])
+        if remaining:
+            intent,_=confirmation.latest_intent(db,c)
+            for m in c['members']:
+                if m['status'] in ('pending','failed') and m['position'] in intent:
+                    orders.require_batch_balance(intent[m['position']])
     if not remaining:return recover_batch(path,batch_id,progress,cancel)
     return execute(path,preview_existing(path,batch_id,progress=progress,cancel=cancel),progress=progress,cancel=cancel)
 

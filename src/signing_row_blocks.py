@@ -1,4 +1,5 @@
 """Evidence for borrowing only a store's rows from this signing call's draft."""
+from io_stages import timed
 from dataclasses import dataclass
 from datetime import date, datetime
 from math import copysign
@@ -107,6 +108,7 @@ class Rows:
                 raise ValueError('待签发清单的商品行与来源不符')
 
 
+@timed
 def find(work_pack, spool, revision, head, selected, rows, cancel):
     """Check the complete result, then prove the exact bytes at its draft path."""
     if len(selected) != 1 or selected[0] not in WAREHOUSES or not rows:
@@ -166,6 +168,7 @@ def existing(db, reused, day):
     return required
 
 
+@timed
 def verify(db, work_pack, revision, heads, parents, publications, reused, present, changed_job, cancel):
     """Verify exact targets and SQLite bytes while holding the signing write lock."""
     if not reused:

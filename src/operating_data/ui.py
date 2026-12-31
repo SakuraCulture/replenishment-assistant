@@ -146,8 +146,9 @@ class Policy(QDialog):
         v=QVBoxLayout(self)
         v.addWidget(label(f'本次只修改所选的 {len(accesses)} 个账号、店仓与用途组合','section'))
         v.addWidget(label('半选项维持各自设置，清空勾选会关闭。关闭新读入口会保留历史版本、采用清单和业务结果。'
-                          '退出开关仅允许登记下一步范围。历史文件不处理。','muted'))
+                          '未单独设置自动入库时，随已许可的办理用途启用。历史原件不清退。','muted'))
         self.boxes={}
+        self.touched=set()
         for key,title in MODE.items():
             if not all(key in READERS[a.purpose] or key in ('capture','backfill','retire') for a in accesses):
                 continue
@@ -158,6 +159,7 @@ class Policy(QDialog):
             box.setCheckState(Qt.CheckState.Checked if count==len(settings) else
                               Qt.CheckState.PartiallyChecked if count else Qt.CheckState.Unchecked)
             box.setEnabled(key in AVAILABLE)
+            box.stateChanged.connect(lambda _state,k=key:self.touched.add(k))
             line=_line(v)
             line.addWidget(box)
             line.addWidget(label(f'已开 {count}/{len(settings)}' if box.isEnabled() else '未放行','muted'))
@@ -170,6 +172,13 @@ class Policy(QDialog):
         row=_line(v)
         row.addWidget(button('取消',self.reject))
         row.addWidget(button('确认设置',self.accept,True))
+
+    def changes(self):
+        # Do not turn defaults into explicit grants or refusals when editing
+        # another purpose. Mixed selections keep each existing setting.
+        return {k:b.isChecked() for k,b in self.boxes.items() if b.isEnabled()
+                and b.checkState()!=Qt.CheckState.PartiallyChecked
+                and (k not in ('capture','backfill') or k in self.touched)}
 
     def accept(self):
         if not self.actor.text().strip() or not self.reason.text().strip():
@@ -524,18 +533,27 @@ class Desk(QDialog):
         states={}
         claims={}
         flags={}
+        switches={}
         if self.center:
             with self.center.reader() as db:
                 states={r['key']:dict(r) for r in db.execute('SELECT * FROM backfill')}
                 claims=dict(db.execute('SELECT id,identity_sha FROM intake_event'))
-                for x in db.execute('SELECT * FROM policy WHERE enabled=1'):
-                    flags.setdefault(Access.from_row(x),[]).append(MODE[x['feature']])
+                from .effective import effective
+                from .compatibility import read as compatibility_state
+                paused=compatibility_state(db,self.center.owner)[0]
+                for x in db.execute('SELECT * FROM policy'):
+                    switches.setdefault(Access.from_row(x),{})[x['feature']]=x['enabled']
+                for access,settings in switches.items():
+                    modes=effective(access,settings)
+                    flags[access]=(['兼容模式 · 暂停新读取'] if paused else
+                        [('随已许可用途入库' if key=='capture' and key not in settings else MODE[key])
+                         for key in MODE if key in modes])
         rows=[]
         for s in self.sources:
             saved=states.get(s.key,{})
             stage,reason=catalog.receipt_status(s,saved,claims.get(s.key))
             rows.append([_scope(s.access) if s.access else '归属待核',s.event.day if s.event else '待核',
-                STATE.get(stage,'未回补'),s.sha,'、'.join(flags.get(s.access,[])) or '关闭',reason])
+                STATE.get(stage,'未回补'),s.sha,'、'.join(flags.get(s.access,[])) or ('已关闭' if s.access in flags else '未获本地许可'),reason])
         self.source_model.replace(rows)
         self.source_model.filter(self.search.text())
 
@@ -568,12 +586,9 @@ class Desk(QDialog):
         policy=Policy(self,scopes,values)
         if policy.exec()!=QDialog.DialogCode.Accepted:
             return
-        changes={k:b.isChecked() for k,b in policy.boxes.items() if b.isEnabled()
-                 and b.checkState()!=Qt.CheckState.PartiallyChecked}
-        for a,old in zip(scopes,values):
-            if self.center.features(a)!=old:
-                raise ReviewRequired('设置已由其他窗口变更，请刷新后核对')
-            self.center.configure(a,changes,actor=policy.actor.text(),reason=policy.reason.text())
+        changes=policy.changes()
+        self.center.configure_many(scopes,changes,actor=policy.actor.text(),reason=policy.reason.text(),
+                                   expected=values)
         self.refresh()
         self.note.setText(f'已核对并记录 {len(scopes)} 个范围的开关。原件继续保留。')
 

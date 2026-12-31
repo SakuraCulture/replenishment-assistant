@@ -401,6 +401,15 @@ class Driver:
                 raise TimeoutError('没有收到受控的外部故障信号')
             return raw(center,event,path,cancel=cancel,probe=step,supersedes=supersedes)
         stack.enter_context(patch.object(Center,'capture',watch))
+        if mode=='validation':
+            from operating_data import reference
+            def stop(*args,**kwargs):
+                signal=self.root/'validation-cut.json'
+                save(signal,dict(pid=os.getpid(),stage='validation',sheet=args[0]))
+                from threading import Event
+                Event().wait(50)
+                raise TimeoutError('未接到隔离校验中断信号')
+            stack.enter_context(patch.object(reference,'compare_rows',stop))
         if mode=='disk':
             stack.enter_context(patch.object(blocks,'require_room',side_effect=ReviewRequired('隔离注入可用空间不足')))
 

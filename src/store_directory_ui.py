@@ -1,7 +1,7 @@
 """Update the existing AX directory from its full export and show the last result."""
 from datetime import datetime, timedelta, timezone
 
-from PySide6.QtWidgets import QDialog, QGridLayout, QHBoxLayout, QVBoxLayout
+from PySide6.QtWidgets import QComboBox, QDialog, QGridLayout, QHBoxLayout, QVBoxLayout
 
 import aoxiang_directory
 from browser_startup_ui import TEXT
@@ -27,6 +27,20 @@ def recent_failure(folder, directory):
 
 def show_history(parent, data, folder):
     rows = []
+    from contextlib import closing
+    from work_repository import read_connection
+    from store_links import _present, readiness, describe
+    path = folder / 'workbench.sqlite3'
+    if path.is_file():
+        with closing(read_connection(path)) as db:
+            state = readiness(db, folder, data)
+            rows.append(('档案关联','','本机',describe(state)))
+            rows.extend(('身份待核','',code,reason) for code,reason in state['errors'].items())
+            if _present(db,'directory_names_v1'):
+                rows.extend(('目录更名',time_text(stamp),code,f'{prior} → {current}') for
+                            stamp,code,prior,current in db.execute(
+                    '''SELECT s.saved,n.code,n.prior,n.current FROM directory_names_v1 n
+                       JOIN directory_reconciliations_v1 s ON s.id=n.sync_id ORDER BY s.rowid DESC'''))
     if data:
         rows.append(('成功目录', time_text(data.get('saved_at')), data.get('source', {}).get('name', '已保存目录'),
                      data['version']))
@@ -37,6 +51,25 @@ def show_history(parent, data, folder):
         rows.append(('最近失败', time_text(failure.get('at')), failure.get('file', ''), failure.get('reason', '')))
     note = '' if rows else '尚无同步记录。可通过「同步门店目录」导入全量目录。'
     show_rows(parent, '门店目录同步记录', ('结果', '时间（北京时间）', '文件或门店编码', '版本或原因'), rows, note)
+
+
+def apply_directory(parent, folder, path, mode='merge'):
+    from functools import partial
+    from interaction_ui import review_rows
+    approved = None
+    if mode != 'merge':
+        approved = run(parent,aoxiang_directory.preview_for_settings,
+                       (folder,path,mode),'核对本次目录范围')
+        d = approved['changes']
+        attach = '恢复上次目录' if mode=='restore' else '确认完整同步'
+        note = (f"原目录 {approved['original']} 家 → 本次 {approved['total']} 家，新增 {len(d['added'])} 家，"
+                f"资料变化 {len(d['changed'])} 家，移出 {len(d['removed'])} 家。\n"
+                '请核对下列移出范围。保留原档案、配置、策略和历史，移出店暂停新增和修改策略。')
+        if not review_rows(parent,'确认门店目录范围',('移出门店编码','原目录名称'),
+                           approved['affected'],note,attach):
+            return
+    change = partial(aoxiang_directory.import_for_settings,mode=mode,approved=approved)
+    return run(parent,change,(folder,path),'同步翱象门店目录')
 
 
 class DirectorySync(QDialog):
@@ -64,7 +97,16 @@ class DirectorySync(QDialog):
             body.addWidget(value, row, column * 2 + 1)
             self.fields[title] = value
         layout.addLayout(body)
-        layout.addWidget(Brief('请导入从翱象导出的完整门店目录。导入后可在「目录内未建档」逐家建档，也可批量初始化。'))
+        self.mode = QComboBox()
+        self.mode.addItem('增量维护 · 保留表外门店','merge')
+        self.mode.addItem('完整同步 · 先核对移出范围','full')
+        self.restore = button('恢复上次目录', self.restore_previous)
+        choices = QHBoxLayout()
+        choices.addWidget(self.mode)
+        choices.addWidget(self.restore)
+        choices.addStretch()
+        layout.addLayout(choices)
+        layout.addWidget(Brief('单店或部分名单请选增量维护。恢复只更换目录，保留本机档案、策略和订单。'))
         layout.addStretch()
         footer = QHBoxLayout()
         footer.addWidget(button('连接检查', self.check_connection))
@@ -79,12 +121,12 @@ class DirectorySync(QDialog):
         if self.startup:
             self.startup.changed.connect(self.connection_state)
         self.refresh()
-        fit_dialog(self, 880, 445)
+        fit_dialog(self, 900, 505)
 
     def connection_state(self):
         item = self.startup.records.get('翱象', {}) if self.startup else {}
         connected = TEXT.get(item.get('state'), '尚未连接或未核验')
-        self.state.update_text(f'翱象连接 · {connected} · 支持从完整目录文件更新')
+        self.state.update_text(f'翱象连接 · {connected} · 可增量维护或完整同步')
         self.state.setToolTip(item.get('message', '尚无连接核验结果'))
 
     def refresh(self):
@@ -104,8 +146,9 @@ class DirectorySync(QDialog):
                   len(snapshot['pending']) if directory else '待目录核对')
         for widget, value in zip(self.fields.values(), values):
             widget.setText(str(value))
+        from store_links import describe
         message = ('最近一次同步失败 · ' + self.failure['reason'] if self.failure else
-                   '目录可用 · 可查看本次身份变化' if directory else snapshot['directory_error'])
+                   describe(snapshot.get('association',{})) if directory else snapshot['directory_error'])
         if self.failure and directory:
             message += ' · 正在使用上次成功目录。'
         elif not directory and snapshot['profiles']:
@@ -113,6 +156,7 @@ class DirectorySync(QDialog):
         self.result.update_text(message)
         self.result.setToolTip(message)
         self.log.setEnabled(bool(directory or self.failure))
+        self.restore.setEnabled(bool(directory.get('prior_snapshot')))
 
     def check_connection(self):
         if self.startup:
@@ -125,19 +169,27 @@ class DirectorySync(QDialog):
         self.refresh()
 
     def import_directory(self):
-        paths = choose(self, 'aoxiang_stores', '选择翱象完整门店目录')
+        paths = choose(self, 'aoxiang_stores', '选择翱象门店目录')
         if not paths:
             return
+        self.apply(paths[0], self.mode.currentData())
+
+    def restore_previous(self):
+        self.apply(None,'restore')
+
+    def apply(self, path, mode):
         try:
-            run(self, aoxiang_directory.import_for_settings, (self.folder, paths[0]), '同步翱象门店目录')
+            if not apply_directory(self,self.folder,path,mode):
+                self.result.update_text('已取消，原门店目录保持不变。')
+                return
+            self.mode.setCurrentIndex(0)
         except Cancelled:
             self.result.update_text('已取消本次同步。')
             return
         except Exception as exc:
             self.page.refresh()
             self.refresh()
-            if not self.failure:
-                self.result.update_text('本次同步失败 · ' + str(exc))
+            self.result.update_text('本次同步失败 · ' + str(exc))
             return
         self.page.refresh()
         self.refresh()

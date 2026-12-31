@@ -4,6 +4,7 @@ The canonical JSON stream is identical to snapshot_json.dumps. A manifest is
 not a mutable cache: its checksum covers its ordered tree and every block hash.
 Only version-2 manifests are supported. Garbage collection lives in maintenance.
 """
+from io_stages import timed
 import hashlib,json,zlib,uuid,os
 from itertools import islice
 from dataclasses import dataclass
@@ -36,7 +37,7 @@ def require_current(db,cancel=None):
     """
     from runtime_support import checkpoint
     available={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    for table in ('normal_revisions','normal_work_revisions','warehouse_execution_revisions','jobs','scheduled_values'):
+    for table in ('normal_revisions','normal_work_revisions','warehouse_execution_revisions','jobs','scheduled_values','manual_values'):
         if table not in available:continue
         for header, in db.execute(f'SELECT substr(payload,1,?) FROM {table}',(len(MAGIC),)):
             checkpoint(cancel)
@@ -104,7 +105,7 @@ def _feed_ref(store,ref,feed,fragment=False):
         else:feed(raw)
 
 
-def prepare(value,existing=(),progress=lambda _:None,binding=None,*,store=None,rows_from=None):
+def prepare(value,existing=(),progress=lambda _:None,binding=None,*,store=None,rows_from=None,compression=-1,receipt_db=None,inherited=None):
     """Encode once in bounded row blocks; never materialize a whole JSON string."""
     if rows_from is not None and store is None:
         raise ValueError('复用签发行块必须使用本批私有编码文件')
@@ -121,6 +122,7 @@ def prepare(value,existing=(),progress=lambda _:None,binding=None,*,store=None,r
         if isinstance(v,_MAPS) and depth<5:return sum(count_blocks(x,depth+1) for x in v.values())
         return (len(v)+BLOCK_ROWS-1)//BLOCK_ROWS if isinstance(v,_ARRAYS) and len(v)>BLOCK_ROWS else 1
     total=count_blocks(value)
+    links = getattr(store, 'signing_links', None)
     def feed(raw):
         nonlocal size
         h.update(raw);size+=len(raw)
@@ -130,7 +132,7 @@ def prepare(value,existing=(),progress=lambda _:None,binding=None,*,store=None,r
             raw=codec.dumps(v).encode();digest=hashlib.sha256(raw).hexdigest();raw_size=len(raw)
             feed(raw[1:-1] if fragment else raw)
             if digest not in seen:
-                blocks[digest]=(len(raw),zlib.compress(raw));seen.add(digest)
+                blocks[digest]=(len(raw),zlib.compress(raw,compression));seen.add(digest)
         else:
             digest,raw_size=store.encode(v,feed,fragment)
             blocks.keys[digest]=None
@@ -168,11 +170,36 @@ def prepare(value,existing=(),progress=lambda _:None,binding=None,*,store=None,r
                 key=k if isinstance(k,str) else json.dumps(k,ensure_ascii=False,allow_nan=False)
                 if i:feed(b', ')
                 feed(codec.dumps(key).encode()+b': ')
-                child = copy_rows() if target and key=='rows' else walk(v[k],depth+1,rows_from is not None and depth==0 and key=='result')
+                origin=(v.refs.get(k) if isinstance(v,Results) and k not in v.overrides else None)
+                child = None
+                if target and inherited is not None:
+                    child = inherited.copy(k, v[k], blocks, feed)
+                if links is not None and isinstance(v, (Results, OrderedResults)):
+                    child = links.result(v, k, feed, blocks)
+                if receipt_db is not None and store is None and hasattr(origin,'copy_result'):
+                    child=origin.copy_result(k,receipt_db,feed,progress)
+                if child is None:
+                    child = copy_rows() if target and key=='rows' and rows_from is not None else walk(v[k],depth+1,(rows_from is not None or inherited is not None) and depth==0 and key=='result')
                 items.append([key,child])
             feed(b'}');return ['dict',items]
         if isinstance(v,_ARRAYS) and len(v)>BLOCK_ROWS:
+            if type(v) is Rows and links is not None:
+                pinned = links.rows(v, feed, blocks)
+                if pinned is not None:
+                    return pinned
             feed(b'[');parts=[]
+            if isinstance(v,Rows) and store is None and all(
+                    hasattr(getattr(ref,'stored',None),'raw_rows') for ref,_ in v.parts.values()):
+                for ref,_ in v.parts.values():
+                    for part,raw in ref.stored.raw_rows(v.path):
+                        if parts:feed(b', ')
+                        feed(raw[1:-1])
+                        parts.append(part)
+                        if part[1] not in seen:
+                            blocks[part[1]]=(len(raw),zlib.compress(raw,compression))
+                            seen.add(part[1])
+                feed(b']')
+                return ['array',parts]
             if isinstance(v,Rows):groups=v.blocks(BLOCK_ROWS)
             else:
                 values=iter(v)
@@ -324,12 +351,78 @@ def select_value(value,path):
     if path[0]=='*':return {k:select_value(v,path[1:]) for k,v in value.items()}
     return select_value(value[path[0]],path[1:])
 
-def load(blob,db=None,expected=None,paths=None,binding=None,progress=lambda _:None,*,bounded=False):
+class SignedReader(Reader):
+    """Hash the business fields from the same verified bytes as the full read.
+
+    Normal order v2 uses a sorted result dictionary. If a legacy layout packs
+    that dictionary, or has a different spelling, the caller re-encodes the
+    loaded object with the original digest routine. No database cache persists.
+    """
+    proof = None
+
+    def start(self, root):
+        try:
+            self.target = node_at(root, ('result',))
+            if self.target is None or self.target[0] != 'dict':
+                return
+            for node in (root, self.target):
+                keys = [item[0] for item in node[1]]
+                if keys != sorted(set(keys)):
+                    self.target = None
+                    return
+            try:
+                node = node_at(root, ('new_focus',))
+                self.focus = self.read(node)
+            except KeyError:
+                self.focus = None
+            if self.focus is not None:
+                import new_product_focus
+                self.revision = new_product_focus.validate(self.focus)['revision']
+        except (KeyError, TypeError, ValueError):
+            self.target = None
+
+    def emit(self, node, feed):
+        if node is not self.target or node[0] != 'dict':
+            return super().emit(node, feed)
+        from normal_orders import RESULT_DIGEST_EXCLUSIONS
+        h = hashlib.sha256()
+        if self.focus is not None:
+            h.update(b'{"new_focus": ' + codec.dumps(self.revision).encode() + b', "result": ')
+        def both(raw):
+            h.update(raw)
+            feed(raw)
+        both(b'{')
+        previous = False
+        for index, (key, child) in enumerate(node[1]):
+            if index:
+                feed(b', ')
+            include = key not in RESULT_DIGEST_EXCLUSIONS
+            accept = both if include else feed
+            if include and previous:
+                h.update(b', ')
+            previous |= include
+            accept(codec.dumps(key).encode() + b': ')
+            super().emit(child, accept)
+        both(b'}')
+        if self.focus is not None:
+            h.update(b'}')
+        self.proof = h.hexdigest()
+
+
+@timed
+def load(blob,db=None,expected=None,paths=None,binding=None,progress=lambda _:None,*,bounded=False,day_view=None,verified_business=None):
     m=require_manifest(blob)
     if expected and m['digest']!=expected:raise ValueError('作业快照清单与索引不一致')
     if binding is not None and m.get('binding')!=binding:raise ValueError('归档清单与业务指纹不一致')
     if db is None:raise ValueError('分块快照需要数据库连接')
     reader=Reader(db,progress)
+    if verified_business is not None and not bounded and paths is None and binding is not None:
+        reader=SignedReader(db,progress)
+        reader.start(m['tree'])
+    if bounded and day_view is not None and paths is None:
+        from saved_day_view import DayReader, MIN_BYTES
+        if m['size'] >= MIN_BYTES:
+            reader=DayReader(db,progress,m,day_view)
     if paths is not None:
         values={}
         for path in paths:
@@ -353,7 +446,12 @@ def load(blob,db=None,expected=None,paths=None,binding=None,progress=lambda _:No
     reader.emit(m['tree'],feed)
     if h.hexdigest()!=m['digest'] or buffer.tell()!=m['size']:raise ValueError('完整快照校验失败')
     progress('完整快照校验完成，解析数据…')
-    return codec.loads(buffer.getvalue())
+    value = codec.loads(buffer.getvalue())
+    if (isinstance(reader, SignedReader) and reader.proof == binding
+            and isinstance(value, dict) and value.get('new_focus') == reader.focus
+            and isinstance(value.get('result'),dict)):
+        verified_business.append(binding)
+    return value
 
 
 def load_fields(blob,db,paths,*,binding,progress=lambda _:None):

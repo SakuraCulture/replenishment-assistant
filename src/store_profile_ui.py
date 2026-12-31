@@ -92,6 +92,7 @@ class Page(QWidget):
         ):
             self.buttons[title] = button(title, lambda checked=False, fn=action: self.call(fn))
         tools = menu_button('维护工具', [
+            ('继续自动建档', lambda: self.call(self.resume_association)),
             ('批量初始化', self.buttons['批量初始化']),
             ('待核门店', self.buttons['待核门店']),
             ('查看门店分布', lambda: self.call(self.distribution)),
@@ -112,6 +113,7 @@ class Page(QWidget):
         status = QHBoxLayout()
         self.directory_note = Brief()
         status.addWidget(self.directory_note, 1)
+        status.addWidget(button('查看关联结果', lambda: self.call(self.associations)))
         status.addWidget(button('查看同步记录', lambda: self.call(self.directory_history)))
         layout.addLayout(status)
         self.metrics = Metrics(('目录门店', '已建档', '营业中', '筹备中', '待完善', '目录外待核'), '门店档案覆盖与完善情况')
@@ -130,10 +132,14 @@ class Page(QWidget):
             ('reference', '参考SKU', 75),
             ('supply', '供货关系', 135), ('budget', '默认预算', 105), ('policy', '参数方案', 140),
             ('directory_name', '翱象目录名称', 190),
+            ('identity', '门店身份', 108), ('parameters', '补货参数来源', 140),
+            ('holding', '商品策略记录', 104), ('orders', '历史订单', 90),
         )
         views = {
-            '经营档案': ('name', 'code', 'city', 'store_type', 'status', 'primary', 'frequency',
-                         'target', 'funds', 'completeness'),
+            '经营档案': ('name', 'code', 'identity', 'completeness', 'parameters', 'holding',
+                         'primary', 'city', 'store_type', 'status', 'frequency', 'target', 'funds'),
+            '关联资料': ('name', 'code', 'identity', 'completeness', 'parameters', 'holding', 'orders',
+                        'directory_name', 'supply', 'budget', 'policy'),
             '地理分布': ('name', 'code', 'province', 'city', 'district', 'store_type'),
             '经营目标': ('name', 'code', 'template', 'reference', 'target', 'funds', 'store_type'),
             '供应配置': ('name', 'code', 'supply', 'frequency', 'budget', 'policy'),
@@ -316,7 +322,7 @@ class Page(QWidget):
             QMessageBox.warning(self, '门店档案', str(exc))
 
     def refresh(self):
-        self.snapshot = self.repo.snapshot()
+        self.snapshot = self.repo.snapshot(linked=True)
         self.active_strategy_codes = None
         try:
             self.schedules = schedule_scopes(self.repo.path, self.snapshot['plan_records'])
@@ -338,7 +344,8 @@ class Page(QWidget):
                           '营业中': sum(row['status'] == '营业中' for row in profiles),
                           '筹备中': sum(row['status'] == '筹备中' for row in profiles),
                           '待完善': len(profiles)-complete, '目录外待核': len(self.snapshot['pending'])})
-        self.summary.update_text(f'目录建档覆盖 {coverage} · 档案完整 {complete} 家（{rate}） · 目标SKU {target_summary}')
+        local_count = sum(r.get('local_verified',False) for r in self.directory_rows.values())
+        self.summary.update_text(f'目录建档覆盖 {coverage} · 本机历史核实 {local_count} 家 · 档案完整 {complete} 家（{rate}） · 目标SKU {target_summary}')
         manifest = self.snapshot['directory_file']
         if manifest:
             note = (f"翱象目录 · {manifest.get('source', {}).get('name', '已保存目录')} · "
@@ -347,6 +354,9 @@ class Page(QWidget):
             note = self.snapshot['directory_error']
         if recent_failure(self.repo.path.parent, manifest):
             note = '最近同步失败 · ' + note
+        if manifest:
+            from store_links import describe
+            note = '目录内'+describe(self.snapshot['association']) + ' · ' + note
         self.directory_note.update_text(note)
         self.directory_note.setToolTip(note)
         options = {key: [(value, value) for value in sorted({row[key] for row in self.directory_rows.values() if row[key]})]
@@ -410,7 +420,8 @@ class Page(QWidget):
                 all_rows = [self.directory_rows[code] for code in self.snapshot['directory']
                             if code not in self.snapshot['profiles']]
             else:
-                all_rows = [self.directory_rows[code] for code in self.snapshot['profiles']]
+                all_rows = [self.directory_rows[code] for code in
+                            dict.fromkeys((*self.snapshot['profiles'], *self.snapshot['directory']))]
             matched = query(all_rows, values)
             matched = self.joined.match(matched,self.joined_record,lambda r:r['code'])
         except (ValueError, OSError, RuntimeError, SQLiteError) as exc:
@@ -460,8 +471,9 @@ class Page(QWidget):
         config = self.snapshot['configs'].get(row['code']) or {}
         ui = config.get('ui', {})
         preset = config.get('preset', {})
-        state = ('目录外待核' if row['outside'] else '未建档' if not row['archived'] else
+        state = ('未建档' if not row['archived'] else
                  '待完善' if missing(row) else '档案完整')
+        links = self.snapshot['linked'].get(row['code'],{})
         return ('', row['name'], row['code'], row['store_type'], row['primary'],
                 row['frequency'] if not self.schedule_error else '待核',
                 row['target'] if row['target'] is not None else '未设置',
@@ -470,7 +482,47 @@ class Page(QWidget):
                 f"{template['name']} · V{template['revision']:03d}" if template else '未关联',
                 template.get('reference', '未设置'),
                 supply(ui), budget(ui), preset_caption(preset) if preset and not preset.get('implicit_default') else '未设置',
-                row['directory_name'])
+                row['directory_name'],row['identity_state'],self.parameter_state(row['code']),
+                links.get('商品经营策略',0),links.get('历史订单',0))
+
+    def parameter_state(self, code):
+        config = self.snapshot['configs'].get(code)
+        if config is None:
+            return '沿用原默认规则' if code not in self.snapshot['configs'] else '配置待核'
+        preset = config.get('preset') or {}
+        if preset.get('implicit_default'):
+            return '沿用原默认规则'
+        if preset.get('id') and not preset.get('builtin'):
+            return '采用方案 · '+preset.get('name','待核')
+        return '独立补货配置'
+
+    def resume_association(self):
+        from store_reconcile import resume
+        result = run(self,resume,(self.repo.path.parent,),'按原目录及可信历史继续自动建档')
+        self.refresh()
+        self.feedback.update_text(result or '请先同步完整目录')
+
+    def associations(self):
+        from store_links import describe
+        data = self.snapshot
+        rows = []
+        for code, row in self.directory_rows.items():
+            refs = data['linked'].get(code,{})
+            rows.append((code,row['name'],row['identity_state'],'已建档' if row['archived'] else '未建档',
+                         self.parameter_state(code),refs.get('商品经营策略',0),len(row['plan_names']),
+                         refs.get('历史订单',0),row['identity_error'] or row.get('strategy_block') or '、'.join(row.get('local_sources') or refs)))
+        for item in data['pending']:
+            if item['code'] not in self.directory_rows:
+                rows.append((item['code'],'／'.join(item['names']),'目录外待核','未建档','—','—','—','—',
+                             data.get('continuity',{}).get(item['code'],{}).get('reason') or '、'.join(item['sources'])))
+        directory = data['directory']
+        linked = sum('商品经营策略' in data['linked'].get(s,{}) for s in directory)
+        configured = len(data['configs'].keys() & directory.keys())
+        note = (describe(data['association'])+f" · 目录内有策略记录 {linked} 家（含停用与到期） · "
+                f"有独立配置 {configured} 家 · 沿用原选择机制 {len(directory)-configured} 家。"
+                "自动关联只补档案，不写策略、补货参数或订单。")
+        show_rows(self,'门店资料关联结果',('门店编码','本机名称','身份','经营档案','参数来源','策略记录',
+                  '所属计划','历史订单','资料或待核原因'),rows,note)
 
     def selected(self):
         if self.active_filters is None:
@@ -494,13 +546,14 @@ class Page(QWidget):
 
     def actions_state(self, *_):
         current = self.current_profile()
-        self.strategy_button.setEnabled(current is not None)
+        self.strategy_button.setEnabled(bool(self.snapshot and self.board.current() in self.directory_rows))
         selected = self.selected() if self.snapshot else []
         single = self.active_profile()
         for key in ('编辑门店档案', '查看档案历史'):
             self.buttons[key].setEnabled(single is not None)
         self.buttons['编辑门店档案'].setVisible(single is not None and len(selected) < 2)
-        self.detail_button.setVisible(single is not None and len(selected) < 2)
+        self.detail_button.setVisible(len(selected)<2 and (single is not None or
+                                      bool(self.board.current() and self.board.current() in self.directory_rows)))
         ready = bool(self.snapshot and not self.snapshot['directory_error'])
         self.buttons['批量初始化'].setEnabled(ready)
         self.buttons['待核门店'].setEnabled(ready)
@@ -524,13 +577,21 @@ class Page(QWidget):
                        ('档案状态', '待完善' if missing(current) else '档案完整'),
                        ('缺失字段', '、'.join(FIELDS[key] for key in missing(current)) or '已完善')]
             if row['outside']:
-                summary.append(('目录状态', '目录外待核'))
+                summary.append(('平台目录', '当前目录未收录，外部操作仍需核验'))
             elif row['directory_name'] and row['directory_name'] != current['name']:
                 summary.append(('翱象目录名称', row['directory_name']))
         elif code:
             title = self.directory_rows.get(code, {}).get('name') or code
             summary = [('门店编码', code), ('档案状态', '未建档')]
-        self.board.summary.action.setText('查看完整档案' if current or not code else '建档或核对身份')
+        if code in self.directory_rows:
+            row = self.directory_rows[code]
+            summary = [('门店身份', row['identity_error'] or row['identity_state']),
+                       ('策略维护', row.get('strategy_block') or ('沿用本机身份' if row['local_verified'] else '按原店核对')),
+                       ('参数来源',self.parameter_state(code)), *summary]
+            refs = self.snapshot['linked'].get(code,{})
+            summary.extend([('商品策略记录',str(refs.get('商品经营策略',0))+' 条（含历史）'),
+                            ('所属计划',len(row['plan_names'])),('历史订单',refs.get('历史订单',0))])
+        self.board.summary.action.setText('查看完整档案' if current or not code or code in self.directory_rows else '核对身份')
         self.board.summary.set_details(title, summary, bool(code))
 
     def distribution(self):
@@ -618,6 +679,8 @@ class Page(QWidget):
     def selected_details(self):
         if row := self.active_profile():
             self.details(row['code'])
+        elif not self.selected():
+            self.details()
 
     def pending(self):
         rows = self.snapshot['pending']
@@ -653,15 +716,13 @@ class Page(QWidget):
         code = code or self.board.current()
         if not code:
             return
-        if code in self.snapshot['profiles']:
+        if code in self.snapshot['profiles'] or code in self.snapshot['directory']:
             from configuration_store_detail import StoreDetail
             dialog = StoreDetail(self, code)
             if tab:
                 dialog.tabs.show_page(tab)
             dialog.exec()
             self.refresh()
-        elif code in self.snapshot['directory']:
-            self._editor(seed=self.snapshot['directory_items'][code], mode='create')
         elif item := next((value for value in self.snapshot['pending'] if value['code'] == code), None):
             seed = {'code': code, 'name': item['names'][0] if len(item['names']) == 1 else ''}
             self._editor(seed=seed, mode='confirm')
@@ -673,8 +734,8 @@ class Page(QWidget):
             if not codes or self.board.group() == 'pending':
                 raise ValueError('请选择有效的门店档案筛选结果')
             open_for_store(self.host, new_scope=codes)
-        elif current := self.current_profile():
-            open_for_store(self.host, current['code'])
+        elif self.board.current() in self.directory_rows:
+            open_for_store(self.host, self.board.current())
 
     def profile_history(self):
         if row := self.active_profile():

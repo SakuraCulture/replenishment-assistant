@@ -13,6 +13,8 @@ class Workbench(ParameterUi,BatchWindow):
         self._hydrating=True;self._restoring=False;self.readonly=False;self.job_dirty=False;self.job_day=wr.today();self.saved_time='';self.store_presets={};self.explicit_defaults=True;self.export_log=[];self._discard_close=False;self._store_parameter_origins={}
         self.active_plan=None;self._mapping_error=''
         super().__init__();self.work_repository=wr.Repository(self.repository.folder)
+        from operating_data.bootstrap import initialize
+        initialize(self.work_repository.path.parent)
         from replenishment_plan_ui import open_library
         row=QHBoxLayout();self.plan_btn=button('选择补货计划',lambda:open_library(self,True));row.addWidget(self.plan_btn);row.addWidget(button('维护补货计划',lambda:open_library(self)));self.plan_note=label('未采用补货计划；可直接导入本次文件。','muted');row.addWidget(self.plan_note,1);self.import_page.layout().insertLayout(0,row)
         row=QHBoxLayout();self.job_label=label('','muted');row.addWidget(self.job_label,1)
@@ -181,6 +183,8 @@ class Workbench(ParameterUi,BatchWindow):
                 resume={'calculation_resume':resume_rules.pack(
                     pending,self._calculation_profile,self._calculation_prepared,
                     getattr(self,'_calculation_uncertain',set()))}
+        if hasattr(self,'automatic_lanes') and self.automatic_lanes.isChecked():
+            resume['automatic_lanes']=True
         return {**resume,'deletion_generations':copy.deepcopy(getattr(self,'deletion_generations',{})),'admission_required':True,'active_plan':copy.deepcopy(self.active_plan),'schema':1,'day':self.job_day,'app_version':VERSION,'model_version':MODEL_VERSION,'loaded':loaded,'states':self.states,'results':self.results,'catalogs':self.catalogs,'profile':self.profile,'input_dirty':self.input_dirty,'store_presets':{s:self.preset_for(s) for s in self.store_widgets},'overrides':self.overrides,'default_by_store':self.default_by_store,'store_ui':{s:self.store_ui(s) for s in self.store_widgets},'sales':self.sales.paths,'products':self.products.path,'legacy':self.master_legacy.isChecked(),'concurrency':self.concurrency.value(),'exception':self.exception.isChecked(),'export_log':self.export_log,'pending_copy':getattr(self,'pending_copy',None)}
     def confirm_overwrite(self,old,new):
         a=old['summary'];b=wr.summary(new);oldstores=a['stores'];newstores=b['stores']
@@ -230,6 +234,7 @@ class Workbench(ParameterUi,BatchWindow):
                 saved=request(self,session,'save',None)
         except Cancelled:self.status.setText('已取消保存，原记录保留。');return False
         except Exception as exc:self.failed('作业未完成保存，请在作业记录核对状态：'+str(exc));return False
+        self.__dict__.pop('_manual_calculation',None)
         self.saved_time=saved['saved'];self.job_dirty=False;self.refresh_job_label();self.status.setText('已保存 '+self.job_day+' 的完整作业。');return True
     def leave_current(self,next_action='继续当前操作'):
         if not self.job_dirty:return True
@@ -249,6 +254,8 @@ class Workbench(ParameterUi,BatchWindow):
         self.saved_job_model_version=None
         self._store_parameter_origins={}
         self.scheduled_source_run=None
+        if hasattr(self,'automatic_lanes'):
+            self.automatic_lanes.setChecked(True)
         self.reset_calculation_snapshot()
         try:
             self.deletion_generations={};self.readonly=False;self.job_day=wr.today();self.saved_time='';self.loaded=None;self.results={};self.states={};self.store_widgets={};self.store_presets={};self.overrides={};self.default_by_store={};self.run_codes=[];self.current_store=None;self.result=None;self.input_dirty=True;self.dirty=True;self.export_log=[];self.pending_copy=None
@@ -284,6 +291,8 @@ class Workbench(ParameterUi,BatchWindow):
                 for store in self.run_codes:
                     if self.states[store]['state'] not in ('已停止','计算失败'):
                         self.states[store].update(state='已停止',error='可按原计算输入继续')
+            if hasattr(self,'automatic_lanes'):
+                self.automatic_lanes.setChecked(p.get('automatic_lanes') is True and p['concurrency']==4)
             self.sales.paths=list(p['sales']);self.sales.refresh();self.products.path=p['products'];self.products.filename.setText(p['products'] or '尚未选择');self.master_legacy.setChecked(p['legacy']);self.concurrency.setValue(p['concurrency']);self.exception.setChecked(p['exception']);self.refresh_catalog_labels();self.refresh_profile_label()
             if self.loaded:
                 self.populate_stores();self.initializing=True

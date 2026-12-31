@@ -212,7 +212,11 @@ class TaskSettings(QDialog):
         self.workers = QSpinBox()
         self.workers.setRange(1,4)
         self.workers.setValue(options.get('workers',2))
-        form.addRow('同时计算门店数',self.workers)
+        lane = QHBoxLayout()
+        self.automatic_lanes = __import__('prep_policy').auto_box(self.workers, options.get('automatic_lanes') is True)
+        lane.addWidget(self.workers)
+        lane.addWidget(self.automatic_lanes)
+        form.addRow('同时计算门店数',lane)
         self.catalog_source = QComboBox()
         self.catalog_source.addItem('向聚水潭采集','refresh')
         self.catalog_source.addItem('采用默认仓资料','default')
@@ -256,7 +260,12 @@ class TaskSettings(QDialog):
             if not task['presets']:
                 self.message.setText('请至少为一天选择补货预案')
                 return
-            task.setdefault('template', {}).update(
+            options = task.setdefault('template', {})
+            if self.automatic_lanes.isChecked():
+                options['automatic_lanes'] = True
+            else:
+                options.pop('automatic_lanes',None)
+            options.update(
                 workers=self.workers.value(), catalog_source=self.catalog_source.currentData(),
                 new_product_modes={wh:field.currentData() for wh,field in self.new_product.items() if field.currentData()})
         else:
@@ -371,7 +380,7 @@ class ScheduleEditor(QDialog):
         kind = self.add_selector.currentData()
         task = {'id':uuid.uuid4().hex,'name':KINDS[kind],'kind':kind,'enabled':True,'retry':False}
         if kind=='restock':
-            task.update(presets={},template={'workers':2})
+            task.update(presets={},template={'workers':4,'automatic_lanes':True})
         elif kind=='stockout':
             task.update(mode='both',warehouses=list(WAREHOUSES))
         result = self.configure(task)

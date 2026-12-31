@@ -99,24 +99,40 @@ def evaluate(groups,catalog):
     return facts
 
 
-def prepare(repo,day,store,skus,job,item,merchant,mapping,catalog,cancel):
+def prepare(repo,day,store,skus,job,item,merchant,mapping,catalog,cancel,*,explicit=False):
     """Validate provenance and the live file again even on a cache hit."""
     result=item['result']
     if (job['context']['day']!=day or item['state']!='SUCCEEDED' or item['warehouse_code']!=store
             or job['command']['account_binding']['merchant_code']!=merchant
-            or result.get('task_id')!=item.get('task_id')):
+            or (result.get('task_id')!=item.get('task_id') and not (result.get('reused') is True and not item.get('task_id')))):
         raise ValueError('原任务、企业、业务日或门店不一致')
+    from operating_data.eligibility import local_authority,check_receipt
+    from operating_data.audit import token
+    authority=local_authority(repo.path.parent)
+    authority.check(job,store)
+    check_receipt(job,item,day,store)
+    if mapping!=token(authority.account,store,authority.targets[store]):
+        raise ValueError('门店绑定已变化，请刷新本地显示')
     ref=Advice(repo.path,day,store,job['id'],result['sha256'])
-    value=ref.receipt()
+    value=ref.receipt(explicit_intake=explicit)
     source=value['files'][0]
     if (value['context']['day']!=day or value['request']!=job['command']
             or any(source.get(k)!=result.get(k) for k in ('task_id','run_id','acquisition_date','collected_at','rows','sha256','account_binding'))):
         raise ValueError('原导出回执已变化')
     paths=paths_for(value,use='strategy')
-    key=signature('inventory-receipt/1',merchant,day,store,mapping,job['id'],source,sorted(skus))
+    key=signature('inventory-receipt/2',merchant,day,store,mapping,job['id'],source,sorted(skus))
     home=folder(repo).resolve()
     cache=read(home,'inventory',key)
-    return home,key,cache if cache and cache.get('key')==key else None,(value,paths,store,skus,day)
+    if not cache or cache.get('key')!=key:
+        cache=None
+    if cache and source.get('operating'):
+        # Cached SKU facts must never conceal a missing, revoked or altered version.
+        from operating_data.readers import _scope
+        from operating_data.activity import record
+        center,proof,access,use,_=_scope(source['operating'],repo.path.parent,'ax',source['sha256'])
+        center.verify(proof,access,use,cancel=cancel)
+        record('verified_inventory_hit',root=center.root,ref=proof['dataset'],use=use)
+    return home,key,cache,(value,paths,store,skus,day)
 
 
 def finish(item,catalog,cancel,parsed=None):
@@ -130,7 +146,7 @@ def finish(item,catalog,cancel,parsed=None):
 
 
 def from_receipt(repo,day,store,skus,job,item,merchant,mapping,catalog,cancel):
-    return finish(prepare(repo,day,store,skus,job,item,merchant,mapping,catalog,cancel),catalog,cancel)
+    return finish(prepare(repo,day,store,skus,job,item,merchant,mapping,catalog,cancel,explicit=True),catalog,cancel)
 
 
 def project_all(repo,day,targets,available,merchant,allowed,wanted,catalog,cancel,progress):

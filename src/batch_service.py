@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 import engine
-from work_admission import formal, shared
+from work_admission import formal
 import warehouse_catalog
 from version_info import diagnostic
 from xlsx_exports import write_sheet,export_batch
@@ -168,6 +168,15 @@ def load(paths,products,progress=lambda s:None,cancel=None,*,use='daily'):
         if any(c.get('operating') for c in products.values()):
             from operating_data.warehouses import published
             products=published(repository.folder,products,use,progress,cancel)
+        if use=='daily' and getattr(paths,'choices',{}):
+            from manual_reads import preview
+            loaded=preview(paths,products,repository.folder,progress,cancel)
+            if loaded is not None:
+                if any(repository.current_digest(wh)!=version for wh,version in versions.items()):
+                    raise ValueError('检查期间当前仓资料已刷新，请重新检查文件')
+                loaded['warehouse_catalog_versions']=versions
+                return loaded
+            progress('来源需要整体核对，按原方式检查全部资料')
     data=intake(paths,products,progress,cancel)
     # UI must be able to resolve a dataset consisting entirely of conflicts.
     if not data['selected'] and data['conflicts']:
@@ -268,6 +277,8 @@ def calculation_inputs(loaded,jobs,borrow_input):
 
 
 def estimated_worker_bytes(store):
+    if '_pinned_input' in store:
+        return 128*1024**2+store['_pinned_input'].rows*96*1024
     rows=max(len(store['normalized']),max((len(r) for r in store.get('warehouse_rows',{}).values()),default=0))
     # Includes the spawned interpreter and private normalized/model/result rows.
     return (128*1024**2+rows*96*1024)*(2 if '_operating_shadow' in store else 1)
@@ -275,7 +286,7 @@ def estimated_worker_bytes(store):
 
 @formal
 def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:None,cancel=None,*,
-        borrow_input=False,input_for=None,retain_results=True,system=None):
+        borrow_input=False,input_for=None,retain_results=True,system=None,journal=None):
     """Submit only available slots: stop never starts queued stores; running stores finish."""
     if not 1<=max_workers<=4:raise ValueError('并发门店数必须为1至4。')
     from application_runtime import current
@@ -283,7 +294,15 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
     from performance_counters import Counters
     from performance_log import begin
     from uuid import uuid4
+    from manual_reads import Inputs,deferred
+    if input_for is None and deferred(loaded):
+        from prep_timing import Trace
+        from data_location import root
+        trace=journal.timing if journal else Trace(root(),1,jobs)
+        input_for=Inputs(loaded,jobs,cancel,trace,max_workers,journal)
     if input_for is None:
+        if journal:
+            for code in jobs:journal.timing.event(code,'prepare_start')
         with begin('calculation.prepare_input'):
             common,store_inputs=calculation_inputs(loaded,jobs,borrow_input)
     else:
@@ -291,44 +310,40 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
     runtime=current()
     prefix=runtime.folder/'worker-errors'/('calculation-'+uuid4().hex) if runtime is not None else None
     system=system or Counters().system
-    trace=getattr(input_for,'timing',None)
+    trace=getattr(input_for,'timing',None) or getattr(journal,'timing',None)
     pending=deque(jobs.items());active={};out={};pool_error=None;waiting=None
-    reserve=256*1024**2
     def resources():
         try:
             return system() or {}
         except OSError:
             # Counters can become unavailable during a run. Disable private read-ahead.
             return {}
-    def room_bytes():
-        sample=resources()
-        return sample['commit_limit_bytes']-sample['commit_total_bytes']-shared.reserved() if 'commit_limit_bytes' in sample and 'commit_total_bytes' in sample else None
-    def wait_for_memory(store,room,required):
+    def wait_for_budget(store,why):
         nonlocal waiting
-        unit=64*1024**2
-        state=(store,room//unit,required)
+        state=(store,why)
         if waiting!=state:
             waiting=state
-            if trace:trace.event(store,'wait_reason',code='memory',room=max(0,room),bytes=required)
-            notify(store,'等待内存' if input_for is not None else '排队中',None,
-                   f'提交余量 {max(0,room)/1024**2:,.0f} MiB，预计需要 {required/1024**2:,.0f} MiB（含保护余量）；恢复后自动继续')
+            notify(store,'等待内存' if input_for is not None else '排队中',None,why+'，恢复后自动继续')
     def fail_pool(exc):
         nonlocal pool_error
         if pool_error is None:pool_error=pool_failure(exc,prefix)
         return pool_error
-    mode=getattr(input_for,'dispatch_mode','original') if max_workers>1 else 'original'
+    mode=getattr(input_for,'dispatch_mode','original')
     from scheduled_reads import Window,init_reader_pool
-    drain=mode=='dual'
-    dual=drain
+    # A single-lane manual read uses the one existing worker and never
+    # reserves a second slot. Scheduled one-lane and compatibility paths
+    # retain their original input and recovery protocols.
+    reader_pool=(max_workers>1 and mode=='dual') or (max_workers==1 and mode=='single')
+    drain=reader_pool or bool(getattr(input_for,'pinned',None))
+    receipts={}
     ctx=multiprocessing.get_context('spawn')
-    signal=ctx.Event() if dual else None
-    init=(init_reader_pool,(prefix,signal)) if dual else (prepare_pool_worker,(prefix,))
-    def memory():
-        sample=resources()
-        return min(sample.get('commit_limit_bytes',0)-sample.get('commit_total_bytes',2**63),
-                   sample.get('physical_available_bytes',0))-shared.reserved()
-    with ProcessPoolExecutor(max_workers=max_workers,mp_context=ctx,initializer=init[0],initargs=init[1]) as pool, (
-            Window(input_for,pool,signal,max_workers,memory) if dual else nullcontext()) as window:
+    signal=ctx.Event() if reader_pool else None
+    catalogs=getattr(input_for,'pool_catalogs',None)
+    init=(init_reader_pool,(prefix,signal,catalogs)) if reader_pool else (prepare_pool_worker,(prefix,))
+    from prep_budget import Capacity,DispatchWindow
+    dispatch=DispatchWindow(max_workers,input_for,jobs)
+    with Capacity(resources,input_for,active,trace) as capacity, ProcessPoolExecutor(max_workers=max_workers,mp_context=ctx,initializer=init[0],initargs=init[1]) as pool, (
+            Window(input_for,pool,signal,max_workers,capacity) if reader_pool else nullcontext()) as window:
         def collect(done):
             while done:
                 future=done.pop()
@@ -343,9 +358,16 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
                     if retain_results:out[store]=None
                     notify(store,'计算失败',None,failure(exc,stage='门店计算',store=store))
                 else:
+                    from prep_payload import Encoded
+                    if isinstance(result,Encoded):
+                        if not hasattr(input_for,'encoded'):
+                            raise ValueError('计算归档没有原任务归属')
+                        input_for.encoded[store]=result.checked(store,receipts.pop(future))
+                        result=result.value
                     notify(store,'已完成',result,'')
                     if retain_results:out[store]=result
                     del result
+                capacity.done(store)
                 del future
 
         def drain_completed():
@@ -363,17 +385,17 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
         def fill():
             nonlocal waiting
             if pool_error or cancel and cancel.is_set():waiting=None;return
-            if not pending or len(active)>=max_workers:return
-            waiting=None
-            room=room_bytes()
-            while pending and len(active)<max_workers and not (cancel and cancel.is_set()):
+            if not pending or len(active)>=dispatch.lanes:
+                waiting=None
+                return
+            while pending and len(active)<dispatch.lanes and not (cancel and cancel.is_set()):
                 store,settings=pending[0]
                 if drain:
                     drain_completed()
                     if pool_error or not input_for.valid(store):return
                 if input_for is not None and store not in store_inputs:
-                    if room is not None and room<128*1024**2+reserve:
-                        wait_for_memory(store,room,128*1024**2+reserve)
+                    if reason:=capacity.admit(store):
+                        wait_for_budget(store,reason)
                         return
                     with begin('calculation.prepare_store'):
                         try:store_inputs[store]=prepare_one(store)
@@ -388,23 +410,32 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
                     if drain:
                         drain_completed()
                         if pool_error or cancel and cancel.is_set() or not input_for.valid(store):return
-                    room=room_bytes()
                 one=store_inputs[store]
+                if window:
+                    dispatch.observed(store,one)
+                    if window.workers!=dispatch.lanes:
+                        window.workers=dispatch.lanes
+                        window.level(store,active)
                 if (one.get('blocked') or common.get('blocked',{})).get(store):
                     waiting=None
                     pending.popleft();store_inputs.pop(store);notify(store,'计算失败',None,'存在重复冲突，请先处理')
                     if retain_results:out[store]=None
+                    capacity.done(store)
                     continue
                 required=estimated_worker_bytes(store_inputs[store])
-                if window and window.futures and (room is None or room-window.reserve()<required+reserve):
-                    window.discard()
-                    room=room_bytes()
-                if room is not None and room<required+reserve:
-                    wait_for_memory(store,room,required+reserve)
+                if reason:=capacity.admit(store,required):
+                    wait_for_budget(store,reason)
                     return
-                if room is not None:room-=required
                 if drain and (cancel and cancel.is_set() or not input_for.valid(store)):return
                 waiting=None;pending.popleft();one={**common,**store_inputs.pop(store)}
+                # Only owners persisting the entire worker pack can consume
+                # a review projection. Ordinary callers keep the full result.
+                if (journal is not None and not retain_results and journal.compact
+                        and '_pinned_input' in one):
+                    one['_manual_focus'] = journal.payload.get('new_focus')
+                elif (not retain_results and hasattr(input_for,'scheduled_focus')
+                        and '_pinned_input' in one):
+                    one['_scheduled_focus']=input_for.scheduled_focus
                 notify(store,'计算中',None,'')
                 try:
                     args=(one,store,copy.deepcopy(settings),profile if input_for is not None else copy.deepcopy(profile))
@@ -415,6 +446,8 @@ def run(loaded,jobs,profile,max_workers=2,notify=lambda s,state,result,error:Non
                     if retain_results:out[store]=None
                     notify(store,'计算失败',None,fail_pool(exc));return
                 active[future]=store
+                if ref:=one.get("_pinned_input"):
+                    receipts[future]=ref.identity
                 # The executor now owns the inputs. Don't pin them, or a previous
                 # collected result, throughout the next read and normalization.
                 del args,one,future

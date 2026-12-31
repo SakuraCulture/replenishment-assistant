@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import product_strategies as rules
+from store_history import strategy_issue
 import strategy_import_files as files
 from product_strategy_identity import unit_name
 from product_strategies_io import maintenance, LONG, DateError, import_day
@@ -46,6 +47,8 @@ def begin(path,options,progress,cancel):
 
 
 def set_options(job,options):
+    if job.form.get('rounds') and options['mode']!=job.form['mode']:
+        raise Conflict('已分批办理，请沿原业务目的续办')
     if options['mode'] not in MODES or (options['mode']==APPLY)!=bool(job.form['transfer']):
         raise ValueError('导入方式与文件类型不符，请重新选择文件。')
     if options['mode']==APPLY and options['scope']!=job.form['transfer']['企业范围']:
@@ -72,6 +75,8 @@ def correct(job,updates,cause):
         if job.form['mode']==APPLY and (set(delta)-{'_skip','_target','_ack'}):
             raise ValueError('不能改写交接清单。请保留本机或从来源电脑重新导出。')
         if set(delta)&{'store','sku'}:
+            if str(delta.get('store','')).strip() in job.form.get('closed_stores',()):
+                raise Conflict('该门店已办理，只能修正到尚未办理的门店')
             delta.update(_target=None,_ack=None)
     # Replace the list rather than mutating one shared by a worker snapshot.
     job.form['undo']=[*job.form['undo'][-19:],[(n,job.edits.get(n,{})) for n in updates]]
@@ -105,14 +110,17 @@ def _references(job,keys):
 def recheck(job,repo,cancel):
     # Refresh only on an explicit recheck. Bound rows still carry their own revision.
     checkpoint(cancel)
-    if set(job.rows)!=job.active or files.digest(list(job.rows.items()))!=job.form['raw']:
-        raise Conflict('原表行或作业范围与原件不符，请重新选择原文件。')
-    refs=_references(job,job.rows)
+    from strategy_store_scope import recheck as check_book
+    check_book(job,repo)
+    refs=_references(job,sorted(job.active))
     targets={pair_of(r) for r in refs}
     current=rules.grouped(repo.list(requests=refs))
-    if job.basis and any({p['id'] for p in entries} - {p['id'] for p in current.get(pair,())}
-                         for pair,entries in job.basis.items() if job.form["mode"]!=ADD or pair in targets):
-        raise Conflict('原作业中的策略已退出，旧稿不可重新匹配。请用新模板另建作业。')
+    removed={pair for pair,entries in job.basis.items()
+             if (job.form["mode"]!=ADD or pair in targets) and
+             {p['id'] for p in entries} - {p['id'] for p in current.get(pair,())}}
+    if removed:
+        job.form['exited']=sorted(set(job.form.get('exited',())) |
+                                  {n for n in job.active if pair_of(job.row(n)) in removed})
     job.basis=current
     if not job.rev or job.day!=today():
         job.rev+=1
@@ -133,7 +141,7 @@ def export_scope(path,entries,scope,repo,stores,catalog,progress,cancel):
         if current.get(p['id'])!=p:
             raise Conflict('导出范围内的原策略已变化，请刷新后重选。')
         s,k=pair_of(p)
-        if s not in stores or stores[s].get('outside'):
+        if s not in stores or strategy_issue(stores[s]):
             raise ValueError('来源门店不在本机目录，请核对 '+s)
         result.append(dict(p,store_name=stores[s]['name'],origin=p['id'],origin_revision=p['revision'],
                            barcode=barcode(catalog,k),enabled='启用' if p['enabled'] else '停用'))
@@ -183,7 +191,7 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
     if cross:
         shop=stores.get(s,{})
         product=products.get(k,{})
-        if not shop or shop.get('outside') or shop.get('name')!=raw['store_name']:
+        if not shop or strategy_issue(shop) or shop.get('name')!=raw['store_name']:
             raise Problem('门店身份','目标门店不存在、名称不符或已不在目录','核对企业和门店目录后重新交接','门店编码',locked=True)
         if (not product or product.get('issue') or product.get('name')!=raw.get('product')
                 or raw.get('barcode','')!=codes.get(k,'')):
@@ -228,7 +236,7 @@ def _locate(job,n,raw,existing,prev,stores,products,codes):
         # key into maintenance(), even when the same ID exists on this machine.
         data.pop('id',None)
         data.pop('revision',None)
-        if s not in stores or stores[s].get('outside'):
+        if s not in stores or strategy_issue(stores[s]):
             raise Problem('门店身份','目标门店不在当前有效目录','核对本机门店档案')
         product=products.get(k)
         if not product or product.get('issue'):
@@ -423,16 +431,18 @@ def retired_origins(db,job):
 
 
 def evaluate(job,keys,repo,catalog,stores,cancel,detail):
-    if set(keys)!=job.active or set(keys)!=set(job.rows):
+    from strategy_store_scope import validate_book
+    validate_book(job)
+    if set(keys)!=job.active or len(keys)!=len(job.active):
         raise Conflict('Excel 需要完整核对全部原表行。')
     policies=repo.list(requests=_references(job,keys))
     current=rules.grouped(policies)
     products=catalog.validation(set(job.skus)) if catalog else {}
     codes={k:barcode(catalog,k) for k in job.skus}
-    origins=prior_keys(job)
+    origins={n:v for n,v in prior_keys(job).items() if n in job.active}
     with closing(read_connection(repo.path)) as db:
         previous=prior(db,origins)
-        retired=retired_origins(db,job)
+        retired=retired_origins(db,job) | set(job.form.get('exited',()))
     if any(rules.pair_version(job.basis.get(k,()))!=rules.pair_version(current.get(k,()))
            for k in current.keys()|job.basis.keys()):
         raise Conflict('核对过程中原策略变化，请重新核对。')
@@ -455,6 +465,10 @@ def evaluate(job,keys,repo,catalog,stores,cancel,detail):
         if len(existing)==1:
             rec['old']=existing[0]
         try:
+            if stores.get(store,{}).get('identity_error'):
+                raise Problem('门店身份',stores[store]['identity_error'],'请核对企业和原门店身份',locked=True)
+            if reason := strategy_issue(stores.get(store)):
+                raise Problem('门店身份',reason,'到门店档案核对原店，返回本作业重新核对')
             if n in retired:
                 raise Problem('原策略已退出','原表对应策略已有退出记录，解除引用也不能覆盖现状',
                               '请保留本机，或从回收站核对。确需新建请另用简化表选择仅新增')
@@ -466,8 +480,6 @@ def evaluate(job,keys,repo,catalog,stores,cancel,detail):
             if not req:
                 rec.update(state='跳过',why=why)
                 continue
-            if stores.get(store,{}).get('outside') and req.get('enabled') is not False:
-                raise Problem('门店身份','此门店不在当前有效目录','核对目标机器的门店档案')
             old,value=rules.prepare_one(req,by_id,stores,products,job.day)
             if old and 'enabled' in req and old['enabled']==req['enabled']:
                 rec['unchanged_state']=True
@@ -554,13 +566,19 @@ def bind(job,report,detail):
 
 def seal(job,review):
     return files.digest([job.form,list(job.rows.items()),sorted(job.edits.items()),job.source['file'],
-                         review['proposal']['requests'],review['ledger'],review['origins'],review['previous']])
+                         review['proposal']['requests'],review['ledger'],review['origins'],review['previous'],
+                         sorted(job.active),review.get('division'),review['keys']])
 
 
 def verify(db,job,review):
+    from strategy_store_scope import guard,validate_selection
+    from store_history import require_strategy
+    guard(db,job)
+    validate_selection(job,review)
+    require_strategy(db, (r['store'] for r in review['ledger'].values() if r['state']!='跳过'))
     if (review['token']!=job.form['token'] or review['seal']!=seal(job,review) or
             prior(db,review['origins'])!=review['previous'] or
-            any(review['ledger'][n]['state']!='跳过' for n in retired_origins(db,job))):
+            any(review['ledger'][n]['state']!='跳过' for n in retired_origins(db,job) & review['ledger'].keys())):
         raise Conflict('导入内容或原采用依据已变化，请重新核对。')
 
 
@@ -572,7 +590,7 @@ def record(db,job,review,saved,trail):
         if line['state']=='跳过':
             continue
         p=targets.get(n) or line['old']
-        if cross or n in job.edits:
+        if cross or n in job.edits or review.get('division') or job.form.get('rounds'):
             records.append((review['origins'][n],p['id'],p['revision'],
                             job.rows[n]['origin_revision'] if cross else 0))
     if records:

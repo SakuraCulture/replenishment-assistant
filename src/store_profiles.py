@@ -141,9 +141,9 @@ def _plan_names(db, tables):
     return result, plans
 
 
-def _pending(directory, profiles, configs, plans):
+def _pending(directory, profiles, configs, plans, linked):
     result = []
-    for code in sorted((configs.keys() | plans.keys() | profiles.keys()) - directory.keys()):
+    for code in sorted((configs.keys() | plans.keys() | profiles.keys() | linked.keys()) - directory.keys()):
         names = [name for _, name in plans.get(code, ()) if name]
         if code in profiles:
             names.append(profiles[code]['name'])
@@ -151,7 +151,7 @@ def _pending(directory, profiles, configs, plans):
             names.append((configs[code] or {}).get('name', ''))
         result.append({'code': code, 'names': sorted({name for name in names if name}),
                        'archived': code in profiles,
-                       'configured': code in configs,
+                       'configured': code in configs, 'sources':list(linked.get(code, ())),
                        'plans': sorted({plan for plan, _ in plans.get(code, ())})})
     return result
 
@@ -195,6 +195,10 @@ def prepare(snapshot, edits, *, mode='edit'):
         code = edit['code']
         before = snapshot['profiles'].get(code)
         try:
+            state = snapshot.get('association', {})
+            reason = state.get('blocked') or state.get('errors',{}).get(code)
+            if reason:
+                raise ValueError(reason)
             if store_code(code) != code or code != code.strip() or codes[code] > 1:
                 raise ValueError('门店编码无效或重复')
             if mode == 'initialize' and before is not None:
@@ -264,12 +268,12 @@ class Repository:
     def __init__(self, path):
         self.path = Path(path)
 
-    def snapshot(self):
+    def snapshot(self, *, linked=False):
         with closing(read_connection(self.path)) as db, db:
             db.execute('BEGIN')
-            return self._snapshot(db)
+            return self._snapshot(db,linked=linked)
 
-    def _snapshot(self, db):
+    def _snapshot(self, db, *, linked=False):
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         directory, directory_items, directory_file, error = {}, {}, None, ''
         try:
@@ -292,8 +296,21 @@ class Repository:
             configs = {code: decode_store_defaults(loads(data))
                        for code, data in db.execute('SELECT code,data FROM stores')}
         plans, plan_records = _plan_names(db, tables)
-        pending = _pending(directory, profiles, configs, plans) if not error else []
+        from store_links import overview, readiness
+        association = readiness(db,self.path.parent,directory_file)
+        from store_history import classify
+        # Include local business references even on the strategy read path; an
+        # incomplete current directory is not a list of the only local stores.
+        outside = (profiles.keys() | plans.keys() | configs.keys()) - directory.keys()
+        linked_data = overview(db,tables) if linked or (outside and association['merchant']) else {}
+        continuity = classify(db,tables,directory_file,association,profiles,configs,plans,linked_data,
+                              corrupt=error.startswith('门店目录待核'))
+        pending = _pending(directory, profiles, configs, plans, linked_data) if (not error or
+                       (association['merchant'] and not error.startswith('门店目录待核'))) else []
+        pending = [item for item in pending if not (
+            item['archived'] and continuity.get(item['code'],{}).get('local'))]
         return {'directory': directory, 'directory_items': directory_items,
+                'association':association, 'linked':linked_data, 'continuity':continuity,
                 'directory_file': directory_file, 'directory_error': error,
                 'profiles': profiles, 'templates': templates, 'template_versions': versions,
                 'configs': configs, 'plans': plans, 'plan_records': plan_records, 'pending': pending}
@@ -315,7 +332,11 @@ class Repository:
             return []
         from runtime_support import checkpoint
         with transaction(self.path, cancel, operation='store_profiles.save', progress=progress) as db:
-            latest = prepare(self._snapshot(db), proposal['edits'], mode=proposal['mode'])
+            # A historical order or policy can be the only known source for
+            # this code. Verify the same source set used by the pending list.
+            mode = proposal['mode']
+            latest = prepare(self._snapshot(db, linked=mode in ('confirm', 'create')),
+                             proposal['edits'], mode=mode)
             if latest != proposal:
                 raise Conflict('档案、模板或门店来源在预览后发生变化，请重新核对')
             for sql in SCHEMA:

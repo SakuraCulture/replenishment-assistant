@@ -187,6 +187,9 @@ def start_smoke(app,win,args):
             m.platform = lambda c: SyntheticPlatforms(m.repo, catalogs, manifest, c, bindings)
             win.job_dirty=True  # Unsaved work must postpone default publication.
             before=win.snapshot();phase='actual_ui';m.open_history();dialog=m.dialog;wait(lambda:not dialog.worker);dialog.edit();editor=dialog.editor
+            require(editor.automatic_lanes.isChecked() and editor.workers.value()==4 and not editor.workers.isEnabled(),
+                    '新定时安排默认自动，受资源及无人值守上限约束')
+            editor.grab().save(str(out/'00-默认自动.png'))
             editor.name.setText('合成早班');editor.enable.click();wait(lambda:not editor.worker)
             require(not m.repo.schedules() and '测试B（B）' in editor.note.text(),'缺少门店映射时在安排里指明该店')
             bindings.pop('missing_store');bindings['calls'].clear()
@@ -197,8 +200,19 @@ def start_smoke(app,win,args):
             require(saved['enabled'] and saved.get('reuse_verified_bindings') is True,'点保存并启用即可采用已有核验设置')
             require(bindings['calls']==['configuration','sync.status'],'仅读取两个组件的已保存绑定')
             dialog.arrangements.selectRow(0);dialog.edit_selected();editor=dialog.editor
+            require(saved.get('automatic_lanes') is True and saved['workers']==4 and editor.automatic_lanes.isChecked(),
+                    '已保存的自动安排重开仍为自动')
+            editor.automatic_lanes.click()
+            require(editor.workers.isEnabled(),'取消自动后可指定并发档')
             editor.workers.setValue(1);editor.enable.click();wait(lambda:dialog.editor is None);dialog.refresh();wait(lambda:not dialog.worker)
-            require(m.repo.schedules()[0]['workers']==1,'修改已启用安排直接保存')
+            require(m.repo.schedules()[0]['workers']==1 and not m.repo.schedules()[0].get('automatic_lanes'),
+                    '修改已启用安排直接保存')
+            dialog.arrangements.selectRow(0);dialog.edit_selected();editor=dialog.editor
+            require(not editor.automatic_lanes.isChecked() and editor.workers.isEnabled() and editor.workers.value()==1,
+                    '旧格式固定单路重开仍为固定单路')
+            editor.grab().save(str(out/'00-保留固定档.png'))
+            editor.reject()
+            wait(lambda:dialog.editor is None and not dialog.worker)
             editor_record=win.work_repository.stores()['A']
             editor_record['preset']['config']['warehouses']['河北仓']=[10,2]
             win.work_repository.save_stores({'A':editor_record})

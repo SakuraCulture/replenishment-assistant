@@ -1,4 +1,5 @@
 """Explicit monthly focus-list import. Membership never changes model or budget priority."""
+from io_stages import timed
 import hashlib,json,copy
 from datetime import date
 from pathlib import Path
@@ -70,6 +71,7 @@ class Repository:
     def save(self,data):atomic_json(self.path,validate(data))
 
 
+@timed
 def require_for(data,day,results):
     from new_products import is_new
     from result_semantics import omitted_zero_consumable, work_eligible
